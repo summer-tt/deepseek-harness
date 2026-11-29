@@ -185,6 +185,13 @@ export class ReactLoopAgent implements Agent {
     this.send(input, 'next-step', true)
   }
 
+  steerIfTurn(input: UserMessage, startSeq: SessionSeq): boolean {
+    if (this.phase.kind !== 'running' || this.phase.abort.signal.aborted || this.lifetimeSignal.aborted
+      || this.loopCtx.agents.turnBoundaryOf(this.session).openTurnStartSeq !== startSeq) return false
+    this.steer(input)
+    return true
+  }
+
   inject(input: UserMessage): void {
     this.send(input, 'next-step', false)
   }

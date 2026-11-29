@@ -36,6 +36,7 @@ interface DraftViewGate {
   locked: boolean
   machineBusy: boolean
   canSteerQueue: boolean
+  staging: boolean
   running: boolean
   steeringAvailable: boolean
   busyEnter: BusyEnterBehavior
@@ -160,12 +161,10 @@ export function installDraftKeymap(
         g.showToast(g.uploadsHeldText)
         return
       }
-      keyboard.submit(resolveSubmitMode(
-        g.busyEnter,
-        g.running,
-        accelerated ? 'accelerated' : 'enter',
-        g.steeringAvailable,
-      ), 'enter', composerId)
+      const mode = g.staging
+        ? accelerated && g.running && g.steeringAvailable ? 'steer' : 'queue'
+        : resolveSubmitMode(g.busyEnter, g.running, accelerated ? 'accelerated' : 'enter', g.steeringAvailable)
+      keyboard.submit(mode, 'enter', composerId)
     },
     intakeFiles: (files, directories) => { gate.current.intakeFiles(files, directories) },
     pasteText: (text) => {

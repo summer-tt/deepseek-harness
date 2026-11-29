@@ -261,6 +261,15 @@ declare module './types.ts' {
     steer(message: UserMessage): void
 
     /**
+   * Atomically submit steering only while the specified turn is open and its driver is live and not cancelled.
+   * Drivers that cannot check the condition leave this method absent.
+   * @param message - identified steering content and the source that supplied it.
+   * @param startSeq - durable `turn/start` sequence in this Agent's Session.
+   * @returns true after insertion, or false with no inbox change when the turn is unavailable.
+   */
+    steerIfTurn?(message: UserMessage, startSeq: SessionSeq): boolean
+
+    /**
    * Queue model-facing context for the next pre-step without waking the
    * driver. A running driver claims it at the nearest later step boundary;
    * idle drivers leave it pending until follow-up or steering

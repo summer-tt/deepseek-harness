@@ -36,6 +36,11 @@ import type { ComposerBlock } from './contract/composer-blocks.ts'
 import { InputHub } from './input/hub.ts'
 import { createComposerFileIntake } from './input/file-intake.ts'
 import { ComposerSubmissionPolicy } from './input/submission-policy.ts'
+import { SessionOutbox, type OfflinePrompt } from './outbox/session-outbox.ts'
+import type { OutboxEntry } from './outbox/store.ts'
+import { OfflineRows, outboxLabels } from './outbox/OfflineRows.tsx'
+import { createElement } from 'react'
+import type { InjectFace } from '@deepseek-ai/dsh-client-ui-slots'
 import { queueDockEntry } from './queue/QueueDock.tsx'
 import { EnterBehaviorRow } from './settings/EnterBehaviorRow.tsx'
 import type { EnterBehaviorRowInjected } from './settings/EnterBehaviorRow.tsx'
@@ -301,36 +306,60 @@ export function apply(ctx: Context, config: Config = Config({})): void {
     }, 'ui-conversation: fixed stop reference')
   })
 
-  const inputHub = new InputHub(ctx, t)
+  const outbox = new SessionOutbox(sessions)
+  const noOfflineStaging = createSnapshotStore(false)
+  const inputHub = new InputHub(ctx, t, (id, text, attachments, mode) => {
+    const staged = outbox.available(id)
+    const state = sessions.binding(id)?.session.getSnapshot()
+    if (staged && attachments.length > 0) throw new Error(t('offline.attachmentsUnsupported'))
+    if (!staged && state?.historyAvailability === 'cached' && state.mutationAuthority === undefined) {
+      return Promise.resolve({ kind: 'error', text: t('offline.reasonUnknown') })
+    }
+    if (attachments.length > 0 || text.trim() === '' || (!staged && !outbox.canTrack(id))) return undefined
+    return Promise.resolve(outbox.stage(id, text, mode)
+      ? { kind: 'success' } : { kind: 'error', text: t('offline.stageUnavailable') })
+  }, id => sessions.binding(id)?.session.getSnapshot().historyAvailability === 'cached')
   ctx.inject(['remote', 'connection'], (scope) => {
     const { generation: generations } = scope.get('connection') as { generation: ObservableSnapshot<{ readonly id: number } | undefined> }
     const currentGeneration = () => generations.getSnapshot()?.id
     let generation = currentGeneration()
+    let lastGeneration = generation
     let rejected = false
     const trackGeneration = (): void => {
       const next = currentGeneration()
       if (next === generation) return
       generation = next
+      if (next !== undefined) lastGeneration = next
+      outbox.suspend()
       rejected = false
       inputHub.resetDraftAuthorization()
     }
     scope.effect(() => generations.subscribe(trackGeneration), 'conversation: draft authorization generation')
-    scope.remote.$on('api-session/history-owner', ({ ownerEpoch }) => {
-      if (!rejected) inputHub.authorizeDraftOwner(ownerEpoch)
+    scope.remote.$on('api-session/history-owner', ({ ownerEpoch, supportsExpectedPromptTurn }) => {
+      if (rejected || generation === undefined) return
+      inputHub.authorizeDraftOwner(ownerEpoch)
+      if (supportsExpectedPromptTurn === true) outbox.authorize(ownerEpoch)
+      else outbox.clear()
     })
     scope.remote.$on('api-session/history-route', (route) => {
       if (!rejected) inputHub.authorizeDraftRoute(route)
     })
     scope.remote.$on('api-session/history-invalidated', (invalidation) => { inputHub.invalidateDraftRouteSession(invalidation) })
-    scope.remote.$on('api-session/removed', (id) => { inputHub.releaseDraftSession(id) })
+    scope.remote.$on('api-session/removed', (id) => { inputHub.releaseDraftSession(id); outbox.clear(id) })
     const endAuthorization = (ended: number | undefined): void => {
       if (ended !== generation || rejected) return
       rejected = true
       inputHub.resetDraftAuthorization()
     }
-    scope.on('connection/authentication-rejected', ({ generation: ended }) => { endAuthorization(ended) })
-    scope.on('connection/history-authorization-ended', ({ generation: ended }) => { endAuthorization(ended) })
-    scope.effect(() => () => { inputHub.resetDraftAuthorization() }, 'conversation: draft authorization')
+    scope.on('connection/authentication-rejected', ({ generation: ended }) => {
+      if (ended === generation || (generation === undefined && ended === lastGeneration)) outbox.clear()
+      endAuthorization(ended)
+    })
+    scope.on('connection/history-authorization-ended', ({ generation: ended }) => {
+      if (ended === generation) outbox.suspend()
+      endAuthorization(ended)
+    })
+    scope.effect(() => () => { inputHub.resetDraftAuthorization(); outbox.clear() }, 'conversation: draft authorization')
   })
   const composerBlocks = new ComposerBlockRegistry()
 
@@ -522,6 +551,7 @@ export function apply(ctx: Context, config: Config = Config({})): void {
           stop: undefined,
           retry: undefined,
           hooks: {
+            offlineStaging: noOfflineStaging,
             stopShortcut,
             busyEnter: submissionPolicy.busyEnter,
             fileUploads: ABSENT_FILE_UPLOADS,
@@ -603,6 +633,7 @@ export function apply(ctx: Context, config: Config = Config({})): void {
         stop: () => { stop(sessionId) },
         retry: (failureSeq) => { inputHub.retry(sessionId, failureSeq) },
         hooks: {
+          offlineStaging: outbox.availability(sessionId),
           stopShortcut,
           busyEnter: submissionPolicy.busyEnter,
           fileUploads: conversation.fileUploads,
@@ -634,5 +665,22 @@ export function apply(ctx: Context, config: Config = Config({})): void {
     maxConcurrentFileUploads,
   })
   ctx.plugin(todoDockEntry)
+  type OfflineDockInjected = Omit<Parameters<typeof OfflineRows>[0], 'entries'> & {
+    hooks: { offlineEntries: ObservableSnapshot<readonly OutboxEntry<OfflinePrompt>[]> }
+  }
+  function OfflineDock({ useOfflineEntries, ...props }: InjectFace<OfflineDockInjected>) {
+    const entries = useOfflineEntries(value => value)
+    return entries.length === 0 ? null : createElement(OfflineRows, { ...props, entries })
+  }
   ctx.plugin(queueDockEntry)
+  slots.inject('conversation.input.dock', () => slots.register({
+    name: 'conversation.input.dock', id: 'offline-prompts', order: 19,
+    inject: (sessionId: SessionId): OfflineDockInjected => ({
+      hooks: { offlineEntries: outbox.queue.snapshotFor(sessionId) },
+      labels: outboxLabels(t),
+      edit: (id, text, mode) => outbox.edit(sessionId, id, text, mode),
+      remove: id => outbox.queue.remove(sessionId, id),
+      retry: id => outbox.retry(sessionId, id),
+    }),
+  }, OfflineDock))
 }

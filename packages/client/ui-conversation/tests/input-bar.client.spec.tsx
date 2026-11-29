@@ -87,7 +87,8 @@ interface BenchOptions {
   subagent?: Exclude<SessionSnapshot['subagent'], null>
   disabled?: boolean
   inert?: boolean
-  blocked?: { readonly reason: string }
+  blocked?: NonNullable<InputBarProps['blocked']>
+  offlineStaging?: boolean
   workspacePickerOpen?: boolean
   onRequestWorkspace?: () => void
   promptError?: SessionSnapshot['promptError']
@@ -138,6 +139,7 @@ function bench(over?: BenchOptions) {
   const lex = over?.lexicon
   const session = createSnapshotStore<SessionSnapshot>(snapshotOf({
     running: over?.running ?? false,
+    ...(over?.offlineStaging === true ? { parkedHistoryOwner: 'verified' as never } : {}),
     subagent: over?.subagent ?? null,
     removed: over?.disabled ?? false,
     promptError: over?.promptError ?? null,
@@ -214,6 +216,7 @@ function bench(over?: BenchOptions) {
     useInput: bindSnapshotSelector(shell.state),
     inputActions: shell.actions,
     keyboard: shell,
+    useOfflineStaging: bindSnapshotSelector(createSnapshotStore(over?.offlineStaging === true)),
     addFiles: over?.addFiles ?? (() => null),
     useFileUploads: bindSnapshotSelector(createSnapshotStore<DraftFileUploads>(over?.fileUploads ?? {})),
     retryFileUpload: undefined,
@@ -279,6 +282,20 @@ function bench(over?: BenchOptions) {
     get inputDisabled() { return textarea.getAttribute('aria-disabled') === 'true' },
   }
 }
+
+it('allows Queue and Steer under a verified transient relay block, and still honors other blocks', async () => {
+  const b = bench({ offlineStaging: true, running: true, draft: 'keep composing', blocked: { reason: 'Offline', allowOfflineStaging: true } })
+  const queue = b.view.getByRole('button', { name: zh['input.send.queue'] }) as HTMLButtonElement
+  const steer = b.view.getByRole('button', { name: zh['offline.stageSteer'] }) as HTMLButtonElement
+  expect(queue.disabled).toBe(false)
+  expect(steer.disabled).toBe(false)
+  expect(b.inputDisabled).toBe(false)
+  fireEvent.click(steer)
+  await vi.waitFor(() => { expect(b.sink.mock.calls[0]?.[2]).toBe('steer') })
+
+  b.view.rerender(<InputBar {...b.props} blocked={{ reason: 'Access ended' }} />)
+  expect(b.inputDisabled).toBe(true)
+})
 
 it('offers the play action only for an empty, idle composer with an eligible failure', async () => {
   const b = bench({ retryableFailure: 2 as SessionSeq })

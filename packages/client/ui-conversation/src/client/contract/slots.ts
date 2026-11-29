@@ -573,7 +573,7 @@ export interface ComposerBarOwnerProps {
   /** Conversation content occurrence rendering this composer; an unaddressed document paste reaches the main one. */
   occurrence: ConversationContentInputProps['variant']
   /** A feature-owned reason that makes message input inert while leaving model selection live. */
-  blocked?: { readonly reason: string }
+  blocked?: ComposerBlock
   /** Lock all message actions while preserving the resident composer surface. */
   disabled?: boolean
   /** Whether the shared Workspace picker is expanded. */
@@ -633,6 +633,8 @@ export interface ComposerBarInjected {
    */
   retry: ((failureSeq: SessionSeq) => void) | undefined
   hooks: {
+    /** Whether ordinary prompts for this Session are being staged in page memory. */
+    offlineStaging: ObservableSnapshot<boolean>
     /** Readable sequence while the fixed Stop command is registered. */
     stopShortcut: ObservableSnapshot<readonly string[]>
     /**

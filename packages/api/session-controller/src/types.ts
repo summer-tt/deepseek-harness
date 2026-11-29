@@ -204,6 +204,9 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
     'session/attachment-invalid': { readonly reason: string }
     'session/queue-item-not-found': { readonly itemId: MessageId }
     'session/steer-unavailable': { readonly itemId: MessageId }
+    /** The original turn could not accept a new steering input. */
+    'session/prompt-turn-unavailable': { readonly sessionId: SessionId; readonly startSeq: SessionSeq }
+    'prompt-route-mismatch': { readonly sessionId?: SessionId | undefined }
     'session/title-invalid': { readonly sessionId: SessionId }
     'session/fork-unavailable': { readonly sessionId: SessionId }
     'session/migration-required': { readonly sessionId: SessionId }
@@ -326,6 +329,13 @@ export interface SessionPromptRequest {
   readonly requestId: SessionRequestId
   readonly sessionId: SessionId
   readonly mode: 'queue' | 'steer'
+  /**
+   * Require the exact active, non-aborted Session turn for a nonempty `steer` prompt.
+   * Omit for ordinary delivery. A committed request receipt takes precedence over this condition.
+   */
+  readonly expectedTurn?: { readonly startSeq: SessionSeq }
+  /** Route epoch required by one staged relay prompt and removed before forwarding to the Host. */
+  readonly expectedRouteEpoch?: string
   /** Non-whitespace text or attachments; an empty array continues an eligible failed idle Session. */
   readonly content: readonly PromptContentPart[]
   readonly clientTimeZone?: string
@@ -681,10 +691,12 @@ export type SessionProjectionFrame =
   | { readonly type: 'ready' }
   | SessionProjectionChange
 
-/** Current authenticated Web browser Peer and its Host history-window capability. */
+/** Current authenticated Web browser Peer and capabilities of its local Host. */
 export interface SessionHistoryOwner {
   readonly ownerEpoch: PeerId
   readonly supportsHistoryWindowStart: true
+  /** Present when the local Host enforces `expectedTurn` on `session/prompt`. */
+  readonly supportsExpectedPromptTurn?: true
 }
 
 /** A relay route's current history authorization. */
@@ -692,6 +704,12 @@ export interface SessionHistoryRoute {
   readonly serverId: string
   readonly routeEpoch: string
   readonly available: boolean
+  /** Stable only across transient losses of the same backing authorization. */
+  readonly continuityEpoch?: string
+  /** Present when the relay and paired Host can enforce conditional prompt delivery. */
+  readonly supportsExpectedPromptTurn?: true
+  /** An unavailable transport whose previously verified authorization can still resume. */
+  readonly suspended?: true
 }
 
 /** One address dependency whose sharing grant ended on the given relay route. */
@@ -702,9 +720,9 @@ export interface SessionHistoryInvalidation extends Pick<SessionHistoryRoute, 's
 declare module '@deepseek-ai/cordis' {
   interface Events {
     /**
-     * Announces history-window support to the authenticated Web browser Peer on each event stream opening.
+     * Announces local Session capabilities to the authenticated Web browser Peer on each event stream opening.
      * @mode emit
-     * @param owner - the current browser Peer's anonymous epoch and capability.
+     * @param owner - the current browser Peer's anonymous epoch and local Host capabilities.
      */
     'api-session/history-owner'(owner: SessionHistoryOwner): void
     /**

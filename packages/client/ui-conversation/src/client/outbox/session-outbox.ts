@@ -1,0 +1,226 @@
+import type { ISessions, SessionBinding, SessionReference } from '@deepseek-ai/dsh-api-session-controller/client'
+import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/types'
+import { createSnapshotStore, type ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
+import type { InboxState } from '@deepseek-ai/dsh-agent/types'
+import type { SessionId, SessionSeq } from '@deepseek-ai/dsh-session/types'
+import { OfflineOutbox, type OutboxDelivery, type OutboxEntry } from './store.ts'
+
+export interface OfflinePrompt {
+  readonly text: string
+  readonly mode: 'queue' | 'steer'
+  readonly immediate?: { readonly connection: number; readonly routeEpoch: string | undefined }
+  readonly turn?: { readonly seq: SessionSeq; readonly time: number }
+}
+
+interface Target {
+  readonly binding: SessionBinding
+  readonly routeIdentity: string | undefined
+  readonly reference: SessionReference
+  readonly stop: () => void
+}
+
+const AMBIGUOUS = { kind: 'ambiguous', reason: 'delivery-error' } as const
+const MAX_PENDING_PER_SESSION = 32
+const MAX_PENDING_PER_PAGE = 128
+
+/** Keeps unsent text in this page and admits it only under its original Session authority. */
+export class SessionOutbox {
+  readonly queue = new OfflineOutbox<OfflinePrompt>({ deliver: (entry, signal) => this.deliver(entry, signal) })
+  private readonly authorityRevision = createSnapshotStore(0)
+  private readonly availabilityFaces = new WeakMap<SessionBinding, ObservableSnapshot<boolean>>()
+  private readonly targets = new Map<SessionId, Target>()
+  private owner: string | undefined
+  private connected = false
+  private connection = 0
+
+  constructor(private readonly sessions: ISessions) {}
+
+  suspend(): void {
+    this.connection++
+    this.connected = false
+    this.queue.pause()
+    this.authorityRevision.set(this.authorityRevision.getSnapshot() + 1)
+  }
+
+  authorize(owner: string): void {
+    if (this.owner !== owner) this.clear()
+    this.owner = owner
+    this.connected = true
+    for (const id of this.targets.keys()) this.update(id)
+    this.authorityRevision.set(this.authorityRevision.getSnapshot() + 1)
+  }
+
+  clear(id?: SessionId): void {
+    this.queue.clear(id)
+    if (id === undefined) {
+      this.owner = undefined
+      this.connected = false
+      for (const key of this.targets.keys()) this.release(key)
+      this.authorityRevision.set(this.authorityRevision.getSnapshot() + 1)
+    } else this.release(id)
+  }
+
+  availability(id: SessionId): ObservableSnapshot<boolean> {
+    const binding = this.sessions.binding(id)
+    const current = binding === undefined ? undefined : this.availabilityFaces.get(binding)
+    if (current !== undefined) return current
+    const source: ObservableSnapshot<boolean> = {
+      getSnapshot: () => this.available(id),
+      subscribe: (listener) => {
+        const session = binding?.session.subscribe(listener)
+        const queue = this.queue.snapshotFor(id).subscribe(listener)
+        const authority = this.authorityRevision.subscribe(listener)
+        return () => { session?.(); queue(); authority() }
+      },
+    }
+    if (binding !== undefined) this.availabilityFaces.set(binding, source)
+    return source
+  }
+
+  available(id: SessionId): boolean {
+    const state = this.sessions.binding(id)?.session.getSnapshot()
+    return this.owner !== undefined && state !== undefined && !state.removed && state.promptHistoryOwner === this.owner
+      && (!this.connected || state.parkedHistoryOwner === this.owner || this.queue.snapshotFor(id).getSnapshot().length > 0)
+  }
+
+  canTrack(id: SessionId): boolean {
+    const authority = this.sessions.binding(id)?.session.getSnapshot().mutationAuthority
+    return this.connected && authority !== undefined && authority === this.owner
+  }
+
+  stage(id: SessionId, text: string, mode: OfflinePrompt['mode']): boolean {
+    const binding = this.sessions.binding(id)
+    if (binding === undefined || (!this.available(id) && !this.canTrack(id)) || text.trim() === '') return false
+    const staged = this.available(id)
+    const ownCount = this.queue.snapshotFor(id).getSnapshot().length
+    const total = this.queue.sessionIds().reduce((sum, key) => sum + this.queue.snapshotFor(key).getSnapshot().length, 0)
+    if (ownCount >= MAX_PENDING_PER_SESSION || total >= MAX_PENDING_PER_PAGE) return false
+    if (!this.targets.has(id)) {
+      const reference = this.sessions.retain(id, { source: 'offlinePrompt' })
+      void reference.ready.catch(() => {})
+      const unsubscribe = [binding.session.subscribe(() => { this.update(id) }),
+        binding.eventSource.subscribe(() => { this.observe(id) }),
+        binding.session.projections.faceOf('inbox').subscribe(() => { this.observe(id) }),
+        this.queue.snapshotFor(id).subscribe(() => {
+          if (this.queue.snapshotFor(id).getSnapshot().length === 0) this.release(id)
+        })]
+      this.targets.set(id, {
+        binding, routeIdentity: binding.session.getSnapshot().promptRouteIdentity, reference,
+        stop: () => { for (const off of unsubscribe) off() },
+      })
+    }
+    this.queue.enqueue(id, { text, mode, ...this.turnFor(id, mode), ...staged ? {} : {
+      immediate: { connection: this.connection, routeEpoch: binding.session.getSnapshot().promptRouteEpoch },
+    } })
+    this.update(id)
+    return true
+  }
+
+  edit(id: SessionId, requestId: SessionRequestId, text: string, mode: OfflinePrompt['mode']): boolean {
+    const entry = this.queue.snapshotFor(id).getSnapshot().find(row => row.id === requestId)
+    if (entry === undefined || text.trim() === '') return false
+    const turn = mode === entry.payload.mode && entry.reason !== 'turn-ended' ? entry.payload.turn : this.turnFor(id, mode).turn
+    return this.queue.edit(id, requestId, { text, mode, ...turn === undefined ? {} : { turn } })
+  }
+
+  retry(id: SessionId, requestId: SessionRequestId): boolean {
+    const entry = this.queue.snapshotFor(id).getSnapshot().find(row => row.id === requestId)
+    return entry?.state === 'blocked' && this.queue.retry(id, requestId)
+  }
+
+  private turnFor(id: SessionId, mode: OfflinePrompt['mode']): Pick<OfflinePrompt, 'turn'> {
+    if (mode !== 'steer') return {}
+    const events = this.sessions.binding(id)?.eventSource.getSnapshot().entries
+    const boundary = events?.findLast(({ event }) => event.type === 'turn/start' || event.type === 'turn/end')?.event
+    return boundary?.type === 'turn/start' ? { turn: { seq: boundary.seq, time: boundary.time } } : {}
+  }
+
+  private update(id: SessionId): void {
+    const target = this.targets.get(id)
+    if (target === undefined) return
+    const state = target.binding.session.getSnapshot()
+    if (state.removed || state.promptHistoryOwner !== this.owner || this.sessions.binding(id) !== target.binding
+      || state.promptRouteIdentity !== target.routeIdentity) {
+      this.clear(id)
+      return
+    }
+    if (this.connected && this.owner !== undefined && state.mutationAuthority === this.owner) {
+      this.observe(id)
+      this.queue.resume(id)
+    } else this.queue.pause(id)
+  }
+
+  private observe(id: SessionId): void {
+    const target = this.targets.get(id)
+    if (!this.connected || this.owner === undefined || target?.binding.session.getSnapshot().mutationAuthority !== this.owner) return
+    const entries = this.queue.snapshotFor(id).getSnapshot()
+    const head = entries[0]
+    if (head === undefined || head.editable) return
+    const inbox = target.binding.session.projections.faceOf('inbox').getSnapshot() as InboxState | undefined
+    const observedInInbox = inbox !== undefined && [...inbox['next-step'], ...inbox['next-turn']]
+      .some(({ source }) => 'rpcId' in source && source.rpcId === head.id)
+    const observed = observedInInbox || target.binding.eventSource.getSnapshot().entries.some(({ event }) => {
+      const messages = event.type === 'agent/inbox/spliced' ? event.data.inserted : event.type === 'user/message' ? [event.data] : []
+      return messages.some(({ source }) => 'rpcId' in source && source.rpcId === head.id)
+    })
+    if (observed) this.queue.resolve(id, head.id, 'accepted')
+  }
+
+  private release(id: SessionId): void {
+    const target = this.targets.get(id)
+    if (target === undefined) return
+    this.targets.delete(id)
+    target.stop()
+    target.reference.release()
+  }
+
+  private async deliver(entry: OutboxEntry<OfflinePrompt>, signal: AbortSignal): Promise<OutboxDelivery> {
+    const target = this.targets.get(entry.sessionId)
+    if (target === undefined || !this.connected || this.owner === undefined || signal.aborted) return { kind: 'deferred' }
+    const { binding, routeIdentity } = target
+    const { session } = binding
+    const state = session.getSnapshot()
+    if (this.sessions.binding(entry.sessionId) !== binding || state.mutationAuthority !== this.owner
+      || state.promptRouteIdentity !== routeIdentity || (routeIdentity !== undefined && state.promptRouteEpoch === undefined)) {
+      return { kind: 'deferred' }
+    }
+    const { text, mode, turn, immediate } = entry.payload
+    const strict = mode === 'steer' && (immediate?.connection !== this.connection || immediate.routeEpoch !== state.promptRouteEpoch)
+    if (strict) {
+      const current = this.turnFor(entry.sessionId, mode).turn
+      if (turn === undefined || current?.seq !== turn.seq || current.time !== turn.time) {
+        return { kind: 'blocked', reason: 'turn-ended' }
+      }
+    }
+    try {
+      session.beginSubmission({ requestId: entry.id, mode, text, attachments: [],
+        onAccept: () => { this.queue.resolve(entry.sessionId, entry.id, 'accepted') } })
+      const result = await session.prompt([{ type: 'text', text }], mode, signal, entry.id,
+        !strict || turn === undefined ? undefined : { startSeq: turn.seq }, state.promptRouteEpoch)
+      if (result.ok) return { kind: 'accepted' }
+      switch (result.error.code as string) {
+        case 'session/prompt-turn-unavailable': return { kind: 'blocked', reason: 'turn-ended' }
+        case 'prompt-route-mismatch':
+          this.connection++
+          return { kind: 'deferred' }
+        case 'remote-access/denied':
+        case 'remote-unsupported':
+        case 'not-shared':
+        case 'too-many-invokes':
+        case 'session/controls-unconfirmed':
+        case 'expected-turn-unsupported':
+        case 'session/agent-busy':
+        case 'session/model-unavailable': return { kind: 'blocked', reason: 'not-accepted' }
+        default: return AMBIGUOUS
+      }
+    } catch {
+      return AMBIGUOUS
+    }
+  }
+}
+
+declare module '@deepseek-ai/dsh-api-session-controller/client' {
+  interface SessionReferenceSourceMap {
+    offlinePrompt: unknown
+  }
+}

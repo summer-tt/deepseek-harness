@@ -690,6 +690,39 @@ describe('Session image drafts: removal, revocation, and invalidation', () => {
     expect(b.revoked).toHaveBeenCalledTimes(3)
   })
 
+  it('stages text through the production composer while the replacement follow is pending', async () => {
+    const b = await bench({ remote: true })
+    onTestFinished(() => b.runtime.dispose())
+    const { shell } = await shellFor(b, LOCAL)
+    const owner = { ...OWNER, supportsExpectedPromptTurn: true }
+    b.runtime.remote.emit('api-session/history-owner', [owner])
+    b.generation.set(undefined)
+    const parked = { historyAvailability: 'cached', parkedHistoryOwner: OWNER.ownerEpoch, promptHistoryOwner: OWNER.ownerEpoch } as const
+    await b.runtime.sessions.updateSessionSnapshot(LOCAL, (state) => { Object.assign(state, parked) })
+    shell.setDraft('first offline prompt')
+    shell.submit('queue', 'click')
+    await vi.waitFor(() => { expect(shell.snapshot.draft).toBe('') })
+    expect(b.prompt).not.toHaveBeenCalled()
+
+    b.generation.set({ id: 8 })
+    b.runtime.remote.emit('api-session/history-owner', [owner])
+    shell.setDraft('second during revalidation')
+    shell.submit('queue', 'click')
+    await vi.waitFor(() => { expect(shell.snapshot.draft).toBe('') })
+    expect(b.prompt).not.toHaveBeenCalled()
+
+    await b.runtime.sessions.updateSessionSnapshot(LOCAL, (state) => {
+      state.historyAvailability = 'confirmed'
+      delete state.parkedHistoryOwner
+      state.mutationAuthority = OWNER.ownerEpoch
+    })
+    await vi.waitFor(() => { expect(b.prompt).toHaveBeenCalledTimes(2) })
+    expect(b.prompt.mock.calls.map(call => [call[0], call[1]])).toEqual([
+      [[{ type: 'text', text: 'first offline prompt' }], 'queue'],
+      [[{ type: 'text', text: 'second during revalidation' }], 'queue'],
+    ])
+  })
+
   it('releases every remaining image and URL when the Conversation plugin is disposed', async () => {
     const b = await bench()
     onTestFinished(() => b.runtime.dispose())

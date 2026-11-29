@@ -688,7 +688,6 @@ export class ClientSessions implements ISessions {
 
   /** Project the manager's list snapshot into the store (title derivation is display-only). */
   private projectList(): void {
-    const previousById = this.list.getSnapshot().byId
     const {
       items, phase, projectionsBySession,
     } = this.manager.getListSnapshot()
@@ -743,13 +742,12 @@ export class ClientSessions implements ISessions {
       if (byId[id] !== undefined) continue
       const address = this.manager.subagentAddress(id)
       if (address === undefined) continue
-      const previous = previousById[id]
       const snapshot = record.session.getSnapshot()
       const projectionValues = this.manager.projectionValues(id)
       const projectedTitle = projectionValues?.title
-      const title = typeof projectedTitle === 'string' && projectedTitle !== '' ? projectedTitle : previous?.title
+      const title = typeof projectedTitle === 'string' && projectedTitle !== '' ? projectedTitle : undefined
       byId[id] = {
-        ...(previous ?? { id, displayTitle: id, updatedAt: 0 }),
+        id, displayTitle: title ?? id, updatedAt: 0,
         running: snapshot.running,
         retainedBy: record.retention.retainedBy,
         blank: snapshot.blank,

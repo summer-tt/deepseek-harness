@@ -17,6 +17,7 @@ import type {
   SessionAddress,
   SessionAssistantStreamBaseline,
   SessionProjectionBaseline,
+  SessionPromptRequest,
   SessionRequestId,
   SessionWireHeader,
 } from '../../types.ts'
@@ -101,6 +102,7 @@ export interface SessionOptions {
   /** Capability scoped to the Manager's current authorization and this exact resident binding. */
   history?: {
     authorization(address: SessionAddress): HistoryAuthorization | undefined
+    presentation(address: SessionAddress): HistoryAuthorization | undefined
     read(address: SessionAddress, grant: HistoryAuthorization): DurableHistoryWindow | undefined
     readPosition(address: SessionAddress, key: string): unknown
     writePosition(address: SessionAddress, key: string, value: unknown): void
@@ -128,7 +130,9 @@ export class Session implements SessionFace {
   private historyEpoch = 0
   private historyGrant: HistoryAuthorization | undefined
   private historyConfirmed = false
-  private historyFollowPaused: 'local' | 'relay' | undefined
+  private openingAuthorization: HistoryAuthorization | undefined
+  private suspendedOpening: PromiseWithResolvers<void> | undefined
+  private historyFollowPaused: 'local' | 'relay' | 'continuous-relay' | undefined
   private historyFallbackTimer: ReturnType<typeof setTimeout> | undefined
   private openError: RemoteFailure | null = null
   private openPromise: Promise<void> | null = null
@@ -229,7 +233,7 @@ export class Session implements SessionFace {
     this.notifier = new Notifier(() => {
       this.snapshotCache = this.buildSnapshot()
     })
-    const grant = this.options.history?.authorization(this.sessionAddress())
+    const grant = this.options.history?.presentation(this.sessionAddress())
     const seed = grant === undefined ? undefined : this.options.history?.read(this.sessionAddress(), grant)
     if (seed !== undefined && grant !== undefined) this.installHistorySeed(seed, grant)
     this.snapshotCache = this.buildSnapshot()
@@ -264,11 +268,12 @@ export class Session implements SessionFace {
    * snapshot only once the prompt receipt or an Inbox row carrying its
    * request id shows that the Host accepted it.
    * @param input - echo content and the optional settlement callback.
-   * @returns the minted identity for {@link prompt} plus the pre-prompt abandon path.
+   * @returns the request identity for {@link prompt} plus the pre-prompt abandon path.
    */
   beginSubmission(input: BeginSubmissionInput): SubmissionHandle {
-    const requestId = randomUUID() as SessionRequestId
-    const placement = this.running ? input.mode === 'steer' ? 'steering' : 'queued' : 'transcript'
+    const requestId = input.requestId ?? randomUUID() as SessionRequestId
+    if (this.submissionSettlements.has(requestId)) throw new Error('Session submission already registered')
+    const placement: PendingSubmission['placement'] = this.running ? input.mode === 'steer' ? 'steering' : 'queued' : 'transcript'
     this.pendingSubmissions = [...this.pendingSubmissions, {
       requestId,
       placement,
@@ -276,10 +281,14 @@ export class Session implements SessionFace {
       text: input.text,
       attachments: input.attachments,
     }]
-    this.submissionSettlements.set(requestId, {
-      placement, accepted: false, onAccept: input.onAccept, onRetire: input.onRetire, retiring: false,
-    })
-    return { requestId, abandon: () => { this.retireFailedSubmission(requestId) } }
+    const settlement = { placement, accepted: false, onAccept: input.onAccept, onRetire: input.onRetire, retiring: false }
+    this.submissionSettlements.set(requestId, settlement)
+    return {
+      requestId,
+      abandon: () => {
+        if (this.submissionSettlements.get(requestId) === settlement) this.retireFailedSubmission(requestId)
+      },
+    }
   }
 
   /**
@@ -291,6 +300,8 @@ export class Session implements SessionFace {
    * @param mode - queue appends after the current turn; steer interrupts it.
    * @param signal - optional caller cancellation for the complete admission round-trip.
    * @param requestId - identity from {@link beginSubmission}; a failed identified prompt retires its echo.
+   * @param expectedTurn - require this exact Turn to remain active for a conditional steer.
+   * @param expectedRouteEpoch - fence this remote dispatch to a current, verified relay transport.
    * @returns the prompt result (also mirrored into promptError on failure).
    */
   async prompt(
@@ -298,12 +309,19 @@ export class Session implements SessionFace {
     mode: 'queue' | 'steer',
     signal?: AbortSignal,
     requestId?: SessionRequestId,
+    expectedTurn?: SessionPromptRequest['expectedTurn'],
+    expectedRouteEpoch?: string,
   ): Promise<RemoteResult<{ accepted: true }>> {
+    if (expectedRouteEpoch !== undefined && this.promptAuthority().promptRouteEpoch !== expectedRouteEpoch) {
+      if (requestId !== undefined) this.retireFailedSubmission(requestId)
+      return { ok: false, error: new RemoteError('prompt-route-mismatch', 'verified prompt route changed before dispatch', { sessionId: this.sessionId }) }
+    }
     this.promptError = null
     this.lastAgentError = null
     // Before the first await, so a turn observed ahead of the receipt clears it.
     const firstPrompt = this.blankBit && !this.firstPromptPendingTurn
     if (firstPrompt) this.firstPromptPendingTurn = true
+    const submission = requestId === undefined ? undefined : this.submissionSettlements.get(requestId)
     let result: RemoteResult<{ accepted: true }>
     if (this.address === undefined) {
       const clientTimeZone = resolvedClientTimeZone()
@@ -313,7 +331,11 @@ export class Session implements SessionFace {
         mode,
         content,
         clientTimeZone,
+        ...(expectedTurn === undefined ? {} : { expectedTurn }),
+        ...(expectedRouteEpoch === undefined ? {} : { expectedRouteEpoch }),
       }, signal)
+    } else if (expectedTurn !== undefined) {
+      result = { ok: false, error: new RemoteError('gateway/bad-request', 'conditional steering requires an ordinary Session', {}) }
     } else if (content.some(part => part.type === 'file')) {
       result = {
         ok: false,
@@ -337,10 +359,11 @@ export class Session implements SessionFace {
       result = routed.ok ? { ok: true, value: { accepted: true } } : routed
     }
     if (!result.ok) {
+      if (submission?.accepted === true) return { ok: true, value: { accepted: true } }
       // Rejection must leave a first prompt blank and eligible for workspace reuse.
       if (firstPrompt) this.firstPromptPendingTurn = false
       if (requestId !== undefined) this.retireFailedSubmission(requestId)
-      this.promptError = { op: 'send', error: result.error }
+      if (result.error.code !== 'prompt-route-mismatch') this.promptError = { op: 'send', error: result.error }
       this.notifier.markDirty()
       return result
     }
@@ -447,6 +470,15 @@ export class Session implements SessionFace {
   open(): Promise<void> {
     if (this.openState === 'open' || this.historyFollowPaused === 'relay') return Promise.resolve()
     if (this.openPromise !== null) return this.openPromise
+    const address = this.sessionAddress()
+    const presentation = this.options.history?.presentation(address)
+    if (this.historyFollowPaused !== undefined || (presentation !== undefined
+      && this.options.history?.authorization(address) === undefined)) {
+      this.historyFollowPaused ??= presentation?.route === undefined ? 'local' : 'continuous-relay'
+      this.openState = 'loading'
+      this.notifier.markDirty()
+      return (this.suspendedOpening ??= Promise.withResolvers<void>()).promise
+    }
     const promise = this.doOpen(this.openGeneration).finally(() => {
       // Identity-guarded: a superseded open must not null out the promise resync just started.
       if (this.openPromise === promise) this.openPromise = null
@@ -716,6 +748,7 @@ export class Session implements SessionFace {
    */
   async dispose(): Promise<void> {
     this.readingPositionFlushers.clear()
+    this.finishSuspendedOpening()
     this.cancelHistoryFallback()
     this.stopObservingInbox()
     // Unsettled echoes retire as failed so their owners can restore or
@@ -753,7 +786,7 @@ export class Session implements SessionFace {
     if (history === undefined || grant === undefined) return undefined
     const address = this.sessionAddress()
     const epoch = this.historyEpoch
-    const current = (): boolean => this.historyEpoch === epoch && history.authorization(address) === grant
+    const current = (): boolean => this.historyEpoch === epoch && history.presentation(address) === grant
     return {
       read: () => current() ? history.readPosition(address, key) : undefined,
       write: (value) => { if (current()) history.writePosition(address, key, value) },
@@ -800,19 +833,28 @@ export class Session implements SessionFace {
    */
   historyAuthorizationChanged(previous: HistoryAuthorization | undefined, connected: boolean): void {
     this.cancelHistoryFallback()
-    if (previous !== undefined) this.discardHistory()
-    const grant = this.options.history?.authorization(this.sessionAddress())
+    const address = this.sessionAddress()
+    const grant = this.options.history?.presentation(address)
+    const current = this.options.history?.authorization(address)
+    if (this.historyGrant !== undefined && this.historyGrant !== grant) this.discardHistory()
     if (grant !== undefined && this.historyAvailability === 'unavailable') {
-      const seed = this.options.history?.read(this.sessionAddress(), grant)
+      const seed = this.options.history?.read(address, grant)
       if (seed !== undefined) this.installHistorySeed(seed, grant)
     }
     if (this.openState === 'cold') return
-    if (connected) {
-      this.historyFollowPaused = undefined
-      void this.resync()
+    if (connected && (current !== undefined || grant === undefined)) {
+      this.resumeHistoryOpening()
       return
     }
-    this.historyFollowPaused = previous?.route === undefined ? 'local' : 'relay'
+    if (grant !== undefined && this.historyAvailability !== 'unavailable') {
+      this.pauseHistoryPagination()
+      const durable = this.durableWindow()
+      const visible = this.eventSource.getSnapshot().entries
+      if (visible.length !== durable.length || visible.some((entry, index) => entry !== durable[index])) {
+        this.eventSource.replace(this.assistantStream.replace(durable), this.hasMore)
+      }
+    }
+    this.historyFollowPaused = previous?.route === undefined ? 'local' : grant === undefined ? 'relay' : 'continuous-relay'
     this.openGeneration++
     const events = this.events
     this.events = undefined
@@ -822,12 +864,24 @@ export class Session implements SessionFace {
     this.notifier.markDirty()
   }
 
-  /** Restart a verified follow paused at the previous Connection's authorization loss. */
+  /** Discard local presentation when a replacement Host cannot confirm its owner. */
+  resumeWithoutLocalAuthority(): void {
+    if (this.historyFollowPaused !== 'local') return
+    this.discardHistory()
+    this.resumeHistoryOpening()
+  }
+
+  private resumeHistoryOpening(): void {
+    const waiting = this.suspendedOpening
+    this.suspendedOpening = undefined
+    this.historyFollowPaused = undefined
+    const opening = this.resync()
+    if (waiting !== undefined) void opening.then(waiting.resolve, waiting.reject)
+  }
+
+  /** Give a replacement relay event carrier time to announce its route before compatibility follow. */
   resumeHistoryFollow(): void {
-    if (this.historyFollowPaused === 'local') {
-      this.historyFollowPaused = undefined
-      void this.open()
-    } else if (this.historyFollowPaused === 'relay' && this.historyFallbackTimer === undefined) {
+    if (this.historyFollowPaused === 'relay' && this.historyFallbackTimer === undefined) {
       this.historyFallbackTimer = setTimeout(() => {
         this.historyFallbackTimer = undefined
         this.historyFollowPaused = undefined
@@ -842,12 +896,18 @@ export class Session implements SessionFace {
     this.historyFallbackTimer = undefined
   }
 
+  private finishSuspendedOpening(): void {
+    this.suspendedOpening?.resolve(undefined)
+    this.suspendedOpening = undefined
+  }
+
   /**
    * Remove visible history and stop the current follow after an access refusal.
    * @param failure - definitive access failure of this address or route.
    */
   revokeHistory(failure: RemoteFailure): void {
     this.cancelHistoryFallback()
+    this.finishSuspendedOpening()
     this.historyFollowPaused = undefined
     this.discardHistory()
     if (this.openState === 'cold') return
@@ -877,6 +937,7 @@ export class Session implements SessionFace {
 
   private discardHistory(): void {
     this.historyEpoch++
+    this.openingAuthorization = undefined
     this.historyGrant = undefined
     this.historyHeader = undefined
     this.historyConfirmed = false
@@ -900,7 +961,7 @@ export class Session implements SessionFace {
     if (!isRemoteFailure(error)) return
     const code: string = error.code
     const grant = this.events?.requestAuthority
-    if (code === 'history-route-changed' && grant !== undefined && this.options.history !== undefined) {
+    if (code === 'history-route-changed' && grant?.route !== undefined && grant.route.continuityEpoch === undefined && this.options.history !== undefined) {
       const address = this.sessionAddress()
       // A terminal iterator cannot restart. Replace its logical owner before the Manager handles the old route.
       const events = this.events
@@ -928,7 +989,7 @@ export class Session implements SessionFace {
       history: () => {
         const authorization = this.options.history?.authorization(this.sessionAddress())
         if (authorization === undefined) return undefined
-        return this.historyGrant === authorization && this.durableEntries.length > 0
+        return this.historyGrant === this.options.history?.presentation(this.sessionAddress()) && this.durableEntries.length > 0
           ? { authorization, start: this.baseSeq }
           : { authorization }
       },
@@ -1009,8 +1070,10 @@ export class Session implements SessionFace {
       else this.projections.clear()
     }
     // A page used for gap repair shares the physical grant, but only a follow opening establishes it.
-    if (page.authorization !== this.historyGrant) this.historyEpoch++
-    this.historyGrant = page.authorization
+    const grant = page.authorization === undefined ? undefined : this.options.history?.presentation(this.sessionAddress())
+    if (grant !== this.historyGrant) this.historyEpoch++
+    this.historyGrant = grant
+    this.openingAuthorization = page.authorization
     this.historyHeader = page.header ?? (page.authorization === undefined ? undefined : this.historyHeader)
     this.historyConfirmed = page.authorization !== undefined
     this.historyAvailability = 'confirmed'
@@ -1272,6 +1335,7 @@ export class Session implements SessionFace {
       openError: this.openError,
       historyAvailability: this.historyAvailability,
       historyEpoch: this.historyEpoch,
+      ...this.promptAuthority(),
       hasMore: this.hasMore,
       historyWasPartial: this.historyWasPartial,
       loadingOlder: this.loadingOlder,
@@ -1283,6 +1347,32 @@ export class Session implements SessionFace {
       // The flag is set before the receipt; the Session leaves blank only once the Host accepted the prompt.
       awaitingFirstTurn: this.firstPromptPendingTurn && !this.blankBit,
     }
+  }
+
+  private promptAuthority(): Pick<SessionSnapshot,
+    'mutationAuthority' | 'parkedHistoryOwner' | 'promptHistoryOwner' | 'promptRouteIdentity' | 'promptRouteEpoch'> {
+    const grant = this.historyGrant
+    if (this.removed || this.address !== undefined || grant === undefined || this.historyAvailability === 'unavailable') return {}
+    const address = this.sessionAddress()
+    if (this.options.history?.presentation(address) !== grant) return {}
+    const route = grant.route
+    const opening = this.openingAuthorization
+    const live = opening !== undefined && this.openState === 'open' && this.historyAvailability === 'confirmed'
+      && this.options.history.authorization(address) === opening
+    const retained = {
+      promptHistoryOwner: grant.ownerEpoch,
+      ...(this.historyAvailability === 'cached' ? { parkedHistoryOwner: grant.ownerEpoch } : {}),
+    }
+    if (route === undefined) {
+      if (grant.supportsExpectedPromptTurn !== true) return {}
+      return live && opening.supportsExpectedPromptTurn === true ? { ...retained, mutationAuthority: grant.ownerEpoch } : retained
+    }
+    if (route.supportsExpectedPromptTurn !== true || !route.continuityEpoch) return {}
+    const promptRouteIdentity = JSON.stringify([grant.ownerEpoch, route.serverId, route.continuityEpoch, this.sessionId])
+    if (live && opening.route?.supportsExpectedPromptTurn === true) {
+      return { ...retained, mutationAuthority: grant.ownerEpoch, promptRouteIdentity, promptRouteEpoch: opening.route.routeEpoch }
+    }
+    return { ...retained, promptRouteIdentity }
   }
 
   private sessionAddress(): SessionAddress {

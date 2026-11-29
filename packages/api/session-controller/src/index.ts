@@ -9,7 +9,7 @@ import z from '@deepseek-ai/schemastery'
 import { errorChain, ReasoningEffortId, type MessageSource } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-client-file-upload'
 import { canOpenNativePath, nativeFileManager, nativeFileApplications, openNativeFileApplication, openNativeAssociatedPath, revealNativePath } from '@deepseek-ai/dsh-native-command'
-import type { SessionId } from '@deepseek-ai/dsh-session'
+import { SessionSeq, type SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-session-projection-cache'
 import type { SessionObservation } from '@deepseek-ai/dsh-session-query'
 import { Remote, RemoteError, TypertRemoteService, principalOf, type TypertResourceResolveInput } from '@deepseek-ai/dsh-typert-protocol'
@@ -166,6 +166,9 @@ export class SessionController extends TypertRemoteService {
 
   /** This Host can extend a follow opening's history window within the protocol budget. */
   readonly supportsHistoryWindowStart: true = true
+
+  /** This Host enforces an exact-turn precondition for opted-in `session/prompt` steering. */
+  readonly supportsExpectedPromptTurn: true = true
 
   private historyController!: HistoryController
   private stateController!: StateController
@@ -472,14 +475,28 @@ export class SessionController extends TypertRemoteService {
   }
 
   /**
-   * Admit one prompt after explicitly resuming its Session.
-   * @param request - Session identity, prompt content, source metadata, and delivery mode.
+   * Admit one prompt after resolving its Session.
+   * An opted-in steer whose turn is unavailable rejects with `session/prompt-turn-unavailable`.
+   * @param request - Session identity, prompt content, source metadata, delivery mode, and optional exact turn.
    * @param signal - caller cancellation before prompt admission begins.
-   * @returns acknowledgement that the Agent accepted the prompt.
+   * @returns acknowledgement that the Agent accepted the prompt on this call or an earlier call with the same request identity.
    */
   @Remote('prompt')
   async prompt(request: SessionPromptRequest, signal: AbortSignal): Promise<SessionPromptValue> {
     signal.throwIfAborted()
+    if (request.expectedRouteEpoch !== undefined) {
+      throw new RemoteError('gateway/bad-request', 'expectedRouteEpoch is valid only on a verified relay route', {})
+    }
+    if (request.expectedTurn !== undefined) {
+      if (request.mode !== 'steer' || request.content.length === 0) {
+        throw new RemoteError('gateway/bad-request', 'expectedTurn requires a nonempty steer prompt', {})
+      }
+      try {
+        SessionSeq(request.expectedTurn.startSeq)
+      } catch (_error) {
+        throw new RemoteError('gateway/bad-request', 'expectedTurn.startSeq must be a non-negative safe integer', {})
+      }
+    }
     if (request.content.length > 0 && !hasPromptContent(request.content)) {
       throw new RemoteError('gateway/bad-request', 'prompt content must include non-whitespace text or an attachment', {})
     }

@@ -3,7 +3,7 @@ import type { FileAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { SubagentAddress } from '@deepseek-ai/dsh-subagent/client'
 import type { RemoteFailure } from '@deepseek-ai/dsh-typert-protocol'
-import type { SessionRequestId } from '../../types.ts'
+import type { SessionHistoryOwner, SessionRequestId } from '../../types.ts'
 
 /** One image displayed by a local submission echo before durable admission. */
 export interface PendingSubmissionImage {
@@ -84,6 +84,16 @@ export interface SessionSnapshot {
   readonly historyAvailability?: HistoryAvailability
   /** Binding-local generation of the history and its associated reading position handles. */
   readonly historyEpoch?: number
+  /** Owner of the accepted verified opening on a carrier supporting staged prompt delivery. */
+  readonly mutationAuthority?: SessionHistoryOwner['ownerEpoch']
+  /** Owner of verified cached history while waiting for reconnection or a fresh follow baseline. */
+  readonly parkedHistoryOwner?: SessionHistoryOwner['ownerEpoch']
+  /** Owner of history eligible for staged prompts, stable while the displayed history remains authorized. */
+  readonly promptHistoryOwner?: SessionHistoryOwner['ownerEpoch']
+  /** Ordinary relay target identity, stable across authorized transport rotation. Omitted for local targets. */
+  readonly promptRouteIdentity?: string
+  /** Current physical route epoch of an ordinary relay target with mutation authority. */
+  readonly promptRouteEpoch?: string
   readonly hasMore: boolean
   /** This Client Session has exposed an incomplete history window; remains true across replacements. */
   readonly historyWasPartial: boolean

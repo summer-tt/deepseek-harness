@@ -370,7 +370,15 @@ export class SessionCommandController {
           )
         }
         using binding = this.ctx.fileUploads.bindPrompt(agent, admission.receiptIds, request.requestId)
-        if (request.mode === 'steer') agent.steer(message)
+        const expected = request.expectedTurn
+        if (expected !== undefined) {
+          if (agent.steerIfTurn?.(message, expected.startSeq) !== true) {
+            throw new RemoteError('session/prompt-turn-unavailable', 'Original turn is no longer available for steering.', {
+              sessionId: agent.id,
+              startSeq: expected.startSeq,
+            })
+          }
+        } else if (request.mode === 'steer') agent.steer(message)
         else agent.followup(message)
         binding.commit()
       } catch (error) {

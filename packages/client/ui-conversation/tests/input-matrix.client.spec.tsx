@@ -88,6 +88,7 @@ function mountBar(shell: SessionInputShell, over?: { running?: boolean; disabled
       previewUrl: `blob:${id}`,
     })),
     toggleCommandMenu: vi.fn(),
+    useOfflineStaging: bindSnapshotSelector(createSnapshotStore(false)),
     useBusyEnter: bindSnapshotSelector(createSnapshotStore<'queue' | 'steer'>('queue')),
     retry: undefined,
     useStopShortcut: bindSnapshotSelector(createSnapshotStore<readonly string[]>([])),

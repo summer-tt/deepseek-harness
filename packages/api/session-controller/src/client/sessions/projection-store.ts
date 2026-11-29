@@ -224,6 +224,19 @@ export class ProjectionValueStore {
     }
   }
 
+  /** Preserve local title and child addresses until the new Host baselines replace them. */
+  resetForReconnect(): void {
+    this.generation++
+    for (const [key, row] of this.rows) {
+      if (key === 'title' || key === 'subagentCatalog') {
+        this.rows.set(key, { kind: 'cached', value: row.value })
+      } else {
+        this.rows.delete(key)
+        this.changed(key)
+      }
+    }
+  }
+
   private changed(key: string): void {
     this.valuesCache = undefined
     this.channels.get(key)?.notifier.markDirty()

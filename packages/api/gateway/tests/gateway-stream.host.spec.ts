@@ -1108,20 +1108,28 @@ describe('Typert Remote streams', () => {
     )
   })
 
-  it('announces the same anonymous history owner on authenticated browser reconnect', async () => {
+  it('announces the same anonymous owner and supported Session capabilities on browser reconnect', async () => {
     const { ctx } = await setup(true)
-    ctx.provide('sessionController', { supportsHistoryWindowStart: true })
+    const controller: { supportsHistoryWindowStart: true; supportsExpectedPromptTurn?: true } = { supportsHistoryWindowStart: true }
+    ctx.provide('sessionController', controller)
     ctx.typertGateway.registerRemoteEvents(async function* (signal) {
-      if (!signal.aborted) await new Promise<void>(resolve => signal.addEventListener('abort', () => { resolve() }, { once: true }))
+      if (!signal.aborted) await new Promise<void>((resolve) => {
+        signal.addEventListener('abort', () => { resolve() }, { once: true })
+      })
     }, REMOTE_HOST)
 
-    for (const streamId of ['first', 'reconnect']) {
+    for (const streamId of ['first', 'reconnect', 'upgraded']) {
+      if (streamId === 'upgraded') controller.supportsExpectedPromptTurn = true
       const client = await openEventClient(ctx, streamId)
       try {
         await vi.waitFor(() => { expect(client.frames).toEqual([
           { streamId, type: 'item', value: { type: 'ready', clientId: client.clientId, host: REMOTE_HOST } },
           { streamId, type: 'item', value: { type: 'emit', event: 'api-session/history-owner', args: [
-            { ownerEpoch: ctx.connection.browserPeer.id, supportsHistoryWindowStart: true },
+            {
+              ownerEpoch: ctx.connection.browserPeer.id,
+              supportsHistoryWindowStart: true,
+              ...(streamId === 'upgraded' ? { supportsExpectedPromptTurn: true } : {}),
+            },
           ] } },
         ]) })
       } finally {

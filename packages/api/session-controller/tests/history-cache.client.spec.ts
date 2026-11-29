@@ -15,7 +15,7 @@ const B = SessionId('session-b')
 const SERVER = 'aabb0011'
 const PARENT = SessionId(`zr~${SERVER}~session-parent`)
 const CHILD = SessionId(`zr~${SERVER}~session-child`)
-const OWNER = { ownerEpoch: 'owner-first', supportsHistoryWindowStart: true }
+const OWNER = { ownerEpoch: 'owner-first', supportsHistoryWindowStart: true, supportsExpectedPromptTurn: true }
 const ROUTE = { serverId: SERVER, routeEpoch: 'paired-first', available: true }
 
 function record(seq: number, label = `row-${String(seq)}`) {
@@ -561,6 +561,130 @@ it('clears active history and cached positions on an addressed permission refusa
   await next.ready
 })
 
+it('keeps a verified local feed, title, and position while the socket and replacement baseline are delayed', async ({ mock, start }) => {
+  catalog(mock, A, B)
+  const carrier = Promise.withResolvers<undefined>()
+  const baseline = Promise.withResolvers<undefined>()
+  let eventOpens = 0
+  mock.stream('$events', async (_args, stream) => {
+    if (++eventOpens === 2) await carrier.promise
+    stream.push({ type: 'ready', clientId: `history-peer-${String(eventOpens)}`, host: { home: '/home/mock' } })
+  })
+  const requests: SessionFollowRequest[] = []
+  mock.stream(FOLLOW, async ([value], stream) => {
+    const request = followRequest(value)
+    requests.push(request)
+    const opening = page(2, 4)
+    if (requests.length > 2) await baseline.promise
+    stream.push(followSnapshot({ ...opening, projections: {
+      asOfSeq: 4, values: { title: requests.length > 2 ? 'fresh title' : 'first title' },
+    } }, request))
+  })
+  const { ctx, connection } = await start()
+  await ctx.sessions.refresh()
+  await emit(mock, 'api-session/history-owner', OWNER)
+  using first = ctx.sessions.retain(A, { source: 'gateway' })
+  using other = ctx.sessions.retain(B, { source: 'gateway' })
+  await Promise.all([first.ready, other.ready])
+  const { session, eventSource } = first.binding
+  const feed = eventSource.getSnapshot()
+  const epoch = session.getSnapshot().historyEpoch
+  const position = session.readingPosition?.('chat')
+  position?.write({ seq: 3, offset: 17 })
+  other.release()
+  mock.streams.push('session/control', { type: 'projection', sessionId: A, seq: 100, changes: [{ key: 'title', val: 'previous title' }] })
+  await mock.streams.drained('session/control')
+  expect(session.getSnapshot().mutationAuthority).toBe(OWNER.ownerEpoch)
+
+  connection.reconnect()
+  try {
+    await vi.waitFor(() => { expect(connection.generation.getSnapshot()).toBeUndefined() })
+    expect(session.getSnapshot()).toMatchObject({ historyEpoch: epoch, historyAvailability: 'cached', parkedHistoryOwner: OWNER.ownerEpoch })
+    expect(session.getSnapshot().mutationAuthority).toBeUndefined()
+    expect(eventSource.getSnapshot()).toBe(feed)
+    expect(position?.read()).toEqual({ seq: 3, offset: 17 })
+    expect(ctx.sessions.list.getSnapshot().byId[A]?.title).toBe('previous title')
+    await session.loadOlder()
+    expect(mock.remote.session.page).not.toHaveBeenCalled()
+    using selected = ctx.sessions.retain(B, { source: 'gateway' })
+    expect(selected.binding.session.getSnapshot().historyAvailability).toBe('cached')
+    expect(selected.binding.eventSource.getSnapshot().entries).toHaveLength(3)
+    selected.release()
+    expect(requests).toHaveLength(2)
+
+    carrier.resolve(undefined)
+    await vi.waitFor(() => { expect(connection.generation.getSnapshot()?.id).toBe(2) })
+    expect(eventSource.getSnapshot()).toBe(feed)
+    expect(session.getSnapshot().parkedHistoryOwner).toBe(OWNER.ownerEpoch)
+    expect(ctx.sessions.list.getSnapshot().byId[A]?.title).toBe('previous title')
+    expect(requests).toHaveLength(2)
+    await emit(mock, 'api-session/history-owner', OWNER)
+    await vi.waitFor(() => { expect(requests).toHaveLength(3) })
+    expect(requests.at(-1)).toMatchObject({ verifiedHistoryWindow: true, historyWindowStart: 2 })
+    expect(session.getSnapshot()).toMatchObject({ parkedHistoryOwner: OWNER.ownerEpoch, promptHistoryOwner: OWNER.ownerEpoch })
+    expect(session.getSnapshot().mutationAuthority).toBeUndefined()
+    expect(eventSource.getSnapshot()).toBe(feed)
+    expect(position?.read()).toEqual({ seq: 3, offset: 17 })
+  } finally {
+    carrier.resolve(undefined)
+    baseline.resolve(undefined)
+  }
+  await vi.waitFor(() => {
+    expect(session.getSnapshot()).toMatchObject({
+      historyEpoch: epoch, historyAvailability: 'confirmed', mutationAuthority: OWNER.ownerEpoch, promptHistoryOwner: OWNER.ownerEpoch,
+    })
+    expect(session.getSnapshot().parkedHistoryOwner).toBeUndefined()
+    expect(ctx.sessions.list.getSnapshot().byId[A]?.title).toBe('fresh title')
+  })
+  expect(eventSource.getSnapshot()).toBe(feed)
+  expect(position?.read()).toEqual({ seq: 3, offset: 17 })
+})
+
+it('withdraws cached local history, reading positions, and old catalog titles on owner replacement', async ({ mock, start }) => {
+  catalog(mock, A, B)
+  const baseline = Promise.withResolvers<undefined>()
+  let follows = 0
+  mock.stream(FOLLOW, async ([value], stream) => {
+    const first = ++follows === 1
+    if (!first) await baseline.promise
+    const opening = page(0, first ? 2 : 1)
+    stream.push(followSnapshot({ ...opening, projections: {
+      asOfSeq: opening.cursor, values: { title: first ? 'original private title' : 'new owner title' },
+    } }, followRequest(value)))
+  })
+  const { ctx, connection } = await start()
+  await ctx.sessions.refresh()
+  await emit(mock, 'api-session/history-owner', OWNER)
+  using ref = ctx.sessions.retain(A, { source: 'gateway' })
+  await ref.ready
+  const { session, eventSource } = ref.binding
+  const position = session.readingPosition?.('chat')
+  position?.write({ seq: 1 })
+  const replacement = { ...OWNER, ownerEpoch: 'owner-next' }
+  try {
+    connection.reconnect()
+    await vi.waitFor(() => { expect(connection.generation.getSnapshot()?.id).toBe(2) })
+    const list = Promise.withResolvers<Awaited<ReturnType<typeof mock.remote.session.list>>>()
+    mock.remote.session.list.mockImplementation(async () => list.promise)
+    try {
+      await emit(mock, 'api-session/history-owner', replacement)
+      expect(session.getSnapshot()).not.toHaveProperty('parkedHistoryOwner')
+      expect(session.getSnapshot()).not.toHaveProperty('promptHistoryOwner')
+      expect(session.getSnapshot()).not.toHaveProperty('mutationAuthority')
+      expect(eventSource.getSnapshot().entries).toEqual([])
+      expect(position?.read()).toBeUndefined()
+      await vi.waitFor(() => { expect(ctx.sessions.list.getSnapshot().ids).toEqual([]) })
+    } finally {
+      list.resolve(ok({ items: [] }))
+    }
+  } finally {
+    baseline.resolve(undefined)
+  }
+  await vi.waitFor(() => { expect(session.getSnapshot().mutationAuthority).toBe(replacement.ownerEpoch) })
+  expect(position?.read()).toBeUndefined()
+  expect(eventSource.getSnapshot().entries).toHaveLength(2)
+})
+
 for (const rejectionScope of ['known generation', 'during outage']) {
   it(`fences HTTP refusal across a frozen and a newer owner generation (${rejectionScope})`, async ({ mock, start }) => {
     catalog(mock, A)
@@ -584,17 +708,24 @@ for (const rejectionScope of ['known generation', 'during outage']) {
     connection.reconnect()
     await vi.waitFor(() => { expect(connection.generation.getSnapshot()).toBeUndefined() })
     using frozen = ctx.sessions.retain(A, { source: 'gateway' })
-    expect(frozen.binding.session.readingPosition?.('chat')?.read()).toBeUndefined()
-    expect(frozen.binding.session.getSnapshot().historyAvailability).toBe('unavailable')
-    frozen.release()
+    const position = frozen.binding.session.readingPosition?.('chat')
+    expect(position?.read()).toEqual({ seq: 1 })
+    expect(frozen.binding.session.getSnapshot()).toMatchObject({ historyAvailability: 'cached', parkedHistoryOwner: OWNER.ownerEpoch })
     const rejectedGeneration = rejectionScope === 'known generation' ? old : undefined
     await ctx.parallel('connection/authentication-rejected', { generation: rejectedGeneration, status: 401 })
+    expect(position?.read()).toBeUndefined()
+    expect(frozen.binding.eventSource.getSnapshot().entries).toEqual([])
+    expect(frozen.binding.session.getSnapshot()).not.toHaveProperty('parkedHistoryOwner')
+    expect(frozen.binding.session.getSnapshot()).not.toHaveProperty('promptHistoryOwner')
+    await vi.waitFor(() => { expect(ctx.sessions.list.getSnapshot().ids).toEqual([]) })
+    frozen.release()
     reconnectReady.resolve(undefined)
     await vi.waitFor(() => {
       expect(connection.generation.getSnapshot()?.id).not.toBe(old)
       expect(connection.generation.getSnapshot()).toBeDefined()
     })
     await emit(mock, 'api-session/history-owner', OWNER)
+    await ctx.sessions.refresh()
     using second = ctx.sessions.retain(A, { source: 'gateway' })
     expect(second.binding.session.readingPosition?.('chat')?.read()).toBeUndefined()
     expect(second.binding.session.getSnapshot().historyAvailability).toBe('unavailable')
@@ -712,6 +843,205 @@ it('stops active verified relay history on event loss and waits for a renewed ro
   })
   expect(requests).toHaveLength(2)
 })
+
+it('keeps verified relay history on suspension and reopens it only on the new transport leg', async ({ mock, start }) => {
+  catalog(mock, PARENT, A)
+  const route = { ...ROUTE, continuityEpoch: 'trusted-pairing' }
+  const requests: SessionFollowRequest[] = []
+  mock.stream(FOLLOW, ([value], stream) => {
+    const request = followRequest(value)
+    requests.push(request)
+    const opening = page(2, 4)
+    stream.push(followSnapshot({ ...opening, projections: { asOfSeq: 4, values: { title: 'relay title' } } }, request))
+  })
+  const { ctx } = await start()
+  await ctx.sessions.refresh()
+  await emit(mock, 'api-session/history-owner', OWNER)
+  await emit(mock, 'api-session/history-route', route)
+  using ref = ctx.sessions.retain(PARENT, { source: 'gateway' })
+  await ref.ready
+  const { session, eventSource } = ref.binding
+  const original = eventSource.getSnapshot()
+  const epoch = session.getSnapshot().historyEpoch
+  const position = session.readingPosition?.('chat')
+  position?.write({ seq: 4 })
+  const problem = Object.assign(new RemoteError('gateway/internal', 'old route stopped', {}), { code: 'offline' })
+  mock.streams.fail(FOLLOW, problem)
+  await vi.waitFor(() => { expect(session.getSnapshot().historyAvailability).toBe('cached') })
+  await emit(mock, 'api-session/history-route', { ...route, available: false, suspended: true })
+  expect(eventSource.getSnapshot()).toBe(original)
+  expect(session.getSnapshot().mutationAuthority).toBeUndefined()
+  expect(session.getSnapshot().parkedHistoryOwner).toBeUndefined()
+  expect(position?.read()).toEqual({ seq: 4 })
+  await vi.waitFor(() => { expect(ctx.sessions.list.getSnapshot().byId[PARENT]?.title).toBe('relay title') })
+  await session.loadOlder()
+  expect(mock.remote.session.page).not.toHaveBeenCalled()
+  expect(requests).toHaveLength(1)
+
+  const next = { ...route, routeEpoch: 'new-transport' }
+  await emit(mock, 'api-session/history-route', next)
+  await vi.waitFor(() => { expect(session.getSnapshot()).toMatchObject({ historyEpoch: epoch, historyAvailability: 'confirmed' }) })
+  expect(eventSource.getSnapshot()).toBe(original)
+  expect(requests.at(-1)).toMatchObject({ historyRouteEpoch: next.routeEpoch, historyWindowStart: 2 })
+  await emit(mock, 'api-session/history-route', { ...route, available: false })
+  expect(eventSource.getSnapshot()).toBe(original)
+  expect(position?.read()).toEqual({ seq: 4 })
+
+  await emit(mock, 'api-session/history-route', { ...next, available: false, suspended: true })
+  await emit(mock, 'api-session/history-invalidated', { ...next, sessionId: PARENT })
+  expect(eventSource.getSnapshot().entries).toEqual([])
+  expect(position?.read()).toBeUndefined()
+})
+
+it('exposes prompt authority only after a negotiated ordinary relay opening and pins each dispatch to the live leg', async ({ mock, start }) => {
+  catalog(mock, PARENT)
+  const owner = { ownerEpoch: 'relay-only-owner', supportsHistoryWindowStart: true }
+  const route = { ...ROUTE, continuityEpoch: 'prompt-pairing', supportsExpectedPromptTurn: true }
+  const next = { ...route, routeEpoch: 'replacement-transport' }
+  const baseline = Promise.withResolvers<undefined>()
+  mock.stream(FOLLOW, async ([value], stream) => {
+    const request = followRequest(value)
+    if (request.historyRouteEpoch === next.routeEpoch) await baseline.promise
+    stream.push(followSnapshot(page(0, 1), request))
+  })
+  mock.remote.session.prompt.mockResolvedValue(ok({ accepted: true }))
+  const { ctx } = await start()
+  await ctx.sessions.refresh()
+  await emit(mock, 'api-session/history-owner', owner)
+  await emit(mock, 'api-session/history-route', route)
+  using ref = ctx.sessions.retain(PARENT, { source: 'gateway' })
+  await ref.ready
+  const { session } = ref.binding
+  const identity = JSON.stringify([owner.ownerEpoch, route.serverId, route.continuityEpoch, PARENT])
+  expect(session.getSnapshot()).toMatchObject({
+    mutationAuthority: owner.ownerEpoch, promptRouteIdentity: identity, promptRouteEpoch: route.routeEpoch,
+  })
+  const content = [{ type: 'text' as const, text: 'queued' }]
+  try {
+    await emit(mock, 'api-session/history-route', { ...route, available: false, suspended: true })
+    expect(session.getSnapshot()).toMatchObject({ parkedHistoryOwner: owner.ownerEpoch, promptRouteIdentity: identity })
+    expect(session.getSnapshot().promptRouteEpoch).toBeUndefined()
+    await expect(session.prompt(content, 'queue', undefined, undefined, undefined, route.routeEpoch))
+      .resolves.toMatchObject({ ok: false, error: { code: 'prompt-route-mismatch' } })
+    expect(mock.remote.session.prompt).not.toHaveBeenCalled()
+    await emit(mock, 'api-session/history-route', next)
+    expect(session.getSnapshot()).toMatchObject({
+      promptRouteIdentity: identity, parkedHistoryOwner: owner.ownerEpoch, promptHistoryOwner: owner.ownerEpoch,
+    })
+    expect(session.getSnapshot().mutationAuthority).toBeUndefined()
+  } finally {
+    baseline.resolve(undefined)
+  }
+  await vi.waitFor(() => { expect(session.getSnapshot().promptRouteEpoch).toBe(next.routeEpoch) })
+  await expect(session.prompt(content, 'queue', undefined, undefined, undefined, route.routeEpoch))
+    .resolves.toMatchObject({ ok: false, error: { code: 'prompt-route-mismatch' } })
+  await expect(session.prompt(content, 'queue', undefined, undefined, undefined, next.routeEpoch)).resolves.toMatchObject({ ok: true })
+  expect(mock.remote.session.prompt).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ expectedRouteEpoch: next.routeEpoch }), undefined,
+  )
+  await emit(mock, 'api-session/history-route', { ...next, available: false })
+  expect(session.getSnapshot().promptRouteIdentity).toBeUndefined()
+  expect(session.getSnapshot().promptHistoryOwner).toBeUndefined()
+})
+
+it('restores cached relay history across a Web carrier change only for matching continuity', async ({ mock, start }) => {
+  catalog(mock, PARENT)
+  const route = { ...ROUTE, continuityEpoch: 'verified-pairing' }
+  const ready = Promise.withResolvers<undefined>()
+  let count = 0
+  mock.stream('$events', async (_args, stream) => {
+    if (++count === 2) await ready.promise
+    stream.push({ type: 'ready', clientId: `relay-history-${String(count)}`, host: { home: '/home/mock' } })
+  })
+  const changed = Promise.withResolvers<undefined>()
+  const requests: SessionFollowRequest[] = []
+  mock.stream(FOLLOW, async ([value], stream) => {
+    const request = followRequest(value)
+    requests.push(request)
+    if (request.historyRouteEpoch === 'replacement-pairing') await changed.promise
+    stream.push(followSnapshot(page(2, 4), request))
+  })
+  const { ctx, connection } = await start()
+  await ctx.sessions.refresh()
+  await emit(mock, 'api-session/history-owner', OWNER)
+  await emit(mock, 'api-session/history-route', route)
+  using ref = ctx.sessions.retain(PARENT, { source: 'gateway' })
+  await ref.ready
+  const { session, eventSource } = ref.binding
+  const feed = eventSource.getSnapshot()
+  const reading = session.readingPosition?.('chat')
+  reading?.write({ seq: 3 })
+  try {
+    connection.reconnect()
+    await vi.waitFor(() => { expect(connection.generation.getSnapshot()).toBeUndefined() })
+    expect(session.getSnapshot().historyAvailability).toBe('cached')
+    expect(eventSource.getSnapshot()).toBe(feed)
+    expect(reading?.read()).toEqual({ seq: 3 })
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      ready.resolve(undefined)
+      await vi.advanceTimersByTimeAsync(10)
+      expect(connection.generation.getSnapshot()?.id).toBe(2)
+      await emit(mock, 'api-session/history-route', { ...route, available: false, suspended: true })
+      expect(requests).toHaveLength(1)
+      await emit(mock, 'api-session/history-owner', OWNER)
+      await vi.advanceTimersByTimeAsync(3_001)
+      expect(session.getSnapshot().historyAvailability).toBe('cached')
+      expect(eventSource.getSnapshot()).toBe(feed)
+      await emit(mock, 'api-session/history-route', { ...route, routeEpoch: 'new-web-leg' })
+    } finally {
+      vi.useRealTimers()
+    }
+    await vi.waitFor(() => { expect(session.getSnapshot().historyAvailability).toBe('confirmed') })
+    expect(eventSource.getSnapshot()).toBe(feed)
+    expect(requests.at(-1)).toMatchObject({ historyRouteEpoch: 'new-web-leg', historyWindowStart: 2 })
+
+    await emit(mock, 'api-session/history-route', { ...route, routeEpoch: 'replacement-pairing', continuityEpoch: 'replacement' })
+    expect(eventSource.getSnapshot().entries).toEqual([])
+    expect(reading?.read()).toBeUndefined()
+    await vi.waitFor(() => { expect(requests.at(-1)?.historyRouteEpoch).toBe('replacement-pairing') })
+    expect(requests.at(-1)?.historyWindowStart).toBeUndefined()
+  } finally {
+    ready.resolve(undefined)
+    changed.resolve(undefined)
+  }
+  await vi.waitFor(() => { expect(session.getSnapshot().historyAvailability).toBe('confirmed') })
+})
+
+for (const mode of ['expiry', 'terminal notice']) {
+  it(`purges suspended relay history and title on ${mode}`, async ({ mock, start }) => {
+    catalog(mock, PARENT, A)
+    const route = { ...ROUTE, continuityEpoch: 'expired-pairing' }
+    mock.stream(FOLLOW, ([value], stream) => {
+      const opening = page(0, 1)
+      stream.push(followSnapshot({ ...opening, projections: { asOfSeq: 1, values: { title: 'private title' } } }, followRequest(value)))
+    })
+    const { ctx } = await start()
+    await ctx.sessions.refresh()
+    await emit(mock, 'api-session/history-owner', OWNER)
+    await emit(mock, 'api-session/history-route', route)
+    using ref = ctx.sessions.retain(PARENT, { source: 'gateway' })
+    await ref.ready
+    const { session, eventSource } = ref.binding
+    const position = session.readingPosition?.('chat')
+    position?.write({ seq: 0 })
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      await emit(mock, 'api-session/history-route', { ...route, available: false, suspended: true })
+      expect(session.getSnapshot().historyAvailability).toBe('cached')
+      if (mode === 'expiry') await vi.advanceTimersByTimeAsync(60_000)
+      else await emit(mock, 'api-session/history-route', { ...route, available: false })
+
+      expect(session.getSnapshot().historyAvailability).toBe('unavailable')
+      expect(eventSource.getSnapshot().entries).toEqual([])
+      expect(position?.read()).toBeUndefined()
+      expect(ctx.sessions.list.getSnapshot().byId[PARENT]).toBeUndefined()
+      expect(ctx.sessions.list.getSnapshot().byId[A]).toBeDefined()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+}
 
 it('uses ordinary follow after an authenticated reconnect gives no verified route', async ({ mock, start }) => {
   catalog(mock, PARENT)

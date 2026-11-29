@@ -20,10 +20,11 @@ export interface DurableHistoryWindow {
   readonly hasMore: boolean
 }
 
-/** One live owner/route authorization. Identity changes whenever a physical grant ends. */
+/** Owner or route proof, scoped either to presentation or one live transport generation. */
 export interface HistoryAuthorization {
   readonly ownerEpoch: SessionHistoryOwner['ownerEpoch']
   readonly route?: SessionHistoryRoute
+  readonly supportsExpectedPromptTurn?: true
 }
 
 interface RetainedWindow {
@@ -67,10 +68,10 @@ export function historyServer(address: SessionAddress): string | undefined {
 function cacheKey(address: SessionAddress, authorization: HistoryAuthorization): string {
   const route = authorization.route
   const ids = address.kind === 'session' ? [address.sessionId] : [address.parentSessionId, address.childSessionId, address.mode]
-  return JSON.stringify([authorization.ownerEpoch, route?.serverId, route?.routeEpoch, address.kind, ...ids])
+  return JSON.stringify([authorization.ownerEpoch, route?.serverId, route?.continuityEpoch ?? route?.routeEpoch, address.kind, ...ids])
 }
 
-/** LRU owned by the Client Session Manager. Local entries freeze across brief event-stream loss. */
+/** LRU owned by the Client Session Manager, scoped to the displayed owner and route. */
 export class SessionHistoryCache {
   private readonly entries = new Map<string, CacheEntry>()
   private weight = 0
@@ -80,16 +81,17 @@ export class SessionHistoryCache {
   private lastGeneration: number | undefined
   private rejected = false
   private authorizedOwner: HistoryAuthorization | undefined
-  private lastOwnerEpoch: SessionHistoryOwner['ownerEpoch'] | undefined
+  private retainedOwner: HistoryAuthorization | undefined
   private readonly routes = new Map<string, SessionHistoryRoute>()
   private readonly routeGrants = new Map<string, HistoryAuthorization>()
+  private readonly retainedRoutes = new Map<string, HistoryAuthorization>()
 
   /**
    * Update the inactive cache, preserving entry recency during compaction.
    * @param budget - complete limits in MiB, ignored together if either value is invalid.
    */
-  setBudget(budget: SessionHistoryCacheBudget): void {
-    if (typeof budget !== 'object' || budget === null) return
+  setBudget(budget: SessionHistoryCacheBudget | null | undefined): void {
+    if (budget == null) return
     const { historyCacheSessionMiB, historyCachePageMiB } = budget
     if (!isBudgetMiB(historyCacheSessionMiB) || !isBudgetMiB(historyCachePageMiB)) return
     const entryBudget = historyCacheSessionMiB * BYTES_PER_MIB
@@ -118,7 +120,7 @@ export class SessionHistoryCache {
   }
 
   /**
-   * Freeze reads and invalidate remote entries when the Connection generation changes.
+   * Withdraw transport authority and invalidate relay entries on a generation change.
    * @param generation - current Connection generation, or undefined after losing it.
    */
   connect(generation: number | undefined): void {
@@ -135,10 +137,18 @@ export class SessionHistoryCache {
    */
   authorize(owner: SessionHistoryOwner): void {
     if (this.generation === undefined || this.rejected) return
-    if (this.authorizedOwner?.ownerEpoch === owner.ownerEpoch) return
-    if (this.lastOwnerEpoch !== owner.ownerEpoch) this.invalidate(() => true)
-    this.lastOwnerEpoch = owner.ownerEpoch
-    this.authorizedOwner = { ownerEpoch: owner.ownerEpoch }
+    const proof: HistoryAuthorization = {
+      ownerEpoch: owner.ownerEpoch,
+      ...(owner.supportsExpectedPromptTurn === true ? { supportsExpectedPromptTurn: true } : {}),
+    }
+    if (sameOwner(this.authorizedOwner, proof)) return
+    if (!sameOwner(this.retainedOwner, proof)) {
+      if (this.retainedOwner !== undefined) this.routes.clear()
+      this.retainedRoutes.clear()
+      this.invalidate(() => true)
+      this.retainedOwner = proof
+    }
+    this.authorizedOwner = { ...proof }
     this.routeGrants.clear()
   }
 
@@ -148,15 +158,42 @@ export class SessionHistoryCache {
    */
   updateRoute(route: SessionHistoryRoute): void {
     if (this.generation === undefined || this.rejected) return
-    const current = this.routes.get(route.serverId)
-    if (route.available) {
-      if (current?.routeEpoch === route.routeEpoch) return
-      this.routes.set(route.serverId, route)
-    } else {
-      if (current?.routeEpoch !== route.routeEpoch) return
-      this.routes.delete(route.serverId)
+    const { serverId, continuityEpoch } = route
+    if (typeof continuityEpoch !== 'string' || continuityEpoch.length === 0) {
+      if (route.available) {
+        if (this.routes.get(serverId)?.routeEpoch === route.routeEpoch) return
+        this.invalidateRoute(serverId)
+        this.routes.set(serverId, route)
+      } else if (this.isCurrentRoute(route)) this.endRoute(serverId)
+      return
     }
-    this.invalidateRoute(route.serverId)
+    const current = this.routes.get(serverId)
+    if (!route.available) {
+      if (current?.continuityEpoch !== continuityEpoch || current.routeEpoch !== route.routeEpoch) return
+      if (route.suspended === true) this.suspendRoute(serverId)
+      else this.endRoute(serverId)
+      return
+    }
+    if (current?.continuityEpoch !== continuityEpoch || current.supportsExpectedPromptTurn !== route.supportsExpectedPromptTurn) {
+      this.invalidateRoute(serverId)
+    } else {
+      if (current.routeEpoch === route.routeEpoch) return
+      this.routeGrants.delete(serverId)
+    }
+    this.routes.set(serverId, route)
+  }
+
+  /** Temporarily withdraw one route's transport while preserving its verified history. */
+  suspendRoute(serverId: string): void {
+    const route = this.routes.get(serverId)
+    if (route?.available !== true) return
+    this.routes.set(serverId, { ...route, available: false, suspended: true })
+    this.routeGrants.delete(serverId)
+  }
+
+  /** List confirmed continuity routes that have lost transport authority. */
+  suspendedServers(): string[] {
+    return [...this.retainedRoutes.keys()].filter(serverId => this.routes.get(serverId)?.suspended === true)
   }
 
   /**
@@ -168,7 +205,16 @@ export class SessionHistoryCache {
     if (generation !== this.generation && !(rejected && this.generation === undefined && generation === this.lastGeneration)) return
     this.rejected = true
     this.freeze()
-    if (rejected) this.invalidate(() => true)
+    if (rejected) this.forgetPresentation()
+  }
+
+  /** Discard retained entries when a replacement carrier cannot confirm its owner. */
+  forgetPresentation(): void {
+    this.retainedOwner = undefined
+    this.routes.clear()
+    this.retainedRoutes.clear()
+    this.routeGrants.clear()
+    this.invalidate(() => true)
   }
 
   /**
@@ -189,6 +235,12 @@ export class SessionHistoryCache {
     return this.routes.get(route.serverId)?.routeEpoch === route.routeEpoch
   }
 
+  /** Check that a route notice confirms an already retained continuity. */
+  isCurrentContinuity(route: SessionHistoryRoute): boolean {
+    const current = this.retainedRoutes.get(route.serverId)?.route?.continuityEpoch
+    return current !== undefined && current === route.continuityEpoch
+  }
+
   /**
    * Return the identity of the grant used to fence asynchronous history reads.
    * @param address - complete ordinary or direct subagent address.
@@ -201,11 +253,35 @@ export class SessionHistoryCache {
     let grant = this.routeGrants.get(server)
     if (grant === undefined) {
       const route = this.routes.get(server)
-      if (route === undefined) return undefined
+      if (route?.available !== true) return undefined
       grant = { ownerEpoch: owner.ownerEpoch, route }
       this.routeGrants.set(server, grant)
     }
     return grant
+  }
+
+  /** Whether this carrier has yet to confirm an already displayed owner. */
+  get awaitingOwner(): boolean { return this.retainedOwner !== undefined && this.authorizedOwner === undefined }
+
+  /** Owner whose local data may still be displayed after transport loss. */
+  get localPresentation(): HistoryAuthorization | undefined { return this.retainedOwner }
+
+  /**
+   * Grant for already verified local or continuity-verified relay history.
+   * @param address - exact Session address associated with the cached content.
+   * @returns the current presentation grant, distinct from the physical local request grant.
+   */
+  presentation(address: SessionAddress): HistoryAuthorization | undefined {
+    const serverId = historyServer(address)
+    if (serverId === undefined) return this.retainedOwner
+    const retained = this.retainedRoutes.get(serverId)
+    if (retained !== undefined) return retained
+    const authorization = this.authorization(address)
+    const route = authorization?.route
+    if (authorization === undefined || route?.continuityEpoch === undefined || route.continuityEpoch === '') return authorization
+    const proof = { ownerEpoch: authorization.ownerEpoch, route }
+    this.retainedRoutes.set(serverId, proof)
+    return proof
   }
 
   /**
@@ -215,7 +291,7 @@ export class SessionHistoryCache {
    * @returns the last confirmed window, if still retained.
    */
   read(address: SessionAddress, grant: HistoryAuthorization): DurableHistoryWindow | undefined {
-    return this.authorization(address) === grant ? this.touch(cacheKey(address, grant))?.history?.window : undefined
+    return this.presentation(address) === grant ? this.touch(cacheKey(address, grant))?.history?.window : undefined
   }
 
   /**
@@ -226,7 +302,7 @@ export class SessionHistoryCache {
    * @param truncated - whether the caller dropped records from the head for the cache count limit.
    */
   retain(address: SessionAddress, grant: HistoryAuthorization, window: DurableHistoryWindow | undefined, truncated = false): void {
-    if (this.authorization(address) !== grant) return
+    if (this.presentation(address) !== grant) return
     const key = cacheKey(address, grant)
     const positions = this.entries.get(key)?.positions ?? new Map()
     const history = window === undefined ? undefined
@@ -251,7 +327,7 @@ export class SessionHistoryCache {
    * @returns a detached copy of the position, if retained for this authorization.
    */
   readPosition(address: SessionAddress, key: string): unknown {
-    const grant = this.authorization(address)
+    const grant = this.presentation(address)
     if (grant === undefined) return undefined
     const data = this.touch(cacheKey(address, grant))?.positions.get(key)
     return data === undefined ? undefined : JSON.parse(data.value)
@@ -264,7 +340,7 @@ export class SessionHistoryCache {
    * @param value - a small JSON value, or undefined to remove the entry.
    */
   writePosition(address: SessionAddress, key: string, value: unknown): void {
-    const grant = this.authorization(address)
+    const grant = this.presentation(address)
     if (grant === undefined) return
     const id = cacheKey(address, grant)
     const existing = this.entries.get(id)
@@ -287,13 +363,15 @@ export class SessionHistoryCache {
 
   private freeze(): void {
     this.authorizedOwner = undefined
-    this.routes.clear()
-    this.routeGrants.clear()
-    this.invalidate((_, route) => route !== undefined)
+    for (const serverId of this.routes.keys()) {
+      if (this.retainedRoutes.has(serverId)) this.suspendRoute(serverId)
+      else this.endRoute(serverId)
+    }
   }
 
   private invalidateRoute(serverId: string): void {
     this.routeGrants.delete(serverId)
+    this.retainedRoutes.delete(serverId)
     this.invalidate((_, route) => route?.serverId === serverId)
   }
 
@@ -345,6 +423,10 @@ export class SessionHistoryCache {
       this.delete(oldest)
     }
   }
+}
+
+function sameOwner(current: HistoryAuthorization | undefined, next: HistoryAuthorization): boolean {
+  return current?.ownerEpoch === next.ownerEpoch && current.supportsExpectedPromptTurn === next.supportsExpectedPromptTurn
 }
 
 function isBudgetMiB(value: number): boolean {

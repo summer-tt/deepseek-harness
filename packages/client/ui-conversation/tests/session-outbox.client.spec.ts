@@ -1,0 +1,102 @@
+import { SessionId, SessionSeq } from '@deepseek-ai/dsh-session/types'
+import type { ISession, ISessions, SessionBinding, SessionSnapshot } from '@deepseek-ai/dsh-api-session-controller/client'
+import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
+import { describe, expect, it, vi } from 'vitest'
+import { SessionOutbox } from '../src/client/outbox/session-outbox.ts'
+
+const ID = SessionId('outbox-target')
+const ACCEPTED = { ok: true, value: { accepted: true } } as const
+
+function setup() {
+  const snapshots = createSnapshotStore<Partial<SessionSnapshot>>({ parkedHistoryOwner: 'owner' as never, promptHistoryOwner: 'owner' as never })
+  const events = createSnapshotStore<{ entries: unknown[] }>({ entries: [{ event: { type: 'turn/start', seq: SessionSeq(42), time: 101 } }] })
+  const inbox = createSnapshotStore<unknown>(undefined)
+  const prompt = vi.fn<ISession['prompt']>().mockResolvedValue(ACCEPTED)
+  const beginSubmission = vi.fn()
+  const release = vi.fn()
+  const session = { ...snapshots, prompt, beginSubmission, projections: { faceOf: () => inbox } }
+  const binding = { sessionId: ID, session, eventSource: events } as unknown as SessionBinding
+  const sessions = { binding: () => binding, retain: () => ({ ready: Promise.resolve(), release }) } as unknown as ISessions
+  const outbox = new SessionOutbox(sessions)
+  outbox.authorize('owner')
+  outbox.suspend()
+  const recover = () => { outbox.authorize('owner') }
+  const proveTarget = () => { snapshots.set({ mutationAuthority: 'owner' as never, promptHistoryOwner: 'owner' as never }) }
+  const entries = () => outbox.queue.snapshotFor(ID).getSnapshot()
+  return { outbox, prompt, beginSubmission, release, recover, proveTarget, entries, events, inbox }
+}
+
+const settled = () => new Promise<void>((resolve) => { setTimeout(resolve, 0) })
+
+describe('offline Session prompt delivery', () => {
+  it('waits for the target follow, then submits edited rows in order with the original turn guard', async () => {
+    const { outbox, prompt, recover, proveTarget, entries, release } = setup()
+    expect(outbox.stage(ID, 'first', 'queue')).toBe(true)
+    expect(outbox.stage(ID, 'second', 'steer')).toBe(true)
+    const [first, second] = entries()
+    expect(outbox.edit(ID, first!.id, 'edited', 'queue')).toBe(true)
+    recover()
+    await settled()
+    expect(prompt).not.toHaveBeenCalled()
+    proveTarget()
+    await settled()
+    expect(prompt.mock.calls.map(([parts, mode, , id, turn]) => [parts, mode, id, turn])).toEqual([
+      [[{ type: 'text', text: 'edited' }], 'queue', first!.id, undefined],
+      [[{ type: 'text', text: 'second' }], 'steer', second!.id, { startSeq: 42 }],
+    ])
+    expect(entries()).toEqual([])
+    expect(release).toHaveBeenCalledOnce()
+  })
+
+  it.each(['journal', 'inbox'] as const)('resolves an interrupted admission from the fresh %s without resending', async (evidence) => {
+    const { outbox, prompt, recover, proveTarget, events, entries, inbox } = setup()
+    prompt.mockImplementationOnce(async (_parts, _mode, signal) => new Promise((_, reject) => {
+      signal?.addEventListener('abort', () => { reject(new Error('transport lost')) }, { once: true })
+    }))
+    outbox.stage(ID, 'lost receipt', 'queue')
+    outbox.stage(ID, 'next', 'queue')
+    const [first, second] = entries()
+    proveTarget()
+    recover()
+    await settled()
+    outbox.suspend()
+    await settled()
+    expect(entries()[0]).toMatchObject({ state: 'ambiguous', editable: false })
+    recover()
+    await settled()
+    expect(prompt).toHaveBeenCalledOnce()
+    const accepted = { source: { kind: 'user', rpcId: first!.id } }
+    if (evidence === 'inbox') inbox.set({ 'next-step': [], 'next-turn': [accepted] })
+    else events.set({ entries: [{ event: { type: 'user/message', data: accepted } }] })
+    await settled()
+    expect(prompt.mock.calls.map(call => call[3])).toEqual([first!.id, second!.id])
+    expect(entries()).toEqual([])
+  })
+
+  it('blocks steer when the durable turn at the same sequence was replaced', async () => {
+    const { outbox, prompt, recover, proveTarget, events, entries } = setup()
+    outbox.stage(ID, 'steer only the original turn', 'steer')
+    const [entry] = entries()
+    events.set({ entries: [{ event: { type: 'turn/start', seq: SessionSeq(42), time: 102 } }] })
+    recover()
+    proveTarget()
+    await settled()
+    expect(prompt).not.toHaveBeenCalled()
+    expect(entries()[0]).toMatchObject({ state: 'blocked', reason: 'turn-ended' })
+    expect(outbox.edit(ID, entry!.id, 'as queue', 'queue')).toBe(true)
+    expect(outbox.retry(ID, entry!.id)).toBe(true)
+    await settled()
+    expect(prompt).toHaveBeenCalledOnce()
+  })
+
+  it('clears unsent data when the owner changes before a Session is revalidated', async () => {
+    const { outbox, prompt, proveTarget, entries, release } = setup()
+    outbox.stage(ID, 'old owner only', 'queue')
+    outbox.authorize('new owner')
+    proveTarget()
+    await settled()
+    expect(entries()).toEqual([])
+    expect(prompt).not.toHaveBeenCalled()
+    expect(release).toHaveBeenCalledOnce()
+  })
+})

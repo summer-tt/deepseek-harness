@@ -80,6 +80,8 @@ The composer measures its expanded control groups after size, content, visibilit
 
 The context meter follows the [statistics-control radius](../../../docs/ui-radius.md#radius-scale).
 
+For a verified ordinary Session, the composer can stage text during a temporary connection loss. Each pending prompt can be edited, removed, or switched between Queue and Steer while the user continues composing. On recovery the browser waits for the same Session and its fresh follow baseline before sending in order. Staged Steer requires the intended Turn to remain open at Host admission. An interrupted send waits for acceptance evidence from the Host Inbox or Session log. Dismissing an unconfirmed row only removes the browser's copy. Reloading the page or losing Session authorization discards locally staged text. Attachment uploads and command execution require a live connection.
+
 An empty, idle ordinary Session composer offers a play action after `RATE_LIMIT`, `SERVER`, `TIMEOUT`, `TRANSPORT`, `EMPTY_RESPONSE`, or `STREAM_CLOSED` ends its latest turn. The failed turn must include admitted ordinary user input and a settled failed model attempt. Clicking submits `content: []` through the existing Session prompt API; drafts and attachments keep the Send action. A new balanced turn uses committed history and records an empty `user/message` with `source.kind: 'retry'`. Refusal or transport failure leaves the draft empty and reports the error through the ordinary submission lifecycle.
 
 The Session API owns `conversationContinuation`, shared by Host admission and browser presentation. It restores eligibility from complete Session history and preserves it across repeated failed empty continuations, independently of loaded browser pages.

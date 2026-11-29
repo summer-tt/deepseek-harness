@@ -183,6 +183,10 @@ export class InputHub implements SessionInputResolver {
   constructor(
     private readonly rootCtx: Context,
     private readonly t: TranslateNS<'conversation'>,
+    private readonly stage?: (
+      id: SessionId, text: string, ids: readonly DraftAttachmentId[], mode: InputSubmitMode,
+    ) => Promise<SubmitOutcome> | undefined,
+    private readonly deferCommands?: (id: SessionId) => boolean,
   ) {}
 
   /**
@@ -247,7 +251,9 @@ export class InputHub implements SessionInputResolver {
       inputTriggers: () => this.controller(actx),
       popup: () => this.popup(actx),
       inbox: session.projections.faceOf('inbox') as ObservableSnapshot<InboxState | undefined>,
-      defaultSink: (text, attachmentIds, mode, signal, accept) => this.sink(session, text, attachmentIds, mode, signal, accept),
+      defaultSink: async (text, attachmentIds, mode, signal, accept) =>
+        this.stage?.(sessionId, text, attachmentIds, mode) ?? this.sink(session, text, attachmentIds, mode, signal, accept),
+      commandGuard: () => this.deferCommands?.(sessionId) === true ? this.t('offline.commandsUnavailable') : undefined,
       quoteRemoveLabel: () => this.t('quote.remove'),
       quoteInsertionAllowed: () => {
         const state = session.getSnapshot()

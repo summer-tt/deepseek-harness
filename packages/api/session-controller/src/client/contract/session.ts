@@ -12,7 +12,7 @@ import type { MessageId } from '@deepseek-ai/dsh-llm/brand'
 import type { SessionId, SessionSeq } from '@deepseek-ai/dsh-session/types'
 import type { RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
 import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
-import type { PromptContentPart, QueueAction, SessionRequestId } from '../../types.ts'
+import type { PromptContentPart, QueueAction, SessionPromptRequest, SessionRequestId } from '../../types.ts'
 import type { PendingSubmissionAttachment, SessionSnapshot } from './snapshot.ts'
 
 /**
@@ -30,6 +30,8 @@ export type PendingSubmissionRetirement =
 
 /** Input registering one local submission echo ahead of its prompt call. */
 export interface BeginSubmissionInput {
+  /** A previously allocated identity, for a submission staged before dispatch. */
+  readonly requestId?: SessionRequestId
   /** Delivery mode used with the upcoming prompt. */
   readonly mode: 'queue' | 'steer'
   /** Prompt text exactly as the upcoming prompt will send it. */
@@ -104,7 +106,7 @@ export interface ISession {
    * queue acceptance. Identified failures retire submissions that have not
    * already reached durable admission.
    * @param input - echo content and the optional settlement callback.
-   * @returns the minted identity for {@link prompt} plus the pre-prompt abandon path.
+   * @returns the request identity for {@link prompt} plus the pre-prompt abandon path.
    */
   beginSubmission(input: BeginSubmissionInput): SubmissionHandle
   /**
@@ -116,6 +118,8 @@ export interface ISession {
    * @param mode - 'queue' appends a turn; 'steer' interrupts the running one.
    * @param signal - optional caller cancellation for the complete admission round-trip.
    * @param requestId - identity from {@link beginSubmission}; a failed identified prompt retires its echo.
+   * @param expectedTurn - optional exact active Turn required for conditional steering.
+   * @param expectedRouteEpoch - optional exact verified relay route required for a staged prompt.
    * @returns acceptance, or the business error (also mirrored into snapshot.promptError).
    */
   prompt(
@@ -123,6 +127,8 @@ export interface ISession {
     mode: 'queue' | 'steer',
     signal?: AbortSignal,
     requestId?: SessionRequestId,
+    expectedTurn?: SessionPromptRequest['expectedTurn'],
+    expectedRouteEpoch?: string,
   ): Promise<RemoteResult<{ accepted: true }>>
   /**
    * Resolve one stored image using this Session's gateway permission scope.

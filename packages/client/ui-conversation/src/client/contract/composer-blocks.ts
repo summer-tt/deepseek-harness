@@ -3,6 +3,8 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types'
 
 /** Why one session's composer is inert. */
 export interface ComposerBlock {
+  /** Let a verified cached Session stage text during this transient block. */
+  readonly allowOfflineStaging?: true
   /** Localized placeholder owned by the plugin that raised the block. */
   readonly reason: string
 }

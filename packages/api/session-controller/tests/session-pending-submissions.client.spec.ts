@@ -82,6 +82,24 @@ async function submitAccepted(
 }
 
 describe('beginSubmission', () => {
+  it('uses a staged request identity and forwards the expected Turn to the prompt RPC', async ({ mock, start }) => {
+    const session = await sessionBench(mock, start, SID)
+    const requestId = 'offline-request-id' as SessionRequestId
+    const input = { requestId, mode: 'steer' as const, text: 'staged', attachments: [] }
+    const old = session.beginSubmission(input)
+    expect(() => session.beginSubmission(input)).toThrow('Session submission already registered')
+    old.abandon()
+    const onAccept = vi.fn()
+    const handle = session.beginSubmission({ ...input, onAccept })
+    expect(handle.requestId).toBe(requestId)
+    old.abandon()
+
+    const expectedTurn = { startSeq: SessionSeq(4) }
+    await session.prompt([{ type: 'text', text: 'staged' }], 'steer', undefined, handle.requestId, expectedTurn)
+    expect(mock.remote.session.prompt).toHaveBeenCalledWith(expect.objectContaining({ requestId, expectedTurn }), undefined)
+    expect(onAccept).toHaveBeenCalledOnce()
+  })
+
   it('publishes the echo and the engaging edge only once the Host accepts the prompt', async ({ mock, start }) => {
     const session = await sessionBench(mock, start, SID)
     expect(session.getSnapshot()).toMatchObject({ pendingSubmissions: [], promptAttempted: false })

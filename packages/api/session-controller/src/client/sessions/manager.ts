@@ -34,6 +34,10 @@ import type { SessionRemotes } from './remotes.ts'
 import type { SessionTarget } from '../contract/sessions.ts'
 import type { SessionHistoryCacheBudget } from '../../history-cache-budget.ts'
 
+const OWNER_NOTICE_GRACE_MS = 1_000
+const RELAY_RECONNECT_GRACE_MS = 3_000
+const RELAY_SUSPENSION_MS = 60_000
+
 function sessionSeqCursor(value: number): SessionSeqCursor {
   return value === -1 ? -1 : SessionSeq(value)
 }
@@ -98,6 +102,13 @@ export class SessionManager {
   private readonly history = new SessionHistoryCache()
   private generation: number | undefined
   private lastGeneration: number | undefined
+  private retiredCatalogEpoch = 0
+  private catalogBlocked = false
+  private ownerNoticeTimer: ReturnType<typeof setTimeout> | undefined
+  private relayReconnectTimer: ReturnType<typeof setTimeout> | undefined
+  private readonly relaySuspensions = new Map<string, ReturnType<typeof setTimeout>>()
+  private readonly unconfirmedRelays = new Set<string>()
+  private readonly pendingRelayRoutes: SessionHistoryRoute[] = []
   /** In-flight Session disposals remain here after instances leave `sessions`, so manager disposal can await quiescence. */
   private readonly sessionDisposals = new Set<Promise<void>>()
   /**
@@ -231,6 +242,8 @@ export class SessionManager {
    */
   async dispose(): Promise<void> {
     this.disposed = true
+    clearTimeout(this.ownerNoticeTimer)
+    this.clearRelaySuspensions()
     this.history.invalidate(() => true)
     this.listMutations = null
     this.listInflight = null
@@ -306,7 +319,7 @@ export class SessionManager {
       // The sender's local first-send flip mirrors into the list row so the
       // session surfaces (lists filter on blank) before any host frame lands.
       onEngaged: (engaged) => {
-        if (this.disposed || !this.retainedIds(this.summaries).has(engaged.sessionId)) return
+        if (this.disposed || this.catalogBlocked || !this.retainedIds(this.summaries).has(engaged.sessionId)) return
         // An identity already on the ledger needs no second row mutation.
         if (!this.engagedSessions.has(engaged.sessionId)) {
           this.engagedSessions.add(engaged.sessionId)
@@ -317,6 +330,7 @@ export class SessionManager {
       projections: this.projectionStore(sessionId),
       history: {
         authorization: candidate => this.history.authorization(candidate),
+        presentation: candidate => this.history.presentation(candidate),
         read: (candidate, grant) => this.history.read(candidate, grant),
         readPosition: (candidate, key) => this.sessions.get(sessionId) === session
           ? this.history.readPosition(candidate, key) : undefined,
@@ -383,6 +397,7 @@ export class SessionManager {
    * @returns completion of the current or newly started read.
    */
   refreshProjections(sessionId: SessionId): Promise<void> {
+    if (this.catalogBlocked || this.history.awaitingOwner || this.relayHistorySuspended(sessionId)) return Promise.resolve()
     const existing = this.projectionInflight.get(sessionId)
     if (existing !== undefined) return existing.promise
     if (this.projectionLoads.get(sessionId)?.state === 'ready') return Promise.resolve()
@@ -438,6 +453,7 @@ export class SessionManager {
 
   /** Full refresh via session.list (single-flight within one Host generation). */
   refreshList(): Promise<void> {
+    if (this.catalogBlocked || this.history.awaitingOwner) return Promise.resolve()
     if (this.listInflight !== null) return this.listInflight
     this.listState = 'loading'
     this.listError = null
@@ -462,6 +478,18 @@ export class SessionManager {
             if (s.running && !removedSincePull.has(s.sessionId)) this.engagedSessions.add(s.sessionId)
           }
           const summaries = mutations.reduce(applyMutation, baseline)
+          const available = new Set(summaries.map(summary => summary.sessionId))
+          for (const summary of this.summaries) {
+            if (available.has(summary.sessionId) || !this.relayHistorySuspended(summary.sessionId)) continue
+            summaries.push(summary)
+            available.add(summary.sessionId)
+          }
+          const missing = new Set(established.filter(summary => summary.origin !== 'subagent' && !available.has(summary.sessionId))
+            .map(summary => summary.sessionId))
+          if (missing.size > 0) {
+            this.revokeHistory(address => address.kind === 'session' ? missing.has(address.sessionId)
+              : missing.has(address.parentSessionId), historyUnavailable(), false)
+          }
           this.summaries = summaries
           // A full list can remove identities without a removal frame.
           const retained = this.retainedIds(summaries)
@@ -547,7 +575,9 @@ export class SessionManager {
     const payload = opts.workspaceId !== undefined
       ? { workspaceId: opts.workspaceId, ...shared }
       : { ...(opts.cwd === undefined ? {} : { cwd: opts.cwd }), ...shared }
+    const epoch = this.retiredCatalogEpoch
     const result = await this.remote.session.create(payload)
+    if (epoch !== this.retiredCatalogEpoch) return result
     if (result.ok) {
       this.recordMutation({ kind: 'placeholder', summary: { agentAvailable: true,
         sessionId: result.value.sessionId, updatedAt: Date.now(), running: false, blank: true,
@@ -584,11 +614,13 @@ export class SessionManager {
     opts: { sessionId: SessionId; atSeq?: SessionSeq; allowMigration?: boolean },
   ): Promise<RemoteResult<{ sessionId: SessionId }>> {
     const source = this.summaries.find(s => s.sessionId === opts.sessionId)
+    const epoch = this.retiredCatalogEpoch
     const result = await this.remote.session.fork({
       sessionId: opts.sessionId,
       ...opts.atSeq === undefined ? {} : { atSeq: opts.atSeq },
       ...opts.allowMigration === undefined ? {} : { allowMigration: opts.allowMigration },
     })
+    if (epoch !== this.retiredCatalogEpoch) return result
     const childId = result.ok
       ? result.value.sessionId
       : workspaceAttachSessionId(result.error)
@@ -627,7 +659,7 @@ export class SessionManager {
 
   /** Apply immediately and retain for replay when a list response is in flight. */
   private recordMutation(mutation: SessionListMutation): void {
-    if (this.disposed) return
+    if (this.disposed || this.catalogBlocked) return
     this.listMutations?.push(mutation)
     this.summaries = applyMutation(this.summaries, mutation)
     this.notifier.markDirty()
@@ -669,10 +701,12 @@ export class SessionManager {
    * @param frame - baseline or live per-event projection change from Session Controller.
    */
   handleControlFrame(frame: SessionControlFrame): void {
+    if (this.catalogBlocked || this.history.awaitingOwner || (this.generation === undefined && this.lastGeneration !== undefined)) return
     if (frame.type === 'baseline') {
       this.replaceControlBaseline(frame.value)
       return
     }
+    if (this.relayHistorySuspended(frame.sessionId)) return
     const store = this.projectionStore(frame.sessionId)
     const seq = SessionSeq(frame.seq)
     for (const change of frame.changes) store.apply(change.key, change.val, seq)
@@ -682,7 +716,9 @@ export class SessionManager {
   private replaceControlBaseline(baseline: SessionControlBaseline): void {
 
     for (const [sessionId, block] of Object.entries(baseline.projections)) {
-      const store = this.projectionStore(sessionId as SessionId)
+      const id = sessionId as SessionId
+      if (this.relayHistorySuspended(id)) continue
+      const store = this.projectionStore(id)
       const asOfSeq = sessionSeqCursor(block.asOfSeq)
       store.seed({ ...block, asOfSeq })
     }
@@ -694,6 +730,7 @@ export class SessionManager {
    * @param summary - current Host summary for the added Session.
    */
   handleSessionAdded(summary: SessionSummary): void {
+    if (this.catalogBlocked) return
     this.mergeSummary(summary)
     if (!this.disposed && summary.running) this.engagedSessions.add(summary.sessionId)
     this.sessions.get(summary.sessionId)?.handleBlank(this.effectiveBlank(summary))
@@ -709,6 +746,7 @@ export class SessionManager {
    * this connection's seqs, so it only fills keys no sequenced row holds.
    */
   private applyListBlock(sessionId: SessionId, block: SessionProjectionHints): void {
+    if (this.relayHistorySuspended(sessionId)) return
     const store = this.projectionStore(sessionId)
     switch (block.kind) {
       case 'sequenced': {
@@ -729,14 +767,18 @@ export class SessionManager {
    * @param sessionId - removed Session identity.
    */
   handleSessionRemoved(sessionId: SessionId): void {
-    this.history.invalidate(address => historyDependsOn(address, sessionId))
     const durableSubagent = this.subagentAddress(sessionId) !== undefined
       || this.summaries.some(summary => summary.sessionId === sessionId && summary.origin === 'subagent')
     this.recordMutation(durableSubagent
       ? { kind: 'status', sessionId, running: false, agentAvailable: false }
       : { kind: 'remove', sessionId })
-    if (durableSubagent) this.sessions.get(sessionId)?.handleRunning(false)
-    else this.sessions.get(sessionId)?.handleRemoved()
+    if (durableSubagent) {
+      this.history.invalidate(address => historyDependsOn(address, sessionId))
+      this.sessions.get(sessionId)?.handleRunning(false)
+    } else {
+      this.revokeHistory(address => historyDependsOn(address, sessionId), historyUnavailable())
+      this.sessions.get(sessionId)?.handleRemoved()
+    }
     const catalog = this.projectionStores.get(sessionId)?.values().subagentCatalog
     if (!durableSubagent && (catalog === undefined || catalog.length === 0)) {
       this.projectionStores.delete(sessionId)
@@ -790,13 +832,37 @@ export class SessionManager {
    * @param generation - current Connection generation, or undefined on loss.
    */
   connectHistory(generation: number | undefined): void {
-    if (this.generation !== generation) {
-      this.freezeLocalHistory()
-      for (const session of this.sessions.values()) session.cancelHistoryFallback()
-    }
+    if (this.generation === generation) return
+    clearTimeout(this.ownerNoticeTimer)
+    clearTimeout(this.relayReconnectTimer)
+    this.unconfirmedRelays.clear()
+    this.pendingRelayRoutes.length = 0
+    for (const session of this.sessions.values()) session.cancelHistoryFallback()
     this.generation = generation
-    if (generation !== undefined) this.lastGeneration = generation
+    if (generation !== undefined) {
+      this.lastGeneration = generation
+      this.catalogBlocked = false
+    } else this.fenceCatalogReads()
     this.updateHistoryAuthorization(() => { this.history.connect(generation) })
+    if (generation !== undefined && this.relaySuspensions.size > 0) {
+      for (const serverId of this.relaySuspensions.keys()) this.unconfirmedRelays.add(serverId)
+      this.relayReconnectTimer = setTimeout(() => {
+        for (const serverId of this.unconfirmedRelays) this.expireRelayRoute(serverId)
+      }, RELAY_RECONNECT_GRACE_MS)
+    }
+    if (generation !== undefined && this.history.localPresentation !== undefined) {
+      // An older Host can reconnect without advertising verified history.
+      this.ownerNoticeTimer = setTimeout(() => {
+        if (this.generation !== generation || this.catalogBlocked) return
+        this.pendingRelayRoutes.length = 0
+        const relays = this.history.suspendedServers()
+        for (const serverId of relays) this.expireRelayRoute(serverId)
+        this.history.forgetPresentation()
+        this.clearCatalog()
+        for (const session of this.sessions.values()) session.resumeWithoutLocalAuthority()
+        this.handleConnected()
+      }, OWNER_NOTICE_GRACE_MS)
+    }
   }
 
   /**
@@ -804,7 +870,23 @@ export class SessionManager {
    * @param owner - authenticated owner and local capability announcement.
    */
   handleHistoryOwner(owner: SessionHistoryOwner): void {
-    this.updateHistoryAuthorization(() => { this.history.authorize(owner) })
+    clearTimeout(this.ownerNoticeTimer)
+    const previous = this.history.localPresentation
+    const wasWaiting = this.history.awaitingOwner
+    const replaced = (): boolean => previous !== undefined && this.history.localPresentation !== previous
+    this.updateHistoryAuthorization(() => {
+      this.history.authorize(owner)
+      if (replaced()) {
+        this.clearCatalog()
+        this.revokeHistory(() => true, historyUnavailable(), false)
+      }
+    })
+    const pending = this.pendingRelayRoutes.splice(0)
+    if (replaced() || wasWaiting) {
+      this.restartControl?.()
+      this.handleConnected()
+    }
+    for (const route of pending) this.handleHistoryRoute(route)
   }
 
   /**
@@ -812,6 +894,18 @@ export class SessionManager {
    * @param route - verified relay route announcement.
    */
   handleHistoryRoute(route: SessionHistoryRoute): void {
+    if (this.catalogBlocked) return
+    if (this.history.awaitingOwner) {
+      if (this.generation !== undefined) this.pendingRelayRoutes.push(route)
+      return
+    }
+    if (!route.available && this.history.isCurrentRoute(route)) {
+      if (route.suspended === true && this.history.isCurrentContinuity(route)) this.unconfirmedRelays.delete(route.serverId)
+      if (route.suspended !== true && route.continuityEpoch !== undefined) {
+        this.expireRelayRoute(route.serverId)
+        return
+      }
+    }
     this.updateHistoryAuthorization(() => { this.history.updateRoute(route) })
   }
 
@@ -821,6 +915,7 @@ export class SessionManager {
    */
   handleHistoryInvalidation(invalidation: SessionHistoryInvalidation): void {
     if (!this.history.isCurrentRoute(invalidation)) return
+    this.recordMutation({ kind: 'remove', sessionId: invalidation.sessionId })
     this.revokeHistory(address => historyServer(address) === invalidation.serverId
       && historyDependsOn(address, invalidation.sessionId), historyUnavailable())
   }
@@ -832,61 +927,129 @@ export class SessionManager {
    */
   endHistoryAuthorization(generation: number | undefined, rejected: boolean): void {
     if (generation !== this.generation && !(rejected && this.generation === undefined && generation === this.lastGeneration)) return
+    clearTimeout(this.ownerNoticeTimer)
+    clearTimeout(this.relayReconnectTimer)
+    this.unconfirmedRelays.clear()
+    this.pendingRelayRoutes.length = 0
     if (rejected) {
       this.history.end(generation, true)
-      this.revokeHistory(() => true, historyUnavailable())
+      this.catalogBlocked = true
+      this.clearCatalog()
+      this.revokeHistory(() => true, historyUnavailable(), false)
     } else {
       for (const session of this.sessions.values()) session.cancelHistoryFallback()
-      this.freezeLocalHistory()
+      this.fenceCatalogReads()
       this.updateHistoryAuthorization(() => { this.history.end(generation, false) }, false)
     }
   }
 
-  private freezeLocalHistory(): void {
-    for (const session of this.sessions.values()) {
-      const released = session.releasedHistory()
-      if (released !== undefined && released.grant.route === undefined) {
-        this.history.retain(session.historyAddress(), released.grant, released.window, released.truncated)
-      }
-    }
+  private fenceCatalogReads(): void {
+    this.retiredCatalogEpoch++
+    this.listMutations = null
+    this.listInflight = null
+    for (const { controller } of this.projectionInflight.values()) controller.abort()
+    this.projectionInflight.clear()
+  }
+
+  private clearCatalog(): void {
+    this.clearRelaySuspensions()
+    this.fenceCatalogReads()
+    this.summaries = []
+    this.engagedSessions.clear()
+    this.projectionLoads.clear()
+    this.restartControl?.()
+    for (const store of this.projectionStores.values()) store.clear()
+    this.notifier.markDirty()
   }
 
   private updateHistoryAuthorization(update: () => void, connected = this.generation !== undefined): void {
-    const previousScopes = new Map<SessionId, HistoryAuthorization | undefined>()
-    for (const id of this.projectionStores.keys()) {
-      previousScopes.set(id, this.history.authorization({ kind: 'session', sessionId: id }))
-    }
-    const prior = [...this.sessions.values()].map(session => ({
-      session, grant: this.history.authorization(session.historyAddress()),
-    }))
+    const previousScopes = new Map([...this.projectionStores.keys()].map(id => [id, this.historyProof({ kind: 'session', sessionId: id })]))
+    const prior = [...this.sessions.values()].map(session => ({ session, ...this.historyProof(session.historyAddress()) }))
     update()
-    const changed = new Set<SessionId>()
+    this.updateRelaySuspensions()
+    const refresh = new Set<SessionId>()
     for (const [id, previous] of previousScopes) {
-      const next = this.history.authorization({ kind: 'session', sessionId: id })
-      if (next !== previous && (previous !== undefined || next?.route !== undefined)) changed.add(id)
-    }
-    if (changed.size > 0) this.resetProjectionEpoch(id => changed.has(id), connected)
-    for (const { session, grant } of prior) {
-      if (this.history.authorization(session.historyAddress()) !== grant) {
-        session.historyAuthorizationChanged(grant, connected)
+      const address = { kind: 'session', sessionId: id } as const
+      const next = this.historyProof(address)
+      if (next.live === previous.live && next.display === previous.display) continue
+      const local = historyServer(address) === undefined
+      if (previous.display !== undefined && next.display === previous.display) {
+        this.projectionStores.get(id)?.resetForReconnect()
+        if (!local) refresh.add(id)
+      } else if (!local) {
+        this.projectionStores.get(id)?.clear()
+        refresh.add(id)
       }
     }
+    if (refresh.size > 0) {
+      this.fenceCatalogReads()
+      if (connected) {
+        this.restartControl?.()
+        void this.refreshList()
+      }
+      this.notifier.markDirty()
+    }
+    for (const { session, live, display } of prior) {
+      const next = this.historyProof(session.historyAddress())
+      if (next.live !== live || next.display !== display) session.historyAuthorizationChanged(live ?? display, connected)
+    }
+  }
+
+  private historyProof(address: SessionAddress): { live: HistoryAuthorization | undefined; display: HistoryAuthorization | undefined } {
+    return { live: this.history.authorization(address), display: this.history.presentation(address) }
+  }
+
+  private relayHistorySuspended(id: SessionId): boolean {
+    const serverId = historyServer({ kind: 'session', sessionId: id })
+    return serverId !== undefined && this.relaySuspensions.has(serverId)
+  }
+
+  private updateRelaySuspensions(): void {
+    const suspended = new Set(this.history.suspendedServers())
+    for (const [serverId, timer] of this.relaySuspensions) {
+      if (suspended.has(serverId)) continue
+      clearTimeout(timer)
+      this.relaySuspensions.delete(serverId)
+      this.unconfirmedRelays.delete(serverId)
+    }
+    for (const serverId of suspended) {
+      if (this.relaySuspensions.has(serverId)) continue
+      this.relaySuspensions.set(serverId, setTimeout(() => { this.expireRelayRoute(serverId) }, RELAY_SUSPENSION_MS))
+    }
+  }
+
+  private clearRelaySuspensions(): void {
+    clearTimeout(this.relayReconnectTimer)
+    this.unconfirmedRelays.clear()
+    for (const timer of this.relaySuspensions.values()) clearTimeout(timer)
+    this.relaySuspensions.clear()
+  }
+
+  private expireRelayRoute(serverId: string): void {
+    this.history.endRoute(serverId)
+    this.updateRelaySuspensions()
+    this.fenceCatalogReads()
+    this.summaries = this.summaries.filter(({ sessionId }) => historyServer({ kind: 'session', sessionId }) !== serverId)
+    this.revokeHistory(address => historyServer(address) === serverId, historyUnavailable())
+    this.notifier.markDirty()
   }
 
   private handleHistoryFailure(address: SessionAddress, grant: HistoryAuthorization | undefined, error: RemoteFailure): void {
     const code: string = error.code
     const current = this.history.authorization(address)
     if (grant !== current) return
-    if (code === 'history-route-changed' || code === 'revoked' || code === 'unpaired') {
-      const route = grant?.route
-      if (route !== undefined && this.history.isCurrentRoute(route)) {
-        if (code === 'history-route-changed') this.updateHistoryAuthorization(() => { this.history.endRoute(route.serverId) })
-        else {
-          this.history.endRoute(route.serverId)
-          this.revokeHistory(candidate => historyServer(candidate) === route.serverId, error)
-        }
+    const route = grant?.route
+    if (route !== undefined && this.history.isCurrentRoute(route)) {
+      if (code === 'revoked' || code === 'unpaired') {
+        this.expireRelayRoute(route.serverId)
+        return
       }
-      return
+      if (code === 'history-route-changed' || code === 'offline' || code === 'server-restart') {
+        if (this.history.presentation(address)?.route?.continuityEpoch) {
+          this.updateHistoryAuthorization(() => { this.history.suspendRoute(route.serverId) })
+        } else if (code === 'history-route-changed') this.updateHistoryAuthorization(() => { this.history.endRoute(route.serverId) })
+        return
+      }
     }
     if (!['remote-access/denied', 'session/not-found', 'subagent/not-found', 'subagent/unauthorized',
       'unshared', 'not-shared'].includes(code)) return
@@ -899,7 +1062,7 @@ export class SessionManager {
     return child === undefined ? { kind: 'session', sessionId: id } : { kind: 'subagent', ...child }
   }
 
-  private revokeHistory(matches: (address: SessionAddress) => boolean, error: RemoteFailure): void {
+  private revokeHistory(matches: (address: SessionAddress) => boolean, error: RemoteFailure, restart = true): void {
     this.history.invalidate(matches)
     const affected = new Set<SessionId>()
     for (const [id, session] of this.sessions) {
@@ -910,7 +1073,17 @@ export class SessionManager {
     for (const id of this.projectionStores.keys()) {
       if (matches(this.addressFor(id))) affected.add(id)
     }
-    if (affected.size > 0) this.resetProjectionEpoch(id => affected.has(id), false)
+    if (affected.size === 0) return
+    if (restart) this.resetProjectionEpoch(id => affected.has(id), false)
+    else {
+      for (const id of affected) {
+        this.projectionInflight.get(id)?.controller.abort()
+        this.projectionInflight.delete(id)
+        this.projectionLoads.delete(id)
+        this.projectionStores.get(id)?.clear()
+      }
+      this.notifier.markDirty()
+    }
   }
 
   private resetProjectionEpoch(matches: (id: SessionId) => boolean, refresh = true): void {
@@ -935,7 +1108,11 @@ export class SessionManager {
    * Opened Session follow streams resume independently through API Gateway.
    */
   handleConnected(): void {
-    for (const store of this.projectionStores.values()) store.clear()
+    if (this.catalogBlocked || this.history.awaitingOwner) return
+    for (const [id, store] of this.projectionStores) {
+      if (this.history.presentation({ kind: 'session', sessionId: id }) !== undefined) store.resetForReconnect()
+      else store.clear()
+    }
     this.listMutations = null
     this.listInflight = null
     void this.refreshList()

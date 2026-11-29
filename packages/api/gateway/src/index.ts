@@ -596,11 +596,14 @@ export class TypertGatewayService extends Service implements TypertGateway {
     }
     try {
       yield { ...REMOTE_EVENT_STREAM_READY, clientId, host: registration.host }
-      if (browser && !lifetime.aborted && this.supportsHistoryWindowStart()) {
-        yield {
-          type: 'emit',
-          event: 'api-session/history-owner',
-          args: [{ ownerEpoch: peer.id, supportsHistoryWindowStart: true }],
+      if (browser && !lifetime.aborted) {
+        const capabilities = this.browserSessionCapabilities()
+        if (capabilities !== undefined) {
+          yield {
+            type: 'emit',
+            event: 'api-session/history-owner',
+            args: [{ ownerEpoch: peer.id, ...capabilities }],
+          }
         }
       }
       yield* client.queue.iterate(lifetime)
@@ -609,9 +612,12 @@ export class TypertGatewayService extends Service implements TypertGateway {
     }
   }
 
-  private supportsHistoryWindowStart(): boolean {
+  private browserSessionCapabilities(): { supportsHistoryWindowStart: true; supportsExpectedPromptTurn?: true } | undefined {
     const controller: unknown = this.ctx.get('sessionController')
-    return isObject(controller) && Reflect.get(controller, 'supportsHistoryWindowStart') === true
+    if (!isObject(controller) || Reflect.get(controller, 'supportsHistoryWindowStart') !== true) return undefined
+    return Reflect.get(controller, 'supportsExpectedPromptTurn') === true
+      ? { supportsHistoryWindowStart: true, supportsExpectedPromptTurn: true }
+      : { supportsHistoryWindowStart: true }
   }
 
   private async consumeRemoteEvents(

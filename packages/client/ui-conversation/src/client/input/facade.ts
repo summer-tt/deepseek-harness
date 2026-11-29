@@ -66,6 +66,7 @@ export interface SessionInputDeps {
    * the Host's acceptance is known before the returned outcome, so the editor
    * shrinks before the message's echo renders.
    */
+  commandGuard?(): string | undefined
   defaultSink(
     text: string,
     attachmentIds: readonly DraftAttachmentId[],
@@ -437,6 +438,10 @@ export class SessionInputShell implements SessionInput {
     // Enter-time adjudication applies the same policy for unclaimed lines
     // inside the command source itself.
     const before = this.snapshot
+    if ((before.phase === 'claimed' || before.draft.trimStart().startsWith('/')) && this.deps.commandGuard !== undefined) {
+      const reason = this.deps.commandGuard()
+      if (reason !== undefined) { this.notify('error', reason); return }
+    }
     if (before.phase === 'claimed' && this.attachmentIds.length > 0 && before.claim?.attachments !== true) {
       this.notify('error', this.deps.commandAttachments.unsupportedNotice(before.claim?.token ?? before.draft))
       return
@@ -872,6 +877,8 @@ export class SessionInputShell implements SessionInput {
         // Serialization may outlive the attempt (large files, session
         // teardown); a dead attempt must not reach the Host executor.
         if (this.dead(attempt)) return undefined
+        const reason = this.deps.commandGuard?.()
+        if (reason !== undefined) return { kind: 'error' as const, text: reason }
         return claim.submit(args, this.deps.actx, attachments)
       })
       .then(
