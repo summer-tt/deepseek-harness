@@ -69,6 +69,42 @@ function streamStates(mock: RemoteMock): string[] {
 }
 
 describe('Workspace Controller Client apply', () => {
+  pluginTest('retains projected title and status across baseline, upsert, and replacement', async ({ mock, start }) => {
+    const initial = { ...workspace('one'), originalTitle: 'Original', statusLabel: 'Starting' }
+    const updated = { ...initial, title: 'Display', statusLabel: 'Ready' }
+    const cleared = workspace('one')
+    const opening = baseline('one')
+    const client = await pluginClient(mock, start, openStream([{
+      ...opening, value: { ...opening.value, items: [initial] },
+    }]))
+    const list = client.ctx.workspaces.list
+    await vi.waitFor(() => { expect(list.getSnapshot().items).toEqual([initial]) })
+
+    mock.streams.push(FOLLOW, { type: 'upsert', workspace: updated })
+    await vi.waitFor(() => { expect(list.getSnapshot().items).toEqual([updated]) })
+
+    mock.streams.push(FOLLOW, { type: 'replace', value: { ...opening.value, items: [cleared] } })
+    await vi.waitFor(() => { expect(list.getSnapshot().items).toEqual([cleared]) })
+  }, COLD_BOOT_TIMEOUT_MS)
+
+  for (const type of ['baseline', 'replace', 'upsert'] as const) {
+    pluginTest(`rejects malformed Workspace presentation in a ${type} frame`, async ({ mock, start }) => {
+      const opening = baseline('one')
+      const invalid = { ...workspace('one'), ...(type === 'upsert' ? { statusLabel: 0 } : { originalTitle: null }) }
+      const malformed = type === 'upsert'
+        ? { type, workspace: invalid }
+        : { type, value: { ...opening.value, items: [workspace('two'), invalid] } }
+      const client = await pluginClient(mock, start, openStream(type === 'baseline' ? [malformed] : [opening, malformed]))
+      await vi.waitFor(() => {
+        expect(client.ctx.workspaces.list.getSnapshot()).toMatchObject({
+          state: 'error',
+          items: type === 'baseline' ? [] : opening.value.items,
+          error: { code: 'gateway/internal', message: 'Workspace state stream presentation fields must be strings' },
+        })
+      })
+    }, COLD_BOOT_TIMEOUT_MS)
+  }
+
   pluginTest('provides the Workspace service and stops its follow generation with the plugin fiber', async ({ mock, start }) => {
     const client = await pluginClient(mock, start, openStream([baseline('mounted')]))
     await vi.waitFor(() => {

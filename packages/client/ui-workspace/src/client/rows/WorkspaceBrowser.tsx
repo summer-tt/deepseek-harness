@@ -256,6 +256,7 @@ type SessionTreeProps = Pick<
   | 'insertWorkspaceBefore' | 't' | 'usePanelInfo'
   | 'useSessionAccess' | 'useWorkspaceAccess'
 > & PropsRenderSlots<
+  | 'sidebar.workspace.row.identity'
   | 'sidebar.workspaces.session.row.action'
   | 'sidebar.session.row.trailing'
   | 'sidebar.session.row.leading'
@@ -471,6 +472,7 @@ function SessionTree({
   const rowKeys: string[] = groups.length === 0 ? ['empty'] : []
   const renderGroup = (group: GroupNode, depth: number): ReactNode => {
     const workspaceId = group.workspaceId
+    const workspaceGroupId = nestWorkspaces ? undefined : workspaceId
     const children = childrenByParent.get(group.key) ?? []
     const compatibleDrag = workspaceDrag !== null && parents.get(workspaceDrag.workspaceId) === parents.get(group.key)
     const watermark = sessionWatermarks[group.key] ?? SESSION_WATERMARK_BASE
@@ -554,6 +556,7 @@ function SessionTree({
         <ProjectRowItem
           newShortcut={shortcuts.find(row => row.id === 'session.new')}
           group={group}
+          renderIdentity={workspaceGroupId === undefined ? undefined : renderSlot}
           renderFactorySlot={renderFactorySlot} useContextMenu={useContextMenu} useContextMenuTarget={useContextMenuTarget}
           useWorkspaceAccess={useWorkspaceAccess}
           containsCurrentDescendant={currentAncestors.has(group.key)}
@@ -609,6 +612,7 @@ function SessionTree({
             <SessionNodeItem
               key={node.id}
               node={node}
+              workspaceGroupId={workspaceGroupId}
               currentId={current}
               now={now}
               onOpen={open}
@@ -939,6 +943,9 @@ export function WorkspaceBrowser({
     () => storedWorkspaces.map(workspace => ({
       ...workspace,
       title: workspaceDisplayTitle(workspace.title, defaultWorkspaceName),
+      ...(workspace.originalTitle === undefined ? {} : {
+        originalTitle: workspaceDisplayTitle(workspace.originalTitle, defaultWorkspaceName),
+      }),
     })),
     [storedWorkspaces, defaultWorkspaceName],
   )

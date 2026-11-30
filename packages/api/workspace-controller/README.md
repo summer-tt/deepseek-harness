@@ -28,6 +28,8 @@ The controller injects `remoteAccess` and registers the `workspace` resource kin
 
 The Client entry provides `ClientWorkspaceModel` and `createWorkspaceStateStream()`. The model owns Workspace rows, registry order, archived and pinned Session identities, unary mutation echoes, and stream/unary race resolution. A newer Host row wins by `updatedAt`; a committed stream order outranks an older unary response; a removed Workspace id cannot be resurrected by delayed data. Pin snapshots change only when their identities or order change. The package exposes framework-neutral snapshots and subscriptions, leaving navigation policy and React hooks to the UI owner. `WorkspaceController.archiveSession(sessionId, { stopActivity })` throws `WorkspaceArchiveError` with the Host's `rpcError`, so a surface can tell the running-work refusal from a missing Session or a carrier fault and offer to stop the work.
 
+Workspace stream projections may include `originalTitle` and `statusLabel` as optional strings. The Client preserves them in opening snapshots, replacements and upserts. An invalid presentation field stops that stream with a protocol error and leaves the last accepted snapshot visible.
+
 <a id="first-use-workspace"></a>
 ### First-use Workspace
 

@@ -153,12 +153,24 @@
 }
 
 
-/* Project leading slot: folder by default, expand arrow on row hover. */
+/* The native folder swaps with the expander; a custom title keeps both visible. */
 .projectRow .chevron { display: none; }
+
+.projectRow:has([data-workspace-row-custom-identity]) .nativeProjectTitle {
+  display: none;
+}
+
+.projectRow:has([data-workspace-row-custom-identity]) .chevron { order: 1; }
+.projectRow:has([data-workspace-row-custom-identity]) .rowActions { order: 2; }
+
+.projectRow[data-workspace-row-identity]:focus-visible { outline-offset: -2px; }
+.projectRow[data-workspace-row-identity]:focus-visible .chevron,
+.projectRow:focus-within:has([data-workspace-row-custom-identity]) .chevron { display: inline-flex; }
+.projectRow[data-workspace-row-identity]:focus-visible:not(:has([data-workspace-row-custom-identity])) .folder { display: none; }
+
 @media (hover: hover) {
   .projectRow:hover .chevron { display: inline-flex; }
-
-  .projectRow:hover .folder { display: none; }
+  .projectRow:hover:not(:has([data-workspace-row-custom-identity])) .folder { display: none; }
 }
 
 /* Expand arrow (filled triangle): points right closed, rotates to point down open. */
@@ -177,6 +189,8 @@
   flex-direction: column;
   gap: 2px;
 }
+
+[data-workspace-row-identity-content] { position: relative; }
 
 .title {
   min-width: 0;
@@ -285,6 +299,10 @@
 }
 
 .projectRow.menuOpen .rowActions {
+  display: inline-flex;
+}
+
+:global(html[data-input-modality='keyboard']) .projectRow[data-workspace-row-identity]:focus-within .rowActions {
   display: inline-flex;
 }
 

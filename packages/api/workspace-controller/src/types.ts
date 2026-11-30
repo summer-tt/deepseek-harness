@@ -21,6 +21,10 @@ export interface WorkspaceView {
   readonly path: string
   /** User-visible title. */
   readonly title: string
+  /** Original title when a projection supplies a different display title. */
+  readonly originalTitle?: string
+  /** Display-ready status text supplied by a projection. */
+  readonly statusLabel?: string
   /** Sessions accounted to this Workspace in manual order. */
   readonly sessionIds: readonly SessionId[]
   /** ISO-8601 creation instant. */

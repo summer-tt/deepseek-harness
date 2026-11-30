@@ -16,7 +16,9 @@ import type {
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client'
 import { zh as commonZh } from '@deepseek-ai/dsh-client-locale/src/locales/zh.ts'
-import type { DirectoryFlowOwnerProps, WorkspaceActionRequest, WorkspaceBrowserProps } from '../src/client/contract/slots.ts'
+import type {
+  DirectoryFlowOwnerProps, WorkspaceActionRequest, WorkspaceBrowserProps, WorkspaceRowIdentityOwnerProps,
+} from '../src/client/contract/slots.ts'
 import { createWorkspaceShortcutControls } from '../src/client/shortcuts.ts'
 import { createWorkspaceViewStore, FLAT_SESSION_ORDER_KEY } from '../src/client/stores.ts'
 import { UNGROUPED_KEY } from '../src/client/tree.ts'
@@ -171,6 +173,74 @@ function rerender(b: ReturnType<typeof mount>, overrides: Partial<WorkspaceBrows
 }
 
 describe('WorkspaceBrowser', () => {
+  it('dispatches Workspace title and Session group context only in real By Workspace groups', () => {
+    const preferences = createWorkspaceViewStore().create()
+    preferences.actions.setGroupExpanded('alpha', true)
+    preferences.actions.setGroupExpanded(UNGROUPED_KEY, true)
+    const renderSlot = vi.fn((name: string, owner: object) => {
+      if (name !== 'sidebar.workspace.row.identity') return null
+      const identity = owner as WorkspaceRowIdentityOwnerProps
+      return <span data-workspace-row-custom-identity>{identity.statusLabel}</span>
+    })
+    const openMenu = vi.fn()
+    const browser = mount({
+      useContextMenu: contextMenuHook(openMenu),
+      useSessions: hook(sessionState([summary('member', 10), summary('stray', 11)], { main: sid('member') })),
+      useWorkspaces: hook(workspaceState([{
+        ...workspace('alpha', ['member'], 'default-workspace'), originalTitle: 'default-workspace', statusLabel: 'Ready',
+      }])),
+      renderSlot,
+    })
+    const identitySeat = 'sidebar.workspace.row.identity'
+    const trailingSeat = 'sidebar.session.row.trailing'
+    expect(renderSlot).toHaveBeenCalledWith(identitySeat, {
+      workspaceId: wid('alpha'), title: t('workspace.defaultName'), originalTitle: t('workspace.defaultName'),
+      statusLabel: 'Ready', expanded: true, active: true,
+    })
+    expect(screen.getAllByText('Ready')).toHaveLength(1)
+    expect(renderSlot).toHaveBeenCalledWith(trailingSeat, { sessionId: sid('member'), workspaceGroupId: wid('alpha') })
+    expect(renderSlot).toHaveBeenCalledWith(trailingSeat, { sessionId: sid('stray') })
+
+    const group = screen.getByText('Ready').closest<HTMLElement>('[role="treeitem"]')!
+    group.focus()
+    expect(document.activeElement).toBe(group)
+    fireEvent.keyDown(group, { key: 'Enter', ctrlKey: true })
+    fireEvent.keyDown(screen.getByText('Ready'), { key: 'Enter' })
+    fireEvent.keyDown(group, { key: 'F10', shiftKey: true })
+    expect(openMenu).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ kind: 'workspace' }), expect.anything())
+    expect(group.getAttribute('aria-expanded')).toBe('true')
+    fireEvent.keyDown(group, { key: 'Enter' })
+    expect(group.getAttribute('aria-expanded')).toBe('false')
+    expect(renderSlot).toHaveBeenCalledWith(identitySeat, expect.objectContaining({ expanded: false, active: false }))
+    fireEvent.keyDown(group, { key: ' ' })
+    expect(group.getAttribute('aria-expanded')).toBe('true')
+    expect(document.activeElement).toBe(group)
+
+    for (const mode of ['workspace-tree', 'flat'] as const) {
+      renderSlot.mockClear()
+      act(() => { browser.store.actions.setGroupBy(mode) })
+      expect(renderSlot).not.toHaveBeenCalledWith(identitySeat, expect.anything())
+      expect(screen.queryByText('Ready')).toBeNull()
+      expect(renderSlot).toHaveBeenCalledWith(trailingSeat, { sessionId: sid('member') })
+      expect(renderSlot).toHaveBeenCalledWith(trailingSeat, { sessionId: sid('stray') })
+    }
+
+    act(() => { browser.store.actions.setGroupBy('workspace') })
+    renderSlot.mockClear()
+    fireEvent.change(screen.getByPlaceholderText('搜索会话名称'), { target: { value: 'member' } })
+    expect(renderSlot).not.toHaveBeenCalledWith(identitySeat, expect.anything())
+    expect(renderSlot).not.toHaveBeenCalledWith(trailingSeat, expect.anything())
+  })
+
+  it('shows the native title and group controls without an identity contribution', () => {
+    mount({ useWorkspaces: hook(workspaceState([workspace('alpha', [], 'Native title')])) })
+    const group = screen.getByText('Native title').closest('[role="treeitem"]')!
+    expect(group.getAttribute('aria-expanded')).toBe('false')
+    fireEvent.click(screen.getByText('Native title'))
+    expect(group.getAttribute('aria-expanded')).toBe('true')
+    expect(screen.queryByText('Ready')).toBeNull()
+  })
+
   it.each(['workspace', 'flat', 'ungrouped'] as const)('passes the standard menu factory through the %s list', (mode) => {
     const preferences = createWorkspaceViewStore().create()
     preferences.actions.setGroupBy(mode === 'flat' ? 'flat' : 'workspace')

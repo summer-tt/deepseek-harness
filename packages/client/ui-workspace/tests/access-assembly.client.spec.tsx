@@ -15,7 +15,7 @@ import type { WorkspaceId } from '@deepseek-ai/dsh-api-workspace-controller/clie
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
-import type { PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots'
+import type { PropsRenderSlots, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import { allowAllAccessPlugin, SlotTestRuntime, usePinnedBrowserLanguages } from '@deepseek-ai/dsh-client-test-runtime'
 import { apply as applyMenus, inject as injectMenus } from '@deepseek-ai/dsh-client-ui-context-menu/client'
 import { apply, inject } from '@deepseek-ai/dsh-client-ui-workspace/client'
@@ -80,6 +80,33 @@ async function bench(access: ClientAccessState, options: { ungroupedSession?: Se
   await runtime.mount({ inject: [...inject], apply })
   return runtime
 }
+
+describe('Workspace header identity through the renderer', () => {
+  it('applies a contributed identity and restores the native title when the plugin unloads', async () => {
+    const runtime = await bench(new ClientAccessState({ type: 'baseline', owner: true }))
+    const seat = 'sidebar.workspace.row.identity'
+    function Identity({ title }: PropsRuntime<typeof seat>) {
+      return <span data-workspace-row-custom-identity>Custom {title}</span>
+    }
+    try {
+      runtime.renderRoot()
+      const row = await screen.findByRole('treeitem')
+      expect(row.textContent).toContain('Project')
+      const contributor = await runtime.mount({
+        inject: ['slots'],
+        apply(ctx) {
+          ctx.slots.inject(seat, () => ctx.slots.register({ name: seat }, Identity))
+        },
+      })
+      expect(await screen.findByText('Custom Project')).toBeTruthy()
+      await act(async () => { await contributor.dispose() })
+      expect(screen.queryByText('Custom Project')).toBeNull()
+      expect(row.textContent).toContain('Project')
+    } finally {
+      await runtime.dispose()
+    }
+  })
+})
 
 describe('Workspace header actions under the page access snapshot', () => {
   it('offers New Session, the Workspace menu, and the drag handle only where the snapshot grants them', async () => {

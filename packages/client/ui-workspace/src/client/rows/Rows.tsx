@@ -222,6 +222,7 @@ type ProjectRowItemProps = {
   group: GroupNode
   newShortcut?: ShortcutCatalogEntry | undefined
   containsCurrentDescendant?: boolean
+  renderIdentity?: PropsRenderSlots<'sidebar.workspace.row.identity'>['renderSlot'] | undefined
   onToggle: () => void
   onCreate: (workspaceId: WorkspaceId) => void
   /** Present only for real Workspace rows in the grouped view. */
@@ -247,6 +248,7 @@ interface ProjectRowActions {
  * their access checks; the ungrouped bucket has no Workspace menu.
  * @param props.group - derived group node.
  * @param props.containsCurrentDescendant - highlight an ancestor even when its subtree is collapsed.
+ * @param props.renderIdentity - title replacement renderer for the By Workspace view.
  * @param props.onToggle - expand/collapse the group.
  * @param props.onCreate - start a frontend Session inside the given Workspace.
  * @param props.drag - optional workspace-row drag wiring.
@@ -279,7 +281,7 @@ function WorkspaceProjectRow({ workspaceId, ...props }: ProjectRowItemProps & { 
 
 function ProjectRow({
   group, containsCurrentDescendant = false, onToggle, drag: offeredDrag, home, newShortcut, t, actions,
-  renderFactorySlot, useContextMenuTarget, useContextMenu,
+  renderIdentity, renderFactorySlot, useContextMenuTarget, useContextMenu,
 }: Omit<ProjectRowItemProps, 'onCreate'> & { actions: ProjectRowActions }) {
   const { getTriggerProps } = useContextMenu()
   const drag = actions.reorder ? offeredDrag : undefined
@@ -292,14 +294,32 @@ function ProjectRow({
   const dragPreview = useRowDragPreview(css.dragPreview as string, DRAG_PREVIEW_PROPERTIES)
   const workspaceMenuTarget = row.workspaceId !== undefined && row.cwd !== undefined
     ? { workspaceId: row.workspaceId, path: row.cwd } : undefined
+  const identity = row.workspaceId === undefined || renderIdentity === undefined ? undefined : renderIdentity('sidebar.workspace.row.identity', {
+    workspaceId: row.workspaceId,
+    title: label,
+    ...(row.originalTitle === undefined ? {} : { originalTitle: row.originalTitle }),
+    ...(row.statusLabel === undefined ? {} : { statusLabel: row.statusLabel }),
+    expanded: row.expanded,
+    active,
+  })
+  const hasIdentitySeat = renderIdentity !== undefined
   const ownRow = (
     <div
       className={clsx(css.projectRow, menuOpen && css.menuOpen)}
       data-row-key={`workspace:${group.key}`}
       role="treeitem"
       aria-expanded={row.expanded}
+      data-workspace-row-identity={hasIdentitySeat || undefined}
       onClick={onToggle}
-      {...getTriggerProps(workspaceMenuTarget === undefined ? undefined : { kind: 'workspace', value: { ...workspaceMenuTarget, displayTitle: label } })}
+      {...getTriggerProps(workspaceMenuTarget === undefined ? undefined : { kind: 'workspace', value: { ...workspaceMenuTarget, displayTitle: label } }, hasIdentitySeat ? {
+        tabIndex: 0,
+        onKeyDown: (event) => {
+          if (event.target !== event.currentTarget || (event.key !== 'Enter' && event.key !== ' ')) return
+          if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
+          event.preventDefault()
+          onToggle()
+        },
+      } : undefined)}
       draggable={drag !== undefined}
       onDragStart={drag === undefined
         ? undefined
@@ -317,9 +337,10 @@ function ProjectRow({
       <span className={clsx(css.slot, css.chevron)}>
         <IconTriangleRightFillRegular className={clsx(css.arrow, row.expanded && css.arrowOpen)} />
       </span>
-      <span className={css.projectText}>
-        <span className={css.title}>{label}</span>
-      </span>
+      <div className={css.projectText} data-workspace-row-identity-content={hasIdentitySeat || undefined}>
+        <span className={clsx(css.title, css.nativeProjectTitle)}>{label}</span>
+        {identity}
+      </div>
       <span className={css.rowActions}>
         {workspaceMenuTarget !== undefined && (
           renderFactorySlot('contextMenu.button', {
@@ -576,6 +597,7 @@ export function SearchResultItem({
  * The row accepts Tab focus and opens with unmodified Enter or Space; descendant controls
  * handle their own activation without opening the row.
  * @param props.node - derived session node.
+ * @param props.workspaceGroupId - backing Workspace id in the By Workspace view.
  * @param props.currentId - selected session id (row highlight).
  * @param props.now - epoch ms for relative-time formatting.
  * @param props.onOpen - open a session by id.
@@ -594,13 +616,14 @@ export function SearchResultItem({
  * @returns the session row.
  */
 export function SessionNodeItem({
-  node, currentId, now, onOpen, onRenameRequest, renderSlot, renderFactorySlot, useContextMenuTarget,
+  node, workspaceGroupId, currentId, now, onOpen, onRenameRequest, renderSlot, renderFactorySlot, useContextMenuTarget,
   useContextMenu, onReveal, drag, home, useSessionAccess, t,
 }: {
   useContextMenu: WorkspaceBrowserProps['useContextMenu']
   renderFactorySlot: WorkspaceBrowserProps['renderFactorySlot']
   useContextMenuTarget: WorkspaceBrowserProps['useContextMenuTarget']
   node: SessionNode
+  workspaceGroupId?: WorkspaceId | undefined
   currentId: string | undefined
   now: number
   onOpen: (id: SessionNode['id']) => void
@@ -740,7 +763,10 @@ export function SessionNodeItem({
           >
             {primaryStatus.trailingLabel ?? timeLabel(row.updatedAt, now, t)}
           </span>
-          {renderSlot('sidebar.session.row.trailing', { sessionId: node.id })}
+          {renderSlot('sidebar.session.row.trailing', {
+            sessionId: node.id,
+            ...(workspaceGroupId === undefined ? {} : { workspaceGroupId }),
+          })}
           {row.pinned && !row.archived && <PinnedIndicator t={t} />}
         </span>
       )}

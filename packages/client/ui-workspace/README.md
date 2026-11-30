@@ -105,7 +105,9 @@ The package injects the Client `remoteAccess` service and provides the root stan
 
 The package is one composition: both target slots are declared by other plugins, so `apply` uses `slots.inject()` to register for each declaration lifetime and re-register after a declaring slot is restored.
 
-The browser entry declares three root-scoped `list` child seats on each Session row: `sidebar.session.row.leading`, `sidebar.session.row.trailing`, and `sidebar.session.row.hover`. All receive only `sessionId`, which occupants use to address their own data without creating a Session binding. A Session-scoped seat would activate and retain every listed Session.
+The browser entry declares three root-scoped `list` slots on each Session row: `sidebar.session.row.leading`, `sidebar.session.row.trailing`, and `sidebar.session.row.hover`. Occupants use `sessionId` to read their own data without binding the Session. The trailing slot also receives `workspaceGroupId` for Sessions rendered under a registered Workspace when `groupBy` is `workspace`.
+
+The root-scoped `single` slot `sidebar.workspace.row.identity` runs for registered Workspace headers when `groupBy` is `workspace`. Render a root with `data-workspace-row-custom-identity` to replace the native title and keep the folder visible during hover and keyboard focus. A contribution can return `null` for individual rows to keep their native presentation. `[data-workspace-row-identity]` identifies the focusable header and `[data-workspace-row-identity-content]` identifies the positioned title area. Enter and Space toggle the focused header.
 
 The leading seat occupies the status cell only while the row's primary status is idle and leaves archived rows blank. The trailing seat accepts non-interactive icons in ascending `order`, after the time label and before the pin marker. Blank rows omit the trailing seat; an empty seat adds no spacing. The hover seat mounts only while the row's hover card is open.
 

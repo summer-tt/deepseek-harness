@@ -33,9 +33,8 @@
  *
  * The browser entry additionally declares `list` seats per Session row
  * (`sidebar.session.row.leading`, `sidebar.session.row.trailing`, and
- * `sidebar.session.row.hover`) for ambient row decorations. They receive only
- * the row's Session identity; a Session binding would activate and retain
- * every listed Session.
+ * `sidebar.session.row.hover`) for ambient row decorations. These root-scoped
+ * seats identify the Session without activating or retaining it.
  */
 import type { ContextMenuTarget } from '@deepseek-ai/dsh-client-ui-context-menu/client'
 import type {
@@ -133,6 +132,24 @@ export interface SessionRowScheduleOwnerProps {
 export interface SessionRowTrailingOwnerProps {
   /** Session this row shows. */
   readonly sessionId: SessionId
+  /** Backing Workspace only for a real group in the By Workspace view. */
+  readonly workspaceGroupId?: WorkspaceId
+}
+
+/** Owner share of a real Workspace row's title area in the By Workspace view. */
+export interface WorkspaceRowIdentityOwnerProps {
+  /** Workspace this row shows. */
+  readonly workspaceId: WorkspaceId
+  /** Localized display title. */
+  readonly title: string
+  /** Localized original title, when the Workspace projection supplies one. */
+  readonly originalTitle?: string
+  /** Display-ready status text, when the Workspace projection supplies it. */
+  readonly statusLabel?: string
+  /** Whether the row's Session group is expanded. */
+  readonly expanded: boolean
+  /** Whether the folder icon has the active treatment. */
+  readonly active: boolean
 }
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
@@ -149,6 +166,25 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
      * "Add workspace…" entry.
      */
     'workspace.picker.directoryFlow': { kind: 'single'; scope: 'root'; owner: DirectoryFlowOwnerProps }
+    /**
+     * Title area of a real Workspace header in the By Workspace view. Mark the
+     * replacement's DOM root with `data-workspace-row-custom-identity` to replace
+     * the native title and keep the folder visible during hover and keyboard focus.
+     * Return null to keep the native presentation for that row.
+     * @example
+     * return {
+     *   inject: ['slots'],
+     *   apply(ctx) {
+     *     ctx.slots.inject('sidebar.workspace.row.identity', () => ctx.slots.register(
+     *       { name: 'sidebar.workspace.row.identity' },
+     *       ({ title, statusLabel }) => statusLabel === undefined ? null : React.createElement(
+     *         'span', { 'data-workspace-row-custom-identity': '' }, `${title} · ${statusLabel}`,
+     *       ),
+     *     ))
+     *   },
+     * }
+     */
+    'sidebar.workspace.row.identity': { kind: 'single'; scope: 'root'; owner: WorkspaceRowIdentityOwnerProps }
     /**
      * Leading decoration of one Session row, in the 16px cell before the title
      * that the row's own state dot otherwise occupies. A higher-priority state
@@ -527,6 +563,7 @@ export type WorkspaceBrowserProps =
   & PropsRenderFactories
   & PropsRenderSlots<
     | 'sidebar.workspaces.directoryFlow'
+    | 'sidebar.workspace.row.identity'
     | 'sidebar.workspaces.session.row.action'
     | 'sidebar.session.row.trailing'
     | 'sidebar.session.row.leading'

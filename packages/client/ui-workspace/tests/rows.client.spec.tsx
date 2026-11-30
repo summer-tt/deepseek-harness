@@ -102,6 +102,19 @@ function installClipboard(writeText: (text: string) => Promise<void>): () => voi
   }
 }
 
+it('keeps the Workspace identity row keyboard-operable without a context-menu target', () => {
+  const onToggle = vi.fn()
+  render(<ProjectRowItem group={{
+    key: 'one', workspaceId: wid('one'), cwd: undefined, createdAt: undefined,
+    label: 'Workspace', sessionCount: 0, expanded: false, containsCurrent: false, sessions: [],
+  }} renderIdentity={() => null} onToggle={onToggle} onCreate={vi.fn()} t={t} />)
+  const row = screen.getByRole('treeitem')
+  row.focus()
+  expect(document.activeElement).toBe(row)
+  fireEvent.keyDown(row, { key: 'Enter' })
+  expect(onToggle).toHaveBeenCalledOnce()
+})
+
 describe('Workspace and Session hover handoff', () => {
   it.each(['workspace', 'session'] as const)('shares the first %s dwell across mixed rows and resets on list exit', (first) => {
     vi.useFakeTimers()

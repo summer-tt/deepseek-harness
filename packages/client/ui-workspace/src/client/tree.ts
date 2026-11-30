@@ -76,6 +76,8 @@ export interface GroupNode {
   /** Workspace creation time (epoch ms); absent only for the ungrouped bucket. */
   createdAt: number | undefined
   label: string
+  originalTitle?: string
+  statusLabel?: string
   /** Total visible sessions in the group. */
   sessionCount: number
   expanded: boolean
@@ -115,13 +117,8 @@ export interface TreeView {
   ungroupedOrder?: readonly string[]
 }
 
-interface Group {
-  key: string
-  workspaceId: WorkspaceId | undefined
-  cwd: string | undefined
-  createdAt: number | undefined
-  label: string
-  sessions: SessionSummary[]
+type Group = Pick<GroupNode, 'key' | 'workspaceId' | 'cwd' | 'createdAt' | 'label' | 'originalTitle' | 'statusLabel'> & {
+  sessions: readonly SessionSummary[]
 }
 
 /**
@@ -287,18 +284,6 @@ function sessionTitle(session: SessionSummary): string {
   return session.blank ? '' : (session.title?.trim() ?? '')
 }
 
-/** Build one group without projecting session lineage into presentation. */
-function buildGroup(
-  key: string,
-  workspaceId: WorkspaceId | undefined,
-  cwd: string | undefined,
-  createdAt: number | undefined,
-  label: string,
-  members: readonly SessionSummary[],
-): Group {
-  return { key, workspaceId, cwd, createdAt, label, sessions: [...members] }
-}
-
 /** Apply a stored Ungrouped order and append newly loose Sessions by recency. */
 function orderedUngrouped(
   members: readonly SessionSummary[],
@@ -344,24 +329,30 @@ function groupByWorkspace(
     // The archived-only view lists archives, not the Workspace inventory, so
     // a Workspace without archived Sessions contributes no group.
     if (archivedFilter === 'only' && members.length === 0) continue
-    groups.push(buildGroup(
-      workspace.workspaceId, workspace.workspaceId, workspace.path,
-      Date.parse(workspace.createdAt), workspace.title, members,
-    ))
+    groups.push({
+      key: workspace.workspaceId,
+      workspaceId: workspace.workspaceId,
+      cwd: workspace.path,
+      createdAt: Date.parse(workspace.createdAt),
+      label: workspace.title,
+      ...(workspace.originalTitle === undefined ? {} : { originalTitle: workspace.originalTitle }),
+      ...(workspace.statusLabel === undefined ? {} : { statusLabel: workspace.statusLabel }),
+      sessions: members,
+    })
   }
   const stray = list.ids
     .map(id => list.byId[id])
     .filter((s): s is SessionSummary =>
       s !== undefined && !accounted.has(s.id) && sessionVisible(s, current, archived, archivedFilter))
   if (stray.length > 0) {
-    groups.push(buildGroup(
-      UNGROUPED_KEY,
-      undefined,
-      undefined,
-      undefined,
-      '',
-      orderedUngrouped(stray, ungroupedOrder, list.byId),
-    ))
+    groups.push({
+      key: UNGROUPED_KEY,
+      workspaceId: undefined,
+      cwd: undefined,
+      createdAt: undefined,
+      label: '',
+      sessions: orderedUngrouped(stray, ungroupedOrder, list.byId),
+    })
   }
   return groups
 }
@@ -443,11 +434,7 @@ export function deriveGroups(
   for (const g of groupByWorkspace(list, workspaces, archived, rowState.archivedFilter, view.ungroupedOrder)) {
     const expanded = expandedGroups.has(g.key)
     groups.push({
-      key: g.key,
-      workspaceId: g.workspaceId,
-      cwd: g.cwd,
-      createdAt: g.createdAt,
-      label: g.label,
+      ...g,
       sessionCount: g.sessions.length,
       expanded,
       containsCurrent: g.key === currentGroup,

@@ -105,7 +105,9 @@ Workspace 和 Session 的启动基线均就绪后，空安装环境调用 `works
 
 本包是一条组合：两个目标 slot 都由其他插件声明，因此 `apply` 使用 `slots.inject()` 在各自的声明生命周期内完成注册，并在目标 slot 的声明恢复后重新注册。
 
-浏览器入口为每个 Session 行声明三个 root 作用域的 `list` 子 slot：`sidebar.session.row.leading`、`sidebar.session.row.trailing` 和 `sidebar.session.row.hover`。三者只接收 `sessionId`，占用方据此读取自己的数据，不建立 Session 绑定。Session 作用域的 slot 会激活并保留列表中每个 Session。
+浏览器入口为每个 Session 行声明三个 root 作用域的 `list` slot，分别是 `sidebar.session.row.leading`、`sidebar.session.row.trailing` 和 `sidebar.session.row.hover`。占用方用 `sessionId` 读取自己的数据，无须绑定 Session。当 `groupBy` 为 `workspace` 时，位于已登记工作区下的 Session 行还向尾部 slot 提供 `workspaceGroupId`。
+
+当 `groupBy` 为 `workspace` 时，已登记工作区的标题行会渲染 root 作用域的 `single` slot `sidebar.workspace.row.identity`。为组件根元素加上 `data-workspace-row-custom-identity`，即可替换原生标题，并在悬停和键盘聚焦时保留文件夹图标。组件可以为个别行返回 `null`，保留这些行的原生显示。`[data-workspace-row-identity]` 标识可聚焦的标题行，`[data-workspace-row-identity-content]` 标识设置了相对定位的标题区。行获得焦点时，可用 Enter 或空格展开和折叠。
 
 前置 slot 仅在该行主状态为 idle 时占用状态单元，归档行留空。尾部 slot 按 `order` 升序放置非交互图标，位置在时间标签之后、置顶标记之前。空白行不渲染尾部 slot；空 slot 不增加间距。悬浮 slot 仅在该行的悬浮卡片打开时挂载。
 

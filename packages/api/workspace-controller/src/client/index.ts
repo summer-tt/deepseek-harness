@@ -6,7 +6,8 @@ import {
   RemoteStreamCarrierError,
   type ClientRemote,
 } from '@deepseek-ai/dsh-api-gateway/client'
-import type { WorkspaceFollowFrame, WorkspaceFollowIncrement } from '../types.ts'
+import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
+import type { WorkspaceBaseline, WorkspaceFollowFrame, WorkspaceFollowIncrement } from '../types.ts'
 import type { WorkspaceFollowSink } from './model.ts'
 import { ClientWorkspaceModel } from './model.ts'
 import { WorkspaceController } from './service.ts'
@@ -90,18 +91,31 @@ export function createWorkspaceStateStream(
   return new RemoteSnapshotStream<WorkspaceBaselineFrame, WorkspaceFollowIncrement>(stream, {
     name: 'Workspace state stream',
     isSnapshot: (frame): frame is WorkspaceBaselineFrame => frame.type === 'baseline',
-    replace: (frame) => { options.accept.replaceBaseline(frame.value) },
+    replace: (frame) => { acceptBaseline(options.accept, frame.value) },
     update: (frame) => { acceptIncrement(options.accept, frame) },
     failed: options.failed,
   })
 }
 
+function validatePresentation({ originalTitle, statusLabel }: { originalTitle?: unknown; statusLabel?: unknown }): void {
+  if ((originalTitle !== undefined && typeof originalTitle !== 'string')
+    || (statusLabel !== undefined && typeof statusLabel !== 'string')) {
+    throw new RemoteError('gateway/internal', 'Workspace state stream presentation fields must be strings', {})
+  }
+}
+
+function acceptBaseline(accept: WorkspaceFollowSink, value: WorkspaceBaseline): void {
+  for (const workspace of value.items) validatePresentation(workspace)
+  accept.replaceBaseline(value)
+}
+
 function acceptIncrement(accept: WorkspaceFollowSink, frame: WorkspaceFollowIncrement): void {
   switch (frame.type) {
     case 'replace':
-      accept.replaceBaseline(frame.value)
+      acceptBaseline(accept, frame.value)
       return
     case 'upsert':
+      validatePresentation(frame.workspace)
       accept.upsertView(frame.workspace)
       return
     case 'remove':
