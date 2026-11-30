@@ -191,9 +191,14 @@ export class SessionHistoryCache {
     this.routeGrants.delete(serverId)
   }
 
-  /** List confirmed continuity routes that have lost transport authority. */
-  suspendedServers(): string[] {
-    return [...this.retainedRoutes.keys()].filter(serverId => this.routes.get(serverId)?.suspended === true)
+  /** Whether a verified remote route retains presentation while disconnected. */
+  isRelaySuspended(serverId: string): boolean {
+    return this.retainedRoutes.has(serverId) && this.routes.get(serverId)?.suspended === true
+  }
+
+  get hasSuspendedRelay(): boolean {
+    for (const serverId of this.retainedRoutes.keys()) if (this.isRelaySuspended(serverId)) return true
+    return false
   }
 
   /**
@@ -233,12 +238,6 @@ export class SessionHistoryCache {
    */
   isCurrentRoute(route: Pick<SessionHistoryRoute, 'serverId' | 'routeEpoch'>): boolean {
     return this.routes.get(route.serverId)?.routeEpoch === route.routeEpoch
-  }
-
-  /** Check that a route notice confirms an already retained continuity. */
-  isCurrentContinuity(route: SessionHistoryRoute): boolean {
-    const current = this.retainedRoutes.get(route.serverId)?.route?.continuityEpoch
-    return current !== undefined && current === route.continuityEpoch
   }
 
   /**

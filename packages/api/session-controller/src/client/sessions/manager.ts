@@ -35,8 +35,6 @@ import type { SessionTarget } from '../contract/sessions.ts'
 import type { SessionHistoryCacheBudget } from '../../history-cache-budget.ts'
 
 const OWNER_NOTICE_GRACE_MS = 1_000
-const RELAY_RECONNECT_GRACE_MS = 3_000
-const RELAY_SUSPENSION_MS = 60_000
 
 function sessionSeqCursor(value: number): SessionSeqCursor {
   return value === -1 ? -1 : SessionSeq(value)
@@ -105,9 +103,6 @@ export class SessionManager {
   private retiredCatalogEpoch = 0
   private catalogBlocked = false
   private ownerNoticeTimer: ReturnType<typeof setTimeout> | undefined
-  private relayReconnectTimer: ReturnType<typeof setTimeout> | undefined
-  private readonly relaySuspensions = new Map<string, ReturnType<typeof setTimeout>>()
-  private readonly unconfirmedRelays = new Set<string>()
   private readonly pendingRelayRoutes: SessionHistoryRoute[] = []
   /** In-flight Session disposals remain here after instances leave `sessions`, so manager disposal can await quiescence. */
   private readonly sessionDisposals = new Set<Promise<void>>()
@@ -243,7 +238,6 @@ export class SessionManager {
   async dispose(): Promise<void> {
     this.disposed = true
     clearTimeout(this.ownerNoticeTimer)
-    this.clearRelaySuspensions()
     this.history.invalidate(() => true)
     this.listMutations = null
     this.listInflight = null
@@ -834,8 +828,6 @@ export class SessionManager {
   connectHistory(generation: number | undefined): void {
     if (this.generation === generation) return
     clearTimeout(this.ownerNoticeTimer)
-    clearTimeout(this.relayReconnectTimer)
-    this.unconfirmedRelays.clear()
     this.pendingRelayRoutes.length = 0
     for (const session of this.sessions.values()) session.cancelHistoryFallback()
     this.generation = generation
@@ -844,19 +836,12 @@ export class SessionManager {
       this.catalogBlocked = false
     } else this.fenceCatalogReads()
     this.updateHistoryAuthorization(() => { this.history.connect(generation) })
-    if (generation !== undefined && this.relaySuspensions.size > 0) {
-      for (const serverId of this.relaySuspensions.keys()) this.unconfirmedRelays.add(serverId)
-      this.relayReconnectTimer = setTimeout(() => {
-        for (const serverId of this.unconfirmedRelays) this.expireRelayRoute(serverId)
-      }, RELAY_RECONNECT_GRACE_MS)
-    }
-    if (generation !== undefined && this.history.localPresentation !== undefined) {
-      // An older Host can reconnect without advertising verified history.
+    if (generation !== undefined && this.history.localPresentation !== undefined && !this.history.hasSuspendedRelay) {
+      // An older Host can reconnect without advertising verified history. If a relay is parked,
+      // wait for an explicit owner announcement so this fallback cannot discard remote presentation.
       this.ownerNoticeTimer = setTimeout(() => {
         if (this.generation !== generation || this.catalogBlocked) return
         this.pendingRelayRoutes.length = 0
-        const relays = this.history.suspendedServers()
-        for (const serverId of relays) this.expireRelayRoute(serverId)
         this.history.forgetPresentation()
         this.clearCatalog()
         for (const session of this.sessions.values()) session.resumeWithoutLocalAuthority()
@@ -899,12 +884,9 @@ export class SessionManager {
       if (this.generation !== undefined) this.pendingRelayRoutes.push(route)
       return
     }
-    if (!route.available && this.history.isCurrentRoute(route)) {
-      if (route.suspended === true && this.history.isCurrentContinuity(route)) this.unconfirmedRelays.delete(route.serverId)
-      if (route.suspended !== true && route.continuityEpoch !== undefined) {
-        this.expireRelayRoute(route.serverId)
-        return
-      }
+    if (!route.available && route.suspended !== true && route.continuityEpoch !== undefined && this.history.isCurrentRoute(route)) {
+      this.revokeRelayRoute(route.serverId)
+      return
     }
     this.updateHistoryAuthorization(() => { this.history.updateRoute(route) })
   }
@@ -928,8 +910,6 @@ export class SessionManager {
   endHistoryAuthorization(generation: number | undefined, rejected: boolean): void {
     if (generation !== this.generation && !(rejected && this.generation === undefined && generation === this.lastGeneration)) return
     clearTimeout(this.ownerNoticeTimer)
-    clearTimeout(this.relayReconnectTimer)
-    this.unconfirmedRelays.clear()
     this.pendingRelayRoutes.length = 0
     if (rejected) {
       this.history.end(generation, true)
@@ -952,7 +932,6 @@ export class SessionManager {
   }
 
   private clearCatalog(): void {
-    this.clearRelaySuspensions()
     this.fenceCatalogReads()
     this.summaries = []
     this.engagedSessions.clear()
@@ -966,7 +945,6 @@ export class SessionManager {
     const previousScopes = new Map([...this.projectionStores.keys()].map(id => [id, this.historyProof({ kind: 'session', sessionId: id })]))
     const prior = [...this.sessions.values()].map(session => ({ session, ...this.historyProof(session.historyAddress()) }))
     update()
-    this.updateRelaySuspensions()
     const refresh = new Set<SessionId>()
     for (const [id, previous] of previousScopes) {
       const address = { kind: 'session', sessionId: id } as const
@@ -1001,33 +979,11 @@ export class SessionManager {
 
   private relayHistorySuspended(id: SessionId): boolean {
     const serverId = historyServer({ kind: 'session', sessionId: id })
-    return serverId !== undefined && this.relaySuspensions.has(serverId)
+    return serverId !== undefined && this.history.isRelaySuspended(serverId)
   }
 
-  private updateRelaySuspensions(): void {
-    const suspended = new Set(this.history.suspendedServers())
-    for (const [serverId, timer] of this.relaySuspensions) {
-      if (suspended.has(serverId)) continue
-      clearTimeout(timer)
-      this.relaySuspensions.delete(serverId)
-      this.unconfirmedRelays.delete(serverId)
-    }
-    for (const serverId of suspended) {
-      if (this.relaySuspensions.has(serverId)) continue
-      this.relaySuspensions.set(serverId, setTimeout(() => { this.expireRelayRoute(serverId) }, RELAY_SUSPENSION_MS))
-    }
-  }
-
-  private clearRelaySuspensions(): void {
-    clearTimeout(this.relayReconnectTimer)
-    this.unconfirmedRelays.clear()
-    for (const timer of this.relaySuspensions.values()) clearTimeout(timer)
-    this.relaySuspensions.clear()
-  }
-
-  private expireRelayRoute(serverId: string): void {
+  private revokeRelayRoute(serverId: string): void {
     this.history.endRoute(serverId)
-    this.updateRelaySuspensions()
     this.fenceCatalogReads()
     this.summaries = this.summaries.filter(({ sessionId }) => historyServer({ kind: 'session', sessionId }) !== serverId)
     this.revokeHistory(address => historyServer(address) === serverId, historyUnavailable())
@@ -1041,7 +997,7 @@ export class SessionManager {
     const route = grant?.route
     if (route !== undefined && this.history.isCurrentRoute(route)) {
       if (code === 'revoked' || code === 'unpaired') {
-        this.expireRelayRoute(route.serverId)
+        this.revokeRelayRoute(route.serverId)
         return
       }
       if (code === 'history-route-changed' || code === 'offline' || code === 'server-restart') {

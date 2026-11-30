@@ -982,10 +982,11 @@ it('restores cached relay history across a Web carrier change only for matching 
       ready.resolve(undefined)
       await vi.advanceTimersByTimeAsync(10)
       expect(connection.generation.getSnapshot()?.id).toBe(2)
-      await emit(mock, 'api-session/history-route', { ...route, available: false, suspended: true })
+      await vi.advanceTimersByTimeAsync(120_000)
       expect(requests).toHaveLength(1)
+      expect(session.getSnapshot().historyAvailability).toBe('cached')
       await emit(mock, 'api-session/history-owner', OWNER)
-      await vi.advanceTimersByTimeAsync(3_001)
+      await vi.advanceTimersByTimeAsync(120_000)
       expect(session.getSnapshot().historyAvailability).toBe('cached')
       expect(eventSource.getSnapshot()).toBe(feed)
       await emit(mock, 'api-session/history-route', { ...route, routeEpoch: 'new-web-leg' })
@@ -1008,41 +1009,40 @@ it('restores cached relay history across a Web carrier change only for matching 
   await vi.waitFor(() => { expect(session.getSnapshot().historyAvailability).toBe('confirmed') })
 })
 
-for (const mode of ['expiry', 'terminal notice']) {
-  it(`purges suspended relay history and title on ${mode}`, async ({ mock, start }) => {
-    catalog(mock, PARENT, A)
-    const route = { ...ROUTE, continuityEpoch: 'expired-pairing' }
-    mock.stream(FOLLOW, ([value], stream) => {
-      const opening = page(0, 1)
-      stream.push(followSnapshot({ ...opening, projections: { asOfSeq: 1, values: { title: 'private title' } } }, followRequest(value)))
-    })
-    const { ctx } = await start()
-    await ctx.sessions.refresh()
-    await emit(mock, 'api-session/history-owner', OWNER)
-    await emit(mock, 'api-session/history-route', route)
-    using ref = ctx.sessions.retain(PARENT, { source: 'gateway' })
-    await ref.ready
-    const { session, eventSource } = ref.binding
-    const position = session.readingPosition?.('chat')
-    position?.write({ seq: 0 })
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
-    try {
-      await emit(mock, 'api-session/history-route', { ...route, available: false, suspended: true })
-      expect(session.getSnapshot().historyAvailability).toBe('cached')
-      if (mode === 'expiry') await vi.advanceTimersByTimeAsync(60_000)
-      else await emit(mock, 'api-session/history-route', { ...route, available: false })
-
-      expect(session.getSnapshot().historyAvailability).toBe('unavailable')
-      expect(eventSource.getSnapshot().entries).toEqual([])
-      expect(position?.read()).toBeUndefined()
-      expect(ctx.sessions.list.getSnapshot().byId[PARENT]).toBeUndefined()
-      expect(ctx.sessions.list.getSnapshot().byId[A]).toBeDefined()
-    } finally {
-      vi.useRealTimers()
-    }
+it('retains suspended relay history until an explicit terminal notice', async ({ mock, start }) => {
+  catalog(mock, PARENT, A)
+  const route = { ...ROUTE, continuityEpoch: 'current-pairing' }
+  mock.stream(FOLLOW, ([value], stream) => {
+    const opening = page(0, 1)
+    stream.push(followSnapshot({ ...opening, projections: { asOfSeq: 1, values: { title: 'private title' } } }, followRequest(value)))
   })
-}
+  const { ctx } = await start()
+  await ctx.sessions.refresh()
+  await emit(mock, 'api-session/history-owner', OWNER)
+  await emit(mock, 'api-session/history-route', route)
+  using ref = ctx.sessions.retain(PARENT, { source: 'gateway' })
+  await ref.ready
+  const { session, eventSource } = ref.binding
+  const position = session.readingPosition?.('chat')
+  position?.write({ seq: 0 })
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  try {
+    await emit(mock, 'api-session/history-route', { ...route, available: false, suspended: true })
+    expect(session.getSnapshot().historyAvailability).toBe('cached')
+    await vi.advanceTimersByTimeAsync(24 * 60 * 60 * 1_000)
+    expect(session.getSnapshot().historyAvailability).toBe('cached')
+    expect(position?.read()).toEqual({ seq: 0 })
+    await emit(mock, 'api-session/history-route', { ...route, available: false })
 
+    expect(session.getSnapshot().historyAvailability).toBe('unavailable')
+    expect(eventSource.getSnapshot().entries).toEqual([])
+    expect(position?.read()).toBeUndefined()
+    expect(ctx.sessions.list.getSnapshot().byId[PARENT]).toBeUndefined()
+    expect(ctx.sessions.list.getSnapshot().byId[A]).toBeDefined()
+  } finally {
+    vi.useRealTimers()
+  }
+})
 it('uses ordinary follow after an authenticated reconnect gives no verified route', async ({ mock, start }) => {
   catalog(mock, PARENT)
   const requests: SessionFollowRequest[] = []
