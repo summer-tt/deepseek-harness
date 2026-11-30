@@ -630,6 +630,25 @@ describe('deriveFlat', () => {
 })
 
 describe('deriveSearchResults archive filtering', () => {
+  it('uses the same remote archive visibility for the sidebar and title searches', () => {
+    const remote = summary('zr~b9e78f8e~new-session', 2)
+    remote.title = remote.displayTitle = 'DSH 桌面版支持会话内搜索吗'
+    const other = summary('zr~b9e78f8e~other-session', 1)
+    other.title = other.displayTitle = '桌面安装'
+    const catalog = list(remote, other)
+    const space = workspace('dsh', [remote.id, other.id])
+    for (const archivedFilter of ['default', 'show'] as const) {
+      const state = rowState({ archived: [remote.id], archivedFilter })
+      const expected = archivedFilter === 'show' ? [remote.id, other.id] : [other.id]
+      expect(deriveFlat(catalog, space.sessionIds, state, noAttention).map(row => row.id)).toEqual(expected)
+      for (const query of ['桌面', remote.title]) {
+        const result = deriveSearchResults(catalog, [space], query, state.archivedSessionIds,
+          archivedFilter, noAttention, { items: [], hasMore: false }, 10)
+        expect(result.items.some(item => item.id === remote.id)).toBe(archivedFilter === 'show')
+        expect(result.items.some(item => item.id === other.id)).toBe(query === '桌面')
+      }
+    }
+  })
   it('archived sessions never match — not by title and not via a backend content hit', () => {
     const hit = summary('hit', 2)
     hit.title = hit.displayTitle = 'Needle row'
