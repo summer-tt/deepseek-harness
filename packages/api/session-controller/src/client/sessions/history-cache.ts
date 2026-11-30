@@ -362,6 +362,7 @@ function selectHistory(window: DurableHistoryWindow, budget: number, truncated: 
   const { entries } = window
   const firstAllowed = Math.max(0, entries.length - MAX_HISTORY_CACHE_RECORDS)
   let start = entries.length
+  let firstRetained = entries.length
   let suffixWeight = weight
   for (let index = entries.length - 1; index >= firstAllowed; index -= 1) {
     const entry = entries[index]
@@ -369,6 +370,7 @@ function selectHistory(window: DurableHistoryWindow, budget: number, truncated: 
     const measured = retainedWeightWithin(entry, budget - weight - ARRAY_ELEMENT_OVERHEAD, 2)
     if (measured === undefined) break
     weight += ARRAY_ELEMENT_OVERHEAD + measured
+    firstRetained = index
     if (index === 0 && !truncated) return { window, weight }
     if (entry.event.type === 'turn/start') {
       start = index
@@ -376,7 +378,11 @@ function selectHistory(window: DurableHistoryWindow, budget: number, truncated: 
     }
   }
   if (entries.length === 0 && !truncated) return { window, weight }
-  if (start === entries.length) return undefined
+  if (firstRetained === entries.length) return undefined
+  // Prefer a complete Turn. A long latest Turn can still provide a usable contiguous tail.
+  if (start === entries.length) {
+    return { window: { header: window.header, entries: entries.slice(firstRetained), hasMore: true }, weight }
+  }
   return { window: { header: window.header, entries: entries.slice(start), hasMore: true }, weight: suffixWeight }
 }
 

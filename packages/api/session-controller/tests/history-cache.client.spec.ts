@@ -40,7 +40,7 @@ function catalog(mock: RemoteMock, ...ids: ReturnType<typeof SessionId>[]): void
 function followRequest(value: unknown): SessionFollowRequest { return value as SessionFollowRequest }
 
 for (const { name, count, turns, labelLength, baselineOffset } of [
-  { name: 'latest Turn exceeds the old limit', count: 645, turns: [0, 50], labelLength: () => 2_900, baselineOffset: undefined },
+  { name: 'latest Turn exceeds the old limit', count: 645, turns: [0, 50], labelLength: () => 2_900, baselineOffset: 346 },
   { name: 'whole opening fits the old limit', count: 283, turns: [0, 275], labelLength: () => 2_000, baselineOffset: 0 },
   { name: 'only a Turn-aligned suffix fits the old limit', count: 403, turns: [0, 205, 304], labelLength: (i: number) => i < 205 ? 5_200 : 4_300, baselineOffset: 205 },
 ]) {
@@ -126,6 +126,65 @@ for (const { name, count, turns, labelLength, baselineOffset } of [
     })
   })
 }
+
+it('displays a verified remote tail across a same-route switch before the replacement follow answers', async ({ mock, start }) => {
+  const count = 1_601
+  const opening = historyValue(Array.from({ length: count }, (_, i) => i === 0
+    ? ev.turnStart(SessionSeq(i), 1)
+    : i === count - 1 ? ev.turnEnd(SessionSeq(i), 1) : ev.user(SessionSeq(i), `message ${i}`)), false)
+  const followReady = Promise.withResolvers<undefined>()
+  const requests: SessionFollowRequest[] = []
+  catalog(mock, PARENT, A)
+  mock.stream(FOLLOW, ([value], stream) => {
+    const request = followRequest(value)
+    if (request.address.kind === 'session' && request.address.sessionId === A) {
+      stream.push(followSnapshot(page(0, 1), request))
+      return
+    }
+    requests.push(request)
+    if (requests.length === 1) stream.push(followSnapshot(opening, request))
+    else void followReady.promise.then(() => {
+      stream.push(followSnapshot({ ...opening, records: opening.records.slice(-1_500), hasMore: true }, request))
+    })
+  })
+  const { ctx } = await start()
+  await ctx.sessions.refresh()
+  await emit(mock, 'api-session/history-owner', OWNER)
+  await emit(mock, 'api-session/history-route', ROUTE)
+  using first = ctx.sessions.retain(PARENT, { source: 'gateway' })
+  await first.ready
+  first.binding.session.readingPosition?.('chat')?.write({ seq: 1_580 })
+  first.release()
+  using other = ctx.sessions.retain(A, { source: 'gateway' })
+  await other.ready
+  using reopened = ctx.sessions.retain(PARENT, { source: 'gateway' })
+  const { session, eventSource } = reopened.binding
+  try {
+    expect(session.getSnapshot().historyAvailability).toBe('cached')
+    const shown = eventSource.getSnapshot()
+    expect(shown.entries).toHaveLength(1_500)
+    expect(shown.entries[0]?.event.seq).toBe(101)
+    expect(shown.hasMore).toBe(true)
+    expect(session.readingPosition?.('chat')?.read()).toEqual({ seq: 1_580 })
+    await session.loadOlder()
+    expect(mock.remote.session.page).not.toHaveBeenCalled()
+    await vi.waitFor(() => { expect(requests[1]?.historyWindowStart).toBe(101) })
+    followReady.resolve(undefined)
+    await reopened.ready
+    expect(session.getSnapshot().historyAvailability).toBe('confirmed')
+    expect(eventSource.getSnapshot()).toBe(shown)
+    mock.remote.session.page.mockResolvedValueOnce(ok({
+      records: opening.records.slice(0, 101), cursor: opening.cursor, hasMore: false,
+    }))
+    await session.loadOlder()
+    expect(mock.remote.session.page).toHaveBeenLastCalledWith(expect.objectContaining({
+      beforeSeq: 101, throughSeq: opening.cursor, verifiedHistoryWindow: true, historyRouteEpoch: ROUTE.routeEpoch,
+    }))
+    expect(eventSource.getSnapshot().entries).toHaveLength(count)
+  } finally {
+    followReady.resolve(undefined)
+  }
+})
 
 it('reuses the complete window after A → B → A with zero notifications and excludes any unconsumed page', async ({ mock, start }) => {
   catalog(mock, A, B)

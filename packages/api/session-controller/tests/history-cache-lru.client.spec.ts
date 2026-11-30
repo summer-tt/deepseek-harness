@@ -97,7 +97,7 @@ it('keeps a whole admitted window by identity, including partial Turns and empty
   cache.retain(target, grant, partial)
   expect(cache.read(target, grant)).toBe(partial)
   cache.retain(target, grant, partial, true)
-  expect(cache.read(target, grant)).toBeUndefined()
+  expect(cache.read(target, grant)).toEqual({ ...partial, hasMore: true })
   const empty = windowOf(target.sessionId, '', 0)
   cache.retain(target, grant, empty)
   expect(cache.read(target, grant)).toBe(empty)
@@ -142,7 +142,7 @@ it('measures only the last 1,500 direct records and retains a suffix from a Turn
   expect(retained?.entries.at(-1)).toBe(window.entries.at(-1))
 })
 
-it('retains only positions when the final record or the complete tail Turn exceeds the budget', () => {
+it('retains a partial tail Turn when it fits and only positions when its final record exceeds the budget', () => {
   const { cache, grant } = authorized()
   const target = address(0)
   cache.writePosition(target, 'chat', { seq: 1 })
@@ -152,7 +152,7 @@ it('retains only positions when the final record or the complete tail Turn excee
       type: 'event', event: { ...event, type: i === 0 ? 'turn/start' : 'turn/end', data: { text: 'a'.repeat(i === 0 ? head : tail) } },
     })))
     cache.retain(target, grant, { ...source, entries })
-    expect(cache.read(target, grant)).toBeUndefined()
+    expect(cache.read(target, grant)).toEqual(head === 0 ? undefined : { ...source, entries: entries.slice(1), hasMore: true })
     expect(cache.readPosition(target, 'chat')).toEqual({ seq: 1 })
   }
 })
