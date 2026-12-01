@@ -600,11 +600,14 @@ export class SessionProjectionRegistry extends Service {
    * latest state; a Session that has no cell of it gets no row. {@link restore}
    * folds only live units, so its refreshed rows omit released units.
    * @param session - the session whose unit states are checkpointed.
-   * @returns one row per registered key, plus one per released key with a cell for this Session.
+   * @param keys - optional projection keys to checkpoint, including host-only keys.
+   * @returns one row per selected registered key, plus selected released keys with cells.
    */
-  checkpoint(session: Session): ProjectionCheckpoint {
+  checkpoint(session: Session, keys?: readonly string[]): ProjectionCheckpoint {
     const rows: ProjectionCheckpoint = {}
+    const selected = keys === undefined ? undefined : new Set(keys)
     for (const registration of this.registrations.values()) {
+      if (selected !== undefined && !selected.has(registration.def.key)) continue
       const cell = registration.refs === 0
         ? registration.cells.get(session)
         : this.cellFor(registration, session)

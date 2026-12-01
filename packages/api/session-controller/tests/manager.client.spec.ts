@@ -694,6 +694,26 @@ describe('list lifecycle', () => {
     expect(items.find(item => item.sessionId === S2)?.title).toBe('Pushed')
   })
 
+  it('refreshes an unopened title by ID without changing a same-named row or list activity', async ({ mock, remote }) => {
+    const manager = makeManager(mock, remote)
+    const initial = { kind: 'cached' as const, asOfSeq: 10, values: { title: 'Same name' } }
+    remote.session.list.mockResolvedValue(ok({ items: [
+      { ...summary(S1, { running: true, updatedAt: 200 }), projections: initial,
+        titleSnapshot: { title: 'Verified before open', asOfSeq: 11 } },
+      { ...summary(S2, { updatedAt: 100 }), projections: initial },
+    ] as never[] }))
+    await manager.refreshList()
+    expect(manager.getListSnapshot().items.find(row => row.sessionId === S1)?.title).toBe('Verified before open')
+    manager.handleTitleRefresh(S1, { kind: 'sequenced', asOfSeq: 12, values: { title: 'BDF' } })
+    manager.handleTitleRefresh(S1, initial)
+    manager.handleTitleRefresh(S1, { kind: 'sequenced', asOfSeq: 11, values: { title: 'Delayed' } })
+    await Promise.resolve()
+    const items = manager.getListSnapshot().items
+    expect(items.find(row => row.sessionId === S1)).toMatchObject({ title: 'BDF', running: true, updatedAt: 200 })
+    expect(items.find(row => row.sessionId === S2)).toMatchObject({ title: 'Same name', updatedAt: 100 })
+    expect(manager.getListSnapshot().projectionsBySession[S1]?.state).toBe('idle')
+  })
+
   it('discards the previous generation title before accepting its lower-seq replay', async ({ mock, remote }) => {
     remote.session.list.mockResolvedValue(ok({ items: [summary(S1)] as never[] }))
     const manager = makeManager(mock, remote)

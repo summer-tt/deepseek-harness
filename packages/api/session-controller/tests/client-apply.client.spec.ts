@@ -59,8 +59,9 @@ describe('Session Controller Client apply', () => {
     await emit(mock, 'api-session/status', sid('session-1'), true)
     await emit(mock, 'api-session/activity', sid('session-1'), 9)
     await emit(mock, 'api-session/error', sid('session-1'), 'agent failed')
+    await emit(mock, 'api-session/title-refreshed', sid('session-1'), { kind: 'sequenced', asOfSeq: 12, values: { title: 'BDF' } })
     await vi.waitFor(() => {
-      expect(sessions.list.getSnapshot().byId[sid('session-1')]).toMatchObject({ running: true, updatedAt: 9 })
+      expect(sessions.list.getSnapshot().byId[sid('session-1')]).toMatchObject({ running: true, updatedAt: 9, title: 'BDF' })
     })
     expect(error).toHaveBeenCalledWith(sid('session-1'), 'agent failed')
 

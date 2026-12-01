@@ -118,7 +118,7 @@ const titleUnit = {
   key: 'title',
   stateSchema: z.string().nullable(),
   init: () => null,
-  apply: state => state,
+  apply: (state, event) => event.type === 'session/title' ? event.data.title : state,
   wire: { viewSchema: z.string().nullable(), view: state => state },
   stateVersion: 1,
 } satisfies ProjectionDefinition<'title', string | null>
@@ -247,6 +247,58 @@ describe('SessionProjectionCache write policy', () => {
     await written
     expect((await storedRows(root, session.id))?.['cache-test/marks'])
       .toEqual({ ver: 1, seq: end.seq, val: { marks: ['a'] } })
+  })
+
+  it('routes a title to the log before the cache flush and isolates it from an invalid unit', async () => {
+    const { ctx, root } = await harness()
+    await ctx.sessionProjections.register(titleUnit)
+    const id = SessionId('title-durability')
+    const created = whenWritten(ctx, id)
+    const session = ctx.sessions.create(id)
+    await created
+    await ctx.sessionProjections.register({
+      key: 'cache-test/unserializable', stateVersion: 1, stateSchema: z.map(z.string(), z.string()),
+      init: () => new Map<string, string>(), apply: state => state,
+    })
+    const buffered: SessionEvent[] = []
+    const durable: SessionEvent[] = []
+    // Register the storage observers after the cache to cover reverse listener order.
+    ctx.on('session/event', (_session, event) => { buffered.push(event) })
+    ctx.on('session/flush', () => { durable.push(...buffered.splice(0)) })
+    const written = whenWritten(ctx, id)
+    const title = session.append('session/title', { title: 'BDF', messageSeqs: [], source: { kind: 'user' } })
+    await written
+    expect(durable).toContain(title)
+    expect(await storedRows(root, id)).toMatchObject({ title: { ver: 1, seq: title.seq, val: 'BDF' } })
+    await expect(ctx.sessionProjectionCache.write(session)).rejects.toThrow('not losslessly JSON-serializable')
+  })
+
+  it('does not let a blocked old checkpoint replace the title written at detach', async () => {
+    const { ctx, root, cache, fiber } = await harness()
+    await ctx.sessionProjections.register(titleUnit)
+    const id = SessionId('ordered-title')
+    const created = whenWritten(ctx, id)
+    const { session, owner } = await ownedSession(ctx, id)
+    await created
+    const entered = Promise.withResolvers<undefined>()
+    const release = Promise.withResolvers<undefined>()
+    ctx.on('session/flush', () => {
+      entered.resolve(undefined)
+      return release.promise
+    })
+    const older = cache.write(session)
+    await entered.promise
+    try {
+      session.append('session/title', { title: 'BdF', messageSeqs: [], source: { kind: 'user' } })
+      endTurn(session)
+      session.append('session/title', { title: 'BDF', messageSeqs: [], source: { kind: 'user' } })
+      await owner.dispose()
+    } finally {
+      release.resolve(undefined)
+    }
+    await older
+    await fiber.dispose()
+    expect(await storedRows(root, id)).toMatchObject({ title: { val: 'BDF' } })
   })
 
   it('writes a checkpoint at session creation, capturing the seed-derived cut', async () => {

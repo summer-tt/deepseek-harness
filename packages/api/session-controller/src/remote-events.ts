@@ -8,6 +8,7 @@ type SessionControllerRemoteEvent =
   | 'api-session/history-route'
   | 'api-session/removed'
   | 'api-session/status'
+  | 'api-session/title-refreshed'
 
 declare module '@deepseek-ai/dsh-typert-protocol' {
   interface TypertRemoteEventSelection extends

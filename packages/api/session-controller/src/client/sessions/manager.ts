@@ -515,7 +515,7 @@ export class SessionManager {
           // partial — only the keys its source holds — so an absent key never
           // clears; how the present keys merge depends on the block's kind.
           for (const s of result.value.items) {
-            if (s.projections !== undefined) this.applyListBlock(s.sessionId, s.projections)
+            this.applySummaryProjections(s)
           }
         } else {
           this.listState = 'error'
@@ -740,7 +740,30 @@ export class SessionManager {
     this.mergeSummary(summary)
     if (!this.disposed && summary.running) this.engagedSessions.add(summary.sessionId)
     this.sessions.get(summary.sessionId)?.handleBlank(this.effectiveBlank(summary))
-    if (summary.projections !== undefined) this.applyListBlock(summary.sessionId, summary.projections)
+    this.applySummaryProjections(summary)
+  }
+
+  private applySummaryProjections({ sessionId, projections, titleSnapshot }: SessionSummary): void {
+    if (projections !== undefined) this.applyListBlock(sessionId, projections)
+    if (titleSnapshot !== undefined) {
+      this.applyListBlock(sessionId, {
+        kind: 'sequenced', asOfSeq: titleSnapshot.asOfSeq, values: { title: titleSnapshot.title },
+      })
+    }
+  }
+
+  /**
+   * Refresh the title of a known Session without replaying its roster or running state.
+   * @param sessionId - identity carried by the owning Host's summary.
+   * @param hints - projection block carrying the refreshed title and its original provenance.
+   */
+  handleTitleRefresh(sessionId: SessionId, hints: SessionProjectionHints): void {
+    if (this.catalogBlocked || this.history.awaitingOwner || !this.summaries.some(row => row.sessionId === sessionId)) return
+    if (hints?.kind !== 'cached' && hints?.kind !== 'sequenced') return
+    const title = hints.values?.title
+    if (title !== null && (typeof title !== 'string' || title.length === 0)) return
+    if (!Number.isSafeInteger(hints.asOfSeq) || hints.asOfSeq < -1) return
+    this.applyListBlock(sessionId, { kind: hints.kind, asOfSeq: hints.asOfSeq, values: { title } })
   }
 
   /**

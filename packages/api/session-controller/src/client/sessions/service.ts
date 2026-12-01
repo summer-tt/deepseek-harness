@@ -407,6 +407,14 @@ export class ClientSessions implements ISessions {
   }
 
   /**
+   * Apply a title refresh to an existing Session-list entry.
+   * @param args - Session identity and title projection.
+   */
+  handleTitleRefresh(...args: Parameters<SessionManager['handleTitleRefresh']>): void {
+    this.manager.handleTitleRefresh(...args)
+  }
+
+  /**
    * Apply one remotely forwarded Session removal.
    * @param sessionId - removed Session identity.
    */

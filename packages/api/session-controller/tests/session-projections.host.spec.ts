@@ -8,7 +8,7 @@
  */
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -19,6 +19,7 @@ import { agentPresetProjectionDefinition } from '@deepseek-ai/dsh-agent-preset-r
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import SessionStore, { SESSION_FORMAT_VERSION, SessionId, SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
 import type { Session, SessionEvent, SessionHeader, UserMessage } from '@deepseek-ai/dsh-session'
+import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import type { ProjectionDefinition } from '@deepseek-ai/dsh-session-projection'
 import type { SessionProjectionSummaryExcluded } from '@deepseek-ai/dsh-session-projection/types'
@@ -762,6 +763,65 @@ describe('session.list projections column', () => {
       })
     } finally {
       await second.fiber.dispose()
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('repairs the old cold title before returning the list and reuses the verified checkpoint', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-stale-title-'))
+    const ctx = new Context()
+    try {
+      const header: SessionHeader = {
+        version: SESSION_FORMAT_VERSION, id: SessionId('stale-title'), createdAt: 5, cwd: '/workspace', isSeeded: false,
+      }
+      const storageRoot = join(root, 'storage')
+      const cacheDir = join(storageRoot, projectionCacheDomainSpec.name, 'sessions')
+      await mkdir(cacheDir, { recursive: true })
+      await writeFile(join(cacheDir, `${header.id}.json`), JSON.stringify({
+        version: projectionCacheDomainSpec.version,
+        record: {
+          identity: {
+            formatVersion: header.version, createdAt: header.createdAt, cwd: header.cwd, isSeeded: false, inheritedEventCount: 0,
+          },
+          rows: { title: { ver: 1, seq: 1350, val: 'Old title' } },
+        },
+      }))
+      await ctx.plugin(SessionStore)
+      await ctx.plugin(SessionProjectionRegistry)
+      await ctx.plugin(AgentRegistry)
+      await ctx.plugin(JsonlSessionPersistence, { root: join(root, 'logs'), compression: 'none' })
+      await ctx.plugin(Storage)
+      await ctx.plugin(StorageJson, { root: storageRoot })
+      await ctx.plugin(StorageDomain, { backend: 'json' })
+      await ctx.sessionProjections.register(titleProjectionDefinition)
+      await ctx.plugin(SessionProjectionCache, { writeEveryEvents: 100, writeIntervalMs: 60_000 })
+      const title = (seq: number, title: string): SessionEvent => ({
+        type: 'session/title', seq: SessionSeq(seq), time: seq, data: { title, messageSeqs: [], source: { kind: 'user' } },
+      })
+      const events: SessionEvent[] = Array.from({ length: 1357 }, (_, seq) => title(seq, 'Old title'))
+      events[1350] = { type: 'turn/start', seq: SessionSeq(1350), time: 1350, data: { turn: 1 } }
+      events[1351] = title(1351, 'BdF')
+      events[1354] = { type: 'turn/end', seq: SessionSeq(1354), time: 1354, data: { turn: 1, reason: { kind: 'completed' } } }
+      events[1355] = title(1355, 'BDF')
+      events[1356] = { type: 'session/end-seed', seq: SessionSeq(1356), time: 1356, data: {} }
+      {
+        await using handle = await ctx.sessionPersistence.create(header)
+        await handle.append(events)
+      }
+      const open = vi.spyOn(ctx.sessionPersistence, 'open')
+      const gateway = await remote(ctx)
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const response = await gateway.list(request({}))
+        if (!response.ok) throw new Error('unexpected list failure')
+        expect(response.value.items.find(row => row.sessionId === header.id)).toMatchObject({
+          projections: { kind: 'cached', values: { title: 'BDF' } },
+          titleSnapshot: { title: 'BDF', asOfSeq: 1356 },
+        })
+      }
+      expect(open).toHaveBeenCalledTimes(1)
+      expect(ctx.sessions.get(header.id)).toBeUndefined()
+    } finally {
+      await ctx.fiber.dispose()
       await rm(root, { recursive: true, force: true })
     }
   })

@@ -25,6 +25,7 @@ import type {
   SessionEvent,
   SessionHeader,
   SessionId,
+  SessionSeqCursor,
 } from '@deepseek-ai/dsh-session'
 import type {
   ProjectionCheckpoint,
@@ -33,7 +34,7 @@ import type {
   SessionProjectionMap,
 } from '@deepseek-ai/dsh-session-projection'
 import type { KvTable } from '@deepseek-ai/dsh-storage-domain'
-import { projectionCacheDomainSpec } from './spec.ts'
+import { checkpointRow, projectionCacheDomainSpec } from './spec.ts'
 import type { CheckpointIdentity, CheckpointRecord } from './spec.ts'
 
 /**
@@ -109,6 +110,8 @@ export class SessionProjectionCache extends Service {
 
   private table?: KvTable<SessionId, CheckpointRecord>
   private readonly dirty = new Map<Session, DirtyState>()
+  private readonly writes = new Map<SessionId, Promise<void>>()
+  private readonly titleRepairs = new Map<SessionId, Promise<void>>()
 
   constructor(ctx: Context, public config: Config) {
     super(ctx, 'sessionProjectionCache')
@@ -117,7 +120,15 @@ export class SessionProjectionCache extends Service {
   /** Open the domain and install the write-behind listeners. */
   protected async [Service.init](): Promise<void> {
     const domain = await this.ctx.storageDomain.open(projectionCacheDomainSpec)
-    this.ctx.effect(() => () => domain.close(), 'sessionProjectionCache.domainClose')
+    this.ctx.effect(() => async () => {
+      for (const state of this.dirty.values()) {
+        if (state.timer !== undefined) clearTimeout(state.timer)
+      }
+      this.dirty.clear()
+      await Promise.allSettled(this.titleRepairs.values())
+      await Promise.allSettled(this.writes.values())
+      await domain.close()
+    }, 'sessionProjectionCache.close')
     this.table = domain.table('sessions')
     this.installWritePath()
   }
@@ -192,6 +203,55 @@ export class SessionProjectionCache extends Service {
   }
 
   /**
+   * Read a verified title at its own watermark in the current Session format.
+   * Verification covers the stored prefix through that watermark. The log can
+   * advance before a later cache write commits.
+   * @param header - listed Session identity.
+   * @returns the verified title and its observed log cursor, if available.
+   */
+  cachedVerifiedTitle(header: SessionHeader): { title: string | null; asOfSeq: SessionSeqCursor } | undefined {
+    const record = this.requireTable().get(header.id)
+    if (record?.titleVerified !== true || !currentLifecycleMatches(record.identity, lifecycleIdentityOf(header))) return undefined
+    const block = this.viewRecord(record, [PREDECESSOR_TITLE_KEY])
+    const title = block?.values[PREDECESSOR_TITLE_KEY]
+    if (block === undefined || (typeof title !== 'string' && title !== null)) return undefined
+    return { title, asOfSeq: block.asOfSeq }
+  }
+
+  /**
+   * Verify a pre-fix title checkpoint against an authoritative stored read.
+   * The supplied reader owns log I/O. Concurrent callers share its result;
+   * the repair preserves all other projection rows and skips a replaced record.
+   * @param header - listed Session identity.
+   * @param read - read-only loader for the stored title and logical log end.
+   * @returns the pending verification, or `undefined` when no pre-fix title needs it.
+   */
+  repairCachedTitle(
+    header: SessionHeader,
+    read: () => Promise<{ title: string | null; asOfSeq: SessionSeqCursor } | undefined>,
+  ): Promise<void> | undefined {
+    const previous = this.requireTable().get(header.id)
+    if (previous === undefined || previous.titleVerified === true) return undefined
+    const expected = lifecycleIdentityOf(header)
+    if (!currentLifecycleMatches(previous.identity, expected) && !predecessorIdentityMatches(previous.identity, expected)) return undefined
+    const row = previous.rows[PREDECESSOR_TITLE_KEY]
+    if (row === undefined || this.viewRecord(previous, [PREDECESSOR_TITLE_KEY]) === undefined) return undefined
+    const pending = this.titleRepairs.get(header.id)
+    if (pending !== undefined) return pending
+    const repair = (async () => {
+      const verified = await read()
+      if (verified === undefined) return
+      await this.enqueueWrite(header.id, async () => {
+        if (this.requireTable().get(header.id) !== previous || this.ctx.sessions.get(header.id) !== undefined) return
+        const title = checkpointRow.parse({ ver: row.ver, seq: verified.asOfSeq, val: verified.title })
+        await this.replaceTitle(header.id, previous.identity, previous, title)
+      })
+    })().finally(() => { this.titleRepairs.delete(header.id) })
+    this.titleRepairs.set(header.id, repair)
+    return repair
+  }
+
+  /**
    * View selected wire rows as one block bound to the lowest served
    * watermark: the seq every served value has folded through at least. The
    * number is the record's own; whether a consumer may compare it with a
@@ -256,20 +316,13 @@ export class SessionProjectionCache extends Service {
    */
   async write(session: Session): Promise<void> {
     const rows = this.ctx.sessionProjections.checkpoint(session)
+    const identity = identityOf(session.header, session.inheritedEventCount)
+    const end = session.seq - 1
     this.markClean(session)
-    // Durability barrier: the checkpoint cut was taken above, so flushing
-    // AFTER it guarantees every event inside the cut is durably logged
-    // before the cache row lands — a crash can leave the cache behind the
-    // log (longer tail replay) but never ahead of it (phantom values folded
-    // from events no stored log contains). At detach the store entry is
-    // already gone; persistence's own retirement drain covers that path and
-    // any residual overreach is caught by the cold read's anchored floor.
-    if (this.ctx.sessions.get(session.id) === session) await this.ctx.sessions.flush(session)
-    await this.put(
-      session.id,
-      identityOf(session.header, session.inheritedEventCount),
-      rows,
-    )
+    // Start the durability barrier after synchronous event routing. The
+    // persistence listener may run after this listener, including in a batch.
+    await this.enqueueLiveWrite(session, () =>
+      this.put(session.id, identity, rows, rows[PREDECESSOR_TITLE_KEY]?.seq === end))
   }
 
   /**
@@ -291,8 +344,9 @@ export class SessionProjectionCache extends Service {
     events: readonly SessionEvent[],
   ): ProjectionSnapshot {
     const identity = identityOf(meta, inheritedEventCount)
+    const previous = this.requireTable().get(meta.id)
     const restored = this.ctx.sessionProjections.restore(
-      this.recordFor(meta.id, identity)?.rows ?? {},
+      previous !== undefined && identityMatches(previous.identity, identity) ? previous.rows : {},
       events,
       SessionLogOffset(0),
       meta,
@@ -300,7 +354,10 @@ export class SessionProjectionCache extends Service {
     )
     // Refresh the row so the next cold read seeds from it; fail-soft and
     // fire-and-forget — a failed write-back only costs a longer tail replay.
-    void this.put(meta.id, identity, restored.checkpoint).catch((error: unknown) => {
+    void this.enqueueWrite(meta.id, async () => {
+      if (this.requireTable().get(meta.id) !== previous || this.ctx.sessions.get(meta.id) !== undefined) return
+      await this.put(meta.id, identity, restored.checkpoint, restored.checkpoint[PREDECESSOR_TITLE_KEY] !== undefined)
+    }).catch((error: unknown) => {
       this.ctx.logger.warn(`session projection cache: cold-read write-back for "${meta.id}" failed (cache stays stale): ${String(error)}`)
     })
     return restored.snapshot
@@ -310,12 +367,13 @@ export class SessionProjectionCache extends Service {
   // --- write-behind (throttle + mandatory points) ---
 
   private installWritePath(): void {
-    // Every committed event advances the dirty counter; turn/end is a
-    // mandatory point (the durable value most reads want is the turn-final
-    // one), count/interval throttle the in-turn stream.
+    // Full checkpoints are throttled between turn boundaries. Title changes
+    // have their own bounded checkpoint and also count toward the full write.
     this.ctx.on('session/event', (session: Session, event: SessionEvent) => {
+      const type: string = event.type
+      if (type === 'session/title') void this.writeTitleSoft(session)
       if (event.type === 'turn/end') {
-        void this.flushSoft(session, 'turn/end')
+        void this.flushSoft(session, event.type)
         return
       }
       const state = this.dirty.get(session) ?? { pending: 0, timer: undefined }
@@ -349,17 +407,22 @@ export class SessionProjectionCache extends Service {
       this.dirty.delete(session)
     })
 
-    // With the plugin (their sessions outlive the cache): clear pending
-    // timers and stop accepting new work. The domain-close effect registered
-    // in init runs after this disposer and drains already-queued writes, so
-    // a late flush can never land after disposal (it rejects `closed` into
-    // flushSoft's warning instead).
-    this.ctx.effect(() => () => {
-      for (const state of this.dirty.values()) {
-        if (state.timer !== undefined) clearTimeout(state.timer)
-      }
-      this.dirty.clear()
-    }, 'sessionProjectionCache.timers')
+  }
+
+  /** Persist the current title even if an unrelated projection cannot be checkpointed. */
+  private async writeTitleSoft(session: Session): Promise<void> {
+    try {
+      const rows = this.ctx.sessionProjections.checkpoint(session, [PREDECESSOR_TITLE_KEY])
+      const title = rows[PREDECESSOR_TITLE_KEY]
+      if (title === undefined || title.seq !== session.seq - 1) return
+      const identity = identityOf(session.header, session.inheritedEventCount)
+      await this.enqueueLiveWrite(session, async () => {
+        const previous = this.recordFor(session.id, identity)
+        await this.replaceTitle(session.id, identity, previous, checkpointRow.parse(title))
+      })
+    } catch (error: unknown) {
+      this.ctx.logger.warn(`session projection cache: session/title write for "${session.id}" failed (cache stays stale): ${String(error)}`)
+    }
   }
 
   /**
@@ -386,13 +449,63 @@ export class SessionProjectionCache extends Service {
     }
   }
 
+  /** Flush live events after synchronous routing, then commit in checkpoint request order. */
+  private enqueueLiveWrite(session: Session, put: () => Promise<void>): Promise<void> {
+    const flushed = Promise.resolve().then(async () => {
+      // Agent teardown closes its log handle before it removes the Session.
+      if (this.ctx.sessions.get(session.id) === session) await this.ctx.sessions.flush(session)
+    })
+    const queued = this.enqueueWrite(session.id, async () => {
+      await flushed
+      await put()
+    })
+    void flushed.catch((_error: unknown) => {
+      // The queued write reports the failure once it reaches the front.
+    })
+    return queued
+  }
+
+  /** Keep cache commits in request order for this Session id. */
+  private enqueueWrite(id: SessionId, run: () => Promise<void>): Promise<void> {
+    const next = (this.writes.get(id) ?? Promise.resolve()).then(run, run)
+    this.writes.set(id, next)
+    const settled = (): void => {
+      if (this.writes.get(id) === next) this.writes.delete(id)
+    }
+    void next.then(settled, settled)
+    return next
+  }
+
+  /** Replace just the title row. The remaining rows already passed storage validation. */
+  private replaceTitle(
+    id: SessionId,
+    identity: CheckpointIdentity,
+    previous: CheckpointRecord | undefined,
+    title: CheckpointRecord['rows'][string],
+  ): Promise<void> {
+    return this.requireTable().put(id, {
+      identity,
+      rows: { ...previous?.rows, [PREDECESSOR_TITLE_KEY]: title },
+      titleVerified: true,
+    })
+  }
+
   /** Replace one session's stored record with its log identity and a detached snapshot of `rows`. */
-  private async put(id: SessionId, identity: CheckpointIdentity, rows: ProjectionCheckpoint): Promise<void> {
+  private async put(
+    id: SessionId,
+    identity: CheckpointIdentity,
+    rows: ProjectionCheckpoint,
+    titleVerified: boolean,
+  ): Promise<void> {
     const detached = snapshotJsonValue(rows)
     if (detached === undefined) {
       throw new TypeError('projection checkpoint is not losslessly JSON-serializable (a unit state violates the plain-JSON contract)')
     }
-    await this.requireTable().put(id, { identity, rows: detached as CheckpointRecord['rows'] })
+    await this.requireTable().put(id, {
+      identity,
+      rows: detached as CheckpointRecord['rows'],
+      ...(titleVerified ? { titleVerified: true } : {}),
+    })
   }
 
   private requireTable(): KvTable<SessionId, CheckpointRecord> {

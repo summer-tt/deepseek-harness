@@ -166,6 +166,8 @@ export interface SessionSummary {
   readonly origin?: 'subagent'
   readonly cwd?: string
   readonly projections?: SessionProjectionHints
+  /** Title verified at an exact cursor in the current stored Session log. */
+  readonly titleSnapshot?: { readonly title: string | null; readonly asOfSeq: SessionSeqCursor }
 }
 
 /** One session-content search result. */
@@ -746,6 +748,13 @@ declare module '@deepseek-ai/cordis' {
      * @param summary - current list row for the Session.
      */
     'api-session/added'(summary: SessionSummary): void
+    /**
+     * A relay refreshed the title projection for a visible Session.
+     * @mode emit
+     * @param sessionId - addressed Session identity.
+     * @param hints - a title-only block from the owning Host's list response.
+     */
+    'api-session/title-refreshed'(sessionId: SessionId, hints: SessionProjectionHints): void
     /**
      * A Session left the live Host registry.
      * @mode emit
