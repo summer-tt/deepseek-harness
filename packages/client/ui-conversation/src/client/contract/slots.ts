@@ -290,7 +290,15 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
     'conversation.composer': { kind: 'chain'; scope: 'session'; owner: ComposerChainProps }
     /** Workspace picker shown by the blank-session Hero. */
     'conversation.hero.workspace': { kind: 'single'; scope: 'root'; owner: EmptyWorkspaceOwnerProps }
+    /**
+     * Wrap the Hero's target controls. A layer can reuse the native controls with a restricted Workspace list
+     * or render its own draft target. Without a layer, the native controls render directly.
+     */
     'conversation.hero.draftTarget': { kind: 'hoc'; scope: 'root'; owner: HeroDraftTargetOwnerProps }
+    /**
+     * Wrap the resident Hero composer. A layer can render its draft composer when `draftAvailable` is true
+     * and pass through `children` otherwise. Without a layer, the resident composer renders directly.
+     */
     'conversation.hero.draftComposer': { kind: 'hoc'; scope: 'root'; owner: { readonly draftAvailable: boolean } }
     /** Layers wrapping the Conversation scroll body; `hero` reports a blank, standalone home. */
     'conversation.hero.frame': { kind: 'hoc'; scope: 'root'; owner: HeroFrameOwnerProps }
@@ -771,7 +779,11 @@ export interface HeroDraftTargetOwnerProps {
   readonly draftAvailable: boolean
   readonly targetSessionId?: SessionId | undefined
   readonly renderDraftPreset?: ((control: HeroDraftPresetControl, fallback: ReactNode) => ReactNode) | undefined
-  readonly renderNativeTarget?: ((display: NonNullable<HeroAgentPresetOwnerProps['presetDisplay']>) => ReactNode) | undefined
+  /** Render the native target controls with optional preset labels and a restricted Workspace list. */
+  readonly renderNativeTarget?: ((
+    display: NonNullable<HeroAgentPresetOwnerProps['presetDisplay']>,
+    filterWorkspace?: (id: WorkspaceId) => boolean,
+  ) => ReactNode) | undefined
   readonly renderWorkspace: (options: {
     label?: string | undefined
     selectedId?: WorkspaceId | undefined

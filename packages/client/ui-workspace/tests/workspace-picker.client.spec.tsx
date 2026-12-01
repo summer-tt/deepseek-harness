@@ -89,6 +89,7 @@ function mount(
   items: readonly WorkspaceView[] = [workspace('alpha', 'Alpha')],
   createWorkspace = vi.fn(),
   occupancy = occupancySource(),
+  filterWorkspace?: (id: WorkspaceId) => boolean,
 ) {
   const onPick = vi.fn()
   const onClose = vi.fn()
@@ -103,6 +104,7 @@ function mount(
       useSessionRetainInfo={() => undefined}
       usePanelInfo={usePanelInfo} useContextMenu={contextMenuHook()} useResource={useResource}
       useWorkspaces={hook(workspaceState(nextItems))}
+      filterWorkspace={filterWorkspace}
       {...allowAllAccess}
       onPick={onPick}
       onClose={onClose}
@@ -139,6 +141,17 @@ describe('WorkspacePicker', () => {
     expect(screen.getByRole('menuitem', { name: 'Alone' }).querySelector('[title]')).toBeNull()
     fireEvent.click(screen.getByRole('menuitem', { name: 'Shared two/a/Shared' }))
     expect(b.onPick).toHaveBeenCalledWith(wid('beta'))
+  })
+
+  it('offers local workspaces and opens the directory flow when only filtered rows remain', () => {
+    const local = workspace('local', 'Local project')
+    const remote = workspace('remote', 'Remote project')
+    const b = mount([local, remote], undefined, undefined, id => id === local.workspaceId)
+    expect(screen.getAllByRole('menuitem').map(entry => entry.textContent))
+      .toEqual(['Local project', '添加工作区…'])
+    b.rerenderItems([remote])
+    expect(screen.queryByRole('menu')).toBeNull()
+    expect(screen.getByTestId('directory-flow')).toBeTruthy()
   })
 
   it('opens the composed directory flow, adopts its picked path, and selects the returned Workspace', async () => {

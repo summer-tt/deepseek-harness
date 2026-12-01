@@ -34,7 +34,7 @@ import type { InputBarProps } from '../src/client/skeleton/InputBar.tsx'
 import type {
   ComposerBarOwnerProps, ConversationContentInputProps, ConversationContentProps,
   ConversationHeaderLineageOwnerProps, ConversationSessionHeaderSlotProps, ConversationSessionSlotProps, ConversationSlotProps,
-  ConversationViewActionsOwnerProps, ConversationViewsProps, HeroFrameOwnerProps,
+  ConversationViewActionsOwnerProps, ConversationViewsProps, EmptyWorkspaceOwnerProps, HeroDraftTargetOwnerProps, HeroFrameOwnerProps,
 } from '../src/client/contract/slots.ts'
 import type { ViewTab } from '../src/client/contract/views.ts'
 import { createComposerFileIntake } from '../src/client/input/file-intake.ts'
@@ -147,6 +147,8 @@ function mount(
     unpinnedViews?: readonly string[]
     /** Whether the View actions list has registrations. */
     entryActions?: boolean
+    /** Render the target controls through a draft target layer. */
+    renderDraftTarget?: (owner: HeroDraftTargetOwnerProps) => ReactNode
     /** Isolate header capability checks from the composer's required layout observers. */
     headerOnly?: boolean
   } = {},
@@ -212,6 +214,9 @@ function mount(
       seatOwners.push({ key, owner })
     }
     if (key === 'conversation.hero.workspace') { pickerOwner = owner; return null }
+    if (key === 'conversation.hero.draftTarget' && options.renderDraftTarget !== undefined) {
+      return options.renderDraftTarget(owner as HeroDraftTargetOwnerProps)
+    }
     if (key === 'conversation.hero.draftTarget' || key === 'conversation.hero.draftComposer') return opts?.children
     if (key === 'conversation.hero.frame') {
       // A hoc slot with no layers renders its content unchanged.
@@ -615,6 +620,24 @@ describe('ConversationRoot resident composer', () => {
     act(() => { owner.onPick(wid('second')) })
     expect(b.retargetWorkspace).toHaveBeenCalledWith(wid('second'))
     expect(b.view.getByText('Selected Folder')).toBeTruthy()
+  })
+
+  it.each([true, false])('supports a filtered native Workspace picker with a selected Session: %s', (withSession) => {
+    const local = { ...workspace('local'), sessionIds: [SID] }
+    const remote = workspace('remote')
+    const b = mount(sessionSnapshotOf({ blank: true }), [local, remote], undefined, {
+      sessionId: withSession ? SID : undefined,
+      renderDraftTarget: owner => owner.renderNativeTarget?.((_, label) => label, id => id === local.workspaceId),
+    })
+    fireEvent.click(b.view.getByRole('button', { name: '选择工作区' }))
+    const owner = b.pickerOwner() as EmptyWorkspaceOwnerProps
+    expect(owner.open).toBe(true)
+    expect(owner.selectedId).toBe(withSession ? local.workspaceId : undefined)
+    expect([local, remote].filter(row => owner.filterWorkspace?.(row.workspaceId))).toEqual([local])
+    expect(owner.allowAddWorkspace).toBeUndefined()
+    act(() => { owner.onPick(local.workspaceId) })
+    expect(b.retargetWorkspace).toHaveBeenCalledWith(local.workspaceId)
+    expect((b.pickerOwner() as EmptyWorkspaceOwnerProps).open).toBe(false)
   })
 
   it('keeps a rejected first prompt engaging instead of returning to the Hero', () => {
