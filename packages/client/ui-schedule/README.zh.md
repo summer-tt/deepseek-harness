@@ -61,7 +61,7 @@ Peer 可读取 `schedule/catalog` 时，插件注册现有 `schedules` 主面板
 
 管理页、任务页签、行标记和会话页头投影共享一个可观察的 `schedule.catalog` 数据源。页头与会话行根据关联关系和执行目标筛选活动记录。修改使用基于任务 id 的 `schedule.create`、`schedule.edit` 和 `schedule.run`；历史使用任务标识和游标，不携带会话所有权参数。修改确认后发起新的权威读取；回读失败仍是目录错误，不将已经确认的写入改判为失败。
 
-侧栏布局记录不保存打开参数，因此 `TaskTabBindings` 按会话和页签 id 在 localStorage 中保存任务标识，不保存任务内容，并清理已关闭页签的关联。可观察目录仅在被读取时订阅，在 Schedule 变更或连接重置时刷新，最后一个订阅退出后使未完成读取失效。
+侧栏布局记录不保存打开参数，因此 `TaskTabBindings` 按会话和页签 ID 保存任务标识，使用与[侧栏布局](../ui-sidebar-right/README.zh.md)相同的浏览器存储，并清理已关闭页签的关联。任务内容保留在 Host。可观察目录仅在被读取时订阅，在 Schedule 变更或连接重置时刷新，最后一个订阅退出后使未完成读取失效。
 
 </details>
 

@@ -2,7 +2,7 @@
 
 import { app, type BrowserWindow, clipboard, dialog, ipcMain, shell, type IpcMainInvokeEvent } from 'electron'
 import type { DesktopLocale } from './locale.ts'
-import { assertDesktopSender, type DesktopUpdateState } from './ipc.ts'
+import { isDesktopDocument, type DesktopUpdateState } from './ipc.ts'
 import { desktopPolicyPage, type DesktopPolicyState } from './mandatory-update-policy.ts'
 import { MANDATORY_IPC } from './mandatory-update-ipc.ts'
 import type { DesktopUpdateOverlay, DesktopUpdateOverlays } from './update-overlay.ts'
@@ -402,7 +402,7 @@ export class DesktopMandatoryUpdateWindow {
         || event.senderFrame !== parent.webContents.mainFrame) {
         throw new Error('desktop policy: rejected unowned renderer')
       }
-      assertDesktopSender(event, ['app'])
+      if (!isDesktopDocument(event.senderFrame.url, 'app')) throw new Error('desktop policy: rejected unowned renderer')
       return
     }
     if (event.sender !== this.window?.webContents || event.senderFrame !== this.window.webContents.mainFrame

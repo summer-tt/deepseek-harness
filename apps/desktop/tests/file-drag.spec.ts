@@ -1,10 +1,11 @@
+import { EventEmitter } from 'node:events'
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, onTestFinished, vi } from 'vitest'
 import type { BrowserWindow, IpcMainInvokeEvent, NativeImage, WebContents, WebFrameMain } from 'electron'
-import { DESKTOP_IPC, assertDesktopSender } from '../src/ipc.ts'
+import { DESKTOP_IPC, isDesktopDocument } from '../src/ipc.ts'
 
 const electron = vi.hoisted(() => ({
   handle: vi.fn(), removeHandler: vi.fn(), getPath: vi.fn(), getFileIcon: vi.fn(),
@@ -22,11 +23,17 @@ async function fixture() {
   electron.getFileIcon.mockResolvedValue(icon)
   const frame = Object.assign({} as WebFrameMain, { url: 'dsh-app://app/' })
   const window = Object.assign({} as BrowserWindow, { isDestroyed: () => false,
-    webContents: Object.assign({} as WebContents, { mainFrame: frame, startDrag: vi.fn() }) })
+    webContents: Object.assign(new EventEmitter() as WebContents, { mainFrame: frame, startDrag: vi.fn() }) })
   let current: BrowserWindow | undefined = window
   const resolve = vi.fn<Parameters<typeof installDesktopFileDrag>[1]>(async () => null)
+  const otherFrame = Object.assign({} as WebFrameMain, { url: 'dsh-app://app/' })
+  const other = Object.assign({} as BrowserWindow, { webContents: Object.assign(new EventEmitter() as WebContents, {
+    mainFrame: otherFrame, startDrag: vi.fn(),
+  }) })
+  const otherEvent = Object.assign({} as IpcMainInvokeEvent, { sender: other.webContents, senderFrame: otherFrame })
   const owner = (event: IpcMainInvokeEvent): BrowserWindow => {
-    assertDesktopSender(event, ['app'])
+    if (event.senderFrame === null || !isDesktopDocument(event.senderFrame.url, 'app')) throw new Error('unowned renderer')
+    if (event.sender === other.webContents && event.senderFrame === otherFrame) return other
     if (current === undefined || event.sender !== current.webContents || event.senderFrame !== frame) throw new Error('Unowned file drag request')
     return current
   }
@@ -34,12 +41,14 @@ async function fixture() {
   onTestFinished(dispose)
   const handlers = new Map<string, Handler>(electron.handle.mock.calls.map(([channel, handler]) => [channel, handler]))
   const event = Object.assign({} as IpcMainInvokeEvent, { sender: window.webContents, senderFrame: frame })
-  const call = (channel: string, ...args: unknown[]) => Promise.resolve().then(() => {
+  const callWith = (sender: IpcMainInvokeEvent, channel: string, ...args: unknown[]) => Promise.resolve().then(() => {
     const identity = channel === DESKTOP_IPC.fileDragPrepare && args.length === 1 ? [randomUUID()] : []
-    return (handlers.get(channel) as Handler)(event, ...args, ...identity)
+    return (handlers.get(channel) as Handler)(sender, ...args, ...identity)
   })
+  const call = (channel: string, ...args: unknown[]) => callWith(event, channel, ...args)
+  const otherCall = (channel: string, ...args: unknown[]) => callWith(otherEvent, channel, ...args)
   const prepare = (bytes: Uint8Array, name = 'original.pdf', mediaType = 'application/pdf') => call(DESKTOP_IPC.fileDragPrepare, { kind: 'bytes', bytes, name, mediaType })
-  return { root, window, frame, event, icon, call, prepare, dispose, resolve, detach: () => { current = undefined } }
+  return { root, window, other, frame, event, icon, call, otherCall, prepare, dispose, resolve, detach: () => { current = undefined } }
 }
 
 it('delivers original PDF bytes and filename through native copy drag', async () => {
@@ -162,4 +171,21 @@ it('requests a copy for renamed, changed, and nonlocal resources', async () => {
 it.each([null, {}, { kind: 'bytes', bytes: '/private/path', mediaType: 'text/plain' }, { kind: 'resource', address: '/private/path', mediaType: 1 }])('rejects malformed wire requests', async (value) => {
   const f = await fixture()
   await expect(f.call(DESKTOP_IPC.fileDragPrepare, value)).rejects.toThrow('Invalid file drag request')
+})
+
+it('isolates file preparations and releases unstarted exports when their window navigates', async () => {
+  const f = await fixture()
+  const request = { kind: 'bytes', bytes: new Uint8Array([1]), name: 'test.pdf', mediaType: 'application/pdf' }
+  const first = f.call(DESKTOP_IPC.fileDragPrepare, request, 'same-request')
+  const second = f.otherCall(DESKTOP_IPC.fileDragPrepare, request, 'same-request')
+  const [firstHandle, secondHandle] = await Promise.all([first, second])
+  expect(firstHandle).not.toBe(secondHandle)
+  expect(await f.otherCall(DESKTOP_IPC.fileDragStart, firstHandle)).toBe(false)
+  await f.otherCall(DESKTOP_IPC.fileDragRelease, firstHandle)
+  expect(await readdir(f.root)).toHaveLength(2)
+  f.window.webContents.emit('did-start-navigation', { isMainFrame: true, isSameDocument: false })
+  await vi.waitFor(async () => { expect(await readdir(f.root)).toHaveLength(1) })
+  expect(await f.call(DESKTOP_IPC.fileDragStart, firstHandle)).toBe(false)
+  expect(await f.otherCall(DESKTOP_IPC.fileDragStart, secondHandle)).toBe(true)
+  expect(f.other.webContents.startDrag).toHaveBeenCalledOnce()
 })

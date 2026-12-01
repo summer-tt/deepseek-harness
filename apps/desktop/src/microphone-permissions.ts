@@ -1,31 +1,28 @@
-/** Microphone access belongs to the primary application frame and the operating system. */
+/** Microphone access belongs to an application main frame and the operating system. */
 import { systemPreferences, type Session, type WebContents } from 'electron'
-
-function applicationFrame(url: string): boolean {
-  try {
-    const parsed = new URL(url)
-    return parsed.protocol === 'dsh-app:' && parsed.hostname === 'app'
-  } catch (_error) { return false /* Invalid frame URLs cannot request microphone access. */ }
-}
+import { isDesktopDocument } from './ipc.ts'
 
 /**
- * Handle microphone requests from the owned application window; other permissions retain Electron's defaults.
+ * Handle microphone requests from owned application windows; other permissions retain Electron's defaults.
  * @param session - application's browser session.
- * @param primary - current primary window contents, absent while no window is open.
+ * @param owns - whether the contents currently host a trusted application main frame.
  */
-export function installMicrophonePermissions(session: Pick<Session, 'setPermissionCheckHandler' | 'setPermissionRequestHandler'>, primary: () => WebContents | undefined): void {
+export function installMicrophonePermissions(session: Pick<Session, 'setPermissionCheckHandler' | 'setPermissionRequestHandler'>, owns: (contents: WebContents) => boolean): void {
   session.setPermissionCheckHandler((contents, permission, origin, details) => {
     if (permission !== 'media') return true
-    return contents != null && contents === primary() && details.isMainFrame
-      && applicationFrame(origin) && details.mediaType === 'audio'
+    return contents !== null && owns(contents) && details.isMainFrame
+      && isDesktopDocument(origin, 'app') && details.mediaType === 'audio'
       && (process.platform !== 'darwin' || systemPreferences.getMediaAccessStatus('microphone') === 'granted')
   })
   session.setPermissionRequestHandler((contents, permission, callback, details) => {
     if (permission !== 'media') { callback(true); return }
-    const allowed = contents === primary() && details.isMainFrame && applicationFrame(details.requestingUrl)
+    const frame = contents.mainFrame
+    const allowed = owns(contents) && details.isMainFrame && isDesktopDocument(details.requestingUrl, 'app')
       && 'mediaTypes' in details && details.mediaTypes.length === 1 && details.mediaTypes[0] === 'audio'
     if (!allowed) { callback(false); return }
     if (process.platform !== 'darwin') { callback(true); return }
-    void systemPreferences.askForMediaAccess('microphone').then(callback, () => { callback(false) })
+    void systemPreferences.askForMediaAccess('microphone').then(
+      (allowed) => { callback(allowed && owns(contents) && frame === contents.mainFrame) }, () => { callback(false) },
+    )
   })
 }

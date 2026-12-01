@@ -44,6 +44,7 @@ export class DesktopPlatformView {
   private view: WebContentsView | undefined
   private owner: PlatformOwner | undefined
   private releaseOwner: (() => void) | undefined
+  private onClosed: (() => void) | undefined
   private generation = 0
   private readonly storageCleanup = new Map<Session, Promise<{ error: unknown } | null>>()
   private disposed = false
@@ -67,7 +68,7 @@ export class DesktopPlatformView {
         return
       }
     }
-    this.close()
+    this.closeForPolicy()
     this.account = next
   }
 
@@ -76,30 +77,36 @@ export class DesktopPlatformView {
    * @param owner - application window containing the view.
    * @param page - explicit supported Platform page.
    * @param bounds - owned renderer rectangle.
+   * @param onClosed - notify the owner of a shell-initiated release; omit when no notification is needed.
    * @returns when loading finishes, or without a document when superseded or the owner closes or navigates.
    * @throws When a shell update prompt blocks admission, including after storage cleanup.
    */
-  async open(owner: PlatformOwner, page: 'usage' | 'top-up', bounds: PlatformBounds): Promise<void> {
+  async open(owner: PlatformOwner, page: 'usage' | 'top-up', bounds: PlatformBounds, onClosed?: () => void): Promise<void> {
     if (this.disposed) throw new Error('Platform view disposed')
     if (this.blocked(owner)) throw new Error('Platform view blocked by update prompt')
+    if (this.owner !== undefined && this.owner !== owner) throw new Error('Platform is open in another window')
     this.close()
     const account = this.account
     if (account === null) throw new Error('Platform account unavailable')
     if (owner.isDestroyed()) return
     const generation = this.generation
     this.owner = owner
+    this.onClosed = onClosed
     const closeOwnedView = () => { if (generation === this.generation) this.close() }
-    const navigateOwner = (_event: Electron.Event, _url: string, isInPlace: boolean, isMainFrame: boolean) => {
-      if (isMainFrame && !isInPlace) closeOwnedView()
+    const navigateOwner = (event: Electron.Event<Electron.WebContentsDidStartNavigationEventParams>): void => {
+      if (event.isMainFrame && !event.isSameDocument) closeOwnedView()
     }
     owner.webContents.on('did-start-navigation', navigateOwner)
     owner.webContents.on('render-process-gone', closeOwnedView)
     owner.webContents.on('destroyed', closeOwnedView)
+    const hide = () => { if (generation === this.generation) this.closeForPolicy() }
+    owner.on('hide', hide)
     owner.on('closed', closeOwnedView)
     this.releaseOwner = () => {
       owner.webContents.removeListener('did-start-navigation', navigateOwner)
       owner.webContents.removeListener('render-process-gone', closeOwnedView)
       owner.webContents.removeListener('destroyed', closeOwnedView)
+      owner.removeListener('hide', hide)
       owner.removeListener('closed', closeOwnedView)
     }
     const partition = account.userId === null ? `dsh-platform-${randomUUID()}`
@@ -165,8 +172,8 @@ export class DesktopPlatformView {
     view.webContents.on('will-navigate', (event, url) => { if (!allowNavigation(url)) event.preventDefault() })
     view.webContents.on('will-redirect', (event, url) => { if (!allowNavigation(url)) event.preventDefault() })
     view.webContents.on('will-attach-webview', (event) => { event.preventDefault() })
-    view.webContents.on('preload-error', () => { if (this.view === view) this.close() })
-    view.webContents.on('render-process-gone', () => { if (this.view === view) this.close() })
+    view.webContents.on('preload-error', () => { if (this.view === view) this.closeForPolicy() })
+    view.webContents.on('render-process-gone', () => { if (this.view === view) this.closeForPolicy() })
     view.setVisible(false)
     owner.contentView.addChildView(view)
     view.setBounds(bounds)
@@ -187,8 +194,20 @@ export class DesktopPlatformView {
     if (generation === this.generation && this.view === view) view.setVisible(true)
   }
 
-  /** @param bounds - current application viewport rectangle. */
-  setBounds(bounds: PlatformBounds): void { this.view?.setBounds(bounds) }
+  /** @param owner - Sender owning the native view. @param bounds - Current application viewport rectangle. */
+  setBoundsFor(owner: PlatformOwner, bounds: PlatformBounds): void {
+    if (this.owner === owner) this.view?.setBounds(bounds)
+  }
+
+  /** @param owner - Sender whose view may be released. */
+  closeFor(owner: PlatformOwner): void { if (this.owner === owner) this.close() }
+
+  /** Release the native view and tell the owner to offer a retry. */
+  closeForPolicy(): void {
+    const onClosed = this.onClosed
+    this.close()
+    onClosed?.()
+  }
 
   /**
    * Return prepared credentials and resolved language only to the current Platform main frame.
@@ -216,6 +235,7 @@ export class DesktopPlatformView {
   /** Destroy the document and clear authentication; account-scoped page preferences survive reopening. */
   close(): void {
     this.generation++
+    this.onClosed = undefined
     const view = this.view
     this.view = undefined
     this.releaseOwner?.()
@@ -248,7 +268,7 @@ export class DesktopPlatformView {
 
   /** Destroy the current document and await authentication cleanup before an installer takes over. */
   async closeAndWait(): Promise<void> {
-    this.close()
+    this.closeForPolicy()
     const results = await Promise.all(this.storageCleanup.values())
     const failures = results.filter(result => result !== null)
     if (failures.length > 0) throw new AggregateError(failures.map(result => result.error), 'Platform storage cleanup failed')

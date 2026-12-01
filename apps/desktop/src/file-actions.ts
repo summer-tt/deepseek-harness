@@ -118,8 +118,8 @@ export function installFileActions(
         finish({ status: 'cancelled' })
         item?.cancel()
       }
-      const navigate = (_event: Electron.Event, _url: string, inPlace: boolean, mainFrame: boolean): void => {
-        if (mainFrame && !inPlace) cancel()
+      const navigate = (event: Electron.Event<Electron.WebContentsDidStartNavigationEventParams>): void => {
+        if (event.isMainFrame && !event.isSameDocument) cancel()
       }
       const timer = setTimeout(() => {
         const item = pending.get(url)?.item
@@ -152,8 +152,8 @@ export function installFileActions(
     const lifetime = new AbortController()
     const abort = (): void => { lifetime.abort() }
     owner.once('closed', abort)
-    const navigate = (_event: Electron.Event, _url: string, inPlace: boolean, mainFrame: boolean): void => {
-      if (mainFrame && !inPlace) abort()
+    const navigate = (event: Electron.Event<Electron.WebContentsDidStartNavigationEventParams>): void => {
+      if (event.isMainFrame && !event.isSameDocument) abort()
     }
     contents.on('did-start-navigation', navigate)
     try {

@@ -70,7 +70,12 @@ export function installDesktopFileDrag(
   resolveResource: (address: string, signal: AbortSignal) => Promise<LocalResource | null>,
 ): () => Promise<void> {
   let disposed = false
-  const preparations = new Map<string, AbortController>()
+  const owners = new Map<BrowserWindow, {
+    frame: NonNullable<IpcMainInvokeEvent['senderFrame']>
+    preparations: Map<string, AbortController>
+    handles: Set<FileDragHandle>
+    release: () => void
+  }>()
   const files = new DragFiles(app.getPath('temp'))
   const pending = new Set<Promise<FileDragHandle | undefined>>()
   const icons = new Map<string, NativeImage>()
@@ -78,6 +83,39 @@ export function installDesktopFileDrag(
   const authorize = (event: IpcMainInvokeEvent): BrowserWindow => {
     if (disposed) throw new Error('File transfer closed')
     return owner(event)
+  }
+  const document = (event: IpcMainInvokeEvent) => {
+    const window = authorize(event)
+    const frame = event.senderFrame
+    if (frame === null) throw new Error('File transfer owner unavailable')
+    const current = owners.get(window)
+    if (current?.frame === frame) return current
+    current?.release()
+    const contents = event.sender
+    const preparations = new Map<string, AbortController>()
+    const handles = new Set<FileDragHandle>()
+    const release = (): void => {
+      owners.delete(window)
+      contents.off('did-start-navigation', navigate)
+      contents.off('render-process-gone', release)
+      contents.off('destroyed', release)
+      for (const abort of preparations.values()) abort.abort(new Error('File transfer closed'))
+      for (const handle of handles) {
+        icons.delete(handle)
+        borrowed.delete(handle)
+        void files.release(handle).catch((error: unknown) => { console.error(error) })
+      }
+      handles.clear()
+    }
+    const navigate = (event: Electron.Event<Electron.WebContentsDidStartNavigationEventParams>): void => {
+      if (event.isMainFrame && !event.isSameDocument) release()
+    }
+    const entry = { frame, preparations, handles, release }
+    owners.set(window, entry)
+    contents.on('did-start-navigation', navigate)
+    contents.on('render-process-gone', release)
+    contents.once('destroyed', release)
+    return entry
   }
   const prepare = async (event: IpcMainInvokeEvent, value: unknown, signal: AbortSignal): Promise<FileDragHandle | undefined> => {
     authorize(event)
@@ -110,23 +148,37 @@ export function installDesktopFileDrag(
     }
   }
   ipcMain.handle(DESKTOP_IPC.fileDragPrepare, (event, source: unknown, requestId: unknown) => {
-    authorize(event)
+    const { preparations, handles } = document(event)
     if (typeof requestId !== 'string' || requestId.length === 0 || requestId.length > 128 || preparations.has(requestId)) throw new Error('Invalid file preparation identity')
     const abort = new AbortController()
     preparations.set(requestId, abort)
-    const operation = prepare(event, source, abort.signal).finally(() => { preparations.delete(requestId) })
+    const operation = prepare(event, source, abort.signal).then(async (handle) => {
+      if (handle === undefined) return undefined
+      if (abort.signal.aborted) {
+        icons.delete(handle)
+        borrowed.delete(handle)
+        await files.release(handle)
+        abort.signal.throwIfAborted()
+      }
+      handles.add(handle)
+      return handle
+    }).finally(() => { preparations.delete(requestId) })
     pending.add(operation)
     void operation.then(() => { pending.delete(operation) }, () => { pending.delete(operation) })
     return operation
   })
   ipcMain.handle(DESKTOP_IPC.fileDragCancel, (event, requestId: unknown) => {
-    authorize(event)
-    if (typeof requestId === 'string') preparations.get(requestId)?.abort(new Error('File preparation cancelled'))
+    const window = authorize(event)
+    if (typeof requestId === 'string') owners.get(window)?.preparations.get(requestId)?.abort(new Error('File preparation cancelled'))
   })
   ipcMain.handle(DESKTOP_IPC.fileDragStart, (event, handle: unknown) => {
     const window = authorize(event)
-    const icon = typeof handle === 'string' ? icons.get(handle) : undefined
-    if (icon === undefined || typeof handle !== 'string') return false
+    if (typeof handle !== 'string') return false
+    const key = handle as FileDragHandle
+    const handles = owners.get(window)?.handles
+    if (handles === undefined || !handles.delete(key)) return false
+    const icon = icons.get(key)
+    if (icon === undefined) return false
     const file = files.take(handle, false)
     if (file === undefined) return false
     try {
@@ -146,14 +198,16 @@ export function installDesktopFileDrag(
     }
   })
   ipcMain.handle(DESKTOP_IPC.fileDragRelease, async (event, handle: unknown) => {
-    authorize(event)
-    if (typeof handle === 'string') { icons.delete(handle); borrowed.delete(handle) }
+    const window = authorize(event)
+    if (typeof handle !== 'string' || owners.get(window)?.handles.delete(handle as FileDragHandle) !== true) return
+    icons.delete(handle)
+    borrowed.delete(handle)
     await files.release(handle)
   })
   return async () => {
     if (!disposed) {
       disposed = true
-      for (const abort of preparations.values()) abort.abort(new Error('File transfer closed'))
+      for (const entry of owners.values()) entry.release()
       ipcMain.removeHandler(DESKTOP_IPC.fileDragPrepare)
       ipcMain.removeHandler(DESKTOP_IPC.fileDragCancel)
       ipcMain.removeHandler(DESKTOP_IPC.fileDragStart)

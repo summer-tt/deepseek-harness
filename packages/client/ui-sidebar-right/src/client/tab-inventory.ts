@@ -1,5 +1,5 @@
 /** Metadata inventory of saved and adopted layouts without mounting their content. */
-import { createSnapshotStore, type ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
+import { createSnapshotStore, windowViewStorage, type ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { TabId, TabRecord } from '@deepseek-ai/dsh-client-ui-dockkit'
 import { readSidebarLayout, sidebarPersistence } from './persistence.ts'
@@ -22,8 +22,9 @@ export class SidebarTabInventory {
   /** Read saved layouts once before the root service is published. */
   constructor() {
     try {
-      if (typeof localStorage === 'undefined') return
-      const keys = Array.from({ length: localStorage.length }, (_, index) => localStorage.key(index))
+      const storage = windowViewStorage()
+      if (storage === undefined) return
+      const keys = Array.from({ length: storage.length }, (_, index) => storage.key(index))
       for (const key of keys) {
         if (key === null || !key.startsWith(`${sidebarPersistence}.`)) continue
         const sessionId = key.slice(sidebarPersistence.length + 1) as SessionId

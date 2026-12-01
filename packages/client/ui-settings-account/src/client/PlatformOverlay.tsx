@@ -14,6 +14,8 @@ export interface PlatformBridge {
   setBounds(this: void, bounds: { x: number; y: number; width: number; height: number }): Promise<void>
   /** @returns after the native document is destroyed. */
   close(this: void): Promise<void>
+  /** @param listener - called when Desktop releases this window's native view. @returns the unsubscribe function. */
+  subscribeClosed?(this: void, listener: () => void): () => void
 }
 
 /** @param props - native commands, localized copy, and return action. @returns full-window Platform container. */
@@ -53,13 +55,21 @@ export function PlatformOverlay({ bridge, page, backLabel, loadingLabel, failure
       const rect = element.getBoundingClientRect()
       return { x: rect.x, y: rect.y, width: rect.width, height: rect.height }
     }
-    const fail = () => { if (!closed) setStatus('failed') }
+    let failed = false
+    const fail = () => {
+      failed = true
+      if (!closed) setStatus('failed')
+    }
     setStatus('loading')
-    void bridge.open(page, bounds()).then(() => { if (!closed) setStatus('loaded') }, fail)
-    const observer = new ResizeObserver(() => { void bridge.setBounds(bounds()).catch(fail) })
+    const unsubscribe = bridge.subscribeClosed?.(fail)
+    void bridge.open(page, bounds()).then(() => { if (!closed && !failed) setStatus('loaded') }, fail)
+    const observer = new ResizeObserver(() => {
+      if (!failed) void bridge.setBounds(bounds()).catch(fail)
+    })
     observer.observe(element)
     return () => {
       closed = true
+      unsubscribe?.()
       observer.disconnect()
       void bridge.close().catch(() => {
         // Window teardown may remove the desktop IPC receiver before React unmounts.

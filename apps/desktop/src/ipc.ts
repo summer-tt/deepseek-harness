@@ -4,7 +4,6 @@ import type { DesktopFileActions } from '@deepseek-ai/dsh-client-ui-file-actions
 export type { DesktopChannelState, DesktopChannelChangeResult } from '@deepseek-ai/dsh-client-ui-settings-general/types'
 import type { DesktopChannelBridge, DesktopChannelState } from '@deepseek-ai/dsh-client-ui-settings-general/types'
 import type { DesktopKeyboardApi, DesktopShortcutsApi } from '@deepseek-ai/dsh-client-shortcuts/protocol'
-import type { IpcMainInvokeEvent } from 'electron'
 import type { DesktopBrowserBridge } from '@deepseek-ai/dsh-client-ui-sidebar-browser/types'
 import type { DesktopFileDrag } from '@deepseek-ai/dsh-util-file-drag'
 
@@ -93,6 +92,8 @@ export interface DesktopUpdatePresentation {
 export interface DshDesktopProductApi {
   readonly fileActions: DesktopFileActions
   readonly protocolVersion: 1
+  /** Additional application windows keep their workspace state in sessionStorage. */
+  readonly isSecondaryWindow: boolean
   readonly browser: DesktopBrowserBridge
   readonly fileDrag: DesktopFileDrag
   readonly keyboard: DesktopKeyboardApi
@@ -113,16 +114,16 @@ export interface DshDesktopProductApi {
 /** Scheme of Desktop-owned application documents. */
 export const SCHEME = 'dsh-app'
 
+/** Main-owned argument identifying a secondary application window to its preload. */
+export const SECONDARY_WINDOW_ARGUMENT = '--dsh-secondary-window'
+
 /**
- * Reject IPC outside the allowed Desktop document origins.
- * @param event - IPC caller whose frame URL supplies the origin.
- * @param hostnames - Desktop document hosts allowed for this operation.
+ * @param value - Frame or navigation URL serialized by Electron.
+ * @param host - Trusted Desktop document host.
+ * @returns Whether the URL belongs to the exact Desktop origin.
  */
-export function assertDesktopSender(event: IpcMainInvokeEvent, hostnames: readonly string[]): void {
-  const senderFrame = event.senderFrame
-  if (senderFrame === null) throw new Error('dsh desktop: rejected IPC without a sender frame')
-  const url = new URL(senderFrame.url)
-  if (url.protocol !== `${SCHEME}:` || !hostnames.includes(url.hostname)) {
-    throw new Error('dsh desktop: rejected IPC from an unowned renderer')
-  }
+export function isDesktopDocument(value: string, host: 'app' | 'shell'): boolean {
+  if (!URL.canParse(value)) return false
+  const url = new URL(value)
+  return url.protocol === `${SCHEME}:` && url.host === host && url.username === '' && url.password === ''
 }

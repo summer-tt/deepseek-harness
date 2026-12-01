@@ -8,6 +8,7 @@ const KEY = 'dsh.conversation'
 
 beforeEach(() => {
   localStorage.clear()
+  sessionStorage.clear()
 })
 
 afterEach(() => {
@@ -52,6 +53,41 @@ describe('createConversationStore', () => {
 
     first.clearPersisted()
     expect(localStorage.getItem(`${KEY}.sess-1`)).toBeNull()
+  })
+
+  it('restores each secondary window’s draft and View without touching the primary window’s record', () => {
+    const sessionId = 'shared-session' as SessionId
+    const key = `${KEY}.${sessionId}`
+    vi.stubGlobal('dshDesktop', {})
+    const primary = createConversationStore().create(sessionId)
+    primary.actions.setDraft('primary draft')
+    primary.actions.setView('chat')
+    const original = localStorage.getItem(key)
+    const firstWindow = sessionStorage
+    vi.stubGlobal('dshDesktop', { isSecondaryWindow: true })
+    expect(readConversationDraft(sessionId).text).toBe('')
+    expect(readConversationViewPreference(sessionId)).toBeNull()
+    const first = createConversationStore().create(sessionId)
+    first.actions.setDraft('first secondary draft')
+    first.actions.setView('trajectory')
+
+    const other = new Map<string, string>()
+    vi.stubGlobal('sessionStorage', {
+      getItem: (name: string) => other.get(name) ?? null,
+      setItem: (name: string, value: string) => { other.set(name, value) },
+    })
+    const second = createConversationStore().create(sessionId)
+    expect(second.getSnapshot().draft).toBe('')
+    second.actions.setDraft('second secondary draft')
+    expect(readConversationDraft(sessionId).text).toBe('second secondary draft')
+
+    vi.stubGlobal('sessionStorage', firstWindow)
+    expect(readConversationDraft(sessionId).text).toBe('first secondary draft')
+    expect(readConversationViewPreference(sessionId)).toBe('trajectory')
+    expect(createConversationStore().create(sessionId).getSnapshot().draft).toBe('first secondary draft')
+    first.clearPersisted()
+    expect(readConversationDraft(sessionId).text).toBe('')
+    expect(localStorage.getItem(key)).toBe(original)
   })
 
   it('creates independent live instances', () => {

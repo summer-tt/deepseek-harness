@@ -1,5 +1,5 @@
 /** Persisted Browser tab snapshots shared by the body and title slots. */
-import { defineStore, type EngineStoreHandle } from '@deepseek-ai/dsh-client-store'
+import { defineStore, windowViewStorage, type EngineStoreHandle } from '@deepseek-ai/dsh-client-store'
 import type { TabId } from '@deepseek-ai/dsh-client-ui-dockkit'
 import type { BrowserTabState } from './BrowserPersistence.ts'
 
@@ -31,7 +31,7 @@ export function createBrowserStore(): EngineStoreHandle<BrowserState, BrowserAct
         draft.byTab = byTab
       },
     },
-  })
+  }, windowViewStorage)
 }
 
 /** Browser store handle shared by body and title registrations. */

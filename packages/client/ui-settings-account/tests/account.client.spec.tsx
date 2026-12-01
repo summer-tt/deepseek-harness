@@ -668,6 +668,33 @@ it('reads the account again when the user returns from the top-up view, and not 
   expect(operations.refreshAccount).toHaveBeenCalledOnce()
 })
 
+it.each(['loading', 'loaded'])('retries after Desktop releases a %s native view', async (state) => {
+  vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })
+  const firstOpen = Promise.withResolvers<undefined>()
+  const callback: { current: () => void } = { current: () => { throw new Error('view has no closure listener') } }
+  const unsubscribe = vi.fn()
+  const platform = {
+    open: vi.fn(async () => {}).mockImplementationOnce(() => firstOpen.promise),
+    setBounds: vi.fn(async () => {}),
+    close: vi.fn(async () => {}),
+    subscribeClosed: vi.fn((listener: () => void) => { callback.current = listener; return unsubscribe }),
+  }
+  mount({ status: 'credential-stored', attempt: null }, en, undefined, platform)
+  await act(async () => { fireEvent.click(screen.getByRole('link', { name: en.usage })) })
+  if (state === 'loaded') await act(async () => { firstOpen.resolve(undefined) })
+  const released = callback.current
+  await act(async () => { released() })
+  if (state === 'loading') await act(async () => { firstOpen.resolve(undefined) })
+  expect(screen.getByText(en.platformFailed)).toBeTruthy()
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: en.platformRetry })) })
+  expect(platform.open).toHaveBeenCalledTimes(2)
+  expect(unsubscribe).toHaveBeenCalledOnce()
+  await act(async () => { released() })
+  expect(screen.queryByText(en.platformFailed)).toBeNull()
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: en.backToHarness })) })
+  expect(unsubscribe).toHaveBeenCalledTimes(2)
+})
+
 it('reports resize failure, ignores late native failures, and tolerates a removed IPC receiver', async () => {
   let resize: (() => void) | undefined
   vi.stubGlobal('ResizeObserver', class { constructor(callback: () => void) { resize = callback } observe() {} disconnect() {} })

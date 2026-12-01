@@ -31,7 +31,7 @@ None; the stores neither assemble nor send model requests.
 
 <a id="known-limitations-and-deferred-work"></a>
 
-- **Persistence is browser-local** — persisted stores use JSON in `localStorage`; non-browser runtimes disable persistence, and the package provides no cross-device synchronization.
+- **Persistence is browser-local** — stores write JSON to `localStorage` by default. Stores for window-specific view state can pass `windowViewStorage` to resolve `sessionStorage` in secondary Desktop windows and `localStorage` elsewhere. When the selected storage is unavailable, state stays in memory. The package provides no cross-device synchronization.
 - **Web-shell build input** — the static ESM retains third-party imports for Vite; independent consumers supply its development dependencies ([dependency rules](../AGENTS.md#dependency-declaration)). The build defaults to production; `NODE_ENV=development` enables development checks. Wholesale `set()` freezes snapshots only outside production; `update()` retains Immer's automatic freezing.
 
 

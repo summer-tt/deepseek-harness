@@ -1,0 +1,19 @@
+# Bilingual-pair consistency record for 2026-12-01-desktop-application-windows.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write .agents/notes/implemented/feature/2026-12-01-desktop-application-windows.md
+/agent-note-full-application-windows-in-desktop:
+  en: f454404ae429cef4
+  zh: 0fae9d0098afeb75
+/agent-note-full-application-windows-in-desktop/problem:
+  en: 525d89fec41ad20b
+  zh: 864bff47af19a9c3
+/agent-note-full-application-windows-in-desktop/decision:
+  en: 22f7446e6d729349
+  zh: af772af4958609bc
+/agent-note-full-application-windows-in-desktop/alternatives-considered:
+  en: a45f64810d9db52b
+  zh: 59d8f7d9ce48162f
+/agent-note-full-application-windows-in-desktop/consequences:
+  en: 55061d73caf8c909
+  zh: 8cdd22ae62568b35

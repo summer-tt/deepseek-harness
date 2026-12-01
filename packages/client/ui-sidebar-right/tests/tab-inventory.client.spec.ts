@@ -4,9 +4,9 @@ import { afterEach, expect, it, vi } from 'vitest'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { TabRecord } from '@deepseek-ai/dsh-client-ui-dockkit'
 import { SidebarTabInventory } from '../src/client/tab-inventory.ts'
-import { sidebarPersistence } from '../src/client/persistence.ts'
+import { clearSidebarLayout, readSidebarLayout, sidebarPersistence, writeSidebarLayout } from '../src/client/persistence.ts'
 
-afterEach(() => { localStorage.clear(); vi.restoreAllMocks() })
+afterEach(() => { localStorage.clear(); sessionStorage.clear(); vi.unstubAllGlobals(); vi.restoreAllMocks() })
 const session = 'inactive-session' as SessionId
 const tab = { id: 'tab2', kind: 'terminal', contentId: 'terminal-page', title: 'Terminal' } as TabRecord
 function save(id: SessionId, tabs: Record<string, unknown>): void {
@@ -23,6 +23,26 @@ it('inventories collapsed and inactive saved Sessions without creating occurrenc
     { sessionId: session, tabId: tab.id, kind: tab.kind, contentId: tab.contentId },
     { sessionId: other, tabId: 'tab3', kind: 'documentPreview', contentId: '/a.ts' },
   ])
+})
+
+it('discovers only a secondary window’s saved tabs and clears only its own layout', () => {
+  save(session, { [tab.id]: tab })
+  const layout = readSidebarLayout(session)!
+  const original = localStorage.getItem(`${sidebarPersistence}.${session}`)
+  vi.stubGlobal('dshDesktop', { isSecondaryWindow: true })
+  expect(new SidebarTabInventory().source.getSnapshot()).toEqual([])
+  expect(readSidebarLayout(session)).toBeUndefined()
+
+  const contentId = 'secondary-terminal'
+  writeSidebarLayout(session, { ...layout, layout: { ...layout.layout, tabs: {
+    [tab.id]: { ...tab, contentId },
+  } } })
+  expect(new SidebarTabInventory().source.getSnapshot()).toEqual([
+    { sessionId: session, tabId: tab.id, kind: tab.kind, contentId },
+  ])
+  clearSidebarLayout(session)
+  expect(new SidebarTabInventory().source.getSnapshot()).toEqual([])
+  expect(localStorage.getItem(`${sidebarPersistence}.${session}`)).toBe(original)
 })
 
 it('rejects an invalid layout as a whole without skipping later valid Sessions', () => {

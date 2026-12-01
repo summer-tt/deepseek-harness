@@ -72,20 +72,23 @@ vi.mock('electron', () => ({
   BrowserWindow: class {
     constructor(options: BrowserWindowConstructorOptions) { state.windowOptions = options }
     private ready: (() => void) | undefined
-    webContents = { mainFrame: { url: 'dsh-app://app/' }, setWindowOpenHandler: vi.fn(),
+    webContents = { id: 1, isDestroyed: () => false, mainFrame: { url: 'dsh-app://app/' }, setWindowOpenHandler: vi.fn(),
       on: vi.fn(), once: vi.fn(), send: vi.fn(), openDevTools: state.openDevTools }
     static getAllWindows() { return [] }
     once(name: string, callback: () => void) { if (name === 'ready-to-show') this.ready = callback; return this }
     on() { return this }
     isDestroyed() { return false }
     isMinimized() { return false }
+    isVisible() { return this.visible }
+    isFocused() { return this.visible }
+    private visible = false
     restore = vi.fn()
     focus = state.focusWorkspace
     moveTop = state.moveTopWorkspace
-    hide = vi.fn()
+    hide() { this.visible = false }
     setBackgroundColor = vi.fn()
-    show = state.showWorkspace
-    showInactive = state.showInactiveWorkspace
+    show() { this.visible = true; state.showWorkspace() }
+    showInactive() { this.visible = true; state.showInactiveWorkspace() }
     async loadURL(url: string) { state.contents = this.webContents; await state.loadWorkspace(url); this.ready?.() }
   },
   nativeTheme: state.nativeTheme,
@@ -166,7 +169,7 @@ vi.mock('../src/welcome-window.ts', () => ({
     state.operations = operations
     await state.beforeWelcome()
     return { once: vi.fn(), close: state.closeWelcome, isDestroyed: () => false,
-      show: vi.fn(), focus: vi.fn(), webContents: { send: vi.fn() } }
+      show: vi.fn(), isVisible: () => true, focus: vi.fn(), webContents: { send: vi.fn() } }
   },
 }))
 

@@ -10,13 +10,19 @@ function fixture(platform: NodeJS.Platform = 'darwin') {
   vi.stubGlobal('process', { ...process, platform })
   const setPermissionCheckHandler = vi.fn<Session['setPermissionCheckHandler']>()
   const setPermissionRequestHandler = vi.fn<Session['setPermissionRequestHandler']>()
-  const primary = {} as WebContents
-  installMicrophonePermissions({ setPermissionCheckHandler, setPermissionRequestHandler }, () => primary)
-  return { primary, check: setPermissionCheckHandler.mock.calls[0]![0]!, request: setPermissionRequestHandler.mock.calls[0]![0]! }
+  const primary = { mainFrame: { url: 'dsh-app://app/' } } as WebContents
+  const secondary = { mainFrame: { url: 'dsh-app://app/' } } as WebContents
+  const owned = new Set([primary, secondary])
+  installMicrophonePermissions({ setPermissionCheckHandler, setPermissionRequestHandler }, contents => owned.has(contents))
+  return { primary, secondary, owned, check: setPermissionCheckHandler.mock.calls[0]![0]!,
+    request: setPermissionRequestHandler.mock.calls[0]![0]! }
 }
-it('allows only audio checks from the owned primary application frame', () => {
+it('allows only audio checks from either owned application main frame', () => {
   const f = fixture(), details = { isMainFrame: true, mediaType: 'audio' as const }
   expect(f.check(f.primary, 'media', 'dsh-app://app', details)).toBe(true)
+  expect(f.check(f.secondary, 'media', 'dsh-app://app', details)).toBe(true)
+  f.owned.delete(f.secondary)
+  expect(f.check(f.secondary, 'media', 'dsh-app://app', details)).toBe(false)
   expect(f.check(null, 'media', 'dsh-app://app', details)).toBe(false)
   expect(f.check({} as WebContents, 'media', 'dsh-app://app', details)).toBe(false)
   expect(f.check(f.primary, 'media', 'https://example.com', details)).toBe(false)

@@ -7,8 +7,8 @@ import type { IpcMainInvokeEvent } from 'electron'
 import { join } from 'node:path'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import type { MenuItemConstructorOptions, MessageBoxOptions } from 'electron'
-import { DESKTOP_IPC, type DesktopUpdateState } from '../src/ipc.ts'
+import type { BrowserWindowConstructorOptions, MenuItemConstructorOptions, MessageBoxOptions } from 'electron'
+import { DESKTOP_IPC, SECONDARY_WINDOW_ARGUMENT, type DesktopUpdateState } from '../src/ipc.ts'
 import { MANDATORY_IPC } from '../src/mandatory-update-ipc.ts'
 import { DesktopHostFatalError, DesktopHostUncleanExitError } from '../src/host-process.ts'
 import { en, zh } from '../src/locale.ts'
@@ -45,6 +45,9 @@ const harness = await vi.hoisted(async () => {
   }
   const windows: FakeWindow[] = []
   let windowFailure: Error | undefined
+  let windowId = 0
+  let focusedWindow: FakeWindow | undefined
+  const updateFocusedWindow = (window: FakeWindow): void => { focusedWindow = window }
   const powerMonitor = new EventEmitter()
   const hosts: FakeHost[] = []
   const handlers = new Map<string, InvokeHandler>()
@@ -82,13 +85,14 @@ const harness = await vi.hoisted(async () => {
     readonly contentView = { addChildView: vi.fn(), removeChildView: vi.fn() }
     readonly urls: string[] = []
     readonly webContents = Object.assign(new EventEmitter(), {
-      id: 42,
+      id: ++windowId,
       setWindowOpenHandler: vi.fn(),
       insertCSS: vi.fn(async () => 'blur'),
       removeInsertedCSS: vi.fn(async () => {}),
       openDevTools: vi.fn(),
       getURL: () => this.urls.at(-1) ?? '',
       mainFrame: { url: '' },
+      get focusedFrame() { return this.mainFrame },
       getZoomFactor: () => 1,
       isDestroyed: () => this.destroyed,
       setIgnoreMenuShortcuts: vi.fn(),
@@ -99,9 +103,26 @@ const harness = await vi.hoisted(async () => {
       }),
     })
     readonly shown = deferred()
-    readonly show = vi.fn(() => { this.shown.resolve() })
-    readonly hide = vi.fn()
-    readonly focus = vi.fn()
+    readonly show = vi.fn(() => { this.showInactive(); this.takeFocus() })
+    readonly showInactive = vi.fn(() => {
+      if (!this.visible) { this.visible = true; this.emit('show') }
+      this.shown.resolve()
+    })
+    readonly hide = vi.fn(() => {
+      if (!this.visible) return
+      this.visible = false
+      if (focusedWindow === this) focusedWindow = undefined
+      this.emit('hide')
+    })
+    readonly focus = vi.fn(() => { this.takeFocus() })
+    private takeFocus(): void {
+      const previous = focusedWindow
+      updateFocusedWindow(this)
+      if (previous !== this) {
+        previous?.emit('blur')
+        this.emit('focus')
+      }
+    }
     readonly moveTop = vi.fn()
     readonly setAlwaysOnTop = vi.fn()
     readonly restore = vi.fn()
@@ -111,7 +132,7 @@ const harness = await vi.hoisted(async () => {
     readonly setTitleBarOverlay = vi.fn()
     readonly setVibrancy = vi.fn()
     readonly setBackgroundColor = vi.fn()
-    constructor(readonly options: { show: boolean; modal?: boolean }) {
+    constructor(readonly options: BrowserWindowConstructorOptions) {
       super(); if (windowFailure !== undefined) throw windowFailure; windows.push(this)
     }
     isDestroyed() { return this.destroyed }
@@ -120,9 +141,10 @@ const harness = await vi.hoisted(async () => {
     readonly setFullScreen = vi.fn((flag: boolean) => { this.fullscreen = flag; this.emit(flag ? 'enter-full-screen' : 'leave-full-screen') })
     minimized = false
     isMinimized() { return this.minimized }
-    visible = true
+    visible = false
     isVisible() { return this.visible }
-    isFocused() { return true }
+    isEnabled() { return true }
+    isFocused() { return focusedWindow === this }
     async loadURL(url: string) {
       this.urls.push(url)
       this.webContents.mainFrame.url = url
@@ -133,7 +155,7 @@ const harness = await vi.hoisted(async () => {
     getContentBounds() { return { x: 0, y: 0, width: 900, height: 650 } }
     setBounds() {}
     setTitle = vi.fn()
-    destroy() { this.destroyed = true; this.emit('closed') }
+    destroy() { this.destroyed = true; if (focusedWindow === this) focusedWindow = undefined; this.webContents.emit('destroyed'); this.emit('closed') }
     close() {
       const event = { preventDefault: vi.fn() }
       this.emit('close', event)
@@ -271,6 +293,8 @@ const harness = await vi.hoisted(async () => {
     reset() {
       accountListener = undefined
       windows.length = 0
+      focusedWindow = undefined
+      windowId = 0
       views.length = 0; hosts.length = 0; handlers.clear(); app.removeAllListeners()
       trays.length = 0
       backgroundNotice.markerPath = undefined
@@ -410,8 +434,9 @@ vi.mock('../src/platform-view.ts', async importOriginal => ({
   DesktopPlatformView: class {
     notifyLocaleChanged() {}
     setSession() {}
-    setBounds() {}
-    close() {}
+    setBoundsFor() {}
+    closeFor() {}
+    closeForPolicy() {}
     closeAndWait(): Promise<void> { return harness.platformCloseAndWait() }
     dispose(): Promise<void> { return harness.platformDispose() }
   },
@@ -443,7 +468,7 @@ function invoke(channel: string, origin = channel === DESKTOP_IPC.boot ? 'app' :
     const sender = harness.windows[0]!.webContents
     return handler({ sender, senderFrame: sender.mainFrame }, ...args)
   }
-  return handler({ senderFrame: { url: `dsh-app://${origin}/index.html` } }, ...args)
+  return handler({ sender: {}, senderFrame: { url: `dsh-app://${origin}/index.html` } }, ...args)
 }
 
 function applicationMenuItems(): MenuItemConstructorOptions[] {
@@ -821,7 +846,8 @@ describe('desktop main startup', () => {
     const menu = applicationMenuItems()
     const visible = menu.filter(item => item.visible !== false)
     expect(visible.map(item => item.role === 'quit' ? 'quit' : item.label ?? item.type)).toEqual([
-      messages.aboutMenu, 'separator', messages.checkUpdatesMenu,
+      messages.aboutMenu, 'separator',
+      ...platform === 'win32' ? [messages.newWindow, 'separator'] : [], messages.checkUpdatesMenu,
       ...platform === 'linux' ? [] : [messages.cliCommandMenu],
       'separator', ...packaged ? [] : [messages.reloadPageMenu, messages.restartAppHostMenu],
       messages.toggleDevToolsMenu, 'separator',
@@ -1286,6 +1312,7 @@ describe('desktop main startup', () => {
     await harness.preparing.promise
     const window = harness.windows[0]!
     // Minimizing drops the vibrancy material and paints the theme's opaque fill.
+    window.visible = true
     window.minimized = true
     window.emit('minimize')
     expect(window.setVibrancy).toHaveBeenLastCalledWith(null)
@@ -1377,8 +1404,7 @@ describe('desktop main startup', () => {
 
   it('maps Windows caption menus to localized native commands and rejects foreign popup requests', async () => {
     vi.spyOn(process, 'platform', 'get').mockReturnValue('win32')
-    await import('../src/main.ts')
-    await harness.preparing.promise
+    await readyWorkspace()
     const window = harness.windows[0]!
     const event = { sender: window.webContents, senderFrame: window.webContents.mainFrame }
     const appearance = harness.ipcOn.mock.calls.find(([channel]) => channel === DESKTOP_IPC.windowsAppearance)![1]
@@ -1386,12 +1412,12 @@ describe('desktop main startup', () => {
     appearance(event, 'zh-CN', '#fff', '#000')
     const handler = harness.handlers.get(DESKTOP_IPC.windowsMenu)!
     const foreignEvent = { ...event, sender: {} }
-    expect(() => handler(foreignEvent, 'application', 48, 34)).toThrow('rejected sender')
+    expect(() => handler(foreignEvent, 'application', 48, 34)).toThrow('unowned renderer')
     expect(() => handler(event, 'arbitrary-command', 48, 34)).toThrow('invalid popup request')
     expect(() => handler(event, 'application', NaN, 34)).toThrow('invalid popup request')
     const application = handler(event, 'application', 48, 34)
     expect(harness.menu.buildFromTemplate.mock.lastCall![0].map(item => item.label ?? item.type)).toEqual([
-      '关于 DeepSeek Harness', 'separator', '检查更新…', '管理 dsh 命令…', 'separator', zh.toggleDevToolsMenu, 'separator', '退出',
+      '关于 DeepSeek Harness', 'separator', zh.newWindow, 'separator', '检查更新…', '管理 dsh 命令…', 'separator', zh.toggleDevToolsMenu, 'separator', '退出',
     ])
     expect(harness.popup.mock.lastCall![0]).toMatchObject({ window, x: 48, y: 34 })
     expect(harness.popup.mock.lastCall![0].callback).toBeTypeOf('function')
@@ -1471,20 +1497,25 @@ describe('desktop main startup', () => {
     expect(harness.connectWelcome).toHaveBeenCalledWith(`${protocol}//127.0.0.1:3080/?token=test`, 'test-cookie')
     expect(harness.removeLegacyHostCookies).toHaveBeenCalledWith(harness.hostCookies, `${protocol}//127.0.0.1:3080/?token=test`)
     const handler = harness.socketHeaders.mock.calls[0]![1] as (
-      details: { url: string; webContentsId: number; requestHeaders: Record<string, string> },
+      details: { url: string; webContents: object; frame: object | null; initiatorOrigin: string; requestHeaders: Record<string, string> },
       callback: (result: unknown) => void,
     ) => void
     const callback = vi.fn()
     const socketProtocol = protocol === 'https:' ? 'wss:' : 'ws:'
-    const details = { url: `${socketProtocol}//127.0.0.1:3080/api/remote.mux`, webContentsId: 42, requestHeaders: { Origin: 'dsh-app://app' } }
+    const webContents = harness.windows[0]!.webContents
+    const details = { url: `${socketProtocol}//127.0.0.1:3080/api/remote.mux`, webContents, frame: webContents.mainFrame,
+      initiatorOrigin: 'dsh-app://app', requestHeaders: { Origin: 'dsh-app://app' } }
     handler(details, callback)
     expect(callback).toHaveBeenLastCalledWith({ requestHeaders: {
       origin: `${protocol}//127.0.0.1:3080`, cookie: 'test-cookie', 'sec-fetch-site': 'same-origin',
     } })
     handler({ ...details, requestHeaders: { Origin: 'https://other.example' } }, callback)
     expect(callback).toHaveBeenLastCalledWith({ cancel: true })
-    handler({ ...details, webContentsId: 43 }, callback)
-    expect(callback).toHaveBeenLastCalledWith({})
+    for (const change of [{ webContents: { id: webContents.id } }, { frame: null }, { frame: { ...webContents.mainFrame } },
+      { initiatorOrigin: 'https://other.example' }]) {
+      handler({ ...details, ...change }, callback)
+      expect(callback).toHaveBeenLastCalledWith({ cancel: true })
+    }
     handler({ ...details, url: `${socketProtocol}//127.0.0.1:9999/api/remote.mux` }, callback)
     expect(callback).toHaveBeenLastCalledWith({})
     handler({ ...details, url: `${socketProtocol === 'wss:' ? 'ws:' : 'wss:'}//127.0.0.1:3080/api/remote.mux` }, callback)
@@ -1544,6 +1575,11 @@ describe('desktop main startup', () => {
     const handler = harness.handlers.get(DESKTOP_IPC.directoryPick) as (event: IpcMainInvokeEvent) => Promise<string | null>
     expect(handler).toBeTypeOf('function')
     const event = { sender: window.webContents, senderFrame: window.webContents.mainFrame } as unknown as IpcMainInvokeEvent
+    await expect(handler(event)).rejects.toThrow('workspace is unavailable')
+    harness.prepared.resolve()
+    await harness.hostStarted.promise
+    harness.hosts[0]!.ready.resolve()
+    await Promise.resolve(invoke(DESKTOP_IPC.boot))
     harness.dialog.showOpenDialog.mockResolvedValue({ canceled: false, filePaths: ['/workspace'] })
     await expect(handler(event)).resolves.toBe('/workspace')
     expect(harness.dialog.showOpenDialog).toHaveBeenCalledExactlyOnceWith(window, { properties: ['openDirectory', 'createDirectory'] })
@@ -1555,9 +1591,10 @@ describe('desktop main startup', () => {
     await import('../src/main.ts')
     await harness.preparing.promise
     const handler = harness.handlers.get(DESKTOP_IPC.boot)!
-    await expect(handler({ senderFrame: { url: 'https://other.example/' } })).rejects.toThrow('unowned renderer')
+    const sender = harness.windows[0]!.webContents
+    await expect(handler({ sender, senderFrame: { url: 'https://other.example/' } })).rejects.toThrow('unowned renderer')
     let settled = false
-    const boot = Promise.resolve(handler({ senderFrame: { url: 'dsh-app://app/' } })).then((value) => { settled = true; return value })
+    const boot = Promise.resolve(handler({ sender, senderFrame: sender.mainFrame })).then((value) => { settled = true; return value })
     await Promise.resolve()
     expect(settled).toBe(false)
     expect(harness.windows[0]!.urls).toEqual(['dsh-app://app/'])
@@ -1676,6 +1713,151 @@ describe('desktop main startup', () => {
     await Promise.resolve(invoke(DESKTOP_IPC.boot))
     return host
   }
+
+  function newWindowMenu(platform: 'darwin' | 'win32', owner = harness.windows[0]!): MenuItemConstructorOptions {
+    const items = platform === 'darwin'
+      ? harness.menu.mock.lastCall![0].find(item => item.label === en.fileMenu)!.submenu as MenuItemConstructorOptions[]
+      : (() => {
+        const sender = owner.webContents
+        void harness.handlers.get(DESKTOP_IPC.windowsMenu)!({ sender, senderFrame: sender.mainFrame }, 'application', 0, 0)
+        const menu = harness.menu.mock.lastCall![0]
+        harness.popup.mock.lastCall![0].callback!()
+        return menu
+      })()
+    return items.find(item => item.label === en.newWindow)!
+  }
+
+  it.each(['darwin', 'win32'] as const)('opens a full application document from the %s menu and keeps the final window in the background', async (platform) => {
+    vi.spyOn(process, 'platform', 'get').mockReturnValue(platform)
+    const host = await readyWorkspace()
+    const first = harness.windows[0]!
+    const item = newWindowMenu(platform)
+    expect(item).toMatchObject({ enabled: true, accelerator: 'CommandOrControl+Shift+N' })
+    ;(item.click as () => void)()
+    const second = harness.windows[1]!
+    await second.shown.promise
+    expect(second.urls).toEqual(first.urls)
+    expect(second.options.webPreferences?.preload).toContain('preload-app.cjs')
+    expect(second.options).toMatchObject({ webPreferences: {
+      sandbox: true, contextIsolation: true, webviewTag: true, additionalArguments: [SECONDARY_WINDOW_ARGUMENT],
+    } })
+    expect(first.options).not.toHaveProperty('webPreferences.additionalArguments')
+    expect(harness.hosts).toEqual([host])
+    const sender = second.webContents
+    const event = { sender, senderFrame: sender.mainFrame }
+    await expect(harness.handlers.get(DESKTOP_IPC.boot)!(event)).resolves.toEqual({ injections: [], streamBaseUrl: 'http://127.0.0.1:3080' })
+    harness.dialog.showOpenDialog.mockResolvedValue({ canceled: false, filePaths: ['/secondary'] })
+    await expect(harness.handlers.get(DESKTOP_IPC.directoryPick)!(event)).resolves.toBe('/secondary')
+    expect(harness.dialog.showOpenDialog).toHaveBeenLastCalledWith(second, { properties: ['openDirectory', 'createDirectory'] })
+    const headers = harness.socketHeaders.mock.calls[0]![1] as (details: object, callback: (result: unknown) => void) => void
+    const callback = vi.fn()
+    const handshake = { url: 'ws://127.0.0.1:3080/api/remote.mux', webContents: sender, frame: sender.mainFrame,
+      initiatorOrigin: 'dsh-app://app', requestHeaders: { Origin: 'dsh-app://app' } }
+    headers(handshake, callback)
+    expect(callback).toHaveBeenLastCalledWith({ requestHeaders: { origin: 'http://127.0.0.1:3080',
+      cookie: 'test-cookie', 'sec-fetch-site': 'same-origin' } })
+    if (platform === 'win32') {
+      const appearance = harness.ipcOn.mock.calls.find(([channel]) => channel === DESKTOP_IPC.windowsAppearance)![1]
+      appearance(event, 'en', '#123', '#fff')
+      expect(second.setTitleBarOverlay).toHaveBeenCalledExactlyOnceWith({ color: '#123', symbolColor: '#fff' })
+      expect(first.setTitleBarOverlay).not.toHaveBeenCalled()
+    }
+    first.close()
+    expect(first.isDestroyed()).toBe(true)
+    expect(harness.backgroundNotice.close).not.toHaveBeenCalled()
+    const stale = { ...handshake, webContents: first.webContents, frame: first.webContents.mainFrame }
+    headers(stale, callback)
+    expect(callback).toHaveBeenLastCalledWith({ cancel: true })
+    await expect(harness.handlers.get(DESKTOP_IPC.boot)!({ sender: first.webContents, senderFrame: first.webContents.mainFrame }))
+      .rejects.toThrow('unowned renderer')
+    second.close()
+    expect(second.isVisible()).toBe(false)
+    expect(second.isDestroyed()).toBe(false)
+    expect(harness.backgroundNotice.close).toHaveBeenCalledTimes(platform === 'win32' ? 1 : 0)
+    if (platform === 'darwin') harness.app.emit('activate', {}, false)
+    else harness.trays[0]!.emit('click')
+    expect(second.isVisible()).toBe(true)
+    expect(second.urls).toEqual(['dsh-app://app/'])
+    expect(harness.hosts).toEqual([host])
+    expect(host.stop).not.toHaveBeenCalled()
+  })
+
+  it('reloads both live windows after a failed installation and rejects new requests during Host replacement', async () => {
+    const host = await readyWorkspace()
+    const first = harness.windows[0]!
+    ;(newWindowMenu('win32').click as () => void)()
+    const second = harness.windows[1]!
+    await second.shown.promise
+    harness.dialog.showMessageBox.mockResolvedValue({ response: 0 })
+    harness.publishUpdate({ phase: 'installing', version: '1.0.1' })
+    const duringInstall = newWindowMenu('win32', second)
+    expect(duringInstall.enabled).toBe(false)
+    ;(duringInstall.click as () => void)()
+    expect(harness.windows).toHaveLength(2)
+    const pending = harness.prepareUpdate()
+    await host.stopping.promise
+    host.exited.resolve()
+    await expect(pending).resolves.toBe(true)
+    const replacementStarting = harness.nextHostStart()
+    harness.publishUpdate({ phase: 'error', failedOperation: 'install', version: '1.0.1' })
+    await replacementStarting
+    const replacement = harness.hosts[1]!
+    const duringRecovery = newWindowMenu('win32', second)
+    expect(duringRecovery.enabled).toBe(false)
+    ;(duringRecovery.click as () => void)()
+    expect(harness.windows).toHaveLength(2)
+    replacement.url = 'http://127.0.0.1:40000/?token=test'
+    replacement.ready.resolve()
+    await vi.waitFor(() => { expect(first.urls).toHaveLength(2); expect(second.urls).toHaveLength(2) })
+    const sender = second.webContents
+    await expect(harness.handlers.get(DESKTOP_IPC.boot)!({ sender, senderFrame: sender.mainFrame }))
+      .resolves.toMatchObject({ streamBaseUrl: 'http://127.0.0.1:40000' })
+    expect(harness.hosts).toEqual([host, replacement])
+  })
+
+  it.each(['darwin', 'win32'] as const)('suspends additional %s windows until mandatory policy clears', async (platform) => {
+    vi.spyOn(process, 'platform', 'get').mockReturnValue(platform)
+    harness.embeddedPolicy = { origin: 'https://policy.example.com', allowedPageOrigins: ['https://downloads.example.com'] }
+    let force = false
+    const request = vi.fn<typeof fetch>().mockImplementation(async () => Response.json(force
+      ? { code: 40005, data: { show_content: { title: 'Update required', detail: 'Please update' } } }
+      : { code: 0, data: { biz_code: 0, biz_data: null } }))
+    vi.stubGlobal('fetch', request)
+    const host = await readyWorkspace()
+    const first = harness.windows[0]!
+    const click = newWindowMenu(platform).click as () => void
+    click()
+    const second = harness.windows[1]!
+    await second.shown.promise
+    const pending = vi.fn()
+    if (platform === 'darwin') {
+      first.fullscreen = true
+      first.setFullScreen.mockImplementationOnce(pending)
+    }
+    force = true
+    await invoke(DESKTOP_IPC.updatesChannelSet, 'app', 'stable')
+    await harness.policyBlocked.promise
+    const policyOwner = platform === 'win32' ? second.webContents : harness.views.at(-1)!.webContents
+    const event = { sender: policyOwner, senderFrame: policyOwner.mainFrame }
+    expect(harness.handlers.get(MANDATORY_IPC.status)!(event)).toMatchObject({ policy: { blocking: true } })
+    expect(second.isVisible()).toBe(true)
+    if (platform === 'win32') expect(first.isVisible()).toBe(false)
+    else expect(pending).toHaveBeenCalledWith(false)
+    click()
+    expect(harness.windows).toHaveLength(2)
+    const firstSender = { sender: first.webContents, senderFrame: first.webContents.mainFrame }
+    await expect(harness.handlers.get(DESKTOP_IPC.directoryPick)!(firstSender)).rejects.toThrow('workspace is unavailable')
+    force = false
+    await harness.handlers.get(MANDATORY_IPC.action)!(event, 'refresh')
+    if (platform === 'darwin') {
+      first.fullscreen = false
+      first.emit('leave-full-screen')
+    }
+    expect(first.isVisible()).toBe(true)
+    expect(second.isVisible()).toBe(true)
+    expect(harness.hosts).toEqual([host])
+    expect(host.stop).not.toHaveBeenCalled()
+  })
 
   it('hides the workspace before intentional Host shutdown can look like reconnection', async () => {
     const host = await readyWorkspace()
@@ -2247,7 +2429,7 @@ describe('desktop main startup', () => {
   })
 
   it('downloads on the first click and opens installation confirmation only after readiness', async () => {
-    await readyForUpdate()
+    await readyWorkspace()
     harness.updateState = { phase: 'available', version: '1.0.1-nightly.1' }
     const downloading = Promise.withResolvers<DesktopUpdateState>()
     const started = Promise.withResolvers<undefined>()
@@ -2709,7 +2891,7 @@ describe('desktop main startup', () => {
     const handler = harness.handlers.get(DESKTOP_IPC.bootFailed)! as (event: unknown, message: unknown) => void
     const event = { sender: window.webContents, senderFrame: frame }
     expect(() => { handler({ ...event, senderFrame: { url: 'https://other.example/' } }, 'untrusted') }).toThrow('unowned renderer')
-    expect(() => { handler({ ...event, senderFrame: { ...frame } }, 'subframe') }).toThrow('non-primary frame')
+    expect(() => { handler({ ...event, senderFrame: { ...frame } }, 'subframe') }).toThrow('unowned renderer')
     expect(() => { handler(event, {}) }).toThrow('must be text')
     expect(harness.dialog.showMessageBox).not.toHaveBeenCalled()
     handler(event, 'client mount failed')

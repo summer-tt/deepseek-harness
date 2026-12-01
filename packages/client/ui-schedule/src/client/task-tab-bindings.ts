@@ -18,6 +18,7 @@
  * succeeded after the tab appeared cannot resolve. Only the task's Session and id are stored; its name, instruction, and
  * deliveries are not.
  */
+import { windowViewStorage } from '@deepseek-ai/dsh-client-store'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { ScheduleId } from '@deepseek-ai/dsh-schedule/client'
 
@@ -184,14 +185,13 @@ export class TaskTabBindings {
   private document(sessionId: SessionId): Map<string, StoredEntry> {
     const cached = this.memory.get(sessionId)
     if (cached !== undefined) return cached
-    if (typeof localStorage === 'undefined') return new Map()
-    let raw: string | null
+    let raw: string | null | undefined
     try {
-      raw = localStorage.getItem(PREFIX + sessionId)
+      raw = windowViewStorage()?.getItem(PREFIX + sessionId)
     } catch (_storageUnavailable) {
       return new Map()
     }
-    if (raw === null) return new Map()
+    if (raw == null) return new Map()
     const entries = entriesOf(raw)
     this.memory.set(sessionId, entries)
     return entries
@@ -211,11 +211,11 @@ export class TaskTabBindings {
       ? entries
       : new Map([...entries].filter(([tabId]) => live.includes(tabId)))
     this.memory.set(sessionId, kept)
-    if (typeof localStorage === 'undefined') return
     try {
+      const storage = windowViewStorage()
       const key = PREFIX + sessionId
-      if (kept.size === 0) localStorage.removeItem(key)
-      else localStorage.setItem(key, JSON.stringify(Object.fromEntries(kept)))
+      if (kept.size === 0) storage?.removeItem(key)
+      else storage?.setItem(key, JSON.stringify(Object.fromEntries(kept)))
     } catch (error) {
       console.error('Task tab binding persistence failed:', error)
     }

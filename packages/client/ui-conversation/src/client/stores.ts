@@ -1,5 +1,5 @@
 /** Per-session Conversation store shared by the shell body and header. */
-import { defineStore, type EngineStoreHandle } from '@deepseek-ai/dsh-client-store'
+import { defineStore, windowViewStorage, type EngineStoreHandle } from '@deepseek-ai/dsh-client-store'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { ConversationStoreState } from './contract/views.ts'
 import type { DraftInput, DraftSnapshot } from './contract/draft-editor.ts'
@@ -32,7 +32,7 @@ export function createConversationStore(): EngineStoreHandle<ConversationStoreSt
       },
       completeViewRequest: (d) => { d.viewRequest = null },
     },
-  })
+  }, windowViewStorage)
 }
 
 /**
@@ -42,10 +42,9 @@ export function createConversationStore(): EngineStoreHandle<ConversationStoreSt
  */
 export function readConversationDraft(sessionId: SessionId): DraftSnapshot {
   const empty: DraftSnapshot = { text: '', references: [] }
-  if (typeof localStorage === 'undefined') return empty
   try {
-    const raw = localStorage.getItem(`${CONVERSATION_STORE_KEY}.${sessionId}`)
-    if (raw === null) return empty
+    const raw = windowViewStorage()?.getItem(`${CONVERSATION_STORE_KEY}.${sessionId}`)
+    if (raw == null) return empty
     const stored: unknown = JSON.parse(raw)
     if (typeof stored !== 'object' || stored === null || !('draft' in stored)) return empty
     return parseStoredDraft(stored.draft) ?? empty
@@ -61,10 +60,9 @@ export function readConversationDraft(sessionId: SessionId): DraftSnapshot {
  * @returns the preferred View id, or null when storage has no usable value.
  */
 export function readConversationViewPreference(sessionId: SessionId): string | null {
-  if (typeof localStorage === 'undefined') return null
   try {
-    const raw = localStorage.getItem(`${CONVERSATION_STORE_KEY}.${sessionId}`)
-    if (raw === null) return null
+    const raw = windowViewStorage()?.getItem(`${CONVERSATION_STORE_KEY}.${sessionId}`)
+    if (raw == null) return null
     const stored: unknown = JSON.parse(raw)
     if (typeof stored !== 'object' || stored === null || !('view' in stored)) return null
     return typeof stored.view === 'string' ? stored.view : null

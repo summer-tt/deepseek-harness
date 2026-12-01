@@ -80,6 +80,29 @@ function view() {
 }
 const bounds = { x: 10, y: 20, width: 800, height: 600 }
 
+it('retains the view for its owner until it closes or hides', async () => {
+  const { manager, owner } = setup()
+  const other = setup().owner
+  const notify = vi.fn()
+  try {
+    await manager.open(owner, 'usage', bounds, notify)
+    const first = view()
+    await expect(manager.open(other, 'top-up', bounds)).rejects.toThrow('another window')
+    manager.setBoundsFor(other, { ...bounds, x: 20 })
+    manager.closeFor(other)
+    expect(owner.contentView.removeChildView).not.toHaveBeenCalled()
+    expect(first.webContents.close).not.toHaveBeenCalled()
+    manager.setBoundsFor(owner, { ...bounds, x: 30 })
+    owner.emit('hide')
+    expect(notify).toHaveBeenCalledOnce()
+    expect(first.webContents.close).toHaveBeenCalledOnce()
+    await manager.open(other, 'top-up', bounds, notify)
+    expect(other.contentView.addChildView).toHaveBeenCalledOnce()
+    manager.closeFor(other)
+    expect(notify).toHaveBeenCalledOnce()
+  } finally { await manager.dispose() }
+})
+
 it('bootstraps only the owned main frame and never puts the token in a URL', async () => {
   const { manager, owner } = setup()
   await manager.open(owner, 'usage', bounds)
@@ -265,7 +288,7 @@ it('removes the native view when its application document reloads, without rende
   const { manager, owner, removeChildView } = setup()
   await manager.open(owner, 'usage', bounds)
   const child = view()
-  owner.webContents.emit('did-start-navigation', {}, 'dsh-app://app/', false, true)
+  owner.webContents.emit('did-start-navigation', { url: 'dsh-app://app/', isSameDocument: false, isMainFrame: true })
   expect(removeChildView).toHaveBeenCalledWith(child)
   expect(child.webContents.close).toHaveBeenCalledOnce()
   expect(owner.webContents.listenerCount('did-start-navigation')).toBe(0)
@@ -275,8 +298,8 @@ it('removes the native view when its application document reloads, without rende
 it('retains the view on same-document and subframe navigation', async () => {
   const { manager, owner } = setup()
   await manager.open(owner, 'usage', bounds)
-  owner.webContents.emit('did-start-navigation', {}, 'dsh-app://app/#account', true, true)
-  owner.webContents.emit('did-start-navigation', {}, 'about:blank', false, false)
+  owner.webContents.emit('did-start-navigation', { url: 'dsh-app://app/#account', isSameDocument: true, isMainFrame: true })
+  owner.webContents.emit('did-start-navigation', { url: 'about:blank', isSameDocument: false, isMainFrame: false })
   expect(view().webContents.close).not.toHaveBeenCalled()
   manager.close()
 })
@@ -298,7 +321,7 @@ it('does not reveal a pending view after the owner reloads or remove a replaceme
   const loading = manager.open(owner, 'usage', bounds)
   await vi.waitFor(() => { expect(state.views).toHaveLength(1) })
   const previous = view()
-  owner.webContents.emit('did-start-navigation', {}, 'dsh-app://app/', false, true)
+  owner.webContents.emit('did-start-navigation', { url: 'dsh-app://app/', isSameDocument: false, isMainFrame: true })
   state.loadBarrier = undefined
   await manager.open(owner, 'top-up', bounds)
   const current = view()
@@ -447,7 +470,7 @@ it.each(['did-start-navigation', 'closed', 'destroyed'])('cancels allocation whe
   browserSession().clearStorageData.mockReturnValueOnce(cleared.promise)
   const opening = manager.open(owner, 'usage', bounds)
   if (event === 'closed') owner.emit(event)
-  else owner.webContents.emit(event, {}, 'dsh-app://app/', false, true)
+  else owner.webContents.emit(event, { url: 'dsh-app://app/', isSameDocument: false, isMainFrame: true })
   cleared.resolve(undefined)
   await opening
   expect(state.views).toHaveLength(1)

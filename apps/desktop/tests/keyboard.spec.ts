@@ -38,29 +38,16 @@ vi.mock('electron', () => ({ ipcMain: ipc, BrowserWindow: overlays.Window, WebCo
 }) } }))
 const { installDesktopShortcuts } = await import('../src/keyboard.ts')
 const { DesktopBrowserGuests } = await import('../src/browser-guests.ts')
+const { DesktopProductWindows } = await import('../src/product-windows.ts')
 const { DesktopUpdateOverlays } = await import('../src/update-overlay.ts')
 afterEach(() => { vi.clearAllMocks() })
 
 type FrameFixture = { url: WebFrameMain['url']; name: WebFrameMain['name']; parent: FrameFixture | null }
-type ContentsFixture = EventEmitter & Pick<WebContents,
-  'isDestroyed' | 'isFocused' | 'send' | 'setIgnoreMenuShortcuts' | 'focus' | 'sendInputEvent'> & {
-    mainFrame: FrameFixture
-    focusedFrame: FrameFixture | null
-  }
+type ContentsFixture = WebContents
 type WindowFixture = EventEmitter & Pick<BrowserWindow, 'isDestroyed' | 'isFocused' | 'isEnabled' | 'close'> & {
   webContents: ContentsFixture
 }
 type InvokeFixture = { sender: object; senderFrame: object | null }
-type KeyboardFixture = Omit<ReturnType<typeof installDesktopShortcuts>, 'attach' | 'attachGuest'> & {
-  attach(window: WindowFixture): void
-  attachGuest(window: WindowFixture, guest: ContentsFixture, name: DesktopBrowserLeaseId): () => void
-}
-// Electron is substituted at module load; fixtures implement the native members exercised by this installer.
-const installFixture = installDesktopShortcuts as (
-  getWindow: () => WindowFixture | undefined, userData: string,
-  platform: Parameters<typeof installDesktopShortcuts>[2], updateMenu: () => void,
-  overlayInput: (window: WindowFixture) => { readonly revision: number; readonly blocked: boolean },
-) => KeyboardFixture
 type GuestsFixture = {
   acquire(owner: ContentsFixture, workspace: unknown): DesktopBrowserReservation
   release(owner: ContentsFixture, id: unknown): Promise<void>
@@ -73,7 +60,7 @@ function desktopDefaults(binding: ShortcutBinding): ShortcutDefinition['defaults
 
 function browserGuest(reservation: DesktopBrowserReservation) {
   const frame: FrameFixture = { url: `about:blank#${reservation.lease}`, name: '', parent: null }
-  const guest = Object.assign(new EventEmitter(), { mainFrame: frame, focusedFrame: frame,
+  const guest = Object.assign(new EventEmitter() as WebContents, { mainFrame: frame as WebFrameMain, focusedFrame: frame as WebFrameMain,
     getURL: () => frame.url, isDestroyed: () => false, isFocused: vi.fn(() => true),
     setWindowOpenHandler: vi.fn(), setIgnoreMenuShortcuts: vi.fn(), send: vi.fn(), close: vi.fn(),
     focus: vi.fn(), sendInputEvent: vi.fn() })
@@ -84,16 +71,23 @@ function browserGuest(reservation: DesktopBrowserReservation) {
 async function fixture(platform: 'macos' | 'windows' | 'linux' = 'macos') {
   const root = await mkdtemp(join(tmpdir(), 'dsh-keyboard-'))
   onTestFinished(async () => { await rm(root, { recursive: true, force: true }) })
-  const frame: FrameFixture = { url: 'dsh-app://app/', name: '', parent: null }
-  const contents = Object.assign(new EventEmitter(), { mainFrame: frame, focusedFrame: frame,
+  const frame = Object.assign({} as WebFrameMain, { url: 'dsh-app://app/', name: '', parent: null })
+  const contents = Object.assign(new EventEmitter() as WebContents, { id: 1, mainFrame: frame, focusedFrame: frame,
     isDestroyed: () => false, isFocused: () => true, send: vi.fn(),
     setIgnoreMenuShortcuts: vi.fn(), focus: vi.fn(), sendInputEvent: vi.fn() })
-  const window = Object.assign(new EventEmitter(), { webContents: contents, isDestroyed: vi.fn(() => false),
+  const window = Object.assign(new EventEmitter() as BrowserWindow, { webContents: contents, isDestroyed: vi.fn(() => false),
     isFocused: vi.fn(() => true), isEnabled: vi.fn(() => true), close: vi.fn() })
-  let current: WindowFixture | undefined = window
+  let current: BrowserWindow | undefined = window
   const updateMenu = vi.fn()
   const updateOverlays = new DesktopUpdateOverlays()
-  const keyboard = installFixture(() => current, root, platform, updateMenu, window => updateOverlays.input(window))
+  const registry = new DesktopProductWindows()
+  registry.add(window)
+  const openWindow = vi.fn()
+  const keyboard = installDesktopShortcuts(() => current, root, platform, updateMenu, window => updateOverlays.input(window), (event) => {
+    const owner = registry.sender(event)
+    if (owner === undefined) throw new Error('rejected sender: unowned renderer')
+    return owner
+  }, openWindow)
   keyboard.attach(current)
   onTestFinished(() => { keyboard.dispose() })
   const handlers = new Map<string, (event: InvokeFixture, ...args: unknown[]) => unknown>(
@@ -104,7 +98,8 @@ async function fixture(platform: 'macos' | 'windows' | 'linux' = 'macos') {
     { id: 'sidebar.left.toggle' as ShortcutCommandId, defaults: desktopDefaults({ code: 'KeyB', modifiers: ['primary'] }) },
   ]
   return { keyboard, window, updateOverlays, contents, frame, event, handlers, call, definitions, updateMenu,
-    detach: () => { current = undefined } }
+    registry, openWindow, setFocused: (window: BrowserWindow) => { current = window },
+    detach: () => { current = undefined; window.emit('closed') } }
 }
 
 function updateOverlayFixture(f: Awaited<ReturnType<typeof fixture>>) {
@@ -166,7 +161,7 @@ it('blocks macOS shortcuts while an update overlay loads and clears held and con
   expect(press('KeyK', 'keyDown', true)).toBe(true)
   closeMenu()
   await f.call(DESKTOP_IPC.shortcutsCloseWindow, snapshot.revision)
-  f.keyboard.sendEditingKey('C', ['control'])
+  f.keyboard.sendEditingKey(f.window, 'C', ['control'])
   expect(f.window.close).not.toHaveBeenCalled()
   expect(f.contents.sendInputEvent).not.toHaveBeenCalled()
   expect(f.contents.send).not.toHaveBeenCalled()
@@ -191,7 +186,7 @@ it('blocks macOS shortcuts while an update overlay loads and clears held and con
   expect(f.contents.send).toHaveBeenLastCalledWith(DESKTOP_IPC.shortcutsInput, expect.objectContaining({ kind: 'menu' }))
   await f.call(DESKTOP_IPC.shortcutsCloseWindow, snapshot.revision)
   expect(f.window.close).toHaveBeenCalledOnce()
-  f.keyboard.sendEditingKey('C', ['control'])
+  f.keyboard.sendEditingKey(f.window, 'C', ['control'])
   expect(f.contents.sendInputEvent).toHaveBeenCalledTimes(2)
 })
 
@@ -224,7 +219,7 @@ it.each([false, true])('blocks approved browser guest input across update overla
   }
   f.contents.send.mockClear()
   expect(press('KeyK', 'keyDown', true)).toBe(true)
-  f.keyboard.sendEditingKey('C', ['control'])
+  f.keyboard.sendEditingKey(f.window, 'C', ['control'])
   expect(guest.sendInputEvent).not.toHaveBeenCalled()
   expect(f.contents.send).not.toHaveBeenCalled()
   const second = open()
@@ -249,7 +244,7 @@ it.each([false, true])('blocks approved browser guest input across update overla
   expect(press('KeyB', 'keyUp')).toBe(false)
   expect(press('KeyK', 'keyDown', true)).toBe(true)
   expect(f.contents.send).toHaveBeenCalledTimes(2)
-  f.keyboard.sendEditingKey('C', ['control'])
+  f.keyboard.sendEditingKey(f.window, 'C', ['control'])
   expect(guest.sendInputEvent).toHaveBeenCalledTimes(2)
 })
 
@@ -500,7 +495,7 @@ it.each(['C', 'V', 'Z'])('delivers Windows Edit %s to the editor and physical in
   f.contents.sendInputEvent.mockImplementation((input: { type: 'keyDown' | 'keyUp' }) => { deliver(input.type) })
   f.contents.send.mockClear()
 
-  f.keyboard.sendEditingKey(keyCode, ['control'])
+  f.keyboard.sendEditingKey(f.window, keyCode, ['control'])
 
   expect(f.contents.focus).toHaveBeenCalledOnce()
   expect(editorInput).toEqual(['keyDown', 'keyUp'])
@@ -523,15 +518,15 @@ it('restores shortcut interception after native Edit delivery fails', async () =
   const f = await fixture('windows')
   await f.call<ShortcutConfigSnapshot>(DESKTOP_IPC.shortcutsGet, f.definitions)
   f.contents.sendInputEvent.mockImplementationOnce(() => { throw new Error('editor unavailable') })
-  expect(() => { f.keyboard.sendEditingKey('C', ['control']) }).toThrow('editor unavailable')
+  expect(() => { f.keyboard.sendEditingKey(f.window, 'C', ['control']) }).toThrow('editor unavailable')
   const preventDefault = vi.fn()
   f.contents.emit('before-input-event', { preventDefault }, { type: 'keyDown', code: 'KeyB', key: 'b', modifiers: ['control'],
     control: true, meta: false, alt: false, shift: false, isAutoRepeat: false, isComposing: false })
   expect(preventDefault).toHaveBeenCalledOnce()
   f.window.isDestroyed.mockReturnValue(true)
-  expect(() => { f.keyboard.sendEditingKey('C', ['control']) }).not.toThrow()
+  expect(() => { f.keyboard.sendEditingKey(f.window, 'C', ['control']) }).not.toThrow()
   f.detach()
-  expect(() => { f.keyboard.sendEditingKey('C', ['control']) }).not.toThrow()
+  expect(() => { f.keyboard.sendEditingKey(f.window, 'C', ['control']) }).not.toThrow()
   expect(f.contents.sendInputEvent).toHaveBeenCalledOnce()
 })
 
@@ -765,7 +760,7 @@ it('keeps browser guest chord state local and leaves accepted bindings active th
   await f.call(DESKTOP_IPC.shortcutsEdit, { type: 'set', id: 'sidebar.left.toggle',
     binding: { code: 'KeyF', secondCode: 'KeyG', modifiers: [] } }, initial.revision)
   const frame: FrameFixture = { url: 'https://example.test/', name: '', parent: null }
-  const guest = Object.assign(new EventEmitter(), { mainFrame: frame, focusedFrame: frame,
+  const guest = Object.assign(new EventEmitter() as WebContents, { mainFrame: frame as WebFrameMain, focusedFrame: frame as WebFrameMain,
     isDestroyed: () => false, isFocused: () => true, setIgnoreMenuShortcuts: vi.fn(),
     send: vi.fn(), focus: vi.fn(), sendInputEvent: vi.fn() })
   const blurListeners = f.window.listenerCount('blur')
@@ -806,7 +801,7 @@ it('delivers Windows Edit actions to the focused browser guest without invoking 
   await f.call(DESKTOP_IPC.shortcutsEdit, { type: 'set', id: 'sidebar.left.toggle',
     binding: { code: 'KeyC', modifiers: ['control'] } }, initial.revision)
   const frame: FrameFixture = { url: 'https://example.test/', name: '', parent: null }
-  const guest = Object.assign(new EventEmitter(), { mainFrame: frame, focusedFrame: frame,
+  const guest = Object.assign(new EventEmitter() as WebContents, { mainFrame: frame as WebFrameMain, focusedFrame: frame as WebFrameMain,
     isDestroyed: () => false, isFocused: () => true, setIgnoreMenuShortcuts: vi.fn(),
     send: vi.fn(), focus: vi.fn(), sendInputEvent: vi.fn() })
   const dispose = f.keyboard.attachGuest(f.window, guest, 'guest' as DesktopBrowserLeaseId)
@@ -819,12 +814,68 @@ it('delivers Windows Edit actions to the focused browser guest without invoking 
     if (!preventDefault.mock.calls.length) events.push(input.type)
   })
   f.contents.send.mockClear()
-  f.keyboard.sendEditingKey('C', ['control'])
+  f.keyboard.sendEditingKey(f.window, 'C', ['control'])
   expect(guest.focus).toHaveBeenCalledOnce()
   expect(events).toEqual(['keyDown', 'keyUp'])
   expect(f.contents.send).not.toHaveBeenCalled()
   expect(f.contents.sendInputEvent).not.toHaveBeenCalled()
   dispose()
-  f.keyboard.sendEditingKey('C', ['control'])
+  f.keyboard.sendEditingKey(f.window, 'C', ['control'])
   expect(f.contents.sendInputEvent).toHaveBeenCalledTimes(2)
+})
+
+it.each(['macos', 'windows'] as const)('opens one window per %s accelerator press and preserves custom bindings', async (platform) => {
+  const f = await fixture(platform)
+  const initial = await f.call<ShortcutConfigSnapshot>(DESKTOP_IPC.shortcutsGet, f.definitions)
+  const press = (isAutoRepeat = false, type = 'keyDown'): ReturnType<typeof vi.fn> => {
+    const preventDefault = vi.fn()
+    f.contents.emit('before-input-event', { preventDefault }, { type, code: 'KeyN', key: 'N', modifiers: [],
+      meta: platform === 'macos', control: platform === 'windows', alt: false, shift: true, isAutoRepeat, isComposing: false })
+    return preventDefault
+  }
+  expect(press()).toHaveBeenCalledOnce()
+  press(true)
+  press(false, 'keyUp')
+  expect(f.openWindow).toHaveBeenCalledExactlyOnceWith(f.window)
+  await f.call(DESKTOP_IPC.shortcutsRecording, true)
+  press()
+  expect(f.openWindow).toHaveBeenCalledOnce()
+  await f.call(DESKTOP_IPC.shortcutsRecording, false)
+  const binding = { code: 'KeyN', modifiers: ['primary', 'shift'] }
+  await f.call(DESKTOP_IPC.shortcutsEdit, { type: 'set', id: f.definitions[0]!.id, binding }, initial.revision)
+  f.contents.send.mockClear()
+  expect(press()).toHaveBeenCalledOnce()
+  expect(f.contents.send).toHaveBeenCalledExactlyOnceWith(DESKTOP_IPC.shortcutsInput, expect.objectContaining({ code: 'KeyN', shift: true }))
+  expect(f.openWindow).toHaveBeenCalledOnce()
+})
+
+it('shares shortcut preferences but leaves catalog, recording and navigation state with the focused window', async () => {
+  const f = await fixture('windows')
+  const initial = await f.call<ShortcutConfigSnapshot>(DESKTOP_IPC.shortcutsGet, f.definitions)
+  const frame = Object.assign({} as WebFrameMain, { url: 'dsh-app://app/', parent: null, name: '' })
+  const contents = Object.assign(new EventEmitter() as WebContents, { id: 2, mainFrame: frame, focusedFrame: frame,
+    isDestroyed: () => false, isFocused: () => true, setIgnoreMenuShortcuts: vi.fn(), send: vi.fn() })
+  const second = Object.assign(new EventEmitter() as BrowserWindow, {
+    webContents: contents, isDestroyed: () => false, isFocused: () => true, isEnabled: () => true,
+  })
+  f.registry.add(second)
+  f.keyboard.attach(second)
+  const event = { sender: contents, senderFrame: frame }
+  expect(await f.handlers.get(DESKTOP_IPC.shortcutsGet)!(event, f.definitions)).toMatchObject({ revision: initial.revision })
+  await f.call(DESKTOP_IPC.shortcutsRecording, true)
+  f.window.isFocused.mockReturnValue(false)
+  f.setFocused(second)
+  const saved = await f.handlers.get(DESKTOP_IPC.shortcutsEdit)!(event,
+    { type: 'set', id: f.definitions[0]!.id, binding: { code: 'KeyJ', modifiers: ['primary'] } }, initial.revision)
+  expect(saved).toMatchObject({ status: 'saved' })
+  expect(f.contents.send).toHaveBeenLastCalledWith(DESKTOP_IPC.shortcutsChanged, expect.anything())
+  f.contents.emit('did-start-navigation', { isMainFrame: true, isSameDocument: false })
+  f.contents.send.mockClear()
+  contents.send.mockClear()
+  const preventDefault = vi.fn()
+  contents.emit('before-input-event', { preventDefault }, { type: 'keyDown', code: 'KeyJ', key: 'j', modifiers: ['control'],
+    control: true, meta: false, alt: false, shift: false, isAutoRepeat: false, isComposing: false })
+  expect(preventDefault).toHaveBeenCalledOnce()
+  expect(contents.send).toHaveBeenCalledExactlyOnceWith(DESKTOP_IPC.shortcutsInput, expect.objectContaining({ code: 'KeyJ' }))
+  expect(f.contents.send).not.toHaveBeenCalled()
 })

@@ -1,5 +1,5 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
-import { createSnapshotStore, defineStore, shallowEqual } from '../src/index.ts'
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
+import { createSnapshotStore, defineStore, shallowEqual, windowViewStorage } from '../src/index.ts'
 
 interface State {
   a: { n: number }
@@ -184,6 +184,30 @@ describe('createSnapshotStore', () => {
       "snapshot store 'spec-broken-write' persistence failed:",
       failure,
     )
+  })
+})
+
+describe('windowViewStorage', () => {
+  it('keeps window views in memory if secondary window storage is denied', () => {
+    vi.stubGlobal('dshDesktop', { isSecondaryWindow: true })
+    const profile = { getItem: vi.fn(), setItem: vi.fn(), removeItem: vi.fn() }
+    vi.stubGlobal('localStorage', profile)
+    const unavailable = vi.fn(() => { throw new Error('storage access denied') })
+    const original = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage')
+    Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, get: unavailable })
+    onTestFinished(() => {
+      if (original === undefined) Reflect.deleteProperty(globalThis, 'sessionStorage')
+      else Object.defineProperty(globalThis, 'sessionStorage', original)
+    })
+    const handle = defineStore({ init, persist: 'view', actions: {} }, windowViewStorage)
+    const view = handle.create()
+    view.store.set({ ...init(), a: { n: 2 } })
+    expect(view.getSnapshot().a.n).toBe(2)
+    view.clearPersisted()
+    expect(unavailable).toHaveBeenCalled()
+    expect(profile.getItem).not.toHaveBeenCalled()
+    expect(profile.setItem).not.toHaveBeenCalled()
+    expect(profile.removeItem).not.toHaveBeenCalled()
   })
 })
 

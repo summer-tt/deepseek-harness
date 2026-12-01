@@ -1086,6 +1086,26 @@ describe('UiWorkspaceService', () => {
     expect(b.sessions.create).toHaveBeenCalledExactlyOnceWith({ workspaceId: wid('a') })
   })
 
+  it('restores a secondary window’s navigation without reading or overwriting the primary selection', () => {
+    const primary = persistSelection({ sessionId: sid('primary') })
+    const secondary = new Map<string, string>()
+    vi.stubGlobal('dshDesktop', { isSecondaryWindow: true })
+    vi.stubGlobal('sessionStorage', {
+      getItem: (key: string) => secondary.get(key) ?? null,
+      setItem: (key: string, value: string) => { secondary.set(key, value) },
+    })
+    const options = {
+      sessions: sessionState([summary('primary'), summary('secondary')]),
+      workspaces: workspaceState(),
+    }
+    const first = bench(options)
+    expect(first.sessions.retain).not.toHaveBeenCalled()
+    first.uiWorkspace.openSession(sid('secondary'))
+    const reloaded = bench(options)
+    expect(reloaded.sessions.retain).toHaveBeenCalledExactlyOnceWith(sid('secondary'), { source: 'mainView' })
+    expect(JSON.parse(primary.get('dsh.sessions.current')!)).toEqual({ sessionId: sid('primary') })
+  })
+
   it('restores a saved ungrouped blank directly', () => {
     persistSelection({ sessionId: sid('saved') })
     const b = bench({

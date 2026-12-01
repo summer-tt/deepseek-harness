@@ -97,16 +97,16 @@ function rafBatch(notify: () => void): () => void {
  * frame-level skew, same nature as the object layer's microtask batching.
  *
  * @param init - initial state.
- * @param opts - flush mode and opt-in persistence (localStorage, keyed by name).
+ * @param opts - flush mode and optional keyed JSON persistence, defaulting to localStorage.
  * @returns the store.
  */
 export function createSnapshotStore<T>(
-  init: T, opts?: { flush?: 'raf' | 'sync'; persist?: { name: string } }): SnapshotStore<T> {
+  init: T, opts?: { flush?: 'raf' | 'sync'; persist?: { name: string; storage?: () => Storage | undefined } }): SnapshotStore<T> {
   // Immer enters through produce() in update() below (identical semantics to
   // the immer middleware without its setState-signature mutator generics).
   const withSelector = subscribeWithSelector(() => init)
   const api: StoreApi<T> = createStore<T>()(withSelector)
-  if (opts?.persist) attachPersistence(api, opts.persist.name)
+  if (opts?.persist) attachPersistence(api, opts.persist.name, opts.persist.storage ?? originStorage)
 
   let subscribe = (fn: () => void) => api.subscribe(() => {
     notifySubscribers([fn], '[client-store]')
@@ -135,30 +135,48 @@ export function createSnapshotStore<T>(
   }
 }
 
+/** Resolve the default origin storage; standalone Client runtimes may supply none. */
+function originStorage(): Storage | undefined {
+  return globalThis.localStorage
+}
+
 /**
- * Whole-value JSON persistence to localStorage. Hand-rolled instead of the
+ * Resolve storage for view state that needs isolation in secondary Desktop windows.
+ * @returns sessionStorage in secondary Desktop windows, or localStorage elsewhere, when accessible.
+ */
+export function windowViewStorage(): Storage | undefined {
+  const desktop = (globalThis as typeof globalThis & { dshDesktop?: { isSecondaryWindow?: boolean } }).dshDesktop
+  try {
+    return desktop?.isSecondaryWindow === true ? globalThis.sessionStorage : originStorage()
+  } catch (_storageUnavailable) {
+    return undefined
+  }
+}
+
+/**
+ * Whole-value JSON persistence to browser storage. Hand-rolled instead of the
  * zustand persist middleware: its write path spreads state into an object
  * (`partialize({ ...get() })`), exploding primitive state (a persisted string
  * draft becomes {0:'h',1:'e',...}) — not fixable via merge/deserialize options
  * because the corruption happens before serialization. Storage failures
  * (quota, private mode) only disable persistence, never break the store.
  */
-function attachPersistence<T>(api: StoreApi<T>, name: string): void {
-  // Non-browser runs (node e2e booting the client tree) have no localStorage:
-  // persistence silently disables — same contract as a storage failure, minus
-  // the per-store console noise a ReferenceError would produce.
-  if (typeof localStorage === 'undefined') return
+function attachPersistence<T>(api: StoreApi<T>, name: string, resolveStorage: () => Storage | undefined): void {
+  let storage: Storage | undefined
   try {
-    const raw = localStorage.getItem(name)
-    if (raw !== null) {
+    storage = resolveStorage()
+    const raw = storage?.getItem(name)
+    if (raw !== undefined && raw !== null) {
       api.setState(devFreeze(JSON.parse(raw) as T), true)
     }
   } catch (error) {
     console.error(`snapshot store '${name}' rehydration failed:`, error)
   }
+  if (storage === undefined) return
+  const target = storage
   api.subscribe((state) => {
     try {
-      localStorage.setItem(name, JSON.stringify(state))
+      target.setItem(name, JSON.stringify(state))
     } catch (error) {
       console.error(`snapshot store '${name}' persistence failed:`, error)
     }
@@ -186,8 +204,8 @@ export interface EngineStoreHandle<T, A extends ActionsDecl<T>> extends StoreHan
    * {@link StoreHandle.create} for scopeKey/persist semantics).
    *
    * Known boundary: the persist key is the storage identity, so multiple live
-   * instances created under the same resolved key share (and cross-pollute)
-   * one localStorage entry. Instance uniqueness per key is the caller's
+   * instances created under the same resolved key and storage share one entry.
+   * Instance uniqueness per key is the caller's
    * responsibility — production is safe because the framework caches one
    * instance per handle x scope key; tests wanting isolation use distinct
    * scope keys or persist-free declarations (multi-create freedom is a
@@ -212,10 +230,13 @@ export interface EngineStoreHandle<T, A extends ActionsDecl<T>> extends StoreHan
  * future TS version breaks this single-literal inference, the design's
  * documented fallback is currying (`defineStore(init).actions({...})`).
  * @param decl - init lambda (fresh state per instance), optional persist key, actions table.
+ * @param resolveStorage - optional storage resolver for persistence and explicit cleanup.
  * @returns the store handle.
  */
 export function defineStore<T, A extends ActionsDecl<T>>(
-  decl: StoreSpec<T, A> & { actions: A & ActionsDecl<T> }): EngineStoreHandle<T, A> {
+  decl: StoreSpec<T, A> & { actions: A & ActionsDecl<T> },
+  resolveStorage = originStorage,
+): EngineStoreHandle<T, A> {
   return {
     spec: decl,
     create(scopeKey?: string): EngineStoreInstance<T, A> {
@@ -224,7 +245,7 @@ export function defineStore<T, A extends ActionsDecl<T>>(
         : scopeKey === undefined ? decl.persist : `${decl.persist}.${scopeKey}`
       const store = createSnapshotStore<T>(
         decl.init(),
-        persistKey !== undefined ? { persist: { name: persistKey } } : undefined)
+        persistKey !== undefined ? { persist: { name: persistKey, storage: resolveStorage } } : undefined)
       const actions = {} as Record<string, (...params: unknown[]) => void>
       for (const key of Object.keys(decl.actions)) {
         const mutate = decl.actions[key] as (draft: T, ...params: unknown[]) => void
@@ -236,10 +257,10 @@ export function defineStore<T, A extends ActionsDecl<T>>(
         subscribe: fn => store.subscribe(fn),
         store,
         clearPersisted: () => {
-          if (persistKey === undefined || typeof localStorage === 'undefined') return
+          if (persistKey === undefined) return
           try {
-            localStorage.removeItem(persistKey)
-          } catch {
+            resolveStorage()?.removeItem(persistKey)
+          } catch (_storageUnavailable) {
             // Storage failures (private mode, quota teardown races) only skip
             // cleanup — the same non-fatal contract as attachPersistence.
           }

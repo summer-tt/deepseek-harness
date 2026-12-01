@@ -34,7 +34,8 @@ import { installDesktopFileDrag } from './file-drag.ts'
 import { installDesktopDirectoryPicker } from './directory-picker.ts'
 import { installMicrophonePermissions } from './microphone-permissions.ts'
 import { DesktopBackendController } from './backend-controller.ts'
-import { DESKTOP_IPC, SCHEME, assertDesktopSender, type DesktopUpdateState } from './ipc.ts'
+import { DESKTOP_IPC, SCHEME, SECONDARY_WINDOW_ARGUMENT, isDesktopDocument, type DesktopUpdateState } from './ipc.ts'
+import { DesktopProductWindows } from './product-windows.ts'
 import { readDeviceInfo } from './device-info.ts'
 import { desktopUpdateReadyConfirmation, formatDesktopMessage, resolveDesktopLocale, resolveDesktopStartupLocale } from './locale.ts'
 import type { DesktopMessages } from './locale.ts'
@@ -72,7 +73,7 @@ import { DesktopQuitConfirmation } from './quit-confirmation.ts'
 import { DesktopTray } from './tray.ts'
 import { DesktopBackgroundNotice } from './background-notice.ts'
 
-let focusPrimaryWindow = (): void => {}
+let focusDesktopWindow = (): void => {}
 let stopForRecovery = async (): Promise<void> => { await stopOperationReports() }
 let shuttingDown = false
 /**
@@ -87,7 +88,7 @@ let windowsLanguage: string | undefined = readDesktopLocaleCache(app.getPath('us
  * failure while tearing down a ready backend still reads as `running`.
  */
 let backendReady = false
-/** Error-level console output of the primary window, attached to crash reports. */
+/** Error-level console output of application windows, attached to crash reports. */
 const rendererConsole = new RendererConsoleTail()
 
 // Platform-conventional logs directory (macOS ~/Library/Logs/<name>, otherwise under userData);
@@ -261,14 +262,14 @@ function platformLoginUrl(authorizeUrl: string): string {
   return url.href
 }
 
-function createWindow(preload: string, show = false, primary = false): BrowserWindow {
+function createWindow(preload: string, secondary: boolean): BrowserWindow {
   const window = new BrowserWindow({
     width: 1280,
     height: 820,
     minWidth: 520,
     minHeight: 600,
-    show,
-    ...(process.platform === 'win32' && primary ? {
+    show: false,
+    ...(process.platform === 'win32' ? {
       backgroundColor: chromeFallbackFill(),
       titleBarStyle: 'hidden' as const,
       titleBarOverlay: { height: WINDOWS_TITLEBAR_HEIGHT, color: chromeFallbackFill(),
@@ -291,7 +292,8 @@ function createWindow(preload: string, show = false, primary = false): BrowserWi
       contextIsolation: true,
       sandbox: true,
       webSecurity: true,
-      webviewTag: primary,
+      webviewTag: true,
+      ...(secondary ? { additionalArguments: [SECONDARY_WINDOW_ARGUMENT] } : {}),
       devTools: true,
     },
   })
@@ -310,7 +312,7 @@ function createWindow(preload: string, show = false, primary = false): BrowserWi
     // current state so a fullscreen reload does not fall back to windowed CSS.
     window.webContents.on('did-finish-load', sendFullscreen)
   }
-  if (process.platform === 'win32' && primary) {
+  if (process.platform === 'win32') {
     const updateBackground = (): void => {
       if (!window.isDestroyed()) window.setBackgroundColor(chromeFallbackFill())
     }
@@ -368,12 +370,13 @@ function createWindow(preload: string, show = false, primary = false): BrowserWi
   })
   window.webContents.on('will-navigate', (event, url) => {
     const destination = new URL(url)
-    const current = new URL(window.webContents.getURL())
-    if (destination.protocol !== `${SCHEME}:`
-      && !(destination.protocol === 'http:' && destination.origin === current.origin)) {
+    if (!isDesktopDocument(url, 'app')) {
       event.preventDefault()
       if (['http:', 'https:'].includes(destination.protocol)) void shell.openExternal(url)
     }
+  })
+  window.webContents.on('will-redirect', (event, url, _inPlace, mainFrame) => {
+    if (mainFrame && !isDesktopDocument(url, 'app')) event.preventDefault()
   })
   return window
 }
@@ -406,10 +409,13 @@ async function main(): Promise<void> {
   let quitting = false
   let startup: Promise<void> | undefined
   let workspaceRecovery: Promise<void> | undefined
-  let mainWindow: BrowserWindow | undefined
+  const productWindows = new DesktopProductWindows()
+  const welcomeSuspended = new Set<BrowserWindow>()
+  const policySuspended = new Set<BrowserWindow>()
+  let policyWindow: BrowserWindow | undefined
   let welcomeWindow: BrowserWindow | undefined
   const installFileDrag = (): (() => Promise<void>) => installDesktopFileDrag(
-    event => assertProductSender(event),
+    event => assertWorkspaceSender(event),
     (address, signal) => {
       const host = backend.host
       if (host === undefined) return Promise.reject(new Error('File drag Host unavailable'))
@@ -453,9 +459,8 @@ async function main(): Promise<void> {
    */
   let sessionEnding = false
   const isQuitting = (): boolean => quitting
-  const currentMainWindow = (): BrowserWindow | undefined => mainWindow
   const ordinaryDialogs = new Set<AbortController>()
-  const currentDialogWindow = (): BrowserWindow | undefined => welcomeWindow ?? mainWindow
+  const currentDialogWindow = (): BrowserWindow | undefined => welcomeWindow ?? policyWindow ?? productWindows.preferred()
   const updateOverlays = new DesktopUpdateOverlays()
   const updateDialog = new DesktopUpdateDialog(fileURLToPath(new URL('./preload-update-dialog.cjs', import.meta.url)), () => locale, updateOverlays)
   const isMandatory = (): boolean => mandatoryPolicy?.state.blocking === true
@@ -471,10 +476,10 @@ async function main(): Promise<void> {
   }
   // Copy comes from the same locale as the update prompts so the dialog
   // chrome and its content never mix languages.
-  const showAbout = async (): Promise<void> => {
+  const showAbout = async (owner?: BrowserWindow): Promise<void> => {
     await ordinaryMessageBox({ type: 'info', title: locale.messages.aboutMenu, message: locale.messages.aboutProduct,
       detail: formatDesktopMessage(locale.messages.aboutVersion, { version: app.getVersion() }),
-      buttons: [locale.messages.updateAcknowledge], cancelId: 0 })
+      buttons: [locale.messages.updateAcknowledge], cancelId: 0 }, owner)
   }
   const commandManager = new DesktopCommandManager({
     resources: process.resourcesPath,
@@ -486,7 +491,6 @@ async function main(): Promise<void> {
     show: ordinaryMessageBox,
   })
   const appPreload = fileURLToPath(new URL('./preload-app.cjs', import.meta.url))
-  const applicationUrl = `${SCHEME}://app/`
   let hostUrl: string | undefined
   let hostCookie: string | undefined
   const browserGuests = new DesktopBrowserGuests(() => hostUrl)
@@ -506,28 +510,19 @@ async function main(): Promise<void> {
   let pendingWelcomeNotice: WelcomeNotice | undefined
   let previousAccountStatus: string | undefined
   const assertProductSender = (event: IpcMainInvokeEvent): BrowserWindow => {
-    assertDesktopSender(event, ['app'])
-    if (mainWindow === undefined || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents
-      || event.senderFrame === null || event.senderFrame !== mainWindow.webContents.mainFrame) {
-      throw new Error('dsh desktop: rejected IPC from an unowned renderer')
-    }
-    return mainWindow
+    const window = productWindows.sender(event)
+    if (window === undefined) throw new Error('dsh desktop: rejected IPC from an unowned renderer')
+    return window
   }
-  let navigation: { window: BrowserWindow; url: string; promise: Promise<void> } | undefined
-  const navigateMain = (url: string): Promise<void> => {
-    const window = mainWindow
-    if (quitting || window === undefined || window.isDestroyed()) return Promise.resolve()
-    if (navigation?.window === window && navigation.url === url) return navigation.promise
-    const next = { window, url, promise: Promise.resolve() }
-    next.promise = window.loadURL(url).catch((error: unknown) => {
-      if (quitting || shuttingDown || window.isDestroyed() || navigation !== next
-        || (error instanceof Error && 'code' in error && error.code === 'ERR_ABORTED')) return
-      navigation = undefined
-      throw error
+  const assertWorkspaceSender = (event: IpcMainInvokeEvent): BrowserWindow => {
+    const window = assertProductSender(event)
+    if (!enteredWorkspace || isMandatory()) throw new Error('dsh desktop: workspace is unavailable')
+    return window
+  }
+  const loadApplication = (window: BrowserWindow, force = false): Promise<void> =>
+    productWindows.load(window, force).catch((error: unknown) => {
+      if (!quitting && !shuttingDown) throw error
     })
-    navigation = next
-    return next.promise
-  }
   const platformView = new DesktopPlatformView(join(app.getAppPath(), 'lib', 'preload-platform-account.cjs'),
     () => locale.id === 'zh-CN' ? 'zh_CN' : 'en_US', process.platform === 'win32' ? 'win32' : 'darwin',
     owner => isMandatory() || updateOverlays.input(owner).blocked)
@@ -567,7 +562,7 @@ async function main(): Promise<void> {
           }
           if ((attempt?.phase === 'failed' || attempt?.phase === 'expired') && returnedAttempt !== attempt.id) {
             returnedAttempt = attempt.id
-            focusPrimaryWindow()
+            focusDesktopWindow()
           }
           if (state.status === 'credential-stored' && attempt?.phase === 'succeeded' && welcomeWindow !== undefined) void enterWorkspace({ activate: false }).catch(() => undefined)
           if (previousAccountStatus === 'credential-stored' && state.status === 'signed-out') {
@@ -613,6 +608,7 @@ async function main(): Promise<void> {
     else if (!shuttingDown) backendReady = state.phase === 'ready'
   })
 
+  let refreshApplicationMenuIfReady = (): void => {}
   const updateErrors = new WeakMap<DesktopUpdateState, Promise<void>>()
   const showUpdateFailure = (state: DesktopUpdateState): Promise<void> => {
     if (state.phase !== 'error') return Promise.resolve()
@@ -630,7 +626,7 @@ async function main(): Promise<void> {
     updateJournal?.state(state)
     updateState = state
     mandatoryUI?.sync()
-    for (const window of BrowserWindow.getAllWindows()) {
+    for (const window of productWindows.all()) {
       window.webContents.send(DESKTOP_IPC.updatesPresentation, updatePresentation(state))
     }
     if (state.phase === 'error' && state.failedOperation !== 'check' && state.failedOperation !== 'configuration') {
@@ -652,18 +648,21 @@ async function main(): Promise<void> {
         const recovery = hostReady.then(async () => {
           if (quitting) return
           // A replacement Host can have a new port, cookie, or boot injections even at the same URL.
-          navigation = undefined
-          await navigateMain(applicationUrl)
+          await Promise.all(productWindows.all().map(window => loadApplication(window, true)))
           if (backend.host !== undefined) updateJournal?.action('workspace-ready')
         })
         workspaceRecovery = recovery
         void recovery.catch((error: unknown) => { reportFatal(error, 'main') }).finally(() => {
           if (startup === hostReady) startup = undefined
-          if (workspaceRecovery === recovery) workspaceRecovery = undefined
+          if (workspaceRecovery === recovery) {
+            workspaceRecovery = undefined
+            refreshApplicationMenuIfReady()
+          }
         })
       }
       void showUpdateFailure(state).catch((error: unknown) => { console.error(error) })
     }
+    refreshApplicationMenuIfReady()
     return state
   }
 
@@ -677,9 +676,9 @@ async function main(): Promise<void> {
     finally { await Promise.all([operationJournal?.drain(500), reports]) }
   }
 
-  const reconcileBackend = (): Promise<void> => {
+  const reconcileBackend = (window: BrowserWindow): Promise<void> => {
     startup ??= (async () => {
-      await navigateMain(applicationUrl)
+      await loadApplication(window)
       await backend.start(async () => {
         await Promise.all([manager.applyRelease(), prepareHostEnvironment()])
       })
@@ -765,7 +764,7 @@ async function main(): Promise<void> {
   if (initialChannel.kind === 'error') updates.suspendConfiguration(initialChannel.error.path)
   const publishChannel = (state: DesktopChannelState): DesktopChannelState => {
     channelState = state
-    for (const window of BrowserWindow.getAllWindows()) {
+    for (const window of productWindows.all()) {
       window.webContents.send(DESKTOP_IPC.updatesChannelChanged, state)
       window.webContents.send(DESKTOP_IPC.updatesPresentation, updatePresentation(updates.state))
     }
@@ -812,24 +811,26 @@ async function main(): Promise<void> {
     return Promise.resolve(new Response(null, { status: 404 }))
   })
 
-  installDesktopDirectoryPicker(() => mainWindow)
-  installMicrophonePermissions(session.defaultSession, () => mainWindow?.webContents)
-  const shortcuts = installDesktopShortcuts(() => mainWindow, app.getPath('userData'),
-    process.platform === 'darwin' ? 'macos' : process.platform === 'win32' ? 'windows' : 'linux', () => { refreshApplicationMenu() }, window => updateOverlays.input(window))
+  installDesktopDirectoryPicker(assertWorkspaceSender)
+  installMicrophonePermissions(session.defaultSession, contents => enteredWorkspace && !isMandatory()
+    && productWindows.owner(contents) !== undefined && isDesktopDocument(contents.mainFrame.url, 'app'))
+  const shortcuts = installDesktopShortcuts(() => productWindows.preferred(), app.getPath('userData'),
+    process.platform === 'darwin' ? 'macos' : process.platform === 'win32' ? 'windows' : 'linux', () => { refreshApplicationMenu() },
+    window => ({ ...updateOverlays.input(window), blocked: !enteredWorkspace || updateOverlays.input(window).blocked
+      || isMandatory() && (process.platform !== 'win32' || window !== policyWindow) }),
+    assertProductSender, (owner) => { if (canOpenWindow()) openAdditionalWindow(owner) })
   app.on('will-quit', () => { shortcuts.dispose() })
 
   ipcMain.handle(DESKTOP_IPC.boot, async (event) => {
-    assertDesktopSender(event, ['app'])
+    assertProductSender(event)
     await startup
+    assertProductSender(event)
     if (backend.host === undefined || hostUrl === undefined) throw new Error('Desktop Host is unavailable')
     return { injections, streamBaseUrl: new URL(hostUrl).origin }
   })
 
   ipcMain.handle(DESKTOP_IPC.bootFailed, (event, message: unknown) => {
-    assertDesktopSender(event, ['app'])
-    if (event.sender !== mainWindow?.webContents || event.senderFrame !== event.sender.mainFrame) {
-      throw new Error('dsh desktop: rejected startup failure from a non-primary frame')
-    }
+    assertProductSender(event)
     if (typeof message !== 'string') throw new Error('dsh desktop: startup failure must be text')
     reportFatal(new Error(message), 'web-boot')
   })
@@ -844,59 +845,50 @@ async function main(): Promise<void> {
   })
 
   session.defaultSession.webRequest.onBeforeSendHeaders({ urls: ['ws://127.0.0.1/*', 'wss://127.0.0.1/*'] }, (details, callback) => {
-    if (hostUrl === undefined || hostCookie === undefined || details.webContentsId !== mainWindow?.webContents.id) {
-      callback({})
-      return
-    }
+    if (backend.host === undefined || hostUrl === undefined || hostCookie === undefined) { callback({}); return }
     const target = new URL(hostUrl)
     const requested = new URL(details.url)
     if (requested.host !== target.host || requested.protocol !== (target.protocol === 'https:' ? 'wss:' : 'ws:')) { callback({}); return }
+    // Electron supplies WebContents and frame from the same RenderFrameHost for the handshake.
+    const contents = details.webContents
+    const frame = details.frame
     const headers = Object.fromEntries(Object.entries(details.requestHeaders).map(([name, value]) => [name.toLowerCase(), value]))
-    if (headers.origin !== 'dsh-app://app') { callback({ cancel: true }); return }
+    if (contents === undefined || frame == null || productWindows.sender({ sender: contents, senderFrame: frame }) === undefined
+      || headers.origin !== `${SCHEME}://app`
+      || (details.initiatorOrigin !== undefined && details.initiatorOrigin !== `${SCHEME}://app`)) {
+      callback({ cancel: true })
+      return
+    }
     callback({ requestHeaders: { ...headers, origin: target.origin, cookie: hostCookie, 'sec-fetch-site': 'same-origin' } })
   })
 
-  const assertMainApplication = (event: IpcMainInvokeEvent): BrowserWindow => {
-    const owner = mainWindow
-    if (owner === undefined || event.sender !== owner.webContents || event.senderFrame !== owner.webContents.mainFrame
-      || !event.senderFrame.url.startsWith('dsh-app://app/')) throw new Error('Rejected Platform command')
-    return owner
-  }
-  installFileActions(assertMainApplication, () => hostUrl)
+  installFileActions(assertWorkspaceSender, () => hostUrl)
   ipcMain.on(PLATFORM_IPC.bootstrap, (event) => {
     try { event.returnValue = platformView.bootstrap(event) }
-    catch { event.returnValue = null }
+    catch (_error) { event.returnValue = null }
   })
   ipcMain.handle(PLATFORM_IPC.open, (event, page: unknown, bounds: unknown) => {
-    const owner = assertMainApplication(event)
+    const owner = assertWorkspaceSender(event)
     if (page !== 'usage' && page !== 'top-up') throw new Error('Invalid Platform page')
-    return platformView.open(owner, page, platformBounds(bounds))
+    return platformView.open(owner, page, platformBounds(bounds), () => {
+      if (productWindows.sender(event) === owner) owner.webContents.send(PLATFORM_IPC.closed)
+    })
   })
   ipcMain.handle(PLATFORM_IPC.bounds, (event, bounds: unknown) => {
-    assertMainApplication(event)
-    platformView.setBounds(platformBounds(bounds))
+    platformView.setBoundsFor(assertProductSender(event), platformBounds(bounds))
   })
-  ipcMain.handle(PLATFORM_IPC.close, (event) => { assertMainApplication(event); platformView.close() })
-  // Only the main window may synchronize its palette with the native material.
+  ipcMain.handle(PLATFORM_IPC.close, (event) => { platformView.closeFor(assertProductSender(event)) })
   ipcMain.on(DESKTOP_IPC.nativeThemeSet, (event, source: unknown) => {
-    if (mainWindow === undefined || event.sender !== mainWindow.webContents
-      || event.senderFrame !== mainWindow.webContents.mainFrame
-      || !event.senderFrame.url.startsWith(`${SCHEME}://app/`)) return
-    if (source !== 'light' && source !== 'dark' && source !== 'system') return
+    if (productWindows.sender(event) === undefined || (source !== 'light' && source !== 'dark' && source !== 'system')) return
     nativeTheme.themeSource = source
   })
   ipcMain.handle(DESKTOP_IPC.localeBootstrap, async (event) => {
-    if (event.sender !== mainWindow?.webContents || event.senderFrame !== mainWindow.webContents.mainFrame
-      || new URL(event.senderFrame.url).origin !== new URL(applicationUrl).origin) {
-      throw new Error('desktop welcome: rejected locale request from an unowned frame')
-    }
+    assertProductSender(event)
     if (welcomeBackend === undefined) throw new Error('desktop welcome: backend unavailable')
     return { languages: systemLanguages, preference: await welcomeBackend.readLocalePreference() }
   })
   ipcMain.on(DESKTOP_IPC.localeChanged, (event, next: unknown) => {
-    const window = mainWindow
-    if (window === undefined || event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame
-      || typeof next !== 'string') return
+    if (productWindows.sender(event) === undefined || typeof next !== 'string') return
     const current = resolveDesktopStartupLocale(next, systemLanguages)
     writeDesktopLocaleCache(app.getPath('userData'), current.id)
     if (current.id === locale.id) return
@@ -948,10 +940,8 @@ async function main(): Promise<void> {
     return (await readWelcomeState()).hasApiKey
   })
   ipcMain.on(DESKTOP_IPC.onboardingActive, (event, active: unknown) => {
-    const window = mainWindow
-    if (window === undefined || window.isDestroyed() || event.sender !== window.webContents
-      || event.senderFrame !== window.webContents.mainFrame
-      || !event.senderFrame.url.startsWith(`${SCHEME}://app/`) || typeof active !== 'boolean') return
+    const window = productWindows.sender(event)
+    if (window === undefined || typeof active !== 'boolean') return
     window.setMinimumSize(active ? 960 : 520, 600)
     if (active) {
       const { width, height } = window.getBounds()
@@ -959,8 +949,8 @@ async function main(): Promise<void> {
     }
   })
   ipcMain.handle(DESKTOP_IPC.updatesOpen, async (event) => {
-    assertProductSender(event)
-    await openUpdatePrompt()
+    const owner = assertProductSender(event)
+    await openUpdatePrompt(false, owner)
   })
 
   let configurationPrompt: Promise<void> | undefined
@@ -1005,7 +995,8 @@ async function main(): Promise<void> {
   let promptOperation: Promise<void> | undefined
   let policyAuthenticationQueued = false
   /** Present check results only while their captured channel revision remains current. */
-  const openUpdatePrompt = (manual = false): Promise<void> => {
+  const openUpdatePrompt = (manual = false, owner?: BrowserWindow): Promise<void> => {
+    const promptParent = (): BrowserWindow | undefined => owner ?? currentDialogWindow()
     if (channelState?.error !== undefined) {
       return showConfigurationError()
     }
@@ -1021,7 +1012,7 @@ async function main(): Promise<void> {
         message: updates.state.phase === 'downloading' ? locale.messages.updateDownloadInProgress : locale.messages.updateVerifying,
         detail: updates.state.phase === 'downloading' ? locale.messages.updateDownloadDetail : '', buttons: [locale.messages.updateClose], cancelId: 0,
       }
-      return ordinaryMessageBox(options).then(() => {}).catch(async (error: unknown) => {
+      return ordinaryMessageBox(options, promptParent()).then(() => {}).catch(async (error: unknown) => {
         console.error(error)
         try { await dialog.showMessageBox(options) }
         catch (nativeError) { console.error(nativeError) }
@@ -1045,7 +1036,7 @@ async function main(): Promise<void> {
         if (manual || state.phase === 'idle' || (state.phase === 'error' && state.failedOperation === 'check')) {
           controller = new AbortController()
           ordinaryDialogs.add(controller)
-          const parent = currentDialogWindow()
+          const parent = promptParent()
           progress = parent === undefined ? Promise.resolve() : updateDialog.show(parent, { type: 'info', title: locale.messages.updateCheckTitle,
             message: locale.messages.updateChecking, buttons: [locale.messages.later], cancelId: 0, signal: controller.signal })
           if (!joinedPolicyAuthentication) {
@@ -1059,7 +1050,7 @@ async function main(): Promise<void> {
         if (state.phase === 'idle') {
           await ordinaryMessageBox({ type: 'info', title: locale.messages.updateCheckTitle,
             message: locale.messages.updateCurrent,
-            detail: formatDesktopMessage(locale.messages.updateCurrentDetail, { version: app.getVersion() }) })
+            detail: formatDesktopMessage(locale.messages.updateCurrentDetail, { version: app.getVersion() }) }, promptParent())
           return
         }
         if (state.phase === 'ready' || (state.phase === 'error' && state.failedOperation === 'install')) {
@@ -1074,7 +1065,7 @@ async function main(): Promise<void> {
           const result = await ordinaryMessageBox({ title: locale.messages.updateCheckTitle,
             message: formatDesktopMessage(locale.messages.updateAvailable, { version: state.version ?? '' }),
             detail: locale.messages.updateDetail,
-            buttons: [locale.messages.updateDownload], cancelId: 1 })
+            buttons: [locale.messages.updateDownload], cancelId: 1 }, promptParent())
           if (result.response !== 0) return
         }
         if (!isMandatory() && state.version !== undefined) {
@@ -1192,23 +1183,34 @@ async function main(): Promise<void> {
     ] },
     { label: messages.speechMenu, submenu: [{ role: 'startSpeaking' }, { role: 'stopSpeaking' }] },
   ] })
+  function canOpenWindow(): boolean {
+    return enteredWorkspace && !quitting && !shuttingDown && !isMandatory() && !recovery.active
+      && workspaceRecovery === undefined && backend.host !== undefined && updateState.phase !== 'installing' && !updateDialog.isOpen
+  }
+  const newWindowItem = (owner?: BrowserWindow): MenuItemConstructorOptions => ({
+    label: locale.messages.newWindow,
+    accelerator: 'CommandOrControl+Shift+N',
+    enabled: enteredWorkspace && !isMandatory() && workspaceRecovery === undefined && updateState.phase !== 'installing',
+    click: () => { if (canOpenWindow()) openAdditionalWindow(owner ?? productWindows.preferred()) },
+  })
   const platformMenus = (): MenuItemConstructorOptions[] => darwin
-    ? [shortcuts.fileMenu(currentDesktopLocale().messages), macEditMenu(currentDesktopLocale().messages), { role: 'windowMenu' }]
+    ? [shortcuts.fileMenu(currentDesktopLocale().messages, newWindowItem()), macEditMenu(currentDesktopLocale().messages), { role: 'windowMenu' }]
     : [{ role: 'editMenu' }]
   const hideCommands: MenuItemConstructorOptions[] = darwin
     ? [{ role: 'hide', label: currentDesktopLocale().messages.hideApplication },
       { role: 'hideOthers', label: currentDesktopLocale().messages.hideOtherApplications },
       { role: 'unhide', label: currentDesktopLocale().messages.showAllApplications }, { type: 'separator' }]
     : []
-  const applicationItems = (): MenuItemConstructorOptions[] => [
+  const applicationItems = (owner?: BrowserWindow): MenuItemConstructorOptions[] => [
     // Windows has no system About panel; Electron's fallback is a plain
     // message box, so the shell shows its own dimmed dialog instead.
     process.platform === 'win32'
       ? { label: currentDesktopLocale().messages.aboutMenu,
-        click: () => { void showAbout().catch((error: unknown) => { console.error(error) }) } }
+        click: () => { void showAbout(owner).catch((error: unknown) => { console.error(error) }) } }
       : { label: currentDesktopLocale().messages.aboutMenu, role: 'about' },
     { type: 'separator' },
-    { label: currentDesktopLocale().messages.checkUpdatesMenu, click: () => { void openUpdatePrompt(true) } },
+    ...(owner === undefined ? [] : [newWindowItem(owner), { type: 'separator' as const }]),
+    { label: currentDesktopLocale().messages.checkUpdatesMenu, click: () => { void openUpdatePrompt(true, owner) } },
     ...process.platform === 'darwin' || process.platform === 'win32'
       ? [{ label: currentDesktopLocale().messages.cliCommandMenu, click: () => { void commandManager.show() } }] : [],
     { type: 'separator' },
@@ -1239,13 +1241,14 @@ async function main(): Promise<void> {
       }, ...platformMenus()]))
     tray?.relabel()
   }
+  refreshApplicationMenuIfReady = refreshApplicationMenu
   refreshApplicationMenu()
   const trayIconPath = development ? join(app.getAppPath(), 'resources', 'tray-windows.ico') : join(process.resourcesPath, 'tray.ico')
   if (process.platform === 'win32') {
     // The tray is the way back to a hidden window; without it, relaunching the application still focuses it.
     try {
       tray = new DesktopTray({ iconPath: trayIconPath, locale: currentDesktopLocale,
-        open: () => { focusPrimaryWindow() }, quit: () => { app.quit() } })
+        open: () => { focusDesktopWindow() }, quit: () => { app.quit() } })
     } catch (error) { console.warn('desktop tray: unavailable', error) }
   }
   const backgroundNotice = process.platform === 'win32'
@@ -1267,22 +1270,20 @@ async function main(): Promise<void> {
 
   if (process.platform === 'win32') {
     ipcMain.handle(DESKTOP_IPC.windowsMenu, (event, name: unknown, x: unknown, y: unknown) => {
-      assertDesktopSender(event, ['app'])
-      if (mainWindow === undefined || event.sender !== mainWindow.webContents
-        || event.senderFrame !== mainWindow.webContents.mainFrame) throw new Error('desktop menu: rejected sender')
+      const window = assertProductSender(event)
+      if (name === 'edit' && !enteredWorkspace) return
       if ((name !== 'application' && name !== 'edit')
         || typeof x !== 'number' || typeof y !== 'number' || !Number.isFinite(x) || !Number.isFinite(y)
         || x < 0 || y < 0 || x > 100_000 || y > 100_000) throw new Error('desktop menu: invalid popup request')
-      const window = mainWindow
       // Editor-owned history listens to key events rather than Chromium's native undo stack.
       const editItem = (label: string, keyCode: string, modifiers: Array<'control'>, accelerator?: string): MenuItemConstructorOptions => ({
         label,
         ...(accelerator === undefined ? {} : { accelerator }),
         click: () => {
-          shortcuts.sendEditingKey(keyCode, modifiers)
+          shortcuts.sendEditingKey(window, keyCode, modifiers)
         },
       })
-      const items: MenuItemConstructorOptions[] = name === 'application' ? applicationItems() : [
+      const items: MenuItemConstructorOptions[] = name === 'application' ? applicationItems(window) : [
         editItem(currentDesktopLocale().messages.undo, 'Z', ['control'], 'Ctrl+Z'),
         editItem(currentDesktopLocale().messages.redo, 'Y', ['control'], 'Ctrl+Y'),
         { type: 'separator' },
@@ -1293,47 +1294,50 @@ async function main(): Promise<void> {
         { type: 'separator' },
         editItem(currentDesktopLocale().messages.selectAll, 'A', ['control'], 'Ctrl+A'),
       ]
-      const zoom = mainWindow.webContents.getZoomFactor()
+      const zoom = window.webContents.getZoomFactor()
       return new Promise<void>((resolve) => {
         Menu.buildFromTemplate(items).popup({ window, x: Math.round(x * zoom), y: Math.round(y * zoom), callback: resolve })
       })
     })
     ipcMain.on(DESKTOP_IPC.windowsAppearance, (event, _language: unknown, color: unknown, symbolColor: unknown) => {
-      if (mainWindow === undefined || event.sender !== mainWindow.webContents
-        || event.senderFrame !== mainWindow.webContents.mainFrame) return
-      if (!event.senderFrame.url.startsWith(`${SCHEME}://app/`)) return
+      const window = productWindows.sender(event)
+      if (window === undefined) return
       // Document lang starts as English before Host locale bootstrap; only localeChanged owns shell language.
       // Empty colors precede client stylesheet installation; only CSS color values cross IPC.
       const validColor = (value: unknown): value is string => typeof value === 'string'
         && /^(?:#[\da-f]{3,8}|rgba?\([\d.,%\s]+\))$/iu.test(value)
-      if (validColor(color) && validColor(symbolColor)) mainWindow.setTitleBarOverlay({ color, symbolColor })
+      if (validColor(color) && validColor(symbolColor)) window.setTitleBarOverlay({ color, symbolColor })
     })
   }
 
-  const hideMainWindow = (window: BrowserWindow): void => {
+  const hideApplicationWindow = (window: BrowserWindow, shouldHide: () => boolean = () => true): void => {
     if (process.platform === 'darwin' && window.isFullScreen()) {
       // Hiding a fullscreen window leaves an empty black space; leave fullscreen first.
-      window.once('leave-full-screen', () => { if (!window.isDestroyed()) window.hide() })
+      window.once('leave-full-screen', () => { if (!window.isDestroyed() && shouldHide()) window.hide() })
       window.setFullScreen(false)
     } else {
       window.hide()
     }
   }
-  const createMainWindow = (): BrowserWindow => {
-    const window = createWindow(appPreload, false, true)
-    mainWindow = window
+  const createApplicationWindow = (secondary = false): BrowserWindow => {
+    const window = createWindow(appPreload, secondary)
+    productWindows.add(window)
     browserGuests.bind(window, (guest, name) => shortcuts.attachGuest(window, guest, name))
     shortcuts.attach(window)
     window.on('focus', automaticCheck)
-    // Closing hides: the page and the Host keep running, and the next show resumes the same document.
     window.on('close', (event) => {
       if (quitting || shellInstallerOwnsQuit || sessionEnding) return
       event.preventDefault()
-      if (updateDialog.isOpen) { updateDialog.focus(); return }
-      const hide = (): void => {
-        if (!quitting && !shellInstallerOwnsQuit && !sessionEnding && !window.isDestroyed()) hideMainWindow(window)
+      if (updateDialog.isOpen && (updateOverlays.input(window).blocked || productWindows.all().length === 1)) {
+        updateDialog.focus()
+        return
       }
-      if (backgroundNotice === undefined) hide()
+      const hide = (): void => {
+        if (quitting || shellInstallerOwnsQuit || sessionEnding || window.isDestroyed()) return
+        if (productWindows.all().some(other => other !== window && other.isVisible())) window.destroy()
+        else hideApplicationWindow(window)
+      }
+      if (backgroundNotice === undefined || productWindows.all().some(other => other !== window && other.isVisible())) hide()
       else backgroundNotice.close(hide)
     })
     if (process.platform === 'win32') {
@@ -1346,7 +1350,15 @@ async function main(): Promise<void> {
       window.on('focus', () => { sessionEnding = false })
       window.on('show', () => { sessionEnding = false })
     }
-    window.on('closed', () => { if (mainWindow === window) mainWindow = undefined })
+    window.on('closed', () => {
+      welcomeSuspended.delete(window)
+      policySuspended.delete(window)
+      if (policyWindow === window && !quitting && !shellInstallerOwnsQuit && !sessionEnding) {
+        policyWindow = productWindows.preferred()
+        if (policyWindow !== undefined) policySuspended.delete(policyWindow)
+        mandatoryUI?.sync()
+      }
+    })
     window.webContents.on('console-message', (details) => {
       if (details.level !== 'error') return
       rendererConsole.push(`${details.sourceId}:${String(details.lineNumber)} ${details.message}`)
@@ -1360,7 +1372,6 @@ async function main(): Promise<void> {
       if (!quitting && !window.isDestroyed()) reportFatal(error, 'renderer')
     })
     window.webContents.on('render-process-gone', (_event, details) => {
-      navigation = undefined
       if (!quitting && !window.isDestroyed() && details.reason !== 'clean-exit') {
         reportFatal(new Error(`Desktop renderer exited: ${details.reason}`), 'renderer')
       }
@@ -1369,13 +1380,20 @@ async function main(): Promise<void> {
   }
   const enterWorkspace = async ({ activate = true }: { activate?: boolean } = {}): Promise<void> => {
     if (quitting) return
-    const window = mainWindow ?? createMainWindow()
-    await navigateMain(applicationUrl)
+    const window = policyWindow ?? productWindows.preferred() ?? createApplicationWindow()
+    await loadApplication(window)
     if (isQuitting() || recovery.active || window.isDestroyed()) return
     if (process.platform === 'win32') window.setBackgroundColor(chromeFallbackFill())
+    enteredWorkspace = true
     if (activate) window.show()
     else window.showInactive()
-    enteredWorkspace = true
+    for (const suspended of welcomeSuspended) {
+      if (suspended === window || suspended.isDestroyed()) continue
+      if (isMandatory()) policySuspended.add(suspended)
+      else suspended.showInactive()
+    }
+    welcomeSuspended.clear()
+    refreshApplicationMenu()
     if (welcomeWindow !== undefined) {
       welcomeWindow.close()
       window.webContents.send(DESKTOP_IPC.enterWorkspace)
@@ -1390,9 +1408,31 @@ async function main(): Promise<void> {
       window.webContents.openDevTools({ mode: 'detach' })
     }
   }
+  const openAdditionalWindow = (owner: BrowserWindow | undefined): void => {
+    if (owner !== undefined && (owner.isDestroyed() || !owner.isEnabled() || updateOverlays.input(owner).blocked)) return
+    try {
+      const window = createApplicationWindow(true)
+      void loadApplication(window).then(() => {
+        if (quitting || shuttingDown || window.isDestroyed()) return
+        if (!enteredWorkspace || isMandatory()) {
+          if (!enteredWorkspace) welcomeSuspended.add(window)
+          if (isMandatory() && window !== policyWindow) policySuspended.add(window)
+          return
+        }
+        window.show()
+      }).catch((error: unknown) => { if (!window.isDestroyed()) window.destroy(); reportFatal(error, 'main') })
+    } catch (error) { reportFatal(error, 'main') }
+  }
   let openingWelcome: Promise<void> | undefined
   const showWelcome = (): Promise<void> => {
     if (quitting) return Promise.resolve()
+    for (const window of productWindows.all()) {
+      if (window.isVisible() && window !== policyWindow) {
+        welcomeSuspended.add(window)
+        hideApplicationWindow(window, () => welcomeSuspended.has(window))
+      }
+    }
+    refreshApplicationMenu()
     if (welcomeWindow !== undefined && !welcomeWindow.isDestroyed()) {
       if (!welcomeWindow.isVisible()) void track('auth_page_view', {})
       welcomeWindow.show()
@@ -1444,11 +1484,12 @@ async function main(): Promise<void> {
         if (enteredWorkspace || recovery.active) return
         // Nothing runs before the workspace opens. macOS keeps the Dock convention and drops the
         // unused main window so the next activation rebuilds the welcome; elsewhere the close quits.
-        if (process.platform === 'darwin') mainWindow?.destroy()
+        if (process.platform === 'darwin') {
+          for (const product of productWindows.all()) product.destroy()
+        }
         else app.quit()
       })
       if (isQuitting() || recovery.active || enteredWorkspace) window.close()
-      else mainWindow?.hide()
     })().finally(() => { openingWelcome = undefined })
     return openingWelcome
   }
@@ -1469,17 +1510,20 @@ async function main(): Promise<void> {
       await enterWorkspace()
     }
   }
-  focusPrimaryWindow = () => {
-    if (quitting) return
+  focusDesktopWindow = () => {
+    if (quitting || shuttingDown) return
     if (isMandatory()) { mandatoryUI?.focus(); return }
-    const window = welcomeWindow ?? mainWindow
+    const window = currentDialogWindow()
     if (window === undefined || window.isDestroyed()) {
-      try { createMainWindow() } catch (error) { reportFatal(error, 'main'); return }
-      void (backend.state.phase === 'ready' ? openInitialWindow() : navigateMain(applicationUrl)).catch((error: unknown) => { reportFatal(error, 'main') })
+      try {
+        const created = createApplicationWindow()
+        void (backend.state.phase === 'ready' ? openInitialWindow() : loadApplication(created))
+          .catch((error: unknown) => { reportFatal(error, 'main') })
+      } catch (error) { reportFatal(error, 'main') }
       return
     }
     // Startup and sign-out select the visible window before activation may reveal the workspace.
-    if (window === mainWindow && !enteredWorkspace) return
+    if (window !== welcomeWindow && !enteredWorkspace) return
     if (window.isMinimized()) window.restore()
     window.show()
     window.focus()
@@ -1488,14 +1532,14 @@ async function main(): Promise<void> {
   if (app.isPackaged || process.env.DSH_DESKTOP_DEV_APP === '1') app.setAsDefaultProtocolClient('dsh')
   app.on('open-url', (event, url) => {
     event.preventDefault()
-    if (url === 'dsh://open' || url === 'dsh://open/') focusPrimaryWindow()
+    if (url === 'dsh://open' || url === 'dsh://open/') focusDesktopWindow()
   })
 
   app.on('activate', (_event, hasVisibleWindows) => {
-    if (!hasVisibleWindows) focusPrimaryWindow()
+    if (!hasVisibleWindows) focusDesktopWindow()
   })
   app.on('window-all-closed', () => {
-    if (process.platform !== 'darwin') app.quit()
+    if (process.platform !== 'darwin' && !enteredWorkspace) app.quit()
   })
   if (process.platform !== 'win32') powerMonitor.on('shutdown', () => { sessionEnding = true })
   const finishQuit = (): void => {
@@ -1507,7 +1551,7 @@ async function main(): Promise<void> {
     tray?.dispose()
     stopAccount?.()
     if (welcomeWindow !== undefined && !welcomeWindow.isDestroyed()) welcomeWindow.hide()
-    if (mainWindow !== undefined && !mainWindow.isDestroyed()) mainWindow.hide()
+    for (const window of productWindows.all()) window.hide()
     updateSchedule.dispose()
     updateDialog.dispose()
     mandatoryUI?.dispose()
@@ -1545,7 +1589,7 @@ async function main(): Promise<void> {
     }).catch((error: unknown) => { console.error(error); if (!quitting && !shellInstallerOwnsQuit) finishQuit() })
   })
 
-  mainWindow = createMainWindow()
+  const initialWindow = createApplicationWindow()
   if (typeof manifest !== 'object' || manifest === null) throw new Error('desktop policy: invalid application manifest')
   const developmentPolicy = app.isPackaged ? undefined : process.env.DSH_DESKTOP_MANDATORY_UPDATE_CONFIG
   const policyInput: unknown = app.isPackaged
@@ -1567,10 +1611,35 @@ async function main(): Promise<void> {
     }, (state) => {
       if (state.error !== 'authentication-required') policyAuthenticationQueued = false
       if (state.blocking) {
+        if (!wasBlocking) {
+          policyWindow = productWindows.preferred() ?? createApplicationWindow()
+          void loadApplication(policyWindow).catch((error: unknown) => { reportFatal(error, 'main') })
+          platformView.closeForPolicy()
+          for (const window of productWindows.all()) {
+            if (window !== policyWindow && window.isVisible()) {
+              policySuspended.add(window)
+              hideApplicationWindow(window, () => policySuspended.has(window))
+            }
+          }
+        }
         for (const controller of ordinaryDialogs) controller.abort()
         if (!wasBlocking) updateDialog.cancel()
       }
       mandatoryUI?.sync()
+      if (!state.blocking && wasBlocking) {
+        const previous = policyWindow
+        policyWindow = undefined
+        if (!enteredWorkspace && previous !== undefined && !previous.isDestroyed()) {
+          if (previous.isVisible()) welcomeSuspended.add(previous)
+          hideApplicationWindow(previous, () => !enteredWorkspace)
+        }
+        for (const window of policySuspended) {
+          if (enteredWorkspace && !window.isDestroyed()) window.showInactive()
+          else welcomeSuspended.add(window)
+        }
+        policySuspended.clear()
+      }
+      refreshApplicationMenu()
       if (state.blocking && !wasBlocking) void updateSchedule.check(false, true).catch((error: unknown) => { console.error(error) })
       wasBlocking = state.blocking
     }, policyAuth?.request, () => desktopClientMetadata(locale.id))
@@ -1578,7 +1647,7 @@ async function main(): Promise<void> {
     mandatoryUI = new DesktopMandatoryUpdateWindow({
       overlays: updateOverlays,
       preload: fileURLToPath(new URL('./preload-mandatory.cjs', import.meta.url)), locale,
-      allowedPageOrigins: policyConfig.allowedPageOrigins, parent: () => mainWindow,
+      allowedPageOrigins: policyConfig.allowedPageOrigins, parent: () => policyWindow ?? productWindows.preferred(),
       policy: () => policy.state, update: () => updates.state,
       refresh: async () => {
         if (channelState?.error !== undefined) await showConfigurationError()
@@ -1591,17 +1660,17 @@ async function main(): Promise<void> {
     }).catch((error: unknown) => { console.error(error) })
   }
   automaticCheck()
-  await reconcileBackend().catch(() => undefined)
+  await reconcileBackend(initialWindow).catch(() => undefined)
   // Window lifecycle callbacks run while backend startup is pending.
   if (isQuitting()) return
-  const window = currentMainWindow()
+  const window = productWindows.preferred()
   if (window !== undefined && development && process.env.DSH_DESKTOP_OPEN_DEVTOOLS !== '0') {
     window.webContents.openDevTools({ mode: 'detach' })
   }
   publishUpdate(updateState)
 }
 
-const ownsDesktopInstance = claimDesktopSingleInstance(app, () => { focusPrimaryWindow() })
+const ownsDesktopInstance = claimDesktopSingleInstance(app, () => { focusDesktopWindow() })
 
 if (ownsDesktopInstance) void app.whenReady().then(main).catch(async (error: unknown) => {
   const message = error instanceof Error ? error.message : String(error)
