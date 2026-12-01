@@ -547,6 +547,40 @@ it('invalidates a family on unshare and rejects stale route epochs without distu
   expect(requests.at(-1)).toMatchObject({ historyRouteEpoch: 'paired-second' })
 })
 
+it('keeps the retained cache charged on reopen and withdraws it on history invalidation', async ({ mock, start }) => {
+  catalog(mock, PARENT, B)
+  mock.stream(FOLLOW, ([request], stream) => { stream.push(followSnapshot(page(0, 1), followRequest(request))) })
+  const { ctx } = await start()
+  await ctx.sessions.refresh()
+  await emit(mock, 'api-session/history-owner', OWNER)
+  await emit(mock, 'api-session/history-route', ROUTE)
+  const usage = ctx.sessionHistoryCache.usage
+  expect(usage.getSnapshot()).toEqual({ budgetBytes: 200 * 1024 * 1024, usedBytes: 0, entries: [] })
+  const changed = vi.fn()
+  const off = usage.subscribe(changed)
+  try {
+    for (const id of [PARENT, B]) {
+      using reference = ctx.sessions.retain(id, { source: 'gateway' })
+      await reference.ready
+    }
+    const populated = usage.getSnapshot()
+    expect(populated.entries.map(({ address }) => address)).toEqual([PARENT, B].map(sessionId => ({ kind: 'session', sessionId })))
+    expect(populated.usedBytes).toBe(populated.entries.reduce((sum, entry) => sum + entry.estimatedBytes, 0))
+    using reopened = ctx.sessions.retain(PARENT, { source: 'gateway' })
+    expect(usage.getSnapshot()).toBe(populated)
+    await reopened.ready
+    reopened.release()
+    await Promise.resolve()
+    changed.mockClear()
+    await emit(mock, 'api-session/history-invalidated', { ...ROUTE, sessionId: PARENT })
+    expect(changed).toHaveBeenCalled()
+    expect(usage.getSnapshot().entries).toEqual(populated.entries.slice(1))
+    expect(usage.getSnapshot().usedBytes).toBe(populated.entries[1]?.estimatedBytes)
+  } finally {
+    off()
+  }
+})
+
 it('clears active history and cached positions on an addressed permission refusal', async ({ mock, start }) => {
   catalog(mock, A)
   mock.stream(FOLLOW, ([request], stream) => { stream.push(followSnapshot(page(2, 4), followRequest(request))) })

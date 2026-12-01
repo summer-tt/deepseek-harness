@@ -49,6 +49,7 @@
       ],
       "inject": [
         "@deepseek-ai/dsh-api-gateway",
+        "@deepseek-ai/dsh-api-remote-access",
         "@deepseek-ai/dsh-client-file-upload"
       ],
       "platform": "web"

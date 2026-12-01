@@ -1,6 +1,24 @@
 /** Copy for the Session history cache card and its two numeric fields. */
 
+const enUsage = {
+  numberLocale: 'en',
+  usageTitle: 'Current window cache usage',
+  used: 'Used (estimated)',
+  remaining: 'Remaining',
+  total: 'Total',
+  allocation: 'Session cache allocation',
+  local: 'Local',
+  remote: 'Remote',
+  remoteHost: 'Remote · {id}',
+  mib: '{value} MiB',
+  smallMib: '<{value} MiB',
+  namedSession: '{title} ({id})',
+  segment: '{name} · {host} · {value}',
+  usageHint: 'Estimated weight of retained history and reading positions in this window.',
+}
+
 const en = {
+  ...enUsage,
   title: 'Session history cache',
   description: 'Set how much session history each browser page caches. Local and remote sessions share the page limit. Saving applies to pages that are already open.',
   sessionLimit: 'Per-session limit (MiB)',
@@ -23,6 +41,20 @@ export type SessionCacheLocaleKey = keyof typeof en
 type Dictionary = Record<SessionCacheLocaleKey, string>
 
 const zh: Dictionary = {
+  numberLocale: 'zh-CN',
+  usageTitle: '当前窗口缓存用量',
+  used: '已用（估算）',
+  remaining: '剩余',
+  total: '总量',
+  allocation: '会话缓存容量组成',
+  local: '本机',
+  remote: '远端',
+  remoteHost: '远端 · {id}',
+  mib: '{value} MiB',
+  smallMib: '<{value} MiB',
+  namedSession: '{title}（{id}）',
+  segment: '{name} · {host} · {value}',
+  usageHint: '按当前窗口保留的历史和阅读位置估算缓存占用。',
   title: '会话历史缓存',
   description: '设置每个浏览器页面缓存多少会话历史。本机与远端会话共享页面总额度。保存后，已打开的页面也会更新。',
   sessionLimit: '单会话上限（MiB）',
@@ -40,6 +72,17 @@ const zh: Dictionary = {
 }
 
 const de: Dictionary = {
+  ...enUsage,
+  numberLocale: 'de',
+  usageTitle: 'Cache-Nutzung in diesem Fenster',
+  used: 'Belegt (geschätzt)',
+  remaining: 'Verfügbar',
+  total: 'Gesamt',
+  allocation: 'Aufteilung des Sitzungscaches',
+  local: 'Lokal',
+  remote: 'Entfernt',
+  usageHint: 'Geschätzter Platzbedarf für gespeicherte Verläufe und Lesepositionen in diesem Fenster.',
+  remoteHost: 'Entfernt · {id}',
   title: 'Cache für Sitzungsverläufe',
   description: 'Legen Sie fest, wie viel Sitzungsverlauf jede Browserseite zwischenspeichert. Lokale und entfernte Sitzungen teilen sich das Seitenlimit. Beim Speichern werden bereits geöffnete Seiten aktualisiert.',
   sessionLimit: 'Limit pro Sitzung (MiB)',
@@ -57,6 +100,17 @@ const de: Dictionary = {
 }
 
 const es: Dictionary = {
+  ...enUsage,
+  numberLocale: 'es',
+  usageTitle: 'Uso de la caché en esta ventana',
+  used: 'Usado (estimado)',
+  remaining: 'Disponible',
+  total: 'Total',
+  allocation: 'Distribución de la caché de sesiones',
+  local: 'Local',
+  remote: 'Remoto',
+  usageHint: 'Espacio estimado del historial y las posiciones de lectura que conserva esta ventana.',
+  remoteHost: 'Remoto · {id}',
   title: 'Caché del historial de sesiones',
   description: 'Elige cuánto historial de sesiones guarda en caché cada página del navegador. Las sesiones locales y remotas comparten el límite de la página. Al guardar, se actualizan las páginas que ya están abiertas.',
   sessionLimit: 'Límite por sesión (MiB)',
@@ -74,6 +128,17 @@ const es: Dictionary = {
 }
 
 const fr: Dictionary = {
+  ...enUsage,
+  numberLocale: 'fr',
+  usageTitle: 'Utilisation du cache dans cette fenêtre',
+  used: 'Utilisé (estimation)',
+  remaining: 'Disponible',
+  total: 'Total',
+  allocation: 'Répartition du cache des sessions',
+  local: 'Local',
+  remote: 'Distant',
+  usageHint: 'Estimation de la place occupée par les historiques et les positions de lecture conservés dans cette fenêtre.',
+  remoteHost: 'Distant · {id}',
   title: 'Cache de l’historique des sessions',
   description: 'Définissez la quantité d’historique mise en cache par chaque page du navigateur. Les sessions locales et distantes partagent la limite de la page. L’enregistrement s’applique aussi aux pages déjà ouvertes.',
   sessionLimit: 'Limite par session (MiB)',
@@ -91,6 +156,17 @@ const fr: Dictionary = {
 }
 
 const ja: Dictionary = {
+  ...enUsage,
+  numberLocale: 'ja',
+  usageTitle: 'このウィンドウのキャッシュ使用量',
+  used: '使用済み（推定）',
+  remaining: '残り',
+  total: '合計',
+  allocation: 'セッションキャッシュの内訳',
+  local: 'ローカル',
+  remote: 'リモート',
+  usageHint: 'このウィンドウに保持された履歴と閲覧位置の推定サイズです。',
+  remoteHost: 'リモート · {id}',
   title: 'セッション履歴キャッシュ',
   description: 'ブラウザーのページごとにキャッシュするセッション履歴の容量を設定します。ローカルとリモートのセッションはページの上限を共有します。保存すると、すでに開いているページにも反映されます。',
   sessionLimit: 'セッションごとの上限（MiB）',
@@ -108,6 +184,17 @@ const ja: Dictionary = {
 }
 
 const pt: Dictionary = {
+  ...enUsage,
+  numberLocale: 'pt',
+  usageTitle: 'Uso do cache nesta janela',
+  used: 'Usado (estimativa)',
+  remaining: 'Disponível',
+  total: 'Total',
+  allocation: 'Distribuição do cache de sessões',
+  local: 'Local',
+  remote: 'Remoto',
+  usageHint: 'Espaço estimado do histórico e das posições de leitura mantidos nesta janela.',
+  remoteHost: 'Remoto · {id}',
   title: 'Cache do histórico de sessões',
   description: 'Defina quanto histórico de sessões cada página do navegador guarda em cache. As sessões locais e remotas compartilham o limite da página. Ao salvar, as páginas já abertas também são atualizadas.',
   sessionLimit: 'Limite por sessão (MiB)',
@@ -125,6 +212,17 @@ const pt: Dictionary = {
 }
 
 const ru: Dictionary = {
+  ...enUsage,
+  numberLocale: 'ru',
+  usageTitle: 'Использование кэша в этом окне',
+  used: 'Занято (оценка)',
+  remaining: 'Доступно',
+  total: 'Всего',
+  allocation: 'Распределение кэша сеансов',
+  local: 'Локальный',
+  remote: 'Удалённый',
+  usageHint: 'Оценка объёма истории и позиций чтения, сохранённых в этом окне.',
+  remoteHost: 'Удалённый · {id}',
   title: 'Кэш истории сеансов',
   description: 'Укажите, сколько истории сеансов хранится в кэше каждой страницы браузера. Локальные и удалённые сеансы используют общий лимит страницы. Сохранённые настройки применяются и к уже открытым страницам.',
   sessionLimit: 'Лимит на сеанс (MiB)',

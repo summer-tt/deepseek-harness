@@ -2,6 +2,9 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-agent/types'
+import type {} from '@deepseek-ai/dsh-api-remote-access/client'
+import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
+import type { SessionHistoryCacheUsage } from './sessions/manager.ts'
 import type { ConnectionHandle } from '@deepseek-ai/dsh-client-connection/client'
 import type {} from '@deepseek-ai/dsh-client-file-upload/client'
 import { typertOwnedValue } from '@deepseek-ai/dsh-typert-protocol'
@@ -98,6 +101,8 @@ declare module '@deepseek-ai/cordis' {
     sessions: import('./contract/sessions.ts').ISessions
     /** Inactive history cache policy for this Client page. */
     sessionHistoryCache: {
+      /** Estimated page budget and authorized allocations, without history records. */
+      readonly usage: ObservableSnapshot<SessionHistoryCacheUsage>
       /**
        * Apply both limits immediately to inactive entries. Ignore invalid budgets.
        * @param budget - positive whole MiB values whose byte counts are safe integers.
@@ -113,6 +118,7 @@ export const inject = [
   'fileUpload',
   'typert',
   'remote',
+  'remoteAccess',
   'remote.commands',
   'remote.session',
   'remote.subagents',
@@ -129,7 +135,8 @@ export function apply(ctx: Context): void {
     accept: (frame) => { sessions.handleControlFrame(frame) },
     failed: (error) => { console.error('[session-controller] control stream failed:', error) },
   })
-  const sessions = new ClientSessions(ctx, remotes, () => { control.restart() })
+  const sessions = new ClientSessions(ctx, remotes, () => { control.restart() },
+    sessionId => ctx.remoteAccess.source('session', sessionId, 'session/follow'))
   ctx.remote.$on('api-session/added', (summary) => { sessions.handleSessionAdded(summary) })
   ctx.remote.$on('api-session/removed', (sessionId) => { sessions.handleSessionRemoved(sessionId) })
   ctx.remote.$on('api-session/title-refreshed', (sessionId, hints) => { sessions.handleTitleRefresh(sessionId, hints) })
@@ -169,6 +176,7 @@ export function apply(ctx: Context): void {
   })
   ctx.effect(() => async () => { await control.dispose() }, 'session-controller.client.control')
   ctx.provide('sessionHistoryCache', {
+    usage: sessions.historyUsage,
     setBudget: (budget: SessionHistoryCacheBudget) => { sessions.setHistoryCacheBudget(budget) },
   })
 }

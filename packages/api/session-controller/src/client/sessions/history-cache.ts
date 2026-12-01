@@ -1,4 +1,5 @@
 /** Page-local retention for authorized durable windows and reading positions. */
+import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 import { isJsonValue } from '@deepseek-ai/dsh-util-values'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { SessionAddress, SessionHistoryOwner, SessionHistoryRoute, SessionWireHeader } from '../../types.ts'
@@ -30,6 +31,13 @@ export interface HistoryAuthorization {
 interface RetainedWindow {
   readonly window: DurableHistoryWindow
   readonly weight: number
+}
+
+/** Identity and estimated weight of an entry charged to the page budget. */
+export interface HistoryCacheAllocation {
+  readonly address: SessionAddress
+  readonly serverId: SessionHistoryRoute['serverId'] | undefined
+  readonly estimatedBytes: number
 }
 
 interface CacheEntry {
@@ -85,6 +93,40 @@ export class SessionHistoryCache {
   private readonly routes = new Map<string, SessionHistoryRoute>()
   private readonly routeGrants = new Map<string, HistoryAuthorization>()
   private readonly retainedRoutes = new Map<string, HistoryAuthorization>()
+  private readonly allocationAccess = new Map<string, () => void>()
+
+  /**
+   * @param allocationChanged - marks an allocation snapshot dirty after a mutation or access update.
+   * @param access - existing Remote follow authorization for the addressed Session.
+   */
+  constructor(
+    private readonly allocationChanged?: () => void,
+    private readonly access?: (sessionId: SessionId) => ObservableSnapshot<boolean>,
+  ) {}
+
+  /** Accepted page limit in estimated bytes. */
+  get budgetBytes(): number { return this.pageBudget }
+
+  /**
+   * Inspect the budget entries without reading durable records or changing recency.
+   * @returns A detached copy of the identity and weight of each retained entry.
+   */
+  allocation(): readonly HistoryCacheAllocation[] {
+    return [...this.entries.values()].map(({ address, route, weight }) => ({
+      address, serverId: route?.serverId, estimatedBytes: weight,
+    }))
+  }
+
+  /**
+   * @param sessionId - Session whose presentation metadata may have changed.
+   * @returns Whether the cache charges an entry to that Session.
+   */
+  hasAllocationFor(sessionId: SessionId): boolean {
+    for (const { address } of this.entries.values()) {
+      if ((address.kind === 'session' ? address.sessionId : address.childSessionId) === sessionId) return true
+    }
+    return false
+  }
 
   /**
    * Update the inactive cache, preserving entry recency during compaction.
@@ -117,6 +159,7 @@ export class SessionHistoryCache {
       }
     }
     this.evictToFit(this.pageBudget, MAX_ENTRIES)
+    this.allocationChanged?.()
   }
 
   /**
@@ -388,6 +431,9 @@ export class SessionHistoryCache {
     if (entry === undefined) return
     this.entries.delete(key)
     this.weight -= entry.weight
+    this.allocationAccess.get(key)?.()
+    this.allocationAccess.delete(key)
+    this.allocationChanged?.()
   }
 
   private store(
@@ -399,6 +445,9 @@ export class SessionHistoryCache {
   ): void {
     this.delete(key)
     if (history === undefined && positions.size === 0) return
+    const sessionId = address.kind === 'session' ? address.sessionId : address.childSessionId
+    const source = this.access?.(sessionId)
+    if (source?.getSnapshot() === false) return
     let weight = cacheEntryOverhead(key) + (history?.weight ?? 0)
     for (const position of positions.values()) weight += position.bytes
     if (weight > this.entryLimit) return
@@ -406,6 +455,12 @@ export class SessionHistoryCache {
     this.evictToFit(this.pageBudget - weight, MAX_ENTRIES - 1)
     this.entries.set(key, { address, route: grant.route, history, positions, weight })
     this.weight += weight
+    if (source !== undefined) {
+      this.allocationAccess.set(key, source.subscribe(() => {
+        if (!source.getSnapshot()) this.delete(key)
+      }))
+    }
+    this.allocationChanged?.()
   }
 
   private get entryLimit(): number {

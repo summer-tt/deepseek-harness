@@ -270,13 +270,15 @@ export class ClientSessions implements ISessions {
    * @param ctx - client root context (scope fibers mount under it).
    * @param remote - generated Remote namespaces shared with every Session.
    * @param restartControl - stop the current projection-control generation before a journal reset.
+   * @param historyAccess - current Remote follow permission for the Session resource.
    */
   constructor(
     private readonly rootCtx: Context,
     remote: SessionRemotes,
     restartControl?: () => void,
+    historyAccess?: (sessionId: SessionId) => ObservableSnapshot<boolean>,
   ) {
-    this.manager = new SessionManager(remote, restartControl)
+    this.manager = new SessionManager(remote, restartControl, historyAccess)
     this.list = createSnapshotStore<SessionListState>({
       ids: [], byId: {}, phase: 'pending', projectionsBySession: {},
     })
@@ -445,6 +447,9 @@ export class ClientSessions implements ISessions {
   handleSessionError(...args: Parameters<SessionManager['handleSessionError']>): void {
     this.manager.handleSessionError(...args)
   }
+
+  /** Estimated allocations visible under the current page's history grants. */
+  get historyUsage(): SessionManager['historyUsage'] { return this.manager.historyUsage }
 
   /**
    * Apply the page's retention budget while this service is mounted.

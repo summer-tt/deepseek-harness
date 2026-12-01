@@ -1,13 +1,19 @@
 /** The Plugins list summary and editor for browser session history cache limits. */
 
+import type { Context } from '@deepseek-ai/cordis'
+import type {} from '@deepseek-ai/dsh-api-session-controller/client'
 import type {} from '@deepseek-ai/dsh-client-ui-plugin-manager/client'
 import { SettingsForm, SettingsValueField } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type { SessionCacheFormFace } from './form.ts'
 import { MAX_CACHE_MIB } from './budget.ts'
+import { SessionCacheUsage } from './SessionCacheUsage.tsx'
+
+type HistoryUsageFace = { hooks: { historyUsage: Context['sessionHistoryCache']['usage'] } }
 
 /** Props bound by the Plugins slot and the form registration. */
-export type SessionCacheCardProps = PropsRuntime<'plugins.item'> & PropsLocale<'settings.sessionCache'> & InjectFace<SessionCacheFormFace>
+export type SessionCacheCardProps = PropsRuntime<'plugins.item'> & PropsLocale<'settings.sessionCache'>
+  & InjectFace<SessionCacheFormFace & HistoryUsageFace>
 
 /** Render the cache limits for the Plugins list or detail page.
  * @param props Requested view, localized copy, and scoped form state and actions.
@@ -15,8 +21,14 @@ export type SessionCacheCardProps = PropsRuntime<'plugins.item'> & PropsLocale<'
  */
 export function SessionCacheCard(props: SessionCacheCardProps) {
   const { t } = props
-  const state = props.useSessionCacheForm(snapshot => snapshot)
   if (props.view === 'summary') return t('description')
+  return <SessionCacheSettings {...props} />
+}
+
+function SessionCacheSettings(props: SessionCacheCardProps) {
+  const { t } = props
+  const state = props.useSessionCacheForm(snapshot => snapshot)
+  const usage = props.useHistoryUsage(snapshot => snapshot)
   const fieldProps = {
     overriddenLabel: t('overridden'),
     resetLabel: t('reset'),
@@ -25,33 +37,36 @@ export function SessionCacheCard(props: SessionCacheCardProps) {
     disabled: !state.writable,
   }
   return (
-    <SettingsForm
-      labels={{
-        unavailable: t('unavailable'), readOnly: t('readOnly'), saveFailed: t('saveFailed'),
-        save: t('save'), saving: t('saving'),
-      }}
-      state={state}
-      onSave={props.save}
-      onDiscard={props.discard}
-    >
-      <SettingsValueField
-        id="plugin-config-session-cache-session"
-        label={t('sessionLimit')}
-        hint={t('sessionHint')}
-        {...fieldProps}
-        {...state.historyCacheSessionMiB}
-        onEdit={(text) => { props.edit('historyCacheSessionMiB', text) }}
-        onReset={() => { props.resetField('historyCacheSessionMiB') }}
-      />
-      <SettingsValueField
-        id="plugin-config-session-cache-page"
-        label={t('pageLimit')}
-        hint={t('pageHint')}
-        {...fieldProps}
-        {...state.historyCachePageMiB}
-        onEdit={(text) => { props.edit('historyCachePageMiB', text) }}
-        onReset={() => { props.resetField('historyCachePageMiB') }}
-      />
-    </SettingsForm>
+    <>
+      <SettingsForm
+        labels={{
+          unavailable: t('unavailable'), readOnly: t('readOnly'), saveFailed: t('saveFailed'),
+          save: t('save'), saving: t('saving'),
+        }}
+        state={state}
+        onSave={props.save}
+        onDiscard={props.discard}
+      >
+        <SettingsValueField
+          id="plugin-config-session-cache-session"
+          label={t('sessionLimit')}
+          hint={t('sessionHint')}
+          {...fieldProps}
+          {...state.historyCacheSessionMiB}
+          onEdit={(text) => { props.edit('historyCacheSessionMiB', text) }}
+          onReset={() => { props.resetField('historyCacheSessionMiB') }}
+        />
+        <SettingsValueField
+          id="plugin-config-session-cache-page"
+          label={t('pageLimit')}
+          hint={t('pageHint')}
+          {...fieldProps}
+          {...state.historyCachePageMiB}
+          onEdit={(text) => { props.edit('historyCachePageMiB', text) }}
+          onReset={() => { props.resetField('historyCachePageMiB') }}
+        />
+      </SettingsForm>
+      {state.available && <SessionCacheUsage usage={usage} t={t} />}
+    </>
   )
 }

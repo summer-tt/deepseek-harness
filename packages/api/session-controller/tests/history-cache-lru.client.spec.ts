@@ -1,4 +1,5 @@
 /** Capacity and authorization properties of the Manager's inactive history storage. */
+import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { SessionId } from '@deepseek-ai/dsh-session/types'
 import { expect, it } from 'vitest'
 import type { SessionAddress, SessionHistoryOwner } from '../src/types.ts'
@@ -50,6 +51,26 @@ it('retains up to 12 entries and refreshes recency on reads, including positions
   expect(cache.readPosition(address(12), 'chat')).toEqual({ seq: 3 })
   cache.writePosition(address(12), 'chat', undefined)
   expect(cache.readPosition(address(12), 'chat')).toBeUndefined()
+})
+
+it('evicts a cached entry when its follow grant is lost and requires fresh retention after regrant', () => {
+  const allowed = createSnapshotStore(true)
+  const cache = new SessionHistoryCache(undefined, () => allowed)
+  cache.connect(1)
+  cache.authorize(OWNER)
+  const target = address(0)
+  const grant = cache.presentation(target)!
+  const history = windowOf(target.sessionId, 'retained')
+  cache.retain(target, grant, history)
+  expect(cache.allocation()).toHaveLength(1)
+  allowed.set(false)
+  expect(cache.allocation()).toEqual([])
+  cache.retain(target, grant, history)
+  expect(cache.read(target, grant)).toBeUndefined()
+  allowed.set(true)
+  expect(cache.allocation()).toEqual([])
+  cache.retain(target, grant, history)
+  expect(cache.read(target, grant)).toBe(history)
 })
 
 it('uses the 20 MiB per-Session and 200 MiB page defaults', () => {

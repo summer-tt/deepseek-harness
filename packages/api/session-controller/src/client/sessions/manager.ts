@@ -1,5 +1,6 @@
 /** Host catalog, durable projection caches, and explicitly retained Client instances. */
 
+import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 import type { SubagentAddress } from '@deepseek-ai/dsh-subagent/client'
 import { SessionSeq, type SessionId, type SessionSeqCursor } from '@deepseek-ai/dsh-session/types'
 import type { SessionProjectionMap, SessionProjectionViewValues } from '@deepseek-ai/dsh-session-projection/types'
@@ -94,10 +95,32 @@ type SessionListMutation =
   /** Local first-send flip: the sender clears blank without waiting for a host frame. */
   | { kind: 'engaged'; sessionId: SessionId }
 
+/** Page-local occupancy of authorized retained history and reading positions. */
+export interface SessionHistoryCacheUsage {
+  readonly budgetBytes: number
+  readonly usedBytes: number
+  readonly entries: readonly {
+    readonly address: SessionAddress
+    readonly serverId: SessionHistoryRoute['serverId'] | undefined
+    readonly title: string | undefined
+    readonly estimatedBytes: number
+  }[]
+}
+
 /** Instance cluster + frame entry + the session list. */
 export class SessionManager {
   private readonly sessions = new Map<SessionId, Session>()
-  private readonly history = new SessionHistoryCache()
+  private readonly history: SessionHistoryCache
+  private historyUsageSnapshot: SessionHistoryCacheUsage
+  private readonly historyUsageNotifier = new Notifier(() => { this.historyUsageSnapshot = this.buildHistoryUsage() })
+  /** Observable estimate of the currently authorized allocations. */
+  readonly historyUsage: ObservableSnapshot<SessionHistoryCacheUsage> = {
+    getSnapshot: () => {
+      this.historyUsageNotifier.ensureFresh()
+      return this.historyUsageSnapshot
+    },
+    subscribe: listener => this.historyUsageNotifier.subscribe(listener),
+  }
   private generation: number | undefined
   private lastGeneration: number | undefined
   private retiredCatalogEpoch = 0
@@ -147,9 +170,30 @@ export class SessionManager {
   /**
    * @param remote - generated Remote namespaces used by catalog and history readers.
    * @param restartControl - synchronously abort the previous control generation before accepting new projection cuts.
+   * @param historyAccess - current Remote follow permission for the Session resource.
    */
-  constructor(private readonly remote: SessionRemotes, private readonly restartControl?: () => void) {
+  constructor(
+    private readonly remote: SessionRemotes,
+    private readonly restartControl?: () => void,
+    historyAccess?: (sessionId: SessionId) => ObservableSnapshot<boolean>,
+  ) {
+    this.history = new SessionHistoryCache(() => { this.historyUsageNotifier.markDirty() }, historyAccess)
+    this.historyUsageSnapshot = this.buildHistoryUsage()
     this.listSnapshotCache = this.buildListSnapshot()
+  }
+
+  private buildHistoryUsage(): SessionHistoryCacheUsage {
+    let usedBytes = 0
+    const entries = this.history.allocation().map((entry) => {
+      usedBytes += entry.estimatedBytes
+      const { address } = entry
+      const id = address.kind === 'session' ? address.sessionId : address.childSessionId
+      const projections = this.projectionStores.get(id)
+      const title = projections?.get('title')
+      const childLabel = address.kind === 'subagent' ? projections?.values().subagent?.label : undefined
+      return { ...entry, title: typeof title === 'string' && title !== '' ? title : childLabel }
+    })
+    return { budgetBytes: this.history.budgetBytes, usedBytes, entries }
   }
 
   /**
@@ -384,6 +428,7 @@ export class SessionManager {
           this.sessions.get(sessionId)?.handleBlank(false)
         }
         this.notifier.markDirty()
+        if (this.history.hasAllocationFor(sessionId)) this.historyUsageNotifier.markDirty()
       })
       this.projectionStores.set(sessionId, store)
       this.projectionAddresses.set(sessionId, this.subagentAddress(sessionId))

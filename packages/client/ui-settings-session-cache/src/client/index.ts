@@ -54,7 +54,11 @@ export function apply(ctx: Context): void {
         yield form.dispose
         yield ctx.remoteAccess.whenAccess('settings/mutate', form.allowWrites)
         yield ctx.slots.register({
-          name: 'plugins.item', id: namespace, order: 35, label: () => t('title'), locale, inject: () => form.face,
+          name: 'plugins.item', id: namespace, order: 35, label: () => t('title'), locale,
+          inject: () => ({
+            ...form.face,
+            hooks: { ...form.face.hooks, historyUsage: ctx.sessionHistoryCache.usage },
+          }),
         }, SessionCacheCard)
       }))
     }, 'ui-settings-session-cache: accepted settings')

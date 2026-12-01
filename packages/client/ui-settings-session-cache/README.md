@@ -27,6 +27,8 @@ Open **Session history cache** in **Plugins** to set how much history the browse
 
 **Per-session limit (MiB)** caps one session’s cached history and reading positions. **Page total limit (MiB)** caps the combined cache on one browser page. Each field takes a positive whole number, and clearing it restores the deployment default after saving. If saving fails, the form keeps your edits for you to review.
 
+**Current window cache usage** shows the estimated weight of retained history and reading positions, plus the remaining and total budget. The chart orders sessions by estimated weight and colors them by local or remote Host. Hover over, focus, or tap a segment to see the session name and its estimated weight. Use Tab or the arrow keys to reach small segments.
+
 -----
 
 <a id="understand-the-implementation"></a>

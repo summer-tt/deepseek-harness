@@ -120,6 +120,8 @@ A successful `selectModel` response acknowledges the recorded Session selection 
 
 In Web, open **Plugins → Session history cache** to edit both limits as positive whole MiB. Each MiB is 1,048,576 bytes of estimated Client retention. The Host that serves the page supplies the limits for its local and paired remote Sessions together. Saving applies to open pages as they receive the accepted settings. A decrease trims or evicts inactive entries immediately. Active history stays in view, and later releases use the new limits.
 
+The Client cache publishes its page budget and the estimated weight charged to each retained address. A reopened Session’s retained copy and saved reading positions still count toward that budget. Loss of the Session’s follow grant evicts its retained entry. The usage snapshot carries authorized address and title metadata without history records.
+
 The generated [configuration catalog](../../../docs/config-catalog.md#deepseek-aidsh-api-session-controller) is the exhaustive source for accepted fields and their JSDoc.
 
 -----

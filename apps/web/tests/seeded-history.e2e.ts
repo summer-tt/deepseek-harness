@@ -12,7 +12,7 @@
 // and harvests session.v3.jsonl; replay/refresh seed it cold and only render.
 import { readFile, writeFile, mkdir } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
-import type { Browser, Page } from 'playwright'
+import type { Browser, Locator, Page } from 'playwright'
 import { chromium } from 'playwright'
 import { afterAll, beforeAll, describe, expect, it, onTestFailed } from 'vitest'
 import { createLaunchEnvironmentSnapshot } from '@deepseek-ai/dsh-launch-environment'
@@ -21,6 +21,7 @@ import type { ContentBlock, ContextFormed, Message, MessageSource } from '@deeps
 import { deriveEventMessage, Session, SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import type { TokenMeter } from '@deepseek-ai/dsh-token-meter'
+import type { SessionHistoryRoute } from '@deepseek-ai/dsh-api-session-controller/types'
 import type {} from '@deepseek-ai/dsh-api-terminal-controller'
 import { join } from 'node:path'
 import {
@@ -1320,5 +1321,254 @@ describe('web e2e: seeded history renders through cold resume', () => {
       'session.v3.jsonl', 'sticky-geometry.expected.md', 'thinking-expanded.expected.md',
       'ui.expected.md', 'ui-expanded.expected.md',
     ])
+  })
+})
+
+// A virtual remote Session uses real seeded history in the isolated Host. Only the relay route notice is injected.
+const relay: SessionHistoryRoute = {
+  serverId: 'b9e78f8e', routeEpoch: 'cache-e2e-route', continuityEpoch: 'cache-e2e-owner', available: true,
+}
+const smaller = { id: 'cache-usage-first', title: 'History cache field notes', host: 'Local', expectedMiB: 0.5 }
+const larger = {
+  id: `zr~${relay.serverId}~cache-usage-second`, title: 'History cache design review',
+  host: `Remote · ${relay.serverId}`, expectedMiB: 0.97,
+}
+const active = { id: 'cache-usage-active', title: 'Current conversation', host: 'Local', expectedMiB: 0 }
+const MIB_VALUE = /([\d.]+)\s*MiB/u
+
+/** Seed a completed conversation with a visible reply and an optional bulky reasoning block. */
+function historyFixture({ id, title, expectedMiB }: typeof smaller): string {
+  const session = Session.create(SessionId(id))
+  session.append('turn/start', { turn: 1 })
+  const user = session.append('user/message', createUserMessage({
+    content: [{ type: 'text', text: `Review ${title}.` }], source: { kind: 'user' },
+  }), { surfaceOp: 'append' })
+  session.append('session/title', { title, messageSeqs: [user.seq], source: { kind: 'fallback' } })
+  session.append('step/start', { turn: 1, step: 1 })
+  const content: ContentBlock[] = [{ type: 'text', text: `Reply for ${title}.` }]
+  if (expectedMiB > 0) {
+    // The retained-weight estimate counts two bytes per string character.
+    content.unshift({ type: 'reasoning', text: 'x'.repeat(expectedMiB * 512 * 1024) })
+  }
+  session.append('assistant/message', {
+    turn: 1, step: 1, stream: [],
+    message: createAssistantMessage({ content, source: { provider: 'fixture', model: 'fixture' } }),
+  }, { surfaceOp: 'append' })
+  session.append('step/end', { turn: 1, step: 1 })
+  session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  return [JSON.stringify({ type: 'session', ...session.header, cwd: '{{cwd}}', delegationDepth: 0 }),
+    ...session.snapshotEvents().map(event => JSON.stringify(event)), ''].join('\n')
+}
+
+/** Navigate from the application frame into the installed Session history cache settings page. */
+async function openCacheUsage(page: Page): Promise<Locator> {
+  await page.getByRole('navigation', { name: 'Global panels', exact: true })
+    .getByRole('button', { name: 'Plugins', exact: true }).click()
+  const plugins = page.locator('[data-plugin-panel]')
+  await plugins.getByRole('button', { name: 'View Session history cache', exact: true }).click()
+  const usage = plugins.getByRole('region', { name: 'Current window cache usage', exact: true })
+  await usage.waitFor({ state: 'visible' })
+  return usage
+}
+
+/** Read the visible used, remaining and total amounts from the named usage region. */
+async function amounts(usage: Locator): Promise<number[]> {
+  const values = await usage.locator('dd').allTextContents()
+  return values.map(value => Number(MIB_VALUE.exec(value)?.[1]))
+}
+
+/** Read a tooltip in full even if its title is visually truncated. */
+async function checkTooltip(tooltip: Locator, { title, host, expectedMiB }: typeof smaller): Promise<void> {
+  await tooltip.waitFor({ state: 'visible' })
+  const text = await tooltip.innerText()
+  expect(text).toContain(title)
+  expect(text).toContain(host)
+  expect(Number(MIB_VALUE.exec(text)?.[1])).toBeCloseTo(expectedMiB, 1)
+}
+
+/** Announce the fixture's remote route over the same stream that carries the real browser owner's notice. */
+async function announceFixtureRoute(page: Page, onVerifiedFollow: () => void): Promise<() => void> {
+  let invalidate: (() => void) | undefined
+  await page.routeWebSocket('**/api/remote.mux', (socket) => {
+    const server = socket.connectToServer()
+    socket.onMessage((message) => {
+      const frame = JSON.parse(String(message)) as {
+        type?: string
+        endpoint?: string
+        payload?: { args?: { request?: { address?: { sessionId?: string }; historyRouteEpoch?: string } } }
+      }
+      const request = frame.payload?.args?.request
+      if (frame.type === 'open' && frame.endpoint === 'session/follow'
+        && request?.address?.sessionId === larger.id && request.historyRouteEpoch === relay.routeEpoch) {
+        onVerifiedFollow()
+      }
+      server.send(message)
+    })
+    server.onMessage((message) => {
+      socket.send(message)
+      const frame = JSON.parse(String(message)) as { streamId?: string; type?: string; value?: { event?: string } }
+      if (frame.type === 'item' && frame.value?.event === 'api-session/history-owner') {
+        const emit = (event: string, arg: object) => socket.send(JSON.stringify({
+          streamId: frame.streamId, type: 'item', value: { type: 'emit', event, args: [arg] },
+        }))
+        emit('api-session/history-route', relay)
+        invalidate = () => emit('api-session/history-invalidated', {
+          serverId: relay.serverId, routeEpoch: relay.routeEpoch, sessionId: larger.id,
+        })
+      }
+    })
+  })
+  return () => {
+    if (invalidate === undefined) throw new Error('Fixture route was never announced')
+    invalidate()
+  }
+}
+
+describe.skipIf(MODE === 'record')('web e2e: Session history cache usage', () => {
+  let scaffold: WebScaffold
+  let browser: Browser
+
+  beforeAll(async () => {
+    scaffold = await launchWebScaffold()
+    for (const session of [smaller, larger, active]) {
+      await seedSession(scaffold, historyFixture(session), session.id)
+    }
+    const executablePath = process.env.DSH_PLAYWRIGHT_EXECUTABLE_PATH
+    browser = await chromium.launch(executablePath === undefined ? {} : { executablePath })
+  }, 120_000)
+
+  afterAll(async () => {
+    try {
+      await browser?.close()
+    } finally {
+      await scaffold?.close()
+    }
+  })
+
+  it('shows zero use in a new window with unvisited history', async () => {
+    const page = await newEnglishPage(browser)
+    try {
+      const tripwire = watchConsole(page)
+      await page.goto(scaffold.authenticatedUrl, { waitUntil: 'load' })
+      const usage = await openCacheUsage(page)
+      await expect.poll(() => amounts(usage)).toEqual([0, 200, 200])
+      expect(await usage.getByRole('group', { name: 'Session cache allocation', exact: true }).getByRole('button').count()).toBe(0)
+      expect(await page.getByRole('tooltip').count()).toBe(0)
+      expect(tripwire.pageErrors).toEqual([])
+    } finally {
+      await page.close()
+    }
+  })
+
+  it('inspects, evicts, and revokes retained history in the cache settings', async () => {
+    const page = await newEnglishPage(browser)
+    try {
+      const tripwire = watchConsole(page)
+      let relayFollowVerified = false
+      const invalidate = await announceFixtureRoute(page, () => { relayFollowVerified = true })
+      await page.goto(scaffold.authenticatedUrl, { waitUntil: 'load' })
+      const workspace = page.locator('[data-row-key^="workspace:"]').first()
+      await workspace.waitFor({ state: 'visible' })
+      if (await workspace.getAttribute('aria-expanded') === 'false') await workspace.click()
+      for (const { id, title } of [smaller, larger, active]) {
+        await page.locator(`[data-row-key="session:${id}"]`).click()
+        await page.locator('[data-conversation-scroll]').getByText(`Reply for ${title}.`, { exact: true }).waitFor()
+      }
+
+      await expect.poll(() => relayFollowVerified).toBe(true)
+      const usage = await openCacheUsage(page)
+      const allocation = usage.getByRole('group', { name: 'Session cache allocation', exact: true })
+      const first = allocation.getByRole('button', { name: new RegExp(`^${smaller.title}.*Local.*MiB`) })
+      const second = allocation.getByRole('button', { name: new RegExp(`^${larger.title}.*${larger.host}.*MiB`) })
+      await expect.poll(() => allocation.getByRole('button').count()).toBe(2)
+      const [used, remaining, total] = await amounts(usage)
+      expect(used).toBeCloseTo(1.5, 1)
+      expect(remaining).toBeCloseTo(198.5, 1)
+      expect(total).toBe(200)
+      expect(await allocation.getByRole('button', { name: new RegExp(active.title) }).count()).toBe(0)
+      expect(await usage.getByRole('list').count()).toBe(0)
+      expect(await usage.getByRole('table').count()).toBe(0)
+
+      // Use a smaller effective budget so the two populated segments have distinct pointer targets.
+      const pageLimit = page.getByLabel('Page total limit (MiB)', { exact: true })
+      await pageLimit.fill('4')
+      await page.getByRole('button', { name: 'Save', exact: true }).click()
+      await expect.poll(async () => (await amounts(usage))[2]).toBe(4)
+      for (const colorScheme of ['light', 'dark'] as const) {
+        await page.emulateMedia({ colorScheme })
+        await expect.poll(() => page.locator('body[data-ds-dark-theme]').count()).toBe(colorScheme === 'dark' ? 1 : 0)
+        const [localColor, remoteColor] = await Promise.all(
+          [first, second].map(segment => segment.evaluate(element => getComputedStyle(element).backgroundColor)),
+        )
+        expect(localColor).not.toBe(remoteColor)
+      }
+      const [localBounds, remoteBounds, barBounds] = await Promise.all([
+        first.boundingBox(), second.boundingBox(), allocation.boundingBox(),
+      ])
+      if (localBounds === null || remoteBounds === null || barBounds === null) {
+        throw new Error('Cache allocation segments have no bounding boxes')
+      }
+      expect(localBounds.width / barBounds.width).toBeCloseTo(0.125, 2)
+      expect(remoteBounds.width / barBounds.width).toBeCloseTo(larger.expectedMiB / 4, 2)
+      const tooltip = page.getByRole('tooltip')
+      await first.hover()
+      await checkTooltip(tooltip, smaller)
+      await second.hover()
+      await checkTooltip(tooltip, larger)
+      await usage.getByRole('heading').hover()
+      await tooltip.waitFor({ state: 'hidden' })
+
+      await page.setViewportSize({ width: 390, height: 700 })
+      await first.scrollIntoViewIfNeeded()
+      await first.focus()
+      await page.keyboard.press('Shift+Tab')
+      await expect.poll(() => second.evaluate(element => document.activeElement === element)).toBe(true)
+      await checkTooltip(tooltip, larger)
+      await page.keyboard.press('ArrowRight')
+      await expect.poll(() => first.evaluate(element => document.activeElement === element)).toBe(true)
+      await checkTooltip(tooltip, smaller)
+      expect(await usage.evaluate((element) => {
+        const { left, right } = element.getBoundingClientRect()
+        return element.scrollWidth <= element.clientWidth + 1 && left >= 0 && right <= innerWidth + 1
+      })).toBe(true)
+      const bounds = await tooltip.boundingBox()
+      if (bounds === null) throw new Error('Visible cache tooltip has no bounding box')
+      expect(bounds.x).toBeGreaterThanOrEqual(0)
+      expect(bounds.x + bounds.width).toBeLessThanOrEqual(391)
+      await page.keyboard.press('Escape')
+      await tooltip.waitFor({ state: 'hidden' })
+      expect(await first.evaluate(element => document.activeElement === element)).toBe(true)
+
+      // The saved budget follows the profile, while previously visited history stays in this window.
+      const other = await newEnglishPage(browser)
+      try {
+        await other.goto(scaffold.authenticatedUrl, { waitUntil: 'load' })
+        const otherUsage = await openCacheUsage(other)
+        await expect.poll(() => amounts(otherUsage)).toEqual([0, 4, 4])
+        const [currentUsed, currentRemaining, currentTotal] = await amounts(usage)
+        expect(currentUsed).toBe(used)
+        expect(currentRemaining).toBeCloseTo(2.5, 1)
+        expect(currentTotal).toBe(4)
+
+        await other.getByLabel('Page total limit (MiB)', { exact: true }).fill('1')
+        await other.getByRole('button', { name: 'Save', exact: true }).click()
+        await expect.poll(async () => (await amounts(usage))[2]).toBe(1)
+        await first.waitFor({ state: 'detached' })
+        await expect.poll(async () => (await amounts(usage))[0]).toBeCloseTo(larger.expectedMiB, 1)
+
+        await second.click()
+        await usage.getByRole('heading').hover()
+        await checkTooltip(tooltip, larger)
+        invalidate()
+        await second.waitFor({ state: 'detached' })
+        await tooltip.waitFor({ state: 'hidden' })
+        await expect.poll(() => amounts(usage)).toEqual([0, 1, 1])
+      } finally {
+        await other.close()
+      }
+      expect(tripwire.pageErrors).toEqual([])
+    } finally {
+      await page.close()
+    }
   })
 })

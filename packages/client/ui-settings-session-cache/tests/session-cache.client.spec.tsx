@@ -6,6 +6,7 @@ import type { AccessEffect, RemoteEndpoint } from '@deepseek-ai/dsh-api-remote-a
 import { ClientAccessState } from '@deepseek-ai/dsh-api-remote-access/src/client/state.ts'
 import { whenAllowed } from '@deepseek-ai/dsh-api-remote-access/src/client/when-allowed.ts'
 import type { SettingsNamespaceView } from '@deepseek-ai/dsh-api-remotes/client'
+import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
 import { allowAllAccessPlugin, RemoteError, SlotTestRuntime } from '@deepseek-ai/dsh-client-test-runtime'
 import { apply as settingsApply, inject as settingsInject } from '@deepseek-ai/dsh-client-ui-settings/client'
@@ -59,7 +60,10 @@ async function setup(firstView = documentWith([view()]), actions: readonly strin
   ctx.provide('locale', localeRuntime)
   slots.installLocale(localeRuntime)
   const setBudget = vi.fn()
-  ctx.provide('sessionHistoryCache', { setBudget })
+  const usage = createSnapshotStore<ReturnType<Context['sessionHistoryCache']['usage']['getSnapshot']>>({
+    budgetBytes: initial.historyCachePageMiB * 1024 * 1024, usedBytes: 0, entries: [],
+  })
+  ctx.provide('sessionHistoryCache', { setBudget, usage })
 
   const describeSettings = vi.fn().mockResolvedValue(firstView)
   const mutate = vi.fn()
@@ -78,10 +82,33 @@ async function setup(firstView = documentWith([view()]), actions: readonly strin
     await runtime.declare({ 'plugins.item': { kind: 'list', scope: 'root' } })
   }
 
-  return { ctx, runtime, slots, setBudget, mutate, describeSettings, companion, publish, declarePlugins, localeRuntime, access }
+  return { ctx, runtime, slots, setBudget, usage, mutate, describeSettings, companion, publish, declarePlugins, localeRuntime, access }
 }
 
 describe('Session history cache companion', () => {
+  it('displays live allocations in weight order and removes revoked segments', async () => {
+    const { runtime, usage, declarePlugins } = await setup()
+    await declarePlugins()
+    runtime.renderSlot('plugins.item', { view: 'page' })
+    expect(screen.getByRole('region', { name: en.usageTitle }).textContent).toContain('0 MiB')
+    type Entry = ReturnType<typeof usage.getSnapshot>['entries'][number]
+    type Id = Extract<Entry['address'], { kind: 'session' }>['sessionId']
+    const local: Entry = { address: { kind: 'session', sessionId: 'local-session' as Id },
+      serverId: undefined, title: 'Shared title', estimatedBytes: 10 }
+    const remote: Entry = { address: { kind: 'session', sessionId: 'zr~aabb0011~remote-session' as Id },
+      serverId: 'aabb0011', title: 'Shared title', estimatedBytes: 1024 * 1024 }
+    const budgetBytes = 2 * 1024 * 1024
+    usage.set({ budgetBytes, usedBytes: remote.estimatedBytes + local.estimatedBytes, entries: [local, remote] })
+    await runtime.flush()
+    const [first, second] = screen.getByRole('group', { name: en.allocation }).querySelectorAll('button')
+    expect(first?.getAttribute('aria-label')).toContain('Remote · aabb0011 · 1 MiB')
+    expect(second?.getAttribute('aria-label')).toBe('Shared title (local-session) · Local · <0.01 MiB')
+    usage.set({ budgetBytes, usedBytes: local.estimatedBytes, entries: [local] })
+    await runtime.flush()
+    expect(screen.queryByRole('button', { name: /aabb0011/u })).toBeNull()
+    expect(screen.getByRole('button', { name: 'Shared title · Local · <0.01 MiB' })).toBeDefined()
+  })
+
   it('applies only complete, changed, accepted values throughout the fiber lifetime, independent of the Plugins slot', async () => {
     expect(hostApply).not.toThrow()
     const { runtime, slots, setBudget, companion, publish, declarePlugins, localeRuntime } = await setup(documentWith([]))
