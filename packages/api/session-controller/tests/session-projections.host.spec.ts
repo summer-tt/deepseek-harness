@@ -482,7 +482,7 @@ describe('session.list projections column', () => {
     ctx.on('api-session/activity', activity)
     const peerMessage = () => session.append('user/message', createUserMessage({
       content: [{ type: 'text', text: 'Execution requested by another session' }],
-      source: { kind: 'dsh-agent-message' },
+      source: { kind: 'agent-message', form: 'relay', senderSessionId: SessionId('session-execution-sender') },
     }), { surfaceOp: 'append' })
     const readRow = async () => {
       const result = await gateway.list(request({}))
@@ -654,7 +654,7 @@ describe('session.list projections column', () => {
       const turn = session.append('turn/start', { turn: 1 })
       session.append('user/message', createUserMessage({
         content: [{ type: 'text', text: secret }],
-        source: { kind: 'dsh-agent-message' },
+        source: { kind: 'agent-message', form: 'relay', senderSessionId: SessionId('session-execution-sender') },
       }), { surfaceOp: 'append' })
       await ctx.sessionProjectionCache.write(session)
       const stored = await readFile(
