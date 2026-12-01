@@ -157,13 +157,19 @@ export interface SessionlessDraftEditorHandle {
   select(offset: number): void
 }
 
+/** File or directory references settled in a Hero draft, in clipboard-text coordinates. */
+export type SessionlessDraftFileReference = Pick<DraftReference, 'offset' | 'length' | 'label' | 'clipboardText'> & {
+  readonly appearance: 'file' | 'folder'
+}
+
 /** The Hero layer owns routing, completion and submission; Core owns editing and reference nodes. */
 export interface SessionlessDraftEditorProps extends HTMLAttributes<HTMLDivElement> {
   readonly text: string
   readonly references: readonly Pick<DraftReference, 'offset' | 'length' | 'label' | 'clipboardText'>[]
+  readonly fileReferences?: readonly SessionlessDraftFileReference[]
   readonly handle: MutableRefObject<SessionlessDraftEditorHandle | null>
   readonly editable: boolean
   readonly placeholder: string
-  readonly onTextChange: (text: string) => void
+  readonly onTextChange: (text: string, fileReferences: readonly SessionlessDraftFileReference[]) => void
   readonly onSelectionChange: () => void
 }

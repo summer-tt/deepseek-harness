@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { act, cleanup, render } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
+import { $createTextNode, $getRoot, $isElementNode, getNearestEditorFromDOMNode } from 'lexical'
 import type { SessionlessDraftEditorHandle } from '../src/client/contract/draft-editor.ts'
 import { SessionlessDraftEditor } from '../src/client/input/editor/SessionlessDraftEditor.tsx'
 
@@ -45,4 +46,46 @@ it('renders a completion update and addresses both sides of a leading chip', asy
   await act(() => { handle.current?.select(clipboardText.length) })
   expect(handle.current?.read()).toMatchObject({ text, start: clipboardText.length, end: clipboardText.length })
   expect(onTextChange).not.toHaveBeenCalled()
+})
+
+it('renders native file and folder chips beside a session chip without changing the wire text', async () => {
+  const prompt = '@./ext-src/ @"/data/design notes.md" @[Remote](dsh-session:ImFiYyI)'
+  const folder = { offset: 0, length: 11, label: 'ext-src/', clipboardText: '@./ext-src/', appearance: 'folder' as const }
+  const fileText = '@"/data/design notes.md"'
+  const file = { offset: 12, length: fileText.length, label: 'design notes.md', clipboardText: fileText, appearance: 'file' as const }
+  const sessionText = '@[Remote](dsh-session:ImFiYyI)'
+  const references = [{ offset: prompt.indexOf(sessionText), length: sessionText.length, label: 'Remote', clipboardText: sessionText }]
+  const handle: { current: SessionlessDraftEditorHandle | null } = { current: null }
+  const onTextChange = vi.fn()
+  const props = { text: prompt, references, handle, editable: true, placeholder: '', onTextChange, onSelectionChange: () => {} }
+  const view = render(<SessionlessDraftEditor {...props} />)
+  const editor = view.getByRole('textbox')
+  expect(editor.querySelector('[data-composer-chip="reference"] [title="ext-src/"]')).toBeNull()
+  view.rerender(<SessionlessDraftEditor {...props} fileReferences={[folder, file]} />)
+  expect(editor.querySelector('[data-composer-chip="reference"] [title="ext-src/"]')?.textContent).toBe('ext-src/')
+  expect(editor.querySelector('[data-composer-chip="reference"] [title="design notes.md"]')?.textContent).toBe('design notes.md')
+  expect(editor.querySelector('[data-composer-chip="session"]')?.textContent).toBe('Remote')
+  const icons = [...editor.querySelectorAll('[data-composer-chip="reference"] svg')]
+  expect(icons).toHaveLength(2)
+  expect(icons[0]?.innerHTML).not.toBe(icons[1]?.innerHTML)
+  await act(() => { handle.current?.focus(); handle.current?.select(file.offset + file.length) })
+  expect(handle.current?.read()).toMatchObject({ text: prompt, start: file.offset + file.length, end: file.offset + file.length })
+  expect(onTextChange).not.toHaveBeenCalled()
+  const lexical = getNearestEditorFromDOMNode(editor)
+  expect(lexical).not.toBeNull()
+  await act(() => lexical?.update(() => {
+    const paragraph = $getRoot().getFirstChildOrThrow()
+    if (!$isElementNode(paragraph)) throw new Error('Expected a paragraph')
+    paragraph.getFirstChildOrThrow().insertBefore($createTextNode('See '))
+  }, { discrete: true }))
+  const shifted = [folder, file].map(reference => ({ ...reference, offset: reference.offset + 4 }))
+  expect(onTextChange).toHaveBeenLastCalledWith(`See ${prompt}`, shifted)
+  view.rerender(<SessionlessDraftEditor {...props} text={`See ${prompt}`} fileReferences={shifted}
+    references={references.map(reference => ({ ...reference, offset: reference.offset + 4 }))} />)
+  await act(() => lexical?.update(() => {
+    const paragraph = $getRoot().getFirstChildOrThrow()
+    if (!$isElementNode(paragraph)) throw new Error('Expected a paragraph')
+    paragraph.getChildren()[1]?.remove()
+  }, { discrete: true }))
+  expect(onTextChange).toHaveBeenLastCalledWith(`See ${prompt.slice(folder.length)}`, [{ ...file, offset: file.offset + 4 - folder.length }])
 })
