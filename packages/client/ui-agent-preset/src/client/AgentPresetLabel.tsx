@@ -47,7 +47,7 @@ export function AgentPresetLabel({
     const value = state.byId[sessionId]?.projectionValues?.agentPreset
     return typeof value === 'string' ? value : undefined
   })
-  const options = useAgentPresets(state => state.options)
+  const options = useAgentPresets(state => state.sessionOptions)
 
   useEffect(() => {
     // Deployments that compose no presets never label anything, so the roster
@@ -62,7 +62,7 @@ export function AgentPresetLabel({
   return (
     <span className={css.label} title={text?.description ?? t('headerHint')}>
       <IconAgentPresetOutlineRegular size={14} className={css.icon} />
-      {text?.name ?? preset}
+      {option?.currentSessionName ?? text?.name ?? preset}
     </span>
   )
 }

@@ -100,18 +100,19 @@ describe('the agent-preset roster store', () => {
     ])
   })
 
-  it('offers no broken preset: the pickers choose the NEXT session\'s composition', async () => {
+  it('retains display names for existing sessions with broken presets', async () => {
     const controller = derivedController(fakeApi([
       { id: 'standard', isDefault: true },
-      { id: 'damaged', isDefault: false, broken: 'the composition is not valid YAML' },
+      { id: 'remote', isDefault: false, name: '[Host] [Audit] mode', currentSessionName: '[Audit] mode', broken: 'invalid YAML' },
     ] as never))
 
     await controller.load()
 
-    // A broken preset cannot compose a session; listing it here would defer
-    // that discovery to a failed session start. The management section shows
-    // and edits it from its own store instead.
-    expect(controller.store.getSnapshot().options.map(option => option.id)).toEqual(['standard'])
+    expect(controller.store.getSnapshot().options).toEqual([{ id: 'standard' }])
+    expect(controller.store.getSnapshot().sessionOptions).toEqual([
+      { id: 'standard' },
+      { id: 'remote', name: '[Host] [Audit] mode', currentSessionName: '[Audit] mode' },
+    ])
   })
 
   it('carries the display metadata a preset published', async () => {

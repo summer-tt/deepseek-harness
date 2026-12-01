@@ -12,6 +12,8 @@ export interface AgentPresetRow {
   readonly isDefault: boolean
   /** Display name the preset published. */
   readonly name?: string
+  /** Display name for a session already running this preset, when the roster name includes a qualifier. */
+  readonly currentSessionName?: string
   /** One sentence on what this preset is for. */
   readonly description?: string
   /** Why this preset cannot compose a session; absent when it can. */
