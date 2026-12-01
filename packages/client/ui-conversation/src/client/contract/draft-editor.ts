@@ -1,4 +1,5 @@
 /** Editor-facing ranges, reference projections, and the composer keyboard interface. */
+import type { HTMLAttributes, MutableRefObject } from 'react'
 import type { LexicalEditor } from 'lexical'
 import type { Branded } from '@deepseek-ai/dsh-brand'
 import type { QuoteSummary } from '@deepseek-ai/dsh-client-ui-primitives'
@@ -147,4 +148,22 @@ export interface Occurrence {
   readonly clipboardText: string
   /** Owner-resolution failure flag: the chip renders the failure treatment. */
   readonly invalid?: boolean
+}
+
+/** Serialized text and selection offsets for a draft owned by a Hero layer. */
+export interface SessionlessDraftEditorHandle {
+  read(): { readonly text: string; readonly focused: boolean; readonly start: number | null; readonly end: number | null }
+  focus(): void
+  select(offset: number): void
+}
+
+/** The Hero layer owns routing, completion and submission; Core owns editing and reference nodes. */
+export interface SessionlessDraftEditorProps extends HTMLAttributes<HTMLDivElement> {
+  readonly text: string
+  readonly references: readonly Pick<DraftReference, 'offset' | 'length' | 'label' | 'clipboardText'>[]
+  readonly handle: MutableRefObject<SessionlessDraftEditorHandle | null>
+  readonly editable: boolean
+  readonly placeholder: string
+  readonly onTextChange: (text: string) => void
+  readonly onSelectionChange: () => void
 }

@@ -1,3 +1,4 @@
+import { SessionlessDraftEditor } from '../input/editor/SessionlessDraftEditor.tsx'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import clsx from 'clsx'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
@@ -191,7 +192,7 @@ export function ConversationContent(props: ConversationContentProps) {
         </div>
       )}
       {zone !== undefined && renderSlot('conversation.input.dock', zone)}
-      {renderSlot('conversation.hero.draftComposer', { draftAvailable: heroDraft }, { children: inputBar })}
+      {renderSlot('conversation.hero.draftComposer', { draftAvailable: heroDraft, renderDraftEditor }, { children: inputBar })}
     </div>
   )
 
@@ -233,3 +234,5 @@ export function ConversationContent(props: ConversationContentProps) {
     </div>
   )
 }
+
+const renderDraftEditor = (props: Parameters<typeof SessionlessDraftEditor>[0]) => <SessionlessDraftEditor {...props} />

@@ -23,7 +23,7 @@ import { registerCommandChipSelection } from './command-chip-selection.ts'
 import { registerTextRefDecoration, rescanTextRefs, TextRefNode } from './text-ref.ts'
 import type { EditorProjection } from './projection.ts'
 import { $composerLayout, $projectComposer, detectOffsetOfClipboardOffset } from './projection.ts'
-import { $replaceDetectSpanWithNodes, $replaceDetectSpanWithText } from './span-map.ts'
+import { $replaceDetectSpanWithNodes, $replaceDetectSpanWithText, $selectDetectSpan } from './span-map.ts'
 import type { DetectSpan } from './span-map.ts'
 
 type Lexicon = ReadonlyMap<'/' | '@', readonly string[]>
@@ -181,6 +181,29 @@ export class DraftEditorRuntime {
     this.projected = this.editor.getEditorState().read(() =>
       $projectComposer(key => this.occurrenceIdOf(key)))
     return prev
+  }
+
+  /** Translate a live detect offset into serialized text coordinates. */
+  clipboardOffset(offset: number): number {
+    return this.editor.getEditorState().read(() => {
+      const layout = $composerLayout()
+      for (const segment of layout.segments) {
+        if (offset < segment.detectStart + segment.detectLength) {
+          return segment.clipboardStart + offset - segment.detectStart
+        }
+      }
+      return layout.clipboardText.length
+    })
+  }
+
+  /** Place the caret beside a reference when a serialized position falls within it. */
+  selectClipboardOffset(offset: number): void {
+    this.applyEdit(() => {
+      const layout = $composerLayout()
+      const start = layout.segments.find(segment => segment.clipboardStart === offset)
+      const point = start?.detectStart ?? detectOffsetOfClipboardOffset(layout, offset)
+      $selectDetectSpan({ start: point, end: point })
+    })
   }
 
   private occurrenceIdOf(key: NodeKey): number {
@@ -427,7 +450,10 @@ export class DraftEditorRuntime {
    * @param quotes - atomic quotes in clipboard order.
    * @param labels - localized quote controls.
    */
-  restoreDraft(draft: string, occurrences: readonly DraftReference[], quotes: readonly DraftQuote[] = [], labels: QuoteNodeLabels = { remove: '' }): void {
+  restoreDraft(
+    draft: string, occurrences: readonly DraftReference[], quotes: readonly DraftQuote[] = [],
+    labels: QuoteNodeLabels = { remove: '' }, tag = HISTORY_MERGE_TAG,
+  ): void {
     this.editor.update(() => {
       const root = $getRoot()
       root.clear()
@@ -469,7 +495,7 @@ export class DraftEditorRuntime {
       }
       appendText(draft.slice(cursor))
       root.selectEnd()
-    }, { discrete: true, tag: HISTORY_MERGE_TAG })
+    }, { discrete: true, tag })
   }
 
   /** Cut the editor's undo history after a committed clear or restoration. */
