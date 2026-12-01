@@ -97,6 +97,14 @@ export class ApiSessionList {
       wire: { viewSchema: sessionListMetadataSchema, view: state => state },
       stateVersion: 1,
     })
+    await this.ctx.sessionProjections.register<'sessionLastTurnAt', number | null>({
+      key: 'sessionLastTurnAt',
+      stateSchema: z.number().nullable(),
+      init: () => null,
+      apply: (state, event) => event.type === 'turn/start' ? Math.max(state ?? 0, event.time) : state,
+      wire: { viewSchema: z.number().nullable(), view: state => state },
+      stateVersion: 1,
+    })
     await this.ctx.sessionProjections.register<'imageLimits', null>({
       key: 'imageLimits',
       stateSchema: z.null(),
@@ -127,7 +135,7 @@ export class ApiSessionList {
     const projections = this.projectionsFor(session.header, session)
     return {
       sessionId: session.id,
-      updatedAt: updatedAt(session.header, metadata),
+      updatedAt: updatedAt(session.header, metadata, projections?.values.sessionLastTurnAt),
       agentAvailable: this.ctx.agents.get(session.id)?.session === session,
       formatStatus: 'current',
       running: this.ctx.agents.get(session.id)?.status === 'running',
@@ -182,7 +190,7 @@ export class ApiSessionList {
     const metadata = projections?.values.sessionListMetadata
     return {
       sessionId: header.id,
-      updatedAt: updatedAt(header, metadata),
+      updatedAt: updatedAt(header, metadata, projections?.values.sessionLastTurnAt),
       agentAvailable: false,
       ...(formatStatus === undefined ? {} : { formatStatus }),
       running: false,
@@ -365,8 +373,10 @@ function normalizeSearchQuery(query: string): string {
   return normalized
 }
 
-function updatedAt(header: SessionHeader, metadata: SessionListMetadata | undefined): number {
-  return Math.max(header.createdAt, metadata?.lastPromptAt ?? 0)
+function updatedAt(
+  header: SessionHeader, metadata: SessionListMetadata | undefined, lastTurnAt: number | null | undefined,
+): number {
+  return Math.max(header.createdAt, metadata?.lastPromptAt ?? 0, lastTurnAt ?? 0)
 }
 
 function listFields(header: SessionHeader): {

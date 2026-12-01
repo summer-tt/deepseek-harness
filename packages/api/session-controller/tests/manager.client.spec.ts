@@ -574,7 +574,23 @@ describe('list lifecycle', () => {
     await manager.refreshList()
 
     manager.handleSessionActivity(S1, 500)
+    manager.handleSessionAdded(summary(S1, { updatedAt: 300 }))
     expect(manager.getListSnapshot().items[0]?.updatedAt).toBe(500)
+    for (const kind of ['cached', 'sequenced'] as const) {
+      remote.session.list.mockResolvedValue(ok({ items: [{
+        ...summary(S1, { updatedAt: 300 }),
+        projections: { kind, asOfSeq: 7, values: { sessionLastTurnAt: 300 } },
+      }] }))
+      manager.handleConnected()
+      await manager.refreshList()
+      expect(manager.getListSnapshot().items[0]?.updatedAt).toBe(500)
+    }
+
+    manager.handleControlFrame({
+      type: 'projection', sessionId: S1, seq: SessionSeq(8),
+      changes: [{ key: 'sessionLastTurnAt', val: 800 }],
+    })
+    expect(manager.getListSnapshot().items[0]?.updatedAt).toBe(800)
   })
 
   it('keeps the error in the list snapshot on failure', async ({ mock, remote }) => {

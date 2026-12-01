@@ -20,6 +20,8 @@ declare module '@deepseek-ai/dsh-session-projection/types' {
     conversationContinuation: SessionSeq | null
     /** Persisted facts used to summarize a Session without activating it. */
     sessionListMetadata: SessionListMetadata
+    /** Latest committed turn start time, including turns requested by another session. */
+    sessionLastTurnAt: number | null
     /**
      * Image-intake limits enforced by the Session prompt endpoint. Boot
      * constant, excluded from Session summary payloads: every Session shares
@@ -758,10 +760,10 @@ declare module '@deepseek-ai/cordis' {
      */
     'api-session/status'(sessionId: SessionId, running: boolean): void
     /**
-     * One user-authored durable message advanced Session list activity.
+     * A committed turn start or human-authored message advanced Session list activity.
      * @mode emit
      * @param sessionId - addressed Session identity.
-     * @param updatedAt - durable message time used for list ordering.
+     * @param updatedAt - committed activity time used for list ordering.
      */
     'api-session/activity'(sessionId: SessionId, updatedAt: number): void
     /**

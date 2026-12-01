@@ -257,8 +257,9 @@ export class SessionController extends TypertRemoteService {
       ctx.emit('api-session/error', agent.id, errorChain(error))
     })
     ctx.on('session/event', (session, event) => {
-      if (event.type !== 'user/message' || event.data.source.kind !== 'user') return
-      ctx.emit('api-session/activity', session.id, event.time)
+      if (event.type === 'turn/start' || (event.type === 'user/message' && event.data.source.kind === 'user')) {
+        ctx.emit('api-session/activity', session.id, event.time)
+      }
     })
   }
 

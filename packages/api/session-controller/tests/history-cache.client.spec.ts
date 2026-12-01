@@ -404,7 +404,8 @@ it('sends offline suffix as history, keeps live appends separate, and rewinds th
   let opening = page(0, 1)
   let title = 'before'
   mock.stream(FOLLOW, ([request], stream) => {
-    stream.push(followSnapshot({ ...opening, projections: { asOfSeq: opening.cursor, values: { title } } }, followRequest(request)))
+    const values = { title, sessionLastTurnAt: 100 + opening.cursor }
+    stream.push(followSnapshot({ ...opening, projections: { asOfSeq: opening.cursor, values } }, followRequest(request)))
   })
   const { ctx } = await start()
   await ctx.sessions.refresh()
@@ -424,12 +425,16 @@ it('sends offline suffix as history, keeps live appends separate, and rewinds th
   mock.streams.push('session/control', { type: 'projection', sessionId: A, seq: 99, changes: [{ key: 'title', val: 'stale watermark' }] })
   await vi.waitFor(() => { expect(session.projections.faceOf('title').getSnapshot()).toBe('stale watermark') })
 
+  mock.streams.push('$events', { type: 'emit', event: 'api-session/activity', args: [A, 250] })
+  await vi.waitFor(() => { expect(ctx.sessions.list.getSnapshot().byId[A]?.updatedAt).toBe(250) })
+
   const beforeBranch = eventSource.getSnapshot().entries
   opening = { ...page(0, 3), records: [record(0), record(1, 'different branch'), record(2), record(3)] }
   title = 'after same-tail branch'
   mock.streams.fail(FOLLOW, new RemoteStreamCarrierError('reconnect changed journal'))
   await vi.waitFor(() => {
     expect(session.projections.faceOf('title').getSnapshot()).toBe('after same-tail branch')
+    expect(ctx.sessions.list.getSnapshot().byId[A]?.updatedAt).toBe(103)
     expect(eventSource.getSnapshot().entries.map(item => item.event.seq)).toEqual([0, 1, 2, 3])
     expect(eventSource.getSnapshot().entries[1]).not.toBe(beforeBranch[1])
   })
@@ -442,6 +447,7 @@ it('sends offline suffix as history, keeps live appends separate, and rewinds th
   mock.streams.fail(FOLLOW, new RemoteStreamCarrierError('reconnect rewound journal'))
   await vi.waitFor(() => {
     expect(session.projections.faceOf('title').getSnapshot()).toBe('after rewind')
+    expect(ctx.sessions.list.getSnapshot().byId[A]?.updatedAt).toBe(101)
     expect(eventSource.getSnapshot().entries.map(item => item.event.seq)).toEqual([0, 1])
   })
   expect(eventSource.getSnapshot().change.kind).toBe('replace')

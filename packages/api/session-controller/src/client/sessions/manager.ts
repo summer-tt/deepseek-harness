@@ -334,7 +334,13 @@ export class SessionManager {
         invalidate: (candidate, grant, error) => {
           if (this.sessions.get(sessionId) === session) this.handleHistoryFailure(candidate, grant, error)
         },
-        resetProjections: () => { this.resetProjectionEpoch(id => id === sessionId) },
+        resetProjections: () => {
+          // The replacement opening proved that this Session's old log no longer applies.
+          this.summaries = this.summaries.map(summary => summary.sessionId === sessionId
+            ? { ...summary, updatedAt: 0 }
+            : summary)
+          this.resetProjectionEpoch(id => id === sessionId)
+        },
       },
     })
     return session
@@ -460,9 +466,15 @@ export class SessionManager {
         const result = await this.remote.session.list({})
         if (this.listMutations !== mutations) return
         if (result.ok) {
-          const baseline: SessionSummary[] = this.listPhase === 'pending'
-            ? [...result.value.items]
-            : mergeOrderedBaseline(established, result.value.items, summary => summary.sessionId)
+          // A cold checkpoint can trail a live activity notification already displayed.
+          const currentById = new Map(established.map(summary => [summary.sessionId, summary]))
+          const incoming = result.value.items.map((summary) => {
+            const previous = currentById.get(summary.sessionId)?.updatedAt ?? 0
+            return previous > summary.updatedAt ? { ...summary, updatedAt: previous } : summary
+          })
+          const baseline = this.listPhase === 'pending'
+            ? incoming
+            : mergeOrderedBaseline(established, incoming, summary => summary.sessionId)
           // A removal supersedes running observed in the pull, including after re-addition.
           const removedSincePull = new Set<SessionId>()
           for (const mutation of mutations) {
@@ -796,9 +808,9 @@ export class SessionManager {
   }
 
   /**
-   * Advance Session-list activity from one user-authored durable message.
+   * Advance Session-list activity from the Host's committed activity timestamp.
    * @param sessionId - Session whose activity changed.
-   * @param updatedAt - durable message timestamp.
+   * @param updatedAt - time of the qualifying event.
    */
   handleSessionActivity(sessionId: SessionId, updatedAt: number): void {
     this.recordMutation({ kind: 'activity', sessionId, updatedAt })
@@ -1096,7 +1108,7 @@ export class SessionManager {
         ...summary,
         // Cached list hints can precede a history opening or control update.
         blank: this.effectiveBlank(summary) && metadata?.blank !== false,
-        updatedAt: Math.max(summary.updatedAt, metadata?.lastPromptAt ?? 0),
+        updatedAt: Math.max(summary.updatedAt, metadata?.lastPromptAt ?? 0, projectionValues?.sessionLastTurnAt ?? 0),
         ...(typeof title === 'string' && title !== '' ? { title } : {}),
         ...(projectionValues === undefined ? {} : { projectionValues }),
       }
@@ -1149,6 +1161,7 @@ function applyMutation(summaries: readonly SessionSummary[], mutation: SessionLi
         ...(mutation.kind === 'upsert' ? {
           agentAvailable: mutation.summary.agentAvailable,
           running: mutation.summary.running,
+          updatedAt: Math.max(existing.updatedAt, mutation.summary.updatedAt),
           ...(mutation.summary.formatStatus === undefined ? {} : { formatStatus: mutation.summary.formatStatus }),
         } : {}),
         ...(existing.cwd === undefined && mutation.summary.cwd !== undefined ? { cwd: mutation.summary.cwd } : {}),
@@ -1160,6 +1173,7 @@ function applyMutation(summaries: readonly SessionSummary[], mutation: SessionLi
       if (filled.cwd === existing.cwd && filled.parentSessionId === existing.parentSessionId
         && filled.origin === existing.origin && filled.blank === existing.blank
         && filled.agentAvailable === existing.agentAvailable && filled.running === existing.running
+        && filled.updatedAt === existing.updatedAt
         && filled.formatStatus === existing.formatStatus
       ) return [...summaries]
       return summaries.map(summary => summary.sessionId === mutation.summary.sessionId ? filled : summary)

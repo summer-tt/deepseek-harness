@@ -244,8 +244,8 @@ describe('sessions.list cold merge', () => {
 
 })
 
-describe('attached updatedAt tracks human prompts', () => {
-  it('ignores pickup and non-prompt work after the latest human message', async () => {
+describe('attached updatedAt tracks execution and human prompts', () => {
+  it('recovers old activity without counting pickup, then advances on new turns and prompts', async () => {
     const ctx = new Context()
     await ctx.plugin(SessionStore)
     await ctx.plugin(SessionProjectionRegistry)
@@ -278,12 +278,11 @@ describe('attached updatedAt tracks human prompts', () => {
     // The resumed log's last human prompt, not its creation time or the later pickup.
     expect(summary?.updatedAt).toBe(worked)
 
-    // A lifecycle boundary is not a human update.
-    resumed.append('turn/start', { turn: 2 })
+    const turn = resumed.append('turn/start', { turn: 2 })
     const afterBoundary = await remote.list(request({}))
     if (!afterBoundary.ok) throw new Error('list failed')
     expect(afterBoundary.value.items.find(item => item.sessionId === 'resumed-untouched')?.updatedAt)
-      .toBe(worked)
+      .toBe(turn.time)
 
     const prompt = resumed.append('user/message', createUserMessage({
       content: [{ type: 'text', text: 'new prompt' }],

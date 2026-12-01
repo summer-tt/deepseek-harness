@@ -475,6 +475,48 @@ describe('session.history projections block', () => {
 })
 
 describe('session.list projections column', () => {
+  it('ranks a started execution without mistaking injected messages for human prompts', async () => {
+    const { ctx, session } = await harness(true)
+    const gateway = await remote(ctx)
+    const activity = vi.fn()
+    ctx.on('api-session/activity', activity)
+    const peerMessage = () => session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'Execution requested by another session' }],
+      source: { kind: 'dsh-agent-message' },
+    }), { surfaceOp: 'append' })
+    const readRow = async () => {
+      const result = await gateway.list(request({}))
+      if (!result.ok) throw new Error('listing failed')
+      return result.value.items.find(item => item.sessionId === session.id)
+    }
+
+    vi.setSystemTime(session.header.createdAt + 1)
+    peerMessage()
+    expect((await readRow())?.updatedAt).toBe(session.header.createdAt)
+    expect(activity).not.toHaveBeenCalled()
+
+    vi.setSystemTime(session.header.createdAt + 2)
+    seedMessages(session, 1)
+    expect((await readRow())?.updatedAt).toBe(session.header.createdAt + 2)
+    expect(activity).toHaveBeenLastCalledWith(session.id, session.header.createdAt + 2)
+    const newer = ctx.sessions.create(undefined, { meta: { cwd: '/workspace' } })
+    vi.setSystemTime(session.header.createdAt + 3)
+    seedMessages(newer, 1)
+    vi.setSystemTime(session.header.createdAt + 4)
+    const start = session.append('turn/start', { turn: 1 })
+    vi.setSystemTime(session.header.createdAt + 5)
+    peerMessage()
+    expect(await readRow()).toMatchObject({
+      updatedAt: start.time,
+      blank: false,
+      projections: { values: { sessionLastTurnAt: start.time, sessionListMetadata: { lastPromptAt: start.time - 2 } } },
+    })
+    expect(activity).toHaveBeenLastCalledWith(session.id, start.time)
+    const list = await gateway.list(request({}))
+    if (!list.ok) throw new Error('listing failed')
+    expect(list.value.items.slice(0, 2).map(row => row.sessionId)).toEqual([session.id, newer.id])
+  })
+
   it('serves every summary wire value from the live registry', async () => {
     const { ctx, session } = await harness(true)
     await ctx.sessionProjections.register(lastUserUnit())
@@ -540,7 +582,7 @@ describe('session.list projections column', () => {
     const row = response.value.items.find(item => item.sessionId === session.id)
     expect(row?.projections?.kind).toBe('sequenced')
     expect(Object.keys(row?.projections?.values ?? {})).toEqual([...ctx.sessionProjections.summaryKeys()])
-    expect(Object.keys(row?.projections?.values ?? {})).toEqual(['conversationContinuation', 'sessionListMetadata'])
+    expect(Object.keys(row?.projections?.values ?? {})).toEqual(['conversationContinuation', 'sessionListMetadata', 'sessionLastTurnAt'])
     expect(row?.projections?.values.conversationContinuation).toBeNull()
   })
 
@@ -609,10 +651,10 @@ describe('session.list projections column', () => {
         session = sessionCtx.sessions.create(id, { meta: { createdAt: 5, cwd: '/workspace' } })
       }, { inject: ['sessions'] }))
       if (session === undefined) throw new Error('session was not created')
-      session.append('turn/start', { turn: 1 })
+      const turn = session.append('turn/start', { turn: 1 })
       session.append('user/message', createUserMessage({
         content: [{ type: 'text', text: secret }],
-        source: { kind: 'user' },
+        source: { kind: 'dsh-agent-message' },
       }), { surfaceOp: 'append' })
       await ctx.sessionProjectionCache.write(session)
       const stored = await readFile(
@@ -631,7 +673,8 @@ describe('session.list projections column', () => {
       const response = await gateway.list(request({}))
       if (!response.ok) throw new Error('unreachable')
       const row = response.value.items.find(item => item.sessionId === id)
-      expect(row?.projections?.values.sessionListMetadata).toMatchObject({ blank: false })
+      expect(row).toMatchObject({ updatedAt: turn.time, projections: { values: { sessionLastTurnAt: turn.time } } })
+      expect(row?.projections?.values.sessionListMetadata).toMatchObject({ blank: false, lastPromptAt: null })
       expect('test/private-prompt' in (row?.projections?.values ?? {})).toBe(false)
       expect(JSON.stringify(row)).not.toContain(secret)
     } finally {
@@ -803,6 +846,7 @@ describe('Session control projection frames', () => {
       {
         type: 'projection', sessionId: session.id, seq: 1, changes: [
           { key: 'sessionListMetadata', val: { blank: false, lastPromptAt: 100 } },
+          { key: 'sessionLastTurnAt', val: 200 },
         ],
       },
       {
