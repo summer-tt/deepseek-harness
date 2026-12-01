@@ -36,13 +36,24 @@ export interface StartSessionOptions extends DraftInitializationOptions {
   readonly agentPreset?: string
 }
 
+/** Options for opening a Session in the main Conversation. */
+export interface OpenSessionOptions {
+  /** Reveal the selected row in the open sidebar's Session list if it is not fully visible. */
+  readonly revealInSidebar?: boolean
+}
+
+export interface SidebarRevealRequest {
+  readonly sessionId: SessionId
+}
+
 /** Workspace archive and directory operations consumed by Client UI domains. */
 export interface UiWorkspace {
   /**
    * Select a Session and show its Conversation as one UI navigation action.
    * @param target - known Session identity or durable direct-parent subagent address to display.
+   * @param options - optional behavior for the visible sidebar in the current window.
    */
-  openSession(target: SessionTarget): void
+  openSession(target: SessionTarget, options?: OpenSessionOptions): void
   /**
    * Connect a Workspace and open its Session unless a later navigation supersedes it.
    * @param workspaceId - target Workspace.
@@ -174,6 +185,18 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     readonly attempt: Promise<SessionId>
   }>()
   private readonly lifetime = new AbortController()
+  private readonly sidebarReveal = createSnapshotStore<SidebarRevealRequest | undefined>(undefined)
+  readonly sidebarRevealSource = {
+    getSnapshot: this.sidebarReveal.getSnapshot,
+    subscribe: this.sidebarReveal.subscribe,
+  }
+
+  consumeSidebarReveal(request: SidebarRevealRequest): boolean {
+    if (this.sidebarReveal.getSnapshot() !== request) return false
+    this.sidebarReveal.set(undefined)
+    return true
+  }
+
   private readonly selection = createSnapshotStore<MainSelection>(
     {}, { persist: { name: 'dsh.sessions.current', storage: windowViewStorage } },
   )
@@ -296,8 +319,8 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     }
   }
 
-  openSession(target: SessionTarget): void {
-    this.replaceMain(target, this.lifetime.signal, 'reveal')
+  openSession(target: SessionTarget, options?: OpenSessionOptions): void {
+    this.replaceMain(target, this.lifetime.signal, 'reveal', undefined, options?.revealInSidebar)
   }
 
   openWorkspace(
@@ -535,6 +558,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
   private clearMain(): void {
     const previous = this.mainReference
     this.mainReference = undefined
+    this.sidebarReveal.set(undefined)
     this.selection.set({})
     previous?.release()
     this.ctx.layout.selectPanel(null)
@@ -545,6 +569,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     signal: AbortSignal,
     panel: 'reveal' | 'preserve',
     beforeOpen?: (sessionId: SessionId) => void,
+    revealInSidebar = false,
   ): void {
     signal.throwIfAborted()
     const reference = this.sessions.retain(target, { source: 'mainView' })
@@ -570,6 +595,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     this.mainReference = reference
     previous?.release()
     if (panel === 'reveal') this.ctx.layout.selectPanel(null)
+    this.sidebarReveal.set(revealInSidebar ? { sessionId: reference.sessionId } : undefined)
   }
 
 }

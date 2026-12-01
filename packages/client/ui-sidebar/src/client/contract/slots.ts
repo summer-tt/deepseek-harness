@@ -155,6 +155,8 @@ export interface SidebarPanelActionsOwnerProps {
 export interface SidebarSectionOwnerProps {
   /** Shell fold-state output: wide renders the full browser, rail the icon column. */
   wide: boolean
+  /** Whether wide content is visible, including during drawer and rail transitions. */
+  sidebarOpen?: boolean
   /** Ensure the sidebar is visible; safe to call while already expanded. */
   expandSidebar: () => void
 }
@@ -167,6 +169,8 @@ export interface SectionScroller {
    * scrolling up returns this element to its top before the navigation reappears.
    */
   readonly bindScrollerRef: RefCallback<HTMLElement>
+  /** In an open sidebar, center a clipped row by scrolling only the bound section. */
+  readonly revealRow?: (row: HTMLElement) => void
 }
 
 /**

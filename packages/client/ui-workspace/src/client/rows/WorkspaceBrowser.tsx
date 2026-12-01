@@ -289,10 +289,10 @@ type SessionTreeProps = Pick<
   onLeaveArchivedOnly: () => void
   /** Open the rename dialog from a row title double-click. */
   onSessionRenameRequest: (sessionId: SessionNode['id'], currentTitle: string) => void
-  /** One Session chosen from search that must be exposed and scrolled into view. */
+  /** One Session chosen by navigation that must be exposed and scrolled into view. */
   revealSessionId?: SessionId | undefined
-  /** Acknowledge that the chosen Session row has been revealed. */
-  onSessionRevealed: (sessionId: SessionId) => void
+  /** Handle the chosen Session once its row is rendered. */
+  onSessionRevealed: (sessionId: SessionId, row: HTMLElement) => void
 }
 
 /** The list-empty placeholder — a glyph over the text; the archived-only view names its filter and offers the way back. */
@@ -621,7 +621,7 @@ function SessionTree({
               renderFactorySlot={renderFactorySlot} useContextMenu={useContextMenu}
               useContextMenuTarget={useContextMenuTarget}
               onReveal={node.id === revealSessionId && group.key === revealGroup
-                ? () => { onSessionRevealed(node.id) }
+                ? (row) => { onSessionRevealed(node.id, row) }
                 : undefined}
               drag={dragProps}
               home={home}
@@ -754,7 +754,7 @@ function FlatList({
               renderFactorySlot={renderFactorySlot} useContextMenu={useContextMenu}
               useContextMenuTarget={useContextMenuTarget}
               onReveal={node.id === revealSessionId
-                ? () => { onSessionRevealed(node.id) }
+                ? (row) => { onSessionRevealed(node.id, row) }
                 : undefined}
               useSessionAccess={useSessionAccess}
               drag={{
@@ -896,6 +896,7 @@ function SearchResults({
  */
 export function WorkspaceBrowser({
   wide,
+  sidebarOpen = wide,
   usePanelInfo,
   expandSidebar,
   useSectionScroller,
@@ -921,6 +922,8 @@ export function WorkspaceBrowser({
   useHostInfo,
   useShortcuts,
   useWorkspaceShortcuts,
+  useSidebarReveal,
+  consumeSidebarReveal,
   requestSearch,
   requestAddWorkspace,
   closeAddWorkspace,
@@ -1097,8 +1100,21 @@ export function WorkspaceBrowser({
     setSearchSpacingMotionEnabled(wide)
     setSearchExpanded(expanded)
   }
-  const [revealSessionId, setRevealSessionId] = useState<SessionId | undefined>(undefined)
+  const [searchRevealId, setSearchRevealId] = useState<SessionId | undefined>(undefined)
   const normalizedQuery = sanitizeSearchQuery(query).trim()
+  const sidebarReveal = useSidebarReveal(request => request)
+  const panelActive = usePanelInfo(info => info.activePanelId !== null)
+  const pendingSidebarReveal = sidebarReveal !== undefined && wide && sidebarOpen && normalizedQuery === ''
+    && archivedFilter !== 'only' && !archivedSessionIds.includes(sidebarReveal.sessionId) && !panelActive
+    && sidebarReveal.sessionId === mainSessionId
+    ? sidebarReveal
+    : undefined
+  const revealSessionId = pendingSidebarReveal?.sessionId ?? searchRevealId
+  // Settle row movement before measuring the selected row's actual position.
+  const animationResetKey = JSON.stringify([groupBy, orderBy, archivedFilter, pendingSidebarReveal?.sessionId])
+  useEffect(() => {
+    if (sidebarReveal !== undefined && pendingSidebarReveal === undefined) consumeSidebarReveal(sidebarReveal)
+  }, [sidebarReveal, pendingSidebarReveal, consumeSidebarReveal])
   const [remoteSearch, setRemoteSearch] = useState<RemoteSearchState>({
     query: '',
     status: 'idle',
@@ -1109,7 +1125,7 @@ export function WorkspaceBrowser({
   const searchInput = useRef<HTMLInputElement | null>(null)
   // The list area is this section's own vertical scroller; the sidebar hands wheel
   // scrolling over its viewport to it once the navigation has moved away.
-  const { bindScrollerRef } = useSectionScroller()
+  const { bindScrollerRef, revealRow } = useSectionScroller()
   const focusSearch = useCallback(() => {
     searchInput.current?.focus({ preventScroll: true })
   }, [])
@@ -1124,17 +1140,22 @@ export function WorkspaceBrowser({
       notifyArchivedNotOpenable()
       return
     }
-    setRevealSessionId(sessionId)
+    setSearchRevealId(sessionId)
     setQuery('')
     changeSearchExpanded(false)
     open(sessionId)
   }
-  const acknowledgeSessionReveal = (sessionId: SessionId): void => {
-    setRevealSessionId(current => current === sessionId ? undefined : current)
+  const handleSessionReveal = (sessionId: SessionId, row: HTMLElement): void => {
+    if (pendingSidebarReveal !== undefined) {
+      if (consumeSidebarReveal(pendingSidebarReveal)) revealRow?.(row)
+      return
+    }
+    row.scrollIntoView({ block: 'nearest' })
+    setSearchRevealId(current => current === sessionId ? undefined : current)
   }
   useEffect(() => {
-    if (normalizedQuery !== '') setRevealSessionId(undefined)
-  }, [normalizedQuery])
+    if (normalizedQuery !== '' || pendingSidebarReveal !== undefined) setSearchRevealId(undefined)
+  }, [normalizedQuery, pendingSidebarReveal])
 
   // Rail search = expand + land in the search box: the flag arms before the
   // expand request; once the shell flips wide the input mounts and takes focus.
@@ -1387,7 +1408,7 @@ export function WorkspaceBrowser({
                 rowState={rowState}
                 onLeaveArchivedOnly={leaveArchivedOnly}
                 workspaceReady={workspaceReady}
-                animationResetKey={`${groupBy}/${orderBy}/${archivedFilter}`}
+                animationResetKey={animationResetKey}
                 useSessionStatus={useSessionStatus}
                 open={guardedOpen}
                 onSessionRenameRequest={requestSessionRename}
@@ -1396,7 +1417,7 @@ export function WorkspaceBrowser({
                 useContextMenuTarget={useContextMenuTarget}
                 setSessionOrder={saveSessionOrder}
                 revealSessionId={revealSessionId}
-                onSessionRevealed={acknowledgeSessionReveal}
+                onSessionRevealed={handleSessionReveal}
                 home={home}
                 t={t}
               />
@@ -1417,7 +1438,7 @@ export function WorkspaceBrowser({
                 ungroupedSessionIds={orderedUngroupedSessionIds}
                 workspaceReady={workspaceReady}
                 nestWorkspaces={groupBy === 'workspace-tree'}
-                animationResetKey={`${groupBy}/${orderBy}/${archivedFilter}`}
+                animationResetKey={animationResetKey}
                 groupExpansion={groupExpansion}
                 setGroupExpanded={actions.setGroupExpanded}
                 setSessionOrder={saveSessionOrder}
@@ -1427,7 +1448,7 @@ export function WorkspaceBrowser({
                 open={guardedOpen}
                 insertWorkspaceBefore={insertWorkspaceBefore}
                 revealSessionId={revealSessionId}
-                onSessionRevealed={acknowledgeSessionReveal}
+                onSessionRevealed={handleSessionReveal}
                 home={home}
                 t={t}
               />

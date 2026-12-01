@@ -117,6 +117,7 @@ const SECTION_SCROLLER = { bindScrollerRef: () => {} }
 function mount(overrides: Partial<WorkspaceBrowserProps> = {}) {
   const controls = createWorkspaceShortcutControls()
   const request = createSnapshotStore<WorkspaceActionRequest | null>(null)
+  const sidebarReveal = createSnapshotStore<{ readonly sessionId: SessionId } | undefined>(undefined)
   const store = createWorkspaceViewStore().create()
   const props: WorkspaceBrowserProps = {
     useWorkspaceActionRequest: bindSnapshotSelector(request),
@@ -124,6 +125,12 @@ function mount(overrides: Partial<WorkspaceBrowserProps> = {}) {
     useContextMenuTarget: selector => selector(null),
     useShortcuts: select => select([]),
     useWorkspaceShortcuts: bindSnapshotSelector(controls.state),
+    useSidebarReveal: bindSnapshotSelector(sidebarReveal),
+    consumeSidebarReveal: (request) => {
+      if (sidebarReveal.getSnapshot() !== request) return false
+      sidebarReveal.set(undefined)
+      return true
+    },
     requestSearch: controls.search,
     requestAddWorkspace: controls.add,
     closeAddWorkspace: controls.closeAdd,
@@ -160,7 +167,7 @@ function mount(overrides: Partial<WorkspaceBrowserProps> = {}) {
     ...overrides,
   }
   const view = render(<WorkspaceBrowser {...props} />)
-  return { view, props, store, controls, openDialog: (workspaceId: WorkspaceId, displayTitle: string, action: 'rename' | 'delete') => {
+  return { view, props, store, controls, sidebarReveal, openDialog: (workspaceId: WorkspaceId, displayTitle: string, action: 'rename' | 'delete') => {
     const storedTitle = props.useWorkspaces(state => state.items.find(row => row.workspaceId === workspaceId)?.title ?? displayTitle)
     act(() => { request.set({ action, workspaceId, displayTitle, storedTitle }) })
   } }
@@ -1776,6 +1783,72 @@ describe('WorkspaceBrowser', () => {
     expect(screen.getByText('session-58')).toBeTruthy()
     expect(screen.queryByText('session-59')).toBeNull()
     expect(screen.getByRole('button', { name: '展开其余 2 个会话' })).toBeTruthy()
+  })
+
+  it('expands folded workspace ancestors and reveals a selected session beyond the automatic watermark', () => {
+    const items = Array.from({ length: 60 }, (_, index) => summary(`session-${index + 1}`, 60 - index))
+    const target = sid('session-58')
+    const revealRow = vi.fn()
+    const b = mount({
+      useSessions: hook(sessionState(items, { main: target })),
+      useWorkspaces: hook(workspaceState([workspace('parent', []), workspace('parent/child', items.map(item => item.id))])),
+      useSectionScroller: () => ({ bindScrollerRef: () => {}, revealRow }),
+    })
+    act(() => {
+      b.store.actions.setGroupBy('workspace-tree')
+      b.store.actions.setGroupExpanded(wid('parent'), false)
+      b.store.actions.setGroupExpanded(wid('parent/child'), false)
+    })
+    expect(screen.queryByText('session-58')).toBeNull()
+
+    act(() => { b.sidebarReveal.set({ sessionId: target }) })
+
+    const row = screen.getByText('session-58').closest('[role="treeitem"]')
+    expect(revealRow).toHaveBeenCalledExactlyOnceWith(row)
+    expect(screen.queryByText('session-59')).toBeNull()
+    expect(b.sidebarReveal.getSnapshot()).toBeUndefined()
+    expect(scrollIntoView).not.toHaveBeenCalled()
+  })
+
+  it('drops a pending reveal when a later switch selects another session before membership is ready', () => {
+    const items = [summary('previous', 2), summary('current', 1)]
+    const sessions = createSnapshotStore(sessionState(items, { main: sid('previous') }))
+    const pending = { ...workspaceState([]), phase: 'pending' as const, state: 'loading' as const }
+    const revealRow = vi.fn()
+    const b = mount({
+      useSessions: bindSnapshotSelector(sessions),
+      useWorkspaces: hook(pending),
+      useSectionScroller: () => ({ bindScrollerRef: () => {}, revealRow }),
+    })
+    act(() => { b.sidebarReveal.set({ sessionId: sid('previous') }) })
+    expect(revealRow).not.toHaveBeenCalled()
+    act(() => {
+      sessions.set(sessionState(items, { main: sid('current') }))
+      b.sidebarReveal.set({ sessionId: sid('current') })
+    })
+    rerender(b, { useWorkspaces: hook(workspaceState([workspace('alpha', ['previous', 'current'])])) })
+    expect(revealRow).toHaveBeenCalledExactlyOnceWith(screen.getByText('current').closest('[role="treeitem"]'))
+    expect(b.sidebarReveal.getSnapshot()).toBeUndefined()
+  })
+
+  it.each(['closed', 'search', 'archived only'] as const)('preserves the %s sidebar when revealing a session', (state) => {
+    const target = sid('target')
+    const revealRow = vi.fn()
+    const b = mount({
+      sidebarOpen: state !== 'closed',
+      useSessions: hook(sessionState([summary('target', 1)], { main: target })),
+      useWorkspaces: hook(workspaceState([workspace('alpha', ['target'])])),
+      useSectionScroller: () => ({ bindScrollerRef: () => {}, revealRow }),
+    })
+    const input = screen.getByPlaceholderText<HTMLInputElement>('搜索会话名称')
+    if (state === 'search') fireEvent.change(input, { target: { value: 'existing query' } })
+    if (state === 'archived only') act(() => { b.store.actions.setArchivedFilter('only') })
+    act(() => { b.sidebarReveal.set({ sessionId: target }) })
+    expect(b.sidebarReveal.getSnapshot()).toBeUndefined()
+    expect(b.props.expandSidebar).not.toHaveBeenCalled()
+    expect(revealRow).not.toHaveBeenCalled()
+    if (state === 'search') expect(input.value).toBe('existing query')
+    if (state === 'archived only') expect(b.store.getSnapshot().archivedFilter).toBe('only')
   })
 
   it('keeps the bounded group projection when the revealed result is already within it', () => {

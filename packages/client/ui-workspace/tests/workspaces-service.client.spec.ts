@@ -428,6 +428,40 @@ describe('UiWorkspaceService', () => {
     expect(b.selectPanel).toHaveBeenCalledWith(null)
     expect(b.sessions.retain).toHaveBeenCalledWith(sid('target'), { source: 'mainView' })
     expect(b.sessions.refreshProjections).not.toHaveBeenCalled()
+    expect(b.uiWorkspace.sidebarRevealSource.getSnapshot()).toBeUndefined()
+  })
+
+  it('publishes only the latest successful opt-in reveal in this window', () => {
+    const { uiWorkspace, sessions, selectPanel } = bench()
+    const otherWindow = bench().uiWorkspace
+    const read = uiWorkspace.sidebarRevealSource.getSnapshot
+    const published = vi.fn(() => {
+      expect(selectPanel).toHaveBeenLastCalledWith(null)
+    })
+    const stop = uiWorkspace.sidebarRevealSource.subscribe(published)
+
+    uiWorkspace.openSession(sid('previous'), { revealInSidebar: true })
+    const previous = read()!
+    uiWorkspace.openSession(sid('target'), { revealInSidebar: true })
+    const current = read()!
+    expect(current.sessionId).toBe('target')
+    expect(published).toHaveBeenCalledTimes(2)
+    expect(otherWindow.sidebarRevealSource.getSnapshot()).toBeUndefined()
+
+    sessions.retain.mockImplementationOnce(() => { throw new Error('open failed') })
+    expect(() => { uiWorkspace.openSession(sid('failed'), { revealInSidebar: true }) }).toThrow('open failed')
+    expect(read()).toBe(current)
+    expect(uiWorkspace.consumeSidebarReveal(previous)).toBe(false)
+    expect(uiWorkspace.consumeSidebarReveal(current)).toBe(true)
+    expect(read()).toBeUndefined()
+
+    uiWorkspace.openSession(sid('pending'), { revealInSidebar: true })
+    uiWorkspace.openSession(sid('manual'))
+    expect(read()).toBeUndefined()
+    uiWorkspace.openSession(sid('pending'), { revealInSidebar: true })
+    uiWorkspace.openSessionDraft()
+    expect(read()).toBeUndefined()
+    stop()
   })
 
   it('keeps the current panel when retaining the target fails', () => {

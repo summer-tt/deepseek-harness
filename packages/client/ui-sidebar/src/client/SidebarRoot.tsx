@@ -453,6 +453,7 @@ export function SidebarRoot({
           <div className={css.regionArea}>
             {renderSlot('sidebar.workspaces', {
               wide,
+              sidebarOpen: !collapsed,
               expandSidebar: () => { if (collapsed) toggleSidebar() },
             }, { hookContext: sectionHookContext })}
           </div>

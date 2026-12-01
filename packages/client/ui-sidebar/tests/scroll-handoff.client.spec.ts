@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createScrollHandoff } from '../src/client/scroll-handoff.ts'
 
 /** A scroll container whose scrollTop the browser would clamp to `[0, max]`; jsdom has no layout. */
@@ -152,6 +152,50 @@ describe('createScrollHandoff', () => {
     expect(wheel(next, { deltaY: 40 }).defaultPrevented).toBe(true)
     handoff.bindViewportRef(null)
     expect(wheel(next, { deltaY: 40 }).defaultPrevented).toBe(false)
+  })
+
+  it.each([
+    { label: 'fully visible', rowTop: 220, rowBottom: 252, scrollTop: 140, expected: 140 },
+    { label: 'above the list', rowTop: 100, rowBottom: 132, scrollTop: 140, expected: 11 },
+    { label: 'below the list', rowTop: 420, rowBottom: 452, scrollTop: 140, expected: 331 },
+    { label: 'clipped by the outer sidebar', rowTop: 334, rowBottom: 366, scrollTop: 140, expected: 245 },
+    { label: 'near the scroll start', rowTop: 135, rowBottom: 167, scrollTop: 20, expected: 0 },
+    { label: 'near the scroll end', rowTop: 355, rowBottom: 387, scrollTop: 490, expected: 500 },
+  ])('reveals a row $label by writing only the list scroll position', ({ rowTop, rowBottom, scrollTop, expected }) => {
+    const { handoff, viewport, scroller } = bound()
+    viewport.getBoundingClientRect = () => new DOMRect(0, -50, 300, 400)
+    scroller.getBoundingClientRect = () => new DOMRect(0, 140, 300, 300)
+    const row = document.createElement('div')
+    row.getBoundingClientRect = () => new DOMRect(0, rowTop, 300, rowBottom - rowTop)
+    scroller.append(row)
+    viewport.scrollTop = 65
+    scroller.scrollTop = scrollTop
+    const write = Object.getOwnPropertyDescriptor(scroller, 'scrollTop')!.set!
+    const writeTop = vi.fn(write)
+    Object.defineProperty(scroller, 'scrollTop', { set: writeTop })
+
+    handoff.useSectionScroller().revealRow?.(row)
+
+    expect(scroller.scrollTop).toBe(expected)
+    expect(viewport.scrollTop).toBe(65)
+    expect(writeTop).toHaveBeenCalledTimes(expected === scrollTop ? 0 : 1)
+  })
+
+  it('reveals only a row belonging to the bound and visible section', () => {
+    const { handoff, viewport, scroller } = bound()
+    const row = document.createElement('div')
+    viewport.append(row)
+    const bounds = vi.spyOn(row, 'getBoundingClientRect')
+    const { revealRow } = handoff.useSectionScroller()
+
+    revealRow?.(row)
+    scroller.append(row)
+    scroller.getBoundingClientRect = () => new DOMRect(0, 401, 300, 300)
+    revealRow?.(row)
+    handoff.bindViewportRef(null)
+    revealRow?.(row)
+    expect(bounds).not.toHaveBeenCalled()
+    expect(scroller.scrollTop).toBe(0)
   })
 
   it('hands every caller the same scroller binding', () => {

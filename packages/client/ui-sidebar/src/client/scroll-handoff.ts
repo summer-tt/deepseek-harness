@@ -53,6 +53,7 @@ function atEnd(viewport: HTMLElement): boolean {
  */
 export function createScrollHandoff(): ScrollHandoff {
   let scroller: HTMLElement | null = null
+  let viewport: HTMLElement | null = null
   let releaseViewport: (() => void) | undefined
   let lastSplit = Number.NEGATIVE_INFINITY
   const handle = (viewport: HTMLElement, event: WheelEvent): void => {
@@ -83,11 +84,25 @@ export function createScrollHandoff(): ScrollHandoff {
   }
   const sectionScroller: SectionScroller = {
     bindScrollerRef: (element) => { scroller = element },
+    revealRow: (row) => {
+      if (viewport === null || scroller === null || !scroller.contains(row)) return
+      const outer = viewport.getBoundingClientRect()
+      const inner = scroller.getBoundingClientRect()
+      const outerTop = outer.top + viewport.clientTop
+      const innerTop = inner.top + scroller.clientTop
+      const top = Math.max(outerTop, innerTop)
+      const bottom = Math.min(outerTop + viewport.clientHeight, innerTop + scroller.clientHeight)
+      if (bottom <= top) return
+      const bounds = row.getBoundingClientRect()
+      if (bounds.top >= top && bounds.bottom <= bottom) return
+      scrollClamped(scroller, (bounds.top + bounds.bottom - top - bottom) / 2)
+    },
   }
   return {
     bindViewportRef: (element) => {
       releaseViewport?.()
       releaseViewport = undefined
+      viewport = element
       if (element === null) return
       const onWheel = (event: WheelEvent): void => { handle(element, event) }
       element.addEventListener('wheel', onWheel, { passive: false })

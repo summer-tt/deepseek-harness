@@ -606,7 +606,7 @@ export function SearchResultItem({
  * @param props.renderSlot - child-seat renderer for the row's action lists
  * (`sidebar.workspaces.session.menu.item` / `sidebar.workspaces.session.row.action`),
  * its leading and trailing decorations, and its hover-card section.
- * @param props.onReveal - scroll this row into view after search navigation, then acknowledge it.
+ * @param props.onReveal - handle the mounted row for a pending navigation reveal.
  * @param props.drag - optional row-drag target wiring; blank rows, and rows whose access excludes
  * `workspace/insertSessionBefore`, cannot start a drag.
  * @param props.home - host account home for POSIX hover-path abbreviation.
@@ -629,8 +629,8 @@ export function SessionNodeItem({
   onOpen: (id: SessionNode['id']) => void
   /** Open the rename dialog from a title double-click (id + current title); see the function JSDoc for the press precondition. */
   onRenameRequest: (id: SessionNode['id'], currentTitle: string) => void
-  /** Scroll this row into view after search navigation, then acknowledge it. */
-  onReveal?: (() => void) | undefined
+  /** Handle the mounted row for a pending navigation reveal. */
+  onReveal?: ((row: HTMLElement) => void) | undefined
   /** Present on reorderable-list rows so every row can remain a drop target. */
   drag?: RowDragProps | undefined
   /** Host account home; POSIX home-rooted hover paths display as `~`. */
@@ -670,9 +670,7 @@ export function SessionNodeItem({
     else marquee.leave()
   }, [menuOpen, marquee])
   useEffect(() => {
-    if (onReveal === undefined) return
-    rowRef.current?.scrollIntoView({ block: 'nearest' })
-    onReveal()
+    if (rowRef.current !== null) onReveal?.(rowRef.current)
   }, [onReveal])
   const ownRow = (
     <div
