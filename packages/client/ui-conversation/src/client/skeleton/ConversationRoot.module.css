@@ -51,12 +51,12 @@
 /* macOS hiddenInset titlebar: the header block owns the window drag over its
    own box — title row plus the view tab strip, so the draggable geometry is the
    header's geometry and no frame band has to match its height. The header marks
-   itself `data-window-drag` (ConversationHeader). Header utilities use the
-   base.css interactive-element rule so gaps between their controls can drag.
+   itself `data-window-drag` (ConversationHeader). Header actions and utilities
+   use the base.css interactive-element rule so their empty space can drag,
+   including when an extension grows the actions to fill the title cluster.
    A covering overlay lives beside #root
    (ui-settings-general), which puts it after this row in document order. */
 :global([data-platform='darwin']) .headerLeading,
-:global([data-platform='darwin']) .headerActions,
 :global([data-platform='darwin']) .headerCorner {
   -webkit-app-region: no-drag;
 }

@@ -637,6 +637,31 @@ describe('web e2e: macOS window drag coverage', () => {
     } finally { if (host !== scaffold) await host.close() }
   })
 
+  it('drags from the unused space in an expanded conversation header actions group', async () => {
+    const { page, tripwire } = await desktopPage()
+    try {
+      await page.setViewportSize({ width: 1369, height: 820 })
+      await connectTranscriptWorkspace(page, 'expanded-actions-drag')
+      const actions = page.locator('[data-slot="conversation.session.header.actions"]').locator('..')
+      // Better Session Topbar grows the slot's parent to align its own controls.
+      await actions.evaluate((element) => { element.style.flexGrow = '1' })
+      await settled(page)
+      const point = await actions.evaluate((element) => {
+        const box = element.getBoundingClientRect()
+        const x = box.right - 2
+        const y = box.top + box.height / 2
+        if (document.elementFromPoint(x, y) !== element) {
+          throw new Error('Expected blank space inside the expanded header actions group')
+        }
+        return { x, y }
+      })
+      const surface = await collectedSurface(page, INTERACTIVE_SELECTOR)
+      expect(isDraggableAt(surface.regions, point.x, point.y)).toBe(true)
+      expect(swallowedBoxes(surface)).toEqual([])
+      expect(tripwire.pageErrors).toEqual([])
+    } finally { await page.close() }
+  })
+
   it('drags from the gap between conversation header utilities without capturing the controls', async () => {
     const { page, tripwire } = await desktopPage()
     try {
