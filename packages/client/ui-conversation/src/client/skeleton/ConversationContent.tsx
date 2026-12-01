@@ -115,7 +115,7 @@ export function ConversationContent(props: ConversationContentProps) {
   ) => (
     <>
       <WorkspaceChip
-        buttonRef={pickerAnchor}
+        buttonRef={options?.buttonRef ?? pickerAnchor}
         label={options === undefined ? chipTitle : options.label}
         menuOpen={pickerOpen}
         onClick={() => { setPickerOpen(open => !open) }}
@@ -123,12 +123,13 @@ export function ConversationContent(props: ConversationContentProps) {
       />
       {renderSlot('conversation.hero.workspace', {
         open: pickerOpen,
-        anchorRef: pickerAnchor,
+        anchorRef: options?.buttonRef ?? pickerAnchor,
         selectedId: options === undefined ? pendingWorkspaceId ?? sessionWorkspace?.workspaceId : options.selectedId,
         filterWorkspace,
         ...(options === undefined ? {} : {
           workspaceTitle: options.workspaceTitle,
           allowAddWorkspace: options.allowAddWorkspace,
+          onAddWorkspace: options.onAddWorkspace,
         }),
         onPick: (workspaceId) => {
           setPickerOpen(false)
@@ -180,7 +181,7 @@ export function ConversationContent(props: ConversationContentProps) {
       {hero && (
         <div className={css.heroWorkspaceRow}>
           {renderSlot('conversation.hero.draftTarget', {
-            draftAvailable: heroDraft, targetSessionId: sessionId, renderWorkspace,
+            draftAvailable: heroDraft, targetSessionId: sessionId, renderWorkspace, supportsWorkspaceAddAction: true,
             renderDraftPreset: (draftPreset, fallback) => renderSlot('conversation.hero.agentPreset', { draftPreset }, { fallback }),
             renderNativeTarget: (presetDisplay, filterWorkspace) => (
               <>{renderWorkspace(undefined, filterWorkspace)}{renderSlot('conversation.hero.agentPreset', { presetDisplay })}</>

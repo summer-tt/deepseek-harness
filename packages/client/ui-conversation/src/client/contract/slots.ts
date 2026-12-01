@@ -787,12 +787,16 @@ export interface HeroDraftTargetOwnerProps {
     display: NonNullable<HeroAgentPresetOwnerProps['presetDisplay']>,
     filterWorkspace?: (id: WorkspaceId) => boolean,
   ) => ReactNode) | undefined
+  /** Whether the native Workspace menu can delegate its Add Workspace action. */
+  readonly supportsWorkspaceAddAction?: true
   readonly renderWorkspace: (options: {
     label?: string | undefined
     selectedId?: WorkspaceId | undefined
     filterWorkspace: (id: WorkspaceId) => boolean
     workspaceTitle?: ((id: WorkspaceId, title: string) => string) | undefined
     allowAddWorkspace: boolean
+    onAddWorkspace?: (() => void) | undefined
+    buttonRef?: import('react').RefObject<HTMLButtonElement> | undefined
     onPick: (id: WorkspaceId) => void
   }) => ReactNode
 }
@@ -809,6 +813,7 @@ export interface EmptyWorkspaceOwnerProps {
   workspaceTitle?: ((id: WorkspaceId, title: string) => string) | undefined
   /** Whether the native local directory picker is available for this target. */
   allowAddWorkspace?: boolean | undefined
+  onAddWorkspace?: (() => void) | undefined
   onPick: (workspaceId: WorkspaceId) => void
   onClose: () => void
 }
