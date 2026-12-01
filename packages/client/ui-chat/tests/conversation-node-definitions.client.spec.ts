@@ -705,6 +705,18 @@ describe('built-in conversation node Definitions', () => {
     }
   })
 
+  it.each(['relay', 'other'])('places only in-Turn relay context outside work groups (%s)', (form) => {
+    const source = { kind: 'dsh-agent-message', form }
+    const value = assembler([
+      at(1, 'turn/start', { turn: 1 }),
+      at(2, 'step/start', { turn: 1, step: 1 }),
+      at(3, 'user/message', { ...textMessage('incoming', 'hello'), source }, { surfaceOp: 'append' }),
+    ])
+    const input = node(snapshot(value), 'context')
+    expect(input?.groupTree).toBe(form === 'relay' ? 'turn' : undefined)
+    expect(input).toMatchObject({ anchorSeq: 3, data: { source } })
+  })
+
   it('opens exchanges only for human input claimed for Step 1; every other input stays an input', () => {
     const human = textMessage('block-human', 'first task')
     const steer = textMessage('block-steer', 'adjust course')
@@ -1686,6 +1698,54 @@ describe('built-in conversation node Definitions', () => {
       blocks: [{ kind: 'tool-call', callId: 'call-2', name: 'read', argsRaw: '' }],
       timing: { firstTokenTime: null },
     })
+  })
+
+  it('keeps an outgoing relay at its original position through preparation and a result without a call head', () => {
+    const coords = { turn: 1, step: 1 }
+    const value = assembler([
+      at(1, 'turn/start', { turn: 1 }),
+      at(2, 'step/start', coords),
+      at(3, 'tool/call', { ...coords, callId: 'before', name: 'read', arguments: '{}' }),
+      at(4, 'assistant/live-chunk', { ...coords, chunk: {
+        type: 'tool-call-delta', index: 0, id: 'relay', name: 'send_agent_message', argumentsDelta: '{"to":"target"}',
+      } }),
+      at(5, 'tool/call', { ...coords, callId: 'after', name: 'bash', arguments: '{}' }),
+    ])
+    const tools = () => {
+      const view = snapshot(value)
+      return view.order.map(key => view.nodes.get(key)).filter(candidate => candidate?.kind === 'tool-call')
+    }
+    const preparing = tools()[1]
+    expect(tools().map(candidate => [candidate?.anchorSeq, candidate?.groupTree])).toEqual([
+      [3, undefined], [4, 'turn'], [5, undefined],
+    ])
+    expect(preparing?.data).toMatchObject({ root: { name: 'send_agent_message', phase: 'preparing' } })
+    value.append(at(6, 'tool/result', { ...coords, message: toolResult('relay', 'done') }, { surfaceOp: 'append' }))
+    value.flush()
+    const settled = tools()[1]
+    expect(settled).toMatchObject({ key: preparing?.key, anchorSeq: 4, groupTree: 'turn', data: {
+      root: { kind: 'tool-result', name: 'send_agent_message', call: null },
+    } })
+  })
+
+  it.each([
+    [{ tool: 'send_agent_message', state: 'accepted', to: 'target', messageId: 'receipt' }, false, true],
+    [{ state: 'accepted', to: 'target', messageId: 'receipt' }, false, false],
+    [{ tool: 'send_agent_message', state: 'accepted', to: 'target', messageId: 42 }, false, false],
+    [{ tool: 'send_agent_message', state: 'queued', to: 'target', messageId: 'receipt' }, false, false],
+    [{ tool: 'send_agent_message', state: 'accepted', to: 42, messageId: 'receipt' }, false, false],
+    [{ tool: 'send_agent_message', state: 'accepted', to: 'target', messageId: 'receipt' }, true, false],
+    [undefined, false, false],
+  ] as const)('recovers only identified successful result-only relays (%j, error: %s)', (meta, isError, identified) => {
+    const history = assembler([
+      at(16, 'tool/result', {
+        turn: 2, step: 1, message: toolResult('history-relay', 'accepted', isError), meta,
+      }, { surfaceOp: 'append' }),
+    ], true)
+    const result = node(snapshot(history), 'tool-call')
+    expect(result?.anchorSeq).toBe(16)
+    expect(result?.groupTree).toBe(identified ? 'turn' : undefined)
+    expect(result?.data).toMatchObject({ root: { name: identified ? 'send_agent_message' : '', call: null } })
   })
 
   it('keeps one keyed Tool node from running through settlement and replays nested dispatch after prepend', () => {

@@ -148,12 +148,16 @@ export const messageDefinition: ConversationNodeDefinition<MessageNode> = {
     // later steering stay in the current exchange, so they never fold earlier Turns.
     const human = context.state.kind === 'user' || context.state.kind === 'steering'
     const opensExchange = human && location.kind === 'step' && location.step.step === 1
+    const source = context.state.source
+    const relay = context.state.kind === 'context' && typeof source === 'object' && source !== null
+      && 'kind' in source && source.kind === 'dsh-agent-message' && 'form' in source && source.form === 'relay'
+    const groupTree = opensExchange ? 'exchange' : (human || waking) ? 'input' : relay ? 'turn' : undefined
     return chatNode(
       context,
       waking ? 'turn-trigger' : context.state.kind,
       context.state.seq,
       context.state,
-      { location, groupTree: opensExchange ? 'exchange' : (human || waking) ? 'input' : undefined },
+      { location, groupTree },
     )
   },
 }

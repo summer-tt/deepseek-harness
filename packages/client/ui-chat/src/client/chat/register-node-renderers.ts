@@ -47,10 +47,14 @@ export function registerChatNodeRenderers(
     name: 'conversation.chat.node', key: 'steering', locale: NS,
     inject: () => ({ renderSlotChain: () => null }),
   }, UserMessageNodeView))
-  ctx.slots.inject('conversation.chat.node', () => ctx.slots.register(
-    { name: 'conversation.chat.node', key: 'context', locale: NS }, ContextMessageNodeView))
-  ctx.slots.inject('conversation.chat.node', () => ctx.slots.register(
-    { name: 'conversation.chat.node', key: 'turn-trigger', locale: NS }, TurnTriggerNodeView))
+  ctx.slots.inject('conversation.chat.node', () => ctx.slots.register({
+    name: 'conversation.chat.node', key: 'context', locale: NS,
+    children: { 'conversation.chat.context.relay': { kind: 'chain', scope: 'session' } },
+  }, ContextMessageNodeView))
+  ctx.slots.inject('conversation.chat.node', () => ctx.slots.register({
+    name: 'conversation.chat.node', key: 'turn-trigger', locale: NS,
+    children: { 'conversation.chat.turn-trigger.relay': { kind: 'chain', scope: 'session' } },
+  }, TurnTriggerNodeView))
   ctx.slots.inject('conversation.chat.node', () => ctx.slots.register(
     { name: 'conversation.chat.node', key: 'system-prompt', locale: NS }, SystemPromptNodeView))
   ctx.slots.inject('conversation.chat.node', () => ctx.slots.register({

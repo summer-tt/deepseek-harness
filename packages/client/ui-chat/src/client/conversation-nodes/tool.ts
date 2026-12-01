@@ -17,6 +17,7 @@ declare module '../contract/chat-nodes.ts' {
 }
 
 const MAX_DEPTH = 256
+const AGENT_MESSAGE_TOOL = 'send_agent_message'
 
 interface ToolState {
   /** Absent until a named delta or `tool/call` identifies the call. */
@@ -97,22 +98,31 @@ function preparingBlock(root: PreparingToolCall, current: ToolCallBlock | undefi
   return changed ? { ...root } : root
 }
 
-function rootResult(match: ConversationMatch, previous?: StartedToolCall): ToolResultNode | undefined {
+function acceptedRelayResult(meta: unknown): boolean {
+  return typeof meta === 'object' && meta !== null
+    && 'tool' in meta && meta.tool === AGENT_MESSAGE_TOOL
+    && 'state' in meta && meta.state === 'accepted'
+    && 'to' in meta && typeof meta.to === 'string'
+    && 'messageId' in meta && typeof meta.messageId === 'string'
+}
+
+function rootResult(match: ConversationMatch, previous?: PreparingToolCall | StartedToolCall): ToolResultNode | undefined {
   if (match.event.type !== 'tool/result') return undefined
-  const message = match.event.data.message
+  const { message, meta } = match.event.data
+  const started = previous?.phase === 'start' ? previous : undefined
   return {
     kind: 'tool-result',
     seq: match.event.seq,
     time: match.event.time,
     callId: String(message.source.callId),
-    name: previous?.name ?? '',
+    name: previous?.name ?? (message.isError !== true && acceptedRelayResult(meta) ? AGENT_MESSAGE_TOOL : ''),
     args: previous?.args ?? PartialArguments.EMPTY,
-    call: previous === undefined ? null : { name: previous.name, argsRaw: previous.argsRaw },
-    callTime: previous?.time ?? null,
+    call: started === undefined ? null : { name: started.name, argsRaw: started.argsRaw },
+    callTime: started?.time ?? null,
     content: message.content,
     isError: message.isError === true,
     ...match.event.data.error === undefined ? {} : { error: match.event.data.error },
-    meta: match.event.data.meta,
+    meta,
     subCalls: [],
   }
 }
@@ -322,7 +332,7 @@ export const toolDefinition: ConversationNodeDefinition<ToolState> = {
     if (match.event.type === 'tool/call') return { ...context.state, root: rootCall(match, context.state.root) }
     if (match.event.type === 'tool/result') {
       const root = context.state.root
-      const running = root !== undefined && !('kind' in root) && root.phase === 'start' ? root : undefined
+      const running = root !== undefined && !('kind' in root) ? root : undefined
       const result = rootResult(match, running)
       return result === undefined ? context.state : { ...context.state, root: result }
     }
@@ -350,7 +360,8 @@ export const toolDefinition: ConversationNodeDefinition<ToolState> = {
       : context.matches.findLast(match => match.event.type === 'tool/call')?.event.seq ?? null
     if (current?.data === data && current.anchorSeq === anchor && current.readingSeq === readingSeq
       && current.visibility === visibility && current.location === location) return current
-    return chatNode(context, 'tool-call', anchor, data, { visibility, location, readingSeq })
+    const groupTree = projected.name === AGENT_MESSAGE_TOOL ? 'turn' : undefined
+    return chatNode(context, 'tool-call', anchor, data, { visibility, location, readingSeq, groupTree })
   },
 }
 

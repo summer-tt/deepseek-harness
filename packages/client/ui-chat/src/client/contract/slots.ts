@@ -6,7 +6,7 @@ import type { PendingSubmission } from '@deepseek-ai/dsh-api-session-controller/
 import type { FileAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type { InboxState } from '@deepseek-ai/dsh-agent/types'
 import type {
-  CommandNode, CompactionSummaryNode, ConversationLocationDataStore, ConversationTurnDataMap,
+  CommandNode, CompactionSummaryNode, ContextMessageNode, ConversationLocationDataStore, ConversationTurnDataMap,
   TextInteractionGesture, TextInteractionSurface,
   ConversationGroupData, GroupSnapshot,
   MessageImageLoader, MessageImageSource, MessageImagesOwnerProps, RenderEntry, TurnLocation, UserTextFacts, UserTextInput,
@@ -413,6 +413,13 @@ export type ChatViewSlotProps =
 export type MessageImagesProps =
   PropsRuntime<'conversation.chat.user.images' | 'conversation.chat.message.images'> & PropsRenderFactories
 
+/** Durable context offered to a relay renderer in its current Chat position. */
+export interface RelayOwnerProps {
+  readonly message: ContextMessageNode
+  /** Whether the recorded input renders as a Turn trigger. */
+  readonly waking: boolean
+}
+
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface SessionStandardProps {
     /** Selector hook over the current Conversation binding's Chat target. */
@@ -478,6 +485,10 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
       scope: 'session'
       owner: UserBeforeOwnerProps
     }
+    /** Relay presentation offered by the in-Turn context entry. All selectors declining keeps the context row. */
+    'conversation.chat.context.relay': { kind: 'chain'; scope: 'session'; owner: RelayOwnerProps }
+    /** Relay presentation offered by the Turn-trigger entry. All selectors declining keeps the trigger notice. */
+    'conversation.chat.turn-trigger.relay': { kind: 'chain'; scope: 'session'; owner: RelayOwnerProps }
     /**
      * Renderer for one consecutive group of durable message images. The owner
      * supplies image references, an authorized loader, and alignment. A

@@ -91,7 +91,8 @@ function MessageItem({ node, t: translate, referenceLabels, skillNames }: Messag
     case 'steering':
       return <UserMessageNodeView {...props as ChatNodeViewProps<'steering'>} renderSlotChain={() => null} />
     case 'context':
-      return <ContextMessageNodeView {...props as ChatNodeViewProps<'context'>} />
+      return <ContextMessageNodeView {...props as ChatNodeViewProps<'context'>}
+        renderSlotChain={(_slot, _owner, options) => options?.fallback ?? null} />
     case 'compaction':
       return <CompactionNodeView {...props as ChatNodeViewProps<'compaction'>} />
     case 'model-retry':

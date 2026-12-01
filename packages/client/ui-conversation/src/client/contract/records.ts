@@ -168,9 +168,9 @@ export interface ToolResultNode {
   callId: string
   /** Parent Tool call for a PTC dispatch result; absent on a root Session result. */
   parentCallId?: string
-  /** Wire tool name from the paired tool/call; empty when that call left the loaded window. */
+  /** Wire tool name from available call evidence or a recognized result marker. Empty when neither identifies the tool. */
   name: string
-  /** The argument view of the paired call; see {@link ToolArgs}. */
+  /** The argument view from available call evidence; see {@link ToolArgs}. */
   args: ToolArgs
   /** Call head backfilled from the in-window tool/call; null when window truncation left the call outside (card head shows callId). */
   call: { name: string; argsRaw: string } | null

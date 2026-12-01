@@ -13,7 +13,7 @@ function toolCallPhase(block: ToolCallBlock): ToolCallPhaseProps {
 
 /** Resolve a Tool call's wire name from its current stage. */
 function callName(call: ToolCallPhaseProps): string {
-  return call.phase === 'result' ? call.block.call?.name ?? '' : call.block.name
+  return call.phase === 'result' ? call.block.call?.name ?? call.block.name : call.block.name
 }
 
 /** One atomic call dispatched through the Tool-owned keyed slot. */

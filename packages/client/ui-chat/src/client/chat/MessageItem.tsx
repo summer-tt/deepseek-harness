@@ -361,17 +361,19 @@ export const UserMessageNodeView = memo(function UserMessageNodeView({
 })
 
 /** Injected-context keyed Chat renderer. */
-export const ContextMessageNodeView = memo(function ContextMessageNodeView({ node, t }: ChatNodeViewProps<'context'>) {
+export const ContextMessageNodeView = memo(function ContextMessageNodeView({
+  node, t, renderSlotChain,
+}: ChatNodeViewProps<'context'> & Pick<PropsRenderSlots<'conversation.chat.context.relay'>, 'renderSlotChain'>) {
   const data = node.data
-  return (
-    <ContextInjectionRow
+  return renderSlotChain('conversation.chat.context.relay', { message: data, waking: false }, {
+    fallback: <ContextInjectionRow
       content={data.content}
       source={data.source}
       producer={data.producer}
       form={data.form}
       t={t}
-    />
-  )
+    />,
+  })
 })
 
 /** Automatic compaction keyed Chat renderer. */

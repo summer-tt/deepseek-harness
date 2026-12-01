@@ -6,6 +6,7 @@ import {
   IconGoalOutlineRegular, IconGlobeOutlineRegular, IconPaperPlaneOutlineRegular, IconQueueOutlineRegular,
   IconUsersOutlineRegular, IconPlayOutlineRegular, type IconProps,
 } from '@deepseek-ai/dsh-client-ui-primitives'
+import type { PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots'
 import type { ChatNodeViewProps } from '../contract/slots.ts'
 import { formatMessageClock } from './message-chrome.ts'
 import { NoticeBody } from './ContextBody.tsx'
@@ -26,8 +27,18 @@ const TRIGGER_ICONS: Record<TurnTriggerIcon, ComponentType<IconProps>> = {
   plugin: IconCordisPluginOutlineRegular,
 }
 
+type TriggerViewProps = Pick<ChatNodeViewProps<'turn-trigger'>, 'node' | 't'>
+
 /** Render recorded trigger attribution above the whole-Turn disclosure. */
-export function TurnTriggerNodeView({ node, t }: Pick<ChatNodeViewProps<'turn-trigger'>, 'node' | 't'>) {
+export function TurnTriggerNodeView({
+  node, t, renderSlotChain,
+}: TriggerViewProps & Pick<PropsRenderSlots<'conversation.chat.turn-trigger.relay'>, 'renderSlotChain'>) {
+  return renderSlotChain('conversation.chat.turn-trigger.relay', { message: node.data, waking: true }, {
+    fallback: <DefaultTurnTrigger node={node} t={t} />,
+  })
+}
+
+function DefaultTurnTrigger({ node, t }: TriggerViewProps) {
   const [open, setOpen] = useState(false)
   const bodyId = useId()
   const details = turnTriggerDetails(node.data)

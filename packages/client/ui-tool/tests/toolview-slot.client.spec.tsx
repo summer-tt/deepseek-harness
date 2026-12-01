@@ -4,8 +4,9 @@ import { apply as applyMenus, inject as injectMenus } from '@deepseek-ai/dsh-cli
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render } from '@testing-library/react'
-import type { ISession } from '@deepseek-ai/dsh-api-session-controller/client'
-import type { SessionId } from '@deepseek-ai/dsh-session/types'
+import type { ISession, SessionLiveEventEntry } from '@deepseek-ai/dsh-api-session-controller/client'
+import { MessageId } from '@deepseek-ai/dsh-llm/brand'
+import { SessionSeq, type SessionId } from '@deepseek-ai/dsh-session/types'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import {
   apply as applyChat, inject as injectChat, type ToolResultNode,
@@ -22,6 +23,12 @@ import { apply as applyTool, inject as injectTool } from '@deepseek-ai/dsh-clien
 import type { ToolCallViewProps } from '@deepseek-ai/dsh-client-ui-tool/client'
 import { PartialArguments } from '@deepseek-ai/dsh-util-values'
 import { toolSessionEvents } from './tool-fixtures.client.ts'
+
+declare module '@deepseek-ai/dsh-llm' {
+  interface MessageSourceMap {
+    'dsh-agent-message': { kind: 'dsh-agent-message'; form: 'relay' }
+  }
+}
 
 const SID = 's1' as SessionId
 // jsdom omits font loading events used by the resident composer.
@@ -79,7 +86,7 @@ const LAYOUT_CHILDREN = {
  * service boundaries only, the package apply on its own
  * fiber, and the test AppFrame occupying 'root'.
  */
-async function bench(nodes: ToolResultNode[]) {
+async function bench(nodes: ToolResultNode[], events = toolSessionEvents(nodes)) {
   const runtime = await SlotTestRuntime.create()
   runtime.ctx.provide('fileDrag', { actions: { prepare: async () => ({ start: () => true, release: () => {} }), reportFailure: () => {} }, read: () => undefined } satisfies import('@deepseek-ai/cordis').Context['fileDrag'])
   const openWorkspacePath = vi.fn(async () => ({ ok: true, value: { opened: true } }))
@@ -104,7 +111,7 @@ async function bench(nodes: ToolResultNode[]) {
   await runtime.sessions.add({
     id: SID,
     summary: { title: 'S', displayTitle: 'S', cwd: '/w' },
-    events: toolSessionEvents(nodes),
+    events,
     session: {
       loadOlder: vi.fn<ISession['loadOlder']>(),
       prompt: vi.fn<ISession['prompt']>(async () => ({ ok: true, value: { accepted: true } })),
@@ -153,6 +160,52 @@ describe('keyed toolview hole through the real machinery', () => {
     } finally {
       await b.runtime.dispose()
     }
+  })
+
+  it.each([false, true])('renders a claimed relay and preserves the default for unmatched input (waking=%s)', async (waking) => {
+    const relaySlot = waking ? 'conversation.chat.turn-trigger.relay' : 'conversation.chat.context.relay'
+    const message = {
+      id: MessageId('relay'), role: 'user' as const,
+      source: { kind: 'dsh-agent-message', form: 'relay' } as const,
+      content: [{ type: 'text' as const, text: 'original relay' }],
+    }
+    const other = { ...message, id: MessageId('other') }
+    const events: SessionLiveEventEntry[] = [
+      { type: 'event', event: { seq: SessionSeq(1), time: 1, type: 'agent/inbox/spliced',
+        data: { target: 'next-turn', start: 0, inserted: waking ? [message, other] : [] } } },
+      { type: 'event', event: { seq: SessionSeq(2), time: 2, type: 'turn/start', data: { turn: 1 } } },
+      { type: 'event', event: { seq: SessionSeq(3), time: 3, type: 'agent/inbox/spliced',
+        data: { target: 'next-turn', start: 0, removedCount: waking ? 2 : 0, inserted: [] } } },
+      { type: 'event', event: { seq: SessionSeq(4), time: 4, type: 'step/start', data: { turn: 1, step: 1 } } },
+      { type: 'event', event: { seq: SessionSeq(5), time: 5, type: 'user/message', data: message, surfaceOp: 'append' } },
+      { type: 'event', event: { seq: SessionSeq(6), time: 6, type: 'user/message', data: other, surfaceOp: 'append' } },
+    ]
+    const b = await bench([], events)
+    try {
+      b.slots.register({ name: relaySlot, select: owner => owner.message.seq === 5 ? owner.waking : null },
+        ({ matched }) => <div>Relay {matched ? 'trigger' : 'context'}</div>)
+      const view = b.runtime.renderRoot()
+      expect(view.getByText(waking ? 'Relay trigger' : 'Relay context')).toBeTruthy()
+      expect(view.getByText(waking ? 'Execution requested' : 'Context injection')).toBeTruthy()
+    } finally { await b.runtime.dispose() }
+  })
+
+  it('dispatches a named result-only relay and leaves an unmarked result generic', async () => {
+    const b = await bench([
+      toolResult(3, 'named', '', '{}', {
+        call: null, meta: { tool: 'send_agent_message', state: 'accepted', to: 'target', messageId: 'sent' },
+      }),
+      toolResult(4, 'unnamed', '', '{}', { call: null }),
+    ])
+    try {
+      b.slots.register({ name: 'tool.call.toolview', key: 'send_agent_message' }, ({ callId }) => (
+        <div>Relay {callId}</div>
+      ))
+      const view = b.runtime.renderRoot()
+      expect(view.getByText('Relay named')).toBeTruthy()
+      expect(view.getByText('Tool call')).toBeTruthy()
+      expect(view.queryByText('Relay unnamed')).toBeNull()
+    } finally { await b.runtime.dispose() }
   })
 
   it('dispatches registered rows by entryKey and unregistered tools to the GenericToolCard fallback', async () => {

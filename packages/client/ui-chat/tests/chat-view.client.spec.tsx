@@ -339,7 +339,8 @@ function HarnessChatNode({
     case 'steering':
       return <UserMessageNodeView {...nodeProps} node={owner.node} renderSlotChain={() => null} />
     case 'context':
-      return <ContextMessageNodeView {...nodeProps} node={owner.node} />
+      return <ContextMessageNodeView {...nodeProps} node={owner.node}
+        renderSlotChain={(_slot, _owner, options) => options?.fallback ?? null} />
     case 'assistant-step':
       return <AssistantNodeView {...nodeProps} node={owner.node} renderSlot={renderAssistantSlot} />
     case 'command':
@@ -365,7 +366,7 @@ function HarnessChatNode({
       return <UnknownNodeView {...nodeProps} node={owner.node} />
     case 'tool-call': {
       const block = owner.node.data.root
-      const toolName = 'kind' in block ? block.call?.name ?? '' : block.name
+      const toolName = block.name
       const tool = { callId: block.callId, toolName, block, openFile: owner.openFile, inspectCall: owner.inspectCall }
       toolOwners.push(tool)
       return (
@@ -1675,7 +1676,7 @@ describe('ChatView', () => {
 
   it('hands a windowless tool result to the Tool seat with an empty tool name', () => {
     const h = makeHarness({
-      nodes: [{ ...toolResult(3, 'w1'), call: null }],
+      nodes: [{ ...toolResult(3, 'w1', ''), call: null, args: PartialArguments.EMPTY }],
     })
     const view = render(<h.ChatView {...h.props} />)
     expect(view.getByTestId('tool-seat-w1')).toBeTruthy()
@@ -3080,6 +3081,39 @@ describe('ChatView', () => {
     expect(toggle.textContent).toBe('已完成，用时 5秒')
     expect(processRow.getAttribute('hidden')).toBeNull()
   }))
+
+  it('keeps a relay between its work groups when changing modes and folding a Turn', () => {
+    const base = chatSnapshotFixture({
+      nodes: [user(1, 'question'), reasoningAssistant(2, 'before work', 1, 1),
+        reasoningAssistant(4, 'after work', 1, 2), assistant(5, 'answer', 1, 3)],
+      turnEnds: new Map([[1, 6]]),
+    })
+    const relay: ChatNode<'tool-call'> = {
+      key: 'tool-call:relay', id: 'relay', kind: 'tool-call', target: 'chat', anchorSeq: 3,
+      location: { kind: 'turn', turn: base.timeline.turns.get(1)! }, visibility: 'visible', groupTree: 'turn',
+      data: { root: toolResult(3, 'relay', 'send_agent_message') },
+    }
+    const source = new ChatSnapshotBuilder().replace({ nodes: [...base.nodes.values(), relay], timeline: base.timeline })
+    const groups = new ConversationGroupStore<ProcessGroupData>()
+    const chat = installGroupedSnapshot(new ChatSnapshotBuilder(), new ProcessState(), groups, source)
+    const h = makeHarness({ chat })
+    h.setGrouped(groups)
+    const view = render(<h.ChatView {...h.props} />)
+    const row = view.getByTestId('tool-seat-relay')
+    const [before, after] = view.container.querySelectorAll('[data-chat-group-key]')
+    expect(before!.compareDocumentPosition(row) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(row.compareDocumentPosition(after!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    for (const mode of ['standard', 'detailed', 'compact'] as const) {
+      act(() => { h.setTranscriptView(mode) })
+      expect(view.getByTestId('tool-seat-relay')).toBe(row)
+      expect(row.closest('[data-chat-group-key], [data-turn-process-member], [hidden]')).toBeNull()
+      expect(turnProcessControl(view.container)?.getAttribute('aria-expanded')).toBe('false')
+      expect(before!.closest('[hidden]') ?? before!.querySelector('[data-turn-process-member][hidden]')).not.toBeNull()
+    }
+    fireEvent.click(turnProcessControl(view.container)!)
+    expect(row.closest('[hidden]')).toBeNull()
+    expect(turnProcessControl(view.container)?.getAttribute('aria-expanded')).toBe('true')
+  })
 
   it('preserves whole-Turn folding and manual expansion across work-details modes', () => {
     const process = reasoningAssistant(2, 'inspect', 1, 1)
