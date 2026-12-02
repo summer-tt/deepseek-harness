@@ -565,7 +565,7 @@ it('stops retention after a rejected private witness instead of paying for more'
   let refuse = false
   f.pool.setHistoryVersionReader(async (_id, range) => {
     calls.push(range)
-    // A timed-out or refused private proof answers without a version, which cannot succeed on retry.
+    // An unavailable private proof ends this retention; a later retain request retries from the same gap.
     if (refuse) return undefined
     return {
       version: 'v1', cursor: 1199,

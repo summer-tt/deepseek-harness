@@ -242,8 +242,8 @@ export class DesktopHistoryPool {
         if (this.pages.retain(historyVersion, window, this.sessionLimit, this.totalLimit - this.weight)) this.changed()
         return true
       }, gap)
-      // A rejected or timed-out proof cannot be retried into success, and an unusable page will not become
-      // usable either: end this attempt instead of paying for further witnesses.
+      // Stop this retention when the first proof is unavailable instead of paying for further witnesses.
+      // A later retain request compares again and may still succeed once the private Host answers.
       if (retained !== true) return
       from = gap.endSeq
     }
