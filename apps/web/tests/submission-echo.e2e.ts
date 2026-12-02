@@ -34,13 +34,14 @@ it('keeps a send in the composer until the Host accepts it and then shows the me
 
   // Synchronously after the keystroke, before the prompt is even serialized
   // (it starts after a paint yield): the draft and its image stay in the
-  // read-only composer behind a busy send control, and the conversation shows
-  // nothing yet.
+  // read-only composer. The Send button stays disabled while the conversation
+  // waits for acceptance.
   expect(document.querySelector('[data-submission-echo]')).toBeNull()
   expect(composer.textContent).toBe('回显这条消息')
   expect(composer.getAttribute('contenteditable')).toBe('false')
   expect(document.querySelector('[role="group"][aria-label="Pending attachments"] img')).not.toBeNull()
-  expect(screen.getByRole('button', { name: 'Sending message' }).getAttribute('aria-busy')).toBe('true')
+  expect(screen.queryByRole('button', { name: 'Sending message' })).toBeNull()
+  expect((screen.getByRole('button', { name: 'Send message' }) as HTMLButtonElement).disabled).toBe(true)
 
   // The Host accepts the prompt: the composer clears and becomes editable
   // again, its rail is gone, and the durable user/message (source.rpcId
