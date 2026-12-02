@@ -5,7 +5,8 @@ import {
   BYTES_PER_MIB, DEFAULT_HISTORY_CACHE_BUDGET, DESKTOP_HISTORY_PAGE_SIZE,
   cacheEntryOverhead, desktopHistoryKey, selectHistory,
   type DesktopHistoryBridge, type DesktopHistoryCheckout, type DesktopHistoryNotice,
-  type DesktopHistoryScope, type DesktopHistoryUsage, type DesktopHistoryWindow,
+  type DesktopHistoryOpening, type DesktopHistoryScope, type DesktopHistoryStagedOpening,
+  type DesktopHistoryUsage, type DesktopHistoryWindow,
 } from '../../desktop-history-cache.ts'
 import type { SessionHistoryCacheBudget } from '../../history-cache-budget.ts'
 import type { SessionAddress, SessionHistoryRoute } from '../../types.ts'
@@ -196,6 +197,35 @@ export class DesktopHistoryClient {
   }
 
   /**
+   * Read the one warm opening body this binding may offer as a follow hint.
+   * @param checkout Current paged binding.
+   * @returns Main's bounded staged body for the latest accepted opening, or a miss.
+   */
+  async candidate(checkout: DesktopHistoryBinding): Promise<DesktopHistoryStagedOpening | undefined> {
+    if (checkout.paged !== true || !this.active || this.owner === undefined || !this.allowed(checkout.address)) return undefined
+    const revision = this.authorizationRevision
+    try {
+      const staged = await this.bridge.request('candidate', checkout.ticket)
+      if (revision !== this.authorizationRevision || !this.active || !this.allowed(checkout.address)) return undefined
+      return staged !== undefined && structuredCloneableOpening(staged) ? staged : undefined
+    } catch (_error) { return undefined /* An unavailable cache leaves the opening to the Host. */ }
+  }
+
+  /**
+   * Record the exact opening this document accepted, so a later open may replace its follow body.
+   * @param checkout Current paged binding.
+   * @param opening Half-open opening range beside the version that authorized it.
+   */
+  adopt(checkout: DesktopHistoryBinding, opening: DesktopHistoryOpening): void {
+    if (checkout.paged !== true || !this.active || !this.allowed(checkout.address)) return
+    const revision = this.authorizationRevision
+    this.send((async (): Promise<void> => {
+      if (revision !== this.authorizationRevision || !this.active || !this.allowed(checkout.address)) return
+      await this.bridge.request('adopt', checkout.ticket, opening)
+    })())
+  }
+
+  /**
    * @param checkout Current paged binding.
    * @param request Original older-page selector.
    * @param throughSeq Inclusive cut of the current journal.
@@ -326,3 +356,14 @@ export class DesktopHistoryClient {
 }
 
 type RetainableWireWindow = NonNullable<DesktopHistoryCheckout['window']>
+
+/**
+ * @param staged Response from Main's candidate command.
+ * @returns Whether the fields the acknowledgement compares are present and bounded.
+ */
+function structuredCloneableOpening(staged: DesktopHistoryStagedOpening): boolean {
+  const { historyVersion, startSeq, endSeq, entries } = staged
+  return typeof historyVersion === 'string' && historyVersion.length > 0 && historyVersion.length <= 256
+    && Number.isSafeInteger(startSeq) && Number.isSafeInteger(endSeq)
+    && startSeq >= 0 && endSeq > startSeq && entries.length === endSeq - startSeq
+}

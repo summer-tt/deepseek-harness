@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from 'node:util'
 import {
   DESKTOP_HISTORY_IPC_BYTES, DESKTOP_HISTORY_IPC_RECORDS, DESKTOP_HISTORY_PAGE_SIZE,
   cacheEntryOverhead, retainedWeightWithin, type DesktopHistoryAllocation,
-  type DesktopHistoryPageRequest, type DesktopHistoryWindow,
+  type DesktopHistoryOpening, type DesktopHistoryPageRequest, type DesktopHistoryWindow,
 } from '@deepseek-ai/dsh-api-session-controller/desktop-history-cache'
 import type { SessionHistoryInvalidation } from '@deepseek-ai/dsh-api-session-controller/types'
 
@@ -27,6 +27,8 @@ type Page = {
 /** A single page LRU shared by all approved local Sessions. */
 export class DesktopHistoryPages {
   private readonly journals = new Map<SessionId, Journal>()
+  /** Latest follow opening each Session's renderer accepted, independent of retained pages. */
+  private readonly openings = new Map<SessionId, DesktopHistoryOpening>()
   private readonly lru = new Set<Page>()
   private bytes = 0
 
@@ -41,12 +43,14 @@ export class DesktopHistoryPages {
   /** Discard all pages and address metadata. */
   clear(): void {
     this.journals.clear()
+    this.openings.clear()
     this.lru.clear()
     this.bytes = 0
   }
 
   /** @param id Invalidated local Session. */
   invalidate(id: SessionId): void {
+    this.openings.delete(id)
     const journal = this.journals.get(id)
     if (journal !== undefined) for (const page of journal.pages.values()) this.delete(page)
   }
@@ -77,11 +81,15 @@ export class DesktopHistoryPages {
     const id = window.header.id
     let changed = false
     let journal = this.journals.get(id)
-    if (journal?.version !== version) {
-      changed = journal !== undefined
+    if (journal !== undefined && journal.version !== version) {
+      // A replaced generation keeps no pages and no accepted opening. A Session with
+      // no retained pages yet keeps its descriptor: the candidate read re-checks the
+      // version, the current cut and the full range on every use.
+      changed = true
       this.invalidate(id)
-      journal = { id, version, header: window.header, pages: new Map(), bytes: 0 }
+      journal = undefined
     }
+    journal ??= { id, version, header: window.header, pages: new Map(), bytes: 0 }
     for (const entry of window.entries) {
       const seq = entry.event.seq
       const existing = journal.pages.get(Math.floor(seq / DESKTOP_HISTORY_PAGE_SIZE))?.entries.get(seq)
@@ -127,6 +135,52 @@ export class DesktopHistoryPages {
     this.trimSession(journal, sessionLimit)
     this.trimTotal(totalLimit)
     return changed
+  }
+
+  /**
+   * @param id Local Session.
+   * @param opening Exact range a renderer accepted from this journal generation's follow opening.
+   * @returns Whether the new descriptor replaced a different retained one.
+   */
+  acceptOpening(id: SessionId, opening: DesktopHistoryOpening): boolean {
+    const previous = this.openings.get(id)
+    // A descriptor is recorded independently of retained pages: retention and this
+    // record arrive as separate IPC calls, and the read is re-checked on every use.
+    this.openings.delete(id)
+    this.openings.set(id, opening)
+    return previous?.historyVersion !== opening.historyVersion
+      || previous.startSeq !== opening.startSeq || previous.endSeq !== opening.endSeq
+  }
+
+  /**
+   * @param id Local Session.
+   * @returns The latest accepted opening descriptor, whatever pages remain retained.
+   */
+  acceptedOpening(id: SessionId): DesktopHistoryOpening | undefined {
+    return this.openings.get(id)
+  }
+
+  /**
+   * @param id Local Session.
+   * @param version Exact history generation.
+   * @param startSeq Inclusive first offset.
+   * @param endSeq Exclusive last offset.
+   * @returns Every claimed entry in order, or undefined when any offset is absent or the version differs.
+   */
+  readRange(id: SessionId, version: string, startSeq: number, endSeq: number): Entry[] | undefined {
+    const journal = this.journals.get(id)
+    if (journal?.version !== version || endSeq <= startSeq) return undefined
+    const entries: Entry[] = []
+    const touched = new Set<Page>()
+    for (let seq = startSeq; seq < endSeq; seq++) {
+      const page = journal.pages.get(Math.floor(seq / DESKTOP_HISTORY_PAGE_SIZE))
+      const stored = page?.entries.get(seq)
+      if (page === undefined || stored === undefined) return undefined
+      touched.add(page)
+      entries.push(stored.entry)
+    }
+    for (const page of touched) this.touch(page)
+    return entries
   }
 
   /**

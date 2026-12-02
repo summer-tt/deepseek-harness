@@ -1,10 +1,12 @@
 /** The Desktop main process retains inactive history for one authenticated Host. */
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import type { SessionAddress, SessionHistoryRecord, SessionHistoryRoute } from './types.ts'
+import type {
+  DesktopHistoryOpening, SessionAddress, SessionHistoryRecord, SessionHistoryRoute,
+} from './types.ts'
 import type { SessionHistoryCacheBudget } from './history-cache-budget.ts'
 import type { RetainableHistoryWindow } from './history-cache-retention.ts'
 
-export { BYTES_PER_MIB, DEFAULT_HISTORY_CACHE_BUDGET } from './history-cache-budget.ts'
+export { BYTES_PER_MIB, DEFAULT_HISTORY_CACHE_BUDGET, DESKTOP_WARM_OPENING_BYTES, DESKTOP_WARM_OPENING_RECORDS } from './history-cache-budget.ts'
 export { cacheEntryOverhead, isBudgetMiB, MAX_HISTORY_CACHE_ENTRIES, MAX_HISTORY_CACHE_RECORDS, retainedWeightWithin, selectHistory } from './history-cache-retention.ts'
 
 /** Number of sequence offsets in one Desktop logical page. */
@@ -27,6 +29,14 @@ export interface DesktopHistoryRetentionRequest {
   readonly historyVersion: string
   readonly startSeq: number
   readonly endSeq: number
+}
+
+/**
+ * Exact opening body Main holds for a range the Host acknowledged.
+ * It reaches the renderer only beside a follow acknowledgement, never as a seed.
+ */
+export interface DesktopHistoryStagedOpening extends DesktopHistoryOpening {
+  readonly entries: readonly SessionHistoryRecord[]
 }
 
 /** An authorized older window ending immediately before the specified offset. */
@@ -89,6 +99,8 @@ export interface DesktopHistoryCommands {
   open: { args: [address: SessionAddress, scope: DesktopHistoryScope | undefined]; result: DesktopHistoryCheckout | undefined }
   release: { args: [ticket: number, window: DesktopHistoryWindow | undefined, reset: boolean]; result: void }
   retain: { args: [ticket: number, range: DesktopHistoryRetentionRequest]; result: void }
+  adopt: { args: [ticket: number, opening: DesktopHistoryOpening]; result: void }
+  candidate: { args: [ticket: number]; result: DesktopHistoryStagedOpening | undefined }
   page: { args: [ticket: number, request: DesktopHistoryPageRequest]; result: DesktopHistoryWindow | undefined }
   revoke: { args: [id: SessionId, scope: DesktopHistoryScope | undefined]; result: void }
   budget: { args: [budget: SessionHistoryCacheBudget, revision: number]; result: void }

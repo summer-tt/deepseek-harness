@@ -35,6 +35,7 @@ import { Notifier } from './notifier.ts'
 import { isRemoteFailure } from '@deepseek-ai/dsh-api-gateway/client'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
 import { sameHistoryValue } from './history-records.ts'
+import type { DesktopHistoryStagedOpening } from '../../desktop-history-cache.ts'
 import { desktopHistoryScope, desktopHistorySeed, type DesktopHistoryBinding, type DesktopHistoryClient } from './desktop-history.ts'
 import { MAX_HISTORY_CACHE_RECORDS, type DurableHistoryWindow, type HistoryAuthorization } from './history-cache.ts'
 import type { RemoteFailure, RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
@@ -840,6 +841,24 @@ export class Session implements SessionFace {
     this.desktopJournalReplaced = false
   }
 
+  /**
+   * Read the one warm opening this binding may offer to its next follow.
+   * @param binding Checkout the opening belongs to.
+   * @param generation Open pass that asked for it.
+   * @param events Stream that will carry the hint.
+   * @returns A staged body only while this exact binding, pass, and stream are still current.
+   */
+  private async desktopHistoryCandidate(
+    binding: DesktopHistoryBinding, generation: number, events: SessionEventStream,
+  ): Promise<DesktopHistoryStagedOpening | undefined> {
+    const desktop = this.options.history?.desktop
+    if (desktop === undefined || this.desktopHistoryBinding !== binding
+      || generation !== this.openGeneration || this.events !== events) return undefined
+    const staged = await desktop.candidate(binding)
+    return staged === undefined || this.desktopHistoryBinding !== binding
+      || generation !== this.openGeneration || this.events !== events ? undefined : staged
+  }
+
   private async checkoutDesktopHistory(generation: number): Promise<void> {
     const history = this.options.history
     if (history?.desktop === undefined || this.desktopHistoryBinding !== undefined) return
@@ -1058,6 +1077,7 @@ export class Session implements SessionFace {
           const page = await desktop.page(binding, request, throughSeq, version)
           return page === undefined || this.desktopHistoryBinding !== binding ? undefined : { records: page.entries, hasMore: page.hasMore }
         },
+        opening: async () => this.desktopHistoryCandidate(binding, generation, events),
       } }),
       history: () => {
         const authorization = this.options.history?.authorization(this.sessionAddress())
@@ -1153,6 +1173,13 @@ export class Session implements SessionFace {
     this.historyHeader = page.header ?? (page.authorization === undefined ? undefined : this.historyHeader)
     this.desktopHistoryVersion = page.historyVersion
     this.retainDesktopHistory(entries, page.historyVersion)
+    // Only an opening the Host itself delivered teaches Main a range a later open may replace.
+    const accepted = page.acceptedOpening
+    const binding = this.desktopHistoryBinding
+    if (page.authority && accepted !== undefined && binding?.paged === true
+      && accepted.historyVersion === page.historyVersion) {
+      this.options.history?.desktop?.adopt(binding, accepted)
+    }
     this.historyConfirmed = page.authorization !== undefined
     this.historyAvailability = 'confirmed'
     this.durableEntries = [...reconciled.entries]

@@ -2,7 +2,7 @@
 import { ipcMain, type IpcMainInvokeEvent, type WebContents } from 'electron'
 import { z } from 'zod'
 import {
-  DESKTOP_HISTORY_PAGE_SIZE, type DesktopHistoryScope,
+  DESKTOP_HISTORY_PAGE_SIZE, DESKTOP_WARM_OPENING_RECORDS, type DesktopHistoryScope,
 } from '@deepseek-ai/dsh-api-session-controller/desktop-history-cache'
 import type { SessionAddress, SessionHistoryInvalidation } from '@deepseek-ai/dsh-api-session-controller/types'
 import { DesktopHistoryPool } from './history-cache.ts'
@@ -26,6 +26,8 @@ const page = z.object({ historyVersion: epoch, beforeSeq: seq.min(1), throughSeq
   .refine(value => value.minMessages <= value.maxMessages && value.beforeSeq - 1 <= value.throughSeq)
 const range = z.object({ historyVersion: epoch, startSeq: seq, endSeq: seq.min(1) }).refine(({ startSeq, endSeq }) =>
   endSeq > startSeq && Math.floor(startSeq / DESKTOP_HISTORY_PAGE_SIZE) === Math.floor((endSeq - 1) / DESKTOP_HISTORY_PAGE_SIZE))
+const opening = z.object({ historyVersion: epoch, startSeq: seq, endSeq: seq.min(1) })
+  .refine(({ startSeq, endSeq }) => endSeq > startSeq && endSeq - startSeq <= DESKTOP_WARM_OPENING_RECORDS)
 const budget = z.object({ historyCacheSessionMiB: seq, historyCachePageMiB: seq })
 
 /**
@@ -83,6 +85,8 @@ export function installDesktopHistoryCache(windows: DesktopProductWindows, avail
         pool.release(client, seq.parse(a), readWindow(b), z.boolean().parse(c))
         return
       case 'retain': return pool.retain(client, seq.parse(a), range.parse(b))
+      case 'adopt': return pool.adopt(client, seq.parse(a), opening.parse(b))
+      case 'candidate': return pool.candidate(client, seq.parse(a))
       case 'page': return pool.page(client, seq.parse(a), page.parse(b))
       case 'revoke':
         pool.revoke(client, id.parse(a), scope.optional().parse(b))

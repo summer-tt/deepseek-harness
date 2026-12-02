@@ -11,6 +11,7 @@ import {
   type RemoteJournalFrame,
 } from '@deepseek-ai/dsh-api-gateway/client'
 import type {
+  DesktopHistoryOpening,
   SessionAddress,
   SessionAssistantStreamBaseline,
   SessionAssistantStreamFrame,
@@ -22,6 +23,7 @@ import type {
   SessionProjectionBaseline,
   SessionWireHeader,
 } from '../types.ts'
+import type { DesktopHistoryStagedOpening } from '../desktop-history-cache.ts'
 import {
   historyEntries,
   historyRecordFirstSeq,
@@ -49,6 +51,11 @@ interface SessionJournalPage extends SessionPage {
   readonly authorization?: HistoryAuthorization
   readonly header?: SessionWireHeader
   readonly historyVersion?: string
+  /**
+   * Exact half-open range this authoritative opening covered, recorded so Main can
+   * offer it as a warm hint to a later open of the same generation.
+   */
+  readonly acceptedOpening?: DesktopHistoryOpening
   readonly projections?: SessionProjectionBaseline
   readonly assistantStream?: SessionAssistantStreamBaseline
 }
@@ -111,6 +118,8 @@ export interface SessionEventStreamOptions {
   readonly desktopHistory?: {
     readonly read: (request: ClientSessionPageRequest, throughSeq: number, version: string) => Promise<SessionPage | undefined>
     readonly versionLost: (compatibility: boolean) => void
+    /** Main's staged opening body this follow may offer as a hint; none keeps the ordinary opening. */
+    readonly opening?: () => Promise<DesktopHistoryStagedOpening | undefined>
   }
   /** Apply one complete event-window change. */
   readonly publish: (change: SessionJournalChange) => void
@@ -158,6 +167,8 @@ export class SessionEventStream extends RemoteJournalStream<
   private followAuthorization: HistoryAuthorization | undefined
   private requestedAuthorization: HistoryAuthorization | undefined
   private historyVersion: string | undefined
+  /** A rejected warm acknowledgement forbids another hint from this stream. */
+  private warmOpeningRefused = false
 
   /** The authority captured at dispatch, including when an opening rejects before its first frame. */
   get requestAuthority(): HistoryAuthorization | undefined { return this.requestedAuthorization }
@@ -203,6 +214,10 @@ export class SessionEventStream extends RemoteJournalStream<
     this.requestedAuthorization = authorization
     const localVersion = this.sessionOptions.desktopHistory !== undefined
       && authorization !== undefined && authorization.route === undefined
+    // The warm body is only offered beside the exact version it was accepted under, and only
+    // until this stream learns the held range is stale for its own generation.
+    const staged = localVersion && !this.warmOpeningRefused ? await this.stagedOpening() : undefined
+    signal.throwIfAborted()
     for await (const frame of this.remote.session.follow({
       address: this.address,
       activate: true,
@@ -210,6 +225,7 @@ export class SessionEventStream extends RemoteJournalStream<
       ...this.repairRequest(request),
       ...verifiedFields(authorization),
       ...(localVersion ? { localHistoryVersion: true } : {}),
+      ...(staged === undefined ? {} : { desktopHistoryOpening: openingOf(staged) }),
       ...(history?.start === undefined ? {} : { historyWindowStart: history.start }),
     }, signal)) {
       signal.throwIfAborted()
@@ -217,8 +233,20 @@ export class SessionEventStream extends RemoteJournalStream<
         throw new RemoteStreamCarrierError('session history authorization changed during follow')
       }
       if (frame.type === 'snapshot') {
-        if (authorization !== undefined) assertOpening(this.address, frame)
-        for (const record of frame.records) assertSessionWireEvent(record.event)
+        // The Host replaces the records only when it reproduced this exact claim; an
+        // unclaimed opening stays authoritative and this hint is stale from now on.
+        const acknowledged = staged !== undefined
+          && sameOpening(openingOf(staged), frame.desktopHistoryOpening) && frame.records.length === 0
+        if (staged !== undefined && !acknowledged) this.warmOpeningRefused = true
+        const records = acknowledged ? staged.entries : frame.records
+        // Acknowledged bytes the Host's own cut does not cover cannot be published; drop the
+        // hint and let the stream re-follow once, so the ordinary opening wins.
+        if (acknowledged && !warmBodyFits(staged, frame.cursor)) {
+          throw new RemoteStreamCarrierError('session warm opening did not cover the acknowledged range')
+        }
+        if (authorization !== undefined) assertOpening(this.address, frame, records)
+        // The body reaches the event source only after the same event-local acceptance the Host's records get.
+        for (const record of records) assertSessionWireEvent(record.event)
         if (frame.assistantStream === undefined) {
           throw new RemoteError(
             'gateway/internal',
@@ -231,15 +259,19 @@ export class SessionEventStream extends RemoteJournalStream<
         const version = localVersion && 'historyVersion' in frame && typeof frame.historyVersion === 'string'
           ? frame.historyVersion : undefined
         this.historyVersion = version
+        // assertOpening established that the published records end exactly at this cursor.
+        const openingEnd = frame.cursor + 1
         yield {
           type: 'opened',
           cursor: frame.cursor,
           page: {
-            records: frame.records,
+            records,
             hasMore: frame.hasMore,
             authority: authorization !== undefined,
             ...(authorization === undefined ? {} : { authorization, header: frame.header }),
             ...(version === undefined ? {} : { historyVersion: version }),
+            ...(version === undefined || records[0] === undefined
+              ? {} : { acceptedOpening: { historyVersion: version, startSeq: records[0].event.seq, endSeq: openingEnd } }),
             projections: frame.projections,
             assistantStream: frame.assistantStream,
           },
@@ -264,6 +296,19 @@ export class SessionEventStream extends RemoteJournalStream<
         signal.throwIfAborted()
       }
       yield { type: 'entry', entry: frame }
+    }
+  }
+
+  /**
+   * Read Main's staged opening body for this follow.
+   * @returns The held body, or undefined when Main has no current candidate.
+   */
+  private async stagedOpening(): Promise<DesktopHistoryStagedOpening | undefined> {
+    try {
+      return await this.sessionOptions.desktopHistory?.opening?.()
+    } catch (_error) {
+      // A failed cache read is a miss; the Host sends its ordinary opening.
+      return undefined
     }
   }
 
@@ -336,8 +381,48 @@ function verifiedFields(authorization: HistoryAuthorization | undefined): Pick<S
   return { verifiedHistoryWindow: true, ...(route === undefined ? {} : { historyRouteEpoch: route.routeEpoch }) }
 }
 
-function assertOpening(address: SessionAddress, frame: Extract<SessionFollowFrame, { type: 'snapshot' }>): void {
-  const { header, cursor, projections, records, hasMore } = frame
+/**
+ * @param staged Main's held opening body.
+ * @returns The hint range without the body the Host recomputes for itself.
+ */
+function openingOf(staged: DesktopHistoryStagedOpening): DesktopHistoryOpening {
+  return { historyVersion: staged.historyVersion, startSeq: staged.startSeq, endSeq: staged.endSeq }
+}
+
+/**
+ * @param offered Range this follow claimed.
+ * @param acknowledged Range the Host confirmed.
+ * @returns Whether the Host confirmed exactly the claimed range under the same version.
+ */
+function sameOpening(offered: DesktopHistoryOpening, acknowledged: DesktopHistoryOpening | undefined): boolean {
+  return acknowledged !== undefined && acknowledged.historyVersion === offered.historyVersion
+    && acknowledged.startSeq === offered.startSeq && acknowledged.endSeq === offered.endSeq
+}
+
+/**
+ * Check the acknowledged body against the opening the Host described.
+ * @param staged Held body the Host acknowledged.
+ * @param cursor Opening cursor the Host reported.
+ * @returns Whether every offset the acknowledgement names is present and ends at that cursor.
+ */
+function warmBodyFits(staged: DesktopHistoryStagedOpening, cursor: number): boolean {
+  const { entries, startSeq, endSeq } = staged
+  return endSeq === cursor + 1 && entries.length === endSeq - startSeq
+    && entries.every((record, index) => record.event.seq === startSeq + index)
+}
+
+/**
+ * Validate one opening against its address, cut, and effective records.
+ * @param address Addressed Session this follow opened.
+ * @param frame Host-supplied opening metadata.
+ * @param records Records that will be published: the Host's, or an acknowledged warm body.
+ */
+function assertOpening(
+  address: SessionAddress,
+  frame: Extract<SessionFollowFrame, { type: 'snapshot' }>,
+  records: readonly SessionHistoryRecord[],
+): void {
+  const { header, cursor, projections, hasMore } = frame
   if (!Number.isSafeInteger(cursor) || cursor < -1 || Object.is(cursor, -0) || projections.asOfSeq !== cursor) {
     throw invalidHistory('opening cursor differs from the projection cut')
   }

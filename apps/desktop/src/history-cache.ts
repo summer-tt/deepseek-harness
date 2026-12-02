@@ -1,9 +1,12 @@
 /** Authorized, weighted history LRU owned by the Desktop main process. */
 import {
-  BYTES_PER_MIB, DEFAULT_HISTORY_CACHE_BUDGET, MAX_HISTORY_CACHE_ENTRIES,
-  cacheEntryOverhead, desktopHistoryKey, isBudgetMiB, selectHistory, type DesktopHistoryAllocation,
-  type DesktopHistoryCheckout, type DesktopHistoryNotice, type DesktopHistoryPageRequest, type DesktopHistoryRetentionRequest,
-  type DesktopHistoryScope, type DesktopHistoryUsage, type DesktopHistoryWindow,
+  BYTES_PER_MIB, DEFAULT_HISTORY_CACHE_BUDGET, DESKTOP_WARM_OPENING_BYTES, DESKTOP_WARM_OPENING_RECORDS,
+  MAX_HISTORY_CACHE_ENTRIES,
+  cacheEntryOverhead, desktopHistoryKey, isBudgetMiB, retainedWeightWithin, selectHistory,
+  type DesktopHistoryAllocation,
+  type DesktopHistoryCheckout, type DesktopHistoryNotice, type DesktopHistoryOpening,
+  type DesktopHistoryPageRequest, type DesktopHistoryRetentionRequest,
+  type DesktopHistoryScope, type DesktopHistoryStagedOpening, type DesktopHistoryUsage, type DesktopHistoryWindow,
 } from '@deepseek-ai/dsh-api-session-controller/desktop-history-cache'
 import { DesktopHistoryPages } from './history-cache-pages.ts'
 import type { SessionAddress, SessionHistoryInvalidation, SessionHistoryRoute } from '@deepseek-ai/dsh-api-session-controller/types'
@@ -219,6 +222,47 @@ export class DesktopHistoryPool {
   }
 
   /**
+   * Record the exact opening a renderer accepted, so a later open of the same
+   * generation can offer it. Nothing is released by recording it: {@link candidate}
+   * re-checks the version, the current cut, and the retained bytes on every use.
+   * @param client Authorized document.
+   * @param ticket Live local checkout.
+   * @param opening Accepted half-open opening range and its authorizing version.
+   */
+  adopt(client: object, ticket: number, opening: DesktopHistoryOpening): void {
+    const active = this.tickets.get(ticket)
+    if (active?.client !== client || active.paged !== true || active.address.kind !== 'session'
+      || !retainableOpening(opening)) return
+    if (this.pages.acceptOpening(active.address.sessionId, opening)) this.changed()
+  }
+
+  /**
+   * Resolve the one warm opening this ticket may send as a follow hint.
+   * @param client Authorized document.
+   * @param ticket Live local checkout.
+   * @returns A bounded exact body for the latest accepted opening of this generation, or a miss.
+   */
+  async candidate(client: object, ticket: number): Promise<DesktopHistoryStagedOpening | undefined> {
+    const active = this.tickets.get(ticket)
+    const readVersion = this.readVersion
+    if (active?.client !== client || active.paged !== true || active.address.kind !== 'session'
+      || readVersion === undefined) return undefined
+    const id = active.address.sessionId
+    const opening = this.pages.acceptedOpening(id)
+    if (opening === undefined || !retainableOpening(opening)) return undefined
+    const current = await readVersion(id)
+    if (readVersion !== this.readVersion || this.tickets.get(ticket) !== active
+      || !this.admitted(client, active.address, active.scope)) return undefined
+    // The Host confirms only a body ending exactly at its own cut; anything else is the ordinary opening.
+    if (current?.version !== opening.historyVersion || opening.endSeq !== current.cursor + 1) return undefined
+    if (this.pages.acceptedOpening(id) !== opening) return undefined
+    const entries = this.pages.readRange(id, opening.historyVersion, opening.startSeq, opening.endSeq)
+    if (entries === undefined || entries.length !== opening.endSeq - opening.startSeq) return undefined
+    const staged: DesktopHistoryStagedOpening = { ...opening, entries }
+    return retainedWeightWithin(staged, DESKTOP_WARM_OPENING_BYTES) === undefined ? undefined : staged
+  }
+
+  /**
    * @param client Authorized document.
    * @param ticket Live local checkout.
    * @param request Bounded older-history request for the confirmed version.
@@ -360,4 +404,14 @@ function cutOf(window: DesktopHistoryWindow, ticket: number): Cut {
 function olderCut(next: Cut, previous: Cut): boolean {
   return next.end < previous.end || (next.end === previous.end && (next.length < previous.length
     || (next.length === previous.length && next.ticket < previous.ticket)))
+}
+
+/**
+ * @param opening Claimed opening range.
+ * @returns Whether the range is a bounded half-open run a warm body may stand in for.
+ */
+function retainableOpening(opening: DesktopHistoryOpening): boolean {
+  const { startSeq, endSeq } = opening
+  return Number.isSafeInteger(startSeq) && Number.isSafeInteger(endSeq) && startSeq >= 0 && endSeq > startSeq
+    && endSeq - startSeq <= DESKTOP_WARM_OPENING_RECORDS
 }
