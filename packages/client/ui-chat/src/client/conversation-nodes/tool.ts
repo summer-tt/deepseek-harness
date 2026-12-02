@@ -360,7 +360,7 @@ export const toolDefinition: ConversationNodeDefinition<ToolState> = {
       : context.matches.findLast(match => match.event.type === 'tool/call')?.event.seq ?? null
     if (current?.data === data && current.anchorSeq === anchor && current.readingSeq === readingSeq
       && current.visibility === visibility && current.location === location) return current
-    const groupTree = projected.name === AGENT_MESSAGE_TOOL ? 'turn' : undefined
+    const groupTree = projected.name === AGENT_MESSAGE_TOOL || projected.name === 'send_message' ? 'turn' : undefined
     return chatNode(context, 'tool-call', anchor, data, { visibility, location, readingSeq, groupTree })
   },
 }

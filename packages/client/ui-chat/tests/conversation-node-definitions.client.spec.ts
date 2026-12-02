@@ -1700,14 +1700,14 @@ describe('built-in conversation node Definitions', () => {
     })
   })
 
-  it('keeps an outgoing relay at its original position through preparation and a result without a call head', () => {
+  it.each(['send_agent_message', 'send_message'])('keeps %s at its original position through preparation and settlement', (name) => {
     const coords = { turn: 1, step: 1 }
     const value = assembler([
       at(1, 'turn/start', { turn: 1 }),
       at(2, 'step/start', coords),
       at(3, 'tool/call', { ...coords, callId: 'before', name: 'read', arguments: '{}' }),
       at(4, 'assistant/live-chunk', { ...coords, chunk: {
-        type: 'tool-call-delta', index: 0, id: 'relay', name: 'send_agent_message', argumentsDelta: '{"to":"target"}',
+        type: 'tool-call-delta', index: 0, id: 'outgoing', name, argumentsDelta: '{"unknown":',
       } }),
       at(5, 'tool/call', { ...coords, callId: 'after', name: 'bash', arguments: '{}' }),
     ])
@@ -1719,12 +1719,38 @@ describe('built-in conversation node Definitions', () => {
     expect(tools().map(candidate => [candidate?.anchorSeq, candidate?.groupTree])).toEqual([
       [3, undefined], [4, 'turn'], [5, undefined],
     ])
-    expect(preparing?.data).toMatchObject({ root: { name: 'send_agent_message', phase: 'preparing' } })
-    value.append(at(6, 'tool/result', { ...coords, message: toolResult('relay', 'done') }, { surfaceOp: 'append' }))
+    expect(preparing?.data).toMatchObject({ root: { name, phase: 'preparing' } })
+    value.append(at(6, 'tool/result', { ...coords, message: toolResult('outgoing', 'done') }, { surfaceOp: 'append' }))
     value.flush()
     const settled = tools()[1]
     expect(settled).toMatchObject({ key: preparing?.key, anchorSeq: 4, groupTree: 'turn', data: {
-      root: { kind: 'tool-result', name: 'send_agent_message', call: null },
+      root: { kind: 'tool-result', name, call: null },
+    } })
+  })
+
+  it('keeps an unidentified result generic until its historical send_message call loads', () => {
+    const coords = { turn: 2, step: 1 }
+    const args = '{"agent_id":"reviewer","message":"hello"}'
+    const history = assembler([
+      at(16, 'tool/result', {
+        ...coords, message: toolResult('history-send', 'message delivered to agent reviewer'),
+      }, { surfaceOp: 'append' }),
+    ], true)
+    const before = node(snapshot(history), 'tool-call')
+    expect(before?.groupTree).toBeUndefined()
+    expect(before?.data).toMatchObject({ root: { name: '', call: null } })
+
+    history.prepend([
+      at(10, 'turn/start', { turn: 2 }),
+      at(11, 'step/start', coords),
+      at(13, 'tool/call', { ...coords, callId: 'history-send', name: 'send_message', arguments: args }),
+    ], false)
+    history.flush()
+
+    const view = snapshot(history)
+    expect(view.order.filter(key => view.nodes.get(key)?.kind === 'tool-call')).toEqual([before?.key])
+    expect(node(view, 'tool-call')).toMatchObject({ anchorSeq: 13, groupTree: 'turn', data: {
+      root: { kind: 'tool-result', name: 'send_message', call: { name: 'send_message', argsRaw: args } },
     } })
   })
 
@@ -1844,12 +1870,17 @@ describe('built-in conversation node Definitions', () => {
       rootCallId: 'history-root',
       parentCallId: 'history-root',
       subCallId: 'second-child',
-      name: 'write',
-      arguments: { path: 'out.txt' },
+      name: 'send_message',
+      arguments: { agent: 'reviewer', message: 'hello' },
     }))
     history.flush()
-    const withSecondChild = node(snapshot(history), 'tool-call')
-    expect((withSecondChild?.data as ToolChatData).root.subCalls[0]).toBe(firstChild)
+    const withChildView = snapshot(history)
+    const withSecondChild = node(withChildView, 'tool-call')
+    expect(withChildView.order.filter(key => withChildView.nodes.get(key)?.kind === 'tool-call')).toEqual([after?.key])
+    expect(withSecondChild?.groupTree).toBeUndefined()
+    const subCalls = (withSecondChild?.data as ToolChatData).root.subCalls
+    expect(subCalls[0]).toBe(firstChild)
+    expect(subCalls[1]).toMatchObject({ callId: 'second-child', parentCallId: 'history-root', name: 'send_message' })
   })
 
   it('joins mixed historical and current subcall IDs by explicit fields through replay', () => {

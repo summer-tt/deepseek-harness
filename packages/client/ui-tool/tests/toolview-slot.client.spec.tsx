@@ -208,6 +208,43 @@ describe('keyed toolview hole through the real machinery', () => {
     } finally { await b.runtime.dispose() }
   })
 
+  it('keeps the standalone send_message details available before and after a keyed override', async () => {
+    const b = await bench([
+      toolResult(3, 'sent', 'send_message', '{"agent_id":"reviewer","message":"hello from history"}', {
+        content: [{ type: 'text', text: 'message delivered to agent reviewer' }],
+      }),
+      toolResult(4, 'failed', 'send_message', '{"agent":"missing","message":"hello"}', {
+        content: [{ type: 'text', text: 'agent missing' }], isError: true,
+      }),
+    ])
+    try {
+      const view = b.runtime.renderRoot()
+      const sent = view.container.querySelector('[data-chat-call-id="sent"]')!
+      const failed = view.container.querySelector('[data-chat-call-id="failed"]')!
+      expect(view.getAllByText('Send message')).toHaveLength(2)
+      expect(view.getByText('reviewer · Message delivered')).toBeTruthy()
+      expect(view.getByText('agent missing')).toBeTruthy()
+      for (const row of [sent, failed]) {
+        expect(row.closest('[data-chat-group-key], [data-turn-process-member], [hidden]')).toBeNull()
+      }
+      fireEvent.click(sent.querySelector('[data-expandable]')!)
+      expect(view.getByText('hello from history')).toBeTruthy()
+
+      const dispose = b.slots.register(
+        { name: 'tool.call.toolview', key: 'send_message', priority: -10 },
+        ({ callId }) => <div>Override {callId}</div>,
+      )
+      await b.runtime.flush()
+      expect(view.getByText('Override sent')).toBeTruthy()
+      expect(view.queryByText('reviewer · Message delivered')).toBeNull()
+
+      dispose()
+      await b.runtime.flush()
+      expect(view.getByText('reviewer · Message delivered')).toBeTruthy()
+      expect(view.queryByText('Override sent')).toBeNull()
+    } finally { await b.runtime.dispose() }
+  })
+
   it('dispatches registered rows by entryKey and unregistered tools to the GenericToolCard fallback', async () => {
     const b = await bench([
       toolResult(3, 'c1', 'bash'),
@@ -279,7 +316,7 @@ describe('keyed toolview hole through the real machinery', () => {
     await b.runtime.dispose()
   })
 
-  it('does not let external skill or Cordis keyed rows hide an Auto denial', async () => {
+  it('keeps Auto denial visible when a Tool row has a keyed override', async () => {
     const denied = (seq: number, callId: string, name: string) => toolResult(
       seq,
       callId,
@@ -298,6 +335,7 @@ describe('keyed toolview hole through the real machinery', () => {
     const b = await bench([
       denied(3, 'skill-1', 'skill'),
       denied(4, 'cordis-1', 'cordis_define'),
+      denied(5, 'send-1', 'send_message'),
     ])
     b.slots.register(
       { name: 'tool.call.toolview', key: 'skill' },
@@ -308,10 +346,16 @@ describe('keyed toolview hole through the real machinery', () => {
       () => <div data-testid="external-cordis-row" />,
     )
 
+    b.slots.register(
+      { name: 'tool.call.toolview', key: 'send_message', priority: -10 },
+      () => <div data-testid="external-send-row" />,
+    )
+
     const view = b.runtime.renderRoot()
     expect(view.queryByTestId('external-skill-row')).toBeNull()
     expect(view.queryByTestId('external-cordis-row')).toBeNull()
-    expect(view.getAllByText('Rejected by Auto review')).toHaveLength(2)
+    expect(view.queryByTestId('external-send-row')).toBeNull()
+    expect(view.getAllByText('Rejected by Auto review')).toHaveLength(3)
     await b.runtime.dispose()
   })
 
