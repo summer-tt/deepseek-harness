@@ -1,7 +1,7 @@
 import { Context } from '@deepseek-ai/cordis'
 import { Peer } from '@deepseek-ai/dsh-client-connection/src/peer.ts'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import SessionStore, { SessionId, type Session } from '@deepseek-ai/dsh-session'
+import SessionStore, { SessionId, SessionSeq, type Session } from '@deepseek-ai/dsh-session'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { HistoryController } from '../src/history/controller.ts'
 import { WebController } from '../src/web/controller.ts'
@@ -269,7 +269,8 @@ describe('Desktop opening acknowledgement', () => {
 
     const text = [{ type: 'text' as const, text: 'rewritten' }]
     f.session.append('user/message', createUserMessage({ content: text, source: { kind: 'dsh-rewind' } }), {
-      surfaceOp: { op: 'replace', startSeq: 1, endSeq: 3 }, sourceEventSeqs: [1, 3],
+      surfaceOp: { op: 'replace', startSeq: SessionSeq(1), endSeq: SessionSeq(3) },
+      sourceEventSeqs: [SessionSeq(1), SessionSeq(3)],
     })
     const stale = await opening(f, { ...base, desktopHistoryOpening: claim })
     expect(stale.historyVersion).not.toBe(version)
