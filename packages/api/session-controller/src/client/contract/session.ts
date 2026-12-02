@@ -120,6 +120,7 @@ export interface ISession {
    * @param requestId - identity from {@link beginSubmission}; a failed identified prompt retires its echo.
    * @param expectedTurn - optional exact active Turn required for conditional steering.
    * @param expectedRouteEpoch - optional exact verified relay route required for a staged prompt.
+   * @param queueEditDelivery - durable send or receipt-only check for a transferred queue draft.
    * @returns acceptance, or the business error (also mirrored into snapshot.promptError).
    */
   prompt(
@@ -129,6 +130,7 @@ export interface ISession {
     requestId?: SessionRequestId,
     expectedTurn?: SessionPromptRequest['expectedTurn'],
     expectedRouteEpoch?: string,
+    queueEditDelivery?: SessionPromptRequest['queueEditDelivery'],
   ): Promise<RemoteResult<{ accepted: true }>>
   /**
    * Resolve one stored image using this Session's gateway permission scope.

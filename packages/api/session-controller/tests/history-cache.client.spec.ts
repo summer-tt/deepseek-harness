@@ -986,9 +986,9 @@ it('exposes prompt authority only after a negotiated ordinary relay opening and 
 })
 
 it('allows advanced queue actions only on a live capable relay route with an Inbox revision', async ({ mock, start }) => {
-  const inbox = { 'next-turn': [], 'next-step': [], queueRevision: 3 }
-  const route = { ...ROUTE, continuityEpoch: 'same-pairing' }
-  const upgraded = { ...route, queueActionsVersion: 1 }
+  const inbox = { 'next-turn': [], 'next-step': [], queueActionsVersion: 2 as const, queueRevision: 3 }
+  const route = { ...ROUTE, continuityEpoch: 'same-pairing', queueActionsVersion: 1 }
+  const upgraded = { ...route, queueActionsVersion: 2 }
   mock.remote.session.list.mockResolvedValue(ok({ items: [{
     sessionId: PARENT, updatedAt: 1, running: false, blank: false, agentAvailable: true,
     projections: { kind: 'sequenced', asOfSeq: 3, values: { inbox } },
@@ -1006,18 +1006,28 @@ it('allows advanced queue actions only on a live capable relay route with an Inb
   await ref.ready
   const { session } = ref.binding
   const itemId = MessageId('item-id')
-  const action = { kind: 'restoreEdit' as const, expectedQueueRevision: 3 }
+  const action = { kind: 'transferEdit' as const, transferId: '842e9a8a-5e47-4341-99d0-5730ad9734c9', expectedQueueRevision: 3 }
   expect(session.getSnapshot().queueActionsAvailable).toBeUndefined()
   await expect(session.updateQueue(itemId, action)).resolves.toMatchObject({ ok: false, error: { code: 'session/queue-unsupported' } })
   await expect(session.updateQueue(itemId, { kind: 'remove' })).resolves.toMatchObject({ ok: true })
+  const requestId = 'check-queue-draft' as Parameters<typeof session.prompt>[3]
+  const probe = () => session.prompt([], 'steer', undefined, requestId, undefined, undefined, 'check')
+  await expect(probe()).resolves.toMatchObject({ ok: false, error: { code: 'session/queue-unsupported' } })
+  expect(mock.remote.session.prompt).not.toHaveBeenCalled()
 
   await emit(mock, 'api-session/history-route', upgraded)
   await vi.waitFor(() => { expect(session.getSnapshot().queueActionsAvailable).toBe(true) })
-  expect(session.getSnapshot().queueRouteIdentity).toBe(JSON.stringify([OWNER.ownerEpoch, ROUTE.serverId, route.continuityEpoch, PARENT]))
+  expect(session.getSnapshot().queueRouteIdentity).toBe(JSON.stringify([ROUTE.serverId, PARENT]))
   await expect(session.updateQueue(itemId, action)).resolves.toMatchObject({ ok: true, value: { queueRevision: 4 } })
   expect(mock.remote.session.updateQueueAdvanced).toHaveBeenCalledExactlyOnceWith({
     sessionId: PARENT, itemId, action, queueRouteEpoch: route.routeEpoch,
   })
+  mock.remote.session.prompt.mockResolvedValue(ok({ accepted: true }))
+  await expect(probe()).resolves.toMatchObject({ ok: true })
+  expect(mock.remote.session.prompt).toHaveBeenCalledExactlyOnceWith({
+    sessionId: PARENT, requestId, mode: 'queue', content: [{ type: 'text', text: '' }],
+    queueEditDelivery: 'check', expectedRouteEpoch: route.routeEpoch,
+  }, undefined)
 
   await emit(mock, 'api-session/history-route', { ...upgraded, available: false, suspended: true })
   expect(session.getSnapshot().queueActionsAvailable).toBeUndefined()

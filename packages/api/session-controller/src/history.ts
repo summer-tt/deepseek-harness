@@ -179,6 +179,14 @@ export function paginate(
  * @returns the wire event entry.
  */
 export function entryFor(event: SessionEvent): SessionEventEntry {
+  // The transfer RPC is the only public path that returns the saved draft.
+  if (event.type === 'agent/inbox/spliced' && event.data.editReceipt !== undefined) {
+    const { editReceipt: _receipt, ...splice } = event.data
+    return {
+      type: 'event',
+      event: { ...event, data: { ...splice, queueEditTransferred: true } } as unknown as SessionWireEvent,
+    }
+  }
   return {
     type: 'event',
     // Session.append validates and freezes event data as JSON before publication.

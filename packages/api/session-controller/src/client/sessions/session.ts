@@ -311,6 +311,7 @@ export class Session implements SessionFace {
    * @param requestId - identity from {@link beginSubmission}; a failed identified prompt retires its echo.
    * @param expectedTurn - require this exact Turn to remain active for a conditional steer.
    * @param expectedRouteEpoch - fence this remote dispatch to a current, verified relay transport.
+   * @param queueEditDelivery - durable send or receipt-only check for a transferred queue draft.
    * @returns the prompt result (also mirrored into promptError on failure).
    */
   async prompt(
@@ -320,10 +321,24 @@ export class Session implements SessionFace {
     requestId?: SessionRequestId,
     expectedTurn?: SessionPromptRequest['expectedTurn'],
     expectedRouteEpoch?: string,
+    queueEditDelivery?: SessionPromptRequest['queueEditDelivery'],
   ): Promise<RemoteResult<{ accepted: true }>> {
-    if (expectedRouteEpoch !== undefined && this.promptAuthority().promptRouteEpoch !== expectedRouteEpoch) {
-      if (requestId !== undefined) this.retireFailedSubmission(requestId)
+    if (queueEditDelivery !== undefined && (requestId === undefined || !this.canUpdateQueue())) {
+      if (requestId !== undefined && queueEditDelivery === 'send') this.retireFailedSubmission(requestId)
+      return { ok: false, error: new RemoteError('session/queue-unsupported', 'The current Session route cannot deliver this queue draft.', {}) }
+    }
+    const currentRoute = queueEditDelivery === undefined ? this.promptAuthority().promptRouteEpoch : this.queueRouteEpoch()
+    if (expectedRouteEpoch !== undefined && currentRoute !== expectedRouteEpoch) {
+      if (requestId !== undefined && queueEditDelivery !== 'check') this.retireFailedSubmission(requestId)
       return { ok: false, error: new RemoteError('prompt-route-mismatch', 'verified prompt route changed before dispatch', { sessionId: this.sessionId }) }
+    }
+    if (queueEditDelivery !== undefined) expectedRouteEpoch ??= currentRoute
+    if (queueEditDelivery === 'check' && requestId !== undefined) {
+      return this.remote.session.prompt({
+        // A Core that ignores the new flag rejects this content instead of continuing a failed turn.
+        sessionId: this.sessionId, requestId, mode: 'queue', content: [{ type: 'text', text: '' }], queueEditDelivery,
+        ...(expectedRouteEpoch === undefined ? {} : { expectedRouteEpoch }),
+      }, signal)
     }
     this.promptError = null
     this.lastAgentError = null
@@ -342,6 +357,7 @@ export class Session implements SessionFace {
         clientTimeZone,
         ...(expectedTurn === undefined ? {} : { expectedTurn }),
         ...(expectedRouteEpoch === undefined ? {} : { expectedRouteEpoch }),
+        ...(queueEditDelivery === undefined ? {} : { queueEditDelivery }),
       }, signal)
     } else if (expectedTurn !== undefined) {
       result = { ok: false, error: new RemoteError('gateway/bad-request', 'conditional steering requires an ordinary Session', {}) }
@@ -368,7 +384,7 @@ export class Session implements SessionFace {
       result = routed.ok ? { ok: true, value: { accepted: true } } : routed
     }
     if (!result.ok) {
-      if (submission?.accepted === true) return { ok: true, value: { accepted: true } }
+      if (submission?.accepted === true && queueEditDelivery === undefined) return { ok: true, value: { accepted: true } }
       // Rejection must leave a first prompt blank and eligible for workspace reuse.
       if (firstPrompt) this.firstPromptPendingTurn = false
       if (requestId !== undefined) this.retireFailedSubmission(requestId)
@@ -424,7 +440,7 @@ export class Session implements SessionFace {
   canUpdateQueue(): boolean {
     const inbox = this.projections.values().inbox
     if (this.removed || this.address !== undefined || this.openState !== 'open'
-      || this.historyAvailability !== 'confirmed' || inbox?.queueRevision === undefined) return false
+      || this.historyAvailability !== 'confirmed' || inbox?.queueActionsVersion !== 2 || inbox.queueRevision === undefined) return false
     return historyServer(this.sessionAddress()) === undefined || this.queueRouteEpoch() !== undefined
   }
 
@@ -446,7 +462,7 @@ export class Session implements SessionFace {
   private queueRouteEpoch(): string | undefined {
     const opening = this.openingAuthorization
     const route = opening?.route
-    if (route?.queueActionsVersion !== 1 || route.available !== true) return undefined
+    if (route?.queueActionsVersion !== 2 || !route.available) return undefined
     if (this.options.history?.authorization(this.sessionAddress()) !== opening) return undefined
     return route.routeEpoch
   }
@@ -1530,9 +1546,11 @@ export class Session implements SessionFace {
     if (this.removed || this.address !== undefined || grant === undefined || this.historyAvailability === 'unavailable'
       || this.options.history?.presentation(this.sessionAddress()) !== grant) return available
     const route = grant.route
-    if (route === undefined) return { ...available, queueRouteIdentity: JSON.stringify([grant.ownerEpoch, this.sessionId]) }
-    if (!route.continuityEpoch) return available
-    return { ...available, queueRouteIdentity: JSON.stringify([grant.ownerEpoch, route.serverId, route.continuityEpoch, this.sessionId]) }
+    if (route !== undefined && !route.continuityEpoch) return available
+    // The transport authority changes on reconnect and restart. A persisted
+    // draft locates its original Session here and revalidates its receipt via
+    // the current authorized route before sending.
+    return { ...available, queueRouteIdentity: JSON.stringify([route?.serverId ?? null, this.sessionId]) }
   }
 
   private promptAuthority(): Pick<SessionSnapshot,

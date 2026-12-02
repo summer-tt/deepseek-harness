@@ -184,8 +184,8 @@ export class SessionController extends TypertRemoteService {
     return this.historyController.registerDesktopHistory(peer, revoked)
   }
 
-  /** This Host supports the first atomic queue mutation protocol. */
-  readonly supportsQueueActions: true = true
+  /** This Host supports queue transfer and compatible atomic moves. */
+  readonly queueActionsVersion = 2 as const
 
   private historyController!: HistoryController
   private stateController!: StateController
@@ -505,6 +505,18 @@ export class SessionController extends TypertRemoteService {
     if (request.expectedRouteEpoch !== undefined) {
       throw new RemoteError('gateway/bad-request', 'expectedRouteEpoch is valid only on a verified relay route', {})
     }
+    const delivery = request.queueEditDelivery
+    const principal = principalOf(this.ctx.invocation)
+    if (delivery !== undefined && principal !== undefined) {
+      throw new RemoteError('remote-access/denied', 'Queue draft delivery requires an owner route.', {
+        action: 'session/prompt', reason: 'owner-only',
+      })
+    }
+    if ((delivery === 'check' && (request.content.length !== 1 || request.content[0]?.type !== 'text'
+      || request.content[0].text !== '' || request.mode !== 'queue' || request.expectedTurn !== undefined))
+      || (delivery === 'send' && (request.content.length === 0 || (request.mode === 'steer' && request.expectedTurn === undefined)))) {
+      throw new RemoteError('gateway/bad-request', 'Invalid queue draft delivery request.', {})
+    }
     if (request.expectedTurn !== undefined) {
       if (request.mode !== 'steer' || request.content.length === 0) {
         throw new RemoteError('gateway/bad-request', 'expectedTurn requires a nonempty steer prompt', {})
@@ -515,7 +527,7 @@ export class SessionController extends TypertRemoteService {
         throw new RemoteError('gateway/bad-request', 'expectedTurn.startSeq must be a non-negative safe integer', {})
       }
     }
-    if (request.content.length > 0 && !hasPromptContent(request.content)) {
+    if (delivery !== 'check' && request.content.length > 0 && !hasPromptContent(request.content)) {
       throw new RemoteError('gateway/bad-request', 'prompt content must include non-whitespace text or an attachment', {})
     }
     const clientTimeZone = request.clientTimeZone === undefined
@@ -529,7 +541,6 @@ export class SessionController extends TypertRemoteService {
       )
     }
     // The caller is recorded only when it is not the owner, so owner messages keep their exact source.
-    const principal = principalOf(this.ctx.invocation)
     const source: MessageSource = {
       kind: request.content.length === 0 ? 'retry' : 'user',
       rpcId: request.requestId,
@@ -560,9 +571,9 @@ export class SessionController extends TypertRemoteService {
   }
 
   /**
-   * Atomically move or edit an ordinary next-turn prompt.
+   * Atomically move a next-turn prompt or transfer it to an editor.
    * @param request - scope, item, and queue action; a relay route must already be verified and stripped.
-   * @returns the current revision and, when beginning an edit, the original ordered content.
+   * @returns the current revision and, for a transfer, the original ordered content.
    */
   @Remote('updateQueueAdvanced')
   updateQueueAdvanced(request: SessionUpdateQueueAdvancedRequest): Promise<SessionUpdateQueueValue> {

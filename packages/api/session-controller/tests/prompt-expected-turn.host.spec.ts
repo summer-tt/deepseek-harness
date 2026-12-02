@@ -74,7 +74,7 @@ async function setup() {
     if (startSeq === null) throw new Error('no open turn')
     return { startSeq }
   }
-  return { agent, adapter, prompt, request, holdTurn, holdPrompt, currentTurn }
+  return { ctx, agent, adapter, prompt, request, holdTurn, holdPrompt, currentTurn }
 }
 
 function insertions(session: Session) {
@@ -87,6 +87,21 @@ it('rejects an unstripped relay route epoch on the Host before admission', async
   const { agent, prompt, request } = await setup()
   await expect(prompt(request('relay-only', { expectedRouteEpoch: 'route-epoch' }))).rejects.toMatchObject({ code: 'gateway/bad-request' })
   expect(insertions(agent.session)).toEqual([])
+})
+
+it('confirms queue draft delivery only after flush and probes its receipt without sending again', async () => {
+  const { ctx, agent, prompt, request } = await setup()
+  const send = request('queue-draft', { queueEditDelivery: 'send' })
+  const check = request('queue-draft', { queueEditDelivery: 'check', content: [{ type: 'text', text: '' }] })
+  const flush = vi.spyOn(ctx.sessions, 'flush').mockResolvedValueOnce(false).mockResolvedValue(true)
+  await expect(prompt(check)).rejects.toMatchObject({ code: 'session/prompt-receipt-not-found' })
+  await expect(prompt(send)).rejects.toMatchObject({ code: 'session/prompt-persistence-uncertain' })
+  await expect(prompt(check)).resolves.toEqual({ accepted: true })
+  await expect(prompt(send)).resolves.toEqual({ accepted: true })
+  await expect(prompt({ ...send, mode: 'steer' })).rejects.toMatchObject({ code: 'gateway/bad-request' })
+  await agent.whenIdle()
+  expect(flush).toHaveBeenCalledTimes(3)
+  expect(insertions(agent.session)).toEqual([['next-turn', { kind: 'user', rpcId: 'queue-draft' }]])
 })
 
 it('inserts steering into the exact open turn and acknowledges its retry after the turn closes', async () => {
