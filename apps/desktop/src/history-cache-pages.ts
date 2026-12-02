@@ -58,16 +58,25 @@ export class DesktopHistoryPages {
   /**
    * @param id Local Session.
    * @param version Exact history generation.
-   * @param startSeq Inclusive offset in a logical page.
-   * @param endSeq Exclusive offset in that page.
-   * @returns Whether the entire range is already retained.
+   * @param startSeq Inclusive offset of a retained range candidate.
+   * @param endSeq Exclusive offset of that candidate.
+   * @returns The ascending subranges of `[startSeq, endSeq)` this version does not retain yet.
    */
-  hasRange(id: SessionId, version: string, startSeq: number, endSeq: number): boolean {
+  missingRanges(
+    id: SessionId, version: string, startSeq: number, endSeq: number,
+  ): { readonly startSeq: number; readonly endSeq: number }[] {
     const journal = this.journals.get(id)
-    const page = journal?.pages.get(Math.floor(startSeq / DESKTOP_HISTORY_PAGE_SIZE))
-    if (journal?.version !== version || page === undefined || page.entries.size < endSeq - startSeq) return false
-    for (let seq = startSeq; seq < endSeq; seq++) if (!page.entries.has(seq)) return false
-    return true
+    const retained = journal !== undefined && journal.version === version
+    const ranges: { startSeq: number; endSeq: number }[] = []
+    let start = startSeq
+    for (let seq = startSeq; seq < endSeq; seq++) {
+      const page = retained ? journal.pages.get(Math.floor(seq / DESKTOP_HISTORY_PAGE_SIZE)) : undefined
+      if (page?.entries.has(seq) !== true) continue
+      if (start < seq) ranges.push({ startSeq: start, endSeq: seq })
+      start = seq + 1
+    }
+    if (start < endSeq) ranges.push({ startSeq: start, endSeq })
+    return ranges
   }
 
   /**

@@ -460,6 +460,66 @@ it('reuses bounded, aligned pages across windows with current private Host recor
   expect(calls).toContainEqual({ startSeq: 1536, endSeq: 1792 })
 })
 
+it('re-reads only the offsets a partially retained range still lacks', async () => {
+  const f = setup()
+  const first = await f.openProduct(false, OWNER)
+  const target = address('partially-retained')
+  const canonical = historyFor(target, 'canonical', 1200)
+  const calls: Array<{ startSeq: number; endSeq: number } | undefined> = []
+  f.pool.setHistoryVersionReader(async (_id, range) => {
+    calls.push(range)
+    return {
+      version: 'v1', cursor: 1199,
+      ...(range === undefined ? {} : { window: {
+        ...canonical, entries: canonical.entries.slice(range.startSeq, range.endSeq), hasMore: range.startSeq > 0,
+      } }),
+    }
+  })
+  const opened = await checkout(first.history, target)
+  await first.history.request('retain', opened.ticket, { historyVersion: 'v1', startSeq: 768, endSeq: 900 })
+  expect(calls).toEqual([{ startSeq: 768, endSeq: 900 }])
+  // Offsets already held for this version never cross the private channel again.
+  await first.history.request('retain', opened.ticket, { historyVersion: 'v1', startSeq: 800, endSeq: 1024 })
+  expect(calls).toEqual([{ startSeq: 768, endSeq: 900 }, { startSeq: 900, endSeq: 1024 }])
+  await first.history.request('retain', opened.ticket, { historyVersion: 'v1', startSeq: 768, endSeq: 1024 })
+  expect(calls).toHaveLength(2)
+})
+
+it('skips a gap another window filled while its first proof was pending', async () => {
+  const f = setup()
+  const first = await f.openProduct(false, OWNER)
+  const second = await f.openProduct(true, OWNER)
+  const target = address('interleaved-retention')
+  const canonical = historyFor(target, 'canonical', 1200)
+  const gate = Promise.withResolvers<undefined>()
+  const called = Promise.withResolvers<undefined>()
+  const calls: Array<{ startSeq: number; endSeq: number } | undefined> = []
+  let deferred = false
+  f.pool.setHistoryVersionReader(async (_id, range) => {
+    calls.push(range)
+    if (deferred && range?.startSeq === 512) { called.resolve(undefined); await gate.promise }
+    return {
+      version: 'v1', cursor: 1199,
+      ...(range === undefined ? {} : { window: {
+        ...canonical, entries: canonical.entries.slice(range.startSeq, range.endSeq), hasMore: range.startSeq > 0,
+      } }),
+    }
+  })
+  const a = await checkout(first.history, target)
+  const b = await checkout(second.history, target)
+  // A hole inside one logical page leaves two gaps in a single retention request.
+  await second.history.request('retain', b.ticket, { historyVersion: 'v1', startSeq: 640, endSeq: 700 })
+  deferred = true
+  const pending = first.history.request('retain', a.ticket, { historyVersion: 'v1', startSeq: 512, endSeq: 768 })
+  await called.promise
+  // The second window closes the trailing gap before the first window's leading proof settles.
+  await second.history.request('retain', b.ticket, { historyVersion: 'v1', startSeq: 700, endSeq: 768 })
+  calls.length = 0
+  gate.resolve(undefined)
+  await pending
+  expect(calls).toEqual([])
+})
+
 it('drops pending private proofs and retained pages on version invalidation', async () => {
   const f = setup()
   const first = await f.openProduct(false, OWNER)

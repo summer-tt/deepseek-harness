@@ -217,14 +217,24 @@ export class DesktopHistoryPool {
     const active = this.tickets.get(ticket)
     if (active?.client !== client || active.paged !== true || active.address.kind !== 'session') return
     const { historyVersion, startSeq, endSeq } = request
-    if (this.pages.hasRange(active.address.sessionId, historyVersion, startSeq, endSeq)) return
-    await this.checked(client, ticket, historyVersion, endSeq - 1, (id, current) => {
-      const window = current.window
-      if (window === undefined || window.header.id !== id || window.header.origin === 'subagent'
-        || window.entries.length !== endSeq - startSeq
-        || window.entries.some(({ event }, index) => event.seq !== startSeq + index || event.type === 'assistant/live-chunk')) return
-      if (this.pages.retain(historyVersion, window, this.sessionLimit, this.totalLimit - this.weight)) this.changed()
-    }, { startSeq, endSeq })
+    const id = active.address.sessionId
+    // Only the offsets this window obtained but the pool does not hold yet cross the private channel.
+    // Each gap is recomputed after the previous proof, so an interleaved retention or version removal
+    // cannot be re-read or resurrected.
+    let from = startSeq
+    while (from < endSeq) {
+      const gap = this.pages.missingRanges(id, historyVersion, from, endSeq)[0]
+      if (gap === undefined) return
+      await this.checked(client, ticket, historyVersion, gap.endSeq - 1, (_id, current) => {
+        const window = current.window
+        if (window === undefined || window.header.id !== id || window.header.origin === 'subagent'
+          || window.entries.length !== gap.endSeq - gap.startSeq
+          || window.entries.some(({ event }, index) => event.seq !== gap.startSeq + index
+            || event.type === 'assistant/live-chunk')) return
+        if (this.pages.retain(historyVersion, window, this.sessionLimit, this.totalLimit - this.weight)) this.changed()
+      }, gap)
+      from = gap.endSeq
+    }
   }
 
   /**

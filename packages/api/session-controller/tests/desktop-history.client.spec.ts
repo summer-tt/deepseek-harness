@@ -1,12 +1,15 @@
 /** Desktop cache checkout through the normal Session reference and verified follow. */
 import { createClientTest, webApp } from '@deepseek-ai/dsh-client-test-runtime/src/assembly/index.ts'
-import { SessionId, SessionSeq } from '@deepseek-ai/dsh-session/types'
+import type { TestClient } from '@deepseek-ai/dsh-client-test-runtime/src/assembly/test-client.ts'
+import { SessionId, SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session/types'
+import type { SessionEvent } from '@deepseek-ai/dsh-session/types'
 import { ok, type RemoteMock } from '@deepseek-ai/dsh-remote-mock'
 import { afterEach, expect, vi } from 'vitest'
 import type {
   DesktopHistoryCommands, DesktopHistoryNotice, DesktopHistoryScope, DesktopHistoryWindow,
 } from '../src/desktop-history-cache.ts'
-import type { SessionAddress, SessionFollowRequest } from '../src/types.ts'
+import type { SessionAddress, SessionFollowRequest, SessionPageRequest } from '../src/types.ts'
+import { paginate, pageRecords } from '../src/history.ts'
 import { DesktopHistoryPool } from '../../../../apps/desktop/src/history-cache.ts'
 import { ev, historyValue } from './event-script.client.ts'
 import { FOLLOW, followSnapshot } from './remote/session.client.ts'
@@ -172,3 +175,186 @@ for (const { cause, beforeBaseline } of [
     await vi.waitFor(() => { expect(pool.usage(healthy).entries).toHaveLength(1) })
   })
 }
+
+/** Forty three-record Turns give several older pages at the Client's own page profile. */
+function olderScript(turns: number): SessionEvent[] {
+  const events: SessionEvent[] = []
+  let seq = 0
+  for (let turn = 1; turn <= turns; turn += 1) {
+    events.push(ev.turnStart(SessionSeq(seq++), turn))
+    for (let step = 0; step < 3; step += 1) {
+      events.push(ev.user(SessionSeq(seq++), `u${String(turn)}-${String(step)}`))
+      events.push(ev.assistant(SessionSeq(seq++), turn, `a${String(turn)}-${String(step)}`, step))
+    }
+    events.push(ev.turnEnd(SessionSeq(seq++), turn))
+  }
+  return events
+}
+
+/**
+ * Serve the real Main-process pool through the product preload bridge and count what crosses
+ * the private Host channel: canonical range reads, plus Host `session/page` calls by the caller.
+ */
+function pooledDesktop(events: readonly SessionEvent[]) {
+  const reads: { readonly startSeq: number; readonly endSeq: number }[] = []
+  const clients = new Map<string, object>()
+  const notices = new Map<string, (notice: DesktopHistoryNotice) => void>()
+  const pool = new DesktopHistoryPool((notice) => {
+    for (const receive of notices.values()) queueMicrotask(() => { receive(notice) })
+  })
+  pool.reset(OWNER.ownerEpoch)
+  pool.setHistoryVersionReader(async (id, range) => {
+    expect(id).toBe(ID)
+    const cursor = events.at(-1)?.seq ?? -1
+    if (range === undefined) return { version: 'v1', cursor }
+    reads.push(range)
+    return { version: 'v1', cursor, window: {
+      header: followSnapshot(opening, { address: { kind: 'session', sessionId: ID } }).header,
+      entries: pageRecords(events).slice(range.startSeq, range.endSeq), hasMore: range.startSeq > 0,
+    } }
+  })
+  const bridge = (name: 'first' | 'second') => {
+    const client = {}
+    clients.set(name, client)
+    expect(pool.authorize(client, OWNER.ownerEpoch)).toBe(true)
+    return {
+      request: async (command: keyof DesktopHistoryCommands, ...args: unknown[]): Promise<unknown> => {
+        if (command === 'open') return pool.open(client, args[0] as SessionAddress, args[1] as DesktopHistoryScope | undefined)
+        if (command === 'retain') {
+          await pool.retain(client, Number(args[0]), args[1] as never)
+          return undefined
+        }
+        if (command === 'page') return pool.page(client, Number(args[0]), args[1] as never)
+        if (command === 'release') {
+          pool.release(client, Number(args[0]), args[1] as DesktopHistoryWindow | undefined, args[2] === true)
+          return undefined
+        }
+        if (command === 'usage') return pool.usage(client)
+        if (command === 'owner') return true
+        return undefined
+      },
+      subscribe(callback: (notice: DesktopHistoryNotice) => void) {
+        notices.set(name, callback)
+        return () => { notices.delete(name) }
+      },
+    }
+  }
+  const windows = { first: bridge('first'), second: bridge('second') }
+  const selected = { current: windows.first }
+  const served = { corrupt: false }
+  vi.stubGlobal('dshDesktop', { protocolVersion: 1, historyCache: {
+    request: async (command: keyof DesktopHistoryCommands, ...args: unknown[]) => {
+      const value = await selected.current.request(command, ...args)
+      if (command !== 'page' || !served.corrupt || value === undefined) return value
+      // A cache page whose offsets no longer cover the declared range must be a miss, never rows.
+      const page = value as DesktopHistoryWindow
+      const [head, ...rest] = page.entries
+      if (head === undefined) return page
+      return { ...page, entries: [{ ...head, event: { ...head.event, seq: head.event.seq + 1000 } }, ...rest] }
+    },
+    subscribe: (callback: (notice: DesktopHistoryNotice) => void) => selected.current.subscribe(callback),
+  } })
+  return { pool, reads, served, use: (name: 'first' | 'second'): void => { selected.current = windows[name] } }
+}
+
+/**
+ * Script the Host side of one Desktop Session: a bounded tail opening and message-aligned
+ * `session/page` answers produced by the real Host paginator.
+ */
+function hostSession(mock: RemoteMock, events: readonly SessionEvent[]) {
+  const counter = { pages: 0 }
+  mock.remote.session.list.mockResolvedValue(ok({ items: [{
+    sessionId: ID, agentAvailable: true, blank: false, running: false, updatedAt: 1,
+  }] }))
+  mock.remote.session.page.mockImplementation(async (request: SessionPageRequest) => {
+    counter.pages += 1
+    const cursor = events.at(-1)?.seq ?? -1
+    const page = paginate(events,
+      request.beforeSeq === undefined ? undefined : SessionLogOffset(request.beforeSeq),
+      request.maxMessages ?? 200, SessionSeq(request.throughSeq ?? cursor), request.turnWindow)
+    return ok({ cursor: (request.throughSeq ?? cursor) as never, records: pageRecords(page.events),
+      hasMore: page.hasMore, historyVersion: 'v1' })
+  })
+  mock.stream(FOLLOW, ([value], stream) => {
+    const request = value as SessionFollowRequest
+    requests.push(request)
+    const start = request.historyWindowStart ?? Math.max(0, events.length - 16)
+    stream.push({ ...followSnapshot({ cursor: events.length - 1,
+      records: pageRecords(events).slice(start), hasMore: start > 0 } as never, request), historyVersion: 'v1' })
+  })
+  return counter
+}
+
+/**
+ * Open one window, pull one older page, and report its rows against what the action cost:
+ * Host `session/page` calls and private canonical range reads.
+ */
+function pullOlderPage(
+  ctx: TestClient['ctx'],
+  desktop: ReturnType<typeof pooledDesktop>,
+  host: { pages: number },
+  name: 'first' | 'second',
+) {
+  return async () => {
+    desktop.use(name)
+    desktop.reads.length = 0
+    const pagesBefore = host.pages
+    using reference = ctx.sessions.retain(ID, { source: 'gateway' })
+    await reference.ready
+    const before = reference.binding.eventSource.getSnapshot().entries.map(({ event }) => event.seq)
+    await reference.binding.session.loadOlder()
+    await vi.waitFor(() => { expect(reference.binding.session.getSnapshot().historyLoadStatus).toBe('idle') })
+    await vi.waitFor(() => { expect(reference.binding.eventSource.getSnapshot().entries.length).toBeGreaterThan(before.length) })
+    const rows = reference.binding.eventSource.getSnapshot().entries.map(({ event }) => event.seq)
+    const result = { rows, hostPages: host.pages - pagesBefore, canonicalReads: structuredClone(desktop.reads) }
+    reference.release()
+    await new Promise(resolve => setTimeout(resolve, 50))
+    return result
+  }
+}
+
+it('serves a confirmed older page from the pool in another window with no Host page or canonical range', async ({ mock, start }) => {
+  const events = olderScript(40)
+  const desktop = pooledDesktop(events)
+  const host = hostSession(mock, events)
+  const { ctx } = await start()
+  await ctx.sessions.refresh()
+  await authorize(mock)
+  const olderPage = (name: 'first' | 'second') => pullOlderPage(ctx, desktop, host, name)
+
+  const cold = await olderPage('first')()
+  expect(cold.hostPages).toBe(1)
+  expect(cold.canonicalReads.length).toBeGreaterThan(0)
+
+  const warm = await olderPage('second')()
+  expect(warm.hostPages).toBe(0)
+  expect(warm.canonicalReads).toEqual([])
+  expect(warm.rows).toEqual(cold.rows)
+
+  const replay = await olderPage('first')()
+  expect(replay.hostPages).toBe(0)
+  expect(replay.canonicalReads).toEqual([])
+  expect(replay.rows).toEqual(cold.rows)
+}, 30_000)
+
+it('falls back to the Host when a cached page no longer covers the requested range', async ({ mock, start }) => {
+  const events = olderScript(40)
+  const desktop = pooledDesktop(events)
+  const host = hostSession(mock, events)
+  const { ctx } = await start()
+  await ctx.sessions.refresh()
+  await authorize(mock)
+  const olderPage = (name: 'first' | 'second') => pullOlderPage(ctx, desktop, host, name)
+
+  // A retained page that no longer covers the declared range must be a miss, not visible rows.
+  const cold = await olderPage('first')()
+  expect(cold.hostPages).toBe(1)
+  desktop.served.corrupt = true
+  const corrupt = await olderPage('second')()
+  expect(corrupt.hostPages).toBe(1)
+  expect(corrupt.rows).toEqual(cold.rows)
+  desktop.served.corrupt = false
+  const repaired = await olderPage('second')()
+  expect(repaired.hostPages).toBe(0)
+  expect(repaired.rows).toEqual(cold.rows)
+}, 30_000)
