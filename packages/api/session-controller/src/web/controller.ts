@@ -4,12 +4,12 @@ import type { Context } from '@deepseek-ai/cordis'
 import { RemoteError, remoteErrorOf, type PeerScope } from '@deepseek-ai/dsh-typert-protocol'
 import type { SessionObservation } from '@deepseek-ai/dsh-session-query'
 import type { HistoryController } from '../history/controller.ts'
-import { addressId, entryFor, fitsHistoryJson, rejectNotFound } from '../history.ts'
+import { MAX_OPENING_RECORDS, addressId, entryFor, fitsHistoryJson, rejectNotFound } from '../history.ts'
 import { EventListener, ListenerBuffer } from '../history/listener.ts'
 import { history, projections, resolveHistoryRequest, validateObservationAddress } from '../history/controller.ts'
+import { claimedDesktopOpening, confirmedDesktopOpening } from '../history/version.ts'
 import type { SessionEventsPage, SessionFollowFrame, SessionFollowRequest } from '../types.ts'
 
-const MAX_EXPANDED_RECORDS = 1_500
 const MAX_EXPANDED_JSON_BYTES = 2 * 1024 * 1024
 
 /** Combines opening data and consumes transformed listener output from one queue. */
@@ -54,11 +54,16 @@ export class WebController {
       })
     validateObservationAddress(request.address, observation)
     const page = expandOpeningHistory(observation, history(observation, spec), start)
+    const attested = desktop?.(observation, page) ?? page
+    // A claim is confirmed only against the version this request itself attested for its own opening.
+    const local = desktop === undefined
+      ? undefined : confirmedDesktopOpening(attested, claimedDesktopOpening(request.desktopHistoryOpening))
     let opening: SessionFollowFrame = {
       type: 'snapshot',
       header: { ...observation.header },
       projections: projections(observation),
-      ...(desktop?.(observation, page) ?? page),
+      ...attested,
+      ...local,
     }
     listener.setCursor(opening.cursor)
     if (assistantListener !== undefined) {
@@ -96,7 +101,7 @@ function expandOpeningHistory(
   const first = page.records[0]?.event.seq
   if (start === undefined || first === undefined || start >= first) return page
   const count = page.cursor - start + 1
-  if (count > MAX_EXPANDED_RECORDS) return page
+  if (count > MAX_OPENING_RECORDS) return page
 
   const older = observation.events.slice(start, first).map(entryFor)
   const records = [...older, ...page.records]

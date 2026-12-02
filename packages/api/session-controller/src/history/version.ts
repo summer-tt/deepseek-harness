@@ -5,12 +5,61 @@ import type { Context } from '@deepseek-ai/cordis'
 import { SessionLogOffset, type Session, type SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionObservation } from '@deepseek-ai/dsh-session-query'
 import type { PeerScope } from '@deepseek-ai/dsh-typert-protocol'
-import { fitsHistoryJson, pageRecords } from '../history.ts'
+import { MAX_OPENING_RECORDS, fitsHistoryJson, pageRecords } from '../history.ts'
 import { isHistoryRewindMarker } from '../history-version-marker.ts'
-import type { DesktopHistoryVersionRange, DesktopHistoryVersionReceipt, SessionEventsPage, SessionPageRequest } from '../types.ts'
+import type { DesktopHistoryOpening, DesktopHistoryVersionRange, DesktopHistoryVersionReceipt, SessionEventsPage, SessionHistoryRecord, SessionPageRequest } from '../types.ts'
 
 const MAX_RANGE_RECORDS = 256
 const MAX_RANGE_BYTES = 256 * 1024
+/** Bound on an accepted history version string received from the wire. */
+const MAX_VERSION_LENGTH = 256
+/**
+ * Read a caller's claimed opening range, ignoring any value that is not a
+ * bounded, finite, half-open range under a plausible version string.
+ * @param value Wire-supplied `desktopHistoryOpening`, if any.
+ * @returns The usable claim, otherwise undefined; an unusable claim is not an error.
+ */
+export function claimedDesktopOpening(value: unknown): DesktopHistoryOpening | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
+  const { historyVersion, startSeq, endSeq } = value as {
+    readonly historyVersion?: unknown
+    readonly startSeq?: unknown
+    readonly endSeq?: unknown
+  }
+  if (typeof historyVersion !== 'string' || historyVersion.length === 0
+    || historyVersion.length > MAX_VERSION_LENGTH) return undefined
+  if (!bounded(startSeq) || !bounded(endSeq) || startSeq >= endSeq) return undefined
+  if (endSeq - startSeq > MAX_OPENING_RECORDS) return undefined
+  return { historyVersion, startSeq, endSeq }
+}
+
+/**
+ * Confirm a caller's claim against the opening this request actually computed.
+ * A confirmation replaces the opening's records with an empty array, because the
+ * caller already holds exactly those bytes; the cursor, further-history flag and
+ * everything computed beyond the records stay untouched.
+ * @param page Opening page already carrying its local history version, if any.
+ * @param claim Caller's claimed range, already read from the request.
+ * @returns The confirmation to merge into the snapshot, or undefined to send the ordinary opening.
+ */
+export function confirmedDesktopOpening(
+  page: SessionEventsPage, claim: DesktopHistoryOpening | undefined,
+): { readonly records: readonly SessionHistoryRecord[]; readonly desktopHistoryOpening: DesktopHistoryOpening } | undefined {
+  const version = page.historyVersion
+  if (claim === undefined || version === undefined || claim.historyVersion !== version) return undefined
+  const first = page.records[0]?.event.seq
+  const last = page.records.at(-1)?.event.seq
+  // A claim covers only a dense run ending exactly at this cut; an empty, gapped,
+  // clipped or retargeted opening keeps its ordinary records.
+  if (first === undefined || last === undefined || last !== page.cursor) return undefined
+  if (!page.records.every((record, index) => record.event.seq === first + index)) return undefined
+  if (claim.startSeq !== first || claim.endSeq !== last + 1) return undefined
+  return { records: [], desktopHistoryOpening: { historyVersion: version, startSeq: first, endSeq: last + 1 } }
+}
+
+function bounded(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+}
 
 interface SessionVersion {
   readonly firstCut: number

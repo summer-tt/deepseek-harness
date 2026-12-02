@@ -25,6 +25,12 @@ import type {
 
 /** Message budget applied when a history request omits `maxMessages`. */
 export const DEFAULT_MAX_MESSAGES = 50
+/**
+ * Largest record count one opening may carry through window extension. A local
+ * Desktop caller's claimed opening wider than this cannot match, so it is
+ * dropped before comparison and the ordinary opening is sent.
+ */
+export const MAX_OPENING_RECORDS = 1_500
 const MESSAGE_TYPES = new Set(['user/message', 'assistant/message'])
 
 /**

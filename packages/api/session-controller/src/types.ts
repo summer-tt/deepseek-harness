@@ -508,6 +508,19 @@ export interface SessionPageRequest {
   }
 }
 
+/**
+ * Half-open event range of one local Desktop opening the caller already holds,
+ * keyed by the history version that authorized those bytes.
+ */
+export interface DesktopHistoryOpening {
+  /** Process-local history version that authorized the held bytes. */
+  readonly historyVersion: string
+  /** Inclusive first seq held by the caller. */
+  readonly startSeq: number
+  /** Exclusive last seq held by the caller; an acknowledged opening ends at the opening cursor plus one. */
+  readonly endSeq: number
+}
+
 /** One live event request for a durable Session address. */
 export interface SessionFollowRequest extends Pick<SessionPageRequest,
   'maxMessages' | 'turnWindow' | 'localHistoryVersion' | 'verifiedHistoryWindow' | 'historyRouteEpoch'> {
@@ -518,6 +531,13 @@ export interface SessionFollowRequest extends Pick<SessionPageRequest,
   readonly activate?: boolean
   /** Include process-local assistant presentation frames for the Web client. */
   readonly assistantStream?: true
+  /**
+   * Local Desktop caller's description of the opening bytes it already holds.
+   * The Host acknowledges it only when this exact request recomputes the same
+   * version and the same half-open range; every other outcome is the ordinary
+   * opening, unchanged byte for byte.
+   */
+  readonly desktopHistoryOpening?: DesktopHistoryOpening
 }
 
 /** One active assistant attempt in a reconnect opening snapshot. */
@@ -588,6 +608,13 @@ export type SessionFollowFrame =
     readonly hasMore: boolean
     /** Process-local Desktop history version for this exact cut, when available. */
     readonly historyVersion?: string
+    /**
+     * Acknowledgement of the caller's `desktopHistoryOpening`. Present only when
+     * this opening reproduced that exact version and range; `records` is then
+     * empty because the caller already holds them. Every other opening omits it
+     * and carries its records as usual.
+     */
+    readonly desktopHistoryOpening?: DesktopHistoryOpening
     readonly projections: SessionProjectionBaseline
     readonly assistantStream?: SessionAssistantStreamBaseline
   }
