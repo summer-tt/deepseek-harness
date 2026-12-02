@@ -99,8 +99,13 @@ it('releases an unconfirmed binding without sending an inactive history window',
   expect(pool.seed()).toBeUndefined()
 })
 
-for (const cause of ['authentication rejection', 'account sign-out on the same Host'] as const) {
-  it(`reopens the same active binding after ${cause}`, async ({ mock, start }) => {
+for (const { cause, beforeBaseline } of [
+  { cause: 'authentication rejection', beforeBaseline: false },
+  { cause: 'account sign-out on the same Host', beforeBaseline: false },
+  { cause: 'authentication rejection', beforeBaseline: true },
+  { cause: 'account sign-out on the same Host', beforeBaseline: true },
+]) {
+  it(`reopens after ${cause} ${beforeBaseline ? 'before' : 'after'} the first baseline`, async ({ mock, start }) => {
     const healthy = {}
     const rejected = {}
     let receive: ((notice: DesktopHistoryNotice) => void) | undefined
@@ -125,20 +130,28 @@ for (const cause of ['authentication rejection', 'account sign-out on the same H
     mock.remote.session.list.mockResolvedValue(ok({ items: [{
       sessionId: ID, agentAvailable: true, blank: false, running: false, updatedAt: 1,
     }] }))
+    const lateBaseline = Promise.withResolvers<undefined>()
+    let finishesLate: Promise<void> | undefined
     mock.stream(FOLLOW, ([value], stream) => {
       const request = value as SessionFollowRequest
       requests.push(request)
       const next = requests.length === 1 ? opening
         : historyValue([ev.turnStart(SessionSeq(0), 1), ev.user(SessionSeq(1), 'after reconnect'), ev.turnEnd(SessionSeq(2), 1)], false)
+      if (beforeBaseline && requests.length === 1) {
+        finishesLate = lateBaseline.promise.then(() => { stream.push(followSnapshot(next, request)) })
+        return finishesLate
+      }
       stream.push(followSnapshot(next, request))
+      return undefined
     })
     const { ctx } = await start()
     await ctx.sessions.refresh()
     await authorize(mock)
     using reference = ctx.sessions.retain(ID, { source: 'gateway' })
-    await reference.ready
+    if (beforeBaseline) await vi.waitFor(() => { expect(requests).toHaveLength(1) })
+    else await reference.ready
     const { session, eventSource } = reference.binding
-    expect(session.getSnapshot().historyAvailability).toBe('confirmed')
+    expect(session.getSnapshot().historyAvailability).toBe(beforeBaseline ? 'unavailable' : 'confirmed')
     if (cause === 'authentication rejection') pool.withdraw(rejected)
     else pool.reset(OWNER.ownerEpoch)
     await mock.streams.opened('$events', 2)
@@ -149,6 +162,9 @@ for (const cause of ['authentication rejection', 'account sign-out on the same H
       expect(session.getSnapshot().historyAvailability).toBe('confirmed')
       expect(eventSource.getSnapshot().entries).toHaveLength(3)
     })
+    lateBaseline.resolve(undefined)
+    await finishesLate
+    expect(eventSource.getSnapshot().entries).toHaveLength(3)
     expect(requests).toHaveLength(2)
     expect(requests[1]).toMatchObject({ verifiedHistoryWindow: true })
     expect(requests[1]?.historyWindowStart).toBeUndefined()

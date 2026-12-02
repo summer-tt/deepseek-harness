@@ -874,6 +874,7 @@ export class Session implements SessionFace {
     const grant = this.options.history?.presentation(address)
     const current = this.options.history?.authorization(address)
     if (this.historyGrant !== undefined && this.historyGrant !== grant) this.discardHistory()
+    if (this.historyGrant === undefined || current === undefined) this.releaseDesktopHistory(false)
     if (grant !== undefined && this.historyAvailability === 'unavailable') {
       const seed = this.options.history?.read(address, grant)
       if (seed !== undefined) this.installHistorySeed(seed, grant)
