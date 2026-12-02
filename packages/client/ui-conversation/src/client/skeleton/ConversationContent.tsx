@@ -1,3 +1,4 @@
+import { ComposerCommandTrigger, type ComposerCommandTriggerProps } from './ComposerCommandTrigger.tsx'
 import { SessionlessDraftEditor } from '../input/editor/SessionlessDraftEditor.tsx'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import clsx from 'clsx'
@@ -193,7 +194,7 @@ export function ConversationContent(props: ConversationContentProps) {
         </div>
       )}
       {zone !== undefined && renderSlot('conversation.input.dock', zone)}
-      {renderSlot('conversation.hero.draftComposer', { draftAvailable: heroDraft, renderDraftEditor }, { children: inputBar })}
+      {renderSlot('conversation.hero.draftComposer', { draftAvailable: heroDraft, renderDraftEditor, renderCommandTrigger }, { children: inputBar })}
     </div>
   )
 
@@ -237,3 +238,5 @@ export function ConversationContent(props: ConversationContentProps) {
 }
 
 const renderDraftEditor = (props: Parameters<typeof SessionlessDraftEditor>[0]) => <SessionlessDraftEditor {...props} />
+
+const renderCommandTrigger = (props: ComposerCommandTriggerProps) => <ComposerCommandTrigger {...props} />

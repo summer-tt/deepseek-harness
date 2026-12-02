@@ -300,7 +300,7 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
      * Wrap the resident Hero composer. A layer can render its draft composer when `draftAvailable` is true
      * and pass through `children` otherwise. Without a layer, the resident composer renders directly.
      */
-    'conversation.hero.draftComposer': { kind: 'hoc'; scope: 'root'; owner: { readonly draftAvailable: boolean; readonly renderDraftEditor?: (props: SessionlessDraftEditorProps) => ReactNode } }
+    'conversation.hero.draftComposer': { kind: 'hoc'; scope: 'root'; owner: { readonly draftAvailable: boolean; readonly renderDraftEditor?: (props: SessionlessDraftEditorProps) => ReactNode; readonly renderCommandTrigger?: (props: import('../skeleton/ComposerCommandTrigger.tsx').ComposerCommandTriggerProps) => ReactNode } }
     /** Layers wrapping the Conversation scroll body; `hero` reports a blank, standalone home. */
     'conversation.hero.frame': { kind: 'hoc'; scope: 'root'; owner: HeroFrameOwnerProps }
     /** Brand mark shown before the blank-session headline. */
