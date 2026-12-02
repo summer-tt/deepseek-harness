@@ -191,3 +191,37 @@ it('rejects a verification for a descriptor the document never adopted', async (
   // No adopt: Main has no descriptor, so no request may be authorized.
   expect(await pool.verify(client, ticket, { historyVersion: VERSION, startSeq: 0, endSeq: 3 })).toBe(false)
 })
+
+it('verifies a descriptor that crossed IPC as a structured clone', async () => {
+  // Every IPC argument is cloned, so verify must compare fields, not object identity.
+  const pool = poolWith(() => ({ version: VERSION, cursor: 2, liveCursor: 2 }))
+  const client = {}
+  pool.authorize(client, OWNER)
+  const ticket = pool.open(client, ADDRESS, undefined)!.ticket
+  await pool.retain(client, ticket, { historyVersion: VERSION, startSeq: 0, endSeq: 3 })
+  pool.adopt(client, ticket, { historyVersion: VERSION, startSeq: 0, endSeq: 3 })
+  const crossing = structuredClone({ historyVersion: VERSION, startSeq: 0, endSeq: 3 })
+  expect(await pool.verify(client, ticket, crossing)).toBe(true)
+  // A clone naming a different range is still refused.
+  expect(await pool.verify(client, ticket, structuredClone({ historyVersion: VERSION, startSeq: 1, endSeq: 3 }))).toBe(false)
+  expect(await pool.verify(client, ticket, structuredClone({ historyVersion: 'version-two', startSeq: 0, endSeq: 3 }))).toBe(false)
+})
+
+it('drops a descriptor together with the last page it described', async () => {
+  // A descriptor must not outlive the bytes it stands for. The page LRU removes a Session's
+  // entry when its last page leaves, so no later open can claim a body Main no longer holds.
+  const pool = poolWith(() => ({ version: VERSION, cursor: 2, liveCursor: 2 }))
+  const client = {}
+  pool.authorize(client, OWNER)
+  const ticket = pool.open(client, ADDRESS, undefined)!.ticket
+  await pool.retain(client, ticket, { historyVersion: VERSION, startSeq: 0, endSeq: 3 })
+  pool.adopt(client, ticket, { historyVersion: VERSION, startSeq: 0, endSeq: 3 })
+  expect(await pool.candidate(client, ticket)).toBeDefined()
+  expect(pool.usage(client).entries).toHaveLength(1)
+  // The Host reports a new generation: pages and descriptor are discarded together.
+  pool.invalidateHistoryVersion(ADDRESS.kind === 'session' ? ADDRESS.sessionId : SessionId('x'))
+  expect(pool.usage(client).entries).toHaveLength(0)
+  await pool.retain(client, ticket, { historyVersion: VERSION, startSeq: 0, endSeq: 3 })
+  expect(await pool.candidate(client, ticket)).toBeUndefined()
+  expect(await pool.verify(client, ticket, structuredClone({ historyVersion: VERSION, startSeq: 0, endSeq: 3 }))).toBe(false)
+})

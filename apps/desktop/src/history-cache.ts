@@ -276,7 +276,13 @@ export class DesktopHistoryPool {
    */
   async verify(client: object, ticket: number, opening: DesktopHistoryOpening): Promise<boolean> {
     const active = this.admittedTicket(client, ticket)
-    return active !== undefined && await this.recheck(client, ticket, active, opening) !== undefined
+    if (active === undefined) return false
+    const stored = this.pages.acceptedOpening(active.address.sessionId)
+    // The descriptor arrives as a structured clone over IPC, so it is never the stored object.
+    // Match its fields, then re-check the stored reference so the asynchronous identity test in
+    // recheck still detects a descriptor replaced while this call was in flight.
+    if (stored === undefined || !sameDescriptor(stored, opening)) return false
+    return await this.recheck(client, ticket, active, stored) !== undefined
   }
 
   /**
@@ -466,6 +472,16 @@ function cutOf(window: DesktopHistoryWindow, ticket: number): Cut {
 function olderCut(next: Cut, previous: Cut): boolean {
   return next.end < previous.end || (next.end === previous.end && (next.length < previous.length
     || (next.length === previous.length && next.ticket < previous.ticket)))
+}
+
+/**
+ * @param stored Descriptor Main holds for this Session.
+ * @param incoming Descriptor received over IPC, which is always a structured clone.
+ * @returns Whether both name the same version and half-open range.
+ */
+function sameDescriptor(stored: DesktopHistoryOpening, incoming: DesktopHistoryOpening): boolean {
+  return stored.historyVersion === incoming.historyVersion
+    && stored.startSeq === incoming.startSeq && stored.endSeq === incoming.endSeq
 }
 
 /**

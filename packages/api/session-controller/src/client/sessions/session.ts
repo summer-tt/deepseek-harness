@@ -1131,6 +1131,13 @@ export class Session implements SessionFace {
   private acceptEventChange(change: SessionJournalChange): void {
     switch (change.type) {
       case 'replace':
+        // The stream validated its own awaits, but this callback runs later and is the last
+        // synchronous point before the records become visible. A staged window whose binding
+        // or permission changed is dropped, and the opening is re-followed without the hint.
+        if (change.page.staged === true && !this.stagedStillAllowed()) {
+          this.rejectStagedOpening()
+          return
+        }
         this.installWindow(
           change.entries,
           change.hasMore,
@@ -1152,6 +1159,27 @@ export class Session implements SessionFace {
       case 'assistant-stream':
         this.publishAssistantEntry(this.assistantStream.acceptFrame(change.frame))
     }
+  }
+
+  /**
+   * Drop a staged window that lost its permission at publication time and re-open without it.
+   * The records were never installed, so the opening is not marked ready; the replacement
+   * follow carries no hint, which bounds this to one fallback.
+   */
+  private rejectStagedOpening(): void {
+    this.events?.retireWarmOpening()
+  }
+
+  /**
+   * Re-read, synchronously, everything a staged window depends on.
+   * The stream validated its own awaits, but this callback runs later and is the last point
+   * before the held records become visible.
+   * @returns Whether this Session still holds the binding and permission the body came from.
+   */
+  private stagedStillAllowed(): boolean {
+    const binding = this.desktopHistoryBinding
+    const desktop = this.options.history?.desktop
+    return binding !== undefined && desktop !== undefined && desktop.available(binding)
   }
 
   /** Replace the complete contiguous window and apply page-owned projection metadata. */

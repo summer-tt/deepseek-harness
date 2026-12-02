@@ -56,6 +56,8 @@ interface SessionJournalPage extends SessionPage {
    * offer it as a warm hint to a later open of the same generation.
    */
   readonly acceptedOpening?: DesktopHistoryOpening
+  /** These records came from an acknowledged warm body rather than from the Host. */
+  readonly staged?: true
   readonly projections?: SessionProjectionBaseline
   readonly assistantStream?: SessionAssistantStreamBaseline
 }
@@ -254,7 +256,9 @@ export class SessionEventStream extends RemoteJournalStream<
         // bypasses the Host's records, so it reads permission synchronously rather than trusting
         // the asynchronous revocation notice to have arrived.
         const permitted = (): boolean => this.sessionOptions.desktopHistory?.available?.() !== false
-        if (staged !== undefined && !usableAcknowledgement(staged, frame, acknowledged, authorization)) {
+        // An unsolicited claim names bytes nobody offered, so it cannot be honoured either way.
+        const unsolicited = staged === undefined && frame.desktopHistoryOpening !== undefined
+        if (unsolicited || (staged !== undefined && !usableAcknowledgement(staged, frame, acknowledged, authorization))) {
           this.warmOpeningRefused = true
           throw new RemoteStreamCarrierError('session warm opening was not a usable acknowledgement')
         }
@@ -305,6 +309,7 @@ export class SessionEventStream extends RemoteJournalStream<
             ...(version === undefined ? {} : { historyVersion: version }),
             ...(version === undefined || records[0] === undefined
               ? {} : { acceptedOpening: { historyVersion: version, startSeq: records[0].event.seq, endSeq: openingEnd } }),
+            ...(acknowledged ? { staged: true as const } : {}),
             projections: frame.projections,
             assistantStream: frame.assistantStream,
           },
@@ -330,6 +335,16 @@ export class SessionEventStream extends RemoteJournalStream<
       }
       yield { type: 'entry', entry: frame }
     }
+  }
+
+  /**
+   * Withdraw this stream's warm hint and re-follow so the Host's own opening decides.
+   * Retiring the hint before the restart is what bounds it: the replacement follow never
+   * offers a body again, so a repeated refusal cannot loop.
+   */
+  retireWarmOpening(): void {
+    this.warmOpeningRefused = true
+    this.restart()
   }
 
   /**
@@ -433,7 +448,9 @@ function acknowledges(
   const ack: unknown = frame.desktopHistoryOpening
   if (typeof ack !== 'object' || ack === null || Array.isArray(ack)) return false
   const { historyVersion, startSeq, endSeq } = ack as Record<string, unknown>
-  return historyVersion === staged.historyVersion && startSeq === staged.startSeq && endSeq === staged.endSeq
+  // The opening's own version and the claimed one must agree; two versions cannot describe one cut.
+  return historyVersion === staged.historyVersion && historyVersion === frame.historyVersion
+    && startSeq === staged.startSeq && endSeq === staged.endSeq
 }
 
 /**
@@ -453,7 +470,9 @@ function usableAcknowledgement(
   acknowledged: boolean,
   authorization: HistoryAuthorization | undefined,
 ): boolean {
-  if (!acknowledged) return frame.desktopHistoryOpening === undefined && frame.records.length > 0
+  // A Host that made no claim left the held body unused, whether or not it had records to
+  // send: an empty Session legitimately opens with no records at all.
+  if (!acknowledged) return frame.desktopHistoryOpening === undefined
   // Confirmed: the body must be dense, end at the reported cut, and match the opening metadata.
   if (frame.records.length > 0) return false
   const { entries, startSeq, endSeq } = staged

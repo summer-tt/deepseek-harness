@@ -353,3 +353,118 @@ it('withholds a staged body the moment its resource permission is gone, before a
   expect(await client.candidate(binding)).toBeUndefined()
   client.dispose()
 })
+
+it('rejects an unsolicited acknowledgement once instead of looping', async ({ mock, start }) => {
+  // Main has no candidate, so this follow offered nothing; a claim in the answer names
+  // bytes nobody asked for and must not be honoured.
+  main()
+  const requests: SessionFollowRequest[] = []
+  mock.remote.session.list.mockResolvedValue(ok({ items: [{
+    sessionId: ID, agentAvailable: true, blank: false, running: false, updatedAt: 1,
+  }] }))
+  mock.stream(FOLLOW, (args, stream) => {
+    const request = args[0] as SessionFollowRequest
+    requests.push(request)
+    if (requests.length === 1) {
+      const frame = followSnapshot(opening, request)
+      stream.push({
+        ...frame, historyVersion: VERSION, records: [],
+        desktopHistoryOpening: { historyVersion: VERSION, startSeq: 0, endSeq: 3 },
+      })
+      return
+    }
+    stream.push(host(request))
+  })
+  const { ctx } = await start()
+  await ctx.sessions.refresh()
+  await authorize(mock)
+  using reference = ctx.sessions.retain(ID, { source: 'gateway' })
+  await vi.waitFor(() => { expect(reference.binding.session.getSnapshot().historyAvailability).toBe('confirmed') })
+  // The Host's genuine opening won, and the stream retried exactly once.
+  expect(reference.binding.eventSource.getSnapshot().entries.map(entry => entry.event.seq)).toEqual([0, 1, 2])
+  await vi.waitFor(() => { expect(requests).toHaveLength(2) })
+  expect(requests.every(request => request.desktopHistoryOpening === undefined)).toBe(true)
+})
+
+it('rejects an acknowledgement whose nested version differs from the opening version', async ({ mock, start }) => {
+  // Two versions cannot describe one cut, so the claim is unusable even when its range matches.
+  main(() => stagedOpening())
+  const requests: SessionFollowRequest[] = []
+  mock.remote.session.list.mockResolvedValue(ok({ items: [{
+    sessionId: ID, agentAvailable: true, blank: false, running: false, updatedAt: 1,
+  }] }))
+  mock.stream(FOLLOW, (args, stream) => {
+    const request = args[0] as SessionFollowRequest
+    requests.push(request)
+    if (requests.length === 1) {
+      const frame = followSnapshot(opening, request)
+      stream.push({
+        ...frame, historyVersion: VERSION, records: [],
+        desktopHistoryOpening: { historyVersion: 'version-two', startSeq: 0, endSeq: 3 },
+      })
+      return
+    }
+    stream.push(host(request))
+  })
+  const { ctx } = await start()
+  await ctx.sessions.refresh()
+  await authorize(mock)
+  using reference = ctx.sessions.retain(ID, { source: 'gateway' })
+  await vi.waitFor(() => { expect(reference.binding.session.getSnapshot().historyAvailability).toBe('confirmed') })
+  expect(reference.binding.eventSource.getSnapshot().entries.map(entry => entry.event.seq)).toEqual([0, 1, 2])
+  await vi.waitFor(() => { expect(requests).toHaveLength(2) })
+  expect(requests[1]?.desktopHistoryOpening).toBeUndefined()
+})
+
+it('opens an empty Session when the Host sends no records and no claim', async ({ mock, start }) => {
+  // An empty history is a legitimate opening: the absence of records must not read as a fault.
+  main(() => stagedOpening())
+  const requests: SessionFollowRequest[] = []
+  mock.remote.session.list.mockResolvedValue(ok({ items: [{
+    sessionId: ID, agentAvailable: true, blank: false, running: false, updatedAt: 1,
+  }] }))
+  const empty = historyValue([], false)
+  mock.stream(FOLLOW, (args, stream) => {
+    const request = args[0] as SessionFollowRequest
+    requests.push(request)
+    const frame = followSnapshot(empty, request)
+    stream.push({ ...frame, historyVersion: VERSION })
+  })
+  const { ctx } = await start()
+  await ctx.sessions.refresh()
+  await authorize(mock)
+  using reference = ctx.sessions.retain(ID, { source: 'gateway' })
+  await vi.waitFor(() => { expect(reference.binding.session.getSnapshot().historyAvailability).toBe('confirmed') })
+  expect(reference.binding.eventSource.getSnapshot().entries).toEqual([])
+  // No retry: the Host's empty opening was accepted as such.
+  expect(requests).toHaveLength(1)
+})
+
+it('refuses a staged window at publication when its permission is already gone', async () => {
+  // The Session's publish callback runs one tick after the stream's own checks. A revocation
+  // landing in that gap must not let the held records reach the event source.
+  const allowed = { value: true }
+  const access = { getSnapshot: (): boolean => allowed.value, subscribe: () => () => {} }
+  const client = new DesktopHistoryClient(
+    {
+      request: async (command: string) => {
+        if (command === 'candidate') return stagedOpening()
+        if (command === 'verify') return true
+        if (command === 'usage') return { revision: 1, budgetBytes: 0, sessionBudgetBytes: 0, usedBytes: 0, entries: [] }
+        return undefined
+      },
+      subscribe: () => () => {},
+    } as never,
+    () => access,
+    () => {},
+    () => {},
+  )
+  client.authorize(OWNER.ownerEpoch)
+  const address = { kind: 'session' as const, sessionId: ID }
+  const binding = { ticket: 1, address, scope: undefined, paged: true as const }
+  expect(client.available(binding)).toBe(true)
+  // Permission drops with no notice delivered at all.
+  allowed.value = false
+  expect(client.available(binding)).toBe(false)
+  client.dispose()
+})

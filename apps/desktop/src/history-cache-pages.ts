@@ -271,6 +271,11 @@ export class DesktopHistoryPages {
     journal.pages.delete(index)
     journal.bytes -= bytes
     this.bytes -= bytes
-    if (journal.pages.size === 0) this.journals.delete(journal.id)
+    if (journal.pages.size === 0) {
+      this.journals.delete(journal.id)
+      // A descriptor without retained pages describes bytes Main can no longer produce, so it
+      // leaves with the last page instead of outliving its body.
+      this.openings.delete(journal.id)
+    }
   }
 }
