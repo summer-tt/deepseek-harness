@@ -208,9 +208,14 @@ export function projectFilesToText(
   })
 }
 
-/** Base64 length of raw image bytes, including padding. */
-function base64Length(bytes: number): number {
-  return Math.ceil(bytes / 3) * 4
+/**
+ * Measure a request image payload before its JSON wrapper.
+ * @param bytes - raw bytes of the projected image.
+ * @param representation - encoding applied to those bytes.
+ * @returns payload bytes, including any base64 padding.
+ */
+export function imagePayloadBytes(bytes: number, representation: 'raw' | 'base64'): number {
+  return representation === 'base64' ? Math.ceil(bytes / 3) * 4 : bytes
 }
 
 /**
@@ -325,8 +330,7 @@ export function requiredImageOffload(
   for (const message of messages) {
     visitImageBlocks(message.content, (block) => {
       if (block.offloaded === true) return
-      const bytes = versionBytes(block)
-      lengths.push(budget.representation === 'base64' ? base64Length(bytes) : bytes)
+      lengths.push(imagePayloadBytes(versionBytes(block), budget.representation))
     })
   }
   return offloadedImagePrefixCount(lengths, budget)

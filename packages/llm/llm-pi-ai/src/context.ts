@@ -109,7 +109,15 @@ function collectImageRefs(
   }
 }
 
-async function prepareRequestImages(
+/**
+ * Read projected versions for retained image occurrences, once per attachment.
+ * @param messages - request inputs containing those occurrences.
+ * @param attachments - attachment store that owns the request versions.
+ * @param budget - route's per-image projection target.
+ * @param signal - cancellation for attachment reads.
+ * @returns exact projected versions keyed by attachment id.
+ */
+export async function prepareRequestImages(
   messages: readonly RequestMessage[],
   attachments: AttachmentStore,
   budget: PiImageRequestBudget,

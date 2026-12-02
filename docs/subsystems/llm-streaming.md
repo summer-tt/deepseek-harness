@@ -938,6 +938,18 @@ declare abstract class LlmAdapter {
    */
   imageRequestTarget(_provider: string, _model: string, image: ImageAttachmentRef): ImageRequestTarget;
   /**
+   * Check whether one incoming image batch fits this model's known capabilities.
+   * The default checks declared input modalities through {@link resolveModel}.
+   * Override when model resolution requires network I/O or the route has image
+   * budgets. Use local configuration, cached metadata and attachment versions only.
+   * @param provider - registered provider route.
+   * @param model - exact model id.
+   * @param refs - normalized references in occurrence order.
+   * @param signal - cancellation for metadata and attachment reads.
+   * @returns a promise that resolves when the known checks pass.
+   */
+  async assertImageBatch(provider: string, model: string, refs: readonly ImageAttachmentRef[], signal: AbortSignal): Promise<void>;
+  /**
    * List models this adapter can currently advertise for one owned provider.
    * Core routing accepts unlisted model ids; catalog-driven entry points such
    * as the GUI may require membership. Adapters used there must advertise
@@ -1116,6 +1128,21 @@ imageRequestPricing(provider: string, model: string): LlmImageRequestPricing | u
  * @returns dimensions and byte target used by the adapter's request serializer.
  */
 imageRequestTarget(provider: string, model: string, image: ImageAttachmentRef): ImageRequestTarget
+
+/**
+ * Check one incoming message's image batch before enqueueing it. This uses
+ * current local route facts and may read or cache projected attachment versions.
+ * History, later route changes and provider failures remain request-time concerns.
+ * Rejects with `LlmError` code `IMAGE_BATCH_UNSUPPORTED` or
+ * `IMAGE_BATCH_LIMIT_EXCEEDED` for known restrictions. Route, attachment and
+ * cancellation failures propagate to the caller. No message is enqueued.
+ * @param provider - registered provider route.
+ * @param model - exact model id.
+ * @param refs - normalized image references in occurrence order, including repeats.
+ * @param signal - cancellation for the preflight.
+ * @returns a promise that resolves when the known checks pass.
+ */
+async assertImageBatch(provider: string, model: string, refs: readonly ImageAttachmentRef[], signal: AbortSignal): Promise<void>
 
 /**
  * Resolve the exact text one durable file occurrence contributes to every

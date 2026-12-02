@@ -265,6 +265,39 @@ export abstract class LlmAdapter {
   }
 
   /**
+   * Check whether one incoming image batch fits this model's known capabilities.
+   * The default checks declared input modalities through {@link resolveModel}.
+   * Override when model resolution requires network I/O or the route has image
+   * budgets. Use local configuration, cached metadata and attachment versions only.
+   * @param provider - registered provider route.
+   * @param model - exact model id.
+   * @param refs - normalized references in occurrence order.
+   * @param signal - cancellation for metadata and attachment reads.
+   * @returns a promise that resolves when the known checks pass.
+   */
+  async assertImageBatch(provider: string, model: string, refs: readonly ImageAttachmentRef[], signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted()
+    if (refs.length === 0) return
+    const { inputModalities } = await this.resolveModel(provider, model, signal)
+    signal.throwIfAborted()
+    this.assertImageBatchModality(inputModalities)
+  }
+
+  /** Reject a route that explicitly excludes image input. */
+  protected assertImageBatchModality(modalities: readonly ModelModality[] | undefined): void {
+    if (modalities?.includes('image') === false) {
+      throw new LlmError('The target model does not support image input.', 'IMAGE_BATCH_UNSUPPORTED')
+    }
+  }
+
+  /** Reject a count or represented payload size above a route's configured limit. */
+  protected assertImageBatchLimit(actual: number, max: number, unit: 'images' | 'raw bytes' | 'base64 bytes', setting: string): void {
+    if (actual > max) {
+      throw new LlmError(`The image batch has ${actual} ${unit}. The target route allows at most ${max} ${unit} (${setting}).`, 'IMAGE_BATCH_LIMIT_EXCEEDED')
+    }
+  }
+
+  /**
    * List models this adapter can currently advertise for one owned provider.
    * Core routing accepts unlisted model ids; catalog-driven entry points such
    * as the GUI may require membership. Adapters used there must advertise
@@ -706,6 +739,26 @@ export class LlmRuntime extends TypertRemoteService {
    */
   imageRequestTarget(provider: string, model: string, image: ImageAttachmentRef): ImageRequestTarget {
     return this.registration(provider).adapter.imageRequestTarget(provider, model, image)
+  }
+
+  /**
+   * Check one incoming message's image batch before enqueueing it. This uses
+   * current local route facts and may read or cache projected attachment versions.
+   * History, later route changes and provider failures remain request-time concerns.
+   * Rejects with `LlmError` code `IMAGE_BATCH_UNSUPPORTED` or
+   * `IMAGE_BATCH_LIMIT_EXCEEDED` for known restrictions. Route, attachment and
+   * cancellation failures propagate to the caller. No message is enqueued.
+   * @param provider - registered provider route.
+   * @param model - exact model id.
+   * @param refs - normalized image references in occurrence order, including repeats.
+   * @param signal - cancellation for the preflight.
+   * @returns a promise that resolves when the known checks pass.
+   */
+  async assertImageBatch(provider: string, model: string, refs: readonly ImageAttachmentRef[], signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted()
+    if (refs.length === 0) return
+    await this.registration(provider).adapter.assertImageBatch(provider, model, refs, signal)
+    signal.throwIfAborted()
   }
 
   /**

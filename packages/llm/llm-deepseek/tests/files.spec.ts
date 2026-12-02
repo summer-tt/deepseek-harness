@@ -5,7 +5,7 @@ import { AttachmentId, ImageVariantId } from '@deepseek-ai/dsh-attachment'
 import type { ImageAttachmentRef, RequestImageAttachment } from '@deepseek-ai/dsh-attachment'
 import { createAssistantMessage, createToolResultMessage, LlmError, ToolCallId } from '@deepseek-ai/dsh-llm'
 import { DeepSeekFileId } from '../src/file-id.ts'
-import { DeepSeekFileStore } from '../src/file-store.ts'
+import { DeepSeekFileStore, MAX_IMAGE_BYTES } from '../src/file-store.ts'
 import { resolveAdapterOptions } from '../src/config.ts'
 import type { Options as Config } from '../src/config.ts'
 import { DeepSeekAdapter } from '../src/adapter.ts'
@@ -37,14 +37,62 @@ function harness(config: Config = {}) {
   // The codec and remote upload are the expensive boundaries; request projection and recovery stay real.
   const attachments = requestImageStore(readImageRequest)
   const prepare = vi.fn(prepareExtensions)
+  const connect = vi.fn(async () => resolveAdapterOptions(config))
+  const resolveAuth = vi.fn(async () => ({ headers: { 'x-api-key': 'test-key' } }))
   const adapter = new DeepSeekAdapter({
-    options: () => resolveAdapterOptions(Object.assign({ baseURL: 'https://gateway.example/custom' }, config)),
-    resolveAuth: async () => ({ headers: { 'x-api-key': 'test-key' } }), resolveUserId: () => 'test-user' as AnonymousUserId, resolveAttachments: () => attachments,
+    options: () => resolveAdapterOptions({ baseURL: 'https://gateway.example/custom', ...config }),
+    connect, resolveAuth, resolveUserId: () => 'test-user' as AnonymousUserId, resolveAttachments: () => attachments,
     resolveImageAccess: () => ({ readonlyPath: '/workspace/image.png' }), resolveFiles: () => files, prepareExtensions: prepare,
   })
-  return { adapter, ensureUploaded, invalidate, readImageRequest, prepare }
+  return { adapter, ensureUploaded, invalidate, readImageRequest, prepare, connect, resolveAuth }
 }
 afterEach(() => { vi.unstubAllGlobals() })
+
+describe('Messages image batch preflight', () => {
+  it('checks the declared model, count, and exact raw bytes without connecting or uploading', async () => {
+    const h = harness({
+      models: [{ id: model, inputModalities: ['text', 'image'], imagePixelBudget: 10_000, imageMaxBytes: 9 }],
+      maxImagesPerRequest: 2, maxRequestFilesBytes: 6, maxInlineRequestImageBytes: 1,
+      imageOffloadCountQuantum: 1, imageOffloadByteQuantum: 1, inlineImageOffloadByteQuantum: 1,
+    })
+    const source = { ...ref, width: 200, height: 200, bytes: 100 }
+    const signal = new AbortController().signal
+    const check = (target: string, refs: readonly ImageAttachmentRef[]) => h.adapter.assertImageBatch('deepseek-official', target, refs, signal)
+
+    await expect(check('text-model', [source])).rejects.toMatchObject({ code: 'IMAGE_BATCH_UNSUPPORTED' })
+    await expect(check(model, [source, source, source])).rejects.toMatchObject({
+      code: 'IMAGE_BATCH_LIMIT_EXCEEDED',
+      message: expect.stringContaining('3 images. The target route allows at most 2 images (maxImagesPerRequest)') as string,
+    })
+    expect(h.readImageRequest).not.toHaveBeenCalled()
+    await expect(check(model, [source, source])).resolves.toBeUndefined()
+    expect(h.readImageRequest).toHaveBeenCalledExactlyOnceWith(source, { width: 100, height: 100, maxBytes: 9 }, signal)
+    h.readImageRequest.mockResolvedValueOnce({ ...version(ref), bytes: 4, data: Uint8Array.of(1, 2, 3, 4) })
+    await expect(check(model, [source, source])).rejects.toMatchObject({
+      code: 'IMAGE_BATCH_LIMIT_EXCEEDED',
+      message: expect.stringContaining('8 raw bytes. The target route allows at most 6 raw bytes (maxRequestFilesBytes)') as string,
+    })
+    expect(h.connect).not.toHaveBeenCalled()
+    expect(h.resolveAuth).not.toHaveBeenCalled()
+    expect(h.ensureUploaded).not.toHaveBeenCalled()
+  })
+
+  it('checks the inline budget when an exact request version cannot use Files', async () => {
+    const bytes = MAX_IMAGE_BYTES + 1
+    const inlineBytes = Math.ceil(bytes / 3) * 4
+    const h = harness({ maxRequestFilesBytes: bytes + 3, maxInlineRequestImageBytes: inlineBytes + 3, imageOffloadByteQuantum: 1 })
+    h.readImageRequest.mockImplementation(async attachment => attachment === ref
+      ? { ...version(attachment), bytes }
+      : version(attachment))
+    const signal = new AbortController().signal
+    await expect(h.adapter.assertImageBatch('deepseek-official', model, [ref], signal)).resolves.toBeUndefined()
+    await expect(h.adapter.assertImageBatch('deepseek-official', model, [ref, second], signal)).rejects.toMatchObject({
+      code: 'IMAGE_BATCH_LIMIT_EXCEEDED',
+      message: expect.stringContaining(`at most ${inlineBytes + 3} base64 bytes (maxInlineRequestImageBytes)`) as string,
+    })
+    expect(h.ensureUploaded).not.toHaveBeenCalled()
+  })
+})
 
 describe('Messages Files requests', () => {
   it('keeps nested tool-result images in order and sends only Files ids with the beta header', async () => {

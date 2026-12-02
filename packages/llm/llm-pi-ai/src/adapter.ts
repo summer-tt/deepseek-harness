@@ -40,6 +40,7 @@ import type {
 import {
   attributionHeaders,
   contentHasImage,
+  imagePayloadBytes,
   LlmAdapter,
   LlmError,
   ReasoningEffortId,
@@ -59,7 +60,7 @@ import type {
 import type { AttachmentStore, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import { idleWatchdog, timeoutOf } from '@deepseek-ai/dsh-timeout'
 import type { ResolvedPiAiProviderProfile } from './config.ts'
-import { requestImageTarget, toPiContext } from './context.ts'
+import { prepareRequestImages, requestImageTarget, toPiContext } from './context.ts'
 import { conversationUpdates, createModels, getSupportedThinkingLevels } from './models.ts'
 import { toStreamChunks } from './stream.ts'
 import { bindThinkingToPrefix } from './prefix-binding.ts'
@@ -274,6 +275,10 @@ function requestHeaders(
   }
 }
 
+function requestImagePolicy(profile: ResolvedPiAiProviderProfile) {
+  return { maxPixels: profile.requestImagePixelBudget, maxBytes: profile.requestImageMaxBytes }
+}
+
 /**
  * pi-ai-backed multi-provider adapter. Each operation reads the current
  * profiles, so a configuration change reaches the next request without a
@@ -290,7 +295,32 @@ export class PiAiAdapter extends LlmAdapter {
     const snapshot = this.current()
     this.modelOf(snapshot, provider, model)
     const profile = this.profileOf(snapshot, provider)
-    return requestImageTarget(image, { maxPixels: profile.requestImagePixelBudget, maxBytes: profile.requestImageMaxBytes })
+    return requestImageTarget(image, requestImagePolicy(profile))
+  }
+
+  override async assertImageBatch(
+    provider: string, model: string, refs: readonly ImageAttachmentRef[], signal: AbortSignal,
+  ): Promise<void> {
+    signal.throwIfAborted()
+    if (refs.length === 0) return
+    const snapshot = this.current()
+    this.assertImageBatchModality(this.modelOf(snapshot, provider, model).input)
+    const profile = this.profileOf(snapshot, provider)
+    this.assertImageBatchLimit(refs.length, profile.maxRequestImages, 'images', 'maxRequestImages')
+    const attachments = this.config.resolveAttachments?.()
+    if (attachments === undefined) {
+      throw new LlmError('pi-ai image input requires the durable attachment service', 'UNSUPPORTED_CONTENT')
+    }
+    const versions = await prepareRequestImages([
+      { role: 'user', content: refs.map(attachment => ({ type: 'image', attachment })) },
+    ], attachments, requestImagePolicy(profile), signal)
+    let bytes = 0
+    for (const ref of refs) {
+      const version = versions.get(ref.attachmentId)
+      if (version === undefined) throw new Error('Missing prepared image version')
+      bytes += imagePayloadBytes(version.bytes, 'base64')
+    }
+    this.assertImageBatchLimit(bytes, profile.maxRequestImageBytes, 'base64 bytes', 'maxRequestImageBytes')
   }
 
   /**
@@ -462,10 +492,7 @@ export class PiAiAdapter extends LlmAdapter {
           maxRequestImageBytes: profile.maxRequestImageBytes,
           maxRequestImages: profile.maxRequestImages,
           imageOffloadCountQuantum: profile.imageOffloadCountQuantum,
-          requestImagePolicy: {
-            maxPixels: profile.requestImagePixelBudget,
-            maxBytes: profile.requestImageMaxBytes,
-          },
+          requestImagePolicy: requestImagePolicy(profile),
         }, onReplayDegrade, updates.systemPromptUpdate === 'in-history', prefixDigests)
       const manualThinking = model.reasoning && reasoning !== undefined && reasoning !== 'off'
         && (model as Model<'anthropic-messages'>).compat?.forceAdaptiveThinking !== true

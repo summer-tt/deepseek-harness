@@ -1,16 +1,16 @@
 /** Direct Messages transport with one cancellable lifecycle per model request. */
 
-import { attributionHeaders, LlmAdapter, LlmError } from '@deepseek-ai/dsh-llm'
+import { attributionHeaders, imagePayloadBytes, LlmAdapter, LlmError } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, ImageAttachmentAccessResolver, PreparedAdapterCall, StreamChunk } from '@deepseek-ai/dsh-llm'
 import type { DeepSeekLlmApiExtensionRequest, DeepSeekLlmApiJson } from '@deepseek-ai/dsh-deepseek-llm-api-extensions'
 import { idleWatchdog, timeoutOf } from '@deepseek-ai/dsh-timeout'
 import { modelInfo } from './model-info.ts'
 import type { DeepSeekAdapterOptions, DeepSeekConnectionOptions as Connection } from './types.ts'
-import { DeepSeekFileStore } from './file-store.ts'
+import { DeepSeekFileStore, MAX_IMAGE_BYTES } from './file-store.ts'
 import { MESSAGES_FILES_BETA, MESSAGES_TOOL_CHANGES_BETA, messagesApiRoot } from './messages-api.ts'
 import { FileResolutionFailure, RequestFiles } from './request-files.ts'
 import { prepareRequestExtensions } from './request-extensions.ts'
-import { imagePricing, inlineImages, prepareFileIds, prepareImages } from './images.ts'
+import { imagePricing, inlineImages, prepareFileIds, prepareImages, readImageVersions } from './images.ts'
 import { serialize } from './serialize.ts'
 import { parseSse } from './sse.ts'
 import { translate } from './translate.ts'
@@ -47,6 +47,35 @@ export class DeepSeekAdapter<C extends Connection = Connection> extends LlmAdapt
     if (entry === undefined) throw new LlmError(`DeepSeek model "${model}" has no declared image projection`, 'UNKNOWN_MODEL')
     return resolveRequestImageTarget(entry, image)
   }
+  override async assertImageBatch(
+    provider: string, model: string, refs: readonly ImageAttachmentRef[], signal: AbortSignal,
+  ): Promise<void> {
+    signal.throwIfAborted()
+    if (refs.length === 0) return
+    const connection = this.dependencies.options()
+    this.assertImageBatchModality(modelInfo(connection, provider, model).inputModalities)
+    this.assertImageBatchLimit(refs.length, connection.maxImagesPerRequest, 'images', 'maxImagesPerRequest')
+    const entry = connection.models.find(entry => entry.id === model)
+    const attachments = this.dependencies.resolveAttachments?.()
+    if (entry === undefined || attachments === undefined) {
+      throw new LlmError('DeepSeek Messages image input requires a vision model and attachment service', 'UNSUPPORTED_CONTENT')
+    }
+    const versions = await readImageVersions(refs, entry, attachments, signal)
+    const lengths = refs.map((ref) => {
+      const version = versions.get(ref.attachmentId)
+      if (version === undefined) throw new Error('Missing prepared image version')
+      return version.bytes
+    })
+    const rawBytes = lengths.reduce((sum, bytes) => sum + bytes, 0)
+    this.assertImageBatchLimit(rawBytes, connection.maxRequestFilesBytes, 'raw bytes', 'maxRequestFilesBytes')
+    // Raw validation runs before Files resolution, including when a projected
+    // image exceeds the Files per-image limit and forces the entire batch inline.
+    if (lengths.some(bytes => bytes > MAX_IMAGE_BYTES)) {
+      const inlineBytes = lengths.reduce((sum, bytes) => sum + imagePayloadBytes(bytes, 'base64'), 0)
+      this.assertImageBatchLimit(inlineBytes, connection.maxInlineRequestImageBytes, 'base64 bytes', 'maxInlineRequestImageBytes')
+    }
+  }
+
   override async prepareCall(provider: string, model: string, signal?: AbortSignal): Promise<PreparedAdapterCall> {
     const connection = await this.connection(signal)
     this.dependencies.admit?.(connection, model)

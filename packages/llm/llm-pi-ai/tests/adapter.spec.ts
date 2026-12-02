@@ -419,6 +419,43 @@ describe('PiAiAdapter provider routing', () => {
     expect(server.requests).toHaveLength(requests)
   })
 
+  it('preflights only the submitted batch using the current profile and exact base64 sizes', async () => {
+    const ctx = new Context()
+    await ctx.plugin(LlmRuntime)
+    const profiles = resolveProfiles({ gateway: {
+      api: 'openai-completions', baseURL: 'https://gateway.example/v1',
+      models: [
+        { id: 'vision', contextWindow: 65_536, maxTokens: 4096, input: ['text', 'image'] },
+        { id: 'text', contextWindow: 65_536, maxTokens: 4096, input: ['text'] },
+      ],
+      maxRequestImages: 3, maxRequestImageBytes: 8,
+      requestImagePixelBudget: 10_000, requestImageMaxBytes: 50_000,
+    } })
+    const attachments = new RequestImageStore(ctx)
+    const read = vi.spyOn(attachments, 'readImageRequest')
+    const resolveApiKey = vi.fn(() => Promise.reject(new Error('Unexpected credential resolution')))
+    ctx.llm.registerAdapter(['gateway'], new PiAiAdapter({
+      profiles: () => profiles, auth: memoryAuth(), resolveApiKey, resolveAttachments: () => attachments,
+    }))
+    const ref = { ...IMAGE_REF, width: 200, height: 200, bytes: 100_000 }
+    const signal = new AbortController().signal
+    const check = (model: string, count: number) => ctx.llm.assertImageBatch('gateway', model, Array.from({ length: count }, () => ref), signal)
+
+    await expect(check('text', 1)).rejects.toMatchObject({ code: 'IMAGE_BATCH_UNSUPPORTED' })
+    await expect(check('vision', 4)).rejects.toMatchObject({
+      code: 'IMAGE_BATCH_LIMIT_EXCEEDED',
+      message: expect.stringContaining('4 images. The target route allows at most 3 images (maxRequestImages)') as string,
+    })
+    expect(read).not.toHaveBeenCalled()
+    await expect(check('vision', 2)).resolves.toBeUndefined()
+    expect(read).toHaveBeenCalledExactlyOnceWith(ref, { width: 100, height: 100, maxBytes: 50_000 }, signal)
+    await expect(check('vision', 3)).rejects.toMatchObject({
+      code: 'IMAGE_BATCH_LIMIT_EXCEEDED',
+      message: expect.stringContaining('12 base64 bytes. The target route allows at most 8 base64 bytes (maxRequestImageBytes)') as string,
+    })
+    expect(resolveApiKey).not.toHaveBeenCalled()
+  })
+
   it('forces one wire request for an SDK-retryable provider failure', async () => {
     const server = await mockServer([
       {

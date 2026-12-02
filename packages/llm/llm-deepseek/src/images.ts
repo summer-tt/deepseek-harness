@@ -3,7 +3,7 @@
 import type { AttachmentStore, ImageAttachmentRef, RequestImageAttachment } from '@deepseek-ai/dsh-attachment'
 import { contentHasImage, IMAGE_OFFLOAD_REQUIRED_CODE, LlmError, offloadedImageText, projectOffloadedImages, requiredImageOffload } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, ImageAttachmentAccessResolver, RequestMessage } from '@deepseek-ai/dsh-llm'
-import type { DeepSeekConnectionOptions as Connection } from './types.ts'
+import type { DeepSeekCatalogModel, DeepSeekConnectionOptions as Connection } from './types.ts'
 import { resolveRequestImageTarget } from './request-pricing.ts'
 import type { DeepSeekFileId } from './file-id.ts'
 import type { RequestFiles } from './request-files.ts'
@@ -49,15 +49,29 @@ export async function prepareImages(
   if (messages.some(message => message.role !== 'user' && message.role !== 'tool' && contentHasImage(message.content))) {
     throw new LlmError('DeepSeek Messages supports images only in user messages and tool results', 'UNSUPPORTED_CONTENT')
   }
-  for (const message of messages) {
-    for (const ref of imageRefs(message.content)) {
-      if (!versions.has(ref.attachmentId)) {
-        versions.set(ref.attachmentId, await attachments.readImageRequest(ref, resolveRequestImageTarget(model, ref), signal))
-      }
+  const prepared = await readImageVersions(messages.flatMap(message => [...imageRefs(message.content)]), model, attachments, signal)
+  assertImagesFit(messages, prepared, connection, 'raw')
+  return { messages, versions: prepared }
+}
+
+/**
+ * Read the exact request version once per attachment.
+ * @param refs - retained image references in request order.
+ * @param model - route declaring the image projection.
+ * @param attachments - store that owns the request versions.
+ * @param signal - cancellation for attachment reads.
+ * @returns projected versions keyed by attachment id.
+ */
+export async function readImageVersions(
+  refs: Iterable<ImageAttachmentRef>, model: DeepSeekCatalogModel, attachments: AttachmentStore, signal: AbortSignal,
+): Promise<Map<ImageAttachmentRef['attachmentId'], RequestImageAttachment>> {
+  const versions = new Map<ImageAttachmentRef['attachmentId'], RequestImageAttachment>()
+  for (const ref of refs) {
+    if (!versions.has(ref.attachmentId)) {
+      versions.set(ref.attachmentId, await attachments.readImageRequest(ref, resolveRequestImageTarget(model, ref), signal))
     }
   }
-  assertImagesFit(messages, versions, connection, 'raw')
-  return { messages, versions }
+  return versions
 }
 
 /** Require logged offload before retrying images that exceed the inline budget.

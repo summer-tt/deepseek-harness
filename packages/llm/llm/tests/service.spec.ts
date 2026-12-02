@@ -116,6 +116,30 @@ async function collect(stream: AsyncIterable<StreamChunk>): Promise<StreamChunk[
 }
 
 describe('LlmRuntime', () => {
+  it('checks only known image modality for adapters without batch budgets', async () => {
+    class ModelAdapter extends ScriptedAdapter {
+      override async resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
+        const metadata = { provider, id: model, name: model }
+        return model === 'text' ? { ...metadata, inputModalities: ['text'] } : metadata
+      }
+
+      override stream(): AsyncIterable<StreamChunk> {
+        throw new Error('Unexpected model request during image preflight')
+      }
+    }
+    const ctx = new Context()
+    await ctx.plugin(LlmRuntime)
+    ctx.llm.registerAdapter(['third-party'], new ModelAdapter(SCRIPT))
+    const ref = { attachmentId: AttachmentId(`sha256:${'a'.repeat(64)}`), mediaType: 'image/png' as const, width: 1, height: 1, bytes: 1 }
+    const controller = new AbortController()
+    await expect(ctx.llm.assertImageBatch('third-party', 'text', [ref], controller.signal))
+      .rejects.toMatchObject({ name: 'LlmError', code: 'IMAGE_BATCH_UNSUPPORTED' })
+    await expect(ctx.llm.assertImageBatch('third-party', 'unknown', [ref], controller.signal)).resolves.toBeUndefined()
+    await expect(ctx.llm.assertImageBatch('third-party', 'text', [], controller.signal)).resolves.toBeUndefined()
+    controller.abort()
+    await expect(ctx.llm.assertImageBatch('third-party', 'unknown', [ref], controller.signal)).rejects.toBe(controller.signal.reason)
+  })
+
   it('recognizes structured and model-capacity context-window overflow details', () => {
     expect(isContextWindowExceededError('context_length_exceeded maximum context length')).toBe(true)
     expect(isContextWindowExceededError('context-window-overflowed')).toBe(true)
