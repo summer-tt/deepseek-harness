@@ -57,6 +57,7 @@ describe.skipIf(MODE === 'record')('web e2e: compact Tool details', () => {
     const rows = page.locator('[data-chat-call-id] [data-tool]')
     expect(await rows.count()).toBe(50)
     for (const row of await rows.all()) {
+      await expandOwningTurnProcess(page, row)
       await row.getByRole('button', { expanded: false }).first().click()
       expect(await row.getByRole('listitem').count()).toBeGreaterThan(0)
       expect(await row.locator('[class*="ioCard"]').count()).toBe(0)
