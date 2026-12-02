@@ -33,6 +33,12 @@ export interface DesktopHistoryVersion {
   readonly window?: DesktopHistoryWindow
 }
 type HistoryRange = Pick<DesktopHistoryRetentionRequest, 'startSeq' | 'endSeq'>
+/**
+ * Private range witnesses one retention request may spend. A single request covers at most one logical
+ * page, so this bounds a page of alternating held and missing offsets well below its 128 possible gaps
+ * while leaving every ordinary contiguous request a single witness.
+ */
+const MAX_RETAIN_PROOFS = 4
 type VersionReader = (id: SessionHistoryInvalidation['sessionId'], range?: HistoryRange) => Promise<DesktopHistoryVersion | undefined>
 type Route = DesktopHistoryScope & { readonly revoked: boolean }
 
@@ -220,19 +226,25 @@ export class DesktopHistoryPool {
     const id = active.address.sessionId
     // Only the offsets this window obtained but the pool does not hold yet cross the private channel.
     // Each gap is recomputed after the previous proof, so an interleaved retention or version removal
-    // cannot be re-read or resurrected.
+    // cannot be re-read or resurrected. The proof budget bounds one page of alternating cached and
+    // missing offsets to a fixed number of serial private round trips; what it leaves out stays a miss
+    // that the ordinary Host page path still serves.
     let from = startSeq
-    while (from < endSeq) {
-      const gap = this.pages.missingRanges(id, historyVersion, from, endSeq)[0]
+    for (let proof = 0; proof < MAX_RETAIN_PROOFS; proof += 1) {
+      const gap = this.pages.missingRange(id, historyVersion, from, endSeq)
       if (gap === undefined) return
-      await this.checked(client, ticket, historyVersion, gap.endSeq - 1, (_id, current) => {
+      const retained = await this.checked(client, ticket, historyVersion, gap.endSeq - 1, (_id, current) => {
         const window = current.window
         if (window === undefined || window.header.id !== id || window.header.origin === 'subagent'
           || window.entries.length !== gap.endSeq - gap.startSeq
           || window.entries.some(({ event }, index) => event.seq !== gap.startSeq + index
-            || event.type === 'assistant/live-chunk')) return
+            || event.type === 'assistant/live-chunk')) return false
         if (this.pages.retain(historyVersion, window, this.sessionLimit, this.totalLimit - this.weight)) this.changed()
+        return true
       }, gap)
+      // A rejected or timed-out proof cannot be retried into success, and an unusable page will not become
+      // usable either: end this attempt instead of paying for further witnesses.
+      if (retained !== true) return
       from = gap.endSeq
     }
   }

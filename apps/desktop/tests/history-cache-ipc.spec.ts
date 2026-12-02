@@ -520,6 +520,75 @@ it('skips a gap another window filled while its first proof was pending', async 
   expect(calls).toEqual([])
 })
 
+it('bounds the private witnesses one alternating page can spend', async () => {
+  const f = setup()
+  const { history } = await f.openProduct(false, OWNER)
+  const target = address('alternating-page')
+  const canonical = historyFor(target, 'canonical', 1200)
+  const calls: Array<{ startSeq: number; endSeq: number } | undefined> = []
+  f.pool.setHistoryVersionReader(async (_id, range) => {
+    calls.push(range)
+    return {
+      version: 'v1', cursor: 1199,
+      ...(range === undefined ? {} : { window: {
+        ...canonical, entries: canonical.entries.slice(range.startSeq, range.endSeq), hasMore: range.startSeq > 0,
+      } }),
+    }
+  })
+  const opened = await checkout(history, target)
+  // Retain every other offset of one logical page, leaving 128 single-offset gaps behind it.
+  for (let seq = 768; seq < 1024; seq += 2) {
+    await history.request('retain', opened.ticket, { historyVersion: 'v1', startSeq: seq, endSeq: seq + 1 })
+  }
+  calls.length = 0
+  await history.request('retain', opened.ticket, { historyVersion: 'v1', startSeq: 768, endSeq: 1024 })
+  // Four witnesses, not the 128 single-offset gaps the page still hides.
+  expect(calls).toHaveLength(4)
+  for (const call of calls) {
+    expect(call).toBeDefined()
+    expect(call!.endSeq - call!.startSeq).toBe(1)
+    expect(call!.startSeq).toBeGreaterThanOrEqual(768)
+    expect(call!.endSeq).toBeLessThanOrEqual(1024)
+  }
+  // The offsets left uncached stay a normal Host page miss rather than a retained claim.
+  expect(await history.request('page', opened.ticket,
+    { historyVersion: 'v1', beforeSeq: 1024, throughSeq: 1199, maxMessages: 300, minMessages: 250, minTurns: 1 }))
+    .toBeUndefined()
+})
+
+it('stops retention after a rejected private witness instead of paying for more', async () => {
+  const f = setup()
+  const { history } = await f.openProduct(false, OWNER)
+  const target = address('rejected-witness')
+  const canonical = historyFor(target, 'canonical', 1200)
+  const calls: Array<{ startSeq: number; endSeq: number } | undefined> = []
+  let refuse = false
+  f.pool.setHistoryVersionReader(async (_id, range) => {
+    calls.push(range)
+    // A timed-out or refused private proof answers without a version, which cannot succeed on retry.
+    if (refuse) return undefined
+    return {
+      version: 'v1', cursor: 1199,
+      ...(range === undefined ? {} : { window: {
+        ...canonical, entries: canonical.entries.slice(range.startSeq, range.endSeq), hasMore: range.startSeq > 0,
+      } }),
+    }
+  })
+  const opened = await checkout(history, target)
+  // Held middle leaves two independent gaps in one request.
+  await history.request('retain', opened.ticket, { historyVersion: 'v1', startSeq: 640, endSeq: 700 })
+  calls.length = 0
+  refuse = true
+  await history.request('retain', opened.ticket, { historyVersion: 'v1', startSeq: 512, endSeq: 768 })
+  // One refused witness ends the attempt; the second gap is not paid for.
+  expect(calls).toEqual([{ startSeq: 512, endSeq: 640 }])
+  refuse = false
+  calls.length = 0
+  // The Session stays usable and a later request resumes from the first offset still missing.
+  await history.request('retain', opened.ticket, { historyVersion: 'v1', startSeq: 512, endSeq: 768 })
+  expect(calls).toEqual([{ startSeq: 512, endSeq: 640 }, { startSeq: 700, endSeq: 768 }])
+})
+
 it('drops pending private proofs and retained pages on version invalidation', async () => {
   const f = setup()
   const first = await f.openProduct(false, OWNER)

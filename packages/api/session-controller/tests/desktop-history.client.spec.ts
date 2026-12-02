@@ -306,7 +306,9 @@ function pullOlderPage(
     await vi.waitFor(() => { expect(reference.binding.session.getSnapshot().historyLoadStatus).toBe('idle') })
     await vi.waitFor(() => { expect(reference.binding.eventSource.getSnapshot().entries.length).toBeGreaterThan(before.length) })
     const rows = reference.binding.eventSource.getSnapshot().entries.map(({ event }) => event.seq)
-    const result = { rows, hostPages: host.pages - pagesBefore, canonicalReads: structuredClone(desktop.reads) }
+    // The compared payload is the complete canonical wire entry: same offsets are not the same page.
+    const entries = structuredClone(reference.binding.eventSource.getSnapshot().entries)
+    const result = { rows, entries, hostPages: host.pages - pagesBefore, canonicalReads: structuredClone(desktop.reads) }
     reference.release()
     await new Promise(resolve => setTimeout(resolve, 50))
     return result
@@ -330,11 +332,13 @@ it('serves a confirmed older page from the pool in another window with no Host p
   expect(warm.hostPages).toBe(0)
   expect(warm.canonicalReads).toEqual([])
   expect(warm.rows).toEqual(cold.rows)
+  expect(warm.entries).toEqual(cold.entries)
 
   const replay = await olderPage('first')()
   expect(replay.hostPages).toBe(0)
   expect(replay.canonicalReads).toEqual([])
   expect(replay.rows).toEqual(cold.rows)
+  expect(replay.entries).toEqual(cold.entries)
 }, 30_000)
 
 it('falls back to the Host when a cached page no longer covers the requested range', async ({ mock, start }) => {
@@ -353,8 +357,10 @@ it('falls back to the Host when a cached page no longer covers the requested ran
   const corrupt = await olderPage('second')()
   expect(corrupt.hostPages).toBe(1)
   expect(corrupt.rows).toEqual(cold.rows)
+  expect(corrupt.entries).toEqual(cold.entries)
   desktop.served.corrupt = false
   const repaired = await olderPage('second')()
   expect(repaired.hostPages).toBe(0)
   expect(repaired.rows).toEqual(cold.rows)
+  expect(repaired.entries).toEqual(cold.entries)
 }, 30_000)
