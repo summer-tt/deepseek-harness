@@ -85,6 +85,30 @@
   --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2);
 }
 
+.blockBanner {
+  display: flex;
+  align-items: first baseline;
+  gap: 8px;
+  margin-top: -8px;
+  padding: 6px 14px;
+  border-radius: var(--dsw-radius-panel) var(--dsw-radius-panel) 0 0;
+  border-bottom: 0.5px solid var(--dsw-alias-border-l1);
+  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 12%, var(--dsw-specific-input-major));
+  color: var(--dsw-alias-label-primary-dimmed);
+  font: var(--dsw-font-xxs-12);
+  overflow-wrap: anywhere;
+}
+
+.blockBanner::before {
+  content: '';
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  corner-shape: round;
+  background: var(--dsw-alias-state-warn-primary);
+}
+
 @media (pointer: coarse) {
   .card {
     font-size: max(16px, var(--dsh-content-font-size, 14px));
@@ -436,6 +460,7 @@
    full fill rather than the disabled fade, and an arc turns where the arrow was. */
 .primary[data-sending]:disabled {
   opacity: 1;
+  color: var(--dsw-alias-label-primary-foreground);
   cursor: progress;
 }
 
@@ -445,7 +470,7 @@
 
 @media (prefers-reduced-motion: reduce) {
   .sendingSpinner {
-    animation-duration: 2400ms;
+    animation: none;
   }
 }
 

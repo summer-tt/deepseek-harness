@@ -913,11 +913,13 @@ export class SessionInputShell implements SessionInput {
 
   private compose(): InputState {
     const core = this.core.state
+    const sendingAttempt = this.core.sendingAttempt?.seq
     return {
       draft: this.projection.clipboardText,
       attachmentIds: this.attachmentIds,
       draftRev: this.rev,
       phase: core.phase,
+      ...(sendingAttempt === undefined ? {} : { sendingAttempt }),
       ...(core.claim !== undefined ? { claim: core.claim } : {}),
       occurrences: this.projection.occurrences,
       queue: this.deps.inbox?.getSnapshot()?.['next-turn'] ?? EMPTY_QUEUE,

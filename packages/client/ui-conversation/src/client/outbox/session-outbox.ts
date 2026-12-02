@@ -12,6 +12,16 @@ export interface OfflinePrompt {
   readonly turn?: { readonly seq: SessionSeq; readonly time: number }
 }
 
+/**
+ * Present prompts whose local wait or outcome the user can act on or follow.
+ * @param entry - The current delivery entry.
+ * @returns Whether the prompt belongs in the Outbox dock.
+ */
+export function showOutboxRow(entry: OutboxEntry<OfflinePrompt>): boolean {
+  return entry.payload.immediate === undefined || entry.waited === true
+    || entry.state === 'blocked' || entry.state === 'ambiguous'
+}
+
 interface Target {
   readonly binding: SessionBinding
   readonly routeIdentity: string | undefined
@@ -28,6 +38,9 @@ export class SessionOutbox {
   readonly queue = new OfflineOutbox<OfflinePrompt>({ deliver: (entry, signal) => this.deliver(entry, signal) })
   private readonly authorityRevision = createSnapshotStore(0)
   private readonly availabilityFaces = new WeakMap<SessionBinding, ObservableSnapshot<boolean>>()
+  private readonly onlineSendFaces = new WeakMap<
+    ObservableSnapshot<readonly OutboxEntry<OfflinePrompt>[]>, ObservableSnapshot<SessionRequestId | undefined>
+  >()
   private readonly targets = new Map<SessionId, Target>()
   private owner: string | undefined
   private connected = false
@@ -74,6 +87,26 @@ export class SessionOutbox {
       },
     }
     if (binding !== undefined) this.availabilityFaces.set(binding, source)
+    return source
+  }
+
+  /**
+   * Observe an immediate send awaiting Host confirmation for one Session.
+   * @param id - Session whose composer owns the button.
+   * @returns A stable source of the in-flight request identity.
+   */
+  onlineSend(id: SessionId): ObservableSnapshot<SessionRequestId | undefined> {
+    const entries = this.queue.snapshotFor(id)
+    const existing = this.onlineSendFaces.get(entries)
+    if (existing !== undefined) return existing
+    const source = {
+      getSnapshot: () => {
+        const head = entries.getSnapshot()[0]
+        return head?.state === 'sending' && !showOutboxRow(head) ? head.id : undefined
+      },
+      subscribe: entries.subscribe,
+    }
+    this.onlineSendFaces.set(entries, source)
     return source
   }
 

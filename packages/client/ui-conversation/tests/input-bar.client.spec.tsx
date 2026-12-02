@@ -24,6 +24,7 @@ import {
 } from '@deepseek-ai/dsh-client-test-runtime'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type { SessionListState, SessionSnapshot } from '@deepseek-ai/dsh-api-session-controller/client'
+import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/types'
 import type { ContextPressureProjection } from '@deepseek-ai/dsh-token-meter/client'
 import { zh as commonZh } from '@deepseek-ai/dsh-client-locale/src/locales/zh.ts'
 import type { Context } from '@deepseek-ai/cordis'
@@ -173,6 +174,7 @@ function bench(over?: BenchOptions) {
   const menuLauncher = createSnapshotStore<InputTriggerLauncher | null>(over?.commandMenuOpen === true ? { source: 'command' } : null)
   const busyEnter = createSnapshotStore<'queue' | 'steer'>(over?.busyEnter ?? 'queue')
   const stopShortcut = createSnapshotStore<readonly string[]>(['Esc', 'Esc'])
+  const onlineOutboxSend = createSnapshotStore<SessionRequestId | undefined>(undefined)
   const slotCalls: { key: string; owner: unknown }[] = []
   const renderSlot = ((key: string, owner: object) => {
     slotCalls.push({ key, owner })
@@ -217,6 +219,7 @@ function bench(over?: BenchOptions) {
     inputActions: shell.actions,
     keyboard: shell,
     useOfflineStaging: bindSnapshotSelector(createSnapshotStore(over?.offlineStaging === true)),
+    useOnlineOutboxSend: bindSnapshotSelector(onlineOutboxSend),
     addFiles: over?.addFiles ?? (() => null),
     useFileUploads: bindSnapshotSelector(createSnapshotStore<DraftFileUploads>(over?.fileUploads ?? {})),
     retryFileUpload: undefined,
@@ -276,7 +279,7 @@ function bench(over?: BenchOptions) {
   const interruptButton = view.container.querySelector<HTMLButtonElement>('button[aria-label="停止生成"]')
   return {
     view, textarea, button, interruptButton, props, sink, shell, wiring: shell, session, stop, removeAttachment, slotCalls,
-    menuLauncher, busyEnter, stopShortcut, retry,
+    menuLauncher, busyEnter, stopShortcut, retry, onlineOutboxSend,
     steerQueue: over?.steerQueue,
     get placeholder() { return placeholderOf(view.container) },
     get inputDisabled() { return textarea.getAttribute('aria-disabled') === 'true' },
@@ -295,6 +298,37 @@ it('allows Queue and Steer under a verified transient relay block, and still hon
 
   b.view.rerender(<InputBar {...b.props} blocked={{ reason: 'Access ended' }} />)
   expect(b.inputDisabled).toBe(true)
+})
+
+it('waits for slow Outbox confirmation and leaves Send usable for a new draft', () => {
+  vi.useFakeTimers()
+  onTestFinished(() => { vi.useRealTimers() })
+  const b = bench({ retryableFailure: 2 as SessionSeq })
+  const sending = () => b.view.queryByRole('button', { name: zh['input.sending'] })
+
+  act(() => { b.onlineOutboxSend.set('fast' as SessionRequestId) })
+  expect(b.view.queryByRole('button', { name: zh['input.continue'] })).toBeNull()
+  act(() => {
+    vi.advanceTimersByTime(100)
+    b.onlineOutboxSend.set(undefined)
+  })
+  act(() => { vi.advanceTimersByTime(250) })
+  expect(sending()).toBeNull()
+
+  act(() => { b.onlineOutboxSend.set('slow' as SessionRequestId) })
+  const send = b.view.getByRole('button', { name: zh['input.send'] }) as HTMLButtonElement
+  act(() => { vi.advanceTimersByTime(249) })
+  expect(sending()).toBeNull()
+  act(() => { vi.advanceTimersByTime(1) })
+  expect(sending()).toBe(send)
+  expect(send.disabled).toBe(true)
+  expect(send.getAttribute('aria-busy')).toBe('true')
+
+  writeDraft(b.shell, 'next prompt')
+  expect(sending()).toBeNull()
+  expect(send.disabled).toBe(false)
+  fireEvent.click(send)
+  expect(b.sink).toHaveBeenCalledOnce()
 })
 
 it('offers the play action only for an empty, idle composer with an eligible failure', async () => {
@@ -773,6 +807,8 @@ describe('image draft rail', () => {
       { kind: 'image' as const, id: 'draft-1' as DraftAttachmentId, file, previewUrl: 'blob:draft-1' },
       { kind: 'image' as const, id: 'draft-2' as DraftAttachmentId, file: extra, previewUrl: 'blob:draft-2' },
     ]
+    vi.useFakeTimers()
+    onTestFinished(() => { vi.useRealTimers() })
     const result = bench({ attachments })
     const { view, textarea, sink, removeAttachment } = result
     expect((view.getByRole('button', { name: '发送消息' }) as HTMLButtonElement).disabled).toBe(false)
@@ -783,8 +819,9 @@ describe('image draft rail', () => {
     sink.mockImplementationOnce(() => new Promise<SubmitOutcome>((resolve) => { settle = resolve }))
     fireEvent.keyDown(textarea, { key: 'Enter' })
     expect(sink).toHaveBeenCalledWith('', ['draft-1'], 'queue', expect.any(AbortSignal), expect.any(Function))
-    // The rail keeps the sent image, and Send shows progress, until the Host accepts the message.
     expect(attachmentOwner(result.slotCalls).attachments).toEqual([attachments[0]])
+    expect(view.queryByRole('button', { name: '正在发送消息' })).toBeNull()
+    act(() => { vi.advanceTimersByTime(250) })
     const sending = view.getByRole('button', { name: '正在发送消息' }) as HTMLButtonElement
     expect(sending.disabled).toBe(true)
     expect(sending.getAttribute('aria-busy')).toBe('true')
@@ -1180,10 +1217,9 @@ describe('running and lock semantics', () => {
       act(() => { vi.advanceTimersByTime(500) })
       expect(view.getByRole('tooltip').getAttribute('aria-label')).toBe('停止生成 Esc Esc')
 
-      // Disabling a hovered native button need not deliver mouseleave.
       act(() => { session.set(snapshotOf({ running: false })) })
-      expect(button.disabled).toBe(true)
-      expect(button.getAttribute('aria-label')).toBe('发送消息')
+      expect(view.queryByRole('button', { name: '停止生成' })).toBeNull()
+      expect((view.getByRole('button', { name: '发送消息' }) as HTMLButtonElement).disabled).toBe(true)
       expect(view.queryByRole('tooltip')).toBeNull()
     } finally {
       vi.useRealTimers()
@@ -1191,38 +1227,44 @@ describe('running and lock semantics', () => {
   })
 
   it('running switches the primary between Stop and Queue Send with the draft', async () => {
-    const { textarea, button, stop, sink, shell } = bench({ running: true })
+    const { textarea, button, stop, sink, shell, view } = bench({ running: true })
     expect(textarea.getAttribute('aria-disabled')).not.toBe('true')
     expect(button.getAttribute('aria-label')).toBe('停止生成')
     fireEvent.click(button)
     expect(stop).toHaveBeenCalledTimes(1)
 
     writeDraft(shell, '排队消息')
-    expect(button.getAttribute('aria-label')).toBe('排队发送')
+    expect(view.getByRole('button', { name: '排队发送' })).toBeDefined()
     writeDraft(shell, '   ')
-    expect(button.getAttribute('aria-label')).toBe('停止生成')
+    expect(view.getByRole('button', { name: '停止生成' })).toBeDefined()
     writeDraft(shell, '排队消息2')
-    expect(button.getAttribute('aria-label')).toBe('排队发送')
-    fireEvent.click(button)
+    fireEvent.click(view.getByRole('button', { name: '排队发送' }))
     expect(sink).toHaveBeenCalledWith('排队消息2', [], 'queue', expect.any(AbortSignal), expect.any(Function))
-    await vi.waitFor(() => { expect(button.getAttribute('aria-label')).toBe('停止生成') })
+    await vi.waitFor(() => { expect(view.getByRole('button', { name: '停止生成' })).toBeDefined() })
     expect(stop).toHaveBeenCalledTimes(1)
   })
 
   it('running keeps Stop beside the sending control until the Host accepts the message', async () => {
+    vi.useFakeTimers()
+    onTestFinished(() => { vi.useRealTimers() })
     const { view, textarea, stop, sink } = bench({ running: true, draft: '排队消息' })
     let settle!: (outcome: SubmitOutcome) => void
     sink.mockImplementationOnce(() => new Promise<SubmitOutcome>((resolve) => { settle = resolve }))
     fireEvent.keyDown(textarea, { key: 'Enter' })
+    const stopButton = view.getByRole('button', { name: '停止生成' })
+    stopButton.focus()
+    act(() => { vi.advanceTimersByTime(250) })
     const sending = view.getByRole('button', { name: '正在发送消息' }) as HTMLButtonElement
     expect(sending.disabled).toBe(true)
-    fireEvent.click(view.getByRole('button', { name: '停止生成' }))
+    expect(document.activeElement).toBe(stopButton)
+    fireEvent.click(stopButton)
     expect(stop).toHaveBeenCalledTimes(1)
 
     await act(async () => { settle({ kind: 'success' }) })
 
     expect(view.queryByRole('button', { name: '正在发送消息' })).toBeNull()
-    expect(view.getAllByRole('button', { name: '停止生成' })).toHaveLength(1)
+    expect(view.getByRole('button', { name: '停止生成' })).toBe(stopButton)
+    expect(document.activeElement).toBe(stopButton)
   })
 
   it('running Send follows the busy-state Steer preference and labels the delivery', () => {
@@ -1353,11 +1395,11 @@ describe('running and lock semantics', () => {
       file: new File([Uint8Array.of(1)], 'pixel.png', { type: 'image/png' }),
       previewUrl: 'blob:pixel',
     }
-    const { button, sink } = bench({ running: true, attachments: [attachment] })
+    const { button, sink, view } = bench({ running: true, attachments: [attachment] })
     expect(button.getAttribute('aria-label')).toBe('排队发送')
     fireEvent.click(button)
     expect(sink).toHaveBeenCalledWith('', ['draft-1'], 'queue', expect.any(AbortSignal), expect.any(Function))
-    await vi.waitFor(() => { expect(button.getAttribute('aria-label')).toBe('停止生成') })
+    await vi.waitFor(() => { expect(view.getByRole('button', { name: '停止生成' })).toBeDefined() })
   })
 
   it('running blocked composer keeps Stop with a retained draft', () => {

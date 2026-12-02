@@ -19,6 +19,11 @@ describe('ComposerBlockRegistry', () => {
     registry.set(SESSION, { reason: 'select a model first' })
     expect(listener).toHaveBeenCalledTimes(1)
 
+    expect(registry.supportsBanner).toBe(true)
+    registry.set(SESSION, { reason: 'select a model first', presentation: 'banner' })
+    expect(store.getSnapshot()?.presentation).toBe('banner')
+    expect(listener).toHaveBeenCalledTimes(2)
+
     registry.set(SESSION, undefined)
     expect(store.getSnapshot()).toBeUndefined()
 

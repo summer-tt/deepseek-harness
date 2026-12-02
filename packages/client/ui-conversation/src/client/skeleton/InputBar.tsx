@@ -45,10 +45,12 @@ import css from './InputBar.module.css'
 
 export type InputBarProps = ComposerBarProps
 
+const SEND_PROGRESS_DELAY_MS = 250
+
 export const InputBar = memo(function InputBar({
   useSession, useInput, inputActions, keyboard, addFiles, removeAttachment, resolveDraftAttachments,
   retryFileUpload, registerFileIntake,
-  toggleCommandMenu, stop, retry, useOfflineStaging, t,
+  toggleCommandMenu, stop, retry, useOfflineStaging, useOnlineOutboxSend, t,
   renderSlot, useBusyEnter, useFileUploads, useNotices, useLexicon, useMenuLauncher, useStopShortcut,
   useAccess,
   useProjection, sessionId, variant, occurrence, disabled: inert = false, blocked,
@@ -164,8 +166,16 @@ export const InputBar = memo(function InputBar({
   // be disabled do lock it — there is no session to choose a model for.
   const modelSeatLocked = removed || inert || !live
   const machineBusy = input?.phase === 'adjudicating' || input?.phase === 'submitting' || input?.phase === 'sending'
-  // The message waits for the Host to accept it; Send shows progress instead of the arrow.
   const sending = input?.phase === 'sending'
+  const onlineOutboxSend = useOnlineOutboxSend(id => id)
+  const sendKey = sending ? input.sendingAttempt : onlineOutboxSend
+  const [progress, setProgress] = useState<{ sessionId: typeof sessionId; key: typeof sendKey }>()
+  useEffect(() => {
+    if (sendKey === undefined) return
+    const timer = setTimeout(() => { setProgress({ sessionId, key: sendKey }) }, SEND_PROGRESS_DELAY_MS)
+    return () => { clearTimeout(timer) }
+  }, [sessionId, sendKey])
+  const bannerReason = blocked?.presentation === 'banner' ? blocked.reason : undefined
   // The no-workspace surface remains the resident DOM node but acts as the
   // existing picker trigger. Message controls stay locked until a Session
   // exists; the trigger itself is read-only rather than disabled so pointer
@@ -384,30 +394,26 @@ export const InputBar = memo(function InputBar({
   // state keeps plain Send. A continuable child keeps Send primary and
   // exposes Stop independently, and so does a running session while a
   // message waits for the Host.
-  const primaryStops = !staging && running && subagent === null && !sending && (empty || blocked !== undefined)
-  const primaryRetries = !staging && !running && subagent === null && empty && retryableFailure !== undefined
+  const waitingOnSendButton = sending || (onlineOutboxSend !== undefined && empty && !disabled && !promptDenied)
+  const showSendProgress = waitingOnSendButton && sendKey !== undefined
+    && progress?.key === sendKey && progress.sessionId === sessionId && !disabled && !promptDenied
+  const primaryStops = !waitingOnSendButton && !staging && running && subagent === null && (empty || blocked !== undefined)
+  const primaryRetries = !waitingOnSendButton && !staging && !running && subagent === null && empty && retryableFailure !== undefined
     && !pendingHumanInput && historyOpen && !submissionPending && !disabled && input.queue.length === 0
     && input.phase === 'plain' && retry !== undefined
   // Disabled native buttons may omit mouseleave; their tooltip must close from state.
-  const primaryDisabled = primaryStops ? stopAction === undefined
-    : (!primaryRetries && empty) || disabled || machineBusy || uploadsPending
-  const interruptible = running && (continuable || (sending && subagent === null))
+  const primaryDisabled = waitingOnSendButton || (!primaryRetries && empty) || disabled || machineBusy || uploadsPending
+  const showStop = running && (continuable || (subagent === null && (primaryStops || waitingOnSendButton)))
   const primarySubmitMode = staging ? 'queue' : resolveSubmitMode(busyEnter, running, 'enter', steeringAvailable)
   const plainMessageDraft = !empty && input?.phase === 'plain' && !draft.trimStart().startsWith('/')
-  const primaryLabel = primaryStops
-    ? t('input.stop')
-    : sending
-      ? t('input.sending')
-      : primaryRetries
-        ? t('input.continue')
-        : running && steeringAvailable && !disabled && !uploadsPending && plainMessageDraft
-          ? t(primarySubmitMode === 'steer' ? 'input.send.steer' : 'input.send.queue')
-          : t('input.send')
+  const primaryLabel = showSendProgress
+    ? t('input.sending')
+    : primaryRetries
+      ? t('input.continue')
+      : running && steeringAvailable && !disabled && !uploadsPending && plainMessageDraft
+        ? t(primarySubmitMode === 'steer' ? 'input.send.steer' : 'input.send.queue')
+        : t('input.send')
   const onPrimary = (): void => {
-    if (primaryStops) {
-      stopAction?.()
-      return
-    }
     if (primaryRetries) {
       retry(retryableFailure)
       return
@@ -475,6 +481,9 @@ export const InputBar = memo(function InputBar({
         onPointerDown={workspaceTrigger ? (e) => { e.stopPropagation() } : undefined}
         onMouseDown={onCardMouseDown}
       >
+        {bannerReason !== undefined && (
+          <div className={css.blockBanner} role="status" data-composer-block-banner>{bannerReason}</div>
+        )}
         {sessionId !== undefined && (
           <div className={css.overlayAnchor} data-composer-overlay>{renderSlot('conversation.input.overlay', { composerId, focusComposer })}</div>
         )}
@@ -545,12 +554,13 @@ export const InputBar = memo(function InputBar({
             {input === undefined || sessionId === undefined ? null : <div className={activity ? css.activityExpanded : css.activity}>
               {renderSlot('conversation.input.activity', { locked, onActiveChange: setActivity })}
             </div>}
-            {interruptible && !cancelDenied && (
+            {showStop && !cancelDenied && (
               <Tooltip label={t('input.stop')} shortcutKeys={stopKeys} side="top" delayMs={500} disabled={stopAction === undefined} portal>
                 <button
                   type="button"
                   className={css.primary}
                   aria-label={t('input.stop')}
+                  data-composer-primary-action={primaryStops ? '' : undefined}
                   disabled={stopAction === undefined}
                   onMouseDown={keepFocus}
                   onClick={stopAction}
@@ -567,23 +577,20 @@ export const InputBar = memo(function InputBar({
                 <IconTriangleRightFillRegular size={14} />
               </button>
             )}
-            {(primaryStops ? cancelDenied : promptDenied) ? null : (
-              <Tooltip label={primaryStops ? t('input.stop') : primaryLabel} shortcutKeys={primaryStops ? stopKeys : undefined} side="top" delayMs={500} disabled={primaryDisabled} portal>
+            {!primaryStops && !promptDenied && (
+              <Tooltip label={primaryLabel} side="top" delayMs={500} disabled={primaryDisabled} portal>
                 <button
                   type="button"
                   className={css.primary}
                   aria-label={primaryLabel}
-                  aria-busy={sending}
-                  data-sending={sending ? '' : undefined}
+                  aria-busy={showSendProgress}
+                  data-composer-primary-action=""
+                  data-sending={showSendProgress ? '' : undefined}
                   disabled={primaryDisabled}
                   onMouseDown={keepFocus}
                   onClick={onPrimary}
                 >
-                  {primaryStops ? (
-                    <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden>
-                      <rect x="3" y="3" width="10" height="10" rx="3" fill="currentColor" />
-                    </svg>
-                  ) : sending ? (
+                  {showSendProgress ? (
                     <svg className={css.sendingSpinner} viewBox="0 0 16 16" width="16" height="16" aria-hidden>
                       <circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" strokeOpacity="0.35" strokeWidth="2" />
                       <path d="M8 2a6 6 0 0 1 6 6" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />

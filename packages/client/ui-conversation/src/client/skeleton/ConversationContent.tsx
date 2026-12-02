@@ -157,6 +157,7 @@ export function ConversationContent(props: ConversationContentProps) {
   // A raised block is the same inert posture with the blocker's own reason:
   // one disabled textarea, never a second tree. The no-workspace state wins
   // when both hold — picking a workspace is the earlier prerequisite.
+  const banner = composerBlock?.presentation === 'banner' ? composerBlock : undefined
   const blocked = !inert && composerBlock !== undefined
   const inputBar = renderSlot('conversation.composer.bar', {
     variant: hero ? 'hero' : 'composer',
@@ -164,6 +165,7 @@ export function ConversationContent(props: ConversationContentProps) {
     ...(inert
       ? {
         disabled: true,
+        ...(banner === undefined ? {} : { blocked: banner }),
         placeholder: t('placeholder.workspace'),
         workspacePickerOpen: pickerOpen,
         onRequestWorkspace: () => { setPickerOpen(true) },
@@ -172,7 +174,10 @@ export function ConversationContent(props: ConversationContentProps) {
         // `blocked`, not `disabled`: the bar refuses input either way, but a
         // block keeps the model seat live because choosing a model is how the
         // user clears it.
-        ? { blocked: composerBlock, placeholder: composerBlock.reason }
+        ? {
+          blocked: composerBlock,
+          ...composerBlock.presentation === 'banner' ? {} : { placeholder: composerBlock.reason },
+        }
         : hero ? { placeholder: t('placeholder.hero') } : {}),
   })
 

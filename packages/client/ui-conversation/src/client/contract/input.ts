@@ -320,10 +320,12 @@ export interface InputState {
   /**
    * Submit plane: `adjudicating` while a `/` line is checked against the
    * commands, `submitting` while a claimed command runs, and `sending` while
-   * an ordinary message waits for the Host to accept it. The editor and the
+   * an ordinary message is handed to its delivery path. The editor and the
    * attachments are read-only in all three.
    */
   readonly phase: 'plain' | 'adjudicating' | 'claimed' | 'submitting' | 'sending'
+  /** Session-local attempt sequence while an ordinary message is being submitted. */
+  readonly sendingAttempt?: number
   /** Present exactly while claimed/submitting (claim snapshot during flight; submit closure withheld). */
   readonly claim?: { readonly name: string; readonly token: string; readonly hint?: string; readonly attachments?: boolean }
   /** Reference occurrence view of the editor's chips, sorted by offset. */

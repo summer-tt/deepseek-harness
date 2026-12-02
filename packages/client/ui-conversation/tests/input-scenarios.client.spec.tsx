@@ -191,6 +191,7 @@ async function scopedBench(register?: (inputTriggers: InputTriggerService) => vo
       previewUrl: `blob:${id}`,
     })),
     useOfflineStaging: bindSnapshotSelector(createSnapshotStore(false)),
+    useOnlineOutboxSend: select => select(undefined),
     useBusyEnter: bindSnapshotSelector(createSnapshotStore<'queue' | 'steer'>('queue')),
     toggleCommandMenu: (selection, composerId) => {
       const snapshot = shell.snapshot

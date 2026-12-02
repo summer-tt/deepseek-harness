@@ -2,7 +2,7 @@ import { SessionId, SessionSeq } from '@deepseek-ai/dsh-session/types'
 import type { ISession, ISessions, SessionBinding, SessionSnapshot } from '@deepseek-ai/dsh-api-session-controller/client'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { describe, expect, it, vi } from 'vitest'
-import { SessionOutbox } from '../src/client/outbox/session-outbox.ts'
+import { SessionOutbox, showOutboxRow } from '../src/client/outbox/session-outbox.ts'
 
 const ID = SessionId('outbox-target')
 const ACCEPTED = { ok: true, value: { accepted: true } } as const
@@ -29,6 +29,42 @@ function setup() {
 const settled = () => new Promise<void>((resolve) => { setTimeout(resolve, 0) })
 
 describe('offline Session prompt delivery', () => {
+  it('tracks an ordinary online send on its own Session and keeps waiting and refused rows actionable', async () => {
+    const { outbox, prompt, recover, proveTarget, entries } = setup()
+    const { promise, resolve } = Promise.withResolvers<Awaited<ReturnType<ISession['prompt']>>>()
+    prompt.mockReturnValueOnce(promise)
+    recover()
+    proveTarget()
+    const sending = outbox.onlineSend(ID)
+    expect(outbox.onlineSend(ID)).toBe(sending)
+    const changes: Array<ReturnType<typeof sending.getSnapshot>> = []
+    const unsubscribe = sending.subscribe(() => { changes.push(sending.getSnapshot()) })
+
+    expect(outbox.stage(ID, 'online', 'queue')).toBe(true)
+    const [first] = entries()
+    expect(entries().filter(showOutboxRow)).toEqual([])
+    await settled()
+    expect(sending.getSnapshot()).toBe(first?.id)
+    expect(entries().filter(showOutboxRow)).toEqual([])
+
+    expect(outbox.stage(ID, 'next draft', 'queue')).toBe(true)
+    const [next] = entries().filter(showOutboxRow)
+    expect(next).toMatchObject({ payload: { text: 'next draft' }, state: 'pending', editable: true })
+    expect(outbox.edit(ID, next!.id, 'edited next draft', 'queue')).toBe(true)
+    resolve({ ok: false, error: { code: 'session/model-unavailable', message: 'unavailable' } } as Awaited<ReturnType<ISession['prompt']>>)
+    await settled()
+    expect(sending.getSnapshot()).toBeUndefined()
+    expect(entries().filter(showOutboxRow)).toMatchObject([
+      { id: first?.id, state: 'blocked', editable: true },
+      { id: next?.id, state: 'pending', editable: true },
+    ])
+    expect(changes).toContain(first?.id)
+    unsubscribe()
+    const count = changes.length
+    outbox.clear()
+    expect(changes).toHaveLength(count)
+  })
+
   it('waits for the target follow, then submits edited rows in order with the original turn guard', async () => {
     const { outbox, prompt, recover, proveTarget, entries, release } = setup()
     expect(outbox.stage(ID, 'first', 'queue')).toBe(true)

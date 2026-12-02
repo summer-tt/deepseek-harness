@@ -36,7 +36,7 @@ import type { ComposerBlock } from './contract/composer-blocks.ts'
 import { InputHub } from './input/hub.ts'
 import { createComposerFileIntake } from './input/file-intake.ts'
 import { ComposerSubmissionPolicy } from './input/submission-policy.ts'
-import { SessionOutbox, type OfflinePrompt } from './outbox/session-outbox.ts'
+import { SessionOutbox, showOutboxRow, type OfflinePrompt } from './outbox/session-outbox.ts'
 import type { OutboxEntry } from './outbox/store.ts'
 import { OfflineRows, outboxLabels } from './outbox/OfflineRows.tsx'
 import { createElement } from 'react'
@@ -308,6 +308,7 @@ export function apply(ctx: Context, config: Config = Config({})): void {
 
   const outbox = new SessionOutbox(sessions)
   const noOfflineStaging = createSnapshotStore(false)
+  const noOnlineOutboxSend = createSnapshotStore(undefined)
   const inputHub = new InputHub(ctx, t, (id, text, attachments, mode) => {
     const staged = outbox.available(id)
     const state = sessions.binding(id)?.session.getSnapshot()
@@ -552,6 +553,7 @@ export function apply(ctx: Context, config: Config = Config({})): void {
           retry: undefined,
           hooks: {
             offlineStaging: noOfflineStaging,
+            onlineOutboxSend: noOnlineOutboxSend,
             stopShortcut,
             busyEnter: submissionPolicy.busyEnter,
             fileUploads: ABSENT_FILE_UPLOADS,
@@ -634,6 +636,7 @@ export function apply(ctx: Context, config: Config = Config({})): void {
         retry: (failureSeq) => { inputHub.retry(sessionId, failureSeq) },
         hooks: {
           offlineStaging: outbox.availability(sessionId),
+          onlineOutboxSend: outbox.onlineSend(sessionId),
           stopShortcut,
           busyEnter: submissionPolicy.busyEnter,
           fileUploads: conversation.fileUploads,
@@ -669,7 +672,7 @@ export function apply(ctx: Context, config: Config = Config({})): void {
     hooks: { offlineEntries: ObservableSnapshot<readonly OutboxEntry<OfflinePrompt>[]> }
   }
   function OfflineDock({ useOfflineEntries, ...props }: InjectFace<OfflineDockInjected>) {
-    const entries = useOfflineEntries(value => value)
+    const entries = useOfflineEntries(value => value).filter(showOutboxRow)
     return entries.length === 0 ? null : createElement(OfflineRows, { ...props, entries })
   }
   ctx.plugin(queueDockEntry)

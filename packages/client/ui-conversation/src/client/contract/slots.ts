@@ -2,6 +2,7 @@
 import type { ReactNode, RefObject } from 'react'
 import type { FileAttachmentRef, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type { SessionSnapshot } from '@deepseek-ai/dsh-api-session-controller/client'
+import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/types'
 import type { FileUploadReceiptId } from '@deepseek-ai/dsh-client-file-upload/client'
 import type { ImageLightboxLabels } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { WorkspaceSnapshot } from '@deepseek-ai/dsh-api-workspace-controller/client'
@@ -636,6 +637,8 @@ export interface ComposerBarInjected {
   hooks: {
     /** Whether ordinary prompts for this Session are being staged in page memory. */
     offlineStaging: ObservableSnapshot<boolean>
+    /** Online Outbox request awaiting Host confirmation for this Session. */
+    onlineOutboxSend: ObservableSnapshot<SessionRequestId | undefined>
     /** Readable sequence while the fixed Stop command is registered. */
     stopShortcut: ObservableSnapshot<readonly string[]>
     /**

@@ -140,7 +140,7 @@ function mount(
     /** Insert a first-level subagent between the root and selected child. */
     nestedSubagent?: boolean
     /** A composer block another plugin raised for this session. */
-    composerBlock?: { reason: string }
+    composerBlock?: ComposerBarOwnerProps['blocked']
     /** Mutable view ledger used by registration-order regressions. */
     viewTabs?: ViewTab[]
     /** Persisted ids of unpinned View tabs. */
@@ -326,6 +326,7 @@ function mount(
           resolveDraftAttachments={() => []}
           toggleCommandMenu={vi.fn()}
           useOfflineStaging={bindSnapshotSelector(createSnapshotStore(false))}
+          useOnlineOutboxSend={select => select(undefined)}
           useBusyEnter={bindSnapshotSelector(createSnapshotStore<'queue' | 'steer'>('queue'))}
           retry={undefined}
           useStopShortcut={bindSnapshotSelector(createSnapshotStore<readonly string[]>([]))}
@@ -494,6 +495,22 @@ describe('ConversationRoot resident composer', () => {
     const seat = (key: string) => b.seatOwners.filter(call => call.key === key).at(-1)?.owner
     expect(seat('conversation.input.model')).toHaveProperty('locked', false)
     expect(seat('conversation.input.plan')).toEqual({ locked: true })
+  })
+
+  it.each([false, true])('renders an opted-in block inside the resident card (blank: %s)', (blank) => {
+    const reason = 'Remote Host is offline'
+    const b = mount(sessionSnapshotOf({ blank }), blank ? [] : undefined, undefined, {
+      summaryBlank: blank,
+      composerBlock: { reason, presentation: 'banner' },
+    })
+    const box = b.view.getByRole('textbox')
+    const banner = b.view.getByText(reason)
+    const card = box.closest('[data-composer-card]')
+    expect(card?.firstElementChild).toBe(banner)
+    expect(banner.getAttribute('role')).toBe('status')
+    expect(box.getAttribute('data-placeholder')).not.toBe(reason)
+    expect(box.getAttribute('contenteditable')).not.toBe('true')
+    expect(box.getAttribute('aria-haspopup')).toBe(blank ? 'menu' : null)
   })
 
   it('lets the no-workspace posture win over a block', () => {

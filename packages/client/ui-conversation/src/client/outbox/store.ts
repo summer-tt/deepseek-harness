@@ -17,6 +17,8 @@ export interface OutboxEntry<Payload> {
   readonly payload: Readonly<Payload>
   readonly state: 'pending' | 'sending' | 'blocked' | 'ambiguous'
   readonly editable: boolean
+  /** This prompt has waited behind another attempt or for delivery to resume. */
+  readonly waited?: true
   readonly reason?: string
 }
 
@@ -77,9 +79,15 @@ export class OfflineOutbox<Payload> {
     const entry: OrderedEntry<Payload> = {
       id: randomUUID() as SessionRequestId, sessionId, payload, state: 'pending', editable: true, order: ++this.nextOrder,
     }
-    queue.entries.set([...queue.entries.getSnapshot(), entry])
+    const entries = queue.entries.getSnapshot()
+    const waiting = entries.length > 0 || this.flight !== undefined
+      || [...this.queues.values()].some(other => other.ready && other.entries.getSnapshot()[0]?.state === 'pending')
+    const queued: OrderedEntry<Payload> = waiting
+      ? { ...entry, waited: true }
+      : entry
+    queue.entries.set([...entries, queued])
     this.schedule()
-    return entry
+    return queued
   }
 
   /**
@@ -115,7 +123,7 @@ export class OfflineOutbox<Payload> {
     return this.update(sessionId, id, (entry) => {
       if (entry.state !== 'blocked' && entry.state !== 'ambiguous') return entry
       const { id, sessionId, payload, editable, order } = entry
-      return { id, sessionId, payload, editable, order, state: 'pending' }
+      return { id, sessionId, payload, editable, order, state: 'pending', waited: true }
     })
   }
 
@@ -152,11 +160,13 @@ export class OfflineOutbox<Payload> {
    * @param sessionId - exact target Session, or omit to pause all Sessions.
    */
   pause(sessionId?: SessionId): void {
-    if (sessionId === undefined) {
-      for (const queue of this.queues.values()) queue.ready = false
-    } else {
-      const queue = this.queues.get(sessionId)
-      if (queue !== undefined) queue.ready = false
+    for (const [id, queue] of this.queues) {
+      if (sessionId !== undefined && id !== sessionId) continue
+      queue.ready = false
+      const entries = queue.entries.getSnapshot()
+      if (entries.some(entry => entry.state === 'pending' && entry.waited !== true)) {
+        queue.entries.set(entries.map(entry => entry.state === 'pending' ? { ...entry, waited: true } : entry))
+      }
     }
     if (sessionId === undefined || this.flight?.sessionId === sessionId) this.flight?.controller.abort()
   }
@@ -240,7 +250,7 @@ export class OfflineOutbox<Payload> {
         case 'deferred':
           // A fresh resume may have arrived while this attempt was unwinding.
           if (queue.readinessRevision === readinessRevision) queue.ready = false
-          queue.entries.set([entry, ...remaining])
+          queue.entries.set([{ ...entry, waited: true }, ...remaining])
           break
         case 'blocked':
         case 'ambiguous': {

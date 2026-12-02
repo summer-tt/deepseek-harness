@@ -1,12 +1,17 @@
-/* Offline rows live inside the QueueDock panel, so they reuse the dock's
-   36px row rhythm, 13px type and action-button geometry. Frozen rows grow
-   downward for their state explanation; editable rows stay one line until
-   their editor opens. */
-
 .list {
+  box-sizing: border-box;
   display: flex;
   flex-direction: column;
   gap: 2px;
+  width: calc(100% - 2 * var(--dsh-composer-side-clearance));
+  max-width: var(--dsh-composer-card-max-width);
+  margin-inline: auto;
+  padding: 2px var(--dsh-composer-dock-inset);
+  border-radius: var(--dsw-radius-panel);
+  background: var(--dsw-specific-input-major);
+  box-shadow: var(--dsw-elevation-soft);
+  --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2);
+  --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2);
 }
 
 .heading {

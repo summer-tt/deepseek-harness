@@ -222,14 +222,13 @@ export function OfflineRows({ entries, edit, remove, retry, labels }: OfflineRow
   ]
 
   return (
-    <section className={css.list} aria-labelledby={headingId}>
+    <section className={css.list} aria-labelledby={headingId} data-offline-outbox="">
       <h3 id={headingId} className={css.heading}>{labels.heading}</h3>
       <ul className={css.rows} aria-labelledby={headingId}>
         {entries.map((entry) => {
-          const isEditing = editingId === entry.id
+          const isEditing = editingId === entry.id && entry.editable
           const modeText = entry.payload.mode === 'queue' ? labels.modeQueue : labels.modeSteer
           const reason = entry.reason === undefined ? undefined : offlineReasonText(entry.reason, labels)
-          const frozen = !entry.editable
           return (
             <li key={entry.id} className={css.row} data-state={entry.state}>
               {isEditing && draft !== null
@@ -280,7 +279,7 @@ export function OfflineRows({ entries, edit, remove, retry, labels }: OfflineRow
                     <span className={css.preview}>{entry.payload.text}</span>
                     <Tag tone="quiet">{modeText}</Tag>
                     <Tag tone={stateTagTone(entry)}>{stateLabel(entry)}</Tag>
-                    {frozen && (
+                    {(entry.state === 'ambiguous' || entry.state === 'blocked') && (
                       <span className={css.hint} role="note">
                         {entry.state === 'ambiguous' ? labels.ambiguousHint : labels.blockedHint}
                       </span>
