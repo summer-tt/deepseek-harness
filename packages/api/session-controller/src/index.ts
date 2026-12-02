@@ -47,6 +47,7 @@ import type {
   SessionCreateValue,
   SessionFollowFrame,
   SessionFollowRequest,
+  SessionHistoryRoute,
   SessionForkRequest,
   SessionForkValue,
   SessionListRequest,
@@ -185,7 +186,7 @@ export class SessionController extends TypertRemoteService {
   }
 
   /** This Host supports queue transfer and compatible atomic moves. */
-  readonly queueActionsVersion = 2 as const
+  readonly queueActionsVersion: NonNullable<SessionHistoryRoute['queueActionsVersion']> = 2
 
   private historyController!: HistoryController
   private stateController!: StateController
