@@ -260,6 +260,7 @@ describe('session.history projections block', () => {
     expect(snapshot.projections.values.inbox).toEqual({
       'next-turn': [message],
       'next-step': [],
+      queueRevision: 1,
     })
     expect(ctx.agents.get(coldId)).toBeUndefined()
     expect(ctx.sessions.get(coldId)).toBeUndefined()
@@ -281,6 +282,7 @@ describe('session.history projections block', () => {
     expect(during.projections.values.inbox).toEqual({
       'next-turn': [],
       'next-step': [],
+      queueRevision: 0,
     })
 
     session.append('user/message', message, { surfaceOp: 'append' })
@@ -288,6 +290,7 @@ describe('session.history projections block', () => {
     expect(settled.projections.values.inbox).toEqual({
       'next-turn': [],
       'next-step': [],
+      queueRevision: 0,
     })
 
     const rejected = createUserMessage({
@@ -302,6 +305,7 @@ describe('session.history projections block', () => {
     expect(closed.projections.values.inbox).toEqual({
       'next-turn': [],
       'next-step': [],
+      queueRevision: 0,
     })
   })
 

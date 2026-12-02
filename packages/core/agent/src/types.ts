@@ -4,7 +4,7 @@
  * @module @deepseek-ai/dsh-agent/types
  */
 
-import type { ReasoningEffortId } from '@deepseek-ai/dsh-llm/brand'
+import type { MessageId, ReasoningEffortId } from '@deepseek-ai/dsh-llm/brand'
 import type { UserMessage } from '@deepseek-ai/dsh-llm/types'
 // Type-only: the Workspace registry's archive-admission family map this registry merges `turn` into.
 import type {} from '@deepseek-ai/dsh-workspace/types'
@@ -39,10 +39,29 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
 /** One of the two ordered pending-message lists owned by an agent. */
 export type InboxTarget = 'next-turn' | 'next-step'
 
-/** Complete pending Inbox value reconstructed from durable splices. */
+/** Position of a queued prompt relative to another queued prompt. */
+export type InboxQueuePosition = 'before' | 'after'
+
+/** Current queue revision and the result of one requested mutation. */
+export type InboxQueueMutation =
+  | { readonly kind: 'applied'; readonly queueRevision: number }
+  | { readonly kind: 'unchanged' | 'replayed'; readonly queueRevision: number }
+  | { readonly kind: 'stale' | 'missing' | 'ineligible' | 'invalid-anchor' | 'held' | 'edit-conflict'; readonly queueRevision: number }
+
+/** Durable edit status for the supplied item identity and owner token. */
+export type InboxQueueEditOutcome = 'active' | 'committed' | 'canceled' | 'missing'
+
+/** Published metadata for the row held in place during a queue edit. */
+export interface InboxQueueEdit {
+  readonly itemId: MessageId
+}
+
+/** Pending Inbox value including the last next-turn mutation and the held row. */
 export interface InboxState {
   readonly 'next-turn': readonly UserMessage[]
   readonly 'next-step': readonly UserMessage[]
+  readonly queueRevision?: number
+  readonly queueEdit?: InboxQueueEdit
 }
 
 /**
@@ -54,6 +73,8 @@ export interface InboxState {
 export interface InboxWireState {
   readonly 'next-turn': readonly JsonValue[]
   readonly 'next-step': readonly JsonValue[]
+  readonly queueRevision?: number | undefined
+  readonly queueEdit?: InboxQueueEdit | undefined
 }
 
 declare module '@deepseek-ai/dsh-session-projection/types' {
@@ -114,6 +135,17 @@ declare module '@deepseek-ai/dsh-session/types' {
       inserted: UserMessage[]
       outcome?: 'canceled'
     }
+    /** One atomic repositioning of a pending next-turn prompt relative to another. */
+    'agent/inbox/queue-moved': {
+      itemId: MessageId
+      anchorItemId: MessageId
+      position: InboxQueuePosition
+    }
+    /** A durable edit hold or settlement; editKey is the SHA-256 of the client token. */
+    'agent/inbox/queue-edited': { itemId: MessageId; editKey: string } & (
+      | { kind: 'begin' | 'cancel' }
+      | { kind: 'commit'; content: UserMessage['content'] }
+    )
     /**
      * Complete model selection that applies from the next model step until a
      * later selection. Log-only: it never enters derived model history.

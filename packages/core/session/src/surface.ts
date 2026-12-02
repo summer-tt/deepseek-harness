@@ -157,7 +157,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /**
- * Reject noncanonical request-header fields, developer roles/content, and contradictory tool failure metadata.
+ * Reject noncanonical request-header fields, developer roles/content, tool failure metadata, and queue edits.
  * This does not validate complete event payloads or embedded provider streams.
  * @param event - event whose locally related payload fields are inspected.
  * @param subject - event location to include in validation errors.
@@ -216,6 +216,27 @@ export function validateSessionEventData(
     if (!isRecord(message) || message['isError'] !== true) {
       throw new Error(`${subject} error requires message.isError === true`)
     }
+  } else {
+    assertQueueMutation(event.type, data, subject)
+  }
+}
+
+/** Apply event-local queue validation even when the Agent package is absent. */
+function assertQueueMutation(type: string, data: unknown, subject: string): void {
+  if (type === 'agent/inbox/queue-moved' || type === 'agent/inbox/queue-edited') {
+    if (isRecord(data) && typeof data['itemId'] === 'string' && data['itemId'].length > 0) {
+      if (type === 'agent/inbox/queue-moved') {
+        if (typeof data['anchorItemId'] === 'string' && data['anchorItemId'].length > 0
+          && data['itemId'] !== data['anchorItemId'] && (data['position'] === 'before' || data['position'] === 'after')
+          && Object.keys(data).length === 3) return
+      } else if (typeof data['editKey'] === 'string' && /^[0-9a-f]{64}$/.test(data['editKey'])) {
+        if ((data['kind'] === 'begin' || data['kind'] === 'cancel') && Object.keys(data).length === 3) return
+        if (data['kind'] === 'commit' && Array.isArray(data['content']) && Object.keys(data).length === 4
+          && data['content'].every((block: unknown) => isRecord(block) && typeof block['type'] === 'string'
+            && block['type'] !== 'tool-addition' && block['type'] !== 'tool-removal' && block['type'] !== 'tool-result')) return
+      }
+    }
+    throw new Error(`${subject} has an invalid durable queue mutation`)
   }
 }
 

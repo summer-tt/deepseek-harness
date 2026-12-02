@@ -187,6 +187,7 @@ export class InputHub implements SessionInputResolver {
       id: SessionId, text: string, ids: readonly DraftAttachmentId[], mode: InputSubmitMode,
     ) => Promise<SubmitOutcome> | undefined,
     private readonly deferCommands?: (id: SessionId) => boolean,
+    private readonly queueEditorBusy?: (binding: SessionBinding) => boolean,
   ) {}
 
   /**
@@ -250,6 +251,7 @@ export class InputHub implements SessionInputResolver {
       messageSubmitted: (submission) => { reportMessageSubmission(this.rootCtx, submission) },
       inputTriggers: () => this.controller(actx),
       popup: () => this.popup(actx),
+      queueEditorBusy: () => this.queueEditorBusy?.(binding) === true,
       inbox: session.projections.faceOf('inbox') as ObservableSnapshot<InboxState | undefined>,
       defaultSink: async (text, attachmentIds, mode, signal, accept) =>
         this.stage?.(sessionId, text, attachmentIds, mode) ?? this.sink(session, text, attachmentIds, mode, signal, accept),
@@ -428,7 +430,9 @@ export class InputHub implements SessionInputResolver {
    */
   private async steerQueue(session: SessionFace, shell: SessionInputShell): Promise<void> {
     const inbox = session.projections.faceOf('inbox').getSnapshot() as InboxState | undefined
-    const queued = inbox?.['next-turn'] ?? []
+    const binding = this.sessions().binding(session.sessionId)
+    if (binding === undefined || this.queueEditorBusy?.(binding) === true) return
+    const queued = inbox?.['next-turn'].filter(item => item.id !== inbox.queueEdit?.itemId) ?? []
     if (queued.length === 0) return
     for (const item of queued) {
       const result = await session.updateQueue(item.id, { kind: 'steer' })

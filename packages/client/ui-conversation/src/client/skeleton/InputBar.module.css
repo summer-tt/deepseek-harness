@@ -85,6 +85,92 @@
   --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2);
 }
 
+.ordinaryDraft {
+  display: contents;
+}
+
+.ordinaryDraft[hidden] {
+  display: none;
+}
+
+.queueEdit {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  padding: 0 12px 8px;
+}
+
+.queueEditHeader,
+.queueEditFooter {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  color: var(--dsw-alias-label-secondary);
+  font: var(--dsw-font-xs-13);
+}
+
+.queueEditHeader > :first-child {
+  flex: 1 1 auto;
+}
+
+.queueEditSend {
+  margin-inline-start: auto;
+}
+
+.queueEditBlocks {
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  align-content: flex-start;
+  gap: 6px;
+  max-height: var(--dsh-composer-text-max-height);
+  overflow-y: auto;
+  padding: 2px;
+}
+
+.queueEditText {
+  box-sizing: border-box;
+  flex: 1 0 100%;
+  max-width: 100%;
+  min-height: 44px;
+  padding: 4px 6px;
+  resize: vertical;
+  border: 1px solid var(--dsw-alias-border-l1);
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+}
+
+.queueEditFeedback {
+  color: var(--dsw-alias-label-secondary);
+  font: var(--dsw-font-xs-13);
+  overflow-wrap: anywhere;
+}
+
+.queueEditAttachment {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+  padding-inline: 4px;
+  border: 0.5px solid var(--dsw-alias-border-l1);
+  border-radius: var(--dsw-radius-sm);
+  color: var(--dsw-alias-label-secondary);
+  font: var(--dsw-font-xs-13);
+  overflow-wrap: anywhere;
+}
+
+.queueEditImage {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  border-radius: var(--dsw-radius-xs);
+  object-fit: cover;
+}
+
 .blockBanner {
   display: flex;
   align-items: first baseline;

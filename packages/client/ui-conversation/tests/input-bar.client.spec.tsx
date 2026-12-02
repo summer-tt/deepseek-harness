@@ -40,6 +40,7 @@ import { InputBar } from '../src/client/skeleton/InputBar.tsx'
 import type { InputBarProps } from '../src/client/skeleton/InputBar.tsx'
 import { en, zh } from '../src/client/locales.ts'
 import { createComposerFileIntake } from '../src/client/input/file-intake.ts'
+import type { QueueEditView } from '../src/client/contract/queue-edit.ts'
 
 // Every fixture carries the resource hook the resources plugin merges into GlobalStandardProps.
 const useResource = (() => ({ status: 'none' as const, value: undefined, failure: undefined })) as GlobalStandardProps['useResource']
@@ -119,6 +120,7 @@ interface BenchOptions {
   commandMenuOpen?: boolean
   busyEnter?: 'queue' | 'steer'
   toggleCommandMenu?: (selection: { start: number; end: number }) => void
+  queueEditor?: InputBarProps['queueEditor']
 }
 
 /** One pending queue row (the runtime snapshot shape, as the dock tests build it). */
@@ -137,6 +139,9 @@ function bench(over?: BenchOptions) {
     mode: 'queue' | 'steer',
     signal: AbortSignal,
   ) => Promise<SubmitOutcome>>(() => Promise.resolve({ kind: 'success' }))
+  const queueEdit = createSnapshotStore<QueueEditView>({
+    busy: false, canSettle: false,
+  })
   const lex = over?.lexicon
   const session = createSnapshotStore<SessionSnapshot>(snapshotOf({
     running: over?.running ?? false,
@@ -149,6 +154,7 @@ function bench(over?: BenchOptions) {
   const shell = new SessionInputShell({
     actx: SCTX,
     defaultSink: sink,
+    queueEditorBusy: () => queueEdit.getSnapshot().draft !== undefined,
     commandAttachments: { serialize: () => Promise.resolve([]), release: () => {}, unsupportedNotice: (token: string) => `${token.trim()} attachments-unsupported` },
     inbox: createSnapshotStore<InboxState>({
       'next-turn': over?.queue ?? [],
@@ -220,6 +226,8 @@ function bench(over?: BenchOptions) {
     keyboard: shell,
     useOfflineStaging: bindSnapshotSelector(createSnapshotStore(over?.offlineStaging === true)),
     useOnlineOutboxSend: bindSnapshotSelector(onlineOutboxSend),
+    useQueueEdit: bindSnapshotSelector(queueEdit),
+    ...(over?.queueEditor === undefined ? {} : { queueEditor: over.queueEditor }),
     addFiles: over?.addFiles ?? (() => null),
     useFileUploads: bindSnapshotSelector(createSnapshotStore<DraftFileUploads>(over?.fileUploads ?? {})),
     retryFileUpload: undefined,
@@ -279,7 +287,7 @@ function bench(over?: BenchOptions) {
   const interruptButton = view.container.querySelector<HTMLButtonElement>('button[aria-label="停止生成"]')
   return {
     view, textarea, button, interruptButton, props, sink, shell, wiring: shell, session, stop, removeAttachment, slotCalls,
-    menuLauncher, busyEnter, stopShortcut, retry, onlineOutboxSend,
+    menuLauncher, busyEnter, stopShortcut, retry, onlineOutboxSend, queueEdit,
     steerQueue: over?.steerQueue,
     get placeholder() { return placeholderOf(view.container) },
     get inputDisabled() { return textarea.getAttribute('aria-disabled') === 'true' },
@@ -329,6 +337,34 @@ it('waits for slow Outbox confirmation and leaves Send usable for a new draft', 
   expect(send.disabled).toBe(false)
   fireEvent.click(send)
   expect(b.sink).toHaveBeenCalledOnce()
+})
+
+it('sets aside the regular draft during a queue edit and restores the same editor on exit', async () => {
+  const queueEditor = {
+    setText: vi.fn(), commit: vi.fn(), cancel: vi.fn(), dismiss: vi.fn(), removeOriginal: vi.fn(),
+    addImages: vi.fn(), removeImage: vi.fn(), checkResult: vi.fn(), loadImage: vi.fn(async () => 'blob:unused'),
+  } satisfies NonNullable<InputBarProps['queueEditor']>
+  const b = bench({ draft: 'Keep the ordinary draft', queueEditor })
+  const itemId = row('held').id
+  act(() => { b.queueEdit.set({
+    busy: false, canSettle: true,
+    draft: { itemId, blocks: [{ type: 'text', index: 0, text: 'Edit the queued draft' }], images: [], lostImages: false },
+  }) })
+  const queued = b.view.getByRole('textbox', { name: zh['queue.editText'] })
+  expect((queued as HTMLTextAreaElement).value).toBe('Edit the queued draft')
+  expect(b.view.queryByRole('button', { name: zh['input.send'] })).toBeNull()
+  act(() => { b.shell.submit() })
+  expect(b.sink).not.toHaveBeenCalled()
+  fireEvent.keyDown(queued, { key: 'Enter', shiftKey: true })
+  expect(queueEditor.commit).not.toHaveBeenCalled()
+  fireEvent.keyDown(queued, { key: 'Enter' })
+  expect(queueEditor.commit).toHaveBeenCalledOnce()
+  fireEvent.click(b.view.getByRole('button', { name: zh['queue.cancelEdit'] }))
+  expect(queueEditor.cancel).toHaveBeenCalledOnce()
+  act(() => { b.queueEdit.set({ busy: false, canSettle: false }) })
+  expect(b.view.container.querySelector('[data-composer-input]')).toBe(b.textarea)
+  fireEvent.click(b.view.getByRole('button', { name: zh['input.send'] }))
+  await vi.waitFor(() => { expect(b.sink.mock.calls[0]?.[0]).toBe('Keep the ordinary draft') })
 })
 
 it('offers the play action only for an empty, idle composer with an eligible failure', async () => {

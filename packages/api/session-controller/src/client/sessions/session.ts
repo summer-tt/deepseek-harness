@@ -19,6 +19,7 @@ import type {
   SessionProjectionBaseline,
   SessionPromptRequest,
   SessionRequestId,
+  SessionUpdateQueueValue,
   SessionWireHeader,
 } from '../../types.ts'
 import type {
@@ -37,7 +38,7 @@ import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
 import { sameHistoryValue } from './history-records.ts'
 import type { DesktopHistoryOpening, DesktopHistoryStagedOpening } from '../../desktop-history-cache.ts'
 import { desktopHistoryScope, desktopHistorySeed, type DesktopHistoryBinding, type DesktopHistoryClient } from './desktop-history.ts'
-import { MAX_HISTORY_CACHE_RECORDS, type DurableHistoryWindow, type HistoryAuthorization } from './history-cache.ts'
+import { historyServer, MAX_HISTORY_CACHE_RECORDS, type DurableHistoryWindow, type HistoryAuthorization } from './history-cache.ts'
 import type { RemoteFailure, RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
 import type { SessionRemotes } from './remotes.ts'
 import { ProjectionValueStore } from './projection-store.ts'
@@ -246,6 +247,7 @@ export class Session implements SessionFace {
     this.snapshotCache = this.buildSnapshot()
     this.stopObservingInbox = this.projections.faceOf('inbox').subscribe(() => {
       this.observeSubmissionInbox()
+      if ((this.snapshotCache.queueActionsAvailable === true) !== this.canUpdateQueue()) this.notifier.markDirty()
     })
   }
 
@@ -418,9 +420,35 @@ export class Session implements SessionFace {
     return { ok: true, value: { attachment: result.value.attachment, data } }
   }
 
+  /** Whether the live session can apply advanced queue actions. */
+  canUpdateQueue(): boolean {
+    const inbox = this.projections.values().inbox
+    if (this.removed || this.address !== undefined || this.openState !== 'open'
+      || this.historyAvailability !== 'confirmed' || inbox?.queueRevision === undefined) return false
+    return historyServer(this.sessionAddress()) === undefined || this.queueRouteEpoch() !== undefined
+  }
+
   /** Apply one operation to a still-pending queue occurrence. */
-  async updateQueue(itemId: MessageId, action: QueueAction): Promise<RemoteResult<{ accepted: true }>> {
-    return this.remote.session.updateQueue({ sessionId: this.sessionId, itemId, action })
+  async updateQueue(itemId: MessageId, action: QueueAction): Promise<RemoteResult<SessionUpdateQueueValue>> {
+    if (action.kind === 'edit' || action.kind === 'remove' || action.kind === 'steer') {
+      return this.remote.session.updateQueue({ sessionId: this.sessionId, itemId, action })
+    }
+    if (!this.canUpdateQueue()) {
+      return { ok: false, error: new RemoteError('session/queue-unsupported', 'The current Session route cannot update this queue.', {}) }
+    }
+    const queueRouteEpoch = this.queueRouteEpoch()
+    return this.remote.session.updateQueueAdvanced({
+      sessionId: this.sessionId, itemId, action,
+      ...(queueRouteEpoch === undefined ? {} : { queueRouteEpoch }),
+    })
+  }
+
+  private queueRouteEpoch(): string | undefined {
+    const opening = this.openingAuthorization
+    const route = opening?.route
+    if (route?.queueActionsVersion !== 1 || route.available !== true) return undefined
+    if (this.options.history?.authorization(this.sessionAddress()) !== opening) return undefined
+    return route.routeEpoch
   }
 
   /**
@@ -1482,6 +1510,7 @@ export class Session implements SessionFace {
       historyAvailability: this.historyAvailability,
       historyEpoch: this.historyEpoch,
       ...this.promptAuthority(),
+      ...this.queueAuthority(),
       hasMore: this.hasMore,
       historyWasPartial: this.historyWasPartial,
       loadingOlder: this.loadingOlder,
@@ -1493,6 +1522,17 @@ export class Session implements SessionFace {
       // The flag is set before the receipt; the Session leaves blank only once the Host accepted the prompt.
       awaitingFirstTurn: this.firstPromptPendingTurn && !this.blankBit,
     }
+  }
+
+  private queueAuthority(): Pick<SessionSnapshot, 'queueActionsAvailable' | 'queueRouteIdentity'> {
+    const available = this.canUpdateQueue() ? { queueActionsAvailable: true as const } : {}
+    const grant = this.historyGrant
+    if (this.removed || this.address !== undefined || grant === undefined || this.historyAvailability === 'unavailable'
+      || this.options.history?.presentation(this.sessionAddress()) !== grant) return available
+    const route = grant.route
+    if (route === undefined) return { ...available, queueRouteIdentity: JSON.stringify([grant.ownerEpoch, this.sessionId]) }
+    if (!route.continuityEpoch) return available
+    return { ...available, queueRouteIdentity: JSON.stringify([grant.ownerEpoch, route.serverId, route.continuityEpoch, this.sessionId]) }
   }
 
   private promptAuthority(): Pick<SessionSnapshot,

@@ -68,6 +68,32 @@ describe('current event admission at EOF', () => {
     }
   })
 
+  it.each([
+    { type: 'agent/inbox/queue-moved', data: { itemId: 'a', anchorItemId: 'b', position: 'before' } },
+    { type: 'agent/inbox/queue-edited', data: { itemId: 'a', editKey: 'a'.repeat(64), kind: 'commit', content: [] } },
+  ])('admits required $type through the current store', async ({ type, data }) => {
+    const event = { type, seq: 0, time: 1, data }
+    const bytes = Buffer.from([header, event].map(row => JSON.stringify(row)).join('\n') + '\n')
+    const path = await store(bytes)
+    const reader = await ctx.sessionPersistence.open(id, 'read')
+    try {
+      expect((await reader.read()).events).toEqual([event])
+    } finally {
+      await reader.close()
+    }
+    expect(await readFile(path)).toEqual(bytes)
+  })
+
+  it('refuses a malformed committed queue edit before returning a read handle', async () => {
+    const event = { type: 'agent/inbox/queue-edited', seq: 0, time: 1, data: { itemId: 'a', editKey: 'a'.repeat(64), kind: 'commit', content: null } }
+    const bytes = Buffer.from([header, event].map(row => JSON.stringify(row)).join('\n') + '\n')
+    const path = await store(bytes)
+    for (const access of ['read', 'write'] as const) {
+      await expect(ctx.sessionPersistence.open(id, access)).rejects.toThrow('invalid durable queue mutation')
+      expect(await readFile(path)).toEqual(bytes)
+    }
+  })
+
   it.each(obsoleteTypes)('retains ignorable %s through scanning and a provider append', async (type) => {
     const event = obsoleteEvent(type, true)
     const bytes = Buffer.from(prefix + JSON.stringify(event) + '\n')

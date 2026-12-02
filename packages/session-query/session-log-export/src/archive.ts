@@ -239,6 +239,7 @@ function collectEventAttachmentRefs(
   if (typeof data !== 'object' || data === null) return
   const carrier = data as {
     content?: unknown
+    kind?: unknown
     message?: { content?: unknown }
     inserted?: unknown
     summary?: unknown
@@ -246,6 +247,11 @@ function collectEventAttachmentRefs(
     stream?: Array<{ type?: unknown; chunk?: { type?: unknown; block?: unknown } }>
   }
   switch (row.type) {
+    case 'agent/inbox/queue-edited':
+      if (carrier.kind !== 'commit') return
+      // Edited content can be the only reference before the prompt is claimed.
+      collectAttachmentRefs(carrier.content, images, files)
+      return
     case 'user/message': case 'tool/ptc-dispatch':
       collectAttachmentRefs(carrier.content, images, files)
       return

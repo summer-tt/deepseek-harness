@@ -2,6 +2,7 @@
 import { createClientTest, webApp } from '@deepseek-ai/dsh-client-test-runtime/src/assembly/index.ts'
 import { RemoteStreamCarrierError } from '@deepseek-ai/dsh-api-gateway/client'
 import { SessionId, SessionSeq } from '@deepseek-ai/dsh-session/types'
+import { MessageId } from '@deepseek-ai/dsh-llm/brand'
 import { RemoteError, type RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
 import { ok, type RemoteMock } from '@deepseek-ai/dsh-remote-mock'
 import { expect, vi } from 'vitest'
@@ -982,6 +983,46 @@ it('exposes prompt authority only after a negotiated ordinary relay opening and 
   await emit(mock, 'api-session/history-route', { ...next, available: false })
   expect(session.getSnapshot().promptRouteIdentity).toBeUndefined()
   expect(session.getSnapshot().promptHistoryOwner).toBeUndefined()
+})
+
+it('allows advanced queue actions only on a live capable relay route with an Inbox revision', async ({ mock, start }) => {
+  const inbox = { 'next-turn': [], 'next-step': [], queueRevision: 3 }
+  const route = { ...ROUTE, continuityEpoch: 'same-pairing' }
+  const upgraded = { ...route, queueActionsVersion: 1 }
+  mock.remote.session.list.mockResolvedValue(ok({ items: [{
+    sessionId: PARENT, updatedAt: 1, running: false, blank: false, agentAvailable: true,
+    projections: { kind: 'sequenced', asOfSeq: 3, values: { inbox } },
+  }] }))
+  mock.stream(FOLLOW, ([value], stream) => {
+    stream.push(followSnapshot({ ...page(0, 3), projections: { asOfSeq: 3, values: { inbox } } }, followRequest(value)))
+  })
+  mock.remote.session.updateQueueAdvanced.mockResolvedValue(ok({ accepted: true, queueRevision: 4 }))
+  mock.remote.session.updateQueue.mockResolvedValue(ok({ accepted: true }))
+  const { ctx } = await start()
+  await ctx.sessions.refresh()
+  await emit(mock, 'api-session/history-owner', OWNER)
+  await emit(mock, 'api-session/history-route', route)
+  using ref = ctx.sessions.retain(PARENT, { source: 'gateway' })
+  await ref.ready
+  const { session } = ref.binding
+  const itemId = MessageId('item-id')
+  const action = { kind: 'restoreEdit' as const, expectedQueueRevision: 3 }
+  expect(session.getSnapshot().queueActionsAvailable).toBeUndefined()
+  await expect(session.updateQueue(itemId, action)).resolves.toMatchObject({ ok: false, error: { code: 'session/queue-unsupported' } })
+  await expect(session.updateQueue(itemId, { kind: 'remove' })).resolves.toMatchObject({ ok: true })
+
+  await emit(mock, 'api-session/history-route', upgraded)
+  await vi.waitFor(() => { expect(session.getSnapshot().queueActionsAvailable).toBe(true) })
+  expect(session.getSnapshot().queueRouteIdentity).toBe(JSON.stringify([OWNER.ownerEpoch, ROUTE.serverId, route.continuityEpoch, PARENT]))
+  await expect(session.updateQueue(itemId, action)).resolves.toMatchObject({ ok: true, value: { queueRevision: 4 } })
+  expect(mock.remote.session.updateQueueAdvanced).toHaveBeenCalledExactlyOnceWith({
+    sessionId: PARENT, itemId, action, queueRouteEpoch: route.routeEpoch,
+  })
+
+  await emit(mock, 'api-session/history-route', { ...upgraded, available: false, suspended: true })
+  expect(session.getSnapshot().queueActionsAvailable).toBeUndefined()
+  await expect(session.updateQueue(itemId, action)).resolves.toMatchObject({ ok: false, error: { code: 'session/queue-unsupported' } })
+  expect(mock.remote.session.updateQueueAdvanced).toHaveBeenCalledTimes(1)
 })
 
 it('restores cached relay history across a Web carrier change only for matching continuity', async ({ mock, start }) => {

@@ -6,7 +6,7 @@ import { contextMenuHook } from '@deepseek-ai/dsh-client-test-runtime'
  */
 import type { GlobalStandardProps } from '@deepseek-ai/dsh-client-ui-slots'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, waitFor, within } from '@testing-library/react'
 import { useSyncExternalStore } from 'react'
 import type {
   SessionListState, SessionSnapshot, UseProjection,
@@ -24,7 +24,7 @@ import type { SessionStatusSnapshot } from '@deepseek-ai/dsh-client-ui-session/c
 import { zh as commonZh } from '@deepseek-ai/dsh-client-locale/src/locales/zh.ts'
 import type { InputState } from '../src/client/contract/input.ts'
 import { zh } from '../src/client/locales.ts'
-import { QueueDock, queueDockEntry, type QueueDockInjected, type QueueDockProps } from '../src/client/queue/QueueDock.tsx'
+import { QueueDock, queueDockEntry, type QueueDockProps } from '../src/client/queue/QueueDock.tsx'
 import type { UserTextInput } from '../src/client/index.ts'
 import { createUserTextFixture } from './user-text-component-fixture.client.tsx'
 
@@ -100,7 +100,7 @@ const INPUT_STATE: InputState = { draft: '', attachmentIds: [], draftRev: 0, pha
 const t: QueueDockProps['t'] = makeTranslate(zh, commonZh)
 const usePanelInfo: GlobalStandardProps['usePanelInfo'] = selector => selector({ activePanelId: null })
 
-function kitFor(snapshot: SessionSnapshot, injected: Partial<QueueDockInjected> = {}) {
+function kitFor(snapshot: SessionSnapshot, injected: Partial<QueueDockProps> = {}) {
   const renderText = createUserTextFixture()
   const renderFactorySlot: QueueDockProps['renderFactorySlot'] = (name, owner) => {
     if (name !== 'conversation.user.text') throw new Error(`Unexpected queue Factory: ${name}`)
@@ -129,6 +129,7 @@ function kitFor(snapshot: SessionSnapshot, injected: Partial<QueueDockInjected> 
     session: snapshot,
     input: INPUT_STATE,
     updateQueue: vi.fn(() => Promise.resolve()),
+    useQueueEdit: bindSnapshotSelector(createSnapshotStore({ busy: false, canSettle: false })),
     notify: vi.fn(),
     loadImage: vi.fn(() => Promise.resolve('blob:unused')),
     ...injected,
@@ -783,12 +784,101 @@ describe('QueueDock', () => {
     expect(container.innerHTML).toBe('')
   })
 
+  it('moves a queued row by keyboard using the displayed revision and ordinary neighbor', async () => {
+    const first = row('first', 'First')
+    const second = row('second', 'Second')
+    const base = snapshotWith([first, second])
+    const snap: TestSnapshot = {
+      ...base, queueActionsAvailable: true, queueRouteIdentity: 'owner-and-session',
+      testInbox: { ...base.testInbox, queueRevision: 11 },
+    }
+    const updateQueue = vi.fn(async () => {})
+    const source = liveSession(snap)
+    const view = render(<QueueDock {...kitFor(snap, { updateQueue, beginEdit: vi.fn(async () => true) })}
+      useSession={source.useSession} useProjection={source.useProjection} />)
+    fireEvent.click(view.getByRole('button', { expanded: false }))
+    const [firstHandle] = view.getAllByRole('button', { name: t('queue.move') })
+    expect(firstHandle).toBeDefined()
+    firstHandle!.focus()
+    fireEvent.keyDown(firstHandle!, { key: 'ArrowDown' })
+    await waitFor(() => {
+      expect(updateQueue).toHaveBeenCalledWith(first.id, { kind: 'move', anchorItemId: second.id, position: 'after', expectedQueueRevision: 11 })
+    })
+    expect(document.activeElement).toBe(firstHandle)
+  })
+
+  it('asks before setting aside a draft, then opens the edit against the displayed revision', () => {
+    const item = imageRow('illustrated', 'first-ref', 'Prompt')
+    const base = snapshotWith([item])
+    const snap: TestSnapshot = {
+      ...base, queueActionsAvailable: true, queueRouteIdentity: 'owner-and-session',
+      testInbox: { ...base.testInbox, queueRevision: 7 },
+    }
+    const source = liveSession(snap)
+    const beginEdit = vi.fn(async () => true)
+    const view = render(<QueueDock {...kitFor(snap, { beginEdit, input: { ...INPUT_STATE, draft: 'Unsent draft' } })}
+      useSession={source.useSession} useProjection={source.useProjection} />)
+    fireEvent.click(view.getByRole('button', { name: t('queue.edit') }))
+    expect(view.getByRole('dialog')).toBeTruthy()
+    expect(beginEdit).not.toHaveBeenCalled()
+    fireEvent.click(view.getByRole('button', { name: t('queue.keepDraft') }))
+    expect(beginEdit).not.toHaveBeenCalled()
+    fireEvent.click(view.getByRole('button', { name: t('queue.edit') }))
+    fireEvent.click(within(view.getByRole('dialog')).getByRole('button', { name: t('queue.edit') }))
+    expect(beginEdit).toHaveBeenCalledWith(item.id, 7, true)
+  })
+
+  it.each(['legacy authorization', 'missing route identity'])('keeps text-only editing with %s', (condition) => {
+    const plain = row('plain', 'Editable text')
+    const illustrated = imageRow('illustrated', 'stored-ref', 'Keep the image')
+    const base = snapshotWith([plain, illustrated])
+    const snap: TestSnapshot = {
+      ...base, queueActionsAvailable: true,
+      ...(condition === 'legacy authorization' ? { queueRouteIdentity: 'owner-and-session' } : {}),
+      testInbox: { ...base.testInbox, queueRevision: 7 },
+    }
+    const source = liveSession(snap)
+    const beginEdit = vi.fn(async () => true)
+    const view = render(<QueueDock {...kitFor(snap, {
+      beginEdit, useAccess: endpoint => condition !== 'legacy authorization' || endpoint !== 'session/updateQueueAdvanced',
+    })} useSession={source.useSession} useProjection={source.useProjection} />)
+    fireEvent.click(view.getByRole('button', { expanded: false }))
+    const [editText, editImage] = view.getAllByRole('button', { name: t('queue.edit') })
+    expect(editImage).toHaveProperty('disabled', true)
+    fireEvent.click(editText!)
+    expect(view.getByRole('textbox')).toHaveProperty('value', 'Editable text')
+    expect(beginEdit).not.toHaveBeenCalled()
+  })
+
+  it('renders the held position and confirms recovery for a window without the edit token', async () => {
+    const item = row('held', 'Do not remove or steer')
+    const base = snapshotWith([item])
+    const snap: TestSnapshot = {
+      ...base, queueActionsAvailable: true, queueRouteIdentity: 'owner-and-session',
+      testInbox: { ...base.testInbox, queueRevision: 8, queueEdit: { itemId: item.id } },
+    }
+    const updateQueue = vi.fn(async () => {})
+    const source = liveSession(snap)
+    const view = render(<QueueDock {...kitFor(snap, { updateQueue, beginEdit: vi.fn(async () => true) })}
+      useSession={source.useSession} useProjection={source.useProjection} />)
+    expect(view.getByRole('status').textContent).toBe(t('queue.paused'))
+    for (const key of ['queue.move', 'queue.edit', 'queue.remove', 'queue.steer', 'queue.resume'] as const) {
+      expect(view.queryByRole('button', { name: t(key) })).toBeNull()
+    }
+    fireEvent.click(view.getByRole('button', { name: t('queue.restore') }))
+    expect(view.getByText(t('queue.restoreConfirm'))).toBeTruthy()
+    expect(updateQueue).not.toHaveBeenCalled()
+    fireEvent.click(within(view.getByRole('dialog')).getByRole('button', { name: t('queue.restore') }))
+    await waitFor(() => { expect(updateQueue).toHaveBeenCalledWith(item.id, { kind: 'restoreEdit', expectedQueueRevision: 8 }) })
+  })
+
   it('registers as the terminal composer-context entry', () => {
-    expect(queueDockEntry.name).toBe('conversation-queue-dock')
-    expect(queueDockEntry.inject).toEqual(['slots', 'conversation', 'sessions', 'uiConversation'])
+    const entry = queueDockEntry()
+    expect(entry.name).toBe('conversation-queue-dock')
+    expect(entry.inject).toEqual(['slots', 'conversation', 'sessions', 'uiConversation'])
     const register = vi.fn(() => () => undefined)
     const inject = vi.fn((_name: string, callback: () => () => void) => callback())
-    queueDockEntry.apply({ slots: { inject, register } } as never)
+    entry.apply({ slots: { inject, register } } as never)
     expect(inject).toHaveBeenCalledWith('conversation.input.dock', expect.any(Function))
     expect(register).toHaveBeenCalledWith(
       expect.objectContaining({ name: 'conversation.input.dock', id: 'queue', order: 20 }),

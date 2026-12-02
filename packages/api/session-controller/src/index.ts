@@ -65,6 +65,7 @@ import type {
   SessionSelectModelValue,
   SessionProjectionsRequest,
   SessionProjectionsValue,
+  SessionUpdateQueueAdvancedRequest,
   SessionUpdateQueueRequest,
   SessionUpdateQueueValue,
 } from './types.ts'
@@ -182,6 +183,9 @@ export class SessionController extends TypertRemoteService {
   (id: SessionId, range?: DesktopHistoryVersionRange) => DesktopHistoryVersionReceipt | undefined {
     return this.historyController.registerDesktopHistory(peer, revoked)
   }
+
+  /** This Host supports the first atomic queue mutation protocol. */
+  readonly supportsQueueActions: true = true
 
   private historyController!: HistoryController
   private stateController!: StateController
@@ -553,6 +557,19 @@ export class SessionController extends TypertRemoteService {
   @Remote('updateQueue')
   updateQueue(request: SessionUpdateQueueRequest): Promise<SessionUpdateQueueValue> {
     return this.commands.updateQueue(request)
+  }
+
+  /**
+   * Atomically move or edit an ordinary next-turn prompt.
+   * @param request - scope, item, and queue action; a relay route must already be verified and stripped.
+   * @returns the current revision and, when beginning an edit, the original ordered content.
+   */
+  @Remote('updateQueueAdvanced')
+  updateQueueAdvanced(request: SessionUpdateQueueAdvancedRequest): Promise<SessionUpdateQueueValue> {
+    if (request.queueRouteEpoch !== undefined) {
+      throw new RemoteError('gateway/bad-request', 'queueRouteEpoch is valid only on a verified relay route', {})
+    }
+    return this.commands.updateQueueAdvanced(request)
   }
 
   /**

@@ -7,7 +7,7 @@ import type {
 } from '@deepseek-ai/dsh-attachment'
 import type { Branded } from '@deepseek-ai/dsh-brand'
 import type { LlmAttemptId, MessageId } from '@deepseek-ai/dsh-llm/brand'
-import type { LlmModelBadge, TextBlock } from '@deepseek-ai/dsh-llm'
+import type { LlmModelBadge, TextBlock, UserMessage } from '@deepseek-ai/dsh-llm'
 import type { SessionId, SessionSeq, SessionSeqCursor } from '@deepseek-ai/dsh-session/types'
 import type { SessionProjectionMap, SessionProjectionSummaryExcluded, SessionProjectionSummaryValues } from '@deepseek-ai/dsh-session-projection/types'
 import type { PeerId, Principal } from '@deepseek-ai/dsh-typert-protocol'
@@ -143,7 +143,10 @@ export interface ModelCatalog {
 }
 
 /** One client-requested mutation of a still-pending queue item. */
-export type QueueAction =
+export type QueueAction = LegacyQueueAction | AdvancedQueueAction
+
+/** Queue actions available on older Hosts and relays. */
+export type LegacyQueueAction =
   | {
     readonly kind: 'edit'
     /** Non-empty text-only replacement content. */
@@ -151,6 +154,27 @@ export type QueueAction =
   }
   | { readonly kind: 'remove' }
   | { readonly kind: 'steer' }
+
+/** A newly submitted part or the ordered index of an image in the held original. */
+export type QueueEditContentPart = PromptContentPart | { readonly type: 'queue-image'; readonly index: number }
+
+/** Atomic moves and recoverable edits of ordinary queued prompts. */
+export type AdvancedQueueAction =
+  | {
+    readonly kind: 'move'
+    readonly anchorItemId: MessageId
+    readonly position: 'before' | 'after'
+    readonly expectedQueueRevision: number
+  }
+  | {
+    readonly kind: 'beginEdit'
+    /** Client-minted UUID. Only its digest is persisted by the Host. */
+    readonly editId: string
+    readonly expectedQueueRevision: number
+  }
+  | { readonly kind: 'cancelEdit'; readonly editId: string }
+  | { readonly kind: 'restoreEdit'; readonly expectedQueueRevision: number }
+  | { readonly kind: 'commitEdit'; readonly editId: string; readonly content: readonly QueueEditContentPart[] }
 
 /** One Session list entry. */
 export interface SessionSummary {
@@ -207,6 +231,12 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
     }
     'session/attachment-invalid': { readonly reason: string }
     'session/queue-item-not-found': { readonly itemId: MessageId }
+    'session/queue-unsupported': Record<string, never>
+    'session/queue-persistence-uncertain': { readonly itemId: MessageId }
+    'session/queue-conflict': {
+      readonly itemId: MessageId
+      readonly reason: 'stale' | 'invalid-anchor' | 'held' | 'edit-conflict' | 'ineligible'
+    }
     'session/steer-unavailable': { readonly itemId: MessageId }
     /** The original turn could not accept a new steering input. */
     'session/prompt-turn-unavailable': { readonly sessionId: SessionId; readonly startSeq: SessionSeq }
@@ -368,12 +398,25 @@ export interface SessionAttachmentValue {
 export interface SessionUpdateQueueRequest {
   readonly sessionId: SessionId
   readonly itemId: MessageId
-  readonly action: QueueAction
+  readonly action: LegacyQueueAction
+}
+
+/** Advanced queue mutation routed to a Host that implements this protocol. */
+export interface SessionUpdateQueueAdvancedRequest {
+  readonly sessionId: SessionId
+  readonly itemId: MessageId
+  readonly action: AdvancedQueueAction
+  /** Current relay route, verified and removed by the relay before calling the Host. */
+  readonly queueRouteEpoch?: string
 }
 
 /** Receipt after one pending queue mutation commits. */
 export interface SessionUpdateQueueValue {
   readonly accepted: true
+  /** Current next-turn revision, present for advanced actions. */
+  readonly queueRevision?: number
+  /** Original ordered content, present after a successful beginEdit. */
+  readonly editContent?: UserMessage['content']
 }
 
 /** Active-turn cancellation request. */
@@ -769,6 +812,8 @@ export interface SessionHistoryRoute {
   readonly revokedCacheEpoch?: string
   /** Present when the relay and paired Host can enforce conditional prompt delivery. */
   readonly supportsExpectedPromptTurn?: true
+  /** Present when the relay and paired Host support advanced queue actions on this route. */
+  readonly queueActionsVersion?: 1
   /** An unavailable transport whose previously verified authorization can still resume. */
   readonly suspended?: true
 }

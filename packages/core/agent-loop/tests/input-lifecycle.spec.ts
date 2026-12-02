@@ -52,6 +52,43 @@ async function harness() {
   return { ctx, root, adapter, handle, agent: handle.agent }
 }
 
+it('skips a held next-turn prompt, then wakes once when its edit commits', async () => {
+  const { ctx, agent } = await harness()
+  const entered = Promise.withResolvers<undefined>()
+  const release = Promise.withResolvers<undefined>()
+  const claimed: string[] = []
+  ctx.on('agent/inbox/claimed', ({ message }) => { claimed.push(message.id) })
+  const prompt = input('original')
+  const other = input('other')
+  const work = agent.runMaintenance(async () => {
+    entered.resolve(undefined)
+    await release.promise
+  })
+  try {
+    await entered.promise
+    agent.followup(prompt)
+    const revision = agent.session.seq
+    expect(agent.inbox.beginQueueEdit?.(prompt.id, 'owner-token', revision)).toMatchObject({ kind: 'applied' })
+    agent.followup(other)
+  } finally {
+    release.resolve(undefined)
+    await work
+  }
+  await agent.whenIdle()
+  expect(claimed).toEqual([other.id])
+  expect(agent.inbox.nextTurn).toEqual([prompt])
+  expect(agent.status).toBe('idle')
+
+  expect(agent.commitQueueEdit?.(prompt.id, 'owner-token', input('revised'))).toMatchObject({ kind: 'applied' })
+  await agent.whenIdle()
+  expect(agent.commitQueueEdit?.(prompt.id, 'owner-token', input('retry'))).toMatchObject({ kind: 'replayed' })
+  await agent.whenIdle()
+  expect(claimed).toEqual([other.id, prompt.id])
+  expect(agent.session.snapshotEvents().flatMap(event => event.type === 'user/message' ? [event.data.content] : []))
+    .toEqual([other.content, input('revised').content])
+  expect(agent.session.snapshotEvents().filter(event => event.type === 'turn/start')).toHaveLength(2)
+})
+
 it('cancellation still aborts the running request when queue clearing fails', async () => {
   const { ctx, agent } = await harness()
   const entered = Promise.withResolvers<AbortSignal>()

@@ -24,7 +24,7 @@ import type { SnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type {
   ComposerAttachment, ComposerFileAttachment, ComposerImageAttachment, DraftFileUpload,
 } from './contract/slots.ts'
-import type { QueueAction } from '@deepseek-ai/dsh-api-session-controller/types'
+import type { PromptContentPart, QueueAction } from '@deepseek-ai/dsh-api-session-controller/types'
 import type { MessageId } from '@deepseek-ai/dsh-llm/brand'
 import type { ComposerBlocks } from './contract/composer-blocks.ts'
 import type {
@@ -611,6 +611,15 @@ export class ConversationController extends Service implements IConversation {
         && uiConversation?.seedImageUrl(sessionId, ref, attachment.previewUrl) === true) continue
       revokePreview(attachment.previewUrl)
     }
+  }
+
+  /**
+   * Encode one newly picked image for a queue edit.
+   * @param file - browser-owned raster image.
+   * @returns the image part accepted by the Host prompt API.
+   */
+  async encodeQueueImage(file: File): Promise<Extract<PromptContentPart, { type: 'image' }>> {
+    return { type: 'image', ...await this.encodeImage(file) }
   }
 
   /** Canonical base64 wire form of one browser image file. */

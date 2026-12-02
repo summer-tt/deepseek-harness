@@ -2,7 +2,7 @@ import { unsupportedModel } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { Context } from '@deepseek-ai/cordis'
 import { agentEvents, type Agent } from '@deepseek-ai/dsh-agent'
 import { createUserMessage, freezeMessage } from '@deepseek-ai/dsh-llm'
-import SessionStore, { Session, SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore, { Session, SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session'
 import type { UserMessage } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { describe, expect, it, onTestFinished } from 'vitest'
@@ -106,6 +106,7 @@ describe('ReactLoopInbox', () => {
     expect(ctx.sessionProjections.snapshot(session).values.inbox).toEqual({
       'next-turn': [pending],
       'next-step': [],
+      queueRevision: 1,
     })
     const row = ctx.sessionProjections.checkpoint(session).inbox
 
@@ -173,6 +174,129 @@ describe('ReactLoopInbox', () => {
 
   })
 
+  it('gives a fork an ordinary copy of the held row and no authority from the parent', async () => {
+    const { ctx, session, inbox } = await inboxAgent('inbox-held-fork')
+    const prompt = createUserMessage({ content: [], source: { kind: 'user' } })
+    inbox.append('next-turn', prompt)
+    inbox.beginQueueEdit(prompt.id, 'parent', 1)
+    const child = ctx.sessions.fork(session, undefined, SessionId('inbox-held-child'))
+    const projection = await ctx.sessionProjections.register(inboxProjectionDefinition)
+    const childAgent = stubAgent(child.id, { ctx, session: child })
+    const childInbox = new ReactLoopInbox(projection.readerFor(child), child, agentEvents(ctx, childAgent))
+
+    expect(childInbox.queueEdit).toBeUndefined()
+    expect(childInbox.queueEditOutcome(prompt.id, 'parent')).toBe('missing')
+    expect(childInbox.claim('next-turn', 1)).toEqual([prompt])
+    expect(inbox.queueEditOutcome(prompt.id, 'parent')).toBe('active')
+  })
+
+  it('moves a prompt with one durable event and leaves other queue and step work in order', async () => {
+    const { ctx, session, inbox } = await inboxAgent('inbox-move')
+    const prompt = (text: string) => createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } })
+    const first = prompt('first')
+    const middle = prompt('middle')
+    const last = prompt('last')
+    const step = prompt('step')
+    const auxiliary = createUserMessage({ content: [], source: { kind: 'system-prompt' } })
+    inbox.splice('next-turn', 0, 0, [first, auxiliary, middle, last])
+    const revision = session.seq
+    inbox.append('next-step', step)
+    const before = session.seq
+    const notifications: string[] = []
+    ctx.on('agent/inbox/discarded', () => { notifications.push('discarded') })
+    ctx.on('agent/inbox/inserted', () => { notifications.push('inserted') })
+
+    expect(inbox.moveNextTurn(first.id, last.id, 'after', 0)).toEqual({ kind: 'stale', queueRevision: revision })
+    expect(inbox.moveNextTurn(first.id, auxiliary.id, 'after', revision)).toMatchObject({ kind: 'invalid-anchor' })
+    expect(inbox.moveNextTurn(auxiliary.id, first.id, 'after', revision)).toMatchObject({ kind: 'ineligible' })
+    expect(inbox.moveNextTurn(first.id, first.id, 'before', revision)).toMatchObject({ kind: 'invalid-anchor' })
+    expect(inbox.moveNextTurn(step.id, first.id, 'after', revision)).toMatchObject({ kind: 'missing' })
+    expect(inbox.moveNextTurn(middle.id, last.id, 'before', revision)).toMatchObject({ kind: 'unchanged' })
+    expect(session.seq).toBe(before)
+
+    expect(inbox.moveNextTurn(first.id, last.id, 'after', revision)).toEqual({ kind: 'applied', queueRevision: before + 1 })
+    expect(inbox.nextTurn).toEqual([auxiliary, middle, last, first])
+    expect(inbox.nextStep).toEqual([step])
+    expect(notifications).toEqual([])
+    expect(session.snapshotEvents().at(-1)?.type).toBe('agent/inbox/queue-moved')
+  })
+
+  it('retains the held row on the wire, guards legacy mutation, and atomically restores the original', async () => {
+    const { ctx, session, inbox } = await inboxAgent('inbox-hold')
+    const held = createUserMessage({ content: [{ type: 'text', text: 'original' }], source: { kind: 'user' } })
+    const later = createUserMessage({ content: [{ type: 'text', text: 'later' }], source: { kind: 'user' } })
+    const editId = 'original-owner'
+    inbox.splice('next-turn', 0, 0, [held, later])
+    expect(inbox.beginQueueEdit(held.id, editId, 1)).toEqual({ kind: 'applied', queueRevision: 2 })
+    expect(inbox.beginQueueEdit(held.id, editId, 1)).toEqual({ kind: 'replayed', queueRevision: 2 })
+    expect(inbox.beginQueueEdit(later.id, 'another-owner', 2)).toMatchObject({ kind: 'held' })
+    expect(inbox.moveNextTurn(later.id, held.id, 'before', 2)).toMatchObject({ kind: 'held' })
+    expect(inbox.moveNextTurn(held.id, later.id, 'after', 2)).toMatchObject({ kind: 'held' })
+    expect(ctx.sessionProjections.snapshot(session).values.inbox).toEqual({
+      'next-turn': [held, later], 'next-step': [], queueRevision: 2, queueEdit: { itemId: held.id },
+    })
+    expect(JSON.stringify(session.snapshotEvents())).not.toContain(editId)
+    expect(inbox.replace(held.id, later)).toBe(false)
+    expect(inbox.remove(held.id)).toBe(false)
+    expect(() => inbox.splice('next-turn', 0, 2, [])).toThrow('inbox splice removes a held row')
+    expect(inbox.claim('next-turn', 1)).toEqual([later])
+    expect(inbox.nextTurn).toEqual([held])
+    expect(inbox.hasPending).toBe(false)
+    expect(inbox.claim('next-turn', 2)).toEqual([])
+    inbox.clear()
+    expect(session.seq).toBe(3)
+
+    expect(inbox.restoreQueueEdit(held.id, 2)).toMatchObject({ kind: 'stale' })
+    expect(inbox.restoreQueueEdit(later.id, 3)).toMatchObject({ kind: 'edit-conflict' })
+    expect(inbox.restoreQueueEdit(held.id, 3)).toEqual({ kind: 'applied', queueRevision: 4 })
+    expect(inbox.nextTurn).toEqual([held])
+    expect(inbox.queueEdit).toBeUndefined()
+    expect(inbox.beginQueueEdit(held.id, 'new-owner', 4)).toMatchObject({ kind: 'applied' })
+    expect(inbox.cancelQueueEdit(held.id, editId)).toMatchObject({ kind: 'replayed' })
+    expect(inbox.commitQueueEdit(held.id, editId, later)).toMatchObject({ kind: 'edit-conflict' })
+    expect(inbox.queueEditOutcome(held.id, 'new-owner')).toBe('active')
+  })
+
+  it('replays queue changes from usable, missing, and obsolete checkpoints', async () => {
+    const { ctx, session, inbox } = await inboxAgent('inbox-checkpoint')
+    const prompt = createUserMessage({ content: [], source: { kind: 'user' } })
+    const next = createUserMessage({ content: [], source: { kind: 'user' } })
+    inbox.splice('next-turn', 0, 0, [prompt, next])
+    inbox.beginQueueEdit(prompt.id, 'owner', 1)
+    const registry = ctx.sessionProjections
+    const checkpoint = registry.checkpoint(session)
+    const currentRow = checkpoint.inbox
+    if (currentRow === undefined) throw new Error('expected an inbox checkpoint')
+    inbox.commitQueueEdit(prompt.id, 'owner', prompt)
+    expect(inbox.claim('next-turn', 1)).toEqual([next])
+    const full = registry.restore({}, session.snapshotEvents(), SessionLogOffset(0), session.header, session.inheritedEventCount)
+    const floor = registry.restoreFloor(checkpoint)
+    if (floor === undefined) throw new Error('expected a checkpoint replay floor')
+    expect(floor).toBe(1)
+    expect(registry.restore(checkpoint, session.snapshotEvents(floor), floor, session.header, session.inheritedEventCount)).toEqual(full)
+    const obsolete = { inbox: { ...currentRow, ver: 1 } }
+    expect(registry.viewCheckpoint(obsolete).inbox).toBeUndefined()
+    const fromObsolete = registry.restore(
+      obsolete, session.snapshotEvents(), SessionLogOffset(0), session.header, session.inheritedEventCount,
+    )
+    expect(fromObsolete).toEqual(full)
+    expect(full.snapshot.values.inbox).toEqual({ 'next-turn': [prompt], 'next-step': [], queueRevision: 4 })
+  })
+
+  it('commits revised content at the queue tail with the original identity', async () => {
+    const { session, inbox } = await inboxAgent('inbox-commit-tail')
+    const prompt = createUserMessage({ content: [{ type: 'text', text: 'original' }], source: { kind: 'user' } })
+    const later = createUserMessage({ content: [{ type: 'text', text: 'later' }], source: { kind: 'user' } })
+    inbox.splice('next-turn', 0, 0, [prompt, later])
+    inbox.beginQueueEdit(prompt.id, 'owner', 1)
+    const revised = createUserMessage({ content: [{ type: 'text', text: 'revised' }], source: { kind: 'user' } })
+    expect(inbox.commitQueueEdit(prompt.id, 'owner', revised)).toEqual({ kind: 'applied', queueRevision: 3 })
+    expect(inbox.nextTurn).toEqual([later, { ...prompt, content: revised.content }])
+    expect(session.snapshotEvents().map(event => event.type)).toEqual([
+      'agent/inbox/spliced', 'agent/inbox/queue-edited', 'agent/inbox/queue-edited',
+    ])
+  })
+
   it('updates the projection cell before session observers run', async () => {
     const { ctx, session, inbox } = await inboxAgent('inbox-live-projection')
     const pending = createUserMessage({
@@ -190,7 +314,7 @@ describe('ReactLoopInbox', () => {
 
     expect(observed).toEqual([pending])
     expect(ctx.sessionProjections.snapshot(session).values.inbox).toEqual({
-      'next-turn': [pending], 'next-step': [],
+      'next-turn': [pending], 'next-step': [], queueRevision: 1,
     })
   })
 

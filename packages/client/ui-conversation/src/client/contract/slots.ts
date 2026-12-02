@@ -614,6 +614,8 @@ export type ComposerFileIntake = (target: ComposerFileIntakeTarget) => () => voi
 export interface ComposerBarInjected {
   /** Document paste routing across mounted composers. */
   registerFileIntake: ComposerFileIntake
+  /** Separate queued-message editor for a bound Session. */
+  queueEditor?: import('./queue-edit.ts').QueueEditorActions
   keyboard: ComposerKeyboard | undefined
   /**
    * Register one picked batch; resolves to the rejection copy or null. Where
@@ -635,6 +637,8 @@ export interface ComposerBarInjected {
    */
   retry: ((failureSeq: SessionSeq) => void) | undefined
   hooks: {
+    /** Session-local queue editing state, empty without a binding. */
+    queueEdit: ObservableSnapshot<import('./queue-edit.ts').QueueEditView>
     /** Whether ordinary prompts for this Session are being staged in page memory. */
     offlineStaging: ObservableSnapshot<boolean>
     /** Online Outbox request awaiting Host confirmation for this Session. */

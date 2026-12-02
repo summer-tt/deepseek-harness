@@ -68,11 +68,13 @@ const handle = await ctx.agents.create({
 })
 ```
 
-每次 inbox 变更都会提交一条规范化的 `agent/inbox/spliced` 事件。投影注册表会同步折叠该事件，因此 `Session.append()` 返回时，实时投影已经反映该 splice。插入、编辑、移除、领取与取消都通过同一组标准 splice 坐标回放。普通删除携带 `outcome: 'canceled'` 并发出 `agent/inbox/discarded { message }`；领取使用不带 outcome 的纯删除，并发出 `agent/inbox/claimed`。每次插入都会发出 `agent/inbox/inserted { message }`。`MessageId` 在两个待处理列表之间保持唯一。需要被移除消息的消费方应使用 claimed 或 discarded 通知，而不依赖 splice 前的 `session/event` 投影视图。
+标准 inbox splice 提交一条规范化的 `agent/inbox/spliced` 事件。投影注册表会在 `Session.append()` 返回前折叠事件。普通删除携带 `outcome: 'canceled'` 并发出 `agent/inbox/discarded { message }`。领取使用不带 outcome 的删除，并发出 `agent/inbox/claimed`。通过 splice 插入时会发出 `agent/inbox/inserted { message }`。`MessageId` 在两个待处理列表之间保持唯一。
+
+每次队列移动或编辑状态变更都提交一条必读事件。`inbox` 投影公开 `queueRevision`，初始值是零，每次下一轮队列变化后取对应事件序号加一。普通下一轮提示词在编辑暂停期间保留原队列项，投影公开 `queueEdit.itemId`。领取会跳过该项，普通队列操作会拒绝修改它。取消和恢复会原位解除暂停。提交会保留原消息 ID，以修订内容重新排到队尾。新结算会唤醒 Agent。重试使用原编辑 token，fork 只继承原队列项。
 
 ### 一个步骤做什么
 
-每个步骤都会发送会话的派生历史——最新的非空 `system/message` 节点是有效提示词，渲染提示词为空时则没有系统消息——及其可见工具 schema；模型的工具调用经过受守卫的工具流水线，每个被接纳的事实都会在下一步据此派生之前追加到会话日志。循环把完整的原始调用批次传给 `ctx.tools.execute()`；内置执行器保留模型顺序的结果和独占屏障。取消是协作式的：`agent.cancel()` 中止当前活动，并在未设置 `keepInbox` 时清除待处理工作；被取消的流会终结已送达用户的文本。
+每个步骤都会发送会话的派生历史——最新的非空 `system/message` 节点是有效提示词，渲染提示词为空时则没有系统消息——及其可见工具 schema；模型的工具调用经过受守卫的工具流水线，每个被接纳的事实都会在下一步据此派生之前追加到会话日志。循环把完整的原始调用批次传给 `ctx.tools.execute()`；内置执行器保留模型顺序的结果和独占屏障。取消是协作式的：`agent.cancel()` 中止当前活动，并在未设置 `keepInbox` 时清除未因编辑暂停的待处理工作；被取消的流会终结已送达用户的文本。
 
 -----
 

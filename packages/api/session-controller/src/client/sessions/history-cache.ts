@@ -196,7 +196,8 @@ export class SessionHistoryCache {
     const { serverId, continuityEpoch } = route
     if (typeof continuityEpoch !== 'string' || continuityEpoch.length === 0) {
       if (route.available) {
-        if (this.routes.get(serverId)?.routeEpoch === route.routeEpoch) return
+        const current = this.routes.get(serverId)
+        if (current?.routeEpoch === route.routeEpoch && current.queueActionsVersion === route.queueActionsVersion) return
         this.invalidateRoute(serverId)
         this.routes.set(serverId, route)
       } else if (this.isCurrentRoute(route)) this.endRoute(serverId)
@@ -212,7 +213,7 @@ export class SessionHistoryCache {
     if (current?.continuityEpoch !== continuityEpoch || current.supportsExpectedPromptTurn !== route.supportsExpectedPromptTurn) {
       this.invalidateRoute(serverId)
     } else {
-      if (current.routeEpoch === route.routeEpoch) return
+      if (current.routeEpoch === route.routeEpoch && current.queueActionsVersion === route.queueActionsVersion) return
       this.routeGrants.delete(serverId)
     }
     this.routes.set(serverId, route)

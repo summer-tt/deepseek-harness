@@ -751,6 +751,48 @@ describe('the session-persistence Agent Note: AgentLoop factory create/resume', 
     await ctx.fiber.dispose()
   })
 
+  it.each(['cancel', 'commit'] as const)('restores a queue edit and replays %s after claim and another reopen', async (settlement) => {
+    const sessionId = SessionId(`durable-inbox-edit-${settlement}`)
+    const { ctx, root } = await persistentHarness(new MockAdapter([]))
+    const prompt = createUserMessage({ content: [{ type: 'text', text: 'original' }], source: { kind: 'user' } })
+    const handle = await ctx.agents.create({ sessionId, agentOptions: { provider: 'mock', model: 'mock' } })
+    const { agent } = handle
+    agent.inbox.append('next-turn', prompt)
+    const initialRevision = agent.session.seq
+    expect(agent.inbox.beginQueueEdit?.(prompt.id, 'durable-owner', initialRevision)).toMatchObject({ kind: 'applied' })
+    await handle.dispose()
+    await ctx.fiber.dispose()
+
+    const restarted = await mountPersistentHarness(root, new MockAdapter([textResponse('ok')]))
+    try {
+      const reopened = await restarted.agents.resume({ resumeSessionId: sessionId, agentOptions: { provider: 'mock', model: 'mock' } })
+      expect(reopened.agent.inbox.queueEditOutcome?.(prompt.id, 'durable-owner')).toBe('active')
+      expect(reopened.agent.inbox.nextTurn).toEqual([prompt])
+      expect(reopened.agent.inbox.beginQueueEdit?.(prompt.id, 'durable-owner', initialRevision)).toMatchObject({ kind: 'replayed' })
+      const revised = { ...prompt, content: [{ type: 'text' as const, text: 'revised' }] }
+      const settle = (subject: Agent, kind: 'cancel' | 'commit') => kind === 'commit'
+        ? subject.commitQueueEdit?.(prompt.id, 'durable-owner', revised)
+        : subject.cancelQueueEdit?.(prompt.id, 'durable-owner')
+      expect(settle(reopened.agent, settlement)).toMatchObject({ kind: 'applied' })
+      await reopened.agent.whenIdle()
+      expect(reopened.agent.inbox.nextTurn).toEqual([])
+      const expected = settlement === 'commit' ? revised : prompt
+      expect(reopened.agent.session.snapshotEvents().find(event => event.type === 'user/message')?.data).toEqual(expected)
+      await reopened.dispose()
+
+      const settled = await restarted.agents.resume({ resumeSessionId: sessionId })
+      expect(settled.agent.inbox.queueEditOutcome?.(prompt.id, 'durable-owner'))
+        .toBe(settlement === 'commit' ? 'committed' : 'canceled')
+      const before = settled.agent.session.seq
+      expect(settle(settled.agent, settlement)).toMatchObject({ kind: 'replayed' })
+      expect(settle(settled.agent, settlement === 'commit' ? 'cancel' : 'commit')).toMatchObject({ kind: 'edit-conflict' })
+      expect(settled.agent.session.seq).toBe(before)
+      await settled.dispose()
+    } finally {
+      await restarted.fiber.dispose()
+    }
+  })
+
   it.each(['reject', 'abort'] as const)('preserves restored inbox messages when setup fails: %s', async (failure) => {
     const sessionId = SessionId('resume-inbox-' + failure)
     const { ctx } = await persistentHarness(new MockAdapter([]))

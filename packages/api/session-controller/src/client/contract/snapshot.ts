@@ -94,6 +94,10 @@ export interface SessionSnapshot {
   readonly promptRouteIdentity?: string
   /** Current physical route epoch of an ordinary relay target with mutation authority. */
   readonly promptRouteEpoch?: string
+  /** Live transport permits advanced queue actions; the Inbox must also advertise a revision. */
+  readonly queueActionsAvailable?: true
+  /** Authorized history identity across reconnects, suitable for binding a local edit intent. */
+  readonly queueRouteIdentity?: string
   readonly hasMore: boolean
   /** This Client Session has exposed an incomplete history window; remains true across replacements. */
   readonly historyWasPartial: boolean

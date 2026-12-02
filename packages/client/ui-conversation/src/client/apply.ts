@@ -42,6 +42,7 @@ import { OfflineRows, outboxLabels } from './outbox/OfflineRows.tsx'
 import { createElement } from 'react'
 import type { InjectFace } from '@deepseek-ai/dsh-client-ui-slots'
 import { queueDockEntry } from './queue/QueueDock.tsx'
+import { QueueEditor, noQueueEdit } from './queue/editor.ts'
 import { EnterBehaviorRow } from './settings/EnterBehaviorRow.tsx'
 import type { EnterBehaviorRowInjected } from './settings/EnterBehaviorRow.tsx'
 import { ConversationRoot } from './skeleton/ConversationRoot.tsx'
@@ -309,6 +310,11 @@ export function apply(ctx: Context, config: Config = Config({})): void {
   const outbox = new SessionOutbox(sessions)
   const noOfflineStaging = createSnapshotStore(false)
   const noOnlineOutboxSend = createSnapshotStore(undefined)
+  const queueEditors = new Map<SessionBinding, QueueEditor>()
+  ctx.effect(() => () => {
+    for (const editor of queueEditors.values()) editor.dispose()
+    queueEditors.clear()
+  }, 'conversation: release queue editors')
   const inputHub = new InputHub(ctx, t, (id, text, attachments, mode) => {
     const staged = outbox.available(id)
     const state = sessions.binding(id)?.session.getSnapshot()
@@ -319,7 +325,31 @@ export function apply(ctx: Context, config: Config = Config({})): void {
     if (attachments.length > 0 || text.trim() === '' || (!staged && !outbox.canTrack(id))) return undefined
     return Promise.resolve(outbox.stage(id, text, mode)
       ? { kind: 'success' } : { kind: 'error', text: t('offline.stageUnavailable') })
-  }, id => sessions.binding(id)?.session.getSnapshot().historyAvailability === 'cached')
+  }, id => sessions.binding(id)?.session.getSnapshot().historyAvailability === 'cached',
+  binding => queueEditors.get(binding)?.ownsComposer === true)
+  const queueEditorFor = (id: SessionId): QueueEditor => {
+    const binding = sessions.binding(id)
+    if (binding === undefined) throw new Error(`queue editor: session "${id}" resolved no binding`)
+    const existing = queueEditors.get(binding)
+    if (existing !== undefined) return existing
+    const shell = inputHub.shellFor(binding)
+    const editor = new QueueEditor({
+      session: binding.session,
+      canBegin: () => {
+        const phase = shell.snapshot.phase
+        return (phase === 'plain' || phase === 'claimed') && composerBlocks.storeFor(id).getSnapshot() === undefined
+      },
+      onStart: () => { shell.dismissPopup() },
+      encodeImage: file => concreteConversation(ctx).encodeQueueImage(file),
+      loadImage: attachment => uiConversation.imageUrl(id, attachment),
+    })
+    queueEditors.set(binding, editor)
+    binding.ctx.effect(() => () => {
+      editor.dispose()
+      queueEditors.delete(binding)
+    }, 'conversation: queue editor')
+    return editor
+  }
   ctx.inject(['remote', 'connection'], (scope) => {
     const { generation: generations } = scope.get('connection') as { generation: ObservableSnapshot<{ readonly id: number } | undefined> }
     const currentGeneration = () => generations.getSnapshot()?.id
@@ -554,6 +584,7 @@ export function apply(ctx: Context, config: Config = Config({})): void {
           hooks: {
             offlineStaging: noOfflineStaging,
             onlineOutboxSend: noOnlineOutboxSend,
+            queueEdit: noQueueEdit,
             stopShortcut,
             busyEnter: submissionPolicy.busyEnter,
             fileUploads: ABSENT_FILE_UPLOADS,
@@ -567,6 +598,7 @@ export function apply(ctx: Context, config: Config = Config({})): void {
       const shell = inputHub.shell(sessionId)
       const inputTriggers = inputHub.inputTriggers(sessionId)
       const bridge = hostPathBridge()
+      const queueEditor = queueEditorFor(sessionId)
       return {
         registerFileIntake: fileIntake,
         keyboard: shell,
@@ -634,7 +666,9 @@ export function apply(ctx: Context, config: Config = Config({})): void {
           },
         stop: () => { stop(sessionId) },
         retry: (failureSeq) => { inputHub.retry(sessionId, failureSeq) },
+        queueEditor: queueEditor.actions,
         hooks: {
+          queueEdit: queueEditor.view,
           offlineStaging: outbox.availability(sessionId),
           onlineOutboxSend: outbox.onlineSend(sessionId),
           stopShortcut,
@@ -675,7 +709,7 @@ export function apply(ctx: Context, config: Config = Config({})): void {
     const entries = useOfflineEntries(value => value).filter(showOutboxRow)
     return entries.length === 0 ? null : createElement(OfflineRows, { ...props, entries })
   }
-  ctx.plugin(queueDockEntry)
+  ctx.plugin(queueDockEntry(queueEditorFor))
   slots.inject('conversation.input.dock', () => slots.register({
     name: 'conversation.input.dock', id: 'offline-prompts', order: 19,
     inject: (sessionId: SessionId): OfflineDockInjected => ({

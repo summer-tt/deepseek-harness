@@ -35,8 +35,7 @@ const MODE = webSnapshotMode()
 const ACTIVE_PROMPT = 'Reply with a one-sentence description of event sourcing, then stop.'
 const REMOVE = 'Queue item to remove'
 const EDIT = 'Queue item to edit'
-// The edited value is deliberately multi-line: the inline editor must keep the
-// line breaks through the queue mutation and into the model-bound user message.
+// The edited value is deliberately multi-line so the composer must preserve it through queue submission.
 const EDITED_CONTENT = 'Edited\nqueue item'
 // The dock preview flattens the queued text, so row locators match this form.
 const EDITED = 'Edited queue item'
@@ -72,8 +71,8 @@ describe('web e2e: queue row actions', () => {
   })
 
   /** Wait for the exact queue mutation response before observing its unlocked actions. */
-  async function settleQueueAction(action: () => Promise<void>, remainingText: string): Promise<void> {
-    const response = page.waitForResponse('**/api/session/updateQueue')
+  async function settleQueueAction(action: () => Promise<void>, remainingText: string, advanced = false): Promise<void> {
+    const response = page.waitForResponse(advanced ? '**/api/session/updateQueueAdvanced' : '**/api/session/updateQueue')
     await action()
     expect((await response).ok()).toBe(true)
     const row = page.locator('[data-queue-dock] li', { hasText: remainingText })
@@ -187,11 +186,14 @@ describe('web e2e: queue row actions', () => {
 
     const editRow = page.locator('[data-queue-dock] li', { hasText: EDIT })
     await editRow.getByRole('button', { name: 'Edit queued message' }).click()
-    const editor = page.getByRole('textbox', { name: 'Edit queued message' })
+    const editor = page.getByRole('textbox', { name: 'Queued message text' })
     await editor.fill(EDITED_CONTENT)
-    const save = page.getByRole('button', { name: 'Save queued message' })
-    await save.hover()
-    const saveTooltip = page.getByRole('tooltip', { name: 'Save queued message', exact: true })
+    const save = page.getByRole('button', { name: 'Send to end of queue' })
+    await editRow.waitFor({ state: 'hidden' })
+    expect(await page.locator('[data-composer-card]').getByRole('textbox', { name: 'Queued message text' }).count()).toBe(1)
+    const removeQueued = page.getByRole('button', { name: 'Remove queued message' })
+    await removeQueued.first().hover()
+    const saveTooltip = page.getByRole('tooltip', { name: 'Remove queued message', exact: true })
     await saveTooltip.waitFor()
     // The dock tucks under the input card, which paints later; the bubble must
     // escape the panel's stacking context instead of landing behind it.
@@ -212,7 +214,7 @@ describe('web e2e: queue row actions', () => {
     expect(Math.abs(tooltipGeometry!.tooltipTop - tooltipGeometry!.declaredTop)).toBeLessThan(2)
     const editingSnapshot = await captureStableAria(page, '[class*="centerCol"]', scaffold.workspaceCwd)
     await compareOrRefreshGolden(EDITING_EXPECTED, editingSnapshot, MODE)
-    await settleQueueAction(() => save.click(), EDITED)
+    await settleQueueAction(() => save.click(), EDITED, true)
     await page.getByText(EDITED, { exact: true }).waitFor()
 
     const removeRow = page.locator('[data-queue-dock] li', { hasText: REMOVE })
