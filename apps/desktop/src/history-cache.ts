@@ -147,10 +147,10 @@ export class DesktopHistoryPool {
     if (window === undefined || !this.admitted(client, address, scope) || !matchesAddress(address, window)) return
     const key = desktopHistoryKey(address, scope)
     const cut = cutOf(window, ticket)
-    if (active.freshest !== undefined && (reset ? ticket < active.freshest.ticket : olderCut(cut, active.freshest))) return
+    if (!reset && active.freshest !== undefined && olderCut(cut, active.freshest)) return
     for (const [id, other] of this.tickets) {
       if (desktopHistoryKey(other.address, other.scope) !== key) continue
-      if (reset && id < ticket) this.tickets.delete(id)
+      if (reset) this.tickets.delete(id)
       else other.freshest = cut
     }
     const overhead = cacheEntryOverhead(key)

@@ -3,8 +3,11 @@ import { createClientTest, webApp } from '@deepseek-ai/dsh-client-test-runtime/s
 import { SessionId, SessionSeq } from '@deepseek-ai/dsh-session/types'
 import { ok, type RemoteMock } from '@deepseek-ai/dsh-remote-mock'
 import { afterEach, expect, vi } from 'vitest'
-import type { DesktopHistoryCommands, DesktopHistoryNotice, DesktopHistoryWindow } from '../src/desktop-history-cache.ts'
-import type { SessionFollowRequest } from '../src/types.ts'
+import type {
+  DesktopHistoryCommands, DesktopHistoryNotice, DesktopHistoryScope, DesktopHistoryWindow,
+} from '../src/desktop-history-cache.ts'
+import type { SessionAddress, SessionFollowRequest } from '../src/types.ts'
+import { DesktopHistoryPool } from '../../../../apps/desktop/src/history-cache.ts'
 import { ev, historyValue } from './event-script.client.ts'
 import { FOLLOW, followSnapshot } from './remote/session.client.ts'
 
@@ -95,3 +98,61 @@ it('releases an unconfirmed binding without sending an inactive history window',
   await vi.waitFor(() => { expect(pool.request).toHaveBeenCalledWith('release', 1, undefined, false) })
   expect(pool.seed()).toBeUndefined()
 })
+
+for (const cause of ['authentication rejection', 'account sign-out on the same Host'] as const) {
+  it(`reopens the same active binding after ${cause}`, async ({ mock, start }) => {
+    const healthy = {}
+    const rejected = {}
+    let receive: ((notice: DesktopHistoryNotice) => void) | undefined
+    const pool = new DesktopHistoryPool((notice) => { queueMicrotask(() => { receive?.(notice) }) })
+    pool.reset(OWNER.ownerEpoch)
+    expect(pool.authorize(rejected, OWNER.ownerEpoch)).toBe(true)
+    vi.stubGlobal('dshDesktop', { protocolVersion: 1, historyCache: {
+      async request(command: keyof DesktopHistoryCommands, ...args: unknown[]) {
+        if (command === 'owner') return pool.authorize(healthy, String(args[0]))
+        if (command === 'open') return structuredClone(pool.open(healthy, args[0] as SessionAddress, args[1] as DesktopHistoryScope | undefined))
+        if (command === 'release') {
+          pool.release(healthy, Number(args[0]), args[1] as DesktopHistoryWindow | undefined, args[2] === true)
+        }
+        if (command === 'usage') return pool.usage(healthy)
+        return undefined
+      },
+      subscribe(callback: (notice: DesktopHistoryNotice) => void) {
+        receive = callback
+        return () => { receive = undefined }
+      },
+    } })
+    mock.remote.session.list.mockResolvedValue(ok({ items: [{
+      sessionId: ID, agentAvailable: true, blank: false, running: false, updatedAt: 1,
+    }] }))
+    mock.stream(FOLLOW, ([value], stream) => {
+      const request = value as SessionFollowRequest
+      requests.push(request)
+      const next = requests.length === 1 ? opening
+        : historyValue([ev.turnStart(SessionSeq(0), 1), ev.user(SessionSeq(1), 'after reconnect'), ev.turnEnd(SessionSeq(2), 1)], false)
+      stream.push(followSnapshot(next, request))
+    })
+    const { ctx } = await start()
+    await ctx.sessions.refresh()
+    await authorize(mock)
+    using reference = ctx.sessions.retain(ID, { source: 'gateway' })
+    await reference.ready
+    const { session, eventSource } = reference.binding
+    expect(session.getSnapshot().historyAvailability).toBe('confirmed')
+    if (cause === 'authentication rejection') pool.withdraw(rejected)
+    else pool.reset(OWNER.ownerEpoch)
+    await mock.streams.opened('$events', 2)
+    expect(session.getSnapshot().historyAvailability).toBe('unavailable')
+    expect(eventSource.getSnapshot().entries).toEqual([])
+    await authorize(mock)
+    await vi.waitFor(() => {
+      expect(session.getSnapshot().historyAvailability).toBe('confirmed')
+      expect(eventSource.getSnapshot().entries).toHaveLength(3)
+    })
+    expect(requests).toHaveLength(2)
+    expect(requests[1]).toMatchObject({ verifiedHistoryWindow: true })
+    expect(requests[1]?.historyWindowStart).toBeUndefined()
+    reference.release()
+    await vi.waitFor(() => { expect(pool.usage(healthy).entries).toHaveLength(1) })
+  })
+}

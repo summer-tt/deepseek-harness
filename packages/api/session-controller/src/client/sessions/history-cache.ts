@@ -258,6 +258,7 @@ export class SessionHistoryCache {
 
   /** Discard retained entries when a replacement carrier cannot confirm its owner. */
   forgetPresentation(): void {
+    this.authorizedOwner = undefined
     this.retainedOwner = undefined
     this.routes.clear()
     this.retainedRoutes.clear()

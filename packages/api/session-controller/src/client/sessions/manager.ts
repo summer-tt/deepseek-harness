@@ -1135,8 +1135,10 @@ export class SessionManager {
 
   private handleDesktopHistoryNotice(notice: Exclude<DesktopHistoryNotice, { type: 'usage' }>): void {
     if (notice.type === 'reset') {
-      this.history.forgetPresentation()
-      this.revokeHistory(() => true, historyUnavailable(), false)
+      // Hold every existing opening until the replacement carrier announces its owner and routes.
+      // The normal authorization updates resume the same referenced Sessions.
+      this.updateHistoryAuthorization(() => { this.history.forgetPresentation() }, false)
+      this.clearCatalog()
       this.reconnectHistory?.()
       return
     }

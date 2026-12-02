@@ -256,6 +256,26 @@ it('keeps a newer journal cut when an older asynchronous checkout returns late',
   }
 })
 
+it.each([true, false])('keeps the replacement journal across concurrent releases (old first: %s)', async (oldFirst) => {
+  const f = setup()
+  const first = await f.openProduct(false, OWNER)
+  const second = await f.openProduct(true, OWNER)
+  const third = await f.openProduct(true, OWNER)
+  const target = address('replaced-session-journal')
+  const original = historyFor(target, 'old generation', 4)
+  const replacement = historyFor(target, 'replacement generation', 2)
+  await first.history.request('release', (await checkout(first.history, target)).ticket, original, false)
+  const replacing = await checkout(first.history, target)
+  const stale = await checkout(second.history, target)
+  expect(replacing.window).toEqual(original)
+  expect(stale.window).toEqual(original)
+  const staleReturn = () => second.history.request('release', stale.ticket, original, false)
+  if (oldFirst) await staleReturn()
+  await first.history.request('release', replacing.ticket, replacement, true)
+  if (!oldFirst) await staleReturn()
+  expect((await checkout(third.history, target)).window).toEqual(replacement)
+})
+
 it('rejects a stale checkout even after the newer cut is evicted', async () => {
   const f = setup()
   const first = await f.openProduct(false, OWNER)
