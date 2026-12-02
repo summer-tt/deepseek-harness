@@ -261,6 +261,7 @@ describe('session.history projections block', () => {
       'next-turn': [message],
       'next-step': [],
       queueRevision: 1,
+      queueActionsVersion: 2,
     })
     expect(ctx.agents.get(coldId)).toBeUndefined()
     expect(ctx.sessions.get(coldId)).toBeUndefined()
@@ -283,6 +284,7 @@ describe('session.history projections block', () => {
       'next-turn': [],
       'next-step': [],
       queueRevision: 0,
+      queueActionsVersion: 2,
     })
 
     session.append('user/message', message, { surfaceOp: 'append' })
@@ -291,6 +293,7 @@ describe('session.history projections block', () => {
       'next-turn': [],
       'next-step': [],
       queueRevision: 0,
+      queueActionsVersion: 2,
     })
 
     const rejected = createUserMessage({
@@ -306,6 +309,7 @@ describe('session.history projections block', () => {
       'next-turn': [],
       'next-step': [],
       queueRevision: 0,
+      queueActionsVersion: 2,
     })
   })
 

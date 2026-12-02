@@ -136,6 +136,22 @@ describe('foldConsumedWork', () => {
     })
   })
 
+  it('keeps moves and draft transfers out of turn claim accounting', () => {
+    const session = Session.create(SessionId('queue-edits'))
+    const first = message('first')
+    const second = message('second')
+    session.append('turn/start', { turn: 1 })
+    session.append('agent/inbox/spliced', {
+      target: 'next-turn', start: 0, removedCount: 2, inserted: [second, first],
+    })
+    session.append('agent/inbox/spliced', {
+      target: 'next-turn', start: 0, removedCount: 1, inserted: [],
+      editReceipt: { itemId: second.id, transferKey: 'a'.repeat(64), content: second.content },
+    })
+    session.append('turn/end', { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } })
+    expect(foldConsumedWork(session.snapshotEvents())).toEqual({ droppedUnrun: false })
+  })
+
   it('keeps a replacement pending rather than counting it as dropped', () => {
     const session = Session.create(SessionId('replaced'))
     steppedTurn(session, 1, { kind: 'completed' })

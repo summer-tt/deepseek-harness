@@ -1044,20 +1044,6 @@ describe('session.export download endpoint', () => {
     ])
   })
 
-  it('exports images referenced only by a committed queue edit', async () => {
-    const event: SessionEvent<'agent/inbox/queue-edited'> = {
-      type: 'agent/inbox/queue-edited', seq: SessionSeq(0), time: 1000,
-      data: {
-        itemId: 'queued' as UserMessage['id'], kind: 'commit', editKey: 'a'.repeat(64),
-        content: [{ type: 'image', attachment: storedImage('queued-edit', 'image/png').ref }],
-      },
-    }
-    const api = await buildApi({ 'session-root': log('session-root', undefined, [event]) })
-    const response = await toFetchHandler(api).fetch(new Request('http://host/api/session.export?sessionId=session-root'))
-    const files = unzipSync(await responseBytes(response))
-    expect(files['media/queued-edit.png']).toEqual(storedImage('queued-edit', 'image/png').data)
-  })
-
   it('deduplicates one media object referenced by several included logs', async () => {
     const root = log('session-root', undefined, [imageEvent('shared-img')])
     const child = log('child-a', sid('session-root'), [imageEvent('shared-img')])

@@ -284,7 +284,7 @@ describe('agent scope lifecycle', () => {
     onTestFinished(() => ctx.fiber.dispose())
     const cold = ctx.sessions.create(SessionId('projection-before-any-agent'))
     expect(ctx.sessionProjections.checkpoint(cold).inbox?.val).toEqual({
-      'next-turn': [], 'next-step': [], queueRevision: 0, activeEdit: null, receipts: [],
+      'next-turn': [], 'next-step': [], queueRevision: 0, receipts: [],
     })
     let first!: Awaited<ReturnType<typeof ctx.agents.create>>
     let second!: Awaited<ReturnType<typeof ctx.agents.create>>

@@ -155,10 +155,7 @@ export type LegacyQueueAction =
   | { readonly kind: 'remove' }
   | { readonly kind: 'steer' }
 
-/** A newly submitted part or the ordered index of an image in the held original. */
-export type QueueEditContentPart = PromptContentPart | { readonly type: 'queue-image'; readonly index: number }
-
-/** Atomic moves and recoverable edits of ordinary queued prompts. */
+/** Atomic moves and recoverable transfers of ordinary queued prompts. */
 export type AdvancedQueueAction =
   | {
     readonly kind: 'move'
@@ -167,14 +164,13 @@ export type AdvancedQueueAction =
     readonly expectedQueueRevision: number
   }
   | {
-    readonly kind: 'beginEdit'
-    /** Client-minted UUID. Only its digest is persisted by the Host. */
-    readonly editId: string
+    readonly kind: 'transferEdit'
+    /** Client-minted UUID. The Host persists only its digest. */
+    readonly transferId: string
     readonly expectedQueueRevision: number
+    /** Query for a previously persisted receipt without transferring a pending row. */
+    readonly receiptOnly?: true
   }
-  | { readonly kind: 'cancelEdit'; readonly editId: string }
-  | { readonly kind: 'restoreEdit'; readonly expectedQueueRevision: number }
-  | { readonly kind: 'commitEdit'; readonly editId: string; readonly content: readonly QueueEditContentPart[] }
 
 /** One Session list entry. */
 export interface SessionSummary {
@@ -231,15 +227,18 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
     }
     'session/attachment-invalid': { readonly reason: string }
     'session/queue-item-not-found': { readonly itemId: MessageId }
+    'session/queue-edit-receipt-not-found': { readonly itemId: MessageId }
     'session/queue-unsupported': Record<string, never>
     'session/queue-persistence-uncertain': { readonly itemId: MessageId }
     'session/queue-conflict': {
       readonly itemId: MessageId
-      readonly reason: 'stale' | 'invalid-anchor' | 'held' | 'edit-conflict' | 'ineligible'
+      readonly reason: 'stale' | 'invalid-anchor' | 'ineligible'
     }
     'session/steer-unavailable': { readonly itemId: MessageId }
     /** The original turn could not accept a new steering input. */
     'session/prompt-turn-unavailable': { readonly sessionId: SessionId; readonly startSeq: SessionSeq }
+    'session/prompt-receipt-not-found': { readonly sessionId: SessionId }
+    'session/prompt-persistence-uncertain': { readonly sessionId: SessionId }
     'prompt-route-mismatch': { readonly sessionId?: SessionId | undefined }
     'session/title-invalid': { readonly sessionId: SessionId }
     'session/fork-unavailable': { readonly sessionId: SessionId }
@@ -373,6 +372,8 @@ export interface SessionPromptRequest {
   /** Non-whitespace text or attachments; an empty array continues an eligible failed idle Session. */
   readonly content: readonly PromptContentPart[]
   readonly clientTimeZone?: string
+  /** Send a recovered draft with durable acknowledgement, or check its prior acknowledgement. */
+  readonly queueEditDelivery?: 'send' | 'check'
 }
 
 /** Receipt after one prompt enters the target Agent inbox. */
@@ -415,7 +416,7 @@ export interface SessionUpdateQueueValue {
   readonly accepted: true
   /** Current next-turn revision, present for advanced actions. */
   readonly queueRevision?: number
-  /** Original ordered content, present after a successful beginEdit. */
+  /** Original ordered content after a successful transfer or receipt lookup. */
   readonly editContent?: UserMessage['content']
 }
 
@@ -813,7 +814,7 @@ export interface SessionHistoryRoute {
   /** Present when the relay and paired Host can enforce conditional prompt delivery. */
   readonly supportsExpectedPromptTurn?: true
   /** Present when the relay and paired Host support advanced queue actions on this route. */
-  readonly queueActionsVersion?: 1
+  readonly queueActionsVersion?: 2
   /** An unavailable transport whose previously verified authorization can still resume. */
   readonly suspended?: true
 }

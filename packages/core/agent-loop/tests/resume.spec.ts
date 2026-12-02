@@ -751,49 +751,28 @@ describe('the session-persistence Agent Note: AgentLoop factory create/resume', 
     await ctx.fiber.dispose()
   })
 
-  it.each(['cancel', 'commit'] as const)('restores a queue edit and replays %s after claim and another reopen', async (settlement) => {
-    const sessionId = SessionId(`durable-inbox-edit-${settlement}`)
+  it('recovers a transferred prompt from JSONL with its client token', async () => {
+    const sessionId = SessionId('durable-inbox-transfer')
     const { ctx, root } = await persistentHarness(new MockAdapter([]))
     const prompt = createUserMessage({ content: [{ type: 'text', text: 'original' }], source: { kind: 'user' } })
-    const handle = await ctx.agents.create({ sessionId, agentOptions: { provider: 'mock', model: 'mock' } })
-    const { agent } = handle
-    agent.inbox.append('next-turn', prompt)
-    const initialRevision = agent.session.seq
-    expect(agent.inbox.beginQueueEdit?.(prompt.id, 'durable-owner', initialRevision)).toMatchObject({ kind: 'applied' })
+    const handle = await ctx.agents.create({ sessionId })
+    handle.agent.inbox.append('next-turn', prompt)
+    const revision = handle.agent.session.seq
+    expect(handle.agent.inbox.transferQueueEdit?.(prompt.id, 'transfer-token', revision)).toMatchObject({ kind: 'applied' })
     await handle.dispose()
     await ctx.fiber.dispose()
 
-    const restarted = await mountPersistentHarness(root, new MockAdapter([textResponse('ok'), textResponse('wake')]))
+    const restarted = await mountPersistentHarness(root, new MockAdapter([]))
     try {
-      const reopened = await restarted.agents.resume({ resumeSessionId: sessionId, agentOptions: { provider: 'mock', model: 'mock' } })
-      expect(reopened.agent.inbox.queueEditOutcome?.(prompt.id, 'durable-owner')).toBe('active')
-      expect(reopened.agent.inbox.nextTurn).toEqual([prompt])
-      expect(reopened.agent.inbox.beginQueueEdit?.(prompt.id, 'durable-owner', initialRevision)).toMatchObject({ kind: 'replayed' })
-      const revised = { ...prompt, content: [{ type: 'text' as const, text: 'revised' }] }
-      const settle = (subject: Agent, kind: 'cancel' | 'commit') => kind === 'commit'
-        ? subject.commitQueueEdit?.(prompt.id, 'durable-owner', revised)
-        : subject.cancelQueueEdit?.(prompt.id, 'durable-owner')
-      expect(settle(reopened.agent, settlement)).toMatchObject({ kind: 'applied' })
-      await reopened.agent.whenIdle()
-      if (settlement === 'cancel') {
-        expect(reopened.agent.inbox.nextTurn).toEqual([prompt])
-        expect(reopened.agent.session.snapshotEvents().some(event => event.type === 'turn/start')).toBe(false)
-        reopened.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'wake' }], source: { kind: 'user' } }))
-        await reopened.agent.whenIdle()
-      }
-      expect(reopened.agent.inbox.nextTurn).toEqual([])
-      const expected = settlement === 'commit' ? revised : prompt
-      expect(reopened.agent.session.snapshotEvents().find(event => event.type === 'user/message')?.data).toEqual(expected)
+      const reopened = await restarted.agents.resume({ resumeSessionId: sessionId })
+      const { agent } = reopened
+      expect(agent.inbox.nextTurn).toEqual([])
+      const before = agent.session.seq
+      expect(agent.inbox.transferQueueEdit?.(prompt.id, 'transfer-token', revision, true))
+        .toMatchObject({ kind: 'replayed', editContent: prompt.content })
+      expect(agent.inbox.transferQueueEdit?.(prompt.id, 'different-token', revision, true)).toMatchObject({ kind: 'receipt-missing' })
+      expect(agent.session.seq).toBe(before)
       await reopened.dispose()
-
-      const settled = await restarted.agents.resume({ resumeSessionId: sessionId })
-      expect(settled.agent.inbox.queueEditOutcome?.(prompt.id, 'durable-owner'))
-        .toBe(settlement === 'commit' ? 'committed' : 'canceled')
-      const before = settled.agent.session.seq
-      expect(settle(settled.agent, settlement)).toMatchObject({ kind: 'replayed' })
-      expect(settle(settled.agent, settlement === 'commit' ? 'cancel' : 'commit')).toMatchObject({ kind: 'edit-conflict' })
-      expect(settled.agent.session.seq).toBe(before)
-      await settled.dispose()
     } finally {
       await restarted.fiber.dispose()
     }

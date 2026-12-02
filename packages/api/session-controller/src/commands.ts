@@ -7,7 +7,7 @@ import { modelAvailable } from './catalog.ts'
 import { randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
-import type { Agent, InboxQueueMutation, ModelSelection as AgentModelSelection } from '@deepseek-ai/dsh-agent'
+import type { Agent, InboxQueueMutation, InboxQueueTransfer, ModelSelection as AgentModelSelection } from '@deepseek-ai/dsh-agent'
 import { AttachmentError } from '@deepseek-ai/dsh-attachment'
 import type {
   AttachmentAdmissionPart,
@@ -50,14 +50,13 @@ import type {
   SessionRenameValue,
   SessionSelectModelRequest,
   SessionSelectModelValue,
-  QueueEditContentPart,
   SessionUpdateQueueAdvancedRequest,
   SessionUpdateQueueRequest,
   SessionUpdateQueueValue,
   SessionRequestId,
 } from './types.ts'
 
-type PromptContentCandidate = QueueEditContentPart | UserMessage['content'][number]
+type PromptContentCandidate = SessionPromptRequest['content'][number] | UserMessage['content'][number]
 
 /**
  * Whether prompt content carries non-whitespace text or an attachment.
@@ -78,8 +77,7 @@ function latestCompletedPrefixBoundary(events: readonly SessionEvent[]): Session
   let boundary = lastTurnEnd.seq
   for (const next of events.slice(boundary + 1)) {
     if (next.type === 'turn/start' || (next.type === 'user/message' && next.surfaceOp === 'append')
-      || next.type === 'agent/inbox/spliced' || next.type === 'agent/inbox/queue-moved'
-      || next.type === 'agent/inbox/queue-edited') break
+      || next.type === 'agent/inbox/spliced') break
     boundary = next.seq
   }
   return boundary
@@ -321,6 +319,26 @@ export class SessionCommandController {
    */
   async prompt(request: SessionPromptRequest, source: MessageSource): Promise<SessionPromptValue> {
     const agent = await this.resolveAgent(request.sessionId)
+    if (request.queueEditDelivery === 'check') {
+      if (!this.hasPromptRequest(agent.session, request.requestId)) {
+        throw new RemoteError('session/prompt-receipt-not-found', 'No accepted prompt matches this request.', { sessionId: agent.id })
+      }
+      return this.flushQueueDraftPrompt(agent.session)
+    }
+    const result = await this.admitPrompt(agent, request, source)
+    return request.queueEditDelivery === 'send' ? this.flushQueueDraftPrompt(agent.session) : result
+  }
+
+  private async flushQueueDraftPrompt(session: Session): Promise<SessionPromptValue> {
+    try {
+      if (await this.ctx.sessions.flush(session)) return { accepted: true }
+    } catch (_error) {
+      // The request may already be accepted and replayable. Keep its identity.
+    }
+    throw new RemoteError('session/prompt-persistence-uncertain', 'Could not confirm persistence of the queue draft prompt.', { sessionId: session.id })
+  }
+
+  private async admitPrompt(agent: Agent, request: SessionPromptRequest, source: MessageSource): Promise<SessionPromptValue> {
     if (this.hasPromptRequest(agent.session, request.requestId)) return { accepted: true }
     if (request.content.length === 0) {
       try {
@@ -473,9 +491,6 @@ export class SessionCommandController {
       }
     }
     const agent = await this.resolveQueueAgent(request)
-    if (agent.inbox.queueEdit?.itemId === request.itemId) {
-      throw queueConflict(request.itemId, 'held')
-    }
     const nextTurn = agent.inbox.nextTurn.find(message => message.id === request.itemId)
     const nextStep = agent.inbox.nextStep.find(message => message.id === request.itemId)
     const located = nextTurn === undefined
@@ -515,112 +530,33 @@ export class SessionCommandController {
   }
 
   /**
-   * Atomically move or edit an ordinary prompt in the next-turn queue.
+   * Move an ordinary queued prompt or transfer its content into a client draft.
    * @param request - scoped item and advanced action after wire validation.
-   * @returns the applied revision and original content for an active edit.
+   * @returns the queue revision and ordered original content for a transfer.
    */
   async updateQueueAdvanced(request: SessionUpdateQueueAdvancedRequest): Promise<SessionUpdateQueueValue> {
     const { itemId, action } = request
-    if ('editId' in action && !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(action.editId)) {
-      throw new RemoteError('gateway/bad-request', 'editId must be a random UUID', {})
+    if (action.kind === 'transferEdit' && !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(action.transferId)) {
+      throw new RemoteError('gateway/bad-request', 'transferId must be a random UUID', {})
     }
-    if ('expectedQueueRevision' in action && !isQueueIndex(action.expectedQueueRevision)) {
+    if (!isQueueIndex(action.expectedQueueRevision)) {
       throw new RemoteError('gateway/bad-request', 'expectedQueueRevision must be a non-negative safe integer', {})
     }
     const agent = await this.resolveQueueAgent(request)
     const { inbox } = agent
-    if (agent.session.header.origin === 'subagent' || inbox.moveNextTurn === undefined
-      || inbox.beginQueueEdit === undefined || inbox.queueEditOutcome === undefined
-      || agent.cancelQueueEdit === undefined || agent.restoreQueueEdit === undefined || agent.commitQueueEdit === undefined) {
+    if (agent.session.header.origin === 'subagent' || inbox.moveNextTurn === undefined || inbox.transferQueueEdit === undefined) {
       throw new RemoteError('session/queue-unsupported', 'This Session does not support advanced queue actions.', {})
     }
-    let value: SessionUpdateQueueValue
-    switch (action.kind) {
-      case 'move':
-        value = queueReceipt(itemId, inbox.moveNextTurn(itemId, action.anchorItemId, action.position, action.expectedQueueRevision))
-        break
-      case 'beginEdit': {
-        const original = inbox.nextTurn.find(message => message.id === itemId)
-        if (original === undefined) throw queueItemMissing(itemId)
-        requireEditableQueueContent(original)
-        value = {
-          ...queueReceipt(itemId, inbox.beginQueueEdit(itemId, action.editId, action.expectedQueueRevision)),
-          editContent: original.content,
-        }
-        break
-      }
-      case 'cancelEdit':
-        value = queueReceipt(itemId, agent.cancelQueueEdit(itemId, action.editId))
-        break
-      case 'restoreEdit':
-        value = queueReceipt(itemId, agent.restoreQueueEdit(itemId, action.expectedQueueRevision))
-        break
-      case 'commitEdit':
-        value = await this.commitQueueEdit(agent, itemId, action)
-        break
-      default:
-        return assertNever(action, 'advanced queue action')
-    }
+    const mutation = action.kind === 'move'
+      ? inbox.moveNextTurn(itemId, action.anchorItemId, action.position, action.expectedQueueRevision)
+      : inbox.transferQueueEdit(itemId, action.transferId, action.expectedQueueRevision, action.receiptOnly)
+    const value = queueReceipt(itemId, mutation)
     try {
       await this.ctx.sessions.flush(agent.session)
     } catch (error: unknown) {
       throw new RemoteError('session/queue-persistence-uncertain', 'Queue change reached the Session but persistence could not be confirmed.', { itemId }, { cause: error })
     }
     return value
-  }
-
-  private async commitQueueEdit(
-    agent: Agent,
-    itemId: MessageId,
-    action: Extract<SessionUpdateQueueAdvancedRequest['action'], { kind: 'commitEdit' }>,
-  ): Promise<SessionUpdateQueueValue> {
-    const { editId, content } = action
-    const admit = async (): Promise<SessionUpdateQueueValue> => {
-      const outcome = agent.inbox.queueEditOutcome?.(itemId, editId)
-      if (outcome === 'committed') return { accepted: true, queueRevision: agent.inbox.queueRevision ?? 0 }
-      if (outcome !== 'active') throw queueConflict(itemId, 'edit-conflict')
-      const original = agent.inbox.nextTurn.find(message => message.id === itemId)
-      if (original === undefined) throw queueItemMissing(itemId)
-      requireEditableQueueContent(original)
-      if (!hasPromptContent(content)) {
-        throw new RemoteError('gateway/bad-request', 'Edited content must include non-whitespace text or an image.', {})
-      }
-      const resolved = content.map((part) => {
-        if (part.type !== 'queue-image') return part
-        const source = isQueueIndex(part.index) ? original.content[part.index] : undefined
-        if (source?.type !== 'image') {
-          throw new RemoteError('session/attachment-invalid', 'Image is absent from the original queue item.', { reason: 'QUEUE_IMAGE_INDEX' })
-        }
-        return { type: 'image' as const, attachment: source.attachment, encodedBytes: source.attachment.bytes }
-      })
-      const admission = resolvePromptFileReceipts(resolved, receiptId => this.ctx.fileUploads.resolve(agent, receiptId))
-      if (admission.content.some(part => part.type === 'file')) {
-        throw new RemoteError('session/attachment-invalid', 'Queue edits accept text and images.', { reason: 'QUEUE_EDIT_NON_IMAGE' })
-      }
-      try {
-        if (admission.content.some(part => part.type === 'image')) await this.requireImageModel(agent)
-        const admitted = await this.ctx.attachments.admitPromptContent(admission.content)
-        if (this.ctx.agents.get(agent.id) !== agent) throw queueItemMissing(itemId)
-        const commit = agent.commitQueueEdit
-        if (commit === undefined) throw new RemoteError('session/queue-unsupported', 'This Session does not support advanced queue actions.', {})
-        const replacement = freezeMessage<UserMessage>({ ...original, content: admitted })
-        using binding = this.ctx.fileUploads.bindPrompt(agent, admission.receiptIds, editId)
-        const receipt = queueReceipt(itemId, commit.call(agent, itemId, editId, replacement))
-        binding.commit()
-        this.ctx.fileUploads.retirePrompt(agent, editId)
-        return receipt
-      } catch (error: unknown) {
-        if (agent.inbox.queueEditOutcome?.(itemId, editId) === 'committed') {
-          return { accepted: true, queueRevision: agent.inbox.queueRevision ?? 0 }
-        }
-        if (remoteErrorOf(error) !== undefined) throw error
-        if (error instanceof AttachmentError) {
-          throw new RemoteError('session/attachment-invalid', error.message, { reason: error.code })
-        }
-        throw new RemoteError('session/agent-busy', 'Queue edit was rejected.', { reason: String(error) })
-      }
-    }
-    return content.some(part => part.type !== 'text') ? this.agents.serializeImageAdmission(agent, admit) : admit()
   }
 
   private async resolveQueueAgent({ sessionId, itemId }: Pick<SessionUpdateQueueRequest, 'sessionId' | 'itemId'>): Promise<Agent> {
@@ -713,28 +649,26 @@ function queueItemMissing(itemId: MessageId): RemoteError<'session/queue-item-no
 
 function queueConflict(
   itemId: MessageId,
-  reason: 'stale' | 'invalid-anchor' | 'held' | 'edit-conflict' | 'ineligible',
+  reason: 'stale' | 'invalid-anchor' | 'ineligible',
 ): RemoteError<'session/queue-conflict'> {
   return new RemoteError('session/queue-conflict', 'The queued item changed or cannot accept this operation.', { itemId, reason })
 }
 
-function queueReceipt(itemId: MessageId, mutation: InboxQueueMutation): SessionUpdateQueueValue {
+function queueReceipt(itemId: MessageId, mutation: InboxQueueMutation | InboxQueueTransfer): SessionUpdateQueueValue {
   switch (mutation.kind) {
     case 'applied':
     case 'unchanged':
     case 'replayed':
-      return { accepted: true, queueRevision: mutation.queueRevision }
+      return {
+        accepted: true, queueRevision: mutation.queueRevision,
+        ...'editContent' in mutation ? { editContent: mutation.editContent } : {},
+      }
     case 'missing':
       throw queueItemMissing(itemId)
+    case 'receipt-missing':
+      throw new RemoteError('session/queue-edit-receipt-not-found', 'No transfer receipt matches this queued item and token.', { itemId })
     default:
       throw queueConflict(itemId, mutation.kind)
-  }
-}
-
-function requireEditableQueueContent(message: UserMessage): void {
-  if (message.source.kind !== 'user' || !hasPromptContent(message.content)
-    || message.content.some(part => part.type !== 'text' && (part.type !== 'image' || part.offloaded === true))) {
-    throw queueConflict(message.id, 'ineligible')
   }
 }
 

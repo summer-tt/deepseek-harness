@@ -14,12 +14,11 @@ import type {
   ModelSelection,
   ModelSelectionProjectionState,
   InboxTarget,
-  InboxQueueMutation,
   PreStepDecision,
   RequestErrorAction,
 } from '@deepseek-ai/dsh-agent'
 import { AgentModel, agentEvents, assembleContextFor } from '@deepseek-ai/dsh-agent'
-import type { GenerateOptions, LlmCallConfig, Message, MessageId, PreparedLlmCall } from '@deepseek-ai/dsh-llm'
+import type { GenerateOptions, LlmCallConfig, Message, PreparedLlmCall } from '@deepseek-ai/dsh-llm'
 import {
   LlmError,
   createAssistantMessage,
@@ -37,8 +36,7 @@ import type { PromptAssembly } from '@deepseek-ai/dsh-system-prompt'
 import { ToolActivationError, ToolBatchExecutionError } from '@deepseek-ai/dsh-tools'
 import type { ResolvedToolSet } from '@deepseek-ai/dsh-tools'
 import type { Context } from '@deepseek-ai/cordis'
-import { ReactLoopInbox } from './inbox.ts'
-import type { InboxProjectionState } from './inbox.ts'
+import { ReactLoopInbox, type InboxProjectionState } from './inbox.ts'
 import { RuntimeContextProjection } from './runtime-context.ts'
 import { AssistantStreamAttempt } from './assistant-stream.ts'
 import { SystemPromptProjection } from './runtime-context.ts'
@@ -180,21 +178,6 @@ export class ReactLoopAgent implements Agent {
 
   followup(input: UserMessage): void {
     this.send(input, 'next-turn', true)
-  }
-
-  cancelQueueEdit(itemId: MessageId, editId: string): InboxQueueMutation {
-    return this.inbox.cancelQueueEdit(itemId, editId)
-  }
-
-  commitQueueEdit(itemId: MessageId, editId: string, replacement: UserMessage): InboxQueueMutation {
-    const wakeAfterAbort = this.phase.kind !== 'idle' && this.phase.abort.signal.aborted
-    const result = this.inbox.commitQueueEdit(itemId, editId, replacement)
-    if (result.kind === 'applied') this.wakeDriver(wakeAfterAbort)
-    return result
-  }
-
-  restoreQueueEdit(itemId: MessageId, expectedRevision: number): InboxQueueMutation {
-    return this.inbox.restoreQueueEdit(itemId, expectedRevision)
   }
 
   steer(input: UserMessage): void {

@@ -45,23 +45,27 @@ export type InboxQueuePosition = 'before' | 'after'
 /** Current queue revision and the result of one requested mutation. */
 export type InboxQueueMutation =
   | { readonly kind: 'applied'; readonly queueRevision: number }
-  | { readonly kind: 'unchanged' | 'replayed'; readonly queueRevision: number }
-  | { readonly kind: 'stale' | 'missing' | 'ineligible' | 'invalid-anchor' | 'held' | 'edit-conflict'; readonly queueRevision: number }
+  | { readonly kind: 'unchanged'; readonly queueRevision: number }
+  | { readonly kind: 'stale' | 'missing' | 'ineligible' | 'invalid-anchor'; readonly queueRevision: number }
 
-/** Durable edit status for the supplied item identity and owner token. */
-export type InboxQueueEditOutcome = 'active' | 'committed' | 'canceled' | 'missing'
+/** Atomic transfer result or a replay of a receipt from an earlier transfer. */
+export type InboxQueueTransfer =
+  | { readonly kind: 'applied' | 'replayed'; readonly queueRevision: number; readonly editContent: UserMessage['content'] }
+  | { readonly kind: 'stale' | 'missing' | 'ineligible' | 'receipt-missing'; readonly queueRevision: number }
 
-/** Published metadata for the row held in place during a queue edit. */
-export interface InboxQueueEdit {
+/** Original prompt content removed from the queue and recoverable by its caller. */
+export interface InboxQueueTransferReceipt {
   readonly itemId: MessageId
+  /** SHA-256 of the unique client-generated transfer token. */
+  readonly transferKey: string
+  readonly content: UserMessage['content']
 }
 
-/** Pending Inbox value including the last next-turn mutation and the held row. */
+/** Pending Inbox value including the last next-turn mutation. */
 export interface InboxState {
   readonly 'next-turn': readonly UserMessage[]
   readonly 'next-step': readonly UserMessage[]
   readonly queueRevision?: number
-  readonly queueEdit?: InboxQueueEdit
 }
 
 /**
@@ -74,7 +78,8 @@ export interface InboxWireState {
   readonly 'next-turn': readonly JsonValue[]
   readonly 'next-step': readonly JsonValue[]
   readonly queueRevision?: number | undefined
-  readonly queueEdit?: InboxQueueEdit | undefined
+  /** Version of queue actions available on the producer, when supported. */
+  readonly queueActionsVersion?: 2 | undefined
 }
 
 declare module '@deepseek-ai/dsh-session-projection/types' {
@@ -134,18 +139,9 @@ declare module '@deepseek-ai/dsh-session/types' {
       removedCount?: number
       inserted: UserMessage[]
       outcome?: 'canceled'
+      /** Present only on a single next-turn deletion that transfers a prompt to an editor. */
+      editReceipt?: InboxQueueTransferReceipt
     }
-    /** One atomic repositioning of a pending next-turn prompt relative to another. */
-    'agent/inbox/queue-moved': {
-      itemId: MessageId
-      anchorItemId: MessageId
-      position: InboxQueuePosition
-    }
-    /** A durable edit hold or settlement; editKey is the SHA-256 of the client token. */
-    'agent/inbox/queue-edited': { itemId: MessageId; editKey: string } & (
-      | { kind: 'begin' | 'cancel' }
-      | { kind: 'commit'; content: UserMessage['content'] }
-    )
     /**
      * Complete model selection that applies from the next model step until a
      * later selection. Log-only: it never enters derived model history.

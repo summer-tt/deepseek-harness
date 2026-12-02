@@ -131,7 +131,7 @@ describe('Session control Inbox projection', () => {
     const iterator = control.control(abort.signal)[Symbol.asyncIterator]()
     const opened = await iterator.next()
     if (opened.done || opened.value.type !== 'baseline') throw new Error('missing baseline')
-    expect(opened.value.value.projections[cold.id]?.values.inbox).toEqual({ 'next-turn': [], 'next-step': [], queueRevision: 0 })
+    expect(opened.value.value.projections[cold.id]?.values.inbox).toEqual({ 'next-turn': [], 'next-step': [], queueRevision: 0, queueActionsVersion: 2 })
     expect(opened.value.value.projections['queue-session' as SessionId]?.values.inbox).toMatchObject({
       'next-turn': [expect.objectContaining({ content: [{ type: 'text', text: 'queued' }] })],
     })

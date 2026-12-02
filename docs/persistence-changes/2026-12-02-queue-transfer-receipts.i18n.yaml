@@ -1,0 +1,28 @@
+# Bilingual-pair consistency record for 2026-12-02-queue-transfer-receipts.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write docs/persistence-changes/2026-12-02-queue-transfer-receipts.md
+/:
+  en: 3d5a424ae7d7e46b
+  zh: c22a8e4a62d8cc1a
+/2026-12-02-queue-transfer-receipts:
+  en: af4ff5ac45681f56
+  zh: 3fc254b2300fc7bd
+/2026-12-02-queue-transfer-receipts/summary:
+  en: fbb52df32ef096eb
+  zh: 7cc0cb8d0fa768b6
+/2026-12-02-queue-transfer-receipts/table-of-contents:
+  en: 6cf314a069ceb451
+  zh: 9adff678e9ecab3b
+/2026-12-02-queue-transfer-receipts/declaration:
+  en: 6907136f28e48c90
+  zh: 02f8298485f3d8e7
+/2026-12-02-queue-transfer-receipts/compatibility:
+  en: 8d19b62849c855e2
+  zh: 0d5da0c6b3e76fd2
+/2026-12-02-queue-transfer-receipts/verification:
+  en: 36827144325c9668
+  zh: 9f5fb075c2d7cd59
+/2026-12-02-queue-transfer-receipts/dev-note:
+  en: b75c8458928b72b9
+  zh: 003ba4e17b4b5269
