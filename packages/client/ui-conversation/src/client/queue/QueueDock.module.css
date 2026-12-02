@@ -265,10 +265,6 @@
   box-shadow: inset 0 -2px 0 var(--dsw-alias-state-business-primary);
 }
 
-.paused {
-  color: var(--dsw-alias-label-secondary);
-}
-
 @media (max-width: 480px) {
   .row,
   .actions {

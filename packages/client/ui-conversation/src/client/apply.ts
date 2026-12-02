@@ -333,19 +333,44 @@ export function apply(ctx: Context, config: Config = Config({})): void {
     const existing = queueEditors.get(binding)
     if (existing !== undefined) return existing
     const shell = inputHub.shellFor(binding)
+    let transferAllowed = false
+    let promptAllowed = false
+    const turnSource = uiConversation.binding(binding).openTurn
     const editor = new QueueEditor({
       session: binding.session,
       canBegin: () => {
         const phase = shell.snapshot.phase
         return (phase === 'plain' || phase === 'claimed') && composerBlocks.storeFor(id).getSnapshot() === undefined
       },
+      canTransfer: () => transferAllowed,
+      canPrompt: () => promptAllowed,
+      activeTurn: () => {
+        if (turnSource.getSnapshot() === undefined) return undefined
+        const events = binding.eventSource.getSnapshot().entries
+        const event = events.findLast(({ event }) => event.type === 'turn/start' || event.type === 'turn/end')?.event
+        return event?.type === 'turn/start' ? event.seq : undefined
+      },
       onStart: () => { shell.dismissPopup() },
       encodeImage: file => concreteConversation(ctx).encodeQueueImage(file),
       loadImage: attachment => uiConversation.imageUrl(id, attachment),
     })
+    const allowTransfer = ctx.uiSession.whenAccess(id, 'session/updateQueueAdvanced', () => {
+      transferAllowed = true
+      editor.refresh()
+      return () => { transferAllowed = false; editor.refresh() }
+    })
+    const allowPrompt = ctx.uiSession.whenAccess(id, 'session/prompt', () => {
+      promptAllowed = true
+      editor.refresh()
+      return () => { promptAllowed = false; editor.refresh() }
+    })
+    const stopTurn = turnSource.subscribe(() => { editor.refresh() })
     queueEditors.set(binding, editor)
     binding.ctx.effect(() => () => {
       editor.dispose()
+      stopTurn()
+      allowPrompt()
+      allowTransfer()
       queueEditors.delete(binding)
     }, 'conversation: queue editor')
     return editor

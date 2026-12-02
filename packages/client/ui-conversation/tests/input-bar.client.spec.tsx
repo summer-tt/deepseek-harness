@@ -140,7 +140,7 @@ function bench(over?: BenchOptions) {
     signal: AbortSignal,
   ) => Promise<SubmitOutcome>>(() => Promise.resolve({ kind: 'success' }))
   const queueEdit = createSnapshotStore<QueueEditView>({
-    busy: false, canSettle: false,
+    busy: false, canSend: false, canSteer: false,
   })
   const lex = over?.lexicon
   const session = createSnapshotStore<SessionSnapshot>(snapshotOf({
@@ -341,14 +341,15 @@ it('waits for slow Outbox confirmation and leaves Send usable for a new draft', 
 
 it('sets aside the regular draft during a queue edit and restores the same editor on exit', async () => {
   const queueEditor = {
-    setText: vi.fn(), commit: vi.fn(), cancel: vi.fn(), dismiss: vi.fn(), removeOriginal: vi.fn(),
-    addImages: vi.fn(), removeImage: vi.fn(), checkResult: vi.fn(), loadImage: vi.fn(async () => 'blob:unused'),
+    setText: vi.fn(), send: vi.fn(), discard: vi.fn(), recover: vi.fn(), setMode: vi.fn(),
+    dismissMissingImages: vi.fn(), removeOriginal: vi.fn(), addImages: vi.fn(), removeImage: vi.fn(),
+    checkResult: vi.fn(), loadImage: vi.fn(async () => 'blob:unused'),
   } satisfies NonNullable<InputBarProps['queueEditor']>
   const b = bench({ draft: 'Keep the ordinary draft', queueEditor })
   const itemId = row('held').id
   act(() => { b.queueEdit.set({
-    busy: false, canSettle: true,
-    draft: { itemId, blocks: [{ type: 'text', index: 0, text: 'Edit the queued draft' }], images: [], lostImages: false },
+    busy: false, canSend: true, canSteer: false,
+    draft: { itemId, blocks: [{ type: 'text', index: 0, text: 'Edit the queued draft' }], images: [], lostImages: false, mode: 'queue' },
   }) })
   const queued = b.view.getByRole('textbox', { name: zh['queue.editText'] })
   expect((queued as HTMLTextAreaElement).value).toBe('Edit the queued draft')
@@ -356,12 +357,12 @@ it('sets aside the regular draft during a queue edit and restores the same edito
   act(() => { b.shell.submit() })
   expect(b.sink).not.toHaveBeenCalled()
   fireEvent.keyDown(queued, { key: 'Enter', shiftKey: true })
-  expect(queueEditor.commit).not.toHaveBeenCalled()
+  expect(queueEditor.send).not.toHaveBeenCalled()
   fireEvent.keyDown(queued, { key: 'Enter' })
-  expect(queueEditor.commit).toHaveBeenCalledOnce()
-  fireEvent.click(b.view.getByRole('button', { name: zh['queue.cancelEdit'] }))
-  expect(queueEditor.cancel).toHaveBeenCalledOnce()
-  act(() => { b.queueEdit.set({ busy: false, canSettle: false }) })
+  expect(queueEditor.send).toHaveBeenCalledOnce()
+  fireEvent.click(b.view.getByRole('button', { name: zh['queue.discardDraft'] }))
+  expect(queueEditor.discard).toHaveBeenCalledOnce()
+  act(() => { b.queueEdit.set({ busy: false, canSend: false, canSteer: false }) })
   expect(b.view.container.querySelector('[data-composer-input]')).toBe(b.textarea)
   fireEvent.click(b.view.getByRole('button', { name: zh['input.send'] }))
   await vi.waitFor(() => { expect(b.sink.mock.calls[0]?.[0]).toBe('Keep the ordinary draft') })

@@ -81,7 +81,6 @@ export const InputBar = memo(function InputBar({
   const promptError = useSession(s => s.promptError) ?? null
   const running = useSession(s => s.running) ?? false
   const retryableFailure = useProjection('conversationContinuation') ?? undefined
-  const queuedEditItem = useProjection('inbox', inbox => inbox?.queueEdit?.itemId)
   const pendingHumanInput = useProjection('inbox', inbox =>
     inbox?.['next-step'].some(message =>
       typeof message === 'object' && message !== null && 'source' in message
@@ -190,7 +189,7 @@ export const InputBar = memo(function InputBar({
   const editable = live && !locked && !machineBusy
   const steeringAvailable = subagent === null || subagent.address.mode === 'continuable'
   const canSteerQueue = !staging && !locked && !machineBusy && !commandMenuOpen && empty && running && steeringAvailable
-    && input.queue.some(item => item.id !== queuedEditItem)
+    && input.queue.length > 0
 
   useEffect(() => {
     if (input === undefined || inputActions === undefined) return
@@ -490,7 +489,7 @@ export const InputBar = memo(function InputBar({
           <div className={css.blockBanner} role="status" data-composer-block-banner>{bannerReason}</div>
         )}
         {queueEditor !== undefined && <QueueEditFields state={queueEdit} actions={queueEditor} t={t}
-          writable={!queueEditDenied && !staging && !removed} canUpload={!queueEditDenied} />}
+          writable={!promptDenied && !staging && !removed} canRecover={!queueEditDenied && !promptDenied} />}
         <div className={css.ordinaryDraft} hidden={queueEditing}>
           {sessionId !== undefined && (
             <div className={css.overlayAnchor} data-composer-overlay>{renderSlot('conversation.input.overlay', { composerId, focusComposer })}</div>

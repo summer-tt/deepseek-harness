@@ -135,12 +135,12 @@ export function QueueDock({
   const available = useSession(s => queueActionsAvailable(s, inbox))
   const verified = useSession(s => s.queueRouteIdentity !== undefined)
   const allowed = useAccess('session/updateQueueAdvanced')
+  const promptAllowed = useAccess('session/prompt')
   const advanced = available && allowed && beginEdit !== undefined
   const editView = useQueueEdit(state => state)
-  const held = inbox?.queueEdit?.itemId
-  const moveRows = useMemo(() => queue.filter(row => row.source.kind === 'user' && row.id !== held), [queue, held])
+  const moveRows = useMemo(() => queue.filter(row => row.source.kind === 'user'), [queue])
   const revision = inbox?.queueRevision
-  const [confirmation, setConfirmation] = useState<{ kind: 'begin' | 'restore'; itemId: MessageId; revision: number }>()
+  const [confirmation, setConfirmation] = useState<{ itemId: MessageId; revision: number }>()
   const [menuId, setMenuId] = useState<MessageId>()
   const menuAnchor = useRef<HTMLButtonElement | null>(null)
   const [drop, setDrop] = useState<{ itemId: MessageId; position: 'before' | 'after' }>()
@@ -165,10 +165,10 @@ export function QueueDock({
 
   if (rowCount === 0) return null
 
-  const interactionActive = queueMutable && (editing !== null || busy !== null || held !== undefined)
+  const interactionActive = queueMutable && (editing !== null || busy !== null)
   const expanded = !collapsed || interactionActive
   const busyQueue = busy !== null || editView.busy
-  const beginBusy = busyQueue || editView.retryKind !== undefined || (input.phase !== 'plain' && input.phase !== 'claimed')
+  const beginBusy = busyQueue || editView.recovery !== undefined || editView.draft !== undefined || (input.phase !== 'plain' && input.phase !== 'claimed')
   const movable = advanced && moveRows.length > 1
   const listVisible = rowCount === 1 || expanded
 
@@ -222,23 +222,20 @@ export function QueueDock({
   }
 
   const requestEdit = (itemId: MessageId): (void) => {
-    if (!advanced || !verified || beginBusy || revision === undefined) return
+    if (!advanced || !promptAllowed || !verified || beginBusy || revision === undefined) return
     if (input.draft !== '' || input.attachmentIds.length > 0 || input.phase === 'claimed') {
-      setConfirmation({ kind: 'begin', itemId, revision })
+      setConfirmation({ itemId, revision })
     } else void beginEdit(itemId, revision, true)
   }
 
   const confirm = (): (void) => {
-    if (confirmation === undefined || !advanced) return
-    const { kind, itemId, revision: expectedQueueRevision } = confirmation
+    if (confirmation === undefined || !advanced || !promptAllowed || !verified || beginBusy) return
     setConfirmation(undefined)
-    if (kind === 'begin') {
-      if (verified && !beginBusy) void beginEdit(itemId, expectedQueueRevision, true)
-    } else void applyAction(itemId, { kind: 'restoreEdit', expectedQueueRevision }, t('queue.restoreFailed'))
+    void beginEdit(confirmation.itemId, confirmation.revision, true)
   }
 
   const saveEdit = async (): Promise<void> => {
-    if (editing === null || !legacyAllowed || editing.text.trim() === '' || editing.id === held) return
+    if (editing === null || !legacyAllowed || editing.text.trim() === '') return
     if (await applyAction(
       editing.id,
       { kind: 'edit', content: [{ type: 'text', text: editing.text }] },
@@ -272,12 +269,9 @@ export function QueueDock({
           {listVisible && queue.map((row) => {
             const attachments = queueAttachments(row.content)
             const text = textOf(row.content)
-            const paused = row.id === held
-            const owns = paused && editView.ownedItem === row.id
-            const canResume = owns && editView.draft === undefined
-            const canMove = movable && row.source.kind === 'user' && !paused
-            const enhancedEdit = advanced && verified && canEditQueueRow(row)
-            const canEdit = enhancedEdit ? held === undefined : text !== null && legacyAllowed
+            const canMove = movable && row.source.kind === 'user'
+            const enhancedEdit = advanced && promptAllowed && verified && canEditQueueRow(row)
+            const canEdit = enhancedEdit || (text !== null && legacyAllowed)
             return (
               <li key={row.id} className={css.row} data-queue-move-row={canMove ? row.id : undefined}
                 data-queue-drop={drop?.itemId === row.id ? drop.position : undefined}>
@@ -340,53 +334,46 @@ export function QueueDock({
                     onSelect={(id) => { setMenuId(undefined); moveAdjacent(row.id, id === 'up' ? -1 : 1) }}
                     onClose={() => { setMenuId(undefined) }} />
                 )}
-                {paused ? <span className={`${css.preview} ${css.paused}`} role="status">{t('queue.paused')}</span>
-                  : editing?.id === row.id
-                    ? (
-                      <InlineEditor
-                        value={editing.text}
-                        label={t('queue.edit')}
-                        onChange={(text) => { setEditing({ id: row.id, text }) }}
-                        onSave={() => { void saveEdit() }}
-                        onCancel={() => { setEditing(null) }}
-                      />
-                    )
-                    : (
-                      <>
-                        {attachments.length > 0 && (
-                          <span className={css.attachments}>
-                            {attachments.map((item, index) => item.type === 'image'
-                              ? (
-                                <QueueThumb
-                                  key={`${item.attachment.attachmentId}:${index}`}
-                                  attachment={item.attachment}
-                                  loadImage={loadImage}
-                                  label={t('queue.image')}
-                                />
-                              )
-                              : (
-                                <QueueFile
-                                  key={`${item.attachment.attachmentId}:${item.attachment.name}:${index}`}
-                                  attachment={item.attachment}
-                                  label={t('queue.file', { name: item.attachment.name })}
-                                />
-                              ))}
-                          </span>
-                        )}
-                        <span className={css.preview}>{renderFactorySlot('conversation.user.text', {
-                          text: row.content.filter(block => block.type === 'text').map(block => block.text).join(''),
-                          facts: QUEUE_TEXT_FACTS,
-                          interactive: false, ellipsis: true,
-                        })}</span>
-                      </>
-                    )}
-                {paused && advanced && revision !== undefined && (canResume || !owns) && (
-                  <Button size="sm" variant="ghost" disabled={beginBusy} onClick={() => {
-                    if (canResume) requestEdit(row.id)
-                    else setConfirmation({ kind: 'restore', itemId: row.id, revision })
-                  }}>{t(canResume ? 'queue.resume' : 'queue.restore')}</Button>
-                )}
-                {!paused && queueMutable && <div className={css.actions}>
+                {editing?.id === row.id
+                  ? (
+                    <InlineEditor
+                      value={editing.text}
+                      label={t('queue.edit')}
+                      onChange={(text) => { setEditing({ id: row.id, text }) }}
+                      onSave={() => { void saveEdit() }}
+                      onCancel={() => { setEditing(null) }}
+                    />
+                  )
+                  : (
+                    <>
+                      {attachments.length > 0 && (
+                        <span className={css.attachments}>
+                          {attachments.map((item, index) => item.type === 'image'
+                            ? (
+                              <QueueThumb
+                                key={`${item.attachment.attachmentId}:${index}`}
+                                attachment={item.attachment}
+                                loadImage={loadImage}
+                                label={t('queue.image')}
+                              />
+                            )
+                            : (
+                              <QueueFile
+                                key={`${item.attachment.attachmentId}:${item.attachment.name}:${index}`}
+                                attachment={item.attachment}
+                                label={t('queue.file', { name: item.attachment.name })}
+                              />
+                            ))}
+                        </span>
+                      )}
+                      <span className={css.preview}>{renderFactorySlot('conversation.user.text', {
+                        text: row.content.filter(block => block.type === 'text').map(block => block.text).join(''),
+                        facts: QUEUE_TEXT_FACTS,
+                        interactive: false, ellipsis: true,
+                      })}</span>
+                    </>
+                  )}
+                {queueMutable && <div className={css.actions}>
                   {editing?.id === row.id
                     ? (
                       <>
@@ -421,7 +408,7 @@ export function QueueDock({
                             type="button"
                             className={css.action}
                             aria-label={t('queue.edit')}
-                            title={!canEdit ? t(enhancedEdit ? 'queue.editUnavailable' : 'queue.edit.unsupported') : undefined}
+                            title={!canEdit ? t('queue.edit.unsupported') : undefined}
                             disabled={(enhancedEdit ? beginBusy : busyQueue) || !canEdit}
                             onClick={() => {
                               if (enhancedEdit) requestEdit(row.id)
@@ -537,13 +524,13 @@ export function QueueDock({
         </ul>
       </div>
       <Modal open={confirmation !== undefined} onClose={() => { setConfirmation(undefined) }}
-        title={t(confirmation?.kind === 'restore' ? 'queue.restore' : 'queue.edit')}
+        title={t('queue.edit')}
         closeLabel={t('queue.cancelEdit')}
-        description={t(confirmation?.kind === 'restore' ? 'queue.restoreConfirm' : 'queue.draftConfirm')}
+        description={t('queue.draftConfirm')}
         footer={<>
           <Button variant="outline" onClick={() => { setConfirmation(undefined) }}>{t('queue.keepDraft')}</Button>
-          <Button variant="primary" disabled={!advanced || beginBusy || (confirmation?.kind === 'begin' && !verified)} onClick={confirm}>
-            {t(confirmation?.kind === 'restore' ? 'queue.restore' : 'queue.edit')}
+          <Button variant="primary" disabled={!advanced || !promptAllowed || beginBusy || !verified} onClick={confirm}>
+            {t('queue.edit')}
           </Button>
         </>} />
     </div>

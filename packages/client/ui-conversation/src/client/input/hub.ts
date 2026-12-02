@@ -432,7 +432,7 @@ export class InputHub implements SessionInputResolver {
     const inbox = session.projections.faceOf('inbox').getSnapshot() as InboxState | undefined
     const binding = this.sessions().binding(session.sessionId)
     if (binding === undefined || this.queueEditorBusy?.(binding) === true) return
-    const queued = inbox?.['next-turn'].filter(item => item.id !== inbox.queueEdit?.itemId) ?? []
+    const queued = inbox?.['next-turn'] ?? []
     if (queued.length === 0) return
     for (const item of queued) {
       const result = await session.updateQueue(item.id, { kind: 'steer' })

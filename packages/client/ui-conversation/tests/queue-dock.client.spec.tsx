@@ -129,7 +129,7 @@ function kitFor(snapshot: SessionSnapshot, injected: Partial<QueueDockProps> = {
     session: snapshot,
     input: INPUT_STATE,
     updateQueue: vi.fn(() => Promise.resolve()),
-    useQueueEdit: bindSnapshotSelector(createSnapshotStore({ busy: false, canSettle: false })),
+    useQueueEdit: bindSnapshotSelector(createSnapshotStore({ busy: false, canSend: false, canSteer: false })),
     notify: vi.fn(),
     loadImage: vi.fn(() => Promise.resolve('blob:unused')),
     ...injected,
@@ -848,28 +848,6 @@ describe('QueueDock', () => {
     fireEvent.click(editText!)
     expect(view.getByRole('textbox')).toHaveProperty('value', 'Editable text')
     expect(beginEdit).not.toHaveBeenCalled()
-  })
-
-  it('renders the held position and confirms recovery for a window without the edit token', async () => {
-    const item = row('held', 'Do not remove or steer')
-    const base = snapshotWith([item])
-    const snap: TestSnapshot = {
-      ...base, queueActionsAvailable: true, queueRouteIdentity: 'owner-and-session',
-      testInbox: { ...base.testInbox, queueRevision: 8, queueEdit: { itemId: item.id } },
-    }
-    const updateQueue = vi.fn(async () => {})
-    const source = liveSession(snap)
-    const view = render(<QueueDock {...kitFor(snap, { updateQueue, beginEdit: vi.fn(async () => true) })}
-      useSession={source.useSession} useProjection={source.useProjection} />)
-    expect(view.getByRole('status').textContent).toBe(t('queue.paused'))
-    for (const key of ['queue.move', 'queue.edit', 'queue.remove', 'queue.steer', 'queue.resume'] as const) {
-      expect(view.queryByRole('button', { name: t(key) })).toBeNull()
-    }
-    fireEvent.click(view.getByRole('button', { name: t('queue.restore') }))
-    expect(view.getByText(t('queue.restoreConfirm'))).toBeTruthy()
-    expect(updateQueue).not.toHaveBeenCalled()
-    fireEvent.click(within(view.getByRole('dialog')).getByRole('button', { name: t('queue.restore') }))
-    await waitFor(() => { expect(updateQueue).toHaveBeenCalledWith(item.id, { kind: 'restoreEdit', expectedQueueRevision: 8 }) })
   })
 
   it('registers as the terminal composer-context entry', () => {

@@ -114,6 +114,16 @@
   flex: 1 1 auto;
 }
 
+.queueEditMode {
+  max-width: 100%;
+  min-height: 28px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-specific-input-major);
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+}
+
 .queueEditSend {
   margin-inline-start: auto;
 }

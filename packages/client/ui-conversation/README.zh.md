@@ -132,7 +132,7 @@ Session 首次绑定或缓存的 Session 成为 current 时，shell 会在渲染
 
 常驻 composer 在无 Session 与有 Session 之间保持挂载。输入空白字符会隐藏占位提示；没有附件的纯空白草稿无法发送。无 Session 时，同一个编辑器表面保持 inert，Workspace picker 连接 blank Session。该表面是 shell 所有的 Lexical 编辑器：引用 chip 是携带 owner 序列化身份的原子 decorator 节点（提交时经 owner codec 展开），已认领的 slash command 是携带认领的行首原子 chip，文件夹文本引用以图标前缀携带文件夹图形，草稿文字和引用语义字段由逐 Session Conversation store 持久化。QueueDock 从 Session 的 `inbox` 投影读取 `next-turn`，包含从冷状态恢复的消息，仅排除仍由本地 transcript 提交承接的 requestId。其他排队行保留正常展示和操作。Queue 操作通过 scoped `ctx.conversation` service 寻址准确的 queue occurrence；queue 预览使用 [UserText Factory](#sent-user-text)（wire 会话形式折叠为其标签），并按原始附件顺序展示本地或持久化的图片和文件。图片使用缩略图，文件使用紧凑的名称与大小卡片。不支持高级队列操作的 Session 仍可在 `InlineEditor` 中编辑纯文本消息。持久化缩略图通过会话图片 URL 缓存解析。繁忙时 Enter 行为保存在 Host-backed `ui-conversation` settings namespace。 composer 键盘映射经斜杠流水线裁决触发菜单的按键——Tab 确认高亮补全项（可下钻项则下钻），Escape 与 Shift+Tab 离开菜单且不选定——其余按键交给编辑器自身。 接管键盘的浮层通过 `SessionInput.focus()` 把键盘还回来，该路径走 Lexical 自己的 focus，因此光标回到草稿原来的位置而不是开头。
 
-在支持高级队列操作的 Session 中，可以拖动队列行的把手、按向上键或向下键，或从把手菜单选择移动方向。Host 会在原队列位置暂停待编辑消息，直到用户恢复原消息或将修改版发送至队尾。编辑排队消息时，Composer 保留普通草稿，也保留原文字和图片的顺序。刷新同一浏览器标签页后，可以恢复编辑过的文字和保留的原图片。新选图片保存在浏览器内存中，刷新后需要重新选择。
+在支持高级队列操作的 Session 中，可以拖动行把手，按向上键或向下键，或从把手菜单移动消息。编辑会把消息从队列移到独立草稿，并保留原文字段与图片的顺序。排队发送将消息加入下一轮，插话发送仅在可验证的当前轮次可用。发送或丢弃编辑草稿后，普通草稿会回到输入框。刷新同一标签页后，可以主动恢复已保存的文字和写入浏览器存储的新选图片。如果发送结果未知，可以用同一个请求标识查询或重试。
 
 窄屏浏览器设置中，繁忙时 Enter 偏好的标签与控件间距缩小；Windows 和 macOS 桌面窗口保留标准间距。
 
