@@ -212,6 +212,32 @@ export class DesktopHistoryClient {
   }
 
   /**
+   * Read this binding's permission synchronously, for a caller that is about to publish
+   * cached bytes. The revocation notice is asynchronous, so a staged body must re-check here.
+   * @param checkout Binding whose ticket and addressed resources must still be permitted.
+   * @returns Whether this document, its owner, and every addressed resource still permit reads.
+   */
+  available(checkout: DesktopHistoryBinding): boolean {
+    return checkout.paged === true && this.active && this.owner !== undefined && this.allowed(checkout.address)
+  }
+
+  /**
+   * Re-check a chosen opening against Main's current ticket, version, and live cut.
+   * The body is not transferred again; only the descriptor is compared.
+   * @param checkout Binding that owns the ticket.
+   * @param opening Descriptor a body was already read for.
+   * @returns Whether Main still authorizes publishing that body.
+   */
+  async verify(checkout: DesktopHistoryBinding, opening: DesktopHistoryOpening): Promise<boolean> {
+    if (!this.available(checkout)) return false
+    const revision = this.authorizationRevision
+    try {
+      const accepted = await this.bridge.request('verify', checkout.ticket, opening)
+      return accepted === true && revision === this.authorizationRevision && this.available(checkout)
+    } catch (_error) { return false /* An unavailable cache cannot authorize publication. */ }
+  }
+
+  /**
    * Record the exact opening this document accepted, so a later open may replace its follow body.
    * @param checkout Current paged binding.
    * @param opening Half-open opening range beside the version that authorized it.

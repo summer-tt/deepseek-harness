@@ -8,6 +8,7 @@ import type { RetainableHistoryWindow } from './history-cache-retention.ts'
 
 export { BYTES_PER_MIB, DEFAULT_HISTORY_CACHE_BUDGET, DESKTOP_WARM_OPENING_BYTES, DESKTOP_WARM_OPENING_RECORDS } from './history-cache-budget.ts'
 export { cacheEntryOverhead, isBudgetMiB, MAX_HISTORY_CACHE_ENTRIES, MAX_HISTORY_CACHE_RECORDS, retainedWeightWithin, selectHistory } from './history-cache-retention.ts'
+export type { DesktopHistoryOpening } from './types.ts'
 
 /** Number of sequence offsets in one Desktop logical page. */
 export const DESKTOP_HISTORY_PAGE_SIZE = 256
@@ -101,6 +102,7 @@ export interface DesktopHistoryCommands {
   retain: { args: [ticket: number, range: DesktopHistoryRetentionRequest]; result: void }
   adopt: { args: [ticket: number, opening: DesktopHistoryOpening]; result: void }
   candidate: { args: [ticket: number]; result: DesktopHistoryStagedOpening | undefined }
+  verify: { args: [ticket: number, opening: DesktopHistoryOpening]; result: boolean }
   page: { args: [ticket: number, request: DesktopHistoryPageRequest]; result: DesktopHistoryWindow | undefined }
   revoke: { args: [id: SessionId, scope: DesktopHistoryScope | undefined]; result: void }
   budget: { args: [budget: SessionHistoryCacheBudget, revision: number]; result: void }

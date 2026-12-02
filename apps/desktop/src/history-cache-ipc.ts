@@ -87,6 +87,7 @@ export function installDesktopHistoryCache(windows: DesktopProductWindows, avail
       case 'retain': return pool.retain(client, seq.parse(a), range.parse(b))
       case 'adopt': return pool.adopt(client, seq.parse(a), opening.parse(b))
       case 'candidate': return pool.candidate(client, seq.parse(a))
+      case 'verify': return pool.verify(client, seq.parse(a), opening.parse(b))
       case 'page': return pool.page(client, seq.parse(a), page.parse(b))
       case 'revoke':
         pool.revoke(client, id.parse(a), scope.optional().parse(b))

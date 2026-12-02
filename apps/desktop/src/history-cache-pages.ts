@@ -161,6 +161,14 @@ export class DesktopHistoryPages {
   }
 
   /**
+   * Drop a descriptor whose body can no longer be reproduced in full.
+   * @param id Local Session.
+   */
+  forgetOpening(id: SessionId): void {
+    this.openings.delete(id)
+  }
+
+  /**
    * @param id Local Session.
    * @param version Exact history generation.
    * @param startSeq Inclusive first offset.

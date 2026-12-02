@@ -7,6 +7,7 @@ import type {
   DesktopHistoryCommands, DesktopHistoryOpening, DesktopHistoryStagedOpening,
 } from '../src/desktop-history-cache.ts'
 import type { SessionFollowFrame, SessionFollowRequest } from '../src/types.ts'
+import { DesktopHistoryClient } from '../src/client/sessions/desktop-history.ts'
 import { ev, historyValue } from './event-script.client.ts'
 import { FOLLOW, followSnapshot } from './remote/session.client.ts'
 
@@ -30,6 +31,8 @@ function main(candidate?: () => DesktopHistoryStagedOpening | undefined) {
       if (command === 'open') return { ticket: 1, paged: true }
       if (command === 'adopt') { adopted.push(args[1] as DesktopHistoryOpening); return undefined }
       if (command === 'candidate') return candidate === undefined ? undefined : structuredClone(candidate())
+      // Main re-checks the descriptor without transferring the body again.
+      if (command === 'verify') return candidate !== undefined
       if (command === 'usage') {
         return { revision: 1, budgetBytes: 1_048_576, sessionBudgetBytes: 1_048_576, usedBytes: 0, entries: [] }
       }
@@ -197,4 +200,156 @@ it('sends no hint when Main has no candidate yet', async ({ mock, start }) => {
   expect(reference.binding.eventSource.getSnapshot().entries).toHaveLength(3)
   await vi.waitFor(() => { expect(bridge.adopted).toEqual([{ historyVersion: VERSION, startSeq: 0, endSeq: 3 }]) })
   expect(held.staged).toBeUndefined()
+})
+
+it('treats a null acknowledgement as unusable and re-follows without the hint', async ({ mock, start }) => {
+  const bridge = main(() => stagedOpening())
+  const requests: SessionFollowRequest[] = []
+  mock.remote.session.list.mockResolvedValue(ok({ items: [{
+    sessionId: ID, agentAvailable: true, blank: false, running: false, updatedAt: 1,
+  }] }))
+  mock.stream(FOLLOW, (args, stream) => {
+    const request = args[0] as SessionFollowRequest
+    requests.push(request)
+    if (requests.length === 1) {
+      const frame = followSnapshot(opening, request)
+      stream.push({ ...frame, historyVersion: VERSION, records: [], desktopHistoryOpening: null as never })
+      return
+    }
+    // The re-follow carries no hint, so the Host answers with its ordinary opening.
+    stream.push(host(request))
+  })
+  const { ctx } = await start()
+  await ctx.sessions.refresh()
+  await authorize(mock)
+  using reference = ctx.sessions.retain(ID, { source: 'gateway' })
+  await vi.waitFor(() => { expect(reference.binding.session.getSnapshot().historyAvailability).toBe('confirmed') })
+  // The retry dropped the hint, and the visible window is the Host's own records.
+  await vi.waitFor(() => { expect(requests.length).toBeGreaterThanOrEqual(2) })
+  expect(requests[1]?.desktopHistoryOpening).toBeUndefined()
+  expect(reference.binding.eventSource.getSnapshot().entries).toHaveLength(3)
+  expect(bridge.adopted).toEqual([{ historyVersion: VERSION, startSeq: 0, endSeq: 3 }])
+})
+
+it('rejects an acknowledged range that differs from the claimed one', async ({ mock, start }) => {
+  const bridge = main(() => stagedOpening())
+  const requests: SessionFollowRequest[] = []
+  mock.remote.session.list.mockResolvedValue(ok({ items: [{
+    sessionId: ID, agentAvailable: true, blank: false, running: false, updatedAt: 1,
+  }] }))
+  mock.stream(FOLLOW, (args, stream) => {
+    const request = args[0] as SessionFollowRequest
+    requests.push(request)
+    if (requests.length === 1) {
+      const frame = followSnapshot(opening, request)
+      // Empty records claim a replacement, but the acknowledged range is not the one offered.
+      stream.push({
+        ...frame, historyVersion: VERSION, records: [],
+        desktopHistoryOpening: { historyVersion: VERSION, startSeq: 0, endSeq: 2 },
+      })
+      return
+    }
+    stream.push(host(request))
+  })
+  const { ctx } = await start()
+  await ctx.sessions.refresh()
+  await authorize(mock)
+  using reference = ctx.sessions.retain(ID, { source: 'gateway' })
+  await vi.waitFor(() => { expect(reference.binding.session.getSnapshot().historyAvailability).toBe('confirmed') })
+  await vi.waitFor(() => { expect(requests.length).toBeGreaterThanOrEqual(2) })
+  expect(requests[1]?.desktopHistoryOpening).toBeUndefined()
+  // The shortened claim never reached the event source.
+  expect(reference.binding.eventSource.getSnapshot().entries).toHaveLength(3)
+  expect(bridge.adopted).toEqual([{ historyVersion: VERSION, startSeq: 0, endSeq: 3 }])
+})
+
+it('rejects an acknowledgement whose cursor does not cover the held body', async ({ mock, start }) => {
+  const bridge = main(() => stagedOpening())
+  const requests: SessionFollowRequest[] = []
+  mock.remote.session.list.mockResolvedValue(ok({ items: [{
+    sessionId: ID, agentAvailable: true, blank: false, running: false, updatedAt: 1,
+  }] }))
+  mock.stream(FOLLOW, (args, stream) => {
+    const request = args[0] as SessionFollowRequest
+    requests.push(request)
+    if (requests.length === 1) {
+      const frame = followSnapshot(opening, request)
+      // The claim is the offered one, but the reported cut is behind the body's end.
+      stream.push({
+        ...frame, historyVersion: VERSION, records: [], cursor: 1,
+        projections: { asOfSeq: 1, values: {} },
+        desktopHistoryOpening: { historyVersion: VERSION, startSeq: 0, endSeq: 3 },
+      })
+      return
+    }
+    stream.push(host(request))
+  })
+  const { ctx } = await start()
+  await ctx.sessions.refresh()
+  await authorize(mock)
+  using reference = ctx.sessions.retain(ID, { source: 'gateway' })
+  await vi.waitFor(() => { expect(reference.binding.session.getSnapshot().historyAvailability).toBe('confirmed') })
+  await vi.waitFor(() => { expect(requests.length).toBeGreaterThanOrEqual(2) })
+  expect(requests[1]?.desktopHistoryOpening).toBeUndefined()
+  expect(reference.binding.eventSource.getSnapshot().entries).toHaveLength(3)
+  expect(bridge.adopted).toEqual([{ historyVersion: VERSION, startSeq: 0, endSeq: 3 }])
+})
+
+it('publishes the Host fallback when a malformed acknowledgement repeats without the hint', async ({ mock, start }) => {
+  main(() => stagedOpening())
+  const requests: SessionFollowRequest[] = []
+  mock.remote.session.list.mockResolvedValue(ok({ items: [{
+    sessionId: ID, agentAvailable: true, blank: false, running: false, updatedAt: 1,
+  }] }))
+  mock.stream(FOLLOW, (args, stream) => {
+    const request = args[0] as SessionFollowRequest
+    requests.push(request)
+    if (requests.length === 1) {
+      const frame = followSnapshot(opening, request)
+      stream.push({ ...frame, historyVersion: VERSION, records: [], desktopHistoryOpening: null as never })
+      return
+    }
+    // A genuine Host fallback: its own records, no claim.
+    stream.push(host(request))
+  })
+  const { ctx } = await start()
+  await ctx.sessions.refresh()
+  await authorize(mock)
+  using reference = ctx.sessions.retain(ID, { source: 'gateway' })
+  await vi.waitFor(() => { expect(reference.binding.session.getSnapshot().historyAvailability).toBe('confirmed') })
+  const visible = reference.binding.eventSource.getSnapshot().entries
+  expect(visible.map(entry => entry.event.seq)).toEqual([0, 1, 2])
+  // Exactly one retry: the hint is retired, so a hostile Host cannot loop the stream.
+  await vi.waitFor(() => { expect(requests).toHaveLength(2) })
+  expect(requests.every((request, index) => index === 0 || request.desktopHistoryOpening === undefined)).toBe(true)
+})
+
+it('withholds a staged body the moment its resource permission is gone, before any notice', async () => {
+  // The revocation notice is asynchronous; the staged path must read permission synchronously
+  // at publication time, so a delayed notice cannot let cached rows through.
+  let permitted = true
+  const access = { getSnapshot: (): boolean => permitted, subscribe: () => () => {} }
+  const client = new DesktopHistoryClient(
+    {
+      request: async (command: string) => {
+        if (command === 'candidate') return stagedOpening()
+        if (command === 'usage') return { revision: 1, budgetBytes: 0, sessionBudgetBytes: 0, usedBytes: 0, entries: [] }
+        return undefined
+      },
+      subscribe: () => () => {},
+    } as never,
+    () => access,
+    () => {},
+    () => {},
+  )
+  client.authorize(OWNER.ownerEpoch)
+  const binding = { ticket: 1, address: { kind: 'session' as const, sessionId: ID }, scope: undefined, paged: true as const }
+  // Permitted: the held body is offered.
+  expect(await client.candidate(binding)).toBeDefined()
+  expect(client.available(binding)).toBe(true)
+  // Permission drops with no notice delivered at all.
+  permitted = false
+  expect(client.available(binding)).toBe(false)
+  expect(await client.candidate(binding)).toBeUndefined()
+  client.dispose()
 })

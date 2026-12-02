@@ -23,7 +23,13 @@ type Ticket = {
 /** Exact local history cut confirmed over the private Host channel. */
 export interface DesktopHistoryVersion {
   readonly version: string
+  /** Newest cut the private Host has attested for this generation. */
   readonly cursor: number
+  /**
+   * Live journal end reported by the private Host beside the attested cut. A follow opens at
+   * the live end, so only this value names the cut a warm opening must reach.
+   */
+  readonly liveCursor?: number
   readonly window?: DesktopHistoryWindow
 }
 type HistoryRange = Pick<DesktopHistoryRetentionRequest, 'startSeq' | 'endSeq'>
@@ -243,23 +249,79 @@ export class DesktopHistoryPool {
    * @returns A bounded exact body for the latest accepted opening of this generation, or a miss.
    */
   async candidate(client: object, ticket: number): Promise<DesktopHistoryStagedOpening | undefined> {
-    const active = this.tickets.get(ticket)
-    const readVersion = this.readVersion
-    if (active?.client !== client || active.paged !== true || active.address.kind !== 'session'
-      || readVersion === undefined) return undefined
+    const active = this.admittedTicket(client, ticket)
+    if (active === undefined) return undefined
     const id = active.address.sessionId
     const opening = this.pages.acceptedOpening(id)
-    if (opening === undefined || !retainableOpening(opening)) return undefined
-    const current = await readVersion(id)
-    if (readVersion !== this.readVersion || this.tickets.get(ticket) !== active
-      || !this.admitted(client, active.address, active.scope)) return undefined
-    // The Host confirms only a body ending exactly at its own cut; anything else is the ordinary opening.
-    if (current?.version !== opening.historyVersion || opening.endSeq !== current.cursor + 1) return undefined
-    if (this.pages.acceptedOpening(id) !== opening) return undefined
+    const current = await this.recheck(client, ticket, active, opening)
+    if (opening === undefined || current === undefined) return undefined
     const entries = this.pages.readRange(id, opening.historyVersion, opening.startSeq, opening.endSeq)
-    if (entries === undefined || entries.length !== opening.endSeq - opening.startSeq) return undefined
+    if (entries === undefined || entries.length !== opening.endSeq - opening.startSeq) {
+      // A partially evicted range cannot be offered again, so its descriptor is dropped.
+      this.dropOpening(id)
+      return undefined
+    }
     const staged: DesktopHistoryStagedOpening = { ...opening, entries }
     return retainedWeightWithin(staged, DESKTOP_WARM_OPENING_BYTES) === undefined ? undefined : staged
+  }
+
+  /**
+   * Re-check, against the current private Host, that a ticket may publish a held opening.
+   * This is the same test {@link candidate} applies, without transferring any body, so a
+   * caller can re-validate asynchronously after a body was already chosen.
+   * @param client Authorized document.
+   * @param ticket Live local checkout.
+   * @param opening Descriptor the caller holds a body for.
+   * @returns Whether that body still matches this ticket, version, and live cut.
+   */
+  async verify(client: object, ticket: number, opening: DesktopHistoryOpening): Promise<boolean> {
+    const active = this.admittedTicket(client, ticket)
+    return active !== undefined && await this.recheck(client, ticket, active, opening) !== undefined
+  }
+
+  /**
+   * @param client Authorized document.
+   * @param ticket Live local checkout.
+   * @returns Its ticket record while that exact checkout is still admitted.
+   */
+  private admittedTicket(client: object, ticket: number): (Ticket & { readonly address: SessionAddress & { readonly kind: 'session' } }) | undefined {
+    const active = this.tickets.get(ticket)
+    if (active?.client !== client || active.paged !== true || active.address.kind !== 'session'
+      || this.readVersion === undefined || !this.admitted(client, active.address, active.scope)) return undefined
+    return active as Ticket & { readonly address: SessionAddress & { readonly kind: 'session' } }
+  }
+
+  /**
+   * Apply the version and cut test that gates every held opening.
+   * @param client Authorized document.
+   * @param ticket Live local checkout.
+   * @param active Ticket record already admitted for that document.
+   * @param opening Descriptor to re-check, if the caller still holds one.
+   * @returns The current receipt when the descriptor may still be published, otherwise undefined.
+   */
+  private async recheck(
+    client: object, ticket: number, active: Ticket, opening: DesktopHistoryOpening | undefined,
+  ): Promise<DesktopHistoryVersion | undefined> {
+    const readVersion = this.readVersion
+    if (opening === undefined || readVersion === undefined || !retainableOpening(opening)) return undefined
+    const id = active.address.kind === 'session' ? active.address.sessionId : undefined
+    if (id === undefined) return undefined
+    const current = await readVersion(id)
+    // The read is asynchronous, so every fact it depended on is re-read after it returns.
+    if (readVersion !== this.readVersion || this.tickets.get(ticket) !== active
+      || !this.admitted(client, active.address, active.scope)) return undefined
+    if (this.pages.acceptedOpening(id) !== opening) return undefined
+    if (current === undefined || current.version !== opening.historyVersion) return undefined
+    // A follow opens at the live journal end, so the Host confirms only a body reaching that
+    // cut. A stale attested cursor says nothing about the live end and yields no candidate.
+    const live = current.liveCursor
+    if (live === undefined || live < current.cursor || opening.endSeq !== live + 1) return undefined
+    return current
+  }
+
+  /** @param id Session whose descriptor can no longer be offered. */
+  private dropOpening(id: SessionHistoryInvalidation['sessionId']): void {
+    this.pages.forgetOpening(id)
   }
 
   /**

@@ -36,7 +36,7 @@ function poolWith(receipt: () => DesktopHistoryVersion | undefined) {
 }
 
 it('releases a candidate only for the retained range the current cut still ends at', async () => {
-  let receipt: DesktopHistoryVersion = { version: VERSION, cursor: 2 }
+  let receipt: DesktopHistoryVersion = { version: VERSION, cursor: 2, liveCursor: 2 }
   const pool = poolWith(() => receipt)
   const client = {}
   pool.authorize(client, OWNER)
@@ -50,22 +50,25 @@ it('releases a candidate only for the retained range the current cut still ends 
   expect(staged && { historyVersion: staged.historyVersion, startSeq: staged.startSeq, endSeq: staged.endSeq })
     .toEqual({ historyVersion: VERSION, startSeq: 0, endSeq: 3 })
   // The journal appends: the held range no longer ends at the current cut.
-  receipt = { version: VERSION, cursor: 4 }
+  receipt = { version: VERSION, cursor: 4, liveCursor: 4 }
   expect(await pool.candidate(client, ticket)).toBeUndefined()
   // A replaced generation invalidates the held range as well.
-  receipt = { version: 'version-two', cursor: 2 }
+  receipt = { version: 'version-two', cursor: 2, liveCursor: 2 }
   expect(await pool.candidate(client, ticket)).toBeUndefined()
 })
 
 it('withholds a candidate whose range is no longer retained or belongs to another version', async () => {
-  const pool = poolWith(() => ({ version: VERSION, cursor: 2 }))
+  const pool = poolWith(() => ({ version: VERSION, cursor: 2, liveCursor: 2 }))
   const client = {}
   pool.authorize(client, OWNER)
   const ticket = pool.open(client, ADDRESS, undefined)!.ticket
-  // Nothing retained yet: the accepted descriptor alone releases nothing.
+  // A descriptor adopted before any page is retained describes a body Main cannot produce,
+  // so it is dropped rather than kept as a promise of bytes that do not exist.
   pool.adopt(client, ticket, { historyVersion: VERSION, startSeq: 0, endSeq: 3 })
   expect(await pool.candidate(client, ticket)).toBeUndefined()
   await pool.retain(client, ticket, { historyVersion: VERSION, startSeq: 0, endSeq: 3 })
+  expect(await pool.candidate(client, ticket)).toBeUndefined()
+  pool.adopt(client, ticket, { historyVersion: VERSION, startSeq: 0, endSeq: 3 })
   expect(await pool.candidate(client, ticket)).toBeDefined()
   // A descriptor under a different version never matches the retained generation.
   pool.adopt(client, ticket, { historyVersion: 'version-two', startSeq: 0, endSeq: 3 })
@@ -73,7 +76,7 @@ it('withholds a candidate whose range is no longer retained or belongs to anothe
 })
 
 it('drops the held opening when its Session is invalidated', async () => {
-  const pool = poolWith(() => ({ version: VERSION, cursor: 2 }))
+  const pool = poolWith(() => ({ version: VERSION, cursor: 2, liveCursor: 2 }))
   const client = {}
   pool.authorize(client, OWNER)
   const ticket = pool.open(client, ADDRESS, undefined)!.ticket
@@ -85,7 +88,7 @@ it('drops the held opening when its Session is invalidated', async () => {
 })
 
 it('refuses to release a candidate from a checkout the document no longer owns', async () => {
-  const pool = poolWith(() => ({ version: VERSION, cursor: 2 }))
+  const pool = poolWith(() => ({ version: VERSION, cursor: 2, liveCursor: 2 }))
   const owner = {}
   const other = {}
   pool.authorize(owner, OWNER)
@@ -100,7 +103,7 @@ it('refuses to release a candidate from a checkout the document no longer owns',
 })
 
 it('keeps a legacy suffix out of the warm path and leaves its window unchanged', async () => {
-  const pool = poolWith(() => ({ version: VERSION, cursor: 2 }))
+  const pool = poolWith(() => ({ version: VERSION, cursor: 2, liveCursor: 2 }))
   const client = {}
   pool.authorize(client, OWNER)
   const checkout = pool.open(client, ADDRESS, undefined)!
@@ -112,7 +115,7 @@ it('keeps a legacy suffix out of the warm path and leaves its window unchanged',
 })
 
 it('rejects a candidate range wider than one warm opening', async () => {
-  const pool = poolWith(() => ({ version: VERSION, cursor: 599 }))
+  const pool = poolWith(() => ({ version: VERSION, cursor: 599, liveCursor: 599 }))
   const client = {}
   pool.authorize(client, OWNER)
   const ticket = pool.open(client, ADDRESS, undefined)!.ticket
@@ -125,7 +128,7 @@ it('rejects a candidate range wider than one warm opening', async () => {
 })
 
 it('does not let a retained window double as a warm candidate', async () => {
-  const pool = poolWith(() => ({ version: VERSION, cursor: 2 }))
+  const pool = poolWith(() => ({ version: VERSION, cursor: 2, liveCursor: 2 }))
   const client = {}
   pool.authorize(client, OWNER)
   const ticket = pool.open(client, ADDRESS, undefined)!.ticket
@@ -133,4 +136,58 @@ it('does not let a retained window double as a warm candidate', async () => {
   await pool.retain(client, ticket, { historyVersion: VERSION, startSeq: 0, endSeq: 3 })
   // Retention alone never produces a body: only an accepted opening descriptor does.
   expect(await pool.candidate(client, ticket)).toBeUndefined()
+})
+
+it('follows the live journal end, not the attested receipt cursor', async () => {
+  // A follow opens at the live end. When the attested cut lags the live end, a body that
+  // reaches only the attested cut cannot replace the opening.
+  let receipt: DesktopHistoryVersion = { version: VERSION, cursor: 2, liveCursor: 2 }
+  const pool = poolWith(() => receipt)
+  const client = {}
+  pool.authorize(client, OWNER)
+  const ticket = pool.open(client, ADDRESS, undefined)!.ticket
+  await pool.retain(client, ticket, { historyVersion: VERSION, startSeq: 0, endSeq: 3 })
+  pool.adopt(client, ticket, { historyVersion: VERSION, startSeq: 0, endSeq: 3 })
+  expect(await pool.candidate(client, ticket)).toBeDefined()
+  // The live end advances while the attested cut does not: the held body now falls short.
+  receipt = { version: VERSION, cursor: 2, liveCursor: 5 }
+  expect(await pool.candidate(client, ticket)).toBeUndefined()
+  expect(await pool.verify(client, ticket, { historyVersion: VERSION, startSeq: 0, endSeq: 3 })).toBe(false)
+})
+
+it('reports no candidate when the private Host omits the live cut', async () => {
+  // Without a live cut the warm path cannot know which cut a follow will open at.
+  const pool = poolWith(() => ({ version: VERSION, cursor: 2 }))
+  const client = {}
+  pool.authorize(client, OWNER)
+  const ticket = pool.open(client, ADDRESS, undefined)!.ticket
+  await pool.retain(client, ticket, { historyVersion: VERSION, startSeq: 0, endSeq: 3 })
+  pool.adopt(client, ticket, { historyVersion: VERSION, startSeq: 0, endSeq: 3 })
+  expect(await pool.candidate(client, ticket)).toBeUndefined()
+})
+
+it('drops the accepted descriptor once its pages can no longer be reproduced', async () => {
+  const pool = poolWith(() => ({ version: VERSION, cursor: 2, liveCursor: 2 }))
+  const client = {}
+  pool.authorize(client, OWNER)
+  const ticket = pool.open(client, ADDRESS, undefined)!.ticket
+  await pool.retain(client, ticket, { historyVersion: VERSION, startSeq: 0, endSeq: 3 })
+  pool.adopt(client, ticket, { historyVersion: VERSION, startSeq: 0, endSeq: 3 })
+  expect(await pool.candidate(client, ticket)).toBeDefined()
+  // Evicting the retained pages leaves the descriptor without a body.
+  pool.invalidateHistoryVersion(ADDRESS.kind === 'session' ? ADDRESS.sessionId : SessionId('x'))
+  pool.adopt(client, ticket, { historyVersion: VERSION, startSeq: 0, endSeq: 3 })
+  expect(await pool.candidate(client, ticket)).toBeUndefined()
+  // Re-adopting after the body is gone must not resurrect a partial range.
+  expect(await pool.verify(client, ticket, { historyVersion: VERSION, startSeq: 0, endSeq: 3 })).toBe(false)
+})
+
+it('rejects a verification for a descriptor the document never adopted', async () => {
+  const pool = poolWith(() => ({ version: VERSION, cursor: 2, liveCursor: 2 }))
+  const client = {}
+  pool.authorize(client, OWNER)
+  const ticket = pool.open(client, ADDRESS, undefined)!.ticket
+  await pool.retain(client, ticket, { historyVersion: VERSION, startSeq: 0, endSeq: 3 })
+  // No adopt: Main has no descriptor, so no request may be authorized.
+  expect(await pool.verify(client, ticket, { historyVersion: VERSION, startSeq: 0, endSeq: 3 })).toBe(false)
 })

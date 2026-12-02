@@ -120,6 +120,20 @@ export interface SessionEventStreamOptions {
     readonly versionLost: (compatibility: boolean) => void
     /** Main's staged opening body this follow may offer as a hint; none keeps the ordinary opening. */
     readonly opening?: () => Promise<DesktopHistoryStagedOpening | undefined>
+    /**
+     * Read this binding's permission synchronously at the moment of use. The asynchronous
+     * Main revocation notice can arrive after the staged body was chosen, so the staged
+     * bypass path re-reads permission immediately before it publishes any held record.
+     * @returns Whether the ticket, owner, and every addressed resource are still permitted.
+     */
+    readonly available?: () => boolean
+    /**
+     * Re-check the chosen opening against Main's current ticket, version, and live cut.
+     * The body is never transferred again; only the descriptor crosses.
+     * @param opening Descriptor the held body was read for.
+     * @returns Whether Main still authorizes publishing that body.
+     */
+    readonly revalidate?: (opening: DesktopHistoryOpening) => Promise<boolean>
   }
   /** Apply one complete event-window change. */
   readonly publish: (change: SessionJournalChange) => void
@@ -233,17 +247,31 @@ export class SessionEventStream extends RemoteJournalStream<
         throw new RemoteStreamCarrierError('session history authorization changed during follow')
       }
       if (frame.type === 'snapshot') {
-        // The Host replaces the records only when it reproduced this exact claim; an
-        // unclaimed opening stays authoritative and this hint is stale from now on.
-        const acknowledged = staged !== undefined
-          && sameOpening(openingOf(staged), frame.desktopHistoryOpening) && frame.records.length === 0
+        // The acknowledgement is wire data, so it is read as unknown instead of being trusted
+        // to the declared type. Retiring the hint before every throw bounds the re-follow.
+        const acknowledged = staged !== undefined && acknowledges(staged, frame)
+        // Permission can drop between choosing the held body and the acknowledgement. This path
+        // bypasses the Host's records, so it reads permission synchronously rather than trusting
+        // the asynchronous revocation notice to have arrived.
+        const permitted = (): boolean => this.sessionOptions.desktopHistory?.available?.() !== false
+        if (staged !== undefined && !usableAcknowledgement(staged, frame, acknowledged, authorization)) {
+          this.warmOpeningRefused = true
+          throw new RemoteStreamCarrierError('session warm opening was not a usable acknowledgement')
+        }
+        if (acknowledged && !permitted()) {
+          this.warmOpeningRefused = true
+          throw new RemoteStreamCarrierError('session warm opening lost permission before publication')
+        }
+        // Main re-checks its own ticket, version, and live cut: the asynchronous revocation
+        // notice and the cut read that produced this body can both be stale by now.
+        if (acknowledged && staged !== undefined
+          && await this.sessionOptions.desktopHistory?.revalidate?.(openingOf(staged)) === false) {
+          this.warmOpeningRefused = true
+          throw new RemoteStreamCarrierError('session warm opening was refused on revalidation')
+        }
+        // A stale claim the Host ignored leaves the Host's own opening authoritative.
         if (staged !== undefined && !acknowledged) this.warmOpeningRefused = true
         const records = acknowledged ? staged.entries : frame.records
-        // Acknowledged bytes the Host's own cut does not cover cannot be published; drop the
-        // hint and let the stream re-follow once, so the ordinary opening wins.
-        if (acknowledged && !warmBodyFits(staged, frame.cursor)) {
-          throw new RemoteStreamCarrierError('session warm opening did not cover the acknowledged range')
-        }
         if (authorization !== undefined) assertOpening(this.address, frame, records)
         // The body reaches the event source only after the same event-local acceptance the Host's records get.
         for (const record of records) assertSessionWireEvent(record.event)
@@ -253,6 +281,11 @@ export class SessionEventStream extends RemoteJournalStream<
             'session assistant stream omitted its opted-in opening baseline',
             {},
           )
+        }
+        // Last check before the held records leave this stream: nothing above this line published.
+        if (acknowledged && !permitted()) {
+          this.warmOpeningRefused = true
+          throw new RemoteStreamCarrierError('session warm opening lost permission before publication')
         }
         assistantRevision = frame.assistantStream.revision
         this.followAuthorization = authorization
@@ -390,25 +423,60 @@ function openingOf(staged: DesktopHistoryStagedOpening): DesktopHistoryOpening {
 }
 
 /**
- * @param offered Range this follow claimed.
- * @param acknowledged Range the Host confirmed.
- * @returns Whether the Host confirmed exactly the claimed range under the same version.
+ * @param staged Held body this follow offered.
+ * @param frame Opening the Host answered with.
+ * @returns Whether the Host confirmed exactly the offered version and range.
  */
-function sameOpening(offered: DesktopHistoryOpening, acknowledged: DesktopHistoryOpening | undefined): boolean {
-  return acknowledged !== undefined && acknowledged.historyVersion === offered.historyVersion
-    && acknowledged.startSeq === offered.startSeq && acknowledged.endSeq === offered.endSeq
+function acknowledges(
+  staged: DesktopHistoryStagedOpening, frame: Extract<SessionFollowFrame, { type: 'snapshot' }>,
+): boolean {
+  const ack: unknown = frame.desktopHistoryOpening
+  if (typeof ack !== 'object' || ack === null || Array.isArray(ack)) return false
+  const { historyVersion, startSeq, endSeq } = ack as Record<string, unknown>
+  return historyVersion === staged.historyVersion && startSeq === staged.startSeq && endSeq === staged.endSeq
 }
 
 /**
- * Check the acknowledged body against the opening the Host described.
- * @param staged Held body the Host acknowledged.
- * @param cursor Opening cursor the Host reported.
- * @returns Whether every offset the acknowledgement names is present and ends at that cursor.
+ * Decide whether a held body may replace this opening.
+ * An offer the Host did not confirm is only usable when the Host clearly ignored it: its own
+ * records are present and it made no claim. Anything else it sent is unusable, so the caller
+ * retires the hint and re-follows.
+ * @param staged Held body this follow offered.
+ * @param frame Opening the Host answered with.
+ * @param acknowledged Whether the Host confirmed the exact offered range.
+ * @param authorization Grant captured when this follow was dispatched.
+ * @returns Whether the Host's answer leaves a publishable opening.
  */
-function warmBodyFits(staged: DesktopHistoryStagedOpening, cursor: number): boolean {
+function usableAcknowledgement(
+  staged: DesktopHistoryStagedOpening,
+  frame: Extract<SessionFollowFrame, { type: 'snapshot' }>,
+  acknowledged: boolean,
+  authorization: HistoryAuthorization | undefined,
+): boolean {
+  if (!acknowledged) return frame.desktopHistoryOpening === undefined && frame.records.length > 0
+  // Confirmed: the body must be dense, end at the reported cut, and match the opening metadata.
+  if (frame.records.length > 0) return false
   const { entries, startSeq, endSeq } = staged
-  return endSeq === cursor + 1 && entries.length === endSeq - startSeq
-    && entries.every((record, index) => record.event.seq === startSeq + index)
+  if (endSeq !== frame.cursor + 1 || entries.length !== endSeq - startSeq
+    || entries.some((record, index) => record.event.seq !== startSeq + index)) return false
+  return authorization === undefined || openingMatches(frame, entries)
+}
+
+/**
+ * Check the acknowledgement metadata without publishing anything.
+ * @param frame Host-supplied opening metadata.
+ * @param records Records that would be published in place of the Host's.
+ * @returns Whether the address, cut, and record range are all consistent.
+ */
+function openingMatches(frame: Extract<SessionFollowFrame, { type: 'snapshot' }>, records: readonly SessionHistoryRecord[]): boolean {
+  const { header, cursor, projections, hasMore } = frame
+  if (!Number.isSafeInteger(cursor) || cursor < -1 || Object.is(cursor, -0)
+    || typeof projections !== 'object' || projections === null || projections.asOfSeq !== cursor) return false
+  if (typeof header !== 'object' || header === null) return false
+  const start = records[0]?.event.seq ?? cursor + 1
+  return start === cursor + 1 - records.length && hasMore === start > 0
+    && records.every((record, index) => record.event.seq === start + index)
+    && (cursor >= 0 || records.length === 0)
 }
 
 /**
