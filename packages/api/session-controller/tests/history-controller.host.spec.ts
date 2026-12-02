@@ -116,14 +116,14 @@ describe('HistoryController passive reads', () => {
     const opening = await stream.next()
     const version = opening.value?.type === 'snapshot' ? opening.value.historyVersion : undefined
     expect(version).toEqual(expect.any(String))
-    expect(current(f.session.id)).toEqual({ version, cursor: first.seq })
+    expect(current(f.session.id)).toEqual({ version, cursor: first.seq, liveCursor: first.seq })
     expect(current(f.session.id, { startSeq: 0, endSeq: 1 })).toMatchObject({
       version, cursor: first.seq, header: f.session.header, records: [{ type: 'event', event: first }],
     })
     expect(current(f.session.id, { startSeq: 0, endSeq: 2 })).toBeUndefined()
     expect(current(f.session.id, { startSeq: 1, endSeq: 1 })).toBeUndefined()
     const ordinary = f.session.append('turn/start', { turn: 1 })
-    expect(current(f.session.id)).toEqual({ version, cursor: first.seq })
+    expect(current(f.session.id)).toEqual({ version, cursor: first.seq, liveCursor: ordinary.seq })
     expect(await f.history.events(request, f.abort.signal, peer)).toMatchObject({ historyVersion: version, cursor: ordinary.seq })
     expect(revoked).not.toHaveBeenCalled()
 
@@ -139,7 +139,7 @@ describe('HistoryController passive reads', () => {
     const fresh = await f.history.events(request, f.abort.signal, peer)
     expect(fresh.historyVersion).toEqual(expect.any(String))
     expect(fresh.historyVersion).not.toBe(version)
-    expect(current(f.session.id)).toEqual({ version: fresh.historyVersion, cursor: marker.seq })
+    expect(current(f.session.id)).toEqual({ version: fresh.historyVersion, cursor: marker.seq, liveCursor: marker.seq })
     await stream.return?.()
   })
 

@@ -50,6 +50,18 @@ export class HistoryController {
     return session === undefined ? undefined : (observation, page) => versions.attest(session, observation, page)
   }
 
+  /**
+   * @param request Follow request that acquired the opening observation.
+   * @param peer Transport-supplied caller identity.
+   * @param page The opening already attested for this request.
+   * @returns Whether the live Session still has this exact cut and version.
+   */
+  isCurrentDesktopOpening(request: SessionPageRequest, peer: PeerScope | undefined, page: SessionEventsPage): boolean {
+    const versions = this.desktopVersions
+    return versions !== undefined && versions.peer === peer && request.address.kind === 'session'
+      && versions.isCurrentOpening(request.address.sessionId, page)
+  }
+
   /** @param ctx - Host context carrying Session reads and projections. */
   constructor(private readonly ctx: Context) {
     this.streamsListener = new SessionAssistantStreamsListener(this.ctx)

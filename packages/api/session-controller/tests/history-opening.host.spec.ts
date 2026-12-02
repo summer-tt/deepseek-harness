@@ -99,6 +99,24 @@ describe('Desktop opening acknowledgement', () => {
     expect(acknowledged.assistantStream).toEqual(ordinary.assistantStream)
   })
 
+  it('keeps an ordinary snapshot when the live cut advances after acquiring its observation', async () => {
+    const f = await fixture()
+    seed(f.session)
+    const base: Omit<SessionFollowRequest, 'address'> = { localHistoryVersion: true, verifiedHistoryWindow: true }
+    const first = await opening(f, base)
+    const ordinaryRead = f.ctx.sessionQuery.observeSession.bind(f.ctx.sessionQuery)
+    vi.spyOn(f.ctx.sessionQuery, 'observeSession').mockImplementationOnce(async (...args) => {
+      const observation = await ordinaryRead(...args)
+      append(f.session, 'fixture/racing-append', { n: 4 })
+      return observation
+    })
+    const next = await opening(f, { ...base, desktopHistoryOpening: {
+      historyVersion: first.historyVersion as string, startSeq: 0, endSeq: 5,
+    } })
+    expect(next).toEqual(first)
+    expect(f.history.registerDesktopHistory(f.peer, f.revoked)(f.session.id)).toMatchObject({ cursor: 4, liveCursor: 5 })
+  })
+
   it('keeps the ordinary opening when the claim differs in any way', async () => {
     const f = await fixture()
     seed(f.session)

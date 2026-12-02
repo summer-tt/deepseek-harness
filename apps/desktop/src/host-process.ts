@@ -45,6 +45,7 @@ type DesktopHostEvent = ReadyEvent | FatalEvent | PlatformSessionEvent | {
   readonly requestId: number
   readonly version: string | null
   readonly cursor?: number
+  readonly liveCursor?: number
   readonly header?: unknown
   readonly records?: unknown
   readonly error?: never
@@ -347,7 +348,8 @@ export class DesktopHostProcess {
     try {
       const response = await this.control({ type: 'history-version', sessionId, ...range }, 250, 'desktop history version timed out', 'desktop history')
       if (response.type === 'history-version' && response.version !== null && response.cursor !== undefined) {
-        if (range === undefined) return { version: response.version, cursor: response.cursor }
+        if (range === undefined) return { version: response.version, cursor: response.cursor,
+          ...(response.liveCursor === undefined ? {} : { liveCursor: response.liveCursor }) }
         const window = readPrivateHistoryWindow({ header: response.header, entries: response.records, hasMore: range.startSeq > 0 })
         if (window !== undefined) return { version: response.version, cursor: response.cursor, window }
       }

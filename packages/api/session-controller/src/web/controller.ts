@@ -56,8 +56,10 @@ export class WebController {
     const page = expandOpeningHistory(observation, history(observation, spec), start)
     const attested = desktop?.(observation, page) ?? page
     // A claim is confirmed only against the version this request itself attested for its own opening.
-    const local = desktop === undefined
-      ? undefined : confirmedDesktopOpening(attested, claimedDesktopOpening(request.desktopHistoryOpening))
+    const claim = desktop === undefined ? undefined : claimedDesktopOpening(request.desktopHistoryOpening)
+    signal.throwIfAborted()
+    const local = claim !== undefined && this.historyController.isCurrentDesktopOpening(request, peer, attested)
+      ? confirmedDesktopOpening(attested, claim) : undefined
     let opening: SessionFollowFrame = {
       type: 'snapshot',
       header: { ...observation.header },

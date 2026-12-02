@@ -719,7 +719,10 @@ export interface DesktopHistoryVersionRange {
 /** Private Desktop Host receipt for the current exact history generation. */
 export interface DesktopHistoryVersionReceipt {
   readonly version: string
+  /** Highest cut from an attested exact response. */
   readonly cursor: number
+  /** Current live journal cut, which can advance before another exact response. */
+  readonly liveCursor: number
   /** Canonical header and records are returned together for a requested range. */
   readonly header?: SessionWireHeader
   readonly records?: readonly SessionHistoryRecord[]

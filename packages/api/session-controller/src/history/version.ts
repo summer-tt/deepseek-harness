@@ -130,6 +130,16 @@ export class DesktopHistoryVersions {
   }
 
   /**
+   * @param id Session that supplied the opening.
+   * @param page Opening already attested for the request.
+   * @returns Whether the opening still reaches the current live cut.
+   */
+  isCurrentOpening(id: SessionId, page: SessionEventsPage): boolean {
+    const current = this.current(id)
+    return current !== undefined && page.historyVersion === current.version && page.cursor === current.liveCursor
+  }
+
+  /**
    * @param id Canonical top-level Session id requested by Desktop Main.
    * @param range Optional half-open range to read from the same live Session.
    * @returns The newest exact cut authorized for the current generation and any requested records within budget.
@@ -138,8 +148,11 @@ export class DesktopHistoryVersions {
     const live = this.ctx.sessions.get(id)
     if (live === undefined || live.currentBatchPublication !== undefined) return undefined
     const current = this.sessions.get(live)
-    const receipt = current?.checkedCursor === live.seq - 1 ? current.receipt : undefined
-    if (receipt === undefined || range === undefined) return receipt
+    const liveCursor = live.seq - 1
+    const claim = current?.checkedCursor === liveCursor ? current.receipt : undefined
+    if (claim === undefined) return undefined
+    const receipt = { ...claim, liveCursor }
+    if (range === undefined) return receipt
     const { startSeq, endSeq } = range
     if (!Number.isSafeInteger(startSeq) || !Number.isSafeInteger(endSeq) || startSeq < 0
       || startSeq >= endSeq || endSeq > receipt.cursor + 1 || endSeq - startSeq > MAX_RANGE_RECORDS) return undefined
