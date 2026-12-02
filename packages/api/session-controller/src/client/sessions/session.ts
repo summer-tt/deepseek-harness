@@ -1095,6 +1095,17 @@ export class Session implements SessionFace {
           : { authorization }
       },
       carrierFailed: () => { this.pauseHistoryPagination() },
+      // Runs before the stream accepts the generation and moves its cursor. A staged window
+      // that lost its permission here must not commit, or the rejected cursor would become
+      // the baseline the ordinary fallback is measured against.
+      admitOpening: (page) => {
+        if (generation !== this.openGeneration || this.events !== events) return false
+        if (page.staged !== true || this.stagedStillAllowed()) return true
+        // The opening is refused before it can commit, so the stream is still uncommitted and
+        // can wait for an admitted one. Withdrawing the hint makes the next answer the Host's.
+        this.events?.retireWarmOpening()
+        return false
+      },
       publish: (change) => {
         if (generation !== this.openGeneration || this.events !== events) return
         this.acceptEventChange(change)
@@ -1131,13 +1142,6 @@ export class Session implements SessionFace {
   private acceptEventChange(change: SessionJournalChange): void {
     switch (change.type) {
       case 'replace':
-        // The stream validated its own awaits, but this callback runs later and is the last
-        // synchronous point before the records become visible. A staged window whose binding
-        // or permission changed is dropped, and the opening is re-followed without the hint.
-        if (change.page.staged === true && !this.stagedStillAllowed()) {
-          this.rejectStagedOpening()
-          return
-        }
         this.installWindow(
           change.entries,
           change.hasMore,
@@ -1159,15 +1163,6 @@ export class Session implements SessionFace {
       case 'assistant-stream':
         this.publishAssistantEntry(this.assistantStream.acceptFrame(change.frame))
     }
-  }
-
-  /**
-   * Drop a staged window that lost its permission at publication time and re-open without it.
-   * The records were never installed, so the opening is not marked ready; the replacement
-   * follow carries no hint, which bounds this to one fallback.
-   */
-  private rejectStagedOpening(): void {
-    this.events?.retireWarmOpening()
   }
 
   /**

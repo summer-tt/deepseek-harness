@@ -139,6 +139,11 @@ export interface SessionEventStreamOptions {
   }
   /** Apply one complete event-window change. */
   readonly publish: (change: SessionJournalChange) => void
+  /**
+   * Decide whether an opening may commit, before the stream accepts its generation or moves
+   * its cursor. A false answer leaves the stream uncommitted and waiting.
+   */
+  readonly admitOpening?: (page: SessionJournalPage) => boolean
   /** Observe a retryable carrier loss before reconnection. */
   readonly carrierFailed?: (error: RemoteStreamCarrierError) => void
   /** Publish a terminal stream, page, or protocol failure after opening. */
@@ -205,6 +210,9 @@ export class SessionEventStream extends RemoteJournalStream<
       entries: page => page.records,
       hasMore: page => page.hasMore,
       allowRewind: page => page.authority,
+      ...(sessionOptions.admitOpening === undefined
+        ? {}
+        : { admitOpening: (page: SessionJournalPage) => sessionOptions.admitOpening?.(page) === true }),
       first: historyRecordFirstSeq,
       last: historyRecordLastSeq,
       compare: (left, right) => left - right,

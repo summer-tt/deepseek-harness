@@ -78,6 +78,13 @@ export interface RemoteJournalStreamOptions<Page, Entry, Cursor, Notification = 
   readonly carrierFailed?: (error: RemoteStreamCarrierError) => void
   /** Permit an authoritative opening page to replace a later cursor from an earlier generation. */
   readonly allowRewind?: (page: Page) => boolean
+  /**
+   * Decide whether one opening may become this stream's committed generation.
+   * It runs before the physical generation is accepted and before any cursor moves, so a
+   * false answer leaves the stream exactly as it was: the rejected opening neither commits
+   * nor advances the cursor that a later accepted opening is measured against.
+   */
+  readonly admitOpening?: (page: Page, cursor: Cursor) => boolean
   /** Publish a terminal stream, page, or protocol failure after opening. */
   readonly failed: (error: unknown) => void
 }
@@ -179,7 +186,9 @@ export abstract class RemoteJournalStream<
         const first = await this.takeNext(iterator)
         if (first.done) throw protocolViolation(`${this.options.name} ended before its opening cursor`)
         if (first.value.signal.aborted) continue
-        this.replaceGeneration(first.value, false)
+        // A rejected opening is not an opening: the stream stays uncommitted and waits for
+        // the generation that is admitted, exactly as it waits before its first frame.
+        if (!this.replaceGeneration(first.value, false)) continue
         break
       }
       this.opened = true
@@ -282,15 +291,19 @@ export abstract class RemoteJournalStream<
   private replaceGeneration(
     initial: JournalStreamItem<Page, Entry, Cursor, Notification>,
     resumed: boolean,
-  ): void {
+  ): boolean {
     const opening = this.opening(initial, resumed)
     this.assertPageThrough(opening.page, opening.cursor)
     const entries = [...this.options.entries(opening.page)]
     this.assertPage(entries)
+    // Admission is a precondition of committing this generation. A rejected opening must not
+    // accept the physical generation or move a cursor, so nothing it carried can outlive it.
+    if (this.options.admitOpening?.(opening.page, opening.cursor) === false) return false
     this.generation = initial.generation
     this.generationSignal = initial.signal
     initial.accept()
     this.replaceFromOpening(opening.page, opening.cursor, entries)
+    return true
   }
 
   private opening(

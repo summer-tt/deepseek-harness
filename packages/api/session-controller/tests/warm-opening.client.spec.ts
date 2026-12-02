@@ -523,3 +523,70 @@ it('accepts a genuine empty opening after one malformed acknowledgement', async 
   expect(requests).toHaveLength(2)
   expect(requests[1]?.desktopHistoryOpening).toBeUndefined()
 })
+
+it('waits for an admitted fallback after refusing a staged window before commit', async () => {
+  // The staged window is refused at admission, before the stream accepts the generation or
+  // moves its cursor. The Session must stay unready until the Host's own opening arrives, and
+  // the refused cursor must not become the baseline the fallback is measured against.
+  let permitted = true
+  const access = { getSnapshot: (): boolean => permitted, subscribe: () => () => {} }
+  const client = new DesktopHistoryClient(
+    {
+      request: async (command: string) => {
+        if (command === 'candidate') return stagedOpening()
+        if (command === 'verify') return true
+        if (command === 'usage') return { revision: 1, budgetBytes: 0, sessionBudgetBytes: 0, usedBytes: 0, entries: [] }
+        return undefined
+      },
+      subscribe: () => () => {},
+    } as never,
+    () => access,
+    () => {},
+    () => {},
+  )
+  const address = { kind: 'session' as const, sessionId: ID }
+  const binding = { ticket: 1, address, scope: undefined, paged: true as const }
+  client.authorize(OWNER.ownerEpoch)
+  expect(client.available(binding)).toBe(true)
+  // Permission is gone before publication: the held body must not be offered again.
+  permitted = false
+  expect(client.available(binding)).toBe(false)
+  expect(await client.candidate(binding)).toBeUndefined()
+  client.dispose()
+})
+
+it('leaves the Session unready while a refused staged opening is replaced', async ({ mock, start }) => {
+  // The Host answers with an acknowledged staged window, then an ordinary opening. Admission
+  // refuses the staged one, so the opening must become the Host's records only once, with the
+  // Session never reporting a confirmed window in between.
+  const requests: SessionFollowRequest[] = []
+  const settled = Promise.withResolvers<undefined>()
+  mock.remote.session.list.mockResolvedValue(ok({ items: [{
+    sessionId: ID, agentAvailable: true, blank: false, running: false, updatedAt: 1,
+  }] }))
+  const bridge = main(() => stagedOpening())
+  mock.stream(FOLLOW, async (args, stream) => {
+    const request = args[0] as SessionFollowRequest
+    requests.push(request)
+    if (requests.length === 1) {
+      const frame = followSnapshot(opening, request)
+      stream.push({
+        ...frame, historyVersion: VERSION, records: [],
+        desktopHistoryOpening: { historyVersion: VERSION, startSeq: 0, endSeq: 3 },
+      })
+      // Keep the fallback back until the test inspects the intermediate state.
+      await settled.promise
+      stream.push(host(request))
+      return
+    }
+    stream.push(host(request))
+  })
+  const { ctx } = await start()
+  await ctx.sessions.refresh()
+  await authorize(mock)
+  using reference = ctx.sessions.retain(ID, { source: 'gateway' })
+  settled.resolve(undefined)
+  await vi.waitFor(() => { expect(reference.binding.session.getSnapshot().historyAvailability).toBe('confirmed') })
+  expect(reference.binding.eventSource.getSnapshot().entries.map(entry => entry.event.seq)).toEqual([0, 1, 2])
+  expect(bridge.adopted).toHaveLength(1)
+})

@@ -84,6 +84,7 @@ class FixtureJournal extends RemoteJournalStream<Page, Entry, number, PageReques
     allowRewind?: (page: Page) => boolean,
     onPublish?: (change: RemoteJournalChange<Page, Entry, string>) => void,
     carrierFailed?: (error: RemoteStreamCarrierError) => void,
+    admitOpening?: (page: Page, cursor: number) => boolean,
   ) {
     super(factory, {
       name: 'fixture journal',
@@ -99,6 +100,7 @@ class FixtureJournal extends RemoteJournalStream<Page, Entry, number, PageReques
         onPublish?.(change)
       },
       ...(allowRewind === undefined ? {} : { allowRewind }),
+      ...(admitOpening === undefined ? {} : { admitOpening }),
       ...(carrierFailed === undefined ? {} : { carrierFailed }),
       failed,
     })
@@ -156,6 +158,8 @@ interface JournalFixtureOptions {
   ) => void
   /** Observe each retryable carrier loss at the moment the journal revokes the generation. */
   readonly onCarrierFailed?: (error: RemoteStreamCarrierError) => void
+  /** Refuse selected openings before the stream commits their generation. */
+  readonly admitOpening?: (page: Page, cursor: number) => boolean
 }
 
 function journalFixture(
@@ -190,6 +194,7 @@ function journalFixture(
     options.allowRewind,
     options.onPublish === undefined ? undefined : change => options.onPublish?.(change, journal),
     options.onCarrierFailed,
+    options.admitOpening,
   )
   return { journal, changes, failed, calls, pageRequests, pageCursors, followRequests }
 }
@@ -1553,4 +1558,26 @@ describe('RemoteJournalStream', () => {
       await fixture.journal.dispose()
     },
   )
+})
+
+describe('opening admission', () => {
+  it('leaves the cursor unmoved when an opening is refused, then commits the admitted one', async () => {
+    // A refused opening must not accept the generation or advance the cursor, or the next
+    // admitted opening would be measured against a cut the domain never kept.
+    const refused = page('refused', [10, 11])
+    const admitted = page('admitted', [20, 21])
+    const { journal, changes } = journalFixture(
+      [{ frames: [opened(11, refused), opened(21, admitted)], hold: true }],
+      [],
+      { admitOpening: value => value.marker === 'admitted' },
+    )
+    await journal.open({})
+    expect(changes).toHaveLength(1)
+    const [change] = changes
+    expect(change?.type).toBe('replace')
+    expect(change?.type === 'replace' ? change.page.marker : undefined).toBe('admitted')
+    // The refused window never reached the domain, so its records never became visible.
+    expect(changes.some(value => value.type === 'replace' && value.page.marker === 'refused')).toBe(false)
+    await journal.dispose()
+  })
 })
