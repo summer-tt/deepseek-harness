@@ -66,7 +66,7 @@ function bounded(value: unknown): value is number {
 interface SessionVersion {
   readonly firstCut: number
   checkedCursor: number
-  receipt?: DesktopHistoryVersionReceipt
+  receipt?: Pick<DesktopHistoryVersionReceipt, 'version' | 'cursor'>
 }
 
 /** Authorizes cache reuse only while the same live Session and rewind generation survive. */
