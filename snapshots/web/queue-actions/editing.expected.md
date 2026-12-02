@@ -19,15 +19,14 @@
 - list:
   - listitem:
     - text: Queue item to remove
-    - button "Edit queued message"
+    - button "Edit queued message" [disabled]
     - button "Remove queued message"
     - button "Steer queued message"
   - listitem:
-    - textbox "Edit queued message": Edited queue item
-    - button "Save queued message"
-    - button "Cancel editing"
-- textbox "Cmd/Ctrl+Enter steers all queued messages"
-- button "Add files or run commands"
-- 'button "Access mode, current: Workspace Write"': Workspace Write
-- button "Select model, current DeepSeek-V4-Flash": DeepSeek-V4-Flash
-- button "Stop generating"
+    - status: Being edited
+- region "Editing queued message":
+  - text: Editing queued message
+  - button "Cancel editing"
+  - textbox "Queued message text": Edited queue item
+  - button "Add images"
+  - button "Send to end of queue"

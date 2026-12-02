@@ -22,11 +22,13 @@
 - button "2 queued messages" [expanded]
 - list:
   - listitem:
+    - button "Drag or move queued message"
     - text: Edited queue item
     - button "Edit queued message"
     - button "Remove queued message"
     - button "Steer queued message" [disabled]
   - listitem:
+    - button "Drag or move queued message"
     - text: Queue item preserved after stop
     - button "Edit queued message"
     - button "Remove queued message"

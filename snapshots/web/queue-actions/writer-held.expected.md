@@ -1,7 +1,6 @@
 - alert: This session is already in use, possibly by another running DSH instance (such as dsh web or the desktop app). Quit other running DSH instances and try again.
-- textbox "Message or run a task, / commands, @ files or sessions":
-  - paragraph: Queue submission to retry
-- button "Add files or run commands"
+- textbox "Message or run a task, / commands, @ files or sessions"
+- button "Add files or run commands" [disabled]
 - 'button "Access mode, current: Workspace Write"': Workspace Write
 - button "Select model, current DeepSeek-V4-Flash": DeepSeek-V4-Flash
-- button "Queue message"
+- button "Send message" [disabled]

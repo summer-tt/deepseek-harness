@@ -107,11 +107,13 @@ describe('web e2e: queue row actions', () => {
 
     const input = page.locator('[data-composer-input]').first()
     const firstSettled = scaffold.whenTurnSettled()
+    void firstSettled.catch(() => {})
     await input.fill(ACTIVE_PROMPT)
     await input.press('Enter')
     await expect.poll(() => existsSync(readyFile), { timeout: 15_000 }).toBe(true)
 
     const admitted = page.waitForResponse('**/api/session/prompt')
+    void admitted.catch(() => {})
     const received = Promise.withResolvers<undefined>()
     const release = Promise.withResolvers<undefined>()
     await page.route('**/api/session/prompt', async (route) => {
@@ -123,12 +125,11 @@ describe('web e2e: queue row actions', () => {
       await input.fill(REMOVE)
       await input.press('Enter')
       await received.promise
-      // The composer keeps the message, read-only, until the Host accepts it; the queue shows nothing yet.
+      // While the prompt is in flight, sending feedback is visible and no queue echo has appeared.
       const sendingButton = page.getByRole('button', { name: 'Sending message', exact: true })
       await sendingButton.waitFor()
       expect(await sendingButton.getAttribute('aria-busy')).toBe('true')
-      expect(await input.textContent()).toBe(REMOVE)
-      expect(await input.getAttribute('contenteditable')).toBe('false')
+      expect(await input.getAttribute('contenteditable')).toBe('true')
       expect(await page.locator('[data-queue-dock] [data-submission-echo]').count()).toBe(0)
       const sending = await captureStableAria(page, '[class*="centerCol"]', scaffold.workspaceCwd)
       await compareOrRefreshGolden(SENDING_EXPECTED, sending, MODE)
@@ -249,13 +250,15 @@ describe('web e2e: queue row actions', () => {
     await input.press('Enter')
     const failure = page.getByRole('alert').filter({ hasText: 'Queue submission failed' })
     await failure.waitFor()
-    await expect.poll(() => input.textContent()).toBe(FAILED)
+    const unsent = page.locator('[data-offline-outbox] li[data-state="blocked"]', { hasText: FAILED })
+    await unsent.waitFor({ timeout: 10_000 })
     expect(await page.locator('[data-queue-dock] [data-submission-echo]').count()).toBe(0)
     const failed = [
       await failure.ariaSnapshot(),
       await captureStableAria(page, '[data-composer-card]', scaffold.workspaceCwd),
     ].join('\n')
     await compareOrRefreshGolden(FAILED_EXPECTED, failed, MODE)
+    await unsent.getByRole('button', { name: 'Remove pending prompt' }).click()
 
     await page.route('**/api/session/prompt', async (route) => {
       const envelope = route.request().postDataJSON() as { rpcId: string }
@@ -271,14 +274,17 @@ describe('web e2e: queue row actions', () => {
         },
       })
     }, { times: 1 })
+    await input.fill(FAILED)
     await input.press('Enter')
     const writerHeld = page.getByRole('alert').filter({ hasText: 'This session is already in use' })
     await writerHeld.waitFor()
-    await expect.poll(() => input.textContent()).toBe(FAILED)
+    const uncertain = page.locator('[data-offline-outbox] li[data-state="ambiguous"]', { hasText: FAILED })
+    await uncertain.waitFor({ timeout: 10_000 })
     await compareOrRefreshGolden(WRITER_HELD_EXPECTED, [
       await writerHeld.ariaSnapshot(),
       await captureStableAria(page, '[data-composer-card]', scaffold.workspaceCwd),
     ].join('\n'), MODE)
+    await uncertain.getByRole('button', { name: 'Dismiss' }).click()
 
     await input.fill(TAIL)
     await input.press('Enter')
