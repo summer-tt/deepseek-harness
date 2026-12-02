@@ -419,3 +419,106 @@ it('requires a live, registered top-level product document at preload and Main I
   f.blockWorkspace()
   await expect(history.request('usage')).rejects.toThrow('Desktop history cache is unavailable')
 })
+
+it('reuses bounded, aligned pages across windows with current private Host records', async () => {
+  const f = setup()
+  const first = await f.openProduct(false, OWNER)
+  const second = await f.openProduct(true, OWNER)
+  const target = address('versioned-history')
+  const canonical = historyFor(target, 'canonical', 1800)
+  const probe = { historyVersion: 'v1', beforeSeq: 1700, throughSeq: 1799, maxMessages: 300, minMessages: 200, minTurns: 2 }
+  const calls: Array<{ startSeq: number; endSeq: number } | undefined> = []
+  f.pool.setHistoryVersionReader(async (id, range) => {
+    expect(id).toBe(target.sessionId)
+    calls.push(range)
+    return {
+      version: 'v1', cursor: 1799,
+      ...(range === undefined ? {} : { window: {
+        ...canonical, entries: canonical.entries.slice(range.startSeq, range.endSeq), hasMore: range.startSeq > 0,
+      } }),
+    }
+  })
+  const a = await checkout(first.history, target)
+  const b = await checkout(second.history, target)
+  expect(a).toEqual({ ticket: a.ticket, paged: true })
+  expect(b.window).toBeUndefined()
+  await first.history.request('retain', a.ticket, { historyVersion: 'v1', startSeq: 1536, endSeq: 1792 })
+  expect(await second.history.request('page', b.ticket, probe)).toBeUndefined()
+  for (let startSeq = 0; startSeq < 1800; startSeq += 256) {
+    await first.history.request('retain', a.ticket, { historyVersion: 'v1', startSeq, endSeq: Math.min(startSeq + 256, 1800) })
+  }
+  const before = await first.history.request('usage')
+  await first.history.request('retain', a.ticket, { historyVersion: 'v1', startSeq: 1536, endSeq: 1700 })
+  expect(await second.history.request('usage')).toEqual(before)
+  const window = await second.history.request('page', b.ticket, probe)
+  expect(window?.entries).toEqual(canonical.entries.slice(1400, 1700))
+  expect(window).toMatchObject({ historyVersion: 'v1', hasMore: true })
+  expect(await second.history.request('page', b.ticket, { ...probe, maxMessages: 1100 })).toBeUndefined()
+  expect(await second.history.request('page', b.ticket, { ...probe, throughSeq: 1800 })).toBeUndefined()
+  expect(await second.history.request('page', b.ticket, { ...probe, historyVersion: 'renderer-version' })).toBeUndefined()
+  await expect(first.history.request('retain', a.ticket, { historyVersion: 'v1', startSeq: 255, endSeq: 257 })).rejects.toThrow()
+  expect(calls).toContainEqual({ startSeq: 1536, endSeq: 1792 })
+})
+
+it('drops pending private proofs and retained pages on version invalidation', async () => {
+  const f = setup()
+  const first = await f.openProduct(false, OWNER)
+  const second = await f.openProduct(true, OWNER)
+  const target = address('version-invalidation')
+  const canonical = historyFor(target, 'canonical', 3)
+  const gate = Promise.withResolvers<undefined>()
+  const called = Promise.withResolvers<undefined>()
+  let defer = false
+  let missing = false
+  f.pool.setHistoryVersionReader(async (_id, _range) => {
+    if (defer) { called.resolve(undefined); await gate.promise }
+    return missing ? undefined : { version: 'v1', cursor: 2, window: canonical }
+  })
+  const a = await checkout(first.history, target)
+  const b = await checkout(second.history, target)
+  const request = { historyVersion: 'v1', beforeSeq: 3, throughSeq: 2, maxMessages: 3, minMessages: 2, minTurns: 2 }
+  await first.history.request('retain', a.ticket, { historyVersion: 'v1', startSeq: 0, endSeq: 3 })
+  missing = true
+  expect(await second.history.request('page', b.ticket, request)).toBeUndefined()
+  missing = false
+  defer = true
+  const pending = second.history.request('page', b.ticket, request)
+  await called.promise
+  f.pool.invalidateHistoryVersion(target.sessionId)
+  gate.resolve(undefined)
+  expect(await pending).toBeUndefined()
+  expect(second.notices).toContainEqual({ type: 'version-invalidated', sessionId: target.sessionId })
+  await first.history.request('retain', a.ticket, { historyVersion: 'v1', startSeq: 0, endSeq: 3 })
+  expect((await first.history.request('usage')).entries).toEqual([])
+})
+
+it('evicts the least-recently used logical page across Sessions and bypasses oversized records', async () => {
+  const f = setup()
+  const { history } = await f.openProduct(false, OWNER)
+  const a = address('lru-a')
+  const b = address('lru-b')
+  const c = address('lru-c')
+  const payload = 'x'.repeat(220 * 1024)
+  const rows = new Map([a, b, c].map(target => [target.sessionId, historyFor(target, payload)]))
+  const large = address('oversized')
+  rows.set(large.sessionId, historyFor(large, 'x'.repeat(2 * BYTES_PER_MIB)))
+  f.pool.setHistoryVersionReader(async (id) => {
+    const window = rows.get(id)
+    return window === undefined ? undefined : { version: 'v1', cursor: 0, window }
+  })
+  await history.request('budget', { historyCacheSessionMiB: 1, historyCachePageMiB: 1 }, 1)
+  const [ta, tb, tc, huge] = await Promise.all([a, b, c, large].map(target => checkout(history, target)))
+  const retain = (ticket: number) => history.request('retain', ticket, { historyVersion: 'v1', startSeq: 0, endSeq: 1 })
+  const read = (ticket: number) => history.request('page', ticket,
+    { historyVersion: 'v1', beforeSeq: 1, throughSeq: 0, minTurns: 1, minMessages: 1, maxMessages: 1 })
+  await retain(ta!.ticket)
+  await retain(tb!.ticket)
+  expect(await read(ta!.ticket)).toBeDefined()
+  await retain(tc!.ticket)
+  await retain(huge!.ticket)
+  expect(await read(tb!.ticket)).toBeUndefined()
+  expect(await read(huge!.ticket)).toBeUndefined()
+  expect(await read(ta!.ticket)).toBeDefined()
+  expect(await read(tc!.ticket)).toBeDefined()
+  expect((await history.request('usage')).usedBytes).toBeLessThanOrEqual(BYTES_PER_MIB)
+})

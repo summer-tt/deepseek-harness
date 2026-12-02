@@ -134,6 +134,8 @@ export class Session implements SessionFace {
   private historyConfirmed = false
   private desktopHistoryBinding: DesktopHistoryBinding | undefined
   private desktopJournalReplaced = false
+  private desktopHistoryVersion: string | undefined
+  private desktopHistoryCompatibility = false
   private openingAuthorization: HistoryAuthorization | undefined
   private suspendedOpening: PromiseWithResolvers<void> | undefined
   private historyFollowPaused: 'local' | 'relay' | 'continuous-relay' | undefined
@@ -833,7 +835,8 @@ export class Session implements SessionFace {
     const binding = this.desktopHistoryBinding
     if (binding === undefined) return
     this.desktopHistoryBinding = undefined
-    this.options.history?.desktop?.release(binding, retain ? this.releasedHistory()?.window : undefined, this.desktopJournalReplaced)
+    const window = retain && binding.paged !== true ? this.releasedHistory()?.window : undefined
+    this.options.history?.desktop?.release(binding, window, this.desktopJournalReplaced)
     this.desktopJournalReplaced = false
   }
 
@@ -847,7 +850,9 @@ export class Session implements SessionFace {
     if (live === undefined || grant === undefined) return
     const result = await desktop.open(address, live)
     if (result === undefined) return
-    const binding = { ticket: result.ticket, address, scope: desktopHistoryScope(live.route) }
+    const binding: DesktopHistoryBinding = {
+      ticket: result.ticket, address, scope: desktopHistoryScope(live.route), ...(result.paged === true ? { paged: true } : {}),
+    }
     if (generation !== this.openGeneration || history.authorization(address) !== live || history.presentation(address) !== grant) {
       desktop.release(binding)
       return
@@ -855,6 +860,18 @@ export class Session implements SessionFace {
     this.desktopHistoryBinding = binding
     const seed = desktopHistorySeed(result)
     if (seed !== undefined && this.historyAvailability === 'unavailable') this.installHistorySeed(seed, grant)
+  }
+
+  /**
+   * Drop version-bound presentation and retry under the current local Host grant.
+   * @param compatibility Whether the Host omitted a version on an exact older response.
+   */
+  invalidateDesktopHistoryVersion(compatibility = false): void {
+    if (this.desktopHistoryBinding?.paged !== true) return
+    this.desktopHistoryCompatibility ||= compatibility
+    this.options.history?.resetProjections()
+    this.discardHistory()
+    void this.resync().catch((error: unknown) => { console.error('[session-controller] history version resync failed:', error) })
   }
 
   /**
@@ -979,6 +996,7 @@ export class Session implements SessionFace {
     this.openingAuthorization = undefined
     this.historyGrant = undefined
     this.historyHeader = undefined
+    this.desktopHistoryVersion = undefined
     this.historyConfirmed = false
     this.historyAvailability = 'unavailable'
     this.assistantStream.replace([])
@@ -1028,7 +1046,19 @@ export class Session implements SessionFace {
       await this.checkoutDesktopHistory(generation)
       if (generation !== this.openGeneration) return
     }
+    const desktop = this.options.history?.desktop
+    const binding = this.desktopHistoryBinding
     const events = new SessionEventStream(this.remote, this.sessionAddress(), {
+      ...(desktop === undefined || binding?.paged !== true || this.desktopHistoryCompatibility ? {} : { desktopHistory: {
+        versionLost: (compatibility) => {
+          if (generation === this.openGeneration && this.events === events) this.invalidateDesktopHistoryVersion(compatibility)
+        },
+        read: async (request, throughSeq, version) => {
+          if (this.desktopHistoryBinding !== binding) return undefined
+          const page = await desktop.page(binding, request, throughSeq, version)
+          return page === undefined || this.desktopHistoryBinding !== binding ? undefined : { records: page.entries, hasMore: page.hasMore }
+        },
+      } }),
       history: () => {
         const authorization = this.options.history?.authorization(this.sessionAddress())
         if (authorization === undefined) return undefined
@@ -1082,6 +1112,7 @@ export class Session implements SessionFace {
         )
         return
       case 'prepend':
+        this.retainDesktopHistory(change.entries, change.page.historyVersion)
         if (this.olderRequest !== null) {
           this.olderRequest.page = { entries: change.entries, hasMore: change.hasMore }
         } else this.prependWindow(change.entries, change.hasMore)
@@ -1103,7 +1134,8 @@ export class Session implements SessionFace {
     assistantStream: SessionAssistantStreamBaseline | undefined,
     page: Extract<SessionJournalChange, { type: 'replace' | 'prepend' }>['page'],
   ): void {
-    const prior = page.authority ? this.durableWindow() : []
+    const prior = page.authority && (this.desktopHistoryVersion === undefined || this.desktopHistoryVersion === page.historyVersion)
+      ? this.durableWindow() : []
     const before = this.eventSource.getSnapshot()
     const reconciled = page.authority && this.historyHeader !== undefined && page.header !== undefined
       ? reconcileHistory(prior, this.historyHeader, entries, page.header)
@@ -1119,6 +1151,8 @@ export class Session implements SessionFace {
     this.historyGrant = grant
     this.openingAuthorization = page.authorization
     this.historyHeader = page.header ?? (page.authorization === undefined ? undefined : this.historyHeader)
+    this.desktopHistoryVersion = page.historyVersion
+    this.retainDesktopHistory(entries, page.historyVersion)
     this.historyConfirmed = page.authorization !== undefined
     this.historyAvailability = 'confirmed'
     this.durableEntries = [...reconciled.entries]
@@ -1153,6 +1187,16 @@ export class Session implements SessionFace {
       }
     }
     this.notifier.markDirty()
+  }
+
+  private retainDesktopHistory(entries: readonly SessionLiveEventEntry[], historyVersion: string | undefined): void {
+    const binding = this.desktopHistoryBinding
+    const start = entries[0]?.event.seq
+    const tail = entries.at(-1)?.event.seq
+    if (binding?.paged === true && start !== undefined && tail !== undefined && historyVersion !== undefined
+      && historyVersion === this.desktopHistoryVersion) {
+      this.options.history?.desktop?.retain(binding, historyVersion, start, tail + 1)
+    }
   }
 
   private pauseHistoryPagination(): void {

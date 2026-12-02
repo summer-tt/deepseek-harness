@@ -48,6 +48,7 @@ interface SessionJournalPage extends SessionPage {
   readonly authority: boolean
   readonly authorization?: HistoryAuthorization
   readonly header?: SessionWireHeader
+  readonly historyVersion?: string
   readonly projections?: SessionProjectionBaseline
   readonly assistantStream?: SessionAssistantStreamBaseline
 }
@@ -106,6 +107,11 @@ export interface SessionControlStreamOptions {
 export interface SessionEventStreamOptions {
   /** Resolve the current verified grant and the start of the visible durable window. */
   readonly history?: () => { readonly authorization: HistoryAuthorization; readonly start?: number } | undefined
+  /** Local Desktop cache capability, bound to this journal's active ticket. */
+  readonly desktopHistory?: {
+    readonly read: (request: ClientSessionPageRequest, throughSeq: number, version: string) => Promise<SessionPage | undefined>
+    readonly versionLost: (compatibility: boolean) => void
+  }
   /** Apply one complete event-window change. */
   readonly publish: (change: SessionJournalChange) => void
   /** Observe a retryable carrier loss before reconnection. */
@@ -151,6 +157,7 @@ export class SessionEventStream extends RemoteJournalStream<
 > {
   private followAuthorization: HistoryAuthorization | undefined
   private requestedAuthorization: HistoryAuthorization | undefined
+  private historyVersion: string | undefined
 
   /** The authority captured at dispatch, including when an opening rejects before its first frame. */
   get requestAuthority(): HistoryAuthorization | undefined { return this.requestedAuthorization }
@@ -194,12 +201,15 @@ export class SessionEventStream extends RemoteJournalStream<
     const history = this.sessionOptions.history?.()
     const authorization = history?.authorization
     this.requestedAuthorization = authorization
+    const localVersion = this.sessionOptions.desktopHistory !== undefined
+      && authorization !== undefined && authorization.route === undefined
     for await (const frame of this.remote.session.follow({
       address: this.address,
       activate: true,
       assistantStream: true,
       ...this.repairRequest(request),
       ...verifiedFields(authorization),
+      ...(localVersion ? { localHistoryVersion: true } : {}),
       ...(history?.start === undefined ? {} : { historyWindowStart: history.start }),
     }, signal)) {
       signal.throwIfAborted()
@@ -218,6 +228,9 @@ export class SessionEventStream extends RemoteJournalStream<
         }
         assistantRevision = frame.assistantStream.revision
         this.followAuthorization = authorization
+        const version = localVersion && 'historyVersion' in frame && typeof frame.historyVersion === 'string'
+          ? frame.historyVersion : undefined
+        this.historyVersion = version
         yield {
           type: 'opened',
           cursor: frame.cursor,
@@ -226,6 +239,7 @@ export class SessionEventStream extends RemoteJournalStream<
             hasMore: frame.hasMore,
             authority: authorization !== undefined,
             ...(authorization === undefined ? {} : { authorization, header: frame.header }),
+            ...(version === undefined ? {} : { historyVersion: version }),
             projections: frame.projections,
             assistantStream: frame.assistantStream,
           },
@@ -244,6 +258,11 @@ export class SessionEventStream extends RemoteJournalStream<
         continue
       }
       assertSessionWireEvent(frame.event)
+      if (this.historyVersion !== undefined && isHistoryRewindMarker(frame.event)) {
+        this.historyVersion = undefined
+        this.sessionOptions.desktopHistory?.versionLost(false)
+        signal.throwIfAborted()
+      }
       yield { type: 'entry', entry: frame }
     }
   }
@@ -255,23 +274,49 @@ export class SessionEventStream extends RemoteJournalStream<
     signal: AbortSignal,
   ): Promise<SessionJournalPage> {
     const authorization = this.followAuthorization
+    const version = this.historyVersion
+    const current = (): void => {
+      signal.throwIfAborted()
+      if (authorization !== undefined && this.sessionOptions.history?.()?.authorization !== authorization) {
+        throw new RemoteStreamCarrierError('session history authorization changed during page read')
+      }
+    }
+    const end = Math.min(throughSeq + 1, request.beforeSeq ?? throughSeq + 1)
+    if (version !== undefined && request.beforeSeq === end) {
+      const cached = await this.sessionOptions.desktopHistory?.read(request, throughSeq, version)
+      current()
+      if (cached !== undefined && version === this.historyVersion) {
+        try {
+          for (const record of cached.records) assertSessionWireEvent(record.event)
+          assertRange(cached.records, cached.hasMore, end)
+          return { ...cached, authority: false, historyVersion: version, ...(authorization === undefined ? {} : { authorization }) }
+        } catch (_error) { /* Malformed cache data is a miss. */ }
+      }
+    }
+    const localVersion = this.sessionOptions.desktopHistory !== undefined
+      && authorization !== undefined && authorization.route === undefined
+    const versionFields = localVersion ? { localHistoryVersion: true as const } : {}
     const result = await this.remote.session.page(
-      { address: this.address, throughSeq, ...request, ...verifiedFields(authorization) },
+      { address: this.address, throughSeq, ...request, ...verifiedFields(authorization), ...versionFields },
       signal,
     )
-    signal.throwIfAborted()
-    if (authorization !== undefined && this.sessionOptions.history?.()?.authorization !== authorization) {
-      throw new RemoteStreamCarrierError('session history authorization changed during page read')
-    }
+    current()
     if (!result.ok) throw result.error
     const { cursor, records, hasMore } = result.value
     for (const record of records) assertSessionWireEvent(record.event)
     if (authorization !== undefined) {
       if (cursor !== throughSeq) throw invalidHistory('page cursor differs from the requested log cut')
-      const end = Math.min(throughSeq + 1, request.beforeSeq ?? throughSeq + 1)
       assertRange(records, hasMore, end)
     }
-    return { records, hasMore, authority: false, ...(authorization === undefined ? {} : { authorization }) }
+    const pageVersion = localVersion && 'historyVersion' in result.value && typeof result.value.historyVersion === 'string'
+      ? result.value.historyVersion : undefined
+    if (version !== undefined && version !== pageVersion) {
+      this.historyVersion = undefined
+      this.sessionOptions.desktopHistory?.versionLost(pageVersion === undefined)
+      throw new RemoteStreamCarrierError('session history version changed during page read')
+    }
+    return { records, hasMore, authority: false,
+      ...(pageVersion === undefined ? {} : { historyVersion: pageVersion }), ...(authorization === undefined ? {} : { authorization }) }
   }
 
   /** @inheritdoc */
@@ -316,4 +361,12 @@ function assertRange(records: readonly SessionHistoryRecord[], hasMore: boolean,
 
 function invalidHistory(message: string): RemoteError<'gateway/internal'> {
   return new RemoteError('gateway/internal', `session history: ${message}`, {})
+}
+
+function isHistoryRewindMarker(event: SessionHistoryRecord['event']): boolean {
+  const { data, surfaceOp } = event
+  return event.type === 'user/message' && typeof surfaceOp === 'object' && surfaceOp !== null
+    && 'op' in surfaceOp && surfaceOp.op === 'replace' && typeof data === 'object' && data !== null
+    && 'source' in data && typeof data.source === 'object' && data.source !== null
+    && 'kind' in data.source && data.source.kind === 'dsh-rewind'
 }

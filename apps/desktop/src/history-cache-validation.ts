@@ -1,0 +1,43 @@
+/** Structured-clone history window validation shared by Desktop IPC handlers. */
+import { z } from 'zod'
+import {
+  DESKTOP_HISTORY_PAGE_SIZE, MAX_HISTORY_CACHE_RECORDS, retainedWeightWithin, type DesktopHistoryWindow,
+} from '@deepseek-ai/dsh-api-session-controller/desktop-history-cache'
+import type { SessionHistoryInvalidation } from '@deepseek-ai/dsh-api-session-controller/types'
+
+const epoch = z.string().min(1).max(256)
+const seq = z.number().int().min(0)
+const id = z.string().min(1).max(1024).transform(value => value as SessionHistoryInvalidation['sessionId'])
+const header = z.object({ version: seq, id, createdAt: seq, isSeeded: z.boolean(), cwd: z.string().optional(),
+  parentSession: id.optional(), origin: z.literal('subagent').optional(), delegationDepth: seq.optional(), agentPreset: z.string().optional() })
+const entry = z.strictObject({ type: z.literal('event'), event: z.strictObject({
+  type: z.string().min(1), seq, time: z.number().int(), data: z.unknown().refine(value => value !== undefined),
+  ignorable: z.literal(true).optional(), sourceEventSeqs: z.unknown().optional(), surfaceOp: z.unknown().optional(),
+}) })
+const window = z.object({ header, entries: z.array(entry).max(MAX_HISTORY_CACHE_RECORDS),
+  hasMore: z.boolean(), historyVersion: epoch.optional() })
+
+/**
+ * @param input Legacy renderer suffix payload.
+ * @returns A validated contiguous event window, or undefined when omitted.
+ */
+export function readWindow(input: unknown): DesktopHistoryWindow | undefined {
+  if (input === undefined) return undefined
+  const value = window.parse(input)
+  const start = value.entries[0]?.event.seq ?? 0
+  if (value.hasMore !== (start > 0) || value.entries.some(({ event }, index) => event.seq !== start + index
+    || event.type === 'assistant/live-chunk')) throw new Error('Invalid Desktop history range')
+  // The product Client validates event-specific payloads before accepting a follow baseline.
+  return value as DesktopHistoryWindow
+}
+
+/**
+ * @param value Exact history range supplied by the private Host child.
+ * @returns A bounded, structurally validated window, or a cache miss.
+ */
+export function readPrivateHistoryWindow(value: unknown): DesktopHistoryWindow | undefined {
+  if (typeof value !== 'object' || value === null || !('entries' in value) || !Array.isArray(value.entries)
+    || value.entries.length > DESKTOP_HISTORY_PAGE_SIZE || retainedWeightWithin(value, 1024 * 1024) === undefined) return undefined
+  const result = window.safeParse(value)
+  return result.success ? result.data as DesktopHistoryWindow : undefined
+}

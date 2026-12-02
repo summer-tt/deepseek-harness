@@ -5,12 +5,38 @@ import type { SessionHistoryCacheBudget } from './history-cache-budget.ts'
 import type { RetainableHistoryWindow } from './history-cache-retention.ts'
 
 export { BYTES_PER_MIB, DEFAULT_HISTORY_CACHE_BUDGET } from './history-cache-budget.ts'
-export { cacheEntryOverhead, isBudgetMiB, MAX_HISTORY_CACHE_ENTRIES, MAX_HISTORY_CACHE_RECORDS, selectHistory } from './history-cache-retention.ts'
+export { cacheEntryOverhead, isBudgetMiB, MAX_HISTORY_CACHE_ENTRIES, MAX_HISTORY_CACHE_RECORDS, retainedWeightWithin, selectHistory } from './history-cache-retention.ts'
+
+/** Number of sequence offsets in one Desktop logical page. */
+export const DESKTOP_HISTORY_PAGE_SIZE = 256
+/** Maximum estimated bytes for one IPC history payload, including its envelope. */
+export const DESKTOP_HISTORY_IPC_BYTES = 2 * 1024 * 1024
+/** Maximum sequence offsets returned by one validated older-page checkout. */
+export const DESKTOP_HISTORY_IPC_RECORDS = 4 * DESKTOP_HISTORY_PAGE_SIZE
 export type { RetainedWindow } from './history-cache-retention.ts'
 
 /** The structured-cloneable history suffix crossing the Desktop IPC. */
 export interface DesktopHistoryWindow extends RetainableHistoryWindow {
   readonly entries: readonly SessionHistoryRecord[]
+  /** Local Host receipt for this journal generation, present on the paged Desktop path. */
+  readonly historyVersion?: string
+}
+
+/** Exact sequence offsets the renderer already obtained through its authorized follow. */
+export interface DesktopHistoryRetentionRequest {
+  readonly historyVersion: string
+  readonly startSeq: number
+  readonly endSeq: number
+}
+
+/** An authorized older window ending immediately before the specified offset. */
+export interface DesktopHistoryPageRequest {
+  readonly historyVersion: string
+  readonly beforeSeq: number
+  readonly throughSeq: number
+  readonly minMessages: number
+  readonly minTurns: number
+  readonly maxMessages: number
 }
 
 /** A Desktop cache entry requires the window's verified remote sharing epoch when paired. */
@@ -51,6 +77,8 @@ export interface DesktopHistoryUsage {
 export interface DesktopHistoryCheckout {
   readonly ticket: number
   readonly window?: DesktopHistoryWindow
+  /** Main authenticated a local Host with private version support. */
+  readonly paged?: true
 }
 
 /** Fixed Desktop IPC vocabulary. The native window, live document and Host are identified by main. */
@@ -60,6 +88,8 @@ export interface DesktopHistoryCommands {
   route: { args: [route: SessionHistoryRoute]; result: void }
   open: { args: [address: SessionAddress, scope: DesktopHistoryScope | undefined]; result: DesktopHistoryCheckout | undefined }
   release: { args: [ticket: number, window: DesktopHistoryWindow | undefined, reset: boolean]; result: void }
+  retain: { args: [ticket: number, range: DesktopHistoryRetentionRequest]; result: void }
+  page: { args: [ticket: number, request: DesktopHistoryPageRequest]; result: DesktopHistoryWindow | undefined }
   revoke: { args: [id: SessionId, scope: DesktopHistoryScope | undefined]; result: void }
   budget: { args: [budget: SessionHistoryCacheBudget, revision: number]; result: void }
   usage: { args: []; result: DesktopHistoryUsage }
@@ -68,6 +98,7 @@ export interface DesktopHistoryCommands {
 /** A definitive loss of presentation authority, or a metadata-only cache usage change. */
 export type DesktopHistoryNotice = { readonly type: 'usage' } | { readonly type: 'reset' }
   | { readonly type: 'revoked'; readonly scope?: DesktopHistoryScope; readonly sessionId?: SessionId }
+  | { readonly type: 'version-invalidated'; readonly sessionId: SessionId }
 
 /** Product-document preload API for the app-wide retention pool. */
 export interface DesktopHistoryBridge {

@@ -529,6 +529,11 @@ async function main(): Promise<void> {
     owner => isMandatory() || updateOverlays.input(owner).blocked)
   const historyCache = installDesktopHistoryCache(productWindows, () => hostCookie !== undefined && !quitting && !isMandatory())
   let historyOwner: string | undefined
+  let historyHost: DesktopHostProcess | undefined
+  const resetHistoryCache = (owner?: string): void => {
+    historyCache.reset(owner)
+    if (owner !== undefined && historyHost !== undefined) historyCache.setHistoryVersionReader(historyHost.historyVersion.bind(historyHost))
+  }
   const backend = new DesktopBackendController((onFailure) => {
     const hostInspectPort = developmentHostInspectPort(development)
     const host = new DesktopHostProcess(resources.node, resources.dsh, activeProject,
@@ -539,13 +544,16 @@ async function main(): Promise<void> {
           segmentBytes: 256 * 1024, recordBytes: 4096, queuedBytes: 64 * 1024,
         })
         operationJournal.enqueue(JSON.stringify(record))
+      }, (sessionId) => {
+        if (historyHost === host) historyCache.invalidateHistoryVersion(sessionId)
       })
     return {
       start: async () => {
         const ready = await host.start()
         const cookie = await authenticateWebHost(ready.url)
         historyOwner = ready.historyOwner
-        historyCache.reset(historyOwner)
+        historyHost = ready.supportsHistoryVersion === true ? host : undefined
+        resetHistoryCache(historyOwner)
         hostCookie = cookie
         hostUrl = ready.url
         void removeLegacyHostCookies(session.defaultSession.cookies, ready.url)
@@ -569,10 +577,10 @@ async function main(): Promise<void> {
             returnedAttempt = attempt.id
             focusDesktopWindow()
           }
-          if (state.status === 'credential-stored' && previousAccountStatus === 'signed-out') historyCache.reset(historyOwner)
+          if (state.status === 'credential-stored' && previousAccountStatus === 'signed-out') resetHistoryCache(historyOwner)
           if (state.status === 'credential-stored' && attempt?.phase === 'succeeded' && welcomeWindow !== undefined) void enterWorkspace({ activate: false }).catch(() => undefined)
           if (previousAccountStatus === 'credential-stored' && state.status === 'signed-out') {
-            historyCache.reset(historyOwner)
+            resetHistoryCache(historyOwner)
             void readWelcomeState().then(async (value) => {
               if (needsWelcome(value) && !quitting) {
                 enteredWorkspace = false
@@ -597,7 +605,8 @@ async function main(): Promise<void> {
         }, (enabled) => { analyticsEnabled = enabled })
       },
       stop: async () => {
-        historyCache.reset()
+        historyHost = undefined
+        resetHistoryCache()
         analyticsEnabled = false
         stopAccount?.()
         try { await host.stop(requireCleanStop) }
@@ -613,7 +622,8 @@ async function main(): Promise<void> {
     }
   }, (state) => {
     if (state.phase === 'error') {
-      historyCache.reset()
+      historyHost = undefined
+      resetHistoryCache()
       reportFatal(state.failure, 'host')
     }
     else if (!shuttingDown) backendReady = state.phase === 'ready'

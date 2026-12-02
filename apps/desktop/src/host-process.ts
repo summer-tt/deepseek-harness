@@ -3,15 +3,23 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { join } from 'node:path'
 import { z } from 'zod'
+import type { SessionHistoryInvalidation } from '@deepseek-ai/dsh-api-session-controller/types'
+import type { DesktopHistoryRetentionRequest } from '@deepseek-ai/dsh-api-session-controller/desktop-history-cache'
+import type { DesktopHistoryVersion } from './history-cache.ts'
+import { readPrivateHistoryWindow } from './history-cache-validation.ts'
+
 import type { PlatformSession } from '@deepseek-ai/dsh-deepseek-account'
 import { desktopNodeEnvironment } from './node-environment.ts'
 import { parsePluginOperationRecord, type PluginOperationRecord, type PluginOperationRunId } from '@deepseek-ai/dsh-plugin-manager/diagnostic'
+
+type HistoryRange = Pick<DesktopHistoryRetentionRequest, 'startSeq' | 'endSeq'>
 
 interface ReadyEvent {
   readonly type: 'ready'
   readonly url: string
   readonly injections?: readonly unknown[] | undefined
   readonly historyOwner?: string | undefined
+  readonly supportsHistoryVersion?: true | undefined
 }
 
 interface FatalEvent {
@@ -30,6 +38,17 @@ type DesktopHostEvent = ReadyEvent | FatalEvent | PlatformSessionEvent | {
   readonly type: 'starting'
   readonly runId: PluginOperationRunId
 } | { readonly type: 'shutdown-complete' } | {
+  readonly type: 'history-version-revoked'
+  readonly sessionId: SessionHistoryInvalidation['sessionId']
+} | {
+  readonly type: 'history-version'
+  readonly requestId: number
+  readonly version: string | null
+  readonly cursor?: number
+  readonly header?: unknown
+  readonly records?: unknown
+  readonly error?: never
+} | {
   readonly type: 'file-drag-resource'
   readonly requestId: number
   readonly resource: { readonly path: string; readonly sha256: string; readonly size: number } | null
@@ -72,6 +91,13 @@ function isDesktopHostEvent(message: unknown): message is DesktopHostEvent {
       return true
     case 'ready':
       return typeof candidate.url === 'string' && (candidate.historyOwner === undefined || typeof candidate.historyOwner === 'string')
+        && (candidate.supportsHistoryVersion === undefined || candidate.supportsHistoryVersion === true)
+    case 'history-version-revoked':
+      return typeof candidate.sessionId === 'string' && candidate.sessionId.length > 0 && candidate.sessionId.length <= 1024
+    case 'history-version':
+      return Number.isSafeInteger(candidate.requestId) && (candidate.version === null ? candidate.cursor === undefined
+        : typeof candidate.version === 'string' && candidate.version.length > 0 && candidate.version.length <= 256
+          && typeof candidate.cursor === 'number' && Number.isSafeInteger(candidate.cursor) && candidate.cursor >= -1)
     case 'platform-session': {
       const session = candidate.session
       if (session === null) return true
@@ -129,6 +155,7 @@ export interface DesktopHostReady {
   readonly url: string
   readonly injections?: readonly unknown[] | undefined
   readonly historyOwner?: string | undefined
+  readonly supportsHistoryVersion?: true | undefined
 }
 
 /** The child has exited, but task teardown did not finish successfully. */
@@ -188,6 +215,7 @@ export class DesktopHostProcess {
    * @param packageManager - Bundled pnpm entry and Node launcher directory, scoped to package operations.
    * @param onPlatformSession - Private credential updates for embedded Platform views.
    * @param onPluginOperation - Optional diagnostic sink; malformed records are ignored without failing the Host.
+   * @param onHistoryVersionRevoked - Invalidates cached records and checkouts for a local Session.
    */
   constructor(
     private readonly node: string,
@@ -201,6 +229,7 @@ export class DesktopHostProcess {
 
     private readonly onPlatformSession?: (session: PlatformSession | null) => void,
     private readonly onPluginOperation?: (record: PluginOperationRecord) => void,
+    private readonly onHistoryVersionRevoked?: (id: SessionHistoryInvalidation['sessionId']) => void,
   ) {}
 
   /**
@@ -246,7 +275,9 @@ export class DesktopHostProcess {
         return
       }
       if (message.type === 'starting') this.runId = message.runId
-      else if (message.type === 'ready') this.readyResolve({ url: message.url, injections: message.injections, ...(message.historyOwner === undefined ? {} : { historyOwner: message.historyOwner }) })
+      else if (message.type === 'ready') this.readyResolve({ url: message.url, injections: message.injections,
+        historyOwner: message.historyOwner, supportsHistoryVersion: message.supportsHistoryVersion })
+      else if (message.type === 'history-version-revoked') this.onHistoryVersionRevoked?.(message.sessionId)
       else if (message.type === 'platform-session') this.onPlatformSession?.(message.session)
       else if (message.type === 'shutdown-complete') {
         if (this.stopping) this.shutdownCompleted = true
@@ -307,9 +338,27 @@ export class DesktopHostProcess {
     return response.resource
   }
 
+  /**
+   * @param sessionId Ordinary local Session checked by the Desktop Host.
+   * @param range Optional bounded sequence range; records cross only the private channel.
+   * @returns The exact currently authorized cut, or a cache miss if private control is unavailable.
+   */
+  async historyVersion(sessionId: SessionHistoryInvalidation['sessionId'], range?: HistoryRange): Promise<DesktopHistoryVersion | undefined> {
+    try {
+      const response = await this.control({ type: 'history-version', sessionId, ...range }, 250, 'desktop history version timed out', 'desktop history')
+      if (response.type === 'history-version' && response.version !== null && response.cursor !== undefined) {
+        if (range === undefined) return { version: response.version, cursor: response.cursor }
+        const window = readPrivateHistoryWindow({ header: response.header, entries: response.records, hasMore: range.startSeq > 0 })
+        if (window !== undefined) return { version: response.version, cursor: response.cursor, window }
+      }
+      return undefined
+    } catch (_error) { return undefined /* An unavailable cache leaves exact history reads to the Host. */ }
+  }
+
   private async control(
     request: { readonly type: 'update-tasks'; readonly action: 'inspect' | 'lock' | 'unlock' } | { readonly type: 'quit-inspection' }
-      | { readonly type: 'file-drag-resource'; readonly address: string },
+      | { readonly type: 'file-drag-resource'; readonly address: string }
+      | ({ readonly type: 'history-version'; readonly sessionId: SessionHistoryInvalidation['sessionId'] } & Partial<HistoryRange>),
     deadlineMs: number, deadlineMessage: string, operation: string, signal?: AbortSignal,
   ): Promise<DesktopHostControlResponse> {
     const child = this.child

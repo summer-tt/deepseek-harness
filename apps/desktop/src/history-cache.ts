@@ -2,9 +2,10 @@
 import {
   BYTES_PER_MIB, DEFAULT_HISTORY_CACHE_BUDGET, MAX_HISTORY_CACHE_ENTRIES,
   cacheEntryOverhead, desktopHistoryKey, isBudgetMiB, selectHistory, type DesktopHistoryAllocation,
-  type DesktopHistoryCheckout, type DesktopHistoryNotice, type DesktopHistoryScope, type DesktopHistoryUsage,
-  type DesktopHistoryWindow,
+  type DesktopHistoryCheckout, type DesktopHistoryNotice, type DesktopHistoryPageRequest, type DesktopHistoryRetentionRequest,
+  type DesktopHistoryScope, type DesktopHistoryUsage, type DesktopHistoryWindow,
 } from '@deepseek-ai/dsh-api-session-controller/desktop-history-cache'
+import { DesktopHistoryPages } from './history-cache-pages.ts'
 import type { SessionAddress, SessionHistoryInvalidation, SessionHistoryRoute } from '@deepseek-ai/dsh-api-session-controller/types'
 
 type Allocation = DesktopHistoryAllocation & { readonly window: DesktopHistoryWindow; readonly ticket: number }
@@ -13,8 +14,17 @@ type Ticket = {
   readonly client: object
   readonly address: SessionAddress
   readonly scope: DesktopHistoryScope | undefined
+  readonly paged?: true
   freshest?: Cut
 }
+/** Exact local history cut confirmed over the private Host channel. */
+export interface DesktopHistoryVersion {
+  readonly version: string
+  readonly cursor: number
+  readonly window?: DesktopHistoryWindow
+}
+type HistoryRange = Pick<DesktopHistoryRetentionRequest, 'startSeq' | 'endSeq'>
+type VersionReader = (id: SessionHistoryInvalidation['sessionId'], range?: HistoryRange) => Promise<DesktopHistoryVersion | undefined>
 type Route = DesktopHistoryScope & { readonly revoked: boolean }
 
 function serverOf(id: string): string | undefined {
@@ -27,6 +37,8 @@ function dependsOn(address: SessionAddress, id: string): boolean {
 
 /** One app/profile pool. Each document must confirm the current Host peer before acquiring tickets. */
 export class DesktopHistoryPool {
+  private readonly pages = new DesktopHistoryPages()
+  private readVersion: VersionReader | undefined
   private ownerEpoch: string | undefined
   private readonly clients = new Map<object, Map<string, DesktopHistoryScope>>()
   private readonly entries = new Map<string, Allocation>()
@@ -45,8 +57,10 @@ export class DesktopHistoryPool {
   /** @param ownerEpoch Browser peer reported over the private Host IPC. Undefined discards the pool's authority. */
   reset(ownerEpoch?: string): void {
     this.ownerEpoch = ownerEpoch
+    this.readVersion = undefined
     this.clients.clear()
     this.entries.clear()
+    this.pages.clear()
     this.routes.clear()
     this.tickets.clear()
     this.weight = 0
@@ -68,11 +82,25 @@ export class DesktopHistoryPool {
     return true
   }
 
+  /** @param readVersion Private version reader owned by the current authenticated Host. */
+  setHistoryVersionReader(readVersion: VersionReader | undefined): void {
+    this.readVersion = readVersion
+  }
+
+  /** @param id Local Session invalidated by the current private Host. */
+  invalidateHistoryVersion(id: SessionHistoryInvalidation['sessionId']): void {
+    this.pages.invalidate(id)
+    this.invalidate(value => value.scope === undefined && dependsOn(value.address, id))
+    this.publish({ type: 'version-invalidated', sessionId: id })
+    this.changed()
+  }
+
   /** @param client Document with a definitively rejected carrier. */
   withdraw(client: object): void {
     if (!this.clients.has(client)) return
     this.clients.clear()
     this.entries.clear()
+    this.pages.clear()
     this.routes.clear()
     this.tickets.clear()
     this.weight = 0
@@ -124,6 +152,10 @@ export class DesktopHistoryPool {
   open(client: object, address: SessionAddress, scope: DesktopHistoryScope | undefined): DesktopHistoryCheckout | undefined {
     if (!this.admitted(client, address, scope)) return undefined
     const ticket = ++this.nextTicket
+    if (this.readVersion !== undefined && scope === undefined && address.kind === 'session') {
+      this.tickets.set(ticket, { client, address, scope, paged: true })
+      return { ticket, paged: true }
+    }
     const key = desktopHistoryKey(address, scope)
     const entry = this.entries.get(key)
     this.tickets.set(ticket, { client, address, scope, ...(entry === undefined ? {} : { freshest: cutOf(entry.window, entry.ticket) }) })
@@ -143,6 +175,7 @@ export class DesktopHistoryPool {
     const active = this.tickets.get(ticket)
     if (active?.client !== client) return
     this.tickets.delete(ticket)
+    if (active.paged === true || window?.historyVersion !== undefined) return
     const { address, scope } = active
     if (window === undefined || !this.admitted(client, address, scope) || !matchesAddress(address, window)) return
     const key = desktopHistoryKey(address, scope)
@@ -159,10 +192,52 @@ export class DesktopHistoryPool {
     if (history !== undefined) {
       const estimatedBytes = history.weight + overhead
       this.evict(this.totalLimit - estimatedBytes, MAX_HISTORY_CACHE_ENTRIES - 1)
+      this.pages.trim(this.sessionLimit, this.totalLimit - this.weight - estimatedBytes)
       this.entries.set(key, { address, ...(scope === undefined ? {} : { scope }), estimatedBytes, window: history.window, ticket })
       this.weight += estimatedBytes
     }
     this.changed()
+  }
+
+  /**
+   * @param client Authorized document.
+   * @param ticket Live local checkout.
+   * @param request Exact local range requested from the private Host.
+   */
+  async retain(client: object, ticket: number, request: DesktopHistoryRetentionRequest): Promise<void> {
+    const active = this.tickets.get(ticket)
+    if (active?.client !== client || active.paged !== true || active.address.kind !== 'session') return
+    const { historyVersion, startSeq, endSeq } = request
+    if (this.pages.hasRange(active.address.sessionId, historyVersion, startSeq, endSeq)) return
+    await this.checked(client, ticket, historyVersion, endSeq - 1, (id, current) => {
+      const window = current.window
+      if (window === undefined || window.header.id !== id || window.header.origin === 'subagent'
+        || window.entries.length !== endSeq - startSeq
+        || window.entries.some(({ event }, index) => event.seq !== startSeq + index || event.type === 'assistant/live-chunk')) return
+      if (this.pages.retain(historyVersion, window, this.sessionLimit, this.totalLimit - this.weight)) this.changed()
+    }, { startSeq, endSeq })
+  }
+
+  /**
+   * @param client Authorized document.
+   * @param ticket Live local checkout.
+   * @param request Bounded older-history request for the confirmed version.
+   * @returns A complete cached page after current Host authorization, or a cache miss.
+   */
+  async page(client: object, ticket: number, request: DesktopHistoryPageRequest): Promise<DesktopHistoryWindow | undefined> {
+    return this.checked(client, ticket, request.historyVersion, request.throughSeq, id => this.pages.read(id, request))
+  }
+
+  private async checked<Result>(client: object, ticket: number, version: string, cursor: number, use: (id: SessionHistoryInvalidation['sessionId'], proof: DesktopHistoryVersion) => Result, range?: HistoryRange): Promise<Result | undefined> {
+    const active = this.tickets.get(ticket)
+    const readVersion = this.readVersion
+    if (active?.client !== client || active.paged !== true || active.address.kind !== 'session' || readVersion === undefined) return undefined
+    const id = active.address.sessionId
+    const current = await readVersion(id, range)
+    if (readVersion !== this.readVersion || this.tickets.get(ticket) !== active
+      || !this.admitted(client, active.address, active.scope)) return undefined
+    if (current?.version !== version || cursor > current.cursor) return undefined
+    return use(id, current)
   }
 
   /**
@@ -172,6 +247,7 @@ export class DesktopHistoryPool {
    */
   revoke(client: object, id: SessionHistoryInvalidation['sessionId'], scope: DesktopHistoryScope | undefined): void {
     if (!this.clients.has(client) || serverOf(id) !== scope?.serverId || !this.current(client, scope)) return
+    if (scope === undefined) this.pages.invalidate(id)
     this.invalidate(value => value.scope?.cacheEpoch === scope?.cacheEpoch && value.scope?.serverId === scope?.serverId
       && dependsOn(value.address, id))
     this.publish({ type: 'revoked', ...(scope === undefined ? {} : { scope }), sessionId: id })
@@ -202,6 +278,7 @@ export class DesktopHistoryPool {
       }
     }
     this.evict(this.totalLimit, MAX_HISTORY_CACHE_ENTRIES)
+    this.pages.trim(this.sessionLimit, this.totalLimit - this.weight)
     this.changed()
   }
 
@@ -213,6 +290,8 @@ export class DesktopHistoryPool {
     const entries: DesktopHistoryAllocation[] = []
     let usedBytes = 0
     if (this.clients.has(client)) {
+      entries.push(...this.pages.allocations())
+      usedBytes += this.pages.weight
       for (const { address, scope, estimatedBytes } of this.entries.values()) {
         if (!this.current(client, scope)) continue
         entries.push({ address, ...(scope === undefined ? {} : { scope }), estimatedBytes })

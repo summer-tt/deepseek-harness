@@ -1142,6 +1142,10 @@ export class SessionManager {
       this.reconnectHistory?.()
       return
     }
+    if (notice.type === 'version-invalidated') {
+      this.sessions.get(notice.sessionId)?.invalidateDesktopHistoryVersion()
+      return
+    }
     if (notice.sessionId === undefined && notice.scope !== undefined) {
       this.revokeDesktopRoute(notice.scope.serverId, notice.scope.cacheEpoch)
       return

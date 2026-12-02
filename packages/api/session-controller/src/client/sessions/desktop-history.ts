@@ -2,12 +2,14 @@
 import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import {
-  BYTES_PER_MIB, DEFAULT_HISTORY_CACHE_BUDGET, cacheEntryOverhead, desktopHistoryKey, selectHistory,
+  BYTES_PER_MIB, DEFAULT_HISTORY_CACHE_BUDGET, DESKTOP_HISTORY_PAGE_SIZE,
+  cacheEntryOverhead, desktopHistoryKey, selectHistory,
   type DesktopHistoryBridge, type DesktopHistoryCheckout, type DesktopHistoryNotice,
-  type DesktopHistoryScope, type DesktopHistoryUsage,
+  type DesktopHistoryScope, type DesktopHistoryUsage, type DesktopHistoryWindow,
 } from '../../desktop-history-cache.ts'
 import type { SessionHistoryCacheBudget } from '../../history-cache-budget.ts'
 import type { SessionAddress, SessionHistoryRoute } from '../../types.ts'
+import type { ClientSessionPageRequest } from '../transport.ts'
 import type { DurableHistoryWindow, HistoryAuthorization } from './history-cache.ts'
 import { historyDependsOn, historyServer } from './history-cache.ts'
 import { historyEntries } from './history-records.ts'
@@ -38,6 +40,7 @@ export interface DesktopHistoryBinding {
   readonly ticket: number
   readonly address: SessionAddress
   readonly scope: DesktopHistoryScope | undefined
+  readonly paged?: true
 }
 
 /**
@@ -57,6 +60,7 @@ export class DesktopHistoryClient {
   private readonly routes = new Map<string, SessionHistoryRoute>()
   private readonly subscriptions = new Map<SessionId, () => void>()
   private readonly unsubscribe: () => void
+  private readonly pendingRetain = new Map<number, Promise<void>>()
   private refreshPending = false
   private refreshAgain = false
   private epoch = 0
@@ -88,7 +92,7 @@ export class DesktopHistoryClient {
       this.authorizationRevision++
       if (notice.type === 'reset') {
         this.clear()
-      } else if (notice.sessionId === undefined && notice.scope !== undefined) {
+      } else if (notice.type === 'revoked' && notice.sessionId === undefined && notice.scope !== undefined) {
         const route = this.routes.get(notice.scope.serverId)
         if (route?.cacheEpoch === notice.scope.cacheEpoch) this.routes.delete(notice.scope.serverId)
       }
@@ -154,13 +158,62 @@ export class DesktopHistoryClient {
    * @param reset Whether the Host replaced the retained journal.
    */
   release(checkout: DesktopHistoryBinding, window?: DurableHistoryWindow, reset = false): void {
-    const selected = this.active && window !== undefined && this.allowed(checkout.address)
+    const pending = this.pendingRetain.get(checkout.ticket)
+    if (pending !== undefined) {
+      this.send(pending.finally(() => this.bridge.request('release', checkout.ticket, undefined, false)))
+      return
+    }
+    const selected = checkout.paged !== true && this.active && window !== undefined && this.allowed(checkout.address)
       ? selectHistory(window, Math.min(this.usage.sessionBudgetBytes, this.budgetBytes)
         - cacheEntryOverhead(desktopHistoryKey(checkout.address, checkout.scope)), false) : undefined
     // The Session's accepted wire records are narrowed to merge-extensible event types by historyEntries().
     // They preserve the exact structured-cloneable envelopes received from the Host.
     const durable = selected?.window as RetainableWireWindow | undefined
     this.send(this.bridge.request('release', checkout.ticket, durable, reset))
+  }
+
+  /**
+   * @param checkout Current paged binding.
+   * @param historyVersion Version from the accepted exact response.
+   * @param startSeq Inclusive offset of that response.
+   * @param endSeq Exclusive offset of that response.
+   */
+  retain(checkout: DesktopHistoryBinding, historyVersion: string, startSeq: number, endSeq: number): void {
+    if (checkout.paged !== true || !this.active || !this.allowed(checkout.address)) return
+    const revision = this.authorizationRevision
+    const send = async (): Promise<void> => {
+      for (let start = startSeq; start < endSeq;) {
+        if (!this.active || revision !== this.authorizationRevision || !this.allowed(checkout.address)) return
+        const end = Math.min(endSeq, (Math.floor(start / DESKTOP_HISTORY_PAGE_SIZE) + 1) * DESKTOP_HISTORY_PAGE_SIZE)
+        await this.bridge.request('retain', checkout.ticket, { historyVersion, startSeq: start, endSeq: end })
+        start = end
+      }
+    }
+    const pending = this.pendingRetain.get(checkout.ticket)
+    const next = (pending ?? Promise.resolve()).then(send).catch(() => { /* Retention is opportunistic. */ })
+    this.pendingRetain.set(checkout.ticket, next)
+    void next.then(() => { if (this.pendingRetain.get(checkout.ticket) === next) this.pendingRetain.delete(checkout.ticket) })
+  }
+
+  /**
+   * @param checkout Current paged binding.
+   * @param request Original older-page selector.
+   * @param throughSeq Inclusive cut of the current journal.
+   * @param version Version from the authorized follow opening.
+   * @returns An exact cached window or a cache miss.
+   */
+  async page(
+    checkout: DesktopHistoryBinding, request: ClientSessionPageRequest, throughSeq: number, version: string,
+  ): Promise<DesktopHistoryWindow | undefined> {
+    const { beforeSeq, maxMessages, turnWindow } = request
+    if (checkout.paged !== true || beforeSeq === undefined || maxMessages === undefined || turnWindow === undefined
+      || !this.active || !this.allowed(checkout.address)) return undefined
+    const revision = this.authorizationRevision
+    try {
+      const page = await this.bridge.request('page', checkout.ticket, { historyVersion: version, beforeSeq, throughSeq, maxMessages, ...turnWindow })
+      if (revision === this.authorizationRevision && this.allowed(checkout.address) && page?.historyVersion === version) return page
+      return undefined
+    } catch (_error) { return undefined /* An unavailable cache falls back to the Host. */ }
   }
 
   /**

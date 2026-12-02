@@ -1,0 +1,214 @@
+/** Byte-weighted Desktop logical pages for one version-checked local Host. */
+import { isDeepStrictEqual } from 'node:util'
+import {
+  DESKTOP_HISTORY_IPC_BYTES, DESKTOP_HISTORY_IPC_RECORDS, DESKTOP_HISTORY_PAGE_SIZE,
+  cacheEntryOverhead, retainedWeightWithin, type DesktopHistoryAllocation,
+  type DesktopHistoryPageRequest, type DesktopHistoryWindow,
+} from '@deepseek-ai/dsh-api-session-controller/desktop-history-cache'
+import type { SessionHistoryInvalidation } from '@deepseek-ai/dsh-api-session-controller/types'
+
+type SessionId = SessionHistoryInvalidation['sessionId']
+
+type Entry = DesktopHistoryWindow['entries'][number]
+type Journal = {
+  readonly id: SessionId
+  readonly version: string
+  readonly header: DesktopHistoryWindow['header']
+  readonly pages: Map<number, Page>
+  bytes: number
+}
+type Page = {
+  readonly journal: Journal
+  readonly index: number
+  readonly entries: Map<number, { readonly entry: Entry; readonly bytes: number }>
+  bytes: number
+}
+
+/** A single page LRU shared by all approved local Sessions. */
+export class DesktopHistoryPages {
+  private readonly journals = new Map<SessionId, Journal>()
+  private readonly lru = new Set<Page>()
+  private bytes = 0
+
+  /** Estimated weight of every retained page. */
+  get weight(): number { return this.bytes }
+
+  /** @returns One accounting row for each Session with retained pages. */
+  allocations(): DesktopHistoryAllocation[] {
+    return Array.from(this.journals.values(), ({ id, bytes }) => ({ address: { kind: 'session', sessionId: id }, estimatedBytes: bytes }))
+  }
+
+  /** Discard all pages and address metadata. */
+  clear(): void {
+    this.journals.clear()
+    this.lru.clear()
+    this.bytes = 0
+  }
+
+  /** @param id Invalidated local Session. */
+  invalidate(id: SessionId): void {
+    const journal = this.journals.get(id)
+    if (journal !== undefined) for (const page of journal.pages.values()) this.delete(page)
+  }
+
+  /**
+   * @param id Local Session.
+   * @param version Exact history generation.
+   * @param startSeq Inclusive offset in a logical page.
+   * @param endSeq Exclusive offset in that page.
+   * @returns Whether the entire range is already retained.
+   */
+  hasRange(id: SessionId, version: string, startSeq: number, endSeq: number): boolean {
+    const journal = this.journals.get(id)
+    const page = journal?.pages.get(Math.floor(startSeq / DESKTOP_HISTORY_PAGE_SIZE))
+    if (journal?.version !== version || page === undefined || page.entries.size < endSeq - startSeq) return false
+    for (let seq = startSeq; seq < endSeq; seq++) if (!page.entries.has(seq)) return false
+    return true
+  }
+
+  /**
+   * @param version Journal generation checked by the private Host.
+   * @param window Contiguous exact records from one approved cut.
+   * @param sessionLimit Per-Session byte budget.
+   * @param totalLimit Remaining app-wide byte budget.
+   * @returns Whether retention changed the cache allocation.
+   */
+  retain(version: string, window: DesktopHistoryWindow, sessionLimit: number, totalLimit: number): boolean {
+    const id = window.header.id
+    let changed = false
+    let journal = this.journals.get(id)
+    if (journal?.version !== version) {
+      changed = journal !== undefined
+      this.invalidate(id)
+      journal = { id, version, header: window.header, pages: new Map(), bytes: 0 }
+    }
+    for (const entry of window.entries) {
+      const seq = entry.event.seq
+      const existing = journal.pages.get(Math.floor(seq / DESKTOP_HISTORY_PAGE_SIZE))?.entries.get(seq)
+      if (existing !== undefined && !isDeepStrictEqual(existing.entry, entry)) {
+        this.invalidate(id)
+        return true
+      }
+    }
+    const limit = Math.min(sessionLimit, totalLimit)
+    const overhead = cacheEntryOverhead(id) + (retainedWeightWithin(window.header, limit) ?? limit)
+    for (const entry of window.entries) {
+      const seq = entry.event.seq
+      const index = Math.floor(seq / DESKTOP_HISTORY_PAGE_SIZE)
+      let page = journal.pages.get(index)
+      if (page?.entries.has(seq)) { this.touch(page); continue }
+      const stored = retainedWeightWithin(entry, Math.min(limit, DESKTOP_HISTORY_IPC_BYTES) - overhead - 64)
+      if (stored === undefined) continue
+      const bytes = stored + 64
+      if (page === undefined) {
+        page = { journal, index, entries: new Map(), bytes: overhead }
+        journal.pages.set(index, page)
+        this.journals.set(id, journal)
+        this.bytes += overhead
+        journal.bytes += overhead
+      }
+      // Keep the latest offsets within a partial page when the Session budget is unusually small.
+      for (const [oldSeq, old] of page.entries) {
+        if (page.bytes + bytes <= limit) break
+        if (oldSeq >= seq) break
+        page.entries.delete(oldSeq)
+        page.bytes -= old.bytes
+        journal.bytes -= old.bytes
+        this.bytes -= old.bytes
+      }
+      if (page.bytes + bytes > limit) continue
+      changed = true
+      page.entries.set(seq, { entry, bytes })
+      page.bytes += bytes
+      journal.bytes += bytes
+      this.bytes += bytes
+      this.touch(page)
+    }
+    this.trimSession(journal, sessionLimit)
+    this.trimTotal(totalLimit)
+    return changed
+  }
+
+  /**
+   * @param id Authorized local Session.
+   * @param request Exact older-page criteria and verified journal generation.
+   * @returns The full requested page, or a miss when bytes, offsets, or Turn alignment are uncertain.
+   */
+  read(id: SessionId, request: DesktopHistoryPageRequest): DesktopHistoryWindow | undefined {
+    const journal = this.journals.get(id)
+    if (journal?.version !== request.historyVersion || request.beforeSeq === 0) return undefined
+    const entries: Entry[] = []
+    const touched = new Set<Page>()
+    const overhead = retainedWeightWithin(journal.header, DESKTOP_HISTORY_IPC_BYTES)
+    if (overhead === undefined) return undefined
+    let bytes = 1024 + overhead
+    let messages = 0
+    let turns = 0
+    let cut = 0
+    for (let seq = request.beforeSeq - 1; seq >= cut; seq--) {
+      if (entries.length === DESKTOP_HISTORY_IPC_RECORDS) return undefined
+      const page = journal.pages.get(Math.floor(seq / DESKTOP_HISTORY_PAGE_SIZE))
+      const stored = page?.entries.get(seq)
+      if (page === undefined || stored === undefined || (bytes += stored.bytes) > DESKTOP_HISTORY_IPC_BYTES) return undefined
+      touched.add(page)
+      entries.push(stored.entry)
+      if (cut > 0 || messages === request.maxMessages) continue
+      const event = stored.entry.event
+      if (event.type === 'turn/start' && ++turns >= request.minTurns && messages >= request.minMessages) break
+      if ((event.type === 'user/message' || event.type === 'assistant/message')
+        && event.surfaceOp === 'append' && ++messages === request.maxMessages) {
+        cut = event.seq
+        const sources = event.sourceEventSeqs
+        if (sources !== undefined && !Array.isArray(sources)) return undefined
+        for (const source of sources ?? []) {
+          if (typeof source !== 'number' || !Number.isSafeInteger(source) || source < 0 || source > seq) return undefined
+          cut = Math.min(cut, source)
+        }
+      }
+    }
+    for (const page of touched) this.touch(page)
+    entries.reverse()
+    return { header: journal.header, entries, hasMore: (entries[0]?.event.seq ?? 0) > 0, historyVersion: journal.version }
+  }
+
+  /**
+   * @param sessionLimit Current per-Session byte budget.
+   * @param totalLimit Remaining app-wide byte budget.
+   */
+  trim(sessionLimit: number, totalLimit: number): void {
+    for (const journal of this.journals.values()) this.trimSession(journal, sessionLimit)
+    this.trimTotal(totalLimit)
+  }
+
+  private trimSession(journal: Journal, limit: number): void {
+    // This Map carries the local order because touch() updates both indexes.
+    for (const page of journal.pages.values()) {
+      if (journal.bytes <= limit) break
+      this.delete(page)
+    }
+  }
+
+  private trimTotal(limit: number): void {
+    for (const page of this.lru) {
+      if (this.bytes <= limit) break
+      this.delete(page)
+    }
+  }
+
+  private touch(page: Page): void {
+    this.lru.delete(page)
+    this.lru.add(page)
+    const { journal, index } = page
+    journal.pages.delete(index)
+    journal.pages.set(index, page)
+  }
+
+  private delete(page: Page): void {
+    const { journal, index, bytes } = page
+    this.lru.delete(page)
+    journal.pages.delete(index)
+    journal.bytes -= bytes
+    this.bytes -= bytes
+    if (journal.pages.size === 0) this.journals.delete(journal.id)
+  }
+}

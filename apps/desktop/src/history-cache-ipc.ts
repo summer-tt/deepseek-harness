@@ -2,10 +2,11 @@
 import { ipcMain, type IpcMainInvokeEvent, type WebContents } from 'electron'
 import { z } from 'zod'
 import {
-  MAX_HISTORY_CACHE_RECORDS, type DesktopHistoryScope, type DesktopHistoryWindow,
+  DESKTOP_HISTORY_PAGE_SIZE, type DesktopHistoryScope,
 } from '@deepseek-ai/dsh-api-session-controller/desktop-history-cache'
 import type { SessionAddress, SessionHistoryInvalidation } from '@deepseek-ai/dsh-api-session-controller/types'
 import { DesktopHistoryPool } from './history-cache.ts'
+import { readWindow } from './history-cache-validation.ts'
 import { DESKTOP_IPC } from './ipc.ts'
 import type { DesktopProductWindows } from './product-windows.ts'
 
@@ -20,24 +21,12 @@ const address = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('session'), sessionId: id }),
   z.object({ kind: z.literal('subagent'), parentSessionId: id, childSessionId: id, mode: z.enum(['one-shot', 'continuable', 'unknown']) }),
 ]) satisfies z.ZodType<SessionAddress>
-const header = z.object({ version: seq, id, createdAt: seq, isSeeded: z.boolean(), cwd: z.string().optional(),
-  parentSession: id.optional(), origin: z.literal('subagent').optional(), delegationDepth: seq.optional(), agentPreset: z.string().optional() })
-const entry = z.strictObject({ type: z.literal('event'), event: z.strictObject({
-  type: z.string().min(1), seq, time: z.number().int(), data: z.unknown().refine(value => value !== undefined),
-  ignorable: z.literal(true).optional(), sourceEventSeqs: z.unknown().optional(), surfaceOp: z.unknown().optional(),
-}) })
-const window = z.object({ header, entries: z.array(entry).max(MAX_HISTORY_CACHE_RECORDS), hasMore: z.boolean() })
+const page = z.object({ historyVersion: epoch, beforeSeq: seq.min(1), throughSeq: seq, minMessages: seq.min(1),
+  minTurns: seq.min(1), maxMessages: seq.min(1) })
+  .refine(value => value.minMessages <= value.maxMessages && value.beforeSeq - 1 <= value.throughSeq)
+const range = z.object({ historyVersion: epoch, startSeq: seq, endSeq: seq.min(1) }).refine(({ startSeq, endSeq }) =>
+  endSeq > startSeq && Math.floor(startSeq / DESKTOP_HISTORY_PAGE_SIZE) === Math.floor((endSeq - 1) / DESKTOP_HISTORY_PAGE_SIZE))
 const budget = z.object({ historyCacheSessionMiB: seq, historyCachePageMiB: seq })
-
-function readWindow(input: unknown): DesktopHistoryWindow | undefined {
-  if (input === undefined) return undefined
-  const value = window.parse(input)
-  const start = value.entries[0]?.event.seq ?? 0
-  if (value.hasMore !== (start > 0) || value.entries.some(({ event }, index) => event.seq !== start + index
-    || event.type === 'assistant/live-chunk')) throw new Error('Invalid Desktop history range')
-  // The product Client validates event-specific payloads before accepting a follow baseline.
-  return value as DesktopHistoryWindow
-}
 
 /**
  * @param windows Product window registry.
@@ -93,6 +82,8 @@ export function installDesktopHistoryCache(windows: DesktopProductWindows, avail
       case 'release':
         pool.release(client, seq.parse(a), readWindow(b), z.boolean().parse(c))
         return
+      case 'retain': return pool.retain(client, seq.parse(a), range.parse(b))
+      case 'page': return pool.page(client, seq.parse(a), page.parse(b))
       case 'revoke':
         pool.revoke(client, id.parse(a), scope.optional().parse(b))
         return
