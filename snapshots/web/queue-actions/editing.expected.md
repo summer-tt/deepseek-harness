@@ -15,18 +15,18 @@
 - paragraph: partial
 - status: Deep diving
 - text: Deep diving for {{duration}} ···
-- button "2 queued messages" [disabled] [expanded]
 - list:
   - listitem:
     - text: Queue item to remove
     - button "Edit queued message" [disabled]
     - button "Remove queued message"
     - button "Steer queued message"
-  - listitem:
-    - status: Being edited
 - region "Editing queued message":
   - text: Editing queued message
-  - button "Cancel editing"
+  - button "Discard edited draft"
   - textbox "Queued message text": Edited queue item
   - button "Add images"
-  - button "Send to end of queue"
+  - combobox "Delivery mode":
+    - option "Follow up" [selected]
+    - option "Steer"
+  - button "Follow up"

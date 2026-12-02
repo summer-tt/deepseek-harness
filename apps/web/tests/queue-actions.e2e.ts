@@ -70,9 +70,9 @@ describe('web e2e: queue row actions', () => {
     if (failures.length > 1) throw new AggregateError(failures, 'queue-actions teardown failed')
   })
 
-  /** Wait for the exact queue mutation response before observing its unlocked actions. */
-  async function settleQueueAction(action: () => Promise<void>, remainingText: string, advanced = false): Promise<void> {
-    const response = page.waitForResponse(advanced ? '**/api/session/updateQueueAdvanced' : '**/api/session/updateQueue')
+  /** Wait for the exact action response before observing the remaining queue row. */
+  async function settleQueueAction(action: () => Promise<void>, remainingText: string, endpoint = 'updateQueue'): Promise<void> {
+    const response = page.waitForResponse(`**/api/session/${endpoint}`)
     await action()
     expect((await response).ok()).toBe(true)
     const row = page.locator('[data-queue-dock] li', { hasText: remainingText })
@@ -189,7 +189,7 @@ describe('web e2e: queue row actions', () => {
     await editRow.getByRole('button', { name: 'Edit queued message' }).click()
     const editor = page.getByRole('textbox', { name: 'Queued message text' })
     await editor.fill(EDITED_CONTENT)
-    const save = page.getByRole('button', { name: 'Send to end of queue' })
+    const save = page.getByRole('region', { name: 'Editing queued message' }).getByRole('button', { name: 'Follow up', exact: true })
     await editRow.waitFor({ state: 'hidden' })
     expect(await page.locator('[data-composer-card]').getByRole('textbox', { name: 'Queued message text' }).count()).toBe(1)
     const removeQueued = page.getByRole('button', { name: 'Remove queued message' })
@@ -215,7 +215,7 @@ describe('web e2e: queue row actions', () => {
     expect(Math.abs(tooltipGeometry!.tooltipTop - tooltipGeometry!.declaredTop)).toBeLessThan(2)
     const editingSnapshot = await captureStableAria(page, '[class*="centerCol"]', scaffold.workspaceCwd)
     await compareOrRefreshGolden(EDITING_EXPECTED, editingSnapshot, MODE)
-    await settleQueueAction(() => save.click(), EDITED, true)
+    await settleQueueAction(() => save.click(), EDITED, 'prompt')
     await page.getByText(EDITED, { exact: true }).waitFor()
 
     const removeRow = page.locator('[data-queue-dock] li', { hasText: REMOVE })
