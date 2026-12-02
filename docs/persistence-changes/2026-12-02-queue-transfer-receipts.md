@@ -40,7 +40,7 @@ The original splice coordinates and required event type still determine pending 
 <a id="verification"></a>
 ## Verification
 
-The installed 0bff24882a87 V4 JSONL reader opened a mixed log with a move and transfer, read the exact receipt, applied its splice to the same queue order, and appended without changing original bytes. Focused Core and Host suites passed 148 tests, including a new-reader JSONL restart, checkpoint suffix replay, and ordered text/image recovery.
+The installed `v0.2.2-rc.5` V4 JSONL reader opened a log with a move and transfer, read the exact receipt, reconstructed the queue in the same order, and appended without changing the original bytes. Focused Core and Host tests cover a restart with the current reader, checkpoint suffix replay, and ordered text and image recovery.
 
 <a id="dev-note"></a>
 ## Dev Note
