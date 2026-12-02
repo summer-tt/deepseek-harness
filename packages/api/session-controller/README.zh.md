@@ -114,11 +114,13 @@ GUI 模型选择要求确切提供方／模型对出现在可用目录中；不�
 | `nativeOpen` | 平台探测 | 是否能把 Session 工作区路径交给原生桌面打开器 |
 | `listWorkSliceMs` | `16` | 列表工作时间片，单位为正整数毫秒，在完整条目之间检查 |
 | `historyCacheSessionMiB` | `20` | 每个 Session 地址的缓存估算权重，单位为 MiB |
-| `historyCachePageMiB` | `200` | 每个页面的缓存总估算权重，单位为 MiB |
+| `historyCachePageMiB` | `200` | Desktop App 或单个 Web 页面的缓存总估算权重，单位为 MiB |
 
 在 Web 打开 **插件 → 会话历史缓存**，可用正整数 MiB 设置两个额度。每 MiB 相当于 Client 估算保留的 1,048,576 字节。当前页面所属 Host 提供额度，本地和已配对远端 Session 共用。已打开页面在收到保存结果后应用设置。缩小额度会立即裁剪或淘汰非活跃条目。正在查看的历史继续显示，之后释放时使用新额度。
 
 Client 缓存发布页面预算和各个已保留地址计入预算的估算权重。重新打开 Session 后，缓存副本和保存的阅读位置仍计入预算。Session 的 `follow` 权限撤销时，保留的条目会被淘汰。用量快照只包含预算、估算权重和已授权的地址与标题元数据。
+
+Desktop 为已认证的 Host 保留一个内存历史缓存。同一 profile 的所有产品窗口共享额度。各窗口各自维护活跃历史及有限的阅读位置。设置页只估算共享历史的用量。确认身份后，新窗口可以读取已缓存的历史尾部，配对 Host 还需确认共享授权。旧版 Zen 缺少共享授权时，仍通过普通历史请求打开会话。关闭一个窗口后，其他窗口仍可使用已保留的历史。替换 Desktop Host 或退出 App 时清除缓存。
 
 生成的[配置目录](../../../docs/config-catalog.zh.md#deepseek-aidsh-api-session-controller)是所有受支持字段及其 JSDoc 的完整来源。
 

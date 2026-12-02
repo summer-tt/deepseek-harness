@@ -26,6 +26,10 @@
       "types": "./lib/types/remote-events.d.ts",
       "default": "./lib/types/remote-events.js"
     },
+    "./desktop-history-cache": {
+      "types": "./lib/types/desktop-history-cache.d.ts",
+      "default": "./lib/types/desktop-history-cache.js"
+    },
     "./client": {
       "types": "./lib/types/client/index.d.ts",
       "default": "./lib/client.js"

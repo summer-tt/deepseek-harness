@@ -116,11 +116,13 @@ A successful `selectModel` response acknowledges the recorded Session selection 
 | `nativeOpen` | platform-detected | Whether Session workspace paths can be handed to a native desktop opener |
 | `listWorkSliceMs` | `16` | Positive whole milliseconds of list work between complete-row yield checks |
 | `historyCacheSessionMiB` | `20` | Estimated cache weight in MiB per Session address |
-| `historyCachePageMiB` | `200` | Estimated total cache weight in MiB per page |
+| `historyCachePageMiB` | `200` | Estimated total cache weight in MiB for the Desktop app or one Web page |
 
 In Web, open **Plugins → Session history cache** to edit both limits as positive whole MiB. Each MiB is 1,048,576 bytes of estimated Client retention. The Host that serves the page supplies the limits for its local and paired remote Sessions together. Saving applies to open pages as they receive the accepted settings. A decrease trims or evicts inactive entries immediately. Active history stays in view, and later releases use the new limits.
 
 The Client cache publishes its page budget and the estimated weight charged to each retained address. A reopened Session’s retained copy and saved reading positions still count toward that budget. Loss of the Session’s follow grant evicts its retained entry. The usage snapshot carries authorized address and title metadata without history records.
+
+Desktop keeps one in-memory history cache for the authenticated Host. All product windows using that profile share the limits. Each window keeps its own active history and bounded reading positions. The settings usage estimate covers the shared history only. A new window can read a retained suffix after the owner and, for a paired Host, the shared authorization are confirmed. Older Zen versions without shared authorization still use the ordinary history opening. Closing a window leaves the retained history available to other windows. Replacing the Desktop Host or quitting the app clears the cache.
 
 The generated [configuration catalog](../../../docs/config-catalog.md#deepseek-aidsh-api-session-controller) is the exhaustive source for accepted fields and their JSDoc.
 

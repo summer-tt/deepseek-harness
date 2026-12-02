@@ -9,6 +9,8 @@
     "src/client/**/*.ts",
     "src/types.ts",
     "src/history-cache-budget.ts",
+    "src/history-cache-retention.ts",
+    "src/desktop-history-cache.ts",
     "src/remote-events.ts"
   ],
   "references": [

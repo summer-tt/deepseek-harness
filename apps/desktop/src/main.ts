@@ -36,6 +36,7 @@ import { installMicrophonePermissions } from './microphone-permissions.ts'
 import { DesktopBackendController } from './backend-controller.ts'
 import { DESKTOP_IPC, SCHEME, SECONDARY_WINDOW_ARGUMENT, isDesktopDocument, type DesktopUpdateState } from './ipc.ts'
 import { DesktopProductWindows } from './product-windows.ts'
+import { installDesktopHistoryCache } from './history-cache-ipc.ts'
 import { readDeviceInfo } from './device-info.ts'
 import { desktopUpdateReadyConfirmation, formatDesktopMessage, resolveDesktopLocale, resolveDesktopStartupLocale } from './locale.ts'
 import type { DesktopMessages } from './locale.ts'
@@ -526,6 +527,8 @@ async function main(): Promise<void> {
   const platformView = new DesktopPlatformView(join(app.getAppPath(), 'lib', 'preload-platform-account.cjs'),
     () => locale.id === 'zh-CN' ? 'zh_CN' : 'en_US', process.platform === 'win32' ? 'win32' : 'darwin',
     owner => isMandatory() || updateOverlays.input(owner).blocked)
+  const historyCache = installDesktopHistoryCache(productWindows, () => hostCookie !== undefined && !quitting && !isMandatory())
+  let historyOwner: string | undefined
   const backend = new DesktopBackendController((onFailure) => {
     const hostInspectPort = developmentHostInspectPort(development)
     const host = new DesktopHostProcess(resources.node, resources.dsh, activeProject,
@@ -541,6 +544,8 @@ async function main(): Promise<void> {
       start: async () => {
         const ready = await host.start()
         const cookie = await authenticateWebHost(ready.url)
+        historyOwner = ready.historyOwner
+        historyCache.reset(historyOwner)
         hostCookie = cookie
         hostUrl = ready.url
         void removeLegacyHostCookies(session.defaultSession.cookies, ready.url)
@@ -564,8 +569,10 @@ async function main(): Promise<void> {
             returnedAttempt = attempt.id
             focusDesktopWindow()
           }
+          if (state.status === 'credential-stored' && previousAccountStatus === 'signed-out') historyCache.reset(historyOwner)
           if (state.status === 'credential-stored' && attempt?.phase === 'succeeded' && welcomeWindow !== undefined) void enterWorkspace({ activate: false }).catch(() => undefined)
           if (previousAccountStatus === 'credential-stored' && state.status === 'signed-out') {
+            historyCache.reset(historyOwner)
             void readWelcomeState().then(async (value) => {
               if (needsWelcome(value) && !quitting) {
                 enteredWorkspace = false
@@ -590,6 +597,7 @@ async function main(): Promise<void> {
         }, (enabled) => { analyticsEnabled = enabled })
       },
       stop: async () => {
+        historyCache.reset()
         analyticsEnabled = false
         stopAccount?.()
         try { await host.stop(requireCleanStop) }
@@ -604,7 +612,10 @@ async function main(): Promise<void> {
       resolveDragResource: (address: string, signal?: AbortSignal) => host.resolveDragResource(address, signal),
     }
   }, (state) => {
-    if (state.phase === 'error') reportFatal(state.failure, 'host')
+    if (state.phase === 'error') {
+      historyCache.reset()
+      reportFatal(state.failure, 'host')
+    }
     else if (!shuttingDown) backendReady = state.phase === 'ready'
   })
 

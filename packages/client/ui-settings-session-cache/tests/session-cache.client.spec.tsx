@@ -47,7 +47,11 @@ class SettingsAccess extends Service {
   }
 }
 
-async function setup(firstView = documentWith([view()]), actions: readonly string[] = settingsActions) {
+async function setup(
+  firstView = documentWith([view()]),
+  actions: readonly string[] = settingsActions,
+  scope?: 'desktop-app',
+) {
   const runtime = await SlotTestRuntime.create()
   onTestFinished(() => runtime.dispose())
   const { ctx, slots, remote } = runtime
@@ -63,7 +67,7 @@ async function setup(firstView = documentWith([view()]), actions: readonly strin
   const usage = createSnapshotStore<ReturnType<Context['sessionHistoryCache']['usage']['getSnapshot']>>({
     budgetBytes: initial.historyCachePageMiB * 1024 * 1024, usedBytes: 0, entries: [],
   })
-  ctx.provide('sessionHistoryCache', { setBudget, usage })
+  ctx.provide('sessionHistoryCache', scope === undefined ? { setBudget, usage } : { scope, setBudget, usage })
 
   const describeSettings = vi.fn().mockResolvedValue(firstView)
   const mutate = vi.fn()
@@ -86,6 +90,57 @@ async function setup(firstView = documentWith([view()]), actions: readonly strin
 }
 
 describe('Session history cache companion', () => {
+  it('describes the shared Desktop limits and usage alongside its own reading positions', async () => {
+    const { runtime, declarePlugins, localeRuntime } = await setup(undefined, undefined, 'desktop-app')
+    await declarePlugins()
+    const card = runtime.renderSlot('plugins.item', { view: 'summary' })
+    expect(card.container.textContent).toBe(en.desktopDescription)
+
+    card.update({ view: 'page' })
+    expect(screen.getByLabelText(en.sessionLimit)).toHaveProperty('value', '17')
+    expect(screen.getByLabelText(en.desktopTotalLimit)).toHaveProperty('value', '160')
+    expect(screen.getByText(en.desktopSessionHint)).toBeDefined()
+    expect(screen.getByText(en.desktopTotalHint)).toBeDefined()
+    expect(screen.getByRole('region', { name: en.desktopUsageTitle }).textContent).toContain(en.desktopUsageHint)
+    expect(screen.queryByLabelText(en.pageLimit)).toBeNull()
+    expect(screen.queryByRole('region', { name: en.usageTitle })).toBeNull()
+
+    localeRuntime.setLocale('zh')
+    await runtime.flush()
+    expect(screen.getByLabelText(dictionaries.zh.desktopTotalLimit)).toHaveProperty('value', '160')
+    expect(screen.getByRole('region', { name: dictionaries.zh.desktopUsageTitle }).textContent)
+      .toContain(dictionaries.zh.desktopUsageHint)
+  })
+
+  it('sends only the Desktop budget and revision from the same accepted document', async () => {
+    const { setBudget, publish } = await setup(undefined, undefined, 'desktop-app')
+    expect(setBudget.mock.calls).toEqual([[initial, 0]])
+    await publish(documentWith([view(initial, 1)]), 1)
+    expect(setBudget.mock.calls).toEqual([[initial, 0], [initial, 1]])
+
+    await publish(documentWith([view(null, 2)]), 2)
+    await publish(documentWith([view({ historyCachePageMiB: 40 }, 3)]), 3)
+    expect(setBudget.mock.calls).toEqual([[initial, 0], [initial, 1]])
+
+    await publish(documentWith([view(changed, 4)]), 4)
+    await publish(documentWith([view(changed, 4)], false), 4)
+    expect(setBudget.mock.calls).toEqual([[initial, 0], [initial, 1], [changed, 4]])
+  })
+
+  it('forwards a saved Desktop budget with the Host revision before the next full refresh', async () => {
+    const { runtime, setBudget, mutate, declarePlugins } = await setup(documentWith([view(initial, 5)]), undefined, 'desktop-app')
+    await declarePlugins()
+    runtime.renderSlot('plugins.item', { view: 'page' })
+    fireEvent.change(screen.getByLabelText(en.desktopTotalLimit), { target: { value: '40' } })
+    expect(setBudget.mock.calls).toEqual([[initial, 5]])
+
+    const saved = { ...initial, historyCachePageMiB: 40 }
+    mutate.mockResolvedValueOnce({ ok: true, value: { ...view(saved, 6), user: { historyCachePageMiB: 40 } } })
+    fireEvent.click(screen.getByRole('button', { name: en.save }))
+    await waitFor(() => { expect(setBudget.mock.calls).toEqual([[initial, 5], [saved, 6]]) })
+    expect(mutate).toHaveBeenCalledWith(namespace, [{ op: 'set', path: ['historyCachePageMiB'], value: 40 }], 5)
+  })
+
   it('displays live allocations in weight order and removes revoked segments', async () => {
     const { runtime, usage, declarePlugins } = await setup()
     await declarePlugins()

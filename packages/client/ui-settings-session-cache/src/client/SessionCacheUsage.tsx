@@ -1,4 +1,4 @@
-/** Estimated allocations in this window's session history cache. */
+/** Estimated allocations in the current session history cache. */
 import { useId, type KeyboardEvent } from 'react'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-api-session-controller/client'
@@ -7,7 +7,7 @@ import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 import css from './SessionCacheUsage.module.css'
 
 type Usage = ReturnType<Context['sessionHistoryCache']['usage']['getSnapshot']>
-type Props = PropsLocale<'settings.sessionCache'> & { usage: Usage }
+type Props = PropsLocale<'settings.sessionCache'> & { usage: Usage; desktopApp: boolean }
 type Entry = Usage['entries'][number]
 const bytesPerMiB = 1024 * 1024
 
@@ -41,7 +41,7 @@ function entryKey({ address, serverId }: Entry) {
  * @param props - live cache usage and localized labels.
  * @returns Summary values and individually inspectable cache segments.
  */
-export function SessionCacheUsage({ usage, t }: Props) {
+export function SessionCacheUsage({ usage, desktopApp, t }: Props) {
   const heading = useId()
   const { budgetBytes, usedBytes } = usage
   const remaining = budgetBytes - usedBytes
@@ -53,7 +53,7 @@ export function SessionCacheUsage({ usage, t }: Props) {
     : t('mib', { value: format.format(bytes / bytesPerMiB) })
   return (
     <section className={css.usage} aria-labelledby={heading}>
-      <h3 id={heading}>{t('usageTitle')}</h3>
+      <h3 id={heading}>{t(desktopApp ? 'desktopUsageTitle' : 'usageTitle')}</h3>
       <dl className={css.summary}>
         <div><dt>{t('used')}</dt><dd>{mib(usedBytes)}</dd></div>
         <div><dt>{t('remaining')}</dt><dd>{mib(remaining)}</dd></div>
@@ -79,7 +79,7 @@ export function SessionCacheUsage({ usage, t }: Props) {
         <span data-host="local">{t('local')}</span>
         <span data-host="remote">{t('remote')}</span>
       </div>
-      <p className={css.hint}>{t('usageHint')}</p>
+      <p className={css.hint}>{t(desktopApp ? 'desktopUsageHint' : 'usageHint')}</p>
     </section>
   )
 }

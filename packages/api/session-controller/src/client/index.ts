@@ -12,6 +12,7 @@ import { createSessionControlStream } from './transport.ts'
 import { ClientSessions } from './sessions/service.ts'
 import type { SessionRemotes } from './sessions/remotes.ts'
 import type {} from '../remote-events.ts'
+import { desktopHistoryBridge } from './sessions/desktop-history.ts'
 import type { SessionHistoryCacheBudget } from '../history-cache-budget.ts'
 
 export type { SessionHistoryCacheBudget } from '../history-cache-budget.ts'
@@ -99,15 +100,17 @@ declare module '@deepseek-ai/cordis' {
   interface Context {
     /** Client Session object layer and Agent scope owner. */
     sessions: import('./contract/sessions.ts').ISessions
-    /** Inactive history cache policy for this Client page. */
+    /** Inactive history cache policy for this product document. */
     sessionHistoryCache: {
+      /** Desktop shares its retained history cache across the profile’s product windows. */
+      readonly scope?: 'desktop-app'
       /** Estimated page budget and authorized allocations, without history records. */
       readonly usage: ObservableSnapshot<SessionHistoryCacheUsage>
       /**
        * Apply both limits immediately to inactive entries. Ignore invalid budgets.
        * @param budget - positive whole MiB values whose byte counts are safe integers.
        */
-      setBudget(budget: SessionHistoryCacheBudget): void
+      setBudget(budget: SessionHistoryCacheBudget, revision?: number): void
     }
   }
 }
@@ -135,8 +138,9 @@ export function apply(ctx: Context): void {
     accept: (frame) => { sessions.handleControlFrame(frame) },
     failed: (error) => { console.error('[session-controller] control stream failed:', error) },
   })
+  const desktopHistory = desktopHistoryBridge()
   const sessions = new ClientSessions(ctx, remotes, () => { control.restart() },
-    sessionId => ctx.remoteAccess.source('session', sessionId, 'session/follow'))
+    sessionId => ctx.remoteAccess.source('session', sessionId, 'session/follow'), desktopHistory, () => { connection.reconnect() })
   ctx.remote.$on('api-session/added', (summary) => { sessions.handleSessionAdded(summary) })
   ctx.remote.$on('api-session/removed', (sessionId) => { sessions.handleSessionRemoved(sessionId) })
   ctx.remote.$on('api-session/title-refreshed', (sessionId, hints) => { sessions.handleTitleRefresh(sessionId, hints) })
@@ -177,6 +181,7 @@ export function apply(ctx: Context): void {
   ctx.effect(() => async () => { await control.dispose() }, 'session-controller.client.control')
   ctx.provide('sessionHistoryCache', {
     usage: sessions.historyUsage,
-    setBudget: (budget: SessionHistoryCacheBudget) => { sessions.setHistoryCacheBudget(budget) },
+    ...(desktopHistory === undefined ? {} : { scope: 'desktop-app' as const }),
+    setBudget: (budget: SessionHistoryCacheBudget, revision?: number) => { sessions.setHistoryCacheBudget(budget, revision) },
   })
 }

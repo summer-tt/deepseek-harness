@@ -22,19 +22,22 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
   }
 }
 
-/** Services for the Plugins slot and the page-wide budget subscription. */
+/** Services for the Plugins slot and the cache budget subscription. */
 export const inject = ['slots', 'locale', 'configForms', 'remoteAccess', 'sessionHistoryCache']
 
-/** Apply the Host-accepted cache settings for this page and register the editor while visible.
+/** Apply the Host-accepted cache settings and register the editor while visible.
  * @param ctx Browser plugin context.
  */
 export function apply(ctx: Context): void {
   ctx.effect(() => ctx.locale.register(locale, dictionaries), 'ui-settings-session-cache: dictionaries')
   const t = ctx.locale.bind(locale)
 
+  const desktopApp = ctx.sessionHistoryCache.scope === 'desktop-app'
   let lastApplied: SessionHistoryCacheBudget | undefined
+  let lastRevision: number | undefined
   let starting = true
   ctx.remoteAccess.whenAccess('settings/describe', function* () {
+    const mirror = ctx.configForms.describe()
     const install = () => ctx.effect(function* () {
       const accepted = ctx.configForms.get<SessionHistoryCacheBudget>(namespace)
       const sync = (): void => {
@@ -42,10 +45,20 @@ export function apply(ctx: Context): void {
         if (snapshot.status !== 'ready') return
         const budget = readBudget(snapshot.value)
         if (budget === undefined) return
+        let revision: number | undefined
+        if (desktopApp) {
+          const row = mirror.getSnapshot().view?.namespaces.find(candidate => candidate.ns === namespace)
+          // The form can retain a previously decoded value after a newer view fails decoding.
+          if (row === undefined || !Object.is(row.value, snapshot.value)) return
+          revision = row.revision
+        }
         if (lastApplied?.historyCacheSessionMiB === budget.historyCacheSessionMiB
-          && lastApplied.historyCachePageMiB === budget.historyCachePageMiB) return
-        ctx.sessionHistoryCache.setBudget(budget)
+          && lastApplied.historyCachePageMiB === budget.historyCachePageMiB
+          && lastRevision === revision) return
+        if (desktopApp) ctx.sessionHistoryCache.setBudget(budget, revision)
+        else ctx.sessionHistoryCache.setBudget(budget)
         lastApplied = budget
+        lastRevision = revision
       }
       yield accepted.subscribe(sync)
       sync()
@@ -57,6 +70,7 @@ export function apply(ctx: Context): void {
           name: 'plugins.item', id: namespace, order: 35, label: () => t('title'), locale,
           inject: () => ({
             ...form.face,
+            desktopApp,
             hooks: { ...form.face.hooks, historyUsage: ctx.sessionHistoryCache.usage },
           }),
         }, SessionCacheCard)
@@ -69,7 +83,6 @@ export function apply(ctx: Context): void {
     }
 
     // The shared mirror can retain a document read before access was withdrawn.
-    const mirror = ctx.configForms.describe()
     const previous = mirror.getSnapshot().view
     let active = true
     let refreshing = true

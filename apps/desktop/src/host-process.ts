@@ -11,6 +11,7 @@ interface ReadyEvent {
   readonly type: 'ready'
   readonly url: string
   readonly injections?: readonly unknown[] | undefined
+  readonly historyOwner?: string | undefined
 }
 
 interface FatalEvent {
@@ -70,7 +71,7 @@ function isDesktopHostEvent(message: unknown): message is DesktopHostEvent {
     case 'shutdown-complete':
       return true
     case 'ready':
-      return typeof candidate.url === 'string'
+      return typeof candidate.url === 'string' && (candidate.historyOwner === undefined || typeof candidate.historyOwner === 'string')
     case 'platform-session': {
       const session = candidate.session
       if (session === null) return true
@@ -127,6 +128,7 @@ async function exitsWithin(exit: Promise<void>, milliseconds: number): Promise<b
 export interface DesktopHostReady {
   readonly url: string
   readonly injections?: readonly unknown[] | undefined
+  readonly historyOwner?: string | undefined
 }
 
 /** The child has exited, but task teardown did not finish successfully. */
@@ -244,7 +246,7 @@ export class DesktopHostProcess {
         return
       }
       if (message.type === 'starting') this.runId = message.runId
-      else if (message.type === 'ready') this.readyResolve({ url: message.url, injections: message.injections })
+      else if (message.type === 'ready') this.readyResolve({ url: message.url, injections: message.injections, ...(message.historyOwner === undefined ? {} : { historyOwner: message.historyOwner }) })
       else if (message.type === 'platform-session') this.onPlatformSession?.(message.session)
       else if (message.type === 'shutdown-complete') {
         if (this.stopping) this.shutdownCompleted = true

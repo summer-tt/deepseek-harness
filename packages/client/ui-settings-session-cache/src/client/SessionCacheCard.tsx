@@ -1,4 +1,4 @@
-/** The Plugins list summary and editor for browser session history cache limits. */
+/** The Plugins list summary and editor for session history cache limits. */
 
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-api-session-controller/client'
@@ -9,7 +9,7 @@ import type { SessionCacheFormFace } from './form.ts'
 import { MAX_CACHE_MIB } from './budget.ts'
 import { SessionCacheUsage } from './SessionCacheUsage.tsx'
 
-type HistoryUsageFace = { hooks: { historyUsage: Context['sessionHistoryCache']['usage'] } }
+type HistoryUsageFace = { desktopApp: boolean; hooks: { historyUsage: Context['sessionHistoryCache']['usage'] } }
 
 /** Props bound by the Plugins slot and the form registration. */
 export type SessionCacheCardProps = PropsRuntime<'plugins.item'> & PropsLocale<'settings.sessionCache'>
@@ -21,12 +21,12 @@ export type SessionCacheCardProps = PropsRuntime<'plugins.item'> & PropsLocale<'
  */
 export function SessionCacheCard(props: SessionCacheCardProps) {
   const { t } = props
-  if (props.view === 'summary') return t('description')
+  if (props.view === 'summary') return t(props.desktopApp ? 'desktopDescription' : 'description')
   return <SessionCacheSettings {...props} />
 }
 
 function SessionCacheSettings(props: SessionCacheCardProps) {
-  const { t } = props
+  const { desktopApp, t } = props
   const state = props.useSessionCacheForm(snapshot => snapshot)
   const usage = props.useHistoryUsage(snapshot => snapshot)
   const fieldProps = {
@@ -50,7 +50,7 @@ function SessionCacheSettings(props: SessionCacheCardProps) {
         <SettingsValueField
           id="plugin-config-session-cache-session"
           label={t('sessionLimit')}
-          hint={t('sessionHint')}
+          hint={t(desktopApp ? 'desktopSessionHint' : 'sessionHint')}
           {...fieldProps}
           {...state.historyCacheSessionMiB}
           onEdit={(text) => { props.edit('historyCacheSessionMiB', text) }}
@@ -58,15 +58,15 @@ function SessionCacheSettings(props: SessionCacheCardProps) {
         />
         <SettingsValueField
           id="plugin-config-session-cache-page"
-          label={t('pageLimit')}
-          hint={t('pageHint')}
+          label={t(desktopApp ? 'desktopTotalLimit' : 'pageLimit')}
+          hint={t(desktopApp ? 'desktopTotalHint' : 'pageHint')}
           {...fieldProps}
           {...state.historyCachePageMiB}
           onEdit={(text) => { props.edit('historyCachePageMiB', text) }}
           onReset={() => { props.resetField('historyCachePageMiB') }}
         />
       </SettingsForm>
-      {state.available && <SessionCacheUsage usage={usage} t={t} />}
+      {state.available && <SessionCacheUsage usage={usage} desktopApp={desktopApp} t={t} />}
     </>
   )
 }

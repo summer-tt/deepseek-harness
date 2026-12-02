@@ -1,0 +1,275 @@
+/** Window-local transport for the main-process history pool. Retains no journal records. */
+import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
+import type { SessionId } from '@deepseek-ai/dsh-session/types'
+import {
+  BYTES_PER_MIB, DEFAULT_HISTORY_CACHE_BUDGET, cacheEntryOverhead, desktopHistoryKey, selectHistory,
+  type DesktopHistoryBridge, type DesktopHistoryCheckout, type DesktopHistoryNotice,
+  type DesktopHistoryScope, type DesktopHistoryUsage,
+} from '../../desktop-history-cache.ts'
+import type { SessionHistoryCacheBudget } from '../../history-cache-budget.ts'
+import type { SessionAddress, SessionHistoryRoute } from '../../types.ts'
+import type { DurableHistoryWindow, HistoryAuthorization } from './history-cache.ts'
+import { historyDependsOn, historyServer } from './history-cache.ts'
+import { historyEntries } from './history-records.ts'
+
+/**
+ * Read the native preload bridge when running in the product renderer.
+ * @returns The product preload capability, present only in a Desktop main document.
+ */
+export function desktopHistoryBridge(): DesktopHistoryBridge | undefined {
+  const desktop = (globalThis as typeof globalThis & {
+    dshDesktop?: { readonly protocolVersion: number; readonly historyCache?: DesktopHistoryBridge }
+  }).dshDesktop
+  return desktop?.protocolVersion === 1 ? desktop.historyCache : undefined
+}
+
+/**
+ * Extract the shared authorization from a relay route.
+ * @param route An authenticated relay announcement.
+ * @returns Its cross-window authority, when present.
+ */
+export function desktopHistoryScope(route: SessionHistoryRoute | undefined): DesktopHistoryScope | undefined {
+  if (route?.cacheEpoch === undefined || route.cacheRevision === undefined) return undefined
+  return { serverId: route.serverId, cacheEpoch: route.cacheEpoch, cacheRevision: route.cacheRevision }
+}
+
+/** One checkout is held only by an active Session binding. */
+export interface DesktopHistoryBinding {
+  readonly ticket: number
+  readonly address: SessionAddress
+  readonly scope: DesktopHistoryScope | undefined
+}
+
+/**
+ * Adapt the warm suffix to the existing Session event source.
+ * @param result Package IPC response.
+ * @returns A window using the existing follow reader's event types.
+ */
+export function desktopHistorySeed(result: DesktopHistoryCheckout): DurableHistoryWindow | undefined {
+  return result.window === undefined ? undefined : { ...result.window, entries: historyEntries(result.window.entries) }
+}
+
+/** Pool metadata and authorization notifications for one product document. */
+export class DesktopHistoryClient {
+  private active = true
+  private owner: string | undefined
+  private budget: { readonly value: SessionHistoryCacheBudget; readonly revision: number } | undefined
+  private readonly routes = new Map<string, SessionHistoryRoute>()
+  private readonly subscriptions = new Map<SessionId, () => void>()
+  private readonly unsubscribe: () => void
+  private refreshPending = false
+  private refreshAgain = false
+  private epoch = 0
+  private authorizationRevision = 0
+  private usage: DesktopHistoryUsage = {
+    revision: -1, usedBytes: 0, entries: [],
+    budgetBytes: DEFAULT_HISTORY_CACHE_BUDGET.historyCachePageMiB * BYTES_PER_MIB,
+    sessionBudgetBytes: DEFAULT_HISTORY_CACHE_BUDGET.historyCacheSessionMiB * BYTES_PER_MIB,
+  }
+
+  /**
+   * @param bridge Product preload adapter.
+   * @param access Current follow permission for each resource.
+   * @param changed Marks the page-local presentation of usage dirty.
+   * @param revoked Clears visible history that lost authority in another window.
+   */
+  constructor(
+    private readonly bridge: DesktopHistoryBridge,
+    private readonly access: ((id: SessionId) => ObservableSnapshot<boolean>) | undefined,
+    private readonly changed: () => void,
+    private readonly revoked: (notice: Exclude<DesktopHistoryNotice, { type: 'usage' }>) => void,
+  ) {
+    this.unsubscribe = bridge.subscribe((notice) => {
+      if (!this.active) return
+      if (notice.type === 'usage') {
+        this.refresh()
+        return
+      }
+      this.authorizationRevision++
+      if (notice.type === 'reset') {
+        this.clear()
+      } else if (notice.sessionId === undefined && notice.scope !== undefined) {
+        const route = this.routes.get(notice.scope.serverId)
+        if (route?.cacheEpoch === notice.scope.cacheEpoch) this.routes.delete(notice.scope.serverId)
+      }
+      this.revoked(notice)
+      this.refresh()
+    })
+  }
+
+  /** Current pool limit in estimated bytes. */
+  get budgetBytes(): number { return this.usage.budgetBytes }
+  /** Currently visible pool allocations. */
+  get entries(): DesktopHistoryUsage['entries'] { return this.usage.entries.filter(row => this.allowed(row.address)) }
+
+  /**
+   * Join the authenticated app cache.
+   * @param owner Browser owner from the authenticated event stream.
+   */
+  authorize(owner: string): void {
+    if (this.owner !== undefined && this.owner !== owner) this.clear()
+    this.owner = owner
+    void this.bridge.request('owner', owner).then((accepted) => {
+      if (!this.active || this.owner !== owner || !accepted) return
+      this.syncBudget()
+      this.refresh()
+    }, () => { /* IPC loss makes this cache a miss. */ })
+  }
+
+  /**
+   * Forward a verified paired Host update.
+   * @param route Current authenticated relay advertisement.
+   */
+  route(route: SessionHistoryRoute): void {
+    if (route.revokedCacheEpoch === undefined && route.available && desktopHistoryScope(route) !== undefined
+      && (this.routes.get(route.serverId)?.cacheRevision ?? -1) <= (route.cacheRevision ?? -1)) {
+      this.routes.set(route.serverId, route)
+    }
+    this.send(this.bridge.request('route', route))
+  }
+
+  /**
+   * Read a cache seed for an active Session binding.
+   * @param address Exact Session identity.
+   * @param grant Current transport grant.
+   * @returns This binding's ticket and optional warm window.
+   */
+  async open(address: SessionAddress, grant: HistoryAuthorization): Promise<DesktopHistoryCheckout | undefined> {
+    if (!this.active || this.owner !== grant.ownerEpoch || !this.allowed(address)) return undefined
+    const scope = desktopHistoryScope(grant.route)
+    if (scope === undefined && historyServer(address) !== undefined) return undefined
+    const revision = this.authorizationRevision
+    try {
+      const result = await this.bridge.request('open', address, scope)
+      if (result === undefined || (revision === this.authorizationRevision && this.allowed(address))) return result
+      this.send(this.bridge.request('release', result.ticket, undefined, false))
+      return undefined
+    } catch (_error) { return undefined /* Treat an unavailable IPC like an empty cache. */ }
+  }
+
+  /**
+   * Return an inactive, confirmed history suffix to the pool.
+   * @param checkout Active binding ticket.
+   * @param window Confirmed history, if held.
+   * @param reset Whether the Host replaced the retained journal.
+   */
+  release(checkout: DesktopHistoryBinding, window?: DurableHistoryWindow, reset = false): void {
+    const selected = this.active && window !== undefined && this.allowed(checkout.address)
+      ? selectHistory(window, Math.min(this.usage.sessionBudgetBytes, this.budgetBytes)
+        - cacheEntryOverhead(desktopHistoryKey(checkout.address, checkout.scope)), false) : undefined
+    // The Session's accepted wire records are narrowed to merge-extensible event types by historyEntries().
+    // They preserve the exact structured-cloneable envelopes received from the Host.
+    const durable = selected?.window as RetainableWireWindow | undefined
+    this.send(this.bridge.request('release', checkout.ticket, durable, reset))
+  }
+
+  /**
+   * Remove an unavailable resource from the shared pool.
+   * @param id Session with a definitive removal or access denial.
+   * @param route Verified relay grant when known.
+   */
+  revoke(id: SessionId, route?: SessionHistoryRoute): void {
+    if (this.owner === undefined) return
+    const server = historyServer({ kind: 'session', sessionId: id })
+    const scope = desktopHistoryScope(route ?? (server === undefined ? undefined : this.routes.get(server)))
+    if (server !== undefined && scope === undefined) return
+    this.send(this.bridge.request('revoke', id, scope))
+  }
+
+  /**
+   * Forward the current Host settings.
+   * @param value Total and per-Session limits from accepted settings.
+   * @param revision Host settings revision.
+   */
+  setBudget(value: SessionHistoryCacheBudget, revision: number): void {
+    this.budget = { value, revision }
+    this.syncBudget()
+  }
+
+  /** Withdraw entries across the app after a definitive rejection. */
+  withdraw(): void {
+    this.clear()
+    this.send(this.bridge.request('withdraw'))
+  }
+
+  /** Withdraw this document's presentation after losing the local Host identity. */
+  clear(): void {
+    this.owner = undefined
+    this.routes.clear()
+    this.epoch++
+    this.authorizationRevision++
+    for (const stop of this.subscriptions.values()) stop()
+    this.subscriptions.clear()
+    this.usage = { ...this.usage, revision: -1, entries: [], usedBytes: 0 }
+    this.changed()
+  }
+
+  /** Stop observing the pool. Already-retained entries belong to the app. */
+  dispose(): void {
+    this.active = false
+    this.unsubscribe()
+    this.clear()
+  }
+
+  private removeRevokedAllocations(usage: DesktopHistoryUsage): DesktopHistoryUsage {
+    const entries = usage.entries.filter(({ scope }) => scope === undefined
+      || this.routes.get(scope.serverId)?.cacheEpoch === scope.cacheEpoch)
+    return { ...usage, entries }
+  }
+
+  private allowed(address: SessionAddress): boolean {
+    const ids = address.kind === 'session' ? [address.sessionId] : [address.parentSessionId, address.childSessionId]
+    return ids.every(id => this.access?.(id).getSnapshot() !== false)
+  }
+
+  private syncBudget(): void {
+    if (this.owner !== undefined && this.budget !== undefined) {
+      this.send(this.bridge.request('budget', this.budget.value, this.budget.revision))
+    }
+  }
+
+  private refresh(): void {
+    if (this.owner === undefined) return
+    if (this.refreshPending) { this.refreshAgain = true; return }
+    this.refreshPending = true
+    const epoch = this.epoch
+    const authorizationRevision = this.authorizationRevision
+    void this.bridge.request('usage').then((value) => {
+      if (epoch !== this.epoch || authorizationRevision !== this.authorizationRevision || value.revision < this.usage.revision) return
+      this.usage = this.removeRevokedAllocations(value)
+      this.watchUsage()
+      this.changed()
+    }, () => { /* An unavailable cache cannot affect following the Host. */ }).finally(() => {
+      this.refreshPending = false
+      if (this.refreshAgain) { this.refreshAgain = false; this.refresh() }
+    })
+  }
+
+  private watchUsage(): void {
+    const access = this.access
+    if (access === undefined) return
+    const ids = new Set(this.usage.entries.flatMap(({ address }) => address.kind === 'session'
+      ? [address.sessionId] : [address.parentSessionId, address.childSessionId]))
+    for (const [id, stop] of this.subscriptions) {
+      if (!ids.has(id)) { stop(); this.subscriptions.delete(id) }
+    }
+    for (const id of ids) {
+      if (this.subscriptions.has(id)) continue
+      const source = access(id)
+      let allowed = source.getSnapshot()
+      const changed = (): void => {
+        const next = source.getSnapshot()
+        if (allowed && !next && this.usage.entries.some(entry => historyDependsOn(entry.address, id))) this.revoke(id)
+        allowed = next
+        this.changed()
+      }
+      this.subscriptions.set(id, source.subscribe(changed))
+    }
+  }
+
+  private send(request: Promise<void>): void {
+    void request.catch(() => { /* Cache failures leave the live Host path available. */ })
+  }
+}
+
+type RetainableWireWindow = NonNullable<DesktopHistoryCheckout['window']>

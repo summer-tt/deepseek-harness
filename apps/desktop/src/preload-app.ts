@@ -1,3 +1,4 @@
+import type { DesktopHistoryCommands, DesktopHistoryNotice } from '@deepseek-ai/dsh-api-session-controller/desktop-history-cache'
 import type { FileSaveResult } from '@deepseek-ai/dsh-client-ui-file-actions/types'
 /** Origin-scoped boot, native directory selection, host paths of picked files, and update presentation with native confirmation actions. */
 
@@ -17,6 +18,15 @@ function createProductApi(): DshDesktopProductApi {
   return {
     protocolVersion: 1,
     isSecondaryWindow: process.argv.includes(SECONDARY_WINDOW_ARGUMENT),
+    historyCache: {
+      request: <K extends keyof DesktopHistoryCommands>(command: K, ...args: DesktopHistoryCommands[K]['args']) =>
+        ipcRenderer.invoke(DESKTOP_IPC.historyRequest, command, ...args) as Promise<DesktopHistoryCommands[K]['result']>,
+      subscribe(listener) {
+        const handle = (_event: Electron.IpcRendererEvent, notice: DesktopHistoryNotice): void => { listener(notice) }
+        ipcRenderer.on(DESKTOP_IPC.historyNotice, handle)
+        return () => { ipcRenderer.off(DESKTOP_IPC.historyNotice, handle) }
+      },
+    },
     fileActions: {
       save: request => ipcRenderer.invoke(DESKTOP_IPC.fileSave, request) as Promise<FileSaveResult>,
       readClipboardImage: url => ipcRenderer.invoke(DESKTOP_IPC.clipboardImageRead, url) as

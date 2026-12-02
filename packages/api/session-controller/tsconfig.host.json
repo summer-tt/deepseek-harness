@@ -9,6 +9,8 @@
     "src/index.ts",
     "src/types.ts",
     "src/history-cache-budget.ts",
+    "src/history-cache-retention.ts",
+    "src/desktop-history-cache.ts",
     "src/remote-events.ts",
     "src/agent.ts",
     "src/assistant-stream.ts",

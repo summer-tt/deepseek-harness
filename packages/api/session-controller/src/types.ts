@@ -710,6 +710,12 @@ export interface SessionHistoryRoute {
   readonly available: boolean
   /** Stable only across transient losses of the same backing authorization. */
   readonly continuityEpoch?: string
+  /** Desktop cache authorization shared by all event streams for the same verified pairing. */
+  readonly cacheEpoch?: string
+  /** Host-process order of Desktop cache authorizations for this paired Host. */
+  readonly cacheRevision?: number
+  /** Definitively revoked Desktop cache authorization, independent of this stream's route. */
+  readonly revokedCacheEpoch?: string
   /** Present when the relay and paired Host can enforce conditional prompt delivery. */
   readonly supportsExpectedPromptTurn?: true
   /** An unavailable transport whose previously verified authorization can still resume. */

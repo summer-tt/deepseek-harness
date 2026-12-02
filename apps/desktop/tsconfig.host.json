@@ -24,6 +24,9 @@
       "path": "../../packages/api/gateway/tsconfig.host.json"
     },
     {
+      "path": "../../packages/api/session-controller/tsconfig.host.json"
+    },
+    {
       "path": "../../packages/client/ui-sidebar-browser/tsconfig.host.json"
     },
     {

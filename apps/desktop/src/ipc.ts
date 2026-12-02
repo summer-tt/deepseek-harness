@@ -1,3 +1,4 @@
+import type { DesktopHistoryBridge } from '@deepseek-ai/dsh-api-session-controller/desktop-history-cache'
 import type { DesktopFileActions } from '@deepseek-ai/dsh-client-ui-file-actions/types'
 /** Typed preload operations exposed only by the Electron shell. */
 
@@ -9,6 +10,8 @@ import type { DesktopFileDrag } from '@deepseek-ai/dsh-util-file-drag'
 
 /** IPC channel names kept private to the desktop application bundle. */
 export const DESKTOP_IPC = {
+  historyRequest: 'dsh-desktop:history-request',
+  historyNotice: 'dsh-desktop:history-notice',
   fileSave: 'dsh-desktop:file-save',
   clipboardImageRead: 'dsh-desktop:clipboard-image-read',
   shortcutsInput: 'dsh-desktop:shortcuts-input',
@@ -90,6 +93,7 @@ export interface DesktopUpdatePresentation {
 
 /** Product documents cannot supply update versions, package URLs, or installation authorization. */
 export interface DshDesktopProductApi {
+  readonly historyCache: DesktopHistoryBridge
   readonly fileActions: DesktopFileActions
   readonly protocolVersion: 1
   /** Additional application windows keep their workspace state in sessionStorage. */

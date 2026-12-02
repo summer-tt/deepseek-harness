@@ -4,15 +4,11 @@ import { isJsonValue } from '@deepseek-ai/dsh-util-values'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { SessionAddress, SessionHistoryOwner, SessionHistoryRoute, SessionWireHeader } from '../../types.ts'
 import type { SessionLiveEventEntry } from '../contract/events.ts'
-import { BYTES_PER_MIB, DEFAULT_HISTORY_CACHE_BUDGET, MAX_HISTORY_CACHE_MIB, type SessionHistoryCacheBudget } from '../../history-cache-budget.ts'
+import { BYTES_PER_MIB, DEFAULT_HISTORY_CACHE_BUDGET, type SessionHistoryCacheBudget } from '../../history-cache-budget.ts'
+import { cacheEntryOverhead, isBudgetMiB, MAX_HISTORY_CACHE_ENTRIES, retainedWeightWithin, selectHistory, type RetainedWindow } from '../../history-cache-retention.ts'
+export { MAX_HISTORY_CACHE_RECORDS } from '../../history-cache-retention.ts'
 
-/** Maximum durable records retained for one inactive binding. */
-export const MAX_HISTORY_CACHE_RECORDS = 1_500
-const MAX_ENTRIES = 12
 const MAX_POSITION_BYTES = 4 * 1024
-// Window object, property slots and names, empty entries array, and hasMore boolean.
-const WINDOW_OVERHEAD = 48 + 3 * 32 + 2 * ('header'.length + 'entries'.length + 'hasMore'.length) + 32 + 8
-const ARRAY_ELEMENT_OVERHEAD = 8
 
 /** Durable records from one accepted journal cut. */
 export interface DurableHistoryWindow {
@@ -28,11 +24,6 @@ export interface HistoryAuthorization {
   readonly supportsExpectedPromptTurn?: true
 }
 
-interface RetainedWindow {
-  readonly window: DurableHistoryWindow
-  readonly weight: number
-}
-
 /** Identity and estimated weight of an entry charged to the page budget. */
 export interface HistoryCacheAllocation {
   readonly address: SessionAddress
@@ -43,7 +34,7 @@ export interface HistoryCacheAllocation {
 interface CacheEntry {
   readonly address: SessionAddress
   readonly route: SessionHistoryRoute | undefined
-  readonly history: RetainedWindow | undefined
+  readonly history: RetainedWindow<DurableHistoryWindow> | undefined
   readonly positions: ReadonlyMap<string, { readonly value: string; readonly bytes: number }>
   readonly weight: number
 }
@@ -118,6 +109,7 @@ export class SessionHistoryCache {
   }
 
   /**
+   * Check whether the page retains the requested Session identity.
    * @param sessionId - Session whose presentation metadata may have changed.
    * @returns Whether the cache charges an entry to that Session.
    */
@@ -158,7 +150,7 @@ export class SessionHistoryCache {
         } else if (entry.weight > this.entryLimit) this.delete(key)
       }
     }
-    this.evictToFit(this.pageBudget, MAX_ENTRIES)
+    this.evictToFit(this.pageBudget, MAX_HISTORY_CACHE_ENTRIES)
     this.allocationChanged?.()
   }
 
@@ -226,7 +218,10 @@ export class SessionHistoryCache {
     this.routes.set(serverId, route)
   }
 
-  /** Temporarily withdraw one route's transport while preserving its verified history. */
+  /**
+   * Temporarily withdraw one route's transport while preserving its verified history.
+   * @param serverId Paired Host being suspended.
+   */
   suspendRoute(serverId: string): void {
     const route = this.routes.get(serverId)
     if (route?.available !== true) return
@@ -234,11 +229,16 @@ export class SessionHistoryCache {
     this.routeGrants.delete(serverId)
   }
 
-  /** Whether a verified remote route retains presentation while disconnected. */
+  /**
+   * Check whether a verified remote route retains presentation while disconnected.
+   * @param serverId Paired Host to inspect.
+   * @returns Whether the route is suspended with retained authorization.
+   */
   isRelaySuspended(serverId: string): boolean {
     return this.retainedRoutes.has(serverId) && this.routes.get(serverId)?.suspended === true
   }
 
+  /** Whether any relay can retain verified presentation through a disconnect. */
   get hasSuspendedRelay(): boolean {
     for (const serverId of this.retainedRoutes.keys()) if (this.isRelaySuspended(serverId)) return true
     return false
@@ -273,6 +273,13 @@ export class SessionHistoryCache {
     this.routes.delete(serverId)
     this.invalidateRoute(serverId)
   }
+
+  /**
+   * Read the latest transport route without creating a presentation grant.
+   * @param serverId Paired Host id.
+   * @returns Its latest announced transport route.
+   */
+  currentRoute(serverId: string): SessionHistoryRoute | undefined { return this.routes.get(serverId) }
 
   /**
    * Fence invalidations against the latest route announcement.
@@ -440,7 +447,7 @@ export class SessionHistoryCache {
     key: string,
     address: SessionAddress,
     grant: HistoryAuthorization,
-    history: RetainedWindow | undefined,
+    history: RetainedWindow<DurableHistoryWindow> | undefined,
     positions: CacheEntry['positions'],
   ): void {
     this.delete(key)
@@ -452,7 +459,7 @@ export class SessionHistoryCache {
     for (const position of positions.values()) weight += position.bytes
     if (weight > this.entryLimit) return
     // Reserve room before adding the entry so combined weight stays a safe integer.
-    this.evictToFit(this.pageBudget - weight, MAX_ENTRIES - 1)
+    this.evictToFit(this.pageBudget - weight, MAX_HISTORY_CACHE_ENTRIES - 1)
     this.entries.set(key, { address, route: grant.route, history, positions, weight })
     this.weight += weight
     if (source !== undefined) {
@@ -481,73 +488,4 @@ export class SessionHistoryCache {
 
 function sameOwner(current: HistoryAuthorization | undefined, next: HistoryAuthorization): boolean {
   return current?.ownerEpoch === next.ownerEpoch && current.supportsExpectedPromptTurn === next.supportsExpectedPromptTurn
-}
-
-function isBudgetMiB(value: number): boolean {
-  return Number.isSafeInteger(value) && value >= 1 && value <= MAX_HISTORY_CACHE_MIB
-}
-
-function cacheEntryOverhead(key: string): number {
-  return 2 * key.length + 160
-}
-
-function selectHistory(window: DurableHistoryWindow, budget: number, truncated: boolean): RetainedWindow | undefined {
-  const headerWeight = retainedWeightWithin(window.header, budget - WINDOW_OVERHEAD, 1)
-  if (headerWeight === undefined) return undefined
-  let weight = WINDOW_OVERHEAD + headerWeight
-  const { entries } = window
-  const firstAllowed = Math.max(0, entries.length - MAX_HISTORY_CACHE_RECORDS)
-  let start = entries.length
-  let firstRetained = entries.length
-  let suffixWeight = weight
-  for (let index = entries.length - 1; index >= firstAllowed; index -= 1) {
-    const entry = entries[index]
-    if (entry === undefined) break
-    const measured = retainedWeightWithin(entry, budget - weight - ARRAY_ELEMENT_OVERHEAD, 2)
-    if (measured === undefined) break
-    weight += ARRAY_ELEMENT_OVERHEAD + measured
-    firstRetained = index
-    if (index === 0 && !truncated) return { window, weight }
-    if (entry.event.type === 'turn/start') {
-      start = index
-      suffixWeight = weight
-    }
-  }
-  if (entries.length === 0 && !truncated) return { window, weight }
-  if (firstRetained === entries.length) return undefined
-  // Prefer a complete Turn. A long latest Turn can still provide a usable contiguous tail.
-  if (start === entries.length) {
-    return { window: { header: window.header, entries: entries.slice(firstRetained), hasMore: true }, weight }
-  }
-  return { window: { header: window.header, entries: entries.slice(start), hasMore: true }, weight: suffixWeight }
-}
-
-/** Estimate retained JS heap weight with an upper bound on traversal work. */
-function retainedWeightWithin(value: unknown, budget: number, initialDepth = 0): number | undefined {
-  const walk = (item: unknown, remaining: number, depth: number): number | undefined => {
-    if (remaining < 0 || depth > 256) return undefined
-    if (typeof item === 'string') {
-      const weight = 24 + 2 * item.length
-      return weight <= remaining ? weight : undefined
-    }
-    if (item === null || typeof item === 'boolean' || typeof item === 'number') return remaining >= 8 ? 8 : undefined
-    if (typeof item !== 'object') return undefined
-    const array = Array.isArray(item)
-    let weight = array ? 32 : 48
-    if (weight > remaining || (array && item.length * 8 > remaining - weight)) return undefined
-    for (const key in item) {
-      if (!Object.hasOwn(item, key)) continue
-      weight += array ? 8 : 32 + 2 * key.length
-      const child: unknown = Reflect.get(item, key)
-      if (child === undefined && !array) {
-        if (weight > remaining) return undefined
-        continue
-      }
-      const childWeight = walk(child, remaining - weight, depth + 1)
-      if (childWeight === undefined) return undefined
-      weight += childWeight
-    }
-    return weight
-  }
-  return walk(value, budget, initialDepth)
 }

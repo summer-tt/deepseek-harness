@@ -35,6 +35,7 @@ import { Notifier } from './notifier.ts'
 import { isRemoteFailure } from '@deepseek-ai/dsh-api-gateway/client'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
 import { sameHistoryValue } from './history-records.ts'
+import { desktopHistoryScope, desktopHistorySeed, type DesktopHistoryBinding, type DesktopHistoryClient } from './desktop-history.ts'
 import { MAX_HISTORY_CACHE_RECORDS, type DurableHistoryWindow, type HistoryAuthorization } from './history-cache.ts'
 import type { RemoteFailure, RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
 import type { SessionRemotes } from './remotes.ts'
@@ -101,6 +102,7 @@ export interface SessionOptions {
   projections?: ProjectionValueStore
   /** Capability scoped to the Manager's current authorization and this exact resident binding. */
   history?: {
+    readonly desktop?: DesktopHistoryClient
     authorization(address: SessionAddress): HistoryAuthorization | undefined
     presentation(address: SessionAddress): HistoryAuthorization | undefined
     read(address: SessionAddress, grant: HistoryAuthorization): DurableHistoryWindow | undefined
@@ -130,6 +132,8 @@ export class Session implements SessionFace {
   private historyEpoch = 0
   private historyGrant: HistoryAuthorization | undefined
   private historyConfirmed = false
+  private desktopHistoryBinding: DesktopHistoryBinding | undefined
+  private desktopJournalReplaced = false
   private openingAuthorization: HistoryAuthorization | undefined
   private suspendedOpening: PromiseWithResolvers<void> | undefined
   private historyFollowPaused: 'local' | 'relay' | 'continuous-relay' | undefined
@@ -747,6 +751,7 @@ export class Session implements SessionFace {
    * @returns when the Remote iterator has completed teardown.
    */
   async dispose(): Promise<void> {
+    this.releaseDesktopHistory(false)
     this.readingPositionFlushers.clear()
     this.finishSuspendedOpening()
     this.cancelHistoryFallback()
@@ -818,6 +823,38 @@ export class Session implements SessionFace {
       grant: this.historyGrant, truncated,
       window: { header: this.historyHeader, entries, hasMore: this.hasMore || truncated },
     }
+  }
+
+  /**
+   * Finish the main-process checkout for this Session.
+   * @param retain Whether the inactive pool may retain the latest confirmed durable suffix.
+   */
+  releaseDesktopHistory(retain: boolean): void {
+    const binding = this.desktopHistoryBinding
+    if (binding === undefined) return
+    this.desktopHistoryBinding = undefined
+    this.options.history?.desktop?.release(binding, retain ? this.releasedHistory()?.window : undefined, this.desktopJournalReplaced)
+    this.desktopJournalReplaced = false
+  }
+
+  private async checkoutDesktopHistory(generation: number): Promise<void> {
+    const history = this.options.history
+    if (history?.desktop === undefined || this.desktopHistoryBinding !== undefined) return
+    const desktop = history.desktop
+    const address = this.sessionAddress()
+    const live = history.authorization(address)
+    const grant = history.presentation(address)
+    if (live === undefined || grant === undefined) return
+    const result = await desktop.open(address, live)
+    if (result === undefined) return
+    const binding = { ticket: result.ticket, address, scope: desktopHistoryScope(live.route) }
+    if (generation !== this.openGeneration || history.authorization(address) !== live || history.presentation(address) !== grant) {
+      desktop.release(binding)
+      return
+    }
+    this.desktopHistoryBinding = binding
+    const seed = desktopHistorySeed(result)
+    if (seed !== undefined && this.historyAvailability === 'unavailable') this.installHistorySeed(seed, grant)
   }
 
   /**
@@ -936,6 +973,7 @@ export class Session implements SessionFace {
   }
 
   private discardHistory(): void {
+    this.releaseDesktopHistory(false)
     this.historyEpoch++
     this.openingAuthorization = undefined
     this.historyGrant = undefined
@@ -985,6 +1023,10 @@ export class Session implements SessionFace {
     this.openState = 'loading'
     this.openError = null
     this.notifier.markDirty()
+    if (this.options.history?.desktop !== undefined) {
+      await this.checkoutDesktopHistory(generation)
+      if (generation !== this.openGeneration) return
+    }
     const events = new SessionEventStream(this.remote, this.sessionAddress(), {
       history: () => {
         const authorization = this.options.history?.authorization(this.sessionAddress())
@@ -1066,6 +1108,7 @@ export class Session implements SessionFace {
       ? reconcileHistory(prior, this.historyHeader, entries, page.header)
       : { entries, continuity: 'shared', sharedPrefix: 0 }
     if (reconciled.continuity !== 'shared') {
+      if (reconciled.continuity === 'branched' && page.authorization !== undefined) this.desktopJournalReplaced = true
       if (this.options.history !== undefined) this.options.history.resetProjections()
       else this.projections.clear()
     }

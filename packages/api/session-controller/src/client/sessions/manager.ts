@@ -30,6 +30,8 @@ import type {} from '@deepseek-ai/dsh-session-title/client'
 import { Notifier } from './notifier.ts'
 import { ProjectionValueStore } from './projection-store.ts'
 import { Session } from './session.ts'
+import { DesktopHistoryClient, desktopHistoryScope } from './desktop-history.ts'
+import type { DesktopHistoryBridge, DesktopHistoryNotice } from '../../desktop-history-cache.ts'
 import { historyDependsOn, historyServer, SessionHistoryCache, type HistoryAuthorization } from './history-cache.ts'
 import type { SessionRemotes } from './remotes.ts'
 import type { SessionTarget } from '../contract/sessions.ts'
@@ -111,6 +113,7 @@ export interface SessionHistoryCacheUsage {
 export class SessionManager {
   private readonly sessions = new Map<SessionId, Session>()
   private readonly history: SessionHistoryCache
+  private readonly desktopHistory: DesktopHistoryClient | undefined
   private historyUsageSnapshot: SessionHistoryCacheUsage
   private readonly historyUsageNotifier = new Notifier(() => { this.historyUsageSnapshot = this.buildHistoryUsage() })
   /** Observable estimate of the currently authorized allocations. */
@@ -171,20 +174,29 @@ export class SessionManager {
    * @param remote - generated Remote namespaces used by catalog and history readers.
    * @param restartControl - synchronously abort the previous control generation before accepting new projection cuts.
    * @param historyAccess - current Remote follow permission for the Session resource.
+   * @param desktopHistory - Desktop main-process history bridge, when available.
+   * @param reconnectHistory - reopen the authenticated event carrier after an app-wide authority reset.
    */
   constructor(
     private readonly remote: SessionRemotes,
     private readonly restartControl?: () => void,
     historyAccess?: (sessionId: SessionId) => ObservableSnapshot<boolean>,
+    desktopHistory?: DesktopHistoryBridge,
+    private readonly reconnectHistory?: () => void,
   ) {
     this.history = new SessionHistoryCache(() => { this.historyUsageNotifier.markDirty() }, historyAccess)
+    this.desktopHistory = desktopHistory === undefined ? undefined : new DesktopHistoryClient(desktopHistory, historyAccess,
+      () => { this.historyUsageNotifier.markDirty() }, (notice) => { this.handleDesktopHistoryNotice(notice) })
     this.historyUsageSnapshot = this.buildHistoryUsage()
     this.listSnapshotCache = this.buildListSnapshot()
   }
 
   private buildHistoryUsage(): SessionHistoryCacheUsage {
     let usedBytes = 0
-    const entries = this.history.allocation().map((entry) => {
+    const allocations = this.desktopHistory?.entries.map(({ address, scope, estimatedBytes }) => ({
+      address, serverId: scope?.serverId, estimatedBytes,
+    })) ?? this.history.allocation()
+    const entries = allocations.map((entry) => {
       usedBytes += entry.estimatedBytes
       const { address } = entry
       const id = address.kind === 'session' ? address.sessionId : address.childSessionId
@@ -193,7 +205,7 @@ export class SessionManager {
       const childLabel = address.kind === 'subagent' ? projections?.values().subagent?.label : undefined
       return { ...entry, title: typeof title === 'string' && title !== '' ? title : childLabel }
     })
-    return { budgetBytes: this.history.budgetBytes, usedBytes, entries }
+    return { budgetBytes: this.desktopHistory?.budgetBytes ?? this.history.budgetBytes, usedBytes, entries }
   }
 
   /**
@@ -267,8 +279,10 @@ export class SessionManager {
     const session = this.sessions.get(sessionId)
     if (session !== expected) return Promise.resolve()
     session.flushReadingPositions()
-    const released = session.releasedHistory()
-    if (released !== undefined) this.history.retain(session.historyAddress(), released.grant, released.window, released.truncated)
+    if (this.desktopHistory === undefined) {
+      const released = session.releasedHistory()
+      if (released !== undefined) this.history.retain(session.historyAddress(), released.grant, released.window, released.truncated)
+    } else session.releaseDesktopHistory(true)
     this.sessions.delete(sessionId)
     this.addresses.delete(sessionId)
     this.pruneEngagement(sessionId, this.retainedIds(this.summaries))
@@ -281,6 +295,7 @@ export class SessionManager {
    */
   async dispose(): Promise<void> {
     this.disposed = true
+    this.desktopHistory?.dispose()
     clearTimeout(this.ownerNoticeTimer)
     this.history.invalidate(() => true)
     this.listMutations = null
@@ -370,6 +385,7 @@ export class SessionManager {
         authorization: candidate => this.history.authorization(candidate),
         presentation: candidate => this.history.presentation(candidate),
         read: (candidate, grant) => this.history.read(candidate, grant),
+        ...(this.desktopHistory === undefined ? {} : { desktop: this.desktopHistory }),
         readPosition: (candidate, key) => this.sessions.get(sessionId) === session
           ? this.history.readPosition(candidate, key) : undefined,
         writePosition: (candidate, key, value) => {
@@ -428,7 +444,10 @@ export class SessionManager {
           this.sessions.get(sessionId)?.handleBlank(false)
         }
         this.notifier.markDirty()
-        if (this.history.hasAllocationFor(sessionId)) this.historyUsageNotifier.markDirty()
+        if (this.history.hasAllocationFor(sessionId)
+          || this.desktopHistory?.entries.some(row => historyDependsOn(row.address, sessionId))) {
+          this.historyUsageNotifier.markDirty()
+        }
       })
       this.projectionStores.set(sessionId, store)
       this.projectionAddresses.set(sessionId, this.subagentAddress(sessionId))
@@ -841,6 +860,7 @@ export class SessionManager {
    * @param sessionId - removed Session identity.
    */
   handleSessionRemoved(sessionId: SessionId): void {
+    this.desktopHistory?.revoke(sessionId)
     const durableSubagent = this.subagentAddress(sessionId) !== undefined
       || this.summaries.some(summary => summary.sessionId === sessionId && summary.origin === 'subagent')
     this.recordMutation(durableSubagent
@@ -895,10 +915,12 @@ export class SessionManager {
 
   /**
    * Apply the page's estimated-weight limits to the inactive cache.
-   * @param budget - per-Session and page limits in MiB.
+   * @param budget - per-Session and total limits in MiB.
+   * @param revision - accepted Desktop Settings revision.
    */
-  setHistoryCacheBudget(budget: SessionHistoryCacheBudget): void {
-    this.history.setBudget(budget)
+  setHistoryCacheBudget(budget: SessionHistoryCacheBudget, revision?: number): void {
+    if (this.desktopHistory === undefined) this.history.setBudget(budget)
+    else if (revision !== undefined) this.desktopHistory.setBudget(budget, revision)
   }
 
   /**
@@ -922,6 +944,7 @@ export class SessionManager {
       this.ownerNoticeTimer = setTimeout(() => {
         if (this.generation !== generation || this.catalogBlocked) return
         this.pendingRelayRoutes.length = 0
+        this.desktopHistory?.clear()
         this.history.forgetPresentation()
         this.clearCatalog()
         for (const session of this.sessions.values()) session.resumeWithoutLocalAuthority()
@@ -941,6 +964,9 @@ export class SessionManager {
     const replaced = (): boolean => previous !== undefined && this.history.localPresentation !== previous
     this.updateHistoryAuthorization(() => {
       this.history.authorize(owner)
+      if (!this.history.awaitingOwner && this.history.localPresentation?.ownerEpoch === owner.ownerEpoch) {
+        this.desktopHistory?.authorize(owner.ownerEpoch)
+      }
       if (replaced()) {
         this.clearCatalog()
         this.revokeHistory(() => true, historyUnavailable(), false)
@@ -964,6 +990,11 @@ export class SessionManager {
       if (this.generation !== undefined) this.pendingRelayRoutes.push(route)
       return
     }
+    this.desktopHistory?.route(route)
+    if (route.revokedCacheEpoch !== undefined) {
+      if (this.desktopHistory !== undefined) this.revokeDesktopRoute(route.serverId, route.revokedCacheEpoch)
+      return
+    }
     if (!route.available && route.suspended !== true && route.continuityEpoch !== undefined && this.history.isCurrentRoute(route)) {
       this.revokeRelayRoute(route.serverId)
       return
@@ -977,6 +1008,8 @@ export class SessionManager {
    */
   handleHistoryInvalidation(invalidation: SessionHistoryInvalidation): void {
     if (!this.history.isCurrentRoute(invalidation)) return
+    const grant = this.history.authorization({ kind: 'session', sessionId: invalidation.sessionId })
+    this.desktopHistory?.revoke(invalidation.sessionId, grant?.route)
     this.recordMutation({ kind: 'remove', sessionId: invalidation.sessionId })
     this.revokeHistory(address => historyServer(address) === invalidation.serverId
       && historyDependsOn(address, invalidation.sessionId), historyUnavailable())
@@ -992,6 +1025,7 @@ export class SessionManager {
     clearTimeout(this.ownerNoticeTimer)
     this.pendingRelayRoutes.length = 0
     if (rejected) {
+      this.desktopHistory?.withdraw()
       this.history.end(generation, true)
       this.catalogBlocked = true
       this.clearCatalog()
@@ -1090,7 +1124,33 @@ export class SessionManager {
     if (!['remote-access/denied', 'session/not-found', 'subagent/not-found', 'subagent/unauthorized',
       'unshared', 'not-shared'].includes(code)) return
     const id = address.kind === 'session' ? address.sessionId : address.childSessionId
+    this.desktopHistory?.revoke(id, route)
     this.revokeHistory(candidate => historyDependsOn(candidate, id), error)
+  }
+
+  private revokeDesktopRoute(serverId: string, epoch: string): void {
+    const route = this.history.currentRoute(serverId)
+    if (route?.cacheEpoch === epoch) this.revokeRelayRoute(serverId)
+  }
+
+  private handleDesktopHistoryNotice(notice: Exclude<DesktopHistoryNotice, { type: 'usage' }>): void {
+    if (notice.type === 'reset') {
+      this.history.forgetPresentation()
+      this.revokeHistory(() => true, historyUnavailable(), false)
+      this.reconnectHistory?.()
+      return
+    }
+    if (notice.sessionId === undefined && notice.scope !== undefined) {
+      this.revokeDesktopRoute(notice.scope.serverId, notice.scope.cacheEpoch)
+      return
+    }
+    this.revokeHistory((address) => {
+      if (notice.sessionId !== undefined && !historyDependsOn(address, notice.sessionId)) return false
+      const server = historyServer(address)
+      if (server === undefined) return notice.scope === undefined
+      const scope = desktopHistoryScope(this.history.presentation(address)?.route)
+      return scope !== undefined && scope.serverId === notice.scope?.serverId && scope.cacheEpoch === notice.scope.cacheEpoch
+    }, historyUnavailable(), false)
   }
 
   private addressFor(id: SessionId): SessionAddress {

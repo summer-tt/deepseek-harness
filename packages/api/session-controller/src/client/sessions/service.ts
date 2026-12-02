@@ -23,6 +23,7 @@ import type { SessionListPhase, SessionSearchResultItem, SessionProjectionSnapsh
 import type { Session } from './session.ts'
 import type { SessionListEntry } from './lineage.ts'
 import type { SessionHistoryCacheBudget } from '../../history-cache-budget.ts'
+import type { DesktopHistoryBridge } from '../../desktop-history-cache.ts'
 
 /** Session list row projected from the host list RPC plus live stream increments. */
 export interface SessionSummary {
@@ -271,14 +272,18 @@ export class ClientSessions implements ISessions {
    * @param remote - generated Remote namespaces shared with every Session.
    * @param restartControl - stop the current projection-control generation before a journal reset.
    * @param historyAccess - current Remote follow permission for the Session resource.
+   * @param desktopHistory - Desktop main-process history bridge, when available.
+   * @param reconnectHistory - reopen the authenticated event carrier after an app-wide authority reset.
    */
   constructor(
     private readonly rootCtx: Context,
     remote: SessionRemotes,
     restartControl?: () => void,
     historyAccess?: (sessionId: SessionId) => ObservableSnapshot<boolean>,
+    desktopHistory?: DesktopHistoryBridge,
+    reconnectHistory?: () => void,
   ) {
-    this.manager = new SessionManager(remote, restartControl, historyAccess)
+    this.manager = new SessionManager(remote, restartControl, historyAccess, desktopHistory, reconnectHistory)
     this.list = createSnapshotStore<SessionListState>({
       ids: [], byId: {}, phase: 'pending', projectionsBySession: {},
     })
@@ -454,9 +459,10 @@ export class ClientSessions implements ISessions {
   /**
    * Apply the page's retention budget while this service is mounted.
    * @param budget - both estimated-weight limits in MiB.
+   * @param revision - accepted Desktop Settings revision.
    */
-  setHistoryCacheBudget(budget: SessionHistoryCacheBudget): void {
-    if (!this.closed) this.manager.setHistoryCacheBudget(budget)
+  setHistoryCacheBudget(budget: SessionHistoryCacheBudget, revision?: number): void {
+    if (!this.closed) this.manager.setHistoryCacheBudget(budget, revision)
   }
 
   /**

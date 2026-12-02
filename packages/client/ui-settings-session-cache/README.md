@@ -1,5 +1,5 @@
 ---
-description: "Set the browser session history cache limits per session and per page."
+description: "Set the per-session and total limits for the Web or Desktop session history cache."
 kind: "package-reference"
 ---
 
@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-Open **Session history cache** in **Plugins** to set how much history the browser keeps for inactive sessions. Local and remote sessions share the page total limit. Saving updates pages that are already open and can read the settings.
+Open **Session history cache** in **Plugins** to set how much history the app keeps for inactive sessions. On Web, local and remote sessions share the total limit of each browser page, and saving updates open pages that can read the settings. On Desktop, all windows in the same app and profile share one cache of confirmed session history.
 
 ## Table of Contents
 
@@ -25,9 +25,9 @@ Open **Session history cache** in **Plugins** to set how much history the browse
 <a id="use-this-package"></a>
 ## Use this package
 
-**Per-session limit (MiB)** caps one session’s cached history and reading positions. **Page total limit (MiB)** caps the combined cache on one browser page. Each field takes a positive whole number, and clearing it restores the deployment default after saving. If saving fails, the form keeps your edits for you to review.
+**Per-session limit (MiB)** limits one session’s share of the cache. On Web, **Page total limit (MiB)** caps retained history and reading positions combined on each page. On Desktop, the per-session limit and **Shared total limit (MiB)** both apply to the shared history cache, and each window keeps its own reading positions. Both fields take positive whole numbers. Clear a field and save to restore its deployment default. If saving fails, the form keeps your edits for you to review.
 
-**Current window cache usage** shows the estimated weight of retained history and reading positions, plus the remaining and total budget. The chart orders sessions by estimated weight and colors them by local or remote Host. Hover over, focus, or tap a segment to see the session name and its estimated weight. Use Tab or the arrow keys to reach small segments.
+On Web, **Current window cache usage** includes retained history and reading positions. On Desktop, **Shared cache usage** estimates the weight of shared history. Both show the remaining and total budget. The chart orders sessions by estimated weight and colors them by local or remote Host. Hover over, focus, or tap a segment to see the session name and its estimated weight. Use Tab or the arrow keys to reach small segments.
 
 -----
 
@@ -37,7 +37,7 @@ Open **Session history cache** in **Plugins** to set how much history the browse
 <details>
 <summary>Implementation internals</summary>
 
-The browser companion watches the shared `session-controller` settings and forwards a complete accepted budget to the page’s Session Controller. The Plugins slot owns the editor and its drafts. The editor requires access to read the settings, and its controls require access to mutate a writable document.
+The client plugin watches the shared `session-controller` settings and forwards a complete accepted budget to the Session Controller. Desktop includes the revision of the same accepted settings document so the shared cache can order budgets sent by different windows. The editor requires access to read the settings, and its controls require access to mutate a writable document.
 
 </details>
 
@@ -55,11 +55,11 @@ The browser companion watches the shared `session-controller` settings and forwa
 <a id="model-experience"></a>
 ## Model Experience
 
-None, as the package only sets limits on the browser’s inactive session history cache.
+None, as the package only sets client-side limits for the inactive session history cache.
 
 #### KV Cache effect
 
-None. The cache holds browser history and reading positions.
+None. The limits apply to the client’s history cache.
 
 ## Known Limitations and Deferred Work
 
