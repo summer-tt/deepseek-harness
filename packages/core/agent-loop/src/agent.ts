@@ -183,22 +183,18 @@ export class ReactLoopAgent implements Agent {
   }
 
   cancelQueueEdit(itemId: MessageId, editId: string): InboxQueueMutation {
-    return this.releaseQueueEdit(() => this.inbox.cancelQueueEdit(itemId, editId))
+    return this.inbox.cancelQueueEdit(itemId, editId)
   }
 
   commitQueueEdit(itemId: MessageId, editId: string, replacement: UserMessage): InboxQueueMutation {
-    return this.releaseQueueEdit(() => this.inbox.commitQueueEdit(itemId, editId, replacement))
+    const wakeAfterAbort = this.phase.kind !== 'idle' && this.phase.abort.signal.aborted
+    const result = this.inbox.commitQueueEdit(itemId, editId, replacement)
+    if (result.kind === 'applied') this.wakeDriver(wakeAfterAbort)
+    return result
   }
 
   restoreQueueEdit(itemId: MessageId, expectedRevision: number): InboxQueueMutation {
-    return this.releaseQueueEdit(() => this.inbox.restoreQueueEdit(itemId, expectedRevision))
-  }
-
-  private releaseQueueEdit(release: () => InboxQueueMutation): InboxQueueMutation {
-    const wakeAfterAbort = this.phase.kind !== 'idle' && this.phase.abort.signal.aborted
-    const result = release()
-    if (result.kind === 'applied') this.wakeDriver(wakeAfterAbort)
-    return result
+    return this.inbox.restoreQueueEdit(itemId, expectedRevision)
   }
 
   steer(input: UserMessage): void {

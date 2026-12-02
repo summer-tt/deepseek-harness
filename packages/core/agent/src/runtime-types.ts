@@ -312,7 +312,7 @@ declare module './types.ts' {
     followup(message: UserMessage): void
 
     /**
-     * Release a queued edit with its original content and wake the regular driver on a new cancellation.
+     * Restore the original queued prompt in place while preserving driver scheduling.
      * @param itemId - original queue identity.
      * @param editId - owner token.
      * @returns the outcome and queue revision. A replay leaves scheduling as it is.
@@ -329,7 +329,7 @@ declare module './types.ts' {
     commitQueueEdit?(itemId: MessageId, editId: string, replacement: UserMessage): InboxQueueMutation
 
     /**
-     * Release an abandoned hold with the original content and wake the regular driver.
+     * Restore the original queued prompt from an abandoned hold while preserving driver scheduling.
      * @param itemId - exact active queue identity.
      * @param expectedRevision - next-turn queue revision observed by the caller.
      * @returns the outcome and queue revision. A stale request leaves the current hold intact.

@@ -89,6 +89,49 @@ it('skips a held next-turn prompt, then wakes once when its edit commits', async
   expect(agent.session.snapshotEvents().filter(event => event.type === 'turn/start')).toHaveLength(2)
 })
 
+it.each(['cancel', 'restore'] as const)('%s restores an edited prompt without waking a stopped queue', async (settlement) => {
+  const { ctx, agent } = await harness()
+  const entered = Promise.withResolvers<undefined>()
+  const release = Promise.withResolvers<undefined>()
+  const stopHolding = ctx.on('agent/pre-step', async (_request, next) => {
+    entered.resolve(undefined)
+    await release.promise
+    return next()
+  })
+  const first = input('first')
+  const original = input('original')
+  const last = input('last')
+  try {
+    agent.followup(input('active'))
+    await entered.promise
+    for (const message of [first, original, last]) agent.followup(message)
+    expect(agent.inbox.beginQueueEdit?.(original.id, 'owner-token', agent.session.seq)).toMatchObject({ kind: 'applied' })
+    agent.cancel({ kind: 'user' }, { keepInbox: true })
+  } finally {
+    release.resolve(undefined)
+    stopHolding()
+  }
+  await agent.whenIdle()
+
+  const revision = agent.session.seq
+  const result = settlement === 'cancel'
+    ? agent.cancelQueueEdit?.(original.id, 'owner-token')
+    : agent.restoreQueueEdit?.(original.id, agent.inbox.queueRevision ?? -1)
+  expect(result).toMatchObject({ kind: 'applied' })
+  await agent.whenIdle()
+  expect(agent.status).toBe('idle')
+  expect(agent.inbox.queueEdit).toBeUndefined()
+  expect(agent.inbox.nextTurn).toEqual([first, original, last])
+  expect(agent.session.snapshotEvents().some(event => event.seq >= revision && event.type === 'turn/start')).toBe(false)
+
+  const wake = input('wake')
+  agent.followup(wake)
+  await agent.whenIdle()
+  const processed = agent.session.snapshotEvents().flatMap(event => event.seq >= revision && event.type === 'user/message'
+    ? [event.data.id] : [])
+  expect(processed).toEqual([first.id, original.id, last.id, wake.id])
+})
+
 it('cancellation still aborts the running request when queue clearing fails', async () => {
   const { ctx, agent } = await harness()
   const entered = Promise.withResolvers<AbortSignal>()

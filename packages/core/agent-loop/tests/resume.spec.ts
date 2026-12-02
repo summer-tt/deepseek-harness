@@ -763,7 +763,7 @@ describe('the session-persistence Agent Note: AgentLoop factory create/resume', 
     await handle.dispose()
     await ctx.fiber.dispose()
 
-    const restarted = await mountPersistentHarness(root, new MockAdapter([textResponse('ok')]))
+    const restarted = await mountPersistentHarness(root, new MockAdapter([textResponse('ok'), textResponse('wake')]))
     try {
       const reopened = await restarted.agents.resume({ resumeSessionId: sessionId, agentOptions: { provider: 'mock', model: 'mock' } })
       expect(reopened.agent.inbox.queueEditOutcome?.(prompt.id, 'durable-owner')).toBe('active')
@@ -775,6 +775,12 @@ describe('the session-persistence Agent Note: AgentLoop factory create/resume', 
         : subject.cancelQueueEdit?.(prompt.id, 'durable-owner')
       expect(settle(reopened.agent, settlement)).toMatchObject({ kind: 'applied' })
       await reopened.agent.whenIdle()
+      if (settlement === 'cancel') {
+        expect(reopened.agent.inbox.nextTurn).toEqual([prompt])
+        expect(reopened.agent.session.snapshotEvents().some(event => event.type === 'turn/start')).toBe(false)
+        reopened.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'wake' }], source: { kind: 'user' } }))
+        await reopened.agent.whenIdle()
+      }
       expect(reopened.agent.inbox.nextTurn).toEqual([])
       const expected = settlement === 'commit' ? revised : prompt
       expect(reopened.agent.session.snapshotEvents().find(event => event.type === 'user/message')?.data).toEqual(expected)
