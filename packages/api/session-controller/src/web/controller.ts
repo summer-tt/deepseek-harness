@@ -1,11 +1,10 @@
 /** Web opening aggregation over one observation and a shared transforming buffer. */
 
 import type { Context } from '@deepseek-ai/cordis'
-import { Buffer } from 'node:buffer'
-import { RemoteError, remoteErrorOf } from '@deepseek-ai/dsh-typert-protocol'
+import { RemoteError, remoteErrorOf, type PeerScope } from '@deepseek-ai/dsh-typert-protocol'
 import type { SessionObservation } from '@deepseek-ai/dsh-session-query'
 import type { HistoryController } from '../history/controller.ts'
-import { addressId, entryFor, rejectNotFound } from '../history.ts'
+import { addressId, entryFor, fitsHistoryJson, rejectNotFound } from '../history.ts'
 import { EventListener, ListenerBuffer } from '../history/listener.ts'
 import { history, projections, resolveHistoryRequest, validateObservationAddress } from '../history/controller.ts'
 import type { SessionEventsPage, SessionFollowFrame, SessionFollowRequest } from '../types.ts'
@@ -31,11 +30,13 @@ export class WebController {
    * Open a history snapshot and follow uncovered history and assistant notifications.
    * @param request - Session identity, page budget, assistant output and optional activation (default false).
    * @param signal - cancellation for opening and streaming.
+   * @param peer - transport-supplied caller identity.
    * @returns an opening snapshot followed by uncovered queued increments.
    */
-  async *follow(request: SessionFollowRequest, signal: AbortSignal): AsyncIterable<SessionFollowFrame> {
+  async *follow(request: SessionFollowRequest, signal: AbortSignal, peer?: PeerScope): AsyncIterable<SessionFollowFrame> {
     const sessionId = addressId(request.address)
     const spec = resolveHistoryRequest(request)
+    const desktop = this.historyController.localHistory(request, peer)
     const start = request.historyWindowStart
     if (start !== undefined && (!Number.isSafeInteger(start) || start < 0 || Object.is(start, -0))) {
       throw new RemoteError('gateway/bad-request', 'historyWindowStart must be a non-negative safe integer', {})
@@ -52,11 +53,12 @@ export class WebController {
         throw error
       })
     validateObservationAddress(request.address, observation)
+    const page = expandOpeningHistory(observation, history(observation, spec), start)
     let opening: SessionFollowFrame = {
       type: 'snapshot',
       header: { ...observation.header },
       projections: projections(observation),
-      ...expandOpeningHistory(observation, history(observation, spec), start),
+      ...(desktop?.(observation, page) ?? page),
     }
     listener.setCursor(opening.cursor)
     if (assistantListener !== undefined) {
@@ -99,42 +101,6 @@ function expandOpeningHistory(
   const older = observation.events.slice(start, first).map(entryFor)
   const records = [...older, ...page.records]
   // Include JSON array delimiters and separators. A rejected expansion keeps the complete default page.
-  let remaining = MAX_EXPANDED_JSON_BYTES - (count + 1)
-  for (const record of records) {
-    if (!fitsJsonLowerBound(record, remaining)) return page
-    remaining -= Buffer.byteLength(JSON.stringify(record))
-    if (remaining < 0) return page
-  }
+  if (!fitsHistoryJson(records, MAX_EXPANDED_JSON_BYTES - (count + 1))) return page
   return { ...page, records, hasMore: start > 0 }
-}
-
-/** Bound serialization work before allocating JSON for one committed record. */
-function fitsJsonLowerBound(value: unknown, remaining: number): boolean {
-  const ancestors: Iterator<unknown, void>[] = []
-  let current = value
-  for (;;) {
-    remaining -= typeof current === 'string' ? current.length + 2 : 1
-    if (remaining < 0) return false
-    if (typeof current === 'object' && current !== null) {
-      ancestors.push(jsonChildren(current))
-    }
-    for (;;) {
-      const children = ancestors.at(-1)
-      if (children === undefined) return true
-      const next = children.next()
-      if (!next.done) {
-        current = next.value
-        break
-      }
-      ancestors.pop()
-    }
-  }
-}
-
-function* jsonChildren(value: object): Generator<unknown, void> {
-  for (const key in value) {
-    if (!Object.hasOwn(value, key)) continue
-    if (!Array.isArray(value)) yield key
-    yield Reflect.get(value, key)
-  }
 }

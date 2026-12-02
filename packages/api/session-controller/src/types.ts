@@ -493,6 +493,8 @@ export interface SessionPageRequest {
   readonly throughSeq?: number
   readonly beforeSeq?: number
   readonly maxMessages?: number
+  /** Request a process-local history version after the private Desktop Host advertises support. */
+  readonly localHistoryVersion?: true
   /** Relay request for an authoritative Host read. Omit for the relay's ordinary pagination policy. */
   readonly verifiedHistoryWindow?: true
   /** Expected relay route epoch for a verified read. The relay checks and removes it before forwarding. */
@@ -508,7 +510,7 @@ export interface SessionPageRequest {
 
 /** One live event request for a durable Session address. */
 export interface SessionFollowRequest extends Pick<SessionPageRequest,
-  'maxMessages' | 'turnWindow' | 'verifiedHistoryWindow' | 'historyRouteEpoch'> {
+  'maxMessages' | 'turnWindow' | 'localHistoryVersion' | 'verifiedHistoryWindow' | 'historyRouteEpoch'> {
   readonly address: SessionAddress
   /** Extend the opening page to this non-negative safe integer seq if the whole expanded window fits. */
   readonly historyWindowStart?: number
@@ -584,6 +586,8 @@ export type SessionFollowFrame =
     readonly cursor: number
     readonly records: readonly SessionHistoryRecord[]
     readonly hasMore: boolean
+    /** Process-local Desktop history version for this exact cut, when available. */
+    readonly historyVersion?: string
     readonly projections: SessionProjectionBaseline
     readonly assistantStream?: SessionAssistantStreamBaseline
   }
@@ -675,6 +679,23 @@ export interface SessionWaitValue {
  */
 export interface SessionEventsPage extends SessionPage {
   readonly cursor: number
+  /** Process-local Desktop history version for this exact cut, when available. */
+  readonly historyVersion?: string
+}
+
+/** A bounded half-open event range requested by Desktop Main. */
+export interface DesktopHistoryVersionRange {
+  readonly startSeq: number
+  readonly endSeq: number
+}
+
+/** Private Desktop Host receipt for the current exact history generation. */
+export interface DesktopHistoryVersionReceipt {
+  readonly version: string
+  readonly cursor: number
+  /** Canonical header and records are returned together for a requested range. */
+  readonly header?: SessionWireHeader
+  readonly records?: readonly SessionHistoryRecord[]
 }
 
 /** Address for a passive event subscription. */

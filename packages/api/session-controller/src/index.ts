@@ -12,7 +12,7 @@ import { canOpenNativePath, nativeFileManager, nativeFileApplications, openNativ
 import { SessionSeq, type SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-session-projection-cache'
 import type { SessionObservation } from '@deepseek-ai/dsh-session-query'
-import { Remote, RemoteError, TypertRemoteService, principalOf, type TypertResourceResolveInput } from '@deepseek-ai/dsh-typert-protocol'
+import { Remote, RemoteError, TypertRemoteService, principalOf, type PeerScope, type TypertResourceResolveInput } from '@deepseek-ai/dsh-typert-protocol'
 import { canonicalClientTimeZone } from '@deepseek-ai/dsh-util-time'
 import { assertNever } from '@deepseek-ai/dsh-util-values'
 import type {} from '@deepseek-ai/dsh-api-remote-access'
@@ -33,6 +33,8 @@ import { SessionMediaReferences } from './media-references.ts'
 import { ArchivedSessionGate } from './archived-session-gate.ts'
 import { DEFAULT_HISTORY_CACHE_BUDGET, MAX_HISTORY_CACHE_MIB } from './history-cache-budget.ts'
 import type {
+  DesktopHistoryVersionRange,
+  DesktopHistoryVersionReceipt,
   ModelCatalog,
   SessionWorkspacePathApplication,
   SessionAddress,
@@ -169,6 +171,17 @@ export class SessionController extends TypertRemoteService {
 
   /** This Host enforces an exact-turn precondition for opted-in `session/prompt` steering. */
   readonly supportsExpectedPromptTurn: true = true
+
+  /**
+   * Enable process-local history receipts on the private Desktop Host.
+   * @param peer Authenticated browser peer of this Desktop Host.
+   * @param revoked Sends a Session revocation to Desktop Main.
+   * @returns The current receipt lookup for Desktop Main's private control channel.
+   */
+  registerDesktopHistory(peer: PeerScope, revoked: (id: SessionId) => void):
+  (id: SessionId, range?: DesktopHistoryVersionRange) => DesktopHistoryVersionReceipt | undefined {
+    return this.historyController.registerDesktopHistory(peer, revoked)
+  }
 
   private historyController!: HistoryController
   private stateController!: StateController
@@ -561,7 +574,7 @@ export class SessionController extends TypertRemoteService {
    */
   @Remote('page')
   page(request: SessionPageRequest, signal: AbortSignal): Promise<SessionEventsPage> {
-    return this.historyController.events(request, signal)
+    return this.historyController.events(request, signal, this.ctx.invocation?.peer)
   }
 
   /**
@@ -572,7 +585,7 @@ export class SessionController extends TypertRemoteService {
    */
   @Remote
   events(request: SessionPageRequest, signal: AbortSignal): Promise<SessionEventsPage> {
-    return this.historyController.events(request, signal)
+    return this.historyController.events(request, signal, this.ctx.invocation?.peer)
   }
 
   /**
@@ -639,7 +652,7 @@ export class SessionController extends TypertRemoteService {
    */
   @Remote({ mode: 'stream' })
   follow(request: SessionFollowRequest, signal: AbortSignal): AsyncIterable<SessionFollowFrame> {
-    return this.webController.follow(request, signal)
+    return this.webController.follow(request, signal, this.ctx.invocation?.peer)
   }
 
   /**

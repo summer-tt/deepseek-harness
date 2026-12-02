@@ -4,7 +4,8 @@ import type { Context } from '@deepseek-ai/cordis'
 import { SessionLogOffset, SessionSeq, isAppendSurfaceEvent } from '@deepseek-ai/dsh-session'
 import type { SessionId, SessionEvent } from '@deepseek-ai/dsh-session'
 import type { SessionObservation } from '@deepseek-ai/dsh-session-query'
-import { RemoteError, remoteErrorOf } from '@deepseek-ai/dsh-typert-protocol'
+import { RemoteError, remoteErrorOf, type PeerScope } from '@deepseek-ai/dsh-typert-protocol'
+import { DesktopHistoryVersions } from './version.ts'
 import {
   DEFAULT_MAX_MESSAGES, paginate, pageRecords, entryFor, addressId,
   validateHistoryWindow, validateAddress, rejectNotFound,
@@ -12,7 +13,7 @@ import {
 import { EventListener, ProjectionListener } from './listener.ts'
 import { SessionAssistantStreamsListener } from './assistant-stream.ts'
 import type {
-  SessionEventFrame, SessionEventsPage, SessionPageRequest,
+  DesktopHistoryVersionRange, DesktopHistoryVersionReceipt, SessionEventFrame, SessionEventsPage, SessionPageRequest,
   SessionObserveEventRequest, SessionProjectionsRequest, SessionProjectionFrame,
   SessionAddress, SessionProjectionBaseline, SessionProjectionValues, SessionProjectionsValue, SessionWaitOutput, SessionHistoryRecord,
 } from '../types.ts'
@@ -23,6 +24,31 @@ export class HistoryController {
 
   /** Reconnect state for this controller's assistant subscriptions. */
   readonly streamsListener: SessionAssistantStreamsListener
+  private desktopVersions: DesktopHistoryVersions | undefined
+
+  /**
+   * @param peer Authenticated browser peer of the local Desktop Host.
+   * @param revoked Private Desktop recipient of synchronous revocations.
+   * @returns The current-version lookup for the private Host control channel.
+   */
+  registerDesktopHistory(peer: PeerScope, revoked: (id: SessionId) => void):
+  (id: SessionId, range?: DesktopHistoryVersionRange) => DesktopHistoryVersionReceipt | undefined {
+    const versions = this.desktopVersions ??= new DesktopHistoryVersions(this.ctx, peer, revoked)
+    return (id, range) => versions.current(id, range)
+  }
+
+  /**
+   * @param request Exact history read request.
+   * @param peer Transport-supplied caller identity.
+   * @returns A callback to attach a receipt after acquiring a matching live observation.
+   */
+  localHistory(request: SessionPageRequest, peer: PeerScope | undefined):
+    ((observation: SessionObservation, page: SessionEventsPage) => SessionEventsPage) | undefined {
+    const versions = this.desktopVersions
+    if (versions === undefined || versions.peer !== peer) return undefined
+    const session = versions.candidate(request)
+    return session === undefined ? undefined : (observation, page) => versions.attest(session, observation, page)
+  }
 
   /** @param ctx - Host context carrying Session reads and projections. */
   constructor(private readonly ctx: Context) {
@@ -33,14 +59,17 @@ export class HistoryController {
    * Read a passive page of Session events at an exact cut.
    * @param request - Session identity and optional cut and page window.
    * @param signal - read cancellation.
+   * @param peer - transport-supplied caller identity.
    * @returns a page at the supplied cut, or the observed log end when omitted.
    */
-  async events(request: SessionPageRequest, signal: AbortSignal): Promise<SessionEventsPage> {
+  async events(request: SessionPageRequest, signal: AbortSignal, peer?: PeerScope): Promise<SessionEventsPage> {
     const spec = resolveHistoryRequest(request)
+    const desktop = this.localHistory(request, peer)
     try {
       return await this.usingObservation({ sessionId: addressId(request.address), projection: request.address.kind === 'subagent' }, signal, (observation) => {
         validateObservationAddress(request.address, observation)
-        return history(observation, spec)
+        const page = history(observation, spec)
+        return desktop?.(observation, page) ?? page
       })
     } catch (error: unknown) {
       if (remoteErrorOf(error)?.code === 'session/not-found') rejectNotFound(request.address)

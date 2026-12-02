@@ -1,5 +1,6 @@
 /** Shared Session history pagination, address validation and wire conversion. */
 
+import { Buffer } from 'node:buffer'
 import {
   isAppendSurfaceEvent,
   SessionLogOffset,
@@ -186,4 +187,50 @@ export function entryFor(event: SessionEvent): SessionEventEntry {
  */
 export function pageRecords(events: readonly SessionEvent[]): SessionHistoryRecord[] {
   return events.map(entryFor)
+}
+
+/**
+ * Check bounded serialization before writing a history response.
+ * @param values Complete values to serialize without their separators.
+ * @param remaining UTF-8 byte budget after separators and wrappers.
+ * @returns Whether every encoded value fits within the aggregate budget.
+ */
+export function fitsHistoryJson(values: readonly unknown[], remaining: number): boolean {
+  for (const value of values) {
+    if (!fitsJsonLowerBound(value, remaining)) return false
+    remaining -= Buffer.byteLength(JSON.stringify(value))
+    if (remaining < 0) return false
+  }
+  return true
+}
+
+/** Bound serialization work before allocating JSON for one committed record. */
+function fitsJsonLowerBound(value: unknown, remaining: number): boolean {
+  const ancestors: Iterator<unknown, void>[] = []
+  let current = value
+  for (;;) {
+    remaining -= typeof current === 'string' ? current.length + 2 : 1
+    if (remaining < 0) return false
+    if (typeof current === 'object' && current !== null) {
+      ancestors.push(jsonChildren(current))
+    }
+    for (;;) {
+      const children = ancestors.at(-1)
+      if (children === undefined) return true
+      const next = children.next()
+      if (!next.done) {
+        current = next.value
+        break
+      }
+      ancestors.pop()
+    }
+  }
+}
+
+function* jsonChildren(value: object): Generator<unknown, void> {
+  for (const key in value) {
+    if (!Object.hasOwn(value, key)) continue
+    if (!Array.isArray(value)) yield key
+    yield Reflect.get(value, key)
+  }
 }

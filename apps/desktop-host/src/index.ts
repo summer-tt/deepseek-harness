@@ -6,7 +6,9 @@ import type { PluginOperationRunId } from '@deepseek-ai/dsh-plugin-manager/diagn
 import { formatFatalDiagnostic } from './fatal-diagnostic.ts'
 import { loadLayeredEnv, loadProfileDirectory, reportSkippedBundles } from '@deepseek-ai/dsh-app-boot'
 import { runProfile } from '@deepseek-ai/dsh/profile-boot'
+import type { SessionController } from '@deepseek-ai/dsh-api-session-controller'
 import type {} from '@deepseek-ai/dsh-client-connection'
+import { SessionId } from '@deepseek-ai/dsh-session/types'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type {} from '@deepseek-ai/dsh-deepseek-account'
 import { localDragResource } from './file-drag.ts'
@@ -50,6 +52,7 @@ async function main(): Promise<void> {
   const control: {
     updateTasks?: ReturnType<typeof installDesktopUpdateTaskControl>
     quitInspection?: ReturnType<typeof installDesktopQuitInspection>
+    historyVersion?: ReturnType<SessionController['registerDesktopHistory']> | undefined
   } = {}
   const send = (message: object): Promise<void> => new Promise((resolve, reject) => {
     if (!process.connected || process.send === undefined) { resolve(); return }
@@ -95,6 +98,18 @@ async function main(): Promise<void> {
       void task.finally(() => { dragTasks.delete(task) })
       return
     }
+    if (message.type === 'history-version') {
+      if (!('requestId' in message) || typeof message.requestId !== 'number' || !Number.isSafeInteger(message.requestId)
+        || !('sessionId' in message) || typeof message.sessionId !== 'string' || message.sessionId.length === 0) return
+      const hasRange = 'startSeq' in message || 'endSeq' in message
+      const id = SessionId(message.sessionId)
+      const receipt = stopping !== undefined ? undefined : !hasRange ? control.historyVersion?.(id)
+        : 'startSeq' in message && typeof message.startSeq === 'number' && 'endSeq' in message && typeof message.endSeq === 'number'
+          ? control.historyVersion?.(id, { startSeq: message.startSeq, endSeq: message.endSeq }) : undefined
+      void send({ type: 'history-version', requestId: message.requestId, ...receipt ?? { version: null } })
+        .catch((error: unknown) => { console.error(error) })
+      return
+    }
     if (message.type === 'quit-inspection') {
       if (!('requestId' in message) || !Number.isSafeInteger(message.requestId)) return
       const requestId = message.requestId
@@ -132,9 +147,15 @@ async function main(): Promise<void> {
   installPlatformSessionPublisher(ctx, (session) => {
     if (process.connected) process.send?.({ type: 'platform-session', session })
   })
+  const peer = ctx.connection.browserPeer
+  const history = ctx.get('sessionController')
+  control.historyVersion = history?.registerDesktopHistory?.(peer, (sessionId) => {
+    void send({ type: 'history-version-revoked', sessionId }).catch((error: unknown) => { console.error(error) })
+  })
   const url = ctx.connection.authenticatedUrl(`${ctx.webServer.protocol}//127.0.0.1:${String(ctx.webServer.port)}`)
-  if (process.connected) process.send?.({ type: 'ready', url, historyOwner: ctx.connection.browserPeer.id,
-    injections: ctx.webServer.collectIndexInjections(ctx.connection.browserPeer) }, (error) => { if (error !== null) console.error(error) })
+  if (process.connected) process.send?.({ type: 'ready', url, historyOwner: peer.id,
+    ...(control.historyVersion === undefined ? {} : { supportsHistoryVersion: true }),
+    injections: ctx.webServer.collectIndexInjections(peer) }, (error) => { if (error !== null) console.error(error) })
 }
 
 if (import.meta.main) {

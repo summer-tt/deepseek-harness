@@ -1,10 +1,17 @@
 import { Context } from '@deepseek-ai/cordis'
-import { createMessage } from '@deepseek-ai/dsh-llm'
+import { Peer } from '@deepseek-ai/dsh-client-connection/src/peer.ts'
+import { createMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import SessionStore, { SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { HistoryController } from '../src/history/controller.ts'
 import { WebController } from '../src/web/controller.ts'
 import { installSessionReadTestServices } from './test-remote.ts'
+
+declare module '@deepseek-ai/dsh-llm' {
+  interface MessageSourceMap {
+    'dsh-rewind': { readonly kind: 'dsh-rewind' }
+  }
+}
 
 const roots: Context[] = []
 const aborters: AbortController[] = []
@@ -87,6 +94,53 @@ describe('HistoryController passive reads', () => {
     expect(interval.records.map(record => record.event.seq)).toEqual([second.seq])
     expect(observe).toHaveBeenCalledWith(f.session.id, { signal: f.abort.signal, projectionMode: 'none' })
     await expect(f.history.assistantOutput(f.session.id, -1, 9, 2, f.abort.signal)).rejects.toMatchObject({ code: 'gateway/internal' })
+  })
+
+  it('issues one version for exact Desktop reads and revokes it synchronously on a rewind marker', async () => {
+    const f = await fixture()
+    const peer = new Peer(f.ctx, { principal: { kind: 'owner' } })
+    const other = new Peer(f.ctx, { principal: { kind: 'owner' } })
+    let sampleDuringAppend: () => void = () => {}
+    f.ctx.on('session/event', () => { sampleDuringAppend() })
+    const revoked = vi.fn()
+    const current = f.history.registerDesktopHistory(peer, revoked)
+    const request = { address: f.address, localHistoryVersion: true, verifiedHistoryWindow: true } as const
+    const text = [{ type: 'text' as const, text: 'original' }]
+    const first = f.session.append('user/message', createUserMessage({ content: text, source: { kind: 'user' } }), { surfaceOp: 'append' })
+    expect(current(f.session.id)).toBeUndefined()
+    expect((await f.history.events(request, f.abort.signal, other)).historyVersion).toBeUndefined()
+    expect((await f.history.events({ ...request, historyRouteEpoch: 'relay' }, f.abort.signal, peer)).historyVersion).toBeUndefined()
+    expect((await f.history.events({ address: f.address }, f.abort.signal, peer)).historyVersion).toBeUndefined()
+
+    const stream = f.web.follow(request, f.abort.signal, peer)[Symbol.asyncIterator]()
+    const opening = await stream.next()
+    const version = opening.value?.type === 'snapshot' ? opening.value.historyVersion : undefined
+    expect(version).toEqual(expect.any(String))
+    expect(current(f.session.id)).toEqual({ version, cursor: first.seq })
+    expect(current(f.session.id, { startSeq: 0, endSeq: 1 })).toMatchObject({
+      version, cursor: first.seq, header: f.session.header, records: [{ type: 'event', event: first }],
+    })
+    expect(current(f.session.id, { startSeq: 0, endSeq: 2 })).toBeUndefined()
+    expect(current(f.session.id, { startSeq: 1, endSeq: 1 })).toBeUndefined()
+    const ordinary = f.session.append('turn/start', { turn: 1 })
+    expect(current(f.session.id)).toEqual({ version, cursor: first.seq })
+    expect(await f.history.events(request, f.abort.signal, peer)).toMatchObject({ historyVersion: version, cursor: ordinary.seq })
+    expect(revoked).not.toHaveBeenCalled()
+
+    let duringAppend: ReturnType<typeof current>
+    sampleDuringAppend = () => { duringAppend = current(f.session.id) }
+    const marker = f.session.append('user/message', createUserMessage({ content: text, source: { kind: 'dsh-rewind' } }), {
+      surfaceOp: { op: 'replace', startSeq: first.seq, endSeq: first.seq }, sourceEventSeqs: [first.seq],
+    })
+    expect(duringAppend).toBeUndefined()
+    expect(current(f.session.id)).toBeUndefined()
+    expect(revoked).toHaveBeenCalledExactlyOnceWith(f.session.id)
+    expect((await f.history.events({ ...request, throughSeq: ordinary.seq }, f.abort.signal, peer)).historyVersion).toBeUndefined()
+    const fresh = await f.history.events(request, f.abort.signal, peer)
+    expect(fresh.historyVersion).toEqual(expect.any(String))
+    expect(fresh.historyVersion).not.toBe(version)
+    expect(current(f.session.id)).toEqual({ version: fresh.historyVersion, cursor: marker.seq })
+    await stream.return?.()
   })
 
   it('reads at the observed log end when throughSeq is omitted', async () => {
