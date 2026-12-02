@@ -53,6 +53,7 @@ export class DeepSeekAdapter<C extends Connection = Connection> extends LlmAdapt
     signal.throwIfAborted()
     if (refs.length === 0) return
     const connection = this.dependencies.options()
+    this.dependencies.admit?.(connection, model)
     this.assertImageBatchModality(modelInfo(connection, provider, model).inputModalities)
     this.assertImageBatchLimit(refs.length, connection.maxImagesPerRequest, 'images', 'maxImagesPerRequest')
     const entry = connection.models.find(entry => entry.id === model)

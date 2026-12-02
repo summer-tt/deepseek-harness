@@ -10,6 +10,9 @@ import { resolveAdapterOptions } from '../src/config.ts'
 import type { Options as Config } from '../src/config.ts'
 import { DeepSeekAdapter } from '../src/adapter.ts'
 import { prepareImages } from '../src/images.ts'
+import { refuseListedModel, resolveListedCatalog } from '../src/listed-catalog.ts'
+import { parseModelListing } from '../src/listing.ts'
+import type { DeepSeekAdapterOptions } from '../src/types.ts'
 import { providerErrorDetail } from '../src/transport.ts'
 import { chunks, options, prepareExtensions, sse, textEvents, user, requestImageStore } from './helpers.ts'
 
@@ -27,7 +30,7 @@ function body(init: RequestInit | undefined): string {
   return init.body
 }
 const rejected = (message: string, status = 400) => new Response(JSON.stringify({ error: { type: 'invalid_request_error', message } }), { status })
-function harness(config: Config = {}) {
+function harness(config: Config = {}, admit?: DeepSeekAdapterOptions['admit']) {
   const ensureUploaded = vi.fn<DeepSeekFileStore['ensureUploaded']>(async image => ({
     record: { fileId: DeepSeekFileId(image.attachment.attachmentId === ref.attachmentId ? 'file-a' : 'file-b') }, uploaded: false,
   } as Awaited<ReturnType<DeepSeekFileStore['ensureUploaded']>>))
@@ -41,7 +44,8 @@ function harness(config: Config = {}) {
   const resolveAuth = vi.fn(async () => ({ headers: { 'x-api-key': 'test-key' } }))
   const adapter = new DeepSeekAdapter({
     options: () => resolveAdapterOptions({ baseURL: 'https://gateway.example/custom', ...config }),
-    connect, resolveAuth, resolveUserId: () => 'test-user' as AnonymousUserId, resolveAttachments: () => attachments,
+    connect, ...admit === undefined ? {} : { admit }, resolveAuth,
+    resolveUserId: () => 'test-user' as AnonymousUserId, resolveAttachments: () => attachments,
     resolveImageAccess: () => ({ readonlyPath: '/workspace/image.png' }), resolveFiles: () => files, prepareExtensions: prepare,
   })
   return { adapter, ensureUploaded, invalidate, readImageRequest, prepare, connect, resolveAuth }
@@ -49,6 +53,34 @@ function harness(config: Config = {}) {
 afterEach(() => { vi.unstubAllGlobals() })
 
 describe('Messages image batch preflight', () => {
+  it.each([
+    [{ client_requirements: { 'deepseek-harness': { min_version: '99.0.0' } } }, 'CLIENT_UPGRADE_REQUIRED'],
+    [{ client_requirements: { 'deepseek-harness': { min_version: 'unknown' } } }, 'MODEL_UNSUPPORTED'],
+  ])('honors a cached listing refusal before reading images or contacting the provider (%j)', async (fields, code) => {
+    const fetchImpl = vi.fn<typeof fetch>().mockRejectedValue(new Error('unexpected network request'))
+    vi.stubGlobal('fetch', fetchImpl)
+    const catalog = resolveListedCatalog({
+      listing: parseModelListing({ data: [{ id: model, api_capabilities: { anthropic_messages: {} }, ...fields }] }).entries,
+      supported: resolveAdapterOptions({}).models,
+      overrides: {},
+      routeMaxTokens: 1_000,
+      clientVersion: '0.2.2-rc.5',
+    })
+    // Resolution retains built-in model metadata even when the listing refuses the route.
+    expect(catalog.resolution.find(entry => entry.id === model)?.inputModalities).toContain('image')
+    const h = harness({ models: [...catalog.resolution] }, (_connection, target) => {
+      refuseListedModel(target, catalog.refusals.get(target))
+    })
+
+    await expect(h.adapter.assertImageBatch('deepseek-official', model, [ref], new AbortController().signal))
+      .rejects.toMatchObject({ code })
+    expect(h.readImageRequest).not.toHaveBeenCalled()
+    expect(h.connect).not.toHaveBeenCalled()
+    expect(h.resolveAuth).not.toHaveBeenCalled()
+    expect(h.ensureUploaded).not.toHaveBeenCalled()
+    expect(fetchImpl).not.toHaveBeenCalled()
+  })
+
   it('checks the declared model, count, and exact raw bytes without connecting or uploading', async () => {
     const h = harness({
       models: [{ id: model, inputModalities: ['text', 'image'], imagePixelBudget: 10_000, imageMaxBytes: 9 }],
