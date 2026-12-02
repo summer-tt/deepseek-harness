@@ -468,3 +468,58 @@ it('refuses a staged window at publication when its permission is already gone',
   expect(client.available(binding)).toBe(false)
   client.dispose()
 })
+
+it('stops after one fallback when the Host keeps claiming a withdrawn opening', async ({ mock, start }) => {
+  // The carrier is healthy but the Host answers the hint-free follow with another claim.
+  // Retrying cannot help, so the stream must stop instead of looping.
+  main(() => stagedOpening())
+  const requests: SessionFollowRequest[] = []
+  mock.remote.session.list.mockResolvedValue(ok({ items: [{
+    sessionId: ID, agentAvailable: true, blank: false, running: false, updatedAt: 1,
+  }] }))
+  mock.stream(FOLLOW, (args, stream) => {
+    const request = args[0] as SessionFollowRequest
+    requests.push(request)
+    // Both attempts carry an unusable claim: the first is malformed, the second is unsolicited.
+    const frame = followSnapshot(opening, request)
+    stream.push({ ...frame, historyVersion: VERSION, records: [], desktopHistoryOpening: null as never })
+  })
+  const { ctx } = await start()
+  await ctx.sessions.refresh()
+  await authorize(mock)
+  using reference = ctx.sessions.retain(ID, { source: 'gateway' })
+  // The opening never becomes usable, and no cached rows appear.
+  await vi.waitFor(() => { expect(reference.binding.session.getSnapshot().openState).toBe('error') })
+  expect(reference.binding.session.getSnapshot().historyAvailability).not.toBe('confirmed')
+  expect(reference.binding.eventSource.getSnapshot().entries).toEqual([])
+  expect(requests).toHaveLength(2)
+})
+
+it('accepts a genuine empty opening after one malformed acknowledgement', async ({ mock, start }) => {
+  // A hostile first answer is followed by a legitimate empty Session: that is a real
+  // opening, not a fault, so the fallback must succeed.
+  main(() => stagedOpening())
+  const requests: SessionFollowRequest[] = []
+  mock.remote.session.list.mockResolvedValue(ok({ items: [{
+    sessionId: ID, agentAvailable: true, blank: false, running: false, updatedAt: 1,
+  }] }))
+  const empty = historyValue([], false)
+  mock.stream(FOLLOW, (args, stream) => {
+    const request = args[0] as SessionFollowRequest
+    requests.push(request)
+    if (requests.length === 1) {
+      const frame = followSnapshot(opening, request)
+      stream.push({ ...frame, historyVersion: VERSION, records: [], desktopHistoryOpening: null as never })
+      return
+    }
+    stream.push({ ...followSnapshot(empty, request), historyVersion: VERSION })
+  })
+  const { ctx } = await start()
+  await ctx.sessions.refresh()
+  await authorize(mock)
+  using reference = ctx.sessions.retain(ID, { source: 'gateway' })
+  await vi.waitFor(() => { expect(reference.binding.session.getSnapshot().historyAvailability).toBe('confirmed') })
+  expect(reference.binding.eventSource.getSnapshot().entries).toEqual([])
+  expect(requests).toHaveLength(2)
+  expect(requests[1]?.desktopHistoryOpening).toBeUndefined()
+})

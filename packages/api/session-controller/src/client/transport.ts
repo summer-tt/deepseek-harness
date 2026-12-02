@@ -258,9 +258,14 @@ export class SessionEventStream extends RemoteJournalStream<
         const permitted = (): boolean => this.sessionOptions.desktopHistory?.available?.() !== false
         // An unsolicited claim names bytes nobody offered, so it cannot be honoured either way.
         const unsolicited = staged === undefined && frame.desktopHistoryOpening !== undefined
-        if (unsolicited || (staged !== undefined && !usableAcknowledgement(staged, frame, acknowledged, authorization))) {
+        // This stream already gave up its hint and re-followed without one. A second unusable
+        // answer proves the Host itself is faulty, so retrying again would loop forever.
+        const refused = this.warmOpeningRefused
+        const unusable = unsolicited
+          || (staged !== undefined && !usableAcknowledgement(staged, frame, acknowledged, authorization))
+        if (unusable) {
           this.warmOpeningRefused = true
-          throw new RemoteStreamCarrierError('session warm opening was not a usable acknowledgement')
+          throw refused ? warmProtocolFault() : new RemoteStreamCarrierError('session warm opening was not a usable acknowledgement')
         }
         if (acknowledged && !permitted()) {
           this.warmOpeningRefused = true
@@ -533,6 +538,16 @@ function assertRange(records: readonly SessionHistoryRecord[], hasMore: boolean,
 
 function invalidHistory(message: string): RemoteError<'gateway/internal'> {
   return new RemoteError('gateway/internal', `session history: ${message}`, {})
+}
+
+/**
+ * Terminal answer for a Host that keeps claiming an opening this stream already withdrew.
+ * It is deliberately not a RemoteStreamCarrierError, so the stream stops instead of
+ * re-following: the carrier is healthy; the Host's answers contradict themselves.
+ * @returns The protocol failure to surface.
+ */
+function warmProtocolFault(): RemoteError<'gateway/internal'> {
+  return invalidHistory('Host acknowledged a warm opening this stream had already withdrawn')
 }
 
 function isHistoryRewindMarker(event: SessionHistoryRecord['event']): boolean {
