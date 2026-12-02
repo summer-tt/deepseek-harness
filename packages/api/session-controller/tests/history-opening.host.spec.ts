@@ -216,20 +216,28 @@ describe('Desktop opening acknowledgement', () => {
     expect(wider).toEqual(ordinary)
   })
 
-  it('ignores a claim wider than any opening the Host can produce', async () => {
+  it('keeps an ordinary opening larger than the warm record budget', async () => {
     const f = await fixture()
     seed(f.session)
+    for (let seq = 5; seq < 513; seq++) append(f.session, 'fixture/tail', { seq })
     const base: Omit<SessionFollowRequest, 'address'> = { localHistoryVersion: true, verifiedHistoryWindow: true }
     const ordinary = await opening(f, base)
-    const version = ordinary.historyVersion as string
-    const wide = await opening(f, { ...base, desktopHistoryOpening: {
-      historyVersion: version, startSeq: 0, endSeq: 1_501,
-    } })
-    expect(wide).toEqual(ordinary)
-    const bounded = await opening(f, { ...base, desktopHistoryOpening: {
-      historyVersion: version, startSeq: 0, endSeq: 1_500,
-    } })
-    expect(bounded).toEqual(ordinary)
+    expect(ordinary.records).toHaveLength(513)
+    expect(await opening(f, { ...base, desktopHistoryOpening: {
+      historyVersion: ordinary.historyVersion as string, startSeq: 0, endSeq: 513,
+    } })).toEqual(ordinary)
+  })
+
+  it('keeps an ordinary opening larger than the warm application byte budget', async () => {
+    const f = await fixture()
+    seed(f.session)
+    append(f.session, 'fixture/large', { text: '界'.repeat(180_000) })
+    const base: Omit<SessionFollowRequest, 'address'> = { localHistoryVersion: true, verifiedHistoryWindow: true }
+    const ordinary = await opening(f, base)
+    expect(ordinary.records).toHaveLength(6)
+    expect(await opening(f, { ...base, desktopHistoryOpening: {
+      historyVersion: ordinary.historyVersion as string, startSeq: 0, endSeq: 6,
+    } })).toEqual(ordinary)
   })
 
   it('drops the acknowledgement once a rewind marker replaces the held generation', async () => {

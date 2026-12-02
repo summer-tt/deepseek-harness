@@ -5,7 +5,8 @@ import type { Context } from '@deepseek-ai/cordis'
 import { SessionLogOffset, type Session, type SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionObservation } from '@deepseek-ai/dsh-session-query'
 import type { PeerScope } from '@deepseek-ai/dsh-typert-protocol'
-import { MAX_OPENING_RECORDS, fitsHistoryJson, pageRecords } from '../history.ts'
+import { fitsHistoryJson, pageRecords } from '../history.ts'
+import { DESKTOP_WARM_OPENING_BYTES, DESKTOP_WARM_OPENING_RECORDS } from '../history-cache-budget.ts'
 import { isHistoryRewindMarker } from '../history-version-marker.ts'
 import type { DesktopHistoryOpening, DesktopHistoryVersionRange, DesktopHistoryVersionReceipt, SessionEventsPage, SessionHistoryRecord, SessionPageRequest } from '../types.ts'
 
@@ -29,7 +30,7 @@ export function claimedDesktopOpening(value: unknown): DesktopHistoryOpening | u
   if (typeof historyVersion !== 'string' || historyVersion.length === 0
     || historyVersion.length > MAX_VERSION_LENGTH) return undefined
   if (!bounded(startSeq) || !bounded(endSeq) || startSeq >= endSeq) return undefined
-  if (endSeq - startSeq > MAX_OPENING_RECORDS) return undefined
+  if (endSeq - startSeq > DESKTOP_WARM_OPENING_RECORDS) return undefined
   return { historyVersion, startSeq, endSeq }
 }
 
@@ -54,6 +55,7 @@ export function confirmedDesktopOpening(
   if (first === undefined || last === undefined || last !== page.cursor) return undefined
   if (!page.records.every((record, index) => record.event.seq === first + index)) return undefined
   if (claim.startSeq !== first || claim.endSeq !== last + 1) return undefined
+  if (!fitsHistoryJson([[], ...page.records], DESKTOP_WARM_OPENING_BYTES - (page.records.length - 1))) return undefined
   return { records: [], desktopHistoryOpening: { historyVersion: version, startSeq: first, endSeq: last + 1 } }
 }
 

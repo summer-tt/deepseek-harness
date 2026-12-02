@@ -11,6 +11,11 @@ export interface SessionHistoryCacheBudget {
 /** Byte multiplier for the public budget unit. */
 export const BYTES_PER_MIB = 1024 * 1024
 
+/** Maximum records in an acknowledged Desktop warm opening. */
+export const DESKTOP_WARM_OPENING_RECORDS = 512
+/** Maximum application payload bytes in a Desktop warm opening. */
+export const DESKTOP_WARM_OPENING_BYTES = 512 * 1024
+
 /** Largest whole MiB budget whose byte count is a safe integer. */
 export const MAX_HISTORY_CACHE_MIB = Math.floor(Number.MAX_SAFE_INTEGER / BYTES_PER_MIB)
 
