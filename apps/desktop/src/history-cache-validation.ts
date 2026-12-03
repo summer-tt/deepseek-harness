@@ -1,10 +1,10 @@
 /** Structured-clone history window validation shared by Desktop IPC handlers. */
 import { z } from 'zod'
 import {
-  DESKTOP_HISTORY_PAGE_SIZE, DESKTOP_HISTORY_PRIVATE_WINDOW_BYTES, MAX_HISTORY_CACHE_RECORDS,
+  DESKTOP_HISTORY_PAGE_SIZE, fitsPrivateSeekWindow, MAX_HISTORY_CACHE_RECORDS,
   retainedWeightWithin, type DesktopHistoryWindow,
 } from '@deepseek-ai/dsh-api-session-controller/desktop-history-cache'
-import type { SessionHistoryInvalidation } from '@deepseek-ai/dsh-api-session-controller/types'
+import type { SessionHistoryInvalidation, SessionHistoryRecord, SessionWireHeader } from '@deepseek-ai/dsh-api-session-controller/types'
 
 const epoch = z.string().min(1).max(256)
 const seq = z.number().int().min(0)
@@ -34,12 +34,17 @@ export function readWindow(input: unknown): DesktopHistoryWindow | undefined {
 
 /**
  * @param value Exact history range supplied by the private Host child.
+ * @param startSeq Inclusive first offset the caller requested.
  * @returns A bounded, structurally validated window, or a cache miss.
  */
-export function readPrivateHistoryWindow(value: unknown): DesktopHistoryWindow | undefined {
+export function readPrivateHistoryWindow(value: unknown, startSeq: number): DesktopHistoryWindow | undefined {
   if (typeof value !== 'object' || value === null || !('entries' in value) || !Array.isArray(value.entries)
-    || value.entries.length > DESKTOP_HISTORY_PAGE_SIZE
-    || retainedWeightWithin(value, DESKTOP_HISTORY_PRIVATE_WINDOW_BYTES) === undefined) return undefined
+    || value.entries.length > DESKTOP_HISTORY_PAGE_SIZE) return undefined
+  const { header, entries } = value as {
+    readonly header: SessionWireHeader
+    readonly entries: readonly SessionHistoryRecord[]
+  }
+  if (!fitsPrivateSeekWindow(header, entries, startSeq, retainedWeightWithin)) return undefined
   const result = window.safeParse(value)
   return result.success ? result.data as DesktopHistoryWindow : undefined
 }

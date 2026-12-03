@@ -350,7 +350,10 @@ export class DesktopHostProcess {
       if (response.type === 'history-version' && response.version !== null && response.cursor !== undefined) {
         if (range === undefined) return { version: response.version, cursor: response.cursor,
           ...(response.liveCursor === undefined ? {} : { liveCursor: response.liveCursor }) }
-        const window = readPrivateHistoryWindow({ header: response.header, entries: response.records, hasMore: range.startSeq > 0 })
+        const window = readPrivateHistoryWindow(
+          { header: response.header, entries: response.records, hasMore: range.startSeq > 0 },
+          range.startSeq,
+        )
         // The range reply carries the same receipt as a no-range one, so it forwards both
         // cuts too: a cached answer is priced with the cursors the Host reported beside it,
         // never with a value derived from the requested range.

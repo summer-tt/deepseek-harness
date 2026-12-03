@@ -76,7 +76,7 @@ export function readSeekEntries(
   // cache holds the very same shape, so it must refuse it too. Records may each have been
   // admitted under the wider checkout budget; combined, they can exceed this bound even
   // though their encoded bytes are far below the wire ceiling.
-  if (!fitsPrivateSeekWindow(journal.header, entries, retainedWeightWithin)) return undefined
+  if (!fitsPrivateSeekWindow(journal.header, entries, request.startSeq, retainedWeightWithin)) return undefined
   for (const page of touched) store.touch(page)
   return { journal, entries, measured }
 }

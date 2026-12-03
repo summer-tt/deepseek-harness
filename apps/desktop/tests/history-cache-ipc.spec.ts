@@ -911,15 +911,14 @@ it('measures both paths over one canonical shape, so a trailing flag cannot flip
   const f = setup()
   const { history } = await f.openProduct(false, OWNER)
   const target = address('seek-shape-parity')
-  // Chosen so the measured window lands in the gap between the two shapes: a bare
-  // {header, entries} is just inside the allocation defence, while the same entries
-  // carrying hasMore - which the cold answer has and the cache does not - is just past it.
-  // Measuring each side's own shape would therefore split the verdict at exactly here.
+  // Sized to sit just inside the declared window shape, which now includes `hasMore` on
+  // both sides. The point of the case is that the two paths answer identically: a path
+  // that measured a different shape for the same entries would split the verdict here.
   const dense = (seq: number): DesktopHistoryWindow['entries'][number] => ({
     type: 'event',
     event: {
       type: 'user/message', seq, time: seq + 1, surfaceOp: 'append',
-      data: { id: seq === 1 ? `message-${String(seq)}${'z'.repeat(530)}` : `message-${String(seq)}`,
+      data: { id: seq === 1 ? `message-${String(seq)}${'z'.repeat(508)}` : `message-${String(seq)}`,
         role: 'user', source: { kind: 'user' },
         content: [{ type: 'text', text: Array.from({ length: 5_330 }, (_, i) => ({ i })) }] },
     },
@@ -946,6 +945,8 @@ it('measures both paths over one canonical shape, so a trailing flag cannot flip
   // `hasMore`, which alone weighs enough to cross the limit for these fixtures.
   expect(cold?.entries.map(entry => entry.event.seq)).toEqual([0, 1])
   expect(warm?.entries.map(entry => entry.event.seq)).toEqual([0, 1])
+  // The declared shape must stay inside the defence for this fixture, otherwise the case
+  // would pass for the wrong reason.
   expect(retainedWeightWithin({ header: canonical.header, entries: canonical.entries, hasMore: true },
-    Number.MAX_SAFE_INTEGER)).toBeGreaterThan(1024 * 1024)
+    Number.MAX_SAFE_INTEGER)).toBeLessThanOrEqual(1024 * 1024)
 })

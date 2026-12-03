@@ -552,7 +552,7 @@ function seekWindowOf(
   // different quantity and a different defence: many small objects cost far more heap than
   // their JSON suggests, and the cache holds the identical shape. Applying the same
   // allocation defence on both sides is what keeps their verdicts equal.
-  if (!fitsPrivateSeekWindow(window.header, entries, retainedWeightWithin)) return undefined
+  if (!fitsPrivateSeekWindow(window.header, entries, startSeq, retainedWeightWithin)) return undefined
   return { header: window.header, entries, startSeq, endSeq, historyVersion: version }
 }
 

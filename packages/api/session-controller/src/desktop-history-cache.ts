@@ -30,36 +30,40 @@ export const DESKTOP_HISTORY_PRIVATE_WINDOW_BYTES = 1024 * 1024
 /**
  * The exact shape every seek window is measured as.
  *
- * A range answer also carries `hasMore`, while a cached window does not, and that field
- * alone weighs enough to flip a decision next to the limit. Measuring one canonical shape
- * on both sides removes the difference instead of approximating it: two windows holding
- * the same entries are accepted or refused identically, whatever each side has beside them.
+ * The private range reply also carries `hasMore`; a cached window does not. Measuring one
+ * declared shape on both sides removes that difference instead of approximating it, so two
+ * windows holding the same entries are accepted or refused identically. `hasMore` stays in
+ * the shape because the cold decoder always supplies it, and a caller that measured without
+ * it would diverge in the other direction.
  * @param header Session header the entries belong to.
  * @param entries Entries the window holds.
+ * @param startSeq Inclusive first offset of the window.
  * @returns The payload both paths measure.
  */
 export function seekWindowShape(
-  header: SessionWireHeader, entries: readonly SessionHistoryRecord[],
-): { readonly header: SessionWireHeader; readonly entries: readonly SessionHistoryRecord[] } {
-  return { header, entries }
+  header: SessionWireHeader, entries: readonly SessionHistoryRecord[], startSeq: number,
+): { readonly header: SessionWireHeader; readonly entries: readonly SessionHistoryRecord[]; readonly hasMore: boolean } {
+  return { header, entries, hasMore: startSeq > 0 }
 }
 
 /**
  * Decide whether one window is within the private allocation defence.
  *
- * Both the private Host answer and the cached exact seek call this with the same
- * canonical shape, so neither can admit a window the other refuses.
+ * Both the private range decoder and the cached exact seek call this with the same declared
+ * shape, so neither can admit a window the other refuses.
  * @param header Session header the entries belong to.
  * @param entries Entries the window holds.
+ * @param startSeq Inclusive first offset of the window.
  * @param measure Estimated-heap measurement for one value.
  * @returns Whether the window may be accepted.
  */
 export function fitsPrivateSeekWindow(
   header: SessionWireHeader,
   entries: readonly SessionHistoryRecord[],
+  startSeq: number,
   measure: (value: unknown, budget: number) => number | undefined,
 ): boolean {
-  return measure(seekWindowShape(header, entries), DESKTOP_HISTORY_PRIVATE_WINDOW_BYTES) !== undefined
+  return measure(seekWindowShape(header, entries, startSeq), DESKTOP_HISTORY_PRIVATE_WINDOW_BYTES) !== undefined
 }
 export {
   DESKTOP_HISTORY_SEEK_RECORDS, DESKTOP_HISTORY_SEEK_BYTES,
