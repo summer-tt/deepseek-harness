@@ -21,12 +21,13 @@
     - button "Edit queued message" [disabled]
     - button "Remove queued message"
     - button "Steer queued message"
-- region "Editing queued message":
+- status:
   - text: Editing queued message
   - button "Discard edited draft"
-  - textbox "Queued message text": Edited queue item
-  - button "Add images"
-  - combobox "Delivery mode":
-    - option "Follow up" [selected]
-    - option "Steer"
-  - button "Follow up"
+- textbox "Message or run a task, / commands, @ files or sessions":
+  - paragraph: Edited queue item
+- button "Add files or run commands"
+- 'button "Access mode, current: Workspace Write"': Workspace Write
+- button "Select model, current DeepSeek-V4-Flash": DeepSeek-V4-Flash
+- button "Send as steer instead"
+- button "Follow up"
