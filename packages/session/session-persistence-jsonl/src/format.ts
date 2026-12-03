@@ -8,6 +8,7 @@
  * @module dsh-session-persistence-jsonl/format
  */
 
+import { createHash } from 'node:crypto'
 import { isAbsolute, join } from 'node:path'
 import {
   SESSION_FORMAT_VERSION,
@@ -304,6 +305,25 @@ export function logPath(
   return generationLogPath(root, cwd, id, SESSION_FORMAT_VERSION, compression)
 }
 
+/** One event's physical record text paired with its content digest. */
+export interface EncodedEventRecord {
+  /** The event's log seq, the position this record occupies. */
+  readonly seq: SessionEvent['seq']
+  /** SHA-256 of the record line: the exact bytes the writer persists for this event. */
+  readonly digest: string
+}
+
+/** One encoded batch: the joined text persisted for it, and its requested records. */
+export interface EncodedEventBatch {
+  /** The batch's JSONL text, still without the writer's trailing newline. */
+  readonly text: string
+  /**
+   * One record per event in `digestSeqs`, in batch order. Empty unless the
+   * caller asked for digests, so an ordinary write hashes nothing.
+   */
+  readonly records: readonly EncodedEventRecord[]
+}
+
 /**
  * Serialize a current event batch as JSONL lines (no trailing newline). Compact
  * Assistant streams are nested event data; every event occupies one row.
@@ -311,7 +331,52 @@ export function logPath(
  * @returns the batch's JSONL text; the writer adds the final newline.
  */
 export function eventLines(events: readonly SessionEvent[]): string {
-  return events.map(eventLine).join('\n')
+  return encodeEventBatch(events).text
+}
+
+/**
+ * Serialize one batch, digesting only the events whose seqs the caller asked
+ * for, in the same traversal that produces the persisted text. Both physical
+ * encodings share this boundary — Zstandard compression runs afterwards — so a
+ * compressed and an uncompressed write of the same events digest identically.
+ *
+ * Requesting a subset keeps the cost proportional to the receipts an operator
+ * asked for instead of every persisted event; the text is unaffected either way.
+ * @param events - the batch to serialize, in log order.
+ * @param digestSeqs - seqs to digest; no other event is hashed.
+ * @returns the batch text and the records for those seqs that the batch carries.
+ */
+export function encodeEventBatch(
+  events: readonly SessionEvent[],
+  digestSeqs: ReadonlySet<number> = new Set(),
+): EncodedEventBatch {
+  const lines: string[] = []
+  const records: EncodedEventRecord[] = []
+  for (const event of events) {
+    const line = eventLine(event)
+    lines.push(line)
+    if (digestSeqs.has(event.seq)) {
+      records.push(Object.freeze({
+        seq: event.seq,
+        digest: createHash('sha256').update(line, 'utf8').digest('hex'),
+      }))
+    }
+  }
+  return { text: lines.join('\n'), records: Object.freeze(records) }
+}
+
+/**
+ * Digest one event's physical record without writing it, so a caller can bind
+ * a receipt request to the event it is about to append.
+ * @param event - the event the caller will append.
+ * @returns the seq and the digest {@link encodeEventBatch} derives for it.
+ */
+export function encodeEventRecord(event: SessionEvent): EncodedEventRecord {
+  const line = eventLine(event)
+  return Object.freeze({
+    seq: event.seq,
+    digest: createHash('sha256').update(line, 'utf8').digest('hex'),
+  })
 }
 
 /**

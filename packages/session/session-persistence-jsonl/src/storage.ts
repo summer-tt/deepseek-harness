@@ -31,19 +31,32 @@ import type {
   SessionHandleReadResult,
 } from '@deepseek-ai/dsh-session-persistence'
 import type { SessionWriteLease } from './lease.ts'
+import { WriterReceiptBook, type WriterReceiptBinding } from './writer-receipt.ts'
+import type { EncodedEventRecord } from './format.ts'
 
+/** Records a completed storage write proves for the seqs its caller asked about. */
+export type PersistedEventRecords = readonly EncodedEventRecord[]
 /** Maximum intentional wait before a routed live session batch starts writing. */
 export const LIVE_WRITE_BATCH_MAX_DELAY_MS = 200
 
 /** The file-storage primitives the handle drives on its owning service. */
 export interface JsonlHandleStorage {
-  /** Append encoded lines; `isMaterialized` selects create-vs-extend publication. */
+  /**
+   * Append encoded lines; `isMaterialized` selects create-vs-extend publication.
+   * @param header - the session's stored header.
+   * @param events - the validated contiguous batch, in seq order.
+   * @param isMaterialized - whether the session already has a durable artifact.
+   * @param inheritedEventCount - the exact fork-inherited prefix length written into a materializing header line.
+   * @param digestSeqs - seqs to digest; every other event is persisted without one.
+   * @returns records whose digests cover the bytes this write persisted, for `digestSeqs` only.
+   */
   persistBatch(
     header: SessionHeader,
     events: readonly SessionEvent[],
     isMaterialized: boolean,
     inheritedEventCount: SessionLogOffset,
-  ): Promise<void>
+    digestSeqs: ReadonlySet<number>,
+  ): Promise<PersistedEventRecords>
   /** Materialize the header-only artifact for an explicitly flushed empty session. */
   persistHeader(header: SessionHeader, inheritedEventCount: SessionLogOffset): Promise<void>
   /** Truncate a torn physical tail before the first new append lands. */
@@ -92,6 +105,8 @@ export class JsonlSessionHandle implements SessionHandle {
   /** Set when a drain failed; the automatic timer stays quiet until the next drain. */
   private drainPaused = false
   private draining: Promise<void> | undefined
+  /** This writer's append receipts; sealed on close so no late write publishes one. */
+  private readonly receipts = new WriterReceiptBook()
 
   constructor(
     private readonly storage: JsonlHandleStorage,
@@ -196,6 +211,42 @@ export class JsonlSessionHandle implements SessionHandle {
   }
 
   /**
+   * Bind one event's intended position and content to this writer before its
+   * write starts. Only a later successful write of that exact event in this
+   * writer's lifetime publishes the corresponding receipt.
+   * @param binding - the intended seq and the digest {@link encodeEventRecord}
+   *   derived for the event the caller is about to append.
+   * @returns a token for {@link revokeWriterReceipt}; `undefined` when this
+   *   writer is closed or read-only and can never publish a receipt.
+   */
+  expectWriterReceipt(binding: WriterReceiptBinding): symbol | undefined {
+    if (this.access !== 'write') return undefined
+    // The book refuses too once close sealed it, so a writer past its close
+    // start admits nothing even while its last write is still in flight.
+    return this.receipts.expect(Object.freeze({ seq: binding.seq, digest: binding.digest }))
+  }
+
+  /**
+   * Drop one outstanding receipt binding, so its write publishes nothing.
+   * @param token - the token {@link expectWriterReceipt} returned.
+   */
+  revokeWriterReceipt(token: symbol): void {
+    this.receipts.revoke(token)
+  }
+
+  /**
+   * Whether this writer published a receipt for exactly this event and still
+   * retains it. A miss is permanent for that write: the answer is read from
+   * retained receipts only, never derived from a cursor, live history, or a
+   * flush result.
+   * @param binding - the seq and digest to test.
+   * @returns true while the proven receipt is retained by this writer.
+   */
+  hasWriterReceipt(binding: WriterReceiptBinding): boolean {
+    return this.receipts.has(binding)
+  }
+
+  /**
    * Durability barrier; materializes the artifact when nothing has been
    * appended yet, so an explicitly flushed empty session survives this process.
    * @param options - optional cancellation observed before the barrier starts.
@@ -222,6 +273,9 @@ export class JsonlSessionHandle implements SessionHandle {
    */
   close(): Promise<void> {
     return this.closing ??= (async () => {
+      // Seal first: a write still in flight during close must not publish a
+      // receipt for a writer that no longer exists when its caller looks.
+      this.receipts.seal()
       let drainFailure: unknown
       // Producers on other fibers may still publish while close waits for
       // in-flight mutations (root disposal is concurrent), so drain again
@@ -331,11 +385,24 @@ export class JsonlSessionHandle implements SessionHandle {
     }
     if (this.state.recoveredTail !== undefined) {
       if (this.state.recoveredTail.length > 0) {
-        await this.storage.persistBatch(this.header, this.state.recoveredTail, this.state.materialized, this.state.inheritedEventCount)
+        // Recovered bytes carry no receipt: they were written by an earlier,
+        // possibly different writer, so this write cannot vouch for them.
+        await this.storage.persistBatch(
+          this.header, this.state.recoveredTail, this.state.materialized, this.state.inheritedEventCount, new Set(),
+        )
       }
       this.state.recoveredTail = undefined
     }
-    await this.storage.persistBatch(this.header, batch, this.state.materialized, this.state.inheritedEventCount)
+    // Snapshot the bindings before this write encodes anything, so only
+    // registrations that predate the write can be proven by it.
+    const receipts = this.receipts.beginWrite()
+    const records = await this.storage.persistBatch(
+      this.header, batch, this.state.materialized, this.state.inheritedEventCount, receipts.seqs,
+    )
+    // Publish only after the storage write resolved: the digests cover the
+    // exact text that write persisted, so a failed, rolled-back, or superseded
+    // write never produces a receipt.
+    this.receipts.settle(records, receipts)
     this.state.materialized = true
     this.state.cursor += batch.length
     this.state.primed = undefined
