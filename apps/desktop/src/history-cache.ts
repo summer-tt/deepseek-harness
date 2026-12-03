@@ -6,7 +6,8 @@ import {
   type DesktopHistoryAllocation,
   type DesktopHistoryCheckout, type DesktopHistoryNotice, type DesktopHistoryOpening,
   type DesktopHistoryPageRequest, type DesktopHistoryRetentionRequest,
-  type DesktopHistoryScope, type DesktopHistoryStagedOpening, type DesktopHistoryUsage, type DesktopHistoryWindow,
+  type DesktopHistoryScope, type DesktopHistorySeekRequest, type DesktopHistorySeekWindow,
+  type DesktopHistoryStagedOpening, type DesktopHistoryUsage, type DesktopHistoryWindow,
 } from '@deepseek-ai/dsh-api-session-controller/desktop-history-cache'
 import { DesktopHistoryPages } from './history-cache-pages.ts'
 import type { SessionAddress, SessionHistoryInvalidation, SessionHistoryRoute } from '@deepseek-ai/dsh-api-session-controller/types'
@@ -362,6 +363,32 @@ export class DesktopHistoryPool {
     return this.checked(client, ticket, request.historyVersion, request.throughSeq, id => this.pages.read(id, request))
   }
 
+  /**
+   * Read one exact target window by its own offsets.
+   *
+   * This is deliberately not `page`: a seek answer is never prepended to a
+   * contiguous window, so it may start anywhere in the journal. Retained offsets
+   * answer locally; a cold window is read from the private Host as exactly this
+   * half-open range, which never touches the offsets between the target and the
+   * tail. Both paths re-check the ticket, the admission, the generation and the
+   * attested cut, so a rewind or a lost grant is a miss rather than old bytes.
+   * @param client Authorized document.
+   * @param ticket Live local checkout.
+   * @param request Exact half-open target window and its authorizing generation.
+   * @returns The requested entries and their exact range, or a miss.
+   */
+  async seek(client: object, ticket: number, request: DesktopHistorySeekRequest): Promise<DesktopHistorySeekWindow | undefined> {
+    // A retained target costs one version probe and no record bytes: the probe confirms the
+    // ticket, the admission, the generation and the attested cut before any local answer.
+    const retained = await this.checked(client, ticket, request.historyVersion, request.endSeq - 1,
+      id => this.pages.readSeek(id, request))
+    if (retained !== undefined) return retained
+    // Only a miss asks the private Host, and it asks for exactly this half-open range.
+    return await this.checked(client, ticket, request.historyVersion, request.endSeq - 1,
+      (_id, current) => seekWindowOf(current.window, request, current.version),
+      { startSeq: request.startSeq, endSeq: request.endSeq })
+  }
+
   private async checked<Result>(client: object, ticket: number, version: string, cursor: number, use: (id: SessionHistoryInvalidation['sessionId'], proof: DesktopHistoryVersion) => Result, range?: HistoryRange): Promise<Result | undefined> {
     const active = this.tickets.get(ticket)
     const readVersion = this.readVersion
@@ -485,6 +512,28 @@ function matchesAddress(address: SessionAddress, window: DesktopHistoryWindow): 
   const { header } = window
   return address.kind === 'session' ? header.id === address.sessionId && header.origin !== 'subagent'
     : header.id === address.childSessionId && header.origin === 'subagent' && header.parentSession === address.parentSessionId
+}
+
+/**
+ * Read the requested window out of a private Host answer the Host's own range read produced.
+ * The Host returns one window whose entries it read at exactly `[startSeq, endSeq)`; anything
+ * that does not line up with the request is a miss, never a shorter stand-in.
+ * @param window Window the private Host returned for this exact range.
+ * @param request Requested half-open range.
+ * @returns The seek answer, or undefined when the returned bytes are not the requested ones.
+ */
+function seekWindowOf(
+  window: DesktopHistoryWindow | undefined, request: DesktopHistorySeekRequest, version: string,
+): DesktopHistorySeekWindow | undefined {
+  // `version` is the generation the private Host just confirmed, not a field carried by the
+  // window: the private range answer sets none, so comparing the window's own field would
+  // reject every cold seek.
+  if (window === undefined) return undefined
+  const { entries } = window
+  const { startSeq, endSeq } = request
+  if (entries.length !== endSeq - startSeq) return undefined
+  if (entries.some(({ event }, index) => event.seq !== startSeq + index || event.type === 'assistant/live-chunk')) return undefined
+  return { header: window.header, entries, startSeq, endSeq, historyVersion: version }
 }
 
 function cutOf(window: DesktopHistoryWindow, ticket: number): Cut {

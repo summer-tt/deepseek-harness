@@ -1,9 +1,10 @@
 /** Byte-weighted Desktop logical pages for one version-checked local Host. */
 import { isDeepStrictEqual } from 'node:util'
 import {
-  DESKTOP_HISTORY_IPC_BYTES, DESKTOP_HISTORY_IPC_RECORDS, DESKTOP_HISTORY_PAGE_SIZE,
+  DESKTOP_HISTORY_IPC_BYTES, DESKTOP_HISTORY_IPC_RECORDS, DESKTOP_HISTORY_PAGE_SIZE, DESKTOP_HISTORY_SEEK_RECORDS,
   cacheEntryOverhead, retainedWeightWithin, type DesktopHistoryAllocation,
-  type DesktopHistoryOpening, type DesktopHistoryPageRequest, type DesktopHistoryWindow,
+  type DesktopHistoryOpening, type DesktopHistoryPageRequest, type DesktopHistorySeekRequest,
+  type DesktopHistorySeekWindow, type DesktopHistoryWindow,
 } from '@deepseek-ai/dsh-api-session-controller/desktop-history-cache'
 import type { SessionHistoryInvalidation } from '@deepseek-ai/dsh-api-session-controller/types'
 
@@ -22,6 +23,39 @@ type Page = {
   readonly index: number
   readonly entries: Map<number, { readonly entry: Entry; readonly bytes: number }>
   bytes: number
+}
+
+/**
+ * Read one exact half-open window out of a journal whose generation already matches.
+ * @param this - Pages store that owns the LRU order and the journals.
+ * @param journal Journal already verified against the requested generation.
+ * @param request Exact half-open target window.
+ * @returns Every requested entry in order, or a miss.
+ */
+function readSeekWindow(
+  store: DesktopHistoryPages, journal: Journal, request: DesktopHistorySeekRequest,
+): DesktopHistorySeekWindow | undefined {
+  const { historyVersion, startSeq, endSeq } = request
+  if (journal.version !== historyVersion || startSeq >= endSeq) return undefined
+  if (endSeq - startSeq > DESKTOP_HISTORY_SEEK_RECORDS) return undefined
+  const overhead = retainedWeightWithin(journal.header, DESKTOP_HISTORY_IPC_BYTES)
+  if (overhead === undefined) return undefined
+  let bytes = 1024 + overhead
+  const entries: Entry[] = []
+  const touched = new Set<Page>()
+  for (let seq = startSeq; seq < endSeq; seq++) {
+    const page = journal.pages.get(Math.floor(seq / DESKTOP_HISTORY_PAGE_SIZE))
+    const stored = page?.entries.get(seq)
+    if (page === undefined || stored === undefined) return undefined
+    if ((bytes += stored.bytes) > DESKTOP_HISTORY_IPC_BYTES) return undefined
+    touched.add(page)
+    entries.push(stored.entry)
+  }
+  // The answer must cover exactly the window that was named: a caller that asked for
+  // `[start, end)` cannot use a prefix, and claiming one would describe a shorter run.
+  if (entries.length !== endSeq - startSeq) return undefined
+  for (const page of touched) store.touch(page)
+  return { header: journal.header, entries, startSeq, endSeq, historyVersion }
 }
 
 /** A single page LRU shared by all approved local Sessions. */
@@ -242,6 +276,22 @@ export class DesktopHistoryPages {
   }
 
   /**
+   * Read the exact offsets one seek named, without describing a contiguous window.
+   *
+   * Every requested offset must already be retained under this generation; a
+   * single missing offset is a complete miss rather than a shorter answer,
+   * because a caller that asked for `[start, end)` cannot use a prefix of it.
+   * @param id Authorized local Session.
+   * @param request Exact half-open target window and verified journal generation.
+   * @returns Every requested entry in order, or a miss.
+   */
+  readSeek(id: SessionId, request: DesktopHistorySeekRequest): DesktopHistorySeekWindow | undefined {
+    const journal = this.journals.get(id)
+    if (journal === undefined) return undefined
+    return readSeekWindow(this, journal, request)
+  }
+
+  /**
    * @param sessionLimit Current per-Session byte budget.
    * @param totalLimit Remaining app-wide byte budget.
    */
@@ -265,7 +315,10 @@ export class DesktopHistoryPages {
     }
   }
 
-  private touch(page: Page): void {
+  /**
+   * @param page Page whose LRU recency and per-journal order move to the front.
+   */
+  touch(page: Page): void {
     this.lru.delete(page)
     this.lru.add(page)
     const { journal, index } = page

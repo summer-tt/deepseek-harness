@@ -2,7 +2,7 @@
 import { ipcMain, type IpcMainInvokeEvent, type WebContents } from 'electron'
 import { z } from 'zod'
 import {
-  DESKTOP_HISTORY_PAGE_SIZE, DESKTOP_WARM_OPENING_RECORDS, type DesktopHistoryScope,
+  DESKTOP_HISTORY_PAGE_SIZE, DESKTOP_HISTORY_SEEK_RECORDS, DESKTOP_WARM_OPENING_RECORDS, type DesktopHistoryScope,
 } from '@deepseek-ai/dsh-api-session-controller/desktop-history-cache'
 import type { SessionAddress, SessionHistoryInvalidation } from '@deepseek-ai/dsh-api-session-controller/types'
 import { DesktopHistoryPool } from './history-cache.ts'
@@ -26,6 +26,12 @@ const page = z.object({ historyVersion: epoch, beforeSeq: seq.min(1), throughSeq
   .refine(value => value.minMessages <= value.maxMessages && value.beforeSeq - 1 <= value.throughSeq)
 const range = z.object({ historyVersion: epoch, startSeq: seq, endSeq: seq.min(1) }).refine(({ startSeq, endSeq }) =>
   endSeq > startSeq && Math.floor(startSeq / DESKTOP_HISTORY_PAGE_SIZE) === Math.floor((endSeq - 1) / DESKTOP_HISTORY_PAGE_SIZE))
+/**
+ * One exact target window. It is accepted anywhere in the journal and at most one
+ * logical page wide, because a seek never continues the window before it.
+ */
+const seek = z.object({ historyVersion: epoch, startSeq: seq, endSeq: seq.min(1) })
+  .refine(({ startSeq, endSeq }) => endSeq > startSeq && endSeq - startSeq <= DESKTOP_HISTORY_SEEK_RECORDS)
 const opening = z.object({ historyVersion: epoch, startSeq: seq, endSeq: seq.min(1) })
   .refine(({ startSeq, endSeq }) => endSeq > startSeq && endSeq - startSeq <= DESKTOP_WARM_OPENING_RECORDS)
 const budget = z.object({ historyCacheSessionMiB: seq, historyCachePageMiB: seq })
@@ -89,6 +95,7 @@ export function installDesktopHistoryCache(windows: DesktopProductWindows, avail
       case 'candidate': return pool.candidate(client, seq.parse(a))
       case 'verify': return pool.verify(client, seq.parse(a), opening.parse(b))
       case 'page': return pool.page(client, seq.parse(a), page.parse(b))
+      case 'seek': return pool.seek(client, seq.parse(a), seek.parse(b))
       case 'revoke':
         pool.revoke(client, id.parse(a), scope.optional().parse(b))
         return

@@ -23,7 +23,7 @@ import type {
   SessionProjectionBaseline,
   SessionWireHeader,
 } from '../types.ts'
-import type { DesktopHistoryStagedOpening } from '../desktop-history-cache.ts'
+import type { DesktopHistorySeekWindow, DesktopHistoryStagedOpening } from '../desktop-history-cache.ts'
 import {
   historyEntries,
   historyRecordFirstSeq,
@@ -136,6 +136,14 @@ export interface SessionEventStreamOptions {
      * @returns Whether Main still authorizes publishing that body.
      */
     readonly revalidate?: (opening: DesktopHistoryOpening) => Promise<boolean>
+    /**
+     * Read one exact target window that is never prepended as an older page.
+     * @param startSeq Inclusive first wanted offset.
+     * @param endSeq Exclusive last wanted offset.
+     * @param version Generation from the accepted opening.
+     * @returns The exact requested entries, or a miss the caller must resolve itself.
+     */
+    readonly seek?: (startSeq: number, endSeq: number, version: string) => Promise<DesktopHistorySeekWindow | undefined>
   }
   /** Apply one complete event-window change. */
   readonly publish: (change: SessionJournalChange) => void

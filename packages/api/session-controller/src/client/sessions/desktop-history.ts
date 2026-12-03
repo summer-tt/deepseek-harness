@@ -5,7 +5,8 @@ import {
   BYTES_PER_MIB, DEFAULT_HISTORY_CACHE_BUDGET, DESKTOP_HISTORY_PAGE_SIZE,
   cacheEntryOverhead, desktopHistoryKey, selectHistory,
   type DesktopHistoryBridge, type DesktopHistoryCheckout, type DesktopHistoryNotice,
-  type DesktopHistoryOpening, type DesktopHistoryScope, type DesktopHistoryStagedOpening,
+  type DesktopHistoryOpening, type DesktopHistoryScope, type DesktopHistorySeekRequest,
+  type DesktopHistorySeekWindow, type DesktopHistoryStagedOpening,
   type DesktopHistoryUsage, type DesktopHistoryWindow,
 } from '../../desktop-history-cache.ts'
 import type { SessionHistoryCacheBudget } from '../../history-cache-budget.ts'
@@ -269,6 +270,30 @@ export class DesktopHistoryClient {
       const page = await this.bridge.request('page', checkout.ticket, { historyVersion: version, beforeSeq, throughSeq, maxMessages, ...turnWindow })
       if (revision === this.authorizationRevision && this.allowed(checkout.address) && page?.historyVersion === version) return page
       return undefined
+    } catch (_error) { return undefined /* An unavailable cache falls back to the Host. */ }
+  }
+
+  /**
+   * Read one exact target window, which is never prepended as an older page.
+   *
+   * The caller names the offsets it wants, so this answers a deep anchor without
+   * reading the journal between the target and the tail. Permission, ticket and
+   * generation are re-checked after the asynchronous read, and any refusal is a
+   * miss the caller must resolve through its ordinary history path.
+   * @param checkout Current paged binding.
+   * @param request Exact half-open target window and the generation that authorized it.
+   * @returns The requested entries and their exact range, or a cache miss.
+   */
+  async seek(
+    checkout: DesktopHistoryBinding, request: DesktopHistorySeekRequest,
+  ): Promise<DesktopHistorySeekWindow | undefined> {
+    if (checkout.paged !== true || !this.active || !this.allowed(checkout.address)) return undefined
+    const { historyVersion } = request
+    const revision = this.authorizationRevision
+    try {
+      const window = await this.bridge.request('seek', checkout.ticket, request)
+      if (revision !== this.authorizationRevision || !this.allowed(checkout.address)) return undefined
+      return window?.historyVersion === historyVersion ? window : undefined
     } catch (_error) { return undefined /* An unavailable cache falls back to the Host. */ }
   }
 

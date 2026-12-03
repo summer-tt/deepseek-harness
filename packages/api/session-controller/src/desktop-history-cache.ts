@@ -1,7 +1,7 @@
 /** The Desktop main process retains inactive history for one authenticated Host. */
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type {
-  DesktopHistoryOpening, SessionAddress, SessionHistoryRecord, SessionHistoryRoute,
+  DesktopHistoryOpening, SessionAddress, SessionHistoryRecord, SessionHistoryRoute, SessionWireHeader,
 } from './types.ts'
 import type { SessionHistoryCacheBudget } from './history-cache-budget.ts'
 import type { RetainableHistoryWindow } from './history-cache-retention.ts'
@@ -16,6 +16,14 @@ export const DESKTOP_HISTORY_PAGE_SIZE = 256
 export const DESKTOP_HISTORY_IPC_BYTES = 2 * 1024 * 1024
 /** Maximum sequence offsets returned by one validated older-page checkout. */
 export const DESKTOP_HISTORY_IPC_RECORDS = 4 * DESKTOP_HISTORY_PAGE_SIZE
+/**
+ * Maximum sequence offsets one exact seek may name.
+ *
+ * One logical page is the widest window a deep anchor needs within a single
+ * step, and holding the seek to the same size as an aligned page keeps every
+ * answer inside what one aligned retention request already covers.
+ */
+export const DESKTOP_HISTORY_SEEK_RECORDS = DESKTOP_HISTORY_PAGE_SIZE
 export type { RetainedWindow } from './history-cache-retention.ts'
 
 /** The structured-cloneable history suffix crossing the Desktop IPC. */
@@ -38,6 +46,40 @@ export interface DesktopHistoryRetentionRequest {
  */
 export interface DesktopHistoryStagedOpening extends DesktopHistoryOpening {
   readonly entries: readonly SessionHistoryRecord[]
+}
+
+/**
+ * One exact half-open target window, independent of the contiguous prepend page.
+ *
+ * A seek names the offsets it wants instead of the offset to stop before, so a
+ * reader can land anywhere in the journal without having read everything from
+ * the tail down. That is a different question from {@link DesktopHistoryPageRequest},
+ * and its answer must never be prepended into a contiguous window.
+ */
+export interface DesktopHistorySeekRequest {
+  readonly historyVersion: string
+  /** Inclusive first offset of the requested window. */
+  readonly startSeq: number
+  /** Exclusive last offset of the requested window; at most one logical page wide. */
+  readonly endSeq: number
+}
+
+/**
+ * Answer to one {@link DesktopHistorySeekRequest}.
+ *
+ * It deliberately carries no `hasMore`: a seek result describes only the offsets
+ * that were asked for, so nothing here can describe a contiguous window that
+ * starts where the previous one ended.
+ */
+export interface DesktopHistorySeekWindow {
+  readonly header: SessionWireHeader
+  readonly entries: readonly SessionHistoryRecord[]
+  /** Inclusive first offset actually returned. */
+  readonly startSeq: number
+  /** Exclusive last offset actually returned. */
+  readonly endSeq: number
+  /** Generation that authorized these offsets. */
+  readonly historyVersion: string
 }
 
 /** An authorized older window ending immediately before the specified offset. */
@@ -104,6 +146,7 @@ export interface DesktopHistoryCommands {
   candidate: { args: [ticket: number]; result: DesktopHistoryStagedOpening | undefined }
   verify: { args: [ticket: number, opening: DesktopHistoryOpening]; result: boolean }
   page: { args: [ticket: number, request: DesktopHistoryPageRequest]; result: DesktopHistoryWindow | undefined }
+  seek: { args: [ticket: number, request: DesktopHistorySeekRequest]; result: DesktopHistorySeekWindow | undefined }
   revoke: { args: [id: SessionId, scope: DesktopHistoryScope | undefined]; result: void }
   budget: { args: [budget: SessionHistoryCacheBudget, revision: number]; result: void }
   usage: { args: []; result: DesktopHistoryUsage }

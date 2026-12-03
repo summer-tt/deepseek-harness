@@ -651,3 +651,110 @@ it('evicts the least-recently used logical page across Sessions and bypasses ove
   expect(await read(tc!.ticket)).toBeDefined()
   expect((await history.request('usage')).usedBytes).toBeLessThanOrEqual(BYTES_PER_MIB)
 })
+
+it('answers one exact target window without reading the journal between the target and the tail', async () => {
+  const f = setup()
+  const first = await f.openProduct(false, OWNER)
+  const second = await f.openProduct(true, OWNER)
+  const target = address('seek-target')
+  const canonical = historyFor(target, 'canonical', 1800)
+  const calls: Array<{ startSeq: number; endSeq: number } | undefined> = []
+  f.pool.setHistoryVersionReader(async (_id, range) => {
+    calls.push(range)
+    return {
+      version: 'v1', cursor: 1799,
+      ...(range === undefined ? {} : { window: {
+        ...canonical, entries: canonical.entries.slice(range.startSeq, range.endSeq), hasMore: range.startSeq > 0,
+      } }),
+    }
+  })
+  const a = await checkout(first.history, target)
+  const b = await checkout(second.history, target)
+  expect(a.paged).toBe(true)
+  // Retain only the deep target page: everything between it and the tail stays absent.
+  await first.history.request('retain', a.ticket, { historyVersion: 'v1', startSeq: 1536, endSeq: 1792 })
+  // Retention itself spends one private witness; the seek below must add none.
+  calls.length = 0
+  const window = await second.history.request('seek', b.ticket, { historyVersion: 'v1', startSeq: 1600, endSeq: 1602 })
+  expect(window?.entries.map(entry => entry.event.seq)).toEqual([1600, 1601])
+  expect(window).toMatchObject({ startSeq: 1600, endSeq: 1602, historyVersion: 'v1' })
+  // Retained offsets answer from one version probe: no record body crosses the private channel.
+  expect(calls).toEqual([undefined])
+  // A seek answer never claims a contiguous continuation.
+  expect(window).not.toHaveProperty('hasMore')
+})
+
+it('reads an unretained target window as exactly that range from the private Host', async () => {
+  const f = setup()
+  const { history } = await f.openProduct(false, OWNER)
+  const target = address('seek-cold')
+  const canonical = historyFor(target, 'canonical', 1800)
+  const calls: Array<{ startSeq: number; endSeq: number } | undefined> = []
+  f.pool.setHistoryVersionReader(async (_id, range) => {
+    calls.push(range)
+    return {
+      version: 'v1', cursor: 1799,
+      ...(range === undefined ? {} : { window: {
+        ...canonical, entries: canonical.entries.slice(range.startSeq, range.endSeq), hasMore: range.startSeq > 0,
+      } }),
+    }
+  })
+  const opened = await checkout(history, target)
+  calls.length = 0
+  const window = await history.request('seek', opened.ticket, { historyVersion: 'v1', startSeq: 700, endSeq: 702 })
+  expect(window?.entries.map(entry => entry.event.seq)).toEqual([700, 701])
+  // The miss probes the version, then names the target range itself: nothing between it and
+  // the tail is ever requested, and no call asks for a range reaching the tail.
+  expect(calls).toEqual([undefined, { startSeq: 700, endSeq: 702 }])
+  // The cold answer carries no continuation flag either: it describes only the offsets asked for.
+  expect(window).not.toHaveProperty('hasMore')
+})
+
+it('refuses a seek whose window is only partly retained instead of returning a prefix', async () => {
+  const f = setup()
+  const { history } = await f.openProduct(false, OWNER)
+  const target = address('seek-partial')
+  const canonical = historyFor(target, 'canonical', 1800)
+  f.pool.setHistoryVersionReader(async (_id, range) => ({
+    version: 'v1', cursor: 1799,
+    ...(range === undefined ? {} : { window: {
+      ...canonical, entries: canonical.entries.slice(range.startSeq, range.endSeq), hasMore: range.startSeq > 0,
+    } }),
+  }))
+  const opened = await checkout(history, target)
+  await history.request('retain', opened.ticket, { historyVersion: 'v1', startSeq: 1536, endSeq: 1540 })
+  // [1538, 1544) straddles the retained block: the retained part must not be returned as the
+  // window, so the answer is the complete span from the private Host, never a shorter run.
+  const window = await history.request('seek', opened.ticket, { historyVersion: 'v1', startSeq: 1538, endSeq: 1544 })
+  expect(window?.entries.map(entry => entry.event.seq)).toEqual([1538, 1539, 1540, 1541, 1542, 1543])
+  expect(window).toMatchObject({ startSeq: 1538, endSeq: 1544 })
+  // A window fully inside the retained block answers without asking for its bytes.
+  expect((await history.request('seek', opened.ticket, { historyVersion: 'v1', startSeq: 1536, endSeq: 1540 }))
+    ?.entries.map(entry => entry.event.seq)).toEqual([1536, 1537, 1538, 1539])
+})
+
+it('refuses a seek that leaves its generation, its range, or its bounds', async () => {
+  const f = setup()
+  const { history } = await f.openProduct(false, OWNER)
+  const target = address('seek-refusals')
+  const canonical = historyFor(target, 'canonical', 1800)
+  f.pool.setHistoryVersionReader(async (_id, range) => ({
+    version: 'v1', cursor: 1799,
+    ...(range === undefined ? {} : { window: {
+      ...canonical, entries: canonical.entries.slice(range.startSeq, range.endSeq), hasMore: range.startSeq > 0,
+    } }),
+  }))
+  const opened = await checkout(history, target)
+  const seek = (request: { historyVersion: string; startSeq: number; endSeq: number }) =>
+    history.request('seek', opened.ticket, request)
+  // A window the attested cut does not reach and a stale generation are misses.
+  expect(await seek({ historyVersion: 'v1', startSeq: 1799, endSeq: 1801 })).toBeUndefined()
+  expect(await seek({ historyVersion: 'other', startSeq: 0, endSeq: 2 })).toBeUndefined()
+  // An empty window is refused by the transport before any read is attempted.
+  await expect(seek({ historyVersion: 'v1', startSeq: 5, endSeq: 5 })).rejects.toThrow()
+  // The transport refuses a window wider than one logical page before any read happens.
+  await expect(seek({ historyVersion: 'v1', startSeq: 0, endSeq: 257 })).rejects.toThrow()
+  await expect(seek({ historyVersion: 'v1', startSeq: -1, endSeq: 2 })).rejects.toThrow()
+  // A valid neighbour still answers, so a refusal is per request rather than a stuck ticket.
+  expect(await seek({ historyVersion: 'v1', startSeq: 0, endSeq: 2 })).toBeDefined()
+})
