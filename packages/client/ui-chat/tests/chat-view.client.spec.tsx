@@ -5256,6 +5256,7 @@ describe('historical region mount', () => {
     h.setOutline([
       { turn: 2, seq: 3, prompt: 'deep prompt', response: '' },
       { turn: 3, seq: 8, prompt: 'third prompt', response: 'third response' },
+      { turn: 4, seq: 12, prompt: 'fourth prompt', response: 'fourth response' },
     ])
     const view = render(<h.ChatView {...h.props} />)
     const first = await view.findByRole('button', { name: '加载并跳转到第 2 轮' })
@@ -5328,6 +5329,7 @@ describe('historical region mount', () => {
     h.setOutline([
       { turn: 2, seq: 3, prompt: 'deep prompt', response: '' },
       { turn: 3, seq: 8, prompt: 'third prompt', response: 'third response' },
+      { turn: 4, seq: 12, prompt: 'fourth prompt', response: 'fourth response' },
     ])
     const view = render(<h.ChatView {...h.props} />)
     fireEvent.click(await view.findByRole('button', { name: '加载并跳转到第 2 轮' }))
@@ -5366,6 +5368,7 @@ describe('historical region mount', () => {
     h.setOutline([
       { turn: 2, seq: 3, prompt: 'deep prompt', response: '' },
       { turn: 3, seq: 8, prompt: 'third prompt', response: 'third response' },
+      { turn: 4, seq: 12, prompt: 'fourth prompt', response: 'fourth response' },
     ])
     const view = render(<h.ChatView {...h.props} />)
     fireEvent.click(await view.findByRole('button', { name: '加载并跳转到第 2 轮' }))
@@ -5393,6 +5396,7 @@ describe('historical region mount', () => {
     h.setOutline([
       { turn: 2, seq: 3, prompt: 'deep prompt', response: '' },
       { turn: 3, seq: 8, prompt: 'third prompt', response: 'third response' },
+      { turn: 4, seq: 12, prompt: 'fourth prompt', response: 'fourth response' },
     ])
     const view = render(<h.ChatView {...h.props} />)
     fireEvent.click(await view.findByRole('button', { name: '加载并跳转到第 2 轮' }))
@@ -5421,6 +5425,7 @@ describe('historical region mount', () => {
     h.setOutline([
       { turn: 2, seq: 3, prompt: 'deep prompt', response: '' },
       { turn: 3, seq: 8, prompt: 'third prompt', response: 'third response' },
+      { turn: 4, seq: 12, prompt: 'fourth prompt', response: 'fourth response' },
     ])
     const view = render(<h.ChatView {...h.props} />)
     fireEvent.click(await view.findByRole('button', { name: '加载并跳转到第 2 轮' }))
@@ -5430,6 +5435,53 @@ describe('historical region mount', () => {
     expect(view.container.querySelector('[data-chat-history-region]')).toBeNull()
     // The live window is restored as the visible list.
     expect(view.container.querySelector('[data-chat-flow]')?.parentElement?.getAttribute('aria-hidden')).toBeNull()
+  })
+
+
+  it('reaches a loaded live Turn by rail click while a region is active', async () => {
+    // The live window holds Turns 3 and 4, so a click on Turn 3 targets a loaded row that is
+    // not the latest; Turn 2 stays unloaded and is reached through the exact reader.
+    const later = [
+      userInTurn(8, 'third prompt', 3), assistant(9, 'third response', 3),
+      userInTurn(12, 'fourth prompt', 4), assistant(13, 'fourth response', 4),
+    ]
+    const entries = [
+      { type: 'event', event: { type: 'turn/start', seq: 3, time: 4, data: { turn: 2 } } },
+      { type: 'event', event: { type: 'user/message', seq: 4, time: 5, surfaceOp: 'append',
+        data: { id: 'old', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'deep prompt' }] } } },
+    ]
+    const readWindow = vi.fn(async (seq: number) => ({
+      entries, startSeq: seq, endSeq: seq + entries.length, historyVersion: 'v1',
+      authority: { generation: 1, historyVersion: 'v1' },
+    }))
+    const createHistoryAssembler = await historyAssemblerFactory()
+    const h = makeHarness({
+      nodes: later, readWindow, createHistoryAssembler, holdsHistoryAuthority: () => true,
+    }, { hasMore: true })
+    h.setOutline([
+      { turn: 2, seq: 3, prompt: 'deep prompt', response: '' },
+      { turn: 3, seq: 8, prompt: 'third prompt', response: 'third response' },
+      { turn: 4, seq: 12, prompt: 'fourth prompt', response: 'fourth response' },
+    ])
+    const view = render(<h.ChatView {...h.props} />)
+    fireEvent.click(await view.findByRole('button', { name: '加载并跳转到第 2 轮' }))
+    await vi.waitFor(() => { expect(view.container.querySelector('[data-chat-history-region]')).not.toBeNull() })
+
+    // Turn 3 is the live window's latest; the click targets Turn 2, which the live window holds
+    // but is not current. Routing this through the recovery path would drop it outright.
+    const before = view.getByRole('button', { name: '跳转到第 4 轮' }).getAttribute('aria-current')
+    expect(before).toBe('true')
+    fireEvent.click(view.getByRole('button', { name: '跳转到第 3 轮' }))
+
+    await vi.waitFor(() => { expect(view.container.querySelector('[data-chat-history-region]')).toBeNull() })
+    const liveList = view.container.querySelector('[data-chat-flow]')?.parentElement ?? null
+    expect(liveList?.getAttribute('aria-hidden')).toBeNull()
+    // The click moved the rail's current mark off the latest Turn onto the one it targeted.
+    await vi.waitFor(() => {
+      expect(view.getByRole('button', { name: '跳转到第 3 轮' }).getAttribute('aria-current')).toBe('true')
+    })
+    // The exact reader ran once, for the unloaded click; the loaded click never read.
+    expect(readWindow).toHaveBeenCalledTimes(1)
   })
 
 })

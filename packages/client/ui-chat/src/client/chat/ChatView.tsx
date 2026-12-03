@@ -28,6 +28,8 @@ import type { TurnRailItem } from './turn-rail-items.ts'
 /** One region mounted over the window the reader asked for. */
 type PendingExit =
   | { readonly kind: 'follow' }
+  /** A rail click the reader made: the ordinary navigation, exactly as if no region existed. */
+  | { readonly kind: 'navigate'; readonly item: TurnRailItem }
   /** Recovery for a published region that could not place its Turn: paging, never the exact reader. */
   | {
     readonly kind: 'legacy'
@@ -339,6 +341,10 @@ export function ChatView({
     if (list === null || list.getAttribute('aria-hidden') === 'true') return
     setPendingAction(undefined)
     if (pendingAction.kind === 'follow') { scroll.returnToBottom(); return }
+    // A click the reader made runs the ordinary navigation, which reaches a loaded Turn by
+    // scrolling and an unloaded one through the exact reader first. Routing it through the
+    // recovery path would refuse the loaded case outright.
+    if (pendingAction.kind === 'navigate') { scroll.navigateToTurn(pendingAction.item); return }
     if (pendingAction.item === undefined) return
     // The recovery is only taken while its request is still the current one: a rewind, a
     // replaced binding or a lost permission dismisses it instead of paging stale history.
@@ -364,7 +370,7 @@ export function ChatView({
             // visible: the live list owns the rows this targets, and driving a hidden
             // container would composite and scroll against a box with no size.
             if (region === undefined) { scroll.navigateToTurn(item); return }
-            setPendingAction({ kind: 'legacy', item, authority: undefined })
+            setPendingAction({ kind: 'navigate', item })
             setRegion(undefined)
           }}
           t={t}
