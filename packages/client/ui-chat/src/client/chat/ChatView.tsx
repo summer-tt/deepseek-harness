@@ -21,12 +21,12 @@ import { useTextInteraction } from './text-interaction.ts'
 import { useChatScroll } from './use-chat-scroll.ts'
 import { ChatFlowScopeProvider } from './flow-scope.tsx'
 import type { ChatReadingWindow } from './use-chat-navigation.ts'
-import { createHistoryRegion, type HistoryRegion } from './history-region.ts'
+import { createHistoryRegion, rendersTurn, type HistoryRegion } from './history-region.ts'
 import { HistoryRows } from './history-rows.tsx'
 import type { TurnRailItem } from './turn-rail-items.ts'
 
 /** One region mounted over the window the reader asked for. */
-type PendingExit = { readonly kind: 'follow' } | { readonly kind: 'turn'; readonly item: TurnRailItem }
+type PendingExit = { readonly kind: 'follow' } | { readonly kind: 'turn'; readonly item: TurnRailItem | undefined }
 
 interface HistoryMount {
   readonly window: ChatReadingWindow
@@ -257,7 +257,10 @@ export function ChatView({
     if (!holdsAuthority(window.authority)) return false
     const region = createHistoryRegion(createHistoryAssembler())
     region.replace(window.entries as never, window.startSeq)
-    if (region.getSnapshot() === undefined) return false
+    // A snapshot alone is not proof: the window may assemble unrelated rows, or none, when the
+    // requested Turn is absent or clipped. Reporting success here is what would leave a region
+    // showing some other Turn after the jump has already been cancelled.
+    if (!rendersTurn(region.getSnapshot(), window.anchorTurn)) return false
     setRegion({ window, region })
     return true
   }, [createHistoryAssembler, holdsAuthority])
@@ -279,7 +282,14 @@ export function ChatView({
     // after its target, and falling back to whatever row is first would present a different
     // Turn as the landing this click asked for.
     const target = list.querySelector<HTMLElement>(`[data-chat-turn="${String(liveRegion.window.anchorTurn)}"]`)
-    if (target === null) return
+    if (target === null) {
+      // The rows assembled but this window did not put the requested Turn in the DOM. Rather
+      // than leave unrelated or empty history on screen, drop the region and let the jump
+      // resolve the ordinary way - once, and only while its authority is still current.
+      setPendingAction({ kind: 'turn', item: liveRegion.window.anchorItem as TurnRailItem | undefined })
+      setRegion(undefined)
+      return
+    }
     // The region aligns itself once its rows exist. Environments without layout (tests, or a
     // non-browser renderer) simply keep the region's own top position.
     if (typeof target.scrollIntoView === 'function') target.scrollIntoView({ block: 'start' })
@@ -318,7 +328,7 @@ export function ChatView({
     if (list === null || list.getAttribute('aria-hidden') === 'true') return
     setPendingAction(undefined)
     if (pendingAction.kind === 'follow') scroll.returnToBottom()
-    else scroll.navigateToTurn(pendingAction.item)
+    else if (pendingAction.item !== undefined) scroll.navigateToTurn(pendingAction.item)
   }, [pendingAction, liveListRef, scroll])
   // An unmount, or a jump that supersedes this one, cancels the queued exit.
   useEffect(() => () => { setPendingAction(undefined) }, [])

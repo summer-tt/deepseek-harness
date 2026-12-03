@@ -50,6 +50,8 @@ export interface ChatReadingWindow {
   readonly authority?: SeekAuthority
   /** The Turn the reader clicked, so the region can align that row rather than its first. */
   readonly anchorTurn?: number
+  /** The exact rail mark that started this jump, kept so a failed region can fall back once. */
+  readonly anchorItem?: unknown
 }
 
 /** The Session-side identity an exact answer was produced under. */
@@ -176,7 +178,7 @@ export class ChatNavigation {
       // here and the view owns the landing from its own region.
       // The clicked Turn travels with the window so the region can align that row; the window
       // itself may begin before or after it.
-      const published = this.input.onExactWindow?.({ ...window, anchorTurn: jump.turn }) === true
+      const published = this.input.onExactWindow?.({ ...window, anchorTurn: jump.turn, anchorItem: item }) === true
       if (!published) { this.request(jump); return }
       this.cancel()
     }, () => {

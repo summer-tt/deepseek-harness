@@ -33,6 +33,29 @@ function createStore<T>(initial: T): ObservableSnapshot<T> & { set(next: T): voi
   }
 }
 
+/**
+ * Whether one published region actually renders the Turn a jump asked for.
+ *
+ * A snapshot that exists is not proof: a window can assemble unrelated rows, or none, when the
+ * requested Turn is absent or clipped. This reads the assembled Nodes and requires a visible
+ * row located in that Turn, which is the same identity the flow keys its rows by.
+ * @param snapshot - the region's published Chat snapshot.
+ * @param turn - the Turn the reader clicked.
+ * @returns whether that Turn has a renderable row in this region.
+ */
+export function rendersTurn(snapshot: ChatSnapshot | undefined, turn: number | undefined): boolean {
+  if (snapshot === undefined || turn === undefined) return false
+  for (const key of snapshot.order) {
+    const node = snapshot.nodes.get(key)
+    if (node === undefined || node.visibility !== 'visible') continue
+    const location = node.location
+    if (location.kind === 'turn' || location.kind === 'step') {
+      if (location.turn.turn === turn) return true
+    }
+  }
+  return false
+}
+
 /** Everything one historical region needs once its window is published. */
 export interface HistoryRegion {
   /** Snapshot the region renders, or undefined before its first window. */

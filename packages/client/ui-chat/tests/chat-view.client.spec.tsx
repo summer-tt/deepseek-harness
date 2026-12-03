@@ -5346,4 +5346,58 @@ describe('historical region mount', () => {
     expect(liveList?.getAttribute('aria-hidden')).toBeNull()
   })
 
+
+  it('falls back once when the window assembles rows but not the clicked Turn', async () => {
+    const later = [userInTurn(8, 'third prompt', 3), assistant(9, 'third response', 3)]
+    // The window holds Turn 1 only; the click targets Turn 2, so no row can satisfy it.
+    const entries = [
+      { type: 'event', event: { type: 'turn/start', seq: 0, time: 1, data: { turn: 1 } } },
+      { type: 'event', event: { type: 'user/message', seq: 1, time: 2, surfaceOp: 'append',
+        data: { id: 'unrelated', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'unrelated prompt' }] } } },
+    ]
+    const readWindow = vi.fn(async (seq: number) => ({
+      entries, startSeq: seq, endSeq: seq + entries.length, historyVersion: 'v1',
+      authority: { generation: 1, historyVersion: 'v1' },
+    }))
+    const createHistoryAssembler = await historyAssemblerFactory()
+    const h = makeHarness({
+      nodes: later, readWindow, createHistoryAssembler, holdsHistoryAuthority: () => true,
+    }, { hasMore: true })
+    h.setOutline([
+      { turn: 2, seq: 3, prompt: 'deep prompt', response: '' },
+      { turn: 3, seq: 8, prompt: 'third prompt', response: 'third response' },
+    ])
+    const view = render(<h.ChatView {...h.props} />)
+    fireEvent.click(await view.findByRole('button', { name: '加载并跳转到第 2 轮' }))
+    // No unrelated rows are shown: the exact path is refused and history pages instead.
+    await vi.waitFor(() => { expect(h.loadThrough).toHaveBeenCalled() })
+    // The refusal hands the jump to the ordinary path exactly once: one page, plus the single
+    // repage the existing `repageHead` guard permits when the head did not move. No third call
+    // means the refusal never re-entered the jump.
+    await vi.waitFor(() => { expect(h.loadThrough.mock.calls.length).toBeGreaterThan(0) })
+    expect(h.loadThrough.mock.calls.length).toBeLessThanOrEqual(2)
+    expect(view.container.querySelector('[data-chat-history-region]')).toBeNull()
+    expect(view.container.textContent).not.toContain('unrelated prompt')
+  })
+
+  it('falls back once when the window assembles nothing at all', async () => {
+    const later = [userInTurn(8, 'third prompt', 3), assistant(9, 'third response', 3)]
+    const readWindow = vi.fn(async (seq: number) => ({
+      entries: [], startSeq: seq, endSeq: seq, historyVersion: 'v1',
+      authority: { generation: 1, historyVersion: 'v1' },
+    }))
+    const createHistoryAssembler = await historyAssemblerFactory()
+    const h = makeHarness({
+      nodes: later, readWindow, createHistoryAssembler, holdsHistoryAuthority: () => true,
+    }, { hasMore: true })
+    h.setOutline([
+      { turn: 2, seq: 3, prompt: 'deep prompt', response: '' },
+      { turn: 3, seq: 8, prompt: 'third prompt', response: 'third response' },
+    ])
+    const view = render(<h.ChatView {...h.props} />)
+    fireEvent.click(await view.findByRole('button', { name: '加载并跳转到第 2 轮' }))
+    await vi.waitFor(() => { expect(h.loadThrough).toHaveBeenCalled() })
+    expect(view.container.querySelector('[data-chat-history-region]')).toBeNull()
+  })
+
 })
