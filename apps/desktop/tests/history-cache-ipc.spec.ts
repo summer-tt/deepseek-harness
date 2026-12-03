@@ -12,6 +12,7 @@ import {
 } from '@deepseek-ai/dsh-api-session-controller/desktop-history-cache'
 import type { SessionAddress, SessionHistoryRoute } from '@deepseek-ai/dsh-api-session-controller/types'
 import { SessionId } from '@deepseek-ai/dsh-session/types'
+import { DesktopHistoryClient } from '@deepseek-ai/dsh-api-session-controller/src/client/sessions/desktop-history.ts'
 import { installDesktopHistoryCache } from '../src/history-cache-ipc.ts'
 import { DESKTOP_IPC, SECONDARY_WINDOW_ARGUMENT, type DshDesktopProductApi } from '../src/ipc.ts'
 import { DesktopProductWindows } from '../src/product-windows.ts'
@@ -964,4 +965,33 @@ it('measures both paths over one canonical shape, so a trailing flag cannot flip
   // The declared shape stays inside the defence, so the case cannot pass for a wrong reason.
   expect(retainedWeightWithin({ header: canonical.header, entries: canonical.entries, hasMore: true },
     Number.MAX_SAFE_INTEGER)).toBeLessThanOrEqual(1024 * 1024)
+})
+
+it('carries an exact seek from the client class across the real preload to Main', async () => {
+  const f = setup()
+  const { history } = await f.openProduct(false, OWNER)
+  const target = address('client-seek')
+  const canonical = historyFor(target, 'canonical', 1800)
+  const seen: string[] = []
+  f.pool.setHistoryVersionReader(async (_id, range) => ({
+    version: 'v1', cursor: 1799, liveCursor: 1799,
+    ...(range === undefined ? {} : { window: {
+      ...canonical, entries: canonical.entries.slice(range.startSeq, range.endSeq), hasMore: range.startSeq > 0,
+    } }),
+  }))
+  const checkout = await history.request('open', target, undefined)
+  expect(checkout?.paged).toBe(true)
+  // The client class builds its own arguments; driving it is the only way to prove they survive
+  // the ContextBridge boundary, which serializes every argument before Main sees it.
+  const client = new DesktopHistoryClient(
+    { request: (command, ...args) => { seen.push(command); return history.request(command, ...args) },
+      subscribe: () => () => {} },
+    undefined, () => {}, () => {},
+  )
+  const window = await client.seek(
+    { ticket: checkout!.ticket, address: target, scope: undefined, paged: true },
+    { historyVersion: 'v1', startSeq: 1600, endSeq: 1602 },
+  )
+  expect(seen).toEqual(['seek'])
+  expect(window?.entries.map(entry => entry.event.seq)).toEqual([1600, 1601])
 })
