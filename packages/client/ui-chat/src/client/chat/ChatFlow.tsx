@@ -7,6 +7,8 @@ import { ChatNodeSeat } from './ChatNodeSeat.tsx'
 import { ChatGroupSeat } from './ChatGroupSeat.tsx'
 import { PendingSteeringBubble, PendingSubmissionBubble } from './MessageItem.tsx'
 import { chatRenderKey } from './render-entry.ts'
+import { useChatFlowScope } from './flow-scope.tsx'
+import type { ChatNodeStore } from '../contract/snapshot.ts'
 import { RunningStatus } from './RunningStatus.tsx'
 
 /** A local submission echo, or a Host-pending steering item without a local submission. */
@@ -23,16 +25,32 @@ function isTranscriptEcho(item: PendingInput): boolean {
 }
 
 /** Render the flow without adding a DOM parent or changing keyed row positions. */
-export const ChatFlow = memo(function ChatFlow({
-  entries, pendingInputs, lastInputTurn, deferCollapse,
-  useSession, useChat, useChatNode, useChatNodeBottom, useChatNodeProcess, useChatGroup, usePresentation, useConnectionState,
-  useStore, actions, renderSlot, renderFactorySlot, t, useGroupAction, useGroupHeaderAction,
-  cwd, openFile, inspectCall, forkAt, loadImage,
-}: ChatFlowSlotProps) {
-  const nodeStore = useChat(snapshot => snapshot.nodes)
+export const ChatFlow = memo(function ChatFlow(props: ChatFlowSlotProps) {
+  // A historical region supplies its own stores through the private scope; the live window
+  // has none and keeps reading exactly the injected ones.
+  const scope = useChatFlowScope()
+  const {
+    entries, pendingInputs, lastInputTurn, deferCollapse,
+    useSession, usePresentation, useConnectionState, useStore, actions,
+    renderSlot, renderFactorySlot, t, useGroupAction, useGroupHeaderAction,
+    cwd, openFile, inspectCall, forkAt, loadImage,
+  } = props
+  // Narrowing once keeps the flow's own declarations free of a union between the two shapes.
+  const live = scope === undefined
+  const useChat: ChatFlowSlotProps['useChat'] = scope === undefined ? props.useChat : scope.useChat
+  const useChatNode: ChatFlowSlotProps['useChatNode'] = scope === undefined ? props.useChatNode : scope.useChatNode
+  const useChatNodeBottom: ChatFlowSlotProps['useChatNodeBottom'] = scope === undefined
+    ? props.useChatNodeBottom : scope.useChatNodeBottom
+  const useChatNodeProcess: ChatFlowSlotProps['useChatNodeProcess'] = scope === undefined
+    ? props.useChatNodeProcess : scope.useChatNodeProcess
+  const useChatGroup: ChatFlowSlotProps['useChatGroup'] = scope === undefined ? props.useChatGroup : scope.useChatGroup
+  const nodeStore: ChatFlowSlotProps['useChat'] extends never ? never : ChatNodeStore = scope === undefined
+    ? useChat(snapshot => snapshot.nodes) : scope.nodeStore
   const running = useSession(snapshot => snapshot.running)
   const disconnected = useConnectionState(state => state === 'disconnected' || state === 'connecting')
-  const latestTurnAnchor = useChat(snapshot => snapshot.navigation.items().at(-1)?.anchorKey)
+  // Old rows never carry live activity: the running Turn and its start time belong to the
+  // live window, so a historical region reads neither and renders no status row.
+  const latestTurnAnchor = live ? useChat(snapshot => snapshot.navigation.items().at(-1)?.anchorKey) : undefined
   const runningStartTime = useChatNode(latestTurnAnchor ?? '', (node) => {
     const location = node?.location
     return location?.kind === 'turn' || location?.kind === 'step'
@@ -43,11 +61,18 @@ export const ChatFlow = memo(function ChatFlow({
     const location = node?.location
     return (location?.kind === 'turn' || location?.kind === 'step') && location.turn.status === 'open'
   })
-  const holding = !running && latestTurnOpen
+  const holding = live && !running && latestTurnOpen
+  // A historical region must not offer live-only verbs: `forkAt` is validated against the
+  // live Session, so a fork started from an old row could name a Turn the live window no
+  // longer shows. It stays typed but refuses, keeping row props identical in both modes.
+  const historicalFork = (): void => {
+    throw new Error('chat: forking is unavailable while reading older history')
+  }
   const seatProps = {
     nodeStore, useChatNode, useChatNodeBottom, useChatNodeProcess, usePresentation,
     useStore, actions, renderSlot, t, useGroupAction, deferCollapse,
-    cwd, openFile, inspectCall, forkAt, loadImage,
+    cwd, openFile, inspectCall, loadImage,
+    forkAt: live ? forkAt : historicalFork,
   }
   const rows = entries.map((entry) => {
     switch (entry.kind) {
@@ -93,7 +118,7 @@ export const ChatFlow = memo(function ChatFlow({
   // the status slot (hidden) until its actions row takes the slot in the same commit.
   return [
     ...rows, ...leadingRows, ...openingRows,
-    ...running || holding ? [<RunningStatus key="running" startTime={runningStartTime} paused={disconnected}
+    ...live && (running || holding) ? [<RunningStatus key="running" startTime={runningStartTime} paused={disconnected}
       holding={holding} t={t} />] : [],
     ...pendingRows,
   ]
