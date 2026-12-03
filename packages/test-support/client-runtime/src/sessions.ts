@@ -11,6 +11,7 @@ import type {
   SessionSnapshot, SessionSummary, SessionTarget, SubmissionHandle,
 } from '@deepseek-ai/dsh-api-session-controller/client'
 import { scopeIdentityOf } from '@deepseek-ai/dsh-api-session-controller/src/client/scope.ts'
+import type { SeekHistoryWindow } from '@deepseek-ai/dsh-api-session-controller/src/client/sessions/desktop-history.ts'
 import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/types'
 import type { SubagentAddress } from '@deepseek-ai/dsh-subagent/client'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
@@ -176,6 +177,25 @@ export class FixtureSession implements SessionFace {
    */
   loadThrough(): never {
     throw new Error(`test session "${this.sessionId}": loadThrough is not stubbed — supply it on the fixture's session face`)
+  }
+
+  /**
+   * A fixture has no exact local reader, so this is a miss rather than a throw: the caller's
+   * ordinary paging path is what a Session without that capability does. Supply `seekHistory`
+   * on the fixture's session face to exercise a hit.
+   * @returns undefined — no exact window.
+   */
+  seekHistory(): Promise<SeekHistoryWindow | undefined> {
+    return Promise.resolve(undefined)
+  }
+
+  /**
+   * A fixture attests no history generation, so no authority is ever current for it.
+   * Supply `holdsSeekAuthority` on the fixture's session face to exercise a grant.
+   * @returns false — nothing is authorized.
+   */
+  holdsSeekAuthority(): boolean {
+    return false
   }
 
   /**

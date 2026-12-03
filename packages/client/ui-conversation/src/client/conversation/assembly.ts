@@ -233,6 +233,18 @@ export class UiConversation extends Service {
   readonly userText: UserTextRegistry
   /** Plugin-owned handlers for selection and context-menu gestures. */
   readonly interactions: ConversationInteractionRegistry
+  /**
+   * Build a detached assembler over these registries.
+   *
+   * A second consumer - a historical reading region, for instance - assembles rows with the
+   * same definitions the live window uses, without joining this service's bindings or
+   * publishing into them.
+   * @returns an assembler owned by the caller.
+   */
+  createAssembler(): ConversationNodeAssembler {
+    return new ConversationNodeAssembler(this.events, this.views, this.groups)
+  }
+
   private readonly bindings = new WeakMapWithValues<SessionBinding, BindingRecord>()
   private readonly images: HistoricalImageCache
 

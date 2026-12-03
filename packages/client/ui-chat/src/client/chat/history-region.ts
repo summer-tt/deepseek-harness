@@ -1,19 +1,17 @@
 /**
  * One historical reading region, assembled through the product's own pipeline.
  *
- * The region owns an independent event feed, node assembler and Chat view builder, so old
- * Turns render with exactly the registered definitions the live window uses while never
- * publishing into it. Its rows carry their own keys, which resolve only inside this region's
- * node store, so nothing collides with the live window.
+ * The region owns an independent assembler and Chat view builder, so old Turns render with
+ * exactly the registered definitions the live window uses while never publishing into it. Its
+ * rows carry their own keys, which resolve only inside this region's node store.
  */
 import { useSyncExternalStore } from 'react'
-import type { Context } from '@deepseek-ai/cordis'
-import { MutableSessionEventSource, type SessionLiveEventEntry } from '@deepseek-ai/dsh-api-session-controller/client'
+import type { SessionLiveEventEntry } from '@deepseek-ai/dsh-api-session-controller/client'
+import type { ConversationNodeAssembler } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
-import { ConversationNodeAssembler } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type { ChatSnapshot } from '../contract/snapshot.ts'
-import { isVisibleChatNode } from '../contract/chat-visibility.ts'
 import type { ChatNode } from '../contract/chat-nodes.ts'
+import { isVisibleChatNode } from '../contract/chat-visibility.ts'
 import type { ChatFlowScope } from './flow-scope.tsx'
 import type { UseChat, UseChatNode, UseChatNodeProcess } from '../contract/slots.ts'
 
@@ -79,25 +77,11 @@ export interface HistoryRegion {
 }
 
 /**
- * Build a detached assembler over the conversation's own registries.
- *
- * The registries are the ones the live conversation registered, so a historical row is
- * assembled by the same definitions the live window uses rather than a parallel copy.
- * @param ctx - Client context carrying the Conversation service.
- * @returns An assembler owned by one region.
- */
-export function createHistoryAssembler(ctx: Context): ConversationNodeAssembler {
-  const conversation = ctx.uiConversation
-  return new ConversationNodeAssembler(conversation.events, conversation.views, conversation.groups)
-}
-
-/**
  * Build one region over the registries the live conversation already uses.
  * @param assembler - Detached assembler owning this region's nodes.
  * @returns The region, ready for its first window.
  */
 export function createHistoryRegion(assembler: ConversationNodeAssembler): HistoryRegion {
-  const feed = new MutableSessionEventSource()
   const snapshotStore = createStore<ChatSnapshot | undefined>(undefined)
   const listeners = new Set<() => void>()
   const subscribe = (listener: () => void): () => void => {
@@ -121,12 +105,10 @@ export function createHistoryRegion(assembler: ConversationNodeAssembler): Histo
       // keeps the assembler from reading a deep window as a complete prefix, which would let a
       // later Turn's content stand in for context this region never loaded.
       const hasMore = startSeq > 0
-      feed.replace(entries, hasMore)
       assembler.replaceWindow(entries, hasMore)
       publish()
     },
     clear: () => {
-      feed.replace([], false)
       assembler.replaceWindow([], false)
       snapshotStore.set(undefined)
       for (const listener of [...listeners]) listener()
