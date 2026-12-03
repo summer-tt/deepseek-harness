@@ -3,7 +3,7 @@ import { Buffer } from 'node:buffer'
 import { isDeepStrictEqual } from 'node:util'
 import {
   DESKTOP_HISTORY_IPC_BYTES, DESKTOP_HISTORY_IPC_RECORDS, DESKTOP_HISTORY_PAGE_SIZE,
-  DESKTOP_HISTORY_PRIVATE_WINDOW_BYTES, DESKTOP_HISTORY_SEEK_RECORDS,
+  DESKTOP_HISTORY_SEEK_RECORDS, fitsPrivateSeekWindow,
   cacheEntryOverhead, retainedWeightWithin, type DesktopHistoryAllocation,
   type DesktopHistoryOpening, type DesktopHistoryPageRequest, type DesktopHistorySeekRequest,
   type DesktopHistoryWindow,
@@ -76,9 +76,7 @@ export function readSeekEntries(
   // cache holds the very same shape, so it must refuse it too. Records may each have been
   // admitted under the wider checkout budget; combined, they can exceed this bound even
   // though their encoded bytes are far below the wire ceiling.
-  if (retainedWeightWithin({ header: journal.header, entries }, DESKTOP_HISTORY_PRIVATE_WINDOW_BYTES) === undefined) {
-    return undefined
-  }
+  if (!fitsPrivateSeekWindow(journal.header, entries, retainedWeightWithin)) return undefined
   for (const page of touched) store.touch(page)
   return { journal, entries, measured }
 }

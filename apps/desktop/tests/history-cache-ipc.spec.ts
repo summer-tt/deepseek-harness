@@ -6,7 +6,7 @@ import type { BrowserWindow, IpcMainInvokeEvent } from 'electron'
 import { build } from 'vite'
 import { beforeAll, expect, it, onTestFinished, vi } from 'vitest'
 import {
-  BYTES_PER_MIB, fitsHistoryReply, type SeekReplyMetadata,
+  BYTES_PER_MIB, fitsHistoryReply, retainedWeightWithin, type SeekReplyMetadata,
   type DesktopHistoryBridge, type DesktopHistoryNotice,
   type DesktopHistoryScope, type DesktopHistoryWindow,
 } from '@deepseek-ai/dsh-api-session-controller/desktop-history-cache'
@@ -905,4 +905,47 @@ it('applies the private window allocation defence on both the cold and the cache
   // Warm: the combined window must reach the same verdict as the cold one.
   expect(await history.request('seek', opened.ticket, { historyVersion: 'v1', startSeq: 0, endSeq: 1 })).toBeDefined()
   expect(await history.request('seek', opened.ticket, { historyVersion: 'v1', startSeq: 0, endSeq: 2 })).toBeUndefined()
+})
+
+it('measures both paths over one canonical shape, so a trailing flag cannot flip the verdict', async () => {
+  const f = setup()
+  const { history } = await f.openProduct(false, OWNER)
+  const target = address('seek-shape-parity')
+  // Chosen so the measured window lands in the gap between the two shapes: a bare
+  // {header, entries} is just inside the allocation defence, while the same entries
+  // carrying hasMore - which the cold answer has and the cache does not - is just past it.
+  // Measuring each side's own shape would therefore split the verdict at exactly here.
+  const dense = (seq: number): DesktopHistoryWindow['entries'][number] => ({
+    type: 'event',
+    event: {
+      type: 'user/message', seq, time: seq + 1, surfaceOp: 'append',
+      data: { id: seq === 1 ? `message-${String(seq)}${'z'.repeat(530)}` : `message-${String(seq)}`,
+        role: 'user', source: { kind: 'user' },
+        content: [{ type: 'text', text: Array.from({ length: 5_330 }, (_, i) => ({ i })) }] },
+    },
+  })
+  const canonical: DesktopHistoryWindow = {
+    // The header id is part of the measured window, so it is chosen with the fixtures.
+    header: { version: 2, id: 'p' as never, createdAt: 1, isSeeded: false },
+    hasMore: true,
+    entries: [dense(0), dense(1)],
+  }
+  f.pool.setHistoryVersionReader(async (_id, range) => ({
+    version: 'v1', cursor: 1, liveCursor: 1,
+    ...(range === undefined ? {} : { window: {
+      ...canonical, entries: canonical.entries.slice(range.startSeq, range.endSeq), hasMore: range.startSeq > 0,
+    } }),
+  }))
+  const opened = await checkout(history, target)
+  const cold = await history.request('seek', opened.ticket, { historyVersion: 'v1', startSeq: 0, endSeq: 2 })
+  await history.request('retain', opened.ticket, { historyVersion: 'v1', startSeq: 0, endSeq: 1 })
+  await history.request('retain', opened.ticket, { historyVersion: 'v1', startSeq: 1, endSeq: 2 })
+  const warm = await history.request('seek', opened.ticket, { historyVersion: 'v1', startSeq: 0, endSeq: 2 })
+  // This window is inside the defence, so both paths must answer it with the same entries.
+  // A path that measured its own shape would refuse it here: the cold answer carries
+  // `hasMore`, which alone weighs enough to cross the limit for these fixtures.
+  expect(cold?.entries.map(entry => entry.event.seq)).toEqual([0, 1])
+  expect(warm?.entries.map(entry => entry.event.seq)).toEqual([0, 1])
+  expect(retainedWeightWithin({ header: canonical.header, entries: canonical.entries, hasMore: true },
+    Number.MAX_SAFE_INTEGER)).toBeGreaterThan(1024 * 1024)
 })

@@ -1,7 +1,7 @@
 /** Authorized, weighted history LRU owned by the Desktop main process. */
 import {
   BYTES_PER_MIB, DEFAULT_HISTORY_CACHE_BUDGET, DESKTOP_WARM_OPENING_BYTES, DESKTOP_WARM_OPENING_RECORDS,
-  fitsMeasuredHistoryReply, type SeekReplyMetadata, DESKTOP_HISTORY_PRIVATE_WINDOW_BYTES, MAX_HISTORY_CACHE_ENTRIES,
+  fitsMeasuredHistoryReply, fitsPrivateSeekWindow, type SeekReplyMetadata, MAX_HISTORY_CACHE_ENTRIES,
   cacheEntryOverhead, desktopHistoryKey, isBudgetMiB, retainedWeightWithin, selectHistory,
   type DesktopHistoryAllocation,
   type DesktopHistoryCheckout, type DesktopHistoryNotice, type DesktopHistoryOpening,
@@ -552,9 +552,7 @@ function seekWindowOf(
   // different quantity and a different defence: many small objects cost far more heap than
   // their JSON suggests, and the cache holds the identical shape. Applying the same
   // allocation defence on both sides is what keeps their verdicts equal.
-  if (retainedWeightWithin({ header: window.header, entries }, DESKTOP_HISTORY_PRIVATE_WINDOW_BYTES) === undefined) {
-    return undefined
-  }
+  if (!fitsPrivateSeekWindow(window.header, entries, retainedWeightWithin)) return undefined
   return { header: window.header, entries, startSeq, endSeq, historyVersion: version }
 }
 

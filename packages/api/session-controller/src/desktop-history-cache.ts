@@ -26,6 +26,41 @@ export const DESKTOP_HISTORY_IPC_RECORDS = 4 * DESKTOP_HISTORY_PAGE_SIZE
  * to the same shape, so neither side admits a window the other refuses.
  */
 export const DESKTOP_HISTORY_PRIVATE_WINDOW_BYTES = 1024 * 1024
+
+/**
+ * The exact shape every seek window is measured as.
+ *
+ * A range answer also carries `hasMore`, while a cached window does not, and that field
+ * alone weighs enough to flip a decision next to the limit. Measuring one canonical shape
+ * on both sides removes the difference instead of approximating it: two windows holding
+ * the same entries are accepted or refused identically, whatever each side has beside them.
+ * @param header Session header the entries belong to.
+ * @param entries Entries the window holds.
+ * @returns The payload both paths measure.
+ */
+export function seekWindowShape(
+  header: SessionWireHeader, entries: readonly SessionHistoryRecord[],
+): { readonly header: SessionWireHeader; readonly entries: readonly SessionHistoryRecord[] } {
+  return { header, entries }
+}
+
+/**
+ * Decide whether one window is within the private allocation defence.
+ *
+ * Both the private Host answer and the cached exact seek call this with the same
+ * canonical shape, so neither can admit a window the other refuses.
+ * @param header Session header the entries belong to.
+ * @param entries Entries the window holds.
+ * @param measure Estimated-heap measurement for one value.
+ * @returns Whether the window may be accepted.
+ */
+export function fitsPrivateSeekWindow(
+  header: SessionWireHeader,
+  entries: readonly SessionHistoryRecord[],
+  measure: (value: unknown, budget: number) => number | undefined,
+): boolean {
+  return measure(seekWindowShape(header, entries), DESKTOP_HISTORY_PRIVATE_WINDOW_BYTES) !== undefined
+}
 export {
   DESKTOP_HISTORY_SEEK_RECORDS, DESKTOP_HISTORY_SEEK_BYTES,
   desktopSeekEnvelope, fitsHistoryReply, fitsMeasuredHistoryReply,
