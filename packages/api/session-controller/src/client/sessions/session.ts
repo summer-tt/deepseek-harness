@@ -142,6 +142,13 @@ export class Session implements SessionFace {
   private desktopHistoryVersion: string | undefined
   private desktopHistoryCompatibility = false
   private openingAuthorization: HistoryAuthorization | undefined
+  /**
+   * Exclusive cut the Host accepted for the current version, or undefined.
+   *
+   * Recorded once per installed window from the opening the Host itself delivered, so a read
+   * can name a bound without materialising the window or trusting rows appended afterwards.
+   */
+  private acceptedCut: { readonly historyVersion: string; readonly endSeq: number } | undefined
   private suspendedOpening: PromiseWithResolvers<void> | undefined
   private historyFollowPaused: 'local' | 'relay' | 'continuous-relay' | undefined
   private historyFallbackTimer: ReturnType<typeof setTimeout> | undefined
@@ -987,7 +994,10 @@ export class Session implements SessionFace {
     // ask for rows past the attested cut, which the Host must refuse - turning a reachable
     // target into a miss. Clamping to the confirmed tail keeps the request inside what this
     // Session can vouch for, and Main's own bound still decides the answer.
-    const attestedEnd = this.attestedCut()
+    // Only the cut the Host accepted for this same version is attestable. The window's own tail
+    // is not: it includes rows appended after the opening, which the Host never vouched for at
+    // this version, and reading it would materialise every consumed page on each call.
+    const attestedEnd = this.acceptedCut?.historyVersion === version ? this.acceptedCut.endSeq : undefined
     const boundedEnd = attestedEnd === undefined ? endSeq : Math.min(endSeq, attestedEnd)
     if (boundedEnd <= startSeq) return undefined
     const generation = this.openGeneration
@@ -1141,19 +1151,6 @@ export class Session implements SessionFace {
     this.clearOlderHistory()
     const visible = this.eventSource.getSnapshot()
     if (visible.entries.length > 0 || visible.hasMore) this.eventSource.replace([], false)
-  }
-
-  /**
-   * Exclusive offset this Session can attest as observed.
-   *
-   * The confirmed window is what a follow opening actually delivered, so its tail is the only
-   * offset a read may name without speculating. An empty window attests nothing.
-   * @returns the exclusive bound, or undefined when no window is known.
-   */
-  private attestedCut(): number | undefined {
-    const entries = this.durableWindow()
-    const tail = entries.at(-1)?.event.seq
-    return tail === undefined ? undefined : tail + 1
   }
 
   private durableWindow(): readonly SessionLiveEventEntry[] {
@@ -1335,6 +1332,14 @@ export class Session implements SessionFace {
     // Only an opening the Host itself delivered teaches Main a range a later open may replace.
     const accepted = page.acceptedOpening
     const binding = this.desktopHistoryBinding
+    // A window installed without an accepted opening - a gap repair, or a follow that carried
+    // no version - says nothing new about the cut. Keeping the previous one is what lets a read
+    // stay bounded after such a window lands; a changed version still drops it.
+    if (accepted !== undefined && accepted.historyVersion === page.historyVersion) {
+      this.acceptedCut = { historyVersion: page.historyVersion, endSeq: accepted.endSeq }
+    } else if (this.acceptedCut?.historyVersion !== page.historyVersion) {
+      this.acceptedCut = undefined
+    }
     if (page.authority && accepted !== undefined && binding?.paged === true
       && accepted.historyVersion === page.historyVersion) {
       this.options.history?.desktop?.adopt(binding, accepted)
