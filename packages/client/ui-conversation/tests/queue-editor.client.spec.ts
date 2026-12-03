@@ -84,7 +84,9 @@ function fixture() {
         id: `picked-${String(index)}` as DraftAttachmentId, file,
       }))]
       notify()
-      return { seated: composer.images.map(image => image.id), displaced }
+      // The row's own images and the restored picks are both seated, by origin.
+      const ids = composer.images.map(image => image.id)
+      return { adopted: ids.slice(0, draft.images.length), restored: ids.slice(draft.images.length), displaced }
     },
     release: (ids) => { released.push([...ids]) },
     vacate: (ids) => { released.push([...ids]); composer.text = ''; composer.images = [] },
@@ -392,6 +394,45 @@ describe('queued message editor', () => {
     expect(editor.ownsComposer).toBe(true)
     expect(f.composer.images).toHaveLength(3)
     editor.dispose()
+  })
+
+  it('delivers restored picked images after a reload alongside the originals', async () => {
+    vi.stubGlobal('URL', { createObjectURL: () => 'blob:preview', revokeObjectURL: () => {} })
+    const f = fixture()
+    const first = f.open()
+    expect(await first.begin(itemId, 1)).toBe(true)
+    // Add an image while editing, with its upload settled.
+    f.composer.images = [...f.composer.images, { id: 'added' as DraftAttachmentId, file: new File(['b'], 'added.png', { type: 'image/png' } ) }]
+    f.ready.add('added')
+    f.notify()
+    await settled(1)
+    first.dispose()
+    // A reload starts empty; the edit is only a record plus its stored images.
+    f.composer.text = ''
+    f.composer.images = []
+    const refreshed = f.open()
+    expect(refreshed.view.getSnapshot().recovery).toBe('draft')
+    refreshed.actions.recover()
+    await vi.waitFor(() => { expect(refreshed.view.getSnapshot().active).toBe(true) })
+    // Both the original images and the restored pick sit in the rail.
+    expect(f.composer.images).toHaveLength(3)
+    // The restored pick keeps a rail id its upload never registered, so mark it ready.
+    const restoredId = f.composer.images.at(-1)!.id
+    f.ready.add(restoredId)
+    f.composer.text = 'Edited'
+    f.notify()
+    refreshed.actions.send()
+    await vi.waitFor(() => { expect(refreshed.ownsComposer).toBe(false) })
+    // The restored image is delivered, not silently excluded as an adopted original.
+    expect(f.prompt.mock.calls[0]?.[0]).toEqual([
+      { type: 'image', mediaType: 'image/png', data: 'YQ==' },
+      { type: 'image', mediaType: 'image/png', data: 'YQ==' },
+      { type: 'file', receiptId: `receipt-${restoredId}` },
+      { type: 'text', text: 'Edited' },
+    ])
+    // The stored image record is cleared once the edit ends, and the reload did
+    // not mint a second record for the same restored images.
+    await vi.waitFor(() => { expect([...f.files.keys()]).toEqual([]) })
   })
 
   it('does not deliver when the transfer receipt is missing', async () => {

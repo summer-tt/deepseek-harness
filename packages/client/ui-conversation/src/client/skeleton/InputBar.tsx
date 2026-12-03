@@ -477,7 +477,7 @@ export const InputBar = memo(function InputBar({
     && input.phase === 'plain' && retry !== undefined
   // A queue edit sends only when the Host still accepts the transfer and no
   // reload left the picked images unrestorable.
-  const queueEditingSendDisabled = queueEditing && (!queueEdit.canSend || queueEdit.lostImages)
+  const queueEditingSendDisabled = queueEditing && (!queueEdit.canSend || queueEdit.lostImages || uploadsPending)
   // Disabled native buttons may omit mouseleave; their tooltip must close from state.
   const primaryDisabled = queueEditing
     ? queueEditingSendDisabled || queueEdit.busy || empty

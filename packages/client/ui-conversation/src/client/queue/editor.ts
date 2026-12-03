@@ -67,9 +67,12 @@ type TransferOutcome =
   | { readonly ok: true; readonly content: UserMessage['content'] }
   | { readonly ok: false; readonly code: string }
 
-/** Rail ids an adoption seated, and the displaced draft attachments it replaced. */
+/** Rail ids an adoption seated, split by origin, and the displaced draft attachments it replaced. */
 interface Adoption {
-  readonly seated: readonly DraftAttachmentId[]
+  /** Rail ids carrying the row's own durable images. */
+  readonly adopted: readonly DraftAttachmentId[]
+  /** Rail ids carrying images restored from the saved edit record. */
+  readonly restored: readonly DraftAttachmentId[]
   readonly displaced: readonly DraftAttachmentId[]
 }
 
@@ -123,6 +126,11 @@ function editableBlocks(content: UserMessage['content']): readonly Block[] | und
   }
   if (!blocks.some(block => block.type !== 'text' || block.text.trim() !== '')) return undefined
   return blocks
+}
+
+/** Whether two picked sets hold the same files in the same order. */
+function sameFiles(left: readonly File[], right: readonly File[]): boolean {
+  return left.length === right.length && left.every((file, index) => file === right[index])
 }
 
 /** The document a transferred content becomes: its text blocks joined in original order. */
@@ -182,17 +190,24 @@ export class QueueEditor {
   private intent: Intent | undefined
   /** Durable images the adoption placed in the rail, in original content order. */
   private adopted: readonly AdoptedImage[] = []
-  /** Rail ids the adoption created, so leaving the edit releases exactly those. */
+  /** Every rail id the adoption created, so leaving the edit releases exactly those. */
   private attached: readonly DraftAttachmentId[] = []
 
-  /** Rail ids the adoption seated; every other rail entry belongs to the draft. */
-  private get adoptedIds(): ReadonlySet<DraftAttachmentId> {
-    return new Set(this.attached)
-  }
+  /**
+   * Rail ids carrying the row's own images. A restored picked image is not one
+   * of them: it belongs to the draft and must still be serialized on delivery.
+   */
+  private adoptedIds: readonly DraftAttachmentId[] = []
   /** Whether the resident composer currently holds this edit's document. */
   private occupying = false
   private savedText: string | undefined
   private savedImages = ''
+  /** The storage revision currently being written, so an ended edit cannot repersist it. */
+  private pendingPick: string | undefined
+  /** Whether the current composer change came from restoring a saved record. */
+  private restoring = false
+  /** Files the last restore seated, so they are not persisted a second time. */
+  private restoredFiles: readonly File[] = []
   private error: QueueEditView['error']
   private delivery: QueueEditView['delivery']
   private transferCheckedMissing = false
@@ -267,7 +282,11 @@ export class QueueEditor {
     const attached = this.attached
     try { sessionStorage.removeItem(this.key) } catch (_error) { /* The intent no longer gates any gesture. */ }
     this.intent = undefined
+    this.pendingPick = undefined
+    this.restoring = false
+    this.restoredFiles = []
     this.adopted = []
+    this.adoptedIds = []
     this.attached = []
     this.occupying = false
     this.savedText = undefined
@@ -328,16 +347,19 @@ export class QueueEditor {
     const composer = this.deps.composer()
     // Images the adoption did not create are the ones the user picked while
     // editing; generic files stay with the draft and are not saved here.
-    const picked = composer.images.filter(entry => !this.adoptedIds.has(entry.id)).map(entry => entry.file)
-    const ids = composer.images.filter(entry => !this.adoptedIds.has(entry.id)).map(image => image.id).join(',')
+    const adoptedIds = new Set(this.adoptedIds)
+    const picked = composer.images.filter(entry => !adoptedIds.has(entry.id)).map(entry => entry.file)
+    const ids = composer.images.filter(entry => !adoptedIds.has(entry.id)).map(image => image.id).join(',')
     if (composer.text !== this.savedText) {
       this.savedText = composer.text
       this.write({ ...intent, text: composer.text })
     }
-    if (ids !== this.savedImages) {
-      this.savedImages = ids
-      void this.savePicked(picked)
-    }
+    if (ids === this.savedImages) return
+    this.savedImages = ids
+    // A restore re-seats exactly what the record already stores, so only a
+    // rail whose picked set actually changed mints a new record.
+    if (this.restoring || sameFiles(picked, this.restoredFiles)) return
+    void this.savePicked(picked)
   }
 
   /**
@@ -349,9 +371,14 @@ export class QueueEditor {
     if (this.isDisposed() || intent === undefined) return
     const { imageRevision: previous, ...current } = intent
     const imageRevision = files.length === 0 ? undefined : randomUUID()
+    this.pendingPick = imageRevision
     try {
       if (imageRevision !== undefined) await this.imageStorage.write(imageRevision, files)
       if (this.isDisposed()) {
+        if (imageRevision !== undefined) await this.releaseImageRecord(imageRevision)
+        return
+      }
+      if (this.intent !== intent || !this.occupying) {
         if (imageRevision !== undefined) await this.releaseImageRecord(imageRevision)
         return
       }
@@ -360,6 +387,7 @@ export class QueueEditor {
         return
       }
       if (previous !== undefined) void this.releaseImageRecord(previous)
+      if (this.pendingPick === imageRevision) this.pendingPick = undefined
     } catch (_error) {
       if (!this.isDisposed()) { this.error = 'storage'; this.update() }
     }
@@ -455,16 +483,28 @@ export class QueueEditor {
     if (this.isDisposed() || this.route !== intent.route) return false
     // A record that is missing or shorter than the saved count cannot restore the draft.
     const restored = stored !== undefined && stored.length === intent.picked ? stored : []
+    this.restoredFiles = restored
     this.lostImages = restored.length !== intent.picked
     this.adopted = images
+    this.restoring = true
+    // The adoption notifies synchronously; the rail it seats is this edit's own,
+    // so occupancy must already hold when observers run.
+    this.occupying = true
     const adoption = this.deps.adopt({
       text: intent.text ?? documentOf(blocks),
       images: images.map(image => ({ ref: image.ref, file: image.file })),
       picked: restored,
     })
-    if (adoption === undefined) { this.adopted = []; this.error = 'unknown'; return false }
-    this.attached = adoption.seated
-    this.occupying = true
+    if (adoption === undefined) {
+      this.restoring = false
+      this.occupying = false
+      this.adopted = []
+      this.error = 'unknown'
+      return false
+    }
+    this.attached = [...adoption.adopted, ...adoption.restored]
+    this.adoptedIds = adoption.adopted
+    this.restoring = false
     // The draft that was in the composer is gone; releasing its rail entries
     // revokes their previews and aborts their uploads.
     if (adoption.displaced.length > 0) this.deps.release(adoption.displaced)
@@ -495,14 +535,9 @@ export class QueueEditor {
 
   /**
    * Build the delivery payload. An untouched transfer keeps its original block
-   * order verbatim; an edited one uses the native composer's own ordering,
-   * where surviving original images precede newly picked ones and the text.
-   */
-  /**
-   * Build the delivery payload. An untouched transfer keeps its original blocks
-   * verbatim, including text between images. An edited transfer serializes the
-   * composer rail exactly as an ordinary draft does, so generic files ride their
-   * staged receipts instead of vanishing.
+   * order verbatim, including text between images; an edited one serializes the
+   * composer rail exactly as an ordinary draft does, so surviving original
+   * images, newly picked images, and generic files all reach the prompt.
    */
   private async contentFor(original: UserMessage['content']): Promise<PromptContentPart[]> {
     const blocks = editableBlocks(original) ?? []
@@ -511,7 +546,7 @@ export class QueueEditor {
     // A rail entry the adoption did not create — a newly picked image or a
     // generic file — is an edit even when the text and every original image
     // survived; replaying the original blocks would silently drop it.
-    const adoptedIds = this.adoptedIds
+    const adoptedIds = new Set(this.adoptedIds)
     const extras = composer.attachmentIds.filter(id => !adoptedIds.has(id))
     const untouched = extras.length === 0 && composer.text === documentOf(blocks)
       && surviving.length === this.adopted.length
@@ -526,7 +561,7 @@ export class QueueEditor {
     // Every rail entry the adoption did not create is serialized by the
     // ordinary draft path, which cites a settled upload receipt for a generic
     // file and refuses one that is still uploading.
-    const picked = composer.attachmentIds.filter(id => !this.adoptedIds.has(id))
+    const picked = composer.attachmentIds.filter(id => !adoptedIds.has(id))
     const serialized: PromptContentPart[] = picked.length === 0
       ? []
       : (await this.deps.serializeAttachments(picked)).map(part => part.type === 'file'

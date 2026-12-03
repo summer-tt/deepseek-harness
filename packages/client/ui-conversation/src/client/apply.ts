@@ -361,7 +361,11 @@ export function apply(ctx: Context, config: Config = Config({})): void {
           conversation.releaseDraftAttachments(seated)
           return undefined
         }
-        return { seated: seated.map(entry => entry.id), displaced }
+        // The row's own images keep their adopted bytes; restored picks are
+        // draft entries that still serialize on delivery. Both belong to this
+        // edit for cleanup.
+        const ids = seated.map(entry => entry.id)
+        return { adopted: ids.slice(0, draft.images.length), restored: ids.slice(draft.images.length), displaced }
       },
       release: (ids) => { conversation.releaseDraftAttachments(conversation.resolveDraftAttachments(ids)) },
       vacate: (ids) => {
