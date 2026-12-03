@@ -5,7 +5,9 @@ import type {} from '@deepseek-ai/dsh-client-product-analytics/client'
 import type { Context } from '@deepseek-ai/cordis'
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type {} from '@deepseek-ai/dsh-api-remotes/client'
-import type { SessionBinding } from '@deepseek-ai/dsh-api-session-controller/client'
+import type {
+  SessionBinding, SessionFace, SessionLiveEventEntry,
+} from '@deepseek-ai/dsh-api-session-controller/client'
 import type { GroupKey } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import { createSnapshotStore, type ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
@@ -87,6 +89,36 @@ export const inject = [
  * Mount all Chat-owned contributions.
  * @param ctx - Client root context.
  */
+/**
+ * Longest window one exact read may name, matching the Host's own page bound.
+ *
+ * An anchor is the Turn's `turn/start`; the rows a reader expects - the prompt and the
+ * reply - follow it, so a one-offset window would arrive with nothing to show.
+ */
+const TURN_WINDOW_RECORDS = 256
+
+/**
+ * Read the bounded span around one unloaded Turn's anchor.
+ *
+ * The window starts at the anchor and extends forward within the Host's page bound; nothing
+ * before the anchor belongs to this Turn. A span the Host refuses, or one that carries no
+ * renderable row, is a miss so the caller pages history instead of showing an empty region.
+ * @param session - Session whose exact reader answers.
+ * @param anchorSeq - The Turn's `turn/start` offset.
+ * @returns The window when it contains something this Turn can render from.
+ */
+async function readExactTurn(
+  session: SessionFace, anchorSeq: number,
+): Promise<{ entries: readonly SessionLiveEventEntry[]; startSeq: number; endSeq: number } | undefined> {
+  const window = await session.seekHistory(anchorSeq, anchorSeq + TURN_WINDOW_RECORDS)
+  if (window === undefined) return undefined
+  // Only rows that produce a transcript node make this window usable.
+  const renderable = window.entries.some(({ event }) =>
+    (event.type === 'user/message' || event.type === 'assistant/message') && event.surfaceOp === 'append')
+  if (!renderable) return undefined
+  return { entries: window.entries, startSeq: window.startSeq, endSeq: window.endSeq }
+}
+
 export function apply(ctx: Context): void {
   const quotaNotice = createSnapshotStore<QuotaNoticeState | null>(null)
   let quotaNoticeSeq = 0
@@ -294,9 +326,7 @@ export function apply(ctx: Context): void {
           // The exact reader is offered only beside the binding it was opened on, so a jump
           // that sees a replaced Session falls back to ordinary paging.
           readWindow: seq => ctx.sessions.binding(sessionId) === binding
-            ? session.seekHistory(seq, seq + 1).then(window => window === undefined
-              ? undefined
-              : { entries: window.entries, startSeq: window.startSeq, endSeq: window.endSeq })
+            ? readExactTurn(session, seq)
             : Promise.resolve(undefined),
           loadImage: Object.assign(
             (attachment: ImageAttachmentRef) => ctx.uiConversation.imageUrl(sessionId, attachment),

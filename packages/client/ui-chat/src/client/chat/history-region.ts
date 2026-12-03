@@ -1,0 +1,154 @@
+/**
+ * One historical reading region, assembled through the product's own pipeline.
+ *
+ * The region owns an independent event feed, node assembler and Chat view builder, so old
+ * Turns render with exactly the registered definitions the live window uses while never
+ * publishing into it. Its rows carry their own keys, which resolve only inside this region's
+ * node store, so nothing collides with the live window.
+ */
+import { useSyncExternalStore } from 'react'
+import { MutableSessionEventSource, type SessionLiveEventEntry } from '@deepseek-ai/dsh-api-session-controller/client'
+import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
+import type { ConversationNodeAssembler } from '@deepseek-ai/dsh-client-ui-conversation/client'
+import type { ChatSnapshot } from '../contract/snapshot.ts'
+import type { ChatFlowScope } from './flow-scope.tsx'
+import type { UseChat, UseChatNode, UseChatNodeProcess } from '../contract/slots.ts'
+
+/** A minimal snapshot source for values this region publishes. */
+function createStore<T>(initial: T): ObservableSnapshot<T> & { set(next: T): void } {
+  let value = initial
+  const listeners = new Set<() => void>()
+  return {
+    getSnapshot: () => value,
+    subscribe: (listener) => {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+    set: (next) => {
+      if (Object.is(value, next)) return
+      value = next
+      for (const listener of [...listeners]) listener()
+    },
+  }
+}
+
+/** Everything one historical region needs once its window is published. */
+export interface HistoryRegion {
+  /** Snapshot the region renders, or undefined before its first window. */
+  getSnapshot(): ChatSnapshot | undefined
+  subscribe(listener: () => void): () => void
+  /** Replace the whole region with one exact window. */
+  replace(entries: readonly SessionLiveEventEntry[]): void
+  /** Drop the region's rows and stop publishing. */
+  clear(): void
+  /** The flow scope that reads this region instead of the live window. */
+  readonly scope: ChatFlowScope
+}
+
+/**
+ * Build one region over the registries the live conversation already uses.
+ * @param assembler - Detached assembler owning this region's nodes.
+ * @returns The region, ready for its first window.
+ */
+export function createHistoryRegion(assembler: ConversationNodeAssembler): HistoryRegion {
+  const feed = new MutableSessionEventSource()
+  const snapshotStore = createStore<ChatSnapshot | undefined>(undefined)
+  const listeners = new Set<() => void>()
+  const subscribe = (listener: () => void): () => void => {
+    listeners.add(listener)
+    return () => { listeners.delete(listener) }
+  }
+  const publish = (): void => {
+    // The views publish through a flush: activating the target and draining it is what makes
+    // the assembled rows observable, exactly as the live binding does after a window lands.
+    assembler.activateTarget('chat')
+    assembler.flush()
+    snapshotStore.set(assembler.get('chat'))
+    for (const listener of [...listeners]) listener()
+  }
+  const scope = buildScope(subscribe, assembler)
+  return {
+    getSnapshot: () => snapshotStore.getSnapshot(),
+    subscribe,
+    replace: (entries) => {
+      feed.replace(entries, false)
+      assembler.replaceWindow(entries, false)
+      publish()
+    },
+    clear: () => {
+      feed.replace([], false)
+      assembler.replaceWindow([], false)
+      snapshotStore.set(undefined)
+      for (const listener of [...listeners]) listener()
+    },
+    scope,
+  }
+}
+
+/**
+ * Build a keyed selector hook over one region value source.
+ * @param subscribe - The region's change feed.
+ * @param read - Reads the source value for one key.
+ * @returns A hook accepting a bare key or a selector.
+ */
+function keyedHook<T>(
+  subscribe: (listener: () => void) => () => void,
+  read: (key: string) => T | undefined,
+): {
+  (key: string): T | undefined
+  <S>(key: string, selector: (value: T | undefined) => S, equal?: (left: S, right: S) => boolean): S
+} {
+  const hook = (key: string, selector?: (value: T | undefined) => unknown): unknown => {
+    const value = useSyncExternalStore(
+      subscribe,
+      () => read(key),
+      () => read(key),
+    )
+    return selector === undefined ? value : selector(value)
+  }
+  return hook as never
+}
+
+/**
+ * Read one region's stores through the shape the flow already consumes.
+ *
+ * Each hook follows the ordinary selector-hook contract over this region's own subscription,
+ * so a region publish re-renders the flow exactly as a live publish does.
+ * @param subscribe - The region's change feed.
+ * @param assembler - Detached assembler owning the region.
+ * @returns The scope for that region.
+ */
+function buildScope(subscribe: (listener: () => void) => () => void, assembler: ConversationNodeAssembler): ChatFlowScope {
+  const requireSnapshot = (): ChatSnapshot => {
+    const snapshot = assembler.get('chat')
+    if (snapshot === undefined) throw new Error('chat history region has no window yet')
+    return snapshot
+  }
+  const read = <T>(select: (snapshot: ChatSnapshot) => T): T => select(requireSnapshot())
+  const useChat: UseChat = select => useSyncExternalStore(
+    subscribe,
+    () => read(select),
+    () => read(select),
+  )
+  const useChatNode = ((key: string, select: (node: never) => unknown) => useSyncExternalStore(
+    subscribe,
+    () => select(read(snapshot => snapshot.nodes.get(key)) as never),
+    () => select(read(snapshot => snapshot.nodes.get(key)) as never),
+  )) as UseChatNode
+  const useChatNodeProcess = ((key: string, select: (value: never) => unknown) => useSyncExternalStore(
+    subscribe,
+    () => select(read(snapshot => snapshot.nodes.processSource(key).getSnapshot()) as never),
+    () => select(read(snapshot => snapshot.nodes.processSource(key).getSnapshot()) as never),
+  )) as UseChatNodeProcess
+  return {
+    useChat,
+    useChatNode,
+    useChatNodeProcess,
+    // Keyed hooks accept either a bare key or a selector, matching the slot contract.
+    useChatNodeBottom: keyedHook(subscribe, (key: string) =>
+      requireSnapshot().nodes.bottomSource(key).getSnapshot()),
+    useChatGroup: keyedHook(subscribe, (key: string) =>
+      assembler.grouped('chat')?.groupSource(key as never).getSnapshot()),
+    get nodeStore() { return requireSnapshot().nodes },
+  }
+}
