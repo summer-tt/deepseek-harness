@@ -7,9 +7,10 @@
  * node store, so nothing collides with the live window.
  */
 import { useSyncExternalStore } from 'react'
+import type { Context } from '@deepseek-ai/cordis'
 import { MutableSessionEventSource, type SessionLiveEventEntry } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
-import type { ConversationNodeAssembler } from '@deepseek-ai/dsh-client-ui-conversation/client'
+import { ConversationNodeAssembler } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type { ChatSnapshot } from '../contract/snapshot.ts'
 import type { ChatFlowScope } from './flow-scope.tsx'
 import type { UseChat, UseChatNode, UseChatNodeProcess } from '../contract/slots.ts'
@@ -48,6 +49,19 @@ export interface HistoryRegion {
   clear(): void
   /** The flow scope that reads this region instead of the live window. */
   readonly scope: ChatFlowScope
+}
+
+/**
+ * Build a detached assembler over the conversation's own registries.
+ *
+ * The registries are the ones the live conversation registered, so a historical row is
+ * assembled by the same definitions the live window uses rather than a parallel copy.
+ * @param ctx - Client context carrying the Conversation service.
+ * @returns An assembler owned by one region.
+ */
+export function createHistoryAssembler(ctx: Context): ConversationNodeAssembler {
+  const conversation = ctx.uiConversation
+  return new ConversationNodeAssembler(conversation.events, conversation.views, conversation.groups)
 }
 
 /**

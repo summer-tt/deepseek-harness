@@ -16,6 +16,8 @@ export interface ChatNavigationInput extends Pick<ChatViewSlotProps, 'loadOlder'
    * exactly as it always did.
    */
   readonly readWindow?: ((seq: number) => Promise<ChatReadingWindow | undefined>) | undefined
+  /** Receives one exact window when a jump reaches a Turn beyond the committed rows. */
+  readonly onExactWindow?: ((window: ChatReadingWindow) => void) | undefined
   readonly firstSeq: ChatNode['anchorSeq'] | null
   readonly hasMore: boolean
   readonly loadingOlder: boolean
@@ -149,6 +151,9 @@ export class ChatNavigation {
         this.request(jump)
         return
       }
+      // The window is handed to the view, which renders it in its own region; the committed
+      // window is never extended by it.
+      this.input.onExactWindow?.(window)
       jump.phase = 'settled'
       this.reconcile()
     }, () => {

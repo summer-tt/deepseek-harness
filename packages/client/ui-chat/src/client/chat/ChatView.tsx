@@ -19,6 +19,16 @@ import { TurnNavigator } from './TurnNavigator.tsx'
 import { mergeTurnRailItems } from './turn-rail-items.ts'
 import { useTextInteraction } from './text-interaction.ts'
 import { useChatScroll } from './use-chat-scroll.ts'
+import { ChatFlowScopeProvider } from './flow-scope.tsx'
+import type { ChatReadingWindow } from './use-chat-navigation.ts'
+import { createHistoryRegion, type HistoryRegion } from './history-region.ts'
+import { HistoryRows } from './history-rows.tsx'
+
+/** One region mounted over the window the reader asked for. */
+interface HistoryMount {
+  readonly window: ChatReadingWindow
+  readonly region: HistoryRegion
+}
 import { fileMediaUrl, resolveWorkspacePath, sessionFileAddress } from '@deepseek-ai/dsh-util-workspace-path'
 import css from './ChatView.module.css'
 
@@ -63,7 +73,8 @@ const MOTION_TAIL_MS = 800
 export function ChatView({
   useSession, useChat, useConversation, useSessions, renderSlot,
   sessionId, openFile, openExternalLink, resolveFilePath, useContextMenu,
-  loadOlder, consumeOlder, loadThrough, readWindow, loadImage, inspectCall, chatScroll, chatReadingPosition, occurrence = 'main', forkAt,
+  loadOlder, consumeOlder, loadThrough, readWindow, loadImage, inspectCall, chatScroll, chatReadingPosition,
+  occurrence = 'main', forkAt, createHistoryAssembler,
   usePresentation, useProjection, useInteractionIds, dispatchInteraction, t, fileDrag,
 }: ChatViewSlotProps) {
   const { getTriggerProps } = useContextMenu()
@@ -219,12 +230,33 @@ export function ChatView({
   const latestSteering = pendingInputs.findLast(item => 'source' in item)
   const steeringId = latestSteering?.source.kind === 'user' && 'rpcId' in latestSteering.source
     ? latestSteering.source.rpcId : latestSteering?.id ?? null
+  // A historical region renders its own rows in its own scroll container; the live list stays
+  // mounted behind it and keeps updating, so the composer and running Turn remain usable.
+  const [region, setRegion] = useState<HistoryMount | undefined>(undefined)
+  const regionEpoch = useRef<number | undefined>(undefined)
+  // A rewind replaces the journal authority; a region opened under the previous generation
+  // can no longer describe what the reader is looking at, so it drops instead of lingering.
+  useEffect(() => {
+    if (region === undefined) { regionEpoch.current = undefined; return }
+    if (regionEpoch.current === undefined) { regionEpoch.current = historyEpoch; return }
+    if (regionEpoch.current !== historyEpoch) setRegion(undefined)
+  }, [region, historyEpoch])
+  const openRegion = useCallback((window: ChatReadingWindow) => {
+    if (createHistoryAssembler === undefined) return
+    setRegion({ window, region: createHistoryRegion(createHistoryAssembler()) })
+  }, [createHistoryAssembler])
+  // The window publishes through an effect so assembling never runs during render.
+  useEffect(() => {
+    if (region === undefined) return
+    region.region.replace(region.window.entries as never, region.window.startSeq)
+  }, [region])
   const scroll = useChatScroll({
     isOpen: canPage,
     historyVisible: availability !== 'unavailable', historyWindow, historyEpoch,
     order, firstSeq, lastKey, running, loadingOlder, historyLoadStatus, hasMore, chatScroll: position,
     loadOlder, consumeOlder, loadThrough, deferCompletedTurns,
     ...(readWindow === undefined ? {} : { readWindow }),
+    onExactWindow: openRegion,
     lastIsUser: lastKey !== null && nodeStore.get(lastKey)?.kind === 'user',
     steeringId,
     submissionId: visibleSubmissions.at(-1)?.requestId ?? null,
@@ -232,6 +264,11 @@ export function ChatView({
     loadedTurns: turnNavigationItems,
     transcriptView,
   })
+  const closeRegion = useCallback(() => {
+    setRegion(undefined)
+    // Returning to the newest rows is the ordinary path: cancel paging and follow the tail.
+    scroll.returnToBottom()
+  }, [scroll])
   const interactionSurfaceRef = useRef<HTMLDivElement>(null)
   const interactionIds = useInteractionIds(ids => ids)
   const textInteraction = useTextInteraction(scroll.columnRef, interactionSurfaceRef, dispatchInteraction, interactionIds)
@@ -249,7 +286,26 @@ export function ChatView({
         />
       )}
       <div className={css.root} data-chat-following-tail={scroll.followingTail ? '' : undefined}>
-        <div ref={scroll.listRef} className={css.scroll}>
+        {region !== undefined && (
+          // The historical region is the one visible, keyboard-scrollable conversation list
+          // while the reader is in it. The live list stays mounted underneath and keeps
+          // updating, so the composer and a running Turn stay usable.
+          <div className={css.scroll} data-chat-history-region="">
+            <div className={css.column}>
+              <button type="button" onClick={closeRegion}>
+                {t('chat.toBottom')}
+              </button>
+              <ChatFlowScopeProvider scope={region.region.scope}>
+                <HistoryRows region={region.region} deferCollapse={deferCollapse} cwd={cwd}
+                  openFile={requestOpenFile} inspectCall={inspectCall} forkAt={forkAt} loadImage={loadImage}>
+                  {owner => renderSlot('conversation.chat.flow', owner, { hookContext: flowContext })}
+                </HistoryRows>
+              </ChatFlowScopeProvider>
+            </div>
+          </div>
+        )}
+        <div ref={scroll.listRef} className={css.scroll}
+          {...(region === undefined ? {} : { hidden: true, 'aria-hidden': true })}>
           <div ref={scroll.columnRef} className={css.column} data-chat-flow=""
             data-chat-motion={deferCompletedTurns && scroll.initialized
               && (running || motionTail || pendingInputs.length > 0) ? '' : undefined}>

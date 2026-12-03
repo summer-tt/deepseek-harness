@@ -170,4 +170,3 @@ describe('history region flow mount', () => {
     view.unmount()
   })
 })
-

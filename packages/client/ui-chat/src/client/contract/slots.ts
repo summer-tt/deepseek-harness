@@ -1,6 +1,7 @@
 /** Chat-owned Slot declarations and composed component props. */
 import type { RefObject } from 'react'
 import type { ChatReadingWindow } from '../chat/use-chat-navigation.ts'
+import type { ConversationNodeAssembler } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type { MessageId } from '@deepseek-ai/dsh-llm/brand'
 import type { SessionId, SessionSeq } from '@deepseek-ai/dsh-session/types'
 import type { PendingSubmission } from '@deepseek-ai/dsh-api-session-controller/client'
@@ -372,6 +373,11 @@ export interface ChatViewInjected {
    * window. Omitted when this Session has no local exact reader, so a jump pages as before.
    */
   readWindow?: ((seq: number) => Promise<ChatReadingWindow | undefined>) | undefined
+  /**
+   * Build one detached assembler over the Conversation registries, for a historical region.
+   * Omitted when this view cannot host a region, so no region is ever created.
+   */
+  createHistoryAssembler?: (() => ConversationNodeAssembler) | undefined
   loadImage: MessageImageLoader
   /** Resolve position access for one committed authorization generation. */
   chatReadingPosition?: (epoch: number | undefined, occurrence: 'main' | 'embedded') => ChatScrollMemory

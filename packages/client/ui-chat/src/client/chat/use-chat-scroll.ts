@@ -4,7 +4,7 @@ import type { TranscriptViewMode } from '../../chat-settings.ts'
 import type { ConversationSnapshot } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type { ChatSnapshot } from '../contract/snapshot.ts'
 import type { ChatViewSlotProps } from '../contract/slots.ts'
-import { useChatNavigation, type ChatNavigation, type ChatNavigationInput } from './use-chat-navigation.ts'
+import { useChatNavigation, type ChatNavigation, type ChatNavigationInput, type ChatReadingWindow } from './use-chat-navigation.ts'
 import { useChatReading, type ChatReadingState } from './use-chat-reading.ts'
 import { useChatViewport } from './use-chat-viewport.ts'
 import type { FlowMotionRows } from './flow-motion.ts'
@@ -28,6 +28,8 @@ export interface ChatScrollInput extends ChatNavigationInput {
   /** A changed work-details preference resets fold reservations after the layout settles. */
   readonly transcriptView: TranscriptViewMode
   readonly loadedTurns: ReturnType<ChatSnapshot['navigation']['items']>
+  /** Receives one exact window when the reader reaches a Turn beyond the committed rows. */
+  readonly onExactWindow?: ((window: ChatReadingWindow) => void) | undefined
 }
 
 interface ChatScrollState extends ChatReadingState {
@@ -64,8 +66,9 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
   const navigationInput = useMemo(() => ({
     firstSeq, durableFirstSeq, loadingOlder, hasMore, historyLoadStatus, isOpen, loadOlder, consumeOlder, loadThrough,
     ...(input.readWindow === undefined ? {} : { readWindow: input.readWindow }),
+    ...(input.onExactWindow === undefined ? {} : { onExactWindow: input.onExactWindow }),
   }), [firstSeq, durableFirstSeq, loadingOlder, hasMore, historyLoadStatus, isOpen, loadOlder, consumeOlder, loadThrough,
-    input.readWindow])
+    input.readWindow, input.onExactWindow])
   const { navigation, busyTurn, historyPending, historyProcessing } = useChatNavigation(viewport, reading, navigationInput)
   const content = useRef<{ input: ChatScrollInput; applied: ChatScrollInput | null; opened: boolean }>({
     input, applied: null, opened: false,
