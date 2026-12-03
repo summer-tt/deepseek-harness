@@ -120,10 +120,26 @@ export function seekEnvelopeWidths(metadata: SeekReplyMetadata): {
 } {
   const hostEnvelope = hostReplyEnvelope(metadata)
   const desktopEnvelope = desktopSeekEnvelope(metadata)
+  // Each envelope is bounded before it is encoded: a header carries caller-supplied strings
+  // with no length limit of their own, so allocating its JSON first could cost far more than
+  // the budget this function exists to enforce.
   return {
-    host: { envelope: hostEnvelope, bytes: byteLength(hostEnvelope) },
-    desktop: { envelope: desktopEnvelope, bytes: byteLength(desktopEnvelope) },
+    host: { envelope: hostEnvelope, bytes: boundedBytes(hostEnvelope) },
+    desktop: { envelope: desktopEnvelope, bytes: boundedBytes(desktopEnvelope) },
   }
+}
+
+/**
+ * Measure one value, refusing to encode it once it is already past the budget.
+ *
+ * A value that cannot fit is reported as one byte more than the ceiling, which every
+ * caller compares against; the point is that its JSON is never allocated at all.
+ * @param value Value to measure.
+ * @returns Its UTF-8 length, or one past the ceiling when it certainly exceeds it.
+ */
+function boundedBytes(value: unknown): number {
+  if (!withinBudget(value, DESKTOP_HISTORY_SEEK_BYTES)) return DESKTOP_HISTORY_SEEK_BYTES + 1
+  return byteLength(value)
 }
 
 /**

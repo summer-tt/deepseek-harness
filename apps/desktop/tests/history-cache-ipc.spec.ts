@@ -442,7 +442,7 @@ it('reuses bounded, aligned pages across windows with current private Host recor
     expect(id).toBe(target.sessionId)
     calls.push(range)
     return {
-      version: 'v1', cursor: 1799, liveCursor: 1799, liveCursor: 1799,
+      version: 'v1', cursor: 1799, liveCursor: 1799,
       ...(range === undefined ? {} : { window: {
         ...canonical, entries: canonical.entries.slice(range.startSeq, range.endSeq), hasMore: range.startSeq > 0,
       } }),
@@ -672,7 +672,7 @@ it('answers one exact target window without reading the journal between the targ
   f.pool.setHistoryVersionReader(async (_id, range) => {
     calls.push(range)
     return {
-      version: 'v1', cursor: 1799, liveCursor: 1799, liveCursor: 1799,
+      version: 'v1', cursor: 1799, liveCursor: 1799,
       ...(range === undefined ? {} : { window: {
         ...canonical, entries: canonical.entries.slice(range.startSeq, range.endSeq), hasMore: range.startSeq > 0,
       } }),
@@ -703,7 +703,7 @@ it('reads an unretained target window as exactly that range from the private Hos
   f.pool.setHistoryVersionReader(async (_id, range) => {
     calls.push(range)
     return {
-      version: 'v1', cursor: 1799, liveCursor: 1799, liveCursor: 1799,
+      version: 'v1', cursor: 1799, liveCursor: 1799,
       ...(range === undefined ? {} : { window: {
         ...canonical, entries: canonical.entries.slice(range.startSeq, range.endSeq), hasMore: range.startSeq > 0,
       } }),
@@ -795,7 +795,7 @@ it('accepts one legal large record on both the cold and the cached path', async 
     const records = range === undefined ? [] : canonical.entries.slice(range.startSeq, range.endSeq)
     if (range !== undefined && !fitsHistoryReply(metadataOf(canonical, range), records)) return undefined
     return {
-      version: 'v1', cursor: 0, liveCursor: 0, liveCursor: 0,
+      version: 'v1', cursor: 0, liveCursor: 0,
       ...(range === undefined ? {} : { window: { ...canonical, entries: records, hasMore: range.startSeq > 0 } }),
     }
   })
@@ -832,7 +832,7 @@ it('refuses two legal records composed into one window on both paths', async () 
     const records = range === undefined ? [] : canonical.entries.slice(range.startSeq, range.endSeq)
     if (range !== undefined && !fitsHistoryReply(metadataOf(canonical, range), records)) return undefined
     return {
-      version: 'v1', cursor: 1, liveCursor: 1, liveCursor: 1,
+      version: 'v1', cursor: 1, liveCursor: 1,
       ...(range === undefined ? {} : { window: { ...canonical, entries: records, hasMore: range.startSeq > 0 } }),
     }
   })

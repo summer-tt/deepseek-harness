@@ -1,5 +1,5 @@
 /** Boundary behaviour of the one byte budget both seek paths apply. */
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
   DESKTOP_HISTORY_SEEK_BYTES, DESKTOP_HISTORY_SEEK_RECORDS, byteLength,
   desktopSeekEnvelope, desktopSeekEnvelopeBytes, fitsHistoryReply, fitsMeasuredHistoryReply,
@@ -177,6 +177,19 @@ describe('seek reply budget boundaries', () => {
     expect(utf16).toBeLessThan(DESKTOP_HISTORY_SEEK_BYTES)
     expect(utf8).toBeGreaterThan(DESKTOP_HISTORY_SEEK_BYTES)
     expect(fitsHistoryReply(meta, [record(1)])).toBe(false)
+  })
+
+  it('refuses an envelope far past the budget without encoding it', () => {
+    // A header may carry a cwd with no length limit of its own. Stringifying it first would
+    // allocate megabytes only to learn that it cannot fit, so the bound must run first.
+    const meta = metadata(realHeader('/' + 'x'.repeat(4 * 1024 * 1024)), 0, 1)
+    const stringify = vi.spyOn(JSON, 'stringify')
+    expect(fitsHistoryReply(meta, [])).toBe(false)
+    // Only the small record-free probe may be encoded; the huge header never is.
+    for (const call of stringify.mock.calls) {
+      expect(JSON.stringify(call[0] as never).length).toBeLessThan(DESKTOP_HISTORY_SEEK_BYTES * 2)
+    }
+    stringify.mockRestore()
   })
 
   it('keeps the record ceiling at one logical page', () => {
