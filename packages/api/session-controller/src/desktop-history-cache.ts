@@ -24,6 +24,25 @@ export const DESKTOP_HISTORY_IPC_RECORDS = 4 * DESKTOP_HISTORY_PAGE_SIZE
  * answer inside what one aligned retention request already covers.
  */
 export const DESKTOP_HISTORY_SEEK_RECORDS = DESKTOP_HISTORY_PAGE_SIZE
+/**
+ * Maximum encoded bytes for one exact seek answer, envelope and field overhead included.
+ *
+ * This is the same ceiling the private Host already applies to one attested range
+ * response, so a retained window and a freshly read one accept and refuse the same
+ * windows. It is deliberately far below {@link DESKTOP_HISTORY_IPC_BYTES}: that
+ * budget governs a whole older-page checkout, and reusing it here would let several
+ * individually valid retention ranges compose into a window the Host would refuse.
+ */
+export const DESKTOP_HISTORY_SEEK_BYTES = 256 * 1024
+/**
+ * Envelope allowance inside {@link DESKTOP_HISTORY_SEEK_BYTES}.
+ *
+ * A seek answer is not just its entries: the range, the generation and the reply
+ * discriminators travel beside them. These slots are subtracted before any entry is
+ * admitted, so the ceiling bounds the whole answer and not only the record bodies.
+ */
+export const DESKTOP_HISTORY_SEEK_OVERHEAD = 48 + 5 * 32 + 32 + 8
+  + 2 * ('startSeq'.length + 'endSeq'.length + 'historyVersion'.length + 'type'.length + 'requestId'.length)
 export type { RetainedWindow } from './history-cache-retention.ts'
 
 /** The structured-cloneable history suffix crossing the Desktop IPC. */

@@ -1,7 +1,9 @@
 /** Byte-weighted Desktop logical pages for one version-checked local Host. */
+import { Buffer } from 'node:buffer'
 import { isDeepStrictEqual } from 'node:util'
 import {
-  DESKTOP_HISTORY_IPC_BYTES, DESKTOP_HISTORY_IPC_RECORDS, DESKTOP_HISTORY_PAGE_SIZE, DESKTOP_HISTORY_SEEK_RECORDS,
+  DESKTOP_HISTORY_IPC_BYTES, DESKTOP_HISTORY_IPC_RECORDS, DESKTOP_HISTORY_PAGE_SIZE,
+  DESKTOP_HISTORY_SEEK_BYTES, DESKTOP_HISTORY_SEEK_OVERHEAD, DESKTOP_HISTORY_SEEK_RECORDS,
   cacheEntryOverhead, retainedWeightWithin, type DesktopHistoryAllocation,
   type DesktopHistoryOpening, type DesktopHistoryPageRequest, type DesktopHistorySeekRequest,
   type DesktopHistorySeekWindow, type DesktopHistoryWindow,
@@ -21,8 +23,22 @@ type Journal = {
 type Page = {
   readonly journal: Journal
   readonly index: number
-  readonly entries: Map<number, { readonly entry: Entry; readonly bytes: number }>
+  /**
+   * `bytes` is the retained heap estimate used for LRU accounting; `encoded` is the
+   * real JSON byte length, which is the only figure comparable with the private
+   * Host's own ceiling. Keeping both avoids pricing one answer with two rulers.
+   */
+  readonly entries: Map<number, { readonly entry: Entry; readonly bytes: number; readonly encoded: number }>
   bytes: number
+}
+
+/**
+ * Measure one record the way the private Host measures its own answer.
+ * @param entry Retained wire record.
+ * @returns UTF-8 JSON byte length of the record alone.
+ */
+function encodedBytes(entry: Entry): number {
+  return Buffer.byteLength(JSON.stringify(entry))
 }
 
 /**
@@ -38,16 +54,20 @@ function readSeekWindow(
   const { historyVersion, startSeq, endSeq } = request
   if (journal.version !== historyVersion || startSeq >= endSeq) return undefined
   if (endSeq - startSeq > DESKTOP_HISTORY_SEEK_RECORDS) return undefined
-  const overhead = retainedWeightWithin(journal.header, DESKTOP_HISTORY_IPC_BYTES)
+  // The ceiling is the one the private Host already applies to this same range, so a
+  // retained answer and a freshly read one accept exactly the same windows. Every
+  // retained entry was admitted under the wider checkout budget, so several separately
+  // valid retention ranges can compose into a window that must be refused here.
+  const overhead = retainedWeightWithin(journal.header, DESKTOP_HISTORY_SEEK_BYTES - DESKTOP_HISTORY_SEEK_OVERHEAD)
   if (overhead === undefined) return undefined
-  let bytes = 1024 + overhead
+  let bytes = DESKTOP_HISTORY_SEEK_OVERHEAD + overhead
   const entries: Entry[] = []
   const touched = new Set<Page>()
   for (let seq = startSeq; seq < endSeq; seq++) {
     const page = journal.pages.get(Math.floor(seq / DESKTOP_HISTORY_PAGE_SIZE))
     const stored = page?.entries.get(seq)
     if (page === undefined || stored === undefined) return undefined
-    if ((bytes += stored.bytes) > DESKTOP_HISTORY_IPC_BYTES) return undefined
+    if ((bytes += stored.encoded) > DESKTOP_HISTORY_SEEK_BYTES) return undefined
     touched.add(page)
     entries.push(stored.entry)
   }
@@ -168,7 +188,7 @@ export class DesktopHistoryPages {
       }
       if (page.bytes + bytes > limit) continue
       changed = true
-      page.entries.set(seq, { entry, bytes })
+      page.entries.set(seq, { entry, bytes, encoded: encodedBytes(entry) })
       page.bytes += bytes
       journal.bytes += bytes
       this.bytes += bytes

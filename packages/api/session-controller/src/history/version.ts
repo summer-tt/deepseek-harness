@@ -7,11 +7,14 @@ import type { SessionObservation } from '@deepseek-ai/dsh-session-query'
 import type { PeerScope } from '@deepseek-ai/dsh-typert-protocol'
 import { fitsHistoryJson, pageRecords } from '../history.ts'
 import { DESKTOP_WARM_OPENING_BYTES, DESKTOP_WARM_OPENING_RECORDS } from '../history-cache-budget.ts'
+import { DESKTOP_HISTORY_SEEK_BYTES, DESKTOP_HISTORY_SEEK_RECORDS } from '../desktop-history-cache.ts'
 import { isHistoryRewindMarker } from '../history-version-marker.ts'
 import type { DesktopHistoryOpening, DesktopHistoryVersionRange, DesktopHistoryVersionReceipt, SessionEventsPage, SessionHistoryRecord, SessionPageRequest } from '../types.ts'
 
-const MAX_RANGE_RECORDS = 256
-const MAX_RANGE_BYTES = 256 * 1024
+// One attested range and one exact seek answer are the same size, so a window Main
+// retains and a window the Host re-reads are accepted or refused by the same numbers.
+const MAX_RANGE_RECORDS = DESKTOP_HISTORY_SEEK_RECORDS
+const MAX_RANGE_BYTES = DESKTOP_HISTORY_SEEK_BYTES
 /** Bound on an accepted history version string received from the wire. */
 const MAX_VERSION_LENGTH = 256
 /**
