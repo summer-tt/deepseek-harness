@@ -148,6 +148,8 @@ type HarnessUpdate = ChatSlice & Partial<TestSessionSnapshot> & {
   readonly readWindow?: (seq: number) => Promise<import('../src/client/chat/use-chat-navigation.ts').ChatReadingWindow | undefined>
   /** Present only in cases that mount a historical region. */
   readonly createHistoryAssembler?: () => never
+  /** Present only in cases that mount a historical region. */
+  readonly holdsHistoryAuthority?: (authority: never) => boolean
 }
 
 /** Scripted Chat target source, independent from Session lifecycle state. */
@@ -399,6 +401,7 @@ function makeHarness(
     chat: initialChat, nodes, partial, runningCalls, turnTimings, turnEnds, turnUsages,
     readWindow: readWindowInit,
     createHistoryAssembler: createHistoryAssemblerInit,
+    holdsHistoryAuthority: holdsHistoryAuthorityInit,
     ...sessionInit
   } = init
   const chatSlice: ChatSlice = {
@@ -589,6 +592,7 @@ function makeHarness(
     loadThrough,
     ...(readWindowInit === undefined ? {} : { readWindow: readWindowInit }),
     ...(createHistoryAssemblerInit === undefined ? {} : { createHistoryAssembler: createHistoryAssemblerInit }),
+    ...(holdsHistoryAuthorityInit === undefined ? {} : { holdsHistoryAuthority: holdsHistoryAuthorityInit }),
     loadImage: vi.fn(() => Promise.reject(new Error('not used'))),
     chatScroll,
     forkAt,
@@ -5218,39 +5222,91 @@ it('does not infer menu targets from links or data attributes inside a plugin fl
   expect(h.props.resolveFilePath).not.toHaveBeenCalled()
 })
 
+/** A detached assembler over the Chat view definition, for a historical region. */
+async function historyAssemblerFactory(): Promise<() => never> {
+  const { ConversationNodeAssembler } = await import('@deepseek-ai/dsh-client-ui-conversation/client')
+  const { messageDefinition } = await import('../src/client/conversation-nodes/message.ts')
+  const { chatViewDefinition } = await import('../src/client/conversation-nodes/chat-snapshot-builder.ts')
+  return () => new ConversationNodeAssembler(
+    { entries: () => [messageDefinition], fallbackEntry: () => undefined },
+    { entries: () => [chatViewDefinition] },
+  ) as never
+}
+
 describe('historical region mount', () => {
   it('mounts a historical region with real rows and returns to the newest rows', async () => {
     const later = [userInTurn(8, 'third prompt', 3), assistant(9, 'third response', 3)]
     const entries = [
+      // The window opens before the target, so the clicked Turn is not its first row.
       { type: 'event', event: { type: 'turn/start', seq: 0, time: 1, data: { turn: 1 } } },
       { type: 'event', event: { type: 'user/message', seq: 1, time: 2, surfaceOp: 'append',
+        data: { id: 'filler', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'earlier prompt' }] } } },
+      { type: 'event', event: { type: 'turn/end', seq: 2, time: 3, data: { turn: 1, reason: { kind: 'completed' } } } },
+      { type: 'event', event: { type: 'turn/start', seq: 3, time: 4, data: { turn: 2 } } },
+      { type: 'event', event: { type: 'user/message', seq: 4, time: 5, surfaceOp: 'append',
         data: { id: 'old', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'deep prompt' }] } } },
     ]
     const readWindow = vi.fn(async (seq: number) => ({
       entries, startSeq: seq, endSeq: seq + entries.length, historyVersion: 'v1',
+      authority: { generation: 1, historyVersion: 'v1' },
     }))
-    const { ConversationNodeAssembler } = await import('@deepseek-ai/dsh-client-ui-conversation/client')
-    const { messageDefinition } = await import('../src/client/conversation-nodes/message.ts')
-    const { chatViewDefinition } = await import('../src/client/conversation-nodes/chat-snapshot-builder.ts')
-    const createHistoryAssembler = () => new ConversationNodeAssembler(
-      { entries: () => [messageDefinition], fallbackEntry: () => undefined },
-      { entries: () => [chatViewDefinition] },
-    )
-    const h = makeHarness({ nodes: later, readWindow, createHistoryAssembler }, { hasMore: true })
+    const holdsHistoryAuthority = vi.fn(() => true)
+    const createHistoryAssembler = await historyAssemblerFactory()
+    const h = makeHarness({ nodes: later, readWindow, createHistoryAssembler, holdsHistoryAuthority }, { hasMore: true })
     h.setOutline([
-      { turn: 1, seq: 0, prompt: 'deep prompt', response: '' },
+      { turn: 2, seq: 3, prompt: 'deep prompt', response: '' },
       { turn: 3, seq: 8, prompt: 'third prompt', response: 'third response' },
     ])
     const view = render(<h.ChatView {...h.props} />)
-    const first = await view.findByRole('button', { name: '加载并跳转到第 1 轮' })
+    const first = await view.findByRole('button', { name: '加载并跳转到第 2 轮' })
+    // jsdom has no layout, so the alignment call is observed through a spy on the element.
+    const scrolled: string[] = []
+    Element.prototype.scrollIntoView = function scrollIntoView(this: Element) {
+      scrolled.push((this as HTMLElement).dataset.chatTurn ?? '')
+    }
     fireEvent.click(first)
     // The region becomes the visible conversation list and carries assembled rows.
     await vi.waitFor(() => { expect(view.container.querySelector('[data-chat-history-region]')).not.toBeNull() })
     // A published region answers the jump: history is never paged for a Turn already on screen.
     expect(h.loadThrough).not.toHaveBeenCalled()
+    // The click targeted Turn 2, which is not the window's first row, and that row was aligned.
+    expect(scrolled.at(-1)).toBe('2')
     // Returning to the newest rows drops the region.
     const regionEl = view.container.querySelector('[data-chat-history-region]') as HTMLElement
     fireEvent.click(within(regionEl).getAllByRole('button')[0]!)
     await vi.waitFor(() => { expect(view.container.querySelector('[data-chat-history-region]')).toBeNull() })
   })
+
+  it('never renders rows whose authority a version-only change has invalidated', async () => {
+    const later = [userInTurn(8, 'third prompt', 3), assistant(9, 'third response', 3)]
+    const entries = [
+      // The window opens before the target, so the clicked Turn is not its first row.
+      { type: 'event', event: { type: 'turn/start', seq: 0, time: 1, data: { turn: 1 } } },
+      { type: 'event', event: { type: 'user/message', seq: 1, time: 2, surfaceOp: 'append',
+        data: { id: 'filler', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'earlier prompt' }] } } },
+      { type: 'event', event: { type: 'turn/end', seq: 2, time: 3, data: { turn: 1, reason: { kind: 'completed' } } } },
+      { type: 'event', event: { type: 'turn/start', seq: 3, time: 4, data: { turn: 2 } } },
+      { type: 'event', event: { type: 'user/message', seq: 4, time: 5, surfaceOp: 'append',
+        data: { id: 'old', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'deep prompt' }] } } },
+    ]
+    const readWindow = vi.fn(async (seq: number) => ({
+      entries, startSeq: seq, endSeq: seq + entries.length, historyVersion: 'v1',
+      authority: { generation: 1, historyVersion: 'v1' },
+    }))
+    const createHistoryAssembler = await historyAssemblerFactory()
+    // The epoch never moves; only the attested version changes, as a rewind does.
+    const holdsHistoryAuthority = vi.fn(() => false)
+    const h = makeHarness({ nodes: later, readWindow, createHistoryAssembler, holdsHistoryAuthority }, { hasMore: true })
+    h.setOutline([
+      { turn: 1, seq: 0, prompt: 'deep prompt', response: '' },
+      { turn: 3, seq: 8, prompt: 'third prompt', response: 'third response' },
+    ])
+    const view = render(<h.ChatView {...h.props} />)
+    fireEvent.click(await view.findByRole('button', { name: '加载并跳转到第 1 轮' }))
+    // The authority is refused, so no region is published and the jump falls back to paging.
+    await vi.waitFor(() => { expect(h.loadThrough).toHaveBeenCalled() })
+    expect(view.container.querySelector('[data-chat-history-region]')).toBeNull()
+    expect(holdsHistoryAuthority).toHaveBeenCalled()
+  })
+
 })

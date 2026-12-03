@@ -11,6 +11,7 @@ import type {
 import type { GroupKey } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import { createSnapshotStore, type ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 import { createHistoryAssembler } from './chat/history-region.ts'
+import type { SeekAuthority } from './chat/use-chat-navigation.ts'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar-right/client'
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar-browser/client'
@@ -116,6 +117,7 @@ export async function readExactTurn(
   startSeq: number
   endSeq: number
   historyVersion: string
+  authority: SeekAuthority
 } | undefined> {
   const window = await session.seekHistory(anchorSeq, anchorSeq + TURN_WINDOW_RECORDS)
   if (window === undefined) return undefined
@@ -132,6 +134,7 @@ export async function readExactTurn(
   return {
     entries: window.entries, startSeq: window.startSeq, endSeq: window.endSeq,
     historyVersion: window.historyVersion,
+    authority: window.authority,
   }
 }
 
@@ -347,6 +350,13 @@ export function apply(ctx: Context): void {
           // A historical region assembles through the registries this conversation already
           // registered, so its rows use the same definitions as the live window.
           createHistoryAssembler: () => createHistoryAssembler(ctx),
+          // The view re-checks the captured authority itself before publishing, so a stale
+          // answer is refused even when no notification has arrived yet.
+          holdsHistoryAuthority: (authority) => {
+            if (ctx.sessions.binding(sessionId) !== binding) return false
+            const current = ctx.sessions.binding(sessionId)
+            return current !== undefined && current.session.holdsSeekAuthority(authority as never)
+          },
           loadImage: Object.assign(
             (attachment: ImageAttachmentRef) => ctx.uiConversation.imageUrl(sessionId, attachment),
             { peek: (attachment: ImageAttachmentRef) => ctx.uiConversation.peekImageUrl(sessionId, attachment) },

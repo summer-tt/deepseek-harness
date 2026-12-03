@@ -42,6 +42,20 @@ export interface ChatReadingWindow {
   readonly endSeq: number
   /** Generation that authorized these entries, carried so a stale window can be refused. */
   readonly historyVersion?: string
+  /**
+   * The authority the read was answered under, captured before the await.
+   * The view re-checks it synchronously before publishing, so a change that leaves the epoch
+   * untouched - a version-only transition - still refuses stale bytes.
+   */
+  readonly authority?: SeekAuthority
+  /** The Turn the reader clicked, so the region can align that row rather than its first. */
+  readonly anchorTurn?: number
+}
+
+/** The Session-side identity an exact answer was produced under. */
+export interface SeekAuthority {
+  readonly generation: number
+  readonly historyVersion: string
 }
 
 interface TurnJump {
@@ -160,7 +174,9 @@ export class ChatNavigation {
       // A published region answers the jump. Reconciling would compare the anchor against the
       // live window and page history for a Turn that is already on screen, so the jump ends
       // here and the view owns the landing from its own region.
-      const published = this.input.onExactWindow?.(window) === true
+      // The clicked Turn travels with the window so the region can align that row; the window
+      // itself may begin before or after it.
+      const published = this.input.onExactWindow?.({ ...window, anchorTurn: jump.turn }) === true
       if (!published) { this.request(jump); return }
       this.cancel()
     }, () => {

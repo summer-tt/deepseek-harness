@@ -24,18 +24,6 @@ import type { ChatReadingWindow } from './use-chat-navigation.ts'
 import { createHistoryRegion, type HistoryRegion } from './history-region.ts'
 import { HistoryRows } from './history-rows.tsx'
 
-/**
- * Whether two journal generations are the same one.
- * A Session that has not published an epoch yet reports none, and `undefined` must compare
- * equal to `undefined` so a region opened in that state is not dropped immediately.
- * @param left - generation recorded when the region opened.
- * @param right - current generation.
- * @returns whether the region still belongs to the current generation.
- */
-function sameGeneration(left: number | undefined, right: number | undefined): boolean {
-  return left === right
-}
-
 /** One region mounted over the window the reader asked for. */
 interface HistoryMount {
   readonly window: ChatReadingWindow
@@ -86,7 +74,7 @@ export function ChatView({
   useSession, useChat, useConversation, useSessions, renderSlot,
   sessionId, openFile, openExternalLink, resolveFilePath, useContextMenu,
   loadOlder, consumeOlder, loadThrough, readWindow, loadImage, inspectCall, chatScroll, chatReadingPosition,
-  occurrence = 'main', forkAt, createHistoryAssembler,
+  occurrence = 'main', forkAt, createHistoryAssembler, holdsHistoryAuthority,
   usePresentation, useProjection, useInteractionIds, dispatchInteraction, t, fileDrag,
 }: ChatViewSlotProps) {
   const { getTriggerProps } = useContextMenu()
@@ -105,6 +93,10 @@ export function ChatView({
   const groupedEntries = useConversation(snapshot => snapshot.views.grouped('chat')?.entries)
   const entries = useMemo<readonly RenderEntry[]>(() => groupedEntries
     ?? order.map(key => ({ kind: 'node', key: key as NodeKey })), [groupedEntries, order])
+  // The one synchronous gate every publication goes through. Without an authority probe the
+  // region cannot prove its bytes are current, so it never opens.
+  const holdsAuthority = useCallback((authority: NonNullable<ChatReadingWindow['authority']>): boolean =>
+    holdsHistoryAuthority !== undefined && holdsHistoryAuthority(authority), [holdsHistoryAuthority])
   const nodeStore = useChat(s => s.nodes)
   const deferCompletedTurns = usePresentation(policy => policy.collapseTiming === 'next-input')
   const transcriptView = usePresentation(policy => policy.mode)
@@ -245,29 +237,33 @@ export function ChatView({
   // A historical region renders its own rows in its own scroll container; the live list stays
   // mounted behind it and keeps updating, so the composer and running Turn remain usable.
   const [region, setRegion] = useState<HistoryMount | undefined>(undefined)
-  const regionEpoch = useRef<number | undefined>(undefined)
   // A rewind replaces the journal authority; a region opened under the previous generation
   // can no longer describe what the reader is looking at, so it drops instead of lingering.
   useEffect(() => {
-    if (region !== undefined && !sameGeneration(regionEpoch.current, historyEpoch)) setRegion(undefined)
-  }, [region, historyEpoch])
+    if (region !== undefined && region.window.authority !== undefined
+      && !holdsAuthority(region.window.authority)) setRegion(undefined)
+  }, [region, holdsAuthority])
   // The region publishes synchronously with the launch it belongs to, so a window assembled
   // for a generation that has already been replaced is never installed and never rendered.
   const openRegion = useCallback((window: ChatReadingWindow): boolean => {
     if (createHistoryAssembler === undefined) return false
+    if (window.authority === undefined || holdsHistoryAuthority === undefined) return false
+    // The authority is the one the read was answered under, never a value stamped now: an
+    // epoch read after the await would describe the Session as it is, not as it was when the
+    // bytes were authorized, and a version-only transition would pass unnoticed.
+    if (!holdsAuthority(window.authority)) return false
     const region = createHistoryRegion(createHistoryAssembler())
     region.replace(window.entries as never, window.startSeq)
     if (region.getSnapshot() === undefined) return false
-    // The window's own generation and the epoch it was produced under are recorded with the
-    // region, so the render-time guard can refuse a stale mount without waiting for an effect.
-    regionEpoch.current = historyEpoch
     setRegion({ window, region })
     return true
-  }, [createHistoryAssembler, historyEpoch])
-  // A rewind replaces the journal authority, so a region opened under the previous generation
-  // can no longer describe what the reader is looking at. The comparison runs during render,
-  // which means a stale region is never painted even once; the effect only clears its state.
-  const liveRegion = region !== undefined && sameGeneration(regionEpoch.current, historyEpoch)
+  }, [createHistoryAssembler, holdsAuthority])
+  // The gate compares the authority the answer was produced under against the Session as it
+  // is now, during render, so a stale region is never painted even once. It covers a change
+  // the epoch cannot see: `desktopHistoryVersion` moves on its own when a rewind replaces the
+  // journal under the same grant.
+  const liveRegion = region !== undefined
+    && (region.window.authority === undefined || holdsAuthority(region.window.authority))
     ? region
     : undefined
   // The region owns its own scroll container, so its first row is aligned after the rows are
@@ -276,10 +272,13 @@ export function ChatView({
   useEffect(() => {
     const list = regionListRef.current
     if (list === null || liveRegion === undefined) return
-    const first = list.querySelector<HTMLElement>('[data-chat-turn]')
+    // Align the Turn the reader clicked, not whatever row happens to be first: a window is
+    // allowed to start before its target, and scrolling to the top would hide the target.
+    const target = list.querySelector<HTMLElement>(`[data-chat-turn="${String(liveRegion.window.anchorTurn)}"]`)
+      ?? list.querySelector<HTMLElement>('[data-chat-turn]')
     // The region aligns itself once its rows exist. Environments without layout (tests, or a
     // non-browser renderer) simply keep the region's own top position.
-    if (typeof first?.scrollIntoView === 'function') first.scrollIntoView({ block: 'start' })
+    if (typeof target?.scrollIntoView === 'function') target.scrollIntoView({ block: 'start' })
   }, [liveRegion])
   const scroll = useChatScroll({
     isOpen: canPage,

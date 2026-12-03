@@ -67,6 +67,26 @@ export interface SeekHistoryWindow {
   readonly endSeq: number
   /** Generation that authorized these entries. */
   readonly historyVersion: string
+  /**
+   * The exact authority this read was answered under.
+   *
+   * It is captured when the read is dispatched and never restamped afterwards, so a consumer
+   * comparing it against the live Session is comparing the authority that produced these
+   * bytes rather than whatever the Session happens to believe later.
+   */
+  readonly authority: SeekHistoryAuthority
+}
+
+/** Immutable identity of the reads one exact answer was produced under. */
+export interface SeekHistoryAuthority {
+  /** Session journal generation that was current when the read started. */
+  readonly generation: number
+  /** Attested history generation the read was issued for. */
+  readonly historyVersion: string
+  /** Binding identity the read started on. */
+  readonly binding: DesktopHistoryBinding
+  /** Exact address the read addressed. */
+  readonly address: SessionAddress
 }
 
 /** Pool metadata and authorization notifications for one product document. */

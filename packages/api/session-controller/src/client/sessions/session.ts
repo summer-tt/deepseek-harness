@@ -39,7 +39,7 @@ import { historyEntries, sameHistoryValue } from './history-records.ts'
 import type { DesktopHistoryOpening, DesktopHistoryStagedOpening } from '../../desktop-history-cache.ts'
 import {
   desktopHistoryScope, desktopHistorySeed,
-  type DesktopHistoryBinding, type DesktopHistoryClient, type SeekHistoryWindow,
+  type DesktopHistoryBinding, type DesktopHistoryClient, type SeekHistoryAuthority, type SeekHistoryWindow,
 } from './desktop-history.ts'
 import { historyServer, MAX_HISTORY_CACHE_RECORDS, type DurableHistoryWindow, type HistoryAuthorization } from './history-cache.ts'
 import type { RemoteFailure, RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
@@ -952,6 +952,27 @@ export class Session implements SessionFace {
    * @param endSeq - Exclusive last wanted offset, at most one logical page wide.
    * @returns The exact requested entries and the generation that authorized them.
    */
+  /**
+   * Whether a read's captured authority still describes this Session.
+   *
+   * This is the synchronous gate a view applies immediately before publishing bytes: the
+   * generation, the attested version, the binding identity and the exact address must all
+   * still match, and permission must still be granted. A version-only change is enough to
+   * refuse it, which the epoch alone cannot see.
+   * @param authority - the authority recorded when the read was dispatched.
+   * @returns whether these bytes may still be shown.
+   */
+  holdsSeekAuthority(authority: SeekHistoryAuthority): boolean {
+    const desktop = this.options.history?.desktop
+    if (this.openState !== 'open' || this.historyAvailability !== 'confirmed') return false
+    if (this.openGeneration !== authority.generation) return false
+    if (this.desktopHistoryVersion !== authority.historyVersion) return false
+    if (this.desktopHistoryBinding !== authority.binding) return false
+    if (this.desktopHistoryCompatibility) return false
+    if (this.sessionAddress() !== authority.address) return false
+    return desktop !== undefined && desktop.available(authority.binding)
+  }
+
   async seekHistory(startSeq: number, endSeq: number): Promise<SeekHistoryWindow | undefined> {
     if (this.openState !== 'open' || this.historyAvailability !== 'confirmed') return undefined
     const binding = this.desktopHistoryBinding
@@ -971,6 +992,9 @@ export class Session implements SessionFace {
       startSeq: window.startSeq,
       endSeq: window.endSeq,
       historyVersion: window.historyVersion,
+      // The authority that was in force when this read started, carried out unchanged so a
+      // consumer can compare it against the live Session instead of trusting a later state.
+      authority: { generation, historyVersion: version, binding, address: this.sessionAddress() },
     }
   }
 

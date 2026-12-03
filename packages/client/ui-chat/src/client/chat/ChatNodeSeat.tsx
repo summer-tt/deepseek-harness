@@ -137,7 +137,9 @@ export const ChatNodeSeat = memo(function ChatNodeSeat({
       cwd,
       openFile,
       inspectCall,
-      forkAt: forkFromNode,
+      // A region that cannot validate a fork against a live Session passes no handler at all,
+      // so the action is absent from the row rather than failing when clicked.
+      ...(forkAt === undefined ? {} : { forkAt: forkFromNode }),
       loadImage,
       turnProcess,
     }, [

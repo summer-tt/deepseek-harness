@@ -12,7 +12,7 @@ import type { MessageId } from '@deepseek-ai/dsh-llm/brand'
 import type { SessionId, SessionSeq } from '@deepseek-ai/dsh-session/types'
 import type { RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
 import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
-import type { SeekHistoryWindow } from '../sessions/desktop-history.ts'
+import type { SeekHistoryAuthority, SeekHistoryWindow } from '../sessions/desktop-history.ts'
 import type { PromptContentPart, QueueAction, SessionPromptRequest, SessionRequestId, SessionUpdateQueueValue } from '../../types.ts'
 import type { PendingSubmissionAttachment, SessionSnapshot } from './snapshot.ts'
 
@@ -203,6 +203,12 @@ export interface ISession {
    *   caller resolves through its ordinary paging path.
    */
   seekHistory(startSeq: number, endSeq: number): Promise<SeekHistoryWindow | undefined>
+  /**
+   * Whether a captured read authority still describes this Session.
+   * @param authority - the authority recorded when the read was dispatched.
+   * @returns whether bytes produced under it may still be published.
+   */
+  holdsSeekAuthority(authority: SeekHistoryAuthority): boolean
   /**
    * Execute one slash-command line against this session's agent — pure
    * admission semantics (the host executor durably logs the lifecycle).

@@ -382,6 +382,11 @@ export interface ChatViewInjected {
    * Omitted when this view cannot host a region, so no region is ever created.
    */
   createHistoryAssembler?: (() => ConversationNodeAssembler) | undefined
+  /**
+   * Re-check a captured read authority against the live Session.
+   * Omitted when the view cannot host a region, in which case no region is created.
+   */
+  holdsHistoryAuthority?: ((authority: NonNullable<ChatReadingWindow['authority']>) => boolean) | undefined
   loadImage: MessageImageLoader
   /** Resolve position access for one committed authorization generation. */
   chatReadingPosition?: (epoch: number | undefined, occurrence: 'main' | 'embedded') => ChatScrollMemory
