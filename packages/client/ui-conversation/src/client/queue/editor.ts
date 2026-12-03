@@ -11,10 +11,10 @@ import { bytesToBase64, randomUUID } from '@deepseek-ai/dsh-util-crypto'
 import { z } from 'zod'
 import type { InputSubmitMode } from '../contract/composer-submission.ts'
 import type { AdoptedQueueDraft, QueueEditorActions, QueueEditView } from '../contract/queue-edit.ts'
-import type { DraftAttachmentId } from '../contract/input.ts'
+import type { DraftAttachmentId, SubmitAttachment } from '../contract/input.ts'
 import { queueEditImages } from './edit-images.ts'
 
-type Block = Extract<UserMessage['content'][number], { type: 'text' | 'image' }>
+type Block = Extract<UserMessage['content'][number], { type: 'text' | 'image' | 'file' }>
 type ImagePart = Extract<PromptContentPart, { type: 'image' }>
 
 const modeSchema = z.enum(['queue', 'steer'])
@@ -56,6 +56,9 @@ const EMPTY_EDIT: QueueEditView = { active: false, busy: false, canSend: false, 
 /** Resident composer content read back before a transfer is delivered. */
 export interface QueueComposerState {
   readonly text: string
+  /** Ordered rail ids, images and generic files alike. */
+  readonly attachmentIds: readonly DraftAttachmentId[]
+  /** Picked images the edit created, so an untouched row keeps its own ordering. */
   readonly images: readonly { readonly id: DraftAttachmentId; readonly file: File }[]
 }
 
@@ -92,22 +95,33 @@ interface EditorDeps {
   readonly composer: () => QueueComposerState
   /** Observe resident composer changes so the recovery record follows the user's edits. */
   readonly observe: (listener: () => void) => () => void
-  readonly encodeImage: (file: File) => Promise<ImagePart>
+  /**
+   * Serialize ordered rail ids exactly as an ordinary draft does: generic files
+   * cite their staged upload receipt and an unresolved upload rejects.
+   */
+  readonly serializeAttachments: (ids: readonly DraftAttachmentId[]) => Promise<readonly SubmitAttachment[]>
   readonly imageStorage?: typeof queueEditImages
 }
 
-/** Absent for an empty, unsupported, or wire-redacted prompt. */
+/**
+ * Blocks this tab can represent. An offloaded image has no durable reference to
+ * display, and a stored generic file has no client-side read path while the
+ * prompt wire accepts only a staged upload receipt, so a row carrying either
+ * stays out of the composer instead of silently losing that attachment.
+ * Text-only whitespace is not an editable row.
+ */
 function editableBlocks(content: UserMessage['content']): readonly Block[] | undefined {
   const blocks: Block[] = []
   for (const block of content) {
     if (block.type === 'text') blocks.push(block)
+    else if (block.type === 'file') return undefined
     else if (block.type === 'image' && block.offloaded !== true) {
       const { attachment } = block as { attachment?: ImageAttachmentRef }
       if (typeof attachment?.attachmentId !== 'string') return undefined
       blocks.push(block)
     } else return undefined
   }
-  if (!blocks.some(block => block.type === 'image' || block.text.trim() !== '')) return undefined
+  if (!blocks.some(block => block.type !== 'text' || block.text.trim() !== '')) return undefined
   return blocks
 }
 
@@ -170,6 +184,11 @@ export class QueueEditor {
   private adopted: readonly AdoptedImage[] = []
   /** Rail ids the adoption created, so leaving the edit releases exactly those. */
   private attached: readonly DraftAttachmentId[] = []
+
+  /** Rail ids the adoption seated; every other rail entry belongs to the draft. */
+  private get adoptedIds(): ReadonlySet<DraftAttachmentId> {
+    return new Set(this.attached)
+  }
   /** Whether the resident composer currently holds this edit's document. */
   private occupying = false
   private savedText: string | undefined
@@ -307,9 +326,10 @@ export class QueueEditor {
     if (this.isDisposed() || this.busy || !this.occupying || intent === undefined || intent.submission !== undefined
       || this.route !== intent.route) return
     const composer = this.deps.composer()
-    // Every rail image the adoption did not create is one the user picked while editing.
-    const picked = this.pickedIn(composer).map(entry => entry.file)
-    const ids = composer.images.map(image => image.id).join(',')
+    // Images the adoption did not create are the ones the user picked while
+    // editing; generic files stay with the draft and are not saved here.
+    const picked = composer.images.filter(entry => !this.adoptedIds.has(entry.id)).map(entry => entry.file)
+    const ids = composer.images.filter(entry => !this.adoptedIds.has(entry.id)).map(image => image.id).join(',')
     if (composer.text !== this.savedText) {
       this.savedText = composer.text
       this.write({ ...intent, text: composer.text })
@@ -478,11 +498,23 @@ export class QueueEditor {
    * order verbatim; an edited one uses the native composer's own ordering,
    * where surviving original images precede newly picked ones and the text.
    */
+  /**
+   * Build the delivery payload. An untouched transfer keeps its original blocks
+   * verbatim, including text between images. An edited transfer serializes the
+   * composer rail exactly as an ordinary draft does, so generic files ride their
+   * staged receipts instead of vanishing.
+   */
   private async contentFor(original: UserMessage['content']): Promise<PromptContentPart[]> {
     const blocks = editableBlocks(original) ?? []
     const composer = this.deps.composer()
     const surviving = this.adopted.filter(image => composer.images.some(entry => entry.file === image.file))
-    const untouched = composer.text === documentOf(blocks) && surviving.length === this.adopted.length
+    // A rail entry the adoption did not create — a newly picked image or a
+    // generic file — is an edit even when the text and every original image
+    // survived; replaying the original blocks would silently drop it.
+    const adoptedIds = this.adoptedIds
+    const extras = composer.attachmentIds.filter(id => !adoptedIds.has(id))
+    const untouched = extras.length === 0 && composer.text === documentOf(blocks)
+      && surviving.length === this.adopted.length
     if (untouched) {
       return blocks.map((block): PromptContentPart => {
         if (block.type === 'text') return { type: 'text', text: block.text }
@@ -491,17 +523,20 @@ export class QueueEditor {
         return adopted.part
       })
     }
-    const picked = this.pickedIn(composer)
+    // Every rail entry the adoption did not create is serialized by the
+    // ordinary draft path, which cites a settled upload receipt for a generic
+    // file and refuses one that is still uploading.
+    const picked = composer.attachmentIds.filter(id => !this.adoptedIds.has(id))
+    const serialized: PromptContentPart[] = picked.length === 0
+      ? []
+      : (await this.deps.serializeAttachments(picked)).map(part => part.type === 'file'
+        ? { type: 'file' as const, receiptId: part.receiptId as Extract<PromptContentPart, { type: 'file' }>['receiptId'] }
+        : part)
     return [
       ...surviving.map(image => image.part),
-      ...await Promise.all(picked.map(image => this.deps.encodeImage(image.file))),
+      ...serialized,
       ...composer.text.trim() === '' ? [] : [{ type: 'text' as const, text: composer.text }],
     ]
-  }
-
-  /** Rail images this edit did not adopt, in rail order. */
-  private pickedIn(composer: QueueComposerState): readonly { readonly id: DraftAttachmentId; readonly file: File }[] {
-    return composer.images.filter(entry => !this.adopted.some(image => image.file === entry.file))
   }
 
   private async send(override?: InputSubmitMode): Promise<void> {
@@ -525,7 +560,16 @@ export class QueueEditor {
     try {
       const replayed = await this.request(intent.itemId, intent.revision, intent.transferId, true)
       if (this.isDisposed()) return
-      const content = await this.contentFor(replayed.ok ? replayed.content : [])
+      // The receipt proves the row was really transferred and supplies its
+      // original blocks. Without it nothing may be delivered: a send here would
+      // admit a new prompt while the queue row's fate is still unknown.
+      if (!replayed.ok) {
+        this.error = replayed.code === 'session/queue-edit-receipt-not-found' || replayed.code === 'session/queue-item-not-found'
+          ? 'transfer-missing'
+          : 'unknown'
+        return
+      }
+      const content = await this.contentFor(replayed.content)
       if (this.isDisposed() || !this.canTransfer() || !this.canPrompt(intent)) return
       const requestId = (intent.submission?.requestId ?? randomUUID()) as SessionRequestId
       if (intent.submission === undefined && !this.write({ ...intent, submission: { requestId, mode, turn } })) return

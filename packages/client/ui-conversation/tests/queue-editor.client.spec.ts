@@ -66,10 +66,15 @@ function fixture() {
   const listeners = new Set<() => void>()
   const notify = (): void => { for (const listener of listeners) listener() }
   const released: DraftAttachmentId[][] = []
+  /** Rail ids whose upload settled; anything else still uploads. */
+  const ready = new Set<string>()
   const open = () => new QueueEditor({
     session, canBegin: () => true, onStart,
     canTransfer: () => allowed.transfer, canPrompt: () => allowed.prompt, activeTurn: () => turn.active,
-    encodeImage: async file => ({ type: 'image', data: 'Yg==', mediaType: 'image/png', name: file.name }),
+    // The ordinary draft-attachment serialization: images encode, files cite receipts.
+    serializeAttachments: async ids => ids.map(id => ready.has(id)
+      ? { type: 'file' as const, receiptId: `receipt-${id}` }
+      : (() => { throw new Error('conversation.serializeDraftAttachments: one or more files have not finished uploading') })()),
     adopt: (draft) => {
       const displaced = composer.images.map(image => image.id)
       composer.text = draft.text
@@ -83,7 +88,11 @@ function fixture() {
     },
     release: (ids) => { released.push([...ids]) },
     vacate: (ids) => { released.push([...ids]); composer.text = ''; composer.images = [] },
-    composer: () => ({ text: composer.text, images: composer.images }),
+    composer: () => ({
+      text: composer.text,
+      attachmentIds: composer.images.map(image => image.id),
+      images: composer.images,
+    }),
     observe: (listener) => {
       listeners.add(listener)
       return () => { listeners.delete(listener) }
@@ -92,16 +101,20 @@ function fixture() {
       read: async id => files.get(id), write: async (id, value) => { files.set(id, value) }, clear: async (id) => { files.delete(id) },
     },
   })
-  return { open, view, updateQueue, prompt, onStart, initial, allowed, turn, composer, notify, released, files }
+  return { open, view, updateQueue, prompt, onStart, initial, allowed, turn, composer, notify, released, files, ready }
 }
 
 afterEach(() => { sessionStorage.clear(); vi.restoreAllMocks(); vi.unstubAllGlobals() })
 
 describe('queued message editor', () => {
-  it('accepts losslessly editable prompts and rejects offloaded images', () => {
+  it('accepts losslessly editable prompts and rejects attachments it cannot resend', () => {
     expect(canEditQueueRow(original)).toBe(true)
     expect(canEditQueueRow({ ...original, content: [{ type: 'image', attachment }] })).toBe(true)
     expect(canEditQueueRow({ ...original, content: [{ type: 'image', attachment, offloaded: true }] })).toBe(false)
+    // A stored generic file has no client read path and no surviving receipt.
+    expect(canEditQueueRow({ ...original, content: [{ type: 'file', attachment: {
+      attachmentId: 'stored', name: 'report.pdf', bytes: 9, mediaType: 'application/pdf',
+    } }] })).toBe(false)
     expect(canEditQueueRow({ ...original, content: [{ type: 'text', text: '  ' }] })).toBe(false)
   })
 
@@ -157,14 +170,15 @@ describe('queued message editor', () => {
     const editor = f.open()
     expect(await editor.begin(itemId, 1)).toBe(true)
     f.composer.text = 'rewritten'
-    // The user dropped one of the two original images.
+    // The user dropped one of the two original images and picked a new one.
     f.composer.images = [f.composer.images[0]!, { id: 'new' as DraftAttachmentId, file: new File(['b'], 'new.png', { type: 'image/png' }) }]
+    f.ready.add('new')
     f.notify()
     editor.actions.send()
     await vi.waitFor(() => { expect(editor.ownsComposer).toBe(false) })
     expect(f.prompt.mock.calls[0]?.[0]).toEqual([
       { type: 'image', mediaType: 'image/png', data: 'YQ==' },
-      { type: 'image', mediaType: 'image/png', data: 'Yg==', name: 'new.png' },
+      { type: 'file', receiptId: 'receipt-new' },
       { type: 'text', text: 'rewritten' },
     ])
     editor.dispose()
@@ -344,6 +358,58 @@ describe('queued message editor', () => {
     // Once adopted, the edit owns the gesture again.
     expect(refreshed.ownsComposer).toBe(true)
     refreshed.dispose()
+  })
+
+  it('delivers a generic file picked during the edit instead of dropping it', async () => {
+    const f = fixture()
+    const editor = f.open()
+    expect(await editor.begin(itemId, 1)).toBe(true)
+    // A regular file picked into the native rail, uploaded and ready.
+    f.composer.images = [...f.composer.images, { id: 'report' as DraftAttachmentId, file: new File(['pdf'], 'report.pdf') }]
+    f.ready.add('report')
+    f.notify()
+    editor.actions.send()
+    await vi.waitFor(() => { expect(editor.ownsComposer).toBe(false) })
+    expect(f.prompt.mock.calls[0]?.[0]).toEqual([
+      { type: 'image', mediaType: 'image/png', data: 'YQ==' },
+      { type: 'image', mediaType: 'image/png', data: 'YQ==' },
+      { type: 'file', receiptId: 'receipt-report' },
+      { type: 'text', text: DOCUMENT },
+    ])
+  })
+
+  it('refuses to deliver while a picked file upload has not settled', async () => {
+    const f = fixture()
+    const editor = f.open()
+    expect(await editor.begin(itemId, 1)).toBe(true)
+    // The upload of this file is still in flight, so it has no receipt yet.
+    f.composer.images = [...f.composer.images, { id: 'pending' as DraftAttachmentId, file: new File(['x'], 'pending.pdf') }]
+    f.notify()
+    editor.actions.send()
+    await vi.waitFor(() => { expect(editor.view.getSnapshot().busy).toBe(false) })
+    expect(f.prompt).not.toHaveBeenCalled()
+    // The edit keeps its document so the user can finish or retry the upload.
+    expect(editor.ownsComposer).toBe(true)
+    expect(f.composer.images).toHaveLength(3)
+    editor.dispose()
+  })
+
+  it('does not deliver when the transfer receipt is missing', async () => {
+    const f = fixture()
+    const editor = f.open()
+    expect(await editor.begin(itemId, 1)).toBe(true)
+    // The Host no longer holds the token: the row's fate is unknown.
+    f.updateQueue.mockResolvedValueOnce({
+      ok: false, error: new RemoteError('session/queue-edit-receipt-not-found', 'No transfer', { itemId }),
+    })
+    editor.actions.send()
+    await vi.waitFor(() => { expect(editor.view.getSnapshot().busy).toBe(false) })
+    // Nothing may be admitted while the queue row's fate is unknown.
+    expect(f.prompt).not.toHaveBeenCalled()
+    expect(editor.view.getSnapshot().error).toBe('transfer-missing')
+    // The document stays, so the edit can be retried or discarded explicitly.
+    expect(editor.ownsComposer).toBe(true)
+    editor.dispose()
   })
 
   it('keeps the ordinary draft when the transfer fails, releasing only the new images', async () => {

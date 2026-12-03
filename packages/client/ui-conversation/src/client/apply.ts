@@ -373,7 +373,10 @@ export function apply(ctx: Context, config: Config = Config({})): void {
         const present = conversation.resolveDraftAttachments(state.attachmentIds)
         return {
           text: state.draft,
-          images: present.flatMap(attachment => attachment.kind === 'image' ? [{ id: attachment.id, file: attachment.file }] : []),
+          attachmentIds: state.attachmentIds,
+          images: present.flatMap(attachment => attachment.kind === 'image'
+            ? [{ id: attachment.id, file: attachment.file }]
+            : []),
         }
       },
       observe: (listener) => {
@@ -381,7 +384,9 @@ export function apply(ctx: Context, config: Config = Config({})): void {
         const offUploads = conversation.fileUploads.subscribe(listener)
         return () => { offInput(); offUploads() }
       },
-      encodeImage: file => conversation.encodeQueueImage(file),
+      // The ordinary draft-attachment serialization: generic files cite their
+      // staged receipt and an upload that has not settled rejects the send.
+      serializeAttachments: async ids => [...await conversation.serializeDraftAttachments(ids).then(result => result.attachments)],
     })
     const allowTransfer = ctx.uiSession.whenAccess(id, 'session/updateQueueAdvanced', () => {
       transferAllowed = true
