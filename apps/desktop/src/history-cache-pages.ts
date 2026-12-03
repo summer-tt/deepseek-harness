@@ -3,7 +3,7 @@ import { Buffer } from 'node:buffer'
 import { isDeepStrictEqual } from 'node:util'
 import {
   DESKTOP_HISTORY_IPC_BYTES, DESKTOP_HISTORY_IPC_RECORDS, DESKTOP_HISTORY_PAGE_SIZE,
-  DESKTOP_HISTORY_SEEK_BYTES, DESKTOP_HISTORY_SEEK_OVERHEAD, DESKTOP_HISTORY_SEEK_RECORDS,
+  DESKTOP_HISTORY_SEEK_RECORDS, fitsMeasuredHistoryReply,
   cacheEntryOverhead, retainedWeightWithin, type DesktopHistoryAllocation,
   type DesktopHistoryOpening, type DesktopHistoryPageRequest, type DesktopHistorySeekRequest,
   type DesktopHistorySeekWindow, type DesktopHistoryWindow,
@@ -54,26 +54,25 @@ function readSeekWindow(
   const { historyVersion, startSeq, endSeq } = request
   if (journal.version !== historyVersion || startSeq >= endSeq) return undefined
   if (endSeq - startSeq > DESKTOP_HISTORY_SEEK_RECORDS) return undefined
-  // The ceiling is the one the private Host already applies to this same range, so a
-  // retained answer and a freshly read one accept exactly the same windows. Every
-  // retained entry was admitted under the wider checkout budget, so several separately
-  // valid retention ranges can compose into a window that must be refused here.
-  const overhead = retainedWeightWithin(journal.header, DESKTOP_HISTORY_SEEK_BYTES - DESKTOP_HISTORY_SEEK_OVERHEAD)
-  if (overhead === undefined) return undefined
-  let bytes = DESKTOP_HISTORY_SEEK_OVERHEAD + overhead
   const entries: Entry[] = []
+  const measured: number[] = []
   const touched = new Set<Page>()
   for (let seq = startSeq; seq < endSeq; seq++) {
     const page = journal.pages.get(Math.floor(seq / DESKTOP_HISTORY_PAGE_SIZE))
     const stored = page?.entries.get(seq)
     if (page === undefined || stored === undefined) return undefined
-    if ((bytes += stored.encoded) > DESKTOP_HISTORY_SEEK_BYTES) return undefined
     touched.add(page)
     entries.push(stored.entry)
+    measured.push(stored.encoded)
   }
   // The answer must cover exactly the window that was named: a caller that asked for
   // `[start, end)` cannot use a prefix, and claiming one would describe a shorter run.
   if (entries.length !== endSeq - startSeq) return undefined
+  // Price the reply exactly as the private Host prices its own, over the same envelope
+  // shape, so a retained window and a freshly read one accept the same windows. That
+  // matters here because every retained entry was admitted under the wider checkout
+  // budget, so separately valid retention ranges can compose past this ceiling.
+  if (!fitsMeasuredHistoryReply({ header: journal.header, entries: [] }, measured)) return undefined
   for (const page of touched) store.touch(page)
   return { header: journal.header, entries, startSeq, endSeq, historyVersion }
 }

@@ -6,7 +6,8 @@ import type { BrowserWindow, IpcMainInvokeEvent } from 'electron'
 import { build } from 'vite'
 import { beforeAll, expect, it, onTestFinished, vi } from 'vitest'
 import {
-  BYTES_PER_MIB, type DesktopHistoryBridge, type DesktopHistoryNotice, type DesktopHistoryScope, type DesktopHistoryWindow,
+  BYTES_PER_MIB, fitsHistoryReply, type DesktopHistoryBridge, type DesktopHistoryNotice,
+  type DesktopHistoryScope, type DesktopHistoryWindow,
 } from '@deepseek-ai/dsh-api-session-controller/desktop-history-cache'
 import type { SessionAddress, SessionHistoryRoute } from '@deepseek-ai/dsh-api-session-controller/types'
 import { SessionId } from '@deepseek-ai/dsh-session/types'
@@ -759,63 +760,104 @@ it('refuses a seek that leaves its generation, its range, or its bounds', async 
   expect(await seek({ historyVersion: 'v1', startSeq: 0, endSeq: 2 })).toBeDefined()
 })
 
-it('refuses a retained window whose valid retention ranges compose past the seek ceiling', async () => {
+it('accepts one legal large record on both the cold and the cached path', async () => {
   const f = setup()
   const { history } = await f.openProduct(false, OWNER)
-  const target = address('seek-composed')
-  // Two records of ~130 KiB each. Each retention request that carries one of them admits
-  // it under the wider checkout budget and answers a one-record seek; the seek window
-  // covering both is what must be refused.
-  const payload = 'x'.repeat(130 * 1024)
+  const target = address('seek-large-single')
+  // A multi-byte cwd makes the envelope heavier than its ASCII length suggests, so an
+  // estimate that prices strings by character count cannot stand in for the real bytes.
+  const cwd = '/' + Array(12).fill('界'.repeat(80)).join('/')
   const canonical: DesktopHistoryWindow = {
-    header: { version: 2, id: target.sessionId, createdAt: 1, isSeeded: false },
-    hasMore: false,
-    entries: [0, 1, 2].map(seq => ({
-      type: 'event' as const,
-      event: {
-        type: 'user/message', seq, time: seq + 1, surfaceOp: 'append',
-        data: { id: `message-${seq}`, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: seq === 0 ? 'small' : payload }] },
-      },
-    })),
-  }
-  f.pool.setHistoryVersionReader(async (_id, range) => ({
-    version: 'v1', cursor: 2,
-    ...(range === undefined ? {} : { window: {
-      ...canonical, entries: canonical.entries.slice(range.startSeq, range.endSeq), hasMore: range.startSeq > 0,
-    } }),
-  }))
-  const opened = await checkout(history, target)
-  // Each single-record witness is accepted by the wider checkout budget.
-  await history.request('retain', opened.ticket, { historyVersion: 'v1', startSeq: 1, endSeq: 2 })
-  await history.request('retain', opened.ticket, { historyVersion: 'v1', startSeq: 2, endSeq: 3 })
-  expect(await history.request('seek', opened.ticket, { historyVersion: 'v1', startSeq: 1, endSeq: 2 })).toBeDefined()
-  expect(await history.request('seek', opened.ticket, { historyVersion: 'v1', startSeq: 2, endSeq: 3 })).toBeDefined()
-  // Composed, they exceed the ceiling the Host would also apply, so this is a miss.
-  expect(await history.request('seek', opened.ticket, { historyVersion: 'v1', startSeq: 1, endSeq: 3 })).toBeUndefined()
-})
-
-it('refuses an oversized window on the private Host answer as well', async () => {
-  const f = setup()
-  const { history } = await f.openProduct(false, OWNER)
-  const target = address('seek-host-oversize')
-  const payload = 'x'.repeat(300 * 1024)
-  const canonical: DesktopHistoryWindow = {
-    header: { version: 2, id: target.sessionId, createdAt: 1, isSeeded: false },
+    header: { version: 2, id: target.sessionId, createdAt: 1, isSeeded: false, cwd },
     hasMore: false,
     entries: [0].map(seq => ({
       type: 'event' as const,
       event: {
         type: 'user/message', seq, time: seq + 1, surfaceOp: 'append',
-        data: { id: `message-${seq}`, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: payload }] },
+        data: { id: `message-${seq}`, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'x'.repeat(130000) }] },
       },
     })),
   }
+  const calls: Array<{ startSeq: number; endSeq: number } | undefined> = []
+  f.pool.setHistoryVersionReader(async (_id, range) => {
+    calls.push(range)
+    // The private Host refuses a reply past the shared ceiling, exactly as production does.
+    const records = range === undefined ? [] : canonical.entries.slice(range.startSeq, range.endSeq)
+    if (range !== undefined && !fitsHistoryReply({ header: canonical.header, entries: [] }, records)) return undefined
+    return {
+      version: 'v1', cursor: 0,
+      ...(range === undefined ? {} : { window: { ...canonical, entries: records, hasMore: range.startSeq > 0 } }),
+    }
+  })
+  const opened = await checkout(history, target)
+  // Cold: the private Host re-reads the range and answers, because the bytes really fit.
+  const cold = await history.request('seek', opened.ticket, { historyVersion: 'v1', startSeq: 0, endSeq: 1 })
+  expect(cold?.entries.map(entry => entry.event.seq)).toEqual([0])
+  expect(calls).toContainEqual({ startSeq: 0, endSeq: 1 })
+  // Warm: the same record is retained and must answer from the cache with the same verdict.
+  await history.request('retain', opened.ticket, { historyVersion: 'v1', startSeq: 0, endSeq: 1 })
+  expect(await history.request('seek', opened.ticket, { historyVersion: 'v1', startSeq: 0, endSeq: 1 }))
+    .toMatchObject({ startSeq: 0, endSeq: 1 })
+})
+
+it('refuses two legal records composed into one window on both paths', async () => {
+  const f = setup()
+  const { history } = await f.openProduct(false, OWNER)
+  const target = address('seek-large-pair')
+  const cwd = '/' + Array(12).fill('界'.repeat(80)).join('/')
+  // Each record alone fits; together they cross the ceiling the Host enforces.
+  const canonical: DesktopHistoryWindow = {
+    header: { version: 2, id: target.sessionId, createdAt: 1, isSeeded: false, cwd },
+    hasMore: false,
+    entries: [0, 1].map(seq => ({
+      type: 'event' as const,
+      event: {
+        type: 'user/message', seq, time: seq + 1, surfaceOp: 'append',
+        data: { id: `message-${seq}`, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'x'.repeat(seq === 0 ? 130000 : 129000) }] },
+      },
+    })),
+  }
+  f.pool.setHistoryVersionReader(async (_id, range) => {
+    const records = range === undefined ? [] : canonical.entries.slice(range.startSeq, range.endSeq)
+    if (range !== undefined && !fitsHistoryReply({ header: canonical.header, entries: [] }, records)) return undefined
+    return {
+      version: 'v1', cursor: 1,
+      ...(range === undefined ? {} : { window: { ...canonical, entries: records, hasMore: range.startSeq > 0 } }),
+    }
+  })
+  const opened = await checkout(history, target)
+  // Cold: the Host itself refuses the composed range, so the seek is a miss.
+  expect(await history.request('seek', opened.ticket, { historyVersion: 'v1', startSeq: 0, endSeq: 2 })).toBeUndefined()
+  // Retain each record separately, then repeat: the cached path must reach the same verdict.
+  await history.request('retain', opened.ticket, { historyVersion: 'v1', startSeq: 0, endSeq: 1 })
+  await history.request('retain', opened.ticket, { historyVersion: 'v1', startSeq: 1, endSeq: 2 })
+  expect(await history.request('seek', opened.ticket, { historyVersion: 'v1', startSeq: 0, endSeq: 1 })).toBeDefined()
+  expect(await history.request('seek', opened.ticket, { historyVersion: 'v1', startSeq: 1, endSeq: 2 })).toBeDefined()
+  expect(await history.request('seek', opened.ticket, { historyVersion: 'v1', startSeq: 0, endSeq: 2 })).toBeUndefined()
+})
+
+it('refuses a seek that leaves its generation, its range, or its bounds', async () => {
+  const f = setup()
+  const { history } = await f.openProduct(false, OWNER)
+  const target = address('seek-refusals')
+  const canonical = historyFor(target, 'canonical', 1800)
   f.pool.setHistoryVersionReader(async (_id, range) => ({
-    version: 'v1', cursor: 0,
+    version: 'v1', cursor: 1799,
     ...(range === undefined ? {} : { window: {
       ...canonical, entries: canonical.entries.slice(range.startSeq, range.endSeq), hasMore: range.startSeq > 0,
     } }),
   }))
   const opened = await checkout(history, target)
-  expect(await history.request('seek', opened.ticket, { historyVersion: 'v1', startSeq: 0, endSeq: 1 })).toBeUndefined()
+  const seek = (request: { historyVersion: string; startSeq: number; endSeq: number }) =>
+    history.request('seek', opened.ticket, request)
+  // A window the attested cut does not reach and a stale generation are misses.
+  expect(await seek({ historyVersion: 'v1', startSeq: 1799, endSeq: 1801 })).toBeUndefined()
+  expect(await seek({ historyVersion: 'other', startSeq: 0, endSeq: 2 })).toBeUndefined()
+  // An empty window is refused by the transport before any read is attempted.
+  await expect(seek({ historyVersion: 'v1', startSeq: 5, endSeq: 5 })).rejects.toThrow()
+  // The transport refuses a window wider than one logical page before any read happens.
+  await expect(seek({ historyVersion: 'v1', startSeq: 0, endSeq: 257 })).rejects.toThrow()
+  await expect(seek({ historyVersion: 'v1', startSeq: -1, endSeq: 2 })).rejects.toThrow()
+  // A valid neighbour still answers, so a refusal is per request rather than a stuck ticket.
+  expect(await seek({ historyVersion: 'v1', startSeq: 0, endSeq: 2 })).toBeDefined()
 })

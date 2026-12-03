@@ -35,14 +35,61 @@ export const DESKTOP_HISTORY_SEEK_RECORDS = DESKTOP_HISTORY_PAGE_SIZE
  */
 export const DESKTOP_HISTORY_SEEK_BYTES = 256 * 1024
 /**
- * Envelope allowance inside {@link DESKTOP_HISTORY_SEEK_BYTES}.
+ * Measure one history reply the way it will actually cross a wire.
  *
- * A seek answer is not just its entries: the range, the generation and the reply
- * discriminators travel beside them. These slots are subtracted before any entry is
- * admitted, so the ceiling bounds the whole answer and not only the record bodies.
+ * The figure is the UTF-8 length of the serialized envelope plus each record and its
+ * separator, which is what both the private Host and the Desktop cache must agree on.
+ * A heap estimate cannot stand in for it: it prices ASCII at twice its real size and
+ * multi-byte text below it, so the same window would be accepted on one path and
+ * refused on the other.
+ * @param envelope Reply metadata that travels beside the records.
+ * @param records Records that reply carries.
+ * @returns Exact UTF-8 byte count of the whole reply.
  */
-export const DESKTOP_HISTORY_SEEK_OVERHEAD = 48 + 5 * 32 + 32 + 8
-  + 2 * ('startSeq'.length + 'endSeq'.length + 'historyVersion'.length + 'type'.length + 'requestId'.length)
+export function encodedHistoryBytes(envelope: unknown, records: readonly unknown[]): number {
+  let total = byteLength(envelope)
+  for (const record of records) total += byteLength(record) + 1
+  return total
+}
+
+/**
+ * Answer whether one reply fits when its records were already measured at admission.
+ *
+ * The Desktop cache measures each record once, when it retains it, so a seek must not
+ * serialize the same records again; this overload prices only the envelope and adds the
+ * recorded figures and their separators.
+ * @param envelope Reply metadata that travels beside the records.
+ * @param measured Pre-measured UTF-8 byte length of each record, in order.
+ * @returns Whether the encoded reply stays within the shared ceiling.
+ */
+export function fitsMeasuredHistoryReply(envelope: unknown, measured: readonly number[]): boolean {
+  let total = byteLength(envelope)
+  for (const bytes of measured) total += bytes + 1
+  return total <= DESKTOP_HISTORY_SEEK_BYTES
+}
+
+/**
+ * @param value Value to serialize.
+ * @returns Its UTF-8 byte length once encoded as JSON.
+ */
+function byteLength(value: unknown): number {
+  // TextEncoder is the one encoder both the Host process and the product renderer
+  // already provide, so this module stays free of Node-only imports.
+  return new TextEncoder().encode(JSON.stringify(value)).length
+}
+
+/**
+ * Answer whether one reply fits {@link DESKTOP_HISTORY_SEEK_BYTES}.
+ *
+ * Both the private Host range read and the Desktop cache call this with the same
+ * envelope shape, so the two paths accept exactly the same windows.
+ * @param envelope Reply metadata that travels beside the records.
+ * @param records Records that reply carries.
+ * @returns Whether the encoded reply stays within the shared ceiling.
+ */
+export function fitsHistoryReply(envelope: unknown, records: readonly unknown[]): boolean {
+  return encodedHistoryBytes(envelope, records) <= DESKTOP_HISTORY_SEEK_BYTES
+}
 export type { RetainedWindow } from './history-cache-retention.ts'
 
 /** The structured-cloneable history suffix crossing the Desktop IPC. */

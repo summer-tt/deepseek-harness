@@ -7,14 +7,13 @@ import type { SessionObservation } from '@deepseek-ai/dsh-session-query'
 import type { PeerScope } from '@deepseek-ai/dsh-typert-protocol'
 import { fitsHistoryJson, pageRecords } from '../history.ts'
 import { DESKTOP_WARM_OPENING_BYTES, DESKTOP_WARM_OPENING_RECORDS } from '../history-cache-budget.ts'
-import { DESKTOP_HISTORY_SEEK_BYTES, DESKTOP_HISTORY_SEEK_RECORDS } from '../desktop-history-cache.ts'
+import { DESKTOP_HISTORY_SEEK_RECORDS, fitsHistoryReply } from '../desktop-history-cache.ts'
 import { isHistoryRewindMarker } from '../history-version-marker.ts'
 import type { DesktopHistoryOpening, DesktopHistoryVersionRange, DesktopHistoryVersionReceipt, SessionEventsPage, SessionHistoryRecord, SessionPageRequest } from '../types.ts'
 
 // One attested range and one exact seek answer are the same size, so a window Main
 // retains and a window the Host re-reads are accepted or refused by the same numbers.
 const MAX_RANGE_RECORDS = DESKTOP_HISTORY_SEEK_RECORDS
-const MAX_RANGE_BYTES = DESKTOP_HISTORY_SEEK_BYTES
 /** Bound on an accepted history version string received from the wire. */
 const MAX_VERSION_LENGTH = 256
 /**
@@ -162,7 +161,11 @@ export class DesktopHistoryVersions {
     // This synchronous IPC authorizer reads only the requested bounded slice of the live append-only log.
     const records = pageRecords(live.snapshotEvents(SessionLogOffset(startSeq), SessionLogOffset(endSeq)))
     const response = { ...receipt, header: live.header, records }
-    const metadata = { ...receipt, header: live.header, type: 'history-version', requestId: Number.MAX_SAFE_INTEGER, records: [] }
-    return fitsHistoryJson([metadata, ...records], MAX_RANGE_BYTES - (records.length - 1)) ? response : undefined
+    // One shared measurement, called with the shape this reply really crosses as, so the
+    // Desktop cache and this read accept exactly the same windows.
+    return fitsHistoryReply(
+      { ...receipt, header: live.header, type: 'history-version', requestId: Number.MAX_SAFE_INTEGER, records: [] },
+      records,
+    ) ? response : undefined
   }
 }

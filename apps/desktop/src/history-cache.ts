@@ -1,7 +1,6 @@
 /** Authorized, weighted history LRU owned by the Desktop main process. */
 import {
   BYTES_PER_MIB, DEFAULT_HISTORY_CACHE_BUDGET, DESKTOP_WARM_OPENING_BYTES, DESKTOP_WARM_OPENING_RECORDS,
-  DESKTOP_HISTORY_SEEK_BYTES, DESKTOP_HISTORY_SEEK_OVERHEAD,
   MAX_HISTORY_CACHE_ENTRIES,
   cacheEntryOverhead, desktopHistoryKey, isBudgetMiB, retainedWeightWithin, selectHistory,
   type DesktopHistoryAllocation,
@@ -534,10 +533,11 @@ function seekWindowOf(
   const { startSeq, endSeq } = request
   if (entries.length !== endSeq - startSeq) return undefined
   if (entries.some(({ event }, index) => event.seq !== startSeq + index || event.type === 'assistant/live-chunk')) return undefined
-  // Defend the same ceiling here that the private Host applies on its own side: an answer
-  // that grew past it is a miss, and this check walks the value instead of re-encoding it.
-  if (retainedWeightWithin({ header: window.header, entries },
-    DESKTOP_HISTORY_SEEK_BYTES - DESKTOP_HISTORY_SEEK_OVERHEAD) === undefined) return undefined
+  // The private Host already refuses any range whose encoded reply exceeds the shared
+  // ceiling, so its answer is bounded before it arrives. Re-measuring it here with a heap
+  // estimate would price ASCII at twice its real size and reject legal windows that the
+  // cached path accepts, so this side checks structure and leaves the byte ceiling to the
+  // producer that encodes the reply.
   return { header: window.header, entries, startSeq, endSeq, historyVersion: version }
 }
 
