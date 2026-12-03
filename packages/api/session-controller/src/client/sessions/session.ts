@@ -982,8 +982,16 @@ export class Session implements SessionFace {
     const version = this.desktopHistoryVersion
     if (binding?.paged !== true || desktop === undefined || version === undefined) return undefined
     if (this.desktopHistoryCompatibility) return undefined
+    // The caller names a target window, but only offsets this Session has actually observed
+    // are attestable. A caller adding a fixed lookahead to a near-tail anchor would otherwise
+    // ask for rows past the attested cut, which the Host must refuse - turning a reachable
+    // target into a miss. Clamping to the confirmed tail keeps the request inside what this
+    // Session can vouch for, and Main's own bound still decides the answer.
+    const attestedEnd = this.attestedCut()
+    const boundedEnd = attestedEnd === undefined ? endSeq : Math.min(endSeq, attestedEnd)
+    if (boundedEnd <= startSeq) return undefined
     const generation = this.openGeneration
-    const window = await desktop.seek(binding, { historyVersion: version, startSeq, endSeq })
+    const window = await desktop.seek(binding, { historyVersion: version, startSeq, endSeq: boundedEnd })
     // Everything the asynchronous read depended on is re-read here: a rewind, a replaced
     // generation or a lost binding between dispatch and arrival makes this a miss, so a
     // stale body can never reach a view.
@@ -1133,6 +1141,19 @@ export class Session implements SessionFace {
     this.clearOlderHistory()
     const visible = this.eventSource.getSnapshot()
     if (visible.entries.length > 0 || visible.hasMore) this.eventSource.replace([], false)
+  }
+
+  /**
+   * Exclusive offset this Session can attest as observed.
+   *
+   * The confirmed window is what a follow opening actually delivered, so its tail is the only
+   * offset a read may name without speculating. An empty window attests nothing.
+   * @returns the exclusive bound, or undefined when no window is known.
+   */
+  private attestedCut(): number | undefined {
+    const entries = this.durableWindow()
+    const tail = entries.at(-1)?.event.seq
+    return tail === undefined ? undefined : tail + 1
   }
 
   private durableWindow(): readonly SessionLiveEventEntry[] {

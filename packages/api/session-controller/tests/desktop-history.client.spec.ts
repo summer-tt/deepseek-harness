@@ -225,6 +225,7 @@ function pooledDesktop(events: readonly SessionEvent[]) {
           return undefined
         }
         if (command === 'page') return pool.page(client, Number(args[0]), args[1] as never)
+        if (command === 'seek') return pool.seek(client, Number(args[0]), args[1] as never)
         if (command === 'release') {
           pool.release(client, Number(args[0]), args[1] as DesktopHistoryWindow | undefined, args[2] === true)
           return undefined
@@ -398,4 +399,32 @@ it('accepts a separately-built equal address and refuses a changed authority', a
   expect(held).toBe(false)
   // The pool never seeded this run, so nothing was published for a foreign address.
   expect(pool.seed()).toBeUndefined()
+}, 30_000)
+
+it('clamps a near-tail exact window to the attested cut', async ({ mock, start }) => {
+  // 300 turns put the tail far past a 256-record lookahead, so a fixed cap would overshoot.
+  const events = olderScript(20)
+  const desktop = pooledDesktop(events)
+  hostSession(mock, events)
+  const { ctx } = await start()
+  await ctx.sessions.refresh()
+  await authorize(mock)
+  using retained = ctx.sessions.retain(ID, { source: 'gateway' })
+  await retained.ready
+  const session = retained.binding.session
+  expect(session.getSnapshot().historyAvailability).toBe('confirmed')
+  const cut = (events.at(-1)?.seq ?? -1) + 1
+  // An anchor near the tail: the fixed lookahead would run past the attested cut.
+  const anchor = cut - 20
+  desktop.reads.length = 0
+  const window = await session.seekHistory(anchor, anchor + 256)
+  // The request is answered, and every offset in it is inside what the Session attested.
+  expect(window).toBeDefined()
+  expect(window!.endSeq).toBe(cut)
+  expect(window!.entries.every(entry => entry.event.seq < cut)).toBe(true)
+  expect(desktop.reads).toEqual([{ startSeq: anchor, endSeq: cut }])
+  // Past the cut there is nothing to attest, so the request is refused before any read.
+  desktop.reads.length = 0
+  expect(await session.seekHistory(cut, cut + 8)).toBeUndefined()
+  expect(desktop.reads).toEqual([])
 }, 30_000)
