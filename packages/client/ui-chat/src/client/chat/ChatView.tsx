@@ -26,7 +26,14 @@ import { HistoryRows } from './history-rows.tsx'
 import type { TurnRailItem } from './turn-rail-items.ts'
 
 /** One region mounted over the window the reader asked for. */
-type PendingExit = { readonly kind: 'follow' } | { readonly kind: 'turn'; readonly item: TurnRailItem | undefined }
+type PendingExit =
+  | { readonly kind: 'follow' }
+  /** Recovery for a published region that could not place its Turn: paging, never the exact reader. */
+  | {
+    readonly kind: 'legacy'
+    readonly item: TurnRailItem | undefined
+    readonly authority: ChatReadingWindow['authority']
+  }
 
 interface HistoryMount {
   readonly window: ChatReadingWindow
@@ -286,7 +293,11 @@ export function ChatView({
       // The rows assembled but this window did not put the requested Turn in the DOM. Rather
       // than leave unrelated or empty history on screen, drop the region and let the jump
       // resolve the ordinary way - once, and only while its authority is still current.
-      setPendingAction({ kind: 'turn', item: liveRegion.window.anchorItem as TurnRailItem | undefined })
+      setPendingAction({
+        kind: 'legacy',
+        item: liveRegion.window.anchorItem,
+        authority: liveRegion.window.authority,
+      })
       setRegion(undefined)
       return
     }
@@ -327,8 +338,12 @@ export function ChatView({
     // The live list is hidden for exactly as long as a region is mounted.
     if (list === null || list.getAttribute('aria-hidden') === 'true') return
     setPendingAction(undefined)
-    if (pendingAction.kind === 'follow') scroll.returnToBottom()
-    else if (pendingAction.item !== undefined) scroll.navigateToTurn(pendingAction.item)
+    if (pendingAction.kind === 'follow') { scroll.returnToBottom(); return }
+    if (pendingAction.item === undefined) return
+    // The recovery is only taken while its request is still the current one: a rewind, a
+    // replaced binding or a lost permission dismisses it instead of paging stale history.
+    if (pendingAction.authority !== undefined && !holdsAuthority(pendingAction.authority)) return
+    scroll.navigateToTurnLegacy(pendingAction.item)
   }, [pendingAction, liveListRef, scroll])
   // An unmount, or a jump that supersedes this one, cancels the queued exit.
   useEffect(() => () => { setPendingAction(undefined) }, [])
@@ -349,7 +364,7 @@ export function ChatView({
             // visible: the live list owns the rows this targets, and driving a hidden
             // container would composite and scroll against a box with no size.
             if (region === undefined) { scroll.navigateToTurn(item); return }
-            setPendingAction({ kind: 'turn', item })
+            setPendingAction({ kind: 'legacy', item, authority: undefined })
             setRegion(undefined)
           }}
           t={t}

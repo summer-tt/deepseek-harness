@@ -12,6 +12,8 @@ import { MutableSessionEventSource, type SessionLiveEventEntry } from '@deepseek
 import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 import { ConversationNodeAssembler } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type { ChatSnapshot } from '../contract/snapshot.ts'
+import { isVisibleChatNode } from '../contract/chat-visibility.ts'
+import type { ChatNode } from '../contract/chat-nodes.ts'
 import type { ChatFlowScope } from './flow-scope.tsx'
 import type { UseChat, UseChatNode, UseChatNodeProcess } from '../contract/slots.ts'
 
@@ -47,7 +49,9 @@ export function rendersTurn(snapshot: ChatSnapshot | undefined, turn: number | u
   if (snapshot === undefined || turn === undefined) return false
   for (const key of snapshot.order) {
     const node = snapshot.nodes.get(key)
-    if (node === undefined || node.visibility !== 'visible') continue
+    // Match the flow's own visibility rule, so a Node the flow will not draw cannot count as
+    // proof that the Turn is on screen.
+    if (node === undefined || !isVisibleChatNode(node as ChatNode)) continue
     const location = node.location
     if (location.kind === 'turn' || location.kind === 'step') {
       if (location.turn.turn === turn) return true

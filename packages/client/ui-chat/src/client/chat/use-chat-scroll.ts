@@ -37,6 +37,8 @@ interface ChatScrollState extends ChatReadingState {
   readonly columnRef: RefObject<HTMLDivElement>
   readonly busyTurn: number | null
   readonly navigateToTurn: ChatNavigation['navigateToTurn']
+  /** Reach an unloaded Turn through paging, skipping the exact reader. */
+  readonly navigateToTurnLegacy: ChatNavigation['navigateToTurnLegacy']
   readonly loadEarlier: ChatNavigation['loadEarlier']
   readonly historyInputHeld: boolean
   readonly historyProcessing: boolean
@@ -242,6 +244,7 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
   return {
     listRef, columnRef, ...state, busyTurn, motion: viewport.motion,
     navigateToTurn: navigation.navigateToTurn,
+    navigateToTurnLegacy: (item) => { navigation.navigateToTurnLegacy(item) },
     loadEarlier: navigation.loadEarlier,
     historyPending,
     historyProcessing,

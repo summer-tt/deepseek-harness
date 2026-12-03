@@ -5400,4 +5400,36 @@ describe('historical region mount', () => {
     expect(view.container.querySelector('[data-chat-history-region]')).toBeNull()
   })
 
+
+  it('recovers through paging when the published model has no row the flow can draw', async () => {
+    const later = [userInTurn(8, 'third prompt', 3), assistant(9, 'third response', 3)]
+    // A permission command carries the target Turn, so the window passes any model-level
+    // presence check, while the flow refuses to draw it.
+    const entries = [
+      { type: 'event', event: { type: 'turn/start', seq: 3, time: 4, data: { turn: 2 } } },
+      { type: 'event', event: { type: 'command/result', seq: 4, time: 5,
+        data: { name: 'permission', args: 'approve', outcome: { kind: 'ok' } } } },
+    ]
+    const readWindow = vi.fn(async (seq: number) => ({
+      entries, startSeq: seq, endSeq: seq + entries.length, historyVersion: 'v1',
+      authority: { generation: 1, historyVersion: 'v1' },
+    }))
+    const createHistoryAssembler = await historyAssemblerFactory()
+    const h = makeHarness({
+      nodes: later, readWindow, createHistoryAssembler, holdsHistoryAuthority: () => true,
+    }, { hasMore: true })
+    h.setOutline([
+      { turn: 2, seq: 3, prompt: 'deep prompt', response: '' },
+      { turn: 3, seq: 8, prompt: 'third prompt', response: 'third response' },
+    ])
+    const view = render(<h.ChatView {...h.props} />)
+    fireEvent.click(await view.findByRole('button', { name: '加载并跳转到第 2 轮' }))
+    await vi.waitFor(() => { expect(h.loadThrough).toHaveBeenCalled() })
+    // The exact reader runs once for the click and is never retried, and no region is shown.
+    expect(readWindow).toHaveBeenCalledTimes(1)
+    expect(view.container.querySelector('[data-chat-history-region]')).toBeNull()
+    // The live window is restored as the visible list.
+    expect(view.container.querySelector('[data-chat-flow]')?.parentElement?.getAttribute('aria-hidden')).toBeNull()
+  })
+
 })

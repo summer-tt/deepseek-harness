@@ -50,8 +50,8 @@ export interface ChatReadingWindow {
   readonly authority?: SeekAuthority
   /** The Turn the reader clicked, so the region can align that row rather than its first. */
   readonly anchorTurn?: number
-  /** The exact rail mark that started this jump, kept so a failed region can fall back once. */
-  readonly anchorItem?: unknown
+  /** The exact rail mark that started this jump, kept so a failed region can recover once. */
+  readonly anchorItem?: TurnRailItem
 }
 
 /** The Session-side identity an exact answer was produced under. */
@@ -138,6 +138,32 @@ export class ChatNavigation {
    * Replace the current jump with an explicit turn selection.
    * @param item - loaded anchor or unloaded turn to fetch before landing.
    */
+  /**
+   * Reach an unloaded Turn through the ordinary paging path, skipping the exact reader.
+   *
+   * This is the recovery a view uses after a region it published failed to place the Turn: the
+   * exact path already ran and produced that window, so asking it again would spin on the same
+   * answer. The jump itself is the ordinary one, so exhaustion and the single repage still
+   * apply.
+   * @param item - the rail mark to reach.
+   */
+  readonly navigateToTurnLegacy = (item: TurnRailItem): void => {
+    if (item.anchor.kind !== 'unloaded' || !this.input.isOpen) return
+    this.cancel()
+    this.viewport.beginPreserving()
+    this.reading.pauseFollowing()
+    const jump: TurnJump = {
+      turn: item.turn,
+      seq: item.anchor.seq,
+      phase: 'loading',
+      landing: 'pending',
+      repageHead: null,
+    }
+    this.jump = jump
+    this.onBusyTurn(jump.turn)
+    this.request(jump)
+  }
+
   readonly navigateToTurn = (item: TurnRailItem): void => {
     if (item.anchor.kind === 'loaded') {
       this.cancel()
