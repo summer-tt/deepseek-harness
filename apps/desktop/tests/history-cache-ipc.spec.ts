@@ -911,9 +911,8 @@ it('measures both paths over one canonical shape, so a trailing flag cannot flip
   const f = setup()
   const { history } = await f.openProduct(false, OWNER)
   const target = address('seek-shape-parity')
-  // Sized to sit just inside the declared window shape, which now includes `hasMore` on
-  // both sides. The point of the case is that the two paths answer identically: a path
-  // that measured a different shape for the same entries would split the verdict here.
+  // Sized to sit just inside the declared window shape, which carries `hasMore` on both
+  // sides. A path that measured a different shape for the same entries would split here.
   const dense = (seq: number): DesktopHistoryWindow['entries'][number] => ({
     type: 'event',
     event: {
@@ -924,29 +923,45 @@ it('measures both paths over one canonical shape, so a trailing flag cannot flip
     },
   })
   const canonical: DesktopHistoryWindow = {
-    // The header id is part of the measured window, so it is chosen with the fixtures.
-    header: { version: 2, id: 'p' as never, createdAt: 1, isSeeded: false },
+    // The header is the same one the ticket was opened for: a mismatched id would make the
+    // retained window unusable and the warm half of this case would prove nothing.
+    header: { version: 2, id: target.sessionId, createdAt: 1, isSeeded: false },
     hasMore: true,
     entries: [dense(0), dense(1)],
   }
-  f.pool.setHistoryVersionReader(async (_id, range) => ({
-    version: 'v1', cursor: 1, liveCursor: 1,
-    ...(range === undefined ? {} : { window: {
-      ...canonical, entries: canonical.entries.slice(range.startSeq, range.endSeq), hasMore: range.startSeq > 0,
-    } }),
-  }))
+  const traces: Array<{ readonly phase: 'no-range' | 'range'; readonly start?: number; readonly end?: number }> = []
+  // Retention is setup: its own witnesses are not what this case measures.
+  let recording = true
+  f.pool.setHistoryVersionReader(async (id, range) => {
+    expect(id).toBe(target.sessionId)
+    if (recording) traces.push(range === undefined ? { phase: 'no-range' } : { phase: 'range', start: range.startSeq, end: range.endSeq })
+    return {
+      version: 'v1', cursor: 1, liveCursor: 1,
+      ...(range === undefined ? {} : { window: {
+        ...canonical, entries: canonical.entries.slice(range.startSeq, range.endSeq), hasMore: range.startSeq > 0,
+      } }),
+    }
+  })
   const opened = await checkout(history, target)
   const cold = await history.request('seek', opened.ticket, { historyVersion: 'v1', startSeq: 0, endSeq: 2 })
+  recording = false
   await history.request('retain', opened.ticket, { historyVersion: 'v1', startSeq: 0, endSeq: 1 })
   await history.request('retain', opened.ticket, { historyVersion: 'v1', startSeq: 1, endSeq: 2 })
+  recording = true
   const warm = await history.request('seek', opened.ticket, { historyVersion: 'v1', startSeq: 0, endSeq: 2 })
-  // This window is inside the defence, so both paths must answer it with the same entries.
-  // A path that measured its own shape would refuse it here: the cold answer carries
-  // `hasMore`, which alone weighs enough to cross the limit for these fixtures.
+  // This window is inside the defence, so both paths answer it with the same entries.
   expect(cold?.entries.map(entry => entry.event.seq)).toEqual([0, 1])
   expect(warm?.entries.map(entry => entry.event.seq)).toEqual([0, 1])
-  // The declared shape must stay inside the defence for this fixture, otherwise the case
-  // would pass for the wrong reason.
+  // The cold answer spent one exact range read; the warm one answered from the cache after a
+  // version probe alone, so no record bytes crossed the private channel for it.
+  // The checkout opens with its own version probe; the cold seek then reads exactly the
+  // requested range, and the warm seek answers after a probe alone.
+  expect(traces).toEqual([
+    { phase: 'no-range' },
+    { phase: 'range', start: 0, end: 2 },
+    { phase: 'no-range' },
+  ])
+  // The declared shape stays inside the defence, so the case cannot pass for a wrong reason.
   expect(retainedWeightWithin({ header: canonical.header, entries: canonical.entries, hasMore: true },
     Number.MAX_SAFE_INTEGER)).toBeLessThanOrEqual(1024 * 1024)
 })
