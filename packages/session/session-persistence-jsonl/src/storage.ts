@@ -31,7 +31,7 @@ import type {
   SessionHandleReadResult,
 } from '@deepseek-ai/dsh-session-persistence'
 import type { SessionWriteLease } from './lease.ts'
-import { WriterReceiptBook, type WriterReceiptBinding } from './writer-receipt.ts'
+import { WriterReceiptBook, type ReceiptClaim, type WriterReceiptBinding } from './writer-receipt.ts'
 import type { EncodedEventRecord } from './format.ts'
 
 /** Records a completed storage write proves for the seqs its caller asked about. */
@@ -99,8 +99,13 @@ export class JsonlSessionHandle implements SessionHandle {
   private chain: Promise<unknown> = Promise.resolve()
   private closing: Promise<void> | undefined
   private observedLength = 0
-  /** Routed live events awaiting their batching deadline (persistence-owned copies). */
-  private buffered: SessionEvent[] = []
+  /**
+   * Routed live events awaiting their batching deadline (persistence-owned
+   * copies), each carrying the receipt claim taken when it was routed. Carrying
+   * the claim here is what stops a later registration from claiming an event
+   * that was already buffered.
+   */
+  private buffered: { event: SessionEvent; claim: ReceiptClaim | undefined }[] = []
   private batchTimer: ReturnType<typeof setTimeout> | undefined
   /** Set when a drain failed; the automatic timer stays quiet until the next drain. */
   private drainPaused = false
@@ -204,9 +209,13 @@ export class JsonlSessionHandle implements SessionHandle {
     // Validate and deep-snapshot the batch HERE, before queueing behind the
     // chain, so the checked value is exactly the value persisted.
     const batch = materializeAppendBatch(events)
+    // Take each event's claim HERE, in the same synchronous step that admits
+    // the batch: the append has not queued, no lease is awaited, nothing is on
+    // disk. A registration made after this point cannot claim these events.
+    const claims = this.claimsFor(batch)
     return this.run('append', async () => {
       options?.signal?.throwIfAborted()
-      await this.persistContiguous(batch)
+      await this.persistContiguous(batch, claims)
     })
   }
 
@@ -326,7 +335,9 @@ export class JsonlSessionHandle implements SessionHandle {
    *   (the events stay buffered; the next {@link drainLive} retries loudly).
    */
   enqueueLive(event: SessionEvent, reportBackgroundFailure: (error: unknown) => void): void {
-    this.buffered.push(structuredClone(event))
+    // The claim is read as the event enters the buffer, so a registration made
+    // while it waits there cannot attach itself to these bytes.
+    this.buffered.push({ event: structuredClone(event), claim: this.claimFor(event.seq) })
     if (this.batchTimer !== undefined || this.drainPaused) return
     this.batchTimer = setTimeout(() => {
       this.batchTimer = undefined
@@ -357,11 +368,14 @@ export class JsonlSessionHandle implements SessionHandle {
       await this.enqueueChain(async () => {
         // Only this single-flight drain splices the buffer, so the batch the
         // while-guard saw is still here when the chained turn runs.
-        const batch = this.buffered.splice(0)
+        const spliced = this.buffered.splice(0)
+        const batch = materializeAppendBatch(spliced.map(entry => entry.event))
         try {
-          await this.persistContiguous(materializeAppendBatch(batch))
+          await this.persistContiguous(batch, spliced.map(entry => entry.claim))
         } catch (error: unknown) {
-          this.buffered = batch.concat(this.buffered)
+          // The retained events keep the claims they were admitted with, so a
+          // retry proves them only if those registrations are still current.
+          this.buffered = spliced.concat(this.buffered)
           this.drainPaused = true
           throw error
         }
@@ -369,8 +383,18 @@ export class JsonlSessionHandle implements SessionHandle {
     }
   }
 
-  /** The shared durable-append body: contiguity, ownership, torn-tail repair, storage write, state advance. */
-  private async persistContiguous(batch: readonly SessionEvent[]): Promise<void> {
+  /**
+   * The shared durable-append body: contiguity, ownership, torn-tail repair,
+   * storage write, state advance.
+   * @param batch - the validated contiguous batch, in seq order.
+   * @param claims - one entry per batch event: the receipt claim that event
+   *   carried when its write was admitted, or `undefined` when nothing was
+   *   bound for it then.
+   */
+  private async persistContiguous(
+    batch: readonly SessionEvent[],
+    claims: readonly (ReceiptClaim | undefined)[],
+  ): Promise<void> {
     if (this.access !== 'write') throw new SessionReadOnlyError(this.id, 'append')
     if (batch.length === 0) return
     await this.ensureLease()
@@ -393,16 +417,18 @@ export class JsonlSessionHandle implements SessionHandle {
       }
       this.state.recoveredTail = undefined
     }
-    // Snapshot the bindings before this write encodes anything, so only
-    // registrations that predate the write can be proven by it.
-    const receipts = this.receipts.beginWrite()
+    // Digest only the events that arrived with a claim; an unbound batch hashes
+    // nothing. The claims were taken at admission, so late registrations are
+    // absent from this set by construction rather than by a timing check.
+    const carried = claims.filter((claim): claim is ReceiptClaim => claim !== undefined)
     const records = await this.storage.persistBatch(
-      this.header, batch, this.state.materialized, this.state.inheritedEventCount, receipts.seqs,
+      this.header, batch, this.state.materialized, this.state.inheritedEventCount,
+      new Set(carried.map(claim => claim.seq)),
     )
     // Publish only after the storage write resolved: the digests cover the
     // exact text that write persisted, so a failed, rolled-back, or superseded
     // write never produces a receipt.
-    this.receipts.settle(records, receipts)
+    this.receipts.settle(records, carried)
     this.state.materialized = true
     this.state.cursor += batch.length
     this.state.primed = undefined
@@ -418,6 +444,17 @@ export class JsonlSessionHandle implements SessionHandle {
    */
   private async ensureLease(): Promise<void> {
     this.lease ??= await this.storage.acquireWriteLease(this.header)
+  }
+
+  /** Read each event's current claim, one entry per event in batch order. */
+  private claimsFor(batch: readonly SessionEvent[]): (ReceiptClaim | undefined)[] {
+    return batch.map(event => this.claimFor(event.seq))
+  }
+
+  /** Pair one seq with the registration it holds now, or `undefined` when unbound. */
+  private claimFor(seq: SessionEvent['seq']): ReceiptClaim | undefined {
+    const identity = this.receipts.claim(seq)
+    return identity === undefined ? undefined : { seq, identity }
   }
 
   /** Serialize one operation onto the chain without the closed-handle refusal (drain-from-close). */

@@ -37,29 +37,35 @@ export interface WriterReceiptBinding {
   readonly digest: WriterReceiptDigest
 }
 
-/** One binding's identity, fixed when the caller registered it. */
-interface BindingIdentity {
+/**
+ * One registration's identity, fixed when its caller registered it. A write
+ * carries the identity it was admitted under, so a registration made after the
+ * write was accepted cannot be proven by it.
+ */
+export interface BindingIdentity {
   /** Identifies this exact registration; a re-bind replaces it with a new token. */
   readonly token: symbol
+  /** Digest the registrant expects the event's record to have. */
   readonly digest: WriterReceiptDigest
-}
-
-/**
- * The bindings that existed when one write started. The write digests only
- * these seqs, so an unbound batch costs nothing, and it proves only bindings
- * still current when the write resolves.
- */
-export interface WriterReceiptBatch {
-  /** Seqs bound before this write started; only these are digested. */
-  readonly seqs: ReadonlySet<number>
-  /** The registration each seq had before this write started. */
-  readonly identities: ReadonlyMap<number, BindingIdentity>
 }
 
 /** A proven receipt: one event's position and the bytes that write persisted. */
 interface ProvenReceipt {
   readonly seq: SessionEvent['seq']
   readonly digest: WriterReceiptDigest
+}
+
+/**
+ * One event's claim on a receipt, taken when its write was admitted. The event
+ * carries this identity through queueing, batching, and retry, so a
+ * registration made after admission cannot attach itself to an event that was
+ * already queued or buffered.
+ */
+export interface ReceiptClaim {
+  /** The event's position. */
+  readonly seq: SessionEvent['seq']
+  /** The registration in force when this event's write was admitted. */
+  readonly identity: BindingIdentity
 }
 
 /**
@@ -109,16 +115,15 @@ export class WriterReceiptBook {
   }
 
   /**
-   * Freeze the bindings one write inherits, before its encoding starts.
-   * @returns the seqs to digest and the registration each one had; empty when
-   *   nothing is bound, so an unbound write digests no event.
+   * Read the registration a seq holds right now, to be carried with the event
+   * from the moment its write is admitted. Called synchronously at admission,
+   * so a registration made afterwards does not travel with an event already
+   * queued or buffered.
+   * @param seq - the event's position.
+   * @returns the current registration, or `undefined` when nothing is bound.
    */
-  beginWrite(): WriterReceiptBatch {
-    if (this.sealed) return { seqs: new Set(), identities: new Map() }
-    return {
-      seqs: new Set(this.pending.keys()),
-      identities: new Map(this.pending),
-    }
+  claim(seq: SessionEvent['seq']): BindingIdentity | undefined {
+    return this.sealed ? undefined : this.pending.get(seq)
   }
 
   /**
@@ -126,16 +131,18 @@ export class WriterReceiptBook {
    * write path only after its storage write resolved, with digests derived from
    * the exact text it persisted.
    *
-   * A binding the caller replaced while this write was in flight is not proven
-   * here: the receipt belongs to the registration that preceded the write, and
-   * a binding made after it cannot claim bytes written before it existed.
+   * A claim is proven only while its own registration is still current: an
+   * event re-registered after admission is not proven by the write that carried
+   * the earlier claim, and a registration made after admission never had a
+   * claim to carry.
    * @param records - the batch records, in written order.
-   * @param batch - the snapshot {@link beginWrite} returned for this write.
+   * @param claims - the claims carried by those events at admission.
    */
-  settle(records: readonly EncodedEventRecord[], batch: WriterReceiptBatch): void {
+  settle(records: readonly EncodedEventRecord[], claims: readonly ReceiptClaim[]): void {
     if (this.sealed) return
+    const carried = new Map(claims.map(claim => [claim.seq, claim.identity]))
     for (const record of records) {
-      const identity = batch.identities.get(record.seq)
+      const identity = carried.get(record.seq)
       if (identity === undefined || identity.digest !== record.digest) continue
       if (this.pending.get(record.seq)?.token !== identity.token) continue
       this.pending.delete(record.seq)

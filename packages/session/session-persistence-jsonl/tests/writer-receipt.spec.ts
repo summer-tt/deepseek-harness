@@ -592,8 +592,12 @@ describe('JSONL writer append receipts: negative controls', () => {
     }
   })
 
-  it('a binding made while its write is pending cannot claim the write already in flight', async () => {
-    const header = meta('control-rebind-while-pending', CWD)
+  it('a binding registered after append() returned but before the write landed cannot claim it', async () => {
+    // append() takes its claims synchronously, so by the time the caller's next
+    // statement runs the batch is already committed to proving nothing. This is
+    // the exact window the previous snapshot missed: the write had queued and
+    // awaited its lease before the snapshot was taken.
+    const header = meta('control-late-after-append', CWD)
     const seed = await ctx.sessionPersistence.create(header) as JsonlSessionHandle
     await seed.append(turnsFrom(0, 1, 1))
     await seed.close()
@@ -601,24 +605,69 @@ describe('JSONL writer append receipts: negative controls', () => {
     const writer = await ctx.sessionPersistence.open(header.id, 'write') as JsonlSessionHandle
     try {
       const events = turnsFrom(2, 2, 1)
-      // No binding precedes this write, so it inherits nothing to digest.
+      const late = Object.freeze({ seq: events[0]!.seq, digest: encodeEventRecord(events[0]!).digest })
+      // Register immediately AFTER the append call returns, with the write
+      // still in flight behind the gate.
       const hold = holdNext()
       armGate(logPath(root, CWD, header.id, 'none'), 'hold')
       const appending = writer.append(events)
-      await hold.entered
-      // Register mid-flight: the snapshot was already frozen, so this binding
-      // cannot be proven by bytes that were written before it existed.
-      const late = Object.freeze({ seq: events[0]!.seq, digest: encodeEventRecord(events[0]!).digest })
       writer.expectWriterReceipt(late)
+      await hold.entered
       hold.release()
       await appending
       await hold.finished
       expect(writer.hasWriterReceipt(late)).toBe(false)
-      // The same binding is proven only by a subsequent write of those bytes,
-      // which this handle cannot perform without appending them again.
-      expect(writer.hasWriterReceipt({ seq: late.seq, digest: late.digest })).toBe(false)
     } finally {
       await writer.close()
+    }
+  })
+
+  it('a binding registered before append() is captured even though the write queues behind a lease', async () => {
+    // The same window, from the other side: a registration made before the call
+    // must survive queueing and the first-write lease acquisition.
+    const header = meta('control-early-before-append', CWD)
+    const creator = await ctx.sessionPersistence.create(header) as JsonlSessionHandle
+    try {
+      const events = turnsFrom(0, 1, 1)
+      const early = Object.freeze({ seq: events[0]!.seq, digest: encodeEventRecord(events[0]!).digest })
+      creator.expectWriterReceipt(early)
+      // This append materializes: it awaits the cross-process lease first.
+      await creator.append(events)
+      expect(creator.hasWriterReceipt(early)).toBe(true)
+    } finally {
+      await creator.close()
+    }
+  })
+
+  it('a routed event buffered before a late registration is not claimed by it', async () => {
+    const header = meta('control-routed-late', CWD)
+    const creator = await ctx.sessionPersistence.create(header) as JsonlSessionHandle
+    try {
+      const events = turnsFrom(0, 1, 1)
+      // Route the event first: it sits in the buffer with no claim.
+      creator.enqueueLive(events[0]!, () => {})
+      // Register afterwards, while the event still waits for its batch window.
+      const late = Object.freeze({ seq: events[0]!.seq, digest: encodeEventRecord(events[0]!).digest })
+      creator.expectWriterReceipt(late)
+      await creator.drainLive()
+      expect(creator.hasWriterReceipt(late)).toBe(false)
+    } finally {
+      await creator.close()
+    }
+  })
+
+  it('a routed event registered before enqueueLive is claimed through its coalesced batch', async () => {
+    const header = meta('control-routed-early', CWD)
+    const creator = await ctx.sessionPersistence.create(header) as JsonlSessionHandle
+    try {
+      const events = turnsFrom(0, 1, 2)
+      // Register first, then route: the claim rides with each buffered event.
+      const early = bindAll(creator, events)
+      for (const event of events) creator.enqueueLive(event, () => {})
+      await creator.drainLive()
+      expect(allProven(creator, early)).toBe(true)
+    } finally {
+      await creator.close()
     }
   })
 
