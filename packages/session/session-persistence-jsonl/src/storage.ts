@@ -36,6 +36,12 @@ import type { EncodedEventRecord } from './format.ts'
 
 /** Records a completed storage write proves for the seqs its caller asked about. */
 export type PersistedEventRecords = readonly EncodedEventRecord[]
+
+/**
+ * Shared request for "no digests", so a write with no receipt claim allocates
+ * no per-call set. Never mutated.
+ */
+const EMPTY_DIGESTS: ReadonlySet<number> = new Set()
 /** Maximum intentional wait before a routed live session batch starts writing. */
 export const LIVE_WRITE_BATCH_MAX_DELAY_MS = 200
 
@@ -369,8 +375,11 @@ export class JsonlSessionHandle implements SessionHandle {
         // Only this single-flight drain splices the buffer, so the batch the
         // while-guard saw is still here when the chained turn runs.
         const spliced = this.buffered.splice(0)
-        const batch = materializeAppendBatch(spliced.map(entry => entry.event))
         try {
+          // Snapshot inside the try: a validation refusal must restore the
+          // spliced events, exactly like a failed write does, so a malformed
+          // event cannot silently vanish from the route.
+          const batch = materializeAppendBatch(spliced.map(entry => entry.event))
           await this.persistContiguous(batch, spliced.map(entry => entry.claim))
         } catch (error: unknown) {
           // The retained events keep the claims they were admitted with, so a
@@ -412,18 +421,19 @@ export class JsonlSessionHandle implements SessionHandle {
         // Recovered bytes carry no receipt: they were written by an earlier,
         // possibly different writer, so this write cannot vouch for them.
         await this.storage.persistBatch(
-          this.header, this.state.recoveredTail, this.state.materialized, this.state.inheritedEventCount, new Set(),
+          this.header, this.state.recoveredTail, this.state.materialized, this.state.inheritedEventCount, EMPTY_DIGESTS,
         )
       }
       this.state.recoveredTail = undefined
     }
-    // Digest only the events that arrived with a claim; an unbound batch hashes
-    // nothing. The claims were taken at admission, so late registrations are
-    // absent from this set by construction rather than by a timing check.
-    const carried = claims.filter((claim): claim is ReceiptClaim => claim !== undefined)
+    // Digest only claims still current at write time; an unbound batch hashes
+    // nothing. Claims were taken at admission, so a late registration is absent
+    // by construction, and dropping a rebound or revoked one here keeps it from
+    // costing a digest it could never earn.
+    const carried = this.receipts.current(claims.filter((claim): claim is ReceiptClaim => claim !== undefined))
+    const digestSeqs = carried.length === 0 ? EMPTY_DIGESTS : new Set(carried.map(claim => claim.seq))
     const records = await this.storage.persistBatch(
-      this.header, batch, this.state.materialized, this.state.inheritedEventCount,
-      new Set(carried.map(claim => claim.seq)),
+      this.header, batch, this.state.materialized, this.state.inheritedEventCount, digestSeqs,
     )
     // Publish only after the storage write resolved: the digests cover the
     // exact text that write persisted, so a failed, rolled-back, or superseded

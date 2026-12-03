@@ -127,6 +127,18 @@ export class WriterReceiptBook {
   }
 
   /**
+   * Keep only the claims whose own registration is still current. A claim the
+   * caller has since rebound or revoked can never be proven, so dropping it
+   * before the write keeps it from costing a digest.
+   * @param claims - claims carried by the events of one write.
+   * @returns those still worth digesting, in their original order.
+   */
+  current(claims: readonly ReceiptClaim[]): readonly ReceiptClaim[] {
+    if (this.sealed) return []
+    return claims.filter(claim => this.pending.get(claim.seq)?.token === claim.identity.token)
+  }
+
+  /**
    * Publish receipts for the events a completed write persisted. Called by the
    * write path only after its storage write resolved, with digests derived from
    * the exact text it persisted.

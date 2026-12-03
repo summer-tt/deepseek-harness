@@ -639,6 +639,35 @@ describe('JSONL writer append receipts: negative controls', () => {
     }
   })
 
+  it('a routed event that fails validation stays in the route instead of vanishing', async () => {
+    // structuredClone admits values JSON does not, so a routed event can reach
+    // the buffer and still be refused when the drain snapshots it. That refusal
+    // must restore the spliced events: losing them would silently drop live
+    // session output, which is a worse failure than the write error itself.
+    const header = meta('control-malformed-routed', CWD)
+    const creator = await ctx.sessionPersistence.create(header) as JsonlSessionHandle
+    // A Map survives structuredClone but carries non-JSON data.
+    const malformed = {
+      type: 'turn/start',
+      seq: SessionSeq(0),
+      time: 1,
+      data: { turn: 1, extra: new Map([['k', 'v']]) },
+    } as unknown as SessionEvent
+    creator.enqueueLive(malformed, () => {})
+    try {
+      // The drain refuses the batch; the routed event must remain queued.
+      await expect(creator.drainLive()).rejects.toThrow(/not losslessly JSON-serializable/)
+      // A second drain still sees it: the event was retained, not discarded.
+      await expect(creator.drainLive()).rejects.toThrow(/not losslessly JSON-serializable/)
+      // Nothing reached disk for this session.
+      await expect(open(logPath(root, CWD, header.id, 'none'), 'r')).rejects.toThrow(/ENOENT/)
+    } finally {
+      // Closing re-drains and reports the same retained refusal; the point is
+      // that the event was still there for it to report.
+      await expect(creator.close()).rejects.toThrow(/not losslessly JSON-serializable/)
+    }
+  })
+
   it('a routed event buffered before a late registration is not claimed by it', async () => {
     const header = meta('control-routed-late', CWD)
     const creator = await ctx.sessionPersistence.create(header) as JsonlSessionHandle
