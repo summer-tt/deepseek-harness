@@ -133,6 +133,7 @@ function row(id: string): InboxState['next-turn'][number] {
 
 /** Real machine behind the bar entry: sink spy, no slash pipeline (plain text goes straight to the sink). */
 function bench(over?: BenchOptions) {
+  const queueSubmit = vi.fn<(mode: string) => void>()
   const sink = vi.fn<(
     text: string,
     attachmentIds: readonly DraftAttachmentId[],
@@ -140,7 +141,7 @@ function bench(over?: BenchOptions) {
     signal: AbortSignal,
   ) => Promise<SubmitOutcome>>(() => Promise.resolve({ kind: 'success' }))
   const queueEdit = createSnapshotStore<QueueEditView>({
-    busy: false, canSend: false, canSteer: false,
+    active: false, busy: false, canSend: false, canSteer: false, lostImages: false,
   })
   const lex = over?.lexicon
   const session = createSnapshotStore<SessionSnapshot>(snapshotOf({
@@ -154,7 +155,8 @@ function bench(over?: BenchOptions) {
   const shell = new SessionInputShell({
     actx: SCTX,
     defaultSink: sink,
-    queueEditorBusy: () => queueEdit.getSnapshot().draft !== undefined,
+    queueEditorBusy: () => queueEdit.getSnapshot().active,
+    queueEditorSubmit: (mode) => { queueSubmit(mode) },
     commandAttachments: { serialize: () => Promise.resolve([]), release: () => {}, unsupportedNotice: (token: string) => `${token.trim()} attachments-unsupported` },
     inbox: createSnapshotStore<InboxState>({
       'next-turn': over?.queue ?? [],
@@ -287,7 +289,7 @@ function bench(over?: BenchOptions) {
   const interruptButton = view.container.querySelector<HTMLButtonElement>('button[aria-label="停止生成"]')
   return {
     view, textarea, button, interruptButton, props, sink, shell, wiring: shell, session, stop, removeAttachment, slotCalls,
-    menuLauncher, busyEnter, stopShortcut, retry, onlineOutboxSend, queueEdit,
+    menuLauncher, busyEnter, stopShortcut, retry, onlineOutboxSend, queueEdit, queueSubmit,
     steerQueue: over?.steerQueue,
     get placeholder() { return placeholderOf(view.container) },
     get inputDisabled() { return textarea.getAttribute('aria-disabled') === 'true' },
@@ -339,33 +341,118 @@ it('waits for slow Outbox confirmation and leaves Send usable for a new draft', 
   expect(b.sink).toHaveBeenCalledOnce()
 })
 
-it('sets aside the regular draft during a queue edit and restores the same editor on exit', async () => {
+it('keeps one composer for a queue edit and routes every submission gesture to the queue delivery', async () => {
   const queueEditor = {
-    setText: vi.fn(), send: vi.fn(), discard: vi.fn(), recover: vi.fn(), setMode: vi.fn(),
-    dismissMissingImages: vi.fn(), removeOriginal: vi.fn(), addImages: vi.fn(), removeImage: vi.fn(),
-    checkResult: vi.fn(), loadImage: vi.fn(async () => 'blob:unused'),
+    send: vi.fn(), discard: vi.fn(), recover: vi.fn(), checkResult: vi.fn(), dismissMissingImages: vi.fn(),
   } satisfies NonNullable<InputBarProps['queueEditor']>
-  const b = bench({ draft: 'Keep the ordinary draft', queueEditor })
-  const itemId = row('held').id
-  act(() => { b.queueEdit.set({
-    busy: false, canSend: true, canSteer: false,
-    draft: { itemId, blocks: [{ type: 'text', index: 0, text: 'Edit the queued draft' }], images: [], lostImages: false, mode: 'queue' },
-  }) })
-  const queued = b.view.getByRole('textbox', { name: zh['queue.editText'] })
-  expect((queued as HTMLTextAreaElement).value).toBe('Edit the queued draft')
-  expect(b.view.queryByRole('button', { name: zh['input.send'] })).toBeNull()
-  act(() => { b.shell.submit() })
+  const b = bench({ draft: 'The draft the adoption discards', queueEditor })
+  const ordinary = b.textarea
+  act(() => {
+    b.queueEdit.set({
+      active: true, busy: false, canSend: true, canSteer: false, lostImages: false,
+    })
+  })
+  // The same element now carries the queued message: no second text field exists.
+  expect(b.view.container.querySelector('[data-composer-input]')).toBe(ordinary)
+  expect(b.view.container.querySelectorAll('[data-composer-input]')).toHaveLength(1)
+  expect(b.view.container.querySelector('[data-composer-card]')?.hasAttribute('data-queue-edit')).toBe(true)
+  // The toolbar stays the ordinary one: command trigger, model seat, and attachments are untouched.
+  expect(b.view.getByRole('button', { name: zh['input.commands'] })).toBeTruthy()
+  // Every submission gesture delivers the queued row, never the ordinary sink.
+  writeDraft(b.shell, 'Edited queued text')
+  fireEvent.keyDown(ordinary, { key: 'Enter' })
+  await vi.waitFor(() => { expect(b.queueSubmit).toHaveBeenCalledOnce() })
   expect(b.sink).not.toHaveBeenCalled()
-  fireEvent.keyDown(queued, { key: 'Enter', shiftKey: true })
-  expect(queueEditor.send).not.toHaveBeenCalled()
-  fireEvent.keyDown(queued, { key: 'Enter' })
-  expect(queueEditor.send).toHaveBeenCalledOnce()
+  fireEvent.click(b.button)
+  await vi.waitFor(() => { expect(b.queueSubmit).toHaveBeenCalledTimes(2) })
+  // One handler: the ordinary sink never admits the queued row as its own prompt.
+  expect(b.sink).not.toHaveBeenCalled()
+  // The status bar is the only added chrome, and discarding ends the takeover.
   fireEvent.click(b.view.getByRole('button', { name: zh['queue.discardDraft'] }))
   expect(queueEditor.discard).toHaveBeenCalledOnce()
-  act(() => { b.queueEdit.set({ busy: false, canSend: false, canSteer: false }) })
-  expect(b.view.container.querySelector('[data-composer-input]')).toBe(b.textarea)
-  fireEvent.click(b.view.getByRole('button', { name: zh['input.send'] }))
-  await vi.waitFor(() => { expect(b.sink.mock.calls[0]?.[0]).toBe('Keep the ordinary draft') })
+  act(() => { b.queueEdit.set({ active: false, busy: false, canSend: false, canSteer: false, lostImages: false }) })
+  expect(b.view.container.querySelector('[data-composer-card]')?.hasAttribute('data-queue-edit')).toBe(false)
+  expect(b.view.container.querySelector('[data-composer-input]')).toBe(ordinary)
+})
+
+it('lets no undo step revive the draft an adoption discarded', () => {
+  const { textarea, shell } = bench({ draft: '' })
+  vi.useFakeTimers()
+  onTestFinished(() => { vi.useRealTimers() })
+  // An ordinary draft with its own undo history, made of separate steps.
+  writeDraft(shell, 'first')
+  vi.advanceTimersByTime(1100)
+  act(() => {
+    shell.editor.update(() => {
+      const first = $getRoot().getAllTextNodes()[0]
+      if ($isTextNode(first)) first.select(5, 5).insertText(' second')
+    }, { discrete: true })
+  })
+  expect(shell.snapshot.draft).toBe('first second')
+  // The adoption replaces the document and cuts that history.
+  const displaced = shell.adoptDraft('Queued message body', [])
+  expect(displaced).toEqual([])
+  expect(shell.snapshot.draft).toBe('Queued message body')
+  const flush = (): void => { act(() => { shell.editor.update(() => {}, { discrete: true }) }) }
+  // Not one step, nor two, nor three, returns any part of the dropped draft.
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    fireEvent.keyDown(textarea, { key: 'z', keyCode: 90, ctrlKey: true })
+    flush()
+    expect(shell.snapshot.draft).toBe('Queued message body')
+  }
+  // Redo cannot walk forward into it either.
+  fireEvent.keyDown(textarea, { key: 'z', keyCode: 90, ctrlKey: true, shiftKey: true })
+  flush()
+  expect(shell.snapshot.draft).toBe('Queued message body')
+})
+
+it('adopts multi-block queue text into the same editor without losing paragraph breaks', () => {
+  const { textarea, shell } = bench({ draft: 'The draft the adoption discards' })
+  const displaced = shell.adoptDraft('before\nafter\n', [])
+  expect(displaced).toEqual([])
+  // The real editor keeps every paragraph break the queue row carried, including
+  // the trailing empty block a pure-image row appends.
+  expect(shell.snapshot.draft).toBe('before\nafter\n')
+  expect(shell.snapshot.draft.trim()).toBe('before\nafter')
+  expect(textarea.textContent).toContain('before')
+  expect(textarea.textContent).toContain('after')
+})
+
+it('delivers a queue edit as Follow up, with the accelerator as its Steer gesture', async () => {
+  const queueEditor = {
+    send: vi.fn(), discard: vi.fn(), recover: vi.fn(), checkResult: vi.fn(), dismissMissingImages: vi.fn(),
+  } satisfies NonNullable<InputBarProps['queueEditor']>
+  // A busy Enter preference of Steer must not change what a queue edit sends.
+  const b = bench({ queueEditor, busyEnter: 'steer', running: true })
+  act(() => { b.queueEdit.set({ active: true, busy: false, canSend: true, canSteer: true, lostImages: false }) })
+  writeDraft(b.shell, 'Edited queued text')
+  fireEvent.keyDown(b.textarea, { key: 'Enter' })
+  await vi.waitFor(() => { expect(b.queueSubmit).toHaveBeenNthCalledWith(1, 'queue') })
+  // The accelerator is the queue edit's own Steer gesture.
+  fireEvent.keyDown(b.textarea, { key: 'Enter', ctrlKey: true })
+  await vi.waitFor(() => { expect(b.queueSubmit).toHaveBeenNthCalledWith(2, 'steer') })
+  // The primary button delivers the default mode; its label names Follow up,
+  // not the ordinary busy-Enter mode.
+  const send = b.view.getByRole('button', { name: zh['queue.editFollowUp'] })
+  fireEvent.click(send)
+  await vi.waitFor(() => { expect(b.queueSubmit).toHaveBeenNthCalledWith(3, 'queue') })
+  expect(b.sink).not.toHaveBeenCalled()
+})
+
+it('keeps a queued draft literal instead of adjudicating it as a command', async () => {
+  const queueEditor = {
+    send: vi.fn(), discard: vi.fn(), recover: vi.fn(), checkResult: vi.fn(), dismissMissingImages: vi.fn(),
+  } satisfies NonNullable<InputBarProps['queueEditor']>
+  const b = bench({ queueEditor })
+  act(() => { b.queueEdit.set({ active: true, busy: false, canSend: true, canSteer: false, lostImages: false }) })
+  // Queue text that happens to start with "/" is delivered verbatim, not run as a command.
+  writeDraft(b.shell, '/model gpt-5')
+  fireEvent.keyDown(b.textarea, { key: 'Enter' })
+  await vi.waitFor(() => { expect(b.queueSubmit).toHaveBeenCalledOnce() })
+  expect(b.sink).not.toHaveBeenCalled()
+  // Adjudication never ran: the machine never entered a command phase.
+  expect(b.shell.snapshot.phase).toBe('plain')
+  expect(b.shell.snapshot.claim).toBeUndefined()
 })
 
 it('offers the play action only for an empty, idle composer with an eligible failure', async () => {

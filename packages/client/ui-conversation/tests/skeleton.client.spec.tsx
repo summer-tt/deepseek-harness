@@ -327,7 +327,7 @@ function mount(
           toggleCommandMenu={vi.fn()}
           useOfflineStaging={bindSnapshotSelector(createSnapshotStore(false))}
           useOnlineOutboxSend={select => select(undefined)}
-          useQueueEdit={select => select({ busy: false, canSend: false, canSteer: false })}
+          useQueueEdit={select => select({ active: false, busy: false, canSend: false, canSteer: false, lostImages: false })}
           useBusyEnter={bindSnapshotSelector(createSnapshotStore<'queue' | 'steer'>('queue'))}
           retry={undefined}
           useStopShortcut={bindSnapshotSelector(createSnapshotStore<readonly string[]>([]))}

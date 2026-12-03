@@ -326,13 +326,15 @@ export function apply(ctx: Context, config: Config = Config({})): void {
     return Promise.resolve(outbox.stage(id, text, mode)
       ? { kind: 'success' } : { kind: 'error', text: t('offline.stageUnavailable') })
   }, id => sessions.binding(id)?.session.getSnapshot().historyAvailability === 'cached',
-  binding => queueEditors.get(binding)?.ownsComposer === true)
+  binding => queueEditors.get(binding)?.ownsComposer === true,
+  (binding, mode) => { queueEditors.get(binding)?.actions.send(mode) })
   const queueEditorFor = (id: SessionId): QueueEditor => {
     const binding = sessions.binding(id)
     if (binding === undefined) throw new Error(`queue editor: session "${id}" resolved no binding`)
     const existing = queueEditors.get(binding)
     if (existing !== undefined) return existing
     const shell = inputHub.shellFor(binding)
+    const conversation = concreteConversation(ctx)
     let transferAllowed = false
     let promptAllowed = false
     const turnSource = uiConversation.binding(binding).openTurn
@@ -351,8 +353,35 @@ export function apply(ctx: Context, config: Config = Config({})): void {
         return event?.type === 'turn/start' ? event.seq : undefined
       },
       onStart: () => { shell.dismissPopup() },
-      encodeImage: file => concreteConversation(ctx).encodeQueueImage(file),
-      loadImage: attachment => uiConversation.imageUrl(id, attachment),
+      adopt: (draft) => {
+        const seated = conversation.createDrafts(id, [...draft.images.map(image => image.file), ...draft.picked], false)
+        const displaced = shell.adoptDraft(draft.text, seated.map(entry => entry.id))
+        // A refused adoption keeps the draft that was there and releases only the new images.
+        if (displaced === undefined) {
+          conversation.releaseDraftAttachments(seated)
+          return undefined
+        }
+        return { seated: seated.map(entry => entry.id), displaced }
+      },
+      release: (ids) => { conversation.releaseDraftAttachments(conversation.resolveDraftAttachments(ids)) },
+      vacate: (ids) => {
+        shell.adoptDraft('', [])
+        conversation.releaseDraftAttachments(conversation.resolveDraftAttachments(ids))
+      },
+      composer: () => {
+        const state = shell.snapshot
+        const present = conversation.resolveDraftAttachments(state.attachmentIds)
+        return {
+          text: state.draft,
+          images: present.flatMap(attachment => attachment.kind === 'image' ? [{ id: attachment.id, file: attachment.file }] : []),
+        }
+      },
+      observe: (listener) => {
+        const offInput = shell.state.subscribe(listener)
+        const offUploads = conversation.fileUploads.subscribe(listener)
+        return () => { offInput(); offUploads() }
+      },
+      encodeImage: file => conversation.encodeQueueImage(file),
     })
     const allowTransfer = ctx.uiSession.whenAccess(id, 'session/updateQueueAdvanced', () => {
       transferAllowed = true

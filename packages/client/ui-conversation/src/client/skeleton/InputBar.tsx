@@ -18,7 +18,7 @@ import type { ChangeEvent, KeyboardEvent, MouseEvent } from 'react'
 import clsx from 'clsx'
 import { ComposerCommandTrigger } from './ComposerCommandTrigger.tsx'
 import {
-  focusWithoutRing, IconTriangleRightFillRegular, IconWarningOutlineRegular, isMobileDevice, Toast, Tooltip,
+  Button, focusWithoutRing, IconTriangleRightFillRegular, IconWarningOutlineRegular, isMobileDevice, Toast, Tooltip,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 // Type-only: the `plan` projection key merge (the TodoDock posture — the
 // composer reads a host-computed value; the domain owns the key).
@@ -28,9 +28,10 @@ import type {} from '@deepseek-ai/dsh-goal/client'
 // The `imageLimits` projection key merge (intake pre-check) arrives with the
 // wire types: apiproxy's sessions contract declares it, and client-runtime's
 // api-remotes import already places it in every client program.
-import type { Translate } from '@deepseek-ai/dsh-client-ui-slots'
+import type { PropsLocale, Translate } from '@deepseek-ai/dsh-client-ui-slots'
 import type { ComposerOccurrenceId } from '../contract/draft-editor.ts'
 import type { ComposerBarProps } from '../contract/slots.ts'
+import type { QueueEditorActions, QueueEditView } from '../contract/queue-edit.ts'
 import { DraftEditor } from '../input/editor/DraftEditor.tsx'
 import {
   focusDraftEditor, installDraftFilePicker, installDraftKeyboardDismissal, installDraftKeymap, installDraftWheel,
@@ -41,10 +42,62 @@ import { attachmentErrorText, imageSizeText, promptErrorText } from '../image-la
 import { isImageMediaType } from '../service.ts'
 import { ContextMeter } from './ContextMeter.tsx'
 import { observeControlRow } from './control-row-layout.ts'
-import { QueueEditFields } from './QueueEditFields.tsx'
 import css from './InputBar.module.css'
 
 export type InputBarProps = ComposerBarProps
+
+const QUEUE_EDIT_ERRORS = {
+  'transfer-missing': 'queue.transferMissing', begin: 'queue.editFailed', send: 'queue.commitFailed', unknown: 'queue.editUnknown',
+  turn: 'queue.editTurnEnded', storage: 'queue.editStorage', image: 'image.unsupportedType',
+} as const
+
+/**
+ * Queue-edit status above the resident composer. The document itself lives in
+ * the same editor and rail as an ordinary draft; this bar carries only what
+ * the ordinary composer has no place for: which queued message is being
+ * edited, how to leave, and the delivery verdicts.
+ */
+function QueueEditNotice({ state, actions, canRecover, t }: PropsLocale<'conversation'> & {
+  state: QueueEditView
+  actions: QueueEditorActions
+  canRecover: boolean
+}) {
+  const error = state.error === undefined ? undefined : t(QUEUE_EDIT_ERRORS[state.error])
+  const hasPendingDelivery = state.delivery !== undefined
+  const checkResult = hasPendingDelivery && (
+    <Button size="sm" disabled={state.busy || !state.canCheck} onClick={actions.checkResult}>{t('queue.checkResult')}</Button>
+  )
+  const canLeave = !state.busy && (state.delivery === undefined || state.delivery === 'missing')
+  return (
+    <div className={css.queueEditBar} role="status" aria-busy={state.busy} data-queue-edit-bar>
+      <span>{t('queue.editing')}</span>
+      <Button size="sm" className={css.queueEditDiscard} disabled={!canLeave} onClick={actions.discard}>
+        {t('queue.discardDraft')}
+      </Button>
+      {checkResult}
+      {error !== undefined && <span className={css.queueEditFeedback} role="alert">{error}</span>}
+      {hasPendingDelivery && (
+        <span className={css.queueEditFeedback}>
+          {t(state.delivery === 'missing' ? 'queue.editReceiptMissing' : 'queue.editUnknown')}
+        </span>
+      )}
+      {error === undefined && !state.canSend && !state.busy && (
+        <span className={css.queueEditFeedback}>{t('queue.editWaiting')}</span>
+      )}
+      {state.lostImages && (
+        <span className={css.queueEditFeedback} role="alert">
+          {t('queue.imagesLost')}
+          <Button size="sm" disabled={state.busy} onClick={actions.dismissMissingImages}>{t('queue.withoutImages')}</Button>
+        </span>
+      )}
+      {state.recovery !== undefined && (
+        <Button size="sm" disabled={state.busy || state.canRecover !== true || !canRecover} onClick={actions.recover}>
+          {t(state.recovery === 'retry-transfer' ? 'queue.retryTransfer' : 'queue.resume')}
+        </Button>
+      )}
+    </div>
+  )
+}
 
 const SEND_PROGRESS_DELAY_MS = 250
 
@@ -71,7 +124,10 @@ export const InputBar = memo(function InputBar({
   const uploadDenied = useAccess('fileUploads/upload') === false
   const queueEditDenied = useAccess('session/updateQueueAdvanced') === false
   const queueEdit = useQueueEdit(state => state)
-  const queueEditing = queueEdit.draft !== undefined
+  // A transferred queue row owns this composer: the same document, rail, and
+  // toolbar carry it, and every submission gesture delivers it through the
+  // queue edit instead of the ordinary sink.
+  const queueEditing = queueEdit.active
   const stopAction = cancelDenied ? undefined : stop
   void useLexicon // hook seat stays bound by the inject compartment; text-ref decoration rides the shell's editor transforms
   const commandMenuOpen = useMenuLauncher(launcher => launcher?.source === 'command'
@@ -169,7 +225,7 @@ export const InputBar = memo(function InputBar({
   // the composer asking for the only thing it prevents. The other reasons to
   // be disabled do lock it — there is no session to choose a model for.
   const modelSeatLocked = removed || inert || !live
-  const machineBusy = queueEditing || queueEdit.busy || input?.phase === 'adjudicating' || input?.phase === 'submitting' || input?.phase === 'sending'
+  const machineBusy = queueEdit.busy || input?.phase === 'adjudicating' || input?.phase === 'submitting' || input?.phase === 'sending'
   const sending = input?.phase === 'sending'
   const onlineOutboxSend = useOnlineOutboxSend(id => id)
   const sendKey = sending ? input.sendingAttempt : onlineOutboxSend
@@ -188,8 +244,8 @@ export const InputBar = memo(function InputBar({
   const editorDisabled = removed || (locked && !workspaceTrigger)
   const editable = live && !locked && !machineBusy
   const steeringAvailable = subagent === null || subagent.address.mode === 'continuable'
-  const canSteerQueue = !staging && !locked && !machineBusy && !commandMenuOpen && empty && running && steeringAvailable
-    && input.queue.length > 0
+  const canSteerQueue = !staging && !locked && !machineBusy && !queueEditing && !commandMenuOpen && empty && running
+    && steeringAvailable && input.queue.length > 0
 
   useEffect(() => {
     if (input === undefined || inputActions === undefined) return
@@ -305,11 +361,11 @@ export const InputBar = memo(function InputBar({
   // The keymap handlers read live bar state through this ref so the editor
   // registration survives re-renders without re-arming per keystroke.
   const gate = useRef({
-    locked, machineBusy, canSteerQueue, running, steeringAvailable, busyEnter, staging,
+    locked, machineBusy, queueEditing, canSteerQueue, running, steeringAvailable, busyEnter, staging,
     intakeFiles, uploadsPending, uploadsHeldText, showToast, canAcceptDrop,
   })
   gate.current = {
-    locked, machineBusy, canSteerQueue, running, steeringAvailable, busyEnter, staging,
+    locked, machineBusy, queueEditing, canSteerQueue, running, steeringAvailable, busyEnter, staging,
     intakeFiles, uploadsPending, uploadsHeldText, showToast, canAcceptDrop,
   }
 
@@ -401,22 +457,33 @@ export const InputBar = memo(function InputBar({
   const waitingOnSendButton = sending || (onlineOutboxSend !== undefined && empty && !disabled && !promptDenied)
   const showSendProgress = waitingOnSendButton && sendKey !== undefined
     && progress?.key === sendKey && progress.sessionId === sessionId && !disabled && !promptDenied
-  const primaryStops = !waitingOnSendButton && !staging && running && subagent === null && (empty || blocked !== undefined)
-  const primaryRetries = !waitingOnSendButton && !staging && !running && subagent === null && empty && retryableFailure !== undefined
+  const primaryStops = !queueEditing && !waitingOnSendButton && !staging && running && subagent === null
+    && (empty || blocked !== undefined)
+  const primaryRetries = !queueEditing && !waitingOnSendButton && !staging && !running && subagent === null && empty
+    && retryableFailure !== undefined
     && !pendingHumanInput && historyOpen && !submissionPending && !disabled && input.queue.length === 0
     && input.phase === 'plain' && retry !== undefined
+  // A queue edit sends only when the Host still accepts the transfer and no
+  // reload left the picked images unrestorable.
+  const queueEditingSendDisabled = queueEditing && (!queueEdit.canSend || queueEdit.lostImages)
   // Disabled native buttons may omit mouseleave; their tooltip must close from state.
-  const primaryDisabled = waitingOnSendButton || (!primaryRetries && empty) || disabled || machineBusy || uploadsPending
+  const primaryDisabled = queueEditing
+    ? queueEditingSendDisabled || queueEdit.busy || empty
+    : waitingOnSendButton || (!primaryRetries && empty) || disabled || machineBusy || uploadsPending
   const showStop = running && (continuable || (subagent === null && (primaryStops || waitingOnSendButton)))
   const primarySubmitMode = staging ? 'queue' : resolveSubmitMode(busyEnter, running, 'enter', steeringAvailable)
   const plainMessageDraft = !empty && input?.phase === 'plain' && !draft.trimStart().startsWith('/')
-  const primaryLabel = showSendProgress
-    ? t('input.sending')
-    : primaryRetries
-      ? t('input.continue')
-      : running && steeringAvailable && !disabled && !uploadsPending && plainMessageDraft
-        ? t(primarySubmitMode === 'steer' ? 'input.send.steer' : 'input.send.queue')
-        : t('input.send')
+  // A transferred queue row delivers as Follow up, with the accelerator as its
+  // own Steer gesture; the busy-Enter preference governs ordinary drafts only.
+  const primaryLabel = queueEditing
+    ? t(queueEdit.delivery !== undefined ? 'queue.retrySend' : 'queue.editFollowUp')
+    : showSendProgress
+      ? t('input.sending')
+      : primaryRetries
+        ? t('input.continue')
+        : running && steeringAvailable && !disabled && !uploadsPending && plainMessageDraft
+          ? t(primarySubmitMode === 'steer' ? 'input.send.steer' : 'input.send.queue')
+          : t('input.send')
   const onPrimary = (): void => {
     if (primaryRetries) {
       retry(retryableFailure)
@@ -424,7 +491,9 @@ export const InputBar = memo(function InputBar({
     }
     if (keyboard === undefined) return // absent machine: the button is disabled
     /* v8 ignore next -- defensive: the primary button is disabled for empty, disabled, and pending-upload states. */
-    if (!empty && !disabled && !machineBusy && !uploadsPending) keyboard.submit(primarySubmitMode, 'click', composerId)
+    if (!empty && !disabled && !machineBusy && !uploadsPending) {
+      keyboard.submit(queueEditing ? 'queue' : primarySubmitMode, 'click', composerId)
+    }
   }
 
   // Claim ghost hint: rendered by CSS as generated content after the last
@@ -481,6 +550,7 @@ export const InputBar = memo(function InputBar({
         tabIndex={-1}
         className={clsx(css.card, workspaceTrigger && css.cardWorkspaceTrigger)}
         data-composer-card
+        data-queue-edit={queueEditing ? '' : undefined}
         onClick={workspaceTrigger ? onRequestWorkspace : undefined}
         onPointerDown={workspaceTrigger ? (e) => { e.stopPropagation() } : undefined}
         onMouseDown={onCardMouseDown}
@@ -488,9 +558,10 @@ export const InputBar = memo(function InputBar({
         {bannerReason !== undefined && (
           <div className={css.blockBanner} role="status" data-composer-block-banner>{bannerReason}</div>
         )}
-        {queueEditor !== undefined && <QueueEditFields state={queueEdit} actions={queueEditor} t={t}
-          writable={!promptDenied && !staging && !removed} canRecover={!queueEditDenied && !promptDenied} />}
-        <div className={css.ordinaryDraft} hidden={queueEditing}>
+        {queueEditing && queueEditor !== undefined && (
+          <QueueEditNotice state={queueEdit} actions={queueEditor} t={t} canRecover={!queueEditDenied && !promptDenied} />
+        )}
+        <div className={css.ordinaryDraft}>
           {sessionId !== undefined && (
             <div className={css.overlayAnchor} data-composer-overlay>{renderSlot('conversation.input.overlay', { composerId, focusComposer })}</div>
           )}

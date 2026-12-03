@@ -1,6 +1,6 @@
-/** Tab-owned queued-message draft recovered explicitly from an atomic Host transfer. */
+/** Transfers a queued message into the resident composer and delivers it with the queue protocol. */
 import type { InboxState } from '@deepseek-ai/dsh-agent/types'
-import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
+import { AttachmentId, type ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type { SessionFace } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { PromptContentPart, SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/types'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
@@ -10,32 +10,71 @@ import type { SessionSeq } from '@deepseek-ai/dsh-session/types'
 import { bytesToBase64, randomUUID } from '@deepseek-ai/dsh-util-crypto'
 import { z } from 'zod'
 import type { InputSubmitMode } from '../contract/composer-submission.ts'
-import type { QueueEditBlock, QueueEditDraft, QueueEditorActions, QueueEditView } from '../contract/queue-edit.ts'
-import { isImageMediaType } from '../service.ts'
+import type { AdoptedQueueDraft, QueueEditorActions, QueueEditView } from '../contract/queue-edit.ts'
+import type { DraftAttachmentId } from '../contract/input.ts'
 import { queueEditImages } from './edit-images.ts'
 
-const draftPartSchema = z.discriminatedUnion('type', [
-  z.object({ type: z.literal('text'), index: z.number().int().nonnegative(), text: z.string() }),
-  z.object({ type: z.literal('image'), index: z.number().int().nonnegative() }),
-])
+type Block = Extract<UserMessage['content'][number], { type: 'text' | 'image' }>
+type ImagePart = Extract<PromptContentPart, { type: 'image' }>
+
+const imageRefSchema = z.object({
+  attachmentId: z.string().min(1),
+  mediaType: z.enum(['image/png', 'image/jpeg', 'image/webp', 'image/gif']),
+  bytes: z.number().int().nonnegative(),
+  width: z.number().int().nonnegative(),
+  height: z.number().int().nonnegative(),
+  name: z.string().optional(),
+})
 const modeSchema = z.enum(['queue', 'steer'])
 const intentSchema = z.object({
   itemId: z.string().min(1),
   transferId: z.uuidv4(),
   route: z.string().min(1),
   revision: z.number().int().nonnegative(),
-  parts: z.array(draftPartSchema).optional(),
+  /** Composer text the user reached while editing, so a reload restores it. */
+  text: z.string().optional(),
+  /** Durable images the adoption put in the composer rail, in original content order. */
+  adopted: z.array(imageRefSchema).optional(),
+  /** Storage revision of images picked while editing; their bytes never reach this record. */
   imageRevision: z.uuidv4().optional(),
-  images: z.number().int().nonnegative(),
-  mode: modeSchema,
+  picked: z.number().int().nonnegative(),
   submission: z.object({
     requestId: z.uuidv4(), mode: modeSchema, turn: z.number().int().nonnegative().optional(),
   }).optional(),
 })
-type Intent = Omit<z.infer<typeof intentSchema>, 'itemId'> & { itemId: MessageId }
-type ImagePart = Extract<PromptContentPart, { type: 'image' }>
-type Preview = { readonly file: File; readonly url: string }
-const EMPTY_EDIT: QueueEditView = { busy: false, canSend: false, canSteer: false }
+type Intent = Omit<z.infer<typeof intentSchema>, 'itemId' | 'adopted'> & {
+  itemId: MessageId
+  adopted?: readonly ImageAttachmentRef[] | undefined
+  text?: string | undefined
+  imageRevision?: string | undefined
+  submission?: z.infer<typeof intentSchema>['submission']
+}
+
+/** One durable queued image the adoption placed in the composer rail. */
+interface AdoptedImage {
+  readonly ref: ImageAttachmentRef
+  readonly file: File
+  readonly part: ImagePart
+}
+
+const EMPTY_EDIT: QueueEditView = { active: false, busy: false, canSend: false, canSteer: false, lostImages: false }
+
+/** Resident composer content read back before a transfer is delivered. */
+export interface QueueComposerState {
+  readonly text: string
+  readonly images: readonly { readonly id: DraftAttachmentId; readonly file: File }[]
+}
+
+/** Host answer to one transfer request. */
+type TransferOutcome =
+  | { readonly ok: true; readonly content: UserMessage['content'] }
+  | { readonly ok: false; readonly code: string }
+
+/** Rail ids an adoption seated, and the displaced draft attachments it replaced. */
+interface Adoption {
+  readonly seated: readonly DraftAttachmentId[]
+  readonly displaced: readonly DraftAttachmentId[]
+}
 
 interface EditorDeps {
   readonly session: Pick<SessionFace, 'sessionId' | 'getSnapshot' | 'subscribe' | 'canUpdateQueue' | 'projections' | 'updateQueue'
@@ -45,25 +84,42 @@ interface EditorDeps {
   readonly canPrompt: () => boolean
   readonly activeTurn: () => SessionSeq | undefined
   readonly onStart: () => void
+  /**
+   * Replace the resident composer with the transferred content.
+   * @returns the rail ids now carrying it and the ids of the draft it replaced,
+   * or undefined when the composer refused the adoption.
+   */
+  readonly adopt: (draft: AdoptedQueueDraft) => Adoption | undefined
+  /** Release draft attachments no longer in the composer; they are revoked and their uploads aborted. */
+  readonly release: (ids: readonly DraftAttachmentId[]) => void
+  /** Empty the resident composer and release the rail ids this edit created. */
+  readonly vacate: (ids: readonly DraftAttachmentId[]) => void
+  /** Read the resident composer's text and the images sitting in its rail. */
+  readonly composer: () => QueueComposerState
+  /** Observe resident composer changes so the recovery record follows the user's edits. */
+  readonly observe: (listener: () => void) => () => void
   readonly encodeImage: (file: File) => Promise<ImagePart>
-  readonly loadImage: (attachment: ImageAttachmentRef) => Promise<string>
   readonly imageStorage?: typeof queueEditImages
 }
 
 /** Absent for an empty, unsupported, or wire-redacted prompt. */
-function editableBlocks(content: UserMessage['content']): readonly QueueEditBlock[] | undefined {
-  const blocks: QueueEditBlock[] = []
-  for (const [index, block] of content.entries()) {
-    if (block.type === 'text') blocks.push({ type: 'text', index, text: block.text })
+function editableBlocks(content: UserMessage['content']): readonly Block[] | undefined {
+  const blocks: Block[] = []
+  for (const block of content) {
+    if (block.type === 'text') blocks.push(block)
     else if (block.type === 'image' && block.offloaded !== true) {
       const { attachment } = block as { attachment?: ImageAttachmentRef }
       if (typeof attachment?.attachmentId !== 'string') return undefined
-      blocks.push({ type: 'image', index, attachment })
+      blocks.push(block)
     } else return undefined
   }
   if (!blocks.some(block => block.type === 'image' || block.text.trim() !== '')) return undefined
-  if (blocks.some(block => block.type === 'text')) return blocks
-  return [...blocks, { type: 'text', index: content.length, text: '' }]
+  return blocks
+}
+
+/** The document a transferred content becomes: its text blocks joined in original order. */
+function documentOf(blocks: readonly Block[]): string {
+  return blocks.flatMap(block => block.type === 'text' ? [block.text] : []).join('\n')
 }
 
 /**
@@ -93,7 +149,20 @@ function readIntent(key: string): Intent | undefined {
     const raw = sessionStorage.getItem(key)
     if (raw === null) return undefined
     const saved = intentSchema.safeParse(JSON.parse(raw))
-    return saved.success ? { ...saved.data, itemId: saved.data.itemId as MessageId } : undefined
+    if (!saved.success) return undefined
+    const { adopted, ...rest } = saved.data
+    // The record stores wire JSON; the schema restored each image's exact fields.
+    return {
+      ...rest,
+      itemId: saved.data.itemId as MessageId,
+      ...adopted === undefined ? {} : {
+        adopted: adopted.map(({ attachmentId, name, ...image }) => ({
+          ...image,
+          attachmentId: AttachmentId(attachmentId),
+          ...name === undefined ? {} : { name },
+        })),
+      },
+    }
   } catch (_error) { /* Browser storage may be unavailable or contain incomplete data. */ }
 }
 
@@ -103,49 +172,54 @@ export const noQueueEdit = {
   subscribe: () => () => {},
 }
 
-/** Transfer, draft persistence and idempotent prompt delivery for one Session. */
+/**
+ * Transfer, composer adoption, and idempotent delivery for one Session's
+ * queued-message edits. The resident composer supplies the text and images;
+ * this class owns the queue protocol and the recovery record beside it.
+ */
 export class QueueEditor {
   readonly view = createSnapshotStore<QueueEditView>(EMPTY_EDIT)
   readonly actions: QueueEditorActions
   private readonly key: string
   private readonly lifecycle = new AbortController()
   private readonly unbind: () => void
+  private readonly unobserve: () => void
   private intent: Intent | undefined
-  private draft: QueueEditDraft | undefined
-  private previews: readonly Preview[] = []
+  /** Durable images the adoption placed in the rail, in original content order. */
+  private adopted: readonly AdoptedImage[] = []
+  /** Rail ids the adoption created, so leaving the edit releases exactly those. */
+  private attached: readonly DraftAttachmentId[] = []
+  /** Whether the resident composer currently holds this edit's document. */
+  private occupying = false
+  private savedText: string | undefined
+  private savedImages = ''
   private error: QueueEditView['error']
   private delivery: QueueEditView['delivery']
   private transferCheckedMissing = false
+  private lostImages = false
   private busy = false
-  private syntheticTextIndex: number | undefined
 
-  /** @param deps - scoped Session, permissions, and browser attachments. */
+  /** @param deps - scoped Session, permissions, and resident composer access. */
   constructor(private readonly deps: EditorDeps) {
-    this.key = `dsh.queue-edit.v2:${deps.session.sessionId}`
+    this.key = `dsh.queue-edit.v3:${deps.session.sessionId}`
     this.intent = readIntent(this.key)
     this.unbind = deps.session.subscribe(() => { this.update() })
+    this.unobserve = deps.observe(() => { this.observeComposer() })
     this.actions = {
-      setText: (index, text) => { this.changeBlocks(blocks => blocks.map(block => (
-        block.type === 'text' && block.index === index ? { ...block, text } : block
-      ))) },
-      removeOriginal: (index) => { this.changeBlocks(blocks => blocks.filter(block => block.index !== index)) },
-      addImages: (files) => { void this.changeImages(files, false) },
-      removeImage: (url) => { void this.changeImages(this.previews.filter(image => image.url !== url).map(image => image.file), true) },
-      dismissMissingImages: () => { void this.changeImages([], true) },
-      setMode: (mode) => { this.setMode(mode) },
       recover: () => { void this.recover(this.transferCheckedMissing ? false : true) },
       discard: () => { this.discard() },
       send: (mode) => { void this.send(mode) },
       checkResult: () => { void this.checkResult() },
-      loadImage: deps.loadImage,
+      dismissMissingImages: () => { this.dismissMissingImages() },
     }
     this.update()
   }
 
-  /** Whether the resident draft is set aside by an active queued-message editor. */
+  /** Whether this edit currently occupies the resident composer. */
   get ownsComposer(): boolean {
-    const route = this.route
-    return this.busy || (this.draft !== undefined && (route === undefined || route === this.intent?.route))
+    // Staying occupied after the route changed keeps the document in the queue
+    // edit, where delivery refuses; leaving would publish it as an ordinary draft.
+    return this.busy || this.occupying
   }
 
   private get inbox(): InboxState | undefined {
@@ -184,21 +258,25 @@ export class QueueEditor {
     }
   }
 
-  private resetPreviews(): void {
-    for (const preview of this.previews) URL.revokeObjectURL(preview.url)
-    this.previews = []
-  }
-
   private forget(): void {
     const imageRevision = this.intent?.imageRevision
-    try { sessionStorage.removeItem(this.key) } catch (_error) { /* A retained record still requires an explicit recovery gesture. */ }
+    // Only an edit that occupied the composer has a document and rail to leave
+    // behind; a text-only row seats no attachments but still owns the document.
+    const leaving = this.occupying
+    const attached = this.attached
+    try { sessionStorage.removeItem(this.key) } catch (_error) { /* The intent no longer gates any gesture. */ }
     this.intent = undefined
-    this.draft = undefined
+    this.adopted = []
+    this.attached = []
+    this.occupying = false
+    this.savedText = undefined
+    this.savedImages = ''
     this.error = undefined
     this.delivery = undefined
     this.transferCheckedMissing = false
-    this.resetPreviews()
+    this.lostImages = false
     if (imageRevision !== undefined) void this.releaseImageRecord(imageRevision)
+    if (leaving) this.deps.vacate(attached)
   }
 
   private async releaseImageRecord(id: string): Promise<void> {
@@ -216,86 +294,131 @@ export class QueueEditor {
     const authorized = intent !== undefined && route === intent.route
     const canPrompt = authorized && this.canPrompt(intent)
     const canTransfer = authorized && this.canTransfer()
-    const canSend = canPrompt && canTransfer
+    const canSend = canPrompt && canTransfer && !this.lostImages
     const canRecover = canTransfer && this.deps.canBegin() && this.deps.canPrompt()
+    // Occupancy follows the document, not the route: a route that changed under
+    // a held edit must not republish its content as an ordinary draft.
+    const active = this.occupying
     this.view.set({
-      busy: this.busy, canSend, canRecover, canCheck: canPrompt && this.deps.session.canUpdateQueue?.() === true,
+      active,
+      busy: this.busy,
+      canSend,
+      canRecover,
+      canCheck: canPrompt && this.deps.session.canUpdateQueue?.() === true,
       canSteer: canSend && this.turnForSteer() !== undefined,
-      ...((authorized || route === undefined) && this.draft !== undefined ? { draft: this.draft } : {}),
-      ...(authorized && this.draft === undefined ? { recovery: intent.parts === undefined ? this.transferCheckedMissing ? 'retry-transfer' : 'transfer' : 'draft' } : {}),
+      lostImages: this.lostImages,
+      ...(authorized && !this.occupying ? {
+        recovery: intent.adopted === undefined ? this.transferCheckedMissing ? 'retry-transfer' : 'transfer' : 'draft',
+      } : {}),
       ...(authorized && intent.submission !== undefined ? { delivery: this.delivery ?? 'unknown' } : {}),
       ...(this.error === undefined ? {} : { error: this.error }),
     })
   }
 
   /**
-   * Persist a random transfer token before asking the Host to remove a pending message.
+   * Keep the recovery record beside the user's edits. The resident composer's
+   * own autosave stays off while this edit occupies it, so a reload restores
+   * this record explicitly instead of adopting the text as an ordinary draft.
+   */
+  private observeComposer(): void {
+    const intent = this.intent
+    if (this.isDisposed() || this.busy || !this.occupying || intent === undefined || intent.submission !== undefined
+      || this.route !== intent.route) return
+    const composer = this.deps.composer()
+    // Every rail image the adoption did not create is one the user picked while editing.
+    const picked = this.pickedIn(composer).map(entry => entry.file)
+    const ids = composer.images.map(image => image.id).join(',')
+    if (composer.text !== this.savedText) {
+      this.savedText = composer.text
+      this.write({ ...intent, text: composer.text })
+    }
+    if (ids !== this.savedImages) {
+      this.savedImages = ids
+      void this.savePicked(picked)
+    }
+  }
+
+  /**
+   * Persist the images picked while editing, so a reload can restore them.
+   * @param files - newly picked images in rail order.
+   */
+  private async savePicked(files: readonly File[]): Promise<void> {
+    const intent = this.intent
+    if (this.isDisposed() || intent === undefined) return
+    const { imageRevision: previous, ...current } = intent
+    const imageRevision = files.length === 0 ? undefined : randomUUID()
+    try {
+      if (imageRevision !== undefined) await this.imageStorage.write(imageRevision, files)
+      if (this.isDisposed()) {
+        if (imageRevision !== undefined) await this.releaseImageRecord(imageRevision)
+        return
+      }
+      if (!this.write({ ...current, picked: files.length, imageRevision })) {
+        if (imageRevision !== undefined) await this.releaseImageRecord(imageRevision)
+        return
+      }
+      if (previous !== undefined) void this.releaseImageRecord(previous)
+    } catch (_error) {
+      if (!this.isDisposed()) { this.error = 'storage'; this.update() }
+    }
+  }
+
+  /**
+   * Remove one queued message from the Host and adopt its content into the
+   * resident composer, discarding the draft that was there.
    * @param itemId - exact queue occurrence chosen by the user.
    * @param revision - displayed queue revision at the gesture.
-   * @param confirmed - whether the user confirmed setting aside the ordinary draft.
-   * @returns whether the transferred draft opened.
+   * @returns whether the transferred content now occupies the composer.
    */
-  async begin(itemId: MessageId, revision: number, confirmed: boolean): Promise<boolean> {
+  async begin(itemId: MessageId, revision: number): Promise<boolean> {
     const route = this.route
     const row = this.inbox?.['next-turn'].find(item => item.id === itemId)
-    if (!confirmed || this.isDisposed() || this.busy || this.intent !== undefined || !this.deps.canBegin()
-      || !this.canTransfer() || !this.deps.canPrompt() || route === undefined || row === undefined || !canEditQueueRow(row)) return false
+    if (this.isDisposed() || this.busy || this.intent !== undefined || !this.deps.canBegin()
+      || !this.canTransfer() || !this.deps.canPrompt() || route === undefined || row === undefined
+      || !canEditQueueRow(row)) return false
     this.error = undefined
-    if (!this.write({ itemId, transferId: randomUUID(), route, revision, images: 0, mode: 'queue' })) {
+    if (!this.write({ itemId, transferId: randomUUID(), route, revision, picked: 0 })) {
       this.update()
       return false
     }
     return this.recover(false)
   }
 
+  private async request(itemId: MessageId, revision: number, transferId: string, receiptOnly: boolean): Promise<TransferOutcome> {
+    const result = await this.deps.session.updateQueue(itemId, {
+      kind: 'transferEdit', transferId, expectedQueueRevision: revision,
+      ...receiptOnly ? { receiptOnly: true } : {},
+    })
+    return result.ok ? { ok: true, content: result.value.editContent ?? [] } : { ok: false, code: result.error.code }
+  }
+
   private async recover(receiptOnly: boolean): Promise<boolean> {
     const intent = this.intent
-    if (this.isDisposed() || this.busy || this.draft !== undefined || intent === undefined || this.route !== intent.route
+    if (this.isDisposed() || this.busy || this.occupying || intent === undefined || this.route !== intent.route
       || !this.deps.canBegin() || !this.canTransfer() || !this.deps.canPrompt()) return false
     this.error = undefined
     this.busy = true
     this.deps.onStart()
     this.update()
     try {
-      const result = await this.deps.session.updateQueue(intent.itemId, {
-        kind: 'transferEdit', transferId: intent.transferId, expectedQueueRevision: intent.revision,
-        ...(receiptOnly || intent.parts !== undefined ? { receiptOnly: true } : {}),
-      })
+      const answered = await this.request(intent.itemId, intent.revision, intent.transferId,
+        receiptOnly || intent.adopted !== undefined)
       if (this.isDisposed()) return false
-      if (!result.ok) {
-        const code: string = result.error.code
-        if (code === 'session/queue-item-not-found' || code === 'session/queue-conflict' || code === 'session/queue-edit-receipt-not-found') {
-          // An accepted token replays even if the live row was removed or the queue revision advanced.
-          if (intent.parts === undefined && receiptOnly) {
+      if (!answered.ok) {
+        // An accepted token replays even if the live row was removed or the queue revision advanced.
+        if (answered.code === 'session/queue-item-not-found' || answered.code === 'session/queue-conflict'
+          || answered.code === 'session/queue-edit-receipt-not-found') {
+          if (intent.adopted === undefined && receiptOnly) {
             this.transferCheckedMissing = true
             this.error = 'transfer-missing'
           } else {
-            if (intent.parts === undefined) this.forget()
+            if (intent.adopted === undefined) this.forget()
             this.error = 'begin'
           }
         } else this.error = 'unknown'
         return false
       }
-      const content = result.value.editContent
-      const original = content === undefined ? undefined : editableBlocks(content)
-      if (content === undefined || original === undefined) { this.error = 'unknown'; return false }
-      const saved = intent.parts === undefined ? undefined : new Map(intent.parts.map(part => [part.index, part]))
-      const blocks = saved === undefined ? original : original.flatMap<QueueEditBlock>((block) => {
-        const part = saved.get(block.index)
-        if (part?.type !== block.type) return []
-        return part.type === 'text' ? [part] : [block]
-      })
-      const files = intent.imageRevision === undefined ? []
-        : await this.imageStorage.read(intent.imageRevision).catch((_error: unknown) => undefined)
-      if (this.isDisposed() || this.route !== intent.route) return false
-      this.syntheticTextIndex = content.some(block => block.type === 'text') ? undefined : content.length
-      const restored = files?.length === intent.images ? files : []
-      this.previews = restored.map(file => ({ file, url: URL.createObjectURL(file) }))
-      this.draft = {
-        itemId: intent.itemId, blocks, images: this.imageViews(), lostImages: restored.length !== intent.images, mode: intent.mode,
-      }
-      if (intent.parts === undefined) this.write({ ...intent, parts: this.savedParts(blocks) })
-      return true
+      return await this.adopt(answered.content, intent)
     } catch (_error) {
       if (!this.isDisposed()) this.error = 'unknown'
       return false
@@ -305,111 +428,134 @@ export class QueueEditor {
     }
   }
 
-  private savedParts(blocks: readonly QueueEditBlock[]): NonNullable<Intent['parts']> {
-    return blocks.map(block => block.type === 'text' ? block : { type: 'image', index: block.index })
-  }
-
-  private imageViews(): QueueEditDraft['images'] {
-    return this.previews.map(({ file, url }) => ({ name: file.name, url }))
-  }
-
-  private changeBlocks(update: (blocks: readonly QueueEditBlock[]) => readonly QueueEditBlock[]): void {
-    if (this.busy || this.draft === undefined || this.intent === undefined || this.intent.submission !== undefined) return
-    const blocks = update(this.draft.blocks)
-    if (this.write({ ...this.intent, parts: this.savedParts(blocks) })) this.draft = { ...this.draft, blocks }
-    this.update()
-  }
-
-  private setMode(mode: InputSubmitMode): void {
-    if (this.busy || this.draft === undefined || this.intent === undefined || this.intent.submission !== undefined
-      || (mode === 'steer' && this.turnForSteer() === undefined)) return
-    if (this.write({ ...this.intent, mode })) this.draft = { ...this.draft, mode }
-    this.update()
-  }
-
-  private async changeImages(files: readonly File[], replace: boolean): Promise<void> {
-    const intent = this.intent
-    const draft = this.draft
-    if (this.busy || draft === undefined || intent === undefined || intent.submission !== undefined) return
-    if (files.some(file => !isImageMediaType(file.type))) { this.error = 'image'; this.update(); return }
-    const next = replace ? files : [...this.previews.map(image => image.file), ...files]
-    this.busy = true
-    this.error = undefined
-    this.update()
-    try {
-      const { imageRevision: previous, ...current } = intent
-      const imageRevision = next.length === 0 ? undefined : randomUUID()
-      if (imageRevision !== undefined) await this.imageStorage.write(imageRevision, next)
-      if (this.isDisposed() || !this.write({ ...current, images: next.length, imageRevision })) {
-        if (imageRevision !== undefined) await this.releaseImageRecord(imageRevision)
-        return
-      }
-      if (previous !== undefined) void this.releaseImageRecord(previous)
-      this.resetPreviews()
-      this.previews = next.map(file => ({ file, url: URL.createObjectURL(file) }))
-      this.draft = { ...draft, lostImages: false, images: this.imageViews() }
-    } catch (_error) {
-      if (!this.isDisposed()) this.error = 'storage'
-    } finally {
-      this.busy = false
-      if (!this.isDisposed()) this.update()
+  /** Put the transferred content into the resident composer under the saved edit. */
+  private async adopt(content: UserMessage['content'], intent: Intent): Promise<boolean> {
+    const blocks = editableBlocks(content)
+    if (blocks === undefined) { this.error = 'unknown'; return false }
+    const images: AdoptedImage[] = []
+    for (const block of blocks) {
+      if (block.type !== 'image') continue
+      const read = await this.deps.session.readAttachment(block.attachment)
+      if (!read.ok) { this.error = 'image'; return false }
+      const bytes = new Uint8Array(read.value.data)
+      const file = new File([bytes], block.attachment.name ?? block.attachment.attachmentId,
+        { type: block.attachment.mediaType })
+      images.push({
+        ref: block.attachment, file,
+        part: { type: 'image', mediaType: block.attachment.mediaType,
+          data: bytesToBase64(read.value.data),
+          ...block.attachment.name === undefined ? {} : { name: block.attachment.name } },
+      })
     }
+    if (this.isDisposed() || this.route !== intent.route) return false
+    const stored = intent.imageRevision === undefined ? []
+      : await this.imageStorage.read(intent.imageRevision).catch((_error: unknown) => undefined)
+    if (this.isDisposed() || this.route !== intent.route) return false
+    // A record that is missing or shorter than the saved count cannot restore the draft.
+    const restored = stored !== undefined && stored.length === intent.picked ? stored : []
+    this.lostImages = restored.length !== intent.picked
+    this.adopted = images
+    const adoption = this.deps.adopt({
+      text: intent.text ?? documentOf(blocks),
+      images: images.map(image => ({ ref: image.ref, file: image.file })),
+      picked: restored,
+    })
+    if (adoption === undefined) { this.adopted = []; this.error = 'unknown'; return false }
+    this.attached = adoption.seated
+    this.occupying = true
+    // The draft that was in the composer is gone; releasing its rail entries
+    // revokes their previews and aborts their uploads.
+    if (adoption.displaced.length > 0) this.deps.release(adoption.displaced)
+    const composer = this.deps.composer()
+    this.savedText = composer.text
+    this.savedImages = composer.images.map(image => image.id).join(',')
+    if (intent.adopted === undefined) {
+      this.write({ ...intent, adopted: images.map(image => image.ref), text: composer.text, picked: restored.length })
+    }
+    this.error = undefined
+    return true
   }
 
   private discard(): void {
     const intent = this.intent
-    if (this.busy || intent === undefined || this.route !== intent.route || intent.parts === undefined
+    if (this.busy || intent === undefined || this.route !== intent.route || intent.adopted === undefined
       || (intent.submission !== undefined && this.delivery !== 'missing')) return
     this.forget()
     this.update()
   }
 
-  private async contentFor(draft: QueueEditDraft): Promise<PromptContentPart[]> {
-    const original = draft.blocks.filter(block => block.type !== 'text' || block.index !== this.syntheticTextIndex || block.text !== '')
-    const parts = await Promise.all(original.map(async (block): Promise<PromptContentPart> => {
-      if (block.type === 'text') return { type: 'text', text: block.text }
-      const result = await this.deps.session.readAttachment(block.attachment)
-      if (!result.ok) throw result.error
-      const { attachment, data } = result.value
-      return { type: 'image', mediaType: attachment.mediaType, data: bytesToBase64(data),
-        ...attachment.name === undefined ? {} : { name: attachment.name } }
-    }))
-    return [...parts, ...await Promise.all(this.previews.map(image => this.deps.encodeImage(image.file)))]
+  /** Drop the images a failed reload left unrestorable so the draft can be delivered again. */
+  private dismissMissingImages(): void {
+    if (this.busy || !this.lostImages) return
+    this.lostImages = false
+    this.update()
+  }
+
+  /**
+   * Build the delivery payload. An untouched transfer keeps its original block
+   * order verbatim; an edited one uses the native composer's own ordering,
+   * where surviving original images precede newly picked ones and the text.
+   */
+  private async contentFor(original: UserMessage['content']): Promise<PromptContentPart[]> {
+    const blocks = editableBlocks(original) ?? []
+    const composer = this.deps.composer()
+    const surviving = this.adopted.filter(image => composer.images.some(entry => entry.file === image.file))
+    const untouched = composer.text === documentOf(blocks) && surviving.length === this.adopted.length
+    if (untouched) {
+      return blocks.map((block): PromptContentPart => {
+        if (block.type === 'text') return { type: 'text', text: block.text }
+        const adopted = this.adopted.find(image => image.ref.attachmentId === block.attachment.attachmentId)
+        if (adopted === undefined) throw new Error(`queue edit: adopted image ${block.attachment.attachmentId} is unavailable`)
+        return adopted.part
+      })
+    }
+    const picked = this.pickedIn(composer)
+    return [
+      ...surviving.map(image => image.part),
+      ...await Promise.all(picked.map(image => this.deps.encodeImage(image.file))),
+      ...composer.text.trim() === '' ? [] : [{ type: 'text' as const, text: composer.text }],
+    ]
+  }
+
+  /** Rail images this edit did not adopt, in rail order. */
+  private pickedIn(composer: QueueComposerState): readonly { readonly id: DraftAttachmentId; readonly file: File }[] {
+    return composer.images.filter(entry => !this.adopted.some(image => image.file === entry.file))
   }
 
   private async send(override?: InputSubmitMode): Promise<void> {
-    const draft = this.draft
     const intent = this.intent
-    if (this.isDisposed() || this.busy || draft === undefined || intent === undefined || !this.canTransfer() || !this.canPrompt(intent)
-      || draft.lostImages || (draft.images.length === 0 && !draft.blocks.some(block => block.type === 'image' || block.text.trim() !== ''))) return
-    const mode = intent.submission?.mode ?? override ?? draft.mode
+    if (this.isDisposed() || this.busy || intent === undefined || !this.occupying || this.lostImages) return
+    // A transferred row may only leave through the queue protocol: a changed
+    // route or permission refuses here instead of degrading into an ordinary
+    // prompt under a fresh request id. The published `canSend` gate is what
+    // tells the user it is waiting for the queue route to return.
+    if (!this.canTransfer() || !this.canPrompt(intent)) return
+    const composer = this.deps.composer()
+    if (composer.text.trim() === '' && composer.images.length === 0) return
+    const mode = intent.submission?.mode ?? override ?? 'queue'
     const turn = intent.submission?.turn as SessionSeq | undefined ?? (mode === 'steer' ? this.turnForSteer() : undefined)
     if (mode === 'steer' && turn === undefined) { this.error = 'turn'; this.update(); return }
     this.busy = true
     this.error = undefined
     this.update()
     let dispatched = false
-    let release: (() => void) | undefined
+    let abandon: (() => void) | undefined
     try {
-      const transfer = await this.deps.session.updateQueue(intent.itemId, {
-        kind: 'transferEdit', transferId: intent.transferId, expectedQueueRevision: intent.revision, receiptOnly: true,
-      })
+      const replayed = await this.request(intent.itemId, intent.revision, intent.transferId, true)
       if (this.isDisposed()) return
-      if (!transfer.ok || transfer.value.editContent === undefined) { this.error = 'transfer-missing'; return }
-      const content = await this.contentFor(draft)
+      const content = await this.contentFor(replayed.ok ? replayed.content : [])
       if (this.isDisposed() || !this.canTransfer() || !this.canPrompt(intent)) return
       const requestId = (intent.submission?.requestId ?? randomUUID()) as SessionRequestId
       if (intent.submission === undefined && !this.write({ ...intent, submission: { requestId, mode, turn } })) return
-      const echo = this.deps.session.beginSubmission({ requestId, mode, attachments: [],
-        text: draft.blocks.filter(block => block.type === 'text').map(block => block.text).join('') })
-      release = () => { echo.abandon() }
+      const echo = this.deps.session.beginSubmission({ requestId, mode, attachments: [], text: composer.text })
+      abandon = () => { echo.abandon() }
       dispatched = true
       const result = await this.deps.session.prompt(content, mode, undefined, requestId,
         turn === undefined ? undefined : { startSeq: turn }, mode === 'steer' ? this.deps.session.getSnapshot().promptRouteEpoch : undefined, 'send')
       if (this.isDisposed()) return
       if (result.ok) this.forget()
       else {
-        release()
+        abandon()
         const code: string = result.error.code
         if (intent.submission === undefined && ['session/attachment-invalid', 'session/model-unavailable', 'session/prompt-turn-unavailable',
           'gateway/bad-request', 'session/agent-busy'].includes(code)) {
@@ -420,7 +566,7 @@ export class QueueEditor {
         } else this.error = 'unknown'
       }
     } catch (_error) {
-      release?.()
+      abandon?.()
       if (!this.isDisposed()) this.error = dispatched ? 'unknown' : 'send'
     } finally {
       this.busy = false
@@ -450,11 +596,11 @@ export class QueueEditor {
     }
   }
 
-  /** Release views and files from memory while preserving the tab's explicit recovery record. */
+  /** Stop observing the composer while preserving the tab's explicit recovery record. */
   dispose(): void {
     if (this.isDisposed()) return
     this.lifecycle.abort()
     this.unbind()
-    this.resetPreviews()
+    this.unobserve()
   }
 }

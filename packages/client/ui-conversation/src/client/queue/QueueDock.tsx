@@ -7,7 +7,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import {
   IconCheckOutlineRegular, IconChevronDownOutlineRegular, IconChevronUpOutlineRegular, IconCloseOutlineRegular,
   FileTypeIcon, fileSizeText, IconEditOutlineRegular, InlineEditor, IconQueueOutlineRegular, IconSendOutlineRegular,
-  Button, IconDragHandleOutlineRegular, IconTrashOutlineRegular, Menu, Modal, Tooltip,
+  IconDragHandleOutlineRegular, IconTrashOutlineRegular, Menu, Tooltip,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 import type { InboxState } from '@deepseek-ai/dsh-agent/types'
@@ -33,7 +33,7 @@ function textOf(content: InboxState['next-turn'][number]['content']): string | n
 /** Queue operations injected by the session-scoped registration. */
 export interface QueueDockInjected {
   updateQueue: (itemId: MessageId, action: QueueAction) => Promise<void>
-  beginEdit?: (itemId: MessageId, revision: number, confirmed: boolean) => Promise<boolean>
+  beginEdit?: (itemId: MessageId, revision: number) => Promise<boolean>
   hooks: { queueEdit: ObservableSnapshot<QueueEditView> }
   notify: (level: 'info' | 'error', text: string) => void
   /** Resolve one durable queued image into a session-scoped browser URL. */
@@ -140,7 +140,6 @@ export function QueueDock({
   const editView = useQueueEdit(state => state)
   const moveRows = useMemo(() => queue.filter(row => row.source.kind === 'user'), [queue])
   const revision = inbox?.queueRevision
-  const [confirmation, setConfirmation] = useState<{ itemId: MessageId; revision: number }>()
   const [menuId, setMenuId] = useState<MessageId>()
   const menuAnchor = useRef<HTMLButtonElement | null>(null)
   const [drop, setDrop] = useState<{ itemId: MessageId; position: 'before' | 'after' }>()
@@ -168,7 +167,8 @@ export function QueueDock({
   const interactionActive = queueMutable && (editing !== null || busy !== null)
   const expanded = !collapsed || interactionActive
   const busyQueue = busy !== null || editView.busy
-  const beginBusy = busyQueue || editView.recovery !== undefined || editView.draft !== undefined || (input.phase !== 'plain' && input.phase !== 'claimed')
+  const beginBusy = busyQueue || editView.recovery !== undefined || editView.active
+    || (input.phase !== 'plain' && input.phase !== 'claimed')
   const movable = advanced && moveRows.length > 1
   const listVisible = rowCount === 1 || expanded
 
@@ -221,17 +221,12 @@ export function QueueDock({
     setDrop(undefined)
   }
 
+  // Editing adopts the queued content into the resident composer, discarding
+  // the draft that is there; no confirmation step stands between the gesture
+  // and the adoption.
   const requestEdit = (itemId: MessageId): (void) => {
     if (!advanced || !promptAllowed || !verified || beginBusy || revision === undefined) return
-    if (input.draft !== '' || input.attachmentIds.length > 0 || input.phase === 'claimed') {
-      setConfirmation({ itemId, revision })
-    } else void beginEdit(itemId, revision, true)
-  }
-
-  const confirm = (): (void) => {
-    if (confirmation === undefined || !advanced || !promptAllowed || !verified || beginBusy) return
-    setConfirmation(undefined)
-    void beginEdit(confirmation.itemId, confirmation.revision, true)
+    void beginEdit(itemId, revision)
   }
 
   const saveEdit = async (): Promise<void> => {
@@ -523,16 +518,6 @@ export function QueueDock({
           })}
         </ul>
       </div>
-      <Modal open={confirmation !== undefined} onClose={() => { setConfirmation(undefined) }}
-        title={t('queue.edit')}
-        closeLabel={t('queue.cancelEdit')}
-        description={t('queue.draftConfirm')}
-        footer={<>
-          <Button variant="outline" onClick={() => { setConfirmation(undefined) }}>{t('queue.keepDraft')}</Button>
-          <Button variant="primary" disabled={!advanced || !promptAllowed || beginBusy || !verified} onClick={confirm}>
-            {t('queue.edit')}
-          </Button>
-        </>} />
     </div>
   )
 }
@@ -560,7 +545,7 @@ export const queueDockEntry = (editorFor?: (id: SessionId) => QueueEditor) => ({
         return {
           hooks: { queueEdit: editor?.view ?? noQueueEdit },
           ...(editor === undefined ? {} : {
-            beginEdit: (itemId: MessageId, revision: number, confirmed: boolean) => editor.begin(itemId, revision, confirmed),
+            beginEdit: (itemId: MessageId, revision: number) => editor.begin(itemId, revision),
           }),
           updateQueue: (itemId, action) => conversation.updateQueue(itemId, action),
           notify: (level, text) => { conversation.input.for(actx).notify(level, text) },

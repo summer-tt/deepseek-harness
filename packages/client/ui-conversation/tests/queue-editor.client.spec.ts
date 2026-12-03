@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-/** The browser only transfers or sends a queued draft in response to an explicit gesture. */
+/** A queued message reaches the ordinary composer only through an explicit gesture and keeps the queue protocol. */
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { InboxState } from '@deepseek-ai/dsh-agent/types'
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
@@ -10,6 +10,7 @@ import type { MessageId } from '@deepseek-ai/dsh-llm/brand'
 import type { UserMessage } from '@deepseek-ai/dsh-llm/types'
 import type { SessionId, SessionSeq } from '@deepseek-ai/dsh-session/types'
 import { canEditQueueRow, QueueEditor } from '../src/client/queue/editor.ts'
+import type { DraftAttachmentId } from '../src/client/contract/input.ts'
 
 const itemId = 'editable' as MessageId
 const attachment = { attachmentId: 'test-image', mediaType: 'image/png', width: 1, height: 1, bytes: 32 } as ImageAttachmentRef
@@ -19,6 +20,19 @@ const original = {
     { type: 'image', attachment }, { type: 'text', text: '' },
   ],
 } satisfies UserMessage
+
+const DOCUMENT = 'before\nafter\n'
+const KEY = 'dsh.queue-edit.v3:s-test'
+
+/** Wait for the recovery record to persist the given picked-image count. */
+async function settled(picked: number): Promise<void> {
+  await vi.waitFor(() => {
+    const raw = sessionStorage.getItem(KEY)
+    if (raw === null) throw new Error('no recovery record')
+    const record = JSON.parse(raw) as { picked?: number; imageRevision?: string }
+    if (record.picked !== picked || (picked > 0) !== (record.imageRevision !== undefined)) throw new Error('record not settled')
+  })
+}
 
 function fixture() {
   const inbox = createSnapshotStore<InboxState>({ 'next-turn': [original], 'next-step': [], queueRevision: 1 })
@@ -47,15 +61,38 @@ function fixture() {
   const allowed = { transfer: true, prompt: true }
   const turn = { active: 10 as SessionSeq | undefined }
   const files = new Map<string, readonly File[]>()
+  // The resident composer this edit adopts into.
+  const composer = { text: '', images: [] as { id: DraftAttachmentId; file: File }[] }
+  const listeners = new Set<() => void>()
+  const notify = (): void => { for (const listener of listeners) listener() }
+  const released: DraftAttachmentId[][] = []
   const open = () => new QueueEditor({
-    session, canBegin: () => true, onStart, loadImage: async () => 'blob:stored',
+    session, canBegin: () => true, onStart,
     canTransfer: () => allowed.transfer, canPrompt: () => allowed.prompt, activeTurn: () => turn.active,
     encodeImage: async file => ({ type: 'image', data: 'Yg==', mediaType: 'image/png', name: file.name }),
+    adopt: (draft) => {
+      const displaced = composer.images.map(image => image.id)
+      composer.text = draft.text
+      composer.images = [...draft.images.map((image, index) => ({
+        id: `adopted-${String(index)}` as DraftAttachmentId, file: image.file,
+      })), ...draft.picked.map((file, index) => ({
+        id: `picked-${String(index)}` as DraftAttachmentId, file,
+      }))]
+      notify()
+      return { seated: composer.images.map(image => image.id), displaced }
+    },
+    release: (ids) => { released.push([...ids]) },
+    vacate: (ids) => { released.push([...ids]); composer.text = ''; composer.images = [] },
+    composer: () => ({ text: composer.text, images: composer.images }),
+    observe: (listener) => {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
     imageStorage: {
       read: async id => files.get(id), write: async (id, value) => { files.set(id, value) }, clear: async (id) => { files.delete(id) },
     },
   })
-  return { open, view, updateQueue, prompt, onStart, initial, allowed, turn }
+  return { open, view, updateQueue, prompt, onStart, initial, allowed, turn, composer, notify, released, files }
 }
 
 afterEach(() => { sessionStorage.clear(); vi.restoreAllMocks(); vi.unstubAllGlobals() })
@@ -68,43 +105,68 @@ describe('queued message editor', () => {
     expect(canEditQueueRow({ ...original, content: [{ type: 'text', text: '  ' }] })).toBe(false)
   })
 
-  it('requires both permissions and confirmation before extracting a queued prompt', async () => {
+  it('adopts the transferred content into the composer and discards the draft that was there', async () => {
     const f = fixture()
+    f.composer.text = 'The draft that must be discarded'
+    f.composer.images = [{ id: 'old-image' as DraftAttachmentId, file: new File(['x'], 'old.png') }]
     const editor = f.open()
-    expect(await editor.begin(itemId, 1, false)).toBe(false)
-    f.allowed.prompt = false
-    expect(await editor.begin(itemId, 1, true)).toBe(false)
-    f.allowed.prompt = true
-    f.allowed.transfer = false
-    expect(await editor.begin(itemId, 1, true)).toBe(false)
-    expect(f.updateQueue).not.toHaveBeenCalled()
-    f.allowed.transfer = true
-    expect(await editor.begin(itemId, 1, true)).toBe(true)
+    expect(await editor.begin(itemId, 1)).toBe(true)
     const action = f.updateQueue.mock.calls[0]?.[1]
     expect(action?.kind).toBe('transferEdit')
+    // The adopted document is the original text blocks, and both original images are in the rail.
+    expect(f.composer.text).toBe(DOCUMENT)
+    expect(f.composer.images).toHaveLength(2)
+    // The replaced draft's attachments are released, not retained beside the adoption.
+    expect(f.released).toEqual([['old-image']])
     expect(editor.ownsComposer).toBe(true)
     expect(f.prompt).not.toHaveBeenCalled()
-    editor.actions.discard()
-    expect(editor.ownsComposer).toBe(false)
-    expect(f.updateQueue).toHaveBeenCalledOnce()
     editor.dispose()
   })
 
-  it('sends ordered edited text and original image bytes as an ordinary Follow-up', async () => {
+  it('requires both permissions before extracting a queued prompt', async () => {
     const f = fixture()
     const editor = f.open()
-    expect(await editor.begin(itemId, 1, true)).toBe(true)
-    editor.actions.setText(0, 'changed')
-    editor.actions.removeOriginal(3)
+    f.allowed.prompt = false
+    expect(await editor.begin(itemId, 1)).toBe(false)
+    f.allowed.prompt = true
+    f.allowed.transfer = false
+    expect(await editor.begin(itemId, 1)).toBe(false)
+    expect(f.updateQueue).not.toHaveBeenCalled()
+    editor.dispose()
+  })
+
+  it('delivers an untouched transfer with its original blocks, repeats, and empty text', async () => {
+    const f = fixture()
+    const editor = f.open()
+    expect(await editor.begin(itemId, 1)).toBe(true)
     editor.actions.send()
     await vi.waitFor(() => { expect(editor.ownsComposer).toBe(false) })
     const [content, mode, , id, turn, , delivery] = f.prompt.mock.calls[0] ?? []
     expect(content).toEqual([
-      { type: 'text', text: 'changed' }, { type: 'image', mediaType: 'image/png', data: 'YQ==' },
-      { type: 'text', text: 'after' }, { type: 'text', text: '' },
+      { type: 'text', text: 'before' }, { type: 'image', mediaType: 'image/png', data: 'YQ==' },
+      { type: 'text', text: 'after' }, { type: 'image', mediaType: 'image/png', data: 'YQ==' },
+      { type: 'text', text: '' },
     ])
     expect([mode, turn, delivery]).toEqual(['queue', undefined, 'send'])
     expect(id).toBeTruthy()
+    editor.dispose()
+  })
+
+  it('delivers an edited draft as native ordering: surviving originals, new images, then text', async () => {
+    const f = fixture()
+    const editor = f.open()
+    expect(await editor.begin(itemId, 1)).toBe(true)
+    f.composer.text = 'rewritten'
+    // The user dropped one of the two original images.
+    f.composer.images = [f.composer.images[0]!, { id: 'new' as DraftAttachmentId, file: new File(['b'], 'new.png', { type: 'image/png' }) }]
+    f.notify()
+    editor.actions.send()
+    await vi.waitFor(() => { expect(editor.ownsComposer).toBe(false) })
+    expect(f.prompt.mock.calls[0]?.[0]).toEqual([
+      { type: 'image', mediaType: 'image/png', data: 'YQ==' },
+      { type: 'image', mediaType: 'image/png', data: 'Yg==', name: 'new.png' },
+      { type: 'text', text: 'rewritten' },
+    ])
     editor.dispose()
   })
 
@@ -112,43 +174,61 @@ describe('queued message editor', () => {
     const f = fixture()
     f.updateQueue.mockRejectedValueOnce(new Error('Lost transport'))
     const first = f.open()
-    await first.begin(itemId, 1, true)
+    await first.begin(itemId, 1)
     first.dispose()
     const refreshed = f.open()
     expect(refreshed.view.getSnapshot().recovery).toBe('transfer')
     expect(f.updateQueue).toHaveBeenCalledOnce()
     refreshed.actions.recover()
-    await vi.waitFor(() => { expect(refreshed.view.getSnapshot().draft).toBeDefined() })
+    await vi.waitFor(() => { expect(refreshed.view.getSnapshot().active).toBe(true) })
     expect(f.updateQueue.mock.calls[1]?.[1]).toEqual({ ...f.updateQueue.mock.calls[0]?.[1], receiptOnly: true })
     expect(f.prompt).not.toHaveBeenCalled()
     refreshed.dispose()
   })
 
-  it('recovers a transferred draft using receipt-only lookup and retains edited text and picked images', async () => {
+  it('restores the user\'s edits and picked images after a reload', async () => {
     vi.stubGlobal('URL', { createObjectURL: () => 'blob:preview', revokeObjectURL: () => {} })
     const f = fixture()
     const first = f.open()
-    await first.begin(itemId, 1, true)
-    first.actions.setText(2, 'kept')
-    first.actions.addImages([new File(['b'], 'added.png', { type: 'image/png' })])
-    await vi.waitFor(() => { expect(first.view.getSnapshot().draft?.images).toHaveLength(1) })
+    await first.begin(itemId, 1)
+    f.composer.text = 'kept'
+    f.composer.images = [...f.composer.images, { id: 'new' as DraftAttachmentId, file: new File(['b'], 'added.png', { type: 'image/png' }) }]
+    f.notify()
+    await settled(1)
     first.dispose()
     const refreshed = f.open()
     expect(refreshed.view.getSnapshot().recovery).toBe('draft')
     refreshed.actions.recover()
-    await vi.waitFor(() => { expect(refreshed.view.getSnapshot().draft?.images).toHaveLength(1) })
+    await vi.waitFor(() => { expect(refreshed.view.getSnapshot().active).toBe(true) })
     expect(f.updateQueue.mock.calls[1]?.[1]).toEqual({ ...f.updateQueue.mock.calls[0]?.[1], receiptOnly: true })
-    refreshed.actions.send()
-    await vi.waitFor(() => { expect(refreshed.ownsComposer).toBe(false) })
-    expect(f.prompt.mock.calls[0]?.[0]).toContainEqual({ type: 'text', text: 'kept' })
-    expect(f.prompt.mock.calls[0]?.[0].at(-1)).toEqual({ type: 'image', mediaType: 'image/png', data: 'Yg==', name: 'added.png' })
+    expect(f.composer.text).toBe('kept')
+    expect(f.composer.images).toHaveLength(3)
+    refreshed.dispose()
+  })
+
+  it('refuses delivery when the reload could not restore the picked images', async () => {
+    const f = fixture()
+    const first = f.open()
+    await first.begin(itemId, 1)
+    f.composer.images = [...f.composer.images, { id: 'new' as DraftAttachmentId, file: new File(['b'], 'added.png') }]
+    f.notify()
+    await settled(1)
+    first.dispose()
+    // The images record is gone while its intent still expects one picked image.
+    f.files.clear()
+    const refreshed = f.open()
+    refreshed.actions.recover()
+    await vi.waitFor(() => { expect(refreshed.view.getSnapshot().lostImages).toBe(true) })
+    expect(refreshed.view.getSnapshot().canSend).toBe(false)
+    refreshed.actions.dismissMissingImages()
+    expect(refreshed.view.getSnapshot().lostImages).toBe(false)
     refreshed.dispose()
   })
 
   it('does not auto-send after reconnect and retries Steer only with the original request and turn', async () => {
     const f = fixture()
     const editor = f.open()
-    await editor.begin(itemId, 1, true)
+    await editor.begin(itemId, 1)
     f.prompt.mockRejectedValueOnce(new Error('Lost reply'))
     editor.actions.send('steer')
     await vi.waitFor(() => { expect(editor.view.getSnapshot()).toMatchObject({ delivery: 'unknown', busy: false }) })
@@ -167,7 +247,7 @@ describe('queued message editor', () => {
   it('checks a possibly accepted send after reload without admitting an empty prompt', async () => {
     const f = fixture()
     const first = f.open()
-    await first.begin(itemId, 1, true)
+    await first.begin(itemId, 1)
     f.prompt.mockRejectedValueOnce(new Error('Lost reply'))
     first.actions.send()
     await vi.waitFor(() => { expect(first.view.getSnapshot()).toMatchObject({ delivery: 'unknown', busy: false }) })
@@ -180,10 +260,10 @@ describe('queued message editor', () => {
     refreshed.dispose()
   })
 
-  it('preserves a saved draft when receipt-only recovery finds no transfer in the Session', async () => {
+  it('keeps a saved edit when receipt-only recovery finds no transfer in the Session', async () => {
     const f = fixture()
     const first = f.open()
-    await first.begin(itemId, 1, true)
+    await first.begin(itemId, 1)
     first.dispose()
     f.updateQueue.mockResolvedValueOnce({
       ok: false, error: new RemoteError('session/queue-item-not-found', 'Missing transfer', { itemId }),
@@ -193,5 +273,62 @@ describe('queued message editor', () => {
     await vi.waitFor(() => { expect(refreshed.view.getSnapshot()).toMatchObject({ recovery: 'draft', error: 'begin', busy: false }) })
     expect(f.prompt).not.toHaveBeenCalled()
     refreshed.dispose()
+  })
+
+  it('leaves the composer empty on discard and never restores the dropped draft', async () => {
+    const f = fixture()
+    f.composer.text = 'The draft that must be discarded'
+    const editor = f.open()
+    expect(await editor.begin(itemId, 1)).toBe(true)
+    expect(f.composer.text).toBe(DOCUMENT)
+    editor.actions.discard()
+    expect(editor.ownsComposer).toBe(false)
+    expect(f.composer.text).toBe('')
+    expect(f.composer.images).toHaveLength(0)
+    // The dropped draft is gone from storage as well, so a reload cannot revive it.
+    expect(sessionStorage.getItem(KEY)).toBeNull()
+    editor.dispose()
+  })
+
+  it('leaves the composer empty after a confirmed send', async () => {
+    const f = fixture()
+    const editor = f.open()
+    expect(await editor.begin(itemId, 1)).toBe(true)
+    editor.actions.send()
+    await vi.waitFor(() => { expect(editor.ownsComposer).toBe(false) })
+    expect(f.composer.text).toBe('')
+    expect(f.composer.images).toHaveLength(0)
+    expect(sessionStorage.getItem(KEY)).toBeNull()
+    editor.dispose()
+  })
+
+  it('refuses delivery when the queue route changed and never degrades into an ordinary prompt', async () => {
+    const f = fixture()
+    const editor = f.open()
+    expect(await editor.begin(itemId, 1)).toBe(true)
+    // The verified route identity changed under the held edit, as a relay switch does.
+    f.view.set({ ...f.initial, queueRouteIdentity: 'other-host-session' })
+    editor.actions.send()
+    await vi.waitFor(() => { expect(editor.view.getSnapshot().canSend).toBe(false) })
+    expect(f.prompt).not.toHaveBeenCalled()
+    // The document stays held by the queue edit, so no ordinary sink can claim it.
+    expect(editor.ownsComposer).toBe(true)
+    expect(f.composer.text).toBe(DOCUMENT)
+    expect(sessionStorage.getItem(KEY)).not.toBeNull()
+    editor.dispose()
+  })
+
+  it('keeps the ordinary draft when the transfer fails, releasing only the new images', async () => {
+    const f = fixture()
+    f.composer.text = 'Ordinary draft to keep'
+    f.updateQueue.mockResolvedValueOnce({
+      ok: false, error: new RemoteError('session/queue-unsupported', 'Unsupported', { itemId }),
+    })
+    const editor = f.open()
+    expect(await editor.begin(itemId, 1)).toBe(false)
+    expect(f.composer.text).toBe('Ordinary draft to keep')
+    expect(f.released).toHaveLength(0)
+    expect(editor.ownsComposer).toBe(false)
+    editor.dispose()
   })
 })

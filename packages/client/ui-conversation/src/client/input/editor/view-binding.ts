@@ -35,6 +35,8 @@ export function installDraftKeyboardDismissal(
 interface DraftViewGate {
   locked: boolean
   machineBusy: boolean
+  /** Whether a transferred queue row occupies this composer, where Enter delivers that row. */
+  queueEditing: boolean
   canSteerQueue: boolean
   staging: boolean
   running: boolean
@@ -161,9 +163,13 @@ export function installDraftKeymap(
         g.showToast(g.uploadsHeldText)
         return
       }
-      const mode = g.staging
-        ? accelerated && g.running && g.steeringAvailable ? 'steer' : 'queue'
-        : resolveSubmitMode(g.busyEnter, g.running, accelerated ? 'accelerated' : 'enter', g.steeringAvailable)
+      // A queue edit keeps Follow up as its default delivery; the accelerator is
+      // its own Steer gesture, and the busy-Enter preference does not apply.
+      const mode = g.queueEditing
+        ? accelerated && g.steeringAvailable ? 'steer' : 'queue'
+        : g.staging
+          ? accelerated && g.running && g.steeringAvailable ? 'steer' : 'queue'
+          : resolveSubmitMode(g.busyEnter, g.running, accelerated ? 'accelerated' : 'enter', g.steeringAvailable)
       keyboard.submit(mode, 'enter', composerId)
     },
     intakeFiles: (files, directories) => { gate.current.intakeFiles(files, directories) },

@@ -614,7 +614,7 @@ export type ComposerFileIntake = (target: ComposerFileIntakeTarget) => () => voi
 export interface ComposerBarInjected {
   /** Document paste routing across mounted composers. */
   registerFileIntake: ComposerFileIntake
-  /** Separate queued-message editor for a bound Session. */
+  /** Transferred queued-message edit the resident composer carries, for a bound Session. */
   queueEditor?: import('./queue-edit.ts').QueueEditorActions
   keyboard: ComposerKeyboard | undefined
   /**

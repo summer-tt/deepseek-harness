@@ -6,7 +6,7 @@ import { contextMenuHook } from '@deepseek-ai/dsh-client-test-runtime'
  */
 import type { GlobalStandardProps } from '@deepseek-ai/dsh-client-ui-slots'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { act, cleanup, fireEvent, render, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/react'
 import { useSyncExternalStore } from 'react'
 import type {
   SessionListState, SessionSnapshot, UseProjection,
@@ -23,6 +23,7 @@ import {
 import type { SessionStatusSnapshot } from '@deepseek-ai/dsh-client-ui-session/client'
 import { zh as commonZh } from '@deepseek-ai/dsh-client-locale/src/locales/zh.ts'
 import type { InputState } from '../src/client/contract/input.ts'
+import type { QueueEditView } from '../src/client/contract/queue-edit.ts'
 import { zh } from '../src/client/locales.ts'
 import { QueueDock, queueDockEntry, type QueueDockProps } from '../src/client/queue/QueueDock.tsx'
 import type { UserTextInput } from '../src/client/index.ts'
@@ -129,7 +130,9 @@ function kitFor(snapshot: SessionSnapshot, injected: Partial<QueueDockProps> = {
     session: snapshot,
     input: INPUT_STATE,
     updateQueue: vi.fn(() => Promise.resolve()),
-    useQueueEdit: bindSnapshotSelector(createSnapshotStore({ busy: false, canSend: false, canSteer: false })),
+    useQueueEdit: bindSnapshotSelector(createSnapshotStore<QueueEditView>({
+      active: false, busy: false, canSend: false, canSteer: false, lostImages: false,
+    })),
     notify: vi.fn(),
     loadImage: vi.fn(() => Promise.resolve('blob:unused')),
     ...injected,
@@ -807,7 +810,7 @@ describe('QueueDock', () => {
     expect(document.activeElement).toBe(firstHandle)
   })
 
-  it('asks before setting aside a draft, then opens the edit against the displayed revision', () => {
+  it('adopts a queued row into the composer at once, against the displayed revision', () => {
     const item = imageRow('illustrated', 'first-ref', 'Prompt')
     const base = snapshotWith([item])
     const snap: TestSnapshot = {
@@ -816,16 +819,12 @@ describe('QueueDock', () => {
     }
     const source = liveSession(snap)
     const beginEdit = vi.fn(async () => true)
+    // A draft that exists now is discarded by the adoption; no confirmation stands in the way.
     const view = render(<QueueDock {...kitFor(snap, { beginEdit, input: { ...INPUT_STATE, draft: 'Unsent draft' } })}
       useSession={source.useSession} useProjection={source.useProjection} />)
     fireEvent.click(view.getByRole('button', { name: t('queue.edit') }))
-    expect(view.getByRole('dialog')).toBeTruthy()
-    expect(beginEdit).not.toHaveBeenCalled()
-    fireEvent.click(view.getByRole('button', { name: t('queue.keepDraft') }))
-    expect(beginEdit).not.toHaveBeenCalled()
-    fireEvent.click(view.getByRole('button', { name: t('queue.edit') }))
-    fireEvent.click(within(view.getByRole('dialog')).getByRole('button', { name: t('queue.edit') }))
-    expect(beginEdit).toHaveBeenCalledWith(item.id, 7, true)
+    expect(view.queryByRole('dialog')).toBeNull()
+    expect(beginEdit).toHaveBeenCalledWith(item.id, 7)
   })
 
   it.each(['legacy authorization', 'missing route identity'])('keeps text-only editing with %s', (condition) => {

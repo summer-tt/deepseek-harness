@@ -55,6 +55,12 @@ export interface SessionInputDeps {
   popup?: (() => PopupDismissFace | undefined) | undefined
   /** Whether a queued-message edit has temporarily taken over the composer. */
   queueEditorBusy?(): boolean
+  /**
+   * Deliver the transferred queue row this composer holds. Present while a
+   * queue edit occupies the composer, where every submission gesture means
+   * the queue delivery rather than an ordinary prompt.
+   */
+  queueEditorSubmit?(mode: InputSubmitMode): void
   /** Agent Inbox projection; its next-turn list is overlaid onto InputState.queue. */
   inbox?: ObservableSnapshot<InboxState | undefined> | undefined
   /**
@@ -219,7 +225,9 @@ export class SessionInputShell implements SessionInput {
       this.dispatchRun(({ type: 'draft-changed', command: this.projection.command }))
     }
     const caret = this.projection.caret
-    if (caret !== null) {
+    // A transferred queue row is delivered literally, so its text never opens
+    // the command menu or becomes a claimed command chip.
+    if (caret !== null && this.deps.queueEditorBusy?.() !== true) {
       this.deps.inputTriggers?.()?.track(
         this.projection.detectText, caret, { tier: guardOf(this.core.state.phase) }, this.rev, this.editorComposerId,
       )
@@ -250,6 +258,25 @@ export class SessionInputShell implements SessionInput {
     if (draft.command === undefined) return
     this.pendingCommand = { token: draft.command.token, rev: this.rev }
     this.restoreCommand()
+  }
+
+  /**
+   * Replace the whole draft with adopted queued-message content and cut the
+   * undo history, so the dropped draft cannot return through Undo/Redo and the
+   * persisted draft records only the adoption.
+   * @param text - the adopted document text.
+   * @param attachments - images to seat in the draft rail, replacing the ones there.
+   * @returns the draft attachment ids the adoption displaced, or undefined when the composer refused it.
+   */
+  adoptDraft(text: string, attachments: readonly DraftAttachmentId[]): readonly DraftAttachmentId[] | undefined {
+    if (this.disposed || frozen(this.snapshot.phase)) return undefined
+    const displaced = this.attachmentIds
+    this.cancelCommandRestore()
+    this.setDraft(text)
+    this.attachmentIds = attachments
+    this.draftEditor.clearHistory()
+    this.publish()
+    return displaced
   }
 
   /**
@@ -426,7 +453,10 @@ export class SessionInputShell implements SessionInput {
    * @param allowEmpty - explicitly admit empty continuation input through the default sink.
    */
   submit(mode: InputSubmitMode = 'queue', source?: 'click' | 'enter', composerId?: ComposerOccurrenceId, allowEmpty = false): void {
-    if (this.disposed || this.deps.queueEditorBusy?.() === true) return
+    if (this.disposed) return
+    // One submission handler: while a queue row occupies the composer, the
+    // gesture delivers that row and never runs the ordinary submit machine.
+    if (this.deps.queueEditorBusy?.() === true) { this.deps.queueEditorSubmit?.(mode); return }
     const timestamp = Date.now()
     let state: MessageSubmissionState | undefined
     if (this.snapshot.phase === 'plain' && (this.snapshot.draft.trim() !== '' || this.attachmentIds.length > 0)) {

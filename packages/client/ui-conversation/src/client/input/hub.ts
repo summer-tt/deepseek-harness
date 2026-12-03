@@ -188,6 +188,7 @@ export class InputHub implements SessionInputResolver {
     ) => Promise<SubmitOutcome> | undefined,
     private readonly deferCommands?: (id: SessionId) => boolean,
     private readonly queueEditorBusy?: (binding: SessionBinding) => boolean,
+    private readonly queueEditorSubmit?: (binding: SessionBinding, mode: InputSubmitMode) => void,
   ) {}
 
   /**
@@ -252,6 +253,7 @@ export class InputHub implements SessionInputResolver {
       inputTriggers: () => this.controller(actx),
       popup: () => this.popup(actx),
       queueEditorBusy: () => this.queueEditorBusy?.(binding) === true,
+      queueEditorSubmit: (mode) => { this.queueEditorSubmit?.(binding, mode) },
       inbox: session.projections.faceOf('inbox') as ObservableSnapshot<InboxState | undefined>,
       defaultSink: async (text, attachmentIds, mode, signal, accept) =>
         this.stage?.(sessionId, text, attachmentIds, mode) ?? this.sink(session, text, attachmentIds, mode, signal, accept),
