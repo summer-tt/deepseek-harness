@@ -11,6 +11,7 @@
     "src/history-cache-budget.ts",
     "src/history-cache-retention.ts",
     "src/desktop-history-cache.ts",
+    "src/history-reply-budget.ts",
     "src/remote-events.ts"
   ],
   "references": [

@@ -16,80 +16,11 @@ export const DESKTOP_HISTORY_PAGE_SIZE = 256
 export const DESKTOP_HISTORY_IPC_BYTES = 2 * 1024 * 1024
 /** Maximum sequence offsets returned by one validated older-page checkout. */
 export const DESKTOP_HISTORY_IPC_RECORDS = 4 * DESKTOP_HISTORY_PAGE_SIZE
-/**
- * Maximum sequence offsets one exact seek may name.
- *
- * One logical page is the widest window a deep anchor needs within a single
- * step, and holding the seek to the same size as an aligned page keeps every
- * answer inside what one aligned retention request already covers.
- */
-export const DESKTOP_HISTORY_SEEK_RECORDS = DESKTOP_HISTORY_PAGE_SIZE
-/**
- * Maximum encoded bytes for one exact seek answer, envelope and field overhead included.
- *
- * This is the same ceiling the private Host already applies to one attested range
- * response, so a retained window and a freshly read one accept and refuse the same
- * windows. It is deliberately far below {@link DESKTOP_HISTORY_IPC_BYTES}: that
- * budget governs a whole older-page checkout, and reusing it here would let several
- * individually valid retention ranges compose into a window the Host would refuse.
- */
-export const DESKTOP_HISTORY_SEEK_BYTES = 256 * 1024
-/**
- * Measure one history reply the way it will actually cross a wire.
- *
- * The figure is the UTF-8 length of the serialized envelope plus each record and its
- * separator, which is what both the private Host and the Desktop cache must agree on.
- * A heap estimate cannot stand in for it: it prices ASCII at twice its real size and
- * multi-byte text below it, so the same window would be accepted on one path and
- * refused on the other.
- * @param envelope Reply metadata that travels beside the records.
- * @param records Records that reply carries.
- * @returns Exact UTF-8 byte count of the whole reply.
- */
-export function encodedHistoryBytes(envelope: unknown, records: readonly unknown[]): number {
-  let total = byteLength(envelope)
-  for (const record of records) total += byteLength(record) + 1
-  return total
-}
-
-/**
- * Answer whether one reply fits when its records were already measured at admission.
- *
- * The Desktop cache measures each record once, when it retains it, so a seek must not
- * serialize the same records again; this overload prices only the envelope and adds the
- * recorded figures and their separators.
- * @param envelope Reply metadata that travels beside the records.
- * @param measured Pre-measured UTF-8 byte length of each record, in order.
- * @returns Whether the encoded reply stays within the shared ceiling.
- */
-export function fitsMeasuredHistoryReply(envelope: unknown, measured: readonly number[]): boolean {
-  let total = byteLength(envelope)
-  for (const bytes of measured) total += bytes + 1
-  return total <= DESKTOP_HISTORY_SEEK_BYTES
-}
-
-/**
- * @param value Value to serialize.
- * @returns Its UTF-8 byte length once encoded as JSON.
- */
-function byteLength(value: unknown): number {
-  // TextEncoder is the one encoder both the Host process and the product renderer
-  // already provide, so this module stays free of Node-only imports.
-  return new TextEncoder().encode(JSON.stringify(value)).length
-}
-
-/**
- * Answer whether one reply fits {@link DESKTOP_HISTORY_SEEK_BYTES}.
- *
- * Both the private Host range read and the Desktop cache call this with the same
- * envelope shape, so the two paths accept exactly the same windows.
- * @param envelope Reply metadata that travels beside the records.
- * @param records Records that reply carries.
- * @returns Whether the encoded reply stays within the shared ceiling.
- */
-export function fitsHistoryReply(envelope: unknown, records: readonly unknown[]): boolean {
-  return encodedHistoryBytes(envelope, records) <= DESKTOP_HISTORY_SEEK_BYTES
-}
+export {
+  DESKTOP_HISTORY_SEEK_RECORDS, DESKTOP_HISTORY_SEEK_BYTES,
+  encodedHistoryBytes, exceedsEncodedBudget, fitsHistoryReply,
+  fitsMeasuredHistoryReply, measuredHistoryBytes, widestSeekEnvelopeBytes,
+} from './history-reply-budget.ts'
 export type { RetainedWindow } from './history-cache-retention.ts'
 
 /** The structured-cloneable history suffix crossing the Desktop IPC. */

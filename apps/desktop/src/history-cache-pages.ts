@@ -72,7 +72,7 @@ function readSeekWindow(
   // shape, so a retained window and a freshly read one accept the same windows. That
   // matters here because every retained entry was admitted under the wider checkout
   // budget, so separately valid retention ranges can compose past this ceiling.
-  if (!fitsMeasuredHistoryReply({ header: journal.header, entries: [] }, measured)) return undefined
+  if (!fitsMeasuredHistoryReply(measured)) return undefined
   for (const page of touched) store.touch(page)
   return { header: journal.header, entries, startSeq, endSeq, historyVersion }
 }

@@ -12,6 +12,7 @@
     "src/history-cache-retention.ts",
     "src/history-version-marker.ts",
     "src/desktop-history-cache.ts",
+    "src/history-reply-budget.ts",
     "src/remote-events.ts",
     "src/agent.ts",
     "src/assistant-stream.ts",
