@@ -1,6 +1,6 @@
 /** Transfers a queued message into the resident composer and delivers it with the queue protocol. */
 import type { InboxState } from '@deepseek-ai/dsh-agent/types'
-import { AttachmentId, type ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
+import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type { SessionFace } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { PromptContentPart, SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/types'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
@@ -17,14 +17,6 @@ import { queueEditImages } from './edit-images.ts'
 type Block = Extract<UserMessage['content'][number], { type: 'text' | 'image' }>
 type ImagePart = Extract<PromptContentPart, { type: 'image' }>
 
-const imageRefSchema = z.object({
-  attachmentId: z.string().min(1),
-  mediaType: z.enum(['image/png', 'image/jpeg', 'image/webp', 'image/gif']),
-  bytes: z.number().int().nonnegative(),
-  width: z.number().int().nonnegative(),
-  height: z.number().int().nonnegative(),
-  name: z.string().optional(),
-})
 const modeSchema = z.enum(['queue', 'steer'])
 const intentSchema = z.object({
   itemId: z.string().min(1),
@@ -33,8 +25,12 @@ const intentSchema = z.object({
   revision: z.number().int().nonnegative(),
   /** Composer text the user reached while editing, so a reload restores it. */
   text: z.string().optional(),
-  /** Durable images the adoption put in the composer rail, in original content order. */
-  adopted: z.array(imageRefSchema).optional(),
+  /**
+   * How many durable images the adoption seated in the composer rail. The
+   * references themselves come from the live transfer, so the record keeps the
+   * count that distinguishes an adopted edit from a bare transfer.
+   */
+  adopted: z.number().int().nonnegative().optional(),
   /** Storage revision of images picked while editing; their bytes never reach this record. */
   imageRevision: z.uuidv4().optional(),
   picked: z.number().int().nonnegative(),
@@ -42,12 +38,10 @@ const intentSchema = z.object({
     requestId: z.uuidv4(), mode: modeSchema, turn: z.number().int().nonnegative().optional(),
   }).optional(),
 })
-type Intent = Omit<z.infer<typeof intentSchema>, 'itemId' | 'adopted'> & {
+type Intent = Omit<z.infer<typeof intentSchema>, 'itemId'> & {
   itemId: MessageId
-  adopted?: readonly ImageAttachmentRef[] | undefined
   text?: string | undefined
   imageRevision?: string | undefined
-  submission?: z.infer<typeof intentSchema>['submission']
 }
 
 /** One durable queued image the adoption placed in the composer rail. */
@@ -149,20 +143,7 @@ function readIntent(key: string): Intent | undefined {
     const raw = sessionStorage.getItem(key)
     if (raw === null) return undefined
     const saved = intentSchema.safeParse(JSON.parse(raw))
-    if (!saved.success) return undefined
-    const { adopted, ...rest } = saved.data
-    // The record stores wire JSON; the schema restored each image's exact fields.
-    return {
-      ...rest,
-      itemId: saved.data.itemId as MessageId,
-      ...adopted === undefined ? {} : {
-        adopted: adopted.map(({ attachmentId, name, ...image }) => ({
-          ...image,
-          attachmentId: AttachmentId(attachmentId),
-          ...name === undefined ? {} : { name },
-        })),
-      },
-    }
+    return saved.success ? { ...saved.data, itemId: saved.data.itemId as MessageId } : undefined
   } catch (_error) { /* Browser storage may be unavailable or contain incomplete data. */ }
 }
 
@@ -470,7 +451,7 @@ export class QueueEditor {
     this.savedText = composer.text
     this.savedImages = composer.images.map(image => image.id).join(',')
     if (intent.adopted === undefined) {
-      this.write({ ...intent, adopted: images.map(image => image.ref), text: composer.text, picked: restored.length })
+      this.write({ ...intent, adopted: images.length, text: composer.text, picked: restored.length })
     }
     this.error = undefined
     return true
