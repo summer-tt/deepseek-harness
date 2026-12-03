@@ -464,6 +464,50 @@ it('offers no Steer for a queue edit whose target turn has ended', async () => {
   expect(b.sink).not.toHaveBeenCalled()
 })
 
+it('offers Resume and keeps ordinary submission outside the edit while it holds no document', async () => {
+  const queueEditor = {
+    send: vi.fn(), discard: vi.fn(), recover: vi.fn(), checkResult: vi.fn(), dismissMissingImages: vi.fn(),
+  } satisfies NonNullable<InputBarProps['queueEditor']>
+  const b = bench({ queueEditor })
+  // A saved edit awaiting an explicit gesture: nothing occupies the composer yet.
+  act(() => { b.queueEdit.set({ active: false, busy: false, canSend: false, canSteer: false, lostImages: false, recovery: 'draft', canRecover: true }) })
+  expect(b.view.container.querySelector('[data-composer-card]')?.hasAttribute('data-queue-edit')).toBe(false)
+  fireEvent.click(b.view.getByRole('button', { name: zh['queue.resume'] }))
+  expect(queueEditor.recover).toHaveBeenCalledOnce()
+  // The ordinary composer still works while the notice is up.
+  writeDraft(b.shell, 'An ordinary prompt')
+  fireEvent.keyDown(b.textarea, { key: 'Enter' })
+  await vi.waitFor(() => { expect(b.sink).toHaveBeenCalledOnce() })
+  expect(queueEditor.send).not.toHaveBeenCalled()
+})
+
+it('keeps ordinary submission working while a recovery is in flight', async () => {
+  const queueEditor = {
+    send: vi.fn(), discard: vi.fn(), recover: vi.fn(), checkResult: vi.fn(), dismissMissingImages: vi.fn(),
+  } satisfies NonNullable<InputBarProps['queueEditor']>
+  const b = bench({ queueEditor })
+  act(() => { b.queueEdit.set({ active: false, busy: true, canSend: false, canSteer: false, lostImages: false, recovery: 'transfer', canRecover: true }) })
+  writeDraft(b.shell, 'Typed while Resume resolves')
+  fireEvent.keyDown(b.textarea, { key: 'Enter' })
+  // A recovery in flight must never swallow the gesture that belongs to the draft.
+  await vi.waitFor(() => { expect(b.sink).toHaveBeenCalledOnce() })
+  expect(queueEditor.send).not.toHaveBeenCalled()
+})
+
+it('reports an unconfirmed delivery and offers Check outside the edit', async () => {
+  const queueEditor = {
+    send: vi.fn(), discard: vi.fn(), recover: vi.fn(), checkResult: vi.fn(), dismissMissingImages: vi.fn(),
+  } satisfies NonNullable<InputBarProps['queueEditor']>
+  const b = bench({ queueEditor })
+  act(() => { b.queueEdit.set({ active: false, busy: false, canSend: false, canSteer: false, lostImages: false, delivery: 'unknown', canCheck: true }) })
+  fireEvent.click(b.view.getByRole('button', { name: zh['queue.checkResult'] }))
+  expect(queueEditor.checkResult).toHaveBeenCalledOnce()
+  // The ordinary composer keeps working beside the verdict.
+  writeDraft(b.shell, 'An ordinary prompt')
+  fireEvent.keyDown(b.textarea, { key: 'Enter' })
+  await vi.waitFor(() => { expect(b.sink).toHaveBeenCalledOnce() })
+})
+
 it('keeps a queued draft literal instead of adjudicating it as a command', async () => {
   const queueEditor = {
     send: vi.fn(), discard: vi.fn(), recover: vi.fn(), checkResult: vi.fn(), dismissMissingImages: vi.fn(),

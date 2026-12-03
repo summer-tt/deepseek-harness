@@ -198,9 +198,10 @@ export class QueueEditor {
 
   /** Whether this edit currently occupies the resident composer. */
   get ownsComposer(): boolean {
-    // Staying occupied after the route changed keeps the document in the queue
-    // edit, where delivery refuses; leaving would publish it as an ordinary draft.
-    return this.busy || this.occupying
+    // Only a document the edit itself holds may take the composer's submission
+    // gesture. A recovery in flight holds no document: it must never swallow an
+    // ordinary draft the user types while Resume or Retry resolves.
+    return this.occupying
   }
 
   private get inbox(): InboxState | undefined {

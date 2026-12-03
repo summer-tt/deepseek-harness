@@ -58,10 +58,12 @@ const QUEUE_EDIT_ERRORS = {
  * the ordinary composer has no place for: which queued message is being
  * edited, how to leave, and the delivery verdicts.
  */
-function QueueEditNotice({ state, actions, canRecover, t }: PropsLocale<'conversation'> & {
+function QueueEditNotice({ state, actions, canRecover, missingImages, t }: PropsLocale<'conversation'> & {
   state: QueueEditView
   actions: QueueEditorActions
   canRecover: boolean
+  /** Whether this edit holds the composite document, so its missing images block the composer. */
+  missingImages: boolean
 }) {
   const error = state.error === undefined ? undefined : t(QUEUE_EDIT_ERRORS[state.error])
   const hasPendingDelivery = state.delivery !== undefined
@@ -85,7 +87,7 @@ function QueueEditNotice({ state, actions, canRecover, t }: PropsLocale<'convers
       {error === undefined && !state.canSend && !state.busy && (
         <span className={css.queueEditFeedback}>{t('queue.editWaiting')}</span>
       )}
-      {state.lostImages && (
+      {missingImages && state.lostImages && (
         <span className={css.queueEditFeedback} role="alert">
           {t('queue.imagesLost')}
           <Button size="sm" disabled={state.busy} onClick={actions.dismissMissingImages}>{t('queue.withoutImages')}</Button>
@@ -129,6 +131,11 @@ export const InputBar = memo(function InputBar({
   // toolbar carry it, and every submission gesture delivers it through the
   // queue edit instead of the ordinary sink.
   const queueEditing = queueEdit.active
+  // The edit also speaks while it does not occupy the composer: a saved edit
+  // awaiting Resume or Retry, an unconfirmed delivery, and the errors that
+  // explain why it could not open.
+  const queueNotice = queueEditing || queueEdit.recovery !== undefined || queueEdit.delivery !== undefined
+    || queueEdit.error !== undefined
   const stopAction = cancelDenied ? undefined : stop
   void useLexicon // hook seat stays bound by the inject compartment; text-ref decoration rides the shell's editor transforms
   const commandMenuOpen = useMenuLauncher(launcher => launcher?.source === 'command'
@@ -226,7 +233,10 @@ export const InputBar = memo(function InputBar({
   // the composer asking for the only thing it prevents. The other reasons to
   // be disabled do lock it — there is no session to choose a model for.
   const modelSeatLocked = removed || inert || !live
-  const machineBusy = queueEdit.busy || input?.phase === 'adjudicating' || input?.phase === 'submitting' || input?.phase === 'sending'
+  // A queue edit freezes the composer only while it holds the document; a
+  // recovery still resolving in the background leaves the ordinary draft free.
+  const machineBusy = (queueEditing && queueEdit.busy) || input?.phase === 'adjudicating'
+    || input?.phase === 'submitting' || input?.phase === 'sending'
   const sending = input?.phase === 'sending'
   const onlineOutboxSend = useOnlineOutboxSend(id => id)
   const sendKey = sending ? input.sendingAttempt : onlineOutboxSend
@@ -572,8 +582,9 @@ export const InputBar = memo(function InputBar({
         {bannerReason !== undefined && (
           <div className={css.blockBanner} role="status" data-composer-block-banner>{bannerReason}</div>
         )}
-        {queueEditing && queueEditor !== undefined && (
-          <QueueEditNotice state={queueEdit} actions={queueEditor} t={t} canRecover={!queueEditDenied && !promptDenied} />
+        {queueEditor !== undefined && queueNotice && (
+          <QueueEditNotice state={queueEdit} actions={queueEditor} t={t}
+            missingImages={queueEditing} canRecover={!queueEditDenied && !promptDenied} />
         )}
         <div className={css.ordinaryDraft}>
           {sessionId !== undefined && (

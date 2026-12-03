@@ -318,6 +318,34 @@ describe('queued message editor', () => {
     editor.dispose()
   })
 
+  it('does not take the composer\'s submission gesture while a recovery is in flight', async () => {
+    const f = fixture()
+    const first = f.open()
+    await first.begin(itemId, 1)
+    first.dispose()
+    // A saved edit awaiting an explicit gesture, with the retry now resolving.
+    let release: (() => void) | undefined
+    f.updateQueue.mockImplementationOnce(() => new Promise((resolve) => {
+      release = () => { resolve({ ok: true, value: { accepted: true, queueRevision: 2, editContent: original.content } }) }
+    }))
+    // A reload starts with an empty composer: the saved edit is only a record.
+    f.composer.text = ''
+    f.composer.images = []
+    const refreshed = f.open()
+    expect(refreshed.view.getSnapshot().recovery).toBe('draft')
+    refreshed.actions.recover()
+    await vi.waitFor(() => { expect(refreshed.view.getSnapshot().busy).toBe(true) })
+    // While the retry resolves nothing of the edit occupies the composer, so an
+    // ordinary draft typed now keeps the composer's own submission gesture.
+    expect(refreshed.ownsComposer).toBe(false)
+    expect(f.composer.text).toBe('')
+    release?.()
+    await vi.waitFor(() => { expect(refreshed.view.getSnapshot().active).toBe(true) })
+    // Once adopted, the edit owns the gesture again.
+    expect(refreshed.ownsComposer).toBe(true)
+    refreshed.dispose()
+  })
+
   it('keeps the ordinary draft when the transfer fails, releasing only the new images', async () => {
     const f = fixture()
     f.composer.text = 'Ordinary draft to keep'
