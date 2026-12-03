@@ -84,7 +84,6 @@ Client 的首次 `follow`、重连首屏与 `loadOlder()` 至少请求 50 条以
 
 本机 Desktop Host 可以为仍附着在该进程的顶层 Session 签发历史版本，调用方须在精确的 `follow` 首屏或 `events` 分页请求中显式启用。Desktop Main 通过私有 Host 通道核验版本，仅采用 Host 在限量区间响应中返回的原始记录。窗口会跳过自己发出私有证明之前已进入共享池的偏移，并在每次确认后重新计算下一个缺口。两个窗口若在任一响应返回前请求同一批仍缺失的偏移，可能各自取一次；池中只保留一份，之后的窗口跳过该区间。单次请求最多使用 4 次私有见证，并在首次不可用时停止；未补取的偏移仍按普通旧页缺失处理。已持有某次首屏字节的本机 Desktop 调用方，可以在 `follow` 上把这些字节作为 `desktopHistoryOpening` 回传；只有当本次请求重新算出同一个版本、且区间与本次普通首屏完全一致时 Host 才确认——比较的是该版本当前普通首屏的首条记录 seq，以及恰好等于 cursor 的末条记录 seq。被确认的首屏在空 `records` 旁返回同一个 `desktopHistoryOpening`，其余计算字段一律照常；无法识别、已过期或对不上的声明直接忽略，响应就是普通首屏。提交 rewind marker 或卸载 Session 会撤销版本，早于当前 rewind marker 的读取继续走普通历史路径。
 
-队列编辑仅允许用非空文本替换待处理内容。
 旧版 `session/updateQueue` 支持原位编辑待发文本、删除和插话。`inbox` 投影提供 `queueRevision` 时，客户端可使用 `session/updateQueueAdvanced`。Relay 也必须在当前路由通告 `queueActionsVersion: 1`，并在转发前校验 `queueRouteEpoch`。高级操作适用于使用标准 Agent Inbox 的普通 Session。
 
 `move` 校验队列 revision，并将消息移到指定锚点前或后。`beginEdit` 校验 revision，在原队位暂停图文消息，并按顺序返回原始内容。编辑窗口使用同一随机 `editId` 重试。`cancelEdit` 恢复原消息。`commitEdit` 把修改后的消息排到当前队尾，遵循普通 follow-up 的唤醒规则。保留原图时，用 `queue-image` 指定图片在 `editContent` 中从零开始的下标。新增图片沿用普通提示词的接收校验。持有写权限的客户端可用 `restoreEdit` 按当前看到的 revision 显式恢复原消息，无需原编辑 ID。暂停项不会被 claim，旧版操作也不能修改它。
