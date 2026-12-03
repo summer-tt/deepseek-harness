@@ -101,24 +101,46 @@ export function desktopSeekEnvelope(metadata: SeekReplyMetadata): unknown {
  * @returns The envelope to measure against the ceiling.
  */
 export function seekEnvelope(metadata: SeekReplyMetadata): unknown {
-  const host = hostReplyEnvelope(metadata)
-  const desktop = desktopSeekEnvelope(metadata)
-  return JSON.stringify(host).length >= JSON.stringify(desktop).length ? host : desktop
+  const { host, desktop } = seekEnvelopeWidths(metadata)
+  return host.bytes >= desktop.bytes ? host.envelope : desktop.envelope
+}
+
+/**
+ * Encode each reply envelope once and report its exact UTF-8 width.
+ *
+ * Both shapes are priced here, in UTF-8 rather than UTF-16 code units, and the wider one
+ * is what the ceiling applies to. A shape is never encoded twice: callers that need the
+ * width take it from this result instead of serializing the value again.
+ * @param metadata Exact metadata of the reply being measured.
+ * @returns Both envelopes with their encoded widths.
+ */
+export function seekEnvelopeWidths(metadata: SeekReplyMetadata): {
+  readonly host: { readonly envelope: unknown; readonly bytes: number }
+  readonly desktop: { readonly envelope: unknown; readonly bytes: number }
+} {
+  const hostEnvelope = hostReplyEnvelope(metadata)
+  const desktopEnvelope = desktopSeekEnvelope(metadata)
+  return {
+    host: { envelope: hostEnvelope, bytes: byteLength(hostEnvelope) },
+    desktop: { envelope: desktopEnvelope, bytes: byteLength(desktopEnvelope) },
+  }
 }
 
 /**
  * Measure one reply against the shared ceiling, exactly as it will cross a wire.
  *
- * The envelope is measured once and each record is checked before its JSON is built,
- * so an oversized body is refused without a large allocation.
+ * The wider envelope is priced first and refused alone if it already exceeds the budget,
+ * before any record is encoded. Record bodies keep the iterative lower bound, so an
+ * oversized value is never serialized just to learn that it does not fit.
  * @param metadata Exact metadata of the reply.
  * @param records Records that reply carries.
  * @returns Whether the widest envelope plus every record stays within the ceiling.
  */
 export function fitsHistoryReply(metadata: SeekReplyMetadata, records: readonly unknown[]): boolean {
-  const envelope = seekEnvelope(metadata)
+  const { host, desktop } = seekEnvelopeWidths(metadata)
   const separators = records.length === 0 ? 0 : records.length - 1
-  let remaining = DESKTOP_HISTORY_SEEK_BYTES - byteLength(envelope) - separators
+  // The envelope is already measured exactly, so only the records need a lower bound.
+  let remaining = DESKTOP_HISTORY_SEEK_BYTES - Math.max(host.bytes, desktop.bytes) - separators
   if (remaining < 0) return false
   for (const record of records) {
     if (!withinBudget(record, remaining)) return false
@@ -134,7 +156,7 @@ export function fitsHistoryReply(metadata: SeekReplyMetadata, records: readonly 
  * This mirrors the iterative bound the Host already applies to history responses:
  * strings cost their length plus quotes, every other leaf costs a byte, and objects
  * also pay for their property names. Array elements are visited without their numeric
- * indices, which JSON never writes — charging them would reject a legitimate large
+ * indices, which JSON never writes - charging them would reject a legitimate large
  * array payload.
  * @param value Value to bound.
  * @param remaining Budget available for this value.
@@ -184,9 +206,23 @@ function* childrenOf(value: object): Generator<unknown, void> {
  */
 export function fitsMeasuredHistoryReply(metadata: SeekReplyMetadata, measured: readonly number[]): boolean {
   const separators = measured.length === 0 ? 0 : measured.length - 1
-  let total = byteLength(seekEnvelope(metadata)) + separators
+  let total = Math.max(hostReplyEnvelopeBytes(metadata), desktopSeekEnvelopeBytes(metadata)) + separators
   for (const bytes of measured) total += bytes
   return total <= DESKTOP_HISTORY_SEEK_BYTES
+}
+
+/**
+ * @param value Value to serialize.
+ * @returns Its UTF-8 byte length once encoded as JSON.
+ */
+/** @param metadata Exact metadata of the reply. @returns Encoded width of the Host envelope. */
+export function hostReplyEnvelopeBytes(metadata: SeekReplyMetadata): number {
+  return byteLength(hostReplyEnvelope(metadata))
+}
+
+/** @param metadata Exact metadata of the reply. @returns Encoded width of the desktop envelope. */
+export function desktopSeekEnvelopeBytes(metadata: SeekReplyMetadata): number {
+  return byteLength(desktopSeekEnvelope(metadata))
 }
 
 /**

@@ -3,17 +3,17 @@ import { Buffer } from 'node:buffer'
 import { isDeepStrictEqual } from 'node:util'
 import {
   DESKTOP_HISTORY_IPC_BYTES, DESKTOP_HISTORY_IPC_RECORDS, DESKTOP_HISTORY_PAGE_SIZE,
-  DESKTOP_HISTORY_SEEK_RECORDS, fitsMeasuredHistoryReply, type SeekReplyMetadata,
+  DESKTOP_HISTORY_SEEK_RECORDS,
   cacheEntryOverhead, retainedWeightWithin, type DesktopHistoryAllocation,
   type DesktopHistoryOpening, type DesktopHistoryPageRequest, type DesktopHistorySeekRequest,
-  type DesktopHistorySeekWindow, type DesktopHistoryWindow,
+  type DesktopHistoryWindow,
 } from '@deepseek-ai/dsh-api-session-controller/desktop-history-cache'
 import type { SessionHistoryInvalidation } from '@deepseek-ai/dsh-api-session-controller/types'
 
 type SessionId = SessionHistoryInvalidation['sessionId']
 
-type Entry = DesktopHistoryWindow['entries'][number]
-type Journal = {
+export type Entry = DesktopHistoryWindow['entries'][number]
+export type Journal = {
   readonly id: SessionId
   readonly version: string
   readonly header: DesktopHistoryWindow['header']
@@ -42,53 +42,57 @@ function encodedBytes(entry: Entry): number {
 }
 
 /**
- * Read one exact half-open window out of a journal whose generation already matches.
- * @param this - Pages store that owns the LRU order and the journals.
- * @param journal Journal already verified against the requested generation.
- * @param request Exact half-open target window.
- * @returns Every requested entry in order, or a miss.
+ * Read the exact offsets one seek named, without prices or a contiguous window.
+ *
+ * Every requested offset must already be retained under this generation; a single
+ * missing offset is a complete miss rather than a shorter answer. The caller prices
+ * the result itself, because only it holds the receipt the private Host just attested.
+ * @param store Pages store that owns the LRU order and the journals.
+ * @param id Authorized local Session.
+ * @param request Exact half-open target window and verified journal generation.
+ * @returns Every requested entry with its own measured size, or a miss.
  */
-function readSeekWindow(
-  store: DesktopHistoryPages, journal: Journal, request: DesktopHistorySeekRequest,
-): DesktopHistorySeekWindow | undefined {
-  const { historyVersion, startSeq, endSeq } = request
-  if (journal.version !== historyVersion || startSeq >= endSeq) return undefined
-  if (endSeq - startSeq > DESKTOP_HISTORY_SEEK_RECORDS) return undefined
+export function readSeekEntries(
+  store: DesktopHistoryPages, id: SessionId, request: DesktopHistorySeekRequest,
+): SeekEntries | undefined {
+  const journal = store.journalOf(id)
+  if (journal?.version !== request.historyVersion || request.startSeq >= request.endSeq) return undefined
+  if (request.endSeq - request.startSeq > DESKTOP_HISTORY_SEEK_RECORDS) return undefined
   const entries: Entry[] = []
   const measured: number[] = []
   const touched = new Set<Page>()
-  let newest = startSeq
-  for (let seq = startSeq; seq < endSeq; seq++) {
+  for (let seq = request.startSeq; seq < request.endSeq; seq++) {
     const page = journal.pages.get(Math.floor(seq / DESKTOP_HISTORY_PAGE_SIZE))
     const stored = page?.entries.get(seq)
     if (page === undefined || stored === undefined) return undefined
     touched.add(page)
     entries.push(stored.entry)
     measured.push(stored.encoded)
-    newest = seq
   }
   // The answer must cover exactly the window that was named: a caller that asked for
   // `[start, end)` cannot use a prefix, and claiming one would describe a shorter run.
-  if (entries.length !== endSeq - startSeq) return undefined
-  // Price the reply exactly as the private Host prices its own, from this journal's own
-  // header and generation, so a retained window and a freshly read one accept the same
-  // windows. That matters here because every retained entry was admitted under the wider
-  // checkout budget, so separately valid retention ranges can compose past this ceiling.
-  // The cursors are the newest offset this journal retained, which is the most a cached
-  // answer can claim: a stale figure only makes the envelope it is priced with smaller,
-  // and the wider of the two shapes is what the budget uses.
-  const metadata: SeekReplyMetadata = {
-    header: journal.header, version: journal.version,
-    cursor: newest, liveCursor: newest, startSeq, endSeq,
-  }
-  if (!fitsMeasuredHistoryReply(metadata, measured)) return undefined
+  if (entries.length !== request.endSeq - request.startSeq) return undefined
   for (const page of touched) store.touch(page)
-  return { header: journal.header, entries, startSeq, endSeq, historyVersion }
+  return { journal, entries, measured }
+}
+
+/** One exact retained window before it is priced against the shared ceiling. */
+export interface SeekEntries {
+  readonly journal: { readonly header: DesktopHistoryWindow['header']; readonly version: string }
+  readonly entries: Entry[]
+  /** Pre-measured UTF-8 byte length of each entry, recorded when it was retained. */
+  readonly measured: number[]
 }
 
 /** A single page LRU shared by all approved local Sessions. */
 export class DesktopHistoryPages {
   private readonly journals = new Map<SessionId, Journal>()
+
+  /**
+   * @param id Local Session.
+   * @returns Its retained journal, or undefined when nothing is retained.
+   */
+  journalOf(id: SessionId): Journal | undefined { return this.journals.get(id) }
   /** Latest follow opening each Session's renderer accepted, independent of retained pages. */
   private readonly openings = new Map<SessionId, DesktopHistoryOpening>()
   private readonly lru = new Set<Page>()
@@ -301,22 +305,6 @@ export class DesktopHistoryPages {
     for (const page of touched) this.touch(page)
     entries.reverse()
     return { header: journal.header, entries, hasMore: (entries[0]?.event.seq ?? 0) > 0, historyVersion: journal.version }
-  }
-
-  /**
-   * Read the exact offsets one seek named, without describing a contiguous window.
-   *
-   * Every requested offset must already be retained under this generation; a
-   * single missing offset is a complete miss rather than a shorter answer,
-   * because a caller that asked for `[start, end)` cannot use a prefix of it.
-   * @param id Authorized local Session.
-   * @param request Exact half-open target window and verified journal generation.
-   * @returns Every requested entry in order, or a miss.
-   */
-  readSeek(id: SessionId, request: DesktopHistorySeekRequest): DesktopHistorySeekWindow | undefined {
-    const journal = this.journals.get(id)
-    if (journal === undefined) return undefined
-    return readSeekWindow(this, journal, request)
   }
 
   /**

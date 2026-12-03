@@ -1,7 +1,7 @@
 /** Authorized, weighted history LRU owned by the Desktop main process. */
 import {
   BYTES_PER_MIB, DEFAULT_HISTORY_CACHE_BUDGET, DESKTOP_WARM_OPENING_BYTES, DESKTOP_WARM_OPENING_RECORDS,
-  MAX_HISTORY_CACHE_ENTRIES,
+  fitsMeasuredHistoryReply, type SeekReplyMetadata, MAX_HISTORY_CACHE_ENTRIES,
   cacheEntryOverhead, desktopHistoryKey, isBudgetMiB, retainedWeightWithin, selectHistory,
   type DesktopHistoryAllocation,
   type DesktopHistoryCheckout, type DesktopHistoryNotice, type DesktopHistoryOpening,
@@ -9,7 +9,7 @@ import {
   type DesktopHistoryScope, type DesktopHistorySeekRequest, type DesktopHistorySeekWindow,
   type DesktopHistoryStagedOpening, type DesktopHistoryUsage, type DesktopHistoryWindow,
 } from '@deepseek-ai/dsh-api-session-controller/desktop-history-cache'
-import { DesktopHistoryPages } from './history-cache-pages.ts'
+import { DesktopHistoryPages, readSeekEntries } from './history-cache-pages.ts'
 import type { SessionAddress, SessionHistoryInvalidation, SessionHistoryRoute } from '@deepseek-ai/dsh-api-session-controller/types'
 
 type Allocation = DesktopHistoryAllocation & { readonly window: DesktopHistoryWindow; readonly ticket: number }
@@ -380,8 +380,23 @@ export class DesktopHistoryPool {
   async seek(client: object, ticket: number, request: DesktopHistorySeekRequest): Promise<DesktopHistorySeekWindow | undefined> {
     // A retained target costs one version probe and no record bytes: the probe confirms the
     // ticket, the admission, the generation and the attested cut before any local answer.
-    const retained = await this.checked(client, ticket, request.historyVersion, request.endSeq - 1,
-      id => this.pages.readSeek(id, request))
+    // The receipt that probe returns is also what prices the answer, so a cached window is
+    // measured with the same cursors the private Host would report for this generation.
+    const retained = await this.checked(client, ticket, request.historyVersion, request.endSeq - 1, (id, proof) => {
+      const entries = readSeekEntries(this.pages, id, request)
+      if (entries === undefined) return undefined
+      // Every field is the receipt's own. A reply missing one cannot be priced against the
+      // Host's ceiling, so it is a miss rather than a guess that would understate the bytes.
+      const { liveCursor } = proof
+      if (typeof liveCursor !== 'number') return undefined
+      const metadata: SeekReplyMetadata = {
+        header: entries.journal.header, version: proof.version, cursor: proof.cursor,
+        liveCursor, startSeq: request.startSeq, endSeq: request.endSeq,
+      }
+      return fitsMeasuredHistoryReply(metadata, entries.measured)
+        ? { header: entries.journal.header, entries: entries.entries, ...request, historyVersion: proof.version }
+        : undefined
+    })
     if (retained !== undefined) return retained
     // Only a miss asks the private Host, and it asks for exactly this half-open range.
     return await this.checked(client, ticket, request.historyVersion, request.endSeq - 1,

@@ -442,7 +442,7 @@ it('reuses bounded, aligned pages across windows with current private Host recor
     expect(id).toBe(target.sessionId)
     calls.push(range)
     return {
-      version: 'v1', cursor: 1799,
+      version: 'v1', cursor: 1799, liveCursor: 1799, liveCursor: 1799,
       ...(range === undefined ? {} : { window: {
         ...canonical, entries: canonical.entries.slice(range.startSeq, range.endSeq), hasMore: range.startSeq > 0,
       } }),
@@ -672,7 +672,7 @@ it('answers one exact target window without reading the journal between the targ
   f.pool.setHistoryVersionReader(async (_id, range) => {
     calls.push(range)
     return {
-      version: 'v1', cursor: 1799,
+      version: 'v1', cursor: 1799, liveCursor: 1799, liveCursor: 1799,
       ...(range === undefined ? {} : { window: {
         ...canonical, entries: canonical.entries.slice(range.startSeq, range.endSeq), hasMore: range.startSeq > 0,
       } }),
@@ -703,7 +703,7 @@ it('reads an unretained target window as exactly that range from the private Hos
   f.pool.setHistoryVersionReader(async (_id, range) => {
     calls.push(range)
     return {
-      version: 'v1', cursor: 1799,
+      version: 'v1', cursor: 1799, liveCursor: 1799, liveCursor: 1799,
       ...(range === undefined ? {} : { window: {
         ...canonical, entries: canonical.entries.slice(range.startSeq, range.endSeq), hasMore: range.startSeq > 0,
       } }),
@@ -726,7 +726,7 @@ it('refuses a seek whose window is only partly retained instead of returning a p
   const target = address('seek-partial')
   const canonical = historyFor(target, 'canonical', 1800)
   f.pool.setHistoryVersionReader(async (_id, range) => ({
-    version: 'v1', cursor: 1799,
+    version: 'v1', cursor: 1799, liveCursor: 1799,
     ...(range === undefined ? {} : { window: {
       ...canonical, entries: canonical.entries.slice(range.startSeq, range.endSeq), hasMore: range.startSeq > 0,
     } }),
@@ -749,7 +749,7 @@ it('refuses a seek that leaves its generation, its range, or its bounds', async 
   const target = address('seek-refusals')
   const canonical = historyFor(target, 'canonical', 1800)
   f.pool.setHistoryVersionReader(async (_id, range) => ({
-    version: 'v1', cursor: 1799,
+    version: 'v1', cursor: 1799, liveCursor: 1799,
     ...(range === undefined ? {} : { window: {
       ...canonical, entries: canonical.entries.slice(range.startSeq, range.endSeq), hasMore: range.startSeq > 0,
     } }),
@@ -795,7 +795,7 @@ it('accepts one legal large record on both the cold and the cached path', async 
     const records = range === undefined ? [] : canonical.entries.slice(range.startSeq, range.endSeq)
     if (range !== undefined && !fitsHistoryReply(metadataOf(canonical, range), records)) return undefined
     return {
-      version: 'v1', cursor: 0,
+      version: 'v1', cursor: 0, liveCursor: 0, liveCursor: 0,
       ...(range === undefined ? {} : { window: { ...canonical, entries: records, hasMore: range.startSeq > 0 } }),
     }
   })
@@ -832,7 +832,7 @@ it('refuses two legal records composed into one window on both paths', async () 
     const records = range === undefined ? [] : canonical.entries.slice(range.startSeq, range.endSeq)
     if (range !== undefined && !fitsHistoryReply(metadataOf(canonical, range), records)) return undefined
     return {
-      version: 'v1', cursor: 1,
+      version: 'v1', cursor: 1, liveCursor: 1, liveCursor: 1,
       ...(range === undefined ? {} : { window: { ...canonical, entries: records, hasMore: range.startSeq > 0 } }),
     }
   })
@@ -845,4 +845,28 @@ it('refuses two legal records composed into one window on both paths', async () 
   expect(await history.request('seek', opened.ticket, { historyVersion: 'v1', startSeq: 0, endSeq: 1 })).toBeDefined()
   expect(await history.request('seek', opened.ticket, { historyVersion: 'v1', startSeq: 1, endSeq: 2 })).toBeDefined()
   expect(await history.request('seek', opened.ticket, { historyVersion: 'v1', startSeq: 0, endSeq: 2 })).toBeUndefined()
+})
+
+
+it('falls back rather than pricing a cached window without the receipt cursors', async () => {
+  const f = setup()
+  const { history } = await f.openProduct(false, OWNER)
+  const target = address('seek-no-live-cursor')
+  const canonical = historyFor(target, 'canonical', 4)
+  const probes: Array<'no-range' | 'range'> = []
+  f.pool.setHistoryVersionReader(async (_id, range) => {
+    probes.push(range === undefined ? 'no-range' : 'range')
+    // A Host that reports no live cut cannot have its answer priced, so the cached path must
+    // leave the window to the ordinary read instead of assuming a cursor of its own.
+    if (range === undefined) return { version: 'v1', cursor: 3 }
+    return { version: 'v1', cursor: 3, liveCursor: 3, window: {
+      ...canonical, entries: canonical.entries.slice(range.startSeq, range.endSeq), hasMore: range.startSeq > 0,
+    } }
+  })
+  const opened = await checkout(history, target)
+  await history.request('retain', opened.ticket, { historyVersion: 'v1', startSeq: 0, endSeq: 2 })
+  probes.length = 0
+  const window = await history.request('seek', opened.ticket, { historyVersion: 'v1', startSeq: 0, endSeq: 2 })
+  expect(window?.entries.map(entry => entry.event.seq)).toEqual([0, 1])
+  expect(probes).toEqual(['no-range', 'range'])
 })

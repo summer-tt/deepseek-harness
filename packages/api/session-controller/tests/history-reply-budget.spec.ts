@@ -2,8 +2,8 @@
 import { describe, expect, it } from 'vitest'
 import {
   DESKTOP_HISTORY_SEEK_BYTES, DESKTOP_HISTORY_SEEK_RECORDS, byteLength,
-  desktopSeekEnvelope, fitsHistoryReply, fitsMeasuredHistoryReply, hostReplyEnvelope,
-  seekEnvelope, type SeekReplyMetadata,
+  desktopSeekEnvelope, desktopSeekEnvelopeBytes, fitsHistoryReply, fitsMeasuredHistoryReply,
+  hostReplyEnvelope, hostReplyEnvelopeBytes, seekEnvelopeWidths, type SeekReplyMetadata,
 } from '../src/history-reply-budget.ts'
 import type { SessionWireHeader } from '../src/types.ts'
 
@@ -47,13 +47,17 @@ function record(chars: number, seq = 0): unknown {
 /** Encoded size of one record measured on its own. */
 const framing = (): number => byteLength(record(0))
 
+/** Width of the wider envelope this metadata prices. */
+const width = (meta: SeekReplyMetadata): number =>
+  Math.max(hostReplyEnvelopeBytes(meta), desktopSeekEnvelopeBytes(meta))
+
 describe('seek reply budget boundaries', () => {
   it('counts separators as one fewer than the records, and none for an empty set', () => {
     const meta = metadata(realHeader('/w'), 0, 1)
-    const envelope = byteLength(seekEnvelope(meta))
+    const envelope = Math.max(hostReplyEnvelopeBytes(meta), desktopSeekEnvelopeBytes(meta))
     const one = record(100)
     // A single record spends no comma; a pair spends exactly one.
-    expect(byteLength(seekEnvelope(meta))).toBe(envelope)
+    expect(Math.max(hostReplyEnvelopeBytes(meta), desktopSeekEnvelopeBytes(meta))).toBe(envelope)
     expect(fitsHistoryReply(meta, [one])).toBe(true)
     expect(fitsHistoryReply(meta, [])).toBe(true)
     // An empty reply costs only its envelope, which is far below the ceiling.
@@ -62,7 +66,7 @@ describe('seek reply budget boundaries', () => {
 
   it('accepts a reply that lands exactly on the ceiling and refuses one byte past it', () => {
     const meta = metadata(realHeader('/w'), 0, 1)
-    const envelope = byteLength(seekEnvelope(meta))
+    const envelope = Math.max(hostReplyEnvelopeBytes(meta), desktopSeekEnvelopeBytes(meta))
     const at = DESKTOP_HISTORY_SEEK_BYTES - envelope - framing()
     expect(fitsHistoryReply(meta, [record(at)])).toBe(true)
     expect(fitsHistoryReply(meta, [record(at + 1)])).toBe(false)
@@ -70,20 +74,20 @@ describe('seek reply budget boundaries', () => {
 
   it('prices the wider of the two envelopes, not one alone', () => {
     const meta = metadata(realHeader('/w'), 0, 1)
-    const host = byteLength(hostReplyEnvelope(meta))
-    const desktop = byteLength(desktopSeekEnvelope(meta))
+    const { host, desktop } = seekEnvelopeWidths(meta)
     // The Host reply carries a receipt and two cursors, so it is the wider shape here.
-    expect(host).toBeGreaterThan(desktop)
-    expect(byteLength(seekEnvelope(meta))).toBe(host)
+    expect(host.bytes).toBeGreaterThan(desktop.bytes)
+    expect(host.bytes).toBe(byteLength(hostReplyEnvelope(meta)))
+    expect(desktop.bytes).toBe(byteLength(desktopSeekEnvelope(meta)))
   })
 
   it('prices the real header, so a long cwd cannot hide inside a synthetic reserve', () => {
     const short = metadata(realHeader('/w'), 0, 1)
     // A real 3 KiB cwd is legal for a Session and must widen the priced envelope.
     const long = metadata(realHeader('/' + Array(50).fill('界'.repeat(30)).join('/')), 0, 1)
-    expect(byteLength(seekEnvelope(long))).toBeGreaterThan(byteLength(seekEnvelope(short)) + 1024)
+    expect(width(long)).toBeGreaterThan(width(short) + 1024)
     // Size one record to fit only under the short header.
-    const room = DESKTOP_HISTORY_SEEK_BYTES - byteLength(seekEnvelope(short)) - framing()
+    const room = DESKTOP_HISTORY_SEEK_BYTES - width(short) - framing()
     expect(fitsHistoryReply(short, [record(room)])).toBe(true)
     // The same record under the real long header exceeds the ceiling.
     expect(fitsHistoryReply(long, [record(room)])).toBe(false)
@@ -93,11 +97,27 @@ describe('seek reply budget boundaries', () => {
     const small = metadata(realHeader('/w'), 0, 1)
     const wide = { ...small, cursor: 2 ** 50, liveCursor: 2 ** 52, endSeq: 2 ** 50 }
     // A much larger seq reaches more digits, so the envelope it travels under is wider.
-    expect(byteLength(seekEnvelope(wide))).toBeGreaterThan(byteLength(seekEnvelope(small)))
+    expect(width(wide)).toBeGreaterThan(width(small))
     // A cwd needing JSON escapes is wider than its character count.
     const escaped = metadata(realHeader('/a"b\\c\u0001d'), 0, 1)
     const plain = metadata(realHeader('/a b/c d'), 0, 1)
-    expect(byteLength(seekEnvelope(escaped))).toBeGreaterThanOrEqual(byteLength(seekEnvelope(plain)))
+    expect(width(escaped)).toBeGreaterThanOrEqual(width(plain))
+  })
+
+  it('flips the verdict when a real cursor crosses a digit width', () => {
+    // The same window and the same body, differing only in the cut the private Host reports.
+    // A single-digit cut fits; a nine-digit one does not. Any pricing that ignored the real
+    // cursor, or that substituted the requested range, would return one verdict for both.
+    const narrow = metadata(realHeader('/w'), 0, 1)
+    const wide = { ...narrow, cursor: 999_999_999, liveCursor: 999_999_999 }
+    // Choose the largest body the narrow envelope still pays for; the wide one must then fail.
+    const envelope = Math.max(hostReplyEnvelopeBytes(narrow), desktopSeekEnvelopeBytes(narrow))
+    const body = DESKTOP_HISTORY_SEEK_BYTES - envelope - framing()
+    expect(fitsHistoryReply(narrow, [record(body)])).toBe(true)
+    expect(fitsHistoryReply(wide, [record(body)])).toBe(false)
+    // The narrower envelope is what makes the first case fit, so the two really do differ.
+    expect(Math.max(hostReplyEnvelopeBytes(wide), desktopSeekEnvelopeBytes(wide)))
+      .toBeGreaterThan(Math.max(hostReplyEnvelopeBytes(narrow), desktopSeekEnvelopeBytes(narrow)))
   })
 
   it('accepts a large array payload that a heap estimate would refuse', () => {
@@ -117,7 +137,7 @@ describe('seek reply budget boundaries', () => {
 
   it('decides both outcomes next to the ceiling under real metadata', () => {
     const meta = metadata(realHeader('/w'), 0, 1)
-    const envelope = byteLength(seekEnvelope(meta))
+    const envelope = Math.max(hostReplyEnvelopeBytes(meta), desktopSeekEnvelopeBytes(meta))
     const at = DESKTOP_HISTORY_SEEK_BYTES - envelope - framing()
     expect(fitsHistoryReply(meta, [record(at)])).toBe(true)
     expect(fitsHistoryReply(meta, [record(at + 1)])).toBe(false)
@@ -130,6 +150,33 @@ describe('seek reply budget boundaries', () => {
     const records = [record(500), record(700, 1), record(900, 2)]
     const measured = records.map(value => byteLength(value))
     expect(fitsMeasuredHistoryReply(meta, measured)).toBe(fitsHistoryReply(meta, records))
+  })
+
+  it('refuses a header so large that no record could fit beside it', () => {
+    // A header is caller-supplied and has no length bound of its own, so the envelope it
+    // produces can consume the whole budget. It must be refused before any record is priced.
+    const huge = metadata(realHeader('/' + 'x'.repeat(DESKTOP_HISTORY_SEEK_BYTES)), 0, 1)
+    const envelope = Math.max(hostReplyEnvelopeBytes(huge), desktopSeekEnvelopeBytes(huge))
+    expect(envelope).toBeGreaterThan(DESKTOP_HISTORY_SEEK_BYTES)
+    expect(fitsHistoryReply(huge, [])).toBe(false)
+    expect(fitsHistoryReply(huge, [record(1)])).toBe(false)
+    expect(fitsMeasuredHistoryReply(huge, [1])).toBe(false)
+  })
+
+  it('prices multi-byte content by UTF-8 bytes, not code units', () => {
+    // A CJK cwd costs three UTF-8 bytes per character but one UTF-16 unit, so a width taken
+    // from code units understates it by a factor of three. Choose a header whose UTF-16
+    // count fits the ceiling while its UTF-8 count does not: only real bytes may decide.
+    const cjk = '界'.repeat(100_000)
+    const meta = metadata(realHeader('/' + cjk), 0, 1)
+    const utf16 = Math.max(
+      JSON.stringify(hostReplyEnvelope(meta)).length,
+      JSON.stringify(desktopSeekEnvelope(meta)).length,
+    )
+    const utf8 = Math.max(hostReplyEnvelopeBytes(meta), desktopSeekEnvelopeBytes(meta))
+    expect(utf16).toBeLessThan(DESKTOP_HISTORY_SEEK_BYTES)
+    expect(utf8).toBeGreaterThan(DESKTOP_HISTORY_SEEK_BYTES)
+    expect(fitsHistoryReply(meta, [record(1)])).toBe(false)
   })
 
   it('keeps the record ceiling at one logical page', () => {
