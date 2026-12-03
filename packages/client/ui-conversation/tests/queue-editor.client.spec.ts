@@ -2,7 +2,7 @@
 /** A queued message reaches the ordinary composer only through an explicit gesture and keeps the queue protocol. */
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { InboxState } from '@deepseek-ai/dsh-agent/types'
-import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
+import { AttachmentId, type ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type { SessionFace, SessionSnapshot } from '@deepseek-ai/dsh-api-session-controller/client'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { RemoteError } from '@deepseek-ai/dsh-client-test-runtime'
@@ -115,7 +115,7 @@ describe('queued message editor', () => {
     expect(canEditQueueRow({ ...original, content: [{ type: 'image', attachment, offloaded: true }] })).toBe(false)
     // A stored generic file has no client read path and no surviving receipt.
     expect(canEditQueueRow({ ...original, content: [{ type: 'file', attachment: {
-      attachmentId: 'stored', name: 'report.pdf', bytes: 9, mediaType: 'application/pdf',
+      attachmentId: AttachmentId('stored'), name: 'report.pdf', bytes: 9, mediaType: 'application/pdf',
     } }] })).toBe(false)
     expect(canEditQueueRow({ ...original, content: [{ type: 'text', text: '  ' }] })).toBe(false)
   })
@@ -457,7 +457,7 @@ describe('queued message editor', () => {
     const f = fixture()
     f.composer.text = 'Ordinary draft to keep'
     f.updateQueue.mockResolvedValueOnce({
-      ok: false, error: new RemoteError('session/queue-unsupported', 'Unsupported', { itemId }),
+      ok: false, error: new RemoteError('session/queue-unsupported', 'Unsupported', {}),
     })
     const editor = f.open()
     expect(await editor.begin(itemId, 1)).toBe(false)
