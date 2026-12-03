@@ -291,6 +291,13 @@ export function apply(ctx: Context): void {
           loadOlder: () => { void session.loadOlder({ deferConsumption: true }) },
           consumeOlder: () => session.consumeOlder(),
           loadThrough: seq => session.loadThrough(seq),
+          // The exact reader is offered only beside the binding it was opened on, so a jump
+          // that sees a replaced Session falls back to ordinary paging.
+          readWindow: seq => ctx.sessions.binding(sessionId) === binding
+            ? session.seekHistory(seq, seq + 1).then(window => window === undefined
+              ? undefined
+              : { entries: window.entries, startSeq: window.startSeq, endSeq: window.endSeq })
+            : Promise.resolve(undefined),
           loadImage: Object.assign(
             (attachment: ImageAttachmentRef) => ctx.uiConversation.imageUrl(sessionId, attachment),
             { peek: (attachment: ImageAttachmentRef) => ctx.uiConversation.peekImageUrl(sessionId, attachment) },

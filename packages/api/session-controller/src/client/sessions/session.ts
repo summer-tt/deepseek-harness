@@ -35,9 +35,12 @@ import type {
 import { Notifier } from './notifier.ts'
 import { isRemoteFailure } from '@deepseek-ai/dsh-api-gateway/client'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
-import { sameHistoryValue } from './history-records.ts'
+import { historyEntries, sameHistoryValue } from './history-records.ts'
 import type { DesktopHistoryOpening, DesktopHistoryStagedOpening } from '../../desktop-history-cache.ts'
-import { desktopHistoryScope, desktopHistorySeed, type DesktopHistoryBinding, type DesktopHistoryClient } from './desktop-history.ts'
+import {
+  desktopHistoryScope, desktopHistorySeed,
+  type DesktopHistoryBinding, type DesktopHistoryClient, type SeekHistoryWindow,
+} from './desktop-history.ts'
 import { historyServer, MAX_HISTORY_CACHE_RECORDS, type DurableHistoryWindow, type HistoryAuthorization } from './history-cache.ts'
 import type { RemoteFailure, RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
 import type { SessionRemotes } from './remotes.ts'
@@ -935,6 +938,40 @@ export class Session implements SessionFace {
     this.options.history?.resetProjections()
     this.discardHistory()
     void this.resync().catch((error: unknown) => { console.error('[session-controller] history version resync failed:', error) })
+  }
+
+  /**
+   * Read one exact target window by its own offsets, beside the committed window.
+   *
+   * This never extends the committed window: the answer is a separate bounded read that a
+   * caller renders in its own region, so live follow, projections, assistant frames and the
+   * composer keep flowing without waiting for it. A journal that cannot answer exactly - a
+   * cold read, a remote Host, a missing generation or a window past the attested cut - is a
+   * miss, and the caller resolves it through its ordinary paging path.
+   * @param startSeq - Inclusive first wanted offset.
+   * @param endSeq - Exclusive last wanted offset, at most one logical page wide.
+   * @returns The exact requested entries and the generation that authorized them.
+   */
+  async seekHistory(startSeq: number, endSeq: number): Promise<SeekHistoryWindow | undefined> {
+    if (this.openState !== 'open' || this.historyAvailability !== 'confirmed') return undefined
+    const binding = this.desktopHistoryBinding
+    const desktop = this.options.history?.desktop
+    const version = this.desktopHistoryVersion
+    if (binding?.paged !== true || desktop === undefined || version === undefined) return undefined
+    if (this.desktopHistoryCompatibility) return undefined
+    const generation = this.openGeneration
+    const window = await desktop.seek(binding, { historyVersion: version, startSeq, endSeq })
+    // Everything the asynchronous read depended on is re-read here: a rewind, a replaced
+    // generation or a lost binding between dispatch and arrival makes this a miss, so a
+    // stale body can never reach a view.
+    if (window === undefined || this.desktopHistoryBinding !== binding || this.openGeneration !== generation
+      || this.desktopHistoryVersion !== version || !desktop.available(binding)) return undefined
+    return {
+      entries: historyEntries(window.entries),
+      startSeq: window.startSeq,
+      endSeq: window.endSeq,
+      historyVersion: window.historyVersion,
+    }
   }
 
   /**

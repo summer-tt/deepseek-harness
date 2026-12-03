@@ -63,7 +63,7 @@ const MOTION_TAIL_MS = 800
 export function ChatView({
   useSession, useChat, useConversation, useSessions, renderSlot,
   sessionId, openFile, openExternalLink, resolveFilePath, useContextMenu,
-  loadOlder, consumeOlder, loadThrough, loadImage, inspectCall, chatScroll, chatReadingPosition, occurrence = 'main', forkAt,
+  loadOlder, consumeOlder, loadThrough, readWindow, loadImage, inspectCall, chatScroll, chatReadingPosition, occurrence = 'main', forkAt,
   usePresentation, useProjection, useInteractionIds, dispatchInteraction, t, fileDrag,
 }: ChatViewSlotProps) {
   const { getTriggerProps } = useContextMenu()
@@ -224,6 +224,7 @@ export function ChatView({
     historyVisible: availability !== 'unavailable', historyWindow, historyEpoch,
     order, firstSeq, lastKey, running, loadingOlder, historyLoadStatus, hasMore, chatScroll: position,
     loadOlder, consumeOlder, loadThrough, deferCompletedTurns,
+    ...(readWindow === undefined ? {} : { readWindow }),
     lastIsUser: lastKey !== null && nodeStore.get(lastKey)?.kind === 'user',
     steeringId,
     submissionId: visibleSubmissions.at(-1)?.requestId ?? null,

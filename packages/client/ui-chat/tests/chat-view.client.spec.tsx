@@ -142,7 +142,11 @@ function makeSessionSource(init: Partial<TestSessionSnapshot> = {}) {
 type ChatSlice = Partial<LegacyConversationSlice> & {
   readonly turnUsages?: NonNullable<Parameters<typeof chatSnapshotFixture>[0]>['turnUsages']
 }
-type HarnessUpdate = ChatSlice & Partial<TestSessionSnapshot> & { readonly chat?: ChatSnapshot }
+type HarnessUpdate = ChatSlice & Partial<TestSessionSnapshot> & {
+  readonly chat?: ChatSnapshot
+  /** Present only in cases that exercise the exact window reader. */
+  readonly readWindow?: (seq: number) => Promise<import('../src/client/chat/use-chat-navigation.ts').ChatReadingWindow | undefined>
+}
 
 /** Scripted Chat target source, independent from Session lifecycle state. */
 function makeChatSource(init: ChatSlice = {}, snapshot?: ChatSnapshot) {
@@ -391,6 +395,7 @@ function makeHarness(
 ) {
   const {
     chat: initialChat, nodes, partial, runningCalls, turnTimings, turnEnds, turnUsages,
+    readWindow: readWindowInit,
     ...sessionInit
   } = init
   const chatSlice: ChatSlice = {
@@ -442,6 +447,9 @@ function makeHarness(
     session.set({ loadingOlder: false, historyLoadStatus: 'pendingConsumption' })
   }
   const loadThrough = vi.fn<(seq: number) => Promise<void>>().mockResolvedValue(undefined)
+  // The exact reader is offered only by cases that exercise it, so every other case keeps
+  // the ordinary paging path it was written against.
+
   // Mutable outline holder: tests swap the value and drive a re-render via set().
   let outlineValue: unknown
   const openView = vi.fn<(view: string, focus: string) => void>()
@@ -576,6 +584,7 @@ function makeHarness(
     loadOlder,
     consumeOlder,
     loadThrough,
+    ...(readWindowInit === undefined ? {} : { readWindow: readWindowInit }),
     loadImage: vi.fn(() => Promise.reject(new Error('not used'))),
     chatScroll,
     forkAt,
@@ -1501,6 +1510,38 @@ describe('ChatView', () => {
     await waitFor(() => { expect(first.getAttribute('aria-busy')).toBeNull() })
     expect(h.loadThrough.mock.calls).toEqual([[0], [0]])
     expect(view.getByRole('button', { name: '跳转到第 3 轮' }).getAttribute('aria-current')).toBe('true')
+  })
+
+
+  it('reaches an unloaded Turn through the exact window reader without paging', async () => {
+    const later = [userInTurn(8, 'third prompt', 3), assistant(9, 'third response', 3)]
+    const readWindow = vi.fn(async (seq: number) => ({ entries: [{ event: { seq } }], startSeq: seq, endSeq: seq + 1 }))
+    const h = makeHarness({ nodes: later, readWindow }, { hasMore: true })
+    h.setOutline([
+      { turn: 1, seq: 0, prompt: 'first prompt', response: 'first answer' },
+      { turn: 3, seq: 8, prompt: 'third prompt', response: 'third response' },
+    ])
+    const view = render(<h.ChatView {...h.props} />)
+    const first = await view.findByRole('button', { name: '加载并跳转到第 1 轮' })
+    fireEvent.click(first)
+    // The exact reader is asked for the Turn's own anchor, and history is never paged.
+    expect(readWindow).toHaveBeenCalledWith(0)
+    expect(h.loadThrough).not.toHaveBeenCalled()
+  })
+
+  it('falls back to paging when the exact reader misses', async () => {
+    const later = [userInTurn(8, 'third prompt', 3), assistant(9, 'third response', 3)]
+    const readWindow = vi.fn(async () => undefined)
+    const h = makeHarness({ nodes: later, readWindow }, { hasMore: true })
+    h.setOutline([
+      { turn: 1, seq: 0, prompt: 'first prompt', response: 'first answer' },
+      { turn: 3, seq: 8, prompt: 'third prompt', response: 'third response' },
+    ])
+    const view = render(<h.ChatView {...h.props} />)
+    const first = await view.findByRole('button', { name: '加载并跳转到第 1 轮' })
+    fireEvent.click(first)
+    expect(readWindow).toHaveBeenCalledWith(0)
+    await vi.waitFor(() => { expect(h.loadThrough).toHaveBeenCalledWith(0) })
   })
 
   it('uses a known turn landing without hit testing or consuming rail scroll as transcript input', async () => {

@@ -12,6 +12,7 @@ import type { MessageId } from '@deepseek-ai/dsh-llm/brand'
 import type { SessionId, SessionSeq } from '@deepseek-ai/dsh-session/types'
 import type { RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
 import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
+import type { SeekHistoryWindow } from '../sessions/desktop-history.ts'
 import type { PromptContentPart, QueueAction, SessionPromptRequest, SessionRequestId, SessionUpdateQueueValue } from '../../types.ts'
 import type { PendingSubmissionAttachment, SessionSnapshot } from './snapshot.ts'
 
@@ -190,6 +191,18 @@ export interface ISession {
    * @returns completion once covered, exhausted, superseded, or failed soft.
    */
   loadThrough(seq: SessionSeq): Promise<void>
+  /**
+   * Read one exact bounded window by its own offsets, beside the committed window.
+   *
+   * The answer is never prepended: it covers only the offsets it names, so a caller renders
+   * it in its own region and the rows around it stay absent rather than implied. The
+   * committed window, live follow, projections and assistant frames do not wait for it.
+   * @param startSeq - Inclusive first wanted offset.
+   * @param endSeq - Exclusive last wanted offset, at most one logical page wide.
+   * @returns the requested entries with the generation that authorized them, or a miss the
+   *   caller resolves through its ordinary paging path.
+   */
+  seekHistory(startSeq: number, endSeq: number): Promise<SeekHistoryWindow | undefined>
   /**
    * Execute one slash-command line against this session's agent — pure
    * admission semantics (the host executor durably logs the lifecycle).

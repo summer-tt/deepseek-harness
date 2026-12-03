@@ -11,6 +11,7 @@ import {
 } from '../../desktop-history-cache.ts'
 import type { SessionHistoryCacheBudget } from '../../history-cache-budget.ts'
 import type { SessionAddress, SessionHistoryRoute } from '../../types.ts'
+import type { SessionLiveEventEntry } from '../contract/events.ts'
 import type { ClientSessionPageRequest } from '../transport.ts'
 import type { DurableHistoryWindow, HistoryAuthorization } from './history-cache.ts'
 import { historyDependsOn, historyServer } from './history-cache.ts'
@@ -52,6 +53,20 @@ export interface DesktopHistoryBinding {
  */
 export function desktopHistorySeed(result: DesktopHistoryCheckout): DurableHistoryWindow | undefined {
   return result.window === undefined ? undefined : { ...result.window, entries: historyEntries(result.window.entries) }
+}
+
+/**
+ * One exact target window read beside the committed history window.
+ *
+ * It is deliberately not a page: callers render it in its own region and never prepend
+ * it, so the offsets before and after it are not implied.
+ */
+export interface SeekHistoryWindow {
+  readonly entries: readonly SessionLiveEventEntry[]
+  readonly startSeq: number
+  readonly endSeq: number
+  /** Generation that authorized these entries. */
+  readonly historyVersion: string
 }
 
 /** Pool metadata and authorization notifications for one product document. */

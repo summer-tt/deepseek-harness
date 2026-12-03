@@ -10,12 +10,30 @@ import type { ChatViewport } from './use-chat-viewport.ts'
 
 /** History availability and loading operations for the committed Chat window. */
 export interface ChatNavigationInput extends Pick<ChatViewSlotProps, 'loadOlder' | 'loadThrough' | 'consumeOlder'> {
+  /**
+   * Read one exact bounded window around an unloaded Turn, beside the committed window.
+   * Omitted when the view has no local exact reader, in which case the jump pages history
+   * exactly as it always did.
+   */
+  readonly readWindow?: ((seq: number) => Promise<ChatReadingWindow | undefined>) | undefined
   readonly firstSeq: ChatNode['anchorSeq'] | null
   readonly hasMore: boolean
   readonly loadingOlder: boolean
   readonly historyLoadStatus: SessionSnapshot['historyLoadStatus']
   readonly isOpen: boolean
   readonly durableFirstSeq?: number | null | undefined
+}
+
+/**
+ * One exact window read beside the committed history window.
+ *
+ * It is never concatenated into the committed window: it covers only the offsets it names,
+ * so the rows between it and the tail stay absent rather than implied.
+ */
+export interface ChatReadingWindow {
+  readonly entries: readonly { readonly event: { readonly seq: number } }[]
+  readonly startSeq: number
+  readonly endSeq: number
 }
 
 interface TurnJump {
@@ -118,7 +136,24 @@ export class ChatNavigation {
     }
     this.jump = jump
     this.onBusyTurn(jump.turn)
-    this.request(jump)
+    // An exact local window is tried first: it reaches the target without pulling every
+    // offset between the tail and it. Every other outcome pages as before, so a remote Host,
+    // a cold journal, a missing Turn or a failed read still lands the ordinary way.
+    const readWindow = this.input.readWindow
+    const target = item.anchor.seq
+    if (readWindow === undefined) { this.request(jump); return }
+    void readWindow(target).then((window) => {
+      if (this.jump !== jump) return
+      // A window that does not contain the requested Turn cannot serve this jump.
+      if (window === undefined || !window.entries.some(entry => entry.event.seq === target)) {
+        this.request(jump)
+        return
+      }
+      jump.phase = 'settled'
+      this.reconcile()
+    }, () => {
+      if (this.jump === jump) this.request(jump)
+    })
   }
 
   /** Request and consume one page, retaining the click until success, exhaustion, or failure. */
