@@ -115,7 +115,7 @@ describe('queued message editor', () => {
     expect(canEditQueueRow({ ...original, content: [{ type: 'image', attachment, offloaded: true }] })).toBe(false)
     // A stored generic file has no client read path and no surviving receipt.
     expect(canEditQueueRow({ ...original, content: [{ type: 'file', attachment: {
-      attachmentId: AttachmentId('stored'), name: 'report.pdf', bytes: 9, mediaType: 'application/pdf',
+      attachmentId: AttachmentId('stored'), name: 'report.pdf', bytes: 9,
     } }] })).toBe(false)
     expect(canEditQueueRow({ ...original, content: [{ type: 'text', text: '  ' }] })).toBe(false)
   })
