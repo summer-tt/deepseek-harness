@@ -16,8 +16,12 @@ export interface ChatNavigationInput extends Pick<ChatViewSlotProps, 'loadOlder'
    * exactly as it always did.
    */
   readonly readWindow?: ((seq: number) => Promise<ChatReadingWindow | undefined>) | undefined
-  /** Receives one exact window when a jump reaches a Turn beyond the committed rows. */
-  readonly onExactWindow?: ((window: ChatReadingWindow) => void) | undefined
+  /**
+   * Receives one exact window when a jump reaches a Turn beyond the committed rows.
+   * @param window - the assembled window to publish.
+   * @returns whether the window was actually published; false falls back to paging.
+   */
+  readonly onExactWindow?: ((window: ChatReadingWindow) => boolean) | undefined
   readonly firstSeq: ChatNode['anchorSeq'] | null
   readonly hasMore: boolean
   readonly loadingOlder: boolean
@@ -36,6 +40,8 @@ export interface ChatReadingWindow {
   readonly entries: readonly { readonly event: { readonly seq: number } }[]
   readonly startSeq: number
   readonly endSeq: number
+  /** Generation that authorized these entries, carried so a stale window can be refused. */
+  readonly historyVersion?: string
 }
 
 interface TurnJump {
@@ -151,11 +157,12 @@ export class ChatNavigation {
         this.request(jump)
         return
       }
-      // The window is handed to the view, which renders it in its own region; the committed
-      // window is never extended by it.
-      this.input.onExactWindow?.(window)
-      jump.phase = 'settled'
-      this.reconcile()
+      // A published region answers the jump. Reconciling would compare the anchor against the
+      // live window and page history for a Turn that is already on screen, so the jump ends
+      // here and the view owns the landing from its own region.
+      const published = this.input.onExactWindow?.(window) === true
+      if (!published) { this.request(jump); return }
+      this.cancel()
     }, () => {
       if (this.jump === jump) this.request(jump)
     })

@@ -24,6 +24,18 @@ import type { ChatReadingWindow } from './use-chat-navigation.ts'
 import { createHistoryRegion, type HistoryRegion } from './history-region.ts'
 import { HistoryRows } from './history-rows.tsx'
 
+/**
+ * Whether two journal generations are the same one.
+ * A Session that has not published an epoch yet reports none, and `undefined` must compare
+ * equal to `undefined` so a region opened in that state is not dropped immediately.
+ * @param left - generation recorded when the region opened.
+ * @param right - current generation.
+ * @returns whether the region still belongs to the current generation.
+ */
+function sameGeneration(left: number | undefined, right: number | undefined): boolean {
+  return left === right
+}
+
 /** One region mounted over the window the reader asked for. */
 interface HistoryMount {
   readonly window: ChatReadingWindow
@@ -237,19 +249,38 @@ export function ChatView({
   // A rewind replaces the journal authority; a region opened under the previous generation
   // can no longer describe what the reader is looking at, so it drops instead of lingering.
   useEffect(() => {
-    if (region === undefined) { regionEpoch.current = undefined; return }
-    if (regionEpoch.current === undefined) { regionEpoch.current = historyEpoch; return }
-    if (regionEpoch.current !== historyEpoch) setRegion(undefined)
+    if (region !== undefined && !sameGeneration(regionEpoch.current, historyEpoch)) setRegion(undefined)
   }, [region, historyEpoch])
-  const openRegion = useCallback((window: ChatReadingWindow) => {
-    if (createHistoryAssembler === undefined) return
-    setRegion({ window, region: createHistoryRegion(createHistoryAssembler()) })
-  }, [createHistoryAssembler])
-  // The window publishes through an effect so assembling never runs during render.
+  // The region publishes synchronously with the launch it belongs to, so a window assembled
+  // for a generation that has already been replaced is never installed and never rendered.
+  const openRegion = useCallback((window: ChatReadingWindow): boolean => {
+    if (createHistoryAssembler === undefined) return false
+    const region = createHistoryRegion(createHistoryAssembler())
+    region.replace(window.entries as never, window.startSeq)
+    if (region.getSnapshot() === undefined) return false
+    // The window's own generation and the epoch it was produced under are recorded with the
+    // region, so the render-time guard can refuse a stale mount without waiting for an effect.
+    regionEpoch.current = historyEpoch
+    setRegion({ window, region })
+    return true
+  }, [createHistoryAssembler, historyEpoch])
+  // A rewind replaces the journal authority, so a region opened under the previous generation
+  // can no longer describe what the reader is looking at. The comparison runs during render,
+  // which means a stale region is never painted even once; the effect only clears its state.
+  const liveRegion = region !== undefined && sameGeneration(regionEpoch.current, historyEpoch)
+    ? region
+    : undefined
+  // The region owns its own scroll container, so its first row is aligned after the rows are
+  // actually in the DOM rather than by paging the live window.
+  const regionListRef = useRef<HTMLDivElement>(null)
   useEffect(() => {
-    if (region === undefined) return
-    region.region.replace(region.window.entries as never, region.window.startSeq)
-  }, [region])
+    const list = regionListRef.current
+    if (list === null || liveRegion === undefined) return
+    const first = list.querySelector<HTMLElement>('[data-chat-turn]')
+    // The region aligns itself once its rows exist. Environments without layout (tests, or a
+    // non-browser renderer) simply keep the region's own top position.
+    if (typeof first?.scrollIntoView === 'function') first.scrollIntoView({ block: 'start' })
+  }, [liveRegion])
   const scroll = useChatScroll({
     isOpen: canPage,
     historyVisible: availability !== 'unavailable', historyWindow, historyEpoch,
@@ -264,11 +295,13 @@ export function ChatView({
     loadedTurns: turnNavigationItems,
     transcriptView,
   })
+  // One exit for every way back: the in-region control, a rail click, and the floating
+  // return. The swap happens first so the live list is mounted again, then the ordinary
+  // follow runs against it; scrolling a hidden list would compute against a zero box.
   const closeRegion = useCallback(() => {
-    setRegion(undefined)
-    // Returning to the newest rows is the ordinary path: cancel paging and follow the tail.
+    if (region !== undefined) setRegion(undefined)
     scroll.returnToBottom()
-  }, [scroll])
+  }, [region, scroll])
   const interactionSurfaceRef = useRef<HTMLDivElement>(null)
   const interactionIds = useInteractionIds(ids => ids)
   const textInteraction = useTextInteraction(scroll.columnRef, interactionSurfaceRef, dispatchInteraction, interactionIds)
@@ -281,31 +314,44 @@ export function ChatView({
           items={railItems}
           activeTurn={scroll.activeTurn}
           busyTurn={scroll.busyTurn}
-          onNavigate={scroll.navigateToTurn}
+          onNavigate={(item) => {
+            // A rail click leaves the region first: the live list owns the rows the
+            // navigation is about to select, and a hidden list would select invisibly.
+            if (region !== undefined) closeRegion()
+            scroll.navigateToTurn(item)
+          }}
           t={t}
         />
       )}
       <div className={css.root} data-chat-following-tail={scroll.followingTail ? '' : undefined}>
-        {region !== undefined && (
+        {liveRegion !== undefined && (
           // The historical region is the one visible, keyboard-scrollable conversation list
           // while the reader is in it. The live list stays mounted underneath and keeps
           // updating, so the composer and a running Turn stay usable.
-          <div className={css.scroll} data-chat-history-region="">
-            <div className={css.column}>
-              <button type="button" onClick={closeRegion}>
-                {t('chat.toBottom')}
-              </button>
-              <ChatFlowScopeProvider scope={region.region.scope}>
-                <HistoryRows region={region.region} deferCollapse={deferCollapse} cwd={cwd}
-                  openFile={requestOpenFile} inspectCall={inspectCall} forkAt={forkAt} loadImage={loadImage}>
-                  {owner => renderSlot('conversation.chat.flow', owner, { hookContext: flowContext })}
-                </HistoryRows>
-              </ChatFlowScopeProvider>
+          <MarkdownDelegateProvider
+            getTriggerProps={getMarkdownTriggerProps}
+            openFile={requestOpenFile}
+            openExternalLink={openExternalLink}
+            fileImages={fileImages}
+            renderCode={renderCode}
+          >
+            <div ref={regionListRef} className={css.scroll} data-chat-history-region="">
+              <div className={css.column}>
+                <button type="button" onClick={closeRegion}>
+                  {t('chat.toBottom')}
+                </button>
+                <ChatFlowScopeProvider scope={liveRegion.region.scope}>
+                  <HistoryRows region={liveRegion.region} deferCollapse={deferCollapse} cwd={cwd}
+                    openFile={requestOpenFile} inspectCall={inspectCall} forkAt={forkAt} loadImage={loadImage}>
+                    {owner => renderSlot('conversation.chat.flow', owner, { hookContext: flowContext })}
+                  </HistoryRows>
+                </ChatFlowScopeProvider>
+              </div>
             </div>
-          </div>
+          </MarkdownDelegateProvider>
         )}
         <div ref={scroll.listRef} className={css.scroll}
-          {...(region === undefined ? {} : { hidden: true, 'aria-hidden': true })}>
+          {...(liveRegion === undefined ? {} : { hidden: true, 'aria-hidden': true })}>
           <div ref={scroll.columnRef} className={css.column} data-chat-flow=""
             data-chat-motion={deferCompletedTurns && scroll.initialized
               && (running || motionTail || pendingInputs.length > 0) ? '' : undefined}>
@@ -369,7 +415,7 @@ export function ChatView({
             type="button"
             className={css.toBottom}
             aria-label={t('chat.toBottom')}
-            onClick={scroll.returnToBottom}
+            onClick={closeRegion}
           >
             <IconChevronDownOutlineRegular />
           </button>

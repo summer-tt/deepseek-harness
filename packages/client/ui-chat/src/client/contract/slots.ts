@@ -244,7 +244,11 @@ export interface ChatNodeOwnerProps {
   openFile: (path: string, options?: OpenFileOptions) => void
   inspectCall: ((callId: ToolCallId) => void) | undefined
   /** Fork at a Turn end. The built-in provider checks the rendered boundary against current history. */
-  forkAt: (seq: number, turn?: TurnLocation) => void
+  /**
+   * Fork at a Turn end. Omitted where forking cannot be validated against a live Session,
+   * which is how a historical region hides the action instead of failing a visible click.
+   */
+  forkAt?: ((seq: number, turn?: TurnLocation) => void) | undefined
   /** Session-authorized image loader supplied by the Chat view. */
   loadImage: MessageImageLoader
   /** Turn-process state when this Node belongs to a projected Turn. */
@@ -384,7 +388,11 @@ export interface ChatViewInjected {
   /** Position access used when no generation resolver is supplied. */
   chatScroll: ChatScrollMemory
   /** Fork at a Turn end. The built-in provider checks the rendered boundary against current history. */
-  forkAt: (seq: number, turn?: TurnLocation) => void
+  /**
+   * Fork at a Turn end. Omitted where forking cannot be validated against a live Session,
+   * which is how a historical region hides the action instead of failing a visible click.
+   */
+  forkAt?: ((seq: number, turn?: TurnLocation) => void) | undefined
 }
 
 /** Session-owned node sources shared with the view, plus the flow's connection state. */

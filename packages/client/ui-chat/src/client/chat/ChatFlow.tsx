@@ -63,16 +63,13 @@ export const ChatFlow = memo(function ChatFlow(props: ChatFlowSlotProps) {
   })
   const holding = live && !running && latestTurnOpen
   // A historical region must not offer live-only verbs: `forkAt` is validated against the
-  // live Session, so a fork started from an old row could name a Turn the live window no
-  // longer shows. It stays typed but refuses, keeping row props identical in both modes.
-  const historicalFork = (): void => {
-    throw new Error('chat: forking is unavailable while reading older history')
-  }
+  // live Session, so a fork from an old row could name a Turn the live window no longer
+  // shows. Omitting it removes the action from the row rather than failing a visible click.
   const seatProps = {
     nodeStore, useChatNode, useChatNodeBottom, useChatNodeProcess, usePresentation,
     useStore, actions, renderSlot, t, useGroupAction, deferCollapse,
     cwd, openFile, inspectCall, loadImage,
-    forkAt: live ? forkAt : historicalFork,
+    ...(live && forkAt !== undefined ? { forkAt } : {}),
   }
   const rows = entries.map((entry) => {
     switch (entry.kind) {

@@ -10,6 +10,7 @@ import type {
 } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { GroupKey } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import { createSnapshotStore, type ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
+import { createHistoryAssembler } from './chat/history-region.ts'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar-right/client'
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar-browser/client'
@@ -110,7 +111,12 @@ const TURN_WINDOW_RECORDS = 256
  */
 export async function readExactTurn(
   session: SessionFace, anchorSeq: number,
-): Promise<{ entries: readonly SessionLiveEventEntry[]; startSeq: number; endSeq: number } | undefined> {
+): Promise<{
+  entries: readonly SessionLiveEventEntry[]
+  startSeq: number
+  endSeq: number
+  historyVersion: string
+} | undefined> {
   const window = await session.seekHistory(anchorSeq, anchorSeq + TURN_WINDOW_RECORDS)
   if (window === undefined) return undefined
   const anchor = window.entries.find(({ event }) => event.seq === anchorSeq)
@@ -123,7 +129,10 @@ export async function readExactTurn(
   const renderable = rows.some(({ event }) =>
     (event.type === 'user/message' || event.type === 'assistant/message') && event.surfaceOp === 'append')
   if (!renderable) return undefined
-  return { entries: window.entries, startSeq: window.startSeq, endSeq: window.endSeq }
+  return {
+    entries: window.entries, startSeq: window.startSeq, endSeq: window.endSeq,
+    historyVersion: window.historyVersion,
+  }
 }
 
 export function apply(ctx: Context): void {
@@ -335,6 +344,9 @@ export function apply(ctx: Context): void {
           readWindow: seq => ctx.sessions.binding(sessionId) === binding
             ? readExactTurn(session, seq)
             : Promise.resolve(undefined),
+          // A historical region assembles through the registries this conversation already
+          // registered, so its rows use the same definitions as the live window.
+          createHistoryAssembler: () => createHistoryAssembler(ctx),
           loadImage: Object.assign(
             (attachment: ImageAttachmentRef) => ctx.uiConversation.imageUrl(sessionId, attachment),
             { peek: (attachment: ImageAttachmentRef) => ctx.uiConversation.peekImageUrl(sessionId, attachment) },

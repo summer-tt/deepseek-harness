@@ -5226,7 +5226,9 @@ describe('historical region mount', () => {
       { type: 'event', event: { type: 'user/message', seq: 1, time: 2, surfaceOp: 'append',
         data: { id: 'old', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'deep prompt' }] } } },
     ]
-    const readWindow = vi.fn(async (seq: number) => ({ entries, startSeq: seq, endSeq: seq + entries.length }))
+    const readWindow = vi.fn(async (seq: number) => ({
+      entries, startSeq: seq, endSeq: seq + entries.length, historyVersion: 'v1',
+    }))
     const { ConversationNodeAssembler } = await import('@deepseek-ai/dsh-client-ui-conversation/client')
     const { messageDefinition } = await import('../src/client/conversation-nodes/message.ts')
     const { chatViewDefinition } = await import('../src/client/conversation-nodes/chat-snapshot-builder.ts')
@@ -5243,9 +5245,12 @@ describe('historical region mount', () => {
     const first = await view.findByRole('button', { name: '加载并跳转到第 1 轮' })
     fireEvent.click(first)
     // The region becomes the visible conversation list and carries assembled rows.
-    await vi.waitFor(() => { expect(document.querySelector('[data-chat-history-region]')).not.toBeNull() })
+    await vi.waitFor(() => { expect(view.container.querySelector('[data-chat-history-region]')).not.toBeNull() })
+    // A published region answers the jump: history is never paged for a Turn already on screen.
+    expect(h.loadThrough).not.toHaveBeenCalled()
     // Returning to the newest rows drops the region.
-    fireEvent.click(within(document.querySelector('[data-chat-history-region]') as HTMLElement).getAllByRole('button')[0]!)
-    await vi.waitFor(() => { expect(document.querySelector('[data-chat-history-region]')).toBeNull() })
+    const regionEl = view.container.querySelector('[data-chat-history-region]') as HTMLElement
+    fireEvent.click(within(regionEl).getAllByRole('button')[0]!)
+    await vi.waitFor(() => { expect(view.container.querySelector('[data-chat-history-region]')).toBeNull() })
   })
 })

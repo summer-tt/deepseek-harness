@@ -29,7 +29,7 @@ export interface ChatScrollInput extends ChatNavigationInput {
   readonly transcriptView: TranscriptViewMode
   readonly loadedTurns: ReturnType<ChatSnapshot['navigation']['items']>
   /** Receives one exact window when the reader reaches a Turn beyond the committed rows. */
-  readonly onExactWindow?: ((window: ChatReadingWindow) => void) | undefined
+  readonly onExactWindow?: ((window: ChatReadingWindow) => boolean) | undefined
 }
 
 interface ChatScrollState extends ChatReadingState {

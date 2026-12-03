@@ -53,8 +53,9 @@ export const ChatNodeSeat = memo(function ChatNodeSeat({
   const location = node?.location
   const renderedTurn = location?.kind === 'turn' || location?.kind === 'step' ? location.turn : undefined
   const turn = renderedTurn?.turn
-  const forkFromNode = useCallback<ChatNodeOwnerProps['forkAt']>((seq, boundary = renderedTurn) => {
-    if (boundary?.end?.seq === seq) forkAt(seq, boundary)
+  // A region that hides forking supplies no handler, so this seat offers no branch action.
+  const forkFromNode = useCallback<NonNullable<ChatNodeOwnerProps['forkAt']>>((seq, boundary = renderedTurn) => {
+    if (forkAt !== undefined && boundary?.end?.seq === seq) forkAt(seq, boundary)
   }, [forkAt, renderedTurn])
   const processPresentation = useChatNodeProcess(nodeKey)
   const processSpec = processPresentation?.spec

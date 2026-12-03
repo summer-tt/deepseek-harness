@@ -69,7 +69,7 @@ export const TurnTailNodeView = memo(function TurnTailNodeView({
         clock="end"
         // The branch action owns boundary resolution: it sends the real
         // turn/end seq it already has, and the Host cuts exactly there.
-        onBranch={forkAllowed && confirmed ? () => { forkAt(data.seq, turn) } : undefined}
+        onBranch={forkAllowed && confirmed && forkAt !== undefined ? () => { forkAt(data.seq, turn) } : undefined}
         branchUnavailable={data.branchUnavailable || hasLaterChatNode}
         className={css.actions}
         extraActions={assistantActions}
