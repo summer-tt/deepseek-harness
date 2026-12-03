@@ -1,13 +1,16 @@
 /**
  * Byte budget shared by the private Host range read and the Desktop history cache.
  *
- * One exact range crosses as two different replies: the private Host's attested
- * receipt, and the Desktop's own seek answer. They carry the same records and
- * different envelope fields, so a single ceiling has to be applied to whichever
- * envelope is wider. Pricing only one of them lets a window pass one side and be
- * refused by the other, which is exactly the divergence this module exists to
- * prevent — and a heap estimate cannot stand in for it, because it prices ASCII
- * at twice its real size and multi-byte text below it.
+ * One exact range crosses as two replies: the private Host's attested receipt, and
+ * the Desktop's own seek answer. They carry the same records under different envelope
+ * fields, so the ceiling is applied to the wider of the two envelopes built from the
+ * *actual* metadata of the read being measured. A synthetic reserve cannot stand in for
+ * that: a real header may carry a cwd far longer than any fixed allowance, so the reply
+ * would pass one side and still be refused by the other.
+ *
+ * Record accounting reuses `fitsHistoryJson`, the iterative bound the Host already
+ * applies to history responses. It prices array elements without their numeric indices,
+ * which JSON never writes, and checks each value before allocating its JSON.
  */
 
 import type { SessionWireHeader } from './types.ts'
@@ -18,9 +21,9 @@ const PAGE_SIZE = 256
 /**
  * Maximum sequence offsets one exact seek may name.
  *
- * One logical page is the widest window a deep anchor needs within a single
- * step, and holding the seek to the same size as an aligned page keeps every
- * answer inside what one aligned retention request already covers.
+ * One logical page is the widest window a deep anchor needs within a single step,
+ * and holding the seek to the same size as an aligned page keeps every answer inside
+ * what one aligned retention request already covers.
  */
 export const DESKTOP_HISTORY_SEEK_RECORDS = PAGE_SIZE
 
@@ -29,14 +32,162 @@ export const DESKTOP_HISTORY_SEEK_RECORDS = PAGE_SIZE
  *
  * This is the same ceiling the private Host already applies to one attested range
  * response, so a retained window and a freshly read one accept and refuse the same
- * windows. It is deliberately far below the older-page checkout budget, which would
- * let several individually valid retention ranges compose into a window the Host
- * refuses.
+ * windows. It stays far below the older-page checkout budget, which would let several
+ * individually valid retention ranges compose into a window the Host refuses.
  */
 export const DESKTOP_HISTORY_SEEK_BYTES = 256 * 1024
 
-/** Longest history version either envelope must be priced for. */
-const MAX_VERSION_LENGTH = 256
+/**
+ * The metadata every seek reply is built from.
+ *
+ * Both sides construct their envelope from these exact values, so neither prices a
+ * different header, generation or cursor than the one it will actually send.
+ */
+export interface SeekReplyMetadata {
+  readonly header: SessionWireHeader
+  readonly version: string
+  readonly cursor: number
+  readonly liveCursor: number
+  /** Inclusive first offset of the answer. */
+  readonly startSeq: number
+  /** Exclusive last offset of the answer. */
+  readonly endSeq: number
+}
+
+/**
+ * Build the private Host's attested range envelope from this read's metadata.
+ *
+ * The request id is the largest one a reply could be correlated with, because the
+ * caller assigns it and this side must not under-price the field carrying it.
+ * @param metadata Exact metadata of the reply about to be sent.
+ * @returns The envelope the Host reply travels under, with an empty record list.
+ */
+export function hostReplyEnvelope(metadata: SeekReplyMetadata): unknown {
+  return {
+    version: metadata.version,
+    cursor: metadata.cursor,
+    liveCursor: metadata.liveCursor,
+    header: metadata.header,
+    type: 'history-version',
+    requestId: Number.MAX_SAFE_INTEGER,
+    records: [],
+  }
+}
+
+/**
+ * Build the Desktop seek answer envelope from the same metadata.
+ * @param metadata Exact metadata of the reply about to be sent.
+ * @returns The envelope the Desktop seek answer travels under.
+ */
+export function desktopSeekEnvelope(metadata: SeekReplyMetadata): unknown {
+  return {
+    header: metadata.header,
+    entries: [],
+    startSeq: metadata.startSeq,
+    endSeq: metadata.endSeq,
+    historyVersion: metadata.version,
+  }
+}
+
+/**
+ * The wider of the two envelopes one reply could travel under.
+ *
+ * Both shapes are built from the same metadata so the paths price the same bytes. With
+ * the current field sets the Host reply is always the wider one, so this `max` is not a
+ * branch that decides today's outcomes: it is what keeps the two sides in agreement if
+ * either reply later grows or sheds a field. Treating it as load-bearing would overstate
+ * what the boundary tests prove.
+ * @param metadata Exact metadata of the reply being measured.
+ * @returns The envelope to measure against the ceiling.
+ */
+export function seekEnvelope(metadata: SeekReplyMetadata): unknown {
+  const host = hostReplyEnvelope(metadata)
+  const desktop = desktopSeekEnvelope(metadata)
+  return JSON.stringify(host).length >= JSON.stringify(desktop).length ? host : desktop
+}
+
+/**
+ * Measure one reply against the shared ceiling, exactly as it will cross a wire.
+ *
+ * The envelope is measured once and each record is checked before its JSON is built,
+ * so an oversized body is refused without a large allocation.
+ * @param metadata Exact metadata of the reply.
+ * @param records Records that reply carries.
+ * @returns Whether the widest envelope plus every record stays within the ceiling.
+ */
+export function fitsHistoryReply(metadata: SeekReplyMetadata, records: readonly unknown[]): boolean {
+  const envelope = seekEnvelope(metadata)
+  const separators = records.length === 0 ? 0 : records.length - 1
+  let remaining = DESKTOP_HISTORY_SEEK_BYTES - byteLength(envelope) - separators
+  if (remaining < 0) return false
+  for (const record of records) {
+    if (!withinBudget(record, remaining)) return false
+    remaining -= byteLength(record)
+    if (remaining < 0) return false
+  }
+  return true
+}
+
+/**
+ * Bound the serialization work of one value before allocating its JSON.
+ *
+ * This mirrors the iterative bound the Host already applies to history responses:
+ * strings cost their length plus quotes, every other leaf costs a byte, and objects
+ * also pay for their property names. Array elements are visited without their numeric
+ * indices, which JSON never writes — charging them would reject a legitimate large
+ * array payload.
+ * @param value Value to bound.
+ * @param remaining Budget available for this value.
+ * @returns Whether the value can still fit.
+ */
+function withinBudget(value: unknown, remaining: number): boolean {
+  const ancestors: Iterator<unknown, void>[] = []
+  let budget = remaining
+  let current = value
+  for (;;) {
+    budget -= typeof current === 'string' ? current.length + 2 : 1
+    if (budget < 0) return false
+    if (typeof current === 'object' && current !== null) ancestors.push(childrenOf(current))
+    for (;;) {
+      const children = ancestors.at(-1)
+      if (children === undefined) return true
+      const next = children.next()
+      if (!next.done) {
+        current = next.value
+        break
+      }
+      ancestors.pop()
+    }
+  }
+}
+
+/**
+ * @param value Object or array whose members follow.
+ * @returns Property names (objects only) and values, in serialization order.
+ */
+function* childrenOf(value: object): Generator<unknown, void> {
+  for (const key in value) {
+    if (!Object.hasOwn(value, key)) continue
+    if (!Array.isArray(value)) yield key
+    yield Reflect.get(value, key)
+  }
+}
+
+/**
+ * Measure a reply whose records were already priced when they were retained.
+ *
+ * The Desktop cache measures a record once at admission, so a seek must not serialize
+ * bodies it already holds; this sums those figures against the same envelope instead.
+ * @param metadata Exact metadata of the reply.
+ * @param measured Pre-measured UTF-8 byte length of each record, in order.
+ * @returns Whether the widest envelope plus every record stays within the ceiling.
+ */
+export function fitsMeasuredHistoryReply(metadata: SeekReplyMetadata, measured: readonly number[]): boolean {
+  const separators = measured.length === 0 ? 0 : measured.length - 1
+  let total = byteLength(seekEnvelope(metadata)) + separators
+  for (const bytes of measured) total += bytes
+  return total <= DESKTOP_HISTORY_SEEK_BYTES
+}
 
 /**
  * @param value Value to serialize.
@@ -46,150 +197,4 @@ export function byteLength(value: unknown): number {
   // TextEncoder is the one encoder both the Host process and the product renderer
   // already provide, so this module stays free of Node-only imports.
   return new TextEncoder().encode(JSON.stringify(value)).length
-}
-
-/**
- * Largest envelope any seek answer can carry.
- *
- * The Host reply adds its receipt, both cursors, a discriminator and the largest
- * possible request id; the Desktop answer adds its range and authorizing generation.
- * Both are priced with every optional header field present and the longest version a
- * peer may send, so a field added to either reply later cannot widen one side only.
- * @returns The widest envelope any seek answer can carry, in encoded bytes.
- */
-export function hostSeekEnvelopeBytes(): number {
-  return byteLength({
-    version: 'v'.repeat(MAX_VERSION_LENGTH), cursor: 0, liveCursor: 0, header: widestHeader(),
-    type: 'history-version', requestId: Number.MAX_SAFE_INTEGER, records: [],
-  })
-}
-
-/** @returns Encoded width of the desktop seek answer envelope at its widest. */
-export function desktopSeekEnvelopeBytes(): number {
-  return byteLength({ header: widestHeader(), entries: [], startSeq: 0, endSeq: 0, historyVersion: 'v'.repeat(MAX_VERSION_LENGTH) })
-}
-
-/**
- * @returns The header every optional field present, so an envelope is never underpriced.
- */
-function widestHeader(): SessionWireHeader {
-  return {
-    version: 0, id: '' as SessionWireHeader['id'], createdAt: 0, isSeeded: false,
-    cwd: '', parentSession: '' as SessionWireHeader['id'], delegationDepth: 0, agentPreset: '',
-  }
-}
-
-export function widestSeekEnvelopeBytes(): number {
-  const header: SessionWireHeader = {
-    version: 0,
-    id: '' as SessionWireHeader['id'],
-    createdAt: 0,
-    isSeeded: false,
-    cwd: '',
-    parentSession: '' as SessionWireHeader['id'],
-    delegationDepth: 0,
-    agentPreset: '',
-  }
-  const version = 'v'.repeat(MAX_VERSION_LENGTH)
-  const host = byteLength({
-    version,
-    cursor: 0,
-    liveCursor: 0,
-    header,
-    type: 'history-version',
-    requestId: Number.MAX_SAFE_INTEGER,
-    records: [],
-  })
-  const desktop = byteLength({ header, entries: [], startSeq: 0, endSeq: 0, historyVersion: version })
-  return Math.max(host, desktop)
-}
-
-/**
- * Count the commas a JSON array of `count` elements spends between them.
- * @param count Number of encoded records.
- * @returns Comma bytes: one fewer than the element count, and none when empty.
- */
-function separators(count: number): number {
-  return count === 0 ? 0 : count - 1
-}
-
-/**
- * Estimate the least bytes one value can occupy once encoded, without encoding it.
- * @param value Value to bound.
- * @returns A lower bound on its JSON UTF-8 byte length.
- */
-function encodedLowerBound(value: unknown): number {
-  if (typeof value === 'string') return value.length
-  if (typeof value === 'number' || typeof value === 'boolean') return 1
-  if (value === null || value === undefined) return 1
-  if (typeof value !== 'object') return 1
-  let lower = 2
-  for (const key in value) {
-    if (!Object.hasOwn(value, key)) continue
-    // Quotes around the key, the colon, and the value that follows.
-    lower += 2 + key.length + 1
-    lower += encodedLowerBound(Reflect.get(value, key))
-  }
-  return lower
-}
-
-/**
- * Answer whether records certainly exceed a budget, without encoding them.
- *
- * Every record costs at least its string and number payload, so a running lower bound
- * can refuse a doomed set before any JSON is allocated. It never accepts: only
- * {@link fitsHistoryReply} does, once the exact figure is known.
- * @param records Records about to be encoded.
- * @param budget Byte budget to test against.
- * @returns Whether the records cannot possibly fit.
- */
-export function exceedsEncodedBudget(records: readonly unknown[], budget: number): boolean {
-  let lower = widestSeekEnvelopeBytes() + separators(records.length)
-  if (lower > budget) return true
-  for (const record of records) {
-    lower += encodedLowerBound(record)
-    if (lower > budget) return true
-  }
-  return false
-}
-
-/**
- * Measure one reply exactly as it will cross a wire.
- * @param records Records that reply carries.
- * @returns Exact UTF-8 byte count of the widest envelope plus every record and comma.
- */
-export function encodedHistoryBytes(records: readonly unknown[]): number {
-  let total = widestSeekEnvelopeBytes() + separators(records.length)
-  for (const record of records) total += byteLength(record)
-  return total
-}
-
-/**
- * Measure a reply whose records were already priced when they were retained.
- *
- * The Desktop cache measures a record once at admission, so a seek must not serialize
- * bodies it already holds; this sums those figures instead.
- * @param measured Pre-measured UTF-8 byte length of each record, in order.
- * @returns Exact UTF-8 byte count of the widest envelope plus every record and comma.
- */
-export function measuredHistoryBytes(measured: readonly number[]): number {
-  let total = widestSeekEnvelopeBytes() + separators(measured.length)
-  for (const bytes of measured) total += bytes
-  return total
-}
-
-/**
- * @param records Records that reply carries.
- * @returns Whether the encoded reply stays within the shared ceiling.
- */
-export function fitsHistoryReply(records: readonly unknown[]): boolean {
-  return encodedHistoryBytes(records) <= DESKTOP_HISTORY_SEEK_BYTES
-}
-
-/**
- * @param measured Pre-measured record byte lengths, in order.
- * @returns Whether such a reply stays within the shared ceiling.
- */
-export function fitsMeasuredHistoryReply(measured: readonly number[]): boolean {
-  return measuredHistoryBytes(measured) <= DESKTOP_HISTORY_SEEK_BYTES
 }

@@ -18,8 +18,8 @@ export const DESKTOP_HISTORY_IPC_BYTES = 2 * 1024 * 1024
 export const DESKTOP_HISTORY_IPC_RECORDS = 4 * DESKTOP_HISTORY_PAGE_SIZE
 export {
   DESKTOP_HISTORY_SEEK_RECORDS, DESKTOP_HISTORY_SEEK_BYTES,
-  encodedHistoryBytes, exceedsEncodedBudget, fitsHistoryReply,
-  fitsMeasuredHistoryReply, measuredHistoryBytes, widestSeekEnvelopeBytes,
+  desktopSeekEnvelope, fitsHistoryReply, fitsMeasuredHistoryReply,
+  hostReplyEnvelope, seekEnvelope, type SeekReplyMetadata,
 } from './history-reply-budget.ts'
 export type { RetainedWindow } from './history-cache-retention.ts'
 

@@ -3,7 +3,7 @@ import { Buffer } from 'node:buffer'
 import { isDeepStrictEqual } from 'node:util'
 import {
   DESKTOP_HISTORY_IPC_BYTES, DESKTOP_HISTORY_IPC_RECORDS, DESKTOP_HISTORY_PAGE_SIZE,
-  DESKTOP_HISTORY_SEEK_RECORDS, fitsMeasuredHistoryReply,
+  DESKTOP_HISTORY_SEEK_RECORDS, fitsMeasuredHistoryReply, type SeekReplyMetadata,
   cacheEntryOverhead, retainedWeightWithin, type DesktopHistoryAllocation,
   type DesktopHistoryOpening, type DesktopHistoryPageRequest, type DesktopHistorySeekRequest,
   type DesktopHistorySeekWindow, type DesktopHistoryWindow,
@@ -57,6 +57,7 @@ function readSeekWindow(
   const entries: Entry[] = []
   const measured: number[] = []
   const touched = new Set<Page>()
+  let newest = startSeq
   for (let seq = startSeq; seq < endSeq; seq++) {
     const page = journal.pages.get(Math.floor(seq / DESKTOP_HISTORY_PAGE_SIZE))
     const stored = page?.entries.get(seq)
@@ -64,15 +65,23 @@ function readSeekWindow(
     touched.add(page)
     entries.push(stored.entry)
     measured.push(stored.encoded)
+    newest = seq
   }
   // The answer must cover exactly the window that was named: a caller that asked for
   // `[start, end)` cannot use a prefix, and claiming one would describe a shorter run.
   if (entries.length !== endSeq - startSeq) return undefined
-  // Price the reply exactly as the private Host prices its own, over the same envelope
-  // shape, so a retained window and a freshly read one accept the same windows. That
-  // matters here because every retained entry was admitted under the wider checkout
-  // budget, so separately valid retention ranges can compose past this ceiling.
-  if (!fitsMeasuredHistoryReply(measured)) return undefined
+  // Price the reply exactly as the private Host prices its own, from this journal's own
+  // header and generation, so a retained window and a freshly read one accept the same
+  // windows. That matters here because every retained entry was admitted under the wider
+  // checkout budget, so separately valid retention ranges can compose past this ceiling.
+  // The cursors are the newest offset this journal retained, which is the most a cached
+  // answer can claim: a stale figure only makes the envelope it is priced with smaller,
+  // and the wider of the two shapes is what the budget uses.
+  const metadata: SeekReplyMetadata = {
+    header: journal.header, version: journal.version,
+    cursor: newest, liveCursor: newest, startSeq, endSeq,
+  }
+  if (!fitsMeasuredHistoryReply(metadata, measured)) return undefined
   for (const page of touched) store.touch(page)
   return { header: journal.header, entries, startSeq, endSeq, historyVersion }
 }

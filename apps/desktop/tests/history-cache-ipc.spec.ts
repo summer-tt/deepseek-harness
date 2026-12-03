@@ -6,7 +6,8 @@ import type { BrowserWindow, IpcMainInvokeEvent } from 'electron'
 import { build } from 'vite'
 import { beforeAll, expect, it, onTestFinished, vi } from 'vitest'
 import {
-  BYTES_PER_MIB, fitsHistoryReply, type DesktopHistoryBridge, type DesktopHistoryNotice,
+  BYTES_PER_MIB, fitsHistoryReply, type SeekReplyMetadata,
+  type DesktopHistoryBridge, type DesktopHistoryNotice,
   type DesktopHistoryScope, type DesktopHistoryWindow,
 } from '@deepseek-ai/dsh-api-session-controller/desktop-history-cache'
 import type { SessionAddress, SessionHistoryRoute } from '@deepseek-ai/dsh-api-session-controller/types'
@@ -172,6 +173,14 @@ function setup() {
 
 function address(id: string): SessionAddress & { kind: 'session' } {
   return { kind: 'session', sessionId: SessionId(id) }
+}
+
+/** Exact metadata one reply for this window travels under. */
+function metadataOf(window: DesktopHistoryWindow, range: { readonly startSeq: number; readonly endSeq: number }): SeekReplyMetadata {
+  return {
+    header: window.header, version: 'v1', cursor: range.endSeq - 1, liveCursor: range.endSeq,
+    startSeq: range.startSeq, endSeq: range.endSeq,
+  }
 }
 
 function historyFor(target: ReturnType<typeof address>, text: string, count = 1): DesktopHistoryWindow {
@@ -781,9 +790,10 @@ it('accepts one legal large record on both the cold and the cached path', async 
   const calls: Array<{ startSeq: number; endSeq: number } | undefined> = []
   f.pool.setHistoryVersionReader(async (_id, range) => {
     calls.push(range)
-    // The private Host refuses a reply past the shared ceiling, exactly as production does.
+    // The private Host refuses a reply past the shared ceiling, exactly as production does,
+    // pricing it with this journal's own header and generation.
     const records = range === undefined ? [] : canonical.entries.slice(range.startSeq, range.endSeq)
-    if (range !== undefined && !fitsHistoryReply(records)) return undefined
+    if (range !== undefined && !fitsHistoryReply(metadataOf(canonical, range), records)) return undefined
     return {
       version: 'v1', cursor: 0,
       ...(range === undefined ? {} : { window: { ...canonical, entries: records, hasMore: range.startSeq > 0 } }),
@@ -820,7 +830,7 @@ it('refuses two legal records composed into one window on both paths', async () 
   }
   f.pool.setHistoryVersionReader(async (_id, range) => {
     const records = range === undefined ? [] : canonical.entries.slice(range.startSeq, range.endSeq)
-    if (range !== undefined && !fitsHistoryReply(records)) return undefined
+    if (range !== undefined && !fitsHistoryReply(metadataOf(canonical, range), records)) return undefined
     return {
       version: 'v1', cursor: 1,
       ...(range === undefined ? {} : { window: { ...canonical, entries: records, hasMore: range.startSeq > 0 } }),

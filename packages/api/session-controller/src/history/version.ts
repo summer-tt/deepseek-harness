@@ -7,7 +7,7 @@ import type { SessionObservation } from '@deepseek-ai/dsh-session-query'
 import type { PeerScope } from '@deepseek-ai/dsh-typert-protocol'
 import { fitsHistoryJson, pageRecords } from '../history.ts'
 import { DESKTOP_WARM_OPENING_BYTES, DESKTOP_WARM_OPENING_RECORDS } from '../history-cache-budget.ts'
-import { DESKTOP_HISTORY_SEEK_BYTES, DESKTOP_HISTORY_SEEK_RECORDS, exceedsEncodedBudget, fitsHistoryReply } from '../history-reply-budget.ts'
+import { DESKTOP_HISTORY_SEEK_RECORDS, fitsHistoryReply, type SeekReplyMetadata } from '../history-reply-budget.ts'
 import { isHistoryRewindMarker } from '../history-version-marker.ts'
 import type { DesktopHistoryOpening, DesktopHistoryVersionRange, DesktopHistoryVersionReceipt, SessionEventsPage, SessionHistoryRecord, SessionPageRequest } from '../types.ts'
 
@@ -160,15 +160,16 @@ export class DesktopHistoryVersions {
       || startSeq >= endSeq || endSeq > receipt.cursor + 1 || endSeq - startSeq > MAX_RANGE_RECORDS) return undefined
     // This synchronous IPC authorizer reads only the requested bounded slice of the live append-only log.
     const slice = live.snapshotEvents(SessionLogOffset(startSeq), SessionLogOffset(endSeq))
-    // Bound the work before any record is encoded: an element alone is already wider than
-    // the remaining allowance, so a refusal costs no serialization.
-    if (exceedsEncodedBudget(slice, DESKTOP_HISTORY_SEEK_BYTES)) return undefined
+    const metadata: SeekReplyMetadata = {
+      header: live.header, version: receipt.version, cursor: receipt.cursor,
+      liveCursor: receipt.liveCursor, startSeq, endSeq,
+    }
+    // `fitsHistoryReply` bounds each record before allocating its JSON, so an oversized
+    // body never becomes a large serialization.
     const records = pageRecords(slice)
     const response = { ...receipt, header: live.header, records }
-    // One shared measurement over the widest envelope any seek answer can carry, so this
-    // read and the Desktop cache accept exactly the same windows. The envelope is priced
-    // from its widest possible shape rather than this instance, so a field added to either
-    // reply cannot silently widen the accepted set on one side only.
-    return fitsHistoryReply(records) ? response : undefined
+    // One shared measurement, built from this read's own header and generation, so this
+    // reply and the Desktop cache answer price the same bytes for the same window.
+    return fitsHistoryReply(metadata, records) ? response : undefined
   }
 }
