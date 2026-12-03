@@ -418,24 +418,49 @@ it('adopts multi-block queue text into the same editor without losing paragraph 
   expect(textarea.textContent).toContain('after')
 })
 
-it('delivers a queue edit as Follow up, with the accelerator as its Steer gesture', async () => {
+it('delivers a queue edit through the busy-Enter preference, defaulting to Follow up', async () => {
   const queueEditor = {
     send: vi.fn(), discard: vi.fn(), recover: vi.fn(), checkResult: vi.fn(), dismissMissingImages: vi.fn(),
   } satisfies NonNullable<InputBarProps['queueEditor']>
-  // A busy Enter preference of Steer must not change what a queue edit sends.
-  const b = bench({ queueEditor, busyEnter: 'steer', running: true })
-  act(() => { b.queueEdit.set({ active: true, busy: false, canSend: true, canSteer: true, lostImages: false }) })
+  // The default preference: plain Enter and the primary button both queue.
+  const queueDefault = bench({ queueEditor, running: true })
+  act(() => { queueDefault.queueEdit.set({ active: true, busy: false, canSend: true, canSteer: true, lostImages: false }) })
+  writeDraft(queueDefault.shell, 'Edited queued text')
+  fireEvent.keyDown(queueDefault.textarea, { key: 'Enter' })
+  await vi.waitFor(() => { expect(queueDefault.queueSubmit).toHaveBeenNthCalledWith(1, 'queue') })
+  fireEvent.click(queueDefault.view.getByRole('button', { name: zh['queue.editFollowUp'] }))
+  await vi.waitFor(() => { expect(queueDefault.queueSubmit).toHaveBeenNthCalledWith(2, 'queue') })
+  // The complementary delivery is reachable on its own, never only through the preference,
+  // and it names itself rather than duplicating the primary action's name.
+  fireEvent.click(queueDefault.view.getByRole('button', { name: zh['queue.alternateSteer'] }))
+  await vi.waitFor(() => { expect(queueDefault.queueSubmit).toHaveBeenNthCalledWith(3, 'steer') })
+  expect(queueDefault.sink).not.toHaveBeenCalled()
+
+  // A Steer preference swaps the same two gestures, and the accelerator complements both.
+  const steerDefault = bench({ queueEditor, running: true, busyEnter: 'steer' })
+  act(() => { steerDefault.queueEdit.set({ active: true, busy: false, canSend: true, canSteer: true, lostImages: false }) })
+  writeDraft(steerDefault.shell, 'Edited queued text')
+  fireEvent.keyDown(steerDefault.textarea, { key: 'Enter' })
+  await vi.waitFor(() => { expect(steerDefault.queueSubmit).toHaveBeenNthCalledWith(1, 'steer') })
+  fireEvent.click(steerDefault.view.getByRole('button', { name: zh['queue.editSteer'] }))
+  await vi.waitFor(() => { expect(steerDefault.queueSubmit).toHaveBeenNthCalledWith(2, 'steer') })
+  // With Steer on the primary seat, the alternate control offers Follow up.
+  fireEvent.click(steerDefault.view.getByRole('button', { name: zh['queue.alternateFollowUp'] }))
+  await vi.waitFor(() => { expect(steerDefault.queueSubmit).toHaveBeenNthCalledWith(3, 'queue') })
+  expect(steerDefault.sink).not.toHaveBeenCalled()
+})
+
+it('offers no Steer for a queue edit whose target turn has ended', async () => {
+  const queueEditor = {
+    send: vi.fn(), discard: vi.fn(), recover: vi.fn(), checkResult: vi.fn(), dismissMissingImages: vi.fn(),
+  } satisfies NonNullable<InputBarProps['queueEditor']>
+  const b = bench({ queueEditor, running: true, busyEnter: 'steer' })
+  act(() => { b.queueEdit.set({ active: true, busy: false, canSend: true, canSteer: false, lostImages: false }) })
   writeDraft(b.shell, 'Edited queued text')
+  // Without a live target turn the edit delivers as Follow up and offers no alternate.
+  expect(b.view.queryByRole('button', { name: zh['queue.alternateSteer'] })).toBeNull()
   fireEvent.keyDown(b.textarea, { key: 'Enter' })
   await vi.waitFor(() => { expect(b.queueSubmit).toHaveBeenNthCalledWith(1, 'queue') })
-  // The accelerator is the queue edit's own Steer gesture.
-  fireEvent.keyDown(b.textarea, { key: 'Enter', ctrlKey: true })
-  await vi.waitFor(() => { expect(b.queueSubmit).toHaveBeenNthCalledWith(2, 'steer') })
-  // The primary button delivers the default mode; its label names Follow up,
-  // not the ordinary busy-Enter mode.
-  const send = b.view.getByRole('button', { name: zh['queue.editFollowUp'] })
-  fireEvent.click(send)
-  await vi.waitFor(() => { expect(b.queueSubmit).toHaveBeenNthCalledWith(3, 'queue') })
   expect(b.sink).not.toHaveBeenCalled()
 })
 

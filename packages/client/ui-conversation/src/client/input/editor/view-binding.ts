@@ -5,7 +5,7 @@ import { $getRoot } from 'lexical'
 import { focusWithoutRing, isMobileDevice } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { ComposerKeyboard, ComposerOccurrenceId } from '../../contract/draft-editor.ts'
 import type { BusyEnterBehavior } from '../../contract/composer-submission.ts'
-import { resolveSubmitMode } from '../submission-policy.ts'
+import { resolveQueueEditMode, resolveSubmitMode } from '../submission-policy.ts'
 import { registerComposerKeymap } from './keymap.ts'
 import { DRAFT_SUBMITTED_TAG } from './runtime.ts'
 
@@ -37,6 +37,8 @@ interface DraftViewGate {
   machineBusy: boolean
   /** Whether a transferred queue row occupies this composer, where Enter delivers that row. */
   queueEditing: boolean
+  /** Whether that row's target turn is still open to Steer. */
+  queueCanSteer: boolean
   canSteerQueue: boolean
   staging: boolean
   running: boolean
@@ -163,10 +165,10 @@ export function installDraftKeymap(
         g.showToast(g.uploadsHeldText)
         return
       }
-      // A queue edit keeps Follow up as its default delivery; the accelerator is
-      // its own Steer gesture, and the busy-Enter preference does not apply.
+      // A queue edit resolves its delivery the same way an ordinary running
+      // draft does, except that Steer needs a still-open target turn.
       const mode = g.queueEditing
-        ? accelerated && g.steeringAvailable ? 'steer' : 'queue'
+        ? resolveQueueEditMode(g.busyEnter, accelerated ? 'accelerated' : 'enter', g.steeringAvailable, g.queueCanSteer)
         : g.staging
           ? accelerated && g.running && g.steeringAvailable ? 'steer' : 'queue'
           : resolveSubmitMode(g.busyEnter, g.running, accelerated ? 'accelerated' : 'enter', g.steeringAvailable)

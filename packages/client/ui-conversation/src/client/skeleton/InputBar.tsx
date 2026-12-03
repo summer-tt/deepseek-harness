@@ -30,6 +30,7 @@ import type {} from '@deepseek-ai/dsh-goal/client'
 // api-remotes import already places it in every client program.
 import type { PropsLocale, Translate } from '@deepseek-ai/dsh-client-ui-slots'
 import type { ComposerOccurrenceId } from '../contract/draft-editor.ts'
+import type { InputSubmitMode } from '../contract/composer-submission.ts'
 import type { ComposerBarProps } from '../contract/slots.ts'
 import type { QueueEditorActions, QueueEditView } from '../contract/queue-edit.ts'
 import { DraftEditor } from '../input/editor/DraftEditor.tsx'
@@ -37,7 +38,7 @@ import {
   focusDraftEditor, installDraftFilePicker, installDraftKeyboardDismissal, installDraftKeymap, installDraftWheel,
   revealDraftSelection,
 } from '../input/editor/view-binding.ts'
-import { resolveSubmitMode } from '../input/submission-policy.ts'
+import { resolveQueueEditMode, resolveSubmitMode } from '../input/submission-policy.ts'
 import { attachmentErrorText, imageSizeText, promptErrorText } from '../image-labels.ts'
 import { isImageMediaType } from '../service.ts'
 import { ContextMeter } from './ContextMeter.tsx'
@@ -361,12 +362,13 @@ export const InputBar = memo(function InputBar({
   // The keymap handlers read live bar state through this ref so the editor
   // registration survives re-renders without re-arming per keystroke.
   const gate = useRef({
-    locked, machineBusy, queueEditing, canSteerQueue, running, steeringAvailable, busyEnter, staging,
+    locked, machineBusy, queueEditing, queueCanSteer: queueEdit.canSteer, canSteerQueue, running, steeringAvailable,
+    busyEnter, staging,
     intakeFiles, uploadsPending, uploadsHeldText, showToast, canAcceptDrop,
   })
   gate.current = {
-    locked, machineBusy, queueEditing, canSteerQueue, running, steeringAvailable, busyEnter, staging,
-    intakeFiles, uploadsPending, uploadsHeldText, showToast, canAcceptDrop,
+    locked, machineBusy, queueEditing, queueCanSteer: queueEdit.canSteer, canSteerQueue, running, steeringAvailable,
+    busyEnter, staging, intakeFiles, uploadsPending, uploadsHeldText, showToast, canAcceptDrop,
   }
 
   useEffect(() => {
@@ -473,10 +475,22 @@ export const InputBar = memo(function InputBar({
   const showStop = running && (continuable || (subagent === null && (primaryStops || waitingOnSendButton)))
   const primarySubmitMode = staging ? 'queue' : resolveSubmitMode(busyEnter, running, 'enter', steeringAvailable)
   const plainMessageDraft = !empty && input?.phase === 'plain' && !draft.trimStart().startsWith('/')
-  // A transferred queue row delivers as Follow up, with the accelerator as its
-  // own Steer gesture; the busy-Enter preference governs ordinary drafts only.
+  // A transferred queue row delivers through the same busy-Enter preference as
+  // an ordinary running draft, defaulting to Follow up; Steer stays available
+  // only while the target turn is still steerable.
+  const queueMode = resolveQueueEditMode(busyEnter, 'enter', steeringAvailable, queueEdit.canSteer && !queueEdit.lostImages)
+  // The complementary delivery, offered as its own control while the queue
+  // edit can still steer; a pending receipt keeps the single retry action.
+  const queueAlternateMode: InputSubmitMode | undefined = !queueEditing || queueEdit.delivery !== undefined
+    ? undefined
+    : queueEdit.canSteer ? queueMode === 'steer' ? 'queue' : 'steer' : undefined
+  // The alternate control names itself by the delivery it performs, so it never
+  // shares an accessible name with the primary action beside it.
+  const queueAlternateLabel = t(queueAlternateMode === 'steer' ? 'queue.alternateSteer' : 'queue.alternateFollowUp')
   const primaryLabel = queueEditing
-    ? t(queueEdit.delivery !== undefined ? 'queue.retrySend' : 'queue.editFollowUp')
+    ? t(queueEdit.delivery !== undefined
+      ? 'queue.retrySend'
+      : queueMode === 'steer' ? 'queue.editSteer' : 'queue.editFollowUp')
     : showSendProgress
       ? t('input.sending')
       : primaryRetries
@@ -492,7 +506,7 @@ export const InputBar = memo(function InputBar({
     if (keyboard === undefined) return // absent machine: the button is disabled
     /* v8 ignore next -- defensive: the primary button is disabled for empty, disabled, and pending-upload states. */
     if (!empty && !disabled && !machineBusy && !uploadsPending) {
-      keyboard.submit(queueEditing ? 'queue' : primarySubmitMode, 'click', composerId)
+      keyboard.submit(queueEditing ? queueMode : primarySubmitMode, 'click', composerId)
     }
   }
 
@@ -654,6 +668,21 @@ export const InputBar = memo(function InputBar({
                   onMouseDown={keepFocus} onClick={() => { keyboard.submit('steer', 'click', composerId) }}>
                   <IconTriangleRightFillRegular size={14} />
                 </button>
+              )}
+              {/* The queue edit's complementary delivery: whichever mode the
+                  preference did not give the primary button. */}
+              {queueEditing && queueAlternateMode !== undefined && !disabled && !queueEdit.busy && !empty && (
+                <Tooltip label={queueAlternateLabel} side="top" delayMs={500} portal>
+                  <button
+                    type="button"
+                    className={css.add}
+                    aria-label={queueAlternateLabel}
+                    onMouseDown={keepFocus}
+                    onClick={() => { keyboard.submit(queueAlternateMode, 'click', composerId) }}
+                  >
+                    <IconTriangleRightFillRegular size={14} />
+                  </button>
+                </Tooltip>
               )}
               {!primaryStops && !promptDenied && (
                 <Tooltip label={primaryLabel} side="top" delayMs={500} disabled={primaryDisabled} portal>
