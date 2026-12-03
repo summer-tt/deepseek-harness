@@ -100,20 +100,27 @@ const TURN_WINDOW_RECORDS = 256
 /**
  * Read the bounded span around one unloaded Turn's anchor.
  *
- * The window starts at the anchor and extends forward within the Host's page bound; nothing
- * before the anchor belongs to this Turn. A span the Host refuses, or one that carries no
- * renderable row, is a miss so the caller pages history instead of showing an empty region.
+ * The anchor is that Turn's own `turn/start`, so this requires the anchor itself to be
+ * present and the window to carry a renderable row *for that Turn*. Any later Turn's
+ * messages must not satisfy the request: they would let the region open on unrelated
+ * content while the row the reader asked for is missing.
  * @param session - Session whose exact reader answers.
  * @param anchorSeq - The Turn's `turn/start` offset.
- * @returns The window when it contains something this Turn can render from.
+ * @returns The window when it can actually render the requested Turn.
  */
-async function readExactTurn(
+export async function readExactTurn(
   session: SessionFace, anchorSeq: number,
 ): Promise<{ entries: readonly SessionLiveEventEntry[]; startSeq: number; endSeq: number } | undefined> {
   const window = await session.seekHistory(anchorSeq, anchorSeq + TURN_WINDOW_RECORDS)
   if (window === undefined) return undefined
-  // Only rows that produce a transcript node make this window usable.
-  const renderable = window.entries.some(({ event }) =>
+  const anchor = window.entries.find(({ event }) => event.seq === anchorSeq)
+  if (anchor?.event.type !== 'turn/start') return undefined
+  const turn = anchor.event.data.turn
+  // A Turn ends with its own `turn/end`, so the rows belonging to it are those before that
+  // marker; a user row carries no Turn coordinate, which is why the boundary is used.
+  const endIndex = window.entries.findIndex(({ event }) => event.type === 'turn/end' && event.data.turn === turn)
+  const rows = endIndex === -1 ? window.entries : window.entries.slice(0, endIndex + 1)
+  const renderable = rows.some(({ event }) =>
     (event.type === 'user/message' || event.type === 'assistant/message') && event.surfaceOp === 'append')
   if (!renderable) return undefined
   return { entries: window.entries, startSeq: window.startSeq, endSeq: window.endSeq }

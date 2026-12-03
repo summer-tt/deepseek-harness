@@ -37,8 +37,13 @@ export interface HistoryRegion {
   /** Snapshot the region renders, or undefined before its first window. */
   getSnapshot(): ChatSnapshot | undefined
   subscribe(listener: () => void): () => void
-  /** Replace the whole region with one exact window. */
-  replace(entries: readonly SessionLiveEventEntry[]): void
+  /**
+   * Replace the whole region with one exact window.
+   * @param entries - the window's rows.
+   * @param startSeq - inclusive first offset the window covers, which decides whether rows
+   *   before it exist at all.
+   */
+  replace(entries: readonly SessionLiveEventEntry[], startSeq: number): void
   /** Drop the region's rows and stop publishing. */
   clear(): void
   /** The flow scope that reads this region instead of the live window. */
@@ -70,9 +75,13 @@ export function createHistoryRegion(assembler: ConversationNodeAssembler): Histo
   return {
     getSnapshot: () => snapshotStore.getSnapshot(),
     subscribe,
-    replace: (entries) => {
-      feed.replace(entries, false)
-      assembler.replaceWindow(entries, false)
+    replace: (entries, startSeq) => {
+      // A window that does not start at the journal head has rows before it. Saying so is what
+      // keeps the assembler from reading a deep window as a complete prefix, which would let a
+      // later Turn's content stand in for context this region never loaded.
+      const hasMore = startSeq > 0
+      feed.replace(entries, hasMore)
+      assembler.replaceWindow(entries, hasMore)
       publish()
     },
     clear: () => {
@@ -130,16 +139,11 @@ function buildScope(subscribe: (listener: () => void) => () => void, assembler: 
     () => read(select),
     () => read(select),
   )
-  const useChatNode = ((key: string, select: (node: never) => unknown) => useSyncExternalStore(
-    subscribe,
-    () => select(read(snapshot => snapshot.nodes.get(key)) as never),
-    () => select(read(snapshot => snapshot.nodes.get(key)) as never),
-  )) as UseChatNode
-  const useChatNodeProcess = ((key: string, select: (value: never) => unknown) => useSyncExternalStore(
-    subscribe,
-    () => select(read(snapshot => snapshot.nodes.processSource(key).getSnapshot()) as never),
-    () => select(read(snapshot => snapshot.nodes.processSource(key).getSnapshot()) as never),
-  )) as UseChatNodeProcess
+  // Seats call these with a bare key as well as with a selector, so both forms must hold.
+  const useChatNode: UseChatNode = keyedHook(subscribe, (key: string) => requireSnapshot().nodes.get(key))
+  const useChatNodeProcess: UseChatNodeProcess = keyedHook(
+    subscribe, (key: string) => requireSnapshot().nodes.processSource(key).getSnapshot(),
+  )
   return {
     useChat,
     useChatNode,
