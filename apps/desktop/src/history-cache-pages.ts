@@ -3,7 +3,7 @@ import { Buffer } from 'node:buffer'
 import { isDeepStrictEqual } from 'node:util'
 import {
   DESKTOP_HISTORY_IPC_BYTES, DESKTOP_HISTORY_IPC_RECORDS, DESKTOP_HISTORY_PAGE_SIZE,
-  DESKTOP_HISTORY_SEEK_RECORDS,
+  DESKTOP_HISTORY_PRIVATE_WINDOW_BYTES, DESKTOP_HISTORY_SEEK_RECORDS,
   cacheEntryOverhead, retainedWeightWithin, type DesktopHistoryAllocation,
   type DesktopHistoryOpening, type DesktopHistoryPageRequest, type DesktopHistorySeekRequest,
   type DesktopHistoryWindow,
@@ -72,6 +72,13 @@ export function readSeekEntries(
   // The answer must cover exactly the window that was named: a caller that asked for
   // `[start, end)` cannot use a prefix, and claiming one would describe a shorter run.
   if (entries.length !== request.endSeq - request.startSeq) return undefined
+  // The private Host refuses a window whose estimated heap exceeds this defence, and the
+  // cache holds the very same shape, so it must refuse it too. Records may each have been
+  // admitted under the wider checkout budget; combined, they can exceed this bound even
+  // though their encoded bytes are far below the wire ceiling.
+  if (retainedWeightWithin({ header: journal.header, entries }, DESKTOP_HISTORY_PRIVATE_WINDOW_BYTES) === undefined) {
+    return undefined
+  }
   for (const page of touched) store.touch(page)
   return { journal, entries, measured }
 }

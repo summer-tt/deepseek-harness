@@ -870,3 +870,39 @@ it('falls back rather than pricing a cached window without the receipt cursors',
   expect(window?.entries.map(entry => entry.event.seq)).toEqual([0, 1])
   expect(probes).toEqual(['no-range', 'range'])
 })
+
+it('applies the private window allocation defence on both the cold and the cached path', async () => {
+  const f = setup()
+  const { history } = await f.openProduct(false, OWNER)
+  const target = address('seek-heap-defence')
+  // Two records of ~6000 small objects each: modest JSON (about 130 KB together) but far
+  // more estimated heap, because many small objects cost more than their encoding.
+  const dense = (seq: number): DesktopHistoryWindow['entries'][number] => ({
+    type: 'event',
+    event: {
+      type: 'user/message', seq, time: seq + 1, surfaceOp: 'append',
+      data: { id: `message-${seq}`, role: 'user', source: { kind: 'user' },
+        content: [{ type: 'text', text: Array.from({ length: 6_000 }, (_, i) => ({ i })) }] },
+    },
+  })
+  const canonical: DesktopHistoryWindow = {
+    header: { version: 2, id: target.sessionId, createdAt: 1, isSeeded: false },
+    hasMore: false,
+    entries: [dense(0), dense(1)],
+  }
+  f.pool.setHistoryVersionReader(async (_id, range) => ({
+    version: 'v1', cursor: 1, liveCursor: 1,
+    ...(range === undefined ? {} : { window: {
+      ...canonical, entries: canonical.entries.slice(range.startSeq, range.endSeq), hasMore: range.startSeq > 0,
+    } }),
+  }))
+  const opened = await checkout(history, target)
+  // Cold: the private Host answer is refused by the same allocation defence.
+  expect(await history.request('seek', opened.ticket, { historyVersion: 'v1', startSeq: 0, endSeq: 2 })).toBeUndefined()
+  // Each record is small enough to retain on its own.
+  await history.request('retain', opened.ticket, { historyVersion: 'v1', startSeq: 0, endSeq: 1 })
+  await history.request('retain', opened.ticket, { historyVersion: 'v1', startSeq: 1, endSeq: 2 })
+  // Warm: the combined window must reach the same verdict as the cold one.
+  expect(await history.request('seek', opened.ticket, { historyVersion: 'v1', startSeq: 0, endSeq: 1 })).toBeDefined()
+  expect(await history.request('seek', opened.ticket, { historyVersion: 'v1', startSeq: 0, endSeq: 2 })).toBeUndefined()
+})

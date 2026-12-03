@@ -16,6 +16,16 @@ export const DESKTOP_HISTORY_PAGE_SIZE = 256
 export const DESKTOP_HISTORY_IPC_BYTES = 2 * 1024 * 1024
 /** Maximum sequence offsets returned by one validated older-page checkout. */
 export const DESKTOP_HISTORY_IPC_RECORDS = 4 * DESKTOP_HISTORY_PAGE_SIZE
+/**
+ * Maximum estimated heap for one private Host window, entry count and structure included.
+ *
+ * This is an allocation defence, not a wire budget: it bounds what one accepted window may
+ * hold in memory regardless of how the same bytes would encode on the wire. A window that
+ * passes the wire ceiling can still fail it, because many small objects cost far more heap
+ * than their JSON suggests. Both the private Host answer and the cached exact seek apply it
+ * to the same shape, so neither side admits a window the other refuses.
+ */
+export const DESKTOP_HISTORY_PRIVATE_WINDOW_BYTES = 1024 * 1024
 export {
   DESKTOP_HISTORY_SEEK_RECORDS, DESKTOP_HISTORY_SEEK_BYTES,
   desktopSeekEnvelope, fitsHistoryReply, fitsMeasuredHistoryReply,

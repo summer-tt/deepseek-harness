@@ -1,7 +1,8 @@
 /** Structured-clone history window validation shared by Desktop IPC handlers. */
 import { z } from 'zod'
 import {
-  DESKTOP_HISTORY_PAGE_SIZE, MAX_HISTORY_CACHE_RECORDS, retainedWeightWithin, type DesktopHistoryWindow,
+  DESKTOP_HISTORY_PAGE_SIZE, DESKTOP_HISTORY_PRIVATE_WINDOW_BYTES, MAX_HISTORY_CACHE_RECORDS,
+  retainedWeightWithin, type DesktopHistoryWindow,
 } from '@deepseek-ai/dsh-api-session-controller/desktop-history-cache'
 import type { SessionHistoryInvalidation } from '@deepseek-ai/dsh-api-session-controller/types'
 
@@ -37,7 +38,8 @@ export function readWindow(input: unknown): DesktopHistoryWindow | undefined {
  */
 export function readPrivateHistoryWindow(value: unknown): DesktopHistoryWindow | undefined {
   if (typeof value !== 'object' || value === null || !('entries' in value) || !Array.isArray(value.entries)
-    || value.entries.length > DESKTOP_HISTORY_PAGE_SIZE || retainedWeightWithin(value, 1024 * 1024) === undefined) return undefined
+    || value.entries.length > DESKTOP_HISTORY_PAGE_SIZE
+    || retainedWeightWithin(value, DESKTOP_HISTORY_PRIVATE_WINDOW_BYTES) === undefined) return undefined
   const result = window.safeParse(value)
   return result.success ? result.data as DesktopHistoryWindow : undefined
 }
