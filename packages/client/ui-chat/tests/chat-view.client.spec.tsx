@@ -5309,4 +5309,41 @@ describe('historical region mount', () => {
     expect(holdsHistoryAuthority).toHaveBeenCalled()
   })
 
+
+  it('runs the queued return only after the live list is visible again', async () => {
+    const later = [userInTurn(8, 'third prompt', 3), assistant(9, 'third response', 3)]
+    const entries = [
+      { type: 'event', event: { type: 'turn/start', seq: 3, time: 4, data: { turn: 2 } } },
+      { type: 'event', event: { type: 'user/message', seq: 4, time: 5, surfaceOp: 'append',
+        data: { id: 'old', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'deep prompt' }] } } },
+    ]
+    const readWindow = vi.fn(async (seq: number) => ({
+      entries, startSeq: seq, endSeq: seq + entries.length, historyVersion: 'v1',
+      authority: { generation: 1, historyVersion: 'v1' },
+    }))
+    const createHistoryAssembler = await historyAssemblerFactory()
+    const h = makeHarness({
+      nodes: later, readWindow, createHistoryAssembler, holdsHistoryAuthority: () => true,
+    }, { hasMore: true })
+    h.setOutline([
+      { turn: 2, seq: 3, prompt: 'deep prompt', response: '' },
+      { turn: 3, seq: 8, prompt: 'third prompt', response: 'third response' },
+    ])
+    const view = render(<h.ChatView {...h.props} />)
+    fireEvent.click(await view.findByRole('button', { name: '加载并跳转到第 2 轮' }))
+    await vi.waitFor(() => { expect(view.container.querySelector('[data-chat-history-region]')).not.toBeNull() })
+    // While the region is up, the live list is hidden and must not be driven.
+    const liveList = view.container.querySelector('[data-chat-flow]')?.parentElement ?? null
+    expect(liveList?.getAttribute('aria-hidden')).toBe('true')
+
+    fireEvent.click(within(view.container.querySelector('[data-chat-history-region]') as HTMLElement)
+      .getAllByRole('button')[0]!)
+    // The region unmounts and the live list becomes the visible one again. The order of the
+    // follow itself is not observable here: jsdom has no layout, so a scroll against a hidden
+    // box measures nothing and would pass either way. That ordering is asserted in the
+    // browser check, not in this suite.
+    await vi.waitFor(() => { expect(view.container.querySelector('[data-chat-history-region]')).toBeNull() })
+    expect(liveList?.getAttribute('aria-hidden')).toBeNull()
+  })
+
 })

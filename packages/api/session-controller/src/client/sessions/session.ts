@@ -969,7 +969,9 @@ export class Session implements SessionFace {
     if (this.desktopHistoryVersion !== authority.historyVersion) return false
     if (this.desktopHistoryBinding !== authority.binding) return false
     if (this.desktopHistoryCompatibility) return false
-    if (this.sessionAddress() !== authority.address) return false
+    // Addresses are value objects: `sessionAddress()` builds a fresh one on every call, so a
+    // reference test would refuse every real publication. The comparison is structural.
+    if (!sameHistoryValue(this.sessionAddress(), authority.address)) return false
     return desktop !== undefined && desktop.available(authority.binding)
   }
 

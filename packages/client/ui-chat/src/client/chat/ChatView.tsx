@@ -1,7 +1,7 @@
 // An enclosing `[data-conversation-scroll]` owns scrolling when present;
 // otherwise this view owns it. Each row subscribes to one stable node key.
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type {
   NodeKey, RenderEntry,
 } from '@deepseek-ai/dsh-client-ui-conversation/client'
@@ -23,8 +23,11 @@ import { ChatFlowScopeProvider } from './flow-scope.tsx'
 import type { ChatReadingWindow } from './use-chat-navigation.ts'
 import { createHistoryRegion, type HistoryRegion } from './history-region.ts'
 import { HistoryRows } from './history-rows.tsx'
+import type { TurnRailItem } from './turn-rail-items.ts'
 
 /** One region mounted over the window the reader asked for. */
+type PendingExit = { readonly kind: 'follow' } | { readonly kind: 'turn'; readonly item: TurnRailItem }
+
 interface HistoryMount {
   readonly window: ChatReadingWindow
   readonly region: HistoryRegion
@@ -272,13 +275,14 @@ export function ChatView({
   useEffect(() => {
     const list = regionListRef.current
     if (list === null || liveRegion === undefined) return
-    // Align the Turn the reader clicked, not whatever row happens to be first: a window is
-    // allowed to start before its target, and scrolling to the top would hide the target.
+    // Only the Turn the reader clicked may be aligned. A window is allowed to start before or
+    // after its target, and falling back to whatever row is first would present a different
+    // Turn as the landing this click asked for.
     const target = list.querySelector<HTMLElement>(`[data-chat-turn="${String(liveRegion.window.anchorTurn)}"]`)
-      ?? list.querySelector<HTMLElement>('[data-chat-turn]')
+    if (target === null) return
     // The region aligns itself once its rows exist. Environments without layout (tests, or a
     // non-browser renderer) simply keep the region's own top position.
-    if (typeof target?.scrollIntoView === 'function') target.scrollIntoView({ block: 'start' })
+    if (typeof target.scrollIntoView === 'function') target.scrollIntoView({ block: 'start' })
   }, [liveRegion])
   const scroll = useChatScroll({
     isOpen: canPage,
@@ -295,12 +299,29 @@ export function ChatView({
     transcriptView,
   })
   // One exit for every way back: the in-region control, a rail click, and the floating
-  // return. The swap happens first so the live list is mounted again, then the ordinary
-  // follow runs against it; scrolling a hidden list would compute against a zero box.
+  // return. The action is queued rather than run inline: the live list is still hidden while
+  // this handler runs, and following a hidden list measures a zero box. The queued action runs
+  // in the layout effect below, after the live scroller is visible again.
+  // A queued action is one of two: follow the tail, or navigate to a Turn the rail names.
+  const [pendingAction, setPendingAction] = useState<PendingExit | undefined>(undefined)
   const closeRegion = useCallback(() => {
-    if (region !== undefined) setRegion(undefined)
-    scroll.returnToBottom()
-  }, [region, scroll])
+    setPendingAction({ kind: 'follow' })
+    setRegion(undefined)
+  }, [])
+  // The queued return runs only once the live list is actually visible, and only for the
+  // generation that queued it: a newer jump or an unmount clears it first.
+  const liveListRef = scroll.listRef
+  useLayoutEffect(() => {
+    if (pendingAction === undefined) return
+    const list = liveListRef.current
+    // The live list is hidden for exactly as long as a region is mounted.
+    if (list === null || list.getAttribute('aria-hidden') === 'true') return
+    setPendingAction(undefined)
+    if (pendingAction.kind === 'follow') scroll.returnToBottom()
+    else scroll.navigateToTurn(pendingAction.item)
+  }, [pendingAction, liveListRef, scroll])
+  // An unmount, or a jump that supersedes this one, cancels the queued exit.
+  useEffect(() => () => { setPendingAction(undefined) }, [])
   const interactionSurfaceRef = useRef<HTMLDivElement>(null)
   const interactionIds = useInteractionIds(ids => ids)
   const textInteraction = useTextInteraction(scroll.columnRef, interactionSurfaceRef, dispatchInteraction, interactionIds)
@@ -314,10 +335,12 @@ export function ChatView({
           activeTurn={scroll.activeTurn}
           busyTurn={scroll.busyTurn}
           onNavigate={(item) => {
-            // A rail click leaves the region first: the live list owns the rows the
-            // navigation is about to select, and a hidden list would select invisibly.
-            if (region !== undefined) closeRegion()
-            scroll.navigateToTurn(item)
+            // A rail click leaves the region first, then navigates once the live list is
+            // visible: the live list owns the rows this targets, and driving a hidden
+            // container would composite and scroll against a box with no size.
+            if (region === undefined) { scroll.navigateToTurn(item); return }
+            setPendingAction({ kind: 'turn', item })
+            setRegion(undefined)
           }}
           t={t}
         />

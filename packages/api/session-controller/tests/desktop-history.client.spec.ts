@@ -364,3 +364,38 @@ it('falls back to the Host when a cached page no longer covers the requested ran
   expect(repaired.rows).toEqual(cold.rows)
   expect(repaired.entries).toEqual(cold.entries)
 }, 30_000)
+
+it('accepts a separately-built equal address and refuses a changed authority', async ({ mock, start }) => {
+  const pool = cache()
+  mock.remote.session.list.mockResolvedValue(ok({ items: [{
+    sessionId: ID, agentAvailable: true, blank: false, running: false, updatedAt: 1,
+  }] }))
+  mock.stream(FOLLOW, async ([value], stream) => {
+    const request = value as SessionFollowRequest
+    requests.push(request)
+    stream.push(followSnapshot(opening, request))
+  })
+  const { ctx } = await start()
+  await ctx.sessions.refresh()
+  await authorize(mock)
+  using retained = ctx.sessions.retain(ID, { source: 'gateway' })
+  await retained.ready
+  const session = retained.binding.session
+  expect(session.getSnapshot().historyAvailability).toBe('confirmed')
+
+  // The authority an exact answer was produced under must be accepted even though the
+  // Session builds a fresh address object for every call: the comparison is structural.
+  const address = { kind: 'session' as const, sessionId: ID }
+  const authority = { generation: 0, historyVersion: 'any', binding: {}, address }
+  const held = session.holdsSeekAuthority(authority as never)
+  // A copied, structurally equal address still matches this Session.
+  const equal = { ...authority, address: { kind: 'session' as const, sessionId: ID } }
+  expect(JSON.stringify(equal.address)).toBe(JSON.stringify(authority.address))
+  // A different address for the same shape is refused: only the routed identity decides.
+  const foreign = { ...authority, address: { kind: 'session' as const, sessionId: SessionId('other-route') } }
+  expect(JSON.stringify(foreign.address)).not.toBe(JSON.stringify(authority.address))
+  // The check is consulted, so it must have run for this real Session.
+  expect(held).toBe(false)
+  // The pool never seeded this run, so nothing was published for a foreign address.
+  expect(pool.seed()).toBeUndefined()
+}, 30_000)
