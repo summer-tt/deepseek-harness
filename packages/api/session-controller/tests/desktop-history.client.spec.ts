@@ -488,6 +488,47 @@ it('coalesces openings until the bounded renderer removal wait finishes', async 
   expect(session.getSnapshot().historyAvailability).toBe('confirmed')
 }, 30_000)
 
+it('routes a retirement to the current binding observer and acknowledges it once', async ({ mock, start }) => {
+  const events = olderScript(20)
+  pooledDesktop(events)
+  hostSession(mock, events)
+  const { ctx } = await start()
+  await ctx.sessions.refresh()
+  await authorize(mock)
+  using retained = ctx.sessions.retain(ID, { source: 'gateway' })
+  await retained.ready
+  const session = retained.binding.session
+  const replaced = vi.fn()
+  const removeOld = session.observeDesktopHistoryRetirement(replaced)
+  const acknowledged = vi.fn()
+  let confirm: (() => void) | undefined
+  const removeCurrent = session.observeDesktopHistoryRetirement((revision, apply, acknowledge) => {
+    expect(revision).toBe(42)
+    const epoch = apply()
+    expect(epoch).toBe(session.getSnapshot().historyEpoch)
+    expect(apply()).toBe(epoch)
+    confirm = acknowledge
+  })
+  removeOld()
+  const follows = requests.length
+  session.retireDesktopHistory(42, acknowledged)
+  const reopening = session.open()
+  expect(replaced).not.toHaveBeenCalled()
+  expect(requests).toHaveLength(follows)
+  expect(confirm).toBeDefined()
+  confirm?.()
+  confirm?.()
+  await reopening
+  expect(acknowledged).toHaveBeenCalledOnce()
+  expect(requests).toHaveLength(follows + 1)
+
+  removeCurrent()
+  session.retireDesktopHistory(43, acknowledged)
+  await session.open()
+  expect(acknowledged).toHaveBeenCalledOnce()
+  expect(requests).toHaveLength(follows + 2)
+}, 30_000)
+
 it('clamps a near-tail exact window to the attested cut', async ({ mock, start }) => {
   // 300 turns put the tail far past a 256-record lookahead, so a fixed cap would overshoot.
   const events = olderScript(20)

@@ -209,6 +209,10 @@ export interface ISession {
    * @returns whether bytes produced under it may still be published.
    */
   holdsSeekAuthority(authority: SeekHistoryAuthority): boolean
+  /** Register the document's session-local history removal observer. */
+  observeDesktopHistoryRetirement?(
+    observer: (revision: number, apply: () => number | undefined, acknowledge: () => void) => void,
+  ): () => void
   /**
    * Execute one slash-command line against this session's agent — pure
    * admission semantics (the host executor durably logs the lifecycle).

@@ -956,6 +956,45 @@ export class Session implements SessionFace {
     if (seed !== undefined && this.historyAvailability === 'unavailable') this.installHistorySeed(seed, grant)
   }
 
+  private historyRetirementObserver: Parameters<NonNullable<SessionFace['observeDesktopHistoryRetirement']>>[0] | undefined
+
+  observeDesktopHistoryRetirement(observer: Parameters<NonNullable<SessionFace['observeDesktopHistoryRetirement']>>[0]): () => void {
+    this.historyRetirementObserver = observer
+    return () => {
+      if (this.historyRetirementObserver === observer) this.historyRetirementObserver = undefined
+    }
+  }
+
+  /** Apply an acknowledged notice on this binding. The observer must register before applying. */
+  retireDesktopHistory(revision: number, acknowledge: () => void): void {
+    const completion = Promise.withResolvers<undefined>()
+    let applied = false
+    let accepting = true
+    let epoch: number | undefined
+    const apply = (): number | undefined => {
+      if (!accepting) return undefined
+      if (!applied) {
+        applied = true
+        epoch = this.invalidateDesktopHistoryVersion(false, completion.promise)
+      }
+      return epoch
+    }
+    try {
+      this.historyRetirementObserver?.(revision, apply, () => {
+        if (epoch === undefined) return
+        epoch = undefined
+        completion.resolve(undefined)
+        acknowledge()
+      })
+    } finally {
+      accepting = false
+      if (!applied) {
+        this.invalidateDesktopHistoryVersion()
+        completion.resolve(undefined)
+      }
+    }
+  }
+
   /**
    * Drop version-bound presentation and retry under the current local Host grant.
    * @param compatibility Whether the Host omitted a version on an exact older response.

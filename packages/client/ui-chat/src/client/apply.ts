@@ -28,13 +28,14 @@ import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import type {} from '@deepseek-ai/dsh-client-ui-workspace/client'
 import type { ConnectionHandle } from '@deepseek-ai/dsh-client-connection/client'
 import type {
-  ChatFlowDataInjected, ChatFlowInjected, ChatNodeInjected, ChatViewInjected,
+  ChatFlowDataInjected, ChatFlowInjected, ChatNodeInjected, ChatViewInjected, ChatViewSlotProps,
   QuotaNoticeInjected, QuotaNoticeState,
 } from './contract/slots.ts'
 import type { ChatSnapshot } from './contract/snapshot.ts'
 import { EMPTY_CHAT_SNAPSHOT } from './contract/snapshot.ts'
 import { ApprovalCommand } from './chat/ApprovalCommand.tsx'
 import { sessionFilePath } from './file-path.ts'
+import { HistoryViewRetirement } from './chat/history-view-retirement.ts'
 import { ChatView } from './chat/ChatView.tsx'
 import { ChatFlow } from './chat/ChatFlow.tsx'
 import { chatReadingPosition, EMPTY_CHAT_SCROLL } from './chat/reading-position.ts'
@@ -145,6 +146,30 @@ export function apply(ctx: Context): void {
   // that newer hold alone.
   const quotaNoticeHolds = new Set<symbol>()
   const chatSources = new WeakMap<SessionBinding, ObservableSnapshot<ChatSnapshot>>()
+  const retirementViews = new WeakMap<SessionBinding, NonNullable<ChatViewSlotProps['registerHistoryView']>>()
+  const registerHistoryViewFor = (binding: SessionBinding) => {
+    const existing = retirementViews.get(binding)
+    if (existing !== undefined) return existing
+    if (binding.session.observeDesktopHistoryRetirement === undefined) return undefined
+    const retirement = new HistoryViewRetirement()
+    const scope = binding.sessionId
+    const register = () => retirement.mount(scope)
+    retirementViews.set(binding, register)
+    binding.ctx.effect(() => {
+      const unsubscribe = binding.session.observeDesktopHistoryRetirement?.((revision, apply, acknowledge) => {
+        const request = { scope, revision }
+        if (!retirement.begin(request, acknowledge)) return
+        const epoch = apply()
+        if (epoch === undefined || !retirement.bindEpoch(request, epoch)) retirement.cancel(revision)
+      })
+      return () => {
+        unsubscribe?.()
+        retirement.close()
+        retirementViews.delete(binding)
+      }
+    }, 'ui-chat: observe Desktop history retirement')
+    return register
+  }
   const quotaSubscriptions = new Set<() => Promise<void>>()
   ctx.effect(() => async () => {
     await Promise.all([...quotaSubscriptions].map(dispose => dispose()))
@@ -356,6 +381,7 @@ export function apply(ctx: Context): void {
           createHistoryAssembler: () => ctx.uiConversation.createAssembler(),
           // The view re-checks the captured authority itself before publishing, so a stale
           // answer is refused even when no notification has arrived yet.
+          registerHistoryView: registerHistoryViewFor(binding),
           holdsHistoryAuthority: (authority) => {
             if (ctx.sessions.binding(sessionId) !== binding) return false
             const current = ctx.sessions.binding(sessionId)
