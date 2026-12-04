@@ -94,8 +94,15 @@ it('seeks remote anchors through Main and rejects a late result after rewind', a
   mock.remote.session.list.mockResolvedValue(ok({ items: [
     { sessionId: id, agentAvailable: true, blank: false, running: false, updatedAt: 1 },
   ] }))
+  const version = 'host-before-rewind'
+  const cachedOpening = { startSeq: 400, endSeq: 401, historyVersion: version,
+    entries: pageRecords([ev.turnStart(SessionSeq(400), 1)]) }
   mock.stream(FOLLOW, ([value], stream) => {
-    stream.push(followSnapshot(historyValue([ev.turnStart(SessionSeq(400), 1)], true), value as SessionFollowRequest))
+    const follow = value as SessionFollowRequest
+    const frame = followSnapshot(historyValue([ev.turnStart(SessionSeq(400), 1)], true), follow)
+    stream.push(follow.desktopHistoryOpening === undefined ? frame : {
+      ...frame, records: [], desktopHistoryOpening: follow.desktopHistoryOpening, historyVersion: version,
+    })
   })
   const answer = { startSeq: 254, endSeq: 258, historyVersion: 'host-before-rewind',
     entries: pageRecords([254, 255, 256, 257].map(seq => ev.turnStart(SessionSeq(seq), 1))) }
@@ -104,6 +111,8 @@ it('seeks remote anchors through Main and rejects a late result after rewind', a
   let delayed = false
   desktop.request.mockImplementation((command, ...args) => {
     if (command === 'open') return { ...request(command, ...args) as object, paged: true }
+    if (command === 'candidate') return cachedOpening
+    if (command === 'verify') return true
     if (command !== 'relaySeek') return request(command, ...args)
     const range = args[1] as { startSeq: number; endSeq: number }
     if (range.endSeq === 400) return { ...range, historyVersion: answer.historyVersion,
@@ -118,6 +127,9 @@ it('seeks remote anchors through Main and rejects a late result after rewind', a
   using ref = ctx.sessions.retain(id, { source: 'gateway' })
   await ref.ready
   const { session } = ref.binding
+  expect(ref.binding.eventSource.getSnapshot().entries.map(({ event }) => event.seq)).toEqual([400])
+  expect(desktop.request).toHaveBeenCalledWith('verify', expect.any(Number), { startSeq: 400, endSeq: 401, historyVersion: version })
+  expect(desktop.request.mock.calls.some(([command]) => command === 'relayWarm')).toBe(false)
   const window = await session.seekHistory(254, 258)
   expect(window?.entries.map(({ event }) => event.seq)).toEqual([254, 255, 256, 257])
   expect(window && session.holdsSeekAuthority(window.authority)).toBe(true)

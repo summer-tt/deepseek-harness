@@ -250,7 +250,8 @@ export class SessionEventStream extends RemoteJournalStream<
       && authorization !== undefined && authorization.route === undefined
     // The warm body is only offered beside the exact version it was accepted under, and only
     // until this stream learns the held range is stale for its own generation.
-    const staged = localVersion && !this.warmOpeningRefused ? await this.stagedOpening() : undefined
+    const relayVersion = this.sessionOptions.desktopHistory !== undefined && authorization?.route?.historyPageVersion === 4
+    const staged = (localVersion || relayVersion) && !this.warmOpeningRefused ? await this.stagedOpening() : undefined
     signal.throwIfAborted()
     for await (const frame of this.remote.session.follow({
       address: this.address,
@@ -259,6 +260,7 @@ export class SessionEventStream extends RemoteJournalStream<
       ...this.repairRequest(request),
       ...verifiedFields(authorization),
       ...(localVersion ? { localHistoryVersion: true } : {}),
+      ...(relayVersion ? { remoteHistoryPageVersion: 4 } : {}),
       ...(staged === undefined ? {} : { desktopHistoryOpening: openingOf(staged) }),
       ...(history?.start === undefined ? {} : { historyWindowStart: history.start }),
     }, signal)) {
@@ -316,9 +318,9 @@ export class SessionEventStream extends RemoteJournalStream<
         }
         assistantRevision = frame.assistantStream.revision
         this.followAuthorization = authorization
-        const version = localVersion && 'historyVersion' in frame && typeof frame.historyVersion === 'string'
+        const version = (localVersion || relayVersion) && 'historyVersion' in frame && typeof frame.historyVersion === 'string'
           ? frame.historyVersion : undefined
-        this.historyVersion = version
+        this.historyVersion = localVersion ? version : undefined
         // assertOpening established that the published records end exactly at this cursor.
         const openingEnd = frame.cursor + 1
         yield {

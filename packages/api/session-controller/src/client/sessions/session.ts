@@ -1315,7 +1315,7 @@ export class Session implements SessionFace {
           return { records: page.entries, hasMore: startSeq > 0 }
         },
       }),
-      ...(desktop === undefined || binding?.paged !== true || binding.scope !== undefined || this.desktopHistoryCompatibility
+      ...(desktop === undefined || binding?.paged !== true || (binding.scope === undefined && this.desktopHistoryCompatibility)
         ? {} : { desktopHistory: {
           versionLost: (compatibility) => {
             if (generation === this.openGeneration && this.events === events) this.invalidateDesktopHistoryVersion(compatibility)
@@ -1456,7 +1456,7 @@ export class Session implements SessionFace {
     const accepted = page.acceptedOpening
     const binding = this.desktopHistoryBinding
     const tail = entries.at(-1)?.event.seq
-    if (page.authority && binding?.scope !== undefined && tail !== undefined) {
+    if (page.authority && page.staged !== true && binding?.scope !== undefined && tail !== undefined) {
       const startSeq = Math.max(entries[0]?.event.seq ?? tail, tail - DESKTOP_HISTORY_SEEK_RECORDS + 1)
       this.options.history?.desktop?.relayWarm(binding, { startSeq, endSeq: tail + 1, throughSeq: tail })
     }
@@ -1468,7 +1468,7 @@ export class Session implements SessionFace {
     } else if (this.acceptedCut?.historyVersion !== page.historyVersion) {
       this.acceptedCut = undefined
     }
-    if (page.authority && accepted !== undefined && binding?.paged === true
+    if (page.authority && accepted !== undefined && binding?.paged === true && binding.scope === undefined
       && accepted.historyVersion === page.historyVersion) {
       this.options.history?.desktop?.adopt(binding, accepted)
     }
@@ -1512,7 +1512,7 @@ export class Session implements SessionFace {
     const binding = this.desktopHistoryBinding
     const start = entries[0]?.event.seq
     const tail = entries.at(-1)?.event.seq
-    if (binding?.paged === true && start !== undefined && tail !== undefined && historyVersion !== undefined
+    if (binding?.paged === true && binding.scope === undefined && start !== undefined && tail !== undefined && historyVersion !== undefined
       && historyVersion === this.desktopHistoryVersion) {
       this.options.history?.desktop?.retain(binding, historyVersion, start, tail + 1)
     }
