@@ -201,7 +201,7 @@ export interface DesktopHistoryCommands {
 /** A definitive loss of presentation authority, or a metadata-only cache usage change. */
 export type DesktopHistoryNotice = { readonly type: 'usage' } | { readonly type: 'reset' }
   | { readonly type: 'revoked'; readonly scope?: DesktopHistoryScope; readonly sessionId?: SessionId }
-  | { readonly type: 'version-invalidated'; readonly sessionId: SessionId }
+  | { readonly type: 'version-invalidated'; readonly sessionId: SessionId; readonly scope?: DesktopHistoryScope }
   | {
     readonly type: 'retire-document'
     readonly sessionId: SessionId

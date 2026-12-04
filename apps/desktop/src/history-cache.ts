@@ -75,7 +75,7 @@ export class DesktopHistoryPool {
   constructor(
     private readonly publish: (notice: DesktopHistoryNotice, addressed?: ReadonlySet<object>) => void,
     private readonly admitPublication?: (client: object, address: SessionAddress, version: string) => boolean,
-    private readonly retirePublications?: (id: SessionHistoryInvalidation['sessionId']) => ReadonlySet<object>,
+    private readonly retirePublications?: (id: SessionHistoryInvalidation['sessionId'], scope?: DesktopHistoryScope) => ReadonlySet<object>,
   ) {}
 
   /** @param ownerEpoch Browser peer reported over the private Host IPC. Undefined discards the pool's authority. */
@@ -112,11 +112,17 @@ export class DesktopHistoryPool {
   }
 
   /** @param id Local Session invalidated by the current private Host. */
-  invalidateHistoryVersion(id: SessionHistoryInvalidation['sessionId']): void {
+  invalidateHistoryVersion(id: SessionHistoryInvalidation['sessionId'], scope?: DesktopHistoryScope): void {
+    if (serverOf(id) !== scope?.serverId) return
+    if (scope !== undefined) {
+      const current = this.routes.get(scope.serverId)
+      if (current?.cacheEpoch !== scope.cacheEpoch || current.cacheRevision !== scope.cacheRevision || current.revoked) return
+    }
     this.pages.invalidate(id)
-    this.invalidate(value => value.scope === undefined && dependsOn(value.address, id))
-    const addressed = this.retirePublications?.(id)
-    this.publish({ type: 'version-invalidated', sessionId: id }, addressed)
+    this.invalidate(value => value.scope?.serverId === scope?.serverId && value.scope?.cacheEpoch === scope?.cacheEpoch
+      && value.scope?.cacheRevision === scope?.cacheRevision && dependsOn(value.address, id))
+    const addressed = this.retirePublications?.(id, scope)
+    this.publish({ type: 'version-invalidated', sessionId: id, ...(scope === undefined ? {} : { scope }) }, addressed)
     this.changed()
   }
 

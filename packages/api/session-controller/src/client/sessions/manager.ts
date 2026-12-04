@@ -1153,15 +1153,14 @@ export class SessionManager {
       this.reconnectHistory?.()
       return
     }
-    if (notice.type === 'retire-document') {
+    if (notice.type === 'retire-document' || notice.type === 'version-invalidated') {
       const address = this.addressFor(notice.sessionId)
       const scope = desktopHistoryScope(this.history.presentation(address)?.route)
-      if (scope?.serverId !== notice.scope?.serverId || scope?.cacheEpoch !== notice.scope?.cacheEpoch) return
-      this.sessions.get(notice.sessionId)?.retireDesktopHistory(notice.revision, notice.acknowledge)
-      return
-    }
-    if (notice.type === 'version-invalidated') {
-      this.sessions.get(notice.sessionId)?.invalidateDesktopHistoryVersion()
+      if (scope?.serverId !== notice.scope?.serverId || scope?.cacheEpoch !== notice.scope?.cacheEpoch
+        || scope?.cacheRevision !== notice.scope?.cacheRevision) return
+      const session = this.sessions.get(notice.sessionId)
+      if (notice.type === 'retire-document') session?.retireDesktopHistory(notice.revision, notice.acknowledge)
+      else session?.invalidateDesktopHistoryVersion()
       return
     }
     if (notice.sessionId === undefined && notice.scope !== undefined) {

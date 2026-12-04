@@ -465,6 +465,27 @@ it('shrinks retained suffixes and applies one pool budget in settings revision o
   expect(await first.history.request('usage')).toEqual(limited)
 })
 
+it('retires history only for the exact current remote authorization and refuses late release', async () => {
+  const f = setup()
+  const product = await f.openProduct(false, OWNER)
+  const remote = { serverId: '1234abcd', cacheEpoch: 'pairing', cacheRevision: 2 }
+  const target = address(`zr~${remote.serverId}~rewound`)
+  const other = address(`zr~${remote.serverId}~unaffected`)
+  await product.history.request('route', { ...remote, routeEpoch: 'active', available: true })
+  const old = historyFor(target, 'before rewind')
+  await product.history.request('release', (await checkout(product.history, target, remote)).ticket, old, false)
+  const late = await checkout(product.history, target, remote)
+  const otherHistory = historyFor(other, 'other session')
+  await product.history.request('release', (await checkout(product.history, other, remote)).ticket, otherHistory, false)
+  f.pool.invalidateHistoryVersion(target.sessionId, { ...remote, cacheRevision: 1 })
+  expect((await checkout(product.history, target, remote)).window).toEqual(old)
+  f.pool.invalidateHistoryVersion(target.sessionId, remote)
+  await product.history.request('release', late.ticket, old, false)
+  expect(product.notices).toContainEqual({ type: 'version-invalidated', sessionId: target.sessionId, scope: remote })
+  expect((await checkout(product.history, target, remote)).window).toBeUndefined()
+  expect((await checkout(product.history, other, remote)).window).toEqual(otherHistory)
+})
+
 it('separates paired Host grants, rejects revoked tickets and clears the previous browser identity', async () => {
   const f = setup()
   const first = await f.openProduct(false, OWNER)
