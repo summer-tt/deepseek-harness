@@ -194,6 +194,11 @@ export class SessionController extends TypertRemoteService {
     return this.historyController.relayEvents(request, signal, authorized)
   }
 
+  /** Private relay check used immediately before publishing an attested page. */
+  isCurrentRelayHistoryVersion(id: SessionId, version: string): boolean {
+    return this.historyController.isCurrentRelayHistoryVersion(id, version)
+  }
+
   /** This Host supports queue transfer and compatible atomic moves. */
   readonly queueActionsVersion: NonNullable<SessionHistoryRoute['queueActionsVersion']> = 2
 

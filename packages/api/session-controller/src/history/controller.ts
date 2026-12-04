@@ -122,6 +122,11 @@ export class HistoryController {
     return page
   }
 
+  /** Check the attested version immediately before the relay sends its response. */
+  isCurrentRelayHistoryVersion(id: SessionId, version: string): boolean {
+    return this.desktopVersions?.current(id)?.version === version
+  }
+
   /**
    * Subscribe to Session events without reading or activating the Session.
    * @param request - Session address to subscribe.
