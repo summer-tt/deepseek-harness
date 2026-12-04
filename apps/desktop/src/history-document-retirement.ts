@@ -113,6 +113,12 @@ export class HistoryDocumentRetirementController {
     return result.promise
   }
 
+  reset(): void {
+    for (const result of this.collector.reset()) this.finish(result)
+    this.documents = new WeakMap()
+    this.holders = new WeakMap()
+  }
+
   close(): void {
     for (const result of this.collector.replaceMain()) this.finish(result)
     this.documents = new WeakMap()

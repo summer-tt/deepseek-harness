@@ -271,6 +271,23 @@ it('waits for the document that received history while ignoring an unused checko
   await expect(first.history.request('seek', opened.ticket, seek)).resolves.toBeUndefined()
   first.notices.find(notice => notice.type === 'retire-document')?.acknowledge()
   await expect(result).resolves.toMatchObject([{ outcome: 'confirmed', holders: 1, acknowledged: 1 }])
+
+  const reopened = await checkout(first.history, target)
+  await expect(first.history.request('seek', reopened.ticket, seek)).resolves.toMatchObject({ entries: body.entries })
+  f.pool.invalidateHistoryVersion(target.sessionId)
+  const pending = retire.mock.results[1]?.value?.result
+  await vi.waitFor(() => { expect(first.notices.filter(notice => notice.type === 'retire-document')).toHaveLength(2) })
+  retirement.reset()
+  f.pool.reset(OWNER)
+  await expect(pending).resolves.toMatchObject([{ outcome: 'unavailable' }])
+  await expect(first.history.request('owner', OWNER)).resolves.toBe(true)
+  f.pool.setHistoryVersionReader(async (_id, range) => ({ version: 'v1', cursor: 0, liveCursor: 1, window: range ? body : undefined }))
+  const fresh = await checkout(first.history, target)
+  await expect(first.history.request('seek', fresh.ticket, seek)).resolves.toMatchObject({ entries: body.entries })
+  f.pool.invalidateHistoryVersion(target.sessionId)
+  await vi.waitFor(() => { expect(first.notices.filter(notice => notice.type === 'retire-document')).toHaveLength(3) })
+  first.notices.filter(notice => notice.type === 'retire-document').at(-1)?.acknowledge()
+  await expect(retire.mock.results[2]?.value?.result).resolves.toMatchObject([{ outcome: 'confirmed', revision: 3 }])
 })
 
 it('counts ACKs on the bound port and retires it when the product document navigates', async () => {

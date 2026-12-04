@@ -387,6 +387,11 @@ export class HistoryDocumentAckCollector {
    */
   replaceMain(): readonly HistoryDocumentAckResult[] {
     this.replaced = true
+    return this.reset()
+  }
+
+  /** Clear an owning Host's generations without reusing Main's document revisions. */
+  reset(): readonly HistoryDocumentAckResult[] {
     const results: HistoryDocumentAckResult[] = []
     for (const state of this.scopes.values()) {
       state.current = undefined

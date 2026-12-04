@@ -37,6 +37,7 @@ import { DesktopBackendController } from './backend-controller.ts'
 import { DESKTOP_IPC, SCHEME, SECONDARY_WINDOW_ARGUMENT, isDesktopDocument, type DesktopUpdateState } from './ipc.ts'
 import { DesktopProductWindows } from './product-windows.ts'
 import { installDesktopHistoryCache } from './history-cache-ipc.ts'
+import { HistoryCacheRetirement } from './history-cache-retirement.ts'
 import { readDeviceInfo } from './device-info.ts'
 import { desktopUpdateReadyConfirmation, formatDesktopMessage, resolveDesktopLocale, resolveDesktopStartupLocale } from './locale.ts'
 import type { DesktopMessages } from './locale.ts'
@@ -527,10 +528,16 @@ async function main(): Promise<void> {
   const platformView = new DesktopPlatformView(join(app.getAppPath(), 'lib', 'preload-platform-account.cjs'),
     () => locale.id === 'zh-CN' ? 'zh_CN' : 'en_US', process.platform === 'win32' ? 'win32' : 'darwin',
     owner => isMandatory() || updateOverlays.input(owner).blocked)
-  const historyCache = installDesktopHistoryCache(productWindows, () => hostCookie !== undefined && !quitting && !isMandatory())
+  const historyRetirement = new HistoryCacheRetirement(globalThis.crypto.randomUUID(), {
+    maxRetiredPerScope: 4, maxRetiredTotal: 128, deadlineMs: 1_500,
+  }, 1_024)
+  const historyCache = installDesktopHistoryCache(
+    productWindows, () => hostCookie !== undefined && !quitting && !isMandatory(), historyRetirement,
+  )
   let historyOwner: string | undefined
   let historyHost: DesktopHostProcess | undefined
   const resetHistoryCache = (owner?: string): void => {
+    historyRetirement.reset()
     historyCache.reset(owner)
     if (owner !== undefined && historyHost !== undefined) historyCache.setHistoryVersionReader(historyHost.historyVersion.bind(historyHost))
   }
