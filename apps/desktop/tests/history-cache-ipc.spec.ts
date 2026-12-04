@@ -17,9 +17,13 @@ import { installDesktopHistoryCache } from '../src/history-cache-ipc.ts'
 import { DESKTOP_IPC, SECONDARY_WINDOW_ARGUMENT, type DshDesktopProductApi } from '../src/ipc.ts'
 import { DesktopProductWindows } from '../src/product-windows.ts'
 
-const ipc = vi.hoisted(() => ({ handlers: new Map<string, (event: IpcMainInvokeEvent, ...args: unknown[]) => unknown>() }))
+const ipc = vi.hoisted(() => ({
+  handlers: new Map<string, (event: IpcMainInvokeEvent, ...args: unknown[]) => unknown>(),
+  listeners: new Map<string, (event: Electron.IpcMainEvent) => void>(),
+}))
 vi.mock('electron', () => ({
   ipcMain: {
+    on(channel: string, listener: (event: Electron.IpcMainEvent) => void) { ipc.listeners.set(channel, listener) },
     handle(channel: string, handler: (event: IpcMainInvokeEvent, ...args: unknown[]) => unknown) {
       if (ipc.handlers.has(channel)) throw new Error(`Duplicate IPC handler for ${channel}`)
       ipc.handlers.set(channel, handler)
@@ -116,7 +120,22 @@ class NativeWindow extends EventEmitter {
     const exposed = new Map<string, unknown>()
     const electron = {
       contextBridge: { exposeInMainWorld: (key: string, value: unknown) => { exposed.set(key, value) } },
-      ipcRenderer: { invoke, on: renderer.on.bind(renderer), off: renderer.off.bind(renderer) },
+      ipcRenderer: {
+        invoke, on: renderer.on.bind(renderer), off: renderer.off.bind(renderer),
+        postMessage: (channel: string, _message: unknown, ports: MessagePort[]) => {
+          const mainPorts = ports.map(port => ({
+            on: (_event: 'message', handler: (event: { data: unknown }) => void) => {
+              port.addEventListener('message', (event) => { handler({ data: event.data }) })
+            },
+            once: (_event: 'close', handler: () => void) => { port.addEventListener('close', handler, { once: true }) },
+            start: () => { port.start() },
+            close: () => { port.close() },
+            postMessage: (message: unknown) => { port.postMessage(message) },
+          }))
+          const event = { sender: this.webContents, senderFrame: frame, ports: mainPorts }
+          ipc.listeners.get(channel)?.(event as unknown as Electron.IpcMainEvent)
+        },
+      },
     }
     preload.runInNewContext({
       exports: {},
@@ -128,7 +147,8 @@ class NativeWindow extends EventEmitter {
       location: new URL(frame.url),
       process: { platform: 'linux', argv: secondary ? [SECONDARY_WINDOW_ARGUMENT] : [], isMainFrame: main },
       document: { documentElement: { dataset: {} }, readyState: 'loading' },
-      window: { addEventListener() {} },
+      MessageChannel,
+      window: { addEventListener() {}, removeEventListener() {} },
     })
     const api = exposed.get('dshDesktop') as HistoryApi | undefined
     if (api === undefined) throw new Error('The preload did not expose dshDesktop')
@@ -136,15 +156,16 @@ class NativeWindow extends EventEmitter {
   }
 }
 
-function setup() {
+function setup(retirement?: Parameters<typeof installDesktopHistoryCache>[2]) {
   const windows = new DesktopProductWindows()
   const natives: NativeWindow[] = []
   let available = true
-  const pool = installDesktopHistoryCache(windows, () => available)
+  const pool = installDesktopHistoryCache(windows, () => available, retirement)
   pool.reset(OWNER)
   onTestFinished(() => {
     for (const native of natives) native.close()
     ipc.handlers.clear()
+    ipc.listeners.clear()
   })
   async function openNative(registered = true) {
     const native = new NativeWindow(natives.length + 1)
@@ -203,6 +224,38 @@ async function checkout(bridge: DesktopHistoryBridge, target: SessionAddress, sc
   if (opened === undefined) throw new Error('The document could not check out history')
   return opened
 }
+
+it('counts ACKs on the bound port and retires it when the product document navigates', async () => {
+  const attach = vi.fn<NonNullable<Parameters<typeof setup>[0]>['attach']>()
+  const detach = vi.fn()
+  const acknowledge = vi.fn()
+  const f = setup({ attach, detach, acknowledge, scope: () => undefined })
+  const first = await f.openProduct()
+  const channel = attach.mock.calls[0]?.[1]
+  if (channel === undefined) throw new Error('Missing product document port')
+  const wait = { mainInstance: 'main', scope: { hostProfile: OWNER, address: address('session') }, generation: 1, revision: 1 }
+  channel.invalidate(wait)
+  await vi.waitFor(() => { expect(first.notices).toHaveLength(1) })
+  const [notice] = first.notices
+  if (notice?.type !== 'retire-document') throw new Error('Missing retirement request')
+  notice.acknowledge()
+  await vi.waitFor(() => { expect(acknowledge).toHaveBeenCalledWith(channel, wait) })
+  channel.invalidate({ ...wait, revision: 2 })
+  await vi.waitFor(() => { expect(first.notices).toHaveLength(2) })
+  await first.native.loadURL(APP_URL)
+  const late = first.notices[1]
+  if (late?.type !== 'retire-document') throw new Error('Missing second retirement request')
+  late.acknowledge()
+  expect(detach).toHaveBeenCalledWith(channel)
+  expect(() => channel.invalidate({ ...wait, revision: 3 })).toThrow('port unavailable')
+  const { api } = first.native.loadPreload()
+  if (!('historyCache' in api)) throw new Error('Missing replacement product preload')
+  const stop = api.historyCache.subscribe(() => {})
+  onTestFinished(stop)
+  expect(attach).toHaveBeenCalledTimes(2)
+  expect(attach.mock.calls[1]?.[1]).not.toBe(channel)
+  expect(acknowledge).toHaveBeenCalledOnce()
+})
 
 it('shares one allocation, isolates cloned payloads, and retains history across a window replacement', async () => {
   const f = setup()

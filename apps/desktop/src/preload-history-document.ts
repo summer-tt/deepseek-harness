@@ -19,12 +19,16 @@ export function listenForHistoryRetirement(port: MessagePort, listener: (notice:
     const scope = 'scope' in message ? message.scope : undefined
     if (scope !== undefined && (typeof scope !== 'object' || scope === null
       || !('serverId' in scope) || typeof scope.serverId !== 'string'
-      || !('cacheEpoch' in scope) || typeof scope.cacheEpoch !== 'string')) return
+      || !('cacheEpoch' in scope) || typeof scope.cacheEpoch !== 'string'
+      || !('cacheRevision' in scope) || typeof scope.cacheRevision !== 'number' || !Number.isSafeInteger(scope.cacheRevision)
+      || scope.cacheRevision < 0)) return
     latestRevision = revision
     pending.add(revision)
     listener({
       type: 'retire-document', sessionId: message.sessionId as Extract<DesktopHistoryNotice, { type: 'retire-document' }>['sessionId'],
-      ...(scope === undefined ? {} : { scope: { serverId: scope.serverId, cacheEpoch: scope.cacheEpoch } }),
+      ...(scope === undefined ? {} : {
+        scope: { serverId: scope.serverId, cacheEpoch: scope.cacheEpoch, cacheRevision: scope.cacheRevision },
+      }),
       revision,
       acknowledge: () => {
         if (!active || !pending.delete(revision)) return

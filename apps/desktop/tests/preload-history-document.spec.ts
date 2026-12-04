@@ -13,7 +13,7 @@ it('sends one ACK per request and ignores callbacks after withdrawal or document
   const listener = vi.fn<Parameters<typeof listenForHistoryRetirement>[1]>()
   const dispose = listenForHistoryRetirement(port, listener)
   const send = (data: unknown) => { deliver?.({ data } as MessageEvent<unknown>) }
-  const invalidate = (revision: number) => send({ type: 'invalidate', revision, sessionId: 'session', scope: { serverId: 'abcd1234', cacheEpoch: 'current' } })
+  const invalidate = (revision: number) => send({ type: 'invalidate', revision, sessionId: 'session', scope: { serverId: 'abcd1234', cacheEpoch: 'current', cacheRevision: 1 } })
   invalidate(1)
   invalidate(1)
   invalidate(2)

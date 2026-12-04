@@ -6,6 +6,8 @@ import {
 } from '@deepseek-ai/dsh-api-session-controller/desktop-history-cache'
 import type { SessionAddress, SessionHistoryInvalidation } from '@deepseek-ai/dsh-api-session-controller/types'
 import { DesktopHistoryPool } from './history-cache.ts'
+import type { HistoryDocumentAckWait } from './history-document-ack.ts'
+import { HistoryDocumentPort } from './history-document-port.ts'
 import { readWindow } from './history-cache-validation.ts'
 import { DESKTOP_IPC } from './ipc.ts'
 import type { DesktopProductWindows } from './product-windows.ts'
@@ -39,9 +41,18 @@ const budget = z.object({ historyCacheSessionMiB: seq, historyCachePageMiB: seq 
 /**
  * @param windows Product window registry.
  * @param available Whether this workspace accepts cache requests.
+ * @param retirement Optional Main publication coordinator.
  * @returns The Host-scoped pool.
  */
-export function installDesktopHistoryCache(windows: DesktopProductWindows, available: () => boolean): DesktopHistoryPool {
+export function installDesktopHistoryCache(
+  windows: DesktopProductWindows, available: () => boolean,
+  retirement?: {
+    attach(client: object, port: HistoryDocumentPort): void
+    detach(port: HistoryDocumentPort): void
+    acknowledge(port: HistoryDocumentPort, wait: HistoryDocumentAckWait): void
+    scope(wait: HistoryDocumentAckWait): DesktopHistoryScope | undefined
+  },
+): DesktopHistoryPool {
   const documents = new WeakMap<WebContents, object>()
   const pool = new DesktopHistoryPool((notice) => {
     for (const window of windows.all()) {
@@ -51,7 +62,8 @@ export function installDesktopHistoryCache(windows: DesktopProductWindows, avail
       }
     }
   })
-  function document(event: IpcMainInvokeEvent): object {
+  const ports = new WeakMap<WebContents, HistoryDocumentPort>()
+  function document(event: Pick<IpcMainInvokeEvent, 'sender' | 'senderFrame'>): object {
     if (windows.sender(event) === undefined || !available()) throw new Error('Desktop history cache is unavailable')
     const contents = event.sender
     const existing = documents.get(contents)
@@ -59,6 +71,7 @@ export function installDesktopHistoryCache(windows: DesktopProductWindows, avail
     const client = {}
     documents.set(contents, client)
     const detach = (): void => {
+      ports.get(contents)?.close()
       pool.detach(client)
       documents.delete(contents)
       contents.off('did-start-navigation', navigation)
@@ -73,6 +86,24 @@ export function installDesktopHistoryCache(windows: DesktopProductWindows, avail
     contents.once('destroyed', detach)
     return client
   }
+  ipcMain.on(DESKTOP_IPC.historyDocumentPort, (event) => {
+    const [port] = event.ports
+    if (event.ports.length !== 1 || port === undefined || retirement === undefined
+      || windows.sender(event) === undefined || !available() || ports.has(event.sender)) {
+      for (const rejected of event.ports) rejected.close()
+      return
+    }
+    const { sender } = event
+    const client = document(event)
+    const channel = new HistoryDocumentPort(port, (wait) => {
+      if (ports.get(sender) === channel && windows.sender(event) !== undefined && available()) retirement.acknowledge(channel, wait)
+    }, () => {
+      if (ports.get(sender) === channel) ports.delete(sender)
+      retirement.detach(channel)
+    }, wait => retirement.scope(wait))
+    ports.set(sender, channel)
+    retirement.attach(client, channel)
+  })
   ipcMain.handle(DESKTOP_IPC.historyRequest, (event, command: unknown, a: unknown, b: unknown, c: unknown) => {
     const client = document(event)
     switch (command) {
