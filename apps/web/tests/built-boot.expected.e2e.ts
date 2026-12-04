@@ -174,6 +174,37 @@ it('boots the built plugin graph and renders a fixture session end to end', asyn
   }
 })
 
+it('renders Host-confirmed completion reminders in the built sidebar', async () => {
+  const { mock } = mountAssembledApp()
+  const endpoint = 'sessionStatus/follow'
+  const tree = await screen.findByRole('tree', { name: 'Sessions' }, { timeout: 10_000 })
+  const title = await within(tree).findByText('Fixture 历史会话')
+  const row = title.closest<HTMLElement>('[role="treeitem"]')
+  if (row === null) throw new Error('fixture Session title must belong to a tree row')
+  fireEvent.click(title)
+  for (let index = 0; index < 3; index += 1) fireEvent.click(await screen.findByRole('button', { name: 'Skip' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Allow once' }))
+  await act(async () => {
+    mock.streams.push('$events', { type: 'emit', event: 'api-session/status', args: ['fx-alpha', false] })
+    await mock.streams.drained('$events')
+  })
+  const completion = {
+    sessionId: 'fx-alpha', completedTurn: 1, failed: false, readTurn: 0, manualUnread: false,
+    completion: { token: 'fixture-completion', seq: 4, time: 10 }, completionRead: false,
+  }
+  await mock.streams.opened(endpoint, 1)
+  await act(async () => {
+    mock.streams.push(endpoint, { type: 'changed', state: completion })
+    await mock.streams.drained(endpoint)
+  })
+  await waitFor(() => { expect(row.querySelector('[data-state="done"]')).not.toBeNull() })
+  await act(async () => {
+    mock.streams.push(endpoint, { type: 'changed', state: { ...completion, completionRead: true } })
+    await mock.streams.drained(endpoint)
+  })
+  await waitFor(() => { expect(row.querySelector('[data-state="done"]')).toBeNull() })
+})
+
 it('boots without ui-chat and does not select another conversation view implicitly', async () => {
   mountAssembledApp({ exclude: ['@deepseek-ai/dsh-client-ui-chat'] })
 
