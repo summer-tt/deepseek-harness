@@ -342,6 +342,11 @@ export class DesktopHistoryClient {
     } catch (_error) { return undefined /* An unavailable cache falls back to the Host. */ }
   }
 
+  relayWarm(checkout: DesktopHistoryBinding, request: DesktopHistoryCommands['relayWarm']['args'][1]): void {
+    if (checkout.scope === undefined || checkout.paged !== true || !this.available(checkout)) return
+    void this.bridge.request('relayWarm', checkout.ticket, request).catch(() => {})
+  }
+
   async relaySeek(checkout: DesktopHistoryBinding, request: DesktopHistoryCommands['relaySeek']['args'][1]):
   Promise<DesktopHistoryCommands['relaySeek']['result']> {
     if (checkout.scope === undefined || !this.available(checkout)) return undefined

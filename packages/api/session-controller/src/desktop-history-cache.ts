@@ -193,6 +193,7 @@ export interface DesktopHistoryCommands {
   verify: { args: [ticket: number, opening: DesktopHistoryOpening]; result: boolean }
   page: { args: [ticket: number, request: DesktopHistoryPageRequest]; result: DesktopHistoryWindow | undefined }
   seek: { args: [ticket: number, request: DesktopHistorySeekRequest]; result: DesktopHistorySeekWindow | undefined }
+  relayWarm: { args: DesktopHistoryCommands['relaySeek']['args']; result: void }
   relaySeek: {
     args: [ticket: number, request: Omit<DesktopHistorySeekRequest, 'historyVersion'> & { readonly throughSeq: number }]
     result: Omit<DesktopHistorySeekWindow, 'header'> | undefined

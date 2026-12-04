@@ -1308,7 +1308,8 @@ export class Session implements SessionFace {
           read: async (request, throughSeq, version) => {
             if (this.desktopHistoryBinding !== binding) return undefined
             const page = await desktop.page(binding, request, throughSeq, version)
-            return page === undefined || this.desktopHistoryBinding !== binding ? undefined : { records: page.entries, hasMore: page.hasMore }
+            return page === undefined || this.desktopHistoryBinding !== binding
+              ? undefined : { records: page.entries, hasMore: page.hasMore }
           },
           opening: async (): Promise<DesktopHistoryStagedOpening | undefined> =>
             this.desktopHistoryCandidate(binding, generation, events),
@@ -1439,6 +1440,11 @@ export class Session implements SessionFace {
     // Only an opening the Host itself delivered teaches Main a range a later open may replace.
     const accepted = page.acceptedOpening
     const binding = this.desktopHistoryBinding
+    const tail = entries.at(-1)?.event.seq
+    if (page.authority && binding?.scope !== undefined && tail !== undefined) {
+      const startSeq = Math.max(entries[0]?.event.seq ?? tail, tail - DESKTOP_HISTORY_SEEK_RECORDS + 1)
+      this.options.history?.desktop?.relayWarm(binding, { startSeq, endSeq: tail + 1, throughSeq: tail })
+    }
     // A window installed without an accepted opening - a gap repair, or a follow that carried
     // no version - says nothing new about the cut. Keeping the previous one is what lets a read
     // stay bounded after such a window lands; a changed version still drops it.

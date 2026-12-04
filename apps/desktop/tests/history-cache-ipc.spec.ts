@@ -485,8 +485,9 @@ it('removes the legacy suffix and rejects a late legacy release when the route g
   expect(pool.usage(client).entries).toEqual([])
 })
 
-it('reuses a retained remote page across documents only after the Host confirms its version', async () => {
-  const pool = new DesktopHistoryPool(() => {})
+it('reuses a remote page retained by the recent opening without retaining a second copy', async () => {
+  const admitPublication = vi.fn(() => true)
+  const pool = new DesktopHistoryPool(() => {}, admitPublication)
   const scope = { serverId: '1234abcd', cacheEpoch: 'pairing', cacheRevision: 1 }
   const target = address(`zr~${scope.serverId}~retained`)
   const history = historyFor(target, 'retained records')
@@ -500,12 +501,17 @@ it('reuses a retained remote page across documents only after the Host confirms 
   const read = vi.fn(async (_id, _scope, _cut, _before, _signal, version) => version === page.historyVersion ? proof : page)
   pool.setRelayPageReader(read)
   const request = { startSeq: 0, endSeq: 1, throughSeq: 3 }
-  const cold = await pool.relaySeek(first, pool.open(first, target, scope)!.ticket, request)
-  expect(cold?.entries).toEqual(page.records)
+  await pool.relayWarm(first, pool.open(first, target, scope)!.ticket, request)
+  expect(admitPublication).not.toHaveBeenCalled()
+  const before = pool.usage(first)
+  expect(before.usedBytes).toBeGreaterThan(0)
+  expect(before.entries).toHaveLength(1)
   expect(pool.usage(second).entries).toEqual([])
-  pool.route(second, { ...scope, available: true, routeEpoch: 'second' })
+  pool.route(second, { ...scope, available: true, routeEpoch: 'second', historyPageVersion: 4 })
   const warm = await pool.relaySeek(second, pool.open(second, target, scope)!.ticket, request)
-  expect(warm).toEqual(cold)
+  expect(warm?.entries).toEqual(page.records)
+  expect(pool.usage(second).usedBytes).toBe(before.usedBytes)
+  expect(admitPublication).toHaveBeenCalledExactlyOnceWith(second, target, page.historyVersion, scope)
   expect(read.mock.calls.map(args => args[5])).toEqual([undefined, page.historyVersion])
   expect(pool.usage(second).entries).toMatchObject([{ address: target, scope }])
   pool.invalidateHistoryVersion(target.sessionId, scope)

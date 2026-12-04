@@ -473,7 +473,11 @@ export class DesktopHistoryPool {
     return result
   }
 
-  async relaySeek(client: object, ticket: number, request: DesktopHistoryCommands['relaySeek']['args'][1]):
+  async relayWarm(client: object, ticket: number, request: DesktopHistoryCommands['relayWarm']['args'][1]): Promise<void> {
+    await this.relaySeek(client, ticket, request, false)
+  }
+
+  async relaySeek(client: object, ticket: number, request: DesktopHistoryCommands['relaySeek']['args'][1], publish = true):
   Promise<DesktopHistoryCommands['relaySeek']['result']> {
     const active = this.tickets.get(ticket)
     const read = this.readRelayPage
@@ -530,7 +534,8 @@ export class DesktopHistoryPool {
       entries.push(...page.records.slice(start % DESKTOP_HISTORY_PAGE_SIZE))
       start = end
     }
-    if (historyVersion === undefined || this.admitPublication?.(client, address, historyVersion, scope) === false) return undefined
+    if (historyVersion === undefined) return undefined
+    if (publish && this.admitPublication?.(client, address, historyVersion, scope) === false) return undefined
     return { entries, historyVersion, startSeq: request.startSeq, endSeq: request.endSeq }
   }
 
@@ -560,7 +565,9 @@ export class DesktopHistoryPool {
    */
   revoke(client: object, id: SessionHistoryInvalidation['sessionId'], scope: DesktopHistoryScope | undefined): void {
     if (!this.clients.has(client) || serverOf(id) !== scope?.serverId || !this.current(client, scope)) return
-    if (scope === undefined) this.pages.invalidate(id)
+    this.pages.invalidate(id)
+    this.cancelRelayReads((session, authorization) => session === id && authorization.serverId === scope?.serverId
+      && authorization.cacheEpoch === scope?.cacheEpoch && authorization.cacheRevision === scope?.cacheRevision)
     this.invalidate(value => value.scope?.cacheEpoch === scope?.cacheEpoch && value.scope?.serverId === scope?.serverId
       && dependsOn(value.address, id))
     this.publish({ type: 'revoked', ...(scope === undefined ? {} : { scope }), sessionId: id })

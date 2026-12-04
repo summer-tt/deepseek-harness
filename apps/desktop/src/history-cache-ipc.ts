@@ -138,6 +138,7 @@ export function installDesktopHistoryCache(
       case 'page': return pool.page(client, seq.parse(a), page.parse(b))
       case 'seek': return pool.seek(client, seq.parse(a), seek.parse(b))
       case 'relaySeek': return pool.relaySeek(client, seq.parse(a), relaySeek.parse(b))
+      case 'relayWarm': return pool.relayWarm(client, seq.parse(a), relaySeek.parse(b))
       case 'revoke':
         pool.revoke(client, id.parse(a), scope.optional().parse(b))
         return
