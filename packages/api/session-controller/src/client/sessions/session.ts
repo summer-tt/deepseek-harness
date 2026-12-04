@@ -702,10 +702,11 @@ export class Session implements SessionFace {
 
   /** Rebuild an opened history source after address replacement.
    *  Invalidates any in-flight open first; projection state belongs to the independently
-   *  reconnecting control stream and remains untouched. */
-  async resync(): Promise<void> {
+   *  reconnecting control stream and remains untouched.
+   *  @param beforeOpen Optional bounded wait for the renderer to commit removal. */
+  async resync(beforeOpen?: Promise<void>): Promise<void> {
     if (this.openState === 'cold') return // never opened: no window to rebuild (doOpen flips to 'loading' synchronously, so cold implies no in-flight open)
-    this.openGeneration++
+    const generation = ++this.openGeneration
     this.clearOlderHistory()
     const events = this.events
     this.events = undefined
@@ -714,7 +715,19 @@ export class Session implements SessionFace {
     this.openState = 'cold'
     this.openError = null
     this.notifier.markDirty()
-    await Promise.all([closing, this.open()])
+    if (beforeOpen === undefined) {
+      await Promise.all([closing, this.open()])
+      return
+    }
+    const reopening = beforeOpen.then(() => {
+      if (this.openPromise !== reopening || generation !== this.openGeneration) return
+      this.openPromise = null
+      return this.open()
+    })
+    this.openState = 'loading'
+    this.openPromise = reopening
+    try { await Promise.all([closing, reopening]) }
+    finally { if (this.openPromise === reopening) this.openPromise = null }
   }
 
   // ---- Subscription API (useSyncExternalStore direct wiring) ----
@@ -938,15 +951,16 @@ export class Session implements SessionFace {
   /**
    * Drop version-bound presentation and retry under the current local Host grant.
    * @param compatibility Whether the Host omitted a version on an exact older response.
+   * @param beforeOpen Optional bounded wait for the renderer to commit removal.
    * @returns The epoch that cleared the old history, or undefined if the session did not apply the notice.
    */
-  invalidateDesktopHistoryVersion(compatibility = false): number | undefined {
+  invalidateDesktopHistoryVersion(compatibility = false, beforeOpen?: Promise<void>): number | undefined {
     if (this.desktopHistoryBinding?.paged !== true) return
     this.desktopHistoryCompatibility ||= compatibility
     this.options.history?.resetProjections()
     this.discardHistory()
     const clearedEpoch = this.historyEpoch
-    void this.resync().catch((error: unknown) => { console.error('[session-controller] history version resync failed:', error) })
+    void this.resync(beforeOpen).catch((error: unknown) => { console.error('[session-controller] history version resync failed:', error) })
     return clearedEpoch
   }
 

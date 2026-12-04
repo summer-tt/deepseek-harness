@@ -437,6 +437,43 @@ it('clears the renderer history when Main invalidates the pooled version', async
   } finally { unsubscribe() }
 }, 30_000)
 
+it('coalesces openings until the bounded renderer removal wait finishes', async ({ mock, start }) => {
+  const events = olderScript(20)
+  pooledDesktop(events)
+  hostSession(mock, events)
+  const { ctx } = await start()
+  await ctx.sessions.refresh()
+  await authorize(mock)
+  using retained = ctx.sessions.retain(ID, { source: 'gateway' })
+  await retained.ready
+  const session = retained.binding.session
+  const done = Promise.withResolvers<undefined>()
+  const follows = requests.length
+
+  const clearedEpoch = session.invalidateDesktopHistoryVersion(false, done.promise)
+  const pending = session.open()
+  expect(session.open()).toBe(pending)
+  expect(clearedEpoch).toBe(session.getSnapshot().historyEpoch)
+  expect(session.getSnapshot().historyAvailability).toBe('unavailable')
+  await Promise.resolve()
+  expect(requests).toHaveLength(follows)
+
+  done.resolve()
+  await pending
+  expect(requests).toHaveLength(follows + 1)
+  expect(session.getSnapshot().historyAvailability).toBe('confirmed')
+
+  const superseded = Promise.withResolvers<undefined>()
+  session.invalidateDesktopHistoryVersion(false, superseded.promise)
+  const oldOpening = session.open()
+  await session.resync()
+  expect(requests).toHaveLength(follows + 2)
+  superseded.resolve()
+  await oldOpening
+  expect(requests).toHaveLength(follows + 2)
+  expect(session.getSnapshot().historyAvailability).toBe('confirmed')
+}, 30_000)
+
 it('clamps a near-tail exact window to the attested cut', async ({ mock, start }) => {
   // 300 turns put the tail far past a 256-record lookahead, so a fixed cap would overshoot.
   const events = olderScript(20)
