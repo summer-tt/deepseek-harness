@@ -140,6 +140,14 @@ export class HistoryController {
     return page
   }
 
+  /** Attest a follow opening reached through the private authenticated relay service. */
+  relayOpening(request: SessionPageRequest, authorized: () => boolean): ReturnType<HistoryController['localHistory']> {
+    if (!authorized() || request.address.kind !== 'session' || request.address.sessionId.startsWith('zr~')) return undefined
+    const session = this.ctx.sessions.get(request.address.sessionId)
+    const versions = this.versions()
+    return (observation, page) => authorized() ? versions.attest(session, observation, page) : page
+  }
+
   /** Check the attested version immediately before the relay sends its response. */
   isCurrentRelayHistoryVersion(id: SessionId, version: string): boolean {
     return this.desktopVersions?.current(id)?.version === version

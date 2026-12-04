@@ -220,6 +220,11 @@ export class SessionController extends TypertRemoteService {
     return this.historyController.relayEvents(request, signal, authorized)
   }
 
+  /** Open a follow stream under authorization supplied by the serving relay. */
+  followRelayHistory(request: SessionFollowRequest, signal: AbortSignal, authorized: () => boolean): AsyncIterable<SessionFollowFrame> {
+    return this.webController.follow(request, signal, undefined, authorized)
+  }
+
   /** Private relay check used immediately before publishing an attested page. */
   isCurrentRelayHistoryVersion(id: SessionId, version: string): boolean {
     return this.historyController.isCurrentRelayHistoryVersion(id, version)

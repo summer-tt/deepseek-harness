@@ -33,10 +33,12 @@ export class WebController {
    * @param peer - transport-supplied caller identity.
    * @returns an opening snapshot followed by uncovered queued increments.
    */
-  async *follow(request: SessionFollowRequest, signal: AbortSignal, peer?: PeerScope): AsyncIterable<SessionFollowFrame> {
+  async *follow(request: SessionFollowRequest, signal: AbortSignal, peer?: PeerScope,
+    relayAuthorized?: () => boolean): AsyncIterable<SessionFollowFrame> {
     const sessionId = addressId(request.address)
     const spec = resolveHistoryRequest(request)
-    const desktop = this.historyController.localHistory(request, peer)
+    const desktop = relayAuthorized === undefined ? this.historyController.localHistory(request, peer)
+      : this.historyController.relayOpening(request, relayAuthorized)
     const start = request.historyWindowStart
     if (start !== undefined && (!Number.isSafeInteger(start) || start < 0 || Object.is(start, -0))) {
       throw new RemoteError('gateway/bad-request', 'historyWindowStart must be a non-negative safe integer', {})
@@ -58,8 +60,10 @@ export class WebController {
     // A claim is confirmed only against the version this request itself attested for its own opening.
     const claim = desktop === undefined ? undefined : claimedDesktopOpening(request.desktopHistoryOpening)
     signal.throwIfAborted()
-    const local = claim !== undefined && this.historyController.isCurrentDesktopOpening(request, peer, attested)
-      ? confirmedDesktopOpening(attested, claim) : undefined
+    const current = relayAuthorized === undefined ? this.historyController.isCurrentDesktopOpening(request, peer, attested)
+      : relayAuthorized() && attested.historyVersion !== undefined
+        && this.historyController.isCurrentRelayHistoryVersion(sessionId, attested.historyVersion)
+    const local = claim !== undefined && current ? confirmedDesktopOpening(attested, claim) : undefined
     let opening: SessionFollowFrame = {
       type: 'snapshot',
       header: { ...observation.header },

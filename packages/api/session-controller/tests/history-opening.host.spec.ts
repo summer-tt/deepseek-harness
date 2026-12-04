@@ -99,6 +99,30 @@ describe('Desktop opening acknowledgement', () => {
     expect(acknowledged.assistantStream).toEqual(ordinary.assistantStream)
   })
 
+  it('acknowledges an exact shared opening only through the authorized relay service', async () => {
+    const f = await fixture()
+    seed(f.session)
+    const request = { address: f.address, assistantStream: true } satisfies SessionFollowRequest
+    const initial = f.web.follow(request, f.abort.signal, undefined, () => true)[Symbol.asyncIterator]()
+    const first = await initial.next()
+    await initial.return?.()
+    if (first.done || first.value.type !== 'snapshot' || first.value.historyVersion === undefined) throw new Error('missing relay version')
+    const hint = { historyVersion: first.value.historyVersion, startSeq: 0, endSeq: 5 }
+    const read = async (authorized: boolean) => {
+      const stream = f.web.follow({ ...request, desktopHistoryOpening: hint }, f.abort.signal, undefined, () => authorized)
+        [Symbol.asyncIterator]()
+      try {
+        const frame = await stream.next()
+        if (frame.done || frame.value.type !== 'snapshot') throw new Error('missing relay opening')
+        return frame.value
+      } finally { await stream.return?.() }
+    }
+    await expect(read(true)).resolves.toMatchObject({ desktopHistoryOpening: hint, records: [] })
+    const unavailable = await read(false)
+    expect(unavailable.desktopHistoryOpening).toBeUndefined()
+    expect(unavailable.records).toHaveLength(5)
+  })
+
   it('keeps an ordinary snapshot when the live cut advances after acquiring its observation', async () => {
     const f = await fixture()
     seed(f.session)
