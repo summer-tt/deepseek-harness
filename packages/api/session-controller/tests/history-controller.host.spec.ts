@@ -182,6 +182,11 @@ describe('HistoryController passive reads', () => {
     expect(records).toHaveLength(244)
     expect(records?.[0]?.event.seq).toBe(256)
     expect(records?.at(-1)?.event.seq).toBe(499)
+    const snapshot = vi.spyOn(f.session, 'snapshotEvents')
+    await expect(f.history.relayEvents({ ...request, beforeSeq: 478 }, f.abort.signal, () => true)).resolves.toMatchObject({
+      historyVersion: page?.historyVersion,
+    })
+    expect(snapshot.mock.calls).toEqual([[256, 478]])
     const oversized = createUserMessage({ content: [{ type: 'text', text: 'x'.repeat(256 * 1024) }], source: { kind: 'user' } })
     f.session.append('user/message', oversized, { surfaceOp: 'append' })
     const latest = { address: f.address, remoteHistoryPageVersion: 4 } as const

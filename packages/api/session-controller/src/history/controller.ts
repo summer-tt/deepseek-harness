@@ -129,7 +129,10 @@ export class HistoryController {
       if (cursor > observation.cursor) return undefined
       const end = Math.min(cursor + 1, spec.beforeSeq ?? cursor + 1)
       const start = end === 0 ? 0 : Math.floor((end - 1) / DESKTOP_HISTORY_SEEK_RECORDS) * DESKTOP_HISTORY_SEEK_RECORDS
-      const records = pageRecords(observation.events.slice(start, end))
+      if (session === undefined || observation.source !== 'live' || observation.header !== session.header) return undefined
+      // The observation fixes the cut and the live journal is append-only within its version.
+      // Reading directly avoids materializing the entire observation for every aligned page.
+      const records = pageRecords(session.snapshotEvents(SessionLogOffset(start), SessionLogOffset(end)))
       const proven = versions.attest(session, observation, { cursor, records, hasMore: start > 0 })
       return { ...proven, header: observation.header }
     })
