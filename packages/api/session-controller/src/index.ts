@@ -195,6 +195,20 @@ export class SessionController extends TypertRemoteService {
     this.remoteHistoryRevoked = revoked
   }
 
+  private desktopRelayPageReader: ((id: SessionId, scope: DesktopHistoryScope,
+    throughSeq: number, beforeSeq: number, signal: AbortSignal) => Promise<unknown>) | undefined
+
+  registerDesktopRelayPageReader(reader: NonNullable<SessionController['desktopRelayPageReader']>): () => void {
+    this.desktopRelayPageReader = reader
+    return () => { if (this.desktopRelayPageReader === reader) this.desktopRelayPageReader = undefined }
+  }
+
+  readDesktopRelayPage(
+    id: SessionId, scope: DesktopHistoryScope, throughSeq: number, beforeSeq: number, signal: AbortSignal,
+  ): Promise<unknown> {
+    return this.desktopRelayPageReader?.(id, scope, throughSeq, beforeSeq, signal) ?? Promise.resolve(undefined)
+  }
+
   invalidateDesktopRelayHistory(id: SessionId, scope: DesktopHistoryScope): void {
     this.remoteHistoryRevoked?.(id, scope)
   }
