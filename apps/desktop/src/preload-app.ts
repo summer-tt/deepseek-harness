@@ -12,6 +12,7 @@ import { syncNativeTheme } from './preload-theme.ts'
 import { syncWindowsAppearance } from './preload-windows.ts'
 import { installMandatoryUpdateOverlay } from './preload-mandatory-overlay.ts'
 import { createDesktopBrowserBridge } from './preload-browser.ts'
+import { listenForHistoryRetirement } from './preload-history-document.ts'
 import type { FileDragHandle } from '@deepseek-ai/dsh-util-file-drag'
 
 function createProductApi(): DshDesktopProductApi {
@@ -24,7 +25,16 @@ function createProductApi(): DshDesktopProductApi {
       subscribe(listener) {
         const handle = (_event: Electron.IpcRendererEvent, notice: DesktopHistoryNotice): void => { listener(notice) }
         ipcRenderer.on(DESKTOP_IPC.historyNotice, handle)
-        return () => { ipcRenderer.off(DESKTOP_IPC.historyNotice, handle) }
+        const { port1, port2 } = new MessageChannel()
+        const closePort = listenForHistoryRetirement(port1, listener)
+        ipcRenderer.postMessage(DESKTOP_IPC.historyDocumentPort, null, [port2])
+        const dispose = (): void => {
+          ipcRenderer.off(DESKTOP_IPC.historyNotice, handle)
+          window.removeEventListener('pagehide', dispose)
+          closePort()
+        }
+        window.addEventListener('pagehide', dispose, { once: true })
+        return dispose
       },
     },
     fileActions: {

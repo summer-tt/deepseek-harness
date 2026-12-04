@@ -12,6 +12,7 @@ import type { DesktopFileDrag } from '@deepseek-ai/dsh-util-file-drag'
 export const DESKTOP_IPC = {
   historyRequest: 'dsh-desktop:history-request',
   historyNotice: 'dsh-desktop:history-notice',
+  historyDocumentPort: 'dsh-desktop:history-document-port',
   fileSave: 'dsh-desktop:file-save',
   clipboardImageRead: 'dsh-desktop:clipboard-image-read',
   shortcutsInput: 'dsh-desktop:shortcuts-input',
