@@ -180,6 +180,9 @@ export function createAssembledRemote(options: AssembledRemoteOptions = {}): Ass
   mock.stream('session/control', (_args, stream) => {
     stream.push(structuredClone(fixture.control))
   })
+  mock.stream('sessionStatus/follow', (_args, stream) => {
+    stream.push({ type: 'baseline', items: [] })
+  })
   mock.stream('job/list', (_args, stream) => {
     stream.push({ type: 'rows', jobs: [] })
   })

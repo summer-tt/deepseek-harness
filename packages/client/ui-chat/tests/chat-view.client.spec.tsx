@@ -682,7 +682,7 @@ it('acknowledges only an exact completion in a focused and visible main Chat', a
     const old = mark.mock.calls[0]![2]
     act(() => { h.setSession({ historyEpoch: 2, historyAvailability: 'cached' }) })
     expect(old.aborted).toBe(true)
-    await act(async () => { settlement.resolve() })
+    await act(async () => { settlement.resolve(undefined) })
     expect(mark).toHaveBeenCalledTimes(1)
     act(() => { h.set({ historyAvailability: 'confirmed', turnEnds: new Map([[1, 4]]) }) })
     expect(mark).toHaveBeenCalledTimes(1)
