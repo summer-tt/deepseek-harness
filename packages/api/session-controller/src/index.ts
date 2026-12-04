@@ -33,6 +33,7 @@ import { SessionSkillCatalog } from './skill-catalog.ts'
 import { SessionMediaReferences } from './media-references.ts'
 import { ArchivedSessionGate } from './archived-session-gate.ts'
 import { DEFAULT_HISTORY_CACHE_BUDGET, MAX_HISTORY_CACHE_MIB } from './history-cache-budget.ts'
+import type { DesktopHistoryScope } from './desktop-history-cache.ts'
 import type {
   DesktopHistoryVersionRange,
   DesktopHistoryVersionReceipt,
@@ -185,6 +186,17 @@ export class SessionController extends TypertRemoteService {
   registerDesktopHistory(peer: PeerScope, revoked: (id: SessionId) => void):
   (id: SessionId, range?: DesktopHistoryVersionRange) => DesktopHistoryVersionReceipt | undefined {
     return this.historyController.registerDesktopHistory(peer, revoked)
+  }
+
+  /** Private Desktop Host callback for rewind notifications validated by its relay client. */
+  private remoteHistoryRevoked: ((id: SessionId, scope: DesktopHistoryScope) => void) | undefined
+
+  registerDesktopRelayHistory(revoked: (id: SessionId, scope: DesktopHistoryScope) => void): void {
+    this.remoteHistoryRevoked = revoked
+  }
+
+  invalidateDesktopRelayHistory(id: SessionId, scope: DesktopHistoryScope): void {
+    this.remoteHistoryRevoked?.(id, scope)
   }
 
   /** Private relay entry point. Its authorization check must come from the serving relay. */

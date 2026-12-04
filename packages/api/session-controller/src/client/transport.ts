@@ -201,7 +201,9 @@ export class SessionEventStream extends RemoteJournalStream<
   private warmOpeningRefused = false
 
   /** Read one aligned relay page without changing the ordinary follow or pagination cursor. */
-  async readAttestedRelayPage(throughSeq: number, beforeSeq: number, signal: AbortSignal): Promise<SessionJournalPage | undefined> {
+  async readAttestedRelayPage(
+    throughSeq: number, beforeSeq: number, signal: AbortSignal,
+  ): Promise<(SessionJournalPage & { readonly cursor: number }) | undefined> {
     const authorization = this.sessionOptions.history?.()?.authorization
     if (authorization?.route?.historyPageVersion !== 4 || this.address.kind !== 'session') return undefined
     if (!Number.isSafeInteger(beforeSeq) || beforeSeq <= 0

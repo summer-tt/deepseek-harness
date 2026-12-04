@@ -551,8 +551,8 @@ async function main(): Promise<void> {
           segmentBytes: 256 * 1024, recordBytes: 4096, queuedBytes: 64 * 1024,
         })
         operationJournal.enqueue(JSON.stringify(record))
-      }, (sessionId) => {
-        if (historyHost === host) historyCache.invalidateHistoryVersion(sessionId)
+      }, (sessionId, scope) => {
+        if (historyHost === host) historyCache.invalidateHistoryVersion(sessionId, scope)
       })
     return {
       start: async () => {

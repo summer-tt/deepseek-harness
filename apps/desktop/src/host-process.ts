@@ -4,7 +4,7 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import { join } from 'node:path'
 import { z } from 'zod'
 import type { SessionHistoryInvalidation } from '@deepseek-ai/dsh-api-session-controller/types'
-import type { DesktopHistoryRetentionRequest } from '@deepseek-ai/dsh-api-session-controller/desktop-history-cache'
+import type { DesktopHistoryRetentionRequest, DesktopHistoryScope } from '@deepseek-ai/dsh-api-session-controller/desktop-history-cache'
 import type { DesktopHistoryVersion } from './history-cache.ts'
 import { readPrivateHistoryWindow } from './history-cache-validation.ts'
 
@@ -40,6 +40,7 @@ type DesktopHostEvent = ReadyEvent | FatalEvent | PlatformSessionEvent | {
 } | { readonly type: 'shutdown-complete' } | {
   readonly type: 'history-version-revoked'
   readonly sessionId: SessionHistoryInvalidation['sessionId']
+  readonly scope?: DesktopHistoryScope
 } | {
   readonly type: 'history-version'
   readonly requestId: number
@@ -81,6 +82,8 @@ export const QUIT_INSPECTION_DEADLINE_MS = 2_000
 
 const MAX_HOST_DIAGNOSTIC_CHARS = 64 * 1024
 const runIdSchema = z.uuid()
+const historyScopeSchema = z.object({ serverId: z.string().regex(/^[0-9a-f]{8}$/u),
+  cacheEpoch: z.string().min(1).max(256), cacheRevision: z.number().int().nonnegative() })
 
 function isDesktopHostEvent(message: unknown): message is DesktopHostEvent {
   if (typeof message !== 'object' || message === null || !('type' in message)) return false
@@ -95,6 +98,7 @@ function isDesktopHostEvent(message: unknown): message is DesktopHostEvent {
         && (candidate.supportsHistoryVersion === undefined || candidate.supportsHistoryVersion === true)
     case 'history-version-revoked':
       return typeof candidate.sessionId === 'string' && candidate.sessionId.length > 0 && candidate.sessionId.length <= 1024
+        && (candidate.scope === undefined || historyScopeSchema.safeParse(candidate.scope).success)
     case 'history-version':
       return Number.isSafeInteger(candidate.requestId) && (candidate.version === null ? candidate.cursor === undefined
         : typeof candidate.version === 'string' && candidate.version.length > 0 && candidate.version.length <= 256
@@ -230,7 +234,7 @@ export class DesktopHostProcess {
 
     private readonly onPlatformSession?: (session: PlatformSession | null) => void,
     private readonly onPluginOperation?: (record: PluginOperationRecord) => void,
-    private readonly onHistoryVersionRevoked?: (id: SessionHistoryInvalidation['sessionId']) => void,
+    private readonly onHistoryVersionRevoked?: (id: SessionHistoryInvalidation['sessionId'], scope?: DesktopHistoryScope) => void,
   ) {}
 
   /**
@@ -278,7 +282,7 @@ export class DesktopHostProcess {
       if (message.type === 'starting') this.runId = message.runId
       else if (message.type === 'ready') this.readyResolve({ url: message.url, injections: message.injections,
         historyOwner: message.historyOwner, supportsHistoryVersion: message.supportsHistoryVersion })
-      else if (message.type === 'history-version-revoked') this.onHistoryVersionRevoked?.(message.sessionId)
+      else if (message.type === 'history-version-revoked') this.onHistoryVersionRevoked?.(message.sessionId, message.scope)
       else if (message.type === 'platform-session') this.onPlatformSession?.(message.session)
       else if (message.type === 'shutdown-complete') {
         if (this.stopping) this.shutdownCompleted = true

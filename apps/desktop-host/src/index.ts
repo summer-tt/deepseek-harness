@@ -152,6 +152,9 @@ async function main(): Promise<void> {
   control.historyVersion = history?.registerDesktopHistory?.(peer, (sessionId) => {
     void send({ type: 'history-version-revoked', sessionId }).catch((error: unknown) => { console.error(error) })
   })
+  history?.registerDesktopRelayHistory?.((sessionId, scope) => {
+    void send({ type: 'history-version-revoked', sessionId, scope }).catch((error: unknown) => { console.error(error) })
+  })
   const url = ctx.connection.authenticatedUrl(`${ctx.webServer.protocol}//127.0.0.1:${String(ctx.webServer.port)}`)
   if (process.connected) process.send?.({ type: 'ready', url, historyOwner: peer.id,
     ...(control.historyVersion === undefined ? {} : { supportsHistoryVersion: true }),
