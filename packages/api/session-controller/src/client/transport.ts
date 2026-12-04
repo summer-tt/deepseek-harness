@@ -3,7 +3,6 @@
 import type {} from '@deepseek-ai/dsh-api-session-controller/remote'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
 import {
-  isRemoteFailure,
   RemoteJournalStream,
   RemoteSnapshotStream,
   RemoteStreamCarrierError,
@@ -24,7 +23,7 @@ import type {
   SessionProjectionBaseline,
   SessionWireHeader,
 } from '../types.ts'
-import { DESKTOP_HISTORY_PAGE_SIZE, type DesktopHistorySeekWindow, type DesktopHistoryStagedOpening } from '../desktop-history-cache.ts'
+import type { DesktopHistorySeekWindow, DesktopHistoryStagedOpening } from '../desktop-history-cache.ts'
 import {
   historyEntries,
   historyRecordFirstSeq,
@@ -199,33 +198,6 @@ export class SessionEventStream extends RemoteJournalStream<
   private historyVersion: string | undefined
   /** A rejected warm acknowledgement forbids another hint from this stream. */
   private warmOpeningRefused = false
-
-  /** Read one aligned relay page without changing the ordinary follow or pagination cursor. */
-  async readAttestedRelayPage(
-    throughSeq: number, beforeSeq: number, signal: AbortSignal,
-  ): Promise<(SessionJournalPage & { readonly cursor: number }) | undefined> {
-    const authorization = this.sessionOptions.history?.()?.authorization
-    if (authorization?.route?.historyPageVersion !== 4 || this.address.kind !== 'session') return undefined
-    if (!Number.isSafeInteger(beforeSeq) || beforeSeq <= 0
-      || !Number.isSafeInteger(throughSeq) || beforeSeq - 1 > throughSeq) return undefined
-    const result = await this.remote.session.page({ address: this.address, throughSeq, beforeSeq,
-      remoteHistoryPageVersion: 4, ...verifiedFields(authorization) }, signal)
-    signal.throwIfAborted()
-    if (this.sessionOptions.history?.()?.authorization !== authorization) return undefined
-    if (!result.ok) {
-      if (isRemoteFailure(result.error) && ['history-version-unsupported', 'history-version-unavailable'].includes(result.error.code)) return undefined
-      throw result.error
-    }
-    const { records, cursor, hasMore, historyVersion } = result.value
-    if (typeof historyVersion !== 'string' || historyVersion.length === 0 || historyVersion.length > 256 || cursor !== throughSeq) return undefined
-    const start = Math.floor((beforeSeq - 1) / DESKTOP_HISTORY_PAGE_SIZE) * DESKTOP_HISTORY_PAGE_SIZE
-    if (records.length !== beforeSeq - start || hasMore !== (start > 0)) return undefined
-    for (const [index, record] of records.entries()) {
-      assertSessionWireEvent(record.event)
-      if (record.event.seq !== start + index) return undefined
-    }
-    return { records, cursor, hasMore, historyVersion, authorization, authority: false }
-  }
 
   /** The authority captured at dispatch, including when an opening rejects before its first frame. */
   get requestAuthority(): HistoryAuthorization | undefined { return this.requestedAuthorization }

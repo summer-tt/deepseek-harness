@@ -4,7 +4,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import {
   BYTES_PER_MIB, DEFAULT_HISTORY_CACHE_BUDGET, DESKTOP_HISTORY_PAGE_SIZE,
   cacheEntryOverhead, desktopHistoryKey, selectHistory,
-  type DesktopHistoryBridge, type DesktopHistoryCheckout, type DesktopHistoryNotice,
+  type DesktopHistoryBridge, type DesktopHistoryCheckout, type DesktopHistoryCommands, type DesktopHistoryNotice,
   type DesktopHistoryOpening, type DesktopHistoryScope, type DesktopHistorySeekRequest,
   type DesktopHistorySeekWindow, type DesktopHistoryStagedOpening,
   type DesktopHistoryUsage, type DesktopHistoryWindow,
@@ -340,6 +340,16 @@ export class DesktopHistoryClient {
       if (revision !== this.authorizationRevision || !this.allowed(checkout.address)) return undefined
       return window?.historyVersion === historyVersion ? window : undefined
     } catch (_error) { return undefined /* An unavailable cache falls back to the Host. */ }
+  }
+
+  async relaySeek(checkout: DesktopHistoryBinding, request: DesktopHistoryCommands['relaySeek']['args'][1]):
+  Promise<DesktopHistoryCommands['relaySeek']['result']> {
+    if (checkout.scope === undefined || !this.available(checkout)) return undefined
+    const revision = this.authorizationRevision
+    try {
+      const answer = await this.bridge.request('relaySeek', checkout.ticket, request)
+      return revision === this.authorizationRevision && this.available(checkout) ? answer : undefined
+    } catch (_error) { return undefined }
   }
 
   /**

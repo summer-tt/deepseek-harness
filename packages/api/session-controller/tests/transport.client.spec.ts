@@ -728,30 +728,6 @@ describe('Session Client stream adapters', () => {
 
 const VERIFIED_GRANT: HistoryAuthorization = { ownerEpoch: 'fixture-owner' as HistoryAuthorization['ownerEpoch'] }
 
-it('accepts an aligned relay page only under its current v4 grant', async () => {
-  const route = { serverId: '1234abcd', routeEpoch: 'relay-leg', available: true, historyPageVersion: 4 } as const
-  let authorization: HistoryAuthorization = { ...VERIFIED_GRANT, route }
-  const value = { cursor: 300, records: [entry(256), entry(257)], hasMore: true, historyVersion: 'host-version' }
-  const remote = new ScriptedSessionRemote([], [
-    { ok: true, value }, { ok: true, value: { ...value, records: [entry(255), entry(257)] } }, { ok: true, value },
-  ])
-  const read = new SessionEventStream(sessionClient(remote), ADDRESS, {
-    publish: vi.fn(), failed: vi.fn(), history: () => ({ authorization }),
-  })
-  const signal = new AbortController().signal
-  await expect(read.readAttestedRelayPage(300, 258, signal)).resolves.toMatchObject(value)
-  await expect(read.readAttestedRelayPage(300, 258, signal)).resolves.toBeUndefined()
-  const late = read.readAttestedRelayPage(300, 258, signal)
-  authorization = VERIFIED_GRANT
-  await expect(late).resolves.toBeUndefined()
-  await expect(read.readAttestedRelayPage(300, 258, signal)).resolves.toBeUndefined()
-  expect(remote.pageRequests).toEqual(Array.from({ length: 3 }, () => ({
-    address: ADDRESS, throughSeq: 300, beforeSeq: 258, remoteHistoryPageVersion: 4,
-    verifiedHistoryWindow: true, historyRouteEpoch: 'relay-leg',
-  })))
-  await read.dispose()
-})
-
 const verifiedOpening = snapshot(2, [entry(0), entry(1), entry(2)])
 
 it.each([

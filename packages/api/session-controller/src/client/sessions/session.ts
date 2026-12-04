@@ -37,7 +37,7 @@ import { isRemoteFailure } from '@deepseek-ai/dsh-api-gateway/client'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
 import { historyEntries, sameHistoryValue } from './history-records.ts'
 import {
-  DESKTOP_HISTORY_PAGE_SIZE, DESKTOP_HISTORY_SEEK_RECORDS, type DesktopHistoryOpening, type DesktopHistoryStagedOpening,
+  DESKTOP_HISTORY_SEEK_RECORDS, type DesktopHistoryOpening, type DesktopHistoryStagedOpening,
 } from '../../desktop-history-cache.ts'
 import {
   desktopHistoryScope, desktopHistorySeed,
@@ -1099,38 +1099,25 @@ export class Session implements SessionFace {
   }
 
   private async seekRelayHistory(binding: DesktopHistoryBinding, startSeq: number, endSeq: number): Promise<SeekHistoryWindow | undefined> {
-    const events = this.events
+    const desktop = this.options.history?.desktop
     const throughSeq = this.durableEntries.at(-1)?.event.seq
-    if (events === undefined || throughSeq === undefined || !Number.isSafeInteger(startSeq) || !Number.isSafeInteger(endSeq)
+    if (desktop === undefined || throughSeq === undefined || !Number.isSafeInteger(startSeq) || !Number.isSafeInteger(endSeq)
       || startSeq < 0 || endSeq - startSeq > DESKTOP_HISTORY_SEEK_RECORDS) return undefined
     const boundedEnd = Math.min(endSeq, throughSeq + 1)
     if (boundedEnd <= startSeq) return undefined
     const generation = this.openGeneration
     const remoteHistoryEpoch = this.historyEpoch
-    const entries: SessionLiveEventEntry[] = []
-    let historyVersion: string | undefined
-    for (let start = startSeq; start < boundedEnd;) {
-      const end = Math.min(boundedEnd, (Math.floor(start / DESKTOP_HISTORY_PAGE_SIZE) + 1) * DESKTOP_HISTORY_PAGE_SIZE)
-      let page
-      try { page = await events.readAttestedRelayPage(throughSeq, end, events.signal) } catch (error) {
-        if (this.events === events && generation === this.openGeneration) void this.handleHistoryFailure(error)
-        return undefined
-      }
-      if (page?.historyVersion === undefined || this.events !== events || generation !== this.openGeneration
-        || remoteHistoryEpoch !== this.historyEpoch || this.desktopHistoryBinding !== binding) return undefined
-      if ((historyVersion !== undefined && historyVersion !== page.historyVersion)
-        || (this.remoteSeekVersion !== undefined && this.remoteSeekVersion !== page.historyVersion)) {
-        void this.invalidateRewoundHistory()
-        return undefined
-      }
-      historyVersion = page.historyVersion
-      entries.push(...historyEntries(page.records.slice(start % DESKTOP_HISTORY_PAGE_SIZE)))
-      start = end
+    const window = await desktop.relaySeek(binding, { startSeq, endSeq: boundedEnd, throughSeq })
+    if (window === undefined || generation !== this.openGeneration || remoteHistoryEpoch !== this.historyEpoch
+      || this.desktopHistoryBinding !== binding || !desktop.available(binding)) return undefined
+    const { historyVersion } = window
+    if (this.remoteSeekVersion !== undefined && this.remoteSeekVersion !== historyVersion) {
+      void this.invalidateRewoundHistory()
+      return undefined
     }
-    if (historyVersion === undefined || this.options.history?.desktop?.available(binding) !== true) return undefined
     this.remoteSeekVersion = historyVersion
     return {
-      entries, startSeq, endSeq: boundedEnd, historyVersion,
+      ...window, entries: historyEntries(window.entries),
       authority: { generation, historyVersion, remoteHistoryEpoch, binding, address: this.sessionAddress() },
     }
   }
