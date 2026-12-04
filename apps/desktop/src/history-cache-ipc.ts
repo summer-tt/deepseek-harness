@@ -34,6 +34,9 @@ const range = z.object({ historyVersion: epoch, startSeq: seq, endSeq: seq.min(1
  */
 const seek = z.object({ historyVersion: epoch, startSeq: seq, endSeq: seq.min(1) })
   .refine(({ startSeq, endSeq }) => endSeq > startSeq && endSeq - startSeq <= DESKTOP_HISTORY_SEEK_RECORDS)
+const relaySeek = z.object({ startSeq: seq, endSeq: seq.min(1), throughSeq: seq })
+  .refine(({ startSeq, endSeq, throughSeq }) =>
+    endSeq > startSeq && endSeq - startSeq <= DESKTOP_HISTORY_SEEK_RECORDS && endSeq - 1 <= throughSeq)
 const opening = z.object({ historyVersion: epoch, startSeq: seq, endSeq: seq.min(1) })
   .refine(({ startSeq, endSeq }) => endSeq > startSeq && endSeq - startSeq <= DESKTOP_WARM_OPENING_RECORDS)
 const budget = z.object({ historyCacheSessionMiB: seq, historyCachePageMiB: seq })
@@ -51,7 +54,7 @@ export function installDesktopHistoryCache(
     detach(port: HistoryDocumentPort): void
     acknowledge(port: HistoryDocumentPort, wait: HistoryDocumentAckWait): void
     scope(wait: HistoryDocumentAckWait): DesktopHistoryScope | undefined
-    admit?(client: object, address: SessionAddress): boolean
+    admit?(client: object, address: SessionAddress, scope?: DesktopHistoryScope): boolean
     retire?(id: SessionHistoryInvalidation['sessionId'], signal?: AbortSignal, scope?: DesktopHistoryScope): { dispatched: ReadonlySet<object> }
   },
 ): DesktopHistoryPool {
@@ -66,7 +69,8 @@ export function installDesktopHistoryCache(
         contents.send(DESKTOP_IPC.historyNotice, notice)
       }
     }
-  }, retirement?.admit === undefined ? undefined : (client, address) => retirement.admit?.(client, address) === true,
+  }, retirement?.admit === undefined ? undefined
+    : (client, address, _version, scope) => retirement.admit?.(client, address, scope) === true,
   retirement?.retire === undefined ? undefined : (id, scope) => retirement.retire?.(id, undefined, scope).dispatched ?? new Set())
   function document(event: Pick<IpcMainInvokeEvent, 'sender' | 'senderFrame'>): object {
     if (windows.sender(event) === undefined || !available()) throw new Error('Desktop history cache is unavailable')
@@ -132,6 +136,7 @@ export function installDesktopHistoryCache(
       case 'verify': return pool.verify(client, seq.parse(a), opening.parse(b))
       case 'page': return pool.page(client, seq.parse(a), page.parse(b))
       case 'seek': return pool.seek(client, seq.parse(a), seek.parse(b))
+      case 'relaySeek': return pool.relaySeek(client, seq.parse(a), relaySeek.parse(b))
       case 'revoke':
         pool.revoke(client, id.parse(a), scope.optional().parse(b))
         return

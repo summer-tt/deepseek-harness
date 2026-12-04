@@ -539,7 +539,10 @@ async function main(): Promise<void> {
   const resetHistoryCache = (owner?: string): void => {
     historyRetirement.reset()
     historyCache.reset(owner)
-    if (owner !== undefined && historyHost !== undefined) historyCache.setHistoryVersionReader(historyHost.historyVersion.bind(historyHost))
+    if (owner !== undefined && historyHost !== undefined) {
+      historyCache.setHistoryVersionReader(historyHost.historyVersion.bind(historyHost))
+      historyCache.setRelayPageReader(historyHost.relayHistoryPage.bind(historyHost))
+    }
   }
   const backend = new DesktopBackendController((onFailure) => {
     const hostInspectPort = developmentHostInspectPort(development)

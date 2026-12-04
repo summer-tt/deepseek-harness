@@ -465,6 +465,34 @@ it('shrinks retained suffixes and applies one pool budget in settings revision o
   expect(await first.history.request('usage')).toEqual(limited)
 })
 
+it('registers the holder only after a private relay seek completes under its original grant', async () => {
+  const admitted = vi.fn(() => true)
+  const pool = new DesktopHistoryPool(() => {}, admitted)
+  const client = {}
+  pool.reset(OWNER)
+  pool.authorize(client, OWNER)
+  const scope = { serverId: '1234abcd', cacheEpoch: 'pairing', cacheRevision: 1 }
+  pool.route(client, { ...scope, available: true, routeEpoch: 'leg' })
+  const target = address(`zr~${scope.serverId}~remote-history`)
+  const value = historyFor(target, 'remote history')
+  const page = { cursor: 3, historyVersion: 'host-version', hasMore: false, records: value.entries.slice(0, 1) }
+  const checkout = pool.open(client, target, scope)!
+  const range = { startSeq: 0, endSeq: 1, throughSeq: 3 }
+  const blocked = Promise.withResolvers<typeof page>()
+  pool.setRelayPageReader(() => blocked.promise)
+  const late = pool.relaySeek(client, checkout.ticket, range)
+  pool.invalidateHistoryVersion(target.sessionId, scope)
+  blocked.resolve(page)
+  await expect(late).resolves.toBeUndefined()
+  expect(admitted).not.toHaveBeenCalled()
+  pool.setRelayPageReader(async () => page)
+  const fresh = pool.open(client, target, scope)!
+  await expect(pool.relaySeek(client, fresh.ticket, range)).resolves.toMatchObject({
+    entries: page.records, historyVersion: page.historyVersion,
+  })
+  expect(admitted).toHaveBeenCalledExactlyOnceWith(client, target, page.historyVersion, scope)
+})
+
 it('retires history only for the exact current remote authorization and refuses late release', async () => {
   const f = setup()
   const product = await f.openProduct(false, OWNER)

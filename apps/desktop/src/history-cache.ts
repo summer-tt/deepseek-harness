@@ -1,6 +1,7 @@
 /** Authorized, weighted history LRU owned by the Desktop main process. */
 import {
   BYTES_PER_MIB, DEFAULT_HISTORY_CACHE_BUDGET, DESKTOP_WARM_OPENING_BYTES, DESKTOP_WARM_OPENING_RECORDS,
+  DESKTOP_HISTORY_PAGE_SIZE, DESKTOP_HISTORY_SEEK_RECORDS, type DesktopHistoryCommands,
   fitsMeasuredHistoryReply, fitsPrivateSeekWindow, type SeekReplyMetadata, MAX_HISTORY_CACHE_ENTRIES,
   cacheEntryOverhead, desktopHistoryKey, isBudgetMiB, retainedWeightWithin, selectHistory,
   type DesktopHistoryAllocation,
@@ -10,6 +11,7 @@ import {
   type DesktopHistoryStagedOpening, type DesktopHistoryUsage, type DesktopHistoryWindow,
 } from '@deepseek-ai/dsh-api-session-controller/desktop-history-cache'
 import { DesktopHistoryPages, readSeekEntries } from './history-cache-pages.ts'
+import { readPrivateRelayPage } from './history-cache-validation.ts'
 import type { SessionAddress, SessionHistoryInvalidation, SessionHistoryRoute } from '@deepseek-ai/dsh-api-session-controller/types'
 
 type Allocation = DesktopHistoryAllocation & { readonly window: DesktopHistoryWindow; readonly ticket: number }
@@ -55,6 +57,8 @@ function dependsOn(address: SessionAddress, id: string): boolean {
 export class DesktopHistoryPool {
   private readonly pages = new DesktopHistoryPages()
   private readVersion: VersionReader | undefined
+  private readRelayPage: ((id: SessionHistoryInvalidation['sessionId'], scope: DesktopHistoryScope,
+    throughSeq: number, beforeSeq: number) => Promise<unknown>) | undefined
   private ownerEpoch: string | undefined
   private readonly clients = new Map<object, Map<string, DesktopHistoryScope>>()
   private readonly entries = new Map<string, Allocation>()
@@ -74,7 +78,7 @@ export class DesktopHistoryPool {
    */
   constructor(
     private readonly publish: (notice: DesktopHistoryNotice, addressed?: ReadonlySet<object>) => void,
-    private readonly admitPublication?: (client: object, address: SessionAddress, version: string) => boolean,
+    private readonly admitPublication?: (client: object, address: SessionAddress, version: string, scope?: DesktopHistoryScope) => boolean,
     private readonly retirePublications?: (id: SessionHistoryInvalidation['sessionId'], scope?: DesktopHistoryScope) => ReadonlySet<object>,
   ) {}
 
@@ -82,6 +86,7 @@ export class DesktopHistoryPool {
   reset(ownerEpoch?: string): void {
     this.ownerEpoch = ownerEpoch
     this.readVersion = undefined
+    this.readRelayPage = undefined
     this.clients.clear()
     this.entries.clear()
     this.pages.clear()
@@ -421,6 +426,43 @@ export class DesktopHistoryPool {
     return await this.checked(client, ticket, request.historyVersion, request.endSeq - 1,
       (_id, current) => seekWindowOf(current.window, request, current.version),
       { range: { startSeq: request.startSeq, endSeq: request.endSeq }, publication: true })
+  }
+
+  setRelayPageReader(read: DesktopHistoryPool['readRelayPage']): void { this.readRelayPage = read }
+
+  async relaySeek(client: object, ticket: number, request: DesktopHistoryCommands['relaySeek']['args'][1]):
+  Promise<DesktopHistoryCommands['relaySeek']['result']> {
+    const active = this.tickets.get(ticket)
+    const read = this.readRelayPage
+    if (active?.client !== client || active.scope === undefined || active.address.kind !== 'session' || read === undefined) return undefined
+    const { address, scope } = active
+    const current = (): boolean => read === this.readRelayPage && this.tickets.get(ticket) === active
+      && this.admitted(client, address, scope)
+    if (!current() || request.endSeq - request.startSeq > DESKTOP_HISTORY_SEEK_RECORDS) return undefined
+    const entries: DesktopHistorySeekWindow['entries'][number][] = []
+    let historyVersion: string | undefined
+    for (let start = request.startSeq; start < request.endSeq;) {
+      const end = Math.min(request.endSeq, (Math.floor(start / DESKTOP_HISTORY_PAGE_SIZE) + 1) * DESKTOP_HISTORY_PAGE_SIZE)
+      let value: unknown
+      try { value = await read(address.sessionId, scope, request.throughSeq, end) } catch (error) {
+        if (current() && typeof error === 'object' && error !== null && 'code' in error && error.code === 'history-version-changed') {
+          this.invalidateHistoryVersion(address.sessionId, scope)
+        }
+        return undefined
+      }
+      if (!current()) return undefined
+      const page = readPrivateRelayPage(value, request.throughSeq, end)
+      if (page === undefined) return undefined
+      if (historyVersion !== undefined && historyVersion !== page.historyVersion) {
+        this.invalidateHistoryVersion(address.sessionId, scope)
+        return undefined
+      }
+      historyVersion = page.historyVersion
+      entries.push(...page.records.slice(start % DESKTOP_HISTORY_PAGE_SIZE))
+      start = end
+    }
+    if (historyVersion === undefined || this.admitPublication?.(client, address, historyVersion, scope) === false) return undefined
+    return { entries, historyVersion, startSeq: request.startSeq, endSeq: request.endSeq }
   }
 
   private async checked<Result>(

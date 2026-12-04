@@ -15,6 +15,23 @@ const entry = z.strictObject({ type: z.literal('event'), event: z.strictObject({
   type: z.string().min(1), seq, time: z.number().int(), data: z.unknown().refine(value => value !== undefined),
   ignorable: z.literal(true).optional(), sourceEventSeqs: z.unknown().optional(), surfaceOp: z.unknown().optional(),
 }) })
+const remotePage = z.object({
+  cursor: seq, historyVersion: epoch, hasMore: z.boolean(), records: z.array(entry).max(DESKTOP_HISTORY_PAGE_SIZE),
+})
+
+export function readPrivateRelayPage(value: unknown, throughSeq: number, beforeSeq: number): {
+  readonly historyVersion: string
+  readonly records: readonly SessionHistoryRecord[]
+} | undefined {
+  const parsed = remotePage.safeParse(value)
+  if (!parsed.success || parsed.data.cursor !== throughSeq) return undefined
+  const { records, historyVersion, hasMore } = parsed.data
+  const start = Math.floor((beforeSeq - 1) / DESKTOP_HISTORY_PAGE_SIZE) * DESKTOP_HISTORY_PAGE_SIZE
+  if (hasMore !== (start > 0) || records.length !== beforeSeq - start
+    || records.some(({ event }, index) => event.seq !== start + index || event.type === 'assistant/live-chunk')) return undefined
+  return { historyVersion, records: records as readonly SessionHistoryRecord[] }
+}
+
 const window = z.object({ header, entries: z.array(entry).max(MAX_HISTORY_CACHE_RECORDS),
   hasMore: z.boolean(), historyVersion: epoch.optional() })
 

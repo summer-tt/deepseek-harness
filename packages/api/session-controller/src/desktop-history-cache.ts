@@ -193,6 +193,10 @@ export interface DesktopHistoryCommands {
   verify: { args: [ticket: number, opening: DesktopHistoryOpening]; result: boolean }
   page: { args: [ticket: number, request: DesktopHistoryPageRequest]; result: DesktopHistoryWindow | undefined }
   seek: { args: [ticket: number, request: DesktopHistorySeekRequest]; result: DesktopHistorySeekWindow | undefined }
+  relaySeek: {
+    args: [ticket: number, request: Omit<DesktopHistorySeekRequest, 'historyVersion'> & { readonly throughSeq: number }]
+    result: Omit<DesktopHistorySeekWindow, 'header'> | undefined
+  }
   revoke: { args: [id: SessionId, scope: DesktopHistoryScope | undefined]; result: void }
   budget: { args: [budget: SessionHistoryCacheBudget, revision: number]; result: void }
   usage: { args: []; result: DesktopHistoryUsage }
