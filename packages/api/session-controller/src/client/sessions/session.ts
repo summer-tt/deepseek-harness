@@ -938,13 +938,16 @@ export class Session implements SessionFace {
   /**
    * Drop version-bound presentation and retry under the current local Host grant.
    * @param compatibility Whether the Host omitted a version on an exact older response.
+   * @returns The epoch that cleared the old history, or undefined if the session did not apply the notice.
    */
-  invalidateDesktopHistoryVersion(compatibility = false): void {
+  invalidateDesktopHistoryVersion(compatibility = false): number | undefined {
     if (this.desktopHistoryBinding?.paged !== true) return
     this.desktopHistoryCompatibility ||= compatibility
     this.options.history?.resetProjections()
     this.discardHistory()
+    const clearedEpoch = this.historyEpoch
     void this.resync().catch((error: unknown) => { console.error('[session-controller] history version resync failed:', error) })
+    return clearedEpoch
   }
 
   /**

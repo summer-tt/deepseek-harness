@@ -408,6 +408,31 @@ it('accepts a separately-built equal address and refuses a changed authority', a
   expect(pool.seed()).toBeUndefined()
 }, 30_000)
 
+it('reports the precise cleared epoch and immediately drops the old seek authority', async ({ mock, start }) => {
+  const events = olderScript(20)
+  pooledDesktop(events)
+  hostSession(mock, events)
+  const { ctx } = await start()
+  await ctx.sessions.refresh()
+  await authorize(mock)
+  using retained = ctx.sessions.retain(ID, { source: 'gateway' })
+  await retained.ready
+  const session = retained.binding.session
+  const latest = events.at(-1)!.seq
+  const window = await session.seekHistory(latest - 1, latest + 1)
+  expect(window).toBeDefined()
+  expect(session.holdsSeekAuthority(window!.authority)).toBe(true)
+  const before = session.getSnapshot().historyEpoch!
+
+  const clearedEpoch = session.invalidateDesktopHistoryVersion()
+
+  expect(clearedEpoch).toBe(before + 1)
+  expect(session.getSnapshot().historyEpoch).toBe(clearedEpoch)
+  expect(session.getSnapshot().historyAvailability).toBe('unavailable')
+  expect(session.holdsSeekAuthority(window!.authority)).toBe(false)
+  await vi.waitFor(() => { expect(session.getSnapshot().historyAvailability).toBe('confirmed') })
+}, 30_000)
+
 it('clamps a near-tail exact window to the attested cut', async ({ mock, start }) => {
   // 300 turns put the tail far past a 256-record lookahead, so a fixed cap would overshoot.
   const events = olderScript(20)
