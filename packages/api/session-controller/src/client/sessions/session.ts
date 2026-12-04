@@ -975,7 +975,7 @@ export class Session implements SessionFace {
       if (!accepting) return undefined
       if (!applied) {
         applied = true
-        epoch = this.invalidateDesktopHistoryVersion(false, completion.promise)
+        epoch = this.clearDesktopHistory(false, completion.promise)
       }
       return epoch
     }
@@ -989,7 +989,7 @@ export class Session implements SessionFace {
     } finally {
       accepting = false
       if (!applied) {
-        this.invalidateDesktopHistoryVersion()
+        this.clearDesktopHistory(false)
         completion.resolve(undefined)
       }
     }
@@ -1003,6 +1003,10 @@ export class Session implements SessionFace {
    */
   invalidateDesktopHistoryVersion(compatibility = false, beforeOpen?: Promise<void>): number | undefined {
     if (this.desktopHistoryBinding?.paged !== true) return
+    return this.clearDesktopHistory(compatibility, beforeOpen)
+  }
+
+  private clearDesktopHistory(compatibility: boolean, beforeOpen?: Promise<void>): number {
     this.desktopHistoryCompatibility ||= compatibility
     this.options.history?.resetProjections()
     this.discardHistory()

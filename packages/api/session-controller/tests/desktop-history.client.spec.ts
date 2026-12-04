@@ -519,6 +519,7 @@ it('routes the preload retirement to the current binding observer and acknowledg
   desktop.deliver({ ...notice, scope: { serverId: '12345678', cacheEpoch: 'stale' } })
   expect(confirm).toBeUndefined()
   expect(session.getSnapshot().historyAvailability).toBe('confirmed')
+  session.releaseDesktopHistory(false)
   desktop.deliver(notice)
   const reopening = session.open()
   expect(replaced).not.toHaveBeenCalled()
