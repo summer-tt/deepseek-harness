@@ -51,6 +51,11 @@ type DesktopHostEvent = ReadyEvent | FatalEvent | PlatformSessionEvent | {
   readonly records?: unknown
   readonly error?: never
 } | {
+  readonly type: 'relay-history-page'
+  readonly requestId: number
+  readonly page?: unknown
+  readonly error?: 'history-version-changed'
+} | {
   readonly type: 'file-drag-resource'
   readonly requestId: number
   readonly resource: { readonly path: string; readonly sha256: string; readonly size: number } | null
@@ -99,6 +104,8 @@ function isDesktopHostEvent(message: unknown): message is DesktopHostEvent {
     case 'history-version-revoked':
       return typeof candidate.sessionId === 'string' && candidate.sessionId.length > 0 && candidate.sessionId.length <= 1024
         && (candidate.scope === undefined || historyScopeSchema.safeParse(candidate.scope).success)
+    case 'relay-history-page':
+      return Number.isSafeInteger(candidate.requestId) && (candidate.error === undefined || candidate.error === 'history-version-changed')
     case 'history-version':
       return Number.isSafeInteger(candidate.requestId) && (candidate.version === null ? candidate.cursor === undefined
         : typeof candidate.version === 'string' && candidate.version.length > 0 && candidate.version.length <= 256
@@ -291,7 +298,7 @@ export class DesktopHostProcess {
       else if (message.type === 'fatal') this.fail(new DesktopHostFatalError(message.message, message.diagnostic))
       else {
         const request = this.controlRequests.get(message.requestId)
-        if (message.error === undefined) request?.resolve(message)
+        if (message.error === undefined || message.type === 'relay-history-page') request?.resolve(message)
         else request?.reject(new Error(message.error))
       }
     })
@@ -368,10 +375,28 @@ export class DesktopHostProcess {
     } catch (_error) { return undefined /* An unavailable cache leaves exact history reads to the Host. */ }
   }
 
+  async relayHistoryPage(
+    sessionId: SessionHistoryInvalidation['sessionId'], scope: DesktopHistoryScope,
+    throughSeq: number, beforeSeq: number, signal?: AbortSignal,
+  ): Promise<unknown> {
+    const response = await this.control({ type: 'relay-history-page', sessionId, scope, throughSeq, beforeSeq },
+      2_000, 'desktop relay history page timed out', 'desktop relay history', signal).catch(() => undefined)
+    if (response?.type !== 'relay-history-page') return undefined
+    if (response.error !== undefined) throw Object.assign(new Error(response.error), { code: response.error })
+    return response.page
+  }
+
   private async control(
     request: { readonly type: 'update-tasks'; readonly action: 'inspect' | 'lock' | 'unlock' } | { readonly type: 'quit-inspection' }
       | { readonly type: 'file-drag-resource'; readonly address: string }
-      | ({ readonly type: 'history-version'; readonly sessionId: SessionHistoryInvalidation['sessionId'] } & Partial<HistoryRange>),
+      | ({ readonly type: 'history-version'; readonly sessionId: SessionHistoryInvalidation['sessionId'] } & Partial<HistoryRange>)
+      | {
+        readonly type: 'relay-history-page'
+        readonly sessionId: SessionHistoryInvalidation['sessionId']
+        readonly scope: DesktopHistoryScope
+        readonly throughSeq: number
+        readonly beforeSeq: number
+      },
     deadlineMs: number, deadlineMessage: string, operation: string, signal?: AbortSignal,
   ): Promise<DesktopHostControlResponse> {
     const child = this.child
@@ -382,7 +407,9 @@ export class DesktopHostProcess {
     const requestId = this.nextControlId++
     let timer: ReturnType<typeof setTimeout> | undefined
     const abort = (): void => {
-      if (request.type === 'file-drag-resource' && child.connected) child.send({ type: 'file-drag-cancel', requestId }, (_error) => {
+      const cancel = request.type === 'file-drag-resource' ? 'file-drag-cancel'
+        : request.type === 'relay-history-page' ? 'relay-history-page-cancel' : undefined
+      if (cancel !== undefined && child.connected) child.send({ type: cancel, requestId }, (_error) => {
         // The request still rejects locally if the Host has disconnected.
       })
       const reason: unknown = signal?.reason

@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
+import { SessionId } from '@deepseek-ai/dsh-session/types'
 import { DesktopHostFatalError, DesktopHostProcess, DesktopHostUncleanExitError, QUIT_INSPECTION_DEADLINE_MS } from '../src/host-process.ts'
 import { OperationJournal } from '../src/operation-journal.ts'
 import { readOperationHistory } from '../src/operation-history.ts'
@@ -48,6 +49,18 @@ process.on('message', message => {
       ...(message.address === 'denied' ? { error: 'File read denied' } : {}) })
     return
   }
+  if (message.type === 'relay-history-page-cancel') {
+    writeFileSync(join(process.argv[3], 'history-cancelled'), String(message.requestId))
+    return
+  }
+  if (message.type === 'relay-history-page') {
+    if (message.beforeSeq === 1) {
+      process.send({ type: message.type, requestId: message.requestId, page: { cursor: message.throughSeq, historyVersion: 'test-version' } })
+    } else if (message.beforeSeq === 2) {
+      process.send({ type: message.type, requestId: message.requestId, error: 'history-version-changed' })
+    }
+    return
+  }
   if (message.type === 'update-tasks') {
     process.send({ type: 'update-tasks', requestId: message.requestId, active: message.action === 'lock' })
     return
@@ -91,6 +104,21 @@ afterEach(async () => {
 })
 
 describe('desktop host process', () => {
+  it('correlates relay history replies and cancels an abandoned child request', async () => {
+    const runtime = projectWithHost()
+    const host = hostProcess(runtime)
+    await host.start()
+    const scope = { serverId: '12345678', cacheEpoch: 'test-pairing', cacheRevision: 1 }
+    const id = SessionId('zr~12345678~history')
+    await expect(host.relayHistoryPage(id, scope, 5, 1)).resolves.toEqual({ cursor: 5, historyVersion: 'test-version' })
+    await expect(host.relayHistoryPage(id, scope, 5, 2)).rejects.toMatchObject({ code: 'history-version-changed' })
+    const controller = new AbortController()
+    const pending = host.relayHistoryPage(id, scope, 5, 3, controller.signal)
+    controller.abort()
+    await expect(pending).resolves.toBeUndefined()
+    await vi.waitFor(() => { expect(existsSync(join(runtime, 'history-cancelled'))).toBe(true) })
+  })
+
   it('retains the announced run identity when startup fails before readiness', async () => {
     const runtime = projectWithHost(`
 process.send({ type: 'starting', runId: 'c254ab28-97c9-4382-95e6-2db9c66f98c8' })

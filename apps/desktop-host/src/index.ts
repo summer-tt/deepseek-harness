@@ -49,6 +49,7 @@ async function main(): Promise<void> {
   let stopping: Promise<void> | undefined
   const dragReads = new Map<number, AbortController>()
   const dragTasks = new Set<Promise<void>>()
+  const historyReads = new Map<number, AbortController>()
   const control: {
     updateTasks?: ReturnType<typeof installDesktopUpdateTaskControl>
     quitInspection?: ReturnType<typeof installDesktopQuitInspection>
@@ -60,6 +61,7 @@ async function main(): Promise<void> {
   })
   const stop = (): Promise<void> => stopping ??= (async () => {
     for (const abort of dragReads.values()) abort.abort()
+    for (const abort of historyReads.values()) abort.abort()
     await Promise.allSettled(dragTasks)
     // Startup failure is reported by main; shutdown only owns a tree that booted.
     const running = await application.catch(() => undefined)
@@ -96,6 +98,43 @@ async function main(): Promise<void> {
       })().catch((error: unknown) => { console.error(error) })
       dragTasks.add(task)
       void task.finally(() => { dragTasks.delete(task) })
+      return
+    }
+    if (message.type === 'relay-history-page-cancel') {
+      if ('requestId' in message && typeof message.requestId === 'number') historyReads.get(message.requestId)?.abort()
+      return
+    }
+    if (message.type === 'relay-history-page') {
+      const value = message as Record<string, unknown>
+      const { requestId, sessionId, beforeSeq, throughSeq } = value
+      const scope = value.scope as Record<string, unknown> | undefined
+      if (typeof requestId !== 'number' || !Number.isSafeInteger(requestId) || historyReads.has(requestId)) return
+      const read = async (): Promise<void> => {
+        if (stopping !== undefined || historyReads.size >= 32 || typeof sessionId !== 'string'
+          || sessionId.length === 0 || sessionId.length > 1024
+          || typeof beforeSeq !== 'number' || !Number.isSafeInteger(beforeSeq) || beforeSeq <= 0
+          || typeof throughSeq !== 'number' || !Number.isSafeInteger(throughSeq) || beforeSeq - 1 > throughSeq
+          || typeof scope?.serverId !== 'string' || !/^[0-9a-f]{8}$/u.test(scope.serverId)
+          || typeof scope.cacheEpoch !== 'string' || scope.cacheEpoch.length === 0 || scope.cacheEpoch.length > 256
+          || typeof scope.cacheRevision !== 'number' || !Number.isSafeInteger(scope.cacheRevision) || scope.cacheRevision < 0) {
+          await send({ type: 'relay-history-page', requestId })
+          return
+        }
+        const abort = new AbortController()
+        historyReads.set(requestId, abort)
+        try {
+          const { ctx } = await application
+          const grant = { serverId: scope.serverId, cacheEpoch: scope.cacheEpoch, cacheRevision: scope.cacheRevision }
+          const page = await ctx.get('sessionController')?.readDesktopRelayPage?.(SessionId(sessionId), grant, throughSeq, beforeSeq, abort.signal)
+          if (!abort.signal.aborted) await send({ type: 'relay-history-page', requestId, page: page ?? null })
+        } catch (error) {
+          if (!abort.signal.aborted) {
+            const changed = typeof error === 'object' && error !== null && 'code' in error && error.code === 'history-version-changed'
+            await send({ type: 'relay-history-page', requestId, ...(changed ? { error: 'history-version-changed' } : {}) })
+          }
+        } finally { historyReads.delete(requestId) }
+      }
+      void read().catch((error: unknown) => { console.error(error) })
       return
     }
     if (message.type === 'history-version') {
