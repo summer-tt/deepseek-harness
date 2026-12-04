@@ -323,7 +323,7 @@ export class DesktopHistoryPool {
     }
     const staged: DesktopHistoryStagedOpening = { ...opening, entries }
     if (retainedWeightWithin(staged, DESKTOP_WARM_OPENING_BYTES) === undefined
-      || this.admitPublication?.(client, active.address, opening.historyVersion) === false) return undefined
+      || (active.scope === undefined && this.admitPublication?.(client, active.address, opening.historyVersion) === false)) return undefined
     return staged
   }
 
@@ -345,7 +345,8 @@ export class DesktopHistoryPool {
     // recheck still detects a descriptor replaced while this call was in flight.
     if (stored === undefined || !sameDescriptor(stored, opening)) return false
     return await this.recheck(client, ticket, active, stored) !== undefined
-      && this.tickets.get(ticket) === active && this.admitPublication?.(client, active.address, opening.historyVersion) !== false
+      && this.tickets.get(ticket) === active
+      && this.admitPublication?.(client, active.address, opening.historyVersion, active.scope) !== false
   }
 
   /**
@@ -356,7 +357,8 @@ export class DesktopHistoryPool {
   private admittedTicket(client: object, ticket: number): (Ticket & { readonly address: SessionAddress & { readonly kind: 'session' } }) | undefined {
     const active = this.tickets.get(ticket)
     if (active?.client !== client || active.paged !== true || active.address.kind !== 'session'
-      || this.readVersion === undefined || !this.admitted(client, active.address, active.scope)) return undefined
+      || (active.scope === undefined ? this.readVersion === undefined : this.readRelayPage === undefined)
+      || !this.admitted(client, active.address, active.scope)) return undefined
     return active as Ticket & { readonly address: SessionAddress & { readonly kind: 'session' } }
   }
 
@@ -372,9 +374,22 @@ export class DesktopHistoryPool {
     client: object, ticket: number, active: Ticket, opening: DesktopHistoryOpening | undefined,
   ): Promise<DesktopHistoryVersion | undefined> {
     const readVersion = this.readVersion
-    if (opening === undefined || readVersion === undefined || !retainableOpening(opening)) return undefined
-    const id = active.address.kind === 'session' ? active.address.sessionId : undefined
-    if (id === undefined) return undefined
+    if (opening === undefined || !retainableOpening(opening) || active.address.kind !== 'session') return undefined
+    const id = active.address.sessionId
+    const { scope } = active
+    if (scope !== undefined) {
+      const read = this.readRelayPage
+      if (read === undefined) return undefined
+      const { endSeq, historyVersion } = opening
+      const journal = this.pages.journalOf(id)
+      if (journal?.scope?.cacheEpoch !== scope.cacheEpoch || journal.scope.cacheRevision !== scope.cacheRevision) return undefined
+      const proof = await this.relayPage(read, id, scope, endSeq - 1, endSeq, historyVersion).catch(() => undefined)
+      if (!confirmsRelayVersion(proof, historyVersion) || read !== this.readRelayPage || this.pages.journalOf(id) !== journal
+        || this.tickets.get(ticket) !== active
+        || !this.admitted(client, active.address, scope) || this.pages.acceptedOpening(id) !== opening) return undefined
+      return { version: historyVersion, cursor: endSeq - 1 }
+    }
+    if (readVersion === undefined) return undefined
     const current = await readVersion(id)
     // The read is asynchronous, so every fact it depended on is re-read after it returns.
     if (readVersion !== this.readVersion || this.tickets.get(ticket) !== active
@@ -474,7 +489,10 @@ export class DesktopHistoryPool {
   }
 
   async relayWarm(client: object, ticket: number, request: DesktopHistoryCommands['relayWarm']['args'][1]): Promise<void> {
-    await this.relaySeek(client, ticket, request, false)
+    const active = this.tickets.get(ticket)
+    const window = await this.relaySeek(client, ticket, request, false)
+    if (window === undefined || active === undefined || this.tickets.get(ticket) !== active) return
+    this.adopt(client, ticket, { startSeq: window.startSeq, endSeq: window.endSeq, historyVersion: window.historyVersion })
   }
 
   async relaySeek(client: object, ticket: number, request: DesktopHistoryCommands['relaySeek']['args'][1], publish = true):
@@ -499,8 +517,7 @@ export class DesktopHistoryPool {
         if (held !== undefined && version !== undefined) {
           const proof = await this.relayPage(read, address.sessionId, scope, request.throughSeq, end, version)
           if (!current()) return undefined
-          if (typeof proof === 'object' && proof !== null && 'notModified' in proof && proof.notModified === true
-            && 'historyVersion' in proof && proof.historyVersion === version && this.pages.journalOf(address.sessionId) === journal) {
+          if (confirmsRelayVersion(proof, version) && this.pages.journalOf(address.sessionId) === journal) {
             if (historyVersion !== undefined && historyVersion !== version) return undefined
             historyVersion = version
             entries.push(...held)
@@ -724,6 +741,11 @@ function olderCut(next: Cut, previous: Cut): boolean {
  * @param incoming Descriptor received over IPC, which is always a structured clone.
  * @returns Whether both name the same version and half-open range.
  */
+function confirmsRelayVersion(value: unknown, version: string): boolean {
+  return typeof value === 'object' && value !== null && 'notModified' in value && value.notModified === true
+    && 'historyVersion' in value && value.historyVersion === version
+}
+
 function sameDescriptor(stored: DesktopHistoryOpening, incoming: DesktopHistoryOpening): boolean {
   return stored.historyVersion === incoming.historyVersion
     && stored.startSeq === incoming.startSeq && stored.endSeq === incoming.endSeq

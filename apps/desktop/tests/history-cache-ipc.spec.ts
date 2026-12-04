@@ -496,7 +496,7 @@ it('reuses a remote page retained by the recent opening without retaining a seco
   const first = {}
   const second = {}
   for (const client of [first, second]) pool.authorize(client, OWNER)
-  pool.route(first, { ...scope, available: true, routeEpoch: 'first' })
+  pool.route(first, { ...scope, available: true, routeEpoch: 'first', historyPageVersion: 4 })
   const proof = { notModified: true, historyVersion: page.historyVersion }
   const read = vi.fn(async (_id, _scope, _cut, _before, _signal, version) => version === page.historyVersion ? proof : page)
   pool.setRelayPageReader(read)
@@ -508,11 +508,16 @@ it('reuses a remote page retained by the recent opening without retaining a seco
   expect(before.entries).toHaveLength(1)
   expect(pool.usage(second).entries).toEqual([])
   pool.route(second, { ...scope, available: true, routeEpoch: 'second', historyPageVersion: 4 })
-  const warm = await pool.relaySeek(second, pool.open(second, target, scope)!.ticket, request)
+  const secondTicket = pool.open(second, target, scope)!.ticket
+  const opening = await pool.candidate(second, secondTicket)
+  expect(opening?.entries).toEqual(page.records)
+  expect(admitPublication).not.toHaveBeenCalled()
+  expect(await pool.verify(second, secondTicket, opening!)).toBe(true)
+  expect(admitPublication).toHaveBeenCalledExactlyOnceWith(second, target, page.historyVersion, scope)
+  const warm = await pool.relaySeek(second, secondTicket, request)
   expect(warm?.entries).toEqual(page.records)
   expect(pool.usage(second).usedBytes).toBe(before.usedBytes)
-  expect(admitPublication).toHaveBeenCalledExactlyOnceWith(second, target, page.historyVersion, scope)
-  expect(read.mock.calls.map(args => args[5])).toEqual([undefined, page.historyVersion])
+  expect(read.mock.calls.map(args => args[5])).toEqual([undefined, page.historyVersion, page.historyVersion, page.historyVersion])
   expect(pool.usage(second).entries).toMatchObject([{ address: target, scope }])
   pool.invalidateHistoryVersion(target.sessionId, scope)
   expect(pool.usage(second).entries).toEqual([])
