@@ -16,19 +16,21 @@ export function listenForHistoryRetirement(port: MessagePort, listener: (notice:
     }
     if (!active || message.type !== 'invalidate' || revision <= latestRevision || pending.size >= 16
       || !('sessionId' in message) || typeof message.sessionId !== 'string' || message.sessionId.length === 0) return
-    const scope = 'scope' in message ? message.scope : undefined
-    if (scope !== undefined && (typeof scope !== 'object' || scope === null
-      || !('serverId' in scope) || typeof scope.serverId !== 'string'
-      || !('cacheEpoch' in scope) || typeof scope.cacheEpoch !== 'string'
-      || !('cacheRevision' in scope) || typeof scope.cacheRevision !== 'number' || !Number.isSafeInteger(scope.cacheRevision)
-      || scope.cacheRevision < 0)) return
+    const rawScope = 'scope' in message ? message.scope : undefined
+    let scope: Extract<DesktopHistoryNotice, { type: 'retire-document' }>['scope']
+    if (rawScope !== undefined) {
+      if (typeof rawScope !== 'object' || rawScope === null
+        || !('serverId' in rawScope) || typeof rawScope.serverId !== 'string'
+        || !('cacheEpoch' in rawScope) || typeof rawScope.cacheEpoch !== 'string'
+        || !('cacheRevision' in rawScope) || typeof rawScope.cacheRevision !== 'number' || !Number.isSafeInteger(rawScope.cacheRevision)
+        || rawScope.cacheRevision < 0) return
+      scope = { serverId: rawScope.serverId, cacheEpoch: rawScope.cacheEpoch, cacheRevision: rawScope.cacheRevision }
+    }
     latestRevision = revision
     pending.add(revision)
     listener({
       type: 'retire-document', sessionId: message.sessionId as Extract<DesktopHistoryNotice, { type: 'retire-document' }>['sessionId'],
-      ...(scope === undefined ? {} : {
-        scope: { serverId: scope.serverId, cacheEpoch: scope.cacheEpoch, cacheRevision: scope.cacheRevision },
-      }),
+      ...(scope === undefined ? {} : { scope }),
       revision,
       acknowledge: () => {
         if (!active || !pending.delete(revision)) return
