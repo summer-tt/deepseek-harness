@@ -143,6 +143,28 @@ describe('HistoryController passive reads', () => {
     await stream.return?.()
   })
 
+  it('attests private relay pages only while their authorization and rewind cut are current', async () => {
+    const f = await fixture()
+    const text = [{ type: 'text' as const, text: 'original' }]
+    const first = f.session.append('user/message', createUserMessage({ content: text, source: { kind: 'user' } }), { surfaceOp: 'append' })
+    const request = { address: f.address, verifiedHistoryWindow: true } as const
+    const authorized = vi.fn(() => true)
+    const page = await f.history.relayEvents(request, f.abort.signal, authorized)
+    expect(page).toMatchObject({ historyVersion: expect.any(String), cursor: first.seq })
+    expect(authorized).toHaveBeenCalledTimes(2)
+    expect((await f.history.events({ ...request, localHistoryVersion: true }, f.abort.signal)).historyVersion).toBeUndefined()
+
+    authorized.mockReturnValueOnce(true).mockReturnValueOnce(false)
+    await expect(f.history.relayEvents(request, f.abort.signal, authorized)).resolves.toBeUndefined()
+    const marker = f.session.append('user/message', createUserMessage({ content: text, source: { kind: 'dsh-rewind' } }), {
+      surfaceOp: { op: 'replace', startSeq: first.seq, endSeq: first.seq }, sourceEventSeqs: [first.seq],
+    })
+    await expect(f.history.relayEvents({ ...request, throughSeq: first.seq }, f.abort.signal, authorized)).resolves.toBeUndefined()
+    const fresh = await f.history.relayEvents(request, f.abort.signal, authorized)
+    expect(fresh).toMatchObject({ historyVersion: expect.any(String), cursor: marker.seq })
+    expect(fresh?.historyVersion).not.toBe(page?.historyVersion)
+  })
+
   it('reads at the observed log end when throughSeq is omitted', async () => {
     const f = await fixture()
     f.session.append('turn/start', { turn: 1 })

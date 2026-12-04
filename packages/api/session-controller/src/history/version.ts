@@ -4,7 +4,6 @@ import { randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import { SessionLogOffset, type Session, type SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionObservation } from '@deepseek-ai/dsh-session-query'
-import type { PeerScope } from '@deepseek-ai/dsh-typert-protocol'
 import { fitsHistoryJson, pageRecords } from '../history.ts'
 import { DESKTOP_WARM_OPENING_BYTES, DESKTOP_WARM_OPENING_RECORDS } from '../history-cache-budget.ts'
 import { DESKTOP_HISTORY_SEEK_RECORDS, fitsHistoryReply, type SeekReplyMetadata } from '../history-reply-budget.ts'
@@ -77,10 +76,9 @@ export class DesktopHistoryVersions {
 
   /**
    * @param ctx Host context carrying the live Session store and append notifications.
-   * @param peer Local Desktop browser peer authenticated by the Host.
-   * @param revoked Sends revocation to Desktop Main on its private channel.
+   * @param revoked Notifies private consumers when a published version is revoked.
    */
-  constructor(private readonly ctx: Context, readonly peer: PeerScope, revoked: (id: SessionId) => void) {
+  constructor(private readonly ctx: Context, revoked: (id: SessionId) => void) {
     ctx.on('session/event', (session, event) => {
       const previous = this.sessions.get(session)
       if (isHistoryRewindMarker(event)) {

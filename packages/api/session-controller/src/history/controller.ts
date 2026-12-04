@@ -25,6 +25,12 @@ export class HistoryController {
   /** Reconnect state for this controller's assistant subscriptions. */
   readonly streamsListener: SessionAssistantStreamsListener
   private desktopVersions: DesktopHistoryVersions | undefined
+  private desktopPeer: PeerScope | undefined
+  private desktopRevoked: ((id: SessionId) => void) | undefined
+
+  private versions(): DesktopHistoryVersions {
+    return this.desktopVersions ??= new DesktopHistoryVersions(this.ctx, id => this.desktopRevoked?.(id))
+  }
 
   /**
    * @param peer Authenticated browser peer of the local Desktop Host.
@@ -33,7 +39,9 @@ export class HistoryController {
    */
   registerDesktopHistory(peer: PeerScope, revoked: (id: SessionId) => void):
   (id: SessionId, range?: DesktopHistoryVersionRange) => DesktopHistoryVersionReceipt | undefined {
-    const versions = this.desktopVersions ??= new DesktopHistoryVersions(this.ctx, peer, revoked)
+    this.desktopPeer ??= peer
+    this.desktopRevoked ??= revoked
+    const versions = this.versions()
     return (id, range) => versions.current(id, range)
   }
 
@@ -45,7 +53,7 @@ export class HistoryController {
   localHistory(request: SessionPageRequest, peer: PeerScope | undefined):
     ((observation: SessionObservation, page: SessionEventsPage) => SessionEventsPage) | undefined {
     const versions = this.desktopVersions
-    if (versions === undefined || versions.peer !== peer) return undefined
+    if (versions === undefined || this.desktopPeer === undefined || this.desktopPeer !== peer) return undefined
     const session = versions.candidate(request)
     return session === undefined ? undefined : (observation, page) => versions.attest(session, observation, page)
   }
@@ -58,7 +66,7 @@ export class HistoryController {
    */
   isCurrentDesktopOpening(request: SessionPageRequest, peer: PeerScope | undefined, page: SessionEventsPage): boolean {
     const versions = this.desktopVersions
-    return versions !== undefined && versions.peer === peer && request.address.kind === 'session'
+    return versions !== undefined && this.desktopPeer !== undefined && this.desktopPeer === peer && request.address.kind === 'session'
       && versions.isCurrentOpening(request.address.sessionId, page)
   }
 
@@ -87,6 +95,31 @@ export class HistoryController {
       if (remoteErrorOf(error)?.code === 'session/not-found') rejectNotFound(request.address)
       throw error
     }
+  }
+
+  /**
+   * Read an attested page for a private relay caller, checking its current authorization at both ends.
+   * This method is deliberately absent from the public Session contract.
+   * @param request Page requested by the paired device.
+   * @param signal Cancellation from the relay invoke.
+   * @param authorized Relay-owned check of the event leg, sharing and service identity.
+   * @returns The page only while the authorization and the attested history version are current.
+   */
+  async relayEvents(request: SessionPageRequest, signal: AbortSignal, authorized: () => boolean): Promise<SessionEventsPage | undefined> {
+    signal.throwIfAborted()
+    if (!authorized() || request.address.kind !== 'session') return undefined
+    const { sessionId } = request.address
+    if (sessionId.startsWith('zr~')) return undefined
+    const versions = this.versions()
+    const session = this.ctx.sessions.get(sessionId)
+    const spec = resolveHistoryRequest(request)
+    const page = await this.usingObservation({ sessionId, projection: false }, signal, (observation) => {
+      validateObservationAddress(request.address, observation)
+      return versions.attest(session, observation, history(observation, spec))
+    })
+    signal.throwIfAborted()
+    if (!authorized() || page.historyVersion === undefined || versions.current(sessionId)?.version !== page.historyVersion) return undefined
+    return page
   }
 
   /**

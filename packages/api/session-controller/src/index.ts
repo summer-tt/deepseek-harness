@@ -187,6 +187,13 @@ export class SessionController extends TypertRemoteService {
     return this.historyController.registerDesktopHistory(peer, revoked)
   }
 
+  /** Private relay entry point. Its authorization check must come from the serving relay. */
+  readRelayHistoryPage(
+    request: SessionPageRequest, signal: AbortSignal, authorized: () => boolean,
+  ): Promise<SessionEventsPage | undefined> {
+    return this.historyController.relayEvents(request, signal, authorized)
+  }
+
   /** This Host supports queue transfer and compatible atomic moves. */
   readonly queueActionsVersion: NonNullable<SessionHistoryRoute['queueActionsVersion']> = 2
 
