@@ -408,9 +408,9 @@ it('accepts a separately-built equal address and refuses a changed authority', a
   expect(pool.seed()).toBeUndefined()
 }, 30_000)
 
-it('reports the precise cleared epoch and immediately drops the old seek authority', async ({ mock, start }) => {
+it('clears the renderer history when Main invalidates the pooled version', async ({ mock, start }) => {
   const events = olderScript(20)
-  pooledDesktop(events)
+  const desktop = pooledDesktop(events)
   hostSession(mock, events)
   const { ctx } = await start()
   await ctx.sessions.refresh()
@@ -424,13 +424,17 @@ it('reports the precise cleared epoch and immediately drops the old seek authori
   expect(session.holdsSeekAuthority(window!.authority)).toBe(true)
   const before = session.getSnapshot().historyEpoch!
 
-  const clearedEpoch = session.invalidateDesktopHistoryVersion()
-
-  expect(clearedEpoch).toBe(before + 1)
-  expect(session.getSnapshot().historyEpoch).toBe(clearedEpoch)
-  expect(session.getSnapshot().historyAvailability).toBe('unavailable')
-  expect(session.holdsSeekAuthority(window!.authority)).toBe(false)
-  await vi.waitFor(() => { expect(session.getSnapshot().historyAvailability).toBe('confirmed') })
+  const cleared = Promise.withResolvers<number | undefined>()
+  const unsubscribe = session.subscribe(() => {
+    const snapshot = session.getSnapshot()
+    if (snapshot.historyAvailability === 'unavailable') cleared.resolve(snapshot.historyEpoch)
+  })
+  try {
+    desktop.pool.invalidateHistoryVersion(ID)
+    await expect(cleared.promise).resolves.toBe(before + 1)
+    expect(session.holdsSeekAuthority(window!.authority)).toBe(false)
+    await vi.waitFor(() => { expect(session.getSnapshot().historyAvailability).toBe('confirmed') })
+  } finally { unsubscribe() }
 }, 30_000)
 
 it('clamps a near-tail exact window to the attested cut', async ({ mock, start }) => {
