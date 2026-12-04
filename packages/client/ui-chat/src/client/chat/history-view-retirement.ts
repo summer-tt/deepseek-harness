@@ -4,6 +4,8 @@ interface RetirementRequest {
 }
 
 interface RetiredViews {
+  readonly scope: string
+  epoch: number | undefined
   readonly outstanding: Set<object>
   readonly acknowledge: () => void
 }
@@ -26,9 +28,10 @@ export class HistoryViewRetirement {
     }
     views.add(view)
     return {
-      cleared: (revision: number) => {
-        const retirement = this.pending.get(revision)
-        if (retirement?.outstanding.delete(view)) this.finish(revision, retirement)
+      cleared: (epoch: number) => {
+        for (const [revision, retirement] of [...this.pending]) {
+          if (retirement.epoch === epoch && retirement.outstanding.delete(view)) this.finish(revision, retirement)
+        }
       },
       unmount: () => {
         if (!views.delete(view)) return
@@ -46,7 +49,17 @@ export class HistoryViewRetirement {
     this.latestRevision = request.revision
     const views = this.mounted.get(request.scope)
     if (views === undefined || this.pending.size >= 16) return false
-    this.pending.set(request.revision, { outstanding: new Set(views), acknowledge })
+    this.pending.set(request.revision, { scope: request.scope, epoch: undefined, outstanding: new Set(views), acknowledge })
+    return true
+  }
+
+  /** Bind the exact epoch returned by synchronous session invalidation, before React can commit it. */
+  bindEpoch(request: RetirementRequest, epoch: number): boolean {
+    const retirement = this.pending.get(request.revision)
+    if (retirement === undefined || retirement.scope !== request.scope || retirement.epoch !== undefined
+      || !Number.isSafeInteger(epoch) || epoch < 0) return false
+    retirement.epoch = epoch
+    this.finish(request.revision, retirement)
     return true
   }
 
@@ -62,7 +75,7 @@ export class HistoryViewRetirement {
   }
 
   private finish(revision: number, retirement: RetiredViews): void {
-    if (retirement.outstanding.size !== 0 || this.pending.get(revision) !== retirement) return
+    if (retirement.epoch === undefined || retirement.outstanding.size !== 0 || this.pending.get(revision) !== retirement) return
     this.pending.delete(revision)
     retirement.acknowledge()
   }

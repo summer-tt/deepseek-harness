@@ -5399,7 +5399,9 @@ describe('historical region mount', () => {
     const splitMessage = await view.findByText('retired split message')
     fireEvent.click(await view.findByRole('button', { name: '加载并跳转到第 2 轮' }))
     const exact = await view.findByText('retired exact message')
-    expect(retirement.begin({ scope: 'same-session', revision: 2 }, acknowledge)).toBe(true)
+    const request = { scope: 'same-session', revision: 14 }
+    expect(retirement.begin(request, acknowledge)).toBe(true)
+    expect(retirement.bindEpoch(request, 2)).toBe(true)
     act(() => {
       holdsHistoryAuthority.mockReturnValue(false)
       h.setSession({ historyEpoch: 2, historyAvailability: 'unavailable' })
