@@ -116,6 +116,8 @@ export interface SessionControlStreamOptions {
 export interface SessionEventStreamOptions {
   /** Resolve the current verified grant and the start of the visible durable window. */
   readonly history?: () => { readonly authorization: HistoryAuthorization; readonly start?: number } | undefined
+  /** Read an aligned older page through the authenticated Desktop relay. */
+  readonly readRelayPage?: (throughSeq: number, beforeSeq: number) => Promise<SessionPage | undefined>
   /** Local Desktop cache capability, bound to this journal's active ticket. */
   readonly desktopHistory?: {
     readonly read: (request: ClientSessionPageRequest, throughSeq: number, version: string) => Promise<SessionPage | undefined>
@@ -396,6 +398,15 @@ export class SessionEventStream extends RemoteJournalStream<
       }
     }
     const end = Math.min(throughSeq + 1, request.beforeSeq ?? throughSeq + 1)
+    if (authorization?.route?.historyPageVersion === 4 && end > 0 && request.beforeSeq === end) {
+      const page = await this.sessionOptions.readRelayPage?.(throughSeq, end)
+      current()
+      if (page !== undefined) {
+        for (const record of page.records) assertSessionWireEvent(record.event)
+        assertRange(page.records, page.hasMore, end)
+        return { ...page, authority: false, authorization }
+      }
+    }
     if (version !== undefined && request.beforeSeq === end) {
       const cached = await this.sessionOptions.desktopHistory?.read(request, throughSeq, version)
       current()

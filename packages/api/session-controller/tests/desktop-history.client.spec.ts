@@ -102,8 +102,14 @@ it('seeks remote anchors through Main and rejects a late result after rewind', a
   const late = Promise.withResolvers<typeof answer>()
   const request = desktop.request.getMockImplementation()!
   let delayed = false
-  desktop.request.mockImplementation((command, ...args) => command === 'relaySeek'
-    ? delayed ? late.promise : answer : request(command, ...args))
+  desktop.request.mockImplementation((command, ...args) => {
+    if (command === 'open') return { ...request(command, ...args) as object, paged: true }
+    if (command !== 'relaySeek') return request(command, ...args)
+    const range = args[1] as { startSeq: number; endSeq: number }
+    if (range.endSeq === 400) return { ...range, historyVersion: answer.historyVersion,
+      entries: pageRecords(Array.from({ length: 144 }, (_, index) => ev.turnStart(SessionSeq(256 + index), 1))) }
+    return delayed ? late.promise : answer
+  })
   const { ctx } = await start()
   await ctx.sessions.refresh()
   await authorize(mock)
@@ -116,6 +122,11 @@ it('seeks remote anchors through Main and rejects a late result after rewind', a
   expect(window?.entries.map(({ event }) => event.seq)).toEqual([254, 255, 256, 257])
   expect(window && session.holdsSeekAuthority(window.authority)).toBe(true)
   expect(desktop.request).toHaveBeenCalledWith('relaySeek', expect.any(Number), { startSeq: 254, endSeq: 258, throughSeq: 400 })
+  await session.loadOlder()
+  expect(desktop.request).toHaveBeenCalledWith('relaySeek', expect.any(Number), { startSeq: 256, endSeq: 400, throughSeq: 400 })
+  expect(ref.binding.eventSource.getSnapshot().entries.map(({ event }) => event.seq)).toEqual(
+    Array.from({ length: 145 }, (_, index) => 256 + index),
+  )
   expect(mock.remote.session.page).not.toHaveBeenCalled()
   delayed = true
   const pending = session.seekHistory(254, 258)

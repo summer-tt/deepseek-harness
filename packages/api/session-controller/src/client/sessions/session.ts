@@ -37,7 +37,7 @@ import { isRemoteFailure } from '@deepseek-ai/dsh-api-gateway/client'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
 import { historyEntries, sameHistoryValue } from './history-records.ts'
 import {
-  DESKTOP_HISTORY_SEEK_RECORDS, type DesktopHistoryOpening, type DesktopHistoryStagedOpening,
+  DESKTOP_HISTORY_PAGE_SIZE, DESKTOP_HISTORY_SEEK_RECORDS, type DesktopHistoryOpening, type DesktopHistoryStagedOpening,
 } from '../../desktop-history-cache.ts'
 import {
   desktopHistoryScope, desktopHistorySeed,
@@ -1300,6 +1300,21 @@ export class Session implements SessionFace {
     const binding = this.desktopHistoryBinding
     // The opening callback closes over this stream, so its type is fixed before it is built.
     const events: SessionEventStream = new SessionEventStream(this.remote, this.sessionAddress(), {
+      ...(desktop === undefined || binding?.scope === undefined || binding.paged !== true ? {} : {
+        readRelayPage: async (throughSeq, endSeq) => {
+          const startSeq = Math.floor((endSeq - 1) / DESKTOP_HISTORY_PAGE_SIZE) * DESKTOP_HISTORY_PAGE_SIZE
+          const epoch = this.historyEpoch
+          const page = await desktop.relaySeek(binding, { startSeq, endSeq, throughSeq })
+          if (page === undefined || this.desktopHistoryBinding !== binding || generation !== this.openGeneration
+            || this.historyEpoch !== epoch || this.events !== events) return undefined
+          if (this.remoteSeekVersion !== undefined && this.remoteSeekVersion !== page.historyVersion) {
+            void this.invalidateRewoundHistory()
+            return undefined
+          }
+          this.remoteSeekVersion = page.historyVersion
+          return { records: page.entries, hasMore: startSeq > 0 }
+        },
+      }),
       ...(desktop === undefined || binding?.paged !== true || binding.scope !== undefined || this.desktopHistoryCompatibility
         ? {} : { desktopHistory: {
           versionLost: (compatibility) => {
