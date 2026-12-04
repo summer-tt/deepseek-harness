@@ -115,6 +115,13 @@ it('seeks remote anchors through Main and rejects a late result after rewind', a
     if (command === 'verify') return true
     if (command !== 'relaySeek') return request(command, ...args)
     const range = args[1] as { startSeq: number; endSeq: number }
+    if (range.startSeq === 0) {
+      if (range.endSeq > 32) return undefined
+      return { ...range, historyVersion: version, entries: pageRecords([
+        ev.turnStart(SessionSeq(0), 1), ev.user(SessionSeq(1), 'first turn'), ev.turnEnd(SessionSeq(2), 1),
+        ...Array.from({ length: 29 }, (_, index) => ev.turnStart(SessionSeq(3 + index), index + 2)),
+      ]) }
+    }
     if (range.endSeq === 400) return { ...range, historyVersion: answer.historyVersion,
       entries: pageRecords(Array.from({ length: 144 }, (_, index) => ev.turnStart(SessionSeq(256 + index), 1))) }
     return delayed ? late.promise : answer
@@ -139,6 +146,10 @@ it('seeks remote anchors through Main and rejects a late result after rewind', a
   expect(ref.binding.eventSource.getSnapshot().entries.map(({ event }) => event.seq)).toEqual(
     Array.from({ length: 145 }, (_, index) => 256 + index),
   )
+  const deep = await session.seekHistory(0, 256)
+  expect(deep?.entries).toHaveLength(32)
+  expect(deep && session.holdsSeekAuthority(deep.authority)).toBe(true)
+  expect(desktop.request).toHaveBeenCalledWith('relaySeek', expect.any(Number), { startSeq: 0, endSeq: 32, throughSeq: 400 })
   expect(mock.remote.session.page).not.toHaveBeenCalled()
   delayed = true
   const pending = session.seekHistory(254, 258)

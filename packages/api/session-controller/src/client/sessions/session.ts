@@ -1107,9 +1107,21 @@ export class Session implements SessionFace {
     if (boundedEnd <= startSeq) return undefined
     const generation = this.openGeneration
     const remoteHistoryEpoch = this.historyEpoch
-    const window = await desktop.relaySeek(binding, { startSeq, endSeq: boundedEnd, throughSeq })
-    if (window === undefined || generation !== this.openGeneration || remoteHistoryEpoch !== this.historyEpoch
-      || this.desktopHistoryBinding !== binding || !desktop.available(binding)) return undefined
+    const current = (): boolean => generation === this.openGeneration && remoteHistoryEpoch === this.historyEpoch
+      && this.desktopHistoryBinding === binding && desktop.available(binding)
+    let window = await desktop.relaySeek(binding, { startSeq, endSeq: boundedEnd, throughSeq })
+    if (!current()) return undefined
+    // A large record later in the page can exceed the reply budget even when the
+    // target turn fits. Retry just its prefix before falling back to sequential history.
+    const prefixEnd = startSeq + 32
+    if (window === undefined && prefixEnd < boundedEnd) {
+      window = await desktop.relaySeek(binding, { startSeq, endSeq: prefixEnd, throughSeq })
+      if (!current() || window === undefined) return undefined
+      const turn = window.entries[0]?.event
+      if (turn?.type !== 'turn/start' || !window.entries.some(({ event }) => event.type === 'turn/end'
+        && (event.data as { turn?: number }).turn === (turn.data as { turn?: number }).turn)) return undefined
+    }
+    if (window === undefined) return undefined
     const { historyVersion } = window
     if (this.remoteSeekVersion !== undefined && this.remoteSeekVersion !== historyVersion) {
       void this.invalidateRewoundHistory()
