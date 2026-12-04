@@ -53,10 +53,13 @@ export class HistoryCacheRetirement {
 
   /** Call after the pool has synchronously revoked tickets for the affected session. */
   retire(id: SessionId, signal?: AbortSignal) {
+    const dispatched = new Set<object>()
     const versions = this.generations.get(id)
-    if (versions === undefined) return Promise.resolve([])
+    if (versions === undefined) return { dispatched, result: Promise.resolve([]) }
     this.generations.delete(id)
     this.count -= versions.size
-    return Promise.all([...versions.values()].map(generation => this.controller.retire(generation, signal)))
+    const result = Promise.all([...versions.values()].map(generation =>
+      this.controller.retire(generation, signal, (port) => { dispatched.add(port) })))
+    return { dispatched, result }
   }
 }

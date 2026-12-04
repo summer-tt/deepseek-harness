@@ -68,7 +68,9 @@ export class HistoryDocumentRetirementController {
   }
 
   /** Retire before dispatch so a late publication cannot add a holder to the wait. */
-  async retire(handle: HistoryDocumentGeneration, signal?: AbortSignal): Promise<RetirementResult> {
+  async retire(
+    handle: HistoryDocumentGeneration, signal?: AbortSignal, dispatched?: (document: DocumentChannel) => void,
+  ): Promise<RetirementResult> {
     const holders = [...this.holders.get(handle) ?? []]
     this.holders.delete(handle)
     const retirement = this.collector.retire(handle)
@@ -102,6 +104,7 @@ export class HistoryDocumentRetirementController {
       notified.add(holder)
       try {
         holder.invalidate(wait)
+        dispatched?.(holder)
       } catch {
         // A failed dispatch does not prove the document closed or applied the invalidation.
         expire()

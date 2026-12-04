@@ -70,10 +70,12 @@ export class DesktopHistoryPool {
   /**
    * @param publish Sends invalidations or usage changes to live product documents.
    * @param admitPublication When configured, records the document holding the attested history before returning it.
+   * @param retirePublications Dispatches tracked invalidations and returns the channels already notified.
    */
   constructor(
-    private readonly publish: (notice: DesktopHistoryNotice) => void,
+    private readonly publish: (notice: DesktopHistoryNotice, addressed?: ReadonlySet<object>) => void,
     private readonly admitPublication?: (client: object, address: SessionAddress, version: string) => boolean,
+    private readonly retirePublications?: (id: SessionHistoryInvalidation['sessionId']) => ReadonlySet<object>,
   ) {}
 
   /** @param ownerEpoch Browser peer reported over the private Host IPC. Undefined discards the pool's authority. */
@@ -113,7 +115,8 @@ export class DesktopHistoryPool {
   invalidateHistoryVersion(id: SessionHistoryInvalidation['sessionId']): void {
     this.pages.invalidate(id)
     this.invalidate(value => value.scope === undefined && dependsOn(value.address, id))
-    this.publish({ type: 'version-invalidated', sessionId: id })
+    const addressed = this.retirePublications?.(id)
+    this.publish({ type: 'version-invalidated', sessionId: id }, addressed)
     this.changed()
   }
 

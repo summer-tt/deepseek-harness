@@ -52,18 +52,22 @@ export function installDesktopHistoryCache(
     acknowledge(port: HistoryDocumentPort, wait: HistoryDocumentAckWait): void
     scope(wait: HistoryDocumentAckWait): DesktopHistoryScope | undefined
     admit?(client: object, address: SessionAddress, version: string): boolean
+    retire?(id: SessionHistoryInvalidation['sessionId']): { dispatched: ReadonlySet<object> }
   },
 ): DesktopHistoryPool {
   const documents = new WeakMap<WebContents, object>()
-  const pool = new DesktopHistoryPool((notice) => {
+  const ports = new WeakMap<WebContents, HistoryDocumentPort>()
+  const pool = new DesktopHistoryPool((notice, addressed) => {
     for (const window of windows.all()) {
       const contents = window.webContents
+      const port = ports.get(contents)
+      if (port !== undefined && addressed?.has(port)) continue
       if (documents.has(contents) && windows.sender({ sender: contents, senderFrame: contents.mainFrame }) !== undefined) {
         contents.send(DESKTOP_IPC.historyNotice, notice)
       }
     }
-  }, retirement?.admit === undefined ? undefined : (client, address, version) => retirement.admit?.(client, address, version) === true)
-  const ports = new WeakMap<WebContents, HistoryDocumentPort>()
+  }, retirement?.admit === undefined ? undefined : (client, address, version) => retirement.admit?.(client, address, version) === true,
+  retirement?.retire === undefined ? undefined : id => retirement.retire?.(id).dispatched ?? new Set())
   function document(event: Pick<IpcMainInvokeEvent, 'sender' | 'senderFrame'>): object {
     if (windows.sender(event) === undefined || !available()) throw new Error('Desktop history cache is unavailable')
     const contents = event.sender

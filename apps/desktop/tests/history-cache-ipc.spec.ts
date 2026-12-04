@@ -251,6 +251,7 @@ it('registers only a history body that can be published to the document', async 
 
 it('waits for the document that received history while ignoring an unused checkout', async () => {
   const retirement = new HistoryCacheRetirement('main', { maxRetiredPerScope: 4, maxRetiredTotal: 16, deadlineMs: 800 }, 32)
+  const retire = vi.spyOn(retirement, 'retire')
   const f = setup(retirement)
   const first = await f.openProduct(false, OWNER)
   const second = await f.openProduct(true, OWNER)
@@ -262,9 +263,11 @@ it('waits for the document that received history while ignoring an unused checko
   const seek = { historyVersion: 'v1', startSeq: 0, endSeq: 1 }
   await expect(first.history.request('seek', opened.ticket, seek)).resolves.toMatchObject({ entries: body.entries })
   f.pool.invalidateHistoryVersion(target.sessionId)
-  const result = retirement.retire(target.sessionId)
+  const result = retire.mock.results[0]?.value?.result
   await vi.waitFor(() => { expect(first.notices.some(notice => notice.type === 'retire-document')).toBe(true) })
+  expect(first.notices.some(notice => notice.type === 'version-invalidated')).toBe(false)
   expect(second.notices.some(notice => notice.type === 'retire-document')).toBe(false)
+  expect(second.notices.some(notice => notice.type === 'version-invalidated')).toBe(true)
   await expect(first.history.request('seek', opened.ticket, seek)).resolves.toBeUndefined()
   first.notices.find(notice => notice.type === 'retire-document')?.acknowledge()
   await expect(result).resolves.toMatchObject([{ outcome: 'confirmed', holders: 1, acknowledged: 1 }])
