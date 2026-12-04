@@ -30,6 +30,7 @@
  * rely on it.
  */
 import type { SessionAddress } from '@deepseek-ai/dsh-api-session-controller/types'
+import type { DesktopHistoryScope } from '@deepseek-ai/dsh-api-session-controller/desktop-history-cache'
 
 declare const generationBrand: unique symbol
 
@@ -37,6 +38,7 @@ declare const generationBrand: unique symbol
 export interface HistoryDocumentScope {
   readonly hostProfile: string
   readonly address: SessionAddress
+  readonly remote?: DesktopHistoryScope
 }
 
 /**
@@ -177,7 +179,8 @@ interface HandleRecord {
 function scopeKey(scope: HistoryDocumentScope): string {
   const { address } = scope
   const ids = address.kind === 'session' ? [address.sessionId] : [address.parentSessionId, address.childSessionId, address.mode]
-  return JSON.stringify([scope.hostProfile, address.kind, ...ids])
+  const remote = scope.remote
+  return JSON.stringify([scope.hostProfile, remote?.serverId, remote?.cacheEpoch, remote?.cacheRevision, address.kind, ...ids])
 }
 
 /**

@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest'
 import { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { HistoryDocumentAckWait, HistoryDocumentScope } from '../src/history-document-ack.ts'
+import { HistoryCacheRetirement } from '../src/history-cache-retirement.ts'
+import type { HistoryDocumentPort } from '../src/history-document-port.ts'
 import { HistoryDocumentRetirementController } from '../src/history-document-retirement.ts'
 
 const scope: HistoryDocumentScope = { hostProfile: 'host', address: { kind: 'session', sessionId: SessionId('history') } }
@@ -74,6 +76,28 @@ describe('history document retirement', () => {
     one.invalidate.mockImplementation(() => { throw new Error('port unavailable') })
     expect(controller.admit(generation, one)).toBe(true)
     await expect(controller.retire(generation)).resolves.toMatchObject({ outcome: 'unconfirmed', holders: 1 })
+  })
+
+  it('captures only holders using the retired remote cache authorization', async () => {
+    const retirement = new HistoryCacheRetirement('main', limits, 4)
+    const id = SessionId('shared-history')
+    const address = { kind: 'session', sessionId: id } as const
+    const remote = { serverId: '12345678', cacheEpoch: 'pairing', cacheRevision: 1 }
+    const newer = { ...remote, cacheRevision: 2 }
+    const ports = [document(), document(), document(), document()]
+    const scopes = [remote, newer, { ...remote, serverId: '87654321' }, undefined]
+    for (const [index, port] of ports.entries()) {
+      const client = {}
+      retirement.attach(client, port as unknown as HistoryDocumentPort)
+      expect(retirement.admit(client, address, scopes[index])).toBe(true)
+    }
+    const pending = retirement.retire(id, undefined, remote)
+    const wait = ports[0]!.invalidate.mock.calls[0]![0]
+    expect(retirement.scope(wait)).toEqual(remote)
+    expect(pending.dispatched).toEqual(new Set([ports[0]]))
+    for (const port of ports.slice(1)) expect(port.invalidate).not.toHaveBeenCalled()
+    retirement.acknowledge(ports[0] as unknown as HistoryDocumentPort, wait)
+    await expect(pending.result).resolves.toMatchObject([{ outcome: 'confirmed', holders: 1, acknowledged: 1 }])
   })
 
   it('withdraws active waits when Main closes', async () => {
