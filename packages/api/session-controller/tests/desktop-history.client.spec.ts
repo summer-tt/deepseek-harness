@@ -11,7 +11,7 @@ import type {
 import type { SessionAddress, SessionFollowRequest, SessionPageRequest } from '../src/types.ts'
 import { paginate, pageRecords } from '../src/history.ts'
 import { DesktopHistoryPool } from '../../../../apps/desktop/src/history-cache.ts'
-import { ev, historyValue } from './event-script.client.ts'
+import { entries, ev, historyValue } from './event-script.client.ts'
 import { FOLLOW, followSnapshot } from './remote/session.client.ts'
 
 const it = createClientTest({ roster: webApp.closure(['@deepseek-ai/dsh-api-session-controller']) })
@@ -262,7 +262,11 @@ function pooledDesktop(events: readonly SessionEvent[]) {
  * Script the Host side of one Desktop Session: a bounded tail opening and message-aligned
  * `session/page` answers produced by the real Host paginator.
  */
-function hostSession(mock: RemoteMock, events: readonly SessionEvent[]) {
+function hostSession(
+  mock: RemoteMock,
+  events: readonly SessionEvent[],
+  onFollow?: (stream: { push(frame: unknown): void }) => void,
+) {
   const counter = { pages: 0 }
   mock.remote.session.list.mockResolvedValue(ok({ items: [{
     sessionId: ID, agentAvailable: true, blank: false, running: false, updatedAt: 1,
@@ -282,6 +286,9 @@ function hostSession(mock: RemoteMock, events: readonly SessionEvent[]) {
     const start = request.historyWindowStart ?? Math.max(0, events.length - 16)
     stream.push({ ...followSnapshot({ cursor: events.length - 1,
       records: pageRecords(events).slice(start), hasMore: start > 0 } as never, request), historyVersion: 'v1' })
+    // Hands the still-open live follow to the case, which is how appended rows reach the
+    // product after the opening has been accepted.
+    onFollow?.(stream)
   })
   return counter
 }
@@ -427,4 +434,38 @@ it('clamps a near-tail exact window to the attested cut', async ({ mock, start }
   desktop.reads.length = 0
   expect(await session.seekHistory(cut, cut + 8)).toBeUndefined()
   expect(desktop.reads).toEqual([])
+}, 30_000)
+
+it('keeps the accepted cut when the live follow appends past it', async ({ mock, start }) => {
+  const events = olderScript(20)
+  const desktop = pooledDesktop(events)
+  const appended = [
+    ev.user(SessionSeq(events.length), 'appended-1'),
+    ev.assistant(SessionSeq(events.length + 1), 21, 'appended-2'),
+  ]
+  const live: { push(frame: unknown): void }[] = []
+  hostSession(mock, events, (stream) => { live.push(stream) })
+  const { ctx } = await start()
+  await ctx.sessions.refresh()
+  await authorize(mock)
+  using retained = ctx.sessions.retain(ID, { source: 'gateway' })
+  await retained.ready
+  const session = retained.binding.session
+  expect(session.getSnapshot().historyAvailability).toBe('confirmed')
+  const accepted = (events.at(-1)?.seq ?? -1) + 1
+  // The live follow is still open, so these rows arrive after the opening was accepted.
+  for (const record of entries(appended)) live.at(-1)?.push(record)
+  // The appended rows are observed past the cut the opening attested.
+  await vi.waitFor(() => {
+    const tail = retained.binding.eventSource.getSnapshot().entries.at(-1)?.event.seq ?? -1
+    expect(tail).toBeGreaterThanOrEqual(appended.at(-1)?.seq ?? 0)
+  })
+  desktop.reads.length = 0
+  // A near-tail anchor plus the caller's lookahead must be answered against the cut the Host
+  // accepted for this version, not against the rows that arrived afterwards.
+  const anchor = accepted - 6
+  const window = await session.seekHistory(anchor, anchor + 256)
+  expect(window).toBeDefined()
+  expect(window!.endSeq).toBe(accepted)
+  expect(desktop.reads).toEqual([{ startSeq: anchor, endSeq: accepted }])
 }, 30_000)
