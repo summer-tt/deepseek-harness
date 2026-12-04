@@ -465,6 +465,33 @@ it('shrinks retained suffixes and applies one pool budget in settings revision o
   expect(await first.history.request('usage')).toEqual(limited)
 })
 
+it('reuses a retained remote page across documents only after the Host confirms its version', async () => {
+  const pool = new DesktopHistoryPool(() => {})
+  const scope = { serverId: '1234abcd', cacheEpoch: 'pairing', cacheRevision: 1 }
+  const target = address(`zr~${scope.serverId}~retained`)
+  const history = historyFor(target, 'retained records')
+  const page = { cursor: 3, historyVersion: 'host-version', hasMore: false, header: history.header, records: history.entries.slice(0, 1) }
+  pool.reset(OWNER)
+  const first = {}
+  const second = {}
+  for (const client of [first, second]) pool.authorize(client, OWNER)
+  pool.route(first, { ...scope, available: true, routeEpoch: 'first' })
+  const proof = { notModified: true, historyVersion: page.historyVersion }
+  const read = vi.fn(async (_id, _scope, _cut, _before, _signal, version) => version === page.historyVersion ? proof : page)
+  pool.setRelayPageReader(read)
+  const request = { startSeq: 0, endSeq: 1, throughSeq: 3 }
+  const cold = await pool.relaySeek(first, pool.open(first, target, scope)!.ticket, request)
+  expect(cold?.entries).toEqual(page.records)
+  expect(pool.usage(second).entries).toEqual([])
+  pool.route(second, { ...scope, available: true, routeEpoch: 'second' })
+  const warm = await pool.relaySeek(second, pool.open(second, target, scope)!.ticket, request)
+  expect(warm).toEqual(cold)
+  expect(read.mock.calls.map(args => args[5])).toEqual([undefined, page.historyVersion])
+  expect(pool.usage(second).entries).toMatchObject([{ address: target, scope }])
+  pool.invalidateHistoryVersion(target.sessionId, scope)
+  expect(pool.usage(second).entries).toEqual([])
+})
+
 it('shares an in-progress remote page across documents and retires both holders', async () => {
   const admit = vi.fn(() => true)
   const retire = vi.fn(() => new Set())

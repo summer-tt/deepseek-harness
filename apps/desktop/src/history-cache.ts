@@ -58,7 +58,7 @@ export class DesktopHistoryPool {
   private readonly pages = new DesktopHistoryPages()
   private readVersion: VersionReader | undefined
   private readRelayPage: ((id: SessionHistoryInvalidation['sessionId'], scope: DesktopHistoryScope,
-    throughSeq: number, beforeSeq: number, signal?: AbortSignal) => Promise<unknown>) | undefined
+    throughSeq: number, beforeSeq: number, signal?: AbortSignal, ifVersion?: string) => Promise<unknown>) | undefined
   private readonly relayReads = new Map<string, {
     readonly id: SessionHistoryInvalidation['sessionId']
     readonly scope: DesktopHistoryScope
@@ -452,14 +452,14 @@ export class DesktopHistoryPool {
   }
 
   private relayPage(read: NonNullable<DesktopHistoryPool['readRelayPage']>, id: SessionHistoryInvalidation['sessionId'],
-    scope: DesktopHistoryScope, throughSeq: number, beforeSeq: number): Promise<unknown> {
-    const key = JSON.stringify([id, scope.serverId, scope.cacheEpoch, scope.cacheRevision, throughSeq, beforeSeq])
+    scope: DesktopHistoryScope, throughSeq: number, beforeSeq: number, ifVersion?: string): Promise<unknown> {
+    const key = JSON.stringify([id, scope.serverId, scope.cacheEpoch, scope.cacheRevision, throughSeq, beforeSeq, ifVersion])
     const current = this.relayReads.get(key)
     if (current !== undefined) return current.result
     if (this.relayReads.size >= 32) return Promise.resolve(undefined)
     const controller = new AbortController()
     const result = Promise.resolve()
-      .then(() => controller.signal.aborted ? undefined : read(id, scope, throughSeq, beforeSeq, controller.signal))
+      .then(() => controller.signal.aborted ? undefined : read(id, scope, throughSeq, beforeSeq, controller.signal, ifVersion))
       .finally(() => { if (this.relayReads.get(key)?.controller === controller) this.relayReads.delete(key) })
     this.relayReads.set(key, { id, scope, controller, result })
     return result
@@ -479,7 +479,25 @@ export class DesktopHistoryPool {
     for (let start = request.startSeq; start < request.endSeq;) {
       const end = Math.min(request.endSeq, (Math.floor(start / DESKTOP_HISTORY_PAGE_SIZE) + 1) * DESKTOP_HISTORY_PAGE_SIZE)
       let value: unknown
-      try { value = await this.relayPage(read, address.sessionId, scope, request.throughSeq, end) } catch (error) {
+      try {
+        const journal = this.pages.journalOf(address.sessionId)
+        const version = journal?.scope?.cacheEpoch === scope.cacheEpoch && journal.scope.cacheRevision === scope.cacheRevision
+          ? journal.version : undefined
+        const held = version === undefined ? undefined : this.pages.readRange(address.sessionId, version, start, end)
+        if (held !== undefined && version !== undefined) {
+          const proof = await this.relayPage(read, address.sessionId, scope, request.throughSeq, end, version)
+          if (!current()) return undefined
+          if (typeof proof === 'object' && proof !== null && 'notModified' in proof && proof.notModified === true
+            && 'historyVersion' in proof && proof.historyVersion === version && this.pages.journalOf(address.sessionId) === journal) {
+            if (historyVersion !== undefined && historyVersion !== version) return undefined
+            historyVersion = version
+            entries.push(...held)
+            start = end
+            continue
+          }
+        }
+        value = await this.relayPage(read, address.sessionId, scope, request.throughSeq, end)
+      } catch (error) {
         if (current() && typeof error === 'object' && error !== null && 'code' in error && error.code === 'history-version-changed') {
           this.invalidateHistoryVersion(address.sessionId, scope)
         }
@@ -492,7 +510,15 @@ export class DesktopHistoryPool {
         this.invalidateHistoryVersion(address.sessionId, scope)
         return undefined
       }
+      const journal = this.pages.journalOf(address.sessionId)
+      if (journal !== undefined && journal.version !== page.historyVersion) {
+        this.invalidateHistoryVersion(address.sessionId, scope)
+        return undefined
+      }
       historyVersion = page.historyVersion
+      if (page.header?.id === address.sessionId && this.pages.retain(historyVersion, {
+        header: page.header, entries: page.records, hasMore: (page.records[0]?.event.seq ?? 0) > 0,
+      }, this.sessionLimit, this.totalLimit - this.weight, scope)) this.changed()
       entries.push(...page.records.slice(start % DESKTOP_HISTORY_PAGE_SIZE))
       start = end
     }
@@ -569,8 +595,11 @@ export class DesktopHistoryPool {
     const entries: DesktopHistoryAllocation[] = []
     let usedBytes = 0
     if (this.clients.has(client)) {
-      entries.push(...this.pages.allocations())
-      usedBytes += this.pages.weight
+      for (const page of this.pages.allocations()) {
+        if (!this.current(client, page.scope)) continue
+        entries.push(page)
+        usedBytes += page.estimatedBytes
+      }
       for (const { address, scope, estimatedBytes } of this.entries.values()) {
         if (!this.current(client, scope)) continue
         entries.push({ address, ...(scope === undefined ? {} : { scope }), estimatedBytes })
@@ -594,6 +623,11 @@ export class DesktopHistoryPool {
   }
 
   private revokeRoute(scope: DesktopHistoryScope): void {
+    for (const { address, scope: pageScope } of this.pages.allocations()) {
+      if (address.kind === 'session' && pageScope?.serverId === scope.serverId && pageScope.cacheEpoch === scope.cacheEpoch) {
+        this.pages.invalidate(address.sessionId)
+      }
+    }
     this.cancelRelayReads((_id, authorization) => authorization.serverId === scope.serverId
       && authorization.cacheEpoch === scope.cacheEpoch)
     this.invalidate(value => value.scope?.serverId === scope.serverId && value.scope.cacheEpoch === scope.cacheEpoch)

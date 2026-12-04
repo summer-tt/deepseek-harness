@@ -17,6 +17,7 @@ export type Journal = {
   readonly id: SessionId
   readonly version: string
   readonly header: DesktopHistoryWindow['header']
+  readonly scope?: DesktopHistoryAllocation['scope']
   readonly pages: Map<number, Page>
   bytes: number
 }
@@ -108,7 +109,9 @@ export class DesktopHistoryPages {
 
   /** @returns One accounting row for each Session with retained pages. */
   allocations(): DesktopHistoryAllocation[] {
-    return Array.from(this.journals.values(), ({ id, bytes }) => ({ address: { kind: 'session', sessionId: id }, estimatedBytes: bytes }))
+    return Array.from(this.journals.values(), ({ id, bytes, scope }) => ({
+      address: { kind: 'session', sessionId: id }, estimatedBytes: bytes, ...(scope === undefined ? {} : { scope }),
+    }))
   }
 
   /** Discard all pages and address metadata. */
@@ -156,11 +159,13 @@ export class DesktopHistoryPages {
    * @param totalLimit Remaining app-wide byte budget.
    * @returns Whether retention changed the cache allocation.
    */
-  retain(version: string, window: DesktopHistoryWindow, sessionLimit: number, totalLimit: number): boolean {
+  retain(version: string, window: DesktopHistoryWindow, sessionLimit: number, totalLimit: number,
+    scope?: DesktopHistoryAllocation['scope']): boolean {
     const id = window.header.id
     let changed = false
     let journal = this.journals.get(id)
-    if (journal !== undefined && journal.version !== version) {
+    if (journal !== undefined && (journal.version !== version || journal.scope?.serverId !== scope?.serverId
+      || journal.scope?.cacheEpoch !== scope?.cacheEpoch || journal.scope?.cacheRevision !== scope?.cacheRevision)) {
       // A replaced generation keeps no pages and no accepted opening. A Session with
       // no retained pages yet keeps its descriptor: the candidate read re-checks the
       // version, the current cut and the full range on every use.
@@ -168,7 +173,7 @@ export class DesktopHistoryPages {
       this.invalidate(id)
       journal = undefined
     }
-    journal ??= { id, version, header: window.header, pages: new Map(), bytes: 0 }
+    journal ??= { id, version, header: window.header, pages: new Map(), bytes: 0, ...(scope === undefined ? {} : { scope }) }
     for (const entry of window.entries) {
       const seq = entry.event.seq
       const existing = journal.pages.get(Math.floor(seq / DESKTOP_HISTORY_PAGE_SIZE))?.entries.get(seq)

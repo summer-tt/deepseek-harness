@@ -130,7 +130,8 @@ export class HistoryController {
       const end = Math.min(cursor + 1, spec.beforeSeq ?? cursor + 1)
       const start = end === 0 ? 0 : Math.floor((end - 1) / DESKTOP_HISTORY_SEEK_RECORDS) * DESKTOP_HISTORY_SEEK_RECORDS
       const records = pageRecords(observation.events.slice(start, end))
-      return versions.attest(session, observation, { cursor, records, hasMore: start > 0 })
+      const proven = versions.attest(session, observation, { cursor, records, hasMore: start > 0 })
+      return { ...proven, header: observation.header }
     })
     signal.throwIfAborted()
     if (!authorized() || page?.historyVersion === undefined
