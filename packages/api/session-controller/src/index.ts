@@ -217,6 +217,22 @@ export class SessionController extends TypertRemoteService {
   readRelayHistoryPage(
     request: SessionPageRequest, signal: AbortSignal, authorized: () => boolean,
   ): ReturnType<HistoryController['relayEvents']> {
+    return this.readRelayPageAfterPromotion(request, signal, authorized)
+  }
+
+  private async readRelayPageAfterPromotion(
+    request: SessionPageRequest, signal: AbortSignal, authorized: () => boolean,
+  ): ReturnType<HistoryController['relayEvents']> {
+    signal.throwIfAborted()
+    if (!authorized() || request.address.kind !== 'session' || request.remoteHistoryPageVersion !== 4) return undefined
+    const promotion = this.promotions.get(request.address.sessionId)
+    if (request.ifRemoteHistoryVersion === undefined && promotion !== undefined
+      && this.ctx.sessions.get(request.address.sessionId) === undefined) {
+      const aborted = Promise.withResolvers<void>()
+      const cancel = () => aborted.resolve()
+      signal.addEventListener('abort', cancel, { once: true })
+      try { await Promise.race([promotion, aborted.promise]) } finally { signal.removeEventListener('abort', cancel) }
+    }
     return this.historyController.relayEvents(request, signal, authorized)
   }
 
@@ -247,7 +263,7 @@ export class SessionController extends TypertRemoteService {
   private readonly revealPath: (path: string, signal: AbortSignal) => Promise<void>
   private readonly canOpenPath: () => boolean
   private readonly listWorkSliceMs: number
-  private readonly promotions = new Set<Promise<void>>()
+  private readonly promotions = new Map<SessionId, Promise<void>>()
 
   /**
    * @param ctx - Host context containing the Session capability assembly.
@@ -280,7 +296,7 @@ export class SessionController extends TypertRemoteService {
     // Registered before history so reverse-order teardown closes every
     // follower before waiting for already-admitted promotions.
     ctx.effect(() => async () => {
-      await Promise.allSettled([...this.promotions])
+      await Promise.allSettled(this.promotions.values())
     }, 'session-controller.promotions')
     // Assistant-stream observation must be live before the list read yields: an Agent's
     // opening frame arriving during that await would otherwise have no listener.
@@ -333,6 +349,10 @@ export class SessionController extends TypertRemoteService {
    */
   private promote(observation: SessionObservation): void {
     const sessionId = observation.header.id
+    if (this.promotions.has(sessionId)) {
+      observation[Symbol.dispose]()
+      return
+    }
     const task = (async () => {
       using ownedObservation = observation
       const result = await this.agents.resolveObservedAgent(ownedObservation)
@@ -340,8 +360,8 @@ export class SessionController extends TypertRemoteService {
     })().catch((error: unknown) => {
       this.ctx.logger.error(`session-controller: background activation for "${sessionId}" failed: ${errorChain(error)}`)
     })
-    this.promotions.add(task)
-    void task.finally(() => { this.promotions.delete(task) })
+    this.promotions.set(sessionId, task)
+    void task.finally(() => { this.promotions.delete(sessionId) })
   }
 
   /**

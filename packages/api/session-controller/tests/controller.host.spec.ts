@@ -293,6 +293,11 @@ describe('SessionController facade', () => {
     await expect(iterator.next()).resolves.toMatchObject({ value: { type: 'snapshot' } })
     const waiting = iterator.next()
     await started.promise
+    const signal = new AbortController()
+    const pendingPage = controller.readRelayHistoryPage({ address: { kind: 'session', sessionId }, remoteHistoryPageVersion: 4 },
+      signal.signal, () => true)
+    signal.abort()
+    await expect(pendingPage).rejects.toMatchObject({ name: 'AbortError' })
     let disposed = false
     const disposal = ctx.fiber.dispose().then(() => { disposed = true })
     await Promise.resolve()
