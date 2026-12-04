@@ -465,6 +465,35 @@ it('shrinks retained suffixes and applies one pool budget in settings revision o
   expect(await first.history.request('usage')).toEqual(limited)
 })
 
+it('shares an in-progress remote page across documents and retires both holders', async () => {
+  const admit = vi.fn(() => true)
+  const retire = vi.fn(() => new Set())
+  const pool = new DesktopHistoryPool(() => {}, admit, retire)
+  const scope = { serverId: '1234abcd', cacheEpoch: 'pairing', cacheRevision: 1 }
+  const target = address(`zr~${scope.serverId}~remote-history`)
+  pool.reset(OWNER)
+  const [first, second] = [{}, {}]
+  for (const client of [first, second]) {
+    pool.authorize(client, OWNER)
+    pool.route(client, { ...scope, available: true, routeEpoch: 'leg' })
+  }
+  const page = { cursor: 3, historyVersion: 'host-version', hasMore: false,
+    records: historyFor(target, 'remote history').entries.slice(0, 1) }
+  const gate = Promise.withResolvers<typeof page>()
+  const read = vi.fn(() => gate.promise)
+  pool.setRelayPageReader(read)
+  const range = { startSeq: 0, endSeq: 1, throughSeq: 3 }
+  const both = Promise.all([first, second].map(client => pool.relaySeek(client, pool.open(client, target, scope)!.ticket, range)))
+  await vi.waitFor(() => { expect(read).toHaveBeenCalledOnce() })
+  gate.resolve(page)
+  const [one, two] = await both
+  expect(one?.entries).toEqual(page.records)
+  expect(two).toEqual(one)
+  expect(admit.mock.calls).toEqual([[first, target, page.historyVersion, scope], [second, target, page.historyVersion, scope]])
+  pool.invalidateHistoryVersion(target.sessionId, scope)
+  expect(retire).toHaveBeenCalledExactlyOnceWith(target.sessionId, scope)
+})
+
 it('registers the holder only after a private relay seek completes under its original grant', async () => {
   const admitted = vi.fn(() => true)
   const pool = new DesktopHistoryPool(() => {}, admitted)
