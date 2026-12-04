@@ -181,6 +181,8 @@ export function apply(ctx: ClientContext): void {
     name: 'directoryPicker.browser', scope: 'root', locale: LOCALE_NS,
   }, DirectoryBrowser)
 
+  if ((globalThis as { __DSH_DIRECTORY_BROWSER_FACTORY_ONLY__?: boolean }).__DSH_DIRECTORY_BROWSER_FACTORY_ONLY__ === true) return
+
   const injected = (): BrowseFlowInjected => ({
     listDirectory: (path, signal) => ctx.uiWorkspace.listDirectory(path, signal),
     createDirectory: (path, name) => ctx.uiWorkspace.createDirectory(path, name),

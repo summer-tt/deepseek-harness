@@ -21,7 +21,10 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
 // the shipped Chinese copy, so they state the browser they assume.
 usePinnedBrowserLanguages('zh-CN')
 
-afterEach(cleanup)
+afterEach(() => {
+  cleanup()
+  vi.unstubAllGlobals()
+})
 
 const HOLES = [
   'conversation.hero.workspace.directoryFlow', 'sidebar.workspaces.directoryFlow', 'workspace.picker.directoryFlow',
@@ -218,7 +221,8 @@ describe('directory-picker-browse client half', () => {
     expect(b.createDirectory).toHaveBeenCalledWith(HOME, 'fresh')
   })
 
-  it('renders the localized browser from a hoc layer and restores its fallback on disposal', async () => {
+  it('renders the localized browser on a native Host without taking over local flows', async () => {
+    vi.stubGlobal('__DSH_DIRECTORY_BROWSER_FACTORY_ONLY__', true)
     const b = await bench()
     const listDirectory = vi.fn(async (): Promise<DirectoryListing> => homeListing)
     const createDirectory = vi.fn(async (path: string, name: string) => `${path}/${name}`)
@@ -227,8 +231,11 @@ describe('directory-picker-browse client half', () => {
     const binding: StandardSourceBinding = { key: undefined, hooks: {}, keyedHooks: {}, props: {} }
     const current = { getSnapshot: () => binding, subscribe: () => () => {} }
     b.slots.installScope('session', { current, bindingSource: () => current })
-    b.slots.register({ name: 'root', children: { 'test.directoryPicker.host': { kind: 'hoc', scope: 'root' } } },
-      ({ renderSlot }) => renderSlot('test.directoryPicker.host', {}, { children: <span>Host content</span> }))
+    b.slots.register({ name: 'root', children: {
+      'test.directoryPicker.host': { kind: 'hoc', scope: 'root' },
+      'conversation.hero.workspace.directoryFlow': { kind: 'single', scope: 'root' },
+    } },
+    ({ renderSlot }) => renderSlot('test.directoryPicker.host', {}, { children: <span>Host content</span> }))
     b.slots.register({ name: 'test.directoryPicker.host', id: 'browser' },
       ({ children, renderFactorySlot }) => (
         <>
@@ -244,6 +251,7 @@ describe('directory-picker-browse client half', () => {
 
     const fiber = b.ctx.plugin({ inject: [...inject], apply })
     await act(async () => { await fiber.await() })
+    expect(b.slots.entries('conversation.hero.workspace.directoryFlow')).toHaveLength(0)
     expect(screen.queryByText('Picker unavailable')).toBeNull()
     expect(screen.getByRole('dialog', { name: '选择工作区目录' })).toBeDefined()
     const openButton = screen.getByRole<HTMLButtonElement>('button', { name: '打开' })

@@ -33,7 +33,7 @@ kind: "package-reference"
 
 ### 你会得到什么
 
-判定出的交互以普通 Loader 条目的形式到达：后端注册 `ctx.directoryPicker`，其 browser 半侧被 client 模块表发现的方式与配置行完全相同，因此 seam 的「一行同时换两面」不变式依然成立。卸载该选择器会移除该条目，连同两面一起卸载。采样每次启动恰好发生一次，因此挂载的能力在服务生命周期内保持稳定。
+选择器将选定的后端和客户端界面挂载为普通 Loader 条目。`native` 模式也会加载浏览界面的 Factory，供 Zen Remote 等插件用所选 Host 的回调渲染同一个目录选择器。本机工作区控件继续使用系统对话框。卸载选择器时会移除它挂载的所有条目。
 
 ### 固定某种交互
 
@@ -53,7 +53,7 @@ kind: "package-reference"
 
 ### 设计理念
 
-选择器是一次纯决策加一次挂载：`resolveDirectoryPickerBackend` 在启动时采样宿主事实并返回一个后端类型，`apply` 把匹配的后端与界面包作为真实 Loader 条目挂进内存根树——绝不持久化到配置文件，因为根树的 `commit(change)` 是 no-op。该 effect 的 disposer 会移除两个条目并汇合其 fiber 的拆除，因此卸载只在所挂载交互的两面完全停稳后返回。
+选择器是一次纯决策加一次挂载：`resolveDirectoryPickerBackend` 在启动时采样宿主事实并返回一个后端类型，`apply` 把匹配的后端与界面包作为真实 Loader 条目挂进内存根树——绝不持久化到配置文件，因为根树的 `commit(change)` 是 no-op。卸载时会移除已挂载的条目，并等待对应的 fiber 完成清理。
 
 ### 判定表
 

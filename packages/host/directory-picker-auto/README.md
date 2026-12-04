@@ -33,7 +33,7 @@ Compose this plugin instead of a concrete backend when the same composition must
 
 ### What you get
 
-The resolved interaction arrives as an ordinary Loader entry: the backend registers `ctx.directoryPicker`, and its browser half is discovered by the client module table exactly as a config row's would be, so the seam's one-row-swaps-both-faces invariant holds. Unloading the chooser removes the entry, unloading both faces with it. The sample happens exactly once per boot, so the mounted capability stays stable for the service lifetime.
+The chooser mounts the selected backend and its client surface as ordinary Loader entries. In native mode it also mounts the browse surface in Factory-only mode. Clients such as Zen Remote can render the same in-app directory browser with their own Host callbacks. Local workspace controls in native mode keep using the system chooser. Unloading the chooser removes all entries it mounted.
 
 ### Pinning an interaction
 
@@ -53,7 +53,7 @@ A wrong `native` choice degrades to the backend's existing retryable failure dia
 
 ### Design concept
 
-The chooser is a pure decision plus a mount: `resolveDirectoryPickerBackend` samples host facts once at boot and returns a backend kind, and `apply` mounts the matching backend and surface packages as real Loader entries in the in-memory root tree — never persisted to a config file, because the root tree's `commit(change)` is a no-op. The effect's disposer removes both entries and joins their fibers' teardown, so unloading returns only after both faces of the mounted interaction quiesced.
+The chooser is a pure decision plus a mount: `resolveDirectoryPickerBackend` samples host facts once at boot and returns a backend kind, and `apply` mounts the matching backend and surface packages as real Loader entries in the in-memory root tree — never persisted to a config file, because the root tree's `commit(change)` is a no-op. The effect's disposer removes the mounted entries and awaits their fibers' teardown.
 
 ### The resolution table
 

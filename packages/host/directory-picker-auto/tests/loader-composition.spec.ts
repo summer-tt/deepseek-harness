@@ -192,7 +192,7 @@ describe('real Loader composition', () => {
     const { ctx } = await loadComposition('127.0.0.1', { launchEnvironment })
     expect(ctx.get('directoryPicker')?.capability().kind).toBe('native')
     expect(entryNames(ctx)).toContain(NATIVE_SURFACE)
-    expect(entryNames(ctx)).not.toContain(BROWSE_SURFACE)
+    expect(entryNames(ctx)).toContain(BROWSE_SURFACE)
   })
 
   // The 60s budget covers this file's static imports (webserver plus both
@@ -209,7 +209,10 @@ describe('real Loader composition', () => {
     expect(entryNames(ctx)).toContain(NATIVE)
     expect(entryNames(ctx)).toContain(NATIVE_SURFACE)
     expect(entryNames(ctx)).not.toContain(BROWSE)
-    expect(entryNames(ctx)).not.toContain(BROWSE_SURFACE)
+    expect(entryNames(ctx)).toContain(BROWSE_SURFACE)
+    const bootstrap = () => ctx.webServer.collectIndexInjections({} as never)
+    const factoryOnly = { kind: 'global', name: '__DSH_DIRECTORY_BROWSER_FACTORY_ONLY__', value: true }
+    expect(bootstrap()).toContainEqual(factoryOnly)
     const picker = ctx.get('directoryPicker') as DirectoryPicker
     expect(picker.capability().kind).toBe('native')
     // The mounted row lives in the Loader's in-memory root tree only — the
@@ -237,6 +240,8 @@ describe('real Loader composition', () => {
     await disposal
     expect(entryNames(ctx)).not.toContain(NATIVE)
     expect(entryNames(ctx)).not.toContain(NATIVE_SURFACE)
+    expect(entryNames(ctx)).not.toContain(BROWSE_SURFACE)
+    expect(bootstrap()).not.toContainEqual(factoryOnly)
     expect(ctx.get('directoryPicker')).toBeUndefined()
     // Self-disposing an include-tree entry persists `disabled: true` (loader
     // behavior, not the chooser's); await that write so it cannot race the

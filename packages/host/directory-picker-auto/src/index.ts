@@ -3,12 +3,9 @@
  * situation once at boot (remote-authority trust, bind host, SSH launch,
  * display session, chooser binary) and mounts the matching interaction —
  * `native` or `browse` — as real Loader entries in the in-memory root tree.
- * Each interaction is a pair: the Host backend serving the seam capability and
- * the client surface occupying ui-workspace's directory-flow holes. Both
- * arrive as ordinary entries, so the surface is discovered exactly as a
- * config-row's would be and one resolved choice still swaps both faces;
- * pinning an interaction remains composing that pair directly instead of this
- * row.
+ * The selected Host backend serves the capability and the matching client surface
+ * supplies the local directory flow. Native compositions also load the browse
+ * surface in Factory-only mode for clients browsing a different Host.
  * @module @deepseek-ai/dsh-host-directory-picker-auto
  */
 
@@ -60,10 +57,8 @@ export const SURFACE_PACKAGES: Record<DirectoryPickerBackendKind, string> = {
 }
 
 /**
- * Resolve the interaction from one boot-time sample and mount its backend and
- * surface as Loader entries; the effect's disposer removes both entries and
- * joins their fibers' teardown, so unloading this plugin returns only after
- * both faces of the mounted interaction (and their dependents) quiesced.
+ * Resolve the interaction at boot and mount its backend and client surfaces.
+ * The disposer removes the mounted Loader entries and joins their teardown.
  * @param ctx - cordis context carrying the injected services.
  */
 export async function apply(ctx: Context): Promise<void> {
@@ -93,7 +88,9 @@ export async function apply(ctx: Context): Promise<void> {
       }
     }
     try {
-      for (const name of [BACKEND_PACKAGES[backend], SURFACE_PACKAGES[backend]]) {
+      const packages = [BACKEND_PACKAGES[backend], SURFACE_PACKAGES[backend]]
+      if (backend === 'native') packages.push(SURFACE_PACKAGES.browse)
+      for (const name of packages) {
         const id = await ctx.loader.create({ name })
         ids.push(id)
         const entry = ctx.loader.resolve(id)
@@ -107,6 +104,14 @@ export async function apply(ctx: Context): Promise<void> {
       await unmount()
       throw cause
     }
-    return unmount
+    // A native Host still exposes the same dialog Factory to clients such as Zen Remote.
+    // Its local workspace controls continue to use the native chooser.
+    const disposeFactoryOnly = backend === 'native' ? ctx.on('webserver/index-inject', (table) => {
+      table.push({ kind: 'global', name: '__DSH_DIRECTORY_BROWSER_FACTORY_ONLY__', value: true })
+    }) : undefined
+    return async () => {
+      disposeFactoryOnly?.()
+      await unmount()
+    }
   }, 'directory-picker-auto: interaction entries')
 }
