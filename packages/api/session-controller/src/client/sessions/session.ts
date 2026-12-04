@@ -64,6 +64,7 @@ export const PAGE_MESSAGES = 50
 
 // A re-established event stream may need to relay a fresh Zen route notice before compatibility follow resumes.
 const RELAY_HISTORY_AUTHORIZATION_GRACE_MS = 500
+const DESKTOP_HISTORY_REMOVAL_WAIT_MS = 2_000
 
 const HISTORY_PAGE_OPTIONS = { maxMessages: 500, turnWindow: { minMessages: PAGE_MESSAGES, minTurns: 2 } }
 
@@ -719,7 +720,14 @@ export class Session implements SessionFace {
       await Promise.all([closing, this.open()])
       return
     }
-    const reopening = beforeOpen.then(() => {
+    const release = Promise.withResolvers<undefined>()
+    const deadline = setTimeout(() => release.resolve(undefined), DESKTOP_HISTORY_REMOVAL_WAIT_MS)
+    const endWait = (): void => {
+      clearTimeout(deadline)
+      release.resolve(undefined)
+    }
+    void beforeOpen.then(endWait, endWait)
+    const reopening = release.promise.then(() => {
       if (this.openPromise !== reopening || generation !== this.openGeneration) return
       this.openPromise = null
       return this.open()

@@ -472,6 +472,20 @@ it('coalesces openings until the bounded renderer removal wait finishes', async 
   await oldOpening
   expect(requests).toHaveLength(follows + 2)
   expect(session.getSnapshot().historyAvailability).toBe('confirmed')
+
+  const unavailable = Promise.withResolvers<undefined>()
+  session.invalidateDesktopHistoryVersion(false, unavailable.promise)
+  const recovering = session.open()
+  unavailable.reject(new Error('renderer disconnected'))
+  await recovering
+  expect(requests).toHaveLength(follows + 3)
+  expect(session.getSnapshot().historyAvailability).toBe('confirmed')
+
+  const missing = Promise.withResolvers<undefined>()
+  session.invalidateDesktopHistoryVersion(false, missing.promise)
+  await session.open()
+  expect(requests).toHaveLength(follows + 4)
+  expect(session.getSnapshot().historyAvailability).toBe('confirmed')
 }, 30_000)
 
 it('clamps a near-tail exact window to the attested cut', async ({ mock, start }) => {
