@@ -165,6 +165,20 @@ describe('HistoryController passive reads', () => {
     expect(fresh?.historyVersion).not.toBe(page?.historyVersion)
   })
 
+  it('bounds an attested relay response to one aligned sequence page and the encoded byte budget', async () => {
+    const f = await fixture()
+    for (let turn = 1; turn <= 513; turn++) f.session.append('turn/start', { turn })
+    const request = { address: f.address, throughSeq: 512, beforeSeq: 500, maxMessages: 1 }
+    const page = await f.history.relayEvents(request, f.abort.signal, () => true)
+    expect(page).toMatchObject({ historyVersion: expect.any(String), cursor: 512, hasMore: true })
+    expect(page?.records).toHaveLength(244)
+    expect(page?.records[0]?.event.seq).toBe(256)
+    expect(page?.records.at(-1)?.event.seq).toBe(499)
+    const oversized = createUserMessage({ content: [{ type: 'text', text: 'x'.repeat(256 * 1024) }], source: { kind: 'user' } })
+    f.session.append('user/message', oversized, { surfaceOp: 'append' })
+    await expect(f.history.relayEvents({ address: f.address }, f.abort.signal, () => true)).resolves.toBeUndefined()
+  })
+
   it('reads at the observed log end when throughSeq is omitted', async () => {
     const f = await fixture()
     f.session.append('turn/start', { turn: 1 })

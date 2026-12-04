@@ -6,9 +6,10 @@ import type { SessionId, SessionEvent } from '@deepseek-ai/dsh-session'
 import type { SessionObservation } from '@deepseek-ai/dsh-session-query'
 import { RemoteError, remoteErrorOf, type PeerScope } from '@deepseek-ai/dsh-typert-protocol'
 import { DesktopHistoryVersions } from './version.ts'
+import { DESKTOP_HISTORY_SEEK_BYTES, DESKTOP_HISTORY_SEEK_RECORDS } from '../history-reply-budget.ts'
 import {
   DEFAULT_MAX_MESSAGES, paginate, pageRecords, entryFor, addressId,
-  validateHistoryWindow, validateAddress, rejectNotFound,
+  validateHistoryWindow, validateAddress, rejectNotFound, fitsHistoryJson,
 } from '../history.ts'
 import { EventListener, ProjectionListener } from './listener.ts'
 import { SessionAssistantStreamsListener } from './assistant-stream.ts'
@@ -115,10 +116,17 @@ export class HistoryController {
     const spec = resolveHistoryRequest(request)
     const page = await this.usingObservation({ sessionId, projection: false }, signal, (observation) => {
       validateObservationAddress(request.address, observation)
-      return versions.attest(session, observation, history(observation, spec))
+      const cursor = spec.throughSeq === undefined ? observation.cursor : spec.throughSeq === -1 ? -1 : SessionSeq(spec.throughSeq)
+      if (cursor > observation.cursor) return undefined
+      const end = Math.min(cursor + 1, spec.beforeSeq ?? cursor + 1)
+      const start = end === 0 ? 0 : Math.floor((end - 1) / DESKTOP_HISTORY_SEEK_RECORDS) * DESKTOP_HISTORY_SEEK_RECORDS
+      const records = pageRecords(observation.events.slice(start, end))
+      return versions.attest(session, observation, { cursor, records, hasMore: start > 0 })
     })
     signal.throwIfAborted()
-    if (!authorized() || page.historyVersion === undefined || versions.current(sessionId)?.version !== page.historyVersion) return undefined
+    if (!authorized() || page?.historyVersion === undefined
+      || versions.current(sessionId)?.version !== page.historyVersion) return undefined
+    if (!fitsHistoryJson([page], DESKTOP_HISTORY_SEEK_BYTES)) return undefined
     return page
   }
 
