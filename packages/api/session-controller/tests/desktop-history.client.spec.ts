@@ -86,6 +86,42 @@ it('keeps a warm seed unconfirmed until the new follow and restores its own read
   } finally { continuation.resolve(undefined) }
 })
 
+it('seeks across aligned pages without accepting records from different remote history versions', async ({ mock, start }) => {
+  cache()
+  const id = SessionId('zr~1234abcd~remote-session')
+  const route = { serverId: '1234abcd', routeEpoch: 'verified', available: true, cacheEpoch: 'paired', cacheRevision: 1,
+    historyPageVersion: 4 } as const
+  mock.remote.session.list.mockResolvedValue(ok({ items: [
+    { sessionId: id, agentAvailable: true, blank: false, running: false, updatedAt: 1 },
+  ] }))
+  mock.stream(FOLLOW, ([value], stream) => {
+    stream.push(followSnapshot(historyValue([ev.turnStart(SessionSeq(400), 1)], true), value as SessionFollowRequest))
+  })
+  let version = 'host-before-rewind'
+  mock.remote.session.page.mockImplementation(async (request) => {
+    const end = request.beforeSeq ?? 0
+    const startSeq = Math.floor((end - 1) / 256) * 256
+    return ok({ cursor: request.throughSeq ?? -1, hasMore: startSeq > 0,
+      historyVersion: end === 256 ? 'host-before-rewind' : version,
+      records: pageRecords(Array.from({ length: end - startSeq }, (_, i) => ev.turnStart(SessionSeq(startSeq + i), 1))) })
+  })
+  const { ctx } = await start()
+  await ctx.sessions.refresh()
+  await authorize(mock)
+  mock.streams.push('$events', { type: 'emit', event: 'api-session/history-route', args: [route] })
+  await mock.streams.drained('$events')
+  using ref = ctx.sessions.retain(id, { source: 'gateway' })
+  await ref.ready
+  const { session } = ref.binding
+  const window = await session.seekHistory(254, 258)
+  expect(window?.entries.map(({ event }) => event.seq)).toEqual([254, 255, 256, 257])
+  expect(window && session.holdsSeekAuthority(window.authority)).toBe(true)
+  expect(mock.remote.session.page.mock.calls.map(([request]) => request.beforeSeq)).toEqual([256, 258])
+  version = 'host-after-rewind'
+  await expect(session.seekHistory(254, 258)).resolves.toBeUndefined()
+  expect(window && session.holdsSeekAuthority(window.authority)).toBe(false)
+})
+
 it('releases an unconfirmed binding without sending an inactive history window', async ({ mock, start }) => {
   const pool = cache()
   mock.remote.session.list.mockResolvedValue(ok({ items: [{

@@ -85,6 +85,8 @@ export interface SeekHistoryAuthority {
   readonly historyVersion: string
   /** Binding identity the read started on. */
   readonly binding: DesktopHistoryBinding
+  /** Renderer history epoch for a remote read outside the local IPC version path. */
+  readonly remoteHistoryEpoch?: number
   /** Exact address the read addressed. */
   readonly address: SessionAddress
 }
@@ -258,7 +260,11 @@ export class DesktopHistoryClient {
    * @returns Whether this document, its owner, and every addressed resource still permit reads.
    */
   available(checkout: DesktopHistoryBinding): boolean {
-    return checkout.paged === true && this.active && this.owner !== undefined && this.allowed(checkout.address)
+    if (!this.active || this.owner === undefined || !this.allowed(checkout.address)) return false
+    const scope = checkout.scope
+    if (scope === undefined) return checkout.paged === true
+    const route = this.routes.get(scope.serverId)
+    return route?.historyPageVersion === 4 && route.cacheEpoch === scope.cacheEpoch && route.cacheRevision === scope.cacheRevision
   }
 
   /**

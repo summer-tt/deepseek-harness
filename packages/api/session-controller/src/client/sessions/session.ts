@@ -36,7 +36,9 @@ import { Notifier } from './notifier.ts'
 import { isRemoteFailure } from '@deepseek-ai/dsh-api-gateway/client'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
 import { historyEntries, sameHistoryValue } from './history-records.ts'
-import type { DesktopHistoryOpening, DesktopHistoryStagedOpening } from '../../desktop-history-cache.ts'
+import {
+  DESKTOP_HISTORY_PAGE_SIZE, DESKTOP_HISTORY_SEEK_RECORDS, type DesktopHistoryOpening, type DesktopHistoryStagedOpening,
+} from '../../desktop-history-cache.ts'
 import {
   desktopHistoryScope, desktopHistorySeed,
   type DesktopHistoryBinding, type DesktopHistoryClient, type SeekHistoryAuthority, type SeekHistoryWindow,
@@ -141,6 +143,7 @@ export class Session implements SessionFace {
   private desktopHistoryBinding: DesktopHistoryBinding | undefined
   private desktopJournalReplaced = false
   private desktopHistoryVersion: string | undefined
+  private remoteSeekVersion: string | undefined
   private desktopHistoryCompatibility = false
   private openingAuthorization: HistoryAuthorization | undefined
   /**
@@ -1047,7 +1050,9 @@ export class Session implements SessionFace {
     const desktop = this.options.history?.desktop
     if (this.openState !== 'open' || this.historyAvailability !== 'confirmed') return false
     if (this.openGeneration !== authority.generation) return false
-    if (this.desktopHistoryVersion !== authority.historyVersion) return false
+    if (authority.remoteHistoryEpoch === undefined) {
+      if (this.desktopHistoryVersion !== authority.historyVersion) return false
+    } else if (authority.remoteHistoryEpoch !== this.historyEpoch || this.remoteSeekVersion !== authority.historyVersion) return false
     if (this.desktopHistoryBinding !== authority.binding) return false
     if (this.desktopHistoryCompatibility) return false
     // Addresses are value objects: `sessionAddress()` builds a fresh one on every call, so a
@@ -1061,6 +1066,7 @@ export class Session implements SessionFace {
     const binding = this.desktopHistoryBinding
     const desktop = this.options.history?.desktop
     const version = this.desktopHistoryVersion
+    if (binding?.scope !== undefined && desktop?.available(binding) === true) return this.seekRelayHistory(binding, startSeq, endSeq)
     if (binding?.paged !== true || desktop === undefined || version === undefined) return undefined
     if (this.desktopHistoryCompatibility) return undefined
     // The caller names a target window, but only offsets this Session has actually observed
@@ -1089,6 +1095,43 @@ export class Session implements SessionFace {
       // The authority that was in force when this read started, carried out unchanged so a
       // consumer can compare it against the live Session instead of trusting a later state.
       authority: { generation, historyVersion: version, binding, address: this.sessionAddress() },
+    }
+  }
+
+  private async seekRelayHistory(binding: DesktopHistoryBinding, startSeq: number, endSeq: number): Promise<SeekHistoryWindow | undefined> {
+    const events = this.events
+    const throughSeq = this.durableEntries.at(-1)?.event.seq
+    if (events === undefined || throughSeq === undefined || !Number.isSafeInteger(startSeq) || !Number.isSafeInteger(endSeq)
+      || startSeq < 0 || endSeq - startSeq > DESKTOP_HISTORY_SEEK_RECORDS) return undefined
+    const boundedEnd = Math.min(endSeq, throughSeq + 1)
+    if (boundedEnd <= startSeq) return undefined
+    const generation = this.openGeneration
+    const remoteHistoryEpoch = this.historyEpoch
+    const entries: SessionLiveEventEntry[] = []
+    let historyVersion: string | undefined
+    for (let start = startSeq; start < boundedEnd;) {
+      const end = Math.min(boundedEnd, (Math.floor(start / DESKTOP_HISTORY_PAGE_SIZE) + 1) * DESKTOP_HISTORY_PAGE_SIZE)
+      let page
+      try { page = await events.readAttestedRelayPage(throughSeq, end, events.signal) } catch (error) {
+        if (this.events === events && generation === this.openGeneration) void this.handleHistoryFailure(error)
+        return undefined
+      }
+      if (page?.historyVersion === undefined || this.events !== events || generation !== this.openGeneration
+        || remoteHistoryEpoch !== this.historyEpoch || this.desktopHistoryBinding !== binding) return undefined
+      if ((historyVersion !== undefined && historyVersion !== page.historyVersion)
+        || (this.remoteSeekVersion !== undefined && this.remoteSeekVersion !== page.historyVersion)) {
+        void this.invalidateRewoundHistory()
+        return undefined
+      }
+      historyVersion = page.historyVersion
+      entries.push(...historyEntries(page.records.slice(start % DESKTOP_HISTORY_PAGE_SIZE)))
+      start = end
+    }
+    if (historyVersion === undefined || this.options.history?.desktop?.available(binding) !== true) return undefined
+    this.remoteSeekVersion = historyVersion
+    return {
+      entries, startSeq, endSeq: boundedEnd, historyVersion,
+      authority: { generation, historyVersion, remoteHistoryEpoch, binding, address: this.sessionAddress() },
     }
   }
 
@@ -1215,6 +1258,7 @@ export class Session implements SessionFace {
     this.historyGrant = undefined
     this.historyHeader = undefined
     this.desktopHistoryVersion = undefined
+    this.remoteSeekVersion = undefined
     this.historyConfirmed = false
     this.historyAvailability = 'unavailable'
     this.assistantStream.replace([])
