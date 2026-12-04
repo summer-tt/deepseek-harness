@@ -8,7 +8,7 @@ import { MessageId } from '@deepseek-ai/dsh-llm/brand'
 import type { GlobalStandardProps, PropsRenderFactories, PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import { Profiler, useEffect, useMemo } from 'react'
+import { Profiler, useEffect, useLayoutEffect, useMemo, useRef } from 'react'
 import { useMarkdownDelegate, type MarkdownDelegateFenceInfo, type MarkdownMenuTarget } from '@deepseek-ai/dsh-client-ui-primitives'
 import type {
   AssistantMessageNode, ChatFlowHookContext, ChatFlowOwnerProps, ChatFlowSlotProps,
@@ -5360,6 +5360,52 @@ describe('historical region mount', () => {
     expect(stale.isConnected).toBe(false)
     expect(view.container.querySelector('[data-chat-history-region]')).toBeNull()
     expect(h.loadThrough).not.toHaveBeenCalled()
+  })
+
+  it('can confirm a history invalidation at DOM commit after both history surfaces clear', async () => {
+    const nodes = [userInTurn(8, 'retired live message', 3)]
+    const entries = [
+      { type: 'event', event: { type: 'turn/start', seq: 3, time: 4, data: { turn: 2 } } },
+      { type: 'event', event: { type: 'user/message', seq: 4, time: 5, surfaceOp: 'append',
+        data: { id: 'old', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'retired exact message' }] } } },
+    ]
+    const readWindow = vi.fn(async (seq: number) => ({
+      entries, startSeq: seq, endSeq: seq + entries.length, historyVersion: 'v1',
+      authority: { generation: 1, historyVersion: 'v1' },
+    }))
+    const holdsHistoryAuthority = vi.fn(() => true)
+    const createHistoryAssembler = await historyAssemblerFactory()
+    const h = makeHarness({ nodes, readWindow, createHistoryAssembler, holdsHistoryAuthority }, { hasMore: true, historyEpoch: 1 })
+    h.setOutline([{ turn: 2, seq: 3, prompt: 'older turn', response: '' }, { turn: 3, seq: 8, prompt: 'latest turn', response: '' }])
+    const acknowledge = vi.fn()
+    function CommitObserver() {
+      const root = useRef<HTMLDivElement>(null)
+      const epoch = h.props.useSession(state => state.historyEpoch)
+      const available = h.props.useSession(state => state.historyAvailability)
+      const order = h.props.useChat(state => state.order)
+      useLayoutEffect(() => {
+        if (epoch !== 2 || available !== 'unavailable' || order.length !== 0) return
+        expect(root.current?.querySelector('[data-chat-history-region]')).toBeNull()
+        expect(root.current?.querySelector('[data-chat-flow-key]')).toBeNull()
+        acknowledge(epoch)
+      }, [epoch, available, order])
+      return <div ref={root}><h.ChatView {...h.props} /></div>
+    }
+    const view = render(<CommitObserver />)
+    const live = await view.findByText('retired live message')
+    fireEvent.click(await view.findByRole('button', { name: '加载并跳转到第 2 轮' }))
+    const exact = await view.findByText('retired exact message')
+    expect(acknowledge).not.toHaveBeenCalled()
+    act(() => {
+      holdsHistoryAuthority.mockReturnValue(false)
+      h.setSession({ historyEpoch: 2, historyAvailability: 'unavailable' })
+    })
+    expect(exact.isConnected).toBe(false)
+    expect(live.isConnected).toBe(true)
+    expect(acknowledge).not.toHaveBeenCalled()
+    act(() => { h.setChat({ nodes: [] }) })
+    expect(live.isConnected).toBe(false)
+    expect(acknowledge).toHaveBeenCalledExactlyOnceWith(2)
   })
 
   it('never renders rows whose authority a version-only change has invalidated', async () => {
