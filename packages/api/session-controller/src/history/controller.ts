@@ -106,7 +106,8 @@ export class HistoryController {
    * @param authorized Relay-owned check of the event leg, sharing and service identity.
    * @returns The page only while the authorization and the attested history version are current.
    */
-  async relayEvents(request: SessionPageRequest, signal: AbortSignal, authorized: () => boolean): Promise<SessionEventsPage | undefined> {
+  async relayEvents(request: SessionPageRequest, signal: AbortSignal, authorized: () => boolean):
+  Promise<SessionEventsPage | { readonly historyVersion: string; readonly notModified: true } | undefined> {
     signal.throwIfAborted()
     if (!authorized() || request.remoteHistoryPageVersion !== 4 || request.address.kind !== 'session') return undefined
     const { sessionId } = request.address
@@ -114,6 +115,14 @@ export class HistoryController {
     const versions = this.versions()
     const session = this.ctx.sessions.get(sessionId)
     const spec = resolveHistoryRequest(request)
+    const version = request.ifRemoteHistoryVersion
+    if (version !== undefined) {
+      if (typeof version !== 'string' || version.length === 0 || version.length > 256
+        || spec.throughSeq === undefined || spec.beforeSeq === undefined || spec.beforeSeq - 1 > spec.throughSeq) return undefined
+      const receipt = versions.current(sessionId)
+      return receipt?.version === version && spec.throughSeq <= receipt.cursor && authorized()
+        ? { historyVersion: version, notModified: true } : undefined
+    }
     const page = await this.usingObservation({ sessionId, projection: false }, signal, (observation) => {
       validateObservationAddress(request.address, observation)
       const cursor = spec.throughSeq === undefined ? observation.cursor : spec.throughSeq === -1 ? -1 : SessionSeq(spec.throughSeq)

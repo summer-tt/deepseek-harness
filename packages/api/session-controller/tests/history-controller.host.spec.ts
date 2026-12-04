@@ -152,6 +152,12 @@ describe('HistoryController passive reads', () => {
     const page = await f.history.relayEvents(request, f.abort.signal, authorized)
     expect(page).toMatchObject({ historyVersion: expect.any(String), cursor: first.seq })
     expect(authorized).toHaveBeenCalledTimes(2)
+    const observe = vi.spyOn(f.ctx.sessionQuery, 'observeSession')
+    const conditional = { ...request, throughSeq: first.seq, beforeSeq: first.seq + 1, ifRemoteHistoryVersion: page!.historyVersion! }
+    await expect(f.history.relayEvents(conditional, f.abort.signal, authorized)).resolves.toEqual({
+      historyVersion: page?.historyVersion, notModified: true,
+    })
+    expect(observe).not.toHaveBeenCalled()
     expect((await f.history.events({ ...request, localHistoryVersion: true }, f.abort.signal)).historyVersion).toBeUndefined()
 
     authorized.mockReturnValueOnce(true).mockReturnValueOnce(false)
@@ -159,6 +165,7 @@ describe('HistoryController passive reads', () => {
     const marker = f.session.append('user/message', createUserMessage({ content: text, source: { kind: 'dsh-rewind' } }), {
       surfaceOp: { op: 'replace', startSeq: first.seq, endSeq: first.seq }, sourceEventSeqs: [first.seq],
     })
+    await expect(f.history.relayEvents(conditional, f.abort.signal, authorized)).resolves.toBeUndefined()
     await expect(f.history.relayEvents({ ...request, throughSeq: first.seq }, f.abort.signal, authorized)).resolves.toBeUndefined()
     const fresh = await f.history.relayEvents(request, f.abort.signal, authorized)
     expect(fresh).toMatchObject({ historyVersion: expect.any(String), cursor: marker.seq })
@@ -171,9 +178,10 @@ describe('HistoryController passive reads', () => {
     const request = { address: f.address, throughSeq: 512, beforeSeq: 500, maxMessages: 1, remoteHistoryPageVersion: 4 } as const
     const page = await f.history.relayEvents(request, f.abort.signal, () => true)
     expect(page).toMatchObject({ historyVersion: expect.any(String), cursor: 512, hasMore: true })
-    expect(page?.records).toHaveLength(244)
-    expect(page?.records[0]?.event.seq).toBe(256)
-    expect(page?.records.at(-1)?.event.seq).toBe(499)
+    const records = page !== undefined && 'records' in page ? page.records : undefined
+    expect(records).toHaveLength(244)
+    expect(records?.[0]?.event.seq).toBe(256)
+    expect(records?.at(-1)?.event.seq).toBe(499)
     const oversized = createUserMessage({ content: [{ type: 'text', text: 'x'.repeat(256 * 1024) }], source: { kind: 'user' } })
     f.session.append('user/message', oversized, { surfaceOp: 'append' })
     const latest = { address: f.address, remoteHistoryPageVersion: 4 } as const

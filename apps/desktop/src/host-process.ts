@@ -377,10 +377,11 @@ export class DesktopHostProcess {
 
   async relayHistoryPage(
     sessionId: SessionHistoryInvalidation['sessionId'], scope: DesktopHistoryScope,
-    throughSeq: number, beforeSeq: number, signal?: AbortSignal,
+    throughSeq: number, beforeSeq: number, signal?: AbortSignal, ifVersion?: string,
   ): Promise<unknown> {
-    const response = await this.control({ type: 'relay-history-page', sessionId, scope, throughSeq, beforeSeq },
-      2_000, 'desktop relay history page timed out', 'desktop relay history', signal).catch(() => undefined)
+    const response = await this.control({ type: 'relay-history-page', sessionId, scope, throughSeq, beforeSeq,
+      ...(ifVersion === undefined ? {} : { ifVersion }) },
+    2_000, 'desktop relay history page timed out', 'desktop relay history', signal).catch(() => undefined)
     if (response?.type !== 'relay-history-page') return undefined
     if (response.error !== undefined) throw Object.assign(new Error(response.error), { code: response.error })
     return response.page
@@ -396,6 +397,7 @@ export class DesktopHostProcess {
         readonly scope: DesktopHistoryScope
         readonly throughSeq: number
         readonly beforeSeq: number
+        readonly ifVersion?: string
       },
     deadlineMs: number, deadlineMessage: string, operation: string, signal?: AbortSignal,
   ): Promise<DesktopHostControlResponse> {

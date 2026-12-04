@@ -106,7 +106,7 @@ async function main(): Promise<void> {
     }
     if (message.type === 'relay-history-page') {
       const value = message as Record<string, unknown>
-      const { requestId, sessionId, beforeSeq, throughSeq } = value
+      const { requestId, sessionId, beforeSeq, throughSeq, ifVersion } = value
       const scope = value.scope as Record<string, unknown> | undefined
       if (typeof requestId !== 'number' || !Number.isSafeInteger(requestId) || historyReads.has(requestId)) return
       const read = async (): Promise<void> => {
@@ -116,7 +116,8 @@ async function main(): Promise<void> {
           || typeof throughSeq !== 'number' || !Number.isSafeInteger(throughSeq) || beforeSeq - 1 > throughSeq
           || typeof scope?.serverId !== 'string' || !/^[0-9a-f]{8}$/u.test(scope.serverId)
           || typeof scope.cacheEpoch !== 'string' || scope.cacheEpoch.length === 0 || scope.cacheEpoch.length > 256
-          || typeof scope.cacheRevision !== 'number' || !Number.isSafeInteger(scope.cacheRevision) || scope.cacheRevision < 0) {
+          || typeof scope.cacheRevision !== 'number' || !Number.isSafeInteger(scope.cacheRevision) || scope.cacheRevision < 0
+          || (ifVersion !== undefined && (typeof ifVersion !== 'string' || ifVersion.length === 0 || ifVersion.length > 256))) {
           await send({ type: 'relay-history-page', requestId })
           return
         }
@@ -125,7 +126,9 @@ async function main(): Promise<void> {
         try {
           const { ctx } = await application
           const grant = { serverId: scope.serverId, cacheEpoch: scope.cacheEpoch, cacheRevision: scope.cacheRevision }
-          const page = await ctx.get('sessionController')?.readDesktopRelayPage?.(SessionId(sessionId), grant, throughSeq, beforeSeq, abort.signal)
+          const page = await ctx.get('sessionController')?.readDesktopRelayPage?.(
+            SessionId(sessionId), grant, throughSeq, beforeSeq, abort.signal, ifVersion,
+          )
           if (!abort.signal.aborted) await send({ type: 'relay-history-page', requestId, page: page ?? null })
         } catch (error) {
           if (!abort.signal.aborted) {

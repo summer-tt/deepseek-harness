@@ -196,7 +196,7 @@ export class SessionController extends TypertRemoteService {
   }
 
   private desktopRelayPageReader: ((id: SessionId, scope: DesktopHistoryScope,
-    throughSeq: number, beforeSeq: number, signal: AbortSignal) => Promise<unknown>) | undefined
+    throughSeq: number, beforeSeq: number, signal: AbortSignal, ifVersion?: string) => Promise<unknown>) | undefined
 
   registerDesktopRelayPageReader(reader: NonNullable<SessionController['desktopRelayPageReader']>): () => void {
     this.desktopRelayPageReader = reader
@@ -204,9 +204,9 @@ export class SessionController extends TypertRemoteService {
   }
 
   readDesktopRelayPage(
-    id: SessionId, scope: DesktopHistoryScope, throughSeq: number, beforeSeq: number, signal: AbortSignal,
+    id: SessionId, scope: DesktopHistoryScope, throughSeq: number, beforeSeq: number, signal: AbortSignal, ifVersion?: string,
   ): Promise<unknown> {
-    return this.desktopRelayPageReader?.(id, scope, throughSeq, beforeSeq, signal) ?? Promise.resolve(undefined)
+    return this.desktopRelayPageReader?.(id, scope, throughSeq, beforeSeq, signal, ifVersion) ?? Promise.resolve(undefined)
   }
 
   invalidateDesktopRelayHistory(id: SessionId, scope: DesktopHistoryScope): void {
@@ -216,7 +216,7 @@ export class SessionController extends TypertRemoteService {
   /** Private relay entry point. Its authorization check must come from the serving relay. */
   readRelayHistoryPage(
     request: SessionPageRequest, signal: AbortSignal, authorized: () => boolean,
-  ): Promise<SessionEventsPage | undefined> {
+  ): ReturnType<HistoryController['relayEvents']> {
     return this.historyController.relayEvents(request, signal, authorized)
   }
 

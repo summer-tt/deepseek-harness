@@ -541,6 +541,8 @@ export interface SessionPageRequest {
   readonly localHistoryVersion?: true
   /** Request one aligned relay page carrying the serving Host's current history version. */
   readonly remoteHistoryPageVersion?: 4
+  /** Check whether a previously read relay page still belongs to the current version. */
+  readonly ifRemoteHistoryVersion?: string
   /** Relay request for an authoritative Host read. Omit for the relay's ordinary pagination policy. */
   readonly verifiedHistoryWindow?: true
   /** Expected relay route epoch for a verified read. The relay checks and removes it before forwarding. */
