@@ -838,9 +838,10 @@ export interface SessionHistoryRoute {
   readonly suspended?: true
 }
 
-/** One address dependency whose sharing grant ended on the given relay route. */
+/** A session's history changed, or its sharing grant ended on the given relay route. */
 export interface SessionHistoryInvalidation extends Pick<SessionHistoryRoute, 'serverId' | 'routeEpoch'> {
   readonly sessionId: SessionId
+  readonly reason?: 'rewind'
 }
 
 declare module '@deepseek-ai/cordis' {

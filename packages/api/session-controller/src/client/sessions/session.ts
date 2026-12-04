@@ -995,6 +995,12 @@ export class Session implements SessionFace {
     }
   }
 
+  /** Clear visible and parked history while preserving the authenticated route. */
+  invalidateRewoundHistory(): Promise<void> {
+    this.discardHistory()
+    return this.resync()
+  }
+
   /**
    * Drop version-bound presentation and retry under the current local Host grant.
    * @param compatibility Whether the Host omitted a version on an exact older response.
@@ -1230,10 +1236,7 @@ export class Session implements SessionFace {
     if (!isRemoteFailure(error)) return
     const code: string = error.code
     const grant = this.events?.requestAuthority
-    if (code === 'history-version-changed' && this.openState === 'open') {
-      this.discardHistory()
-      return this.resync()
-    }
+    if (code === 'history-version-changed' && this.openState === 'open') return this.invalidateRewoundHistory()
     if (code === 'history-route-changed' && grant?.route !== undefined && grant.route.continuityEpoch === undefined && this.options.history !== undefined) {
       const address = this.sessionAddress()
       // A terminal iterator cannot restart. Replace its logical owner before the Manager handles the old route.

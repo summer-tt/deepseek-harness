@@ -466,36 +466,45 @@ it('sends offline suffix as history, keeps live appends separate, and rewinds th
   })
 })
 
-it('reopens a rewound page without revoking the current remote route', async ({ mock, start }) => {
-  catalog(mock, PARENT)
-  const requests: SessionFollowRequest[] = []
-  let opening = page(2, 4)
-  mock.stream(FOLLOW, ([value], stream) => {
-    const request = followRequest(value)
-    requests.push(request)
-    stream.push(followSnapshot(opening, request))
+for (const kind of ['page', 'event']) {
+  it(`reopens rewound history after a ${kind} without revoking the remote route`, async ({ mock, start }) => {
+    catalog(mock, PARENT)
+    const requests: SessionFollowRequest[] = []
+    let opening = page(2, 4)
+    mock.stream(FOLLOW, ([value], stream) => {
+      const request = followRequest(value)
+      requests.push(request)
+      stream.push(followSnapshot(opening, request))
+    })
+    mock.remote.session.page.mockImplementation(async () => ({
+      ok: false, error: Object.assign(new RemoteError('gateway/internal', 'rewound', {}), { code: 'history-version-changed' }),
+    }))
+    const { ctx } = await start()
+    await ctx.sessions.refresh()
+    await emit(mock, 'api-session/history-owner', OWNER)
+    await emit(mock, 'api-session/history-route', ROUTE)
+    using retained = ctx.sessions.retain(PARENT, { source: 'gateway' })
+    await retained.ready
+    const { session, eventSource } = retained.binding
+    const epoch = session.getSnapshot().historyEpoch
+    expect(eventSource.getSnapshot().entries.map(({ event }) => event.seq)).toEqual([2, 3, 4])
+    opening = page(0, 1)
+    if (kind === 'page') await session.loadOlder()
+    else {
+      const notice = { serverId: ROUTE.serverId, sessionId: PARENT, reason: 'rewind' as const }
+      await emit(mock, 'api-session/history-invalidated', { ...notice, routeEpoch: 'old-route' })
+      expect(session.getSnapshot().historyEpoch).toBe(epoch)
+      await emit(mock, 'api-session/history-invalidated', { ...notice, routeEpoch: ROUTE.routeEpoch })
+      expect(mock.remote.session.page).not.toHaveBeenCalled()
+    }
+    await vi.waitFor(() => {
+      expect(session.getSnapshot().historyEpoch).toBeGreaterThan(epoch ?? 0)
+      expect(eventSource.getSnapshot().entries.map(({ event }) => event.seq)).toEqual([0, 1])
+    })
+    expect(requests).toHaveLength(2)
+    expect(requests[1]).toMatchObject({ verifiedHistoryWindow: true, historyRouteEpoch: ROUTE.routeEpoch })
   })
-  mock.remote.session.page.mockImplementation(async () => ({
-    ok: false, error: Object.assign(new RemoteError('gateway/internal', 'rewound', {}), { code: 'history-version-changed' }),
-  }))
-  const { ctx } = await start()
-  await ctx.sessions.refresh()
-  await emit(mock, 'api-session/history-owner', OWNER)
-  await emit(mock, 'api-session/history-route', ROUTE)
-  using retained = ctx.sessions.retain(PARENT, { source: 'gateway' })
-  await retained.ready
-  const { session, eventSource } = retained.binding
-  const epoch = session.getSnapshot().historyEpoch
-  expect(eventSource.getSnapshot().entries.map(({ event }) => event.seq)).toEqual([2, 3, 4])
-  opening = page(0, 1)
-  await session.loadOlder()
-  await vi.waitFor(() => {
-    expect(session.getSnapshot().historyEpoch).toBeGreaterThan(epoch ?? 0)
-    expect(eventSource.getSnapshot().entries.map(({ event }) => event.seq)).toEqual([0, 1])
-  })
-  expect(requests).toHaveLength(2)
-  expect(requests[1]).toMatchObject({ verifiedHistoryWindow: true, historyRouteEpoch: ROUTE.routeEpoch })
-})
+}
 
 it('rejects mismatched authority before displaying the returned records and retries an ordinary open after a route-change failure', async ({ mock, start }) => {
   catalog(mock, PARENT)
