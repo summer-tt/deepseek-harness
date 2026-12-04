@@ -1142,6 +1142,13 @@ export class SessionManager {
       this.reconnectHistory?.()
       return
     }
+    if (notice.type === 'retire-document') {
+      const address = this.addressFor(notice.sessionId)
+      const scope = desktopHistoryScope(this.history.presentation(address)?.route)
+      if (scope?.serverId !== notice.scope?.serverId || scope?.cacheEpoch !== notice.scope?.cacheEpoch) return
+      this.sessions.get(notice.sessionId)?.retireDesktopHistory(notice.revision, notice.acknowledge)
+      return
+    }
     if (notice.type === 'version-invalidated') {
       this.sessions.get(notice.sessionId)?.invalidateDesktopHistoryVersion()
       return

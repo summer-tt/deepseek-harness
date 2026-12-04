@@ -255,7 +255,11 @@ function pooledDesktop(events: readonly SessionEvent[]) {
     },
     subscribe: (callback: (notice: DesktopHistoryNotice) => void) => selected.current.subscribe(callback),
   } })
-  return { pool, reads, served, use: (name: 'first' | 'second'): void => { selected.current = windows[name] } }
+  return {
+    pool, reads, served,
+    deliver: (notice: DesktopHistoryNotice): void => { notices.get('first')?.(notice) },
+    use: (name: 'first' | 'second'): void => { selected.current = windows[name] },
+  }
 }
 
 /**
@@ -488,9 +492,9 @@ it('coalesces openings until the bounded renderer removal wait finishes', async 
   expect(session.getSnapshot().historyAvailability).toBe('confirmed')
 }, 30_000)
 
-it('routes a retirement to the current binding observer and acknowledges it once', async ({ mock, start }) => {
+it('routes the preload retirement to the current binding observer and acknowledges it once', async ({ mock, start }) => {
   const events = olderScript(20)
-  pooledDesktop(events)
+  const desktop = pooledDesktop(events)
   hostSession(mock, events)
   const { ctx } = await start()
   await ctx.sessions.refresh()
@@ -511,7 +515,11 @@ it('routes a retirement to the current binding observer and acknowledges it once
   })
   removeOld()
   const follows = requests.length
-  session.retireDesktopHistory(42, acknowledged)
+  const notice = { type: 'retire-document', sessionId: ID, revision: 42, acknowledge: acknowledged } as const
+  desktop.deliver({ ...notice, scope: { serverId: '12345678', cacheEpoch: 'stale' } })
+  expect(confirm).toBeUndefined()
+  expect(session.getSnapshot().historyAvailability).toBe('confirmed')
+  desktop.deliver(notice)
   const reopening = session.open()
   expect(replaced).not.toHaveBeenCalled()
   expect(requests).toHaveLength(follows)
@@ -523,7 +531,7 @@ it('routes a retirement to the current binding observer and acknowledges it once
   expect(requests).toHaveLength(follows + 1)
 
   removeCurrent()
-  session.retireDesktopHistory(43, acknowledged)
+  desktop.deliver({ ...notice, revision: 43 })
   await session.open()
   expect(acknowledged).toHaveBeenCalledOnce()
   expect(requests).toHaveLength(follows + 2)

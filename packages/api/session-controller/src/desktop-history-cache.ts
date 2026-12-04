@@ -202,6 +202,13 @@ export interface DesktopHistoryCommands {
 export type DesktopHistoryNotice = { readonly type: 'usage' } | { readonly type: 'reset' }
   | { readonly type: 'revoked'; readonly scope?: DesktopHistoryScope; readonly sessionId?: SessionId }
   | { readonly type: 'version-invalidated'; readonly sessionId: SessionId }
+  | {
+    readonly type: 'retire-document'
+    readonly sessionId: SessionId
+    readonly scope?: DesktopHistoryScope
+    readonly revision: number
+    readonly acknowledge: () => void
+  }
 
 /** Product-document preload API for the app-wide retention pool. */
 export interface DesktopHistoryBridge {

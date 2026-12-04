@@ -126,6 +126,10 @@ export class DesktopHistoryClient {
         this.refresh()
         return
       }
+      if (notice.type === 'retire-document') {
+        this.revoked(notice)
+        return
+      }
       this.authorizationRevision++
       if (notice.type === 'reset') {
         this.clear()
