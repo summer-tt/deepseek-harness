@@ -289,6 +289,9 @@ function waitWithAbort<T>(operation: Promise<T>, signal?: AbortSignal): Promise<
  * flush, and never existed if the process crashes before that.
  */
 class JsonlSessionPersistence extends SessionPersistence {
+  appendWithReceipt(session: Parameters<JsonlBackendTracker['appendWithReceipt']>[0], append: Parameters<JsonlBackendTracker['appendWithReceipt']>[1]): Promise<boolean> {
+    return this.tracker.appendWithReceipt(session, append)
+  }
   /** Backend label for diagnostics and effects; shadows `Service.name` without changing the service key. */
   override readonly name = 'session-persistence-jsonl'
 

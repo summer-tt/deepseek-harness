@@ -32,7 +32,7 @@ import type {
 } from '@deepseek-ai/dsh-session-persistence'
 import type { SessionWriteLease } from './lease.ts'
 import { WriterReceiptBook, type ReceiptClaim, type WriterReceiptBinding } from './writer-receipt.ts'
-import type { EncodedEventRecord } from './format.ts'
+import { encodeEventRecord, type EncodedEventRecord } from './format.ts'
 
 /** Records a completed storage write proves for the seqs its caller asked about. */
 export type PersistedEventRecords = readonly EncodedEventRecord[]
@@ -509,6 +509,35 @@ export class JsonlBackendTracker {
   private readonly writers = new Map<SessionId, JsonlSessionHandle | null>()
   private readonly pending = new Map<SessionId, PendingSession>()
   private counter = 0
+  private readonly liveReceiptRequests = new WeakMap<Session, { seq: number; accept(binding: WriterReceiptBinding): void }>()
+
+  /**
+   * Append synchronously through the live Session, then verify the same writer persisted the returned event.
+   * The caller must hold the session's maintenance lock and append exactly one event.
+   */
+  async appendWithReceipt(session: Session, append: () => SessionEvent): Promise<boolean> {
+    const writer = this.writers.get(session.id)
+    if (writer == null || this.liveReceiptRequests.has(session)) return false
+    let token: symbol | undefined
+    let binding: WriterReceiptBinding | undefined
+    const seq = Number(session.seq)
+    try {
+      this.liveReceiptRequests.set(session, { seq, accept: (received) => {
+        if (token !== undefined || this.writers.get(session.id) !== writer) return
+        token = writer.expectWriterReceipt(received)
+        if (token !== undefined) binding = received
+      } })
+      let event: SessionEvent
+      try { event = append() }
+      finally { this.liveReceiptRequests.delete(session) }
+      if (binding === undefined || binding.seq !== event.seq
+        || binding.digest !== encodeEventRecord(structuredClone(event)).digest) return false
+      await writer.drainLive()
+      return this.writers.get(session.id) === writer && writer.hasWriterReceipt(binding)
+    } finally {
+      if (token !== undefined) writer.revokeWriterReceipt(token)
+    }
+  }
 
   /** @param name - backend label used in in-memory revision tokens and teardown errors. */
   constructor(private readonly name: string) {}
@@ -647,7 +676,7 @@ export class JsonlBackendTracker {
    * @returns the disposer to run after persistence consumers finish unloading.
    */
   install(ctx: Context): () => Promise<void> {
-    const { writers, openHandles, name } = this
+    const { writers, openHandles, name, liveReceiptRequests } = this
     return ctx.effect(function* () {
       yield async () => {
         const errors: unknown[] = []
@@ -661,7 +690,14 @@ export class JsonlBackendTracker {
         if (errors.length > 0) throw new AggregateError(errors, `${name} dispose failed`)
       }
       yield ctx.on('session/event', (session: Session, event) => {
-        writers.get(session.id)?.enqueueLive(event, (error) => {
+        const writer = writers.get(session.id)
+        if (writer == null) return
+        const request = liveReceiptRequests.get(session)
+        if (request?.seq === event.seq) {
+          try { request.accept(encodeEventRecord(structuredClone(event))) }
+          catch (error: unknown) { ctx.logger.warn(`session-persistence: could not bind a live write receipt: ${String(error)}`) }
+        }
+        writer.enqueueLive(event, (error) => {
           ctx.logger.warn(`session-persistence: background write for session "${session.id}" failed (buffered events retained): ${String(error)}`)
         })
       })

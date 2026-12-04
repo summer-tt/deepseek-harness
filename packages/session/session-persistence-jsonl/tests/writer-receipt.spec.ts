@@ -9,7 +9,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { mkdtemp, open, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
+import SessionStore, { type Session, SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import { meta } from '../../session-persistence/tests/contract.ts'
@@ -157,6 +157,7 @@ function allProven(handle: JsonlSessionHandle, bindings: readonly WriterReceiptB
 /** Mount the backend over `rootDir`. */
 async function mount(rootDir: string, compression: 'none' | 'zstd' = 'none'): Promise<Context> {
   const ctx = new Context()
+  await ctx.plugin(SessionStore)
   await ctx.plugin(JsonlSessionPersistence, { root: rootDir, compression })
   return ctx
 }
@@ -166,6 +167,26 @@ describe('JSONL writer append receipts', () => {
   let ctx: Context
   beforeEach(async () => { ctx = await mount(root = await freshRoot()) })
   afterEach(async () => { await ctx.fiber.dispose() })
+
+  it('binds the live writer to the exact immutable event returned by a Session append', async () => {
+    const session = ctx.sessions.create(SessionId('live-receipt'), { meta: { cwd: CWD } })
+    const persistence = ctx.sessionPersistence as typeof ctx.sessionPersistence & {
+      appendWithReceipt(session: Session, append: () => SessionEvent): Promise<boolean>
+    }
+    const append = () => session.append('turn/start', { turn: 1 })
+    const unowned = vi.fn(append)
+    await expect(persistence.appendWithReceipt(session, unowned)).resolves.toBe(false)
+    expect(unowned).not.toHaveBeenCalled()
+    await using writer = await persistence.create(session.header)
+    let appended: SessionEvent | undefined
+    const proven = await persistence.appendWithReceipt(session, () => {
+      appended = append()
+      return appended
+    })
+    await persistence.flush()
+    expect((await writer.read()).events).toEqual([appended])
+    expect(proven).toBe(true)
+  })
 
   it('materialized write proves nothing while its sync is held and everything once it resolves', async () => {
     const header = meta('receipt-materialized', CWD)
