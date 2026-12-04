@@ -5,6 +5,7 @@ import {
 
 interface DocumentChannel {
   invalidate(wait: HistoryDocumentAckWait): void
+  withdraw?(wait: HistoryDocumentAckWait): void
 }
 
 interface PendingWait {
@@ -20,7 +21,6 @@ export class HistoryDocumentRetirementController {
   private readonly detached = new WeakSet<DocumentChannel>()
   private holders = new WeakMap<HistoryDocumentGeneration, Set<DocumentChannel>>()
   private readonly pending = new Map<number, PendingWait>()
-  private closed = false
 
   constructor(mainInstance: string, limits: HistoryDocumentAckLimits) {
     this.collector = new HistoryDocumentAckCollector(mainInstance, limits, () => performance.now())
@@ -78,6 +78,7 @@ export class HistoryDocumentRetirementController {
     }
     const { wait } = retirement
     const result = Promise.withResolvers<HistoryDocumentAckResult>()
+    const notified = new Set<DocumentChannel>()
     const expire = (): void => { this.finish(this.collector.expire(wait)) }
     const timer = setTimeout(expire, this.collector.limits.deadlineMs)
     this.pending.set(wait.revision, {
@@ -86,12 +87,19 @@ export class HistoryDocumentRetirementController {
         signal?.removeEventListener('abort', expire)
         for (const holder of holders) this.documents.get(holder)?.delete(handle)
         result.resolve(value)
+        if (value.outcome === 'confirmed') return
+        for (const holder of notified) {
+          if (this.detached.has(holder)) continue
+          try { holder.withdraw?.(wait) } catch { /* Main has already refused confirmation. */ }
+        }
       },
     })
     signal?.addEventListener('abort', expire, { once: true })
     if (signal?.aborted) expire()
     for (const holder of holders) {
-      if (this.closed || this.detached.has(holder)) continue
+      if (!this.pending.has(wait.revision)) break
+      if (this.detached.has(holder)) continue
+      notified.add(holder)
       try {
         holder.invalidate(wait)
       } catch {
@@ -103,7 +111,6 @@ export class HistoryDocumentRetirementController {
   }
 
   close(): void {
-    this.closed = true
     for (const result of this.collector.replaceMain()) this.finish(result)
     this.documents = new WeakMap()
     this.holders = new WeakMap()
