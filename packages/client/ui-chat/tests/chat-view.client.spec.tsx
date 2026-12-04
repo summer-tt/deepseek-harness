@@ -2,6 +2,7 @@
 import { contextMenuHook } from '@deepseek-ai/dsh-client-test-runtime'
 
 import { ChatViewport } from '../src/client/chat/use-chat-viewport.ts'
+import { HistoryViewRetirement } from '../src/client/chat/history-view-retirement.ts'
 import type { ProcessGroupData } from '../src/client/contract/process-groups.ts'
 import type { InboxState } from '@deepseek-ai/dsh-agent/types'
 import { MessageId } from '@deepseek-ai/dsh-llm/brand'
@@ -5377,35 +5378,48 @@ describe('historical region mount', () => {
     const createHistoryAssembler = await historyAssemblerFactory()
     const h = makeHarness({ nodes, readWindow, createHistoryAssembler, holdsHistoryAuthority }, { hasMore: true, historyEpoch: 1 })
     h.setOutline([{ turn: 2, seq: 3, prompt: 'older turn', response: '' }, { turn: 3, seq: 8, prompt: 'latest turn', response: '' }])
+    const split = makeHarness({ nodes: [userInTurn(8, 'retired split message', 3)] }, { historyEpoch: 1 })
+    const retirement = new HistoryViewRetirement()
     const acknowledge = vi.fn()
-    function CommitObserver() {
+    function CommitObserver({ harness }: { harness: typeof h }) {
       const root = useRef<HTMLDivElement>(null)
-      const epoch = h.props.useSession(state => state.historyEpoch)
-      const available = h.props.useSession(state => state.historyAvailability)
-      const order = h.props.useChat(state => state.order)
+      const mounted = useRef<ReturnType<HistoryViewRetirement['mount']>>(undefined)
+      const epoch = harness.props.useSession(state => state.historyEpoch)
+      const available = harness.props.useSession(state => state.historyAvailability)
+      const order = harness.props.useChat(state => state.order)
+      useLayoutEffect(() => {
+        mounted.current = retirement.mount('same-session')
+      }, [])
       useLayoutEffect(() => {
         if (epoch !== 2 || available !== 'unavailable' || order.length !== 0) return
         expect(root.current?.querySelector('[data-chat-history-region]')).toBeNull()
         expect(root.current?.querySelector('[data-chat-flow-key]')).toBeNull()
-        acknowledge(epoch)
+        mounted.current?.cleared(epoch)
       }, [epoch, available, order])
-      return <div ref={root}><h.ChatView {...h.props} /></div>
+      return <div ref={root}><harness.ChatView {...harness.props} /></div>
     }
-    const view = render(<CommitObserver />)
+    const view = render(<><CommitObserver harness={h} /><CommitObserver harness={split} /></>)
     const live = await view.findByText('retired live message')
+    const splitMessage = await view.findByText('retired split message')
     fireEvent.click(await view.findByRole('button', { name: '加载并跳转到第 2 轮' }))
     const exact = await view.findByText('retired exact message')
-    expect(acknowledge).not.toHaveBeenCalled()
+    expect(retirement.begin({ scope: 'same-session', revision: 2 }, acknowledge)).toBe(true)
     act(() => {
       holdsHistoryAuthority.mockReturnValue(false)
       h.setSession({ historyEpoch: 2, historyAvailability: 'unavailable' })
+      split.setSession({ historyEpoch: 2, historyAvailability: 'unavailable' })
     })
     expect(exact.isConnected).toBe(false)
     expect(live.isConnected).toBe(true)
     expect(acknowledge).not.toHaveBeenCalled()
     act(() => { h.setChat({ nodes: [] }) })
     expect(live.isConnected).toBe(false)
-    expect(acknowledge).toHaveBeenCalledExactlyOnceWith(2)
+    expect(splitMessage.isConnected).toBe(true)
+    expect(acknowledge).not.toHaveBeenCalled()
+    act(() => { split.setChat({ nodes: [] }) })
+    expect(splitMessage.isConnected).toBe(false)
+    expect(acknowledge).toHaveBeenCalledOnce()
+    retirement.close()
   })
 
   it('never renders rows whose authority a version-only change has invalidated', async () => {
