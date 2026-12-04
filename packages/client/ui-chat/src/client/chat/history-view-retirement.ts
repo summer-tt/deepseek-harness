@@ -17,7 +17,7 @@ export class HistoryViewRetirement {
   private latestRevision = 0
   private closed = false
 
-  /** Register a view in its commit phase. Call unmount only after its history DOM has been removed. */
+  /** Register a view in its commit phase. On cleanup, report whether its old DOM was removed. */
   mount(scope: string) {
     const view = {}
     if (this.closed) return undefined
@@ -33,9 +33,10 @@ export class HistoryViewRetirement {
           if (retirement.epoch === epoch && retirement.outstanding.delete(view)) this.finish(revision, retirement)
         }
       },
-      unmount: () => {
+      unmount: (removed = true) => {
         if (!views.delete(view)) return
         if (views.size === 0) this.mounted.delete(scope)
+        if (!removed) return
         for (const [revision, retirement] of [...this.pending]) {
           if (retirement.outstanding.delete(view)) this.finish(revision, retirement)
         }

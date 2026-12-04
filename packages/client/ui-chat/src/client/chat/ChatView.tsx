@@ -87,7 +87,7 @@ export function ChatView({
   useSession, useChat, useConversation, useSessions, renderSlot,
   sessionId, openFile, openExternalLink, resolveFilePath, useContextMenu,
   loadOlder, consumeOlder, loadThrough, readWindow, loadImage, inspectCall, chatScroll, chatReadingPosition,
-  occurrence = 'main', forkAt, createHistoryAssembler, holdsHistoryAuthority, onHistoryCleared,
+  occurrence = 'main', forkAt, createHistoryAssembler, holdsHistoryAuthority, registerHistoryView,
   usePresentation, useProjection, useInteractionIds, dispatchInteraction, t, fileDrag,
   useSessionStatus, markCompletionRead,
 }: ChatViewSlotProps) {
@@ -366,22 +366,37 @@ export function ChatView({
     occurrence === 'main' && canPage && liveRegion === undefined && completionVisible ? unread : undefined,
     historyEpoch, scroll.columnRef, markCompletionRead,
   )
+  const frameRef = useRef<HTMLDivElement>(null)
+  const historyView = useRef<ReturnType<NonNullable<ChatViewSlotProps['registerHistoryView']>>>(undefined)
   const clearedEpoch = useRef<number | undefined>(undefined)
   useLayoutEffect(() => {
-    if (onHistoryCleared === undefined || historyEpoch === undefined || clearedEpoch.current === historyEpoch
+    const element = frameRef.current
+    const view = registerHistoryView?.()
+    historyView.current = view
+    clearedEpoch.current = undefined
+    return () => {
+      historyView.current = undefined
+      // React can clean up a layout effect before removing its DOM. A dependency
+      // change or Strict Mode replay can also clean up while the DOM stays mounted.
+      if (view !== undefined) queueMicrotask(() => { view.unmount(element !== null && !element.isConnected) })
+    }
+  }, [registerHistoryView])
+  useLayoutEffect(() => {
+    const view = historyView.current
+    if (view === undefined || historyEpoch === undefined || clearedEpoch.current === historyEpoch
       || availability !== 'unavailable' || liveRegion !== undefined || entries.length !== 0) return
     const column = scroll.columnRef.current
     if (column === null || column.querySelector('[data-chat-flow-key]') !== null) return
     clearedEpoch.current = historyEpoch
-    onHistoryCleared(historyEpoch)
-  }, [availability, entries, historyEpoch, liveRegion, onHistoryCleared, scroll.columnRef])
+    view.cleared(historyEpoch)
+  }, [availability, entries, historyEpoch, liveRegion, registerHistoryView, scroll.columnRef])
   const interactionSurfaceRef = useRef<HTMLDivElement>(null)
   const interactionIds = useInteractionIds(ids => ids)
   const textInteraction = useTextInteraction(scroll.columnRef, interactionSurfaceRef, dispatchInteraction, interactionIds)
   const flowContext = useMemo<ChatFlowHookContext>(() => ({ motion: scroll.motion }), [scroll.motion])
 
   return (
-    <div className={css.frame}>
+    <div ref={frameRef} className={css.frame}>
       {scroll.initialized && (
         <TurnNavigator
           items={railItems}

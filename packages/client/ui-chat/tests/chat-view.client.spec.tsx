@@ -9,7 +9,7 @@ import { MessageId } from '@deepseek-ai/dsh-llm/brand'
 import type { GlobalStandardProps, PropsRenderFactories, PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import { Profiler, useEffect, useLayoutEffect, useMemo, useRef } from 'react'
+import { Profiler, useEffect, useMemo } from 'react'
 import { useMarkdownDelegate, type MarkdownDelegateFenceInfo, type MarkdownMenuTarget } from '@deepseek-ai/dsh-client-ui-primitives'
 import type {
   AssistantMessageNode, ChatFlowHookContext, ChatFlowOwnerProps, ChatFlowSlotProps,
@@ -5381,20 +5381,9 @@ describe('historical region mount', () => {
     const split = makeHarness({ nodes: [userInTurn(8, 'retired split message', 3)] }, { historyEpoch: 1 })
     const retirement = new HistoryViewRetirement()
     const acknowledge = vi.fn()
-    function CommitObserver({ harness }: { harness: typeof h }) {
-      const root = useRef<HTMLDivElement>(null)
-      const mounted = useRef<ReturnType<HistoryViewRetirement['mount']>>(undefined)
-      useLayoutEffect(() => {
-        mounted.current = retirement.mount('same-session')
-      }, [])
-      return <div ref={root}><harness.ChatView {...harness.props} onHistoryCleared={(epoch) => {
-        expect(epoch).toBe(2)
-        expect(root.current?.querySelector('[data-chat-history-region]')).toBeNull()
-        expect(root.current?.querySelector('[data-chat-flow-key]')).toBeNull()
-        mounted.current?.cleared(epoch)
-      }} /></div>
-    }
-    const view = render(<><CommitObserver harness={h} /><CommitObserver harness={split} /></>)
+    const registerHistoryView = () => retirement.mount('same-session')
+    const view = render(<><h.ChatView {...h.props} registerHistoryView={registerHistoryView} />
+      <split.ChatView {...split.props} registerHistoryView={registerHistoryView} /></>)
     const live = await view.findByText('retired live message')
     const splitMessage = await view.findByText('retired split message')
     fireEvent.click(await view.findByRole('button', { name: '加载并跳转到第 2 轮' }))
@@ -5416,6 +5405,23 @@ describe('historical region mount', () => {
     expect(acknowledge).not.toHaveBeenCalled()
     act(() => { split.setChat({ nodes: [] }) })
     expect(splitMessage.isConnected).toBe(false)
+    expect(acknowledge).toHaveBeenCalledOnce()
+    retirement.close()
+  })
+
+  it('releases a captured ChatView after unmount removes its DOM', async () => {
+    const h = makeHarness({ nodes: [userInTurn(8, 'message removed at unmount', 3)] })
+    const retirement = new HistoryViewRetirement()
+    const register = () => retirement.mount('session')
+    const view = render(<h.ChatView {...h.props} registerHistoryView={register} />)
+    const message = await view.findByText('message removed at unmount')
+    const acknowledge = vi.fn(() => { expect(message.isConnected).toBe(false) })
+    const request = { scope: 'session', revision: 1 }
+    expect(retirement.begin(request, acknowledge)).toBe(true)
+    expect(retirement.bindEpoch(request, 2)).toBe(true)
+    view.unmount()
+    expect(acknowledge).not.toHaveBeenCalled()
+    await Promise.resolve()
     expect(acknowledge).toHaveBeenCalledOnce()
     retirement.close()
   })
