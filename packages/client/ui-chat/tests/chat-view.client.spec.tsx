@@ -5384,19 +5384,15 @@ describe('historical region mount', () => {
     function CommitObserver({ harness }: { harness: typeof h }) {
       const root = useRef<HTMLDivElement>(null)
       const mounted = useRef<ReturnType<HistoryViewRetirement['mount']>>(undefined)
-      const epoch = harness.props.useSession(state => state.historyEpoch)
-      const available = harness.props.useSession(state => state.historyAvailability)
-      const order = harness.props.useChat(state => state.order)
       useLayoutEffect(() => {
         mounted.current = retirement.mount('same-session')
       }, [])
-      useLayoutEffect(() => {
-        if (epoch !== 2 || available !== 'unavailable' || order.length !== 0) return
+      return <div ref={root}><harness.ChatView {...harness.props} onHistoryCleared={(epoch) => {
+        expect(epoch).toBe(2)
         expect(root.current?.querySelector('[data-chat-history-region]')).toBeNull()
         expect(root.current?.querySelector('[data-chat-flow-key]')).toBeNull()
         mounted.current?.cleared(epoch)
-      }, [epoch, available, order])
-      return <div ref={root}><harness.ChatView {...harness.props} /></div>
+      }} /></div>
     }
     const view = render(<><CommitObserver harness={h} /><CommitObserver harness={split} /></>)
     const live = await view.findByText('retired live message')

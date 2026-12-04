@@ -387,6 +387,8 @@ export interface ChatViewInjected {
    * Omitted when the view cannot host a region, in which case no region is created.
    */
   holdsHistoryAuthority?: ((authority: NonNullable<ChatReadingWindow['authority']>) => boolean) | undefined
+  /** Reports the epoch after this view commits the removal of unavailable history. */
+  onHistoryCleared?: ((epoch: number) => void) | undefined
   loadImage: MessageImageLoader
   /** Resolve position access for one committed authorization generation. */
   chatReadingPosition?: (epoch: number | undefined, occurrence: 'main' | 'embedded') => ChatScrollMemory
