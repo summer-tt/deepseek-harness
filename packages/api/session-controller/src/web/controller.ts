@@ -61,8 +61,7 @@ export class WebController {
     const claim = desktop === undefined ? undefined : claimedDesktopOpening(request.desktopHistoryOpening)
     signal.throwIfAborted()
     const current = relayAuthorized === undefined ? this.historyController.isCurrentDesktopOpening(request, peer, attested)
-      : relayAuthorized() && attested.historyVersion !== undefined
-        && this.historyController.isCurrentRelayHistoryVersion(sessionId, attested.historyVersion)
+      : relayAuthorized() && this.historyController.isCurrentRelayOpening(sessionId, attested)
     const local = claim !== undefined && current ? confirmedDesktopOpening(attested, claim) : undefined
     let opening: SessionFollowFrame = {
       type: 'snapshot',

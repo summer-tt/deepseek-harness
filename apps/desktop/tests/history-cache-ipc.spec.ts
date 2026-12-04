@@ -519,7 +519,13 @@ it('reuses a remote page retained by the recent opening without retaining a seco
   expect(pool.usage(second).usedBytes).toBe(before.usedBytes)
   expect(read.mock.calls.map(args => args[5])).toEqual([undefined, page.historyVersion, page.historyVersion, page.historyVersion])
   expect(pool.usage(second).entries).toMatchObject([{ address: target, scope }])
+  const pendingProof = Promise.withResolvers<typeof proof>()
+  pool.setRelayPageReader(() => pendingProof.promise)
+  const late = pool.verify(second, secondTicket, opening!)
   pool.invalidateHistoryVersion(target.sessionId, scope)
+  pendingProof.resolve(proof)
+  await expect(late).resolves.toBe(false)
+  expect(admitPublication).toHaveBeenCalledTimes(2)
   expect(pool.usage(second).entries).toEqual([])
 })
 

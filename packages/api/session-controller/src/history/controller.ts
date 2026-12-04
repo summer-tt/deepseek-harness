@@ -148,6 +148,11 @@ export class HistoryController {
     return (observation, page) => authorized() ? versions.attest(session, observation, page) : page
   }
 
+  /** A relay opening may omit records only while its observation reaches the live cut. */
+  isCurrentRelayOpening(id: SessionId, page: SessionEventsPage): boolean {
+    return this.desktopVersions?.isCurrentOpening(id, page) === true
+  }
+
   /** Check the attested version immediately before the relay sends its response. */
   isCurrentRelayHistoryVersion(id: SessionId, version: string): boolean {
     return this.desktopVersions?.current(id)?.version === version
