@@ -106,6 +106,8 @@ export const VIEWER_ENDPOINT_CLASSES = {
   'session/updateQueue': 'owner-only', // owner edits queued input
   'session/updateQueueAdvanced': 'owner-only', // owner reorders or restores queued input
   'session/workspacePathApplications': 'owner-only', // owner applies a Workspace path
+  'sessionStatus/follow': 'owner-only', // owner read positions
+  'sessionStatus/mark': 'owner-only', // owner marks a completion read
   'credentials/describe': 'owner-only', // owner credentials; secrets never reach a reader
   'credentials/set': 'owner-only', // owner credentials; secrets never reach a reader
   'credentials/unset': 'owner-only', // owner credentials; secrets never reach a reader

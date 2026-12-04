@@ -22,6 +22,7 @@ import {
 } from './agent.ts'
 import { SessionCommandController, hasPromptContent } from './commands.ts'
 import { SessionControlController } from './control.ts'
+import { SessionCompletionReads } from './completion-read-state.ts'
 import { HistoryController } from './history/controller.ts'
 import { StateController } from './state/controller.ts'
 import { WebController } from './web/controller.ts'
@@ -75,6 +76,7 @@ export type * from './types.ts'
 export { ApiSessionNotFound } from './agent.ts'
 export { SessionFileReferences } from './file-references.ts'
 export { SessionSkillCatalog } from './skill-catalog.ts'
+export { SessionCompletionReads } from './completion-read-state.ts'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -240,6 +242,7 @@ export class SessionController extends TypertRemoteService {
     // Assistant-stream observation must be live before the list read yields: an Agent's
     // opening frame arriving during that await would otherwise have no listener.
     this.historyController = new HistoryController(ctx)
+    ctx.plugin(SessionCompletionReads, this.historyController)
     this.stateController = new StateController(ctx, this.historyController)
     this.webController = new WebController(ctx, this.historyController, (observation) => { this.promote(observation) })
     this.listState = new ApiSessionList(ctx, this.listWorkSliceMs)

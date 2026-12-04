@@ -19,6 +19,7 @@
     "src/catalog.ts",
     "src/commands.ts",
     "src/control.ts",
+    "src/completion-read-state.ts",
     "src/file-references.ts",
     "src/history.ts",
     "src/history/controller.ts",
@@ -37,6 +38,12 @@
   "references": [
     {
       "path": "../gateway/tsconfig.host.json"
+    },
+    {
+      "path": "../../boot/app-boot"
+    },
+    {
+      "path": "../../util/atomic-write"
     },
     {
       "path": "../../util/timeout"

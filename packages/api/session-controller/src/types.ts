@@ -665,6 +665,25 @@ export type SessionFollowFrame =
   | SessionEventEntry
   | { readonly type: 'assistant-stream'; readonly frame: SessionAssistantStreamFrame }
 
+/** The Host owner's read position for the current committed completion. */
+export interface SessionCompletionReadState {
+  readonly sessionId: SessionId
+  readonly completedTurn: number
+  readonly failed: boolean
+  readonly readTurn: number
+  readonly manualUnread: boolean
+  readonly completion: { readonly token: string; readonly seq: number; readonly time: number } | null
+  readonly completionRead: boolean
+}
+
+export type SessionCompletionReadFrame =
+  | { readonly type: 'baseline'; readonly items: readonly SessionCompletionReadState[] }
+  | { readonly type: 'changed'; readonly state: SessionCompletionReadState }
+
+export interface SessionMarkCompletionValue {
+  readonly marked: boolean
+}
+
 /** Complete live control baseline emitted once per control stream generation. */
 export interface SessionControlBaseline {
   readonly projections: Readonly<Record<SessionId, SessionProjectionBaseline>>
