@@ -19,6 +19,7 @@ import { TurnNavigator } from './TurnNavigator.tsx'
 import { mergeTurnRailItems } from './turn-rail-items.ts'
 import { useTextInteraction } from './text-interaction.ts'
 import { useChatScroll } from './use-chat-scroll.ts'
+import { useCompletionRead } from './use-completion-read.ts'
 import { ChatFlowScopeProvider } from './flow-scope.tsx'
 import type { ChatReadingWindow } from './use-chat-navigation.ts'
 import { createHistoryRegion, rendersTurn, type HistoryRegion } from './history-region.ts'
@@ -88,6 +89,7 @@ export function ChatView({
   loadOlder, consumeOlder, loadThrough, readWindow, loadImage, inspectCall, chatScroll, chatReadingPosition,
   occurrence = 'main', forkAt, createHistoryAssembler, holdsHistoryAuthority,
   usePresentation, useProjection, useInteractionIds, dispatchInteraction, t, fileDrag,
+  useSessionStatus, markCompletionRead,
 }: ChatViewSlotProps) {
   const { getTriggerProps } = useContextMenu()
   const getMarkdownTriggerProps = useCallback((target: MarkdownMenuTarget) => getTriggerProps(() => {
@@ -354,6 +356,16 @@ export function ChatView({
   }, [pendingAction, liveListRef, scroll])
   // An unmount, or a jump that supersedes this one, cancels the queued exit.
   useEffect(() => () => { setPendingAction(undefined) }, [])
+  const unread = useSessionStatus(status => status.get(sessionId)?.unreadCompletion)
+  const completionVisible = useChat((snapshot) => {
+    if (unread === undefined) return false
+    const end = snapshot.timeline.turns.get(unread.turn)?.end
+    return end?.seq === unread.seq && end.time === unread.time
+  })
+  useCompletionRead(
+    occurrence === 'main' && canPage && liveRegion === undefined && completionVisible ? unread : undefined,
+    historyEpoch, scroll.columnRef, markCompletionRead,
+  )
   const interactionSurfaceRef = useRef<HTMLDivElement>(null)
   const interactionIds = useInteractionIds(ids => ids)
   const textInteraction = useTextInteraction(scroll.columnRef, interactionSurfaceRef, dispatchInteraction, interactionIds)

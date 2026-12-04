@@ -24,7 +24,7 @@ import type { ContextMenuTriggerProps } from '@deepseek-ai/dsh-client-ui-context
 import type { ChatKey } from '../locale.ts'
 import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 // Type-only: the Session-scope access Hook (`useAccess`) the Chat entries read.
-import type {} from '@deepseek-ai/dsh-client-ui-session/client'
+import type { UnreadCompletion } from '@deepseek-ai/dsh-client-ui-session/client'
 import type { createChatStore } from '../stores.ts'
 import type { ChatPresentationPolicy } from '../presentation-policy.ts'
 import type { FlowMotionRows } from '../chat/flow-motion.ts'
@@ -392,6 +392,8 @@ export interface ChatViewInjected {
   chatReadingPosition?: (epoch: number | undefined, occurrence: 'main' | 'embedded') => ChatScrollMemory
   /** Position access used when no generation resolver is supplied. */
   chatScroll: ChatScrollMemory
+  /** Acknowledge an exact completion committed by the focused main Chat. */
+  markCompletionRead: (completion: UnreadCompletion, epoch: number | undefined, signal: AbortSignal) => Promise<void>
   /** Fork at a Turn end. The built-in provider checks the rendered boundary against current history. */
   /**
    * Fork at a Turn end. Omitted where forking cannot be validated against a live Session,

@@ -8,8 +8,12 @@ import type { ConversationContentProps, ConversationViewsProps, HeroDraftTargetO
 import { HeroShell, WorkspaceChip, workspaceLabel } from './EmptyHero.tsx'
 import css from './ConversationRoot.module.css'
 
-function ConversationSessionView({ renderSlot }: ConversationViewsProps) {
-  return renderSlot('conversation.session', {})
+function ConversationMainViews({ renderSlot }: ConversationViewsProps) {
+  return renderSlot('conversation.session', { occurrence: 'main' })
+}
+
+function ConversationEmbeddedViews({ renderSlot }: ConversationViewsProps) {
+  return renderSlot('conversation.session', { occurrence: 'embedded' })
 }
 
 function NoConversationWidthControls() {
@@ -28,7 +32,7 @@ export function ConversationContent(props: ConversationContentProps) {
     selectWorkspace, t, useFactorySlot,
   } = props
   const session = useSession(snapshot => snapshot)
-  const Views = useFactorySlot('views', ConversationSessionView)
+  const Views = useFactorySlot('views', props.variant === 'main' ? ConversationMainViews : ConversationEmbeddedViews)
   const WidthControls = useFactorySlot('widthControls', NoConversationWidthControls)
   const [body, setBody] = useState<HTMLDivElement | null>(null)
   const pendingInteraction = useSessionStatus(snapshot =>

@@ -546,6 +546,7 @@ function makeHarness(
     useChatNodeBottom: bindKeyedSnapshotSelector(key => chatSource.source.getSnapshot().nodes.bottomSource(key)),
     useChatNodeProcess,
     useChatGroup,
+    markCompletionRead: vi.fn(async () => {}),
     useConversation: bindSnapshotSelector(conversation),
     useTrajectory: (() => { throw new Error('unused') }),
     useSessions: emptySessions(),
@@ -640,6 +641,59 @@ function makeHarness(
     setOriginRenderer: (renderer: UserChainRenderer | undefined) => { originRenderer.set({ renderer }) },
   }
 }
+
+it('acknowledges only an exact completion in a focused and visible main Chat', async () => {
+  const hasFocus = vi.spyOn(document, 'hasFocus').mockReturnValue(false)
+  const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible')
+  const h = makeHarness({
+    nodes: [userInTurn(1, 'question', 1), assistant(2, 'answer', 1, 1)], turnEnds: new Map([[1, 3]]),
+  }, { historyAvailability: 'cached', historyEpoch: 1 })
+  const completion = { token: 'completion', seq: 3, time: 3000, turn: 1 }
+  const status = createSnapshotStore<SessionStatusSnapshot>(new Map([[SID, {
+    running: false, pendingInteraction: undefined, completionUnread: true,
+    unreadCompletion: { ...completion, time: 3001 },
+  }]]))
+  const useSessionStatus = bindSnapshotSelector(status)
+  const settlement = Promise.withResolvers<undefined>()
+  const mark = vi.fn<ChatViewSlotProps['markCompletionRead']>().mockImplementationOnce(() => settlement.promise)
+  mark.mockResolvedValue(undefined)
+  const props = { ...h.props, useSessionStatus, markCompletionRead: mark }
+  const view = render(<h.ChatView {...props} occurrence="embedded" />)
+  try {
+    hasFocus.mockReturnValue(true)
+    act(() => { window.dispatchEvent(new Event('focus')) })
+    expect(mark).not.toHaveBeenCalled()
+    view.rerender(<h.ChatView {...props} occurrence="main" />)
+    expect(mark).not.toHaveBeenCalled()
+    act(() => { h.setSession({ historyAvailability: 'confirmed' }) })
+    expect(mark).not.toHaveBeenCalled()
+    hasFocus.mockReturnValue(false)
+    act(() => {
+      status.set(new Map([[SID, { running: false, pendingInteraction: undefined, completionUnread: true, unreadCompletion: completion }]]))
+    })
+    expect(mark).not.toHaveBeenCalled()
+    hasFocus.mockReturnValue(true)
+    visibility.mockReturnValue('hidden')
+    act(() => { window.dispatchEvent(new Event('focus')) })
+    expect(mark).not.toHaveBeenCalled()
+    visibility.mockReturnValue('visible')
+    act(() => { document.dispatchEvent(new Event('visibilitychange')) })
+    expect(mark).toHaveBeenCalledExactlyOnceWith(completion, 1, expect.any(AbortSignal))
+    const old = mark.mock.calls[0]![2]
+    act(() => { h.setSession({ historyEpoch: 2, historyAvailability: 'cached' }) })
+    expect(old.aborted).toBe(true)
+    await act(async () => { settlement.resolve() })
+    expect(mark).toHaveBeenCalledTimes(1)
+    act(() => { h.set({ historyAvailability: 'confirmed', turnEnds: new Map([[1, 4]]) }) })
+    expect(mark).toHaveBeenCalledTimes(1)
+    act(() => { h.setChat({ turnEnds: new Map([[1, 3]]) }) })
+    expect(mark).toHaveBeenLastCalledWith(completion, 2, expect.any(AbortSignal))
+  } finally {
+    view.unmount()
+    hasFocus.mockRestore()
+    visibility.mockRestore()
+  }
+})
 
 function makeCompletionHarness(mode: TranscriptViewMode, timing: CollapseTiming = 'completion') {
   const nodes = [

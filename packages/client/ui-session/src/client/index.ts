@@ -11,7 +11,9 @@ import type {
   UseProjection,
 } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import type {} from '@deepseek-ai/dsh-api-remotes/client'
+import type { SessionCompletionReadFrame } from '@deepseek-ai/dsh-api-remotes/client'
+import { CompletionReadState, type UnreadCompletion } from './completion-read-state.ts'
+export type { UnreadCompletion } from './completion-read-state.ts'
 import type { AccessEffect, RemoteEndpoint } from '@deepseek-ai/dsh-api-remote-access/client'
 import { notifySubscribers } from '@deepseek-ai/dsh-client-store'
 import { WeakMapWithValues } from '@deepseek-ai/dsh-util-values'
@@ -62,8 +64,10 @@ export interface SessionStatus {
   readonly running: boolean | undefined
   /** Highest-precedence domain request currently awaiting user interaction. */
   readonly pendingInteraction: SessionPendingInteraction | undefined
-  /** Whether an observed stop outside the main view still needs acknowledgement. */
+  /** Whether the current completion remains unread, or a legacy reminder is present. */
   readonly completionUnread: boolean
+  /** Exact unread completion reported by a supporting Host. */
+  readonly unreadCompletion?: UnreadCompletion
 }
 
 /** Current UI status indexed by Session identity. */
@@ -290,6 +294,11 @@ export class UiSession extends Service {
   private pendingSnapshot: ReadonlyMap<SessionId, SessionPendingInteractionBase> = new Map()
   private readonly running = new Map<SessionId, boolean>()
   private readonly completionUnread = new Set<SessionId>()
+  private readonly readState = new CompletionReadState(
+    (id) => { this.completionUnread.delete(id) },
+    () => { this.publishStatus() },
+  )
+  private submitRead: Context['remote']['sessionStatus']['mark'] | undefined
   private statusSnapshot: SessionStatusSnapshot = new Map()
   private readonly statusListeners = new Set<() => void>()
   private mainRetainId: SessionId | undefined
@@ -342,6 +351,76 @@ export class UiSession extends Service {
         for (const record of records) record.release()
       }
     }, 'ui-session: Session binding projection')
+
+    ctx.inject(['remote.sessionStatus', 'remoteAccess'], (scope) => {
+      scope.remoteAccess.whenAccess('sessionStatus/follow', () => {
+        this.submitRead = (id, token, signal) => scope.remote.sessionStatus.mark(id, token, signal)
+        const open = () => scope.remote.$stream<SessionCompletionReadFrame>({
+          name: 'Session completion read positions',
+          open: signal => scope.remote.sessionStatus.follow(signal),
+          ended: () => new Error('Session completion read positions ended'),
+          carrierFailed: () => { this.readState.clear() },
+        })
+        let stream = open()
+        const consume = async (source: typeof stream): Promise<void> => {
+          let generation = 0
+          try {
+            for await (const item of source) {
+              if (source !== stream || item.signal.aborted) continue
+              if (item.generation !== generation && item.value.type !== 'baseline') continue
+              generation = item.generation
+              this.readState.accept(item.value, item.signal)
+              item.accept()
+            }
+          } catch (_error: unknown) {
+            // A legacy Host can decline the endpoint. The renderer's local reminder remains available.
+            if (source === stream) this.readState.clear()
+          }
+        }
+        let done = consume(stream)
+        const reset = scope.on('connection/reset', () => {
+          // The first ready event can arrive after this stream has already started.
+          if (!stream.signal.aborted) return
+          stream = open()
+          done = consume(stream)
+        })
+        return async () => {
+          reset()
+          this.submitRead = undefined
+          this.readState.clear()
+          await stream.dispose()
+          await done
+        }
+      })
+    })
+  }
+
+  /**
+   * Submit the current completed event displayed by one main Chat occurrence.
+   * @param binding - Session binding captured by the mounted Chat.
+   * @param completion - Host receipt matched against the rendered terminal event.
+   * @param epoch - History epoch of the rendered event.
+   * @param signal - Lifetime of the focused, visible rendering.
+   * @returns Settles without changing the unread indicator. The Host supplies its next state.
+   */
+  async markCompletionRead(
+    binding: SessionBinding, completion: UnreadCompletion, epoch: number | undefined, signal: AbortSignal,
+  ): Promise<void> {
+    const submit = this.submitRead
+    if (submit === undefined || !this.active || signal.aborted || !this.isMain(binding.sessionId)
+      || this.sessions.binding(binding.sessionId) !== binding || !sameHistoryEpoch(binding, epoch)) return
+    const access = this.ctx.remoteAccess.source('session', binding.sessionId, 'sessionStatus/mark')
+    if (!access.getSnapshot()) return
+    const revocation = new AbortController()
+    const releaseAccess = access.subscribe(() => { if (!access.getSnapshot()) revocation.abort() })
+    const releaseHistory = binding.session.subscribe(() => { if (!sameHistoryEpoch(binding, epoch)) revocation.abort() })
+    try {
+      await this.readState.mark(submit, error => this.ctx.logger.warn('Could not submit the Session completion read position', error),
+        binding.sessionId, completion, AbortSignal.any([revocation.signal, signal]))
+    } finally {
+      releaseHistory()
+      releaseAccess()
+    }
   }
 
   /**
@@ -509,7 +588,7 @@ export class UiSession extends Service {
     const previous = this.running.get(sessionId)
     const beforeBaseline = this.sessions.list.getSnapshot().phase === 'pending'
     this.running.set(sessionId, running)
-    if (running) this.completionUnread.delete(sessionId)
+    if (running || this.readState.get(sessionId) !== undefined) this.completionUnread.delete(sessionId)
     else if ((previous === true || (previous === undefined && beforeBaseline))
       && !this.isMain(sessionId)) this.completionUnread.add(sessionId)
     this.publishStatus()
@@ -551,10 +630,13 @@ export class UiSession extends Service {
     ])
     const next = new Map<SessionId, SessionStatus>()
     for (const id of ids) {
+      const host = this.readState.get(id)
+      const unread = host?.unread
       next.set(id, {
         running: this.running.get(id),
         pendingInteraction: this.pendingSnapshot.get(id),
-        completionUnread: this.completionUnread.has(id),
+        completionUnread: host === undefined ? this.completionUnread.has(id) : unread != null,
+        ...(unread === undefined || unread === null ? {} : { unreadCompletion: unread }),
       })
     }
     if (sameSessionStatus(this.statusSnapshot, next)) return
@@ -715,6 +797,11 @@ export function apply(ctx: Context): void {
   })
 }
 
+function sameHistoryEpoch(binding: SessionBinding, epoch: number | undefined): boolean {
+  const session = binding.session.getSnapshot()
+  return session.openState === 'open' && session.historyAvailability === 'confirmed' && session.historyEpoch === epoch
+}
+
 function sameSessionStatus(left: SessionStatusSnapshot, right: SessionStatusSnapshot): boolean {
   if (left.size !== right.size) return false
   for (const [id, status] of left) {
@@ -722,7 +809,8 @@ function sameSessionStatus(left: SessionStatusSnapshot, right: SessionStatusSnap
     if (candidate === undefined
       || candidate.running !== status.running
       || candidate.pendingInteraction !== status.pendingInteraction
-      || candidate.completionUnread !== status.completionUnread) return false
+      || candidate.completionUnread !== status.completionUnread
+      || candidate.unreadCompletion !== status.unreadCompletion) return false
   }
   return true
 }

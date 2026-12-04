@@ -305,6 +305,11 @@ export function apply(ctx: Context): void {
         const positions = new Map<'main' | 'embedded', { epoch: number | undefined; memory: ReturnType<typeof chatReadingPosition> }>()
         return {
           ...nodeSources(binding),
+          markCompletionRead: (completion, epoch, signal) => {
+            const end = chat.getSnapshot().timeline.turns.get(completion.turn)?.end
+            return end?.seq === completion.seq && end.time === completion.time
+              ? ctx.uiSession.markCompletionRead(binding, completion, epoch, signal) : Promise.resolve()
+          },
           fileDrag: ctx.fileDrag.actions,
           hooks: { presentation, interactionIds: ctx.uiConversation.interactions },
           dispatchInteraction: gesture => ctx.uiConversation.interactions.dispatch(sessionId, gesture),
