@@ -17,8 +17,8 @@ import { messageDefinition } from '../src/client/conversation-nodes/message.ts'
 import { turnProcessDefinition } from '../src/client/conversation-nodes/turn-process.ts'
 import { createHistoryRegion } from '../src/client/chat/history-region.ts'
 
-/** One durable user row at `seq` inside `turn`. */
-function user(seq: number, turn: number, text: string) {
+/** One durable user row at `seq`. */
+function user(seq: number, text: string) {
   return {
     type: 'event' as const,
     event: {
@@ -63,7 +63,7 @@ describe('history region assembly', () => {
   it('publishes renderable rows for the window it was given', () => {
     const r = region()
     expect(r.getSnapshot()).toBeUndefined()
-    r.replace([user(0, 1, 'first prompt'), assistant(1, 1, 'first answer'), user(2, 2, 'second prompt')], 0)
+    r.replace([user(0, 'first prompt'), assistant(1, 1, 'first answer'), user(2, 'second prompt')], 0)
     const snapshot = r.getSnapshot()
     expect(snapshot).toBeDefined()
     // The region's own order carries the rows a reader would see, not an empty window.
@@ -82,9 +82,9 @@ describe('history region assembly', () => {
     const r = region()
     let changes = 0
     const stop = r.subscribe(() => { changes += 1 })
-    r.replace([user(0, 1, 'first')], 0)
+    r.replace([user(0, 'first')], 0)
     const first = r.getSnapshot()
-    r.replace([user(0, 1, 'first'), assistant(1, 1, 'answer')], 0)
+    r.replace([user(0, 'first'), assistant(1, 1, 'answer')], 0)
     const second = r.getSnapshot()
     expect(changes).toBeGreaterThanOrEqual(2)
     expect(second).not.toBe(first)
@@ -93,7 +93,7 @@ describe('history region assembly', () => {
 
   it('drops every row when the region is cleared', () => {
     const r = region()
-    r.replace([user(0, 1, 'first prompt'), assistant(1, 1, 'first answer')], 0)
+    r.replace([user(0, 'first prompt'), assistant(1, 1, 'first answer')], 0)
     expect(r.getSnapshot()?.order.length).toBeGreaterThan(0)
     r.clear()
     expect(r.getSnapshot()).toBeUndefined()
@@ -102,8 +102,8 @@ describe('history region assembly', () => {
   it('never shares a node store with another region', () => {
     const left = region()
     const right = region()
-    left.replace([user(0, 1, 'left prompt')], 0)
-    right.replace([user(9, 5, 'right prompt')], 9)
+    left.replace([user(0, 'left prompt')], 0)
+    right.replace([user(9, 'right prompt')], 9)
     const leftKeys = left.getSnapshot()?.order ?? []
     const rightKeys = right.getSnapshot()?.order ?? []
     expect(leftKeys.length).toBeGreaterThan(0)
@@ -117,8 +117,8 @@ describe('history region window semantics', () => {
   it('marks a deep window as continuing, so its rows are never read as a complete prefix', () => {
     const shallow = region()
     const deep = region()
-    shallow.replace([user(0, 1, 'head prompt')], 0)
-    deep.replace([user(900, 40, 'deep prompt')], 900)
+    shallow.replace([user(0, 'head prompt')], 0)
+    deep.replace([user(900, 'deep prompt')], 900)
     // Both assemble rows; the difference is what the assembler believes precedes them.
     expect(shallow.getSnapshot()?.order.length).toBeGreaterThan(0)
     expect(deep.getSnapshot()?.order.length).toBeGreaterThan(0)
@@ -129,10 +129,10 @@ describe('history region window semantics', () => {
 
   it('does not render content from a Turn outside the window it was given', () => {
     const r = region()
-    r.replace([user(0, 1, 'only prompt')], 0)
+    r.replace([user(0, 'only prompt')], 0)
     const before = r.getSnapshot()?.order.length ?? 0
     // A later Turn's rows are not part of this window and must not appear inside it.
-    r.replace([user(0, 1, 'only prompt'), user(500, 30, 'unrelated later prompt')], 0)
+    r.replace([user(0, 'only prompt'), user(500, 'unrelated later prompt')], 0)
     const snapshot = r.getSnapshot()
     const texts = (snapshot?.order ?? []).map((key) => {
       const node = snapshot?.nodes.get(key)
@@ -147,7 +147,7 @@ describe('history region window semantics', () => {
 describe('history region flow mount', () => {
   it('answers the bare-key calls the seats make when mounted in a component', () => {
     const r = region()
-    r.replace([user(0, 1, 'first prompt'), assistant(1, 1, 'first answer'), turnEnd(2, 1)], 0)
+    r.replace([user(0, 'first prompt'), assistant(1, 1, 'first answer'), turnEnd(2, 1)], 0)
     const snapshot = r.getSnapshot()
     expect(snapshot?.order.length).toBeGreaterThan(0)
     const key = snapshot?.order[0] ?? ''

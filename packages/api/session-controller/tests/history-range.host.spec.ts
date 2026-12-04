@@ -11,6 +11,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { Peer } from '@deepseek-ai/dsh-client-connection/src/peer.ts'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import SessionStore, { SessionId, type Session } from '@deepseek-ai/dsh-session'
+import { SessionSeq } from '@deepseek-ai/dsh-session/types'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { HistoryController } from '../src/history/controller.ts'
 import { WebController } from '../src/web/controller.ts'
@@ -144,9 +145,10 @@ describe('private Desktop receipt range', () => {
     message(f.session, 'two')
     await attested(f)
     expect(f.current(f.session.id, { startSeq: 0, endSeq: 1 })?.records).toHaveLength(1)
+    const firstSeq = SessionSeq(0)
     const target = f.session.append('user/message', createUserMessage({
       content: [{ type: 'text', text: 'rewound' }], source: { kind: 'dsh-rewind' },
-    }), { surfaceOp: { op: 'replace', startSeq: 0, endSeq: 0 }, sourceEventSeqs: [0] })
+    }), { surfaceOp: { op: 'replace', startSeq: firstSeq, endSeq: firstSeq }, sourceEventSeqs: [firstSeq] })
     // The same window that was readable a moment ago is refused, old bytes never resurface.
     expect(f.current(f.session.id, { startSeq: 0, endSeq: 1 })).toBeUndefined()
     expect(f.current(f.session.id)).toBeUndefined()

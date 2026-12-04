@@ -58,7 +58,7 @@ interface ChatScrollState extends ChatReadingState {
 export function useChatScroll(input: ChatScrollInput): ChatScrollState {
   const {
     isOpen, order, firstSeq, lastKey, lastIsUser, steeringId, submissionId, submissionSteers, running,
-    deferCompletedTurns, loadedTurns, chatScroll, hasMore, loadingOlder, historyLoadStatus,
+    deferCompletedTurns, loadedTurns, chatScroll, hasMore, loadingOlder, historyLoadStatus, liveListVisible = true,
     loadOlder, consumeOlder, loadThrough, transcriptView, historyVisible = isOpen, historyWindow, historyEpoch,
   } = input
   const { viewport, listRef, columnRef } = useChatViewport()
@@ -67,10 +67,11 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
   const durableFirstSeq = historyWindow?.firstSeq
   const navigationInput = useMemo(() => ({
     firstSeq, durableFirstSeq, loadingOlder, hasMore, historyLoadStatus, isOpen, loadOlder, consumeOlder, loadThrough,
+    liveListVisible,
     ...(input.readWindow === undefined ? {} : { readWindow: input.readWindow }),
     ...(input.onExactWindow === undefined ? {} : { onExactWindow: input.onExactWindow }),
   }), [firstSeq, durableFirstSeq, loadingOlder, hasMore, historyLoadStatus, isOpen, loadOlder, consumeOlder, loadThrough,
-    input.readWindow, input.onExactWindow])
+    liveListVisible, input.readWindow, input.onExactWindow])
   const { navigation, busyTurn, historyPending, historyProcessing } = useChatNavigation(viewport, reading, navigationInput)
   const content = useRef<{ input: ChatScrollInput; applied: ChatScrollInput | null; opened: boolean }>({
     input, applied: null, opened: false,

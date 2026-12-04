@@ -29,13 +29,29 @@ function fixture() {
     input = { ...input, historyLoadStatus: 'pendingConsumption' }
     navigation.setInput(input)
   }
-  return { viewport, navigation, reading, mode, loadOlder, consumeOlder, onIntent, check, ready }
+  const showLiveList = (visible: boolean): void => {
+    input = { ...input, liveListVisible: visible }
+    navigation.setInput(input)
+  }
+  return { viewport, navigation, reading, mode, loadOlder, consumeOlder, onIntent, check, ready, showLiveList }
 }
 
 beforeEach(() => { vi.useFakeTimers() })
 afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers() })
 
 describe('history consumption intent', () => {
+  it('pauses a queued automatic history check while the live list is hidden', () => {
+    const h = fixture()
+    h.navigation.requestHistoryCheck()
+    h.showLiveList(false)
+    h.check()
+    expect(h.loadOlder).not.toHaveBeenCalled()
+    h.showLiveList(true)
+    h.check()
+    expect(h.loadOlder).toHaveBeenCalledOnce()
+    h.navigation.dispose()
+  })
+
   it.each(['motion', 'pointer', 'unavailable'] as const)('leaves an automatic page for a click after %s', (blocker) => {
     const h = fixture()
     h.check()

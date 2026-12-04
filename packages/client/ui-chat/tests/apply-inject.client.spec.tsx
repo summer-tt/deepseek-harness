@@ -283,27 +283,29 @@ describe('Chat inject API', () => {
       const turn: TurnLocation = snapshot.timeline.turns.get(1)!
       return turn
     }
+    const { forkAt } = injected
+    if (forkAt === undefined) throw new Error('missing fork callback')
     const rendered = await replace(17)
     await b.runtime.sessions.updateSessionSnapshot(ROOT, (state) => { state.historyAvailability = 'cached' })
-    injected.forkAt(17, rendered)
+    forkAt(17, rendered)
     expect(forkCreated).not.toHaveBeenCalled()
     await b.runtime.sessions.updateSessionSnapshot(ROOT, (state) => {
       state.openState = 'open'
       state.historyAvailability = 'confirmed'
     })
-    injected.forkAt(17, rendered)
+    forkAt(17, rendered)
     expect(track).toHaveBeenCalledExactlyOnceWith('branch_session_click', { session_id: ROOT, parent_session_id: ROOT, parent_message_id: 'reply', click_position: 'footer' })
-    injected.forkAt(17)
+    forkAt(17)
     expect(forkCreated).toHaveBeenCalledTimes(2)
     const replacement = await replace(18)
     expect(replacement.end).not.toBe(rendered.end)
-    const staleClick = () => { injected.forkAt(17, rendered) }
+    const staleClick = () => { forkAt(17, rendered) }
     staleClick()
     expect(forkCreated).toHaveBeenCalledTimes(2)
-    injected.forkAt(17)
+    forkAt(17)
     expect(forkCreated).toHaveBeenCalledTimes(3)
     forkCreated.mockRestore()
-    injected.forkAt(17, replacement)
+    forkAt(17, replacement)
     await vi.waitFor(() => {
       expect(b.openSession).toHaveBeenCalledWith(ROOT)
     })
@@ -312,10 +314,10 @@ describe('Chat inject API', () => {
     })
 
     const fork = vi.spyOn(b.runtime.sessions, 'fork').mockRejectedValueOnce(new Error('fork failed'))
-    injected.forkAt(17, replacement)
+    forkAt(17, replacement)
     expect(fork).toHaveBeenCalledOnce()
     b.rootReference.release()
-    injected.forkAt(17, replacement)
+    forkAt(17, replacement)
     expect(fork).toHaveBeenCalledOnce()
     await b.runtime.dispose()
   })

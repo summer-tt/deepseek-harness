@@ -149,7 +149,7 @@ type HarnessUpdate = ChatSlice & Partial<TestSessionSnapshot> & {
   /** Present only in cases that mount a historical region. */
   readonly createHistoryAssembler?: () => never
   /** Present only in cases that mount a historical region. */
-  readonly holdsHistoryAuthority?: (authority: never) => boolean
+  readonly holdsHistoryAuthority?: NonNullable<ChatViewSlotProps['holdsHistoryAuthority']>
 }
 
 /** Scripted Chat target source, independent from Session lifecycle state. */
@@ -465,7 +465,7 @@ function makeHarness(
     save: (position) => { savedScroll = position },
     read: () => savedScroll,
   }
-  const forkAt = vi.fn<ChatViewSlotProps['forkAt']>()
+  const forkAt = vi.fn<NonNullable<ChatViewSlotProps['forkAt']>>()
   // Rows and the harness must observe the same chat-store instance.
   const chat = createChatStore().create()
   const transcriptView = createSnapshotStore<TranscriptViewMode>('compact')
@@ -3799,7 +3799,7 @@ describe('ChatView', () => {
   it('supplies the rendered Turn to a keyed renderer calling forkAt with only a sequence', () => {
     const h = makeHarness({ nodes: [user(1, 'prompt'), assistant(2, 'answer')], turnEnds: new Map([[1, 3]]) })
     h.setNodeRenderer((_name, owner) => owner.node.kind === 'turn-tail'
-      ? <button type="button" onClick={() => { owner.forkAt(3) }}>Legacy fork</button> : null)
+      ? <button type="button" onClick={() => { owner.forkAt?.(3) }}>Legacy fork</button> : null)
     render(<h.ChatView {...h.props} />)
     fireEvent.click(screen.getByRole('button', { name: 'Legacy fork' }))
     expect(h.forkAt).toHaveBeenCalledOnce()

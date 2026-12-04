@@ -27,6 +27,8 @@ export interface ChatNavigationInput extends Pick<ChatViewSlotProps, 'loadOlder'
   readonly loadingOlder: boolean
   readonly historyLoadStatus: SessionSnapshot['historyLoadStatus']
   readonly isOpen: boolean
+  /** Whether the live list can start or consume automatic history paging. */
+  readonly liveListVisible?: boolean
   readonly durableFirstSeq?: number | null | undefined
 }
 
@@ -241,6 +243,7 @@ export class ChatNavigation {
   /** Coalesce event-driven checks; waiting never schedules its own next frame. */
   requestHistoryCheck(): void {
     if (!this.input.isOpen || this.input.historyLoadStatus === 'error') return
+    if (this.input.liveListVisible === false && this.historyIntent !== 'manual') return
     if (this.historyIntent === 'none' && (this.input.historyLoadStatus !== 'idle'
       || !this.input.hasMore || this.reading.followingTail)) return
     if (this.historyFrame !== null || typeof requestAnimationFrame !== 'function') return
@@ -253,7 +256,7 @@ export class ChatNavigation {
   private checkHistory(): void {
     const input = this.input
     if (!input.isOpen || this.jump !== null || this.restoration !== null || this.historyRequested || input.loadingOlder) return
-    if (input.historyLoadStatus === 'error') return
+    if (input.historyLoadStatus === 'error' || input.liveListVisible === false && this.historyIntent !== 'manual') return
     if (input.historyLoadStatus === 'pendingConsumption') {
       if (this.historyIntent === 'none') return
       if (this.reading.followingTail && this.historyIntent === 'auto') {

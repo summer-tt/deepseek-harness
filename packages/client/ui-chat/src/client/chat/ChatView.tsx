@@ -309,6 +309,7 @@ export function ChatView({
   }, [liveRegion])
   const scroll = useChatScroll({
     isOpen: canPage,
+    liveListVisible: liveRegion === undefined,
     historyVisible: availability !== 'unavailable', historyWindow, historyEpoch,
     order, firstSeq, lastKey, running, loadingOlder, historyLoadStatus, hasMore, chatScroll: position,
     loadOlder, consumeOlder, loadThrough, deferCompletedTurns,
