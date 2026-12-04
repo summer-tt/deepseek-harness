@@ -1300,24 +1300,25 @@ export class Session implements SessionFace {
     const binding = this.desktopHistoryBinding
     // The opening callback closes over this stream, so its type is fixed before it is built.
     const events: SessionEventStream = new SessionEventStream(this.remote, this.sessionAddress(), {
-      ...(desktop === undefined || binding?.paged !== true || this.desktopHistoryCompatibility ? {} : { desktopHistory: {
-        versionLost: (compatibility) => {
-          if (generation === this.openGeneration && this.events === events) this.invalidateDesktopHistoryVersion(compatibility)
-        },
-        read: async (request, throughSeq, version) => {
-          if (this.desktopHistoryBinding !== binding) return undefined
-          const page = await desktop.page(binding, request, throughSeq, version)
-          return page === undefined || this.desktopHistoryBinding !== binding ? undefined : { records: page.entries, hasMore: page.hasMore }
-        },
-        opening: async (): Promise<DesktopHistoryStagedOpening | undefined> =>
-          this.desktopHistoryCandidate(binding, generation, events),
-        // Re-read permission at publication time: a revocation can arrive after the hint.
-        available: (): boolean => this.desktopHistoryBinding === binding
+      ...(desktop === undefined || binding?.paged !== true || binding.scope !== undefined || this.desktopHistoryCompatibility
+        ? {} : { desktopHistory: {
+          versionLost: (compatibility) => {
+            if (generation === this.openGeneration && this.events === events) this.invalidateDesktopHistoryVersion(compatibility)
+          },
+          read: async (request, throughSeq, version) => {
+            if (this.desktopHistoryBinding !== binding) return undefined
+            const page = await desktop.page(binding, request, throughSeq, version)
+            return page === undefined || this.desktopHistoryBinding !== binding ? undefined : { records: page.entries, hasMore: page.hasMore }
+          },
+          opening: async (): Promise<DesktopHistoryStagedOpening | undefined> =>
+            this.desktopHistoryCandidate(binding, generation, events),
+          // Re-read permission at publication time: a revocation can arrive after the hint.
+          available: (): boolean => this.desktopHistoryBinding === binding
           && generation === this.openGeneration && this.events === events && desktop.available(binding),
-        revalidate: (opening: DesktopHistoryOpening): Promise<boolean> =>
-          this.desktopHistoryBinding === binding && generation === this.openGeneration && this.events === events
-            ? desktop.verify(binding, opening) : Promise.resolve(false),
-      } }),
+          revalidate: (opening: DesktopHistoryOpening): Promise<boolean> =>
+            this.desktopHistoryBinding === binding && generation === this.openGeneration && this.events === events
+              ? desktop.verify(binding, opening) : Promise.resolve(false),
+        } }),
       history: () => {
         const authorization = this.options.history?.authorization(this.sessionAddress())
         if (authorization === undefined) return undefined

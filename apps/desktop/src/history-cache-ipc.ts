@@ -18,7 +18,7 @@ const id = z.string().min(1).max(1024).transform(value => value as SessionHistor
 const serverId = z.string().regex(/^[0-9a-f]{8}$/u)
 const scope = z.object({ serverId, cacheEpoch: epoch, cacheRevision: seq }) satisfies z.ZodType<DesktopHistoryScope>
 const route = z.object({ serverId, routeEpoch: epoch, available: z.boolean(), cacheEpoch: epoch.optional(),
-  cacheRevision: seq.optional(), revokedCacheEpoch: epoch.optional() })
+  cacheRevision: seq.optional(), revokedCacheEpoch: epoch.optional(), historyPageVersion: z.literal(4).optional() })
 const address = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('session'), sessionId: id }),
   z.object({ kind: z.literal('subagent'), parentSessionId: id, childSessionId: id, mode: z.enum(['one-shot', 'continuable', 'unknown']) }),
@@ -121,9 +121,10 @@ export function installDesktopHistoryCache(
         return
       case 'owner': return pool.authorize(client, epoch.parse(a))
       case 'route': {
-        const { cacheEpoch, cacheRevision, revokedCacheEpoch, ...value } = route.parse(a)
+        const { cacheEpoch, cacheRevision, revokedCacheEpoch, historyPageVersion, ...value } = route.parse(a)
         pool.route(client, { ...value, ...(cacheEpoch === undefined ? {} : { cacheEpoch }),
-          ...(cacheRevision === undefined ? {} : { cacheRevision }), ...(revokedCacheEpoch === undefined ? {} : { revokedCacheEpoch }) })
+          ...(cacheRevision === undefined ? {} : { cacheRevision }), ...(revokedCacheEpoch === undefined ? {} : { revokedCacheEpoch }),
+          ...(historyPageVersion === undefined ? {} : { historyPageVersion }) })
         return
       }
       case 'open': return pool.open(client, address.parse(a), scope.optional().parse(b))

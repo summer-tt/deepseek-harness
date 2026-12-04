@@ -43,7 +43,7 @@ type HistoryRange = Pick<DesktopHistoryRetentionRequest, 'startSeq' | 'endSeq'>
  */
 const MAX_RETAIN_PROOFS = 4
 type VersionReader = (id: SessionHistoryInvalidation['sessionId'], range?: HistoryRange) => Promise<DesktopHistoryVersion | undefined>
-type Route = DesktopHistoryScope & { readonly revoked: boolean }
+type Route = DesktopHistoryScope & { readonly revoked: boolean; readonly historyPageVersion?: 4 }
 
 function serverOf(id: string): string | undefined {
   return id.startsWith('zr~') ? /^zr~([0-9a-f]{8})~.+$/u.exec(id)?.[1] ?? '' : undefined
@@ -181,8 +181,14 @@ export class DesktopHistoryPool {
       return
     }
     if (!route.available || (current?.revoked === true && revision === current.cacheRevision)) return
-    this.routes.set(serverId, { ...scope, revoked: false })
+    const historyPageVersion = route.historyPageVersion === 4 ? 4 : undefined
+    this.routes.set(serverId, { ...scope, revoked: false, ...(historyPageVersion === undefined ? {} : { historyPageVersion }) })
     local.set(serverId, scope)
+    if (historyPageVersion === 4) {
+      for (const [key, entry] of this.entries) {
+        if (entry.scope?.serverId === serverId && entry.scope.cacheEpoch === scope.cacheEpoch) this.delete(key)
+      }
+    }
     if (current !== undefined && current.cacheEpoch !== epoch) this.revokeRoute(current)
     // A newly admitted document can now see this Host's allocations, even if the LRU did not change.
     this.changed()
@@ -197,7 +203,8 @@ export class DesktopHistoryPool {
   open(client: object, address: SessionAddress, scope: DesktopHistoryScope | undefined): DesktopHistoryCheckout | undefined {
     if (!this.admitted(client, address, scope)) return undefined
     const ticket = ++this.nextTicket
-    if (this.readVersion !== undefined && scope === undefined && address.kind === 'session') {
+    if (address.kind === 'session' && (scope === undefined ? this.readVersion !== undefined
+      : this.routes.get(scope.serverId)?.historyPageVersion === 4)) {
       this.tickets.set(ticket, { client, address, scope, paged: true })
       return { ticket, paged: true }
     }
@@ -222,6 +229,7 @@ export class DesktopHistoryPool {
     this.tickets.delete(ticket)
     if (active.paged === true || window?.historyVersion !== undefined) return
     const { address, scope } = active
+    if (address.kind === 'session' && scope !== undefined && this.routes.get(scope.serverId)?.historyPageVersion === 4) return
     if (window === undefined || !this.admitted(client, address, scope) || !matchesAddress(address, window)) return
     const key = desktopHistoryKey(address, scope)
     const cut = cutOf(window, ticket)

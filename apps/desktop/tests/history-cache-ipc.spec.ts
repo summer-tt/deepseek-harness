@@ -465,6 +465,26 @@ it('shrinks retained suffixes and applies one pool budget in settings revision o
   expect(await first.history.request('usage')).toEqual(limited)
 })
 
+it('removes the legacy suffix and rejects a late legacy release when the route gains v4 pages', () => {
+  const pool = new DesktopHistoryPool(() => {})
+  const client = {}
+  const scope = { serverId: '1234abcd', cacheEpoch: 'pairing', cacheRevision: 1 }
+  const target = address(`zr~${scope.serverId}~remote-history`)
+  const route = { ...scope, available: true, routeEpoch: 'leg' } as const
+  pool.reset(OWNER)
+  pool.authorize(client, OWNER)
+  pool.route(client, route)
+  const legacy = historyFor(target, 'legacy suffix')
+  pool.release(client, pool.open(client, target, scope)!.ticket, legacy, false)
+  const late = pool.open(client, target, scope)!
+  expect(late.window).toEqual(legacy)
+  pool.route(client, { ...route, historyPageVersion: 4 })
+  pool.release(client, late.ticket, legacy, false)
+  expect(pool.open(client, target, scope)).toMatchObject({ paged: true })
+  expect(pool.open(client, target, scope)?.window).toBeUndefined()
+  expect(pool.usage(client).entries).toEqual([])
+})
+
 it('reuses a retained remote page across documents only after the Host confirms its version', async () => {
   const pool = new DesktopHistoryPool(() => {})
   const scope = { serverId: '1234abcd', cacheEpoch: 'pairing', cacheRevision: 1 }
