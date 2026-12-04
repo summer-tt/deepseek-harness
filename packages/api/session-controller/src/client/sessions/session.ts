@@ -1230,6 +1230,10 @@ export class Session implements SessionFace {
     if (!isRemoteFailure(error)) return
     const code: string = error.code
     const grant = this.events?.requestAuthority
+    if (code === 'history-version-changed' && this.openState === 'open') {
+      this.discardHistory()
+      return this.resync()
+    }
     if (code === 'history-route-changed' && grant?.route !== undefined && grant.route.continuityEpoch === undefined && this.options.history !== undefined) {
       const address = this.sessionAddress()
       // A terminal iterator cannot restart. Replace its logical owner before the Manager handles the old route.
