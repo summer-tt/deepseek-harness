@@ -51,6 +51,7 @@ export function installDesktopHistoryCache(
     detach(port: HistoryDocumentPort): void
     acknowledge(port: HistoryDocumentPort, wait: HistoryDocumentAckWait): void
     scope(wait: HistoryDocumentAckWait): DesktopHistoryScope | undefined
+    admit?(client: object, address: SessionAddress, version: string): boolean
   },
 ): DesktopHistoryPool {
   const documents = new WeakMap<WebContents, object>()
@@ -61,7 +62,7 @@ export function installDesktopHistoryCache(
         contents.send(DESKTOP_IPC.historyNotice, notice)
       }
     }
-  })
+  }, retirement?.admit === undefined ? undefined : (client, address, version) => retirement.admit?.(client, address, version) === true)
   const ports = new WeakMap<WebContents, HistoryDocumentPort>()
   function document(event: Pick<IpcMainInvokeEvent, 'sender' | 'senderFrame'>): object {
     if (windows.sender(event) === undefined || !available()) throw new Error('Desktop history cache is unavailable')

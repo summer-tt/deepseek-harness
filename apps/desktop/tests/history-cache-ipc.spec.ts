@@ -15,6 +15,7 @@ import { SessionId } from '@deepseek-ai/dsh-session/types'
 import { DesktopHistoryClient } from '@deepseek-ai/dsh-api-session-controller/src/client/sessions/desktop-history.ts'
 import { installDesktopHistoryCache } from '../src/history-cache-ipc.ts'
 import { DesktopHistoryPool } from '../src/history-cache.ts'
+import { HistoryCacheRetirement } from '../src/history-cache-retirement.ts'
 import { DESKTOP_IPC, SECONDARY_WINDOW_ARGUMENT, type DshDesktopProductApi } from '../src/ipc.ts'
 import { DesktopProductWindows } from '../src/product-windows.ts'
 
@@ -246,6 +247,27 @@ it('registers only a history body that can be published to the document', async 
   pool.invalidateHistoryVersion(target.sessionId)
   await expect(pool.seek(client, opened.ticket, request)).resolves.toBeUndefined()
   expect(publish).toHaveBeenCalledTimes(2)
+})
+
+it('waits for the document that received history while ignoring an unused checkout', async () => {
+  const retirement = new HistoryCacheRetirement('main', { maxRetiredPerScope: 4, maxRetiredTotal: 16, deadlineMs: 800 }, 32)
+  const f = setup(retirement)
+  const first = await f.openProduct(false, OWNER)
+  const second = await f.openProduct(true, OWNER)
+  const target = address('retired-publication')
+  const body = historyFor(target, 'only held by the first window')
+  f.pool.setHistoryVersionReader(async (_id, range) => ({ version: 'v1', cursor: 0, liveCursor: 1, window: range ? body : undefined }))
+  const opened = await checkout(first.history, target)
+  await checkout(second.history, target)
+  const seek = { historyVersion: 'v1', startSeq: 0, endSeq: 1 }
+  await expect(first.history.request('seek', opened.ticket, seek)).resolves.toMatchObject({ entries: body.entries })
+  f.pool.invalidateHistoryVersion(target.sessionId)
+  const result = retirement.retire(target.sessionId)
+  await vi.waitFor(() => { expect(first.notices.some(notice => notice.type === 'retire-document')).toBe(true) })
+  expect(second.notices.some(notice => notice.type === 'retire-document')).toBe(false)
+  await expect(first.history.request('seek', opened.ticket, seek)).resolves.toBeUndefined()
+  first.notices.find(notice => notice.type === 'retire-document')?.acknowledge()
+  await expect(result).resolves.toMatchObject([{ outcome: 'confirmed', holders: 1, acknowledged: 1 }])
 })
 
 it('counts ACKs on the bound port and retires it when the product document navigates', async () => {
