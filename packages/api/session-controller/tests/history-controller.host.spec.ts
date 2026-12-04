@@ -147,7 +147,7 @@ describe('HistoryController passive reads', () => {
     const f = await fixture()
     const text = [{ type: 'text' as const, text: 'original' }]
     const first = f.session.append('user/message', createUserMessage({ content: text, source: { kind: 'user' } }), { surfaceOp: 'append' })
-    const request = { address: f.address, verifiedHistoryWindow: true } as const
+    const request = { address: f.address, verifiedHistoryWindow: true, remoteHistoryPageVersion: 4 } as const
     const authorized = vi.fn(() => true)
     const page = await f.history.relayEvents(request, f.abort.signal, authorized)
     expect(page).toMatchObject({ historyVersion: expect.any(String), cursor: first.seq })
@@ -168,7 +168,7 @@ describe('HistoryController passive reads', () => {
   it('bounds an attested relay response to one aligned sequence page and the encoded byte budget', async () => {
     const f = await fixture()
     for (let turn = 1; turn <= 513; turn++) f.session.append('turn/start', { turn })
-    const request = { address: f.address, throughSeq: 512, beforeSeq: 500, maxMessages: 1 }
+    const request = { address: f.address, throughSeq: 512, beforeSeq: 500, maxMessages: 1, remoteHistoryPageVersion: 4 } as const
     const page = await f.history.relayEvents(request, f.abort.signal, () => true)
     expect(page).toMatchObject({ historyVersion: expect.any(String), cursor: 512, hasMore: true })
     expect(page?.records).toHaveLength(244)
@@ -176,7 +176,8 @@ describe('HistoryController passive reads', () => {
     expect(page?.records.at(-1)?.event.seq).toBe(499)
     const oversized = createUserMessage({ content: [{ type: 'text', text: 'x'.repeat(256 * 1024) }], source: { kind: 'user' } })
     f.session.append('user/message', oversized, { surfaceOp: 'append' })
-    await expect(f.history.relayEvents({ address: f.address }, f.abort.signal, () => true)).resolves.toBeUndefined()
+    const latest = { address: f.address, remoteHistoryPageVersion: 4 } as const
+    await expect(f.history.relayEvents(latest, f.abort.signal, () => true)).resolves.toBeUndefined()
   })
 
   it('reads at the observed log end when throughSeq is omitted', async () => {

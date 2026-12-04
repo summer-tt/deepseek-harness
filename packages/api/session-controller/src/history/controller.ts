@@ -108,7 +108,7 @@ export class HistoryController {
    */
   async relayEvents(request: SessionPageRequest, signal: AbortSignal, authorized: () => boolean): Promise<SessionEventsPage | undefined> {
     signal.throwIfAborted()
-    if (!authorized() || request.address.kind !== 'session') return undefined
+    if (!authorized() || request.remoteHistoryPageVersion !== 4 || request.address.kind !== 'session') return undefined
     const { sessionId } = request.address
     if (sessionId.startsWith('zr~')) return undefined
     const versions = this.versions()

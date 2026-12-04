@@ -539,6 +539,8 @@ export interface SessionPageRequest {
   readonly maxMessages?: number
   /** Request a process-local history version after the private Desktop Host advertises support. */
   readonly localHistoryVersion?: true
+  /** Request one aligned relay page carrying the serving Host's current history version. */
+  readonly remoteHistoryPageVersion?: 4
   /** Relay request for an authoritative Host read. Omit for the relay's ordinary pagination policy. */
   readonly verifiedHistoryWindow?: true
   /** Expected relay route epoch for a verified read. The relay checks and removes it before forwarding. */
@@ -834,6 +836,8 @@ export interface SessionHistoryRoute {
   readonly supportsExpectedPromptTurn?: true
   /** Present when the relay and paired Host support advanced queue actions on this route. */
   readonly queueActionsVersion?: 2
+  /** The current verified event leg supports attested aligned pages. */
+  readonly historyPageVersion?: 4
   /** An unavailable transport whose previously verified authorization can still resume. */
   readonly suspended?: true
 }
