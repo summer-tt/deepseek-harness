@@ -14,6 +14,7 @@ import type { SessionAddress, SessionHistoryRoute } from '@deepseek-ai/dsh-api-s
 import { SessionId } from '@deepseek-ai/dsh-session/types'
 import { DesktopHistoryClient } from '@deepseek-ai/dsh-api-session-controller/src/client/sessions/desktop-history.ts'
 import { installDesktopHistoryCache } from '../src/history-cache-ipc.ts'
+import { DesktopHistoryPool } from '../src/history-cache.ts'
 import { DESKTOP_IPC, SECONDARY_WINDOW_ARGUMENT, type DshDesktopProductApi } from '../src/ipc.ts'
 import { DesktopProductWindows } from '../src/product-windows.ts'
 
@@ -224,6 +225,28 @@ async function checkout(bridge: DesktopHistoryBridge, target: SessionAddress, sc
   if (opened === undefined) throw new Error('The document could not check out history')
   return opened
 }
+
+it('registers only a history body that can be published to the document', async () => {
+  const publish = vi.fn(() => false)
+  const pool = new DesktopHistoryPool(() => {}, publish)
+  pool.reset(OWNER)
+  const client = {}
+  const target = address('publication')
+  const body = historyFor(target, 'published history')
+  pool.setHistoryVersionReader(async (_id, range) => ({ version: 'v1', cursor: 0, liveCursor: 1, window: range ? body : undefined }))
+  expect(pool.authorize(client, OWNER)).toBe(true)
+  const opened = pool.open(client, target, undefined)
+  if (opened === undefined) throw new Error('Missing history ticket')
+  expect(publish).not.toHaveBeenCalled()
+  const request = { historyVersion: 'v1', startSeq: 0, endSeq: 1 }
+  await expect(pool.seek(client, opened.ticket, request)).resolves.toBeUndefined()
+  expect(publish).toHaveBeenCalledExactlyOnceWith(client, target, 'v1')
+  publish.mockReturnValue(true)
+  await expect(pool.seek(client, opened.ticket, request)).resolves.toMatchObject({ entries: body.entries })
+  pool.invalidateHistoryVersion(target.sessionId)
+  await expect(pool.seek(client, opened.ticket, request)).resolves.toBeUndefined()
+  expect(publish).toHaveBeenCalledTimes(2)
+})
 
 it('counts ACKs on the bound port and retires it when the product document navigates', async () => {
   const attach = vi.fn<NonNullable<Parameters<typeof setup>[0]>['attach']>()

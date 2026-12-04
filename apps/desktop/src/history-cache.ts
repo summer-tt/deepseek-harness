@@ -67,8 +67,14 @@ export class DesktopHistoryPool {
   private totalLimit = DEFAULT_HISTORY_CACHE_BUDGET.historyCachePageMiB * BYTES_PER_MIB
   private weight = 0
 
-  /** @param publish Sends invalidations or usage changes to live product documents. */
-  constructor(private readonly publish: (notice: DesktopHistoryNotice) => void) {}
+  /**
+   * @param publish Sends invalidations or usage changes to live product documents.
+   * @param admitPublication When configured, records the document holding the attested history before returning it.
+   */
+  constructor(
+    private readonly publish: (notice: DesktopHistoryNotice) => void,
+    private readonly admitPublication?: (client: object, address: SessionAddress, version: string) => boolean,
+  ) {}
 
   /** @param ownerEpoch Browser peer reported over the private Host IPC. Undefined discards the pool's authority. */
   reset(ownerEpoch?: string): void {
@@ -242,7 +248,7 @@ export class DesktopHistoryPool {
             || event.type === 'assistant/live-chunk')) return false
         if (this.pages.retain(historyVersion, window, this.sessionLimit, this.totalLimit - this.weight)) this.changed()
         return true
-      }, gap)
+      }, { range: gap })
       // Stop this retention when the first proof is unavailable instead of paying for further witnesses.
       // A later retain request compares again and may still succeed once the private Host answers.
       if (retained !== true) return
@@ -277,7 +283,7 @@ export class DesktopHistoryPool {
     const id = active.address.sessionId
     const opening = this.pages.acceptedOpening(id)
     const current = await this.recheck(client, ticket, active, opening)
-    if (opening === undefined || current === undefined) return undefined
+    if (opening === undefined || current === undefined || this.tickets.get(ticket) !== active) return undefined
     const entries = this.pages.readRange(id, opening.historyVersion, opening.startSeq, opening.endSeq)
     if (entries === undefined || entries.length !== opening.endSeq - opening.startSeq) {
       // A partially evicted range cannot be offered again, so its descriptor is dropped.
@@ -285,7 +291,9 @@ export class DesktopHistoryPool {
       return undefined
     }
     const staged: DesktopHistoryStagedOpening = { ...opening, entries }
-    return retainedWeightWithin(staged, DESKTOP_WARM_OPENING_BYTES) === undefined ? undefined : staged
+    if (retainedWeightWithin(staged, DESKTOP_WARM_OPENING_BYTES) === undefined
+      || this.admitPublication?.(client, active.address, opening.historyVersion) === false) return undefined
+    return staged
   }
 
   /**
@@ -306,6 +314,7 @@ export class DesktopHistoryPool {
     // recheck still detects a descriptor replaced while this call was in flight.
     if (stored === undefined || !sameDescriptor(stored, opening)) return false
     return await this.recheck(client, ticket, active, stored) !== undefined
+      && this.tickets.get(ticket) === active && this.admitPublication?.(client, active.address, opening.historyVersion) !== false
   }
 
   /**
@@ -360,7 +369,8 @@ export class DesktopHistoryPool {
    * @returns A complete cached page after current Host authorization, or a cache miss.
    */
   async page(client: object, ticket: number, request: DesktopHistoryPageRequest): Promise<DesktopHistoryWindow | undefined> {
-    return this.checked(client, ticket, request.historyVersion, request.throughSeq, id => this.pages.read(id, request))
+    return this.checked(client, ticket, request.historyVersion, request.throughSeq,
+      id => this.pages.read(id, request), { publication: true })
   }
 
   /**
@@ -396,24 +406,31 @@ export class DesktopHistoryPool {
       return fitsMeasuredHistoryReply(metadata, entries.measured)
         ? { header: entries.journal.header, entries: entries.entries, ...request, historyVersion: proof.version }
         : undefined
-    })
+    }, { publication: true })
     if (retained !== undefined) return retained
     // Only a miss asks the private Host, and it asks for exactly this half-open range.
     return await this.checked(client, ticket, request.historyVersion, request.endSeq - 1,
       (_id, current) => seekWindowOf(current.window, request, current.version),
-      { startSeq: request.startSeq, endSeq: request.endSeq })
+      { range: { startSeq: request.startSeq, endSeq: request.endSeq }, publication: true })
   }
 
-  private async checked<Result>(client: object, ticket: number, version: string, cursor: number, use: (id: SessionHistoryInvalidation['sessionId'], proof: DesktopHistoryVersion) => Result, range?: HistoryRange): Promise<Result | undefined> {
+  private async checked<Result>(
+    client: object, ticket: number, version: string, cursor: number,
+    use: (id: SessionHistoryInvalidation['sessionId'], proof: DesktopHistoryVersion) => Result,
+    options?: { range?: HistoryRange; publication?: boolean },
+  ): Promise<Result | undefined> {
     const active = this.tickets.get(ticket)
     const readVersion = this.readVersion
     if (active?.client !== client || active.paged !== true || active.address.kind !== 'session' || readVersion === undefined) return undefined
     const id = active.address.sessionId
-    const current = await readVersion(id, range)
+    const current = await readVersion(id, options?.range)
     if (readVersion !== this.readVersion || this.tickets.get(ticket) !== active
       || !this.admitted(client, active.address, active.scope)) return undefined
     if (current?.version !== version || cursor > current.cursor) return undefined
-    return use(id, current)
+    const value = use(id, current)
+    if (value !== undefined && options?.publication === true
+      && this.admitPublication?.(client, active.address, version) === false) return undefined
+    return value
   }
 
   /**
