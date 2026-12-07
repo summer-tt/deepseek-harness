@@ -10,6 +10,7 @@ import type {
 } from '../src/desktop-history-cache.ts'
 import type { SessionAddress, SessionFollowRequest, SessionPageRequest } from '../src/types.ts'
 import { paginate, pageRecords } from '../src/history.ts'
+import type { Session } from '../src/client/sessions/session.ts'
 import { DesktopHistoryPool } from '../../../../apps/desktop/src/history-cache.ts'
 import { entries, ev, historyValue } from './event-script.client.ts'
 import { FOLLOW, followSnapshot } from './remote/session.client.ts'
@@ -526,7 +527,7 @@ it('coalesces openings until the bounded renderer removal wait finishes', async 
   await authorize(mock)
   using retained = ctx.sessions.retain(ID, { source: 'gateway' })
   await retained.ready
-  const session = retained.binding.session
+  const session = retained.binding.session as Session
   const done = Promise.withResolvers<undefined>()
   const follows = requests.length
 
@@ -538,7 +539,7 @@ it('coalesces openings until the bounded renderer removal wait finishes', async 
   await Promise.resolve()
   expect(requests).toHaveLength(follows)
 
-  done.resolve()
+  done.resolve(undefined)
   await pending
   expect(requests).toHaveLength(follows + 1)
   expect(session.getSnapshot().historyAvailability).toBe('confirmed')
@@ -548,7 +549,7 @@ it('coalesces openings until the bounded renderer removal wait finishes', async 
   const oldOpening = session.open()
   await session.resync()
   expect(requests).toHaveLength(follows + 2)
-  superseded.resolve()
+  superseded.resolve(undefined)
   await oldOpening
   expect(requests).toHaveLength(follows + 2)
   expect(session.getSnapshot().historyAvailability).toBe('confirmed')
@@ -577,7 +578,7 @@ it('routes the preload retirement to the current binding observer and acknowledg
   await authorize(mock)
   using retained = ctx.sessions.retain(ID, { source: 'gateway' })
   await retained.ready
-  const session = retained.binding.session
+  const session = retained.binding.session as Session
   const replaced = vi.fn()
   const removeOld = session.observeDesktopHistoryRetirement(replaced)
   const acknowledged = vi.fn()
@@ -592,7 +593,7 @@ it('routes the preload retirement to the current binding observer and acknowledg
   removeOld()
   const follows = requests.length
   const notice = { type: 'retire-document', sessionId: ID, revision: 42, acknowledge: acknowledged } as const
-  desktop.deliver({ ...notice, scope: { serverId: '12345678', cacheEpoch: 'stale' } })
+  desktop.deliver({ ...notice, scope: { serverId: '12345678', cacheEpoch: 'stale', cacheRevision: 1 } })
   expect(confirm).toBeUndefined()
   expect(session.getSnapshot().historyAvailability).toBe('confirmed')
   session.releaseDesktopHistory(false)

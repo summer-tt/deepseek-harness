@@ -234,7 +234,7 @@ it('registers only a history body that can be published to the document', async 
   const client = {}
   const target = address('publication')
   const body = historyFor(target, 'published history')
-  pool.setHistoryVersionReader(async (_id, range) => ({ version: 'v1', cursor: 0, liveCursor: 1, window: range ? body : undefined }))
+  pool.setHistoryVersionReader(async (_id, range) => ({ version: 'v1', cursor: 0, liveCursor: 1, ...(range ? { window: body } : {}) }))
   expect(pool.authorize(client, OWNER)).toBe(true)
   const opened = pool.open(client, target, undefined)
   if (opened === undefined) throw new Error('Missing history ticket')
@@ -257,7 +257,7 @@ it('waits for the document that received history while ignoring an unused checko
   const second = await f.openProduct(true, OWNER)
   const target = address('retired-publication')
   const body = historyFor(target, 'only held by the first window')
-  f.pool.setHistoryVersionReader(async (_id, range) => ({ version: 'v1', cursor: 0, liveCursor: 1, window: range ? body : undefined }))
+  f.pool.setHistoryVersionReader(async (_id, range) => ({ version: 'v1', cursor: 0, liveCursor: 1, ...(range ? { window: body } : {}) }))
   const opened = await checkout(first.history, target)
   await checkout(second.history, target)
   const seek = { historyVersion: 'v1', startSeq: 0, endSeq: 1 }
@@ -281,7 +281,7 @@ it('waits for the document that received history while ignoring an unused checko
   f.pool.reset(OWNER)
   await expect(pending).resolves.toMatchObject([{ outcome: 'unavailable' }])
   await expect(first.history.request('owner', OWNER)).resolves.toBe(true)
-  f.pool.setHistoryVersionReader(async (_id, range) => ({ version: 'v1', cursor: 0, liveCursor: 1, window: range ? body : undefined }))
+  f.pool.setHistoryVersionReader(async (_id, range) => ({ version: 'v1', cursor: 0, liveCursor: 1, ...(range ? { window: body } : {}) }))
   const fresh = await checkout(first.history, target)
   await expect(first.history.request('seek', fresh.ticket, seek)).resolves.toMatchObject({ entries: body.entries })
   f.pool.invalidateHistoryVersion(target.sessionId)
@@ -531,7 +531,7 @@ it('reuses a remote page retained by the recent opening without retaining a seco
 
 it('shares an in-progress remote page across documents and retires both holders', async () => {
   const admit = vi.fn(() => true)
-  const retire = vi.fn(() => new Set())
+  const retire = vi.fn(() => new Set<object>())
   const pool = new DesktopHistoryPool(() => {}, admit, retire)
   const scope = { serverId: '1234abcd', cacheEpoch: 'pairing', cacheRevision: 1 }
   const target = address(`zr~${scope.serverId}~remote-history`)

@@ -22,6 +22,7 @@
     "apps/desktop/src/ipc.ts",
     "apps/desktop/src/history-cache.ts",
     "apps/desktop/src/history-cache-pages.ts",
+    "apps/desktop/src/history-cache-validation.ts",
     "apps/desktop/src/product-windows.ts",
     "apps/desktop/src/update-overlay.ts",
     "apps/desktop/src/windows-layout.ts",
