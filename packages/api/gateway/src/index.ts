@@ -229,6 +229,7 @@ export class TypertGatewayService extends Service implements TypertGateway {
 
   private srcClaims: ReadonlySet<string> | undefined
   private remoteEvents: RegisteredRemoteEventSource | undefined
+  private disconnectBrowserStreams: (() => void) | undefined
   // Authenticate the carrier without changing the dynamic stream entry used by relays.
   private readonly browserEventStreams = new WeakSet<AbortController>()
   private readonly remoteEventClients = new Map<RemoteEventClientId, RemoteEventClient>()
@@ -271,8 +272,17 @@ export class TypertGatewayService extends Service implements TypertGateway {
           },
         )
         const releases = new Set<Promise<void>>()
+        const disconnect = (): void => { mux.disconnectPeer(webCtx.connection.browserPeer) }
+        const registerBrowserReconnect = (): (() => void) => {
+          this.disconnectBrowserStreams = disconnect
+          return () => {
+            if (this.disconnectBrowserStreams === disconnect) this.disconnectBrowserStreams = undefined
+          }
+        }
         webCtx.effect(function* () {
+          const unregisterBrowserReconnect = registerBrowserReconnect()
           yield async () => {
+            unregisterBrowserReconnect()
             await mux.close()
             await Promise.all(releases)
           }
@@ -328,6 +338,11 @@ export class TypertGatewayService extends Service implements TypertGateway {
         }
       }, 'api-gateway: application readiness')
     })
+  }
+
+  /** Restart the browser carrier so open subscriptions use the current Host routing. */
+  reconnectBrowserStreams(): void {
+    this.disconnectBrowserStreams?.()
   }
 
   /**

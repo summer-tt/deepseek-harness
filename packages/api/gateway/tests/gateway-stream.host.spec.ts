@@ -1663,6 +1663,32 @@ describe('Typert Remote streams', () => {
     socket.close()
   })
 
+  it('reconnects existing browser streams after the Host changes stream routing', async () => {
+    const { ctx, service } = await setup(true)
+    const follow = async (label: string): Promise<WebSocket> => {
+      const socket = new WebSocket(`ws://127.0.0.1:${String(ctx.webServer.port)}/api/remote.mux`, {
+        headers: { cookie: browserCookie(ctx) },
+      })
+      await once(socket, 'open')
+      const opening = once(socket, 'message')
+      sendOpen(socket, 'feed', 'feed/follow', { label })
+      const [data] = await opening as [RawData]
+      expect(JSON.parse(rawText(data))).toEqual({ type: 'item', streamId: 'feed', value: `${label}:ready` })
+      return socket
+    }
+
+    const old = await follow('before')
+    const closed = once(old, 'close')
+    ctx.typertGateway.reconnectBrowserStreams()
+    await closed
+    await vi.waitFor(() => { expect(service.signals[0]?.aborted).toBe(true) })
+
+    const replacement = await follow('after')
+    const replacementClosed = once(replacement, 'close')
+    replacement.close()
+    await replacementClosed
+  })
+
   it('applies Connection trusted-host policy before accepting the Gateway socket', async () => {
     const { ctx } = await setup(true)
     const socket = new WebSocket(

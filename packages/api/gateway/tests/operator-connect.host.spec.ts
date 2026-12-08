@@ -84,6 +84,16 @@ describe('operator connect through Loader composition', () => {
     await vi.waitFor(() => { expect(call(host, 'follow').finished).toBe(true) })
   })
 
+  it('keeps Operator sockets connected when the browser carrier is restarted', async () => {
+    const host = await boot()
+    const cookie = await exchange(host, 'none')
+    const client = await mux(host, cookie)
+    host.ctx.typertGateway.reconnectBrowserStreams()
+    open(client, 'follow', 'fixture/follow', { label: 'operator' })
+    await frame(client, 'follow', 'item')
+    expect(call(host, 'operator').signal.aborted).toBe(false)
+  })
+
   it('reports failed Operator release without retaining its credential or blocking shutdown', async () => {
     const host = await boot()
     const cookie = await exchange(host, 'none')

@@ -155,6 +155,9 @@ export interface TypertGateway {
   /** Carrier adapter shared by WebSocket and in-process transports. */
   readonly wireStream: TypertGatewayWireStream
 
+  /** End existing browser carriers so Clients reopen subscriptions against current Host routing. */
+  reconnectBrowserStreams(): void
+
   /**
    * Check for an active owner Client event stream, the only kind that can answer forwarded waterfalls.
    * @returns whether an owner stream is open and has not been cancelled.

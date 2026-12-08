@@ -59,6 +59,7 @@ export class RemoteStreamMuxServer {
   private readonly compression: boolean
   private readonly connections = new Set<Promise<void>>()
   private readonly missedHeartbeats = new WeakMap<WebSocket, number>()
+  private readonly socketPeers = new WeakMap<WebSocket, PeerScope>()
   private heartbeatTimer: NodeJS.Timeout | undefined
 
   /**
@@ -95,6 +96,7 @@ export class RemoteStreamMuxServer {
     this.server.handleUpgrade(req, socket, head, (websocket) => {
       const release = bindPeer(websocket, peer)
       if (release === undefined) return
+      this.socketPeers.set(websocket, peer)
       const alive = (): void => { this.missedHeartbeats.set(websocket, 0) }
       alive()
       this.startHeartbeat()
@@ -111,6 +113,13 @@ export class RemoteStreamMuxServer {
       this.connections.add(done)
       void done.then(() => { this.connections.delete(done) })
     })
+  }
+
+  /** End the current carrier connections for a Peer without withdrawing admission. */
+  disconnectPeer(peer: PeerScope): void {
+    for (const socket of this.server.clients) {
+      if (this.socketPeers.get(socket) === peer) socket.terminate()
+    }
   }
 
   /** Terminate all sockets and wait until every iterator has returned. */
