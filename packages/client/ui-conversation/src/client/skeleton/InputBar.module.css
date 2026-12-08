@@ -100,7 +100,7 @@
   overflow-wrap: anywhere;
 }
 
-.queueEditBar > :first-child {
+.queueEditBar > .queueEditFeedback {
   flex: 1 1 auto;
 }
 

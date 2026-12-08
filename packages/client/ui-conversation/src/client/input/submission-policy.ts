@@ -39,24 +39,18 @@ export function resolveSubmitMode(
 }
 
 /**
- * Resolve a queued-message edit's delivery mode. The edit follows the same
- * busy-Enter preference as an ordinary running draft, except that Steer is
- * offered only while the target turn is still steerable; without one the edit
- * always delivers as Follow up.
- * @param preferred - the live busy-Enter preference.
- * @param gesture - plain Enter (or the Send button) or the Cmd/Ctrl-accelerated chord.
- * @param steeringAvailable - whether this session transport supports steering.
- * @param canSteer - whether the transferred row's target turn is still open.
+ * Queue edits follow up on Enter, or steer on Cmd/Ctrl+Enter while their target can still accept it.
+ * @param accelerated - Whether Cmd or Ctrl was held.
+ * @param steeringAvailable - Whether this session transport supports steering.
+ * @param canSteer - Whether the transferred row's target turn is still open.
  * @returns Queue or Steer for this gesture.
  */
 export function resolveQueueEditMode(
-  preferred: BusyEnterBehavior,
-  gesture: ComposerSubmitGesture,
+  accelerated: boolean,
   steeringAvailable: boolean,
   canSteer: boolean,
 ): InputSubmitMode {
-  if (!canSteer) return 'queue'
-  return resolveSubmitMode(preferred, true, gesture, steeringAvailable)
+  return accelerated && steeringAvailable && canSteer ? 'steer' : 'queue'
 }
 
 /**

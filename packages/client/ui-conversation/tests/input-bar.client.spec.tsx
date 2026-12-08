@@ -367,9 +367,7 @@ it('keeps one composer for a queue edit and routes every submission gesture to t
   await vi.waitFor(() => { expect(b.queueSubmit).toHaveBeenCalledTimes(2) })
   // One handler: the ordinary sink never admits the queued row as its own prompt.
   expect(b.sink).not.toHaveBeenCalled()
-  // The status bar is the only added chrome, and discarding ends the takeover.
-  fireEvent.click(b.view.getByRole('button', { name: zh['queue.discardDraft'] }))
-  expect(queueEditor.discard).toHaveBeenCalledOnce()
+  expect(b.view.container.querySelector('[data-queue-edit-bar]')).toBeNull()
   act(() => { b.queueEdit.set({ active: false, busy: false, canSend: false, canSteer: false, lostImages: false }) })
   expect(b.view.container.querySelector('[data-composer-card]')?.hasAttribute('data-queue-edit')).toBe(false)
   expect(b.view.container.querySelector('[data-composer-input]')).toBe(ordinary)
@@ -418,36 +416,22 @@ it('adopts multi-block queue text into the same editor without losing paragraph 
   expect(textarea.textContent).toContain('after')
 })
 
-it('delivers a queue edit through the busy-Enter preference, defaulting to Follow up', async () => {
+it.each(['queue', 'steer'] as const)('keeps the queue-edit shortcuts with the %s busy-Enter preference', async (busyEnter) => {
   const queueEditor = {
     send: vi.fn(), discard: vi.fn(), recover: vi.fn(), checkResult: vi.fn(), dismissMissingImages: vi.fn(),
   } satisfies NonNullable<InputBarProps['queueEditor']>
-  // The default preference: plain Enter and the primary button both queue.
-  const queueDefault = bench({ queueEditor, running: true })
-  act(() => { queueDefault.queueEdit.set({ active: true, busy: false, canSend: true, canSteer: true, lostImages: false }) })
-  writeDraft(queueDefault.shell, 'Edited queued text')
-  fireEvent.keyDown(queueDefault.textarea, { key: 'Enter' })
-  await vi.waitFor(() => { expect(queueDefault.queueSubmit).toHaveBeenNthCalledWith(1, 'queue') })
-  fireEvent.click(queueDefault.view.getByRole('button', { name: zh['queue.editFollowUp'] }))
-  await vi.waitFor(() => { expect(queueDefault.queueSubmit).toHaveBeenNthCalledWith(2, 'queue') })
-  // The complementary delivery is reachable on its own, never only through the preference,
-  // and it names itself rather than duplicating the primary action's name.
-  fireEvent.click(queueDefault.view.getByRole('button', { name: zh['queue.alternateSteer'] }))
-  await vi.waitFor(() => { expect(queueDefault.queueSubmit).toHaveBeenNthCalledWith(3, 'steer') })
-  expect(queueDefault.sink).not.toHaveBeenCalled()
-
-  // A Steer preference swaps the same two gestures, and the accelerator complements both.
-  const steerDefault = bench({ queueEditor, running: true, busyEnter: 'steer' })
-  act(() => { steerDefault.queueEdit.set({ active: true, busy: false, canSend: true, canSteer: true, lostImages: false }) })
-  writeDraft(steerDefault.shell, 'Edited queued text')
-  fireEvent.keyDown(steerDefault.textarea, { key: 'Enter' })
-  await vi.waitFor(() => { expect(steerDefault.queueSubmit).toHaveBeenNthCalledWith(1, 'steer') })
-  fireEvent.click(steerDefault.view.getByRole('button', { name: zh['queue.editSteer'] }))
-  await vi.waitFor(() => { expect(steerDefault.queueSubmit).toHaveBeenNthCalledWith(2, 'steer') })
-  // With Steer on the primary seat, the alternate control offers Follow up.
-  fireEvent.click(steerDefault.view.getByRole('button', { name: zh['queue.alternateFollowUp'] }))
-  await vi.waitFor(() => { expect(steerDefault.queueSubmit).toHaveBeenNthCalledWith(3, 'queue') })
-  expect(steerDefault.sink).not.toHaveBeenCalled()
+  const b = bench({ queueEditor, running: true, busyEnter })
+  act(() => { b.queueEdit.set({ active: true, busy: false, canSend: true, canSteer: true, lostImages: false }) })
+  writeDraft(b.shell, 'Edited queued text')
+  expect(b.view.container.querySelector('[data-queue-edit-bar]')).toBeNull()
+  expect(b.view.container.querySelectorAll('[data-composer-primary-action]')).toHaveLength(1)
+  fireEvent.keyDown(b.textarea, { key: 'Enter' })
+  await vi.waitFor(() => { expect(b.queueSubmit).toHaveBeenNthCalledWith(1, 'queue') })
+  fireEvent.click(b.view.getByRole('button', { name: zh['input.send.queue'] }))
+  await vi.waitFor(() => { expect(b.queueSubmit).toHaveBeenNthCalledWith(2, 'queue') })
+  fireEvent.keyDown(b.textarea, { key: 'Enter', metaKey: true })
+  await vi.waitFor(() => { expect(b.queueSubmit).toHaveBeenNthCalledWith(3, 'steer') })
+  expect(b.sink).not.toHaveBeenCalled()
 })
 
 it('offers no Steer for a queue edit whose target turn has ended', async () => {
@@ -457,9 +441,8 @@ it('offers no Steer for a queue edit whose target turn has ended', async () => {
   const b = bench({ queueEditor, running: true, busyEnter: 'steer' })
   act(() => { b.queueEdit.set({ active: true, busy: false, canSend: true, canSteer: false, lostImages: false }) })
   writeDraft(b.shell, 'Edited queued text')
-  // Without a live target turn the edit delivers as Follow up and offers no alternate.
-  expect(b.view.queryByRole('button', { name: zh['queue.alternateSteer'] })).toBeNull()
-  fireEvent.keyDown(b.textarea, { key: 'Enter' })
+  // An accelerator against a closed turn queues the edit.
+  fireEvent.keyDown(b.textarea, { key: 'Enter', metaKey: true })
   await vi.waitFor(() => { expect(b.queueSubmit).toHaveBeenNthCalledWith(1, 'queue') })
   expect(b.sink).not.toHaveBeenCalled()
 })

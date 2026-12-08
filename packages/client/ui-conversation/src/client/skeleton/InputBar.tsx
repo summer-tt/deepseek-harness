@@ -30,7 +30,6 @@ import type {} from '@deepseek-ai/dsh-goal/client'
 // api-remotes import already places it in every client program.
 import type { PropsLocale, Translate } from '@deepseek-ai/dsh-client-ui-slots'
 import type { ComposerOccurrenceId } from '../contract/draft-editor.ts'
-import type { InputSubmitMode } from '../contract/composer-submission.ts'
 import type { ComposerBarProps } from '../contract/slots.ts'
 import type { QueueEditorActions, QueueEditView } from '../contract/queue-edit.ts'
 import { DraftEditor } from '../input/editor/DraftEditor.tsx'
@@ -38,7 +37,7 @@ import {
   focusDraftEditor, installDraftFilePicker, installDraftKeyboardDismissal, installDraftKeymap, installDraftWheel,
   revealDraftSelection,
 } from '../input/editor/view-binding.ts'
-import { resolveQueueEditMode, resolveSubmitMode } from '../input/submission-policy.ts'
+import { resolveSubmitMode } from '../input/submission-policy.ts'
 import { attachmentErrorText, imageSizeText, promptErrorText } from '../image-labels.ts'
 import { isImageMediaType } from '../service.ts'
 import { ContextMeter } from './ContextMeter.tsx'
@@ -52,12 +51,7 @@ const QUEUE_EDIT_ERRORS = {
   turn: 'queue.editTurnEnded', storage: 'queue.editStorage', image: 'image.unsupportedType',
 } as const
 
-/**
- * Queue-edit status above the resident composer. The document itself lives in
- * the same editor and rail as an ordinary draft; this bar carries only what
- * the ordinary composer has no place for: which queued message is being
- * edited, how to leave, and the delivery verdicts.
- */
+/** Delivery feedback and recovery for queue edits that need attention. */
 function QueueEditNotice({ state, actions, canRecover, missingImages, t }: PropsLocale<'conversation'> & {
   state: QueueEditView
   actions: QueueEditorActions
@@ -70,13 +64,8 @@ function QueueEditNotice({ state, actions, canRecover, missingImages, t }: Props
   const checkResult = hasPendingDelivery && (
     <Button size="sm" disabled={state.busy || !state.canCheck} onClick={actions.checkResult}>{t('queue.checkResult')}</Button>
   )
-  const canLeave = !state.busy && (state.delivery === undefined || state.delivery === 'missing')
   return (
     <div className={css.queueEditBar} role="status" aria-busy={state.busy} data-queue-edit-bar>
-      <span>{t('queue.editing')}</span>
-      <Button size="sm" className={css.queueEditDiscard} disabled={!canLeave} onClick={actions.discard}>
-        {t('queue.discardDraft')}
-      </Button>
       {checkResult}
       {error !== undefined && <span className={css.queueEditFeedback} role="alert">{error}</span>}
       {hasPendingDelivery && (
@@ -134,8 +123,8 @@ export const InputBar = memo(function InputBar({
   // The edit also speaks while it does not occupy the composer: a saved edit
   // awaiting Resume or Retry, an unconfirmed delivery, and the errors that
   // explain why it could not open.
-  const queueNotice = queueEditing || queueEdit.recovery !== undefined || queueEdit.delivery !== undefined
-    || queueEdit.error !== undefined
+  const queueNotice = queueEdit.recovery !== undefined || queueEdit.delivery !== undefined
+    || queueEdit.error !== undefined || (queueEditing && (queueEdit.lostImages || (!queueEdit.canSend && !queueEdit.busy)))
   const stopAction = cancelDenied ? undefined : stop
   void useLexicon // hook seat stays bound by the inject compartment; text-ref decoration rides the shell's editor transforms
   const commandMenuOpen = useMenuLauncher(launcher => launcher?.source === 'command'
@@ -482,25 +471,11 @@ export const InputBar = memo(function InputBar({
   const primaryDisabled = queueEditing
     ? queueEditingSendDisabled || queueEdit.busy || empty
     : waitingOnSendButton || (!primaryRetries && empty) || disabled || machineBusy || uploadsPending
-  const showStop = running && (continuable || (subagent === null && (primaryStops || waitingOnSendButton)))
+  const showStop = !queueEditing && running && (continuable || (subagent === null && (primaryStops || waitingOnSendButton)))
   const primarySubmitMode = staging ? 'queue' : resolveSubmitMode(busyEnter, running, 'enter', steeringAvailable)
   const plainMessageDraft = !empty && input?.phase === 'plain' && !draft.trimStart().startsWith('/')
-  // A transferred queue row delivers through the same busy-Enter preference as
-  // an ordinary running draft, defaulting to Follow up; Steer stays available
-  // only while the target turn is still steerable.
-  const queueMode = resolveQueueEditMode(busyEnter, 'enter', steeringAvailable, queueEdit.canSteer && !queueEdit.lostImages)
-  // The complementary delivery, offered as its own control while the queue
-  // edit can still steer; a pending receipt keeps the single retry action.
-  const queueAlternateMode: InputSubmitMode | undefined = !queueEditing || queueEdit.delivery !== undefined
-    ? undefined
-    : queueEdit.canSteer ? queueMode === 'steer' ? 'queue' : 'steer' : undefined
-  // The alternate control names itself by the delivery it performs, so it never
-  // shares an accessible name with the primary action beside it.
-  const queueAlternateLabel = t(queueAlternateMode === 'steer' ? 'queue.alternateSteer' : 'queue.alternateFollowUp')
   const primaryLabel = queueEditing
-    ? t(queueEdit.delivery !== undefined
-      ? 'queue.retrySend'
-      : queueMode === 'steer' ? 'queue.editSteer' : 'queue.editFollowUp')
+    ? t(queueEdit.delivery !== undefined ? 'queue.retrySend' : 'input.send.queue')
     : showSendProgress
       ? t('input.sending')
       : primaryRetries
@@ -516,7 +491,7 @@ export const InputBar = memo(function InputBar({
     if (keyboard === undefined) return // absent machine: the button is disabled
     /* v8 ignore next -- defensive: the primary button is disabled for empty, disabled, and pending-upload states. */
     if (!empty && !disabled && !machineBusy && !uploadsPending) {
-      keyboard.submit(queueEditing ? queueMode : primarySubmitMode, 'click', composerId)
+      keyboard.submit(queueEditing ? 'queue' : primarySubmitMode, 'click', composerId)
     }
   }
 
@@ -674,26 +649,11 @@ export const InputBar = memo(function InputBar({
                   </button>
                 </Tooltip>
               )}
-              {canStageSteer && !empty && !disabled && !machineBusy && !uploadsPending && !promptDenied && (
+              {!queueEditing && canStageSteer && !empty && !disabled && !machineBusy && !uploadsPending && !promptDenied && (
                 <button type="button" className={css.add} title={t('offline.stageSteer')} aria-label={t('offline.stageSteer')}
                   onMouseDown={keepFocus} onClick={() => { keyboard.submit('steer', 'click', composerId) }}>
                   <IconTriangleRightFillRegular size={14} />
                 </button>
-              )}
-              {/* The queue edit's complementary delivery: whichever mode the
-                  preference did not give the primary button. */}
-              {queueEditing && queueAlternateMode !== undefined && !disabled && !queueEdit.busy && !empty && (
-                <Tooltip label={queueAlternateLabel} side="top" delayMs={500} portal>
-                  <button
-                    type="button"
-                    className={css.add}
-                    aria-label={queueAlternateLabel}
-                    onMouseDown={keepFocus}
-                    onClick={() => { keyboard.submit(queueAlternateMode, 'click', composerId) }}
-                  >
-                    <IconTriangleRightFillRegular size={14} />
-                  </button>
-                </Tooltip>
               )}
               {!primaryStops && !promptDenied && (
                 <Tooltip label={primaryLabel} side="top" delayMs={500} disabled={primaryDisabled} portal>

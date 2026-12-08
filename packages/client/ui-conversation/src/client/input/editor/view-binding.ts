@@ -168,7 +168,7 @@ export function installDraftKeymap(
       // A queue edit resolves its delivery the same way an ordinary running
       // draft does, except that Steer needs a still-open target turn.
       const mode = g.queueEditing
-        ? resolveQueueEditMode(g.busyEnter, accelerated ? 'accelerated' : 'enter', g.steeringAvailable, g.queueCanSteer)
+        ? resolveQueueEditMode(accelerated, g.steeringAvailable, g.queueCanSteer)
         : g.staging
           ? accelerated && g.running && g.steeringAvailable ? 'steer' : 'queue'
           : resolveSubmitMode(g.busyEnter, g.running, accelerated ? 'accelerated' : 'enter', g.steeringAvailable)
