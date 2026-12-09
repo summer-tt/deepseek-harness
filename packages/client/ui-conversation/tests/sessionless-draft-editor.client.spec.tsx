@@ -89,3 +89,30 @@ it('renders native file and folder chips beside a session chip without changing 
   }, { discrete: true }))
   expect(onTextChange).toHaveBeenLastCalledWith(`See ${prompt.slice(folder.length)}`, [{ ...file, offset: file.offset + 4 - folder.length }])
 })
+
+it('redecorates a restored skill when the target catalog changes without rewriting the draft', async () => {
+  const text = '/rebase-us @notes.md more'
+  const file = { offset: 11, length: 9, label: 'notes.md', clipboardText: '@notes.md', appearance: 'file' as const }
+  const handle: { current: SessionlessDraftEditorHandle | null } = { current: null }
+  const onTextChange = vi.fn()
+  const props = { text, references: [], fileReferences: [file], handle, editable: true, placeholder: '', onTextChange, onSelectionChange: () => {} }
+  const view = render(<SessionlessDraftEditor {...props} />)
+  const editor = view.getByRole('textbox')
+  const mark = () => editor.querySelector('[data-composer-text-ref]')
+  const chip = editor.querySelector('[data-composer-chip="reference"]')
+  expect(chip).not.toBeNull()
+  expect(mark()).toBeNull()
+  await act(() => { handle.current?.focus(); handle.current?.select(4) })
+  await act(() => {
+    view.rerender(<SessionlessDraftEditor {...props} referenceLexicon={new Map([['/', ['rebase-us']]])} />)
+  })
+  expect(mark()?.textContent).toBe('/rebase-us')
+  expect(handle.current?.read()).toMatchObject({ text, start: 4, end: 4 })
+  await act(() => {
+    view.rerender(<SessionlessDraftEditor {...props} referenceLexicon={new Map([['/', ['other-host-skill']]])} />)
+  })
+  expect(mark()).toBeNull()
+  expect(editor.querySelector('[data-composer-chip="reference"]')).toBe(chip)
+  expect(handle.current?.read()).toMatchObject({ text, start: 4, end: 4 })
+  expect(onTextChange).not.toHaveBeenCalled()
+})

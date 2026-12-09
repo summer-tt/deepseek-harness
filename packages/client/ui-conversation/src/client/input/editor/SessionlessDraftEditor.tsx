@@ -4,6 +4,7 @@ import type { DraftReference, Occurrence, SessionlessDraftEditorProps, Sessionle
 import { ComposerContentEditable } from './ComposerContentEditable.tsx'
 import { DecoratorPortals } from './DecoratorPortals.tsx'
 import { DraftEditorRuntime } from './runtime.ts'
+import { rescanTextRefs } from './text-ref.ts'
 
 const EMPTY_LEXICON = new Map()
 
@@ -22,9 +23,10 @@ function fileReferencesOf(occurrences: readonly Occurrence[]): SessionlessDraftF
 
 /** Bind the native editor to a draft owned outside the Session Controller. */
 export function SessionlessDraftEditor({
-  text, references, fileReferences, handle, onTextChange, onSelectionChange, placeholder, ...surface
+  text, references, fileReferences, referenceLexicon = EMPTY_LEXICON, handle, onTextChange, onSelectionChange, placeholder, ...surface
 }: SessionlessDraftEditorProps) {
   const current = useRef({ onTextChange, onSelectionChange })
+  const lexicon = useRef(referenceLexicon)
   const syncing = useRef(false)
   const root = useRef<HTMLDivElement>(null)
   const [runtime] = useState(() => new DraftEditorRuntime({
@@ -38,12 +40,17 @@ export function SessionlessDraftEditor({
     },
     quoteLabels: () => ({ remove: '' }),
     openReference: () => false,
-    lexicon: () => EMPTY_LEXICON,
+    lexicon: () => lexicon.current,
     resolveLexicon: () => undefined,
   }))
 
   useLayoutEffect(() => { current.current = { onTextChange, onSelectionChange } }, [onTextChange, onSelectionChange])
   useLayoutEffect(() => runtime.register(), [runtime])
+  useLayoutEffect(() => {
+    if (lexicon.current === referenceLexicon) return
+    lexicon.current = referenceLexicon
+    rescanTextRefs(runtime.editor)
+  }, [referenceLexicon, runtime])
   useLayoutEffect(() => {
     handle.current = {
       read() {

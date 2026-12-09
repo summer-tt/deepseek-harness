@@ -167,6 +167,8 @@ export interface SessionlessDraftEditorProps extends HTMLAttributes<HTMLDivEleme
   readonly text: string
   readonly references: readonly Pick<DraftReference, 'offset' | 'length' | 'label' | 'clipboardText'>[]
   readonly fileReferences?: readonly SessionlessDraftFileReference[]
+  /** Names recognized as editable inline references in this draft. */
+  readonly referenceLexicon?: ReadonlyMap<'/' | '@', readonly string[]>
   readonly handle: MutableRefObject<SessionlessDraftEditorHandle | null>
   readonly editable: boolean
   readonly placeholder: string
