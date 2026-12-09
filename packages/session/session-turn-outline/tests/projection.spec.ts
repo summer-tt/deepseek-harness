@@ -22,7 +22,7 @@ import type { TurnOutlineEntry, TurnOutlineState } from '@deepseek-ai/dsh-sessio
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
-    'dsh-rewind': { kind: 'dsh-rewind' }
+    'dsh-rewind': { readonly kind: 'dsh-rewind' }
     'test-injector': { kind: 'test-injector' } & ContextFormed
   }
 }
