@@ -1312,7 +1312,7 @@ Types: [SessionId](core.md)
 
 Source: [`packages/api/session-controller/src/types.ts`](../../packages/api/session-controller/src/types.ts)
 
-<a id="api-sessionhistory-invalidated--emit"></a>
+<a id="api-sessionhistory-unshared--emit"></a>
 
 #### `api-session/history-unshared` — emit
 
@@ -1329,14 +1329,24 @@ Revokes history access to a Session and its dependent addresses on one paired Ho
 
 Source: [`packages/api/session-controller/src/types.ts`](../../packages/api/session-controller/src/types.ts)
 
-<a id="api-sessionhistory-owner--emit"></a>
+<a id="api-sessionhistory-rewound--emit"></a>
+
 #### `api-session/history-rewound` — emit
 
-Reports a rewind on a still-authorized relay route. Clients invalidate and reload the affected history pages.
+Reports a rewind on a still-authorized relay route.
 
-```ts
+```ts cordis-catalog
+/**
+ * Reports a rewind on a still-authorized relay route.
+ * @mode emit
+ * @param invalidation - virtual Host identity, authorization epoch, and rewound Session identity.
+ */
 'api-session/history-rewound'(invalidation: SessionHistoryInvalidation): void
 ```
+
+Source: [`packages/api/session-controller/src/types.ts`](../../packages/api/session-controller/src/types.ts)
+
+<a id="api-sessionhistory-owner--emit"></a>
 
 #### `api-session/history-owner` — emit
 
