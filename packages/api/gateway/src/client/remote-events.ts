@@ -62,7 +62,8 @@ const REMOTE_EVENT_NEXT = Symbol('api-gateway.remote-event.next')
 const HISTORY_AUTHORIZATION_EVENTS = new Set([
   'api-session/history-owner',
   'api-session/history-route',
-  'api-session/history-invalidated',
+  'api-session/history-unshared',
+  'api-session/history-rewound',
 ])
 
 /** Own Cordis registrations, generation pumping, waterfall dispatch, and HTTP replies. */

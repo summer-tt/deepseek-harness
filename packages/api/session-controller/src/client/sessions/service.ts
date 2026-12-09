@@ -493,8 +493,13 @@ export class ClientSessions implements ISessions {
    * Forward an addressed history revocation to the Manager.
    * @param invalidation - revoked Session in the current relay route.
    */
-  handleHistoryInvalidation(invalidation: Parameters<SessionManager['handleHistoryInvalidation']>[0]): void {
-    this.manager.handleHistoryInvalidation(invalidation)
+  handleHistoryUnshared(invalidation: Parameters<SessionManager['handleHistoryUnshared']>[0]): void {
+    this.manager.handleHistoryUnshared(invalidation)
+  }
+
+  /** Forward a rewind on an authorized relay route. */
+  handleHistoryRewound(invalidation: Parameters<SessionManager['handleHistoryRewound']>[0]): void {
+    this.manager.handleHistoryRewound(invalidation)
   }
 
   /**

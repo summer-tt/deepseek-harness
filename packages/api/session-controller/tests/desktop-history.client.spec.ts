@@ -154,8 +154,8 @@ it('seeks remote anchors through Main and rejects a late result after rewind', a
   expect(mock.remote.session.page).not.toHaveBeenCalled()
   delayed = true
   const pending = session.seekHistory(254, 258)
-  mock.streams.push('$events', { type: 'emit', event: 'api-session/history-invalidated', args: [{
-    reason: 'rewind', serverId: route.serverId, routeEpoch: route.routeEpoch, sessionId: id,
+  mock.streams.push('$events', { type: 'emit', event: 'api-session/history-rewound', args: [{
+    serverId: route.serverId, routeEpoch: route.routeEpoch, sessionId: id,
   }] })
   await mock.streams.drained('$events')
   late.resolve(answer)

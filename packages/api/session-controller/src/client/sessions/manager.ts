@@ -1006,24 +1006,26 @@ export class SessionManager {
    * Revoke the named Session and its dependent child addresses.
    * @param invalidation - revoked Session in the current relay route.
    */
-  handleHistoryInvalidation(invalidation: SessionHistoryInvalidation): void {
+  handleHistoryUnshared(invalidation: SessionHistoryInvalidation): void {
     if (!this.history.isCurrentRoute(invalidation)) return
     const grant = this.history.authorization({ kind: 'session', sessionId: invalidation.sessionId })
-    if (invalidation.reason === 'rewind') {
-      const affected = (address: SessionAddress): boolean => historyServer(address) === invalidation.serverId
-        && historyDependsOn(address, invalidation.sessionId)
-      this.history.invalidate(affected)
-      for (const session of this.sessions.values()) {
-        if (affected(session.historyAddress())) void session.invalidateRewoundHistory().catch((error: unknown) => {
-          console.error('[session-controller] rewind history resync failed:', error)
-        })
-      }
-      return
-    }
     this.desktopHistory?.revoke(invalidation.sessionId, grant?.route)
     this.recordMutation({ kind: 'remove', sessionId: invalidation.sessionId })
     this.revokeHistory(address => historyServer(address) === invalidation.serverId
       && historyDependsOn(address, invalidation.sessionId), historyUnavailable())
+  }
+
+  /** Reload history without withdrawing the Session's sharing grant. */
+  handleHistoryRewound(invalidation: SessionHistoryInvalidation): void {
+    if (!this.history.isCurrentRoute(invalidation)) return
+    const affected = (address: SessionAddress): boolean => historyServer(address) === invalidation.serverId
+      && historyDependsOn(address, invalidation.sessionId)
+    this.history.invalidate(affected)
+    for (const session of this.sessions.values()) {
+      if (affected(session.historyAddress())) void session.invalidateRewoundHistory().catch((error: unknown) => {
+        console.error('[session-controller] rewind history resync failed:', error)
+      })
+    }
   }
 
   /**

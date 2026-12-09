@@ -491,10 +491,10 @@ for (const kind of ['page', 'event']) {
     opening = page(0, 1)
     if (kind === 'page') await session.loadOlder()
     else {
-      const notice = { serverId: ROUTE.serverId, sessionId: PARENT, reason: 'rewind' as const }
-      await emit(mock, 'api-session/history-invalidated', { ...notice, routeEpoch: 'old-route' })
+      const notice = { serverId: ROUTE.serverId, sessionId: PARENT }
+      await emit(mock, 'api-session/history-rewound', { ...notice, routeEpoch: 'old-route' })
       expect(session.getSnapshot().historyEpoch).toBe(epoch)
-      await emit(mock, 'api-session/history-invalidated', { ...notice, routeEpoch: ROUTE.routeEpoch })
+      await emit(mock, 'api-session/history-rewound', { ...notice, routeEpoch: ROUTE.routeEpoch })
       expect(mock.remote.session.page).not.toHaveBeenCalled()
     }
     await vi.waitFor(() => {
@@ -567,7 +567,7 @@ it('invalidates a family on unshare and rejects stale route epochs without distu
   revokedPosition?.write({ seq: 0 })
   child.binding.session.readingPosition?.('chat')?.write({ seq: 1 })
   child.release()
-  await emit(mock, 'api-session/history-invalidated', { ...ROUTE, sessionId: PARENT })
+  await emit(mock, 'api-session/history-unshared', { ...ROUTE, sessionId: PARENT })
   expect(parent.binding.session.getSnapshot()).toMatchObject({ openState: 'error', historyAvailability: 'unavailable' })
   expect(parent.binding.eventSource.getSnapshot().entries).toEqual([])
   revokedPosition?.write({ seq: 99 })
@@ -583,7 +583,7 @@ it('invalidates a family on unshare and rejects stale route epochs without distu
   using repaired = ctx.sessions.retain(address, { source: 'gateway' })
   expect(repaired.binding.session.getSnapshot().historyAvailability).toBe('unavailable')
   await repaired.ready
-  await emit(mock, 'api-session/history-invalidated', { ...ROUTE, sessionId: PARENT })
+  await emit(mock, 'api-session/history-unshared', { ...ROUTE, sessionId: PARENT })
   expect(repaired.binding.session.getSnapshot()).toMatchObject({ openState: 'open', historyAvailability: 'confirmed' })
   expect(requests.at(-1)).toMatchObject({ historyRouteEpoch: 'paired-second' })
 })
@@ -613,7 +613,7 @@ it('keeps the retained cache charged on reopen and withdraws it on history inval
     reopened.release()
     await Promise.resolve()
     changed.mockClear()
-    await emit(mock, 'api-session/history-invalidated', { ...ROUTE, sessionId: PARENT })
+    await emit(mock, 'api-session/history-unshared', { ...ROUTE, sessionId: PARENT })
     expect(changed).toHaveBeenCalled()
     expect(usage.getSnapshot().entries).toEqual(populated.entries.slice(1))
     expect(usage.getSnapshot().usedBytes).toBe(populated.entries[1]?.estimatedBytes)
@@ -969,7 +969,7 @@ it('keeps verified relay history on suspension and reopens it only on the new tr
   expect(position?.read()).toEqual({ seq: 4 })
 
   await emit(mock, 'api-session/history-route', { ...next, available: false, suspended: true })
-  await emit(mock, 'api-session/history-invalidated', { ...next, sessionId: PARENT })
+  await emit(mock, 'api-session/history-unshared', { ...next, sessionId: PARENT })
   expect(eventSource.getSnapshot().entries).toEqual([])
   expect(position?.read()).toBeUndefined()
 })

@@ -1314,7 +1314,7 @@ Source: [`packages/api/session-controller/src/types.ts`](../../packages/api/sess
 
 <a id="api-sessionhistory-invalidated--emit"></a>
 
-#### `api-session/history-invalidated` — emit
+#### `api-session/history-unshared` — emit
 
 Revokes history access to a Session and its dependent addresses on one paired Host route.
 
@@ -1324,12 +1324,19 @@ Revokes history access to a Session and its dependent addresses on one paired Ho
  * @mode emit
  * @param invalidation - virtual Host identity, authorization epoch, and virtual Session identity.
  */
-'api-session/history-invalidated'(invalidation: SessionHistoryInvalidation): void
+'api-session/history-unshared'(invalidation: SessionHistoryInvalidation): void
 ```
 
 Source: [`packages/api/session-controller/src/types.ts`](../../packages/api/session-controller/src/types.ts)
 
 <a id="api-sessionhistory-owner--emit"></a>
+#### `api-session/history-rewound` — emit
+
+Reports a rewind on a still-authorized relay route. Clients invalidate and reload the affected history pages.
+
+```ts
+'api-session/history-rewound'(invalidation: SessionHistoryInvalidation): void
+```
 
 #### `api-session/history-owner` — emit
 

@@ -1412,7 +1412,7 @@ async function announceFixtureRoute(page: Page, onVerifiedFollow: () => void): P
           streamId: frame.streamId, type: 'item', value: { type: 'emit', event, args: [arg] },
         }))
         emit('api-session/history-route', relay)
-        invalidate = () => emit('api-session/history-invalidated', {
+        invalidate = () => emit('api-session/history-unshared', {
           serverId: relay.serverId, routeEpoch: relay.routeEpoch, sessionId: larger.id,
         })
       }

@@ -664,14 +664,14 @@ describe('Session image drafts: removal, revocation, and invalidation', () => {
     expect(shell.snapshot.attachmentIds).toEqual([image.id])
 
     // The Host revokes sharing for this Session on the current route: its image is erased.
-    emit('api-session/history-invalidated', [{ serverId: SERVER, routeEpoch: ROUTE.routeEpoch, sessionId: VIRTUAL }])
+    emit('api-session/history-unshared', [{ serverId: SERVER, routeEpoch: ROUTE.routeEpoch, sessionId: VIRTUAL }])
     expect(shell.snapshot.attachmentIds).toEqual([])
     expect(b.live(image.id)).toBe(0)
     expect(b.revoked).toHaveBeenCalledExactlyOnceWith(image.previewUrl)
 
     // A stale route epoch is ignored; the Host removing the Session releases a later draft.
     const stale = await b.addImage(VIRTUAL, imageFile('stale.png'))
-    emit('api-session/history-invalidated', [{ serverId: SERVER, routeEpoch: 'route-0', sessionId: VIRTUAL }])
+    emit('api-session/history-unshared', [{ serverId: SERVER, routeEpoch: 'route-0', sessionId: VIRTUAL }])
     expect(shell.snapshot.attachmentIds).toEqual([stale.id])
     expect(b.revoked).toHaveBeenCalledTimes(1)
     emit('api-session/removed', [VIRTUAL])

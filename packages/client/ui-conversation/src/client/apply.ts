@@ -438,7 +438,7 @@ export function apply(ctx: Context, config: Config = Config({})): void {
     scope.remote.$on('api-session/history-route', (route) => {
       if (!rejected) inputHub.authorizeDraftRoute(route)
     })
-    scope.remote.$on('api-session/history-invalidated', (invalidation) => { inputHub.invalidateDraftRouteSession(invalidation) })
+    scope.remote.$on('api-session/history-unshared', (invalidation) => { inputHub.invalidateDraftRouteSession(invalidation) })
     scope.remote.$on('api-session/removed', (id) => { inputHub.releaseDraftSession(id); outbox.clear(id) })
     const endAuthorization = (ended: number | undefined): void => {
       if (ended !== generation || rejected) return

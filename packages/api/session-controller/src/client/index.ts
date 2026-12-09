@@ -156,7 +156,8 @@ export function apply(ctx: Context): void {
 
   ctx.remote.$on('api-session/history-owner', (owner) => { sessions.handleHistoryOwner(owner) })
   ctx.remote.$on('api-session/history-route', (route) => { sessions.handleHistoryRoute(route) })
-  ctx.remote.$on('api-session/history-invalidated', (invalidation) => { sessions.handleHistoryInvalidation(invalidation) })
+  ctx.remote.$on('api-session/history-unshared', (invalidation) => { sessions.handleHistoryUnshared(invalidation) })
+  ctx.remote.$on('api-session/history-rewound', (invalidation) => { sessions.handleHistoryRewound(invalidation) })
   ctx.on('connection/history-authorization-ended', ({ generation }) => { sessions.endHistoryAuthorization(generation, false) })
   ctx.on('connection/authentication-rejected', ({ generation }) => { sessions.endHistoryAuthorization(generation, true) })
 

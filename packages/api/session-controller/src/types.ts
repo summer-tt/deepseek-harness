@@ -844,10 +844,9 @@ export interface SessionHistoryRoute {
   readonly suspended?: true
 }
 
-/** A session's history changed, or its sharing grant ended on the given relay route. */
+/** Identifies a Session affected by a history change on the given relay route. */
 export interface SessionHistoryInvalidation extends Pick<SessionHistoryRoute, 'serverId' | 'routeEpoch'> {
   readonly sessionId: SessionId
-  readonly reason?: 'rewind'
 }
 
 declare module '@deepseek-ai/cordis' {
@@ -869,7 +868,13 @@ declare module '@deepseek-ai/cordis' {
      * @mode emit
      * @param invalidation - virtual Host identity, authorization epoch, and virtual Session identity.
      */
-    'api-session/history-invalidated'(invalidation: SessionHistoryInvalidation): void
+    'api-session/history-unshared'(invalidation: SessionHistoryInvalidation): void
+    /**
+     * Reports a rewind on a still-authorized relay route.
+     * @mode emit
+     * @param invalidation - virtual Host identity, authorization epoch, and rewound Session identity.
+     */
+    'api-session/history-rewound'(invalidation: SessionHistoryInvalidation): void
     /**
      * A Session became visible or its Agent was created or disposed.
      * Consumers upsert the summary and replace its current running and availability state.
