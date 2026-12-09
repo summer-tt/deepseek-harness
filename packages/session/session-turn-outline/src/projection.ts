@@ -58,9 +58,11 @@ function preview(content: MessageContent, limit: number): string {
   return unread ? `${normalized}…` : normalized
 }
 
+const eventSeq = z.number().int().nonnegative().transform(SessionSeq)
+
 const turnOutlineEntriesSchema: ZodType<readonly TurnOutlineEntry[]> = z.array(z.object({
   turn: z.number().int().nonnegative(),
-  seq: z.number().int().nonnegative().transform(SessionSeq),
+  seq: eventSeq,
   prompt: z.string().max(PROMPT_PREVIEW_LIMIT),
   response: z.string().max(RESPONSE_PREVIEW_LIMIT),
 }).strict()).superRefine((turns, context) => {
@@ -76,15 +78,37 @@ const turnOutlineEntriesSchema: ZodType<readonly TurnOutlineEntry[]> = z.array(z
 
 const turnOutlineStateSchema: ZodType<TurnOutlineState> = z.object({
   turns: turnOutlineEntriesSchema,
+  sources: z.record(z.coerce.number().int().nonnegative(), z.object({
+    prompt: eventSeq.optional(),
+    response: eventSeq.optional(),
+  }).strict()),
   draft: z.string().max(RESPONSE_PREVIEW_LIMIT),
+  draftSeq: eventSeq.optional(),
 }).strict()
 
-const EMPTY_OUTLINE: TurnOutlineState = { turns: [], draft: '' }
+const EMPTY_OUTLINE: TurnOutlineState = { turns: [], sources: {}, draft: '' }
+
+/** Remove the rewound suffix, including turns whose boundary precedes their first prompt. */
+function rewind(state: TurnOutlineState, start: SessionSeq): TurnOutlineState {
+  const firstRemoved = state.turns.findIndex(entry =>
+    entry.seq >= start || (state.sources[entry.turn]?.prompt ?? -1) >= start)
+  const turns = firstRemoved === -1 ? state.turns : state.turns.slice(0, firstRemoved)
+  const sources = Object.fromEntries(turns.map(entry => [entry.turn, state.sources[entry.turn] ?? {}]))
+
+  // Rewinding a later message in a turn can leave its first prompt visible.
+  const last = turns.at(-1)
+  const source = last === undefined ? undefined : sources[last.turn]
+  if (last !== undefined && source?.response !== undefined && source.response >= start) {
+    sources[last.turn] = source.prompt === undefined ? {} : { prompt: source.prompt }
+    return { turns: [...turns.slice(0, -1), { ...last, response: '' }], sources, draft: '' }
+  }
+  return { turns, sources, draft: '' }
+}
 
 /** The `turnOutline` unit registered on `ctx.sessionProjections` (exported for the unit spec). */
 export const turnOutlineProjectionDefinition = {
   key: 'turnOutline',
-  stateVersion: 2,
+  stateVersion: 3,
   stateSchema: turnOutlineStateSchema,
   init: () => EMPTY_OUTLINE,
   apply: (state, event) => {
@@ -100,31 +124,42 @@ export const turnOutlineProjectionDefinition = {
         if (last !== undefined && event.data.turn <= last.turn) return state
         return {
           turns: [...state.turns, { turn: event.data.turn, seq: event.seq, prompt: '', response: '' }],
+          sources: state.sources,
           draft: '',
         }
       }
       case 'user/message': {
-        // Only the newest turn can still be waiting for its opening human
-        // prompt; later human messages in the same turn (steering) keep the
-        // first preview.
+        if (String(event.data.source.kind) === 'dsh-rewind' && event.surfaceOp !== 'append'
+          && event.sourceEventSeqs?.includes(event.surfaceOp.startSeq)) {
+          return rewind(state, event.surfaceOp.startSeq)
+        }
         if (event.data.source.kind !== 'user') return state
         const last = state.turns.at(-1)
         if (last === undefined || last.prompt !== '') return state
+        const source = state.sources[last.turn]
+        const sources = source?.prompt !== undefined ? state.sources : {
+          ...state.sources, [last.turn]: { ...source, prompt: event.seq },
+        }
         const prompt = preview(event.data.content, PROMPT_PREVIEW_LIMIT)
-        if (prompt === '') return state
-        return { turns: [...state.turns.slice(0, -1), { ...last, prompt }], draft: state.draft }
+        if (prompt === '') return sources === state.sources ? state : { ...state, sources }
+        return { ...state, turns: [...state.turns.slice(0, -1), { ...last, prompt }], sources }
       }
       case 'assistant/message': {
-        // Newest text-bearing message wins; the buffer commits at turn/end.
+        // Newest text-bearing message wins; an identical preview can have a new source.
         const draft = preview(event.data.message.content, RESPONSE_PREVIEW_LIMIT)
-        if (draft === '' || draft === state.draft) return state
-        return { turns: state.turns, draft }
+        if (draft === '' || (draft === state.draft && event.seq === state.draftSeq)) return state
+        return { ...state, draft, draftSeq: event.seq }
       }
       case 'turn/end': {
         if (state.draft === '') return state
         const last = state.turns.at(-1)
-        if (last === undefined || last.response === state.draft) return { turns: state.turns, draft: '' }
-        return { turns: [...state.turns.slice(0, -1), { ...last, response: state.draft }], draft: '' }
+        if (last === undefined) return { turns: state.turns, sources: state.sources, draft: '' }
+        const sources = state.draftSeq === undefined ? state.sources : {
+          ...state.sources, [last.turn]: { ...state.sources[last.turn], response: state.draftSeq },
+        }
+        const turns = last.response === state.draft ? state.turns
+          : [...state.turns.slice(0, -1), { ...last, response: state.draft }]
+        return { turns, sources, draft: '' }
       }
       default:
         return state

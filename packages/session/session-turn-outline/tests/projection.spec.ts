@@ -22,6 +22,7 @@ import type { TurnOutlineEntry, TurnOutlineState } from '@deepseek-ai/dsh-sessio
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
+    'dsh-rewind': { kind: 'dsh-rewind' }
     'test-injector': { kind: 'test-injector' } & ContextFormed
   }
 }
@@ -72,7 +73,7 @@ describe('turn outline projection unit', () => {
     const { ctx, session } = await harness(true)
     expect(outlineOf(ctx, session)).toEqual([])
     expect(ctx.sessionProjections.checkpoint(session).turnOutline)
-      .toEqual({ ver: 2, seq: -1, val: { turns: [], draft: '' } })
+      .toEqual({ ver: 3, seq: -1, val: { turns: [], sources: {}, draft: '' } })
   })
 
   it('folds each turn with its boundary seq, first prompt, and turn-end response', async () => {
@@ -186,7 +187,7 @@ describe('turn outline projection unit', () => {
       time: 0,
       data: { message: { content: blocks } },
     }) as unknown as SessionEvent
-    const base: TurnOutlineState = { turns: [{ turn: 1, seq: SessionSeq(0), prompt: 'p', response: '' }], draft: '' }
+    const base: TurnOutlineState = { sources: {}, turns: [{ turn: 1, seq: SessionSeq(0), prompt: 'p', response: '' }], draft: '' }
     // Non-text blocks are skipped; whitespace-heavy short blocks cross the raw
     // reading bound early, so the collapsed (short) draft still marks the
     // unread remainder with an ellipsis.
@@ -205,16 +206,16 @@ describe('turn outline projection unit', () => {
       time: 0,
       data: { turn: 1, reason: { kind: 'completed' } },
     } as unknown as SessionEvent
-    expect(def.apply({ turns: [], draft: 'orphan' }, end)).toEqual({ turns: [], draft: '' })
+    expect(def.apply({ turns: [], sources: {}, draft: 'orphan' }, end)).toEqual({ turns: [], sources: {}, draft: '' })
     // …and a re-settled identical response keeps the entries' identity.
-    const settled: TurnOutlineState = { turns: [{ turn: 1, seq: SessionSeq(0), prompt: 'p', response: 'done' }], draft: 'done' }
+    const settled: TurnOutlineState = { sources: {}, turns: [{ turn: 1, seq: SessionSeq(0), prompt: 'p', response: 'done' }], draft: 'done' }
     const recommitted = def.apply(settled, end)
     expect(recommitted.turns).toBe(settled.turns)
     expect(recommitted.draft).toBe('')
   })
 
   it('skips a boundary that does not advance the turn number (fabricated envelope)', () => {
-    const state: TurnOutlineState = { turns: [{ turn: 2, seq: SessionSeq(5), prompt: 'kept', response: '' }], draft: '' }
+    const state: TurnOutlineState = { sources: {}, turns: [{ turn: 2, seq: SessionSeq(5), prompt: 'kept', response: '' }], draft: '' }
     const regressive = {
       type: 'turn/start',
       seq: SessionSeq(9),
@@ -222,6 +223,23 @@ describe('turn outline projection unit', () => {
       data: { turn: 2 },
     } as unknown as SessionEvent
     expect(turnOutlineProjectionDefinition.apply(state, regressive)).toBe(state)
+  })
+
+  it('keeps the retained prompt and clears its rewound response when the cut is inside a turn', async () => {
+    const { ctx, session } = await harness(true)
+    const boundary = session.append('turn/start', { turn: 1 }).seq
+    appendPrompt(session, 'retained')
+    const cut = appendPrompt(session, 'withdrawn steer')
+    appendAssistant(session, 1, 1, 'withdrawn answer')
+    endTurn(session, 1)
+    session.append('turn/start', { turn: 2 })
+    appendPrompt(session, 'withdrawn next turn')
+    const sources = session.surface.nodes.slice(session.surface.nodes.indexOf(cut))
+    session.append('user/message', createUserMessage({ content: [], source: { kind: 'dsh-rewind' } }), {
+      surfaceOp: { op: 'replace', startSeq: cut, endSeq: sources.at(-1)! },
+      sourceEventSeqs: [...sources],
+    })
+    expect(outlineOf(ctx, session)).toEqual([{ turn: 1, seq: boundary, prompt: 'retained', response: '' }])
   })
 
   it('folds turns already in the log when the plugin mounts late (lazy cell build)', async () => {
@@ -256,6 +274,7 @@ describe('turn outline projection unit', () => {
             { turn: 2, seq: 1, prompt: '', response: '' },
             { turn: 2, seq: 4, prompt: '', response: '' },
           ],
+          sources: {},
           draft: '',
         },
       },
@@ -269,6 +288,7 @@ describe('turn outline projection unit', () => {
             { turn: 1, seq: 1, prompt: 'ok', response: 'done' },
             { turn: 2, seq: 4, prompt: '', response: '' },
           ],
+          sources: {},
           draft: '',
         },
       },

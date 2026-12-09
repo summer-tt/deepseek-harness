@@ -14,7 +14,7 @@ import { Context } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import Include from '@deepseek-ai/cordis-plugin-include'
 import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore, { SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import * as SessionTurnOutlinePlugin from '@deepseek-ai/dsh-session-turn-outline'
 
@@ -88,6 +88,27 @@ describe('real Loader composition', () => {
     session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
     expect(loaded.sessionProjections.snapshot(session).values.turnOutline)
       .toEqual([{ turn: 1, seq: boundary, prompt: 'composed prompt', response: 'composed answer' }])
+
+    session.append('turn/start', { turn: 2 })
+    const cut = session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'rewound prompt' }], source: { kind: 'user' },
+    }), { surfaceOp: 'append' }).seq
+    const old = loaded.sessionProjections.checkpoint(session).turnOutline!
+    const marker = session.append('user/message', createUserMessage({ content: [], source: { kind: 'dsh-rewind' } }), {
+      surfaceOp: { op: 'replace', startSeq: cut, endSeq: cut }, sourceEventSeqs: [cut],
+    })
+    const next = session.append('turn/start', { turn: 3 }).seq
+    expect(loaded.sessionProjections.snapshot(session).values.turnOutline).toEqual([
+      { turn: 1, seq: boundary, prompt: 'composed prompt', response: 'composed answer' },
+      { turn: 3, seq: next, prompt: '', response: '' },
+    ])
+    const events = session.snapshotEvents()
+    expect(loaded.sessionProjections.restore({ turnOutline: old }, events.slice(old.seq), SessionLogOffset(old.seq),
+      session.header, session.inheritedEventCount).snapshot.values.turnOutline)
+      .toEqual(loaded.sessionProjections.snapshot(session).values.turnOutline)
+    expect(loaded.sessionProjections.restore({ turnOutline: { ...old, ver: 2, seq: marker.seq } },
+      events, SessionLogOffset(0), session.header, session.inheritedEventCount).snapshot.values.turnOutline)
+      .toEqual(loaded.sessionProjections.snapshot(session).values.turnOutline)
   })
 
   it('keeps the function-plugin namespace free of a default export', () => {
