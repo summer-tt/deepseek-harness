@@ -318,11 +318,12 @@ describe.skipIf(webSnapshotMode() === 'record')('web e2e: DeepSeek Messages sett
     await trigger.click()
     await page.getByRole('menuitemradio', { name: 'Messages Flash', exact: true }).click()
     await expect.poll(() => input.getAttribute('contenteditable')).toBe('true')
-    await expect.poll(() => scaffold.ctx.agentDefaultModel.currentSelection()).toMatchObject({
-      provider: 'deepseek-official', model: 'deepseek-flash',
+    await page.getByRole('button', { name: /当前 Messages Flash/ }).waitFor()
+    expect(scaffold.ctx.agentDefaultModel.currentSelection()).toEqual({
+      provider: 'deepseek-official', model: 'deepseek-v4-flash',
     })
     const settings = await readFile(patchPath, 'utf8')
-    expect(settings).not.toContain('id: agent-default-model')
+    expect(settings).toContain('model: deepseek-v4-flash')
     expect(tripwire.pageErrors).toEqual([])
   }, 60_000)
 })

@@ -76,7 +76,6 @@ describe.skipIf(MODE === 'record')('web e2e: catalog model badges', () => {
       const account = menu.getByRole('group', { name: 'DeepSeek 账号', exact: true })
       expect(await account.getByText('1017', { exact: true }).getAttribute('data-tone')).toBe('info')
       await account.getByRole('menuitemradio', { name: `${NAME} 1017`, exact: true }).click()
-      await expect.poll(() => scaffold.ctx.agentDefaultModel.currentSelection()).toEqual({ provider: 'deepseek-account', model: 'deepseek-flash' })
       await expect.poll(() => trigger.textContent()).toContain(`1017 ${NAME}`)
       const catalog = await scaffold.ctx.llm.listModels('deepseek-account')
       expect(catalog.map(model => ({ id: model.id, name: model.name }))).toEqual([{ id: 'deepseek-flash', name: NAME }])

@@ -2,6 +2,12 @@
 
 /** English strings (the key-set source of truth for this pair). */
 export const en = {
+  defaultSessionModel: 'Default model for new sessions',
+  defaultSessionModelEdit: 'Change the default model',
+  defaultSessionModelApply: 'Set as default for new sessions',
+  defaultSessionModelSaved: 'Default model saved.',
+  defaultSessionModelLoadFailed: 'Could not load the default model.',
+  defaultSessionModelSaveFailed: 'Could not save the default model. Reopen Models and try again.',
   nav: 'Models',
   deepSeekAccount: 'DeepSeek Account',
   title: 'Models',
@@ -182,6 +188,12 @@ export type ModelsKey = keyof typeof en
 
 /** Chinese strings (same keys as {@link en}). */
 export const zh: { [Key in keyof typeof en]: string } = {
+  defaultSessionModel: '新会话默认模型',
+  defaultSessionModelEdit: '更改默认模型',
+  defaultSessionModelApply: '设为新会话默认',
+  defaultSessionModelSaved: '已保存默认模型',
+  defaultSessionModelLoadFailed: '未能加载默认模型',
+  defaultSessionModelSaveFailed: '未能保存默认模型。请重新打开模型设置后重试',
   nav: '模型',
   deepSeekAccount: 'DeepSeek 账号',
   title: '模型',
@@ -359,6 +371,12 @@ export const zh: { [Key in keyof typeof en]: string } = {
 
 /** Japanese copy, checked against the English keys. */
 export const ja = {
+  defaultSessionModel: '新規セッションの既定モデル',
+  defaultSessionModelEdit: '既定のモデルを変更',
+  defaultSessionModelApply: '新規セッションの既定に設定',
+  defaultSessionModelSaved: '既定のモデルを保存しました。',
+  defaultSessionModelLoadFailed: '既定のモデルを読み込めませんでした。',
+  defaultSessionModelSaveFailed: '既定のモデルを保存できませんでした。モデル設定を開き直してお試しください。',
   'nav': 'モデル',
   'deepSeekAccount': 'DeepSeekアカウント',
   'title': 'モデル',
@@ -536,6 +554,12 @@ export const ja = {
 
 /** Spanish dictionary, checked against the English keys. */
 export const es = {
+  defaultSessionModel: 'Modelo predeterminado para sesiones nuevas',
+  defaultSessionModelEdit: 'Cambiar el modelo predeterminado',
+  defaultSessionModelApply: 'Usar como predeterminado en sesiones nuevas',
+  defaultSessionModelSaved: 'Modelo predeterminado guardado.',
+  defaultSessionModelLoadFailed: 'No se pudo cargar el modelo predeterminado.',
+  defaultSessionModelSaveFailed: 'No se pudo guardar el modelo. Vuelve a abrir Modelos e inténtalo de nuevo.',
   nav: 'Modelos',
   deepSeekAccount: 'Cuenta DeepSeek',
   title: 'Modelos',
@@ -713,6 +737,12 @@ export const es = {
 
 /** French dictionary, checked against the English keys. */
 export const fr = {
+  defaultSessionModel: 'Modèle par défaut pour les nouvelles sessions',
+  defaultSessionModelEdit: 'Changer le modèle par défaut',
+  defaultSessionModelApply: 'Définir par défaut pour les nouvelles sessions',
+  defaultSessionModelSaved: 'Modèle par défaut enregistré.',
+  defaultSessionModelLoadFailed: 'Impossible de charger le modèle par défaut.',
+  defaultSessionModelSaveFailed: 'Impossible d’enregistrer le modèle. Rouvrez les paramètres des modèles et réessayez.',
   nav: 'Modèles',
   deepSeekAccount: 'Compte DeepSeek',
   title: 'Modèles',
@@ -890,6 +920,12 @@ export const fr = {
 
 /** German dictionary, checked against the English keys. */
 export const de = {
+  defaultSessionModel: 'Standardmodell für neue Sitzungen',
+  defaultSessionModelEdit: 'Standardmodell ändern',
+  defaultSessionModelApply: 'Als Standard für neue Sitzungen festlegen',
+  defaultSessionModelSaved: 'Standardmodell gespeichert.',
+  defaultSessionModelLoadFailed: 'Standardmodell konnte nicht geladen werden.',
+  defaultSessionModelSaveFailed: 'Standardmodell konnte nicht gespeichert werden. Öffne die Modelleinstellungen erneut und versuche es noch einmal.',
   nav: 'Modelle',
   deepSeekAccount: 'DeepSeek-Konto',
   title: 'Modelle',
@@ -1067,6 +1103,12 @@ export const de = {
 
 /** Russian dictionary, checked against the English keys. */
 export const ru = {
+  defaultSessionModel: 'Модель по умолчанию для новых сеансов',
+  defaultSessionModelEdit: 'Изменить модель по умолчанию',
+  defaultSessionModelApply: 'Выбрать по умолчанию для новых сеансов',
+  defaultSessionModelSaved: 'Модель по умолчанию сохранена.',
+  defaultSessionModelLoadFailed: 'Не удалось загрузить модель по умолчанию.',
+  defaultSessionModelSaveFailed: 'Не удалось сохранить модель. Откройте настройки моделей снова и повторите попытку.',
   nav: 'Модели',
   deepSeekAccount: 'DeepSeek Аккаунт',
   title: 'Модели',
@@ -1244,6 +1286,12 @@ export const ru = {
 
 /** Portuguese dictionary, checked against the English keys. */
 export const pt = {
+  defaultSessionModel: 'Modelo padrão para novas sessões',
+  defaultSessionModelEdit: 'Alterar o modelo padrão',
+  defaultSessionModelApply: 'Definir como padrão para novas sessões',
+  defaultSessionModelSaved: 'Modelo padrão salvo.',
+  defaultSessionModelLoadFailed: 'Não foi possível carregar o modelo padrão.',
+  defaultSessionModelSaveFailed: 'Não foi possível salvar o modelo padrão. Reabra os ajustes de modelos e tente novamente.',
   nav: 'Modelos',
   deepSeekAccount: 'DeepSeek Conta',
   title: 'Modelos',

@@ -39,6 +39,11 @@ After Apply closes an editor, its saved status appears when the current provider
 
 Host configuration `credentialOnboarding` defaults to `true`. The Electron preload marker suppresses automatic credential onboarding and the Web welcome notice; Models settings and explicit API-key editing remain available. The [account plugin](../ui-settings-account/README.md#desktop-onboarding) owns the Desktop introduction. Other native shells can disable only the credential step with `credentialOnboarding: false`. Host publishes this public boolean through `webserver/index-inject`, and Client validates it before registering dialogs. It is page initialization data, not a durable completion marker.
 
+<a id="default-model-for-new-sessions"></a>
+### Default model for new sessions
+
+On the local Host, choose **Change the default model**, select an available model, then choose **Set as default for new sessions**. The save requires permission to write Settings. Sessions with a recorded model choice keep using that choice.
+
 ### API keys
 
 API-key inputs use `autocomplete="new-password"` to ask browsers not to autofill saved login passwords. An editable, nonempty draft has the same eye control as masked conversation text: **Show secret** reveals the current input and **Hide secret** masks it. Changing or clearing the input masks it again. Saved keys display the Host-generated masked preview as a placeholder; the actual input value stays empty and the full key never reaches the Client. A provider that omits the preview shows only the saved-key notice. The local provider’s [preview policy](../../credentials/credentials-local/README.md) preserves selected identifying characters and the Unicode code-point count. Saved keys hide the reveal control and block copy/cut. Typing or pasting replaces the whole key; Backspace or Delete stages whole-key removal. Stored credentials are never read into the input. Native password fields do not offer cut; select and press Backspace to erase a draft, or reveal it before cutting.

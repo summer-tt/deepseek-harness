@@ -25,3 +25,4 @@
       - button "删除 acme-gateway": 删除
       - alert: "llm-pi-ai: provider \"acme-gateway\" model \"custom-model\" needs an api; the installed catalog does not describe it, so set the route's api to the wire protocol its endpoint speaks"
   - button "添加模型提供商"
+  - button "更改默认模型"

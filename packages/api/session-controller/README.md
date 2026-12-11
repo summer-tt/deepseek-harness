@@ -113,7 +113,7 @@ GUI model selection requires the exact provider/model pair in the available cata
 
 An explicit `initialModelSelection` on `session.create` is validated before creation and recorded before a new Session is published. A Host plugin can preflight the choice with `validateInitialModelSelection` and call `createWithInitialModel` to require the exact ID. The latter refuses a named Session that cannot be reused or already records a different model. The selection applies to the first request, including when it matches the profile default. Omitting reasoning effort lets the adapter choose its default.
 
-On a local Host, set the profile default from Settings by opening the configuration file and editing the `agent-default-model` entry. Clients can replace that entry through `settings.replace` with the provider, model, and optional reasoning effort. A Session with no recorded selection or request follows the profile default.
+On a local Host, open [Models settings](../../client/ui-settings-models/README.md#default-model-for-new-sessions) to set the profile default. Clients can replace that entry through `settings.replace` with the provider, model, and optional reasoning effort. A Session with no recorded selection or request follows the profile default.
 
 -----
 

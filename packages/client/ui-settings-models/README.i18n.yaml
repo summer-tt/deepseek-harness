@@ -15,8 +15,11 @@
   en: d152484eb41ac6b4
   zh: 09388d293f9be9cb
 /deepseek-ai-dsh-client-ui-settings-models/use-this-package:
-  en: db5aaf7f702e1f0c
-  zh: 409a78c14fb2b6e3
+  en: ba2950cd20d577b9
+  zh: dfa4950e4a0a8d91
+/deepseek-ai-dsh-client-ui-settings-models/use-this-package/default-model-for-new-sessions:
+  en: 5bede1e8f9a77105
+  zh: 506f9243d5cffb06
 /deepseek-ai-dsh-client-ui-settings-models/use-this-package/api-keys:
   en: fa2cefbf8c4fdafe
   zh: 3a4689591b50f6ea

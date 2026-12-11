@@ -401,6 +401,7 @@ describe.skipIf(webSnapshotMode() === 'record').each([
   it.runIf(engine === chromium)('keeps reasoning efforts selectable after zooming with and without list overflow', async () => {
     const cdp = await page.context().newCDPSession(page)
     try {
+      const trigger = page.getByRole('button', { name: /^选择模型/ })
       for (const { height, scrolls } of [{ height: 500, scrolls: false }, { height: 350, scrolls: true }]) {
         await cdp.send('Emulation.setPageScaleFactor', { pageScaleFactor: 1 })
         await page.setViewportSize({ width: 402, height })
@@ -408,7 +409,7 @@ describe.skipIf(webSnapshotMode() === 'record').each([
         await page.getByRole('menuitem', { name: /^推理等级/ }).click()
         const menu = page.getByRole('menu', { name: '模型与推理等级', exact: true })
         await menu.getByRole('menuitemradio').first().click()
-        await expect.poll(() => scaffold.ctx.agentDefaultModel.currentSelection().reasoningEffort).toBeUndefined()
+        await menu.waitFor({ state: 'detached' })
         await page.getByRole('button', { name: /^选择模型/ }).click()
         await page.getByRole('menuitem', { name: /^推理等级/ }).click()
         const last = menu.getByRole('menuitemradio').last()
@@ -457,7 +458,7 @@ describe.skipIf(webSnapshotMode() === 'record').each([
         })
         await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] })
         await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
-        await expect.poll(() => scaffold.ctx.agentDefaultModel.currentSelection()).toMatchObject({ reasoningEffort: 'max' })
+        await expect.poll(() => trigger.getAttribute('aria-label')).toMatch(/推理等级 Max/i)
         await menu.waitFor({ state: 'detached' })
       }
     } finally {

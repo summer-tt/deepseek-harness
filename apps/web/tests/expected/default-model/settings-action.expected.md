@@ -1,0 +1,4 @@
+- text: 新会话默认模型
+- combobox "新会话默认模型"
+- button "设为新会话默认" [disabled]
+- status: 已保存默认模型

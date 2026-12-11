@@ -112,7 +112,7 @@ GUI 模型选择要求确切提供方／模型对出现在可用目录中；不�
 
 `session.create` 会在创建前校验显式传入的 `initialModelSelection`，并在发布新会话前记录该选择。Host 插件可以用 `validateInitialModelSelection` 提前校验，并调用 `createWithInitialModel` 按指定 ID 创建。该方法会拒绝复用不满足条件或已记录不同模型的会话。即使所选模型与 profile 默认值相同，首条请求也会使用已记录的选择。省略推理强度时，由适配器选择默认值。
 
-连接本地 Host 时，在设置中打开配置文件，编辑 `agent-default-model` 条目，即可设置 profile 的默认模型。客户端可通过 `settings.replace` 替换该条目的提供方、模型和可选的推理强度。尚未记录选择或请求的会话使用 profile 的默认模型。
+连接本地 Host 时，在[模型设置](../../client/ui-settings-models/README.zh.md#default-model-for-new-sessions)中可设置 profile 的默认模型。客户端可通过 `settings.replace` 替换该条目的提供方、模型和可选的推理强度。尚未记录选择或请求的会话使用 profile 的默认模型。
 
 -----
 

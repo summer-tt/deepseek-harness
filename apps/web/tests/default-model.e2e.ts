@@ -15,7 +15,7 @@ import { chromium } from 'playwright'
 import { afterAll, beforeAll, describe, expect, it, onTestFailed } from 'vitest'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { launchWebScaffold, watchConsole, captureStableAria, compareOrRefreshGolden, webSnapshotMode, type WebScaffold } from './scaffold.ts'
-import { ZH_BROWSER_LOCALE, connectFreshWorkspaceZh, saveFailureShot } from './support.ts'
+import { ZH_BROWSER_LOCALE, connectFreshWorkspaceZh, openSettings, saveFailureShot } from './support.ts'
 
 /** Points the shipped shared Agent default at this scenario's own route. */
 const OVERLAY = fileURLToPath(new URL('./default-model.overlay.yml', import.meta.url))
@@ -613,12 +613,26 @@ describe('web e2e: composer model selection and profile defaults', () => {
     expect(await currentOf(await createSession('default-model-after-picker')))
       .toEqual({ provider: START_ROUTE, model: START_MODEL })
 
-    const selection = { provider: ROUTE, model: MODEL }
-    await scaffold.ctx.settingsController.replace('agent-default-model', selection, undefined)
+    await openSettings(page, 'zh')
+    const settings = page.getByRole('dialog', { name: '设置' })
+    await settings.getByRole('button', { name: '模型', exact: true }).click()
+    await settings.getByRole('button', { name: '更改默认模型' }).click()
+    await settings.getByRole('combobox', { name: '新会话默认模型' }).selectOption({ label: 'Acme Large' })
+    expect(await readFile(patchPath, 'utf8')).toBe(originalSettings)
+    await settings.getByRole('button', { name: '设为新会话默认' }).click()
+    await settings.getByText('已保存默认模型', { exact: true }).waitFor()
     expect(await readFile(patchPath, 'utf8')).toContain('id: agent-default-model')
+    const selection = { provider: ROUTE, model: MODEL }
     expect(scaffold.ctx.agentDefaultModel.currentSelection()).toEqual(selection)
     expect(await currentOf(await createSession('default-model-after-settings'))).toEqual(selection)
     expect(await currentOf(loggedId)).toEqual({ provider: START_ROUTE, model: START_MODEL })
+    await compareOrRefreshGolden(
+      fileURLToPath(new URL('./expected/default-model/settings-action.expected.md', import.meta.url)),
+      await captureStableAria(page, '[data-default-session-model]', scaffold.workspaceCwd),
+      webSnapshotMode(),
+    )
+    await page.keyboard.press('Escape')
+    await settings.waitFor({ state: 'detached' })
     await trigger.press('Tab')
     await trigger.focus()
     expect(await trigger.evaluate(element => element.matches(':focus-visible'))).toBe(true)

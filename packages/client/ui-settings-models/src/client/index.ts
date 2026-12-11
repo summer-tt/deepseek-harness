@@ -16,6 +16,8 @@ import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 // Type-only: pulls the ctx.remote merge and the forwarded-event key face
 // (settings/credentials invalidations ride the allowlist) into this program.
 import type {} from '@deepseek-ai/dsh-api-remotes/client'
+import type {} from '@deepseek-ai/dsh-api-remote-access/client'
+import { DefaultSessionModel, type DefaultSessionModelProps } from './DefaultSessionModel.tsx'
 import { ModelsSection } from './ModelsSection.tsx'
 import type { ModelsSectionInjected } from './ModelsSection.tsx'
 import { DeepSeekOnboardingDialog } from './DeepSeekOnboardingDialog.tsx'
@@ -144,6 +146,35 @@ export function apply(ctx: ClientContext): void {
       'settings.models.footer': { kind: 'list', scope: 'root' },
     },
   }, ModelsSection))
+  ctx.inject(['remoteAccess'], (scope) => {
+    if (!scope.remote.$host.isLoopback) return
+    const namespace = 'agent-default-model'
+    scope.remoteAccess.whenAccess('settings/replace', () => {
+      let allowed = true
+      const dispose = scope.slots.inject('settings.models.footer', () => scope.slots.register({
+        name: 'settings.models.footer', id: 'default-session-model', order: 0,
+        inject: () => ({
+          t,
+          load: async () => {
+            const [catalog, settings] = await Promise.all([
+              scope.remote.session.modelCatalog(), scope.remote.settings.describe(),
+            ])
+            if (!catalog.ok || !settings.ok) return undefined
+            const entry = settings.value.namespaces.find(row => row.ns === namespace)
+            return entry === undefined ? undefined : {
+              catalog: catalog.value, revision: entry.revision, writable: settings.value.writable,
+            }
+          },
+          save: async (selection, revision) => {
+            if (!scope.remote.$host.isLoopback || !allowed) return undefined
+            const result = await scope.remote.settings.replace(namespace, { ...selection }, revision)
+            return result.ok ? result.value.revision : undefined
+          },
+        }) satisfies DefaultSessionModelProps,
+      }, DefaultSessionModel))
+      return () => { allowed = false; dispose() }
+    })
+  })
   if (!('dshDesktop' in globalThis)) ctx.slots.inject('settings.onboarding', () => ctx.slots.register({
     name: 'settings.onboarding',
     id: 'welcome-notice',

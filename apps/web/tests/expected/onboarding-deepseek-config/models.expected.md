@@ -60,3 +60,4 @@
       - button "取消"
       - button "保存"
   - button "添加模型提供商"
+  - button "更改默认模型"

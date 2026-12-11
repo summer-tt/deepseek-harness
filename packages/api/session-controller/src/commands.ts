@@ -142,7 +142,7 @@ export class SessionCommandController {
         ...(initialModelSelection === undefined ? {} : {
           validateInitialModel: () => this.validateModelSelection(initialModelSelection),
         }),
-        requireExactId,
+        ...requireExactId ? { requireExactId: true } : {},
         reusable: sessionId => !this.ctx.workspaceRegistry.archivedSessionIds.includes(sessionId)
           && (workspace === undefined || workspace.sessionIds.includes(sessionId)),
       })
