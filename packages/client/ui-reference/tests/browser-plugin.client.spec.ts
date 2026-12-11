@@ -365,7 +365,7 @@ describe('candidates', () => {
     const pending = source.candidates(session, { ...request(''), publish })
     expect(publish.mock.lastCall?.[0].map(row => row.id)).toEqual(['session:session-native'])
     await sessions.add({ id: remoteId, summary: { updatedAt: UPDATED_AT } })
-    refresh.resolve()
+    refresh.resolve(undefined)
     await vi.waitFor(() => {
       expect(publish.mock.lastCall?.[0].map(row => row.id)).toEqual(['session:session-native', `session:${remoteId}`])
     })
