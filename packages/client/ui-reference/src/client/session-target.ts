@@ -3,7 +3,7 @@ export function sessionRoute(id: string): string | undefined {
   return /^zr~([a-f0-9]{8})~.+$/us.exec(id)?.[1]
 }
 
-/** Cross-Host references are plain text. Trusted peer addresses are optional. */
+/** Cross-Host chips copy and serialize as text without a native snapshot link. */
 export function formatSessionTarget(label: string, locator?: string): string {
   const safeLabel = label.replace(/[\p{Cc}\p{Bidi_Control}\s]+/gu, ' ')
     .replaceAll('[', '［').replaceAll(']', '］').replaceAll('dsh-session:', 'dsh-session꞉').trim()

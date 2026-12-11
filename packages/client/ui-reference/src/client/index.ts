@@ -185,8 +185,19 @@ export function apply(ctx: ClientContext): void {
     onPick({ candidate, action, session }) {
       const value = parseCandidate(candidate.value)
       if (value?.kind === 'session-target') {
-        const locator = ctx.get('zenSessionTargets')?.locate(session.sessionId, value.sessionId)
-        return { text: formatSessionTarget(value.label, locator) }
+        const address = ctx.get('zenSessionTargets')?.locate(session.sessionId, value.sessionId)
+        const locator = address !== undefined && /^zr~[a-f0-9]{8}~[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/u.test(address)
+          ? address : undefined
+        const text = formatSessionTarget(value.label, locator)
+        return {
+          insert: {
+            source: 'reference',
+            ref: text,
+            label: locator === undefined ? t('sessionTarget.unavailable', { label: value.label }) : value.label,
+            appearance: 'session',
+            clipboardText: text,
+          },
+        }
       }
       if (value?.kind === 'file') {
         // A directory row carries two verbs: the settling pick resolves the

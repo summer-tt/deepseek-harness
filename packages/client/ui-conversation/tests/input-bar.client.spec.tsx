@@ -2197,20 +2197,27 @@ describe('decorations', () => {
     expect(shell.snapshot).toMatchObject({ draft: '前  后', occurrences: [] })
   })
 
-  it('copy and cut expand a selected chip to its clipboard projection natively', async () => {
-    const { shell, textarea } = bench()
+  it.each([
+    { label: '会话一', text: '@[会话一](dsh-session:IncxIg)' },
+    { label: '协作会话', text: '@协作会话 [DSH session target: zr~89abcdef~session-peer]' },
+    { label: '地址不可用 · 协作会话', text: '@协作会话 [DSH session target unavailable from this Host]' },
+  ])('renders $label as a session chip and copies its outbound text', async ({ label, text }) => {
+    const { view, shell, textarea } = bench()
     act(() => {
       shell.setDraft('前 @w1 后')
       shell.insertReference({
-        source: 'reference', ref: 'w1', label: '会话一', appearance: 'session', clipboardText: '@w1',
+        source: 'reference', ref: text, label, appearance: 'session', clipboardText: text,
       }, { start: 2, end: 5, draftRev: shell.snapshot.draftRev })
       // Select the chip plus its flanking spaces: detect [1, 4).
       shell.editor.update(() => { $selectDetectSpan({ start: 1, end: 4 }) }, { discrete: true })
     })
+    const chip = view.container.querySelector('[data-composer-chip="reference"]')
+    expect(chip?.textContent).toBe(label)
+    expect(chip?.querySelector('svg')).not.toBeNull()
     const setData = vi.fn()
     fireEvent.copy(textarea, { clipboardData: { setData, getData: () => '' } })
-    expect(setData).toHaveBeenCalledWith('text/plain', ' @w1 ')
-    expect(shell.snapshot.draft).toBe('前 @w1 后')
+    expect(setData).toHaveBeenCalledWith('text/plain', ` ${text} `)
+    expect(shell.snapshot.draft).toBe(`前 ${text} 后`)
 
     act(() => {
       shell.editor.update(() => { $selectDetectSpan({ start: 1, end: 4 }) }, { discrete: true })
@@ -2219,7 +2226,7 @@ describe('decorations', () => {
     await vi.waitFor(() => {
       expect(shell.snapshot).toMatchObject({ draft: '前后', occurrences: [] })
     })
-    expect(setData).toHaveBeenLastCalledWith('text/plain', ' @w1 ')
+    expect(setData).toHaveBeenLastCalledWith('text/plain', ` ${text} `)
   })
 
   it('a lexicon-matched plain token renders the text-ref node', () => {

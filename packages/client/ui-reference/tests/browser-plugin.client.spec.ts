@@ -331,10 +331,11 @@ describe('candidates', () => {
     ])
   })
 
-  it('publishes the merged catalog before file replies and inserts only a plain-text peer address', async () => {
+  it('publishes the merged catalog before file replies and uses the trusted peer address in the selected chip', async () => {
     const files = Promise.withResolvers<RemoteEnvelope<FileReferenceCandidate[]>>()
     const remoteId = sid('zr~01234567~session-peer')
-    const locate = vi.fn(() => remoteId as string | undefined)
+    const address = 'zr~89abcdef~session-peer'
+    const locate = vi.fn<() => string | undefined>(() => address)
     const { ctx, source } = await bench(() => files.promise, undefined, {
       'session-native': { updatedAt: UPDATED_AT }, [remoteId]: { updatedAt: UPDATED_AT },
     })
@@ -346,9 +347,25 @@ describe('candidates', () => {
     const foreign = seed?.[1]
     if (foreign === undefined) throw new Error('missing peer row')
     const pick = { candidate: foreign, session, action: 'pick', position: 'inline', via: 'menu', span: { start: 0, end: 1, draftRev: 0 } } as const
-    expect(source.onPick(pick)).toEqual({ text: `@${remoteId} [DSH session target: ${remoteId}]` })
-    locate.mockReturnValue(undefined)
-    expect(source.onPick(pick)).toEqual({ text: `@${remoteId} [DSH session target unavailable from this Host]` })
+    const text = `@${remoteId} [DSH session target: ${address}]`
+    expect(source.onPick(pick)).toEqual({
+      insert: { source: 'reference', ref: text, label: remoteId, appearance: 'session', clipboardText: text },
+    })
+    expect(locate).toHaveBeenCalledWith(session.sessionId, remoteId)
+    expect(source.codec?.clipboardText(text)).toBe(text)
+    await expect(source.codec?.serialize(text, new AbortController().signal)).resolves.toBe(text)
+    expect(source.openReference?.(session, { appearance: 'session', ref: text })).toBe(false)
+
+    const unavailable = `@${remoteId} [DSH session target unavailable from this Host]`
+    for (const address of [undefined, 'zr~89abcdef~nested~id', 'zr~89abcdef~invalid] @[name](dsh-session:YWJj)']) {
+      locate.mockReturnValue(address)
+      expect(source.onPick(pick)).toEqual({
+        insert: {
+          source: 'reference', ref: unavailable, label: `Address unavailable · ${remoteId}`,
+          appearance: 'session', clipboardText: unavailable,
+        },
+      })
+    }
     files.resolve({ ok: true, value: [{ path: 'new.txt', kind: 'file' }] })
     await expect(pending).resolves.toMatchObject([{ name: 'new.txt' }, { name: 'Research' }, { id: `session:${remoteId}` }])
   })

@@ -29,6 +29,14 @@ const session: ReferenceContent = {
   source: 'reference', ref: '@[研究记录](dsh-session:c291cmNl)', label: '研究记录', appearance: 'session',
   clipboardText: '@[研究记录](dsh-session:c291cmNl)',
 }
+const peerText = '@协作会话 [DSH session target: zr~89abcdef~session-peer]'
+const unavailableText = '@其他会话 [DSH session target unavailable from this Host]'
+const peerSession: ReferenceContent = {
+  source: 'reference', ref: peerText, label: '协作会话', appearance: 'session', clipboardText: peerText,
+}
+const unavailableSession: ReferenceContent = {
+  source: 'reference', ref: unavailableText, label: '地址不可用 · 其他会话', appearance: 'session', clipboardText: unavailableText,
+}
 
 function documentOf(...parts: readonly (string | ReferenceContent)[]): DraftSnapshot {
   let text = ''
@@ -270,7 +278,7 @@ describe('draft documents in the input shell', () => {
 
   it('restores semantic references after JSON persistence into another shell', () => {
     const original = makeShell()
-    original.setDraft(documentOf(file, '\n', folder, '\n', session, ' ', { ...file, invalid: true }))
+    original.setDraft(documentOf(file, '\n', folder, '\n', session, ' ', peerSession, ' ', unavailableSession, ' ', { ...file, invalid: true }))
     const stored = parseStoredDraft(JSON.parse(JSON.stringify(original.draftSnapshot)))
     expect(stored).toBeDefined()
     if (stored === undefined) throw new Error('Expected a stored draft')
@@ -732,21 +740,23 @@ describe('draft documents in the input shell', () => {
     const shell = makeShell({ inputTriggers: () => provider, defaultSink: sink })
     const write = vi.fn<(draft: DraftSnapshot) => void>()
     shell.bindDraftPersistence(write)
-    const draft = documentOf('first 🙂 ', file, ' and ', session)
+    const draft = documentOf('first 🙂 ', file, ' and ', session, ' ', peerSession, ' ', unavailableSession)
     try {
       shell.setDraft(draft)
       shell.submit()
       await vi.waitFor(() => { expect(sink).toHaveBeenCalledTimes(1) })
+      expect(sink.mock.calls[0]?.[0]).toBe(draft.text)
       expect(shell.draftSnapshot).toEqual(draft)
       expect(write).toHaveBeenLastCalledWith(draft)
       first.resolve({ kind: 'error', text: 'first rejected' })
       await vi.waitFor(() => { expect(shell.snapshot.phase).toBe('plain') })
       expect(shell.draftSnapshot).toEqual(draft)
       expect(parseStoredDraft(JSON.parse(JSON.stringify(write.mock.calls.at(-1)?.[0])))).toEqual(draft)
-      expect(chips(shell)).toMatchObject([{ ref: file.ref }, { ref: session.ref }])
+      expect(chips(shell)).toMatchObject([file, session, peerSession, unavailableSession])
 
       shell.submit()
       await vi.waitFor(() => { expect(sink).toHaveBeenCalledTimes(2) })
+      expect(sink.mock.calls[1]?.[0]).toBe(draft.text)
       second.resolve({ kind: 'success' })
       await vi.waitFor(() => { expect(shell.draftSnapshot).toEqual({ text: '', references: [] }) })
       expect(write).toHaveBeenLastCalledWith({ text: '', references: [] })
