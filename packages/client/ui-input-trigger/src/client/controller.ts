@@ -297,7 +297,7 @@ export class InputTriggerController {
         return 'consumed'
       }
       case 'enter': {
-        if (state.highlight === null) return 'pass'
+        if (state.highlight === null) return state.highlightRemoved === true ? 'consumed' : 'pass'
         // Refinement keeps the previous rows and highlight visible while the
         // next fetch is pending; Enter then neither picks the stale row nor
         // falls through to submit — an explicit no-op until the group is ready.
@@ -559,6 +559,7 @@ export class InputTriggerController {
     const generation = this.menu.getSnapshot().generation
     const projection = this.project()
     for (const source of roster) {
+      let settled = false
       void source
         .candidates(projection, {
           query: hit.query,
@@ -566,13 +567,20 @@ export class InputTriggerController {
           position: hit.position,
           drilled: this.drilled,
           signal: controller.signal,
+          publish: (items) => {
+            if (!settled && !controller.signal.aborted) {
+              this.reduce({ type: 'source-settled', generation, source: source.name, items, intermediate: true })
+            }
+          },
         })
         .then(
           (items) => {
+            settled = true
             if (controller.signal.aborted) return
             this.reduce({ type: 'source-settled', generation, source: source.name, items })
           },
           (error: unknown) => {
+            settled = true
             if (controller.signal.aborted) return
             console.error(`[ui-input-trigger] source "${source.name}" candidates failed:`, error)
             this.reduce({ type: 'source-failed', generation, source: source.name })

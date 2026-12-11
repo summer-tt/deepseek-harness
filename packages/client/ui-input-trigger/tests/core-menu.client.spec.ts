@@ -77,6 +77,23 @@ describe('menuReduce source-settled', () => {
     expect(s.highlight).toEqual({ source: 'skill', index: 0 })
   })
 
+  it('keeps the cached row highlighted by identity across an asynchronous reorder', () => {
+    const initial = open(['reference'], { ...hit(), trigger: '@' })
+    const publish = { type: 'source-settled', generation: 1, source: 'reference', intermediate: true } as const
+    const cached = { id: 'session:peer', name: 'Research' }
+    const file = { id: 'file:research', name: 'Research' }
+    expect(menuReduce(initial, { ...publish, items: [] }).open).toBe(true)
+    const showing = menuReduce(initial, { ...publish, items: [cached] })
+    expect(showing.highlight).toEqual({ source: 'reference', index: 0 })
+    const reordered = menuReduce(showing, { ...publish, intermediate: false, items: [file, { ...cached, name: 'Renamed' }] })
+    expect(reordered.highlight).toEqual({ source: 'reference', index: 1 })
+    const removed = menuReduce(showing, { ...publish, items: [file] })
+    expect(removed.highlight).toBeNull()
+    const settled = menuReduce(removed, { ...publish, intermediate: false, items: [file] })
+    expect(settled.highlight).toBeNull()
+    expect(menuReduce(settled, { type: 'move', dir: 1 }).highlight).toEqual({ source: 'reference', index: 0 })
+  })
+
   it('keeps an existing valid highlight when a later group settles', () => {
     let s = open(['command', 'skill'])
     s = menuReduce(s, { type: 'source-settled', generation: 1, source: 'skill', items: [item('commit')] })

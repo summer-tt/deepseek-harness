@@ -25,6 +25,7 @@ import { relativeTime } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { UserTextNodeProps } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import { FileReference, FolderReference, type FileReferenceInjected } from './FileReference.tsx'
 import { fileReferenceRule, folderReferenceRule } from './user-text-rules.ts'
+import { catalogSessionMention, formatSessionTarget, sessionRoute } from './session-target.ts'
 export type {} from './user-text-rules.ts'
 import type {
   ClientSessionContext, InputTriggerCrumb, InputTriggerServiceContract, InputTriggerSource,
@@ -34,6 +35,16 @@ import type { FileReferenceCandidate } from '@deepseek-ai/dsh-file-reference/typ
 import type { SessionReferenceMentionCandidate } from '@deepseek-ai/dsh-session-reference/types'
 import { abbreviateHomePath, fileAddressFor, resolveWorkspacePath } from '@deepseek-ai/dsh-util-workspace-path'
 import { en, ja, es, fr, de, ru, pt, NS, zh, type ReferenceKey } from './locales.ts'
+
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    zenSessionTargets?: {
+      locate(composerId: string, targetId: string): string | undefined
+      hostLabel(sessionId: string): string
+      refresh(): Promise<void>
+    }
+  }
+}
 
 declare module '@deepseek-ai/dsh-api-session-controller/client' {
   interface SessionReferenceSourceMap {
@@ -75,11 +86,63 @@ export function apply(ctx: ClientContext): void {
     trigger: '@',
     name: 'reference',
     showGroupTitle: false,
-    async candidates(session: ClientSessionContext, { query, quoted, drilled, signal }) {
+    async candidates(session: ClientSessionContext, { query, quoted, drilled, signal, publish }) {
       if (sessions.binding(session.sessionId) === undefined) {
         throw new Error(`reference candidates require a retained session "${session.sessionId}"`)
       }
-      const [fileItems, sessionItems] = await sessions.using(
+      const catalogQuery = quoted !== true && query !== '~' && !/[\\/]/u.test(query)
+      const target = sessions.list.getSnapshot().byId[session.sessionId]
+      const route = sessionRoute(session.sessionId)
+      const peerTargets = ctx.get('zenSessionTargets')
+      const catalog = (crossHost: boolean) => {
+        if (!catalogQuery) return []
+        const { ids, byId } = sessions.list.getSnapshot()
+        const needle = query.toLocaleLowerCase()
+        return ids.flatMap((id) => {
+          const row = byId[id]
+          if (id === session.sessionId || row === undefined || row.blank) return []
+          const candidateRoute = sessionRoute(id)
+          const otherHost = candidateRoute !== route
+          if (otherHost !== crossHost || (row.origin === 'subagent' && (otherHost || row.parentId !== session.sessionId))) return []
+          const label = row.displayTitle?.trim() || row.title?.trim() || id
+          if (![id, label, row.cwd].some(value => value?.toLocaleLowerCase().includes(needle))) return []
+          const mention = otherHost ? '' : catalogSessionMention(label, id)
+          return [{ sessionId: id, label, mention, createdAt: row.updatedAt,
+            ...row.cwd === undefined ? {} : { cwd: row.cwd },
+            sameWorkspace: !otherHost && row.cwd !== undefined && row.cwd === target?.cwd }]
+        }).sort((left, right) => Number(right.sameWorkspace) - Number(left.sameWorkspace) || right.createdAt - left.createdAt).slice(0, 50)
+      }
+      const rows = (fileItems: readonly FileReferenceCandidate[], sessionItems: readonly SessionReferenceMentionCandidate[]) => {
+        const withLocation = crumbsFor(query, quoted === true, drilled, t) === undefined
+        const now = Date.now()
+        const home = ctx.remote.$host.home
+        const listed = sessions.list.getSnapshot().byId
+        const sessionRows = sessionItems.map((candidate) => {
+          const summary = listed[candidate.sessionId]
+          const child = summary?.origin === 'subagent' && summary.parentId === session.sessionId
+          const otherHost = sessionRoute(candidate.sessionId) !== route
+          return { child, row: sessionCandidate(candidate, candidate.displayTitle ?? candidate.label,
+            summary?.updatedAt ?? candidate.createdAt, now, home,
+            t(child ? 'section.subagents' : 'section.sessions'), t,
+            otherHost ? peerTargets?.hostLabel(candidate.sessionId) ?? sessionRoute(candidate.sessionId) ?? 'Local' : undefined) }
+        })
+        return [
+          ...fileItems.flatMap(candidate => fileCandidate(candidate, quoted === true, withLocation, t)),
+          ...sessionRows.filter(item => item.child).map(item => item.row),
+          ...sessionRows.filter(item => !item.child).map(item => item.row),
+        ]
+      }
+      let fileItems: readonly FileReferenceCandidate[] = []
+      let nativeSessions: readonly SessionReferenceMentionCandidate[] | undefined
+      const currentRows = () => rows(fileItems, [...(nativeSessions ?? catalog(false)), ...catalog(true)])
+      const publishCurrent = () => {
+        if (!signal.aborted) publish?.(currentRows())
+      }
+      if (catalogQuery) publishCurrent()
+      const refreshingCatalog = catalogQuery && (peerTargets !== undefined || route !== undefined || catalog(true).length > 0)
+        ? Promise.allSettled([sessions.refresh().then(publishCurrent), peerTargets?.refresh().then(publishCurrent)])
+        : undefined
+      await sessions.using(
         session.sessionId,
         { source: 'referenceCandidates', signal },
         async (reference) => {
@@ -89,48 +152,32 @@ export function apply(ctx: ClientContext): void {
             throw state.openError ?? new Error(`session "${session.sessionId}" is not open`)
           }
           const fileLookup = ctx.remote.fileReferences.list(session.sessionId, query, signal)
-            .then(result => result.ok ? result.value : [])
-          const sessionLookup = quoted === true
-            ? Promise.resolve([] as SessionReferenceMentionCandidate[])
+            .then((result) => {
+              if (result.ok) fileItems = result.value
+              publishCurrent()
+            }, () => {})
+          const sessionLookup = quoted === true ? undefined
             : ctx.remote.sessionReferenceResolver.candidates(session.sessionId, query, signal)
-              .then(result => result.ok ? result.value : [])
-          return Promise.all([fileLookup, sessionLookup])
+              .then((result) => {
+                if (result.ok) nativeSessions = result.value
+                publishCurrent()
+              }, () => {})
+          await Promise.all([fileLookup, sessionLookup])
         },
       )
       if (signal.aborted) return []
-      // The header already names the directory being listed; rows repeat it only
-      // when there is no header to carry it.
-      const withLocation = crumbsFor(query, quoted === true, drilled, t) === undefined
-      const now = Date.now()
-      const home = ctx.remote.$host.home
-      const listed = sessions.list.getSnapshot().byId
-      const sessionRows = sessionItems.map((candidate) => {
-        const summary = listed[candidate.sessionId]
-        const child = summary?.origin === 'subagent' && summary.parentId === session.sessionId
-        return {
-          child,
-          row: sessionCandidate(
-            candidate,
-            candidate.displayTitle ?? candidate.label,
-            summary?.updatedAt ?? candidate.createdAt,
-            now,
-            home,
-            t(child ? 'section.subagents' : 'section.sessions'),
-            t,
-          ),
-        }
-      })
-      return [
-        ...fileItems.flatMap(candidate => fileCandidate(candidate, quoted === true, withLocation, t)),
-        ...sessionRows.filter(item => item.child).map(item => item.row),
-        ...sessionRows.filter(item => !item.child).map(item => item.row),
-      ]
+      if (refreshingCatalog !== undefined) await refreshingCatalog
+      return signal.aborted ? [] : currentRows()
     },
     header(_session: ClientSessionContext, req) {
       return crumbsFor(req.query, req.quoted === true, req.drilled, t)
     },
-    onPick({ candidate, action }) {
+    onPick({ candidate, action, session }) {
       const value = parseCandidate(candidate.value)
+      if (value?.kind === 'session-target') {
+        const locator = ctx.get('zenSessionTargets')?.locate(session.sessionId, value.sessionId)
+        return { text: formatSessionTarget(value.label, locator) }
+      }
       if (value?.kind === 'file') {
         // A directory row carries two verbs: the settling pick resolves the
         // folder itself as an atomic reference, while the drill action (Tab /
@@ -183,6 +230,7 @@ type Translate = (key: ReferenceKey, params?: Record<string, unknown>) => string
 type ReferenceCandidateValue =
   | { kind: 'file'; fileKind: FileReferenceCandidate['kind']; label: string; mention: string }
   | { kind: 'session'; label: string; mention: string }
+  | { kind: 'session-target'; label: string; sessionId: string }
 
 /**
  * The breadcrumb of a drilled directory listing, from the workspace root down
@@ -251,6 +299,7 @@ function fileCandidate(
     mention,
   }
   return [{
+    id: `file:${candidate.path}`,
     name: `${name}${directory ? '/' : ''}`,
     // The location is the parent alone: repeating the name the row already
     // shows says nothing, and a workspace-root entry has no parent to name.
@@ -270,6 +319,7 @@ function sessionCandidate(
   home: string | undefined,
   section: string,
   t: Translate,
+  foreignHost?: string,
 ) {
   const { unit, n } = relativeTime(updatedAt, now)
   const age = unit === 'now' ? t('time.now') : t(`time.${unit}`, { n })
@@ -278,14 +328,13 @@ function sessionCandidate(
   const location = candidate.sameWorkspace
     ? undefined
     : candidate.cwd === undefined ? t('candidate.noCwd') : abbreviateHomePath(candidate.cwd, home)
-  const value: ReferenceCandidateValue = {
-    kind: 'session',
-    label,
-    mention: candidate.mention,
-  }
+  const value: ReferenceCandidateValue = foreignHost === undefined
+    ? { kind: 'session', label, mention: candidate.mention }
+    : { kind: 'session-target', label, sessionId: candidate.sessionId }
   return {
+    id: `session:${candidate.sessionId}`,
     name: label,
-    description: location === undefined ? age : `${location} · ${age}`,
+    description: [foreignHost, location, age].filter(part => part !== undefined).join(' · '),
     icon: 'session' as const,
     section,
     value: JSON.stringify(value),

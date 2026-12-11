@@ -57,6 +57,8 @@ export interface InputTriggerCandidate {
    */
   readonly label?: string
   readonly description?: string
+  /** Stable identity within one source when a refresh can change row order or labels. */
+  readonly id?: string
   /** Reference glyph token, or an icon component from the shared icon set. */
   readonly icon?: InputTriggerCandidateIcon | ComponentType<IconProps>
   readonly hint?: string
@@ -121,6 +123,8 @@ export interface CandidateRequest {
   /** Whether this menu was opened or last re-scoped by a drill pick; see {@link HeaderRequest.drilled}. */
   readonly drilled: boolean
   readonly signal: AbortSignal
+  /** Publish candidates for this query while the final result is still loading. */
+  readonly publish?: (items: readonly InputTriggerCandidate[]) => void
 }
 
 /** Everything a source receives on pick: candidate + session projection + the span snapshot for CAS. */

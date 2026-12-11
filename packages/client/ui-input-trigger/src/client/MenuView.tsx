@@ -154,8 +154,13 @@ export function MenuView({ menu, headers, onPick, onCrumb, onHover, onDismiss, t
                 )
                 : group.items.map((item, index) => {
                   const active = highlight !== null && highlight.source === group.source && highlight.index === index
+                  const stillCurrent = () => {
+                    const current = menu.getSnapshot()
+                    return current.generation === state.generation
+                      && current.groups.find(candidate => candidate.source === group.source)?.items[index] === item
+                  }
                   return (
-                    <Fragment key={optionId(group.source, index)}>
+                    <Fragment key={item.id ?? optionId(group.source, index)}>
                       {item.section !== undefined && item.section !== group.items[index - 1]?.section
                         ? <div className={css.sectionTitle} role="presentation">{item.section}</div>
                         : null}
@@ -170,12 +175,12 @@ export function MenuView({ menu, headers, onPick, onCrumb, onHover, onDismiss, t
                         // pick runs before any blur-driven teardown.
                         onMouseDown={(ev) => {
                           ev.preventDefault()
-                          onPick(group.source, index, 'pick', composerId)
+                          if (stillCurrent()) onPick(group.source, index, 'pick', composerId)
                         }}
                         // mousemove, not mouseenter: real pointer motion moves the
                         // shared highlight; keyboard scrolling rows under a resting
                         // pointer must not steal it back.
-                        onMouseMove={active ? undefined : () => { onHover(group.source, index) }}
+                        onMouseMove={active ? undefined : () => { if (stillCurrent()) onHover(group.source, index) }}
                       >
                         {item.icon !== undefined && (
                           <span className={css.itemIcon} aria-hidden>
@@ -204,7 +209,7 @@ export function MenuView({ menu, headers, onPick, onCrumb, onHover, onDismiss, t
                               onMouseDown={(ev) => {
                                 ev.preventDefault()
                                 ev.stopPropagation()
-                                onPick(group.source, index, 'drill', composerId)
+                                if (stillCurrent()) onPick(group.source, index, 'drill', composerId)
                               }}
                             >
                               <IconChevronRightOutlineRegular size={12} />
