@@ -367,7 +367,7 @@ describe('candidates', () => {
     )
     await workspaces.update((draft) => { draft.archivedSessionIds = [archivedLocal, archivedPeer] })
     const publish = vi.fn<(items: readonly InputTriggerCandidate[]) => void>()
-    const sessionIds = (items: readonly InputTriggerCandidate[]) => items.map(item => item.id).filter(id => id.startsWith('session:'))
+    const sessionIds = (items: readonly InputTriggerCandidate[]) => items.map(item => item.id).filter(id => id?.startsWith('session:'))
     const wanted = [`session:${activeLocal}`, `session:${activePeer}`]
     expect(sessionIds(await source.candidates(session, { ...request(''), publish }))).toEqual(wanted)
     expect(publish.mock.calls.length).toBeGreaterThan(1)
