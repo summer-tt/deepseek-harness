@@ -11,7 +11,7 @@ import type { PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots'
 import { UiConversation } from '@deepseek-ai/dsh-client-ui-conversation/src/client/conversation/assembly.ts'
 import { FileReference, FolderReference, type FileReferenceInjected } from '../src/client/FileReference.tsx'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import { RemoteError, TestSessions } from '@deepseek-ai/dsh-client-test-runtime'
+import { RemoteError, TestSessions, TestWorkspaces } from '@deepseek-ai/dsh-client-test-runtime'
 import type { SessionFixture } from '@deepseek-ai/dsh-client-test-runtime'
 import type {
   CandidateRequest, ClientSessionContext, InputTriggerCandidate, InputTriggerSource,
@@ -102,6 +102,8 @@ async function bench(
   opening: Pick<SessionFixture, 'initialOpen' | 'snapshot'> = {},
 ) {
   const ctx = new Context()
+  const workspaces = new TestWorkspaces(async (action) => { await action() })
+  ctx.provide('workspaces', workspaces)
   ctx.provide('sidebarRight', { openResource: vi.fn() })
   let source: InputTriggerSource | undefined
   ctx.provide('inputTriggers', {
@@ -137,18 +139,19 @@ async function bench(
   const fiber = ctx.plugin({ inject: [...inject], apply })
   await fiber.await()
   if (source === undefined) throw new Error('reference source was not registered')
-  return { ctx, fiber, source, sessions: sessionStore, owner }
+  return { ctx, fiber, source, sessions: sessionStore, workspaces, owner }
 }
 
 describe('apply', () => {
   it('declares its services and releases the @ reference registration on disposal', async () => {
     expect(inject).toEqual([
       'inputTriggers', 'locale', 'sessions', 'remote', 'remote.fileReferences',
-      'remote.sessionReferenceResolver', 'sidebarRight', 'slots', 'uiConversation',
+      'remote.sessionReferenceResolver', 'sidebarRight', 'slots', 'uiConversation', 'workspaces',
     ])
     const { fiber } = await bench()
     let registered: InputTriggerSource | undefined
     const ctx = new Context()
+    ctx.provide('workspaces', new TestWorkspaces(async (action) => { await action() }))
     onTestFinished(() => ctx.fiber.dispose())
     ctx.provide('sidebarRight', { openResource: vi.fn() })
     ctx.provide('inputTriggers', {
@@ -348,6 +351,27 @@ describe('candidates', () => {
     expect(source.onPick(pick)).toEqual({ text: `@${remoteId} [DSH session target unavailable from this Host]` })
     files.resolve({ ok: true, value: [{ path: 'new.txt', kind: 'file' }] })
     await expect(pending).resolves.toMatchObject([{ name: 'new.txt' }, { name: 'Research' }, { id: `session:${remoteId}` }])
+  })
+
+  it('excludes archived local and peer sessions from both cached and resolved candidates', async () => {
+    const archivedLocal = sid('archived-local')
+    const archivedPeer = sid('zr~01234567~archived-peer')
+    const activeLocal = sid('active-local')
+    const activePeer = sid('zr~01234567~active-peer')
+    const native = [archivedLocal, activeLocal].map(sessionId => ({
+      sessionId, label: sessionId, sameWorkspace: true, createdAt: CREATED_AT, mention: `@${sessionId}`,
+    }))
+    const { source, workspaces } = await bench(undefined,
+      () => Promise.resolve({ ok: true, value: native }),
+      Object.fromEntries([archivedLocal, archivedPeer, activeLocal, activePeer].map(id => [id, { updatedAt: UPDATED_AT }])),
+    )
+    await workspaces.update((draft) => { draft.archivedSessionIds = [archivedLocal, archivedPeer] })
+    const publish = vi.fn<(items: readonly InputTriggerCandidate[]) => void>()
+    const sessionIds = (items: readonly InputTriggerCandidate[]) => items.map(item => item.id).filter(id => id.startsWith('session:'))
+    const wanted = [`session:${activeLocal}`, `session:${activePeer}`]
+    expect(sessionIds(await source.candidates(session, { ...request(''), publish }))).toEqual(wanted)
+    expect(publish.mock.calls.length).toBeGreaterThan(1)
+    for (const [items] of publish.mock.calls) expect(sessionIds(items)).toEqual(wanted)
   })
 
   it('publishes refreshed remote rows while file and native lookups are pending, retaining cached native rows on failure', async () => {

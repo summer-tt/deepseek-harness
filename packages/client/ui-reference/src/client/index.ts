@@ -21,6 +21,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-sidebar-right/client'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type { Context as ClientContext } from '@deepseek-ai/cordis'
 import type { ISessions } from '@deepseek-ai/dsh-api-session-controller/client'
+import type {} from '@deepseek-ai/dsh-api-workspace-controller/client'
 import { relativeTime } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { UserTextNodeProps } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import { FileReference, FolderReference, type FileReferenceInjected } from './FileReference.tsx'
@@ -56,7 +57,7 @@ declare module '@deepseek-ai/dsh-api-session-controller/client' {
 /** Required services: the trigger registry, the Remote namespaces, and the copy. */
 export const inject = [
   'inputTriggers', 'locale', 'sessions', 'remote', 'remote.fileReferences',
-  'remote.sessionReferenceResolver', 'sidebarRight', 'slots', 'uiConversation',
+  'remote.sessionReferenceResolver', 'sidebarRight', 'slots', 'uiConversation', 'workspaces',
 ]
 
 /**
@@ -94,13 +95,13 @@ export function apply(ctx: ClientContext): void {
       const target = sessions.list.getSnapshot().byId[session.sessionId]
       const route = sessionRoute(session.sessionId)
       const peerTargets = ctx.get('zenSessionTargets')
-      const catalog = (crossHost: boolean) => {
+      const catalog = (crossHost: boolean, archived: ReadonlySet<string>) => {
         if (!catalogQuery) return []
         const { ids, byId } = sessions.list.getSnapshot()
         const needle = query.toLocaleLowerCase()
         return ids.flatMap((id) => {
           const row = byId[id]
-          if (id === session.sessionId || row === undefined || row.blank) return []
+          if (id === session.sessionId || row === undefined || row.blank || archived.has(id)) return []
           const candidateRoute = sessionRoute(id)
           const otherHost = candidateRoute !== route
           if (otherHost !== crossHost || (row.origin === 'subagent' && (otherHost || row.parentId !== session.sessionId))) return []
@@ -134,12 +135,21 @@ export function apply(ctx: ClientContext): void {
       }
       let fileItems: readonly FileReferenceCandidate[] = []
       let nativeSessions: readonly SessionReferenceMentionCandidate[] | undefined
-      const currentRows = () => rows(fileItems, [...(nativeSessions ?? catalog(false)), ...catalog(true)])
+      const currentRows = () => {
+        const workspace = ctx.workspaces.list.getSnapshot()
+        if (workspace.phase === 'pending') return rows(fileItems, [])
+        const archived = new Set<string>(workspace.archivedSessionIds)
+        return rows(fileItems, [
+          ...(nativeSessions?.filter(candidate => !archived.has(candidate.sessionId)) ?? catalog(false, archived)),
+          ...catalog(true, archived),
+        ])
+      }
       const publishCurrent = () => {
         if (!signal.aborted) publish?.(currentRows())
       }
       if (catalogQuery) publishCurrent()
-      const refreshingCatalog = catalogQuery && (peerTargets !== undefined || route !== undefined || catalog(true).length > 0)
+      const refreshingCatalog = catalogQuery && (peerTargets !== undefined || route !== undefined
+        || sessions.list.getSnapshot().ids.some(id => sessionRoute(id) !== undefined))
         ? Promise.allSettled([sessions.refresh().then(publishCurrent), peerTargets?.refresh().then(publishCurrent)])
         : undefined
       await sessions.using(
