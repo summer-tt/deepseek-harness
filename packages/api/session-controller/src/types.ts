@@ -211,6 +211,8 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
     'session/provider-credentials-unavailable': Record<string, never>
     'session/provider-models-unavailable': { readonly provider: string }
     'session/model-unavailable': { readonly provider: string; readonly model: string }
+    /** The requested identity cannot be reused for this creation. */
+    'session/reuse-conflict': { readonly sessionId: SessionId }
     'session/conflict': {
       readonly sessionId: SessionId
       readonly requestedCwd: string
@@ -310,6 +312,14 @@ export interface SessionCreateRequest {
   readonly sessionId?: SessionId
   /** Preset the Session runs, replacing a reused Session's recorded preset; the configured default when omitted. */
   readonly agentPreset?: string
+  /** A validated model choice to record for the created or reused Session. */
+  readonly initialModelSelection?: ModelSelection
+}
+
+/** Host request to create or reuse a blank Session under exactly the supplied identity. */
+export interface SessionCreateWithInitialModelRequest extends SessionCreateRequest {
+  readonly sessionId: SessionId
+  readonly initialModelSelection: ModelSelection
 }
 
 /** Session creation response value. */

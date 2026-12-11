@@ -102,7 +102,8 @@ export const VIEWER_ENDPOINT_CLASSES = {
   'session/initializeDefaultModel': 'owner-only', // owner initializes a Session default model
   'session/openWorkspacePath': 'owner-only', // owner opens a Workspace path
   'session/search': 'owner-only', // owner searches across Sessions
-  'session/selectModel': 'owner-only', // owner selects a Session model
+  'session/selectModel': 'owner-only', // legacy selection also changes the profile default
+  'session/selectSessionModel': 'owner-only', // owner selects a Session model
   'session/updateQueue': 'owner-only', // owner edits queued input
   'session/updateQueueAdvanced': 'owner-only', // owner reorders or restores queued input
   'session/workspacePathApplications': 'owner-only', // owner applies a Workspace path

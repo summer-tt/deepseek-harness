@@ -196,6 +196,8 @@ describe('share reader access policy', () => {
       for (const action of SESSION_READS) expect(decide(action, session(id))).toEqual(deny('liveshare/read-only'))
     }
     expect(decide('session/rename', session('source'))).toEqual(deny('liveshare/read-only'))
+    expect(decide('session/selectSessionModel', session('source'))).toEqual(deny('liveshare/read-only'))
+    expect(decide('session/selectSessionModel', session('own-child'))).toEqual(deny('liveshare/read-only'))
     // Only the reader's own fork may be renamed; the shared Session keeps fork as its one Session verb.
     expect(decide('session/rename', session('own-child'))).toEqual(ALLOW)
     expect(decide('session/rename', session('other-child'))).toEqual(deny('liveshare/read-only'))

@@ -108,7 +108,11 @@ Client 的首次 `follow`、重连首屏与 `loadOlder()` 至少请求 50 条以
 
 GUI 模型选择要求确切提供方／模型对出现在可用目录中；不可用的选择以 `session/model-unavailable` 拒绝。提示词准入保留已保存的路由，不按目录可用性阻断发送，由请求执行报告凭据缺失或模型不可用。`initializeDefaultModel()` 在账号登录后、其他提供方均未配置 API key 时，将第一个可用账号模型保存为默认模型；凭据检查使用已配置的引用，不依赖模型是否可用。提供方没有可用模型时，初始化以 `session/provider-models-unavailable` 拒绝。可用性变化不会替换模型或改写会话选择。
 
-`selectModel` 成功返回表示会话模型选择已记录，不等待默认 profile 设置保存。循环注册该投影；变更从下一个步骤开始生效，已准备的步骤保留捕获的选择。默认设置在后台按提交顺序保存；保存失败会记录警告，并保留会话选择。尚未记录选择或请求的会话通过 `AgentOptions` 的动态访问器读取最近一次成功保存的默认值。显式选择即使与默认值相同也会记录。省略推理强度会清除显式强度，让每次请求使用适配器默认值。
+`session.selectSessionModel` 为单个会话记录模型选择。变更从下一个步骤生效，已准备的步骤继续使用已选模型。旧版 `session.selectModel` 还会在后台保存 profile 的默认模型。后台写入按提交顺序执行，保存失败时记录警告并保留会话选择。
+
+`session.create` 会在创建前校验显式传入的 `initialModelSelection`，并在发布新会话前记录该选择。Host 插件可以用 `validateInitialModelSelection` 提前校验，并调用 `createWithInitialModel` 按指定 ID 创建。该方法会拒绝复用不满足条件或已记录不同模型的会话。即使所选模型与 profile 默认值相同，首条请求也会使用已记录的选择。省略推理强度时，由适配器选择默认值。
+
+连接本地 Host 时，在设置中打开配置文件，编辑 `agent-default-model` 条目，即可设置 profile 的默认模型。客户端可通过 `settings.replace` 替换该条目的提供方、模型和可选的推理强度。尚未记录选择或请求的会话使用 profile 的默认模型。
 
 -----
 

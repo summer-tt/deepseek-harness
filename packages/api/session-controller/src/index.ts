@@ -38,6 +38,7 @@ import type {
   DesktopHistoryVersionRange,
   DesktopHistoryVersionReceipt,
   ModelCatalog,
+  ModelSelection,
   SessionWorkspacePathApplication,
   SessionAddress,
   SessionAttachmentRequest,
@@ -47,6 +48,7 @@ import type {
   SessionControlFrame,
   SessionCreateRequest,
   SessionCreateValue,
+  SessionCreateWithInitialModelRequest,
   SessionFollowFrame,
   SessionFollowRequest,
   SessionHistoryRoute,
@@ -401,12 +403,33 @@ export class SessionController extends TypertRemoteService {
 
   /**
    * Create one ordinary Session for a new conversation, reusing the named blank Session while it is reusable.
-   * @param request - optional blank Session to reuse, location, and Agent preset.
+   * @param request - optional blank Session to reuse, location, Agent preset, and initial model.
    * @returns the created or reused Session identity and its preset when configured.
    */
   @Remote('create')
   create(request: SessionCreateRequest): Promise<SessionCreateValue> {
     return this.commands.create(request)
+  }
+
+  /**
+   * Create under the exact identity and record the initial model before publishing a new Session.
+   * @param request - exact Session identity, location, preset, and initial model.
+   * @returns the created or reused Session identity and its preset when configured.
+   * @throws RemoteError if the model is unavailable or the identity cannot be reused for this request.
+   */
+  createWithInitialModel(request: SessionCreateWithInitialModelRequest): Promise<SessionCreateValue> {
+    return this.commands.create(request, true)
+  }
+
+  /**
+   * Check the initial model against the current Host before reserving a Session identity.
+   * Creation validates again against the Host state at execution time.
+   * @param selection - requested model and optional explicit reasoning effort.
+   * @returns the validated detached selection.
+   * @throws RemoteError if the model or effort is unavailable.
+   */
+  validateInitialModelSelection(selection: ModelSelection): Promise<ModelSelection> {
+    return this.commands.validateModelSelection(selection)
   }
 
   /**
@@ -416,7 +439,17 @@ export class SessionController extends TypertRemoteService {
    */
   @Remote('selectModel')
   selectModel(request: SessionSelectModelRequest): Promise<SessionSelectModelValue> {
-    return this.commands.selectModel(request)
+    return this.commands.selectModel(request, true)
+  }
+
+  /**
+   * Select a model for one Session, resuming the Session when needed.
+   * @param request - Session identity and requested model selection.
+   * @returns the normalized selection recorded for the Session.
+   */
+  @Remote('selectSessionModel')
+  selectSessionModel(request: SessionSelectModelRequest): Promise<SessionSelectModelValue> {
+    return this.commands.selectModel(request, false)
   }
 
   /**

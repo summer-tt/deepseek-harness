@@ -1,8 +1,5 @@
-// Web e2e scenario: switching models in the composer is how this deployment's
-// default is chosen. The gesture writes the shared `agent-default-model` settings section, a
-// session created afterwards starts from it, and a session that already logged
-// a route keeps deriving from its own log — the tier order the gateway
-// resolves on every read.
+// Web e2e scenario: the composer chooses a Session model, while Settings
+// sets the route for Sessions without a recorded choice or request.
 // Zero model calls: the switch is settings/llm-domain traffic only, so there
 // is no fixture and a stray stream would fail loud because the adapter registry is empty. Both
 // routes are declared host-side (not through the UI, which has its own
@@ -26,11 +23,11 @@ const OVERLAY = fileURLToPath(new URL('./default-model.overlay.yml', import.meta
 /** The route this scenario starts on, patched over the shipped default. */
 const START_ROUTE = 'origin-gateway'
 const START_MODEL = 'origin-large'
-/** The route the switch lands on, which then becomes the saved default. */
+/** The route chosen in the composer, then saved explicitly in Settings. */
 const ROUTE = 'acme-gateway'
 const MODEL = 'acme-large'
 
-describe('web e2e: the composer model switch is the default for later sessions', () => {
+describe('web e2e: composer model selection and profile defaults', () => {
   let scaffold: WebScaffold
   let browser: Browser
   let page: Page
@@ -468,8 +465,10 @@ describe('web e2e: the composer model switch is the default for later sessions',
     }
   })
 
-  it('writes the switched model as the default and leaves a logged session alone', async () => {
+  it('keeps the picker choice in the Session and changes the default through Settings', async () => {
     onTestFailed(() => saveFailureShot(page, 'web-e2e-default-model'))
+    const patchPath = join(scaffold.harnessHome, 'profiles', 'scaffold', 'cordis.patch.yml')
+    const originalSettings = await readFile(patchPath, 'utf8')
     // A session that has already run a turn, spelled as the fact a turn
     // leaves behind: its own logged route.
     const loggedId = await createSession('default-model-logged')
@@ -610,22 +609,15 @@ describe('web e2e: the composer model switch is the default for later sessions',
       await blocked
     }
 
-    // The switch is what sets the default: the shared Agent-route settings section
-    // now names it, beside the provider profiles the Models page writes.
-    await expect.poll(
-      async () => readFile(join(scaffold.harnessHome, 'profiles', 'scaffold', 'cordis.patch.yml'), 'utf8'),
-      { timeout: 10_000 },
-    ).toContain('id: agent-default-model')
-    const document = await readFile(join(scaffold.harnessHome, 'profiles', 'scaffold', 'cordis.patch.yml'), 'utf8')
-    expect(document).toContain(`provider: ${ROUTE}`)
-    expect(document).toContain(`model: ${MODEL}`)
+    expect(await readFile(patchPath, 'utf8')).toBe(originalSettings)
+    expect(await currentOf(await createSession('default-model-after-picker')))
+      .toEqual({ provider: START_ROUTE, model: START_MODEL })
 
-    await expect.poll(() => scaffold.ctx.agentDefaultModel.currentSelection())
-      .toEqual({ provider: ROUTE, model: MODEL })
-    // A session created after the switch starts from it...
-    expect(await currentOf(await createSession('default-model-after')))
-      .toEqual({ provider: ROUTE, model: MODEL })
-    // ...while the one holding a logged route keeps deriving from its log.
+    const selection = { provider: ROUTE, model: MODEL }
+    await scaffold.ctx.settingsController.replace('agent-default-model', selection, undefined)
+    expect(await readFile(patchPath, 'utf8')).toContain('id: agent-default-model')
+    expect(scaffold.ctx.agentDefaultModel.currentSelection()).toEqual(selection)
+    expect(await currentOf(await createSession('default-model-after-settings'))).toEqual(selection)
     expect(await currentOf(loggedId)).toEqual({ provider: START_ROUTE, model: START_MODEL })
     await trigger.press('Tab')
     await trigger.focus()

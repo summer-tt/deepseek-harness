@@ -4345,6 +4345,7 @@ function createFixtureWorld(options: FixtureOptions): FixtureWorld {
         case 'session/create': return sessionApi.create(
           request as Parameters<FixtureSessionApi['create']>[0],
         )
+        case 'session/selectSessionModel':
         case 'session/selectModel': return sessionApi.selectModel(
           request as Parameters<FixtureSessionApi['selectModel']>[0],
         )

@@ -37,6 +37,18 @@ describe('settings Remote', () => {
     expect((await controller.replace('default-model', {}, undefined)).value).toEqual({ provider: 'test', model: 'original' })
   })
 
+  it('sets a complete profile default through Settings and reloads it from the profile', async () => {
+    const { controller, ctx, start } = await boot()
+    const ns = 'default-model'
+    const entry = controller.describe().namespaces.find(row => row.ns === ns)!
+    const selection = { provider: 'test-next', model: 'next', reasoningEffort: 'high' }
+    const saved = await controller.replace(ns, selection, entry.revision)
+    expect(saved.value).toEqual(selection)
+    expect(ctx.agentDefaultModel.currentSelection()).toEqual(selection)
+    const reloaded = await start()
+    expect(reloaded.agentDefaultModel.currentSelection()).toEqual(selection)
+  })
+
   it('reports an absent Config form service', async () => {
     const ctx = new Context()
     onTestFinished(() => ctx.fiber.dispose())

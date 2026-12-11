@@ -1,11 +1,9 @@
 // Web e2e scenario: a hand-declared model's `reasoningEfforts` reaches the
 // composer's effort pane — the levels a settings profile declares are exactly
-// what the picker offers, and picking one records it with the Agent default.
+// what the picker offers, and picking one records it for the current Session.
 // Zero model calls: declaring, describing, and switching are settings/llm
 // traffic only, so there is no fixture and a stray stream would fail loud.
-import { readFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
-import { join } from 'node:path'
 import type { Browser, Page, Request } from 'playwright'
 import { chromium, webkit } from 'playwright'
 import { afterAll, beforeAll, describe, expect, it, onTestFailed, onTestFinished } from 'vitest'
@@ -104,16 +102,11 @@ describe.skipIf(MODE === 'record').each([
       { timeout: 10_000 },
     ).toBe(true)
 
-    // Settling with Tab is the same gesture that saves the default selection, so
-    // the effort lands in the Agent default Settings section beside provider/model.
     await page.keyboard.press('Tab')
     await expect.poll(() => levels.count(), { timeout: 10_000 }).toBe(0)
-    await expect.poll(
-      async () => readFile(join(scaffold.harnessHome, 'profiles', 'scaffold', 'cordis.patch.yml'), 'utf8'),
-      { timeout: 10_000 },
-    ).toContain('reasoningEffort: high')
     await expect.poll(() => trigger.getAttribute('aria-label'), { timeout: 10_000 })
       .toBe('选择模型，当前 Acme Think，推理等级 High')
+    expect(scaffold.ctx.agentDefaultModel.currentSelection().reasoningEffort).toBeUndefined()
 
     // Reopening the drilled pane parks the keyboard on the level in use, and
     // Shift+Tab walks back out like Escape: to the drilled cell, then closed.
@@ -165,7 +158,7 @@ describe.skipIf(MODE === 'record').each([
     onTestFailed(() => saveFailureShot(page, `web-e2e-model-pointer-${engine.name()}`))
     let selections = 0
     const countSelection = (request: Request): void => {
-      if (new URL(request.url()).pathname.endsWith('/session/selectModel')) selections++
+      if (new URL(request.url()).pathname.endsWith('/session/selectSessionModel')) selections++
     }
     page.on('request', countSelection)
     onTestFinished(() => { page.off('request', countSelection) })
@@ -205,18 +198,18 @@ describe.skipIf(MODE === 'record').each([
     await target.getByText('Acme Swift', { exact: true }).click()
     await menu.waitFor({ state: 'detached' })
     expect(selections).toBe(1)
-    await expect.poll(() => scaffold.ctx.agentDefaultModel.currentSelection().model, { timeout: 10_000 })
-      .toBe('acme-swift')
+    await expect.poll(() => trigger.getAttribute('aria-label'), { timeout: 10_000 }).toContain('Acme Swift')
 
     await trigger.click()
     await page.getByRole('menuitem', { name: /推理等级/ }).click()
     await page.getByRole('menuitemradio', { name: 'Max', exact: true }).click()
     await menu.waitFor({ state: 'detached' })
     expect(selections).toBe(2)
-    await expect.poll(() => scaffold.ctx.agentDefaultModel.currentSelection().reasoningEffort, { timeout: 10_000 })
-      .toBe('max')
+    await expect.poll(() => trigger.getAttribute('aria-label'), { timeout: 10_000 })
+      .toBe('选择模型，当前 Acme Swift，推理等级 Max')
+    expect(scaffold.ctx.agentDefaultModel.currentSelection()).toEqual({ provider: 'acme-gateway', model: 'acme-think' })
 
-    await page.route('**/api/session/selectModel', async (route) => {
+    await page.route('**/api/session/selectSessionModel', async (route) => {
       const envelope = route.request().postDataJSON() as { rpcId: string }
       await route.fulfill({
         json: {

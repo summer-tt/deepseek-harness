@@ -36,6 +36,7 @@ import {
   type ApiSessionCreated,
 } from './agent.ts'
 import type {
+  ModelSelection,
   SessionAttachmentRequest,
   SessionAttachmentValue,
   SessionCancelRequest,
@@ -113,10 +114,11 @@ export class SessionCommandController {
   /**
    * Create one ordinary Session for a new conversation, reusing the named
    * blank Session while it is an unarchived member of the requested Workspace.
-   * @param request - optional blank Session to reuse, location, and Agent preset.
+   * @param request - optional blank Session to reuse, location, Agent preset, and initial model.
+   * @param requireExactId - refuse to substitute a new identity when the requested Session cannot be reused.
    * @returns the created or reused Session identity and its preset when configured.
    */
-  async create(request: SessionCreateRequest): Promise<SessionCreateValue> {
+  async create(request: SessionCreateRequest, requireExactId = false): Promise<SessionCreateValue> {
     if (request.workspaceId !== undefined && request.cwd !== undefined) {
       throw new RemoteError('gateway/bad-request', 'session.create accepts workspaceId or cwd, not both', {})
     }
@@ -130,12 +132,17 @@ export class SessionCommandController {
       }
     }
     const cwd = workspace?.path ?? request.cwd ?? this.defaultCwd
+    const initialModelSelection = request.initialModelSelection
     let created: ApiSessionCreated
     try {
       created = await this.agents.createSession({
         ...(request.sessionId === undefined ? {} : { sessionId: request.sessionId }),
         cwd,
         ...(request.agentPreset === undefined ? {} : { agentPreset: request.agentPreset }),
+        ...(initialModelSelection === undefined ? {} : {
+          validateInitialModel: () => this.validateModelSelection(initialModelSelection),
+        }),
+        requireExactId,
         reusable: sessionId => !this.ctx.workspaceRegistry.archivedSessionIds.includes(sessionId)
           && (workspace === undefined || workspace.sessionIds.includes(sessionId)),
       })
@@ -158,39 +165,60 @@ export class SessionCommandController {
   }
 
   /**
-   * Validate and record one Session model selection; save the default in the background.
+   * Validate and record one Session model selection.
    * @param request - Session identity and requested model selection.
+   * @param saveDefault - preserve the legacy background default write when requested.
    * @returns the normalized selection recorded for the Session, without waiting for default persistence.
    */
-  async selectModel(request: SessionSelectModelRequest): Promise<SessionSelectModelValue> {
+  async selectModel(request: SessionSelectModelRequest, saveDefault: boolean): Promise<SessionSelectModelValue> {
     const agent = await this.resolveAgent(request.sessionId)
     return this.agents.serializeImageAdmission(agent, async () => {
+      const selected = await this.validateModelSelection(request)
       try {
-        await this.requireModel(request)
-        const selected: AgentModelSelection = {
-          provider: request.provider,
-          model: request.model,
-          ...(request.reasoningEffort === undefined
-            ? {}
-            : { reasoningEffort: ReasoningEffortId(request.reasoningEffort) }),
-        }
-        await this.ctx.llm.resolveCallConfig(selected)
         agent.model.select(selected)
+      } catch (error) {
+        this.rejectSelection(request, error)
+      }
+      if (saveDefault) {
         void this.ctx.agentDefaultModel.saveSelection(selected).catch((error: unknown) => {
           this.ctx.logger.warn(
             `session-controller: model selection changed for the Session but the default was not saved: ${String(error)}`,
           )
         })
-        return { selected: { ...selected } }
-      } catch (error) {
-        if (remoteErrorOf(error) !== undefined) throw error
-        throw new RemoteError(
-          'session/model-unavailable',
-          error instanceof Error ? error.message : String(error),
-          { provider: request.provider, model: request.model },
-        )
       }
+      return { selected }
     })
+  }
+
+  /**
+   * Verify catalog availability and adapter call configuration without writing any state.
+   * @param selection - requested model and optional explicit reasoning effort.
+   * @returns a detached selection with the validated effort, if supplied.
+   */
+  async validateModelSelection(selection: ModelSelection): Promise<AgentModelSelection> {
+    const { provider, model, reasoningEffort } = selection
+    try {
+      await this.requireModel({ provider, model })
+      const selected: AgentModelSelection = {
+        provider,
+        model,
+        ...reasoningEffort === undefined ? {} : { reasoningEffort: ReasoningEffortId(reasoningEffort) },
+      }
+      await this.ctx.llm.resolveCallConfig(selected)
+      return selected
+    } catch (error) {
+      this.rejectSelection({ provider, model }, error)
+    }
+  }
+
+  private rejectSelection(selection: Pick<ModelSelection, 'provider' | 'model'>, error: unknown): never {
+    if (remoteErrorOf(error) !== undefined) throw error
+    throw new RemoteError(
+      'session/model-unavailable',
+      error instanceof Error ? error.message : String(error),
+      { provider: selection.provider, model: selection.model },
+      { cause: error },
+    )
   }
 
   /**

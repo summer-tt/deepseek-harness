@@ -67,7 +67,7 @@ const GROUPS = [{
   }],
 }]
 
-/** Boot the plugin over fake faces + a stateful fake host (current moves on selectModel). */
+/** Boot the plugin over fake faces + a stateful fake host (current moves on selectSessionModel). */
 async function bench(locale: 'zh' | 'en' = 'zh') {
   const ctx = new Context()
   let defaultSelection: ModelSelection = { provider: 'deepseek-official', model: 'deepseek-v4-flash' }
@@ -78,8 +78,10 @@ async function bench(locale: 'zh' | 'en' = 'zh') {
   let routable = true
   let catalogFailure = false
   let groups = GROUPS
-  let selectionFailure: RemoteError<'session/writer-held'> | undefined
+  let selectionFailure: RemoteError<'session/writer-held' | 'gateway/method-unavailable'> | undefined
+  const selectModel = vi.fn()
   const sessionRemote = {
+    selectModel,
     modelCatalog: () => {
       calls.models += 1
       if (catalogFailure) return Promise.reject(new Error('catalog offline'))
@@ -93,7 +95,7 @@ async function bench(locale: 'zh' | 'en' = 'zh') {
         },
       })
     },
-    selectModel: (payload: { sessionId: SessionId; provider: string; model: string; reasoningEffort?: string }) => {
+    selectSessionModel: (payload: { sessionId: SessionId; provider: string; model: string; reasoningEffort?: string }) => {
       calls.select += 1
       if (selectionFailure !== undefined) return Promise.resolve({ ok: false as const, error: selectionFailure })
       selected = {
@@ -182,7 +184,12 @@ async function bench(locale: 'zh' | 'en' = 'zh') {
     return { ...handle, projection }
   }
   return {
-    ctx, fiber, mint, calls, remote, track,
+    ctx, fiber, mint, calls, remote, track, selectModel,
+    rejectUnsupportedSelection: () => {
+      selectionFailure = new RemoteError('gateway/method-unavailable', 'endpoint unavailable', {
+        endpoint: 'session/selectSessionModel',
+      })
+    },
     contribution: () => contribution!,
     popup: (): PopupSelectSpec => {
       const ui = contribution!.ui
@@ -207,6 +214,20 @@ async function bench(locale: 'zh' | 'en' = 'zh') {
 const projection = (id: string) => ({ sessionId: sid(id) })
 
 describe('ui-model-selection dual entry', () => {
+  it('keeps the current selection when an older Host lacks the session-only method', async () => {
+    const b = await bench()
+    b.mint('older-host')
+    const { sessionId } = projection('older-host')
+    const directory = b.ctx.modelDirectories.directoryFor(sessionId)
+    const before = (await directory.load()).current
+    b.rejectUnsupportedSelection()
+    const seat = b.seat().inject!(sessionId)
+    await expect(seat.select({ provider: 'deepseek-official', model: 'deepseek-v4-pro' }))
+      .resolves.toMatchObject({ ok: false, error: { code: 'gateway/method-unavailable' } })
+    expect(directory.store.getSnapshot().current).toEqual(before)
+    expect(b.selectModel).not.toHaveBeenCalled()
+  })
+
   it('shares the same opener between the model seat and /model for one Session composer', async () => {
     const b = await bench()
     b.mint('a')

@@ -2,7 +2,7 @@
  * Per-session model directory: the ONE state both selection entries share.
  * The /model popup and composer seat combine one shared Host catalog with the
  * Session's durable selection projection, then submit through the same
- * selectModel call. A switch made in either entry updates this shared state.
+ * selectSessionModel call. A switch made in either entry updates this shared state.
  */
 import type { ModelSelectionProjection } from '@deepseek-ai/dsh-agent/types'
 import type { TrackProductEvent } from '@deepseek-ai/dsh-client-product-analytics/client'
@@ -58,7 +58,7 @@ export class ModelDirectory {
    * @param track - desktop-only callback after a successful user selection.
    */
   constructor(
-    private readonly sessions: Pick<TypertClientRemote['session'], 'selectModel'>,
+    private readonly sessions: Pick<TypertClientRemote['session'], 'selectSessionModel'>,
     private readonly sessionId: SessionId,
     private readonly available: () => boolean,
     private readonly catalog: ModelCatalogDirectory,
@@ -96,7 +96,7 @@ export class ModelDirectory {
     const nextEffort = selection.reasoningEffort ?? this.catalog.reasoningFor(selection)?.defaultEffort
     const generation = ++this.generation
     this.store.update((s) => { s.status = 'selecting'; s.pending = selection; s.error = null })
-    const result = await this.sessions.selectModel({
+    const result = await this.sessions.selectSessionModel({
       sessionId: this.sessionId,
       provider: selection.provider,
       model: selection.model,

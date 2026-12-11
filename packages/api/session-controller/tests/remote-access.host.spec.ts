@@ -182,6 +182,22 @@ describe('Session Controller access', () => {
     }
   })
 
+  it('authorizes session-only model selection for the named Session without granting legacy selection', async () => {
+    const { ctx } = await harness()
+    await ctx.plugin(TypertGatewayService)
+    guestPolicy(ctx, {
+      role: { name: 'test:session-model-selector', resource: 'session', actions: ['session/selectSessionModel'] },
+      resource: { kind: 'session', id: SHARED },
+    })
+    const args = (sessionId: SessionId) => ({ request: { sessionId, provider: 'missing', model: 'missing' } })
+    await expect(guestCall(ctx, 'selectSessionModel', args(SHARED)))
+      .rejects.toMatchObject({ code: 'session/model-unavailable' })
+    await expect(guestCall(ctx, 'selectSessionModel', args(PRIVATE)))
+      .rejects.toMatchObject({ code: 'remote-access/denied', details: { reason: 'no-allow' } })
+    await expect(guestCall(ctx, 'selectModel', args(SHARED)))
+      .rejects.toMatchObject({ code: 'remote-access/denied', details: { reason: 'no-allow' } })
+  })
+
   it('lets a global role call session/list and lists only the Sessions a Session role admits', async () => {
     const { ctx, as } = await harness()
     await ctx.plugin(TypertGatewayService)
