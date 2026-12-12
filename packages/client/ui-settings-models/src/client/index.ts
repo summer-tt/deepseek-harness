@@ -157,7 +157,7 @@ export function apply(ctx: ClientContext): void {
           t,
           load: async () => {
             const [catalog, settings] = await Promise.all([
-              scope.remote.session.modelCatalog(), scope.remote.settings.describe(),
+              scope.remote.session.localModelCatalog(), scope.remote.settings.describe(),
             ])
             if (!catalog.ok || !settings.ok) return undefined
             const entry = settings.value.namespaces.find(row => row.ns === namespace)

@@ -58,7 +58,7 @@ function modelsApi(options: {
       ? { ok: true as const, value: { groups: options.groups ?? [], failures: options.failures ?? [] } }
       : { ok: false as const, error: new RemoteError('gateway/internal', options.error, {}) }),
   }))
-  return { ctx: ctxWith({ session: { modelCatalog: models } }), models }
+  return { ctx: ctxWith({ session: { localModelCatalog: models } }), models }
 }
 
 function deferred<T>() {
@@ -221,6 +221,34 @@ describe('SubagentModelSelectionCardController', () => {
     })
   })
 
+  it('offers only local routes and keeps a saved relay route removable', async () => {
+    const host = stubConfigForm<SubagentModelSelectionSettings>()
+    const saved = { provider: 'peer-alpha', model: 'fast' }
+    const local = { id: 'alpha', name: 'Alpha', models: [{ id: 'fast', name: 'Fast' }] }
+    const modelCatalog = vi.fn(async () => ({ ok: true, value: {
+      groups: [local, { ...local, id: saved.provider }, { ...local, id: 'peer-beta' }], failures: [],
+    } }))
+    const localModelCatalog = modelsApi({ groups: [local] }).models
+    const controller = new SubagentModelSelectionCardController(host.scope, ctxWith({ session: { modelCatalog, localModelCatalog } }))
+    host.publish({ status: 'ready', writable: true, revision: 1, user: {}, value: { enabled: true, allowedModels: [saved] } })
+    const face = controller.inject()
+    const state = () => face.hooks.subagentModelSelectionCard.getSnapshot()
+    await vi.waitFor(() => { expect(state().catalogStatus).toBe('ready') })
+    expect(modelCatalog).not.toHaveBeenCalled()
+    expect(state().candidates).toMatchObject([
+      { provider: 'alpha', available: true, selected: false },
+      { ...saved, available: false, selected: true },
+    ])
+    face.toggleModel('peer-alpha\0fast')
+    face.toggleModel('alpha\0fast')
+    face.save()
+    expect(host.mutate).toHaveBeenCalledWith([
+      { op: 'set', path: ['enabled'], value: true },
+      { op: 'set', path: ['allowedModels'], value: [{ provider: 'alpha', model: 'fast' }] },
+    ], 1)
+    controller.dispose()
+  })
+
   it('reports a directory error and retries it', async () => {
     const host = stubConfigForm<SubagentModelSelectionSettings>()
     const models = modelsApi({ error: 'offline' })
@@ -311,7 +339,7 @@ describe('SubagentModelSelectionCardController', () => {
       })
       .mockImplementationOnce(() => refreshed.promise)
     const controller = new SubagentModelSelectionCardController(
-      host.scope, ctxWith({ session: { modelCatalog: models } }),
+      host.scope, ctxWith({ session: { localModelCatalog: models } }),
     )
     const face = controller.inject()
     const state = () => face.hooks.subagentModelSelectionCard.getSnapshot()
@@ -390,7 +418,7 @@ describe('SubagentModelSelectionCardController', () => {
         },
       })
     const controller = new SubagentModelSelectionCardController(
-      host.scope, ctxWith({ session: { modelCatalog: models } }),
+      host.scope, ctxWith({ session: { localModelCatalog: models } }),
     )
     const state = () => controller.inject().hooks.subagentModelSelectionCard.getSnapshot()
     await vi.waitFor(() => { expect(state().candidates[0]?.provider).toBe('alpha') })
@@ -446,7 +474,7 @@ describe('SubagentModelSelectionCardController', () => {
 
     const pending = deferred<never>()
     const models = vi.fn(() => pending.promise)
-    const controller = new SubagentModelSelectionCardController(host.scope, ctxWith({ session: { modelCatalog: models } }))
+    const controller = new SubagentModelSelectionCardController(host.scope, ctxWith({ session: { localModelCatalog: models } }))
     const face = controller.inject()
     face.toggleEnabled()
     face.retryCatalog()
@@ -458,7 +486,7 @@ describe('SubagentModelSelectionCardController', () => {
     const pendingResolve = deferred<never>()
     const resolving = new SubagentModelSelectionCardController(
       host.scope,
-      ctxWith({ session: { modelCatalog: () => pendingResolve.promise } }),
+      ctxWith({ session: { localModelCatalog: () => pendingResolve.promise } }),
     )
     const resolvingFace = resolving.inject()
     resolvingFace.toggleEnabled()

@@ -29,7 +29,7 @@ async function bench(served?: string[]) {
     ? { ok: false, error: new RemoteError('gateway/internal', 'no provider', {}) }
     : { ok: true, value: { writable: true, hasDocument: true, namespaces: served.map(ns => view(ns)) } }))
   const remote = new TestRemote(ctx, {
-    session: { modelCatalog: models },
+    session: { localModelCatalog: models },
     settings: { describe: describeSettings },
   })
   await ctx.plugin({ inject: [...settingsInject], apply: settingsApply }).await()

@@ -471,11 +471,20 @@ export class SessionController extends TypertRemoteService {
   }
 
   /**
-   * Describe every currently routable model for Host-generation selectors.
+   * List models for Session selectors. Relays may include providers from other Hosts.
    * @returns provider-grouped models, the deployment default, and isolated provider failures.
    */
   @Remote('modelCatalog')
   modelCatalog(): Promise<ModelCatalog> {
+    return this.localModelCatalog()
+  }
+
+  /**
+   * List only this Host's models for profile settings. Relays must leave this catalog unchanged.
+   * @returns local provider groups, the profile default and per-provider failures.
+   */
+  @Remote('localModelCatalog')
+  localModelCatalog(): Promise<ModelCatalog> {
     return buildModelCatalog(this.ctx)
   }
 
