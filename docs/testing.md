@@ -18,11 +18,13 @@ Session fixtures retain headers and payloads but omit body sequence/time envelop
 
 ## How specs execute
 
-Forked workers run several spec files at once, the coverage gate splits into [concurrent partitions](../scripts/coverage-partitions.ts) beside the other gates in its job, and the self-hosted runners share one host and one volume. Only the process is isolated: ports, predictable paths, external namespaces, and inherited children are not. Own each acquired resource through teardown. A spec passing only alone has a test defect, not an unstable runner. [dsh-ci-test-reliability](../.agents/skills/dsh-ci-test-reliability/SKILL.md) owns the allocation, restoration, synchronization, timeout-budget, platform, and teardown rules; its [flake diagnosis workflow](../.agents/skills/dsh-ci-test-reliability/references/ci-flake-diagnosis.md) classifies an existing probabilistic failure. [Unexpected fork exits](../scripts/coverage-fork-diagnostics.ts) report PID, file, code, and signal.
+Forks and [coverage partitions](../scripts/coverage-partitions.ts) share disks, ports and external resources. Own each through teardown. See [dsh-ci-test-reliability](../.agents/skills/dsh-ci-test-reliability/SKILL.md), [flake diagnosis](../.agents/skills/dsh-ci-test-reliability/references/ci-flake-diagnosis.md) and [fork exit diagnostics](../scripts/coverage-fork-diagnostics.ts).
 
 ## The with-key policy: inference is cheap here
 
-We are DeepSeek — do not ration real-API tests. A no-key test proves plumbing; only a with-key run proves the agent works against a real model. Cover file-writing prompts, multi-turn conversations, tool use, and mid-stream cancellation. Highest-value are **smoke tests** that boot a shipped `dsh` profile, send one prompt, and check the world — they catch the "green unit tests, broken product" class that mocks cannot ([postmortem 0001](postmortem/0001-acp-default-export-drops-inject.md)). Self-skip keeps secretless CI and keyless contributors unblocked; it is not a cost signal. Profile-level integration tests live under `apps/cli/tests/profiles/`; package-specific compositions stay with their package tests.
+Live profile tests belong under `apps/cli/tests/profiles/`, package compositions alongside their packages. Cover writes, multi-turn conversations, tools and mid-stream cancellation with real models. Skip without credentials. Check external results through shipped profiles ([postmortem 0001](postmortem/0001-acp-default-export-drops-inject.md)).
+
+Unit and Web replay files get private homes. New [e2e suites](../vitest.e2e.config.ts) default to `local` without provider keys. Register live suites under `provider` or `mixed`. Only `provider` retries transient transport failures. Full Web replay uses up to four workers by default after exclusive files. Set `DSH_WEB_SNAPSHOT_WORKERS=1` for serial replay.
 
 ## Prefer the real implementation over a mock
 

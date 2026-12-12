@@ -704,10 +704,12 @@ export class Session implements SessionFace {
     return this.jumpPromise
   }
 
-  /** Rebuild an opened history source after address replacement.
+  /**
+   * Rebuild an opened history source after address replacement.
    *  Invalidates any in-flight open first; projection state belongs to the independently
    *  reconnecting control stream and remains untouched.
-   *  @param beforeOpen Optional bounded wait for the renderer to commit removal. */
+   * @param beforeOpen Optional bounded wait for the renderer to commit removal.
+   */
   async resync(beforeOpen?: Promise<void>): Promise<void> {
     if (this.openState === 'cold') return // never opened: no window to rebuild (doOpen flips to 'loading' synchronously, so cold implies no in-flight open)
     const generation = ++this.openGeneration
@@ -724,7 +726,7 @@ export class Session implements SessionFace {
       return
     }
     const release = Promise.withResolvers<undefined>()
-    const deadline = setTimeout(() => release.resolve(undefined), DESKTOP_HISTORY_REMOVAL_WAIT_MS)
+    const deadline = setTimeout(() => { release.resolve(undefined) }, DESKTOP_HISTORY_REMOVAL_WAIT_MS)
     const endWait = (): void => {
       clearTimeout(deadline)
       release.resolve(undefined)
@@ -983,30 +985,32 @@ export class Session implements SessionFace {
     }
   }
 
-  /** Apply an acknowledged notice on this binding. The observer must register before applying. */
+  /**
+   * Apply an acknowledged notice on this binding. The observer must register before applying.
+   * @param revision Main-process retirement revision.
+   * @param acknowledge Confirm removal after the renderer commits.
+   */
   retireDesktopHistory(revision: number, acknowledge: () => void): void {
     const completion = Promise.withResolvers<undefined>()
-    let applied = false
-    let accepting = true
-    let epoch: number | undefined
+    const notice = { applied: false, accepting: true, epoch: undefined as number | undefined }
     const apply = (): number | undefined => {
-      if (!accepting) return undefined
-      if (!applied) {
-        applied = true
-        epoch = this.clearDesktopHistory(false, completion.promise)
+      if (!notice.accepting) return undefined
+      if (!notice.applied) {
+        notice.applied = true
+        notice.epoch = this.clearDesktopHistory(false, completion.promise)
       }
-      return epoch
+      return notice.epoch
     }
     try {
       this.historyRetirementObserver?.(revision, apply, () => {
-        if (epoch === undefined) return
-        epoch = undefined
+        if (notice.epoch === undefined) return
+        notice.epoch = undefined
         completion.resolve(undefined)
         acknowledge()
       })
     } finally {
-      accepting = false
-      if (!applied) {
+      notice.accepting = false
+      if (!notice.applied) {
         this.clearDesktopHistory(false)
         completion.resolve(undefined)
       }
@@ -1039,113 +1043,48 @@ export class Session implements SessionFace {
     return clearedEpoch
   }
 
-  /**
-   * Read one exact target window by its own offsets, beside the committed window.
-   *
-   * This never extends the committed window: the answer is a separate bounded read that a
-   * caller renders in its own region, so live follow, projections, assistant frames and the
-   * composer keep flowing without waiting for it. A journal that cannot answer exactly - a
-   * cold read, a remote Host, a missing generation or a window past the attested cut - is a
-   * miss, and the caller resolves it through its ordinary paging path.
-   * @param startSeq - Inclusive first wanted offset.
-   * @param endSeq - Exclusive last wanted offset, at most one logical page wide.
-   * @returns The exact requested entries and the generation that authorized them.
-   */
-  /**
-   * Whether a read's captured authority still describes this Session.
-   *
-   * This is the synchronous gate a view applies immediately before publishing bytes: the
-   * generation, the attested version, the binding identity and the exact address must all
-   * still match, and permission must still be granted. A version-only change is enough to
-   * refuse it, which the epoch alone cannot see.
-   * @param authority - the authority recorded when the read was dispatched.
-   * @returns whether these bytes may still be shown.
-   */
+  /** Recheck the exact binding and address captured before dispatch, including on a relay retry. */
+  private ownsSeek(read: Omit<SeekHistoryAuthority, 'historyVersion'>): boolean {
+    return this.openState === 'open' && this.historyAvailability === 'confirmed' && !this.desktopHistoryCompatibility
+      && this.openGeneration === read.generation && this.desktopHistoryBinding === read.binding
+      && (read.remoteHistoryEpoch === undefined || read.remoteHistoryEpoch === this.historyEpoch)
+      && sameHistoryValue(this.sessionAddress(), read.address) && this.options.history?.desktop?.available(read.binding) === true
+  }
+
   holdsSeekAuthority(authority: SeekHistoryAuthority): boolean {
-    const desktop = this.options.history?.desktop
-    if (this.openState !== 'open' || this.historyAvailability !== 'confirmed') return false
-    if (this.openGeneration !== authority.generation) return false
-    if (authority.remoteHistoryEpoch === undefined) {
-      if (this.desktopHistoryVersion !== authority.historyVersion) return false
-    } else if (authority.remoteHistoryEpoch !== this.historyEpoch || this.remoteSeekVersion !== authority.historyVersion) return false
-    if (this.desktopHistoryBinding !== authority.binding) return false
-    if (this.desktopHistoryCompatibility) return false
-    // Addresses are value objects: `sessionAddress()` builds a fresh one on every call, so a
-    // reference test would refuse every real publication. The comparison is structural.
-    if (!sameHistoryValue(this.sessionAddress(), authority.address)) return false
-    return desktop !== undefined && desktop.available(authority.binding)
+    const version = authority.remoteHistoryEpoch === undefined ? this.desktopHistoryVersion : this.remoteSeekVersion
+    return version === authority.historyVersion && this.ownsSeek(authority)
+  }
+
+  private acceptRelayVersion(version: string): boolean {
+    if (this.remoteSeekVersion !== undefined && this.remoteSeekVersion !== version) {
+      void this.invalidateRewoundHistory()
+      return false
+    }
+    this.remoteSeekVersion = version
+    return true
   }
 
   async seekHistory(startSeq: number, endSeq: number): Promise<SeekHistoryWindow | undefined> {
-    if (this.openState !== 'open' || this.historyAvailability !== 'confirmed') return undefined
     const binding = this.desktopHistoryBinding
     const desktop = this.options.history?.desktop
+    if (binding === undefined || desktop === undefined) return undefined
+    const read = {
+      generation: this.openGeneration, binding, address: this.sessionAddress(),
+      ...(binding.scope === undefined ? {} : { remoteHistoryEpoch: this.historyEpoch }),
+    }
+    if (!this.ownsSeek(read)) return undefined
     const version = this.desktopHistoryVersion
-    if (binding?.scope !== undefined && desktop?.available(binding) === true) return this.seekRelayHistory(binding, startSeq, endSeq)
-    if (binding?.paged !== true || desktop === undefined || version === undefined) return undefined
-    if (this.desktopHistoryCompatibility) return undefined
-    // The caller names a target window, but only offsets this Session has actually observed
-    // are attestable. A caller adding a fixed lookahead to a near-tail anchor would otherwise
-    // ask for rows past the attested cut, which the Host must refuse - turning a reachable
-    // target into a miss. Clamping to the confirmed tail keeps the request inside what this
-    // Session can vouch for, and Main's own bound still decides the answer.
-    // Only the cut the Host accepted for this same version is attestable. The window's own tail
-    // is not: it includes rows appended after the opening, which the Host never vouched for at
-    // this version, and reading it would materialise every consumed page on each call.
-    const attestedEnd = this.acceptedCut?.historyVersion === version ? this.acceptedCut.endSeq : undefined
-    const boundedEnd = attestedEnd === undefined ? endSeq : Math.min(endSeq, attestedEnd)
-    if (boundedEnd <= startSeq) return undefined
-    const generation = this.openGeneration
-    const window = await desktop.seek(binding, { historyVersion: version, startSeq, endSeq: boundedEnd })
-    // Everything the asynchronous read depended on is re-read here: a rewind, a replaced
-    // generation or a lost binding between dispatch and arrival makes this a miss, so a
-    // stale body can never reach a view.
-    if (window === undefined || this.desktopHistoryBinding !== binding || this.openGeneration !== generation
-      || this.desktopHistoryVersion !== version || !desktop.available(binding)) return undefined
-    return {
-      entries: historyEntries(window.entries),
-      startSeq: window.startSeq,
-      endSeq: window.endSeq,
-      historyVersion: window.historyVersion,
-      // The authority that was in force when this read started, carried out unchanged so a
-      // consumer can compare it against the live Session instead of trusting a later state.
-      authority: { generation, historyVersion: version, binding, address: this.sessionAddress() },
-    }
-  }
-
-  private async seekRelayHistory(binding: DesktopHistoryBinding, startSeq: number, endSeq: number): Promise<SeekHistoryWindow | undefined> {
-    const desktop = this.options.history?.desktop
-    const throughSeq = this.durableEntries.at(-1)?.event.seq
-    if (desktop === undefined || throughSeq === undefined || !Number.isSafeInteger(startSeq) || !Number.isSafeInteger(endSeq)
-      || startSeq < 0 || endSeq - startSeq > DESKTOP_HISTORY_SEEK_RECORDS) return undefined
-    const boundedEnd = Math.min(endSeq, throughSeq + 1)
-    if (boundedEnd <= startSeq) return undefined
-    const generation = this.openGeneration
-    const remoteHistoryEpoch = this.historyEpoch
-    const current = (): boolean => generation === this.openGeneration && remoteHistoryEpoch === this.historyEpoch
-      && this.desktopHistoryBinding === binding && desktop.available(binding)
-    let window = await desktop.relaySeek(binding, { startSeq, endSeq: boundedEnd, throughSeq })
-    if (!current()) return undefined
-    // A large record later in the page can exceed the reply budget even when the
-    // target turn fits. Retry just its prefix before falling back to sequential history.
-    const prefixEnd = startSeq + 32
-    if (window === undefined && prefixEnd < boundedEnd) {
-      window = await desktop.relaySeek(binding, { startSeq, endSeq: prefixEnd, throughSeq })
-      if (!current() || window === undefined) return undefined
-      const turn = window.entries[0]?.event
-      if (turn?.type !== 'turn/start' || !window.entries.some(({ event }) => event.type === 'turn/end'
-        && (event.data as { turn?: number }).turn === (turn.data as { turn?: number }).turn)) return undefined
-    }
-    if (window === undefined) return undefined
+    const window = binding.scope === undefined
+      ? await desktop.localWindow(binding, startSeq, endSeq, version, this.acceptedCut)
+      : await desktop.relayWindow(binding, startSeq, endSeq, this.durableEntries.at(-1)?.event.seq, () => this.ownsSeek(read))
+    if (window === undefined || !this.ownsSeek(read)) return undefined
     const { historyVersion } = window
-    if (this.remoteSeekVersion !== undefined && this.remoteSeekVersion !== historyVersion) {
-      void this.invalidateRewoundHistory()
-      return undefined
-    }
-    this.remoteSeekVersion = historyVersion
+    const valid = binding.scope === undefined ? this.desktopHistoryVersion === historyVersion : this.acceptRelayVersion(historyVersion)
+    if (!valid) return undefined
     return {
-      ...window, entries: historyEntries(window.entries),
-      authority: { generation, historyVersion, remoteHistoryEpoch, binding, address: this.sessionAddress() },
+      entries: historyEntries(window.entries), startSeq: window.startSeq, endSeq: window.endSeq, historyVersion,
+      authority: { ...read, historyVersion },
     }
   }
 
@@ -1334,11 +1273,7 @@ export class Session implements SessionFace {
           const page = await desktop.relaySeek(binding, { startSeq, endSeq, throughSeq })
           if (page === undefined || this.desktopHistoryBinding !== binding || generation !== this.openGeneration
             || this.historyEpoch !== epoch || this.events !== events) return undefined
-          if (this.remoteSeekVersion !== undefined && this.remoteSeekVersion !== page.historyVersion) {
-            void this.invalidateRewoundHistory()
-            return undefined
-          }
-          this.remoteSeekVersion = page.historyVersion
+          if (!this.acceptRelayVersion(page.historyVersion)) return undefined
           return { records: page.entries, hasMore: startSeq > 0 }
         },
       }),
@@ -1378,7 +1313,7 @@ export class Session implements SessionFace {
         if (page.staged !== true || this.stagedStillAllowed()) return true
         // The opening is refused before it can commit, so the stream is still uncommitted and
         // can wait for an admitted one. Withdrawing the hint makes the next answer the Host's.
-        this.events?.retireWarmOpening()
+        events.retireWarmOpening()
         return false
       },
       publish: (change) => {

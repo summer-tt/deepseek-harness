@@ -53,14 +53,16 @@ async function processResult(handle: SubprocessHandle) {
   return { ...result, stdout: handle.collected.stdout?.readFrom(0).text, stderr: handle.collected.stderr?.readFrom(0).text }
 }
 
+async function removeDirectory(test: Awaited<ReturnType<typeof setup>>, root: string) {
+  const result = await processResult(test.ctx.subprocess.spawn({
+    argv: [test.hello.executable, '-e', 'require("node:fs").rmSync(process.argv[1],{recursive:true,force:true})', root],
+    cwd: test.hello.workspace, stdio: { stdin: 'ignore', stdout: { maxBytes: 1024 }, stderr: { maxBytes: 1024 } }, graceMs: 500,
+  }))
+  expect(result.exitCode, result.stderr).toBe(0)
+}
+
 async function removeOwned(test: Awaited<ReturnType<typeof setup>>) {
-  try {
-    const handle = test.ctx.subprocess.spawn({
-      argv: [test.hello.executable, '-e', 'require("node:fs").rmSync(process.argv[1],{recursive:true,force:true})', test.root],
-      cwd: test.hello.workspace, stdio: { stdin: 'ignore', stdout: { maxBytes: 1024 }, stderr: { maxBytes: 1024 } }, graceMs: 500,
-    })
-    await processResult(handle)
-  } finally { await test.dispose() }
+  try { await removeDirectory(test, test.root) } finally { await test.dispose() }
 }
 
 describe.skipIf(!enabled)('POSIX SSH runtime acceptance', () => {
@@ -211,9 +213,9 @@ describe.skipIf(!enabled)('POSIX SSH runtime acceptance', () => {
 
   it('reports unknown outcomes on disconnect and stops the remote managed descendants without replay', async () => {
     const observer = await setup()
-    const victim = await setup()
-    const victimConnection = victim.ctx.ssh
+    let victim: Awaited<ReturnType<typeof setup>> | undefined
     try {
+      victim = await setup()
       const code = 'const fs=require(\'node:fs\');require(\'node:child_process\').spawn(process.execPath,[\'-e\',\'setInterval(()=>{},1000)\'],{detached:true,stdio:\'ignore\'}).unref();fs.appendFileSync(\'launches\',\'one\\n\');process.stdout.write(fs.readFileSync(\'/proc/self/cgroup\',\'utf8\'));setInterval(()=>{},1000);'
       const handle = victim.ctx.subprocess.spawn({
         argv: [victim.hello.executable, '-e', code], cwd: victim.root,
@@ -235,13 +237,13 @@ describe.skipIf(!enabled)('POSIX SSH runtime acceptance', () => {
       }
       expect(await observer.ctx.fs.readText(await observer.ctx.fs.resolve(`${victim.root}/launches`))).toBe('one\n')
     } finally {
-      await victim.dispose().catch(() => {})
-      await victimConnection.dispose()
       try {
-        await processResult(observer.ctx.subprocess.spawn({
-          argv: [observer.hello.executable, '-e', 'require("node:fs").rmSync(process.argv[1],{recursive:true,force:true})', victim.root],
-          cwd: observer.root, stdio: { stdin: 'ignore', stdout: { maxBytes: 1024 }, stderr: { maxBytes: 1024 } }, graceMs: 500,
-        }))
+        if (victim !== undefined) {
+          const connection = victim.ctx.ssh
+          try { await victim.dispose() } finally {
+            try { await connection.dispose() } finally { await removeDirectory(observer, victim.root) }
+          }
+        }
       } finally { await removeOwned(observer) }
     }
   }, 60_000)

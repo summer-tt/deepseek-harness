@@ -207,8 +207,9 @@ export default defineConfig({
   resolve: { alias: testingAliases },
   test: {
     ...localWorkerBudget,
+    globalSetup: ['./scripts/test-home-root.ts'],
     setupFiles: [
-      './scripts/test-proxy-environment.ts', './scripts/test-dom-environment.ts', './scripts/test-official-listing-guard.ts',
+      './scripts/test-home.ts', './scripts/test-keyless.ts', './scripts/test-proxy-environment.ts', './scripts/test-dom-environment.ts', './scripts/test-official-listing-guard.ts',
     ],
     // .tsx: client component specs (jsdom via per-file @vitest-environment pragma).
     include: testIncludes,
@@ -227,8 +228,9 @@ export default defineConfig({
           // Linux, and Windows. Forked workers avoid that shared thread path.
           pool: 'forks',
           ...laneTestBudget,
+          globalSetup: ['./scripts/test-home-root.ts'],
           setupFiles: [
-            './scripts/test-proxy-environment.ts', './scripts/test-dom-environment.ts', './scripts/test-official-listing-guard.ts',
+            './scripts/test-home.ts', './scripts/test-keyless.ts', './scripts/test-proxy-environment.ts', './scripts/test-dom-environment.ts', './scripts/test-official-listing-guard.ts',
           ],
           include: testIncludes,
           exclude: [
@@ -247,8 +249,9 @@ export default defineConfig({
           execArgv: [...vitestExecArgv, '--experimental-vm-modules'],
           pool: 'forks',
           ...laneTestBudget,
+          globalSetup: ['./scripts/test-home-root.ts'],
           setupFiles: [
-            './scripts/test-proxy-environment.ts', './scripts/test-dom-environment.ts', './scripts/test-official-listing-guard.ts',
+            './scripts/test-home.ts', './scripts/test-keyless.ts', './scripts/test-proxy-environment.ts', './scripts/test-dom-environment.ts', './scripts/test-official-listing-guard.ts',
           ],
           include: processBoundTests,
           exclude: [

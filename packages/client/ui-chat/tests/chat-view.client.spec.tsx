@@ -5289,6 +5289,9 @@ async function historyAssemblerFactory(): Promise<() => never> {
 }
 
 describe('historical region mount', () => {
+  const address = { kind: 'session', sessionId: SID } as const
+  const authority = { generation: 1, historyVersion: 'v1', address, binding: { ticket: 1, address, scope: undefined } }
+
   it('mounts a historical region with real rows and returns to the newest rows', async () => {
     const later = [userInTurn(8, 'third prompt', 3), assistant(9, 'third response', 3)]
     const entries = [
@@ -5303,7 +5306,7 @@ describe('historical region mount', () => {
     ]
     const readWindow = vi.fn(async (seq: number) => ({
       entries, startSeq: seq, endSeq: seq + entries.length, historyVersion: 'v1',
-      authority: { generation: 1, historyVersion: 'v1' },
+      authority,
     }))
     const holdsHistoryAuthority = vi.fn(() => true)
     const createHistoryAssembler = await historyAssemblerFactory()
@@ -5342,7 +5345,7 @@ describe('historical region mount', () => {
     ]
     const readWindow = vi.fn(async (seq: number) => ({
       entries, startSeq: seq, endSeq: seq + entries.length, historyVersion: 'v1',
-      authority: { generation: 1, historyVersion: 'v1' },
+      authority,
     }))
     const holdsHistoryAuthority = vi.fn(() => true)
     const createHistoryAssembler = await historyAssemblerFactory()
@@ -5372,7 +5375,7 @@ describe('historical region mount', () => {
     ]
     const readWindow = vi.fn(async (seq: number) => ({
       entries, startSeq: seq, endSeq: seq + entries.length, historyVersion: 'v1',
-      authority: { generation: 1, historyVersion: 'v1' },
+      authority,
     }))
     const holdsHistoryAuthority = vi.fn(() => true)
     const createHistoryAssembler = await historyAssemblerFactory()
@@ -5440,7 +5443,7 @@ describe('historical region mount', () => {
     ]
     const readWindow = vi.fn(async (seq: number) => ({
       entries, startSeq: seq, endSeq: seq + entries.length, historyVersion: 'v1',
-      authority: { generation: 1, historyVersion: 'v1' },
+      authority,
     }))
     const createHistoryAssembler = await historyAssemblerFactory()
     // The epoch never moves; only the attested version changes, as a rewind does.
@@ -5468,7 +5471,7 @@ describe('historical region mount', () => {
     ]
     const readWindow = vi.fn(async (seq: number) => ({
       entries, startSeq: seq, endSeq: seq + entries.length, historyVersion: 'v1',
-      authority: { generation: 1, historyVersion: 'v1' },
+      authority,
     }))
     const createHistoryAssembler = await historyAssemblerFactory()
     const h = makeHarness({
@@ -5507,7 +5510,7 @@ describe('historical region mount', () => {
     ]
     const readWindow = vi.fn(async (seq: number) => ({
       entries, startSeq: seq, endSeq: seq + entries.length, historyVersion: 'v1',
-      authority: { generation: 1, historyVersion: 'v1' },
+      authority,
     }))
     const createHistoryAssembler = await historyAssemblerFactory()
     const h = makeHarness({
@@ -5535,7 +5538,7 @@ describe('historical region mount', () => {
     const later = [userInTurn(8, 'third prompt', 3), assistant(9, 'third response', 3)]
     const readWindow = vi.fn(async (seq: number) => ({
       entries: [], startSeq: seq, endSeq: seq, historyVersion: 'v1',
-      authority: { generation: 1, historyVersion: 'v1' },
+      authority,
     }))
     const createHistoryAssembler = await historyAssemblerFactory()
     const h = makeHarness({
@@ -5564,7 +5567,7 @@ describe('historical region mount', () => {
     ]
     const readWindow = vi.fn(async (seq: number) => ({
       entries, startSeq: seq, endSeq: seq + entries.length, historyVersion: 'v1',
-      authority: { generation: 1, historyVersion: 'v1' },
+      authority,
     }))
     const createHistoryAssembler = await historyAssemblerFactory()
     const h = makeHarness({
@@ -5600,7 +5603,7 @@ describe('historical region mount', () => {
     ]
     const readWindow = vi.fn(async (seq: number) => ({
       entries, startSeq: seq, endSeq: seq + entries.length, historyVersion: 'v1',
-      authority: { generation: 1, historyVersion: 'v1' },
+      authority,
     }))
     const createHistoryAssembler = await historyAssemblerFactory()
     const h = makeHarness({

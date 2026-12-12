@@ -6,11 +6,13 @@ import { standardDecoratorPlugin, vitestExecArgv } from './vitest.shared.ts'
 // and replayed keyless e2e scenarios outside the unit/e2e includes. Linux PR CI
 // pins DSH_SNAPSHOT=replay and compares committed goldens; record/refresh remain
 // explicit local workflows. Real-model cases self-skip without DEEPSEEK_API_KEY.
-try {
-  // Node >= 21.7 native; throws when the file does not exist.
-  process.loadEnvFile(new URL('.env', import.meta.url).pathname)
-} catch {
-  // No .env — fine, the environment may already carry the variables.
+const replay = (process.env.DSH_SNAPSHOT ?? 'replay') === 'replay'
+if (!replay) {
+  try {
+    process.loadEnvFile(new URL('.env', import.meta.url).pathname)
+  } catch (error) {
+    if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error
+  }
 }
 
 export default defineConfig({
@@ -28,8 +30,9 @@ export default defineConfig({
       'apps/web/tests/**/*.snapshot.ts',
       'packages/experimental/inspector/tests/client-browser.e2e.ts',
     ],
-    // Local and record runs stay serial. CI runs workspace-mutating HMR and
-    // dynamic Cordis lifecycle coverage before parallelizing the remaining files.
+    globalSetup: ['./scripts/test-home-root.ts'],
+    setupFiles: ['./scripts/test-proxy-environment.ts', './scripts/test-home.ts', ...(replay ? ['./scripts/test-keyless.ts'] : [])],
+    // The replay runner enables parallelism after the exclusive browser tests.
     testTimeout: 180_000,
     hookTimeout: 120_000,
     fileParallelism: false,

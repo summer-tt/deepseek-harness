@@ -38,6 +38,8 @@ describe('web e2e: cold Inbox recovery', () => {
     } finally {
       await handle.close()
     }
+    const workspace = await scaffold.ctx.workspaceRegistry.create(scaffold.workspaceCwd)
+    await workspace.attachSession(SESSION_ID)
     expect(scaffold.ctx.agents.get(SESSION_ID)).toBeUndefined()
     expect(scaffold.ctx.sessions.get(SESSION_ID)).toBeUndefined()
     browser = await chromium.launch()
@@ -52,12 +54,9 @@ describe('web e2e: cold Inbox recovery', () => {
     await scaffold?.close()
   })
 
-  it('restores a pending row on opening and reload, then edits and removes it', async () => {
+  it('restores a pending row on opening and reload, then removes it from the queue for editing', async () => {
     onTestFailed(() => saveFailureShot(page, 'web-e2e-cold-inbox'))
-    const group = page.locator('[role="treeitem"]').first()
-    await group.waitFor({ timeout: 15_000 })
-    await group.click()
-    await page.locator('[role="treeitem"]').nth(1).click()
+    await page.getByRole('treeitem').filter({ hasText: 'Untitled' }).click({ timeout: 15_000 })
     const dock = page.locator('[data-queue-dock]')
     await dock.getByText(PENDING_TEXT, { exact: true }).waitFor({ timeout: 15_000 })
     await compareOrRefreshGolden(EXPECTED,
@@ -65,11 +64,14 @@ describe('web e2e: cold Inbox recovery', () => {
     await page.reload({ waitUntil: 'load' })
     await dock.getByText(PENDING_TEXT, { exact: true }).waitFor({ timeout: 15_000 })
     await dock.getByRole('button', { name: 'Edit queued message', exact: true }).click()
-    await dock.getByRole('textbox').fill('Edited after recovery')
-    await dock.getByRole('button', { name: 'Save queued message', exact: true }).click()
-    await dock.getByText('Edited after recovery', { exact: true }).waitFor()
-    await dock.getByRole('button', { name: 'Remove queued message', exact: true }).click()
+    const input = page.locator('[data-composer-card][data-queue-edit] [data-composer-input]')
+    await input.waitFor()
+    await expect.poll(() => input.textContent(), { timeout: 5000 }).toBe(PENDING_TEXT)
     await dock.waitFor({ state: 'detached' })
+    await input.fill('Edited after recovery')
+    await expect.poll(() => input.textContent()).toBe('Edited after recovery')
+    expect(await input.isEditable()).toBe(true)
+    expect(await dock.count()).toBe(0)
     expect(tripwire.pageErrors).toEqual([])
   })
 })

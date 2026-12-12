@@ -2,7 +2,7 @@
 import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import {
-  BYTES_PER_MIB, DEFAULT_HISTORY_CACHE_BUDGET, DESKTOP_HISTORY_PAGE_SIZE,
+  BYTES_PER_MIB, DEFAULT_HISTORY_CACHE_BUDGET, DESKTOP_HISTORY_PAGE_SIZE, DESKTOP_HISTORY_SEEK_RECORDS,
   cacheEntryOverhead, desktopHistoryKey, selectHistory,
   type DesktopHistoryBridge, type DesktopHistoryCheckout, type DesktopHistoryCommands, type DesktopHistoryNotice,
   type DesktopHistoryOpening, type DesktopHistoryScope, type DesktopHistorySeekRequest,
@@ -203,7 +203,8 @@ export class DesktopHistoryClient {
   release(checkout: DesktopHistoryBinding, window?: DurableHistoryWindow, reset = false): void {
     const pending = this.pendingRetain.get(checkout.ticket)
     if (pending !== undefined) {
-      this.send(pending.finally(() => this.bridge.request('release', checkout.ticket, undefined, false)))
+      const release = () => this.bridge.request('release', checkout.ticket, undefined, false)
+      this.send(pending.then(release, release))
       return
     }
     const selected = checkout.paged !== true && this.active && window !== undefined && this.allowed(checkout.address)
@@ -216,6 +217,7 @@ export class DesktopHistoryClient {
   }
 
   /**
+   * Retain accepted pages in order before releasing this ticket.
    * @param checkout Current paged binding.
    * @param historyVersion Version from the accepted exact response.
    * @param startSeq Inclusive offset of that response.
@@ -244,11 +246,11 @@ export class DesktopHistoryClient {
    * @returns Main's bounded staged body for the latest accepted opening, or a miss.
    */
   async candidate(checkout: DesktopHistoryBinding): Promise<DesktopHistoryStagedOpening | undefined> {
-    if (checkout.paged !== true || !this.active || this.owner === undefined || !this.allowed(checkout.address)) return undefined
+    if (checkout.paged !== true || !this.available(checkout)) return undefined
     const revision = this.authorizationRevision
     try {
       const staged = await this.bridge.request('candidate', checkout.ticket)
-      if (revision !== this.authorizationRevision || !this.active || !this.allowed(checkout.address)) return undefined
+      if (revision !== this.authorizationRevision || !this.available(checkout)) return undefined
       return staged !== undefined && structuredCloneableOpening(staged) ? staged : undefined
     } catch (_error) { return undefined /* An unavailable cache leaves the opening to the Host. */ }
   }
@@ -278,7 +280,7 @@ export class DesktopHistoryClient {
     if (!this.available(checkout)) return false
     const revision = this.authorizationRevision
     try {
-      const accepted = await this.bridge.request('verify', checkout.ticket, opening)
+      const accepted: unknown = await this.bridge.request('verify', checkout.ticket, opening)
       return accepted === true && revision === this.authorizationRevision && this.available(checkout)
     } catch (_error) { return false /* An unavailable cache cannot authorize publication. */ }
   }
@@ -298,6 +300,7 @@ export class DesktopHistoryClient {
   }
 
   /**
+   * Resolve an older page against the confirmed journal cut.
    * @param checkout Current paged binding.
    * @param request Original older-page selector.
    * @param throughSeq Inclusive cut of the current journal.
@@ -316,6 +319,51 @@ export class DesktopHistoryClient {
       if (revision === this.authorizationRevision && this.allowed(checkout.address) && page?.historyVersion === version) return page
       return undefined
     } catch (_error) { return undefined /* An unavailable cache falls back to the Host. */ }
+  }
+
+  /**
+   * Live appends beyond the Host-confirmed cut cannot extend a local seek.
+   * @param binding Current paged checkout.
+   * @param startSeq First requested record.
+   * @param endSeq Exclusive upper bound.
+   * @param historyVersion Version confirmed by the Host.
+   * @param cut Latest confirmed range, when available.
+   * @returns A bounded window or a miss.
+   */
+  async localWindow(
+    binding: DesktopHistoryBinding, startSeq: number, endSeq: number, historyVersion: string | undefined,
+    cut: { readonly historyVersion: string; readonly endSeq: number } | undefined,
+  ): Promise<DesktopHistorySeekWindow | undefined> {
+    if (historyVersion === undefined || binding.paged !== true) return undefined
+    const end = cut?.historyVersion === historyVersion ? Math.min(endSeq, cut.endSeq) : endSeq
+    if (end <= startSeq) return undefined
+    return this.seek(binding, { historyVersion, startSeq, endSeq: end })
+  }
+
+  /**
+   * A shorter retry may fit the reply budget, but must still contain the entire target Turn.
+   * @param binding Current remote checkout.
+   * @param startSeq First requested record.
+   * @param endSeq Exclusive upper bound.
+   * @param throughSeq Last durable record observed by the caller.
+   * @param current Recheck the originating Session before retrying.
+   * @returns The requested window, a complete Turn prefix, or a miss.
+   */
+  async relayWindow(
+    binding: DesktopHistoryBinding, startSeq: number, endSeq: number, throughSeq: number | undefined, current: () => boolean,
+  ): Promise<DesktopHistoryCommands['relaySeek']['result']> {
+    if (throughSeq === undefined || !Number.isSafeInteger(startSeq) || !Number.isSafeInteger(endSeq)
+      || startSeq < 0 || endSeq - startSeq > DESKTOP_HISTORY_SEEK_RECORDS) return undefined
+    const end = Math.min(endSeq, throughSeq + 1)
+    if (end <= startSeq) return undefined
+    const window = await this.relaySeek(binding, { startSeq, endSeq: end, throughSeq })
+    const prefixEnd = startSeq + 32
+    if (window !== undefined || prefixEnd >= end || !current()) return window
+    const prefix = await this.relaySeek(binding, { startSeq, endSeq: prefixEnd, throughSeq })
+    const turn = prefix?.entries[0]?.event
+    if (turn?.type !== 'turn/start' || !prefix?.entries.some(({ event }) => event.type === 'turn/end'
+      && (event.data as { turn?: number }).turn === (turn.data as { turn?: number }).turn)) return undefined
+    return prefix
   }
 
   /**
@@ -342,11 +390,22 @@ export class DesktopHistoryClient {
     } catch (_error) { return undefined /* An unavailable cache falls back to the Host. */ }
   }
 
+  /**
+   * Ask Main to warm a remote page without delaying live updates.
+   * @param checkout Active remote ticket.
+   * @param request Remote window to retain.
+   */
   relayWarm(checkout: DesktopHistoryBinding, request: DesktopHistoryCommands['relayWarm']['args'][1]): void {
     if (checkout.scope === undefined || checkout.paged !== true || !this.available(checkout)) return
     void this.bridge.request('relayWarm', checkout.ticket, request).catch(() => {})
   }
 
+  /**
+   * Discard a remote answer when its authorization changed during IPC.
+   * @param checkout Active remote ticket.
+   * @param request Bounded remote read.
+   * @returns The authorized window or a miss.
+   */
   async relaySeek(checkout: DesktopHistoryBinding, request: DesktopHistoryCommands['relaySeek']['args'][1]):
   Promise<DesktopHistoryCommands['relaySeek']['result']> {
     if (checkout.scope === undefined || !this.available(checkout)) return undefined

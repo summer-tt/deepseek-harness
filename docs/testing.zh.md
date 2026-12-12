@@ -18,11 +18,13 @@ Session fixture 保留 header 与 payload，但省略正文 seq/time envelope；
 
 ## spec 如何被执行
 
-fork 出的 worker 会同时运行多个 spec 文件，coverage gate 会拆成[并发的 partition](../scripts/coverage-partitions.ts)，与同一个 job 中的其它 gate 并排运行，而自托管 runner 共用同一台宿主机和同一个卷。被隔离的只有进程：端口、可预测路径、外部命名空间和继承而来的子进程都不隔离。为每个占用的资源负责到 teardown。只在单独运行时通过的 spec 存在测试缺陷，而非 runner 不稳定。[dsh-ci-test-reliability](../.agents/skills/dsh-ci-test-reliability/SKILL.md) 负责资源分配、状态恢复、同步、超时预算、平台差异与 teardown 规则；它的 [flake 诊断流程](../.agents/skills/dsh-ci-test-reliability/references/ci-flake-diagnosis.md)用于归类已经存在的概率性失败。 [fork 意外退出](../scripts/coverage-fork-diagnostics.ts)时会报告 PID、文件、退出码和信号。
+各个 fork 和 [coverage 分区](../scripts/coverage-partitions.ts) 共用磁盘、端口和外部资源。测试负责清理所占用的资源。参见 [dsh-ci-test-reliability](../.agents/skills/dsh-ci-test-reliability/SKILL.md)、[偶发失败诊断](../.agents/skills/dsh-ci-test-reliability/references/ci-flake-diagnosis.md)和 [fork 退出诊断](../scripts/coverage-fork-diagnostics.ts)。
 
 ## 带密钥策略：推理（inference）在这里很便宜
 
-我们是 DeepSeek，不要吝惜真实 API 测试。无密钥测试只能证明底层通路；只有带密钥运行才能证明 agent（智能体）能对接真实模型正常工作。覆盖文件写入提示词、包含多个轮次的对话、工具使用和流中取消。价值最高的是**冒烟测试**：启动已交付的 `dsh` profile、发送一条提示词，并检查外部世界；它们能捕获「单元测试全绿、产品却坏了」这一类 mock 无法发现的问题（[事故复盘 0001](postmortem/0001-acp-default-export-drops-inject.zh.md)）。自动跳过让无密钥 CI 和无密钥贡献者不受阻塞；它不是成本信号。Profile 级集成测试位于 `apps/cli/tests/profiles/`；包专属组合留在对应包的测试目录中。
+真实 profile 测试放在 `apps/cli/tests/profiles/`，包专属组合放在对应包内。使用真实模型覆盖写文件、多轮对话、工具调用和流式传输中途取消。没有密钥时跳过。通过实际交付的 profile 检查外部结果（[事故复盘 0001](postmortem/0001-acp-default-export-drops-inject.zh.md)）。
+
+单元测试和 Web 回放为每个测试文件分配独立主目录。新增的 [e2e 测试](../vitest.e2e.config.ts) 默认归入不带模型服务密钥的 `local`。将调用真实服务的测试注册到 `provider` 或 `mixed`，只有 `provider` 会在网络请求暂时失败时重试。完整 Web 回放先运行独占用例，再默认使用最多四个 worker。设置 `DSH_WEB_SNAPSHOT_WORKERS=1` 可串行回放。
 
 ## 优先使用真实实现而非 mock
 

@@ -1,0 +1,11 @@
+import { homedir } from 'node:os'
+import { expect, it } from 'vitest'
+import { codingHarness } from './harness.ts'
+
+it.each([undefined, 'todo_write', 'bash'] as const)('only registers the requested headless tool (%s)', async (tool) => {
+  const ctx = await codingHarness(homedir(), tool === undefined ? { persistenceRoot: homedir() } : { tool })
+  try {
+    for (const name of ['todo_write', 'bash']) expect(ctx.tools.get(name) !== undefined).toBe(tool === name)
+    if (tool === 'bash') expect(ctx.sandboxPolicy.resolve()).toMatchObject({ mode: 'workspace-write', workspaceRoot: homedir() })
+  } finally { await ctx.fiber.dispose() }
+})

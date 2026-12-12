@@ -6,11 +6,10 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type {} from '@deepseek-ai/dsh-api-remotes/client'
 import type {
-  SessionBinding, SessionFace, SessionLiveEventEntry,
+  SessionBinding, SessionFace,
 } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { GroupKey } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import { createSnapshotStore, type ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
-import type { SeekAuthority } from './chat/use-chat-navigation.ts'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar-right/client'
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar-browser/client'
@@ -112,13 +111,7 @@ const TURN_WINDOW_RECORDS = 256
  */
 export async function readExactTurn(
   session: SessionFace, anchorSeq: number,
-): Promise<{
-  entries: readonly SessionLiveEventEntry[]
-  startSeq: number
-  endSeq: number
-  historyVersion: string
-  authority: SeekAuthority
-} | undefined> {
+): ReturnType<SessionFace['seekHistory']> {
   const window = await session.seekHistory(anchorSeq, anchorSeq + TURN_WINDOW_RECORDS)
   if (window === undefined) return undefined
   const anchor = window.entries.find(({ event }) => event.seq === anchorSeq)
@@ -130,12 +123,7 @@ export async function readExactTurn(
   const rows = endIndex === -1 ? window.entries : window.entries.slice(0, endIndex + 1)
   const renderable = rows.some(({ event }) =>
     (event.type === 'user/message' || event.type === 'assistant/message') && event.surfaceOp === 'append')
-  if (!renderable) return undefined
-  return {
-    entries: window.entries, startSeq: window.startSeq, endSeq: window.endSeq,
-    historyVersion: window.historyVersion,
-    authority: window.authority,
-  }
+  return renderable ? window : undefined
 }
 
 export function apply(ctx: Context): void {
@@ -385,7 +373,7 @@ export function apply(ctx: Context): void {
           holdsHistoryAuthority: (authority) => {
             if (ctx.sessions.binding(sessionId) !== binding) return false
             const current = ctx.sessions.binding(sessionId)
-            return current !== undefined && current.session.holdsSeekAuthority(authority as never)
+            return current !== undefined && current.session.holdsSeekAuthority(authority)
           },
           loadImage: Object.assign(
             (attachment: ImageAttachmentRef) => ctx.uiConversation.imageUrl(sessionId, attachment),

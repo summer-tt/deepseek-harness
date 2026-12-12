@@ -37,7 +37,7 @@ let ctx: Context | undefined
 
 afterEach(async () => {
   // Dispose the harness even on failure/retry: agent-loop teardown stops the
-  // loop and LocalBashExecutor teardown kills anything the model left running.
+  // loop and shell teardown kills anything the model left running.
   await ctx?.fiber.dispose()
   ctx = undefined
   if (workdir !== undefined) await rm(workdir, { recursive: true, force: true })
@@ -54,7 +54,7 @@ describe.skipIf(!process.env.DEEPSEEK_API_KEY)('coding task: fix a failing test 
     const before = spawnSync('node', ['add.test.js'], { cwd: workdir })
     expect(before.status).not.toBe(0)
 
-    ctx = await codingHarness(workdir, { personaPrefix: SYSTEM_PROMPT })
+    ctx = await codingHarness(workdir, { tool: 'bash', personaPrefix: SYSTEM_PROMPT })
     const agent = await ctx.agentLoop.create(SessionId('e2e-task'), { provider: 'deepseek-official', model: 'deepseek-v4-flash' }, { cwd: workdir })
 
     agent.followup(createUserMessage({

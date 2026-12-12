@@ -1,6 +1,6 @@
 /** Turn jumps and history-prepend anchoring, independent of DOM measurement. */
 import { useLayoutEffect, useState } from 'react'
-import type { SessionSnapshot } from '@deepseek-ai/dsh-api-session-controller/client'
+import type { SessionFace, SessionSnapshot } from '@deepseek-ai/dsh-api-session-controller/client'
 import { SessionSeq } from '@deepseek-ai/dsh-session/types'
 import type { ChatNode } from '../contract/chat-nodes.ts'
 import type { ChatScrollPosition, ChatViewSlotProps } from '../contract/slots.ts'
@@ -49,17 +49,11 @@ export interface ChatReadingWindow {
    * The view re-checks it synchronously before publishing, so a change that leaves the epoch
    * untouched - a version-only transition - still refuses stale bytes.
    */
-  readonly authority?: SeekAuthority
+  readonly authority?: Parameters<SessionFace['holdsSeekAuthority']>[0]
   /** The Turn the reader clicked, so the region can align that row rather than its first. */
   readonly anchorTurn?: number
   /** The exact rail mark that started this jump, kept so a failed region can recover once. */
   readonly anchorItem?: TurnRailItem
-}
-
-/** The Session-side identity an exact answer was produced under. */
-export interface SeekAuthority {
-  readonly generation: number
-  readonly historyVersion: string
 }
 
 interface TurnJump {

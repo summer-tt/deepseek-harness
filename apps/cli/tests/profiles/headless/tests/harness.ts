@@ -3,7 +3,9 @@ import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
-import { LocalBashExecutor } from '@deepseek-ai/dsh-bash-local'
+import { SandboxBashExecutor } from '@deepseek-ai/dsh-bash-sandbox'
+import Sandbox from '@deepseek-ai/dsh-sandbox-local'
+import SandboxPolicy from '@deepseek-ai/dsh-sandbox-policy'
 import * as BashEnvPlugin from '@deepseek-ai/dsh-shell-env'
 import LocalSubprocessRuntime from '@deepseek-ai/dsh-subprocess-local'
 import * as ToolBash from '@deepseek-ai/dsh-tool-bash'
@@ -15,13 +17,6 @@ import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-j
 import * as SessionCheckpointPolicy from '@deepseek-ai/dsh-session-checkpoint-policy'
 import { BasicCompactionEngine } from '@deepseek-ai/dsh-compaction-basic'
 import type { BasicCompactionConfig } from '@deepseek-ai/dsh-compaction-basic'
-
-/**
- * Shared harness for the headless-agent e2e suites: the full plugin stack
- * with the real DeepSeek adapter and the real bash + todo_write tools. Lives
- * outside the *.e2e.ts pattern so importing it never re-registers another
- * file's tests.
- */
 
 export const SYSTEM_PROMPT = 'You are a coding agent. Use bash for file operations '
   + 'with cat/grep/heredocs; check [exit code: N] markers, '
@@ -41,6 +36,8 @@ export interface CodingHarnessOptions {
    * config — per-context, not per-agent). Omitted ⇒ no persona prefix section.
    */
   personaPrefix?: string
+  /** No tools are exposed unless the scenario requests one. */
+  tool?: 'bash' | 'todo_write'
   /** Durable JSONL persistence root (the resume suite needs it; others stay file-free). */
   persistenceRoot?: string
   /**
@@ -79,20 +76,22 @@ export async function codingHarness(workdir: string, options: CodingHarnessOptio
       }],
     },
   })
-  await ctx.plugin(LocalSubprocessRuntime)
-  await ctx.plugin(BashEnvPlugin)
-  await ctx.plugin(LocalBashExecutor, { cwd: workdir, timeoutMs: 30_000 })
-  await ctx.plugin(ToolBash)
-  await ctx.plugin(ToolTodo, { allowParallelInProgress: true })
+  if (options.tool === 'bash') {
+    await ctx.plugin(LocalSubprocessRuntime)
+    await ctx.plugin(Sandbox, {})
+    await ctx.plugin(SandboxPolicy, { mode: 'workspace-write', workspaceRoot: workdir })
+    await ctx.plugin(BashEnvPlugin)
+    await ctx.plugin(SandboxBashExecutor, { cwd: workdir, timeoutMs: 30_000 })
+    await ctx.plugin(ToolBash)
+  } else if (options.tool === 'todo_write') {
+    await ctx.plugin(ToolTodo, { allowParallelInProgress: true })
+  }
   // Compaction is opt-in: only the compaction e2e loads the reusable meter and backend.
   if (options.compact !== undefined) {
     await ctx.plugin(TokenMeter)
     await ctx.plugin(ToolResultPruner)
     await ctx.plugin(BasicCompactionEngine, options.compact)
   }
-  // Durable JSONL persistence is opt-in: only the resume e2e needs it, and the
-  // other suites stay file-free. Loaded last so a resume's deferred
-  // `ctx.inject(['sessionPersistence'])` resolves once this is present.
   if (options.persistenceRoot !== undefined) {
     await ctx.plugin(JsonlSessionPersistence, { root: options.persistenceRoot })
     await ctx.plugin(SessionCheckpointPolicy)

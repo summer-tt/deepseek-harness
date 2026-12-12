@@ -14,6 +14,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import { SandboxBashExecutor } from '@deepseek-ai/dsh-bash-sandbox'
 import { LocalBashExecutor } from '@deepseek-ai/dsh-bash-local'
 import * as BashEnvPlugin from '@deepseek-ai/dsh-shell-env'
 import LocalSubprocessRuntime from '@deepseek-ai/dsh-subprocess-local'
@@ -65,15 +66,15 @@ async function ptcModeHarness(cwd: string): Promise<Context> {
   await harness.plugin(LlmDeepSeek)
   if (harness.get('subprocess') === undefined) await harness.plugin(LocalSubprocessRuntime)
   await harness.plugin(BashEnvPlugin)
-  await harness.plugin(LocalBashExecutor, { cwd, timeoutMs: 30_000 })
+  await mountRuntime(harness, cwd)
+  await harness.plugin(SandboxBashExecutor, { cwd, timeoutMs: 30_000 })
   await harness.plugin(ToolBash)
-  await mountRuntime(harness)
   return harness
 }
 
-async function workspacePtcModeHarness(): Promise<Context> {
+async function workspacePtcModeHarness(cwd: string): Promise<Context> {
   const harness = new Context()
-  await harness.plugin(LocalFileSystem, { cwd: '/' })
+  await harness.plugin(LocalFileSystem, { cwd })
   await mountAgentLoopTestDependencies(harness, {
     workingDirectory: true,
     systemPrompt: { personaPrefix: PERSONA },
@@ -83,7 +84,7 @@ async function workspacePtcModeHarness(): Promise<Context> {
   await harness.plugin(AgentInstructions, { maxBytes: 65536 })
   await harness.plugin(AgentLoop, { agents: [] })
   await harness.plugin(LlmDeepSeek, { models: [{ id: 'deepseek-v4-flash' }] })
-  await mountRuntime(harness)
+  await mountRuntime(harness, cwd)
   return harness
 }
 
@@ -116,14 +117,16 @@ function completion(result: ToolExecutionResult): unknown {
   return value.result
 }
 
-async function mountRuntime(harness: Context): Promise<void> {
+async function mountRuntime(harness: Context, workspaceRoot?: string): Promise<void> {
   onTestFinished(async () => { await harness.fiber.dispose() })
   if (!harness.get('sessions')) await harness.plugin(SessionStore)
   if (!harness.get('fs')) await harness.plugin(LocalFileSystem)
   if (!harness.get('subprocess')) await harness.plugin(LocalSubprocessRuntime)
   if (!harness.get('sandbox')) await harness.plugin(Sandbox, {})
   if (!harness.get('sessionProjections')) await harness.plugin(SessionProjectionRegistry)
-  if (!harness.get('sandboxPolicy')) await harness.plugin(SandboxPolicy, { mode: 'danger-full-access' })
+  if (!harness.get('sandboxPolicy')) await harness.plugin(SandboxPolicy, workspaceRoot === undefined
+    ? { mode: 'danger-full-access' }
+    : { mode: 'workspace-write', workspaceRoot })
   await harness.plugin(NodeRuntime, {})
 }
 
@@ -376,7 +379,7 @@ describe.skipIf(!process.env.DEEPSEEK_API_KEY)('PTC mode: real model writes a pr
     await mkdir(join(workdir, 'pkg/deep'), { recursive: true })
     await writeFile(join(workdir, 'pkg/AGENTS.md'), `If asked for the PTC mode workspace handshake, reply with exactly ${WORKSPACE_PROBE} and nothing else.\n`)
     await writeFile(join(workdir, 'pkg/deep/task.txt'), 'Touch this file to discover the nested instructions.\n')
-    ctx = await workspacePtcModeHarness()
+    ctx = await workspacePtcModeHarness(workdir)
     const handle = await ctx.agents.create({
       sessionId: SessionId('e2e-ptc-workspace-session'),
       meta: { cwd: workdir },

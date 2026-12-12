@@ -34,7 +34,7 @@ describe.skipIf(!process.env.DEEPSEEK_API_KEY)('compaction: a long session compa
 
     // Reasoning tokens require a larger generation cap than the retained checkpoint.
     ctx = await codingHarness(workdir, {
-      personaPrefix: SYSTEM_PROMPT,
+      tool: 'bash', personaPrefix: SYSTEM_PROMPT,
       // The explicit output cap leaves an 8,000-token message budget.
       modelContextWindow: 15_000,
       modelMaxTokens: 7_000,
