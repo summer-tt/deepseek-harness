@@ -1408,7 +1408,13 @@ export class Session implements SessionFace {
     }
     // A page used for gap repair shares the physical grant, but only a follow opening establishes it.
     const grant = page.authorization === undefined ? undefined : this.options.history?.presentation(this.sessionAddress())
-    if (grant !== this.historyGrant) this.historyEpoch++
+    // A v4 follow and its private pages attest the same journal. Even on the same
+    // route, a replacement must fence pending reads unless it proves continuity.
+    const relay = this.desktopHistoryBinding?.scope !== undefined
+    if (grant !== this.historyGrant || (relay && (page.historyVersion === undefined || page.historyVersion !== this.remoteSeekVersion))) {
+      this.historyEpoch++
+    }
+    if (relay) this.remoteSeekVersion = page.historyVersion
     this.historyGrant = grant
     this.openingAuthorization = page.authorization
     this.historyHeader = page.header ?? (page.authorization === undefined ? undefined : this.historyHeader)

@@ -1,6 +1,7 @@
 /** Desktop cache checkout through the normal Session reference and verified follow. */
 import { createClientTest, webApp } from '@deepseek-ai/dsh-client-test-runtime/src/assembly/index.ts'
 import type { TestClient } from '@deepseek-ai/dsh-client-test-runtime/src/assembly/test-client.ts'
+import { RemoteStreamCarrierError } from '@deepseek-ai/dsh-api-gateway/client'
 import { SessionId, SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session/types'
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types'
 import { ok, type RemoteMock } from '@deepseek-ai/dsh-remote-mock'
@@ -87,7 +88,7 @@ it('keeps a warm seed unconfirmed until the new follow and restores its own read
   } finally { continuation.resolve(undefined) }
 })
 
-it('seeks remote anchors through Main and rejects a late result after rewind', async ({ mock, start }) => {
+async function relayDesktop(mock: RemoteMock, start: () => Promise<TestClient>, opening: 'warm' | 'cold' | 'unversioned' = 'warm') {
   const desktop = cache()
   const id = SessionId('zr~1234abcd~remote-session')
   const route = { serverId: '1234abcd', routeEpoch: 'verified', available: true, cacheEpoch: 'paired', cacheRevision: 1,
@@ -96,23 +97,23 @@ it('seeks remote anchors through Main and rejects a late result after rewind', a
     { sessionId: id, agentAvailable: true, blank: false, running: false, updatedAt: 1 },
   ] }))
   const version = 'host-before-rewind'
+  const state = { version: opening === 'unversioned' ? undefined : version, delayed: false }
   const cachedOpening = { startSeq: 400, endSeq: 401, historyVersion: version,
     entries: pageRecords([ev.turnStart(SessionSeq(400), 1)]) }
   mock.stream(FOLLOW, ([value], stream) => {
     const follow = value as SessionFollowRequest
     const frame = followSnapshot(historyValue([ev.turnStart(SessionSeq(400), 1)], true), follow)
-    stream.push(follow.desktopHistoryOpening === undefined ? frame : {
+    stream.push(follow.desktopHistoryOpening === undefined ? { ...frame, historyVersion: state.version } : {
       ...frame, records: [], desktopHistoryOpening: follow.desktopHistoryOpening, historyVersion: version,
     })
   })
-  const answer = { startSeq: 254, endSeq: 258, historyVersion: 'host-before-rewind',
+  const answer = { startSeq: 254, endSeq: 258, historyVersion: version,
     entries: pageRecords([254, 255, 256, 257].map(seq => ev.turnStart(SessionSeq(seq), 1))) }
   const late = Promise.withResolvers<typeof answer>()
   const request = desktop.request.getMockImplementation()!
-  let delayed = false
   desktop.request.mockImplementation((command, ...args) => {
     if (command === 'open') return { ...request(command, ...args) as object, paged: true }
-    if (command === 'candidate') return cachedOpening
+    if (command === 'candidate') return opening === 'warm' ? cachedOpening : undefined
     if (command === 'verify') return true
     if (command !== 'relaySeek') return request(command, ...args)
     const range = args[1] as { startSeq: number; endSeq: number }
@@ -125,14 +126,19 @@ it('seeks remote anchors through Main and rejects a late result after rewind', a
     }
     if (range.endSeq === 400) return { ...range, historyVersion: answer.historyVersion,
       entries: pageRecords(Array.from({ length: 144 }, (_, index) => ev.turnStart(SessionSeq(256 + index), 1))) }
-    return delayed ? late.promise : answer
+    return state.delayed ? late.promise : answer
   })
   const { ctx } = await start()
   await ctx.sessions.refresh()
   await authorize(mock)
   mock.streams.push('$events', { type: 'emit', event: 'api-session/history-route', args: [route] })
   await mock.streams.drained('$events')
-  using ref = ctx.sessions.retain(id, { source: 'gateway' })
+  return { state, desktop, id, route, version, late, answer, retained: ctx.sessions.retain(id, { source: 'gateway' }) }
+}
+
+it('seeks remote anchors through Main and rejects a late result after rewind', async ({ mock, start }) => {
+  const { state, desktop, id, route, version, late, answer, retained } = await relayDesktop(mock, start)
+  using ref = retained
   await ref.ready
   const { session } = ref.binding
   expect(ref.binding.eventSource.getSnapshot().entries.map(({ event }) => event.seq)).toEqual([400])
@@ -152,7 +158,7 @@ it('seeks remote anchors through Main and rejects a late result after rewind', a
   expect(deep && session.holdsSeekAuthority(deep.authority)).toBe(true)
   expect(desktop.request).toHaveBeenCalledWith('relaySeek', expect.any(Number), { startSeq: 0, endSeq: 32, throughSeq: 400 })
   expect(mock.remote.session.page).not.toHaveBeenCalled()
-  delayed = true
+  state.delayed = true
   const pending = session.seekHistory(254, 258)
   mock.streams.push('$events', { type: 'emit', event: 'api-session/history-rewound', args: [{
     serverId: route.serverId, routeEpoch: route.routeEpoch, sessionId: id,
@@ -161,6 +167,48 @@ it('seeks remote anchors through Main and rejects a late result after rewind', a
   late.resolve(answer)
   await expect(pending).resolves.toBeUndefined()
   expect(window && session.holdsSeekAuthority(window.authority)).toBe(false)
+})
+
+for (const kind of ['seek', 'page'] as const) {
+  it(`rejects a different first relay ${kind} version after a confirmed opening`, async ({ mock, start }) => {
+    const { desktop, answer, retained } = await relayDesktop(mock, start, kind === 'seek' ? 'warm' : 'cold')
+    using ref = retained
+    await ref.ready
+    const { session } = ref.binding
+    expect(desktop.request.mock.calls.some(([cmd]) => cmd === 'verify')).toBe(kind === 'seek')
+    answer.historyVersion = 'different'
+    if (kind === 'seek') expect(await session.seekHistory(254, 258)).toBeUndefined()
+    else await session.loadOlder()
+    await vi.waitFor(() => { expect(mock.log.requests(FOLLOW)).toHaveLength(2) })
+    expect(ref.binding.eventSource.getSnapshot().entries.map(({ event }) => event.seq)).toEqual([400])
+  })
+}
+
+it('retires old relay reads on a new opening without rejecting appends or unversioned Hosts', async ({ mock, start }) => {
+  const { state, answer, late, retained } = await relayDesktop(mock, start, 'unversioned')
+  using ref = retained
+  await ref.ready
+  const { session } = ref.binding
+  const first = await session.seekHistory(254, 258)
+  expect(first && session.holdsSeekAuthority(first.authority)).toBe(true)
+  state.delayed = true
+  const pending = session.seekHistory(254, 258)
+  state.version = 'new-generation'
+  mock.streams.fail(FOLLOW, new RemoteStreamCarrierError('new relay generation'))
+  await vi.waitFor(() => { expect(mock.log.requests(FOLLOW)).toHaveLength(2) })
+  await mock.streams.drained(FOLLOW)
+  expect(first && session.holdsSeekAuthority(first.authority)).toBe(false)
+  late.resolve(answer)
+  expect(await pending).toBeUndefined()
+  state.delayed = false
+  answer.historyVersion = state.version
+  const current = await session.seekHistory(254, 258)
+  expect(current && session.holdsSeekAuthority(current.authority)).toBe(true)
+  for (const row of entries([ev.user(SessionSeq(401), 'append')])) mock.streams.push(FOLLOW, row)
+  await mock.streams.drained(FOLLOW)
+  expect(ref.binding.eventSource.getSnapshot().entries.at(-1)?.event.seq).toBe(401)
+  expect(current && session.holdsSeekAuthority(current.authority)).toBe(true)
+  expect(mock.log.requests(FOLLOW)).toHaveLength(2)
 })
 
 it('releases an unconfirmed binding without sending an inactive history window', async ({ mock, start }) => {
