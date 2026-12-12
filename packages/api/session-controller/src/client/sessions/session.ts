@@ -812,6 +812,21 @@ export class Session implements SessionFace {
     this.notifier.markDirty()
   }
 
+  /**
+   * Reconcile a resident Session with its current Host roster entry. A returning
+   * Host can list the same identity again without sending a separate status event.
+   * @param blank - effective display blank from the Manager.
+   * @param running - current running state from the roster.
+   */
+  handleListed(blank: boolean, running: boolean): void {
+    if (this.removed) {
+      this.removed = false
+      this.notifier.markDirty()
+    }
+    this.handleRunning(running)
+    this.handleBlank(blank)
+  }
+
   /** `api-session/removed` relay: flag the snapshot while retaining the resident instance. */
   handleRemoved(): void {
     this.removed = true

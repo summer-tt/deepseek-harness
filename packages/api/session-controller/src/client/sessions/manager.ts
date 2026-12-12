@@ -345,8 +345,7 @@ export class SessionManager {
       // instance (consistency when the list precedes open).
       const summary = this.summaries.find(s => s.sessionId === sessionId)
       if (summary !== undefined) {
-        session.handleBlank(this.effectiveBlank(summary))
-        session.handleRunning(summary.running)
+        session.handleListed(this.effectiveBlank(summary), summary.running)
       } else {
         const address = this.addresses.get(sessionId)
         const child = address === undefined ? undefined : this.projectionStores.get(address.parentSessionId)?.values().subagentCatalog
@@ -436,19 +435,22 @@ export class SessionManager {
   private projectionStore(sessionId: SessionId): ProjectionValueStore {
     let store = this.projectionStores.get(sessionId)
     if (store === undefined) {
-      store = new ProjectionValueStore()
-      const projections = store
-      store.subscribeAny(() => {
-        // Newer history or control metadata corrects a resident Session's stale list hint.
-        if (projections.values().sessionListMetadata?.blank === false) {
-          this.sessions.get(sessionId)?.handleBlank(false)
-        }
-        this.notifier.markDirty()
-        if (this.history.hasAllocationFor(sessionId)
-          || this.desktopHistory?.entries.some(row => historyDependsOn(row.address, sessionId))) {
-          this.historyUsageNotifier.markDirty()
-        }
-      })
+      store = this.sessions.get(sessionId)?.projections
+      if (store === undefined) {
+        store = new ProjectionValueStore()
+        const projections = store
+        store.subscribeAny(() => {
+          // Newer history or control metadata corrects a resident Session's stale list hint.
+          if (projections.values().sessionListMetadata?.blank === false) {
+            this.sessions.get(sessionId)?.handleBlank(false)
+          }
+          this.notifier.markDirty()
+          if (this.history.hasAllocationFor(sessionId)
+            || this.desktopHistory?.entries.some(row => historyDependsOn(row.address, sessionId))) {
+            this.historyUsageNotifier.markDirty()
+          }
+        })
+      }
       this.projectionStores.set(sessionId, store)
       this.projectionAddresses.set(sessionId, this.subagentAddress(sessionId))
     }
@@ -571,8 +573,7 @@ export class SessionManager {
           for (const s of this.summaries) {
             const session = this.sessions.get(s.sessionId)
             if (session === undefined) continue
-            session.handleBlank(this.effectiveBlank(s))
-            session.handleRunning(s.running)
+            session.handleListed(this.effectiveBlank(s), s.running)
           }
           // Land each row's projection block in the per-session value store
           // (cold titles surface without opening the session). A list block is
@@ -803,7 +804,7 @@ export class SessionManager {
     if (this.catalogBlocked) return
     this.mergeSummary(summary)
     if (!this.disposed && summary.running) this.engagedSessions.add(summary.sessionId)
-    this.sessions.get(summary.sessionId)?.handleBlank(this.effectiveBlank(summary))
+    this.sessions.get(summary.sessionId)?.handleListed(this.effectiveBlank(summary), summary.running)
     this.applySummaryProjections(summary)
   }
 

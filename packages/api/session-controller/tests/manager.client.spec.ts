@@ -771,6 +771,31 @@ describe('search', () => {
 })
 
 describe('Host Remote event routing', () => {
+  it('restores a resident Session from a new roster entry after the Host returns', async ({ mock, remote }) => {
+    for (const source of ['added', 'list']) {
+      for (const running of [false, true]) {
+        const manager = makeManager(mock, remote)
+        onTestFinished(() => manager.dispose())
+        manager.handleSessionAdded(summary(S1, { running: !running }))
+        const session = manager.get(S1)
+        manager.handleSessionRemoved(S1)
+        manager.handleSessionStatus(S1, !running)
+        expect(session.getSnapshot().removed).toBe(true)
+
+        const returned = { ...summary(S1, { running }), titleSnapshot: { asOfSeq: SessionSeq(1), title: 'Returned' } }
+        if (source === 'added') manager.handleSessionAdded(returned)
+        else {
+          remote.session.list.mockResolvedValueOnce(ok({ items: [returned] }))
+          await manager.refreshList()
+        }
+        expect(manager.get(S1)).toBe(session)
+        expect(session.getSnapshot()).toMatchObject({ removed: false, running })
+        expect(session.projections.get('title')).toBe('Returned')
+        expect(manager.getListSnapshot().items[0]?.running).toBe(running)
+      }
+    }
+  })
+
   it('adds/removes/flips sessions and keeps removed instances resident', async ({ mock, remote }) => {
     const manager = makeManager(mock, remote)
     manager.handleSessionAdded(summary(S1, { blank: true }))
