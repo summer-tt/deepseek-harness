@@ -93,6 +93,23 @@ describe('UserText projection', () => {
     expect(host.textContent).toBe('看看 查看并分析图片 的结论')
   })
 
+  it('folds both remote targets without showing the delivery address or consuming adjacent prose', () => {
+    const ref = '@DSH 修改协调者 [DSH session target: zr~89abcdef~zen-conversation-11111111-2222-4333-8444-555555555555]'
+    for (const labels of [[], ['DSH', 'DSH 修改协调者']]) {
+      const host = project(`请通知 ${ref} 你要做的修改，完成后再次通知 ${ref}，由其合入。`, labels)
+      expect(host.textContent).toBe('请通知 DSH 修改协调者 你要做的修改，完成后再次通知 DSH 修改协调者，由其合入。')
+      const chips = host.querySelectorAll('[data-ref-chip="session"]')
+      expect([...chips].map(chip => chip.getAttribute('title'))).toEqual([ref, ref])
+    }
+  })
+
+  it('keeps unrelated mentions and invalid or unavailable targets visible', () => {
+    const invalid = '[DSH session target: zr~invalid~id]'
+    const unavailable = '[DSH session target unavailable from this Host]'
+    const host = project(`@src/a.ts @协作 ${invalid} @其他 ${unavailable} @同步 [DSH session target: zr~89abcdef~session-b]`, ['协作', '其他'])
+    expect(host.textContent).toBe(`a.ts 协作 ${invalid} 其他 ${unavailable} 同步`)
+  })
+
   it('prefers the wire fold over the bare-token scan on the same range', () => {
     const host = project('@[a](dsh-session:x)', [])
     expect(host.querySelectorAll('[data-ref-chip]').length).toBe(1)
