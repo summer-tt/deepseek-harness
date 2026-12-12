@@ -834,6 +834,8 @@ The backends that consume this contract are on [persistence.md](persistence.md).
 
 ## Remote catalog and workspace opening
 
+`SessionProjectionHints` carries summary values for a Session. The `api-session/title-refreshed` event reports those hints after a title refresh. Compare `asOfSeq` for `sequenced` hints only within the same connection. `cached` hints use the stored projection’s sequence and may omit keys.
+
 `ModelCatalog` is the Host-generation model directory returned by `session/modelCatalog`: it carries the deployment default, routable provider ids, successful provider groups, and isolated provider failures. It is not derived from one Session and remains separate from Session projections.
 
 `SessionOpenWorkspacePathRequest` carries an absolute or workspace-resolved `path`; optional `action: "reveal"` selects file-manager navigation instead of default-application opening. `SessionOpenWorkspacePathValue` confirms that the Host accepted the native handoff. A Session-aware Client resolves relative paths against its current Session cwd when known; the controller hands the path to the opener unchanged and reports invalid requests, cancellation, and opener failures through the Session Remote error vocabulary.
@@ -879,6 +881,72 @@ Host service backing the generated `ctx.remote.session` namespace.
 
 ```ts cordis-catalog
 /**
+ * Enable process-local history receipts on the private Desktop Host.
+ * @param peer Authenticated browser peer of this Desktop Host.
+ * @param revoked Sends a Session revocation to Desktop Main.
+ * @returns The current receipt lookup for Desktop Main's private control channel.
+ */
+registerDesktopHistory(peer: PeerScope, revoked: (id: SessionId) => void): (id: SessionId, range?: DesktopHistoryVersionRange) => DesktopHistoryVersionReceipt | undefined
+
+/**
+ * Register the Desktop callback for invalidated remote history.
+ * @param revoked - discard the named Session in the affected relay scope.
+ */
+registerDesktopRelayHistory(revoked: (id: SessionId, scope: DesktopHistoryScope) => void): void
+
+/**
+ * Register the reader for older Desktop history pages.
+ * @param reader - fetch a page under the specified relay grant.
+ * @returns A disposer that removes only this reader.
+ */
+registerDesktopRelayPageReader(reader: NonNullable<SessionController['desktopRelayPageReader']>): () => void
+
+/**
+ * Request a page from the registered Desktop relay reader.
+ * @param id - Session to read.
+ * @param scope - relay server and cache authorization.
+ * @param throughSeq - inclusive journal cut.
+ * @param beforeSeq - exclusive upper bound of the page.
+ * @param signal - cancels the read.
+ * @param ifVersion - expected history version, when known.
+ * @returns The reader response, or undefined when no reader is registered.
+ */
+readDesktopRelayPage( id: SessionId, scope: DesktopHistoryScope, throughSeq: number, beforeSeq: number, signal: AbortSignal, ifVersion?: string, ): Promise<unknown>
+
+/**
+ * Notify Desktop that a relay invalidated cached history.
+ * @param id - affected Session.
+ * @param scope - affected relay server and cache authorization.
+ */
+invalidateDesktopRelayHistory(id: SessionId, scope: DesktopHistoryScope): void
+
+/**
+ * Read a page after any required Session promotion.
+ * @param request - addressed history page and version conditions.
+ * @param signal - cancels promotion waiting and the page read.
+ * @param authorized - rechecks access on the serving relay.
+ * @returns The attested page or undefined when the request cannot be served.
+ */
+readRelayHistoryPage( request: SessionPageRequest, signal: AbortSignal, authorized: () => boolean, ): ReturnType<HistoryController['relayEvents']>
+
+/**
+ * Open a follow stream for the serving relay.
+ * @param request - addressed Session and opening options.
+ * @param signal - cancels the stream.
+ * @param authorized - rechecks access on the serving relay.
+ * @returns The opening and subsequent history frames.
+ */
+followRelayHistory(request: SessionFollowRequest, signal: AbortSignal, authorized: () => boolean): AsyncIterable<SessionFollowFrame>
+
+/**
+ * Check a relay page immediately before publication.
+ * @param id - Session whose journal supplied the page.
+ * @param version - version attested by the page.
+ * @returns Whether the version is still current.
+ */
+isCurrentRelayHistoryVersion(id: SessionId, version: string): boolean
+
+/**
  * Resolve or resume one ordinary Session for another Host API domain.
  * @param sessionId - Session identity whose Agent owns the operation.
  * @returns the live Agent or the stable Session-domain failure.
@@ -905,10 +973,27 @@ resolveAgent(sessionId: SessionId): Promise<ApiSessionAgentResult>
 
 /**
  * Create one ordinary Session for a new conversation, reusing the named blank Session while it is reusable.
- * @param request - optional blank Session to reuse, location, and Agent preset.
+ * @param request - optional blank Session to reuse, location, Agent preset, and initial model.
  * @returns the created or reused Session identity and its preset when configured.
  */
 @Remote('create') create(request: SessionCreateRequest): Promise<SessionCreateValue>
+
+/**
+ * Create under the exact identity and record the initial model before publishing a new Session.
+ * @param request - exact Session identity, location, preset, and initial model.
+ * @returns the created or reused Session identity and its preset when configured.
+ * @throws RemoteError if the model is unavailable or the identity cannot be reused for this request.
+ */
+createWithInitialModel(request: SessionCreateWithInitialModelRequest): Promise<SessionCreateValue>
+
+/**
+ * Check the initial model against the current Host before reserving a Session identity.
+ * Creation validates again against the Host state at execution time.
+ * @param selection - requested model and optional explicit reasoning effort.
+ * @returns the validated detached selection.
+ * @throws RemoteError if the model or effort is unavailable.
+ */
+validateInitialModelSelection(selection: ModelSelection): Promise<ModelSelection>
 
 /**
  * Select one Session-local model after explicitly resuming the Session; save the default in the background.
@@ -918,16 +1003,29 @@ resolveAgent(sessionId: SessionId): Promise<ApiSessionAgentResult>
 @Remote('selectModel') selectModel(request: SessionSelectModelRequest): Promise<SessionSelectModelValue>
 
 /**
+ * Select a model for one Session, resuming the Session when needed.
+ * @param request - Session identity and requested model selection.
+ * @returns the normalized selection recorded for the Session.
+ */
+@Remote('selectSessionModel') selectSessionModel(request: SessionSelectModelRequest): Promise<SessionSelectModelValue>
+
+/**
  * Select the first available account model after login when no provider API key is configured.
  * @returns after saving the first available model or retaining the existing default.
  */
 @Remote async initializeDefaultModel(): Promise<void>
 
 /**
- * Describe every currently routable model for Host-generation selectors.
+ * List models for Session selectors. Relays may include providers from other Hosts.
  * @returns provider-grouped models, the deployment default, and isolated provider failures.
  */
 @Remote('modelCatalog') modelCatalog(): Promise<ModelCatalog>
+
+/**
+ * List only this Host's models for profile settings. Relays must leave this catalog unchanged.
+ * @returns local provider groups, the profile default and per-provider failures.
+ */
+@Remote('localModelCatalog') localModelCatalog(): Promise<ModelCatalog>
 
 /**
  * Report whether this deployment can hand a Session workspace path to a native desktop.
@@ -976,10 +1074,11 @@ workspaceDesktop(): { name: string; available: boolean; fileManager: 'finder' | 
 @Remote('fork') async fork(request: SessionForkRequest): Promise<SessionForkValue>
 
 /**
- * Admit one prompt after explicitly resuming its Session.
- * @param request - Session identity, prompt content, source metadata, and delivery mode.
+ * Admit one prompt after resolving its Session.
+ * An opted-in steer whose turn is unavailable rejects with `session/prompt-turn-unavailable`.
+ * @param request - Session identity, prompt content, source metadata, delivery mode, and optional exact turn.
  * @param signal - caller cancellation before prompt admission begins.
- * @returns acknowledgement that the Agent accepted the prompt.
+ * @returns acknowledgement that the Agent accepted the prompt on this call or an earlier call with the same request identity.
  */
 @Remote('prompt') async prompt(request: SessionPromptRequest, signal: AbortSignal): Promise<SessionPromptValue>
 
@@ -996,6 +1095,13 @@ workspaceDesktop(): { name: string; available: boolean; fileManager: 'finder' | 
  * @returns acknowledgement that the queue mutation was applied.
  */
 @Remote('updateQueue') updateQueue(request: SessionUpdateQueueRequest): Promise<SessionUpdateQueueValue>
+
+/**
+ * Atomically move a next-turn prompt or transfer it to an editor.
+ * @param request - scope, item, and queue action; a relay route must already be verified and stripped.
+ * @returns the current revision and, for a transfer, the original ordered content.
+ */
+@Remote('updateQueueAdvanced') updateQueueAdvanced(request: SessionUpdateQueueAdvancedRequest): Promise<SessionUpdateQueueValue>
 
 /**
  * Cancel one active Agent turn without dropping its pending inbox.
@@ -1077,7 +1183,7 @@ workspaceDesktop(): { name: string; available: boolean; fileManager: 'finder' | 
 @Remote({ mode: 'stream' }) async *control(signal: AbortSignal): AsyncIterable<SessionControlFrame>
 ```
 
-Types: [SessionId](core.md) · [SessionSearchRequest](session-query.md)
+Types: [ModelSelection](core.md) · [SessionId](core.md) · [SessionSearchRequest](session-query.md)
 
 Source: [`packages/api/session-controller/src/index.ts`](../../packages/api/session-controller/src/index.ts)
 
@@ -1258,14 +1364,14 @@ Source: [`packages/core/session/src/index.ts`](../../packages/core/session/src/i
 
 #### `api-session/activity` — emit
 
-One user-authored durable message advanced Session list activity.
+A committed turn start or human-authored message advanced Session list activity.
 
 ```ts cordis-catalog
 /**
- * One user-authored durable message advanced Session list activity.
+ * A committed turn start or human-authored message advanced Session list activity.
  * @mode emit
  * @param sessionId - addressed Session identity.
- * @param updatedAt - durable message time used for list ordering.
+ * @param updatedAt - committed activity time used for list ordering.
  */
 'api-session/activity'(sessionId: SessionId, updatedAt: number): void
 ```
@@ -1312,19 +1418,19 @@ Types: [SessionId](core.md)
 
 Source: [`packages/api/session-controller/src/types.ts`](../../packages/api/session-controller/src/types.ts)
 
-<a id="api-sessionhistory-unshared--emit"></a>
+<a id="api-sessionhistory-owner--emit"></a>
 
-#### `api-session/history-unshared` — emit
+#### `api-session/history-owner` — emit
 
-Revokes history access to a Session and its dependent addresses on one paired Host route.
+Announces local Session capabilities to the authenticated Web browser Peer on each event stream opening.
 
 ```ts cordis-catalog
 /**
- * Revokes history access to a Session and its dependent addresses on one paired Host route.
+ * Announces local Session capabilities to the authenticated Web browser Peer on each event stream opening.
  * @mode emit
- * @param invalidation - virtual Host identity, authorization epoch, and virtual Session identity.
+ * @param owner - the current browser Peer's anonymous epoch and local Host capabilities.
  */
-'api-session/history-unshared'(invalidation: SessionHistoryInvalidation): void
+'api-session/history-owner'(owner: SessionHistoryOwner): void
 ```
 
 Source: [`packages/api/session-controller/src/types.ts`](../../packages/api/session-controller/src/types.ts)
@@ -1346,23 +1452,6 @@ Reports a rewind on a still-authorized relay route.
 
 Source: [`packages/api/session-controller/src/types.ts`](../../packages/api/session-controller/src/types.ts)
 
-<a id="api-sessionhistory-owner--emit"></a>
-
-#### `api-session/history-owner` — emit
-
-Announces history-window support to the authenticated Web browser Peer on each event stream opening.
-
-```ts cordis-catalog
-/**
- * Announces history-window support to the authenticated Web browser Peer on each event stream opening.
- * @mode emit
- * @param owner - the current browser Peer's anonymous epoch and capability.
- */
-'api-session/history-owner'(owner: SessionHistoryOwner): void
-```
-
-Source: [`packages/api/session-controller/src/types.ts`](../../packages/api/session-controller/src/types.ts)
-
 <a id="api-sessionhistory-route--emit"></a>
 
 #### `api-session/history-route` — emit
@@ -1376,6 +1465,23 @@ Reports the availability of history authorization for a paired Host route.
  * @param route - virtual Host identity, authorization epoch, and availability.
  */
 'api-session/history-route'(route: SessionHistoryRoute): void
+```
+
+Source: [`packages/api/session-controller/src/types.ts`](../../packages/api/session-controller/src/types.ts)
+
+<a id="api-sessionhistory-unshared--emit"></a>
+
+#### `api-session/history-unshared` — emit
+
+Revokes history access to a Session and its dependent addresses on one paired Host route.
+
+```ts cordis-catalog
+/**
+ * Revokes history access to a Session and its dependent addresses on one paired Host route.
+ * @mode emit
+ * @param invalidation - virtual Host identity, authorization epoch, and virtual Session identity.
+ */
+'api-session/history-unshared'(invalidation: SessionHistoryInvalidation): void
 ```
 
 Source: [`packages/api/session-controller/src/types.ts`](../../packages/api/session-controller/src/types.ts)
@@ -1413,6 +1519,26 @@ One Agent changed running state.
  * @param running - whether the Agent is running.
  */
 'api-session/status'(sessionId: SessionId, running: boolean): void
+```
+
+Types: [SessionId](core.md)
+
+Source: [`packages/api/session-controller/src/types.ts`](../../packages/api/session-controller/src/types.ts)
+
+<a id="api-sessiontitle-refreshed--emit"></a>
+
+#### `api-session/title-refreshed` — emit
+
+A relay refreshed the title projection for a visible Session.
+
+```ts cordis-catalog
+/**
+ * A relay refreshed the title projection for a visible Session.
+ * @mode emit
+ * @param sessionId - addressed Session identity.
+ * @param hints - a title-only block from the owning Host's list response.
+ */
+'api-session/title-refreshed'(sessionId: SessionId, hints: SessionProjectionHints): void
 ```
 
 Types: [SessionId](core.md)

@@ -696,11 +696,11 @@ async recompose(ctx: Context, id: string): Promise<AgentPreset>
  */
 @Remote('select') async select(agent: Agent, agentPreset: string): Promise<string>
 
-/** Read current registrations for cold transcript presentation.
+/** Read current registrations without binding an Agent.
  * @param id Preset identity or the default.
- * @returns A revision lease; dispose it after the scoped read completes.
+ * @returns A revision lease with scoped service lookup until disposal. Dispose it after the read completes.
  */
-async acquireScope(id?: string): Promise<{ key: ScopeKey } & AsyncDisposable>
+async acquireScope(id?: string): Promise<{ key: ScopeKey serviceFor<K extends string & keyof Context>(name: K): Context[K] | undefined } & AsyncDisposable>
 
 /** Read plugin rows without creating an Agent.
  * @returns Current declaration metadata and activation states.

@@ -193,6 +193,10 @@ export class SessionController extends TypertRemoteService {
   /** Private Desktop Host callback for rewind notifications validated by its relay client. */
   private remoteHistoryRevoked: ((id: SessionId, scope: DesktopHistoryScope) => void) | undefined
 
+  /**
+   * Register the Desktop callback for invalidated remote history.
+   * @param revoked - discard the named Session in the affected relay scope.
+   */
   registerDesktopRelayHistory(revoked: (id: SessionId, scope: DesktopHistoryScope) => void): void {
     this.remoteHistoryRevoked = revoked
   }
@@ -200,22 +204,48 @@ export class SessionController extends TypertRemoteService {
   private desktopRelayPageReader: ((id: SessionId, scope: DesktopHistoryScope,
     throughSeq: number, beforeSeq: number, signal: AbortSignal, ifVersion?: string) => Promise<unknown>) | undefined
 
+  /**
+   * Register the reader for older Desktop history pages.
+   * @param reader - fetch a page under the specified relay grant.
+   * @returns A disposer that removes only this reader.
+   */
   registerDesktopRelayPageReader(reader: NonNullable<SessionController['desktopRelayPageReader']>): () => void {
     this.desktopRelayPageReader = reader
     return () => { if (this.desktopRelayPageReader === reader) this.desktopRelayPageReader = undefined }
   }
 
+  /**
+   * Request a page from the registered Desktop relay reader.
+   * @param id - Session to read.
+   * @param scope - relay server and cache authorization.
+   * @param throughSeq - inclusive journal cut.
+   * @param beforeSeq - exclusive upper bound of the page.
+   * @param signal - cancels the read.
+   * @param ifVersion - expected history version, when known.
+   * @returns The reader response, or undefined when no reader is registered.
+   */
   readDesktopRelayPage(
     id: SessionId, scope: DesktopHistoryScope, throughSeq: number, beforeSeq: number, signal: AbortSignal, ifVersion?: string,
   ): Promise<unknown> {
     return this.desktopRelayPageReader?.(id, scope, throughSeq, beforeSeq, signal, ifVersion) ?? Promise.resolve(undefined)
   }
 
+  /**
+   * Notify Desktop that a relay invalidated cached history.
+   * @param id - affected Session.
+   * @param scope - affected relay server and cache authorization.
+   */
   invalidateDesktopRelayHistory(id: SessionId, scope: DesktopHistoryScope): void {
     this.remoteHistoryRevoked?.(id, scope)
   }
 
-  /** Private relay entry point. Its authorization check must come from the serving relay. */
+  /**
+   * Read a page after any required Session promotion.
+   * @param request - addressed history page and version conditions.
+   * @param signal - cancels promotion waiting and the page read.
+   * @param authorized - rechecks access on the serving relay.
+   * @returns The attested page or undefined when the request cannot be served.
+   */
   readRelayHistoryPage(
     request: SessionPageRequest, signal: AbortSignal, authorized: () => boolean,
   ): ReturnType<HistoryController['relayEvents']> {
@@ -238,12 +268,23 @@ export class SessionController extends TypertRemoteService {
     return this.historyController.relayEvents(request, signal, authorized)
   }
 
-  /** Open a follow stream under authorization supplied by the serving relay. */
+  /**
+   * Open a follow stream for the serving relay.
+   * @param request - addressed Session and opening options.
+   * @param signal - cancels the stream.
+   * @param authorized - rechecks access on the serving relay.
+   * @returns The opening and subsequent history frames.
+   */
   followRelayHistory(request: SessionFollowRequest, signal: AbortSignal, authorized: () => boolean): AsyncIterable<SessionFollowFrame> {
     return this.webController.follow(request, signal, undefined, authorized)
   }
 
-  /** Private relay check used immediately before publishing an attested page. */
+  /**
+   * Check a relay page immediately before publication.
+   * @param id - Session whose journal supplied the page.
+   * @param version - version attested by the page.
+   * @returns Whether the version is still current.
+   */
   isCurrentRelayHistoryVersion(id: SessionId, version: string): boolean {
     return this.historyController.isCurrentRelayHistoryVersion(id, version)
   }

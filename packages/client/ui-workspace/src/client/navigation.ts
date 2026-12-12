@@ -100,9 +100,16 @@ export interface UiWorkspace {
    * whether existing text or attachments are kept, replaced, or followed by the prompt.
    */
   startSession(workspaceId?: WorkspaceId, options?: StartSessionOptions): void
-  /** Register the optional draft opener used by interactive New Session actions. */
+  /**
+   * Register the optional draft opener used by interactive New Session actions.
+   * @param open - return true to handle the action in the requested workspace.
+   * @returns A disposer that removes this opener if it is still registered.
+   */
   registerNewSessionDraft(open: (workspaceId?: WorkspaceId) => boolean): () => void
-  /** Show the native empty Conversation and track when a later navigation supersedes it. */
+  /**
+   * Show the native empty Conversation.
+   * @returns A signal that aborts when another navigation supersedes the draft.
+   */
   openSessionDraft(): AbortSignal
   /**
    * Archive a Session and clear it when it is the current selection.

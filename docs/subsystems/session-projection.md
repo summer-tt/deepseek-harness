@@ -288,6 +288,25 @@ cachedSnapshot( meta: SessionHeader, keys?: ProjectionKeySelection, ): Projectio
 cachedPredecessorTitle(meta: SessionHeader): ProjectionSnapshot | undefined
 
 /**
+ * Read a verified title at its own watermark in the current Session format.
+ * Verification covers the stored prefix through that watermark. The log can
+ * advance before a later cache write commits.
+ * @param header - listed Session identity.
+ * @returns the verified title and its observed log cursor, if available.
+ */
+cachedVerifiedTitle(header: SessionHeader): { title: string | null; asOfSeq: SessionSeqCursor } | undefined
+
+/**
+ * Verify a pre-fix title checkpoint against an authoritative stored read.
+ * The supplied reader owns log I/O. Concurrent callers share its result;
+ * the repair preserves all other projection rows and skips a replaced record.
+ * @param header - listed Session identity.
+ * @param read - read-only loader for the stored title and logical log end.
+ * @returns the pending verification, or `undefined` when no pre-fix title needs it.
+ */
+repairCachedTitle( header: SessionHeader, read: () => Promise<{ title: string | null; asOfSeq: SessionSeqCursor } | undefined>, ): Promise<void> | undefined
+
+/**
  * Hydrate projection cells for an already-prepared Session without another
  * persistence read. The cache seeds matching rows; the supplied exact log
  * advances every unit to the observation cut. No checkpoint is written
@@ -325,7 +344,7 @@ async write(session: Session): Promise<void>
 coldSnapshot( meta: SessionHeader, inheritedEventCount: SessionLogOffset, events: readonly SessionEvent[], ): ProjectionSnapshot
 ```
 
-Types: [Session](session.md) · [SessionEvent](session.md) · [SessionHeader](persistence.md) · [SessionLogOffset](session.md)
+Types: [Session](session.md) · [SessionEvent](session.md) · [SessionHeader](persistence.md) · [SessionLogOffset](session.md) · [SessionSeqCursor](session.md)
 
 Source: [`packages/session/session-projection-cache/src/index.ts`](../../packages/session/session-projection-cache/src/index.ts)
 
@@ -416,9 +435,10 @@ summaryKeys(): ReadonlySet<Extract<keyof SessionProjectionMap, string>>
  * latest state; a Session that has no cell of it gets no row. {@link restore}
  * folds only live units, so its refreshed rows omit released units.
  * @param session - the session whose unit states are checkpointed.
- * @returns one row per registered key, plus one per released key with a cell for this Session.
+ * @param keys - optional projection keys to checkpoint, including host-only keys.
+ * @returns one row per selected registered key, plus selected released keys with cells.
  */
-checkpoint(session: Session): ProjectionCheckpoint
+checkpoint(session: Session, keys?: readonly string[]): ProjectionCheckpoint
 
 /**
  * The stored seq a {@link restore} tail read over `checkpoint` must start

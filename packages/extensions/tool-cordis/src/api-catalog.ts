@@ -246,10 +246,10 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'Committed preset identity.',
       },
       {
-        signature: 'async acquireScope(id?: string): Promise<{ key: ScopeKey } & AsyncDisposable>',
-        description: 'Read current registrations for cold transcript presentation.',
+        signature: 'async acquireScope(id?: string): Promise<{ key: ScopeKey serviceFor<K extends string & keyof Context>(name: K): Context[K] | undefined } & AsyncDisposable>',
+        description: 'Read current registrations without binding an Agent.',
         parameters: [{ name: 'id', description: 'Preset identity or the default.' }],
-        returns: 'A revision lease; dispose it after the scoped read completes.',
+        returns: 'A revision lease with scoped service lookup until disposal. Dispose it after the read completes.',
       },
       {
         signature: 'compositionInventory(): Promise<AgentPresetComposition[]>',
@@ -2913,6 +2913,62 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         parameters: [],
       },
       {
+        signature: 'readonly supportsExpectedPromptTurn: true = true',
+        description: 'This Host enforces an exact-turn precondition for opted-in `session/prompt` steering.',
+        parameters: [],
+      },
+      {
+        signature: 'registerDesktopHistory(peer: PeerScope, revoked: (id: SessionId) => void): (id: SessionId, range?: DesktopHistoryVersionRange) => DesktopHistoryVersionReceipt | undefined',
+        description: 'Enable process-local history receipts on the private Desktop Host.',
+        parameters: [{ name: 'peer', description: 'Authenticated browser peer of this Desktop Host.' }, { name: 'revoked', description: 'Sends a Session revocation to Desktop Main.' }],
+        returns: 'The current receipt lookup for Desktop Main\'s private control channel.',
+      },
+      {
+        signature: 'registerDesktopRelayHistory(revoked: (id: SessionId, scope: DesktopHistoryScope) => void): void',
+        description: 'Register the Desktop callback for invalidated remote history.',
+        parameters: [{ name: 'revoked', description: 'discard the named Session in the affected relay scope.' }],
+      },
+      {
+        signature: 'registerDesktopRelayPageReader(reader: NonNullable<SessionController[\'desktopRelayPageReader\']>): () => void',
+        description: 'Register the reader for older Desktop history pages.',
+        parameters: [{ name: 'reader', description: 'fetch a page under the specified relay grant.' }],
+        returns: 'A disposer that removes only this reader.',
+      },
+      {
+        signature: 'readDesktopRelayPage( id: SessionId, scope: DesktopHistoryScope, throughSeq: number, beforeSeq: number, signal: AbortSignal, ifVersion?: string, ): Promise<unknown>',
+        description: 'Request a page from the registered Desktop relay reader.',
+        parameters: [{ name: 'id', description: 'Session to read.' }, { name: 'scope', description: 'relay server and cache authorization.' }, { name: 'throughSeq', description: 'inclusive journal cut.' }, { name: 'beforeSeq', description: 'exclusive upper bound of the page.' }, { name: 'signal', description: 'cancels the read.' }, { name: 'ifVersion', description: 'expected history version, when known.' }],
+        returns: 'The reader response, or undefined when no reader is registered.',
+      },
+      {
+        signature: 'invalidateDesktopRelayHistory(id: SessionId, scope: DesktopHistoryScope): void',
+        description: 'Notify Desktop that a relay invalidated cached history.',
+        parameters: [{ name: 'id', description: 'affected Session.' }, { name: 'scope', description: 'affected relay server and cache authorization.' }],
+      },
+      {
+        signature: 'readRelayHistoryPage( request: SessionPageRequest, signal: AbortSignal, authorized: () => boolean, ): ReturnType<HistoryController[\'relayEvents\']>',
+        description: 'Read a page after any required Session promotion.',
+        parameters: [{ name: 'request', description: 'addressed history page and version conditions.' }, { name: 'signal', description: 'cancels promotion waiting and the page read.' }, { name: 'authorized', description: 'rechecks access on the serving relay.' }],
+        returns: 'The attested page or undefined when the request cannot be served.',
+      },
+      {
+        signature: 'followRelayHistory(request: SessionFollowRequest, signal: AbortSignal, authorized: () => boolean): AsyncIterable<SessionFollowFrame>',
+        description: 'Open a follow stream for the serving relay.',
+        parameters: [{ name: 'request', description: 'addressed Session and opening options.' }, { name: 'signal', description: 'cancels the stream.' }, { name: 'authorized', description: 'rechecks access on the serving relay.' }],
+        returns: 'The opening and subsequent history frames.',
+      },
+      {
+        signature: 'isCurrentRelayHistoryVersion(id: SessionId, version: string): boolean',
+        description: 'Check a relay page immediately before publication.',
+        parameters: [{ name: 'id', description: 'Session whose journal supplied the page.' }, { name: 'version', description: 'version attested by the page.' }],
+        returns: 'Whether the version is still current.',
+      },
+      {
+        signature: 'readonly queueActionsVersion: NonNullable<SessionHistoryRoute[\'queueActionsVersion\']> = 2',
+        description: 'This Host supports queue transfer and compatible atomic moves.',
+        parameters: [],
+      },
+      {
         signature: 'resolveAgent(sessionId: SessionId): Promise<ApiSessionAgentResult>',
         description: 'Resolve or resume one ordinary Session for another Host API domain.',
         parameters: [{ name: 'sessionId', description: 'Session identity whose Agent owns the operation.' }],
@@ -2933,14 +2989,34 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
       {
         signature: '@Remote(\'create\') create(request: SessionCreateRequest): Promise<SessionCreateValue>',
         description: 'Create one ordinary Session for a new conversation, reusing the named blank Session while it is reusable.',
-        parameters: [{ name: 'request', description: 'optional blank Session to reuse, location, and Agent preset.' }],
+        parameters: [{ name: 'request', description: 'optional blank Session to reuse, location, Agent preset, and initial model.' }],
         returns: 'the created or reused Session identity and its preset when configured.',
+      },
+      {
+        signature: 'createWithInitialModel(request: SessionCreateWithInitialModelRequest): Promise<SessionCreateValue>',
+        description: 'Create under the exact identity and record the initial model before publishing a new Session.',
+        parameters: [{ name: 'request', description: 'exact Session identity, location, preset, and initial model.' }],
+        returns: 'the created or reused Session identity and its preset when configured.',
+        throws: ['RemoteError if the model is unavailable or the identity cannot be reused for this request.'],
+      },
+      {
+        signature: 'validateInitialModelSelection(selection: ModelSelection): Promise<ModelSelection>',
+        description: 'Check the initial model against the current Host before reserving a Session identity. Creation validates again against the Host state at execution time.',
+        parameters: [{ name: 'selection', description: 'requested model and optional explicit reasoning effort.' }],
+        returns: 'the validated detached selection.',
+        throws: ['RemoteError if the model or effort is unavailable.'],
       },
       {
         signature: '@Remote(\'selectModel\') selectModel(request: SessionSelectModelRequest): Promise<SessionSelectModelValue>',
         description: 'Select one Session-local model after explicitly resuming the Session; save the default in the background.',
         parameters: [{ name: 'request', description: 'Session identity and requested model selection.' }],
         returns: 'the normalized selection installed for the Session, without waiting for default persistence.',
+      },
+      {
+        signature: '@Remote(\'selectSessionModel\') selectSessionModel(request: SessionSelectModelRequest): Promise<SessionSelectModelValue>',
+        description: 'Select a model for one Session, resuming the Session when needed.',
+        parameters: [{ name: 'request', description: 'Session identity and requested model selection.' }],
+        returns: 'the normalized selection recorded for the Session.',
       },
       {
         signature: '@Remote async initializeDefaultModel(): Promise<void>',
@@ -2950,9 +3026,15 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
       },
       {
         signature: '@Remote(\'modelCatalog\') modelCatalog(): Promise<ModelCatalog>',
-        description: 'Describe every currently routable model for Host-generation selectors.',
+        description: 'List models for Session selectors. Relays may include providers from other Hosts.',
         parameters: [],
         returns: 'provider-grouped models, the deployment default, and isolated provider failures.',
+      },
+      {
+        signature: '@Remote(\'localModelCatalog\') localModelCatalog(): Promise<ModelCatalog>',
+        description: 'List only this Host\'s models for profile settings. Relays must leave this catalog unchanged.',
+        parameters: [],
+        returns: 'local provider groups, the profile default and per-provider failures.',
       },
       {
         signature: '@Remote canOpenWorkspacePath(): boolean',
@@ -2994,9 +3076,9 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
       },
       {
         signature: '@Remote(\'prompt\') async prompt(request: SessionPromptRequest, signal: AbortSignal): Promise<SessionPromptValue>',
-        description: 'Admit one prompt after explicitly resuming its Session.',
-        parameters: [{ name: 'request', description: 'Session identity, prompt content, source metadata, and delivery mode.' }, { name: 'signal', description: 'caller cancellation before prompt admission begins.' }],
-        returns: 'acknowledgement that the Agent accepted the prompt.',
+        description: 'Admit one prompt after resolving its Session. An opted-in steer whose turn is unavailable rejects with `session/prompt-turn-unavailable`.',
+        parameters: [{ name: 'request', description: 'Session identity, prompt content, source metadata, delivery mode, and optional exact turn.' }, { name: 'signal', description: 'caller cancellation before prompt admission begins.' }],
+        returns: 'acknowledgement that the Agent accepted the prompt on this call or an earlier call with the same request identity.',
       },
       {
         signature: '@Remote(\'attachment\') attachment(request: SessionAttachmentRequest): Promise<SessionAttachmentValue>',
@@ -3009,6 +3091,12 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         description: 'Mutate one still-pending queue occurrence, resuming a cold Agent first.',
         parameters: [{ name: 'request', description: 'Session, queue item, and requested mutation.' }],
         returns: 'acknowledgement that the queue mutation was applied.',
+      },
+      {
+        signature: '@Remote(\'updateQueueAdvanced\') updateQueueAdvanced(request: SessionUpdateQueueAdvancedRequest): Promise<SessionUpdateQueueValue>',
+        description: 'Atomically move a next-turn prompt or transfer it to an editor.',
+        parameters: [{ name: 'request', description: 'scope, item, and queue action; a relay route must already be verified and stripped.' }],
+        returns: 'the current revision and, for a transfer, the original ordered content.',
       },
       {
         signature: '@Remote(\'cancel\') cancel(request: SessionCancelRequest): SessionCancelValue',
@@ -3174,6 +3262,18 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'a title-only block at the stored title row\'s watermark, or `undefined` when the record is current, newer, unrelated, missing, or incompatible with the title unit.',
       },
       {
+        signature: 'cachedVerifiedTitle(header: SessionHeader): { title: string | null; asOfSeq: SessionSeqCursor } | undefined',
+        description: 'Read a verified title at its own watermark in the current Session format. Verification covers the stored prefix through that watermark. The log can advance before a later cache write commits.',
+        parameters: [{ name: 'header', description: 'listed Session identity.' }],
+        returns: 'the verified title and its observed log cursor, if available.',
+      },
+      {
+        signature: 'repairCachedTitle( header: SessionHeader, read: () => Promise<{ title: string | null; asOfSeq: SessionSeqCursor } | undefined>, ): Promise<void> | undefined',
+        description: 'Verify a pre-fix title checkpoint against an authoritative stored read. The supplied reader owns log I/O. Concurrent callers share its result; the repair preserves all other projection rows and skips a replaced record.',
+        parameters: [{ name: 'header', description: 'listed Session identity.' }, { name: 'read', description: 'read-only loader for the stored title and logical log end.' }],
+        returns: 'the pending verification, or `undefined` when no pre-fix title needs it.',
+      },
+      {
         signature: 'hydratePrepared( session: Session, events: readonly SessionEvent[], ): ProjectionSnapshot',
         description: 'Hydrate projection cells for an already-prepared Session without another persistence read. The cache seeds matching rows; the supplied exact log advances every unit to the observation cut. No checkpoint is written because the logical observation may contain recovery events not yet durable.',
         parameters: [{ name: 'session', description: 'exact unpublished Session retained by persistence.' }, { name: 'events', description: 'exact logical event prefix represented by the observation.' }],
@@ -3235,10 +3335,10 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'the current summary key set; do not mutate it.',
       },
       {
-        signature: 'checkpoint(session: Session): ProjectionCheckpoint',
+        signature: 'checkpoint(session: Session, keys?: readonly string[]): ProjectionCheckpoint',
         description: 'State-level checkpoint of every persisted unit for one session, read from the watermark cache (missing cells fold lazily over the in-memory log). This is the write side of the persisted projection cache: the returned rows are the `(key → {ver, seq, val})` part of the durable `(sessionId, key, ver, seq, val)` rows. Every `val` is a DETACHED structured clone — never the live cell reference: the watermark cache is this registry\'s authoritative mutable state, and a caller reaching the live reference could corrupt every subsequent snapshot and frame through it (plain JSON by the unit contract, so the clone is total). A released unit contributes the Session\'s last cell. The registry no longer advances that cell, while a retained handle read still advances it forward, so a writer running after a plugin unloads keeps that unit\'s latest state; a Session that has no cell of it gets no row. restore folds only live units, so its refreshed rows omit released units.',
-        parameters: [{ name: 'session', description: 'the session whose unit states are checkpointed.' }],
-        returns: 'one row per registered key, plus one per released key with a cell for this Session.',
+        parameters: [{ name: 'session', description: 'the session whose unit states are checkpointed.' }, { name: 'keys', description: 'optional projection keys to checkpoint, including host-only keys.' }],
+        returns: 'one row per selected registered key, plus selected released keys with cells.',
       },
       {
         signature: 'restoreFloor(checkpoint: ProjectionCheckpoint): SessionLogOffset | undefined',
@@ -3476,6 +3576,13 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'user-invocable skill metadata without loading skill bodies.',
         throws: ['RemoteError when the Session cannot be inspected or no registry can serve it.'],
       },
+      {
+        signature: 'async previewDraft( request: { workspaceId?: string; agentPreset?: string }, signal: AbortSignal, ): Promise<{ skills: readonly DraftSkill[] }>',
+        description: 'Preview native user skill names for a draft without creating an Agent or Session.',
+        parameters: [{ name: 'request', description: 'Optional registered Workspace ID and preset ID. Without a Workspace, discovery omits `cwd`.' }, { name: 'signal', description: 'Cancels discovery. A cancelled request publishes no partial list.' }],
+        returns: 'The names and scopes of eligible winners. A composition without native `/name` handling returns an empty list.',
+        throws: ['DraftSkillPreviewError with a fixed code and message for invalid input, unavailable discovery, or cancellation.'],
+      },
     ],
   },
   {
@@ -3682,6 +3789,18 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         description: 'Register a borrowed readonly runtime skill into the calling context\'s layer. Project entries outrank runtime entries, which outrank user entries, within one layer. Same-name runtime entries in one layer are first-wins; a duplicate logs a warning and receives a no-op disposer so it cannot remove the winner.',
         parameters: [{ name: 'skill', description: 'the skill definition input; omitted invocation and provider fields receive defaults.' }],
         returns: 'the exact Cordis effect disposer, preserving composite teardown order and invalidating caches.',
+      },
+      {
+        signature: 'registerUserInvocation(): () => void',
+        description: 'Mark the calling scope as having a native user skill invocation listener using this registry.',
+        parameters: [],
+        returns: 'The Cordis disposer that removes this capability when the listener\'s plugin unloads.',
+      },
+      {
+        signature: 'hasUserInvocation(scope?: ScopeKey): boolean',
+        description: 'Check whether a native `/name` listener uses this registry in the viewing scope.',
+        parameters: [{ name: 'scope', description: 'Scope of the Agent or standing preset being inspected.' }],
+        returns: 'Whether the global layer or an inherited scope owns such a listener.',
       },
       {
         signature: 'async list(options: SkillViewOptions = {}): Promise<SkillSummary[]>',
@@ -4493,6 +4612,11 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         parameters: [],
       },
       {
+        signature: 'reconnectBrowserStreams(): void',
+        description: 'Restart the browser carrier so open subscriptions use the current Host routing.',
+        parameters: [],
+      },
+      {
         signature: 'hasLiveClient(): boolean',
         description: 'Check for an active owner Client event stream, the only kind that can answer forwarded waterfalls.',
         parameters: [],
@@ -5095,9 +5219,9 @@ export const EVENT_API: readonly EventApiEntry[] = [
     name: 'api-session/activity',
     mode: 'emit',
     signature: '\'api-session/activity\'(sessionId: SessionId, updatedAt: number): void',
-    summary: 'One user-authored durable message advanced Session list activity.',
-    description: 'One user-authored durable message advanced Session list activity.',
-    parameters: [{ name: 'sessionId', description: 'addressed Session identity.' }, { name: 'updatedAt', description: 'durable message time used for list ordering.' }],
+    summary: 'A committed turn start or human-authored message advanced Session list activity.',
+    description: 'A committed turn start or human-authored message advanced Session list activity.',
+    parameters: [{ name: 'sessionId', description: 'addressed Session identity.' }, { name: 'updatedAt', description: 'committed activity time used for list ordering.' }],
   },
   {
     name: 'api-session/added',
@@ -5116,6 +5240,14 @@ export const EVENT_API: readonly EventApiEntry[] = [
     parameters: [{ name: 'sessionId', description: 'Agent and Session identity.' }, { name: 'message', description: 'user-safe failure chain.' }],
   },
   {
+    name: 'api-session/history-owner',
+    mode: 'emit',
+    signature: '\'api-session/history-owner\'(owner: SessionHistoryOwner): void',
+    summary: 'Announces local Session capabilities to the authenticated Web browser Peer on each event stream opening.',
+    description: 'Announces local Session capabilities to the authenticated Web browser Peer on each event stream opening.',
+    parameters: [{ name: 'owner', description: 'the current browser Peer\'s anonymous epoch and local Host capabilities.' }],
+  },
+  {
     name: 'api-session/history-rewound',
     mode: 'emit',
     signature: '\'api-session/history-rewound\'(invalidation: SessionHistoryInvalidation): void',
@@ -5124,28 +5256,20 @@ export const EVENT_API: readonly EventApiEntry[] = [
     parameters: [{ name: 'invalidation', description: 'virtual Host identity, authorization epoch, and rewound Session identity.' }],
   },
   {
-    name: 'api-session/history-unshared',
-    mode: 'emit',
-    signature: '\'api-session/history-unshared\'(invalidation: SessionHistoryInvalidation): void',
-    summary: 'Revokes history access to a Session and its dependent addresses on one paired Host route.',
-    description: 'Revokes history access to a Session and its dependent addresses on one paired Host route.',
-    parameters: [{ name: 'invalidation', description: 'virtual Host identity, authorization epoch, and virtual Session identity.' }],
-  },
-  {
-    name: 'api-session/history-owner',
-    mode: 'emit',
-    signature: '\'api-session/history-owner\'(owner: SessionHistoryOwner): void',
-    summary: 'Announces history-window support to the authenticated Web browser Peer on each event stream opening.',
-    description: 'Announces history-window support to the authenticated Web browser Peer on each event stream opening.',
-    parameters: [{ name: 'owner', description: 'the current browser Peer\'s anonymous epoch and capability.' }],
-  },
-  {
     name: 'api-session/history-route',
     mode: 'emit',
     signature: '\'api-session/history-route\'(route: SessionHistoryRoute): void',
     summary: 'Reports the availability of history authorization for a paired Host route.',
     description: 'Reports the availability of history authorization for a paired Host route.',
     parameters: [{ name: 'route', description: 'virtual Host identity, authorization epoch, and availability.' }],
+  },
+  {
+    name: 'api-session/history-unshared',
+    mode: 'emit',
+    signature: '\'api-session/history-unshared\'(invalidation: SessionHistoryInvalidation): void',
+    summary: 'Revokes history access to a Session and its dependent addresses on one paired Host route.',
+    description: 'Revokes history access to a Session and its dependent addresses on one paired Host route.',
+    parameters: [{ name: 'invalidation', description: 'virtual Host identity, authorization epoch, and virtual Session identity.' }],
   },
   {
     name: 'api-session/removed',
@@ -5162,6 +5286,14 @@ export const EVENT_API: readonly EventApiEntry[] = [
     summary: 'One Agent changed running state.',
     description: 'One Agent changed running state.',
     parameters: [{ name: 'sessionId', description: 'Agent and Session identity.' }, { name: 'running', description: 'whether the Agent is running.' }],
+  },
+  {
+    name: 'api-session/title-refreshed',
+    mode: 'emit',
+    signature: '\'api-session/title-refreshed\'(sessionId: SessionId, hints: SessionProjectionHints): void',
+    summary: 'A relay refreshed the title projection for a visible Session.',
+    description: 'A relay refreshed the title projection for a visible Session.',
+    parameters: [{ name: 'sessionId', description: 'addressed Session identity.' }, { name: 'hints', description: 'a title-only block from the owning Host\'s list response.' }],
   },
   {
     name: 'app-boot/config-reload',
@@ -5870,6 +6002,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'AdmittedPromptContentPart',
     declaration: 'export type AdmittedPromptContentPart = {\n    readonly type: \'text\';\n    readonly text: string;\n} | {\n    readonly type: \'image\';\n    readonly attachment: ImageAttachmentRef;\n} | {\n    readonly type: \'file\';\n    readonly attachment: FileAttachmentRef;\n};',
+  },
+  {
+    name: 'AdvancedQueueAction',
+    declaration: 'export type AdvancedQueueAction = {\n    readonly kind: \'move\';\n    readonly anchorItemId: MessageId;\n    readonly position: \'before\' | \'after\';\n    readonly expectedQueueRevision: number;\n} | {\n    readonly kind: \'transferEdit\';\n    readonly transferId: string;\n    readonly expectedQueueRevision: number;\n    readonly receiptOnly?: true;\n};',
   },
   {
     name: 'AfterScheduleRecord',
@@ -6616,6 +6752,22 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface DeliveryRetentionBounds {\n    readonly days: number;\n    readonly records: number;\n}',
   },
   {
+    name: 'DesktopHistoryOpening',
+    declaration: 'export interface DesktopHistoryOpening {\n    readonly historyVersion: string;\n    readonly startSeq: number;\n    readonly endSeq: number;\n}',
+  },
+  {
+    name: 'DesktopHistoryScope',
+    declaration: 'export interface DesktopHistoryScope {\n    readonly serverId: string;\n    readonly cacheEpoch: string;\n    readonly cacheRevision: number;\n}',
+  },
+  {
+    name: 'DesktopHistoryVersionRange',
+    declaration: 'export interface DesktopHistoryVersionRange {\n    readonly startSeq: number;\n    readonly endSeq: number;\n}',
+  },
+  {
+    name: 'DesktopHistoryVersionReceipt',
+    declaration: 'export interface DesktopHistoryVersionReceipt {\n    readonly version: string;\n    readonly cursor: number;\n    readonly liveCursor: number;\n    readonly header?: SessionWireHeader;\n    readonly records?: readonly SessionHistoryRecord[];\n}',
+  },
+  {
     name: 'DeveloperMessage',
     declaration: 'export interface DeveloperMessage extends MessageBase {\n    readonly role: \'developer\';\n}',
   },
@@ -7156,6 +7308,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export class HarnessError extends Error {\n    readonly code: string;\n    constructor(message: string, code: string, options?: ErrorOptions);\n}',
   },
   {
+    name: 'HistoryController',
+    declaration: 'export class HistoryController {\n    readonly streamsListener: SessionAssistantStreamsListener;\n    registerDesktopHistory(peer: PeerScope, revoked: (id: SessionId) => void): (id: SessionId, range?: DesktopHistoryVersionRange) => DesktopHistoryVersionReceipt | undefined;\n    localHistory(request: SessionPageRequest, peer: PeerScope | undefined): ((observation: SessionObservation, page: SessionEventsPage) => SessionEventsPage) | undefined;\n    isCurrentDesktopOpening(request: SessionPageRequest, peer: PeerScope | undefined, page: SessionEventsPage): boolean;\n    constructor(private readonly ctx: Context);\n    async events(request: SessionPageRequest, signal: AbortSignal, peer?: PeerScope): Promise<SessionEventsPage>;\n    async relayEvents(request: SessionPageRequest, signal: AbortSignal, authorized: () => boolean): Promise<SessionEventsPage | {\n        readonly historyVersion: string;\n        readonly notModified: true;\n    } | undefined>;\n    relayOpening(request: SessionPageRequest, authorized: () => boolean): ReturnType<HistoryController[\'localHistory\']>;\n    isCurrentRelayOpening(id: SessionId, page: SessionEventsPage): boolean;\n    isCurrentRelayHistoryVersion(id: SessionId, version: string): boolean;\n    async *observeEvent(request: SessionObserveEventRequest, signal: AbortSignal): AsyncIterable<SessionEventFrame>;\n    async projections(request: SessionProjectionsRequest, signal: AbortSignal): Promise<SessionProjectionsValue>;\n    async *observeProjections(request: Sessi /* …truncated — full shape in source */',
+  },
+  {
     name: 'HookBudget',
     declaration: 'export interface HookBudget {\n    readonly ms: number;\n    readonly remainingMs: number;\n}',
   },
@@ -7418,6 +7574,14 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'KvUnitDescriptor',
     declaration: 'export interface KvUnitDescriptor {\n    readonly name: string;\n    readonly version: number;\n    readonly tables: readonly string[];\n    readonly hasGlobal: boolean;\n    readonly layout?: \'single\' | \'per-record\';\n    readonly compatibleVersions?: readonly number[];\n}',
+  },
+  {
+    name: 'LegacyQueueAction',
+    declaration: 'export type LegacyQueueAction = {\n    readonly kind: \'edit\';\n    readonly content: readonly TextBlock[];\n} | {\n    readonly kind: \'remove\';\n} | {\n    readonly kind: \'steer\';\n};',
+  },
+  {
+    name: 'ListenerBuffer',
+    declaration: 'export class ListenerBuffer<T> implements Disposable {\n    constructor(ctx: Context, signal: AbortSignal);\n    own(dispose: () => void): void;\n    capture(action: () => void): void;\n    createInput<Input>(transform: (item: Input) => Iterable<T>): {\n        append(item: Input): void;\n        prepend(item: Input): void;\n    };\n    async *items(): AsyncIterable<T>;\n    [Symbol.dispose](): void;\n}',
   },
   {
     name: 'ListVersionsOptions',
@@ -8372,10 +8536,6 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface PtcRunSpec extends PtcRunRequest {\n    cwd: string;\n    timeoutMs: number | null;\n}',
   },
   {
-    name: 'QueueAction',
-    declaration: 'export type QueueAction = {\n    readonly kind: \'edit\';\n    readonly content: readonly TextBlock[];\n} | {\n    readonly kind: \'remove\';\n} | {\n    readonly kind: \'steer\';\n};',
-  },
-  {
     name: 'ReadFileLine',
     declaration: 'export interface ReadFileLine {\n    number: number;\n    text: string;\n}',
   },
@@ -8848,6 +9008,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type SessionAssistantStreamFrame = {\n    readonly type: \'start\';\n    readonly attemptId: LlmAttemptId;\n    readonly revision: number;\n    readonly startedAfterSeq: SessionSeqCursor;\n    readonly turn: number;\n    readonly step: number;\n} | {\n    readonly type: \'chunk\';\n    readonly attemptId: LlmAttemptId;\n    readonly revision: number;\n    readonly index: number;\n    readonly time: number;\n    readonly chunk: JsonValue;\n} | {\n    readonly type: \'end\';\n    readonly attemptId: LlmAttemptId;\n    readonly revision: number;\n    readonly index: number;\n    readonly outcome: {\n        readonly kind: \'committed\';\n        readonly eventType: \'assistant/message\' | \'assistant/attempt\';\n        readonly seq: number;\n    } | {\n        readonly kind: \'abandoned\';\n    };\n};',
   },
   {
+    name: 'SessionAssistantStreamsListener',
+    declaration: 'export class SessionAssistantStreamsListener {\n    constructor(private readonly ctx: Context);\n    bind(sessionId: SessionId, signal: AbortSignal, queue: Pick<ListenerBuffer<AssistantEntry>, \'createInput\' | \'capture\'>): AssistantStreamListener;\n}',
+  },
+  {
     name: 'SessionAttachmentRequest',
     declaration: 'export interface SessionAttachmentRequest {\n    readonly sessionId: SessionId;\n    readonly attachment: ImageAttachmentRef;\n}',
   },
@@ -8884,12 +9048,24 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type SessionControlFrame = {\n    readonly type: \'baseline\';\n    readonly value: SessionControlBaseline;\n} | ({\n    readonly type: \'projection\';\n} & SessionProjectionUpdate);',
   },
   {
+    name: 'SessionController',
+    declaration: 'export class SessionController extends TypertRemoteService {\n    static inject;\n    static Config;\n    readonly supportsHistoryWindowStart: true;\n    readonly supportsExpectedPromptTurn: true;\n    registerDesktopHistory(peer: PeerScope, revoked: (id: SessionId) => void): (id: SessionId, range?: DesktopHistoryVersionRange) => DesktopHistoryVersionReceipt | undefined;\n    registerDesktopRelayHistory(revoked: (id: SessionId, scope: DesktopHistoryScope) => void): void;\n    registerDesktopRelayPageReader(reader: NonNullable<SessionController[\'desktopRelayPageReader\']>): () => void;\n    readDesktopRelayPage(id: SessionId, scope: DesktopHistoryScope, throughSeq: number, beforeSeq: number, signal: AbortSignal, ifVersion?: string): Promise<unknown>;\n    invalidateDesktopRelayHistory(id: SessionId, scope: DesktopHistoryScope): void;\n    readRelayHistoryPage(request: SessionPageRequest, signal: AbortSignal, authorized: () => boolean): ReturnType<HistoryController[\'relayEvents\']>;\n    followRelayHistory(request: SessionFollowRequest, signal: AbortSignal, authorized: () => boolean): AsyncIterable<SessionFollowFrame>;\n    isCurrentRelayHistoryVersion(id: SessionId, version: string): boolean;\n    readonly queueActionsVersion: NonNullable<SessionHistoryRoute[\'queueActionsVersion\']>;\n    constructor(ctx: Context, config: Config, internals: SessionControllerInternals = {});\n    resolveAgent(sessionId: SessionId): Promise<ApiSessionAgentResult>;\n    @Remote(\'list\')\n    async list(_request: Sess /* …truncated — full shape in source */',
+  },
+  {
+    name: 'SessionControllerInternals',
+    declaration: 'export interface SessionControllerInternals {\n    readonly openPath?: (path: string, signal: AbortSignal) => Promise<void>;\n    readonly fileApplications?: typeof nativeFileApplications;\n    readonly openFileApplication?: typeof openNativeFileApplication;\n    readonly revealPath?: (path: string, signal: AbortSignal) => Promise<void>;\n    readonly canOpenPath?: () => boolean;\n}',
+  },
+  {
     name: 'SessionCreateRequest',
-    declaration: 'export interface SessionCreateRequest {\n    readonly workspaceId?: WorkspaceId;\n    readonly cwd?: string;\n    readonly sessionId?: SessionId;\n    readonly agentPreset?: string;\n}',
+    declaration: 'export interface SessionCreateRequest {\n    readonly workspaceId?: WorkspaceId;\n    readonly cwd?: string;\n    readonly sessionId?: SessionId;\n    readonly agentPreset?: string;\n    readonly initialModelSelection?: ModelSelection;\n}',
   },
   {
     name: 'SessionCreateValue',
     declaration: 'export interface SessionCreateValue {\n    readonly sessionId: SessionId;\n    readonly agentPreset?: string;\n}',
+  },
+  {
+    name: 'SessionCreateWithInitialModelRequest',
+    declaration: 'export interface SessionCreateWithInitialModelRequest extends SessionCreateRequest {\n    readonly sessionId: SessionId;\n    readonly initialModelSelection: ModelSelection;\n}',
   },
   {
     name: 'SessionEndInput',
@@ -8953,7 +9129,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SessionEventsPage',
-    declaration: 'export interface SessionEventsPage extends SessionPage {\n    readonly cursor: number;\n}',
+    declaration: 'export interface SessionEventsPage extends SessionPage {\n    readonly cursor: number;\n    readonly historyVersion?: string;\n}',
   },
   {
     name: 'SessionEventSurface',
@@ -8997,11 +9173,11 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SessionFollowFrame',
-    declaration: 'export type SessionFollowFrame = {\n    readonly type: \'snapshot\';\n    readonly header: SessionWireHeader;\n    readonly cursor: number;\n    readonly records: readonly SessionHistoryRecord[];\n    readonly hasMore: boolean;\n    readonly projections: SessionProjectionBaseline;\n    readonly assistantStream?: SessionAssistantStreamBaseline;\n} | SessionEventEntry | {\n    readonly type: \'assistant-stream\';\n    readonly frame: SessionAssistantStreamFrame;\n};',
+    declaration: 'export type SessionFollowFrame = {\n    readonly type: \'snapshot\';\n    readonly header: SessionWireHeader;\n    readonly cursor: number;\n    readonly records: readonly SessionHistoryRecord[];\n    readonly hasMore: boolean;\n    readonly historyVersion?: string;\n    readonly desktopHistoryOpening?: DesktopHistoryOpening;\n    readonly projections: SessionProjectionBaseline;\n    readonly assistantStream?: SessionAssistantStreamBaseline;\n} | SessionEventEntry | {\n    readonly type: \'assistant-stream\';\n    readonly frame: SessionAssistantStreamFrame;\n};',
   },
   {
     name: 'SessionFollowRequest',
-    declaration: 'export interface SessionFollowRequest extends Pick<SessionPageRequest, \'maxMessages\' | \'turnWindow\' | \'verifiedHistoryWindow\' | \'historyRouteEpoch\'> {\n    readonly address: SessionAddress;\n    readonly historyWindowStart?: number;\n    readonly activate?: boolean;\n    readonly assistantStream?: true;\n}',
+    declaration: 'export interface SessionFollowRequest extends Pick<SessionPageRequest, \'maxMessages\' | \'turnWindow\' | \'localHistoryVersion\' | \'verifiedHistoryWindow\' | \'historyRouteEpoch\'> {\n    readonly address: SessionAddress;\n    readonly historyWindowStart?: number;\n    readonly activate?: boolean;\n    readonly assistantStream?: true;\n    readonly desktopHistoryOpening?: DesktopHistoryOpening;\n}',
   },
   {
     name: 'SessionForkRequest',
@@ -9045,7 +9221,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SessionHistoryOwner',
-    declaration: 'export interface SessionHistoryOwner {\n    readonly ownerEpoch: PeerId;\n    readonly supportsHistoryWindowStart: true;\n}',
+    declaration: 'export interface SessionHistoryOwner {\n    readonly ownerEpoch: PeerId;\n    readonly supportsHistoryWindowStart: true;\n    readonly supportsExpectedPromptTurn?: true;\n}',
   },
   {
     name: 'SessionHistoryRecord',
@@ -9053,7 +9229,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SessionHistoryRoute',
-    declaration: 'export interface SessionHistoryRoute {\n    readonly serverId: string;\n    readonly routeEpoch: string;\n    readonly available: boolean;\n}',
+    declaration: 'export interface SessionHistoryRoute {\n    readonly serverId: string;\n    readonly routeEpoch: string;\n    readonly available: boolean;\n    readonly continuityEpoch?: string;\n    readonly cacheEpoch?: string;\n    readonly cacheRevision?: number;\n    readonly revokedCacheEpoch?: string;\n    readonly supportsExpectedPromptTurn?: true;\n    readonly queueActionsVersion?: 2;\n    readonly historyPageVersion?: 4;\n    readonly suspended?: true;\n}',
   },
   {
     name: 'SessionId',
@@ -9153,7 +9329,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SessionPageRequest',
-    declaration: 'export interface SessionPageRequest {\n    readonly address: SessionAddress;\n    readonly throughSeq?: number;\n    readonly beforeSeq?: number;\n    readonly maxMessages?: number;\n    readonly verifiedHistoryWindow?: true;\n    readonly historyRouteEpoch?: string;\n    readonly turnWindow?: {\n        readonly minMessages: number;\n        readonly minTurns: number;\n    };\n}',
+    declaration: 'export interface SessionPageRequest {\n    readonly address: SessionAddress;\n    readonly throughSeq?: number;\n    readonly beforeSeq?: number;\n    readonly maxMessages?: number;\n    readonly localHistoryVersion?: true;\n    readonly remoteHistoryPageVersion?: 4;\n    readonly ifRemoteHistoryVersion?: string;\n    readonly verifiedHistoryWindow?: true;\n    readonly historyRouteEpoch?: string;\n    readonly turnWindow?: {\n        readonly minMessages: number;\n        readonly minTurns: number;\n    };\n}',
   },
   {
     name: 'SessionPendingInput',
@@ -9245,7 +9421,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SessionPromptRequest',
-    declaration: 'export interface SessionPromptRequest {\n    readonly requestId: SessionRequestId;\n    readonly sessionId: SessionId;\n    readonly mode: \'queue\' | \'steer\';\n    readonly content: readonly PromptContentPart[];\n    readonly clientTimeZone?: string;\n}',
+    declaration: 'export interface SessionPromptRequest {\n    readonly requestId: SessionRequestId;\n    readonly sessionId: SessionId;\n    readonly mode: \'queue\' | \'steer\';\n    readonly expectedTurn?: {\n        readonly startSeq: SessionSeq;\n    };\n    readonly expectedRouteEpoch?: string;\n    readonly content: readonly PromptContentPart[];\n    readonly clientTimeZone?: string;\n    readonly queueEditDelivery?: \'send\' | \'check\';\n}',
   },
   {
     name: 'SessionPromptValue',
@@ -9361,7 +9537,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SessionSummary',
-    declaration: 'export interface SessionSummary {\n    readonly agentAvailable: boolean;\n    readonly formatStatus?: \'current\' | \'migration-required\';\n    readonly sessionId: SessionId;\n    readonly updatedAt: number;\n    readonly running: boolean;\n    readonly blank: boolean;\n    readonly parentSessionId?: SessionId;\n    readonly origin?: \'subagent\';\n    readonly cwd?: string;\n    readonly projections?: SessionProjectionHints;\n}',
+    declaration: 'export interface SessionSummary {\n    readonly agentAvailable: boolean;\n    readonly formatStatus?: \'current\' | \'migration-required\';\n    readonly sessionId: SessionId;\n    readonly updatedAt: number;\n    readonly running: boolean;\n    readonly blank: boolean;\n    readonly parentSessionId?: SessionId;\n    readonly origin?: \'subagent\';\n    readonly cwd?: string;\n    readonly projections?: SessionProjectionHints;\n    readonly titleSnapshot?: {\n        readonly title: string | null;\n        readonly asOfSeq: SessionSeqCursor;\n    };\n}',
   },
   {
     name: 'SessionSurface',
@@ -9428,12 +9604,16 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface SessionTitleUserMessage {\n    readonly seq: SessionSeq;\n    readonly text: string;\n}',
   },
   {
+    name: 'SessionUpdateQueueAdvancedRequest',
+    declaration: 'export interface SessionUpdateQueueAdvancedRequest {\n    readonly sessionId: SessionId;\n    readonly itemId: MessageId;\n    readonly action: AdvancedQueueAction;\n    readonly queueRouteEpoch?: string;\n}',
+  },
+  {
     name: 'SessionUpdateQueueRequest',
-    declaration: 'export interface SessionUpdateQueueRequest {\n    readonly sessionId: SessionId;\n    readonly itemId: MessageId;\n    readonly action: QueueAction;\n}',
+    declaration: 'export interface SessionUpdateQueueRequest {\n    readonly sessionId: SessionId;\n    readonly itemId: MessageId;\n    readonly action: LegacyQueueAction;\n}',
   },
   {
     name: 'SessionUpdateQueueValue',
-    declaration: 'export interface SessionUpdateQueueValue {\n    readonly accepted: true;\n}',
+    declaration: 'export interface SessionUpdateQueueValue {\n    readonly accepted: true;\n    readonly queueRevision?: number;\n    readonly editContent?: UserMessage[\'content\'];\n}',
   },
   {
     name: 'SessionWaitOutput',

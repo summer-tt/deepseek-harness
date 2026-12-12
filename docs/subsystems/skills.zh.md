@@ -259,7 +259,18 @@ Host service backing `ctx.remote.skills` without activating a cold Agent.
  * @throws RemoteError when the Session cannot be inspected or no registry can serve it.
  */
 @Remote async list(request: SkillListRequest, signal: AbortSignal): Promise<SkillListValue>
+
+/**
+ * Preview native user skill names for a draft without creating an Agent or Session.
+ * @param request - Optional registered Workspace ID and preset ID. Without a Workspace, discovery omits `cwd`.
+ * @param signal - Cancels discovery. A cancelled request publishes no partial list.
+ * @returns The names and scopes of eligible winners. A composition without native `/name` handling returns an empty list.
+ * @throws DraftSkillPreviewError with a fixed code and message for invalid input, unavailable discovery, or cancellation.
+ */
+async previewDraft( request: { workspaceId?: string; agentPreset?: string }, signal: AbortSignal, ): Promise<{ skills: readonly DraftSkill[] }>
 ```
+
+Types: [DraftSkill](session.zh.md)
 
 Source: [`packages/api/session-controller/src/skill-catalog.ts`](../../packages/api/session-controller/src/skill-catalog.ts)
 
@@ -295,6 +306,19 @@ registerProvider(create: (control: SkillProviderControl) => SkillProvider): () =
 register(skill: SkillRegistration): () => void
 
 /**
+ * Mark the calling scope as having a native user skill invocation listener using this registry.
+ * @returns The Cordis disposer that removes this capability when the listener's plugin unloads.
+ */
+registerUserInvocation(): () => void
+
+/**
+ * Check whether a native `/name` listener uses this registry in the viewing scope.
+ * @param scope - Scope of the Agent or standing preset being inspected.
+ * @returns Whether the global layer or an inherited scope owns such a listener.
+ */
+hasUserInvocation(scope?: ScopeKey): boolean
+
+/**
  * List invocation-neutral skill summaries for a workspace. Consumers apply
  * model or user invocation policy at their operational boundary. Lookup
  * options and provider candidates are readonly same-process values borrowed
@@ -324,6 +348,8 @@ async snapshot(options: SkillViewOptions = {}): Promise<SkillCatalogSnapshot>
  */
 async get(name: string, options: SkillViewOptions = {}): Promise<SkillDefinition | undefined>
 ```
+
+Types: [ScopeKey](scope.zh.md)
 
 Source: [`packages/skill/skill/src/index.ts`](../../packages/skill/skill/src/index.ts)
 
