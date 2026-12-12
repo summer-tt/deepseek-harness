@@ -7,7 +7,8 @@ import { PackageManifests } from '../../src/package-manifest.ts'
 
 const [root] = process.argv.slice(2)
 const reader = createRequire(import.meta.url)('internal/modules/package_json_reader')
-const source = join(root, 'missing', 'entry.js')
+// Resolve directly under the volume root so a manifest above the temporary directory cannot end the walk early.
+const source = join(parse(root).root, `dsh-scope-${process.pid}`, 'entry.js')
 const url = pathToFileURL(source).href
 const expectedScope = reader.getPackageScopeConfig(url)
 const expectedNearest = reader.getNearestParentPackageJSON(source)

@@ -199,6 +199,8 @@ it('links native builtins, CommonJS and JSON into ESM while rejecting ESM import
   const fixture = await moduleFixture({
     'entry.mjs': 'import path from "node:path"; import cjs from "./native.cjs"; import implicit from "./native.js"; import explicit from "./common/index.js"; import json from "./answer.json" with { type: "json" }; export const answer = [path.basename("/a/b"), cjs.value, implicit.value, explicit.value, json.value]',
     'native.cjs': 'module.exports = { value: 17 }',
+    // Leave the type implicit without inheriting an ancestor's module type.
+    'package.json': '{}',
     'native.js': 'module.exports = { value: 18 }',
     'common/package.json': '{"type":"commonjs"}',
     'common/index.js': 'module.exports = { value: 19 }',

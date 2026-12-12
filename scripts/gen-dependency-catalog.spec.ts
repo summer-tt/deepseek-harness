@@ -148,6 +148,8 @@ describe('published npm dependency catalog', () => {
 
   it('isolates scoped registries, resolver settings, and caches from user, global, and environment configuration', async () => {
     const root = fixture()
+    // Match the generator's project root so npm reads the fixture's local registry settings.
+    writeFileSync(join(root, 'package.json'), '{"private":true}')
     const userConfig = join(root, 'user.npmrc')
     const globalConfig = join(root, 'global.npmrc')
     writeFileSync(userConfig, '@deepseek-ai:registry=https://user-override.invalid/\nstrict-peer-deps=true\n')
