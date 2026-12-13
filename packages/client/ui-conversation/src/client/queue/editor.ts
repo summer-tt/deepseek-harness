@@ -201,13 +201,8 @@ export class QueueEditor {
   /** Whether the resident composer currently holds this edit's document. */
   private occupying = false
   private savedText: string | undefined
-  private savedImages = ''
-  /** The storage revision currently being written, so an ended edit cannot repersist it. */
-  private pendingPick: string | undefined
-  /** Whether the current composer change came from restoring a saved record. */
-  private restoring = false
-  /** Files the last restore seated, so they are not persisted a second time. */
-  private restoredFiles: readonly File[] = []
+  /** A new selection replaces this array, invalidating any pending write for the previous selection. */
+  private pickedFiles: readonly File[] = []
   private error: QueueEditView['error']
   private delivery: QueueEditView['delivery']
   private transferCheckedMissing = false
@@ -282,15 +277,12 @@ export class QueueEditor {
     const attached = this.attached
     try { sessionStorage.removeItem(this.key) } catch (_error) { /* The intent no longer gates any gesture. */ }
     this.intent = undefined
-    this.pendingPick = undefined
-    this.restoring = false
-    this.restoredFiles = []
+    this.pickedFiles = []
     this.adopted = []
     this.adoptedIds = []
     this.attached = []
     this.occupying = false
     this.savedText = undefined
-    this.savedImages = ''
     this.error = undefined
     this.delivery = undefined
     this.transferCheckedMissing = false
@@ -349,47 +341,33 @@ export class QueueEditor {
     // editing; generic files stay with the draft and are not saved here.
     const adoptedIds = new Set(this.adoptedIds)
     const picked = composer.images.filter(entry => !adoptedIds.has(entry.id)).map(entry => entry.file)
-    const ids = composer.images.filter(entry => !adoptedIds.has(entry.id)).map(image => image.id).join(',')
     if (composer.text !== this.savedText) {
-      this.savedText = composer.text
-      this.write({ ...intent, text: composer.text })
+      if (this.write({ ...intent, text: composer.text })) this.savedText = composer.text
+      else this.update()
     }
-    if (ids === this.savedImages) return
-    this.savedImages = ids
-    // A restore re-seats exactly what the record already stores, so only a
-    // rail whose picked set actually changed mints a new record.
-    if (this.restoring || sameFiles(picked, this.restoredFiles)) return
+    if (sameFiles(picked, this.pickedFiles)) return
+    this.pickedFiles = picked
     void this.savePicked(picked)
   }
 
   /**
-   * Persist the images picked while editing, so a reload can restore them.
+   * Commit only the latest selection, preserving text and submission changes made during the write.
    * @param files - newly picked images in rail order.
    */
   private async savePicked(files: readonly File[]): Promise<void> {
-    const intent = this.intent
-    if (this.isDisposed() || intent === undefined) return
-    const { imageRevision: previous, ...current } = intent
     const imageRevision = files.length === 0 ? undefined : randomUUID()
-    this.pendingPick = imageRevision
+    let committed = false
     try {
       if (imageRevision !== undefined) await this.imageStorage.write(imageRevision, files)
-      if (this.isDisposed()) {
-        if (imageRevision !== undefined) await this.releaseImageRecord(imageRevision)
-        return
-      }
-      if (this.intent !== intent || !this.occupying) {
-        if (imageRevision !== undefined) await this.releaseImageRecord(imageRevision)
-        return
-      }
-      if (!this.write({ ...current, picked: files.length, imageRevision })) {
-        if (imageRevision !== undefined) await this.releaseImageRecord(imageRevision)
-        return
-      }
-      if (previous !== undefined) void this.releaseImageRecord(previous)
-      if (this.pendingPick === imageRevision) this.pendingPick = undefined
+      const current = this.intent
+      if (this.isDisposed() || current === undefined || !this.occupying || this.pickedFiles !== files) return
+      committed = this.write({ ...current, picked: files.length, imageRevision })
+      if (!committed) this.update()
+      else if (current.imageRevision !== undefined) void this.releaseImageRecord(current.imageRevision)
     } catch (_error) {
-      if (!this.isDisposed()) { this.error = 'storage'; this.update() }
+      if (!this.isDisposed() && this.pickedFiles === files) { this.error = 'storage'; this.update() }
+    } finally {
+      if (!committed && imageRevision !== undefined) await this.releaseImageRecord(imageRevision)
     }
   }
 
@@ -483,10 +461,8 @@ export class QueueEditor {
     if (this.isDisposed() || this.route !== intent.route) return false
     // A record that is missing or shorter than the saved count cannot restore the draft.
     const restored = stored !== undefined && stored.length === intent.picked ? stored : []
-    this.restoredFiles = restored
     this.lostImages = restored.length !== intent.picked
     this.adopted = images
-    this.restoring = true
     // The adoption notifies synchronously; the rail it seats is this edit's own,
     // so occupancy must already hold when observers run.
     this.occupying = true
@@ -496,7 +472,6 @@ export class QueueEditor {
       picked: restored,
     })
     if (adoption === undefined) {
-      this.restoring = false
       this.occupying = false
       this.adopted = []
       this.error = 'unknown'
@@ -504,13 +479,12 @@ export class QueueEditor {
     }
     this.attached = [...adoption.adopted, ...adoption.restored]
     this.adoptedIds = adoption.adopted
-    this.restoring = false
     // The draft that was in the composer is gone; releasing its rail entries
     // revokes their previews and aborts their uploads.
     if (adoption.displaced.length > 0) this.deps.release(adoption.displaced)
     const composer = this.deps.composer()
     this.savedText = composer.text
-    this.savedImages = composer.images.map(image => image.id).join(',')
+    this.pickedFiles = restored
     if (intent.adopted === undefined) {
       this.write({ ...intent, adopted: images.length, text: composer.text, picked: restored.length })
     }
@@ -607,7 +581,8 @@ export class QueueEditor {
       const content = await this.contentFor(replayed.content)
       if (this.isDisposed() || !this.canTransfer() || !this.canPrompt(intent)) return
       const requestId = (intent.submission?.requestId ?? randomUUID()) as SessionRequestId
-      if (intent.submission === undefined && !this.write({ ...intent, submission: { requestId, mode, turn } })) return
+      if (this.intent?.transferId !== intent.transferId) return
+      if (intent.submission === undefined && !this.write({ ...this.intent, submission: { requestId, mode, turn } })) return
       const echo = this.deps.session.beginSubmission({ requestId, mode, attachments: [], text: composer.text })
       abandon = () => { echo.abandon() }
       dispatched = true
@@ -620,7 +595,7 @@ export class QueueEditor {
         const code: string = result.error.code
         if (intent.submission === undefined && ['session/attachment-invalid', 'session/model-unavailable', 'session/prompt-turn-unavailable',
           'gateway/bad-request', 'session/agent-busy'].includes(code)) {
-          const { submission: _submission, ...editable } = intent
+          const { submission: _submission, ...editable } = this.intent
           this.write(editable)
           this.delivery = undefined
           this.error = code === 'session/prompt-turn-unavailable' ? 'turn' : 'send'

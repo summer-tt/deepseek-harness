@@ -68,6 +68,7 @@ function fixture() {
   const released: DraftAttachmentId[][] = []
   /** Rail ids whose upload settled; anything else still uploads. */
   const ready = new Set<string>()
+  const write = vi.fn(async (id: string, value: readonly File[]) => { files.set(id, value) })
   const open = () => new QueueEditor({
     session, canBegin: () => true, onStart,
     canTransfer: () => allowed.transfer, canPrompt: () => allowed.prompt, activeTurn: () => turn.active,
@@ -100,10 +101,10 @@ function fixture() {
       return () => { listeners.delete(listener) }
     },
     imageStorage: {
-      read: async id => files.get(id), write: async (id, value) => { files.set(id, value) }, clear: async (id) => { files.delete(id) },
+      read: async id => files.get(id), write, clear: async (id) => { files.delete(id) },
     },
   })
-  return { open, view, updateQueue, prompt, onStart, initial, allowed, turn, composer, notify, released, files, ready }
+  return { open, write, view, updateQueue, prompt, onStart, initial, allowed, turn, composer, notify, released, files, ready }
 }
 
 afterEach(() => { sessionStorage.clear(); vi.restoreAllMocks(); vi.unstubAllGlobals() })
@@ -220,6 +221,44 @@ describe('queued message editor', () => {
     expect(f.composer.text).toBe('kept')
     expect(f.composer.images).toHaveLength(3)
     refreshed.dispose()
+  })
+
+  it('keeps typing while a picked image is saving and never restores an image removed later', async () => {
+    const f = fixture()
+    const editor = f.open()
+    await editor.begin(itemId, 1)
+    const image = new File(['image'], 'keep.png', { type: 'image/png' })
+    f.composer.images.push({ id: 'picked' as DraftAttachmentId, file: image })
+    f.notify()
+    f.composer.text = 'latest'
+    f.notify()
+    await f.write.mock.results[0]!.value
+    expect(JSON.parse(sessionStorage.getItem(KEY)!)).toMatchObject({ text: 'latest', picked: 1 })
+    expect(f.files.size).toBe(1)
+    f.composer.images.pop()
+    f.notify()
+    expect(JSON.parse(sessionStorage.getItem(KEY)!)).toMatchObject({ text: 'latest', picked: 0 })
+    expect(f.files.size).toBe(0)
+    editor.dispose()
+  })
+
+  it.each(['replace', 'remove'])('ignores a late image write after %s', async (action) => {
+    const f = fixture()
+    const editor = f.open()
+    await editor.begin(itemId, 1)
+    const ready = Promise.withResolvers<undefined>()
+    f.write.mockImplementationOnce(async (id, files) => { await ready.promise; f.files.set(id, files) })
+    const picked = (id: string) => ({ id: id as DraftAttachmentId, file: new File([id], id, { type: 'image/png' }) })
+    f.composer.images.push(picked('old'))
+    f.notify()
+    f.composer.images.pop()
+    if (action === 'replace') f.composer.images.push(picked('new'))
+    f.notify()
+    ready.resolve(undefined)
+    await f.write.mock.results[0]!.value
+    expect([...f.files.values()].flat().map(file => file.name)).toEqual(action === 'replace' ? ['new'] : [])
+    expect(JSON.parse(sessionStorage.getItem(KEY)!)).toMatchObject({ picked: action === 'replace' ? 1 : 0 })
+    editor.dispose()
   })
 
   it('refuses delivery when the reload could not restore the picked images', async () => {
