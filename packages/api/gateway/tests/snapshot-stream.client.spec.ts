@@ -151,19 +151,23 @@ describe('RemoteSnapshotStream', () => {
       item(2, snapshot(2), current.signal),
       item(2, delta(2), current.signal),
     ]
-    const drained = Promise.withResolvers<undefined>()
+    let drained = false
     const stream = controlled(async () => {
       const value = items.shift()
       if (value !== undefined) return { done: false, value }
-      drained.resolve(undefined)
+      drained = true
       return { done: true, value: undefined }
     })
 
     stream.consumer.start()
-    await drained.promise
-    expect(stream.calls).toEqual(['replace:2', 'update:2'])
-    expect(stream.failed).not.toHaveBeenCalled()
-    await stream.consumer.dispose()
+    try {
+      await expect(stream.consumer['done']).resolves.toBeUndefined()
+      expect(drained).toBe(true)
+      expect(stream.calls).toEqual(['replace:2', 'update:2'])
+      expect(stream.failed).not.toHaveBeenCalled()
+    } finally {
+      await stream.consumer.dispose()
+    }
   })
 
   it('reports a delta that arrives before the opening snapshot of its generation', async () => {
