@@ -74,7 +74,17 @@ interface DraftAuthorization {
 }
 
 async function bench(options: { readonly remote?: boolean } = {}) {
+  // Deterministic object URLs: every image draft gets its own preview and every revocation is observable.
+  let urlSeq = 0
+  const created = vi.spyOn(URL, 'createObjectURL').mockImplementation(() => `blob:draft-${++urlSeq}`)
+  const revoked = vi.spyOn(URL, 'revokeObjectURL').mockReturnValue(undefined)
+  onTestFinished(() => {
+    created.mockRestore()
+    revoked.mockRestore()
+  })
+
   const runtime = await SlotTestRuntime.create()
+  onTestFinished(() => runtime.dispose())
   // The plugin core installs its history listeners only once both `remote` and `connection` exist.
   const generation = createSnapshotStore<{ readonly id: number } | undefined>(options.remote ? { id: 7 } : undefined)
   if (options.remote) runtime.ctx.provide('connection', { generation } as never)
@@ -93,10 +103,8 @@ async function bench(options: { readonly remote?: boolean } = {}) {
     return { requestId: `test-echo-${echoes.length}` as never, abandon: vi.fn() }
   })
   // One upload stub per Session: an ordinary Session uploads its images when added, and every upload answers ready.
-  const uploadImages = new Map<SessionId, ReturnType<typeof vi.fn>>()
   const sessionFace = (id: SessionId): SessionBehaviorOverrides => {
     const uploadImage = vi.fn(() => Promise.resolve({ ok: true, value: { receiptId: `image-receipt-${id}` as never, image: IMAGE_REF } }))
-    uploadImages.set(id, uploadImage)
     // The transcript's image loader verifies a retired echo's stored reference through the Session scope.
     const readAttachment = vi.fn<ISession['readAttachment']>(async attachment =>
       ({ ok: true, value: { attachment, data: Uint8Array.of(1, 2, 3) } }))
@@ -124,15 +132,6 @@ async function bench(options: { readonly remote?: boolean } = {}) {
   const feature = await runtime.mount({ inject: [...inject], apply })
   runtime.renderRoot()
 
-  // Deterministic object URLs: every image draft gets its own preview and every revocation is observable.
-  let urlSeq = 0
-  const created = vi.spyOn(URL, 'createObjectURL').mockImplementation(() => `blob:draft-${++urlSeq}`)
-  const revoked = vi.spyOn(URL, 'revokeObjectURL').mockReturnValue(undefined)
-  onTestFinished(() => {
-    created.mockRestore()
-    revoked.mockRestore()
-  })
-
   const hub = (): InputHub => (runtime.ctx.get('conversation') as unknown as { input: InputHub }).input
   const controller = (): ConversationController => runtime.ctx.get('conversation') as ConversationController
   /** Retain one Session the way the main view does and wait for its scope. */
@@ -154,9 +153,8 @@ async function bench(options: { readonly remote?: boolean } = {}) {
     expect(composer(id).addFiles?.([file])).toBeNull()
     const attachment = controller().resolveDraftAttachments(hub().shell(id).snapshot.attachmentIds).at(-1)
     if (attachment === undefined || attachment.kind !== 'image') throw new Error('image draft missing')
-    await vi.waitFor(() => {
-      expect(controller().fileUploads.getSnapshot()[attachment.id]).toEqual({ status: 'ready', receiptId: `image-receipt-${id}` })
-    })
+    await runtime.flush()
+    expect(controller().fileUploads.getSnapshot()[attachment.id]).toEqual({ status: 'ready', receiptId: `image-receipt-${id}` })
     return attachment
   }
   /** Preview URLs of the images a Session's draft still holds, in draft order. */
@@ -172,7 +170,7 @@ async function bench(options: { readonly remote?: boolean } = {}) {
     onRetire(reason === 'observed' ? { reason, attachments: [IMAGE_REF] } : { reason })
   }
   return {
-    runtime, feature, prompt, echoes, generation, uploadImages, created, revoked,
+    runtime, feature, prompt, echoes, generation, created, revoked,
     retain, release, composer, addImage, previewsOf, live, retire,
     hub, controller, authorize: hub() as unknown as DraftAuthorization,
   }
@@ -192,16 +190,20 @@ async function shellFor(b: Bench, id: SessionId) {
 async function submitPending(
   b: Bench, shell: { submit(mode?: 'queue', source?: 'click'): void }, receipt: Promise<Awaited<ReturnType<ISession['prompt']>>>,
 ) {
-  b.prompt.mockImplementationOnce(() => receipt)
+  const started = Promise.withResolvers<undefined>()
+  b.prompt.mockImplementationOnce(() => {
+    started.resolve(undefined)
+    return receipt
+  })
   shell.submit('queue', 'click')
-  await vi.waitFor(() => { expect(b.prompt).toHaveBeenCalledOnce() })
+  await started.promise
+  expect(b.prompt).toHaveBeenCalledOnce()
   return b.prompt.mock.calls[0]?.[2] as AbortSignal
 }
 
 describe('Session image drafts: native shell release and rebind', () => {
   it('releases the shell and its preview when an unverified Host’s Session is released, then rebinds a fresh empty shell', async () => {
     const b = await bench()
-    onTestFinished(() => b.runtime.dispose())
     const first = await shellFor(b, LOCAL)
     const image = await b.addImage(LOCAL, imageFile('first.png'))
     const staleBinding = first.reference.binding
@@ -225,7 +227,6 @@ describe('Session image drafts: native shell release and rebind', () => {
     { name: 'a verified virtual Session', id: VIRTUAL, route: ROUTE },
   ])('restores the same image id and preview URL on the newly bound shell after release and rebind of $name', async ({ id, route }) => {
     const b = await bench()
-    onTestFinished(() => b.runtime.dispose())
     b.authorize.authorizeDraftOwner(OWNER.ownerEpoch)
     if (route !== undefined) b.authorize.authorizeDraftRoute(route)
     const first = await shellFor(b, id)
@@ -252,7 +253,6 @@ describe('Session image drafts: native shell release and rebind', () => {
 
   it('keeps the pre-owner route authorized through the first owner in the Zen ready→route→owner order, releasing images that predate each grant', async () => {
     const b = await bench({ remote: true })
-    onTestFinished(() => b.runtime.dispose())
     const emit = (event: string, args: readonly unknown[]) => { b.runtime.remote.emit(event, args) }
     const first = await shellFor(b, VIRTUAL)
     const beforeRoute = await b.addImage(VIRTUAL, imageFile('before-route.png'))
@@ -282,7 +282,6 @@ describe('Session image drafts: native shell release and rebind', () => {
 
   it('ignores late owner and route grants for a rejected connection generation until the generation changes', async () => {
     const b = await bench({ remote: true })
-    onTestFinished(() => b.runtime.dispose())
     const emit = (event: string, args: readonly unknown[]) => { b.runtime.remote.emit(event, args) }
     const { shell } = await shellFor(b, VIRTUAL)
     emit('api-session/history-owner', [OWNER])
@@ -321,7 +320,6 @@ describe('Session image drafts: native shell release and rebind', () => {
 
   it('keeps each Session’s images on its own shell while switching rapidly between two virtual Sessions', async () => {
     const b = await bench()
-    onTestFinished(() => b.runtime.dispose())
     b.authorize.authorizeDraftOwner(OWNER.ownerEpoch)
     b.authorize.authorizeDraftRoute(ROUTE)
     const a = await shellFor(b, VIRTUAL)
@@ -349,7 +347,6 @@ describe('Session image drafts: native shell release and rebind', () => {
 describe('Session image drafts: send outcomes', () => {
   it('sends text and an image together by receipt and hands the preview to the transcript until the binding is released', async () => {
     const b = await bench()
-    onTestFinished(() => b.runtime.dispose())
     const { reference, shell } = await shellFor(b, LOCAL)
     const image = await b.addImage(LOCAL, imageFile('with-text.png'))
     shell.setDraft('看看这张图')
@@ -379,7 +376,6 @@ describe('Session image drafts: send outcomes', () => {
 
   it('sends an image-only draft with no text block', async () => {
     const b = await bench()
-    onTestFinished(() => b.runtime.dispose())
     const { shell } = await shellFor(b, LOCAL)
     await b.addImage(LOCAL, imageFile('only.png'))
     shell.submit('queue', 'click')
@@ -391,7 +387,6 @@ describe('Session image drafts: send outcomes', () => {
 
   it('keeps text and images for correction, with the preview alive, when the Host refuses the send', async () => {
     const b = await bench()
-    onTestFinished(() => b.runtime.dispose())
     const { shell } = await shellFor(b, LOCAL)
     const image = await b.addImage(LOCAL, imageFile('kept.png'))
     shell.setDraft('retry me')
@@ -414,7 +409,6 @@ describe('Session image drafts: send outcomes', () => {
     'keeps a verified in-flight image send alive while the view leaves and returns, then settles on Host %s',
     async (outcome) => {
       const b = await bench()
-      onTestFinished(() => b.runtime.dispose())
       b.authorize.authorizeDraftOwner(OWNER.ownerEpoch)
       b.authorize.authorizeDraftRoute(ROUTE)
       const view = await shellFor(b, VIRTUAL)
@@ -470,7 +464,6 @@ describe('Session image drafts: send outcomes', () => {
 describe('Session image drafts: removal, revocation, and invalidation', () => {
   it('admits image intake before any authorization on local and remote Sessions alike', async () => {
     const b = await bench()
-    onTestFinished(() => b.runtime.dispose())
     const local = await shellFor(b, LOCAL)
     const remote = await shellFor(b, VIRTUAL)
     expect(b.composer(LOCAL).addFiles?.([imageFile('early-local.png')])).toBeNull()
@@ -484,7 +477,6 @@ describe('Session image drafts: removal, revocation, and invalidation', () => {
 
   it('revokes only the preview of the image the user removes', async () => {
     const b = await bench()
-    onTestFinished(() => b.runtime.dispose())
     const { shell } = await shellFor(b, LOCAL)
     const first = await b.addImage(LOCAL, imageFile('remove-me.png'))
     const kept = await b.addImage(LOCAL, imageFile('keep-me.png'))
@@ -497,7 +489,6 @@ describe('Session image drafts: removal, revocation, and invalidation', () => {
 
   it('releases every image and revokes each preview synchronously when the Session is removed', async () => {
     const b = await bench()
-    onTestFinished(() => b.runtime.dispose())
     b.authorize.authorizeDraftOwner(OWNER.ownerEpoch)
     b.authorize.authorizeDraftRoute(ROUTE)
     const { shell } = await shellFor(b, VIRTUAL)
@@ -512,7 +503,6 @@ describe('Session image drafts: removal, revocation, and invalidation', () => {
 
   it('invalidates a virtual Session’s images only on the current route epoch and leaves other Sessions and Hosts alone', async () => {
     const b = await bench()
-    onTestFinished(() => b.runtime.dispose())
     b.authorize.authorizeDraftOwner(OWNER.ownerEpoch)
     b.authorize.authorizeDraftRoute(ROUTE)
     b.authorize.authorizeDraftRoute(OTHER_ROUTE)
@@ -555,7 +545,6 @@ describe('Session image drafts: removal, revocation, and invalidation', () => {
     { name: 'a route that becomes unavailable', change: (b: Bench) => { b.authorize.authorizeDraftRoute({ ...ROUTE, available: false }) } },
   ])('drops the Host route’s images on $name and leaves local Sessions alone', async ({ change }) => {
     const b = await bench()
-    onTestFinished(() => b.runtime.dispose())
     b.authorize.authorizeDraftOwner(OWNER.ownerEpoch)
     b.authorize.authorizeDraftRoute(ROUTE)
     const local = await shellFor(b, LOCAL)
@@ -576,7 +565,6 @@ describe('Session image drafts: removal, revocation, and invalidation', () => {
     { name: 'an authorization reset', change: (b: Bench) => { b.authorize.resetDraftAuthorization() } },
   ])('drops every draft image, local and remote, on $name', async ({ change }) => {
     const b = await bench()
-    onTestFinished(() => b.runtime.dispose())
     b.authorize.authorizeDraftOwner(OWNER.ownerEpoch)
     b.authorize.authorizeDraftRoute(ROUTE)
     const local = await shellFor(b, LOCAL)
@@ -594,7 +582,6 @@ describe('Session image drafts: removal, revocation, and invalidation', () => {
 
   it('restores the image and a failure notice when the Host rejects a verified send while the view is away', async () => {
     const b = await bench()
-    onTestFinished(() => b.runtime.dispose())
     b.authorize.authorizeDraftOwner(OWNER.ownerEpoch)
     b.authorize.authorizeDraftRoute(ROUTE)
     const view = await shellFor(b, VIRTUAL)
@@ -633,7 +620,6 @@ describe('Session image drafts: removal, revocation, and invalidation', () => {
 
   it('revokes an in-flight image’s preview when an unverified Host’s Session is released while the Host is still deciding', async () => {
     const b = await bench()
-    onTestFinished(() => b.runtime.dispose())
     const original = await shellFor(b, LOCAL)
     const image = await b.addImage(LOCAL, imageFile('in-flight.png'))
     const receipt = Promise.withResolvers<Awaited<ReturnType<ISession['prompt']>>>()
@@ -653,7 +639,6 @@ describe('Session image drafts: removal, revocation, and invalidation', () => {
 
   it('follows the forwarded Host history events and the owner’s connection generation through the production listeners', async () => {
     const b = await bench({ remote: true })
-    onTestFinished(() => b.runtime.dispose())
     const { shell } = await shellFor(b, VIRTUAL)
     const emit = (event: string, args: readonly unknown[]) => { b.runtime.remote.emit(event, args) }
 
@@ -692,7 +677,6 @@ describe('Session image drafts: removal, revocation, and invalidation', () => {
 
   it('stages text through the production composer while the replacement follow is pending', async () => {
     const b = await bench({ remote: true })
-    onTestFinished(() => b.runtime.dispose())
     const { shell } = await shellFor(b, LOCAL)
     const owner = { ...OWNER, supportsExpectedPromptTurn: true }
     b.runtime.remote.emit('api-session/history-owner', [owner])
@@ -725,7 +709,6 @@ describe('Session image drafts: removal, revocation, and invalidation', () => {
 
   it('releases every remaining image and URL when the Conversation plugin is disposed', async () => {
     const b = await bench()
-    onTestFinished(() => b.runtime.dispose())
     await shellFor(b, LOCAL)
     b.authorize.authorizeDraftOwner(OWNER.ownerEpoch)
     b.authorize.authorizeDraftRoute(ROUTE)

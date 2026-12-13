@@ -1,5 +1,4 @@
 import { describe, expect, it, vi } from 'vitest'
-import type { ConnectionHandle } from '@deepseek-ai/dsh-api-remotes/client'
 import {
   RemoteSnapshotStream,
   RemoteStream,
@@ -15,24 +14,16 @@ interface Generation {
   readonly hold?: boolean
 }
 
-interface SnapshotFixture {
-  readonly consumer: RemoteSnapshotStream<Value, Value>
-  readonly calls: string[]
-  readonly failed: ReturnType<typeof vi.fn>
-  publish(available: boolean): void
-}
-
 const GENERATION = { id: 1, host: { home: '/home/fixture' } }
 
 const snapshot = (n: number): Value => ({ kind: 'snapshot', n })
 const delta = (n: number): Value => ({ kind: 'delta', n })
 
-function scripted(generations: Generation[], opened?: () => void) {
+function scripted(generations: Generation[]) {
   return (signal: AbortSignal): AsyncIterable<Value> => ({
     async * [Symbol.asyncIterator](): AsyncIterator<Value> {
       const generation = generations.shift()
       if (generation === undefined) throw new Error('fixture has no snapshot generation')
-      opened?.()
       for (const value of generation.values ?? []) yield await value
       if (generation.terminal !== undefined) throw generation.terminal
       if (generation.hold === true && !signal.aborted) {
@@ -44,18 +35,11 @@ function scripted(generations: Generation[], opened?: () => void) {
   })
 }
 
-function fixture(generations: Generation[], initiallyAvailable = true): SnapshotFixture {
-  let current: ReturnType<ConnectionHandle['generation']['getSnapshot']> = initiallyAvailable ? GENERATION : undefined
-  const listeners = new Set<() => void>()
-  const calls: string[] = []
-  const failed = vi.fn()
-  const stream = new RemoteStream<Value>({
+function fixture(generations: Generation[]) {
+  return observe(new RemoteStream<Value>({
     generation: {
-      getSnapshot: () => current,
-      subscribe: (listener) => {
-        listeners.add(listener)
-        return () => { listeners.delete(listener) }
-      },
+      getSnapshot: () => GENERATION,
+      subscribe: () => () => {},
     },
   }, {
     name: 'fixture snapshot',
@@ -63,53 +47,51 @@ function fixture(generations: Generation[], initiallyAvailable = true): Snapshot
     ended: accepted => accepted
       ? new RemoteStreamCarrierError('accepted snapshot generation ended')
       : new Error('snapshot generation ended before its opening snapshot'),
-  })
+  }))
+}
+
+function observe(stream: RemoteStream<Value>) {
+  const calls: string[] = []
+  let changed = Promise.withResolvers<undefined>()
+  const record = (call: string) => {
+    calls.push(call)
+    changed.resolve(undefined)
+    changed = Promise.withResolvers<undefined>()
+  }
+  const failure = Promise.withResolvers<undefined>()
+  const failed = vi.fn(() => { failure.resolve(undefined) })
   const consumer = new RemoteSnapshotStream<Value, Value>(stream, {
     name: 'fixture snapshot',
     isSnapshot: (value): value is Value => value.kind === 'snapshot',
-    replace: (value) => { calls.push(`replace:${value.n}`) },
-    update: (value) => { calls.push(`update:${value.n}`) },
+    replace: (value) => { record(`replace:${value.n}`) },
+    update: (value) => { record(`update:${value.n}`) },
     failed,
   })
   return {
-    consumer,
-    calls,
-    failed,
-    publish: (available) => {
-      current = available ? GENERATION : undefined
-      for (const listener of listeners) listener()
+    consumer, calls, failed,
+    async expectCalls(expected: string[]) {
+      while (calls.length < expected.length) await changed.promise
+      expect(calls).toEqual(expected)
+    },
+    async expectFailure(message: string) {
+      await failure.promise
+      expect(failed).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ message }))
     },
   }
 }
 
-/** Remote stream whose item delivery, generation, and cancellation the test controls. */
-function controlled(items: RemoteStreamItem<Value>[]): SnapshotFixture {
+function controlled(next: () => Promise<IteratorResult<RemoteStreamItem<Value>>>) {
   const lifetime = new AbortController()
-  const calls: string[] = []
-  const failed = vi.fn()
   const iterator = {
-    next: () => {
-      const item = items.shift()
-      return item === undefined
-        ? Promise.resolve({ done: true as const, value: undefined })
-        : Promise.resolve({ done: false as const, value: item })
-    },
+    next,
     return: async () => ({ done: true as const, value: undefined }),
   }
-  const stream = {
+  return observe({
     signal: lifetime.signal,
     restart: () => {},
     dispose: async () => { lifetime.abort() },
     [Symbol.asyncIterator]: () => iterator,
-  } as unknown as RemoteStream<Value>
-  const consumer = new RemoteSnapshotStream<Value, Value>(stream, {
-    name: 'fixture snapshot',
-    isSnapshot: (value): value is Value => value.kind === 'snapshot',
-    replace: (value) => { calls.push(`replace:${value.n}`) },
-    update: (value) => { calls.push(`update:${value.n}`) },
-    failed,
-  })
-  return { consumer, calls, failed, publish: () => {} }
+  } as unknown as RemoteStream<Value>)
 }
 
 const item = (generation: number, value: Value, signal: AbortSignal): RemoteStreamItem<Value> => (
@@ -123,9 +105,9 @@ describe('RemoteSnapshotStream', () => {
 
     current.consumer.start()
     current.consumer.start()
-    await vi.waitFor(() => { expect(current.calls).toEqual(['replace:1', 'update:1']) })
+    await current.expectCalls(['replace:1', 'update:1'])
     live.resolve(delta(2))
-    await vi.waitFor(() => { expect(current.calls).toEqual(['replace:1', 'update:1', 'update:2']) })
+    await current.expectCalls(['replace:1', 'update:1', 'update:2'])
     expect(current.failed).not.toHaveBeenCalled()
     await current.consumer.dispose()
   })
@@ -138,9 +120,9 @@ describe('RemoteSnapshotStream', () => {
     ])
 
     lost.consumer.start()
-    await vi.waitFor(() => { expect(lost.calls).toEqual(['replace:1', 'update:1', 'replace:2']) })
+    await lost.expectCalls(['replace:1', 'update:1', 'replace:2'])
     live.resolve(delta(3))
-    await vi.waitFor(() => { expect(lost.calls).toContain('update:3') })
+    await lost.expectCalls(['replace:1', 'update:1', 'replace:2', 'update:3'])
     expect(lost.failed).not.toHaveBeenCalled()
     await lost.consumer.dispose()
   })
@@ -151,10 +133,10 @@ describe('RemoteSnapshotStream', () => {
       { values: [snapshot(2), delta(2)], hold: true },
     ])
     current.consumer.start()
-    await vi.waitFor(() => { expect(current.calls).toEqual(['replace:1']) })
+    await current.expectCalls(['replace:1'])
 
     current.consumer.restart()
-    await vi.waitFor(() => { expect(current.calls).toEqual(['replace:1', 'replace:2', 'update:2']) })
+    await current.expectCalls(['replace:1', 'replace:2', 'update:2'])
     expect(current.failed).not.toHaveBeenCalled()
     await current.consumer.dispose()
   })
@@ -163,15 +145,23 @@ describe('RemoteSnapshotStream', () => {
     const cancelled = new AbortController()
     const current = new AbortController()
     cancelled.abort()
-    const stream = controlled([
+    const items = [
       item(1, snapshot(1), cancelled.signal),
       item(1, delta(1), cancelled.signal),
       item(2, snapshot(2), current.signal),
       item(2, delta(2), current.signal),
-    ])
+    ]
+    const drained = Promise.withResolvers<undefined>()
+    const stream = controlled(async () => {
+      const value = items.shift()
+      if (value !== undefined) return { done: false, value }
+      drained.resolve(undefined)
+      return { done: true, value: undefined }
+    })
 
     stream.consumer.start()
-    await vi.waitFor(() => { expect(stream.calls).toEqual(['replace:2', 'update:2']) })
+    await drained.promise
+    expect(stream.calls).toEqual(['replace:2', 'update:2'])
     expect(stream.failed).not.toHaveBeenCalled()
     await stream.consumer.dispose()
   })
@@ -179,10 +169,7 @@ describe('RemoteSnapshotStream', () => {
   it('reports a delta that arrives before the opening snapshot of its generation', async () => {
     const initial = fixture([{ values: [delta(1)], hold: true }])
     initial.consumer.start()
-    await vi.waitFor(() => { expect(initial.failed).toHaveBeenCalledOnce() })
-    expect(initial.failed.mock.calls[0]?.[0]).toMatchObject({
-      message: 'fixture snapshot emitted an update before its opening snapshot',
-    })
+    await initial.expectFailure('fixture snapshot emitted an update before its opening snapshot')
     expect(initial.calls).toEqual([])
     await initial.consumer.dispose()
 
@@ -191,10 +178,7 @@ describe('RemoteSnapshotStream', () => {
       { values: [delta(2)], hold: true },
     ])
     resumed.consumer.start()
-    await vi.waitFor(() => { expect(resumed.failed).toHaveBeenCalledOnce() })
-    expect(resumed.failed.mock.calls[0]?.[0]).toMatchObject({
-      message: 'fixture snapshot emitted an update before its opening snapshot',
-    })
+    await resumed.expectFailure('fixture snapshot emitted an update before its opening snapshot')
     expect(resumed.calls).toEqual(['replace:1', 'update:1'])
     await resumed.consumer.dispose()
   })
@@ -202,10 +186,7 @@ describe('RemoteSnapshotStream', () => {
   it('reports a second snapshot inside one generation', async () => {
     const duplicate = fixture([{ values: [snapshot(1), snapshot(2)], hold: true }])
     duplicate.consumer.start()
-    await vi.waitFor(() => { expect(duplicate.failed).toHaveBeenCalledOnce() })
-    expect(duplicate.failed.mock.calls[0]?.[0]).toMatchObject({
-      message: 'fixture snapshot emitted more than one opening snapshot',
-    })
+    await duplicate.expectFailure('fixture snapshot emitted more than one opening snapshot')
     expect(duplicate.calls).toEqual(['replace:1'])
     await duplicate.consumer.dispose()
   })
@@ -214,35 +195,17 @@ describe('RemoteSnapshotStream', () => {
     const current = new AbortController()
     const late = Promise.withResolvers<IteratorResult<RemoteStreamItem<Value>>>()
     let reads = 0
-    const lifetime = new AbortController()
-    const calls: string[] = []
-    const failed = vi.fn()
-    const iterator = {
-      next: () => {
-        reads++
-        if (reads === 1) {
-          return Promise.resolve({ done: false as const, value: item(1, snapshot(1), current.signal) })
-        }
-        return late.promise
-      },
-      return: async () => ({ done: true as const, value: undefined }),
-    }
-    const stream = {
-      signal: lifetime.signal,
-      restart: () => {},
-      dispose: async () => { lifetime.abort() },
-      [Symbol.asyncIterator]: () => iterator,
-    } as unknown as RemoteStream<Value>
-    const consumer = new RemoteSnapshotStream<Value, Value>(stream, {
-      name: 'fixture snapshot',
-      isSnapshot: (value): value is Value => value.kind === 'snapshot',
-      replace: (value) => { calls.push(`replace:${value.n}`) },
-      update: (value) => { calls.push(`update:${value.n}`) },
-      failed,
+    const reading = Promise.withResolvers<undefined>()
+    const { consumer, calls, failed } = controlled(() => {
+      reads++
+      if (reads === 1) return Promise.resolve({ done: false, value: item(1, snapshot(1), current.signal) })
+      reading.resolve(undefined)
+      return late.promise
     })
     consumer.start()
-    await vi.waitFor(() => { expect(calls).toEqual(['replace:1']) })
-    await vi.waitFor(() => { expect(reads).toBe(2) })
+    await reading.promise
+    expect(calls).toEqual(['replace:1'])
+    expect(reads).toBe(2)
 
     const closing = consumer.dispose()
     late.resolve({ done: false, value: item(1, snapshot(2), current.signal) })
