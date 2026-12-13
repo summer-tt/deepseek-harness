@@ -54,6 +54,19 @@ export class HistoryCacheRetirement {
     return true
   }
 
+  /**
+   * @param scope Replaced authorization, including its exact revision.
+   * @returns Sessions published under that grant, even after ticket release or page eviction.
+   */
+  publishedSessions(scope: DesktopHistoryScope): SessionId[] {
+    const ids: SessionId[] = []
+    for (const [key, generation] of this.generations) {
+      const { address } = generation.scope
+      if (address.kind === 'session' && key === this.key(address.sessionId, scope)) ids.push(address.sessionId)
+    }
+    return ids
+  }
+
   /** Call after the pool has synchronously revoked tickets for the affected session. */
   retire(id: SessionId, signal?: AbortSignal, remote?: DesktopHistoryScope) {
     const dispatched = new Set<object>()

@@ -683,6 +683,56 @@ it('requires each window to confirm a revised grant and ignores a cancelled proo
   expect((await first.history.request('usage')).entries).toMatchObject([{ address: target, scope: revised }])
 })
 
+it('retires released publications by grant revision before admitting a replacement into a full tracker', async () => {
+  const retirement = new HistoryCacheRetirement('main', { maxRetiredPerScope: 4, maxRetiredTotal: 16, deadlineMs: 2000 }, 1)
+  onTestFinished(() => { retirement.reset() })
+  const { retire, resultAt } = trackRetirements(retirement)
+  const f = setup(retirement)
+  const first = await f.openProduct(false, OWNER)
+  const second = await f.openProduct(true, OWNER)
+  const { target, route, scope, page } = relayFixture('1234abcd')
+  const revised = { ...scope, cacheRevision: 2 }
+  // A headerless reply reaches both documents without leaving a retained page to enumerate.
+  f.pool.setRelayPageReader(async () => ({ ...page, header: undefined }))
+  for (const { history } of [first, second]) {
+    await history.request('route', route)
+    const { ticket } = await checkout(history, target, scope)
+    await expect(history.request('relaySeek', ticket, relayRange)).resolves.toMatchObject({ entries: page.records })
+    await history.request('release', ticket, undefined, false)
+  }
+  expect((await first.history.request('usage')).entries).toEqual([])
+  await second.history.request('route', { ...route, ...revised })
+  const fresh = await checkout(second.history, target, revised)
+  await expect(second.history.request('relaySeek', fresh.ticket, relayRange)).resolves.toMatchObject({ entries: page.records })
+  await expect(first.history.request('open', target, revised)).resolves.toBeUndefined()
+  expect(retire).toHaveBeenCalledExactlyOnceWith(target.sessionId, undefined, scope)
+  for (const { notices } of [first, second]) {
+    await vi.waitFor(() => { expect(notices).toContainEqual(expect.objectContaining({ type: 'retire-document', scope, sessionId: target.sessionId })) })
+    expect(notices.some(notice => notice.type === 'revoked')).toBe(false)
+    notices.find(notice => notice.type === 'retire-document')?.acknowledge()
+  }
+  await expect(resultAt(0)).resolves.toMatchObject([{ outcome: 'confirmed', holders: 2, acknowledged: 2 }])
+  f.pool.invalidateHistoryVersion(target.sessionId, scope)
+  await expect(second.history.request('relaySeek', fresh.ticket, relayRange)).resolves.toMatchObject({ entries: page.records })
+  await first.history.request('route', { ...route, ...revised })
+  await checkout(first.history, target, revised)
+  f.pool.invalidateHistoryVersion(target.sessionId, revised)
+  expect(retire).toHaveBeenCalledTimes(2)
+  await vi.waitFor(() => { expect(second.notices).toContainEqual(expect.objectContaining({ type: 'retire-document', scope: revised })) })
+  second.notices.filter(notice => notice.type === 'retire-document').at(-1)?.acknowledge()
+  await expect(resultAt(1)).resolves.toMatchObject([{ outcome: 'confirmed', holders: 1, acknowledged: 1 }])
+
+  const reopened = await checkout(first.history, target, revised)
+  await expect(first.history.request('relaySeek', reopened.ticket, relayRange)).resolves.toMatchObject({ entries: page.records })
+  const revoked = { ...revised, cacheRevision: 3 }
+  await second.history.request('route', { ...route, ...revoked, available: false, revokedCacheEpoch: revoked.cacheEpoch })
+  expect(retire).toHaveBeenLastCalledWith(target.sessionId, undefined, revised)
+  expect(first.notices).toContainEqual({ type: 'revoked', scope: revoked })
+  await vi.waitFor(() => { expect(first.notices).toContainEqual(expect.objectContaining({ type: 'retire-document', scope: revised })) })
+  first.notices.filter(notice => notice.type === 'retire-document').at(-1)?.acknowledge()
+  await expect(resultAt(2)).resolves.toMatchObject([{ outcome: 'confirmed', holders: 1, acknowledged: 1 }])
+})
+
 it('cancels only the revoked Host while another shared read survives a window closing', async () => {
   const f = setup()
   const first = await f.openProduct(false, OWNER)

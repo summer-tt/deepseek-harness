@@ -86,11 +86,13 @@ export class DesktopHistoryPool {
    * @param publish Sends invalidations or usage changes to live product documents.
    * @param admitPublication When configured, records the document holding the attested history before returning it.
    * @param retirePublications Dispatches tracked invalidations and returns the channels already notified.
+   * @param publishedSessions Lists publications independently of the current cache and tickets.
    */
   constructor(
     private readonly publish: (notice: DesktopHistoryNotice, addressed?: ReadonlySet<object>) => void,
     private readonly admitPublication?: (client: object, address: SessionAddress, version: string, scope?: DesktopHistoryScope) => boolean,
     private readonly retirePublications?: (id: SessionHistoryInvalidation['sessionId'], scope?: DesktopHistoryScope) => ReadonlySet<object>,
+    private readonly publishedSessions?: (scope: DesktopHistoryScope) => readonly SessionHistoryInvalidation['sessionId'][],
   ) {}
 
   /** @param ownerEpoch Browser peer reported over the private Host IPC. Undefined discards the pool's authority. */
@@ -130,9 +132,13 @@ export class DesktopHistoryPool {
   invalidateHistoryVersion(id: SessionHistoryInvalidation['sessionId'], scope?: DesktopHistoryScope): void {
     if (serverOf(id) !== scope?.serverId || !this.activeRoute(scope)) return
     this.discardSession(id, scope)
+    this.retireSession(id, scope)
+    this.changed()
+  }
+
+  private retireSession(id: SessionHistoryInvalidation['sessionId'], scope?: DesktopHistoryScope): void {
     const addressed = this.retirePublications?.(id, scope)
     this.publish({ type: 'version-invalidated', sessionId: id, ...(scope === undefined ? {} : { scope }) }, addressed)
-    this.changed()
   }
 
   /** @param client Document with a definitively rejected carrier. */
@@ -177,7 +183,7 @@ export class DesktopHistoryPool {
       if (current?.revoked === true && revision === current.cacheRevision) return
       this.routes.set(serverId, { ...scope, revoked: true })
       if (current !== undefined && current.cacheEpoch !== epoch) this.revokeRoute(current)
-      this.revokeRoute(scope)
+      this.revokeRoute(current?.cacheEpoch === epoch ? current : scope, scope)
       return
     }
     if (!route.available || (current?.revoked === true && revision === current.cacheRevision)) return
@@ -663,7 +669,8 @@ export class DesktopHistoryPool {
       : serverOf(address.parentSessionId) === scope?.serverId && serverOf(address.childSessionId) === scope?.serverId
   }
 
-  private revokeRoute(scope: DesktopHistoryScope): void {
+  private revokeRoute({ serverId, cacheEpoch, cacheRevision }: DesktopHistoryScope, revocation?: DesktopHistoryScope): void {
+    const scope = { serverId, cacheEpoch, cacheRevision }
     for (const { address, scope: pageScope } of this.pages.allocations()) {
       if (address.kind === 'session' && pageScope?.serverId === scope.serverId && pageScope.cacheEpoch === scope.cacheEpoch) {
         this.pages.invalidate(address.sessionId)
@@ -675,9 +682,11 @@ export class DesktopHistoryPool {
     for (const scopes of this.clients.values()) {
       if (scopes.get(scope.serverId)?.cacheEpoch === scope.cacheEpoch) scopes.delete(scope.serverId)
     }
+    for (const id of this.publishedSessions?.(scope) ?? []) this.retireSession(id, scope)
     // Renderer revocation notices retire the entire epoch, including any later revision.
-    const route = this.routes.get(scope.serverId)
-    if (route?.cacheEpoch !== scope.cacheEpoch || route.revoked) this.publish({ type: 'revoked', scope })
+    if (revocation !== undefined || this.routes.get(serverId)?.cacheEpoch !== cacheEpoch) {
+      this.publish({ type: 'revoked', scope: revocation ?? scope })
+    }
     this.changed()
   }
 

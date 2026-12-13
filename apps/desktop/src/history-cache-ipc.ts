@@ -52,6 +52,7 @@ export function installDesktopHistoryCache(
     acknowledge(port: HistoryDocumentPort, wait: HistoryDocumentAckWait): void
     scope(wait: HistoryDocumentAckWait): DesktopHistoryScope | undefined
     admit?(client: object, address: SessionAddress, scope?: DesktopHistoryScope): boolean
+    publishedSessions?(scope: DesktopHistoryScope): readonly SessionHistoryInvalidation['sessionId'][]
     retire?(id: SessionHistoryInvalidation['sessionId'], signal?: AbortSignal, scope?: DesktopHistoryScope): { dispatched: ReadonlySet<object> }
   },
 ): DesktopHistoryPool {
@@ -68,7 +69,8 @@ export function installDesktopHistoryCache(
     }
   }, retirement?.admit === undefined ? undefined
     : (client, address, _version, scope) => retirement.admit?.(client, address, scope) === true,
-  retirement?.retire === undefined ? undefined : (id, scope) => retirement.retire?.(id, undefined, scope).dispatched ?? new Set())
+  retirement?.retire === undefined ? undefined : (id, scope) => retirement.retire?.(id, undefined, scope).dispatched ?? new Set(),
+  retirement?.publishedSessions?.bind(retirement))
   function document(event: Pick<IpcMainInvokeEvent, 'sender' | 'senderFrame'>): object {
     if (windows.sender(event) === undefined || !available()) throw new Error('Desktop history cache is unavailable')
     const contents = event.sender
