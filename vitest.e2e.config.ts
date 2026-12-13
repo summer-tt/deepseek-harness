@@ -56,12 +56,11 @@ export default defineConfig({
   test: {
     execArgv: vitestExecArgv,
     globalSetup: ['./scripts/test-home-root.ts'],
-    setupFiles: ['./scripts/test-proxy-environment.ts'],
     projects: [
       { extends: true, test: {
-        name: 'local', include: local,
+        name: 'local', include: local, provide: { liveProvider: false },
         exclude: ['**/*.expected.e2e.ts', 'packages/experimental/inspector/tests/client-browser.e2e.ts', ...provider, ...mixed, ssh],
-        setupFiles: ['./scripts/test-proxy-environment.ts', './scripts/test-home.ts', './scripts/test-keyless.ts'],
+        setupFiles: ['./scripts/test-proxy-environment.ts', './scripts/test-home.ts'],
       } },
       { extends: true, test: { name: 'ssh', include: [ssh], setupFiles: ['./scripts/test-proxy-environment.ts', './scripts/test-keyless.ts'] } },
       ...[provider, mixed].map(files => ({
@@ -69,7 +68,8 @@ export default defineConfig({
         test: {
           name: files === provider ? 'provider' : 'mixed', include: files,
           retry: files === provider ? { count: 2, condition: /\b(?:ECONNRESET|ETIMEDOUT|HTTP (?:429|502|503|504))\b/ } : 0,
-          setupFiles: ['./scripts/test-proxy-environment.ts', './scripts/test-provider-env.ts', './scripts/test-home.ts'],
+          provide: { liveProvider: true },
+          setupFiles: ['./scripts/test-proxy-environment.ts', './scripts/test-home.ts', './scripts/test-provider-env.ts'],
         },
       })),
     ],

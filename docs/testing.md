@@ -24,7 +24,7 @@ Forks and [coverage partitions](../scripts/coverage-partitions.ts) share disks, 
 
 Live profile tests belong under `apps/cli/tests/profiles/`, package compositions alongside their packages. Cover writes, multi-turn conversations, tools and mid-stream cancellation with real models. Skip without credentials. Check external results through shipped profiles ([postmortem 0001](postmortem/0001-acp-default-export-drops-inject.md)).
 
-Unit and Web replay files get private homes. New [e2e suites](../vitest.e2e.config.ts) default to `local` without provider keys. Register live suites under `provider` or `mixed`. Only `provider` retries transient transport failures. Full Web replay uses up to four workers by default after exclusive files. Set `DSH_WEB_SNAPSHOT_WORKERS=1` for serial replay.
+Unit, Web and non-SSH [e2e](../vitest.e2e.config.ts) files get private homes, temporary directories and [allowlisted inputs](../scripts/test-environment.ts). Only `provider`, `mixed` and Web `record` load provider settings. Only `provider` retries transient network errors. Full Web replay runs exclusive files first, then up to four workers by default (`DSH_WEB_SNAPSHOT_WORKERS=1` for serial replay).
 
 ## Prefer the real implementation over a mock
 

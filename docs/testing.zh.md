@@ -24,7 +24,7 @@ Session fixture 保留 header 与 payload，但省略正文 seq/time envelope；
 
 真实 profile 测试放在 `apps/cli/tests/profiles/`，包专属组合放在对应包内。使用真实模型覆盖写文件、多轮对话、工具调用和流式传输中途取消。没有密钥时跳过。通过实际交付的 profile 检查外部结果（[事故复盘 0001](postmortem/0001-acp-default-export-drops-inject.zh.md)）。
 
-单元测试和 Web 回放为每个测试文件分配独立主目录。新增的 [e2e 测试](../vitest.e2e.config.ts) 默认归入不带模型服务密钥的 `local`。将调用真实服务的测试注册到 `provider` 或 `mixed`，只有 `provider` 会在网络请求暂时失败时重试。完整 Web 回放先运行独占用例，再默认使用最多四个 worker。设置 `DSH_WEB_SNAPSHOT_WORKERS=1` 可串行回放。
+单元测试、Web 和非 SSH 的 [e2e 测试](../vitest.e2e.config.ts)按文件隔离主目录和临时目录，只继承[允许列表中的环境变量](../scripts/test-environment.ts)。只有 `provider`、`mixed` 和 Web `record` 加载模型配置，只有 `provider` 对暂时性网络错误执行重试。完整 Web 回放先运行独占文件，再默认使用最多四个 worker。设置 `DSH_WEB_SNAPSHOT_WORKERS=1` 可串行回放。
 
 ## 优先使用真实实现而非 mock
 

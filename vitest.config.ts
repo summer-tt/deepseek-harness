@@ -202,15 +202,21 @@ const generatedRemoteAliases = {
 }
 const testingAliases = { ...claudeCodeTestingAliases, ...generatedRemoteAliases }
 
+const isolatedFiles = {
+  globalSetup: ['./scripts/test-home-root.ts'],
+  provide: { liveProvider: false },
+  sequence: { setupFiles: 'list' as const },
+  setupFiles: [
+    './scripts/test-home.ts', './scripts/test-proxy-environment.ts', './scripts/test-dom-environment.ts', './scripts/test-official-listing-guard.ts',
+  ],
+}
+
 export default defineConfig({
   plugins: [pathsPlugin(), standardDecoratorPlugin()],
   resolve: { alias: testingAliases },
   test: {
     ...localWorkerBudget,
-    globalSetup: ['./scripts/test-home-root.ts'],
-    setupFiles: [
-      './scripts/test-home.ts', './scripts/test-keyless.ts', './scripts/test-proxy-environment.ts', './scripts/test-dom-environment.ts', './scripts/test-official-listing-guard.ts',
-    ],
+    ...isolatedFiles,
     // .tsx: client component specs (jsdom via per-file @vitest-environment pragma).
     include: testIncludes,
     exclude: platformUnsupportedTests,
@@ -228,10 +234,7 @@ export default defineConfig({
           // Linux, and Windows. Forked workers avoid that shared thread path.
           pool: 'forks',
           ...laneTestBudget,
-          globalSetup: ['./scripts/test-home-root.ts'],
-          setupFiles: [
-            './scripts/test-home.ts', './scripts/test-keyless.ts', './scripts/test-proxy-environment.ts', './scripts/test-dom-environment.ts', './scripts/test-official-listing-guard.ts',
-          ],
+          ...isolatedFiles,
           include: testIncludes,
           exclude: [
             ...platformUnsupportedTests,
@@ -249,10 +252,7 @@ export default defineConfig({
           execArgv: [...vitestExecArgv, '--experimental-vm-modules'],
           pool: 'forks',
           ...laneTestBudget,
-          globalSetup: ['./scripts/test-home-root.ts'],
-          setupFiles: [
-            './scripts/test-home.ts', './scripts/test-keyless.ts', './scripts/test-proxy-environment.ts', './scripts/test-dom-environment.ts', './scripts/test-official-listing-guard.ts',
-          ],
+          ...isolatedFiles,
           include: processBoundTests,
           exclude: [
             ...platformUnsupportedTests,
