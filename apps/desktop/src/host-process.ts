@@ -6,7 +6,7 @@ import { z } from 'zod'
 import type { SessionHistoryInvalidation } from '@deepseek-ai/dsh-api-session-controller/types'
 import type { DesktopHistoryRetentionRequest, DesktopHistoryScope } from '@deepseek-ai/dsh-api-session-controller/desktop-history-cache'
 import type { DesktopHistoryVersion } from './history-cache.ts'
-import { readPrivateHistoryWindow } from './history-cache-validation.ts'
+import { historyFields, readPrivateHistoryWindow } from './history-cache-validation.ts'
 
 import type { PlatformSession } from '@deepseek-ai/dsh-deepseek-account'
 import { desktopNodeEnvironment } from './node-environment.ts'
@@ -87,8 +87,6 @@ export const QUIT_INSPECTION_DEADLINE_MS = 2_000
 
 const MAX_HOST_DIAGNOSTIC_CHARS = 64 * 1024
 const runIdSchema = z.uuid()
-const historyScopeSchema = z.object({ serverId: z.string().regex(/^[0-9a-f]{8}$/u),
-  cacheEpoch: z.string().min(1).max(256), cacheRevision: z.number().int().nonnegative() })
 
 function isDesktopHostEvent(message: unknown): message is DesktopHostEvent {
   if (typeof message !== 'object' || message === null || !('type' in message)) return false
@@ -102,13 +100,13 @@ function isDesktopHostEvent(message: unknown): message is DesktopHostEvent {
       return typeof candidate.url === 'string' && (candidate.historyOwner === undefined || typeof candidate.historyOwner === 'string')
         && (candidate.supportsHistoryVersion === undefined || candidate.supportsHistoryVersion === true)
     case 'history-version-revoked':
-      return typeof candidate.sessionId === 'string' && candidate.sessionId.length > 0 && candidate.sessionId.length <= 1024
-        && (candidate.scope === undefined || historyScopeSchema.safeParse(candidate.scope).success)
+      return historyFields.id.safeParse(candidate.sessionId).success
+        && (candidate.scope === undefined || historyFields.scope.safeParse(candidate.scope).success)
     case 'relay-history-page':
       return Number.isSafeInteger(candidate.requestId) && (candidate.error === undefined || candidate.error === 'history-version-changed')
     case 'history-version':
       return Number.isSafeInteger(candidate.requestId) && (candidate.version === null ? candidate.cursor === undefined
-        : typeof candidate.version === 'string' && candidate.version.length > 0 && candidate.version.length <= 256
+        : historyFields.epoch.safeParse(candidate.version).success
           && typeof candidate.cursor === 'number' && Number.isSafeInteger(candidate.cursor) && candidate.cursor >= -1)
     case 'platform-session': {
       const session = candidate.session

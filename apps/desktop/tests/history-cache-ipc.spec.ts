@@ -33,6 +33,8 @@ vi.mock('electron', () => ({
   },
 }))
 
+type RelayReader = NonNullable<Parameters<DesktopHistoryPool['setRelayPageReader']>[0]>
+
 const APP_URL = 'dsh-app://app/'
 const OWNER = 'browser-peer-1'
 let preload: Script
@@ -249,9 +251,19 @@ it('registers only a history body that can be published to the document', async 
   expect(publish).toHaveBeenCalledTimes(2)
 })
 
+function trackRetirements(retirement: HistoryCacheRetirement) {
+  const retire = vi.spyOn(retirement, 'retire')
+  function resultAt(index: number) {
+    const call = retire.mock.results[index]
+    if (call?.type !== 'return') throw new Error('Missing history retirement')
+    return call.value.result
+  }
+  return { retire, resultAt }
+}
+
 it('waits for the document that received history while ignoring an unused checkout', async () => {
   const retirement = new HistoryCacheRetirement('main', { maxRetiredPerScope: 4, maxRetiredTotal: 16, deadlineMs: 800 }, 32)
-  const retire = vi.spyOn(retirement, 'retire')
+  const { resultAt } = trackRetirements(retirement)
   const f = setup(retirement)
   const first = await f.openProduct(false, OWNER)
   const second = await f.openProduct(true, OWNER)
@@ -263,7 +275,7 @@ it('waits for the document that received history while ignoring an unused checko
   const seek = { historyVersion: 'v1', startSeq: 0, endSeq: 1 }
   await expect(first.history.request('seek', opened.ticket, seek)).resolves.toMatchObject({ entries: body.entries })
   f.pool.invalidateHistoryVersion(target.sessionId)
-  const result = retire.mock.results[0]?.value?.result
+  const result = resultAt(0)
   await vi.waitFor(() => { expect(first.notices.some(notice => notice.type === 'retire-document')).toBe(true) })
   expect(first.notices.some(notice => notice.type === 'version-invalidated')).toBe(false)
   expect(second.notices.some(notice => notice.type === 'retire-document')).toBe(false)
@@ -275,7 +287,7 @@ it('waits for the document that received history while ignoring an unused checko
   const reopened = await checkout(first.history, target)
   await expect(first.history.request('seek', reopened.ticket, seek)).resolves.toMatchObject({ entries: body.entries })
   f.pool.invalidateHistoryVersion(target.sessionId)
-  const pending = retire.mock.results[1]?.value?.result
+  const pending = resultAt(1)
   await vi.waitFor(() => { expect(first.notices.filter(notice => notice.type === 'retire-document')).toHaveLength(2) })
   retirement.reset()
   f.pool.reset(OWNER)
@@ -287,7 +299,7 @@ it('waits for the document that received history while ignoring an unused checko
   f.pool.invalidateHistoryVersion(target.sessionId)
   await vi.waitFor(() => { expect(first.notices.filter(notice => notice.type === 'retire-document')).toHaveLength(3) })
   first.notices.filter(notice => notice.type === 'retire-document').at(-1)?.acknowledge()
-  await expect(retire.mock.results[2]?.value?.result).resolves.toMatchObject([{ outcome: 'confirmed', revision: 3 }])
+  await expect(resultAt(2)).resolves.toMatchObject([{ outcome: 'confirmed', revision: 3 }])
 })
 
 it('counts ACKs on the bound port and retires it when the product document navigates', async () => {
@@ -312,7 +324,7 @@ it('counts ACKs on the bound port and retires it when the product document navig
   if (late?.type !== 'retire-document') throw new Error('Missing second retirement request')
   late.acknowledge()
   expect(detach).toHaveBeenCalledWith(channel)
-  expect(() => channel.invalidate({ ...wait, revision: 3 })).toThrow('port unavailable')
+  expect(() => { channel.invalidate({ ...wait, revision: 3 }) }).toThrow('port unavailable')
   const { api } = first.native.loadPreload()
   if (!('historyCache' in api)) throw new Error('Missing replacement product preload')
   const stop = api.historyCache.subscribe(() => {})
@@ -498,7 +510,7 @@ it('reuses a remote page retained by the recent opening without retaining a seco
   for (const client of [first, second]) pool.authorize(client, OWNER)
   pool.route(first, { ...scope, available: true, routeEpoch: 'first', historyPageVersion: 4 })
   const proof = { notModified: true, historyVersion: page.historyVersion }
-  const read = vi.fn(async (_id, _scope, _cut, _before, _signal, version) => version === page.historyVersion ? proof : page)
+  const read = vi.fn<RelayReader>(async (_id, _scope, _cut, _before, _signal, version) => version === page.historyVersion ? proof : page)
   pool.setRelayPageReader(read)
   const request = { startSeq: 0, endSeq: 1, throughSeq: 3 }
   await pool.relayWarm(first, pool.open(first, target, scope)!.ticket, request)
@@ -584,6 +596,164 @@ it('registers the holder only after a private relay seek completes under its ori
     entries: page.records, historyVersion: page.historyVersion,
   })
   expect(admitted).toHaveBeenCalledExactlyOnceWith(client, target, page.historyVersion, scope)
+})
+
+const relayRange = { startSeq: 0, endSeq: 1, throughSeq: 0 }
+
+function relayFixture(serverId: string) {
+  const scope = { serverId, cacheEpoch: 'paired', cacheRevision: 1 }
+  const route = { ...scope, routeEpoch: 'leg', available: true, historyPageVersion: 4 } as const
+  const target = address(`zr~${serverId}~same-id`)
+  const { header, entries } = historyFor(target, serverId)
+  const page = { cursor: 0, historyVersion: 'v1', hasMore: false, header, records: entries }
+  return { scope, route, target, page }
+}
+
+it('keeps local proofs and remote pages bound to the requested Session', async () => {
+  const f = setup()
+  const { history } = await f.openProduct(false, OWNER)
+  const a = relayFixture('1234abcd')
+  const b = relayFixture('deadbeef')
+  const read = vi.fn(async () => ({ version: 'v1', cursor: 0, window: historyFor(address('other'), 'wrong') }))
+  f.pool.setHistoryVersionReader(read)
+  f.pool.setRelayPageReader(async () => b.page)
+  await history.request('route', a.route)
+  const remote = await checkout(history, a.target, a.scope)
+  const range = { historyVersion: 'v1', startSeq: 0, endSeq: 1 }
+  await history.request('retain', remote.ticket, range)
+  await expect(history.request('seek', remote.ticket, range)).resolves.toBeUndefined()
+  expect(read).not.toHaveBeenCalled()
+  await expect(history.request('relaySeek', remote.ticket, relayRange)).resolves.toBeUndefined()
+  const local = await checkout(history, address('local'))
+  await expect(history.request('seek', local.ticket, range)).resolves.toBeUndefined()
+  expect((await history.request('usage')).entries).toEqual([])
+})
+
+it('drops only the rejected document’s pending read even if it rejoins before the reply', async () => {
+  const f = setup()
+  const first = await f.openProduct(false, OWNER)
+  const second = await f.openProduct(true, OWNER)
+  const target = address('pending-local')
+  const window = historyFor(target, 'still available')
+  const started = Promise.withResolvers<undefined>()
+  const gate = Promise.withResolvers<undefined>()
+  f.pool.setHistoryVersionReader(async () => {
+    started.resolve(undefined)
+    await gate.promise
+    return { version: 'v1', cursor: 0, window }
+  })
+  const range = { historyVersion: 'v1', startSeq: 0, endSeq: 1 }
+  const one = await checkout(first.history, target)
+  const two = await checkout(second.history, target)
+  const late = first.history.request('seek', one.ticket, range)
+  await started.promise
+  await expect(first.history.request('owner', 'different-peer')).resolves.toBe(false)
+  await expect(first.history.request('owner', OWNER)).resolves.toBe(true)
+  gate.resolve(undefined)
+  await expect(late).resolves.toBeUndefined()
+  await expect(second.history.request('seek', two.ticket, range)).resolves.toMatchObject({ entries: window.entries })
+})
+
+it('requires each window to confirm a revised grant and ignores a cancelled proof arriving after replacement', async () => {
+  const f = setup()
+  const first = await f.openProduct(false, OWNER)
+  const second = await f.openProduct(true, OWNER)
+  const { scope, route, target, page } = relayFixture('1234abcd')
+  const revised = { ...scope, cacheRevision: 2 }
+  const started = Promise.withResolvers<AbortSignal | undefined>()
+  const pending = Promise.withResolvers<never>()
+  f.pool.setRelayPageReader(async (_id, grant, _cut, _end, signal) => {
+    if (grant.cacheRevision === revised.cacheRevision) return page
+    started.resolve(signal)
+    return pending.promise
+  })
+  await first.history.request('route', route)
+  const old = await checkout(first.history, target, scope)
+  const late = first.history.request('relaySeek', old.ticket, relayRange)
+  const signal = await started.promise
+  await second.history.request('route', { ...route, ...revised })
+  const fresh = await checkout(second.history, target, revised)
+  await expect(second.history.request('relaySeek', fresh.ticket, relayRange)).resolves.toMatchObject({ entries: page.records })
+  pending.reject(Object.assign(new Error('old rewind'), { code: 'history-version-changed' }))
+  await expect(late).resolves.toBeUndefined()
+  await expect(first.history.request('open', target, revised)).resolves.toBeUndefined()
+  expect((await first.history.request('usage')).entries).toEqual([])
+  expect(signal?.aborted).toBe(true)
+  await first.history.request('route', { ...route, ...revised })
+  expect((await first.history.request('usage')).entries).toMatchObject([{ address: target, scope: revised }])
+})
+
+it('cancels only the revoked Host while another shared read survives a window closing', async () => {
+  const f = setup()
+  const first = await f.openProduct(false, OWNER)
+  const second = await f.openProduct(true, OWNER)
+  const a = relayFixture('1234abcd')
+  const b = relayFixture('deadbeef')
+  const started = Promise.withResolvers<undefined>()
+  const signals = new Map<string, AbortSignal | undefined>()
+  const gate = Promise.withResolvers<undefined>()
+  const read = vi.fn<RelayReader>(async (id, scope, _cut, _end, signal) => {
+    signals.set(scope.serverId, signal)
+    if (signals.size === 2) started.resolve(undefined)
+    await gate.promise
+    return id === a.target.sessionId ? a.page : b.page
+  })
+  f.pool.setRelayPageReader(read)
+  const requests = []
+  for (const { history } of [first, second]) {
+    for (const { route, scope, target } of [a, b]) {
+      await history.request('route', route)
+      const { ticket } = await checkout(history, target, scope)
+      requests.push(history.request('relaySeek', ticket, relayRange))
+    }
+  }
+  await started.promise
+  await second.history.request('route', { ...a.route, available: false, revokedCacheEpoch: a.scope.cacheEpoch })
+  first.native.close()
+  gate.resolve(undefined)
+  const results = await Promise.all(requests)
+  expect(read).toHaveBeenCalledTimes(2)
+  expect(signals.get(a.scope.serverId)?.aborted).toBe(true)
+  expect(signals.get(b.scope.serverId)?.aborted).toBe(false)
+  expect(results.slice(0, 3)).toEqual([undefined, undefined, undefined])
+  expect(results[3]?.entries).toEqual(b.page.records)
+  expect((await second.history.request('usage')).entries).toMatchObject([{ address: b.target, scope: b.scope }])
+})
+
+it('retires both remote holders on a changed opening proof but keeps them across a transient miss', async () => {
+  const retirement = new HistoryCacheRetirement('main', { maxRetiredPerScope: 4, maxRetiredTotal: 16, deadlineMs: 2000 }, 32)
+  onTestFinished(() => { retirement.reset() })
+  const { retire, resultAt } = trackRetirements(retirement)
+  const f = setup(retirement)
+  const first = await f.openProduct(false, OWNER)
+  const second = await f.openProduct(true, OWNER)
+  const { scope, route, target, page } = relayFixture('1234abcd')
+  const proof = { notModified: true, historyVersion: page.historyVersion }
+  const read = vi.fn<RelayReader>(async (_id, _scope, _cut, _end, _signal, version) => version === undefined ? page : proof)
+  f.pool.setRelayPageReader(read)
+  const tickets = []
+  for (const { history } of [first, second]) {
+    await history.request('route', route)
+    const { ticket } = await checkout(history, target, scope)
+    tickets.push(ticket)
+    await expect(history.request('relaySeek', ticket, relayRange)).resolves.toMatchObject({ entries: page.records })
+  }
+  await first.history.request('relayWarm', tickets[0]!, relayRange)
+  read.mockRejectedValueOnce(new Error('disconnected'))
+  await expect(second.history.request('candidate', tickets[1]!)).resolves.toBeUndefined()
+  expect(retire).not.toHaveBeenCalled()
+  const opening = await second.history.request('candidate', tickets[1]!)
+  expect(opening?.entries).toEqual(page.records)
+  read.mockRejectedValueOnce(Object.assign(new Error('rewind'), { code: 'history-version-changed' }))
+  await expect(second.history.request('verify', tickets[1]!, opening!)).resolves.toBe(false)
+  expect(retire).toHaveBeenCalledExactlyOnceWith(target.sessionId, undefined, scope)
+  for (const [index, { history, notices }] of [first, second].entries()) {
+    await expect(history.request('relaySeek', tickets[index]!, relayRange)).resolves.toBeUndefined()
+    expect((await history.request('usage')).entries).toEqual([])
+    await vi.waitFor(() => { expect(notices).toContainEqual(expect.objectContaining({ type: 'retire-document', scope })) })
+    notices.find(notice => notice.type === 'retire-document')?.acknowledge()
+  }
+  await expect(resultAt(0)).resolves.toMatchObject([{ outcome: 'confirmed', holders: 2, acknowledged: 2 }])
 })
 
 it('retires history only for the exact current remote authorization and refuses late release', async () => {

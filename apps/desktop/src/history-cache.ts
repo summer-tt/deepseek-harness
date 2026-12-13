@@ -11,7 +11,7 @@ import {
   type DesktopHistoryStagedOpening, type DesktopHistoryUsage, type DesktopHistoryWindow,
 } from '@deepseek-ai/dsh-api-session-controller/desktop-history-cache'
 import { DesktopHistoryPages, readSeekEntries } from './history-cache-pages.ts'
-import { readPrivateRelayPage } from './history-cache-validation.ts'
+import { isHistoryRange, readPrivateRelayPage } from './history-cache-validation.ts'
 import type { SessionAddress, SessionHistoryInvalidation, SessionHistoryRoute } from '@deepseek-ai/dsh-api-session-controller/types'
 
 type Allocation = DesktopHistoryAllocation & { readonly window: DesktopHistoryWindow; readonly ticket: number }
@@ -43,10 +43,16 @@ type HistoryRange = Pick<DesktopHistoryRetentionRequest, 'startSeq' | 'endSeq'>
  */
 const MAX_RETAIN_PROOFS = 4
 type VersionReader = (id: SessionHistoryInvalidation['sessionId'], range?: HistoryRange) => Promise<DesktopHistoryVersion | undefined>
+type RelayPageReader = (id: SessionHistoryInvalidation['sessionId'], scope: DesktopHistoryScope,
+  throughSeq: number, beforeSeq: number, signal?: AbortSignal, ifVersion?: string) => Promise<unknown>
 type Route = DesktopHistoryScope & { readonly revoked: boolean; readonly historyPageVersion?: 4 }
 
 function serverOf(id: string): string | undefined {
   return id.startsWith('zr~') ? /^zr~([0-9a-f]{8})~.+$/u.exec(id)?.[1] ?? '' : undefined
+}
+
+function sameScope(a: DesktopHistoryScope | undefined, b: DesktopHistoryScope | undefined): boolean {
+  return a?.serverId === b?.serverId && a?.cacheEpoch === b?.cacheEpoch && a?.cacheRevision === b?.cacheRevision
 }
 
 function dependsOn(address: SessionAddress, id: string): boolean {
@@ -57,8 +63,7 @@ function dependsOn(address: SessionAddress, id: string): boolean {
 export class DesktopHistoryPool {
   private readonly pages = new DesktopHistoryPages()
   private readVersion: VersionReader | undefined
-  private readRelayPage: ((id: SessionHistoryInvalidation['sessionId'], scope: DesktopHistoryScope,
-    throughSeq: number, beforeSeq: number, signal?: AbortSignal, ifVersion?: string) => Promise<unknown>) | undefined
+  private readRelayPage: RelayPageReader | undefined
   private readonly relayReads = new Map<string, {
     readonly id: SessionHistoryInvalidation['sessionId']
     readonly scope: DesktopHistoryScope
@@ -93,26 +98,22 @@ export class DesktopHistoryPool {
     this.ownerEpoch = ownerEpoch
     this.readVersion = undefined
     this.setRelayPageReader(undefined)
-    this.clients.clear()
-    this.entries.clear()
-    this.pages.clear()
-    this.routes.clear()
-    this.tickets.clear()
-    this.weight = 0
     this.settingsRevision = -1
     this.sessionLimit = DEFAULT_HISTORY_CACHE_BUDGET.historyCacheSessionMiB * BYTES_PER_MIB
     this.totalLimit = DEFAULT_HISTORY_CACHE_BUDGET.historyCachePageMiB * BYTES_PER_MIB
-    this.revision++
-    this.publish({ type: 'reset' })
+    this.clearHistory()
   }
 
   /**
    * @param client Document identity.
    * @param ownerEpoch Authenticated history-owner received by the document.
-   * @returns Whether the window can join.
+   * @returns Whether the window can join. Rejection invalidates its existing tickets.
    */
   authorize(client: object, ownerEpoch: string): boolean {
-    if (ownerEpoch !== this.ownerEpoch) return false
+    if (ownerEpoch !== this.ownerEpoch) {
+      this.detach(client)
+      return false
+    }
     if (!this.clients.has(client)) this.clients.set(client, new Map())
     return true
   }
@@ -122,18 +123,13 @@ export class DesktopHistoryPool {
     this.readVersion = readVersion
   }
 
-  /** @param id Local Session invalidated by the current private Host. */
+  /**
+   * @param id Session invalidated by the private Host or a definitive relay version change.
+   * @param scope Exact paired Host authorization, omitted for local history.
+   */
   invalidateHistoryVersion(id: SessionHistoryInvalidation['sessionId'], scope?: DesktopHistoryScope): void {
-    if (serverOf(id) !== scope?.serverId) return
-    if (scope !== undefined) {
-      const current = this.routes.get(scope.serverId)
-      if (current?.cacheEpoch !== scope.cacheEpoch || current.cacheRevision !== scope.cacheRevision || current.revoked) return
-    }
-    this.pages.invalidate(id)
-    this.cancelRelayReads((session, authorization) => session === id && scope !== undefined && authorization.serverId === scope.serverId
-      && authorization.cacheEpoch === scope.cacheEpoch && authorization.cacheRevision === scope.cacheRevision)
-    this.invalidate(value => value.scope?.serverId === scope?.serverId && value.scope?.cacheEpoch === scope?.cacheEpoch
-      && value.scope?.cacheRevision === scope?.cacheRevision && dependsOn(value.address, id))
+    if (serverOf(id) !== scope?.serverId || !this.activeRoute(scope)) return
+    this.discardSession(id, scope)
     const addressed = this.retirePublications?.(id, scope)
     this.publish({ type: 'version-invalidated', sessionId: id, ...(scope === undefined ? {} : { scope }) }, addressed)
     this.changed()
@@ -142,6 +138,10 @@ export class DesktopHistoryPool {
   /** @param client Document with a definitively rejected carrier. */
   withdraw(client: object): void {
     if (!this.clients.has(client)) return
+    this.clearHistory()
+  }
+
+  private clearHistory(): void {
     this.cancelRelayReads(() => true)
     this.clients.clear()
     this.entries.clear()
@@ -183,13 +183,13 @@ export class DesktopHistoryPool {
     if (!route.available || (current?.revoked === true && revision === current.cacheRevision)) return
     const historyPageVersion = route.historyPageVersion === 4 ? 4 : undefined
     this.routes.set(serverId, { ...scope, revoked: false, ...(historyPageVersion === undefined ? {} : { historyPageVersion }) })
+    if (current !== undefined && !sameScope(current, scope)) this.revokeRoute(current)
     local.set(serverId, scope)
     if (historyPageVersion === 4) {
       for (const [key, entry] of this.entries) {
         if (entry.scope?.serverId === serverId && entry.scope.cacheEpoch === scope.cacheEpoch) this.delete(key)
       }
     }
-    if (current !== undefined && current.cacheEpoch !== epoch) this.revokeRoute(current)
     // A newly admitted document can now see this Host's allocations, even if the LRU did not change.
     this.changed()
   }
@@ -230,7 +230,7 @@ export class DesktopHistoryPool {
     if (active.paged === true || window?.historyVersion !== undefined) return
     const { address, scope } = active
     if (address.kind === 'session' && scope !== undefined && this.routes.get(scope.serverId)?.historyPageVersion === 4) return
-    if (window === undefined || !this.admitted(client, address, scope) || !matchesAddress(address, window)) return
+    if (window === undefined || !this.admitted(client, address, scope) || !matchesAddress(address, window.header)) return
     const key = desktopHistoryKey(address, scope)
     const cut = cutOf(window, ticket)
     if (!reset && active.freshest !== undefined && olderCut(cut, active.freshest)) return
@@ -273,10 +273,7 @@ export class DesktopHistoryPool {
       if (gap === undefined) return
       const retained = await this.checked(client, ticket, historyVersion, gap.endSeq - 1, (_id, current) => {
         const window = current.window
-        if (window === undefined || window.header.id !== id || window.header.origin === 'subagent'
-          || window.entries.length !== gap.endSeq - gap.startSeq
-          || window.entries.some(({ event }, index) => event.seq !== gap.startSeq + index
-            || event.type === 'assistant/live-chunk')) return false
+        if (window === undefined) return false
         if (this.pages.retain(historyVersion, window, this.sessionLimit, this.totalLimit - this.weight)) this.changed()
         return true
       }, { range: gap })
@@ -382,7 +379,7 @@ export class DesktopHistoryPool {
       if (read === undefined) return undefined
       const { endSeq, historyVersion } = opening
       const journal = this.pages.journalOf(id)
-      if (journal?.scope?.cacheEpoch !== scope.cacheEpoch || journal.scope.cacheRevision !== scope.cacheRevision) return undefined
+      if (!sameScope(journal?.scope, scope)) return undefined
       const proof = await this.relayPage(read, id, scope, endSeq - 1, endSeq, historyVersion).catch(() => undefined)
       if (!confirmsRelayVersion(proof, historyVersion) || read !== this.readRelayPage || this.pages.journalOf(id) !== journal
         || this.tickets.get(ticket) !== active
@@ -460,7 +457,7 @@ export class DesktopHistoryPool {
       { range: { startSeq: request.startSeq, endSeq: request.endSeq }, publication: true })
   }
 
-  setRelayPageReader(read: DesktopHistoryPool['readRelayPage']): void {
+  setRelayPageReader(read: RelayPageReader | undefined): void {
     if (this.readRelayPage === read) return
     this.cancelRelayReads(() => true)
     this.readRelayPage = read
@@ -474,7 +471,7 @@ export class DesktopHistoryPool {
     }
   }
 
-  private relayPage(read: NonNullable<DesktopHistoryPool['readRelayPage']>, id: SessionHistoryInvalidation['sessionId'],
+  private relayPage(read: RelayPageReader, id: SessionHistoryInvalidation['sessionId'],
     scope: DesktopHistoryScope, throughSeq: number, beforeSeq: number, ifVersion?: string): Promise<unknown> {
     const key = JSON.stringify([id, scope.serverId, scope.cacheEpoch, scope.cacheRevision, throughSeq, beforeSeq, ifVersion])
     const current = this.relayReads.get(key)
@@ -483,6 +480,12 @@ export class DesktopHistoryPool {
     const controller = new AbortController()
     const result = Promise.resolve()
       .then(() => controller.signal.aborted ? undefined : read(id, scope, throughSeq, beforeSeq, controller.signal, ifVersion))
+      .catch((error: unknown) => {
+        // A definitive rewind applies to all holders, even if the requesting document has closed.
+        if (!controller.signal.aborted && typeof error === 'object' && error !== null && 'code' in error
+          && error.code === 'history-version-changed') this.invalidateHistoryVersion(id, scope)
+        throw error
+      })
       .finally(() => { if (this.relayReads.get(key)?.controller === controller) this.relayReads.delete(key) })
     this.relayReads.set(key, { id, scope, controller, result })
     return result
@@ -511,8 +514,7 @@ export class DesktopHistoryPool {
       let value: unknown
       try {
         const journal = this.pages.journalOf(address.sessionId)
-        const version = journal?.scope?.cacheEpoch === scope.cacheEpoch && journal.scope.cacheRevision === scope.cacheRevision
-          ? journal.version : undefined
+        const version = sameScope(journal?.scope, scope) ? journal?.version : undefined
         const held = version === undefined ? undefined : this.pages.readRange(address.sessionId, version, start, end)
         if (held !== undefined && version !== undefined) {
           const proof = await this.relayPage(read, address.sessionId, scope, request.throughSeq, end, version)
@@ -526,15 +528,10 @@ export class DesktopHistoryPool {
           }
         }
         value = await this.relayPage(read, address.sessionId, scope, request.throughSeq, end)
-      } catch (error) {
-        if (current() && typeof error === 'object' && error !== null && 'code' in error && error.code === 'history-version-changed') {
-          this.invalidateHistoryVersion(address.sessionId, scope)
-        }
-        return undefined
-      }
+      } catch (_error) { return undefined /* An unavailable relay leaves this read to the Host. */ }
       if (!current()) return undefined
       const page = readPrivateRelayPage(value, request.throughSeq, end)
-      if (page === undefined) return undefined
+      if (page === undefined || (page.header !== undefined && !matchesAddress(address, page.header))) return undefined
       if (historyVersion !== undefined && historyVersion !== page.historyVersion) {
         this.invalidateHistoryVersion(address.sessionId, scope)
         return undefined
@@ -545,7 +542,7 @@ export class DesktopHistoryPool {
         return undefined
       }
       historyVersion = page.historyVersion
-      if (page.header?.id === address.sessionId && this.pages.retain(historyVersion, {
+      if (page.header !== undefined && this.pages.retain(historyVersion, {
         header: page.header, entries: page.records, hasMore: (page.records[0]?.event.seq ?? 0) > 0,
       }, this.sessionLimit, this.totalLimit - this.weight, scope)) this.changed()
       entries.push(...page.records.slice(start % DESKTOP_HISTORY_PAGE_SIZE))
@@ -563,12 +560,19 @@ export class DesktopHistoryPool {
   ): Promise<Result | undefined> {
     const active = this.tickets.get(ticket)
     const readVersion = this.readVersion
-    if (active?.client !== client || active.paged !== true || active.address.kind !== 'session' || readVersion === undefined) return undefined
+    if (active?.client !== client || active.scope !== undefined || active.paged !== true
+      || active.address.kind !== 'session' || readVersion === undefined) return undefined
     const id = active.address.sessionId
     const current = await readVersion(id, options?.range)
     if (readVersion !== this.readVersion || this.tickets.get(ticket) !== active
       || !this.admitted(client, active.address, active.scope)) return undefined
     if (current?.version !== version || cursor > current.cursor) return undefined
+    const range = options?.range
+    if (range !== undefined) {
+      const window = current.window
+      if (window === undefined || !matchesAddress(active.address, window.header)
+        || !isHistoryRange(window.entries, range.startSeq, range.endSeq)) return undefined
+    }
     const value = use(id, current)
     if (value !== undefined && options?.publication === true
       && this.admitPublication?.(client, active.address, version) === false) return undefined
@@ -582,11 +586,7 @@ export class DesktopHistoryPool {
    */
   revoke(client: object, id: SessionHistoryInvalidation['sessionId'], scope: DesktopHistoryScope | undefined): void {
     if (!this.clients.has(client) || serverOf(id) !== scope?.serverId || !this.current(client, scope)) return
-    this.pages.invalidate(id)
-    this.cancelRelayReads((session, authorization) => session === id && authorization.serverId === scope?.serverId
-      && authorization.cacheEpoch === scope?.cacheEpoch && authorization.cacheRevision === scope?.cacheRevision)
-    this.invalidate(value => value.scope?.cacheEpoch === scope?.cacheEpoch && value.scope?.serverId === scope?.serverId
-      && dependsOn(value.address, id))
+    this.discardSession(id, scope)
     this.publish({ type: 'revoked', ...(scope === undefined ? {} : { scope }), sessionId: id })
     this.changed()
   }
@@ -641,11 +641,20 @@ export class DesktopHistoryPool {
     return { revision: this.revision, budgetBytes: this.totalLimit, sessionBudgetBytes: this.sessionLimit, usedBytes, entries }
   }
 
-  private current(client: object, scope: DesktopHistoryScope | undefined): boolean {
+  private discardSession(id: SessionHistoryInvalidation['sessionId'], scope: DesktopHistoryScope | undefined): void {
+    this.pages.invalidate(id)
+    this.cancelRelayReads((session, authorization) => session === id && sameScope(authorization, scope))
+    this.invalidate(value => sameScope(value.scope, scope) && dependsOn(value.address, id))
+  }
+
+  private activeRoute(scope: DesktopHistoryScope | undefined): boolean {
     if (scope === undefined) return true
     const route = this.routes.get(scope.serverId)
-    return route?.cacheEpoch === scope.cacheEpoch && route.cacheRevision === scope.cacheRevision && !route.revoked
-      && this.clients.get(client)?.get(scope.serverId)?.cacheEpoch === scope.cacheEpoch
+    return route !== undefined && !route.revoked && sameScope(route, scope)
+  }
+
+  private current(client: object, scope: DesktopHistoryScope | undefined): boolean {
+    return scope === undefined || (this.activeRoute(scope) && sameScope(this.clients.get(client)?.get(scope.serverId), scope))
   }
 
   private admitted(client: object, address: SessionAddress, scope: DesktopHistoryScope | undefined): boolean {
@@ -666,7 +675,9 @@ export class DesktopHistoryPool {
     for (const scopes of this.clients.values()) {
       if (scopes.get(scope.serverId)?.cacheEpoch === scope.cacheEpoch) scopes.delete(scope.serverId)
     }
-    this.publish({ type: 'revoked', scope })
+    // Renderer revocation notices retire the entire epoch, including any later revision.
+    const route = this.routes.get(scope.serverId)
+    if (route?.cacheEpoch !== scope.cacheEpoch || route.revoked) this.publish({ type: 'revoked', scope })
     this.changed()
   }
 
@@ -694,8 +705,7 @@ export class DesktopHistoryPool {
   }
 }
 
-function matchesAddress(address: SessionAddress, window: DesktopHistoryWindow): boolean {
-  const { header } = window
+function matchesAddress(address: SessionAddress, header: DesktopHistoryWindow['header']): boolean {
   return address.kind === 'session' ? header.id === address.sessionId && header.origin !== 'subagent'
     : header.id === address.childSessionId && header.origin === 'subagent' && header.parentSession === address.parentSessionId
 }
@@ -717,8 +727,6 @@ function seekWindowOf(
   if (window === undefined) return undefined
   const { entries } = window
   const { startSeq, endSeq } = request
-  if (entries.length !== endSeq - startSeq) return undefined
-  if (entries.some(({ event }, index) => event.seq !== startSeq + index || event.type === 'assistant/live-chunk')) return undefined
   // The private Host bounds the encoded reply, so its bytes are checked there. Heap is a
   // different quantity and a different defence: many small objects cost far more heap than
   // their JSON suggests, and the cache holds the identical shape. Applying the same
@@ -736,16 +744,16 @@ function olderCut(next: Cut, previous: Cut): boolean {
     || (next.length === previous.length && next.ticket < previous.ticket)))
 }
 
-/**
- * @param stored Descriptor Main holds for this Session.
- * @param incoming Descriptor received over IPC, which is always a structured clone.
- * @returns Whether both name the same version and half-open range.
- */
 function confirmsRelayVersion(value: unknown, version: string): boolean {
   return typeof value === 'object' && value !== null && 'notModified' in value && value.notModified === true
     && 'historyVersion' in value && value.historyVersion === version
 }
 
+/**
+ * @param stored Descriptor Main holds for this Session.
+ * @param incoming Descriptor received over IPC, which is always a structured clone.
+ * @returns Whether both name the same version and half-open range.
+ */
 function sameDescriptor(stored: DesktopHistoryOpening, incoming: DesktopHistoryOpening): boolean {
   return stored.historyVersion === incoming.historyVersion
     && stored.startSeq === incoming.startSeq && stored.endSeq === incoming.endSeq

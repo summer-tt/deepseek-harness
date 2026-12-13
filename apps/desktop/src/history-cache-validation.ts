@@ -2,13 +2,19 @@
 import { z } from 'zod'
 import {
   DESKTOP_HISTORY_PAGE_SIZE, fitsPrivateSeekWindow, MAX_HISTORY_CACHE_RECORDS,
-  retainedWeightWithin, type DesktopHistoryWindow,
+  retainedWeightWithin, type DesktopHistoryScope, type DesktopHistoryWindow,
 } from '@deepseek-ai/dsh-api-session-controller/desktop-history-cache'
 import type { SessionHistoryInvalidation, SessionHistoryRecord, SessionWireHeader } from '@deepseek-ai/dsh-api-session-controller/types'
 
 const epoch = z.string().min(1).max(256)
 const seq = z.number().int().min(0)
 const id = z.string().min(1).max(1024).transform(value => value as SessionHistoryInvalidation['sessionId'])
+const serverId = z.string().regex(/^[0-9a-f]{8}$/u)
+const scope = z.object({ serverId, cacheEpoch: epoch, cacheRevision: seq }) satisfies z.ZodType<DesktopHistoryScope>
+
+/** Shared fields for renderer requests and private Host replies. */
+export const historyFields = { epoch, seq, id, serverId, scope }
+
 const header = z.object({ version: seq, id, createdAt: seq, isSeeded: z.boolean(), cwd: z.string().optional(),
   parentSession: id.optional(), origin: z.literal('subagent').optional(), delegationDepth: seq.optional(), agentPreset: z.string().optional() })
 const entry = z.strictObject({ type: z.literal('event'), event: z.strictObject({
@@ -20,6 +26,17 @@ const remotePage = z.object({
   records: z.array(entry).max(DESKTOP_HISTORY_PAGE_SIZE),
 })
 
+/**
+ * @param records Structurally decoded history records.
+ * @param start First expected journal offset.
+ * @param end Exclusive end when the request specifies a length.
+ * @returns Whether every requested offset has exactly one durable event.
+ */
+export function isHistoryRange(records: readonly { event: { seq: number; type: string } }[], start: number, end?: number): boolean {
+  return (end === undefined || records.length === end - start)
+    && records.every(({ event }, index) => event.seq === start + index && event.type !== 'assistant/live-chunk')
+}
+
 export function readPrivateRelayPage(value: unknown, throughSeq: number, beforeSeq: number): {
   readonly historyVersion: string
   readonly records: readonly SessionHistoryRecord[]
@@ -29,8 +46,7 @@ export function readPrivateRelayPage(value: unknown, throughSeq: number, beforeS
   if (!parsed.success || parsed.data.cursor !== throughSeq) return undefined
   const { records, historyVersion, hasMore } = parsed.data
   const start = Math.floor((beforeSeq - 1) / DESKTOP_HISTORY_PAGE_SIZE) * DESKTOP_HISTORY_PAGE_SIZE
-  if (hasMore !== (start > 0) || records.length !== beforeSeq - start
-    || records.some(({ event }, index) => event.seq !== start + index || event.type === 'assistant/live-chunk')) return undefined
+  if (hasMore !== (start > 0) || !isHistoryRange(records, start, beforeSeq)) return undefined
   return { historyVersion, records: records as readonly SessionHistoryRecord[],
     ...(parsed.data.header === undefined ? {} : { header: parsed.data.header as SessionWireHeader }) }
 }
@@ -46,8 +62,9 @@ export function readWindow(input: unknown): DesktopHistoryWindow | undefined {
   if (input === undefined) return undefined
   const value = window.parse(input)
   const start = value.entries[0]?.event.seq ?? 0
-  if (value.hasMore !== (start > 0) || value.entries.some(({ event }, index) => event.seq !== start + index
-    || event.type === 'assistant/live-chunk')) throw new Error('Invalid Desktop history range')
+  if (value.hasMore !== (start > 0) || !isHistoryRange(value.entries, start)) {
+    throw new Error('Invalid Desktop history range')
+  }
   // The product Client validates event-specific payloads before accepting a follow baseline.
   return value as DesktopHistoryWindow
 }

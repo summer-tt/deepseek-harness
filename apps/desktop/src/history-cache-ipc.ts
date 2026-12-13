@@ -8,15 +8,11 @@ import type { SessionAddress, SessionHistoryInvalidation } from '@deepseek-ai/ds
 import { DesktopHistoryPool } from './history-cache.ts'
 import type { HistoryDocumentAckWait } from './history-document-ack.ts'
 import { HistoryDocumentPort } from './history-document-port.ts'
-import { readWindow } from './history-cache-validation.ts'
+import { historyFields, readWindow } from './history-cache-validation.ts'
 import { DESKTOP_IPC } from './ipc.ts'
 import type { DesktopProductWindows } from './product-windows.ts'
 
-const epoch = z.string().min(1).max(256)
-const seq = z.number().int().min(0)
-const id = z.string().min(1).max(1024).transform(value => value as SessionHistoryInvalidation['sessionId'])
-const serverId = z.string().regex(/^[0-9a-f]{8}$/u)
-const scope = z.object({ serverId, cacheEpoch: epoch, cacheRevision: seq }) satisfies z.ZodType<DesktopHistoryScope>
+const { epoch, seq, id, serverId, scope } = historyFields
 const route = z.object({ serverId, routeEpoch: epoch, available: z.boolean(), cacheEpoch: epoch.optional(),
   cacheRevision: seq.optional(), revokedCacheEpoch: epoch.optional(), historyPageVersion: z.literal(4).optional() })
 const address = z.discriminatedUnion('kind', [
@@ -26,18 +22,19 @@ const address = z.discriminatedUnion('kind', [
 const page = z.object({ historyVersion: epoch, beforeSeq: seq.min(1), throughSeq: seq, minMessages: seq.min(1),
   minTurns: seq.min(1), maxMessages: seq.min(1) })
   .refine(value => value.minMessages <= value.maxMessages && value.beforeSeq - 1 <= value.throughSeq)
-const range = z.object({ historyVersion: epoch, startSeq: seq, endSeq: seq.min(1) }).refine(({ startSeq, endSeq }) =>
+const interval = z.object({ historyVersion: epoch, startSeq: seq, endSeq: seq.min(1) })
+const range = interval.refine(({ startSeq, endSeq }) =>
   endSeq > startSeq && Math.floor(startSeq / DESKTOP_HISTORY_PAGE_SIZE) === Math.floor((endSeq - 1) / DESKTOP_HISTORY_PAGE_SIZE))
 /**
  * One exact target window. It is accepted anywhere in the journal and at most one
  * logical page wide, because a seek never continues the window before it.
  */
-const seek = z.object({ historyVersion: epoch, startSeq: seq, endSeq: seq.min(1) })
+const seek = interval
   .refine(({ startSeq, endSeq }) => endSeq > startSeq && endSeq - startSeq <= DESKTOP_HISTORY_SEEK_RECORDS)
 const relaySeek = z.object({ startSeq: seq, endSeq: seq.min(1), throughSeq: seq })
   .refine(({ startSeq, endSeq, throughSeq }) =>
     endSeq > startSeq && endSeq - startSeq <= DESKTOP_HISTORY_SEEK_RECORDS && endSeq - 1 <= throughSeq)
-const opening = z.object({ historyVersion: epoch, startSeq: seq, endSeq: seq.min(1) })
+const opening = interval
   .refine(({ startSeq, endSeq }) => endSeq > startSeq && endSeq - startSeq <= DESKTOP_WARM_OPENING_RECORDS)
 const budget = z.object({ historyCacheSessionMiB: seq, historyCachePageMiB: seq })
 
@@ -132,7 +129,9 @@ export function installDesktopHistoryCache(
         pool.release(client, seq.parse(a), readWindow(b), z.boolean().parse(c))
         return
       case 'retain': return pool.retain(client, seq.parse(a), range.parse(b))
-      case 'adopt': return pool.adopt(client, seq.parse(a), opening.parse(b))
+      case 'adopt':
+        pool.adopt(client, seq.parse(a), opening.parse(b))
+        return
       case 'candidate': return pool.candidate(client, seq.parse(a))
       case 'verify': return pool.verify(client, seq.parse(a), opening.parse(b))
       case 'page': return pool.page(client, seq.parse(a), page.parse(b))
