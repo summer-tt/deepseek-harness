@@ -71,10 +71,11 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
   const navigationInput = useMemo(() => ({
     firstSeq, durableFirstSeq, loadingOlder, hasMore, historyLoadStatus, isOpen, loadOlder, consumeOlder, loadThrough,
     liveListVisible, restoreWindow: input.restoreWindow,
+    previewing: input.previewing, readRange: input.readRange, railItems: input.railItems,
     ...(input.readWindow === undefined ? {} : { readWindow: input.readWindow }),
     ...(input.onExactWindow === undefined ? {} : { onExactWindow: input.onExactWindow }),
   }), [firstSeq, durableFirstSeq, loadingOlder, hasMore, historyLoadStatus, isOpen, loadOlder, consumeOlder, loadThrough,
-    liveListVisible, input.restoreWindow, input.readWindow, input.onExactWindow])
+    liveListVisible, input.previewing, input.readRange, input.railItems, input.restoreWindow, input.readWindow, input.onExactWindow])
   const { navigation, busyTurn, historyPending, historyProcessing } = useChatNavigation(viewport, reading, navigationInput)
   const content = useRef<{ input: ChatScrollInput; applied: ChatScrollInput | null; opened: boolean }>({
     input, applied: null, opened: false,
@@ -87,7 +88,8 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
     const current = content.current.input
     const previous = content.current.applied
     const visible = current.historyVisible ?? current.isOpen
-    if (previous !== null && (previous.chatScroll !== current.chatScroll || previous.historyEpoch !== current.historyEpoch)) {
+    if (previous !== null && (previous.chatScroll !== current.chatScroll || previous.historyEpoch !== current.historyEpoch
+      || previous.historyWindow?.bindingId !== current.historyWindow?.bindingId)) {
       navigation.reset()
       content.current.opened = false
       content.current.applied = null
@@ -111,6 +113,10 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
       && current.steeringId !== previous?.submissionId
     const submissionInput = current.submissionId !== null && current.submissionId !== previous?.submissionId
       && current.submissionId !== previous?.steeringId
+    if (!steeringInput && !submissionInput && navigation.resumePreviewJump()) {
+      content.current.applied = current
+      return
+    }
     if (reconciled && !steeringInput && !submissionInput) {
       if (reading.pending) return
       content.current.applied = current

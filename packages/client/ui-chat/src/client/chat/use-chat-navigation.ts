@@ -7,6 +7,7 @@ import type { ChatScrollPosition, ChatViewSlotProps } from '../contract/slots.ts
 import type { TurnRailItem } from './turn-rail-items.ts'
 import type { ChatReading, ReadingSample } from './use-chat-reading.ts'
 import type { ChatViewport } from './use-chat-viewport.ts'
+import { PAGE_LENGTH } from './history-position.ts'
 
 /** History availability and loading operations for the committed Chat window. */
 export interface ChatNavigationInput extends Pick<ChatViewSlotProps, 'loadOlder' | 'loadThrough' | 'consumeOlder'> {
@@ -30,6 +31,10 @@ export interface ChatNavigationInput extends Pick<ChatViewSlotProps, 'loadOlder'
   readonly loadingOlder: boolean
   readonly historyLoadStatus: SessionSnapshot['historyLoadStatus']
   readonly isOpen: boolean
+  /** A cached preview can serve a jump before the Host confirms the live window. */
+  readonly previewing?: boolean | undefined
+  readonly readRange?: ChatViewSlotProps['readRange']
+  readonly railItems?: readonly TurnRailItem[] | undefined
   /** Whether the live list can start or consume automatic history paging. */
   readonly liveListVisible?: boolean
   readonly durableFirstSeq?: number | null | undefined
@@ -73,6 +78,7 @@ type HistoryIntent = 'none' | 'auto' | 'manual'
 /** Owns one replaceable turn jump and the anchor retained while history loads. */
 export class ChatNavigation {
   private jump: TurnJump | null = null
+  private previewJump: { turn: number; seq: SessionSeq } | null = null
   private restoration: { readonly position: ChatScrollPosition; readonly seq: number; requestedHead?: number | null; exact?: 'pending' | 'miss' } | null = null
   private settleFrame: number | null = null
   private historyFrame: number | null = null
@@ -129,6 +135,7 @@ export class ChatNavigation {
   private clearTask(): void {
     this.cancelFrame()
     this.jump = null
+    this.previewJump = null
     this.restoration = null
     this.viewport.stopPreserving()
     this.viewport.cancelHistoryPrepend()
@@ -164,6 +171,19 @@ export class ChatNavigation {
     this.request(jump)
   }
 
+  /** Consume the last preview click once, after the view checked its binding and epoch. */
+  resumePreviewJump(): boolean {
+    const pending = this.previewJump
+    if (pending === null || this.input.previewing) return false
+    const item = this.input.railItems?.find(mark => mark.turn === pending.turn)
+    if (!this.input.isOpen || item === undefined || (item.anchor.kind === 'unloaded' && item.anchor.seq !== pending.seq)) {
+      this.cancel()
+      return false
+    }
+    this.navigateToTurn(item)
+    return true
+  }
+
   readonly navigateToTurn = (item: TurnRailItem): void => {
     if (item.anchor.kind === 'loaded') {
       this.cancel()
@@ -171,6 +191,21 @@ export class ChatNavigation {
       if (landing === null) return
       this.reading.acceptNavigation(landing)
       if (this.input.loadingOlder) this.viewport.beginPreserving(landing.position)
+      return
+    }
+    if (this.input.previewing) {
+      this.cancel()
+      const pending = { turn: item.turn, seq: item.anchor.seq }
+      this.previewJump = pending
+      this.onBusyTurn(item.turn)
+      const publish = (page?: ChatReadingWindow) => {
+        if (this.previewJump !== pending || !this.input.previewing || page === undefined
+          || !page.entries.some(entry => entry.event.seq === pending.seq)) return
+        if (this.input.onExactWindow?.({ ...page, anchorTurn: item.turn, anchorItem: item })) this.cancel()
+      }
+      const page = this.input.readRange?.(pending.seq, pending.seq + PAGE_LENGTH, true)
+      if (page instanceof Promise) void page.then(publish, () => undefined)
+      else publish(page)
       return
     }
     if (!this.input.isOpen) return
