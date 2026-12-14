@@ -1,0 +1,304 @@
+// @vitest-environment jsdom
+/** Same-window returns use the real Session Controller, Conversation assembly and Chat view. */
+import { createClientTest, TestClient, webApp } from '@deepseek-ai/dsh-client-test-runtime/src/assembly/index.ts'
+import type { SessionReference } from '@deepseek-ai/dsh-api-session-controller/client'
+import type { DesktopHistoryCommands, DesktopHistoryNotice } from '@deepseek-ai/dsh-api-session-controller/desktop-history-cache'
+import type { SessionFollowRequest } from '@deepseek-ai/dsh-api-session-controller/types'
+import { SessionId, SessionSeq } from '@deepseek-ai/dsh-session/types'
+import { ok, type RemoteMock } from '@deepseek-ai/dsh-remote-mock'
+import { afterEach, expect, vi } from 'vitest'
+import { ev, historyValue } from '../../../api/session-controller/tests/event-script.client.ts'
+import { FOLLOW, followSnapshot } from '../../../api/session-controller/tests/remote/session.client.ts'
+
+const plan = { roster: webApp.closure(['@deepseek-ai/dsh-client-ui-chat']) }
+const it = createClientTest(plan)
+const REMOTE = SessionId('zr~abcd1234~first')
+const LOCAL = SessionId('local')
+const B = SessionId('second')
+const C = SessionId('third')
+const scope = { serverId: 'abcd1234', cacheEpoch: 'shared', cacheRevision: 1 }
+const route = { ...scope, available: true, routeEpoch: 'route', continuityEpoch: 'continuous', historyPageVersion: 4 }
+const main = { source: 'mainView' } as const
+const owner = { ownerEpoch: 'owner', supportsHistoryWindowStart: true }
+
+afterEach(() => { vi.unstubAllGlobals() })
+
+async function emit(mock: RemoteMock, event: string, payload: unknown): Promise<void> {
+  mock.streams.push('$events', { type: 'emit', event, args: [payload] })
+  await mock.streams.drained('$events')
+}
+
+function transcript(count: number, bytes: number) {
+  return historyValue(Array.from({ length: count }, (_, index) => [
+    ev.turnStart(SessionSeq(index * 3), index + 1),
+    ev.user(SessionSeq(index * 3 + 1), `prompt ${String(index)} ${'x'.repeat(bytes)}`),
+    ev.turnEnd(SessionSeq(index * 3 + 2), index + 1),
+  ]).flat(), false)
+}
+
+async function setup(mock: RemoteMock, start: () => Promise<TestClient>, options: {
+  id?: SessionId
+  mode?: 'web' | 'legacy' | 'unversioned'
+  data?: ReturnType<typeof transcript>
+} = {}) {
+  const id = options.id ?? REMOTE
+  const data = options.data ?? transcript(2, 12)
+  const paged = options.mode !== 'legacy'
+  const listeners = new Set<(message: DesktopHistoryNotice) => void>()
+  const barrier = Promise.withResolvers<undefined>()
+  let block = false
+  let ticket = 0
+  const request = async (command: keyof DesktopHistoryCommands) => {
+    if (command === 'owner') return true
+    if (command === 'usage') return { revision: ticket, budgetBytes: 200 * 1024 * 1024, sessionBudgetBytes: 20 * 1024 * 1024, usedBytes: 0, entries: [] }
+    if (command === 'open') {
+      if (block) await barrier.promise
+      return { ticket: ++ticket, ...(paged ? { paged: true } : {}) }
+    }
+    return undefined
+  }
+  if (options.mode !== 'web') vi.stubGlobal('dshDesktop', { protocolVersion: 1, historyCache: {
+    request,
+    subscribe(cb: (notice: DesktopHistoryNotice) => void) { listeners.add(cb); return () => { listeners.delete(cb) } },
+  } })
+  mock.unary('session/list', ok({ items: [id, B, C].map(sessionId => ({
+    sessionId, agentAvailable: true, blank: false, running: false, updatedAt: 1,
+  })) }))
+  const requests: SessionFollowRequest[] = []
+  mock.stream(FOLLOW, async ([value], stream) => {
+    const req = value as SessionFollowRequest
+    requests.push(req)
+    if (block) await barrier.promise
+    const isFirst = req.address.kind === 'session' && req.address.sessionId === id
+    const frame = followSnapshot(structuredClone(isFirst ? data : transcript(1, 5)), req)
+    stream.push(paged && options.mode !== 'unversioned' ? { ...frame, historyVersion: isFirst ? 'first-v1' : 'other-v1' } : frame)
+  })
+  const mount = async (client: TestClient) => {
+    const { ctx } = client
+    await ctx.sessions.refresh()
+    const ui = ctx.uiConversation
+    await emit(mock, 'api-session/history-owner', owner)
+    await emit(mock, 'api-session/history-route', paged ? route : { ...scope, available: true, routeEpoch: 'legacy' })
+    return { ctx, ui }
+  }
+  const { ctx, ui } = await mount(await start())
+  const chat = (ref: SessionReference) => {
+    const conversation = ui.binding(ref.binding)
+    conversation.activate('chat')
+    const value = conversation.target('chat').getSnapshot()
+    return value?.order.map(key => value.nodes.get(key)).filter(node => node?.kind === 'user') ?? []
+  }
+  return {
+    ctx, chat, requests, mount,
+    pause() { block = true },
+    resume() { block = false; barrier.resolve(undefined) },
+    notify(notice: DesktopHistoryNotice) { for (const listener of listeners) listener(notice) },
+  }
+}
+
+for (const id of [REMOTE, LOCAL]) {
+  it(`restores the assembled Desktop main view for ${id} before Main and follow answer`, async ({ mock, start }) => {
+    const data = transcript(180, 3_200)
+    const f = await setup(mock, start, { id, data })
+    const { sessions } = f.ctx
+    using first = sessions.retain(id, main)
+    await first.ready
+    expect(f.requests[0]).toMatchObject(id === REMOTE ? { historyRouteEpoch: 'route', remoteHistoryPageVersion: 4 }
+      : { localHistoryVersion: true })
+    const before = f.chat(first)
+    expect(before).toHaveLength(180)
+    expect(before.at(-1)?.kind).toBe('user')
+    using second = sessions.retain(B, main)
+    first.release()
+    await second.ready
+    expect(sessions.retainInfo(id).getSnapshot().retainedBy.mainView).toBeUndefined()
+    f.pause()
+    using back = sessions.retain(id, main)
+    second.release()
+    try {
+      const { eventSource, session } = back.binding
+      expect(eventSource.getSnapshot().entries.length).toBe(540)
+      expect(session.getSnapshot().historyAvailability).not.toBe('unavailable')
+      const after = f.chat(back)
+      expect(after.length).toBe(before.length)
+      expect(after[0]).toBe(before[0])
+      expect(after.at(-1)).toBe(before.at(-1))
+    } finally { f.resume(); await back.ready }
+    expect(f.chat(back)).toHaveLength(180)
+  })
+}
+
+for (const type of ['version-invalidated', 'retire-document'] as const) {
+  it(`withdraws the restored Chat on ${type} while a Desktop reopen is pending`, async ({ mock, start }) => {
+    const f = await setup(mock, start)
+    const { sessions } = f.ctx
+    using first = sessions.retain(REMOTE, main)
+    await first.ready
+    expect(f.chat(first)).toHaveLength(2)
+    using second = sessions.retain(B, main)
+    first.release()
+    await second.ready
+    f.pause()
+    using back = sessions.retain(REMOTE, main)
+    second.release()
+    try {
+      expect(f.chat(back).length).toBe(2)
+      const acknowledge = vi.fn()
+      f.notify(type === 'retire-document' ? { type, scope, sessionId: REMOTE, revision: 1, acknowledge }
+        : { type, scope, sessionId: REMOTE })
+      expect(back.binding.eventSource.getSnapshot().entries.length).toBe(0)
+      expect(f.chat(back).length).toBe(0)
+    } finally { f.resume(); await back.ready }
+  })
+}
+
+for (const reason of ['rewind', 'owner', 'replacement', 'unshare', 'suspended', 'revoked', 'version-invalidated', 'removed'] as const) {
+  it(`discards an inactive Desktop view after ${reason}`, async ({ mock, start }) => {
+    const f = await setup(mock, start)
+    const { sessions } = f.ctx
+    using first = sessions.retain(REMOTE, main)
+    await first.ready
+    expect(f.chat(first)).toHaveLength(2)
+    using second = sessions.retain(B, main)
+    first.release()
+    await second.ready
+    const notice = { ...route, sessionId: REMOTE }
+    switch (reason) {
+      case 'rewind': await emit(mock, 'api-session/history-rewound', notice); break
+      case 'unshare': await emit(mock, 'api-session/history-unshared', notice); break
+      case 'removed': await emit(mock, 'api-session/removed', REMOTE); break
+      case 'owner':
+        await emit(mock, 'api-session/history-owner', { ...owner, ownerEpoch: 'replacement' })
+        await emit(mock, 'api-session/history-route', route)
+        break
+      case 'replacement': await emit(mock, 'api-session/history-route', {
+        ...route, cacheRevision: 2, cacheEpoch: 'next', routeEpoch: 'replacement', continuityEpoch: 'next',
+      }); break
+      case 'suspended': await emit(mock, 'api-session/history-route', { ...route, available: false, suspended: true }); break
+      case 'revoked': case 'version-invalidated': f.notify({ type: reason, sessionId: REMOTE, scope }); break
+    }
+    if (reason === 'unshare' || reason === 'removed' || reason === 'owner') await sessions.refresh()
+    f.pause()
+    using back = sessions.retain(REMOTE, main)
+    second.release()
+    try {
+      expect(back.binding.eventSource.getSnapshot().entries.length).toBe(0)
+      expect(f.chat(back).length).toBe(0)
+    } finally {
+      f.resume()
+      if (reason === 'suspended') await emit(mock, 'api-session/history-route', { ...route, routeEpoch: 'restored' })
+      await back.ready
+    }
+  })
+}
+
+for (const budget of ['session', 'total'] as const) {
+  it(`applies a smaller ${budget} budget to the inactive Desktop view, retaining only a complete tail`, async ({ mock, start }) => {
+    const f = await setup(mock, start, { data: transcript(4, 175_000) })
+    const { sessions, sessionHistoryCache } = f.ctx
+    using first = sessions.retain(REMOTE, main)
+    await first.ready
+    expect(f.chat(first).length).toBe(4)
+    using second = sessions.retain(B, main)
+    first.release()
+    await second.ready
+    sessionHistoryCache.setBudget({ historyCacheSessionMiB: budget === 'session' ? 1 : 20, historyCachePageMiB: budget === 'total' ? 1 : 8 }, 7)
+    f.pause()
+    using back = sessions.retain(REMOTE, main)
+    second.release()
+    try {
+      const events = back.binding.eventSource.getSnapshot()
+      expect(events.entries.length).toBeGreaterThan(0)
+      expect(events.entries.length).toBeLessThan(12)
+      expect(events.entries[0]?.event.type).toBe('turn/start')
+      expect(events.entries.at(-1)?.event.seq).toBe(11)
+      expect(events.hasMore).toBe(true)
+      expect(f.chat(back).length).toBe(events.entries.length / 3)
+    } finally { f.resume(); await back.ready }
+  })
+}
+
+it('does not publish a Desktop seed when its newest individual record exceeds the budget', async ({ mock, start }) => {
+  const data = historyValue([ev.turnStart(SessionSeq(0), 1), ev.user(SessionSeq(1), 'x'.repeat(600_000))], false)
+  const f = await setup(mock, start, { data })
+  const { sessions, sessionHistoryCache } = f.ctx
+  sessionHistoryCache.setBudget({ historyCacheSessionMiB: 1, historyCachePageMiB: 1 }, 8)
+  using first = sessions.retain(REMOTE, main)
+  await first.ready
+  expect(f.chat(first).length).toBe(1)
+  using second = sessions.retain(B, main)
+  first.release()
+  await second.ready
+  using back = sessions.retain(REMOTE, main)
+  expect(back.binding.eventSource.getSnapshot().entries.length).toBe(0)
+  await back.ready
+})
+
+for (const mode of ['legacy', 'unversioned', 'gateway', 'older'] as const) {
+  it(`keeps ${mode} history out of the most recent Desktop main view`, async ({ mock, start }) => {
+    const f = await setup(mock, start, mode === 'legacy' || mode === 'unversioned' ? { mode } : {})
+    const { sessions } = f.ctx
+    using first = sessions.retain(REMOTE, mode === 'gateway' ? { source: 'gateway' } : main)
+    await first.ready
+    expect(f.chat(first)).toHaveLength(2)
+    using second = sessions.retain(B, main)
+    first.release()
+    await second.ready
+    if (mode === 'older') {
+      using third = sessions.retain(C, main)
+      second.release()
+      await third.ready
+    }
+    f.pause()
+    using back = sessions.retain(REMOTE, main)
+    try {
+      expect(back.binding.eventSource.getSnapshot().entries.length).toBe(0)
+      expect(f.chat(back).length).toBe(0)
+    } finally { f.resume(); await back.ready }
+  })
+}
+
+it('keeps the existing Web cache and its unconfirmed state until follow returns', async ({ mock, start }) => {
+  const f = await setup(mock, start, { mode: 'web' })
+  const { sessions } = f.ctx
+  using first = sessions.retain(REMOTE, main)
+  await first.ready
+  const before = f.chat(first)
+  using second = sessions.retain(B, main)
+  first.release()
+  await second.ready
+  f.pause()
+  using back = sessions.retain(REMOTE, main)
+  try {
+    expect(back.binding.session.getSnapshot().historyAvailability).toBe('cached')
+    expect(f.chat(back).length).toBe(2)
+    expect(f.chat(back)[0]).not.toBe(before[0])
+  } finally { f.resume(); await back.ready }
+})
+
+it('isolates Desktop views between two clients sharing the same owner and remote route', async ({ mock, start }) => {
+  const f = await setup(mock, start)
+  const peer = await TestClient.start(plan, mock)
+  try {
+    const other = await f.mount(peer)
+    using first = f.ctx.sessions.retain(REMOTE, main)
+    await first.ready
+    const previous = f.chat(first)
+    using second = f.ctx.sessions.retain(B, main)
+    first.release()
+    await second.ready
+    f.pause()
+    using foreign = other.ctx.sessions.retain(REMOTE, main)
+    using back = f.ctx.sessions.retain(REMOTE, main)
+    try {
+      expect(foreign.binding.eventSource.getSnapshot().entries.length).toBe(0)
+      expect(f.chat(back)[0]).toBe(previous[0])
+    } finally {
+      f.resume()
+      await Promise.all([back.ready, foreign.ready])
+    }
+  } finally {
+    f.resume()
+    await peer.dispose()
+  }
+})
