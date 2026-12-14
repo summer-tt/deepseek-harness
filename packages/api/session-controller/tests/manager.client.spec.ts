@@ -51,6 +51,32 @@ function makeManager(
 }
 
 describe('SessionManager instances', () => {
+  it('retains only deferred relay rows and replays concurrent additions and removals', async ({ mock, remote }) => {
+    const manager = makeManager(mock, remote)
+    onTestFinished(() => manager.dispose())
+    const first = 'zr~11223344~first' as SessionId
+    const other = 'zr~55667788~other' as SessionId
+    const second = 'zr~11223344~second' as SessionId
+    manager.handleSessionAdded(summary(first))
+    manager.handleSessionAdded(summary(other))
+    manager.handleSessionAdded(summary(S2))
+    const local = ok({ items: [summary(S1)], deferredRelayServers: ['11223344'] })
+    remote.session.list.mockResolvedValueOnce(local)
+    await manager.refreshList()
+    expect(remote.session.list).toHaveBeenCalledWith({ incrementalRelay: true })
+    const ids = () => manager.getListSnapshot().items.map(row => row.sessionId).sort()
+    expect(ids()).toEqual([S1, first])
+    remote.session.list.mockResolvedValueOnce(local)
+    const refresh = manager.refreshList()
+    manager.handleSessionAdded(summary(second))
+    manager.handleSessionRemoved(first)
+    await refresh
+    expect(ids()).toEqual([S1, second])
+    remote.session.list.mockResolvedValueOnce(ok({ items: [summary(S1)] }))
+    await manager.refreshList()
+    expect(ids()).toEqual([S1])
+  })
+
   it.for(['event', 'list'] as const)(
     'forgets running when an unretained identity disappears through a %s',
     async (source, { mock, remote }) => {

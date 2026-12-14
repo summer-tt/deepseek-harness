@@ -198,7 +198,7 @@ export class SessionManager {
       const refuse = (): void => {
         if (held && this.history.rendererAllocation() === held) this.history.clearRendererAllocation()
       }
-      void desktopHistory.request('renderer', allocation).then((accepted) => { if (accepted !== true) refuse() }, refuse)
+      void desktopHistory.request('renderer', allocation).then((accepted: unknown) => { if (accepted !== true) refuse() }, refuse)
     }
     this.history = new SessionHistoryCache(() => {
       this.historyUsageNotifier.markDirty()
@@ -570,7 +570,7 @@ export class SessionManager {
     this.notifier.markDirty()
     this.listInflight = (async () => {
       try {
-        const result = await this.remote.session.list({})
+        const result = await this.remote.session.list({ incrementalRelay: true })
         if (this.listMutations !== mutations) return
         if (result.ok) {
           // A cold checkpoint can trail a live activity notification already displayed.
@@ -579,6 +579,16 @@ export class SessionManager {
             const previous = currentById.get(summary.sessionId)?.updatedAt ?? 0
             return previous > summary.updatedAt ? { ...summary, updatedAt: previous } : summary
           })
+          // Keep rows already delivered by an independent relay stream. Replay
+          // mutations afterwards so a concurrent removal always wins.
+          if (result.value.deferredRelayServers?.length) {
+            const deferred = new Set(result.value.deferredRelayServers)
+            const listed = new Set(incoming.map(row => row.sessionId))
+            for (const row of established) {
+              const server = historyServer({ kind: 'session', sessionId: row.sessionId })
+              if (server && deferred.has(server) && !listed.has(row.sessionId)) incoming.push(row)
+            }
+          }
           const baseline = this.listPhase === 'pending'
             ? incoming
             : mergeOrderedBaseline(established, incoming, summary => summary.sessionId)
@@ -863,12 +873,12 @@ export class SessionManager {
    * @param sessionId - identity carried by the owning Host's summary.
    * @param hints - projection block carrying the refreshed title and its original provenance.
    */
-  handleTitleRefresh(sessionId: SessionId, hints: SessionProjectionHints): void {
+  handleTitleRefresh(sessionId: SessionId, hints: Partial<SessionProjectionHints> | null | undefined): void {
     if (this.catalogBlocked || this.history.awaitingOwner || !this.summaries.some(row => row.sessionId === sessionId)) return
     if (hints?.kind !== 'cached' && hints?.kind !== 'sequenced') return
     const title = hints.values?.title
     if (title !== null && (typeof title !== 'string' || title.length === 0)) return
-    if (!Number.isSafeInteger(hints.asOfSeq) || hints.asOfSeq < -1) return
+    if (typeof hints.asOfSeq !== 'number' || !Number.isSafeInteger(hints.asOfSeq) || hints.asOfSeq < -1) return
     this.applyListBlock(sessionId, { kind: hints.kind, asOfSeq: hints.asOfSeq, values: { title } })
   }
 

@@ -284,10 +284,14 @@ export interface SkillListValue {
 /** Session list request. */
 export interface SessionListRequest {
   readonly cursor?: string
+  /** The caller consumes relay additions and removals through the Session event stream. */
+  readonly incrementalRelay?: boolean
 }
 
 /** Session list response value. */
 export interface SessionListValue {
+  /** Only these relay Hosts reconcile their rows independently of this local baseline. */
+  readonly deferredRelayServers?: readonly SessionHistoryRoute['serverId'][]
   readonly items: readonly SessionSummary[]
 }
 
