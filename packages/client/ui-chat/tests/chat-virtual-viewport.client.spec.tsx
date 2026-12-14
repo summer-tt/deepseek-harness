@@ -1,13 +1,17 @@
 // @vitest-environment jsdom
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { bindSnapshotSelector, makeTranslate } from '@deepseek-ai/dsh-client-test-runtime'
-import { EMPTY_CONVERSATION_SNAPSHOT } from '@deepseek-ai/dsh-client-ui-conversation/client'
+import {
+  EMPTY_CONVERSATION_SNAPSHOT, type GroupKey, type NodeKey, type RenderEntry,
+} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type { KeyedSnapshotSelectorHook } from '@deepseek-ai/dsh-client-ui-slots'
 import { act, cleanup, fireEvent, render } from '@testing-library/react'
+import { useLayoutEffect, useRef, useState } from 'react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { ChatFlow } from '../src/client/chat/ChatFlow.tsx'
 import { mergeTurnRailItems } from '../src/client/chat/turn-rail-items.ts'
-import { useSearchableHidden } from '../src/client/chat/searchable-hidden.ts'
+import { CHAT_REVEAL_READING_ANCHOR, useSearchableHidden } from '../src/client/chat/searchable-hidden.ts'
+import { useVirtualFlow } from '../src/client/chat/virtual-flow.ts'
 import { useChatScroll, type ChatScrollInput } from '../src/client/chat/use-chat-scroll.ts'
 import type { ChatFlowSlotProps, ChatScrollPosition } from '../src/client/contract/slots.ts'
 import { zh } from '../src/client/locale.ts'
@@ -26,7 +30,7 @@ afterEach(() => {
 })
 
 function keyed<T>(read: (key: string) => T): KeyedSnapshotSelectorHook<T> {
-  return ((key: string, select = (value: T) => value) => select(read(key))) as KeyedSnapshotSelectorHook<T>
+  return (key: string, select = (value: T) => value) => select(read(key))
 }
 
 function layout() {
@@ -49,6 +53,7 @@ function layout() {
   })
   vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
     if (this === scroller) return new DOMRect(0, 0, 640, height)
+    if (this.dataset.chatGroupPart) return this.closest<HTMLElement>('[data-chat-group-key]')!.getBoundingClientRect()
     if (this.parentElement !== flow()) return new DOMRect(0, -scroller.scrollTop, 640, contentHeight())
     let top = -scroller.scrollTop
     for (let prev = this.previousElementSibling; prev !== null; prev = prev.previousElementSibling) {
@@ -111,10 +116,52 @@ function transcript(store: ReturnType<ReturnType<typeof createChatStore>['create
     useStore: bindSnapshotSelector(store), actions: store.actions, t: makeTranslate(zh),
     renderSlot: (_slot: string, owner: { node: { key: string } }) => <span>{owner.node.key}</span>,
   } as ChatFlowSlotProps
-  return { props, order, loadedTurns, firstSeq: start * 2, lastKey: order.at(-1)!, lastIsUser: length === count }
+  return { props, order, nodes: snapshot.nodes, loadedTurns, firstSeq: start * 2, lastKey: order.at(-1)!, lastIsUser: length === count }
 }
 
-function mount(saved: ChatScrollPosition | null = null, start = 1) {
+function delayedGroup(nodes: ReturnType<typeof transcript>['nodes']) {
+  const key = 'delayed' as GroupKey
+  const member = 'fixture:user:80' as NodeKey
+  const entries: RenderEntry[] = Array.from({ length: count }, (_, i) => i === 39
+    ? { kind: 'group', key } : { kind: 'node', key: `fixture:user:${(i + 1) * 2}` as NodeKey })
+  const source = createSnapshotStore({ key, members: [{ kind: 'node' as const, key: member }],
+    data: { turn: 40, closed: true, summary: { counts: [], running: undefined, runningDetail: '' } } })
+  const grouped = { entries, groupSource: () => source }
+  function Group() {
+    const body = useRef<HTMLDivElement>(null)
+    const [open, setOpen] = useState(false)
+    useLayoutEffect(() => {
+      const element = body.current!
+      element.setAttribute('hidden', 'until-found')
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const reveal = (event: Event) => {
+        event.preventDefault()
+        timer = setTimeout(() => { element.removeAttribute('hidden'); setOpen(true) }, 48)
+      }
+      element.addEventListener(CHAT_REVEAL_READING_ANCHOR, reveal)
+      return () => {
+        element.removeEventListener(CHAT_REVEAL_READING_ANCHOR, reveal)
+        clearTimeout(timer)
+      }
+    }, [])
+    return <div data-chat-group-key={key} data-chat-anchor-key={`group:${key}`} data-chat-turn="40">
+      <div ref={body} data-step-process-body="">
+        {open && <span data-chat-group-part="response" data-chat-anchor-key={member}>分组内容</span>}
+      </div>
+    </div>
+  }
+  return function GroupFlow() {
+    const { marker, start, end, before, after } = useVirtualFlow(entries, nodes, grouped)
+    return <>
+      <div ref={marker} style={{ height: before }} />
+      {entries.slice(start, end).map((entry, i) => entry.kind === 'group' ? <Group key={entry.key} />
+        : <div key={entry.key} data-chat-anchor-key={entry.key} data-chat-turn={start + i + 1} />)}
+      <div style={{ height: after }} />
+    </>
+  }
+}
+
+function mount(saved: ChatScrollPosition | null = null, start = 1, group?: 'live' | 'history') {
   vi.useFakeTimers()
   const page = layout()
   const store = createChatStore().create()
@@ -128,17 +175,21 @@ function mount(saved: ChatScrollPosition | null = null, start = 1) {
     consumeOlder: vi.fn(() => false), loadOlder: vi.fn(), loadThrough: vi.fn(async () => {}),
     chatScroll: { read: () => saved, save: vi.fn() },
   }
+  const GroupFlow = delayedGroup(initial.nodes)
+  const identity = { 'data-chat-history-session': 'session', 'data-chat-history-binding': 'binding', 'data-chat-history-epoch': '4' }
   function Transcript({ current }: { readonly current: ReturnType<typeof transcript> }) {
     const state = useChatScroll({ ...input, ...current })
+    if (group === 'history') return <div data-chat-history-region="" {...identity}>
+      <div><div data-slot="conversation.chat.flow"><GroupFlow /></div></div>
+    </div>
     return <>
       <div ref={state.listRef}>
-        <div ref={state.columnRef} data-chat-flow="" data-chat-history-session="session"
-          data-chat-history-binding="binding" data-chat-history-epoch="4">
-          <div data-slot="conversation.chat.flow"><ChatFlow {...current.props} /></div>
+        <div ref={state.columnRef} data-chat-flow="" {...identity}>
+          <div data-slot="conversation.chat.flow">{group ? <GroupFlow /> : <ChatFlow {...current.props} />}</div>
         </div>
         <div data-chat-turn-spacer="" />
       </div>
-      <button onClick={() => state.navigateToTurn(target)}>第 40 轮</button>
+      <button onClick={() => { state.navigateToTurn(target) }}>第 40 轮</button>
       <button onClick={state.returnToBottom}>返回底部</button>
     </>
   }
@@ -216,6 +267,69 @@ it('末行内容增高后仍跟随底部，读者向上滚动后停止跟随', (
   expect(page.rows().length).toBeLessThan(60)
 })
 
+it('回收焦点行时把焦点转交给宿主滚动容器并保持滚动位置', () => {
+  const page = mount()
+  const last = page.row(count)!
+  last.tabIndex = -1
+  last.focus()
+  expect(document.activeElement).toBe(last)
+  fireEvent.wheel(page.scroller, { deltaY: -1000 })
+  page.scroller.scrollTop = 0
+  fireEvent.scroll(page.scroller)
+  page.settle()
+  expect(last.isConnected).toBe(false)
+  expect(document.activeElement === page.scroller).toBe(true)
+  expect(page.scroller.scrollTop).toBe(0)
+})
+
+it.each(['live', 'history'] as const)('搜索 %s 区域的离屏组员时等到内容挂载后再定位', (group) => {
+  const page = mount(null, 1, group)
+  const target = page.scroller.querySelector(group === 'live' ? '[data-chat-flow]' : '[data-chat-history-region]')!
+  const exit = vi.fn()
+  target.addEventListener('dsh:chat-exit-region', exit)
+  expect(page.row(40)).toBeNull()
+  const detail = { key: 'fixture:user:80', sessionId: 'session', bindingId: 'binding', historyEpoch: 4 }
+  fireEvent(target, new CustomEvent('dsh:chat-reveal', { detail }))
+  if (group === 'history') expect(exit).not.toHaveBeenCalled()
+  expect(page.row(40)).not.toBeNull()
+  expect(page.view.queryByText('分组内容')).toBeNull()
+  act(() => { vi.advanceTimersByTime(24) })
+  page.resize()
+  expect(page.row(40)).not.toBeNull()
+  page.settle()
+  expect(page.view.getByText('分组内容').getBoundingClientRect().top).toBeCloseTo(24)
+  if (group === 'history') expect(exit).not.toHaveBeenCalled()
+})
+
+it('等待离屏组成员挂载时取消搜索会恢复原来的可视窗口', () => {
+  const page = mount(null, 1, 'live')
+  const target = page.scroller.querySelector('[data-chat-flow]')!
+  const controller = new AbortController()
+  const previous = page.row(count - 1)!.getBoundingClientRect().top
+  expect(page.row(count)?.getBoundingClientRect().bottom).toBeCloseTo(height)
+  const detail = { key: 'fixture:user:80', sessionId: 'session', bindingId: 'binding', historyEpoch: 4, signal: controller.signal }
+  fireEvent(target, new CustomEvent('dsh:chat-reveal', { detail }))
+  expect(page.row(40)).not.toBeNull()
+  act(() => { controller.abort() })
+  page.settle()
+  expect(page.view.queryByText('分组内容')).toBeNull()
+  expect(page.row(count)?.getBoundingClientRect().bottom).toBeCloseTo(height)
+  expect(page.row(count - 1)?.getBoundingClientRect().top).toBeCloseTo(previous)
+})
+
+it('阅读中段时取消离屏组搜索，保留首个可见行和行内偏移', () => {
+  const page = mount(null, 1, 'live')
+  const { turn, top } = page.readMiddle()
+  const controller = new AbortController()
+  const detail = { key: 'fixture:user:80', sessionId: 'session', bindingId: 'binding', historyEpoch: 4, signal: controller.signal }
+  fireEvent(page.scroller.querySelector('[data-chat-flow]')!, new CustomEvent('dsh:chat-reveal', { detail }))
+  expect(page.row(40)).not.toBeNull()
+  act(() => { controller.abort() })
+  page.settle()
+  expect(page.row(turn)?.getBoundingClientRect().top).toBeCloseTo(top)
+  expect(page.view.queryByText('分组内容')).toBeNull()
+})
+
 it('只响应当前会话、绑定和历史版本的搜索定位请求', () => {
   const page = mount()
   const column = page.scroller.querySelector('[data-chat-flow]')!
@@ -265,6 +379,24 @@ it('流式追加回复时仅在跟随状态下滚动到底部', () => {
   fireEvent.click(page.view.getByText('返回底部'))
   page.settle()
   expect(page.row(count + 2)?.getBoundingClientRect().bottom).toBeCloseTo(height)
+})
+
+it('历史区域切换目标时，父层首次定位前已挂载新锚点', () => {
+  const page = layout()
+  const { props } = transcript(createChatStore().create(), count)
+  const visible: Array<string | undefined> = []
+  function History({ targetTurn, targetKey }: { readonly targetTurn: number; readonly targetKey?: string }) {
+    useLayoutEffect(() => {
+      visible.push(page.row(targetKey ? 100 : targetTurn)?.dataset.chatAnchorKey)
+    }, [targetKey, targetTurn])
+    return <div><div data-chat-flow=""><div data-slot="conversation.chat.flow">
+      <ChatFlow {...props} targetTurn={targetTurn} targetKey={targetKey} />
+    </div></div></div>
+  }
+  const view = render(<History targetTurn={40} targetKey="fixture:user:200" />, { container: page.scroller })
+  expect(visible).toEqual(['fixture:user:200'])
+  view.rerender(<History targetTurn={180} />)
+  expect(visible).toEqual(['fixture:user:200', 'fixture:user:360'])
 })
 
 it('恢复已经加载的离屏锚点时保留行内偏移', () => {

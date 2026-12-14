@@ -172,7 +172,7 @@ export class ChatViewport {
         this.reclaimBelow()
         this.invalidate()
         this.pruneHistoryScrolling()
-        this.events?.resize()
+        if (!elements.column[VIRTUAL_FLOW]?.revealing) this.events?.resize()
       })
       this.observer.observe(column)
       this.observer.observe(scroller)
