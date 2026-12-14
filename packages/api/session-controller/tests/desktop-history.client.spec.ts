@@ -200,7 +200,10 @@ for (const kind of ['seek', 'page'] as const) {
     answer.historyVersion = 'different'
     if (kind === 'seek') expect(await session.seekHistory(254, 258)).toBeUndefined()
     else await session.loadOlder()
-    await vi.waitFor(() => { expect(mock.log.requests(FOLLOW)).toHaveLength(2) })
+    await mock.streams.opened(FOLLOW, 2)
+    await mock.streams.drained(FOLLOW)
+    expect(mock.log.requests(FOLLOW)).toHaveLength(2)
+    expect(session.getSnapshot().historyAvailability).toBe('confirmed')
     expect(ref.binding.eventSource.getSnapshot().entries.map(({ event }) => event.seq)).toEqual([400])
   })
 }
