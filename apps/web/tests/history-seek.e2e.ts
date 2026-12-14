@@ -206,7 +206,7 @@ async function runSample() {
       expect.soft(restore.wrongFrames).toBe(0)
       expect.soft(Math.abs(restore.top - seek.top)).toBeLessThanOrEqual(2)
       expect.soft(restore.pages).toBe(0)
-      const back = page.getByRole('button', { name: 'Back to bottom', exact: true }).last()
+      const back = page.getByRole('button', { name: 'Back to bottom', exact: true })
       const bottom = await measure(page, back, true, history)
       await leave()
       const reopen = await measure(page, row(target), true, history, true)

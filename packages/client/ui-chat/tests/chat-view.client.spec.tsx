@@ -4958,7 +4958,7 @@ describe('ChatView', () => {
     Object.defineProperty(scroller, 'clientHeight', { value: 300, writable: true })
     readerScroll(scroller, 100) // far from bottom
     const backButton = view.getByLabelText('回到底部')
-    expect(backButton).toBeTruthy()
+    expect(backButton.title).toBe('回到底部')
     expect(view.container.querySelector('[data-chat-following-tail]')).toBeNull()
     // Streaming growth must NOT drag a scrolled-away reader down.
     act(() => {
@@ -5752,8 +5752,11 @@ describe('historical region mount', () => {
     // The click targeted Turn 2, which is not the window's first row, and that row was aligned.
     expect(scrolled.at(-1)).toBe('2')
     // Returning to the newest rows drops the region.
-    const regionEl = view.container.querySelector('[data-chat-history-region]') as HTMLElement
-    fireEvent.click(within(regionEl).getAllByRole('button')[0]!)
+    const back = view.getByRole('button', { name: '回到底部' })
+    expect(back.getAttribute('aria-label')).toBe('回到底部')
+    expect(back.title).toBe('回到底部')
+    expect(back.closest('[data-chat-history-region]')).toBeNull()
+    fireEvent.click(back)
     await vi.waitFor(() => { expect(view.container.querySelector('[data-chat-history-region]')).toBeNull() })
   })
 
@@ -5787,7 +5790,7 @@ describe('historical region mount', () => {
     expect(h.loadThrough).not.toHaveBeenCalled()
     expect(restored.closest<HTMLElement>('[data-chat-anchor-key]')?.dataset.chatAnchorKey).toBe(anchorKey)
     const region = restored.closest<HTMLElement>('[data-chat-history-region]')!
-    fireEvent.click(within(region).getAllByRole('button')[0]!)
+    fireEvent.click(second.getByRole('button', { name: '回到底部' }))
     expect(region.isConnected).toBe(false)
     expect(h.chatScroll.read()).toBeNull()
   })
@@ -5961,7 +5964,7 @@ describe('historical region mount', () => {
   })
 
   it('exposes only the currently authorized region snapshot to a retained getter', async () => {
-    const { region, bindingId, holdsHistoryAuthority, prompt } = await mountAuthorizedRegion()
+    const { view, region, bindingId, holdsHistoryAuthority, prompt } = await mountAuthorizedRegion()
     const read = region.getChatHistoryRegion
     expect(read).toBeTypeOf('function')
     const current = read!()
@@ -5971,7 +5974,7 @@ describe('historical region mount', () => {
     holdsHistoryAuthority.mockReturnValue(false)
     expect(read!()).toBeUndefined()
     holdsHistoryAuthority.mockReturnValue(true)
-    fireEvent.click(within(region).getAllByRole('button')[0]!)
+    fireEvent.click(view.getByRole('button', { name: '回到底部' }))
     expect(region.isConnected).toBe(false)
     expect(read!()).toBeUndefined()
   })
@@ -6129,8 +6132,7 @@ describe('historical region mount', () => {
     const liveList = view.container.querySelector('[data-chat-flow]')?.parentElement ?? null
     expect(liveList?.getAttribute('aria-hidden')).toBe('true')
 
-    fireEvent.click(within(view.container.querySelector('[data-chat-history-region]') as HTMLElement)
-      .getAllByRole('button')[0]!)
+    fireEvent.click(view.getByRole('button', { name: '回到底部' }))
     // The region unmounts and the live list becomes the visible one again. The order of the
     // follow itself is not observable here: jsdom has no layout, so a scroll against a hidden
     // box measures nothing and would pass either way. That ordering is asserted in the

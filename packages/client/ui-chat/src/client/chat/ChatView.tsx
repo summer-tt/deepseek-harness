@@ -528,9 +528,6 @@ export function ChatView({
               data-chat-history-session={committedHistory ? sessionId : undefined}
               data-chat-history-epoch={committedHistory ? historyEpoch : undefined}>
               <div className={css.column}>
-                <button type="button" onClick={closeRegion}>
-                  {t('chat.toBottom')}
-                </button>
                 <ChatFlowScopeProvider scope={liveRegion.region.scope}>
                   <HistoryRows region={liveRegion.region} targetTurn={liveRegion.window.anchorTurn}
                     targetKey={liveRegion.window.position?.anchorKey} deferCollapse={deferCollapse} cwd={cwd}
@@ -612,6 +609,7 @@ export function ChatView({
             type="button"
             className={css.toBottom}
             aria-label={t('chat.toBottom')}
+            title={t('chat.toBottom')}
             onClick={closeRegion}
           >
             <IconChevronDownOutlineRegular />
