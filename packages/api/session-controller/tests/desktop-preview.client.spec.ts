@@ -100,7 +100,7 @@ for (const startSeq of [0, 17]) {
     expect(f.snapshot()).toBe('confirmed')
     expect(f.records()).toHaveLength(768 - startSeq)
     expect(f.request.mock.calls.filter(([command]) => command === 'relayWarm')).toEqual([
-      ['relayWarm', ticket, { startSeq, endSeq: 768, throughSeq: 767 }],
+      ['relayWarm', ticket, { startSeq, endSeq: 768, throughSeq: 767, historyVersion: 'host-version' }],
     ])
   })
 }
@@ -120,7 +120,7 @@ it('warms the replacement relay version even when the preview covered the same o
   await vi.waitFor(() => { expect(f.snapshot()).toBe('cached') })
   await f.confirm('new-version', 0)
   expect(f.snapshot()).toBe('confirmed')
-  expect(f.request).toHaveBeenCalledWith('relayWarm', ticket, { startSeq: 0, endSeq: 768, throughSeq: 767 })
+  expect(f.request).toHaveBeenCalledWith('relayWarm', ticket, { startSeq: 0, endSeq: 768, throughSeq: 767, historyVersion: 'new-version' })
 })
 
 it('replaces the preview when the Host returns a different version without prefix evidence', async ({ mock, start }) => {
