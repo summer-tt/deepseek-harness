@@ -5,6 +5,7 @@ import type { ProcessGroupData } from '../contract/process-groups.ts'
 import type { ChatNodeStore } from '../contract/snapshot.ts'
 import { CHAT_REVEAL_READING_ANCHOR } from './searchable-hidden.ts'
 import { VirtualLayout, virtualKey } from './virtual-layout.ts'
+import { ScrollFollow, scrollMetrics } from './use-scroll-follow.ts'
 
 /** Private communication between the slot and its containing ChatViewport. */
 export const VIRTUAL_FLOW = Symbol('Chat flow')
@@ -30,6 +31,7 @@ interface Range {
   readonly layout: VirtualLayout
   readonly start: number
   readonly end: number
+  readonly memberTarget?: { readonly key: string } | undefined
 }
 
 interface SearchTarget {
@@ -58,8 +60,46 @@ const TAIL_ROWS = 16
 const MAX_SMALL_CONTENT = 32
 const MAX_SMALL_ROWS = 48
 
-function flowColumn(parent: HTMLElement | null): VirtualColumn | null {
+/** @param parent - direct parent of a flow row. @returns the column outside the optional slot wrapper. */
+export function flowColumn(parent: HTMLElement | null): VirtualColumn | null {
   return parent?.dataset.slot === 'conversation.chat.flow' ? parent.parentElement : parent
+}
+
+/**
+ * @param parent - direct container of the virtual rows.
+ * @param layout - row ordering for the current publication.
+ * @param observer - optional size observer owned by the window.
+ * @returns the mounted rows by layout index, excluding spacers and pending inputs.
+ */
+export function mountedRows(parent: HTMLElement, layout: VirtualLayout, observer?: ResizeObserver) {
+  const rows = new Map<number, HTMLElement>()
+  for (const row of parent.children) {
+    if (!(row instanceof HTMLElement) || row.dataset.chatAnchorKey === undefined) continue
+    const index = layout.root(row.dataset.chatAnchorKey)
+    if (index === undefined) continue
+    rows.set(index, row)
+    observer?.observe(row)
+  }
+  return rows
+}
+
+/**
+ * @param port - focus destination when the next window unmounts the focused control.
+ * @param rows - mounted rows in the current window.
+ * @param next - next mounted interval.
+ */
+export function retainFocus(port: HTMLElement, rows: ReadonlyMap<number, HTMLElement>, next: Range): void {
+  const active = port.ownerDocument.activeElement
+  if (!active || !port.contains(active)) return
+  for (const [index, row] of rows) {
+    if ((index < next.start || index >= next.end) && row.contains(active)) {
+      const temporary = !port.hasAttribute('tabindex')
+      if (temporary) port.tabIndex = -1
+      port.focus({ preventScroll: true })
+      if (temporary) port.removeAttribute('tabindex')
+      break
+    }
+  }
 }
 
 // A short transcript also publishes Turn controls and action rows. Keep those with their
@@ -82,9 +122,10 @@ function around(layout: VirtualLayout, index: number): Range {
 
 function initial(layout: VirtualLayout, nodes: ChatNodeStore, grouped: ConversationGroupedView<ProcessGroupData> | undefined,
   large: boolean, turn?: number, key?: string): Range {
-  if (!large) return { layout, start: 0, end: layout.entries.length }
+  const memberTarget = key === undefined ? undefined : { key }
+  if (!large) return { layout, start: 0, end: layout.entries.length, memberTarget }
   const exact = key === undefined ? undefined : layout.locate(key, grouped)
-  if (exact !== undefined) return around(layout, exact)
+  if (exact !== undefined) return { ...around(layout, exact), memberTarget }
   if (turn !== undefined) {
     const index = layout.entries.findIndex((entry) => {
       if (entry.kind === 'group') return grouped?.groupSource(entry.key).getSnapshot()?.data.turn === turn
@@ -177,24 +218,12 @@ export function useVirtualFlow(entries: readonly RenderEntry[], nodes: ChatNodeS
     if (large && entries.length <= MAX_SMALL_ROWS && !scroller.clientHeight && (start !== 0 || end !== entries.length)) {
       setRange({ layout, start: 0, end: entries.length })
     }
-    const rows = new Map<number, HTMLElement>()
     const origin = () => {
       const first = head.hidden ? column : head
       return first.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop
     }
     const mount = (next: Range) => {
-      const active = parent.ownerDocument.activeElement
-      if (active && parent.contains(active)) {
-        for (const [index, row] of rows) {
-          if ((index < next.start || index >= next.end) && row.contains(active)) {
-            const temporary = !scroller.hasAttribute('tabindex')
-            if (temporary) scroller.tabIndex = -1
-            scroller.focus({ preventScroll: true })
-            if (temporary) scroller.removeAttribute('tabindex')
-            break
-          }
-        }
-      }
+      retainFocus(scroller, rows, next)
       setRange(next)
     }
     let disclosure: MutationObserver | undefined
@@ -212,7 +241,7 @@ export function useVirtualFlow(entries: readonly RenderEntry[], nodes: ChatNodeS
       if (index === undefined) return undefined
       cancel()
       pending.current = { key, ready, search }
-      mount(large ? around(layout, index) : { ...range })
+      mount({ ...large ? around(layout, index) : range, memberTarget: { key } })
       return origin() + layout.offset(index)
     }
     const search = (event: Event) => {
@@ -248,13 +277,7 @@ export function useVirtualFlow(entries: readonly RenderEntry[], nodes: ChatNodeS
       // destination's measurements only after its member is ready to be aligned.
       if (!large || list.hidden || !scroller.clientHeight || (!landing && pending.current?.search)) return
       const anchor = layout.index(scroller.scrollTop - origin())
-      const old = layout.offset(anchor)
-      for (const [index, row] of rows) {
-        const height = row.getBoundingClientRect().height
-        const gap = height ? Number.parseFloat(getComputedStyle(row).marginTop) || 0 : 0
-        layout.measure(index, height + gap)
-      }
-      compensate(layout.offset(anchor) - old)
+      compensate(layout.measureRows(rows, anchor))
     }
     const observer = large && typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => {
       measure()
@@ -268,17 +291,10 @@ export function useVirtualFlow(entries: readonly RenderEntry[], nodes: ChatNodeS
       const oldIndex = first && last.layout.root(virtualKey(first))
       if (oldIndex !== undefined) compensate(before - last.layout.offset(oldIndex))
     }
+    const rows = large ? mountedRows(parent, layout, observer) : new Map<number, HTMLElement>()
     if (large) {
       observer?.observe(scroller)
       observer?.observe(column)
-      for (const row of parent.children) {
-        if (!(row instanceof HTMLElement) || row.dataset.chatAnchorKey === undefined) continue
-        const index = layout.root(row.dataset.chatAnchorKey)
-        if (index !== undefined) {
-          rows.set(index, row)
-          observer?.observe(row)
-        }
-      }
       scroller.addEventListener('scroll', update, { passive: true })
       measure()
     }
@@ -307,7 +323,20 @@ export function useVirtualFlow(entries: readonly RenderEntry[], nodes: ChatNodeS
           if (request.search && !authorized(source, request.search)) { abandon(); return }
           const row = mounted()
           if (!row || row.closest('[hidden]')) return
-          if (request.search) measure(true)
+          if (request.search) {
+            measure(true)
+            // The outer landing uses the member's position after its capped body scrolls.
+            const body = row.closest<HTMLElement>('[data-step-process-body]')
+            if (body && !body.closest('[data-group-expanded-mode]')) {
+              const metrics = scrollMetrics(body)
+              const top = metrics.top + row.getBoundingClientRect().top - body.getBoundingClientRect().top - 24
+              const follow = ScrollFollow.forElement(body)
+              if (follow) {
+                follow.jump(body, metrics, top)
+                follow.setFollowing(false)
+              } else body.scrollTop = top
+            }
+          }
           cancel()
           if (request.ready) request.ready()
           else if (history) scroller.scrollTop += row.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 24
@@ -334,5 +363,5 @@ export function useVirtualFlow(entries: readonly RenderEntry[], nodes: ChatNodeS
       column[VIRTUAL_FLOW] = undefined
     }
   }, [range, grouped, entries, layout, start, end, before, large])
-  return { marker, start, end, before, after }
+  return { marker, start, end, before, after, memberTarget: range.memberTarget }
 }

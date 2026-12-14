@@ -17,8 +17,9 @@ export class VirtualLayout {
   /**
    * @param entries - structural publication, stable while an existing Node streams.
    * @param previous - previous ordering from the same flow, to retain measurements across paging.
+   * @param estimate - initial row height, including its leading margin.
    */
-  constructor(readonly entries: readonly RenderEntry[], previous?: VirtualLayout) {
+  constructor(readonly entries: readonly RenderEntry[], previous?: VirtualLayout, estimate = 96) {
     this.sums = new Float64Array(entries.length + 1)
     this.heights = new Float64Array(entries.length)
     for (const [index, entry] of entries.entries()) {
@@ -26,7 +27,7 @@ export class VirtualLayout {
       this.roots.set(key, index)
       if (entry.kind === 'group') this.groups.set(entry.key, index)
       const before = previous?.roots.get(key)
-      const height = (before === undefined ? undefined : previous?.heights[before]) ?? 96
+      const height = (before === undefined ? undefined : previous?.heights[before]) ?? estimate
       this.heights[index] = height
       const slot = index + 1
       const parent = slot + (slot & -slot)
@@ -61,6 +62,21 @@ export class VirtualLayout {
     if (delta === 0) return
     this.heights[index] = height
     for (let i = index + 1; i < this.sums.length; i += i & -i) this.sums[i] = this.sum(i) + delta
+  }
+
+  /**
+   * @param rows - mounted row boxes, keyed by their index in this layout.
+   * @param anchor - first row whose top should stay still.
+   * @returns how far the measured rows above the anchor moved it.
+   */
+  measureRows(rows: ReadonlyMap<number, HTMLElement>, anchor: number): number {
+    const old = this.offset(anchor)
+    for (const [index, row] of rows) {
+      const height = row.getBoundingClientRect().height
+      const gap = height ? Number.parseFloat(getComputedStyle(row).marginTop) || 0 : 0
+      this.measure(index, height + gap)
+    }
+    return this.offset(anchor) - old
   }
 
   /** @param end - exclusive row index. @returns total height of preceding rows. */

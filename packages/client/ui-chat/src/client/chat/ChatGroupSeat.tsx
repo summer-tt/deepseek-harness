@@ -17,11 +17,13 @@ import { chatRenderKey } from './render-entry.ts'
 import { processTitle } from './step-process.ts'
 import { useGroupContent } from './use-group-content.ts'
 import { useProcessScroll } from './use-process-scroll.ts'
+import { useVirtualGroup } from './virtual-group.ts'
 import css from './ChatGroupSeat.module.css'
 
 type SeatProps = Omit<ComponentProps<typeof ChatNodeSeat>, 'nodeKey' | 'groupPart'>
 type ChatGroupSeatProps = SeatProps & {
   readonly groupKey: GroupKey
+  readonly memberTarget?: { readonly key: string } | undefined
   readonly useChatGroup: ChatFlowSlotProps['useChatGroup']
   readonly useGroupHeaderAction: ChatFlowSlotProps['useGroupHeaderAction']
 }
@@ -83,11 +85,22 @@ function useStableLiveProcessTitle(desired: LiveProcessTitle, active: boolean): 
 }
 
 
-const GroupMembers = memo(function GroupMembers({ members, ...props }: SeatProps & {
+const GroupMembers = memo(function GroupMembers({ members, capped, startAtEnd, memberTarget, ...props }: SeatProps & {
   readonly members: readonly NodeReference[]
+  readonly capped: boolean
+  readonly startAtEnd: boolean
+  readonly memberTarget?: ChatGroupSeatProps['memberTarget']
 }) {
-  return members.map(member => <ChatNodeSeat {...props} key={chatRenderKey(member)} nodeKey={member.key}
+  const { marker, start, end, before, after, large } = useVirtualGroup(members, capped, startAtEnd, memberTarget)
+  const rows = members.slice(start, end).map(member => <ChatNodeSeat {...props} key={chatRenderKey(member)} nodeKey={member.key}
     {...member.groupPart === undefined ? {} : { groupPart: member.groupPart }} />)
+  if (!large) return rows
+  return [
+    <div key="group-head" ref={marker} data-chat-virtual-spacer="before" aria-hidden="true"
+      hidden={!before} style={{ height: before }} />,
+    ...rows,
+    ...after ? [<div key="group-tail" data-chat-virtual-spacer="after" aria-hidden="true" style={{ height: after }} />] : [],
+  ]
 })
 
 const ProcessGroupHeader = memo(function ProcessGroupHeader({ groupKey, useChatGroup, usePresentation, t, open, bodyId, toggle }: {
@@ -214,7 +227,7 @@ export const ChatGroupSeat = memo(function ChatGroupSeat({ groupKey, useChatGrou
         data-scroll-up={edges.canScrollUp || undefined} data-scroll-down={edges.canScrollDown || undefined}
         {...events}>
         <div ref={contentRef} className={css.content} data-step-process-content data-chat-flow="">
-          {mounted && <GroupMembers {...props} members={members} />}
+          {mounted && <GroupMembers {...props} members={members} capped={capped} startAtEnd={!capped || closed === false} />}
         </div>
       </div>
     </div>

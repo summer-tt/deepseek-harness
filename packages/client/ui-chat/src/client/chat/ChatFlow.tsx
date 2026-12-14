@@ -74,14 +74,16 @@ export const ChatFlow = memo(function ChatFlow(props: ChatFlowSlotProps) {
   }
   const liveGroups = props.useConversation(snapshot => live ? snapshot.views.grouped('chat') : undefined)
   const groups = scope === undefined ? liveGroups : scope.grouped
-  const { marker, start, end, before, after } = useVirtualFlow(entries, nodeStore, groups, props.targetTurn, props.targetKey)
+  const { marker, start, end, before, after, memberTarget } = useVirtualFlow(
+    entries, nodeStore, groups, props.targetTurn, props.targetKey,
+  )
   const rows = entries.slice(start, end).map((entry) => {
     switch (entry.kind) {
       case 'node':
         return <ChatNodeSeat {...seatProps} key={chatRenderKey(entry)} nodeKey={entry.key}
           {...entry.groupPart === undefined ? {} : { groupPart: entry.groupPart }} />
       case 'group':
-        return <ChatGroupSeat {...seatProps} key={chatRenderKey(entry)} groupKey={entry.key}
+        return <ChatGroupSeat {...seatProps} key={chatRenderKey(entry)} groupKey={entry.key} memberTarget={memberTarget}
           useChatGroup={useChatGroup} useGroupHeaderAction={useGroupHeaderAction} />
       default:
         return assertNever(entry)

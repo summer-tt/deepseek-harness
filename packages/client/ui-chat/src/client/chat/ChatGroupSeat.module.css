@@ -145,8 +145,12 @@
   flex-direction: column;
 }
 .content > * { flex-shrink: 0; }
-.content > :not([hidden]):not(:empty) ~ :not([hidden]):not(:empty) {
+/* The first mounted row keeps its leading gap when a spacer replaces its predecessor. */
+.content > :not([hidden]):is(:not(:empty), [data-chat-virtual-spacer="before"]) ~ :not([hidden]):not(:empty) {
   margin-top: var(--dsh-chat-flow-gap, 4px);
+}
+.body:has(> .content > [data-chat-virtual-spacer]) {
+  overflow-anchor: none;
 }
 .expandedBody {
   max-height: none;
