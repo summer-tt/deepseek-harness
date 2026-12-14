@@ -186,7 +186,7 @@ export class SessionController extends TypertRemoteService {
    * @returns The current receipt lookup for Desktop Main's private control channel.
    */
   registerDesktopHistory(peer: PeerScope, revoked: (id: SessionId) => void):
-  (id: SessionId, range?: DesktopHistoryVersionRange) => DesktopHistoryVersionReceipt | undefined {
+  (id: SessionId, range?: DesktopHistoryVersionRange, knownHistoryVersion?: string) => DesktopHistoryVersionReceipt | undefined {
     return this.historyController.registerDesktopHistory(peer, revoked)
   }
 

@@ -549,6 +549,10 @@ export interface SessionPageRequest {
   readonly maxMessages?: number
   /** Request a process-local history version after the private Desktop Host advertises support. */
   readonly localHistoryVersion?: true
+  /** Opt in to history continuity checks on the authenticated local browser connection. */
+  readonly browserHistoryVersion?: true
+  /** Ask the Host to identify a common prefix with this earlier version. */
+  readonly knownHistoryVersion?: string
   /** Request one aligned relay page carrying the serving Host's current history version. */
   readonly remoteHistoryPageVersion?: 4
   /** Check whether a previously read relay page still belongs to the current version. */
@@ -581,7 +585,7 @@ export interface DesktopHistoryOpening {
 
 /** One live event request for a durable Session address. */
 export interface SessionFollowRequest extends Pick<SessionPageRequest,
-  'maxMessages' | 'turnWindow' | 'localHistoryVersion' | 'verifiedHistoryWindow' | 'historyRouteEpoch'> {
+  'maxMessages' | 'turnWindow' | 'localHistoryVersion' | 'browserHistoryVersion' | 'knownHistoryVersion' | 'verifiedHistoryWindow' | 'historyRouteEpoch'> {
   readonly address: SessionAddress
   /** Extend the opening page to this non-negative safe integer seq if the whole expanded window fits. */
   readonly historyWindowStart?: number
@@ -666,6 +670,9 @@ export type SessionFollowFrame =
     readonly hasMore: boolean
     /** Process-local Desktop history version for this exact cut, when available. */
     readonly historyVersion?: string
+    /** Exact prior version and exclusive prefix end confirmed by the serving Host. */
+    readonly previousHistoryVersion?: string
+    readonly unchangedBeforeSeq?: number
     /**
      * Acknowledgement of the caller's `desktopHistoryOpening`. Present only when
      * this opening reproduced that exact version and range; `records` is then
@@ -781,7 +788,7 @@ export interface SessionWaitValue {
  * One `session.events` page (or its deprecated `page` alias) with its inclusive cut:
  * the supplied `throughSeq`, otherwise the log end it was read at.
  */
-export interface SessionEventsPage extends SessionPage {
+export interface SessionEventsPage extends SessionPage, HistoryPrefix {
   readonly cursor: number
   /** Process-local Desktop history version for this exact cut, when available. */
   readonly historyVersion?: string
@@ -793,8 +800,16 @@ export interface DesktopHistoryVersionRange {
   readonly endSeq: number
 }
 
+/** A Host-confirmed common prefix. Both fields are omitted when continuity is unknown. */
+export interface HistoryPrefix {
+  /** Earlier version of the same live Session. */
+  readonly previousHistoryVersion?: string
+  /** First sequence not covered by this confirmation. */
+  readonly unchangedBeforeSeq?: number
+}
+
 /** Private Desktop Host receipt for the current exact history generation. */
-export interface DesktopHistoryVersionReceipt {
+export interface DesktopHistoryVersionReceipt extends HistoryPrefix {
   readonly version: string
   /** Highest cut from an attested exact response. */
   readonly cursor: number

@@ -8,7 +8,7 @@ import { fitsHistoryJson, pageRecords } from '../history.ts'
 import { DESKTOP_WARM_OPENING_BYTES, DESKTOP_WARM_OPENING_RECORDS } from '../history-cache-budget.ts'
 import { DESKTOP_HISTORY_SEEK_RECORDS, fitsHistoryReply, type SeekReplyMetadata } from '../history-reply-budget.ts'
 import { isHistoryRewindMarker } from '../history-version-marker.ts'
-import type { DesktopHistoryOpening, DesktopHistoryVersionRange, DesktopHistoryVersionReceipt, SessionEventsPage, SessionHistoryRecord, SessionPageRequest } from '../types.ts'
+import type { DesktopHistoryOpening, DesktopHistoryVersionRange, DesktopHistoryVersionReceipt, HistoryPrefix, SessionEventsPage, SessionHistoryRecord, SessionPageRequest } from '../types.ts'
 
 // One attested range and one exact seek answer are the same size, so a window Main
 // retains and a window the Host re-reads are accepted or refused by the same numbers.
@@ -64,13 +64,22 @@ function bounded(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
 }
 
+// Keep only UUIDs and exclusive boundaries. An older caller can always request an ordinary page.
+const MAX_PREDECESSORS = 32
 interface SessionVersion {
+  readonly prefixes?: ReadonlyMap<string, number>
   readonly firstCut: number
   checkedCursor: number
   receipt?: Pick<DesktopHistoryVersionReceipt, 'version' | 'cursor'>
 }
 
-/** Authorizes cache reuse only while the same live Session and rewind generation survive. */
+function prefixOf(generation: SessionVersion, version: string | undefined): HistoryPrefix {
+  if (typeof version !== 'string' || version.length > MAX_VERSION_LENGTH) return {}
+  const end = generation.prefixes?.get(version)
+  return end === undefined ? {} : { previousHistoryVersion: version, unchangedBeforeSeq: end }
+}
+
+/** Authorizes cache reuse only within a live Session, with explicit prefix evidence after rewind. */
 export class DesktopHistoryVersions {
   private readonly sessions = new WeakMap<Session, SessionVersion>()
 
@@ -82,7 +91,18 @@ export class DesktopHistoryVersions {
     ctx.on('session/event', (session, event) => {
       const previous = this.sessions.get(session)
       if (isHistoryRewindMarker(event)) {
-        this.sessions.set(session, { firstCut: event.seq, checkedCursor: event.seq })
+        const prefixes = new Map<string, number>()
+        const op = event.surfaceOp
+        if (previous?.checkedCursor === event.seq - 1 && op !== undefined && op !== 'append'
+          && op.startSeq >= 0 && op.startSeq <= op.endSeq && op.endSeq < event.seq) {
+          const end = op.startSeq
+          if (previous.receipt !== undefined) prefixes.set(previous.receipt.version, end)
+          for (const [version, before] of previous.prefixes ?? []) {
+            if (prefixes.size >= MAX_PREDECESSORS) break
+            prefixes.set(version, Math.min(before, end))
+          }
+        }
+        this.sessions.set(session, { firstCut: event.seq, checkedCursor: event.seq, prefixes })
       } else if (previous?.checkedCursor === event.seq - 1) {
         previous.checkedCursor = event.seq
         return
@@ -109,12 +129,24 @@ export class DesktopHistoryVersions {
   }
 
   /**
+   * @param session Session whose earlier receipt the relay presented.
+   * @param version Previously attested history version.
+   * @returns Whether a conditional read may attempt to confirm a surviving prefix.
+   */
+  hasPredecessor(session: Session | undefined, version: string): boolean {
+    return session !== undefined && this.sessions.get(session)?.prefixes?.has(version) === true
+  }
+
+  /**
    * @param session Live Session captured before acquiring the observation.
    * @param observation Exact cut used to read the page.
    * @param page Response to the current request.
+   * @param knownHistoryVersion Prior version held by this caller.
    * @returns The page with a receipt only if its cut belongs to the current live generation.
    */
-  attest(session: Session | undefined, observation: SessionObservation, page: SessionEventsPage): SessionEventsPage {
+  attest(
+    session: Session | undefined, observation: SessionObservation, page: SessionEventsPage, knownHistoryVersion?: string,
+  ): SessionEventsPage {
     if (session === undefined || observation.source !== 'live' || observation.header !== session.header
       || this.ctx.sessions.get(session.id) !== session || session.currentBatchPublication !== undefined) return page
     const current = this.sessions.get(session)
@@ -126,7 +158,7 @@ export class DesktopHistoryVersions {
     generation.receipt = receipt === undefined ? { version: randomUUID(), cursor: page.cursor }
       : { version: receipt.version, cursor: Math.max(receipt.cursor, page.cursor) }
     this.sessions.set(session, generation)
-    return { ...page, historyVersion: generation.receipt.version }
+    return { ...page, historyVersion: generation.receipt.version, ...prefixOf(generation, knownHistoryVersion) }
   }
 
   /**
@@ -142,16 +174,17 @@ export class DesktopHistoryVersions {
   /**
    * @param id Canonical top-level Session id requested by Desktop Main.
    * @param range Optional half-open range to read from the same live Session.
+   * @param knownHistoryVersion Prior version retained by Desktop Main.
    * @returns The newest exact cut authorized for the current generation and any requested records within budget.
    */
-  current(id: SessionId, range?: DesktopHistoryVersionRange): DesktopHistoryVersionReceipt | undefined {
+  current(id: SessionId, range?: DesktopHistoryVersionRange, knownHistoryVersion?: string): DesktopHistoryVersionReceipt | undefined {
     const live = this.ctx.sessions.get(id)
     if (live === undefined || live.currentBatchPublication !== undefined) return undefined
     const current = this.sessions.get(live)
     const liveCursor = live.seq - 1
-    const claim = current?.checkedCursor === liveCursor ? current.receipt : undefined
-    if (claim === undefined) return undefined
-    const receipt = { ...claim, liveCursor }
+    if (current?.checkedCursor !== liveCursor || current.receipt === undefined) return undefined
+    const prefix = prefixOf(current, knownHistoryVersion)
+    const receipt = { ...current.receipt, liveCursor, ...prefix }
     if (range === undefined) return receipt
     const { startSeq, endSeq } = range
     if (!Number.isSafeInteger(startSeq) || !Number.isSafeInteger(endSeq) || startSeq < 0
@@ -160,7 +193,7 @@ export class DesktopHistoryVersions {
     const slice = live.snapshotEvents(SessionLogOffset(startSeq), SessionLogOffset(endSeq))
     const metadata: SeekReplyMetadata = {
       header: live.header, version: receipt.version, cursor: receipt.cursor,
-      liveCursor: receipt.liveCursor, startSeq, endSeq,
+      liveCursor: receipt.liveCursor, startSeq, endSeq, ...prefix,
     }
     // `fitsHistoryReply` bounds each record before allocating its JSON, so an oversized
     // body never becomes a large serialization.

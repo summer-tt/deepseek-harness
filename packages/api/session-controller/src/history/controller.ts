@@ -39,11 +39,11 @@ export class HistoryController {
    * @returns The current-version lookup for the private Host control channel.
    */
   registerDesktopHistory(peer: PeerScope, revoked: (id: SessionId) => void):
-  (id: SessionId, range?: DesktopHistoryVersionRange) => DesktopHistoryVersionReceipt | undefined {
+  (id: SessionId, range?: DesktopHistoryVersionRange, knownHistoryVersion?: string) => DesktopHistoryVersionReceipt | undefined {
     this.desktopPeer ??= peer
     this.desktopRevoked ??= revoked
     const versions = this.versions()
-    return (id, range) => versions.current(id, range)
+    return (id, range, known) => versions.current(id, range, known)
   }
 
   /**
@@ -53,10 +53,13 @@ export class HistoryController {
    */
   localHistory(request: SessionPageRequest, peer: PeerScope | undefined):
     ((observation: SessionObservation, page: SessionEventsPage) => SessionEventsPage) | undefined {
-    const versions = this.desktopVersions
-    if (versions === undefined || this.desktopPeer === undefined || this.desktopPeer !== peer) return undefined
-    const session = versions.candidate(request)
-    return session === undefined ? undefined : (observation, page) => versions.attest(session, observation, page)
+    const browser = request.browserHistoryVersion === true && request.verifiedHistoryWindow === true
+      && request.localHistoryVersion === undefined && peer !== undefined && peer === this.ctx.get('connection')?.browserPeer
+    const versions = browser ? this.versions() : this.desktopVersions
+    if (versions === undefined || (!browser && (this.desktopPeer === undefined || this.desktopPeer !== peer))) return undefined
+    const session = versions.candidate(browser ? { ...request, localHistoryVersion: true } : request)
+    if (session === undefined) return undefined
+    return (observation, page) => versions.attest(session, observation, page, request.knownHistoryVersion)
   }
 
   /**
@@ -120,8 +123,11 @@ export class HistoryController {
       if (typeof version !== 'string' || version.length === 0 || version.length > 256
         || spec.throughSeq === undefined || spec.beforeSeq === undefined || spec.beforeSeq - 1 > spec.throughSeq) return undefined
       const receipt = versions.current(sessionId)
-      return receipt?.version === version && spec.throughSeq <= receipt.cursor && authorized()
-        ? { historyVersion: version, notModified: true } : undefined
+      if (receipt?.version === version) {
+        return spec.throughSeq <= receipt.cursor && authorized() ? { historyVersion: version, notModified: true } : undefined
+      }
+      // A conditional miss can return a new page only for a known rewind of this live Session.
+      if (!versions.hasPredecessor(session, version)) return undefined
     }
     const page = await this.usingObservation({ sessionId, projection: false }, signal, (observation) => {
       validateObservationAddress(request.address, observation)
@@ -133,7 +139,8 @@ export class HistoryController {
       // The observation fixes the cut and the live journal is append-only within its version.
       // Reading directly avoids materializing the entire observation for every aligned page.
       const records = pageRecords(session.snapshotEvents(SessionLogOffset(start), SessionLogOffset(end)))
-      const proven = versions.attest(session, observation, { cursor, records, hasMore: start > 0 })
+      const proven = versions.attest(session, observation, { cursor, records, hasMore: start > 0 }, version ?? request.knownHistoryVersion)
+      if (version !== undefined && proven.previousHistoryVersion !== version) return undefined
       return { ...proven, header: observation.header }
     })
     signal.throwIfAborted()
@@ -148,7 +155,7 @@ export class HistoryController {
     if (!authorized() || request.address.kind !== 'session' || request.address.sessionId.startsWith('zr~')) return undefined
     const session = this.ctx.sessions.get(request.address.sessionId)
     const versions = this.versions()
-    return (observation, page) => authorized() ? versions.attest(session, observation, page) : page
+    return (observation, page) => authorized() ? versions.attest(session, observation, page, request.knownHistoryVersion) : page
   }
 
   /** A relay opening may omit records only while its observation reaches the live cut. */

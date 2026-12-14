@@ -13,7 +13,7 @@
  * which JSON never writes, and checks each value before allocating its JSON.
  */
 
-import type { SessionWireHeader } from './types.ts'
+import type { HistoryPrefix, SessionWireHeader } from './types.ts'
 
 /** Number of sequence offsets in one Desktop logical page. */
 const PAGE_SIZE = 256
@@ -43,7 +43,7 @@ export const DESKTOP_HISTORY_SEEK_BYTES = 256 * 1024
  * Both sides construct their envelope from these exact values, so neither prices a
  * different header, generation or cursor than the one it will actually send.
  */
-export interface SeekReplyMetadata {
+export interface SeekReplyMetadata extends HistoryPrefix {
   readonly header: SessionWireHeader
   readonly version: string
   readonly cursor: number
@@ -65,6 +65,9 @@ export interface SeekReplyMetadata {
 export function hostReplyEnvelope(metadata: SeekReplyMetadata): unknown {
   return {
     version: metadata.version,
+    ...(metadata.previousHistoryVersion === undefined ? {} : {
+      previousHistoryVersion: metadata.previousHistoryVersion, unchangedBeforeSeq: metadata.unchangedBeforeSeq,
+    }),
     cursor: metadata.cursor,
     liveCursor: metadata.liveCursor,
     header: metadata.header,
