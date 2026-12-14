@@ -1639,3 +1639,44 @@ it('cancels a known transfer when its Renderer releases the ticket during a cont
   expect(continuations).toBe(1)
   expect(await history.request('continueRead', binding.ticket, transfer, 2)).toBeUndefined()
 })
+
+it.each(['local', 'relay'] as const)('discards an unfinished transfer when replacing the %s reader', async (kind) => {
+  const { pool, binding, history, range } = await largeHistory(kind === 'relay')
+  const { ticket } = binding
+  const first = kind === 'local' ? await history.request('seek', ticket, range)
+    : await history.request('relaySeek', ticket, { startSeq: 0, endSeq: 1, throughSeq: 0 })
+  if (!first || !('transferId' in first) || first.done) throw new Error('Expected the first fragment of an unfinished read')
+  if (kind === 'local') pool.setHistoryVersionReader(async () => undefined)
+  else pool.setRelayPageReader(async () => undefined)
+  const late = await history.request('continueRead', ticket, first.transferId, 1)
+  expect(late === undefined).toBe(true)
+})
+
+it('cancels a known transfer on dispose before a pending continuation returns to the Renderer', async () => {
+  const { client, history, binding, range } = await largeHistory()
+  const waiting = Promise.withResolvers<boolean>()
+  const release = Promise.withResolvers<undefined>()
+  let transfer: number | undefined
+  let cancelled = false
+  observeReplies(async (command, answer) => {
+    if (command === 'seek' && answer && typeof answer === 'object' && 'transferId' in answer) transfer = Number(answer.transferId)
+    if (command === 'continueRead' && !cancelled) {
+      waiting.resolve(true)
+      await release.promise
+    }
+    if (command === 'cancelRead') cancelled = true
+  })
+  const reading = client.seek(binding, range)
+  try {
+    expect(await Promise.race([waiting.promise, reading.then(() => false)])).toBe(true)
+    if (transfer === undefined) throw new Error('Missing transfer id before continuation')
+    client.dispose()
+    await vi.waitFor(() => { expect(cancelled).toBe(true) })
+    const afterDispose = await history.request('continueRead', binding.ticket, transfer, 2)
+    expect(afterDispose === undefined).toBe(true)
+  } finally {
+    release.resolve(undefined)
+    await reading
+  }
+  expect(await reading).toBeUndefined()
+})
