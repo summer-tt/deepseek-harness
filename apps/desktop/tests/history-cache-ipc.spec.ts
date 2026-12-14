@@ -944,7 +944,9 @@ it('reuses bounded, aligned pages across windows with current private Host recor
   const window = await second.history.request('page', b.ticket, probe)
   expect(window?.entries).toEqual(canonical.entries.slice(1400, 1700))
   expect(window).toMatchObject({ historyVersion: 'v1', hasMore: true })
-  expect(await second.history.request('page', b.ticket, { ...probe, maxMessages: 1100 })).toBeUndefined()
+  const extended = await second.history.request('page', b.ticket, { ...probe, maxMessages: 1100 })
+  expect(extended?.entries).toHaveLength(1100)
+  expect(extended?.entries).toEqual(canonical.entries.slice(600, 1700))
   expect(await second.history.request('page', b.ticket, { ...probe, throughSeq: 1800 })).toBeUndefined()
   expect(await second.history.request('page', b.ticket, { ...probe, historyVersion: 'renderer-version' })).toBeUndefined()
   await expect(first.history.request('retain', a.ticket, { historyVersion: 'v1', startSeq: 255, endSeq: 257 })).rejects.toThrow()
@@ -1243,8 +1245,10 @@ it('refuses a seek that leaves its generation, its range, or its bounds', async 
   expect(await seek({ historyVersion: 'other', startSeq: 0, endSeq: 2 })).toBeUndefined()
   // An empty window is refused by the transport before any read is attempted.
   await expect(seek({ historyVersion: 'v1', startSeq: 5, endSeq: 5 })).rejects.toThrow()
-  // The transport refuses a window wider than one logical page before any read happens.
-  await expect(seek({ historyVersion: 'v1', startSeq: 0, endSeq: 257 })).rejects.toThrow()
+  const across = await seek({ historyVersion: 'v1', startSeq: 0, endSeq: 257 })
+  expect(across?.entries).toHaveLength(257)
+  expect(across?.entries).toEqual(canonical.entries.slice(0, 257))
+  await expect(seek({ historyVersion: 'v1', startSeq: 7, endSeq: 5 })).rejects.toThrow()
   await expect(seek({ historyVersion: 'v1', startSeq: -1, endSeq: 2 })).rejects.toThrow()
   // A valid neighbour still answers, so a refusal is per request rather than a stuck ticket.
   expect(await seek({ historyVersion: 'v1', startSeq: 0, endSeq: 2 })).toBeDefined()
@@ -1291,13 +1295,12 @@ it('accepts one legal large record on both the cold and the cached path', async 
     .toMatchObject({ startSeq: 0, endSeq: 1 })
 })
 
-it('refuses two legal records composed into one window on both paths', async () => {
+it('returns both records across the physical Host reply ceiling on cold and retained reads', async () => {
   const f = setup()
   const { history } = await f.openProduct(false, OWNER)
   const target = address('seek-large-pair')
   const cwd = '/' + Array(12).fill('界'.repeat(80)).join('/')
-  // Each record alone fits; together they cross the ceiling the Host enforces. The
-  // second size is the smallest that still overflows under the widest-envelope rule.
+  // The private reader delivers a complete page after reassembling its bounded transport replies.
   const canonical: DesktopHistoryWindow = {
     header: { version: 2, id: target.sessionId, createdAt: 1, isSeeded: false, cwd },
     hasMore: false,
@@ -1309,23 +1312,26 @@ it('refuses two legal records composed into one window on both paths', async () 
       },
     })),
   }
+  expect(fitsHistoryReply(metadataOf(canonical, { startSeq: 0, endSeq: 2 }), canonical.entries)).toBe(false)
+  const reads: number[] = []
   f.pool.setHistoryVersionReader(async (_id, range) => {
     const records = range === undefined ? [] : canonical.entries.slice(range.startSeq, range.endSeq)
-    if (range !== undefined && !fitsHistoryReply(metadataOf(canonical, range), records)) return undefined
+    if (range) reads.push(range.startSeq)
     return {
       version: 'v1', cursor: 1, liveCursor: 1,
       ...(range === undefined ? {} : { window: { ...canonical, entries: records, hasMore: range.startSeq > 0 } }),
     }
   })
   const opened = await checkout(history, target)
-  // Cold: the Host itself refuses the composed range, so the seek is a miss.
-  expect(await history.request('seek', opened.ticket, { historyVersion: 'v1', startSeq: 0, endSeq: 2 })).toBeUndefined()
-  // Retain each record separately, then repeat: the cached path must reach the same verdict.
+  const range = { historyVersion: 'v1', startSeq: 0, endSeq: 2 }
+  expect((await history.request('seek', opened.ticket, range))?.entries).toEqual(canonical.entries)
   await history.request('retain', opened.ticket, { historyVersion: 'v1', startSeq: 0, endSeq: 1 })
   await history.request('retain', opened.ticket, { historyVersion: 'v1', startSeq: 1, endSeq: 2 })
   expect(await history.request('seek', opened.ticket, { historyVersion: 'v1', startSeq: 0, endSeq: 1 })).toBeDefined()
   expect(await history.request('seek', opened.ticket, { historyVersion: 'v1', startSeq: 1, endSeq: 2 })).toBeDefined()
-  expect(await history.request('seek', opened.ticket, { historyVersion: 'v1', startSeq: 0, endSeq: 2 })).toBeUndefined()
+  reads.length = 0
+  expect((await history.request('seek', opened.ticket, range))?.entries).toEqual(canonical.entries)
+  expect(reads).toEqual([])
 })
 
 
@@ -1352,7 +1358,7 @@ it('falls back rather than pricing a cached window without the receipt cursors',
   expect(probes).toEqual(['no-range', 'range'])
 })
 
-it('applies the private window allocation defence on both the cold and the cached path', async () => {
+it('reads a dense window over one MiB on both the cold and cached paths', async () => {
   const f = setup()
   const { history } = await f.openProduct(false, OWNER)
   const target = address('seek-heap-defence')
@@ -1378,14 +1384,16 @@ it('applies the private window allocation defence on both the cold and the cache
     } }),
   }))
   const opened = await checkout(history, target)
-  // Cold: the private Host answer is refused by the same allocation defence.
-  expect(await history.request('seek', opened.ticket, { historyVersion: 'v1', startSeq: 0, endSeq: 2 })).toBeUndefined()
+  expect(retainedWeightWithin(canonical, BYTES_PER_MIB)).toBeUndefined()
+  const range = { historyVersion: 'v1', startSeq: 0, endSeq: 2 }
+  const cold = await history.request('seek', opened.ticket, range)
+  expect(cold?.entries).toHaveLength(2)
+  expect(cold?.entries).toEqual(canonical.entries)
   // Each record is small enough to retain on its own.
   await history.request('retain', opened.ticket, { historyVersion: 'v1', startSeq: 0, endSeq: 1 })
   await history.request('retain', opened.ticket, { historyVersion: 'v1', startSeq: 1, endSeq: 2 })
-  // Warm: the combined window must reach the same verdict as the cold one.
   expect(await history.request('seek', opened.ticket, { historyVersion: 'v1', startSeq: 0, endSeq: 1 })).toBeDefined()
-  expect(await history.request('seek', opened.ticket, { historyVersion: 'v1', startSeq: 0, endSeq: 2 })).toBeUndefined()
+  expect(await history.request('seek', opened.ticket, range)).toEqual(cold)
 })
 
 it('measures both paths over one canonical shape, so a trailing flag cannot flip the verdict', async () => {
@@ -1474,4 +1482,155 @@ it('carries an exact seek from the client class across the real preload to Main'
   )
   expect(seen).toEqual(['seek'])
   expect(window?.entries.map(entry => entry.event.seq)).toEqual([1600, 1601])
+})
+
+async function largeHistory(remote = false, count = 1) {
+  const f = setup()
+  const { history } = await f.openProduct(false, OWNER)
+  const scope = remote ? { serverId: '1234abcd', cacheRevision: 1, cacheEpoch: 'grant' } : undefined
+  const target = address(scope ? `zr~${scope.serverId}~large-window` : 'large-window')
+  const client = new DesktopHistoryClient(history, undefined, () => {}, () => {})
+  client.authorize(OWNER)
+  onTestFinished(() => { client.dispose() })
+  if (scope) client.route({ ...scope, routeEpoch: 'current', available: true, historyPageVersion: 4 })
+  const text = count === 1 ? '界🌲"\n'.repeat(450_000) : 'z'
+  const log = historyFor(target, text, count)
+  const cursor = count - 1
+  f.pool.setHistoryVersionReader(async (_id, range) => ({
+    version: 'v1', cursor, liveCursor: cursor,
+    ...(range === undefined ? {} : { window: {
+      ...log, entries: log.entries.slice(range.startSeq, range.endSeq), hasMore: range.startSeq > 0,
+    } }),
+  }))
+  f.pool.setRelayPageReader(async (_id, _scope, cut, before) => {
+    const start = Math.floor((before - 1) / 256) * 256
+    return { header: log.header, cursor: cut, records: log.entries.slice(start, before), hasMore: start > 0, historyVersion: 'v1' }
+  })
+  const { ticket } = await checkout(history, target, scope)
+  const binding = { address: target, ticket, scope, paged: true as const }
+  expect(client.available(binding)).toBe(true)
+  const range = { historyVersion: 'v1', startSeq: 0, endSeq: count }
+  return { ...f, history, client, binding, range, log }
+}
+
+function observeReplies(visit: (command: string, answer: unknown) => void | Promise<void>): void {
+  const original = ipc.handlers.get(DESKTOP_IPC.historyRequest)!
+  ipc.handlers.set(DESKTOP_IPC.historyRequest, async (event, ...args) => {
+    const answer = await original(event, ...args)
+    await visit(String(args[0]), answer)
+    return answer
+  })
+}
+
+it.each(['seek', 'relaySeek', 'page'] as const)('assembles one oversized event over bounded %s IPC replies', async (operation) => {
+  const { client, history, binding, range, log } = await largeHistory(operation === 'relaySeek')
+  if (operation === 'page') await history.request('retain', binding.ticket, range)
+  const chunks: unknown[] = []
+  observeReplies((command, answer) => {
+    if (command === operation || command === 'continueRead') chunks.push(answer)
+  })
+  const result = operation === 'seek' ? await client.seek(binding, range)
+    : operation === 'relaySeek' ? await client.relaySeek(binding, { startSeq: 0, endSeq: 1, throughSeq: 0 })
+      : await client.page(binding, { beforeSeq: 1, maxMessages: 1, turnWindow: { minTurns: 1, minMessages: 1 } }, 0, 'v1')
+  expect(chunks.length).toBeGreaterThan(1)
+  for (const [index, part] of chunks.entries()) {
+    expect(part).toMatchObject({ index, done: index === chunks.length - 1 })
+    expect((part as { data: string }).data).toBeTypeOf('string')
+    expect(Buffer.byteLength(JSON.stringify(part))).toBeLessThanOrEqual(2 * BYTES_PER_MIB)
+    expect(retainedWeightWithin(part, 2 * BYTES_PER_MIB)).toBeDefined()
+  }
+  expect(result?.entries).toHaveLength(1)
+  expect(result?.entries).toEqual(log.entries)
+  expect(result?.historyVersion).toBe('v1')
+})
+
+it('delivers an unaligned remote range larger than four pages to the Renderer', async () => {
+  const { client, binding, log } = await largeHistory(true, 1551)
+  const result = await client.relayWindow(binding, 250, 1551, 1550, () => true)
+  expect(result?.entries).toHaveLength(1301)
+  expect(result?.entries).toEqual(log.entries.slice(250))
+})
+
+it.each(['cancel', 'release', 'rewind', 'revoke'] as const)(
+  'binds the history transfer to one document and ticket until %s', async (action) => {
+    const { pool, openProduct, history, binding, range } = await largeHistory()
+    const { ticket, address: target } = binding
+    const other = await openProduct(true, OWNER)
+    const second = await checkout(history, target)
+    const result: unknown = await history.request('seek', ticket, range)
+    expect(!!result && typeof result === 'object' && 'transferId' in result).toBe(true)
+    expect(result).toMatchObject({ index: 0, done: false })
+    const { transferId } = result as { transferId: number }
+    expect(transferId).toBeTypeOf('number')
+    const pull = (bridge: DesktopHistoryBridge, t: number, index: number) =>
+      bridge.request('continueRead', t, transferId, index).catch(() => undefined)
+    expect(await pull(other.history, ticket, 1)).toBeUndefined()
+    expect(await pull(history, second.ticket, 1)).toBeUndefined()
+    expect(await pull(history, ticket, 1)).toMatchObject({ transferId, index: 1, done: false })
+    if (action === 'cancel') await history.request('cancelRead', ticket, transferId)
+    if (action === 'release') await history.request('release', ticket, undefined, false)
+    if (action === 'rewind') pool.invalidateHistoryVersion(target.sessionId)
+    if (action === 'revoke') await history.request('revoke', target.sessionId, undefined)
+    expect(await pull(history, ticket, 2)).toBeUndefined()
+  },
+)
+
+it('cancels a partial response when the next chunk is out of order', async () => {
+  const { client, binding, range } = await largeHistory()
+  let damaged = false
+  let cancelled = false
+  observeReplies((command, answer) => {
+    if (command === 'cancelRead') cancelled = true
+    if (command === 'continueRead' && answer && typeof answer === 'object') {
+      damaged = true
+      Reflect.set(answer, 'index', 0)
+    }
+  })
+  const value = await client.seek(binding, range)
+  expect(damaged).toBe(true)
+  expect(value).toBeUndefined()
+  expect(cancelled).toBe(true)
+})
+
+it('reuses every prewarmed relay page in a second window when the displayed range exceeds 512 records', async () => {
+  const { pool, binding, log, history, openProduct } = await largeHistory(true, 600)
+  const reads: [number, string | undefined][] = []
+  pool.setRelayPageReader(async (_id, _scope, cursor, before, _signal, version) => {
+    reads.push([before, version])
+    if (version === 'v1') return { historyVersion: version, notModified: true }
+    const start = Math.floor((before - 1) / 256) * 256
+    return { cursor, header: log.header, records: log.entries.slice(start, before), historyVersion: 'v1', hasMore: start > 0 }
+  })
+  const request = { startSeq: 0, endSeq: 600, throughSeq: 599 }
+  await history.request('relayWarm', binding.ticket, request)
+  expect(reads.map(([before]) => before).sort((a, b) => a - b)).toEqual([256, 512, 600])
+  await history.request('release', binding.ticket, undefined, false)
+  const next = await openProduct(true, OWNER)
+  await next.history.request('route', { ...binding.scope!, routeEpoch: 'other', available: true, historyPageVersion: 4 })
+  const { ticket } = await checkout(next.history, binding.address, binding.scope)
+  reads.length = 0
+  const window = await next.history.request('relaySeek', ticket, request)
+  expect(window?.entries).toEqual(log.entries)
+  expect(reads.length).toBeGreaterThan(0)
+  expect(reads.every(([, version]) => version === 'v1')).toBe(true)
+})
+
+it('cancels a known transfer when its Renderer releases the ticket during a continuation', async () => {
+  const { history, binding, client, range } = await largeHistory()
+  let continuations = 0
+  let transfer: number | undefined
+  let cancelled = false
+  observeReplies((command, answer) => {
+    if (command === 'seek' && answer && typeof answer === 'object' && 'transferId' in answer) {
+      transfer = Number(answer.transferId)
+    }
+    if (command === 'continueRead' && ++continuations === 1) client.release(binding, undefined, false)
+    if (command === 'cancelRead') cancelled = true
+  })
+  const result = await client.seek(binding, range)
+  if (transfer === undefined) throw new Error('Missing transfer id on a multi-MiB seek')
+  expect(result === undefined).toBe(true)
+  await vi.waitFor(() => { expect(cancelled).toBe(true) })
+  expect(continuations).toBe(1)
+  expect(await history.request('continueRead', binding.ticket, transfer, 2)).toBeUndefined()
 })
