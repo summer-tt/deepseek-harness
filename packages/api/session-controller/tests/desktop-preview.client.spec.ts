@@ -61,8 +61,8 @@ async function previewSession(
   const ref = ctx.sessions.retain(id, { source: 'gateway' })
   onTestFinished(() => { ref.release() })
   const follow = await opened.promise
-  const confirm = async (version: string) => {
-    const frame = followSnapshot(historyValue(events.slice(-2), true), follow)
+  const confirm = async (version: string, startSeq = events.length - 2) => {
+    const frame = followSnapshot(historyValue(events.slice(startSeq), startSeq > 0), follow)
     mock.streams.push(FOLLOW, { ...frame, historyVersion: version })
     await ref.ready
   }
@@ -92,6 +92,36 @@ for (const remote of [false, true]) {
     expect(f.records()).toEqual([])
   })
 }
+
+for (const startSeq of [0, 17]) {
+  it(`warms the entire confirmed relay opening from offset ${startSeq} in one Main request`, async ({ mock, start }) => {
+    const f = await previewSession(mock, start, true, { checkout: { ticket, paged: true } })
+    await f.confirm('host-version', startSeq)
+    expect(f.snapshot()).toBe('confirmed')
+    expect(f.records()).toHaveLength(768 - startSeq)
+    expect(f.request.mock.calls.filter(([command]) => command === 'relayWarm')).toEqual([
+      ['relayWarm', ticket, { startSeq, endSeq: 768, throughSeq: 767 }],
+    ])
+  })
+}
+
+it('skips relay warming when the same-version preview covers the confirmed opening', async ({ mock, start }) => {
+  const f = await previewSession(mock, start, true)
+  await vi.waitFor(() => { expect(f.snapshot()).toBe('cached') })
+  expect(f.records()).toHaveLength(768)
+  await f.confirm('cached-version', 0)
+  expect(f.snapshot()).toBe('confirmed')
+  expect(f.records()).toHaveLength(768)
+  expect(f.request.mock.calls.filter(([command]) => command === 'relayWarm' || command === 'relaySeek')).toEqual([])
+})
+
+it('warms the replacement relay version even when the preview covered the same offsets', async ({ mock, start }) => {
+  const f = await previewSession(mock, start, true)
+  await vi.waitFor(() => { expect(f.snapshot()).toBe('cached') })
+  await f.confirm('new-version', 0)
+  expect(f.snapshot()).toBe('confirmed')
+  expect(f.request).toHaveBeenCalledWith('relayWarm', ticket, { startSeq: 0, endSeq: 768, throughSeq: 767 })
+})
 
 it('replaces the preview when the Host returns a different version without prefix evidence', async ({ mock, start }) => {
   const f = await previewSession(mock, start, false)
