@@ -43,6 +43,8 @@ export interface PopupDismissFace {
 export interface SessionInputDeps {
   /** Session-scope ctx handed to claim.submit transactions. */
   actx: Context
+  /** Explain why a suspended image draft must not submit its text alone. */
+  draftGuard?: () => string | undefined
   /** Keep the Session binding alive while an authorized image send settles. */
   retainImageSubmission?: (ids: readonly DraftAttachmentId[]) => { release(): void } | undefined
   /** Snapshot the Session facts before asynchronous command arbitration. */
@@ -457,6 +459,8 @@ export class SessionInputShell implements SessionInput {
     // One submission handler: while a queue row occupies the composer, the
     // gesture delivers that row and never runs the ordinary submit machine.
     if (this.deps.queueEditorBusy?.() === true) { this.deps.queueEditorSubmit?.(mode); return }
+    const blocked = this.deps.draftGuard?.()
+    if (blocked !== undefined) { this.notify('error', blocked); return }
     const timestamp = Date.now()
     let state: MessageSubmissionState | undefined
     if (this.snapshot.phase === 'plain' && (this.snapshot.draft.trim() !== '' || this.attachmentIds.length > 0)) {

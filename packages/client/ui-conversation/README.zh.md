@@ -108,7 +108,7 @@ root 作用域的 `conversation.session.header.views.actions` list 有注册项�
 
 草稿中的普通文字及文件、目录、Session 引用胶囊在切换 Session 和刷新后保留。每个 Desktop 辅助窗口为同一个 Session 保留各自的草稿和 View 选择，直到窗口销毁。公开输入方法接受文本；内部恢复和工作区携带保留结构化引用。输入模型在首次对外读取前导入保存内容；React 只挂载同一编辑器并绑定现有 Conversation store 写入回调。原存储 key 兼容旧字符串，新写入保存不含运行时节点 ID 的语义快照。等待 skill 目录不会阻塞编辑：斜杠名称保持普通文字，直到匹配的目录项到达。目录到达只重匹配当前文字，不改变胶囊、选区或 Undo 历史。浏览器持有的附件 File 对象不由这一机制持久化。[草稿初始化决策](../../../.agents/notes/implemented/architecture/2026-09-30-structured-draft-initialization.zh.md)规定所有权与恢复流程。
 
-在同一个已认证的浏览器页面内，返回原 Session 时，Composer 恢复未发送的图片。Zen Remote 还要求同一个已验证的 Host 路由。授权结束、移除图片或 Session、卸载 Conversation 时，释放对应的草稿资源。发送已验证的图片草稿后，即使用户切到其他 Session，原 Session 的绑定也会保留到 Host 返回结果。
+在同一个浏览器页面内，返回原 Session 时，Composer 会恢复未发送的图片及其上传状态。短暂断线时，Composer 会隐藏图片，并阻止单独发送草稿中的文字。重连后，只有确认用户身份未变，且 Zen Remote 的原共享授权仍然有效时，才会恢复远端图片草稿。若上传未能开始或 Host 拒绝了失效的图片回执，可点击缩略图重新上传，再次发送。撤销授权、移除图片或 Session、卸载 Conversation 时，系统会释放对应的草稿资源。发送已验证的图片草稿后，即使用户切到其他 Session，原 Session 的绑定也会保留到 Host 返回结果。
 
 已认领的命令是草稿开头的一个原子 chip，认领与该 chip 同生共灭。删除参数和分隔空格不影响认领。光标到达 chip 边缘时，第一次 Backspace 或 Delete 选中整个 chip，再按一次才删除它并释放认领，参数保留为普通文字；按其他键、点击或移动光标会取消选中。在 chip 前插入文字或换行会把它还原为字面 token 并释放认领，撤销会连同认领一起恢复被删除的 chip。持久化的草稿记录 chip 的 token，刷新后命令目录解析出认领即重建 chip；在此之前先编辑了草稿则保留字面 token，Enter 仍会把它作为命令提交。所有命令和语言使用相同规则，包括 `/goal`、`/目标`、`/plan` 和 `/计划`。输入法组合输入期间，命令提示和普通占位文字持续隐藏，直到编辑器提交最终文字且对应输入为空时才重新显示。
 

@@ -426,7 +426,7 @@ export function apply(ctx: Context, config: Config = Config({})): void {
       if (next !== undefined) lastGeneration = next
       outbox.suspend()
       rejected = false
-      inputHub.resetDraftAuthorization()
+      inputHub.suspendDraftAuthorization()
     }
     scope.effect(() => generations.subscribe(trackGeneration), 'conversation: draft authorization generation')
     scope.remote.$on('api-session/history-owner', ({ ownerEpoch, supportsExpectedPromptTurn }) => {
@@ -436,22 +436,21 @@ export function apply(ctx: Context, config: Config = Config({})): void {
       else outbox.clear()
     })
     scope.remote.$on('api-session/history-route', (route) => {
-      if (!rejected) inputHub.authorizeDraftRoute(route)
+      if (!rejected && generation !== undefined) inputHub.authorizeDraftRoute(route)
     })
     scope.remote.$on('api-session/history-unshared', (invalidation) => { inputHub.invalidateDraftRouteSession(invalidation) })
     scope.remote.$on('api-session/removed', (id) => { inputHub.releaseDraftSession(id); outbox.clear(id) })
-    const endAuthorization = (ended: number | undefined): void => {
-      if (ended !== generation || rejected) return
-      rejected = true
-      inputHub.resetDraftAuthorization()
-    }
     scope.on('connection/authentication-rejected', ({ generation: ended }) => {
-      if (ended === generation || (generation === undefined && ended === lastGeneration)) outbox.clear()
-      endAuthorization(ended)
+      if (ended !== generation && !(generation === undefined && ended === lastGeneration)) return
+      rejected = true
+      outbox.clear()
+      inputHub.resetDraftAuthorization()
     })
     scope.on('connection/history-authorization-ended', ({ generation: ended }) => {
-      if (ended === generation) outbox.suspend()
-      endAuthorization(ended)
+      if (ended !== generation || rejected) return
+      rejected = true
+      outbox.suspend()
+      inputHub.suspendDraftAuthorization()
     })
     scope.effect(() => () => { inputHub.resetDraftAuthorization(); outbox.clear() }, 'conversation: draft authorization')
   })
@@ -521,7 +520,7 @@ export function apply(ctx: Context, config: Config = Config({})): void {
         composerBlock: sessionId === undefined ? ABSENT_BLOCK : composerBlocks.storeFor(sessionId),
       },
       selectWorkspace: workspaceId => workspaceNavigation.openWorkspace(workspaceId, (nextId) => {
-        if (sessionId !== undefined && nextId !== sessionId) {
+        if (sessionId !== undefined && nextId !== sessionId && !inputHub.draftSuspended(sessionId) && !inputHub.draftSuspended(nextId)) {
           const from = inputHub.shell(sessionId)
           // A draft with a submission in flight stays with the Session that is admitting it.
           if (from.snapshot.phase !== 'plain' && from.snapshot.phase !== 'claimed') return
@@ -666,7 +665,7 @@ export function apply(ctx: Context, config: Config = Config({})): void {
         registerFileIntake: fileIntake,
         keyboard: shell,
         addFiles: (files, directories = new Set()) => {
-          if (sessions.binding(sessionId) === undefined) return t('file.sessionUnavailable')
+          if (sessions.binding(sessionId) === undefined || inputHub.draftSuspended(sessionId)) return t('file.sessionUnavailable')
           const { phase } = shell.snapshot
           if (phase === 'adjudicating' || phase === 'submitting' || phase === 'sending') {
             return t('attachment.dropBlocked')
@@ -712,7 +711,8 @@ export function apply(ctx: Context, config: Config = Config({})): void {
         },
         resolveDraftAttachments: ids => conversation.resolveDraftAttachments(ids),
         retryFileUpload: (id) => {
-          if (sessions.binding(sessionId) !== undefined) conversation.retryFileUpload(sessionId, id)
+          if (sessions.binding(sessionId) === undefined || !shell.snapshot.attachmentIds.includes(id)) return
+          conversation.retryFileUpload(sessionId, id)
         },
         toggleCommandMenu: inputTriggers === undefined
           ? undefined
@@ -763,6 +763,7 @@ export function apply(ctx: Context, config: Config = Config({})): void {
     input: inputHub,
     blocks: composerBlocks,
     maxConcurrentFileUploads,
+    draftBlock: (id: SessionId) => inputHub.draftSuspended(id) ? t('offline.attachmentsUnsupported') : undefined,
   })
   ctx.plugin(todoDockEntry)
   type OfflineDockInjected = Omit<Parameters<typeof OfflineRows>[0], 'entries'> & {

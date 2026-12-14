@@ -157,7 +157,7 @@ export class ConversationController extends Service implements IConversation {
   readonly blocks: ComposerBlocks
   /** Live upload state per draft that uploads when added: every file draft and every uploaded image draft. */
   readonly fileUploads: SnapshotStore<Record<string, DraftFileUpload>> = createSnapshotStore<Record<string, DraftFileUpload>>({})
-  private readonly draftAttachments = new Map<DraftAttachmentId, ComposerAttachment>()
+  private readonly draftAttachments = new Map<DraftAttachmentId, { sessionId: SessionId; attachment: ComposerAttachment }>()
   private readonly fileUploadOperations = new Map<DraftAttachmentId, {
     readonly controller: AbortController
     readonly done: Promise<void>
@@ -169,6 +169,7 @@ export class ConversationController extends Service implements IConversation {
   }> = []
   private activeFileUploads = 0
   private readonly maxConcurrentFileUploads: number
+  private readonly draftBlock: ((id: SessionId) => string | undefined) | undefined
 
   /**
    * @param ctx - owning root context (the plugin apply context; the service
@@ -181,18 +182,20 @@ export class ConversationController extends Service implements IConversation {
     input: SessionInputResolver
     blocks: ComposerBlocks
     maxConcurrentFileUploads: number
+    draftBlock?: (id: SessionId) => string | undefined
   }) {
     super(ctx, 'conversation')
     this.input = config.input
     this.blocks = config.blocks
     this.maxConcurrentFileUploads = config.maxConcurrentFileUploads
+    this.draftBlock = config.draftBlock
     ctx.effect(() => async () => {
       const operations = [...this.fileUploadOperations.values()]
       for (const operation of operations) operation.controller.abort()
       await Promise.allSettled([...this.pendingFileUploads])
       this.fileUploadOperations.clear()
       this.fileUploadQueue.length = 0
-      for (const attachment of this.draftAttachments.values()) {
+      for (const { attachment } of this.draftAttachments.values()) {
         if (attachment.kind === 'image') revokePreview(attachment.previewUrl)
       }
       this.draftAttachments.clear()
@@ -240,7 +243,8 @@ export class ConversationController extends Service implements IConversation {
     accept?: () => void,
   ): Promise<SubmitOutcome> {
     const attachments = this.resolveDraftAttachments(attachmentIds)
-    if (attachments.length !== attachmentIds.length) {
+    const stillOwned = () => attachmentIds.every(id => this.draftAttachments.get(id)?.sessionId === session.sessionId)
+    if (!stillOwned()) {
       throw new Error('conversation.sendSession: one or more draft attachments are no longer available')
     }
     const uploads = this.fileUploads.getSnapshot()
@@ -300,6 +304,9 @@ export class ConversationController extends Service implements IConversation {
       await nextPaint()
       const uploaded = await serializeAttachments()
       signal?.throwIfAborted()
+      if (!stillOwned()) throw new Error('conversation.sendSession: draft attachments changed during preparation')
+      const blocked = attachments.length ? this.draftBlock?.(session.sessionId) : undefined
+      if (blocked !== undefined) throw new Error(blocked)
       content = [...uploaded, ...(text === '' ? [] : [{ type: 'text' as const, text }])]
     } catch (error) {
       submission.abandon()
@@ -308,7 +315,21 @@ export class ConversationController extends Service implements IConversation {
     // An Inbox row can show the acceptance before the receipt; a receipt that fails afterwards changes
     // nothing here because the Host already holds the message.
     const result = await Promise.race([session.prompt(content, mode, signal, submission.requestId), acceptance.promise])
-    if (result !== undefined && !result.ok) return { kind: 'error' }
+    if (result !== undefined && !result.ok) {
+      const { error } = result
+      if (!ownership.accepted && error.code === 'session/attachment-invalid' && error.details.reason === 'FILE_NOT_STAGED') {
+        // The Host does not identify which receipt expired. Offer retry only for unchanged image receipts in this send.
+        this.fileUploads.update((draft) => {
+          for (const [id, receiptId] of imageReceipts) {
+            const upload = draft[id]
+            if (this.draftAttachments.get(id)?.sessionId === session.sessionId && upload?.status === 'ready' && upload.receiptId === receiptId) {
+              draft[id] = { status: 'error', message: error.message }
+            }
+          }
+        })
+      }
+      return { kind: 'error' }
+    }
     ownership.accepted = true
     // An accepted prompt whose echo already retired unobserved, as when its queue entry was removed.
     if (ownership.retiredUnobserved) this.releaseDraftAttachments(attachments)
@@ -332,7 +353,7 @@ export class ConversationController extends Service implements IConversation {
     return files.map((file) => {
       if (isImageMediaType(file.type)) {
         const attachment = browserDraftAttachment(file)
-        this.draftAttachments.set(attachment.id, attachment)
+        this.draftAttachments.set(attachment.id, { sessionId, attachment })
         probeDimensions(attachment)
         if (uploadImages) this.beginFileUpload(sessionId, attachment)
         return attachment
@@ -342,7 +363,7 @@ export class ConversationController extends Service implements IConversation {
         id: randomUUID() as DraftAttachmentId,
         file,
       }
-      this.draftAttachments.set(attachment.id, attachment)
+      this.draftAttachments.set(attachment.id, { sessionId, attachment })
       this.beginFileUpload(sessionId, attachment)
       return attachment
     })
@@ -354,10 +375,10 @@ export class ConversationController extends Service implements IConversation {
    * @param id - draft attachment id whose upload previously failed.
    */
   retryFileUpload(sessionId: SessionId, id: DraftAttachmentId): void {
-    const attachment = this.draftAttachments.get(id)
-    if (attachment === undefined) return
-    if (this.fileUploads.getSnapshot()[id]?.status !== 'error') return
-    this.beginFileUpload(sessionId, attachment)
+    const draft = this.draftAttachments.get(id)
+    if (draft?.sessionId !== sessionId || this.fileUploads.getSnapshot()[id]?.status !== 'error'
+      || this.draftBlock?.(sessionId) !== undefined) return
+    this.beginFileUpload(sessionId, draft.attachment)
   }
 
   /**
@@ -368,8 +389,10 @@ export class ConversationController extends Service implements IConversation {
    */
   rebindDraftFiles(sessionId: SessionId, ids: readonly DraftAttachmentId[], uploadImages: boolean): void {
     for (const id of ids) {
-      const attachment = this.draftAttachments.get(id)
-      if (attachment === undefined) continue
+      const draft = this.draftAttachments.get(id)
+      if (draft === undefined) continue
+      draft.sessionId = sessionId
+      const { attachment } = draft
       if (attachment.kind === 'image' && !uploadImages) this.dropUpload(id)
       else this.beginFileUpload(sessionId, attachment)
     }
@@ -402,6 +425,11 @@ export class ConversationController extends Service implements IConversation {
       try {
         if (controller.signal.aborted
           || this.fileUploadOperations.get(attachment.id)?.controller !== controller) return
+        const blocked = this.draftBlock?.(sessionId)
+        if (blocked !== undefined) {
+          this.fileUploads.update((draft) => { draft[attachment.id] = { status: 'error', message: blocked } })
+          return
+        }
         const result = attachment.kind === 'image'
           ? await this.ctx.fileUpload.uploadImage(
             sessionId, attachment.file, imageMediaType(attachment.file.type), name, controller.signal, onProgress,
@@ -463,7 +491,7 @@ export class ConversationController extends Service implements IConversation {
   resolveDraftAttachments(ids: readonly DraftAttachmentId[]): readonly ComposerAttachment[] {
     const attachments: ComposerAttachment[] = []
     for (const id of ids) {
-      const attachment = this.draftAttachments.get(id)
+      const attachment = this.draftAttachments.get(id)?.attachment
       if (attachment !== undefined) attachments.push(attachment)
     }
     return attachments
@@ -502,7 +530,7 @@ export class ConversationController extends Service implements IConversation {
    * @param id - draft attachment id.
    */
   releaseDraftAttachment(id: DraftAttachmentId): void {
-    const attachment = this.draftAttachments.get(id)
+    const attachment = this.draftAttachments.get(id)?.attachment
     if (attachment === undefined) return
     this.draftAttachments.delete(id)
     if (attachment.kind === 'image') revokePreview(attachment.previewUrl)
