@@ -909,9 +909,10 @@ registerDesktopRelayPageReader(reader: NonNullable<SessionController['desktopRel
  * @param beforeSeq - exclusive upper bound of the page.
  * @param signal - cancels the read.
  * @param ifVersion - expected history version, when known.
+ * @param historyChunk - optional byte position within a versioned physical page.
  * @returns The reader response, or undefined when no reader is registered.
  */
-readDesktopRelayPage( id: SessionId, scope: DesktopHistoryScope, throughSeq: number, beforeSeq: number, signal: AbortSignal, ifVersion?: string, ): Promise<unknown>
+readDesktopRelayPage( id: SessionId, scope: DesktopHistoryScope, throughSeq: number, beforeSeq: number, signal: AbortSignal, ifVersion?: string, historyChunk?: HistoryChunkRequest, ): Promise<unknown>
 
 /**
  * Notify Desktop that a relay invalidated cached history.

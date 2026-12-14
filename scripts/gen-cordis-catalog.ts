@@ -530,6 +530,7 @@ export const LINK_MAP: Readonly<Record<string, string>> = {
   DesktopHistoryVersionRange: 'session.md',
   DesktopHistoryVersionReceipt: 'session.md',
   DraftSkill: 'session.md',
+  HistoryChunkRequest: 'session.md',
   HistoryController: 'session.md',
   SessionController: 'session.md',
   SessionCreateRequest: 'session.md',
