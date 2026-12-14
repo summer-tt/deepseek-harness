@@ -424,6 +424,10 @@ export type ChatFlowDataInjected = Pick<ChatViewInjected, 'keyedHooks'> & {
 export interface ChatFlowOwnerProps extends Pick<ChatNodeOwnerProps,
   'cwd' | 'openFile' | 'inspectCall' | 'forkAt' | 'loadImage'> {
   readonly entries: readonly RenderEntry[]
+  /** A detached history region must mount its target before its first alignment. */
+  readonly targetTurn?: number | undefined
+  /** Exact reading anchor within the initial history Turn, when known. */
+  readonly targetKey?: string | undefined
   readonly pendingInputs: readonly (PendingSubmission | InboxState['next-step'][number])[]
   readonly lastInputTurn: number | undefined
   readonly deferCollapse: boolean

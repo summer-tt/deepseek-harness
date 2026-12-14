@@ -1,0 +1,234 @@
+/** Mount and measure one Chat flow in its local or host-owned scrollport. */
+import { useLayoutEffect, useRef, useState } from 'react'
+import type { ConversationGroupedView, RenderEntry } from '@deepseek-ai/dsh-client-ui-conversation/client'
+import type { ChatNodeStore } from '../contract/snapshot.ts'
+import { CHAT_REVEAL_READING_ANCHOR } from './searchable-hidden.ts'
+import { VirtualLayout, virtualKey } from './virtual-layout.ts'
+
+/** Private communication between the slot and its containing ChatViewport. */
+export const VIRTUAL_FLOW = Symbol('Chat flow')
+/** Scroll correction belongs to the same owner as navigation and paging. */
+export const VIRTUAL_SCROLL = Symbol('Chat scroll')
+
+/** The DOM column owns these links for exactly the lifetime of its attached controls. */
+export interface VirtualColumn extends HTMLElement {
+  [VIRTUAL_FLOW]?: {
+    reveal(key: string, ready?: () => void): number | undefined
+    update(): void
+    cancel(): void
+    large: boolean
+  } | undefined
+  [VIRTUAL_SCROLL]?: {
+    adjust(delta: number): void
+    found(row: HTMLElement): void
+  } | undefined
+}
+
+interface Range {
+  readonly layout: VirtualLayout
+  readonly start: number
+  readonly end: number
+}
+
+interface SearchTarget {
+  readonly key: string
+  readonly sessionId: string
+  readonly bindingId: string
+  readonly historyEpoch: number
+  readonly signal?: AbortSignal
+  readonly groupPart?: 'reasoning' | 'response'
+}
+
+function authorized(column: HTMLElement, target: SearchTarget): boolean {
+  const data = column.dataset
+  return !target.signal?.aborted && !!data.chatHistorySession && target.sessionId === data.chatHistorySession
+    && !!data.chatHistoryBinding && target.bindingId === data.chatHistoryBinding
+    && Number.isSafeInteger(target.historyEpoch) && String(target.historyEpoch) === data.chatHistoryEpoch
+}
+
+interface Request {
+  readonly key: string
+  readonly ready?: (() => void) | undefined
+  readonly search?: SearchTarget | undefined
+}
+
+const SMALL_FLOW = 16
+
+function around(layout: VirtualLayout, index: number): Range {
+  const count = layout.entries.length
+  return count <= SMALL_FLOW ? { layout, start: 0, end: count }
+    : { layout, start: Math.max(0, index - 12), end: Math.min(count, index + 13) }
+}
+
+function initial(layout: VirtualLayout, nodes: ChatNodeStore, turn?: number, key?: string): Range {
+  const exact = key === undefined ? undefined : layout.root(key)
+  if (exact !== undefined) return around(layout, exact)
+  if (turn !== undefined) {
+    const index = layout.entries.findIndex((entry) => {
+      const location = entry.kind === 'node' ? nodes.get(entry.key)?.location : undefined
+      return (location?.kind === 'turn' || location?.kind === 'step') && location.turn.turn === turn
+    })
+    if (index >= 0) return around(layout, index)
+  }
+  return { layout, start: layout.entries.length <= SMALL_FLOW ? 0 : layout.entries.length - 8, end: layout.entries.length }
+}
+
+/**
+ * @param element - mounted member or its containing group when a closed body has no children.
+ * @param column - outer scope limiting disclosure to this occurrence.
+ * @returns whether a disclosure owner accepted a request to render hidden content.
+ */
+export function revealHidden(element: HTMLElement, column: HTMLElement): boolean {
+  let hidden = element.closest<HTMLElement>('[hidden="until-found"]')
+  let requested = false
+  while (hidden !== null && column.contains(hidden)) {
+    requested = !hidden.dispatchEvent(new Event(CHAT_REVEAL_READING_ANCHOR, { cancelable: true })) || requested
+    hidden = hidden.parentElement?.closest<HTMLElement>('[hidden="until-found"]') ?? null
+  }
+  return requested
+}
+
+/**
+ * @param entries - the loaded outer rows in display order.
+ * @param nodes - the current flow's node store.
+ * @param grouped - live groups for resolving offscreen member keys at request time.
+ * @param targetTurn - initial historical Turn to mount before parent layout effects run.
+ * @param targetKey - preferred reading anchor within that Turn.
+ * @returns the mounted interval and spacers for the omitted rows.
+ */
+export function useVirtualFlow(entries: readonly RenderEntry[], nodes: ChatNodeStore,
+  grouped: ConversationGroupedView<unknown> | undefined, targetTurn?: number, targetKey?: string) {
+  const marker = useRef<HTMLDivElement>(null)
+  const pending = useRef<Request | null>(null)
+  const previous = useRef<Range | null>(null)
+  const [range, setRange] = useState(() => initial(new VirtualLayout(entries), nodes, targetTurn, targetKey))
+  const { layout, start, end } = range
+  if (entries !== layout.entries) {
+    const next = new VirtualLayout(entries, layout)
+    let moved: number | undefined
+    for (const entry of layout.entries.slice(start, end)) {
+      moved = next.root(virtualKey(entry))
+      if (moved !== undefined) break
+    }
+    if (moved === undefined || entries.length <= SMALL_FLOW) setRange(initial(next, nodes, targetTurn, targetKey))
+    else setRange({ layout: next, start: moved, end: Math.min(entries.length, moved + end - start) })
+  }
+  const before = layout.offset(start)
+  const after = layout.offset(layout.entries.length) - layout.offset(end)
+
+  // Correct the range before paint. Slot anchors use display:contents, so only their children
+  // report actual box heights, including layout changes from images, fonts and streamed Markdown.
+  useLayoutEffect(() => {
+    const head = marker.current
+    const parent = head?.parentElement
+    if (!head || !parent) return
+    const column: VirtualColumn | null = parent.dataset.slot === 'conversation.chat.flow' ? parent.parentElement : parent
+    const list = column?.parentElement
+    if (!column || !list) return
+    const scroller = list.closest<HTMLElement>('[data-conversation-scroll]') ?? list
+    // An unmeasurable scrollport can still show a bounded page, e.g. during host initialization.
+    const large = entries.length > SMALL_FLOW && (entries.length > 48 || scroller.clientHeight > 0)
+    if (!large && (start !== 0 || end !== entries.length)) setRange({ layout, start: 0, end: entries.length })
+    const rows = new Map<number, HTMLElement>()
+    const origin = () => {
+      const first = head.hidden ? column : head
+      return first.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop
+    }
+    const cancel = () => { pending.current = null }
+    const reveal = (key: string, ready?: () => void, search?: SearchTarget) => {
+      const index = layout.locate(key, grouped)
+      if (index === undefined) return undefined
+      pending.current = { key, ready, search }
+      setRange(around(layout, index))
+      return origin() + layout.offset(index)
+    }
+    const search = (event: Event) => {
+      if (!(event instanceof CustomEvent) || event.target !== column) return
+      const detail: SearchTarget = event.detail
+      if (!detail || typeof detail.key !== 'string' || !authorized(column, detail)) return
+      const reasoning = JSON.stringify([detail.key, 'reasoning'])
+      const key = detail.groupPart === 'reasoning' ? reasoning : detail.key
+      const fallback = detail.groupPart === 'reasoning' ? detail.key : reasoning
+      if (reveal(key, undefined, detail) === undefined && (detail.groupPart === 'response'
+        || reveal(fallback, undefined, detail) === undefined)) return
+      column.dispatchEvent(new Event('dsh:chat-exit-region', { bubbles: true }))
+    }
+    const update = () => {
+      if (!large || pending.current || list.hidden) return
+      const height = scroller.clientHeight
+      if (!height) return
+      const top = scroller.scrollTop - origin()
+      const low = Math.max(0, layout.index(top - height) - 1)
+      const high = Math.min(entries.length, layout.index(top + height * 2) + 2)
+      if (low !== start || high !== end) setRange({ layout, start: low, end: high })
+    }
+    const compensate = (delta: number) => {
+      if (!delta || pending.current || column.hasAttribute('data-input-fold')) return
+      const viewport = column[VIRTUAL_SCROLL]
+      if (viewport) viewport.adjust(delta)
+      else scroller.scrollTop += delta
+    }
+    const measure = () => {
+      if (!large || list.hidden || !scroller.clientHeight) return
+      const anchor = layout.index(scroller.scrollTop - origin())
+      const old = layout.offset(anchor)
+      for (const [index, row] of rows) {
+        const height = row.getBoundingClientRect().height
+        const gap = height ? Number.parseFloat(getComputedStyle(row).marginTop) || 0 : 0
+        layout.measure(index, height + gap)
+      }
+      compensate(layout.offset(anchor) - old)
+    }
+    const observer = large && typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => {
+      measure()
+      update()
+    }) : undefined
+    const last = previous.current
+    previous.current = range
+    if (large && !list.hidden && last && layout !== last.layout) {
+      const first = entries[start]
+      const oldIndex = first && last.layout.root(virtualKey(first))
+      if (oldIndex !== undefined) compensate(before - last.layout.offset(oldIndex))
+    }
+    if (large) {
+      observer?.observe(scroller)
+      observer?.observe(column)
+      for (const row of parent.children) {
+        if (!(row instanceof HTMLElement) || row.dataset.chatAnchorKey === undefined) continue
+        const index = layout.root(row.dataset.chatAnchorKey)
+        if (index !== undefined) {
+          rows.set(index, row)
+          observer?.observe(row)
+        }
+      }
+      scroller.addEventListener('scroll', update, { passive: true })
+      measure()
+    }
+    column[VIRTUAL_FLOW] = { reveal, update, cancel, large }
+    column.dataset.chatVirtual = 'true'
+    column.addEventListener('dsh:chat-reveal', search)
+    const request = pending.current
+    if (request) {
+      cancel()
+      const index = layout.locate(request.key, grouped)
+      if (index !== undefined && (!request.search || authorized(column, request.search))) {
+        const row = [...parent.querySelectorAll<HTMLElement>('[data-chat-anchor-key]')]
+          .find(element => element.dataset.chatAnchorKey === request.key)
+        const root = rows.get(index) ?? [...parent.children].find(element =>
+          element instanceof HTMLElement && element.dataset.chatAnchorKey === virtualKey(layout.entries[index] as RenderEntry))
+        const hidden = row ?? root?.querySelector<HTMLElement>('[data-step-process-body]')
+        if (hidden) revealHidden(hidden, column)
+        if (request.ready) request.ready()
+        else if (row && !row.closest('[hidden]')) column[VIRTUAL_SCROLL]?.found(row)
+      }
+    }
+    return () => {
+      observer?.disconnect()
+      scroller.removeEventListener('scroll', update)
+      column.removeEventListener('dsh:chat-reveal', search)
+      delete column.dataset.chatVirtual
+      column[VIRTUAL_FLOW] = undefined
+    }
+  }, [range, grouped, entries, layout, start, end, before])
+  return { marker, start, end, before, after }
+}

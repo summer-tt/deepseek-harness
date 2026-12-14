@@ -10,6 +10,7 @@ import { chatRenderKey } from './render-entry.ts'
 import { useChatFlowScope } from './flow-scope.tsx'
 import type { ChatNodeStore } from '../contract/snapshot.ts'
 import { RunningStatus } from './RunningStatus.tsx'
+import { useVirtualFlow } from './virtual-flow.ts'
 
 /** A local submission echo, or a Host-pending steering item without a local submission. */
 type PendingInput = ChatFlowSlotProps['pendingInputs'][number]
@@ -71,7 +72,9 @@ export const ChatFlow = memo(function ChatFlow(props: ChatFlowSlotProps) {
     cwd, openFile, inspectCall, loadImage,
     ...(live && forkAt !== undefined ? { forkAt } : {}),
   }
-  const rows = entries.map((entry) => {
+  const groups = props.useConversation(snapshot => live ? snapshot.views.grouped('chat') : undefined)
+  const { marker, start, end, before, after } = useVirtualFlow(entries, nodeStore, groups, props.targetTurn, props.targetKey)
+  const rows = entries.slice(start, end).map((entry) => {
     switch (entry.kind) {
       case 'node':
         return <ChatNodeSeat {...seatProps} key={chatRenderKey(entry)} nodeKey={entry.key}
@@ -102,7 +105,7 @@ export const ChatFlow = memo(function ChatFlow(props: ChatFlowSlotProps) {
     else if (isTranscriptEcho(item)) openingRows.push(row)
     else pendingRows.push(row)
   }
-  const tail = entries.at(-1)
+  const tail = end === entries.length ? entries.at(-1) : undefined
   const node = tail?.kind === 'node' ? nodeStore.get(tail.key) : undefined
   // An empty opening control follows the echoes that lead its Turn.
   // All rows share this keyed list so inserting the control keeps the echoes mounted.
@@ -114,7 +117,11 @@ export const ChatFlow = memo(function ChatFlow(props: ChatFlowSlotProps) {
   // running bit and the Turn's end arrive separately: after the bit clears, an open latest Turn keeps
   // the status slot (hidden) until its actions row takes the slot in the same commit.
   return [
-    ...rows, ...leadingRows, ...openingRows,
+    <div key="virtual-head" ref={marker} data-chat-virtual-spacer="before" aria-hidden="true"
+      hidden={!before} style={{ height: before }} />,
+    ...rows,
+    ...after ? [<div key="virtual-tail" data-chat-virtual-spacer="after" aria-hidden="true" style={{ height: after }} />] : [],
+    ...leadingRows, ...openingRows,
     ...live && (running || holding) ? [<RunningStatus key="running" startTime={runningStartTime} paused={disconnected}
       holding={holding} t={t} />] : [],
     ...pendingRows,
