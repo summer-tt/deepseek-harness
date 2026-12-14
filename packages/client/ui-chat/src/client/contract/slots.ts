@@ -28,7 +28,7 @@ import type { UnreadCompletion } from '@deepseek-ai/dsh-client-ui-session/client
 import type { createChatStore } from '../stores.ts'
 import type { ChatPresentationPolicy } from '../presentation-policy.ts'
 import type { FlowMotionRows } from '../chat/flow-motion.ts'
-import type { ToolCallId } from './store.ts'
+import type { DisclosureOwner, ToolCallId } from './store.ts'
 import type { ChatConversationViewNode, ChatNode, ChatNodeKind } from './chat-nodes.ts'
 import type {
   ChatNodeProcessSource, ChatNodeSource, ChatSnapshot, ChatTurnProcessPresentation,
@@ -168,10 +168,10 @@ export type UseChatNodeTurnData = <Key extends Extract<keyof ConversationTurnDat
 
 /**
  * Subscribe to enclosing-Turn resets and own one initially collapsed disclosure.
- * Each invocation has independent open state; display-mode changes do not reset it.
+ * @param id - stable key within this Node for restoration after remount. Omit for invocation-local state.
  * @returns the current open state, explicit setter, and toggle action.
  */
-export type UseDisclosure = () => {
+export type UseDisclosure = (id?: string) => {
   readonly expanded: boolean
   /** @param open - whether this disclosure is expanded. */
   readonly setExpanded: (open: boolean) => void
@@ -182,9 +182,10 @@ export type UseDisclosure = () => {
  * Searchable process hiding bound to the current node render's viewport.
  * @param hidden - desired hidden state.
  * @param reveal - browser-find and focus-protection callback.
+ * @param onHidden - optional callback for releasing content after the fold commits.
  * @returns the stable process-container ref.
  */
-export type UseGroupAction = (hidden: boolean, reveal: () => void) => RefObject<HTMLDivElement>
+export type UseGroupAction = (hidden: boolean, reveal: () => void, onHidden?: () => void) => RefObject<HTMLDivElement>
 
 /**
  * Plain header visibility bound to the flow's viewport, including growth on reveal.
@@ -210,6 +211,8 @@ export interface ChatFlowInjected {
 export interface ChatNodeHookContext {
   readonly turnData: ConversationLocationDataStore<ConversationTurnDataMap> | undefined
   readonly disclosureReset: ObservableSnapshot<number>
+  /** Optional Session state for a Node's named disclosures. Unnamed disclosures remain local. */
+  readonly disclosureScope?: PropsStore<ChatStore> & { readonly nodeKey: string; readonly owner: DisclosureOwner }
   readonly useGroupAction: UseGroupAction
 }
 

@@ -10,6 +10,7 @@ import { isAtOrOutside } from '../contract/group-tree.ts'
 import { turnProcessAlwaysOpen } from '../contract/turn-process.ts'
 import { turnProcessOpen } from '../stores.ts'
 import { hiddenOrCollapsing } from './flow-motion.ts'
+import { useGroupContent } from './use-group-content.ts'
 import css from './ChatView.module.css'
 
 interface ChatNodeSeatProps extends ChatNodeOwnerProps {
@@ -79,14 +80,13 @@ export const ChatNodeSeat = memo(function ChatNodeSeat({
     && processPresentation.turn === processSpec.turn
     && (processPresentation.turnStarted || processPresentation.turnClosed)
   // With every reply kept, an Assistant reply stays outside whole-Turn folding; its reasoning remains process content.
-  const replyRow = keepReplies
-    && routedNode?.kind === 'assistant-step'
-    && groupPart !== 'reasoning'
+  const hasReply = routedNode?.kind === 'assistant-step' && groupPart !== 'reasoning'
     && hasAssistantReplyContent(routedNode.data.blocks)
-  const processMember = routedNode !== undefined
+  const replyRow = keepReplies && hasReply
+  const inProcess = routedNode !== undefined && !isAtOrOutside(routedNode, 'turn')
+  const processMember = inProcess
     && processWindowReady
     && !replyRow
-    && !isAtOrOutside(routedNode, 'turn')
     && routedNode.anchorSeq >= processSpec.processStartSeq
     && (liveProcess || processSpec.answerAnchorSeq === null || routedNode.anchorSeq < processSpec.answerAnchorSeq
       || (groupPart === 'reasoning' && routedNode.kind === 'assistant-step' && routedNode.data.step === processSpec.answerStep))
@@ -119,17 +119,23 @@ export const ChatNodeSeat = memo(function ChatNodeSeat({
   const revealProcess = useCallback(() => {
     if (processMember) setOpen(true)
   }, [processMember, setOpen])
-  const wrapperRef = useGroupAction(processHidden, revealProcess)
+  const { mounted, onHidden } = useGroupContent(processHidden && processMember, hasReply)
+  const wrapperRef = useGroupAction(processHidden, revealProcess, processMember ? onHidden : undefined)
   const [disclosureReset] = useState(() => createSnapshotStore(0))
   const turnData = turnDataOf(routedNode)
-  const hookContext = useMemo<ChatNodeHookContext>(
-    () => ({ turnData, disclosureReset, useGroupAction }), [turnData, disclosureReset, useGroupAction],
-  )
+  const hookContext = useMemo<ChatNodeHookContext>(() => ({
+    turnData, disclosureReset, useGroupAction,
+    disclosureScope: { owner: inProcess && turn !== undefined ? turn : 'standalone', nodeKey, useStore, actions },
+  }), [turnData, disclosureReset, useGroupAction, inProcess, turn, nodeKey, useStore, actions])
+  // Automatic folds bypass setTurnProcessOpen. Focus protection can still veto the hide.
+  const reset = useStore(state => processMember && processHidden && turn !== undefined
+    && state.expandedDisclosures[turn] !== undefined)
   useEffect(() => {
     if (processMember && processHidden && wrapperRef.current !== null && hiddenOrCollapsing(wrapperRef.current)) {
       disclosureReset.set(disclosureReset.getSnapshot() + 1)
+      if (reset && turn !== undefined) actions.resetDisclosures(turn)
     }
-  }, [processMember, processHidden, wrapperRef, disclosureReset])
+  }, [processMember, processHidden, wrapperRef, disclosureReset, actions, reset, turn])
   const owner = useMemo<ChatNodeOwnerProps | null>(() => node === undefined
     ? null
     : {
@@ -168,7 +174,7 @@ export const ChatNodeSeat = memo(function ChatNodeSeat({
       data-turn-process-member={processMember || undefined}
       data-turn-process-hidden={processHidden || undefined}
     >
-      {renderSlot('conversation.chat.node', routedOwner, {
+      {mounted && renderSlot('conversation.chat.node', routedOwner, {
         entryKey: routedNode.kind,
         hookContext,
         fallback: (

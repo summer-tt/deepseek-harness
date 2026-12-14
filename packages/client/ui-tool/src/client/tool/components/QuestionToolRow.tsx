@@ -8,6 +8,7 @@ import questionCss from './QuestionToolRow.module.css'
 
 type QuestionToolRowProps = Pick<ToolRowProps,
   'useDisclosure' | 't' | 'summary' | 'bodyRaw' | 'output' | 'askQuestion' | 'state' | 'inspect'> & {
+    readonly callId: string
     readonly openPanel: () => boolean
     readonly panelLabel: string
   }
@@ -18,9 +19,9 @@ type QuestionToolRowProps = Pick<ToolRowProps,
  * @returns The question's summary and optional expanded record.
  */
 export function QuestionToolRow({
-  useDisclosure, t, summary, bodyRaw, output, askQuestion, state, inspect, openPanel, panelLabel,
+  callId, useDisclosure, t, summary, bodyRaw, output, askQuestion, state, inspect, openPanel, panelLabel,
 }: QuestionToolRowProps) {
-  const { expanded, toggle } = useDisclosure()
+  const { expanded, toggle } = useDisclosure(callId)
   const expandable = bodyRaw != null || output != null || askQuestion != null
   const open = expanded && expandable
   return (

@@ -20,7 +20,7 @@ export function SearchRow({ toolName, block, inspect, useDisclosure, t }: Search
   const search = searchCardModel(block)
   return (
     <ToolRow
-      useDisclosure={useDisclosure}
+      useDisclosure={useDisclosure} disclosureId={block.callId}
       t={t}
       variant={model.variant}
       toolName={toolName}

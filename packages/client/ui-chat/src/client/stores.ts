@@ -1,9 +1,11 @@
 /** Per-Session Chat view store. */
 import { defineStore, type EngineStoreHandle } from '@deepseek-ai/dsh-client-store'
-import type { ChatStoreState, TurnProcessViewEntry } from './contract/store.ts'
+import type { ChatStoreState, DisclosureOwner, TurnProcessViewEntry } from './contract/store.ts'
 import type { TurnProcessSpec } from './contract/turn-process.ts'
 
 type ChatActions = {
+  setDisclosureOpen: (draft: ChatStoreState, owner: DisclosureOwner, key: string, open: boolean) => void
+  resetDisclosures: (draft: ChatStoreState, turn: number) => void
   setTurnProcessOpen: (
     draft: ChatStoreState,
     turn: number,
@@ -49,9 +51,21 @@ export function turnProcessOpen(
  */
 export function createChatStore(): EngineStoreHandle<ChatStoreState, ChatActions> {
   return defineStore({
-    init: (): ChatStoreState => ({ turnProcesses: [] }),
+    init: (): ChatStoreState => ({ turnProcesses: [], expandedDisclosures: {} }),
     actions: {
+      setDisclosureOpen: (draft, owner, key, open) => {
+        const expanded = draft.expandedDisclosures[owner]
+        if (open) {
+          if (expanded === undefined) draft.expandedDisclosures[owner] = { [key]: true }
+          else expanded[key] = true
+        } else if (expanded !== undefined) {
+          Reflect.deleteProperty(expanded, key)
+          if (Object.keys(expanded).length === 0) Reflect.deleteProperty(draft.expandedDisclosures, owner)
+        }
+      },
+      resetDisclosures: (draft, turn) => { Reflect.deleteProperty(draft.expandedDisclosures, turn) },
       setTurnProcessOpen: (draft, turn, answerStep, open) => {
+        if (!open) Reflect.deleteProperty(draft.expandedDisclosures, turn)
         const index = draft.turnProcesses.findIndex(entry => entry.turn === turn)
         const next = (open ? { turn, answerStep } : { turn, answerStep, collapsed: true }) satisfies TurnProcessViewEntry
         if (index < 0) draft.turnProcesses.push(next)

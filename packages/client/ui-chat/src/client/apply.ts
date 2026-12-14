@@ -60,8 +60,8 @@ import { useFlowHidden, useMotionHidden } from './chat/flow-motion.ts'
 /** Bind group and header visibility to the viewport of one flow render. */
 export const CHAT_FLOW_INJECT: ChatFlowInjected = {
   hooks: {
-    groupAction: (_standard, { motion }) => function useGroupAction(hidden, reveal) {
-      return useFlowHidden(hidden, reveal, motion)
+    groupAction: (_standard, { motion }) => function useGroupAction(hidden, reveal, onHidden) {
+      return useFlowHidden(hidden, reveal, motion, onHidden)
     },
     groupHeaderAction: (_standard, { motion }) => function useGroupHeaderAction(ref, hidden) {
       useMotionHidden(ref, hidden, motion)
@@ -75,7 +75,7 @@ export const CHAT_NODE_INJECT: ChatNodeInjected = {
     turnData: (_standard, { turnData }) => function useTurnData(key) {
       return useTurnDataValue(turnData, key)
     },
-    disclosure: (_standard, { disclosureReset }) => bindDisclosure(disclosureReset),
+    disclosure: (_standard, { disclosureReset, disclosureScope }) => bindDisclosure(disclosureReset, disclosureScope),
     groupAction: (_standard, { useGroupAction }) => useGroupAction,
   },
 }

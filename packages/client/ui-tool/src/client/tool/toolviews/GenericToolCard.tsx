@@ -54,7 +54,7 @@ export function GenericToolCard({
   return (
     <ToolRow
       fileContextMenuProps={model.filePath === undefined ? undefined : getFileTriggerProps(model.filePath)}
-      useDisclosure={useDisclosure}
+      useDisclosure={useDisclosure} disclosureId={block.callId}
       t={t}
       variant={model.variant}
       toolName={toolName}

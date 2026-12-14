@@ -1418,6 +1418,8 @@ describe('ChatView', () => {
       return <span>{owner.groupPart}</span>
     })
     const view = render(<h.ChatView {...h.props} />)
+    expect(view.queryByText('reasoning')).toBeNull()
+    fireEvent.click(view.container.querySelector('[data-process-activity]')!)
     expect(view.getByText('reasoning').closest('[data-chat-group-key]')).not.toBeNull()
     expect(view.getByText('response').closest('[data-chat-group-key]')).toBeNull()
     const anchors = [...view.container.querySelectorAll('[data-chat-group-part]')]
@@ -1440,6 +1442,8 @@ describe('ChatView', () => {
     groups.publish()
     h.setGrouped(groups)
     const view = render(<h.ChatView {...h.props} />)
+    expect(view.queryByText('before rebuild')).toBeNull()
+    fireEvent.click(view.container.querySelector('[data-process-activity]')!)
     const original = view.getByText('before rebuild').closest('[data-chat-anchor-key]')
     const builder = new ChatSnapshotBuilder()
     const replacement = builder.replace({ nodes: snapshot.nodes.values(), timeline: snapshot.timeline })
@@ -1888,12 +1892,16 @@ describe('ChatView', () => {
       expect(pinned.getBoundingClientRect().top).toBe(expectedTop)
       expect(scroller.scrollTop).toBe(expectedScroll)
       expect(view.container.querySelector('[data-chat-node-key="fixture:tool:retained"]')).toBe(old)
-      expect(old.closest('[data-chat-group-key]')).toBe(group)
+      if (anchor === 'node') expect(old.closest('[data-chat-group-key]')).toBe(group)
+      else expect(old).toBeNull()
       expect(control.disabled).toBe(true)
       expect(group.hasAttribute('hidden')).toBe(false)
       expect(header.getAttribute('aria-expanded')).toBe(String(anchor === 'node'))
       expect(view.container.querySelector('[data-chat-flow-kind="steering"]')?.closest('[data-chat-group-key]')).toBeNull()
       expect(h.chatScroll.read()?.anchorKey).toBe(pinned.dataset.chatAnchorKey)
+      if (anchor === 'group') fireEvent.click(header)
+      expect([...group.querySelectorAll('[data-chat-node-key]')].map(row => row.getAttribute('data-chat-node-key')))
+        .toEqual(['fixture:tool:before-retained', 'fixture:tool:retained'])
     },
   )
 
@@ -2876,7 +2884,7 @@ describe('ChatView', () => {
     expect(visible('reply before the last step')).toBe(true)
     expect(visible('first notice reply')).toBe(true)
     expect(visible('inspect the repository')).toBe(false)
-    expect(visible('closing thought')).toBe(false)
+    expect(view.queryByText('closing thought')).toBeNull()
     const members = [...view.container.querySelectorAll<HTMLElement>('[data-turn-process-member]')]
     expect(members.map(member => member.dataset.chatFlowKind)).toEqual(['tool-call', 'tool-call', 'assistant-step'])
     expect(members.every(member => member.getAttribute('hidden') === 'until-found')).toBe(true)
@@ -2888,6 +2896,9 @@ describe('ChatView', () => {
 
     fireEvent.click(first!)
     expect(visible('inspect the repository')).toBe(true)
+    fireEvent.click(second!)
+    expect(visible('closing thought')).toBe(true)
+    expect(view.getByText('closing thought').closest('[data-turn-process-member]')).toBe(members[2])
   })
 
   it('switches between keeping every reply and only the final answer without remounting rows', () => {
@@ -2924,7 +2935,7 @@ describe('ChatView', () => {
     expect(notice.getAttribute('hidden')).toBeNull()
   })
 
-  it('folds Think and Tool rows around visible replies without unmounting them', () => {
+  it('retains folded Tool anchors and mounts their details on expansion around visible replies', () => {
     const first = {
       ...assistant(2, 'earlier reply', 1, 1),
       blocks: [
@@ -2954,8 +2965,12 @@ describe('ChatView', () => {
     const members = [...view.container.querySelectorAll<HTMLElement>('[data-turn-process-member]')]
     expect(members).toHaveLength(2)
     expect(members.map(member => member.getAttribute('hidden'))).toEqual(['until-found', 'until-found'])
-    expect(members[0]?.textContent).toContain('bash:a')
-    expect(members[1]?.textContent).toContain('subagent:b')
+    expect(members.map(member => member.textContent)).toEqual(['', ''])
+    const expectTools = () => {
+      expect(members[0]?.textContent).toContain('bash:a')
+      expect(members[1]?.textContent).toContain('subagent:b')
+      expect([...view.container.querySelectorAll('[data-turn-process-member]')]).toEqual(members)
+    }
     expect(view.getByText('earlier reply').closest('[hidden]')).toBeNull()
     expect(view.getByText('final answer').closest('[hidden]')).toBeNull()
     expect(reasoning()).not.toBeNull()
@@ -2963,13 +2978,16 @@ describe('ChatView', () => {
     fireEvent.click(toggle)
     expect(toggle.getAttribute('aria-expanded')).toBe('true')
     expect(members.map(member => member.getAttribute('hidden'))).toEqual([null, null])
+    expectTools()
     expect(reasoning()).toBeNull()
 
     fireEvent.click(toggle)
     expect(members.map(member => member.getAttribute('hidden'))).toEqual(['until-found', 'until-found'])
+    expect(members.map(member => member.textContent)).toEqual(['', ''])
     fireEvent(members[0]!, new Event('beforematch'))
     expect(toggle.getAttribute('aria-expanded')).toBe('true')
     expect(members.map(member => member.getAttribute('hidden'))).toEqual([null, null])
+    expectTools()
 
     act(() => { h.set({ nodes: [user(1, 'question'), first] }) })
     expect(view.getByRole('button', { name: '已完成，用时 4秒' }).getAttribute('aria-expanded')).toBe('false')
@@ -3227,7 +3245,8 @@ describe('ChatView', () => {
       turnTimings: new Map([[1, { startTime: 0, endTime: 5_000 }]]),
     })
     const view = render(<h.ChatView {...h.props} />)
-    const processRow = view.getByText('inspect').closest('[data-chat-flow-kind="assistant-step"]') as HTMLElement
+    const processRow = view.container.querySelector<HTMLElement>('[data-chat-node-key="fixture:assistant:2"]')!
+    expect(view.queryByText('inspect')).toBeNull()
 
     expect(turnProcessControl(view.container)?.getAttribute('aria-expanded')).toBe('false')
     expect(processRow.getAttribute('hidden')).toBe('until-found')
@@ -3245,6 +3264,7 @@ describe('ChatView', () => {
       expect(turnProcessControl(view.container)).toBe(toggle)
       expect(toggle.getAttribute('aria-expanded')).toBe('true')
       expect(processRow.getAttribute('hidden')).toBeNull()
+      expect(view.getByText('inspect').closest('[data-chat-flow-kind="assistant-step"]')).toBe(processRow)
     }
   })
 
@@ -3450,20 +3470,23 @@ describe('ChatView', () => {
     if (grouped) h.setGrouped(groups)
     const view = render(<h.ChatView {...h.props} />)
     const toggle = view.getByRole('button', { name: h.props.t('message.turnProcess.worked') })
-    let row = view.container.querySelector<HTMLElement>('[data-chat-node-key="fixture:tool:partial"]')!
+    const toolRow = () => view.container.querySelector<HTMLElement>('[data-chat-node-key="fixture:tool:partial"]')
     let group = view.container.querySelector<HTMLElement>('[data-chat-group-key]')
     for (const mode of ['compact', 'standard', 'detailed'] as const) {
       act(() => { h.setTranscriptView(mode) })
       expect(toggle.getAttribute('aria-expanded')).toBe('false')
-      expect(row.getAttribute('hidden')).toBe('until-found')
-      if (grouped) expect(group?.getAttribute('hidden')).toBe('until-found')
+      if (grouped) {
+        expect(group?.getAttribute('hidden')).toBe('until-found')
+        expect(toolRow()).toBeNull()
+      } else expect(toolRow()?.getAttribute('hidden')).toBe('until-found')
       expect(view.getByText('loaded final answer')).toBeTruthy()
     }
     if (manualOpen) fireEvent.click(toggle)
     expect(toggle.getAttribute('aria-expanded')).toBe(String(manualOpen))
-    expect(row.hasAttribute('hidden')).toBe(!manualOpen)
-    if (grouped) expect(group?.hasAttribute('hidden')).toBe(!manualOpen)
-    const beforePageRow = row
+    if (grouped) {
+      expect(group?.hasAttribute('hidden')).toBe(!manualOpen)
+      expect(toolRow()).toBeNull()
+    }
     const beforePageGroup = group
     const groupToggle = group?.querySelector<HTMLButtonElement>('[data-process-activity]')
     if (grouped && manualOpen) {
@@ -3472,6 +3495,9 @@ describe('ChatView', () => {
       expect(groupToggle?.getAttribute('aria-expanded')).toBe('true')
     }
 
+    const beforePageRow = toolRow()
+    const expectedHidden = grouped && !manualOpen ? undefined : !manualOpen
+    expect(beforePageRow?.hasAttribute('hidden')).toBe(expectedHidden)
     let older = source
     let paged = ended
     act(() => {
@@ -3490,7 +3516,7 @@ describe('ChatView', () => {
       groups.publish()
       h.set({ chat: next, hasMore: true })
     })
-    row = view.container.querySelector<HTMLElement>('[data-chat-node-key="fixture:tool:partial"]')!
+    const row = toolRow()
     group = view.container.querySelector<HTMLElement>('[data-chat-group-key]')
     expect(row).toBe(beforePageRow)
     expect(group).toBe(beforePageGroup)
@@ -3500,9 +3526,9 @@ describe('ChatView', () => {
     }
     expect(turnProcessControl(view.container)).toBe(toggle)
     expect(toggle.getAttribute('aria-expanded')).toBe(String(manualOpen))
-    expect(row.hasAttribute('hidden')).toBe(!manualOpen)
+    expect(row?.hasAttribute('hidden')).toBe(expectedHidden)
     if (grouped) expect(group?.hasAttribute('hidden')).toBe(!manualOpen)
-    expect(view.container.querySelector('[data-chat-node-key="fixture:assistant:1"]')?.hasAttribute('hidden')).toBe(!manualOpen)
+    expect(view.container.querySelector('[data-chat-node-key="fixture:assistant:1"]')?.hasAttribute('hidden')).toBe(expectedHidden)
     expect(view.getByText('loaded final answer')).toBeTruthy()
 
     const complete: TurnLocation = {
@@ -3520,7 +3546,7 @@ describe('ChatView', () => {
     expect(turnProcessControl(view.container)).toBe(toggle)
     expect(toggle.getAttribute('aria-expanded')).toBe(String(manualOpen))
     expect(view.container.querySelector('[data-chat-node-key="fixture:tool:partial"]')).toBe(row)
-    expect(row.hasAttribute('hidden')).toBe(!manualOpen)
+    expect(row?.hasAttribute('hidden')).toBe(expectedHidden)
     if (grouped) {
       expect(view.container.querySelector('[data-chat-group-key]')).toBe(group)
       expect(group?.hasAttribute('hidden')).toBe(!manualOpen)
@@ -3528,6 +3554,12 @@ describe('ChatView', () => {
     expect(toggle.textContent).toBe(h.props.t('message.turnProcess.took') + formatRunDuration(4_000, h.props.t))
     act(() => { h.set({ hasMore: false }) })
     expect(toggle.getAttribute('aria-expanded')).toBe(String(manualOpen))
+    if (!manualOpen) fireEvent.click(toggle)
+    if (grouped && !manualOpen) fireEvent.click(groupToggle!)
+    expect(view.getByText('earlier loaded reasoning').closest('[hidden]')).toBeNull()
+    expect(view.getByText('loaded reasoning').closest('[hidden]')).toBeNull()
+    expect(toolRow()?.textContent).toContain('bash:partial')
+    expect(toolRow()?.closest('[data-chat-group-key]')).toBe(group)
   })
 
   it('withholds process controls without a loaded Turn boundary and folds completed groups', () => {

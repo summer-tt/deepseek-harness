@@ -240,6 +240,8 @@ describe('keyed toolview hole through the real machinery', () => {
 
       dispose()
       await b.runtime.flush()
+      expect(view.getByText('hello from history').closest('[hidden]')).toBeNull()
+      fireEvent.click(view.container.querySelector('[data-chat-call-id="sent"] [data-expandable]')!)
       expect(view.getByText('reviewer · Message delivered')).toBeTruthy()
       expect(view.queryByText('Override sent')).toBeNull()
     } finally { await b.runtime.dispose() }

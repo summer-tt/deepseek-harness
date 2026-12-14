@@ -24,7 +24,7 @@ export function WebRow({ toolName, block, useContextMenu, sessionId, inspect, us
   return (
     <ToolRow
       urlContextMenuProps={getTriggerProps(href === undefined ? undefined : { kind: 'url', value: { sessionId, url: href } })}
-      useDisclosure={useDisclosure}
+      useDisclosure={useDisclosure} disclosureId={block.callId}
       t={t}
       variant={model.variant}
       toolName={toolName}

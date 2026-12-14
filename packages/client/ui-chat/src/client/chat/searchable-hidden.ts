@@ -12,15 +12,17 @@ export const CHAT_REVEAL_READING_ANCHOR = 'dsh-chat-reveal-reading-anchor'
 export type HiddenTransition = (element: HTMLElement, hidden: boolean, commit: () => void) => void
 
 /**
- * Apply searchable hidden state without unmounting a stable subtree.
+ * Apply searchable hidden state to a stable element whose content can be released after hiding.
  * @param hidden - whether the subtree is currently hidden.
  * @param reveal - callback for browser find's beforematch reveal.
+ * @param onHidden - optional release callback after hiding commits, never on cancellation.
  * @param transition - optional caller-owned visibility operation; otherwise apply synchronously.
  * @returns ref for the stable subtree root.
  */
 export function useSearchableHidden(
   hidden: boolean,
   reveal: () => void,
+  onHidden?: () => void,
   transition?: HiddenTransition,
 ): RefObject<HTMLDivElement> {
   const ref = useRef<HTMLDivElement>(null)
@@ -32,12 +34,14 @@ export function useSearchableHidden(
       return
     }
     const commit = (): void => {
-      if (hidden) element.setAttribute('hidden', 'until-found')
-      else element.removeAttribute('hidden')
+      if (hidden) {
+        element.setAttribute('hidden', 'until-found')
+        onHidden?.()
+      } else element.removeAttribute('hidden')
     }
     if (transition === undefined) commit()
     else transition(element, hidden, commit)
-  }, [hidden, reveal, transition])
+  }, [hidden, reveal, transition, onHidden])
   useLayoutEffect(() => {
     const element = ref.current
     if (element === null) return
