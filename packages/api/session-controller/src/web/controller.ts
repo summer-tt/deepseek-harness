@@ -3,6 +3,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { RemoteError, remoteErrorOf, type PeerScope } from '@deepseek-ai/dsh-typert-protocol'
 import type { SessionObservation } from '@deepseek-ai/dsh-session-query'
+import { deadline } from '@deepseek-ai/dsh-timeout'
 import type { HistoryController } from '../history/controller.ts'
 import { MAX_OPENING_RECORDS, addressId, entryFor, fitsHistoryJson, rejectNotFound } from '../history.ts'
 import { EventListener, ListenerBuffer } from '../history/listener.ts'
@@ -11,6 +12,11 @@ import { claimedDesktopOpening, confirmedDesktopOpening } from '../history/versi
 import type { SessionEventsPage, SessionFollowFrame, SessionFollowRequest } from '../types.ts'
 
 const MAX_EXPANDED_JSON_BYTES = 2 * 1024 * 1024
+/** Upper bound on how long a cold opening can wait for a versioned live snapshot. */
+export const MAX_HISTORY_OPENING_WAIT_MS = 100
+
+type Opening = Extract<SessionFollowFrame, { type: 'snapshot' }>
+type Attester = ReturnType<HistoryController['localHistory']>
 
 /** Combines opening data and consumes transformed listener output from one queue. */
 export class WebController {
@@ -19,11 +25,13 @@ export class WebController {
    * @param ctx - Host context carrying Session queries and identity projections.
    * @param historyController - passive reading and listener construction.
    * @param promote - background activation requested before an opening snapshot is delivered.
+   * @param historyOpeningWaitMs - shared budget for activation and a fresh live observation. Zero skips the wait.
    */
   constructor(
     private readonly ctx: Context,
     private readonly historyController: HistoryController,
-    private readonly promote: (observation: SessionObservation) => void,
+    private readonly promote: (observation: SessionObservation) => Promise<void> | void,
+    private readonly historyOpeningWaitMs = MAX_HISTORY_OPENING_WAIT_MS,
   ) {}
 
   /**
@@ -37,8 +45,9 @@ export class WebController {
     relayAuthorized?: () => boolean): AsyncIterable<SessionFollowFrame> {
     const sessionId = addressId(request.address)
     const spec = resolveHistoryRequest(request)
-    const desktop = relayAuthorized === undefined ? this.historyController.localHistory(request, peer)
+    const attester = () => relayAuthorized === undefined ? this.historyController.localHistory(request, peer)
       : this.historyController.relayOpening(request, relayAuthorized)
+    const initialAttester = attester()
     const start = request.historyWindowStart
     if (start !== undefined && (!Number.isSafeInteger(start) || start < 0 || Object.is(start, -0))) {
       throw new RemoteError('gateway/bad-request', 'historyWindowStart must be a non-negative safe integer', {})
@@ -49,51 +58,80 @@ export class WebController {
     using assistantListener = request.assistantStream === true
       ? streams.bind(sessionId, signal, queue)
       : undefined
-    using observation = await this.historyController.usingObservation({ sessionId, projection: true }, signal)
+    const snapshot = (observation: SessionObservation, attest: Attester): Opening => {
+      validateObservationAddress(request.address, observation)
+      const page = expandOpeningHistory(observation, history(observation, spec), start)
+      return {
+        type: 'snapshot', header: { ...observation.header }, projections: projections(observation),
+        ...(attest?.(observation, page) ?? page),
+      }
+    }
+    const query = { sessionId, projection: true }
+    using initial = await this.historyController.usingObservation(query, signal)
       .catch((error: unknown) => {
         if (remoteErrorOf(error)?.code === 'session/not-found') rejectNotFound(request.address)
         throw error
       })
-    validateObservationAddress(request.address, observation)
-    const page = expandOpeningHistory(observation, history(observation, spec), start)
-    const attested = desktop?.(observation, page) ?? page
-    // A claim is confirmed only against the version this request itself attested for its own opening.
-    const claim = desktop === undefined ? undefined : claimedDesktopOpening(request.desktopHistoryOpening)
+    let opening = snapshot(initial, initialAttester)
     signal.throwIfAborted()
-    const current = relayAuthorized === undefined ? this.historyController.isCurrentDesktopOpening(request, peer, attested)
-      : relayAuthorized() && this.historyController.isCurrentRelayOpening(sessionId, attested)
-    const local = claim !== undefined && current ? confirmedDesktopOpening(attested, claim) : undefined
-    let opening: SessionFollowFrame = {
-      type: 'snapshot',
-      header: { ...observation.header },
-      projections: projections(observation),
-      ...attested,
-      ...local,
+    if (request.activate === true && initial.header.origin !== 'subagent' && initial.source === 'prepared') {
+      const pending = this.startActivation(initial)
+      const verified = () => relayAuthorized?.() ?? this.historyController.verifiedBrowser(request, peer)
+      if (pending && opening.hasMore && this.historyOpeningWaitMs > 0 && verified()) {
+        // Keep the prepared fallback intact. The live read owns its lease even if the deadline wins.
+        const liveOpening = await this.liveOpening(pending, signal, (readSignal) => {
+          const attest = attester()
+          if (attest === undefined || this.ctx.sessions.get(sessionId) === undefined) return undefined
+          return this.historyController.usingObservation(query, readSignal, live =>
+            live.source === 'live' && verified() ? snapshot(live, attest) : undefined)
+        })
+        if (liveOpening?.historyVersion !== undefined && verified()
+          && this.historyController.isCurrentHistoryVersion(sessionId, liveOpening.historyVersion)) opening = liveOpening
+      }
     }
+    // A claim is confirmed only against the version this request itself attested for its own opening.
+    const claim = initialAttester === undefined ? undefined : claimedDesktopOpening(request.desktopHistoryOpening)
+    signal.throwIfAborted()
+    const current = relayAuthorized === undefined ? this.historyController.isCurrentDesktopOpening(request, peer, opening)
+      : relayAuthorized() && this.historyController.isCurrentRelayOpening(sessionId, opening)
+    const local = claim !== undefined && current ? confirmedDesktopOpening(opening, claim) : undefined
+    if (local !== undefined) opening = { ...opening, ...local }
     listener.setCursor(opening.cursor)
     if (assistantListener !== undefined) {
       const { baseline: assistantStream, ordinal } = assistantListener.snapshot()
       opening = { ...opening, assistantStream }
       assistantListener.setOrdinalCut(ordinal)
     }
-    // Increments come from the queue, so the opening ends this lease in every branch;
-    // activation continues on its own retained lease. Promotion starts before the opening is
-    // delivered, so a consumer that stops after the snapshot still gets the activation it asked for.
-    if (request.activate === true && !signal.aborted
-      && observation.header.origin !== 'subagent' && observation.source === 'prepared') {
-      const promotion = observation.retain()
-      observation[Symbol.dispose]()
-      try {
-        this.promote(promotion)
-      } catch (error: unknown) {
-        promotion[Symbol.dispose]()
-        throw error
-      }
-    } else {
-      observation[Symbol.dispose]()
-    }
+    initial[Symbol.dispose]()
     yield opening
     yield* queue.items()
+  }
+
+  private startActivation(observation: SessionObservation): Promise<void> | void {
+    const promotion = observation.retain()
+    try {
+      return this.promote(promotion)
+    } catch (error: unknown) {
+      promotion[Symbol.dispose]()
+      throw error
+    }
+  }
+
+  private async liveOpening(
+    pending: Promise<void>, signal: AbortSignal, read: (signal: AbortSignal) => Promise<Opening | undefined> | undefined,
+  ): Promise<Opening | undefined> {
+    using timer = deadline(signal, this.historyOpeningWaitMs, 'session/history-opening-timeout')
+    signal.throwIfAborted()
+    const stop = Promise.withResolvers<undefined>()
+    const cancel = () => { stop.resolve(undefined) }
+    timer.signal.addEventListener('abort', cancel, { once: true })
+    try {
+      await Promise.race([pending, stop.promise])
+      if (timer.signal.aborted) return undefined
+      return await Promise.race([read(timer.signal), stop.promise])
+    } finally {
+      timer.signal.removeEventListener('abort', cancel)
+    }
   }
 }
 

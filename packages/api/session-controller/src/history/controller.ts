@@ -60,14 +60,24 @@ export class HistoryController {
   }
 
   /**
+   * @param request Browser request before acquiring its observation.
+   * @param peer Transport-supplied caller identity.
+   * @returns Whether a live opening may carry a local browser version.
+   */
+  verifiedBrowser(request: SessionPageRequest, peer: PeerScope | undefined): boolean {
+    return request.browserHistoryVersion === true && request.verifiedHistoryWindow === true
+      && request.localHistoryVersion === undefined && peer !== undefined && peer === this.ctx.get('connection')?.browserPeer
+      && request.address.kind === 'session' && request.historyRouteEpoch === undefined && !request.address.sessionId.startsWith('zr~')
+  }
+
+  /**
    * @param request Exact history read request.
    * @param peer Transport-supplied caller identity.
    * @returns A callback to attach a receipt after acquiring a matching live observation.
    */
   localHistory(request: SessionPageRequest, peer: PeerScope | undefined):
     ((observation: SessionObservation, page: SessionEventsPage) => SessionEventsPage) | undefined {
-    const browser = request.browserHistoryVersion === true && request.verifiedHistoryWindow === true
-      && request.localHistoryVersion === undefined && peer !== undefined && peer === this.ctx.get('connection')?.browserPeer
+    const browser = this.verifiedBrowser(request, peer)
     const versions = browser ? this.versions() : this.desktopVersions
     if (versions === undefined || (!browser && (this.desktopPeer === undefined || this.desktopPeer !== peer))) return undefined
     const session = versions.candidate(browser ? { ...request, localHistoryVersion: true } : request)
@@ -198,8 +208,8 @@ export class HistoryController {
     return this.desktopVersions?.isCurrentOpening(id, page) === true
   }
 
-  /** Check the attested version immediately before the relay sends its response. */
-  isCurrentRelayHistoryVersion(id: SessionId, version: string): boolean {
+  /** Check the attested live generation immediately before sending its response. */
+  isCurrentHistoryVersion(id: SessionId, version: string): boolean {
     return this.desktopVersions?.current(id)?.version === version
   }
 

@@ -25,7 +25,7 @@ import { SessionControlController } from './control.ts'
 import { SessionCompletionReads } from './completion-read-state.ts'
 import { HistoryController } from './history/controller.ts'
 import { StateController } from './state/controller.ts'
-import { WebController } from './web/controller.ts'
+import { MAX_HISTORY_OPENING_WAIT_MS, WebController } from './web/controller.ts'
 import { SessionFileReferences } from './file-references.ts'
 import { ApiSessionList } from './list.ts'
 import { buildModelCatalog, hasProviderApiKey } from './catalog.ts'
@@ -122,6 +122,8 @@ export interface Config {
   readonly nativeOpen?: boolean
   /** Positive integral milliseconds of list work before yielding between complete rows. */
   readonly listWorkSliceMs?: number
+  /** Milliseconds to wait for a live version when opening partial history. Zero skips the wait. */
+  readonly historyOpeningWaitMs?: number
   /** Maximum estimated inactive history and position weight per Session, in MiB. */
   readonly historyCacheSessionMiB?: number | Volatile<number>
   /** Maximum combined estimated inactive history and position weight per page, in MiB. */
@@ -129,6 +131,7 @@ export interface Config {
 }
 
 const listWorkSliceMsSchema = z.natural().min(1).default(16)
+const historyOpeningWaitMsSchema = z.natural().max(MAX_HISTORY_OPENING_WAIT_MS).default(MAX_HISTORY_OPENING_WAIT_MS)
 
 /** Host integrations replaceable by direct unit tests. */
 export interface SessionControllerInternals {
@@ -165,6 +168,7 @@ export class SessionController extends TypertRemoteService {
   static Config = z.object({
     nativeOpen: z.boolean(),
     listWorkSliceMs: listWorkSliceMsSchema,
+    historyOpeningWaitMs: historyOpeningWaitMsSchema,
     historyCacheSessionMiB: z.number().step(1).min(1).max(MAX_HISTORY_CACHE_MIB)
       .default(DEFAULT_HISTORY_CACHE_BUDGET.historyCacheSessionMiB).volatile()
       .description('Estimated inactive history and reading positions per Session, in MiB.'),
@@ -293,7 +297,7 @@ export class SessionController extends TypertRemoteService {
    * @returns Whether the version is still current.
    */
   isCurrentRelayHistoryVersion(id: SessionId, version: string): boolean {
-    return this.historyController.isCurrentRelayHistoryVersion(id, version)
+    return this.historyController.isCurrentHistoryVersion(id, version)
   }
 
   /** This Host supports queue transfer and compatible atomic moves. */
@@ -313,6 +317,7 @@ export class SessionController extends TypertRemoteService {
   private readonly revealPath: (path: string, signal: AbortSignal) => Promise<void>
   private readonly canOpenPath: () => boolean
   private readonly listWorkSliceMs: number
+  private readonly historyOpeningWaitMs: number
   private readonly promotions = new Map<SessionId, Promise<void>>()
 
   /**
@@ -323,6 +328,7 @@ export class SessionController extends TypertRemoteService {
   constructor(ctx: Context, config: Config, internals: SessionControllerInternals = {}) {
     super(ctx, 'sessionController', { namespace: 'session' })
     this.listWorkSliceMs = listWorkSliceMsSchema(config.listWorkSliceMs)
+    this.historyOpeningWaitMs = historyOpeningWaitMsSchema(config.historyOpeningWaitMs)
     this.fileApplications = internals.fileApplications ?? nativeFileApplications
     this.openFileApplication = internals.openFileApplication ?? openNativeFileApplication
     this.openPath = internals.openPath ?? openNativeAssociatedPath
@@ -353,7 +359,7 @@ export class SessionController extends TypertRemoteService {
     this.historyController = new HistoryController(ctx)
     ctx.plugin(SessionCompletionReads, this.historyController)
     this.stateController = new StateController(ctx, this.historyController)
-    this.webController = new WebController(ctx, this.historyController, (observation) => { this.promote(observation) })
+    this.webController = new WebController(ctx, this.historyController, observation => this.promote(observation), this.historyOpeningWaitMs)
     this.listState = new ApiSessionList(ctx, this.listWorkSliceMs)
     await this.commands.initialize()
     ctx.fiber.assertActive()
@@ -396,12 +402,14 @@ export class SessionController extends TypertRemoteService {
   /**
    * Request background activation through the existing Session Agent controller.
    * @param observation - owned lease disposed by the background task; callers retain their own lease separately.
+   * @returns Completion of this Session's activation attempt. The caller must check for a live Session.
    */
-  private promote(observation: SessionObservation): void {
+  private promote(observation: SessionObservation): Promise<void> {
     const sessionId = observation.header.id
-    if (this.promotions.has(sessionId)) {
+    const pending = this.promotions.get(sessionId)
+    if (pending !== undefined) {
       observation[Symbol.dispose]()
-      return
+      return pending
     }
     const task = (async () => {
       using ownedObservation = observation
@@ -412,6 +420,7 @@ export class SessionController extends TypertRemoteService {
     })
     this.promotions.set(sessionId, task)
     void task.finally(() => { this.promotions.delete(sessionId) })
+    return task
   }
 
   /**
