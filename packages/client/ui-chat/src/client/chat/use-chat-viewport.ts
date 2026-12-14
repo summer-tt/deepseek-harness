@@ -112,6 +112,7 @@ export class ChatViewport {
   private tailRequested = false
   /** The tail request came from the reader's own input rather than from a content change. */
   private tailInput = false
+  private composerClamp: { top: number; frame: number } | undefined
   /** Switches the running batch to a tail landing; null while no batch runs. */
   private retarget: (() => void) | null = null
   /** Transition state and row callbacks owned by this viewport's attachment. */
@@ -139,7 +140,17 @@ export class ChatViewport {
       adjust: (delta) => {
         if (this.paging || this.historyPrepend || this.motion.inputActive() || this.reader?.follow.animating) return
         const top = scroller.scrollTop
-        scroller.scrollTop += delta
+        // A shorter mounted range can already have clamped scrollTop to its new floor.
+        // Keep an owned tail there and never compensate that shrink a second time.
+        const floor = Math.max(0, scroller.scrollHeight - scroller.clientHeight)
+        const observed = Math.min(this.observation.top, floor)
+        if (this.observation.landing?.position === null && Math.abs(top - observed) < 1) {
+          scroller.scrollTop = floor
+          this.observation.top = scroller.scrollTop
+          return
+        }
+        scroller.scrollTop = top + delta + this.observation.top - observed
+        this.observation.top = observed
         // Preserve any reader displacement which has not yet been sampled.
         this.observation.top += scroller.scrollTop - top
       },
@@ -167,7 +178,18 @@ export class ChatViewport {
         // Read while layout is still clean, before this callback writes room or scroll positions. Those writes
         // leave the content height unchanged, so it is also the content this frame paints.
         if (entries.some(entry => entry.target === elements.scroller)) this.historyHeight = elements.scroller.clientHeight
-        this.settledContent = elements.scroller.scrollHeight - this.spacerHeight()
+        const content = scroller.scrollHeight - this.spacerHeight()
+        // Clearing the composer can deliver a clamped scroll event before this
+        // resize and the input echo. Retain the previous floor for one frame.
+        if (composer && entries.some(entry => entry.target === composer) && this.settledContent > content
+          && this.observation.landing?.position === null && this.observation.top >= scroller.scrollTop
+          && !this.composerClamp && typeof requestAnimationFrame === 'function') {
+          this.composerClamp = {
+            top: scroller.scrollTop + this.settledContent - content,
+            frame: requestAnimationFrame(() => { this.composerClamp = undefined }),
+          }
+        }
+        this.settledContent = content
         this.keepAboveClosing()
         this.reclaimBelow()
         this.invalidate()
@@ -186,6 +208,8 @@ export class ChatViewport {
       this.events?.beforeDetach?.()
       this.elements.column[VIRTUAL_SCROLL] = undefined
     }
+    if (this.composerClamp) cancelAnimationFrame(this.composerClamp.frame)
+    this.composerClamp = undefined
     this.historyPrepend = null
     this.stopPreserving()
     this.motion.clear()
@@ -347,6 +371,11 @@ export class ChatViewport {
         this.tailRequested = false
         this.tailInput = false
         viewportTop = elements.scroller.getBoundingClientRect().top
+        const priorTop = this.composerClamp?.top
+        if (priorTop !== undefined && input && follow.active && !reader.pending() && !follow.animating
+          && this.observation.landing?.position === null && priorTop > elements.scroller.scrollTop) {
+          elements.scroller.scrollTop = priorTop
+        }
         start = elements.scroller.scrollTop
         const originalRoom = this.spacerHeight()
         initialHeight = Math.max(elements.column.offsetHeight, elements.scroller.scrollHeight - originalRoom)

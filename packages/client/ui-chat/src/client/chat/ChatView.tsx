@@ -30,6 +30,7 @@ import type { TurnRailItem } from './turn-rail-items.ts'
 /** One region mounted over the window the reader asked for. */
 type PendingExit =
   | { readonly kind: 'follow' }
+  | { readonly kind: 'resume'; readonly position: NonNullable<ChatReadingWindow['position']> }
   /** A rail click the reader made: the ordinary navigation, exactly as if no region existed. */
   | { readonly kind: 'navigate'; readonly item: TurnRailItem }
   /** Recovery for a published region that could not place its Turn: paging, never the exact reader. */
@@ -288,6 +289,9 @@ export function ChatView({
     ? region
     : undefined
   const initialPosition = useMemo(() => position.read(), [position])
+  // The durable preview omits the in-progress assistant response. Mounting its
+  // tail would show an earlier step until follow supplies the streaming baseline.
+  const awaitingStream = running && openState === 'loading' && availability === 'cached' && initialPosition === null
   const regionListRef = useRef<HTMLDivElement>(null)
   const bindingId = historyWindow?.bindingId
   useLayoutEffect(() => {
@@ -366,18 +370,36 @@ export function ChatView({
   // return. The action is queued rather than run inline: the live list is still hidden while
   // this handler runs, and following a hidden list measures a zero box. The queued action runs
   // in the layout effect below, after the live scroller is visible again.
-  // A queued action is one of two: follow the tail, or navigate to a Turn the rail names.
   const [pendingAction, setPendingAction] = useState<PendingExit | undefined>(undefined)
   const closeRegion = useCallback(() => {
+    // A tab change can unmount Chat in the same commit as the click.
+    if (!liveRegion) { scroll.returnToBottom(); return }
+    position.save(null)
     setPendingAction({ kind: 'follow' })
     setRegion(undefined)
-  }, [])
+  }, [liveRegion, position, scroll.returnToBottom])
+  const previousSubmissions = useRef(visibleSubmissions)
+  useLayoutEffect(() => {
+    const previous = previousSubmissions.current
+    previousSubmissions.current = visibleSubmissions
+    if (liveRegion && visibleSubmissions.some(item => !previous.some(old => old.requestId === item.requestId))) {
+      closeRegion()
+    }
+  }, [liveRegion, visibleSubmissions, closeRegion])
   const liveStart = historyWindow?.firstSeq ?? firstSeq
   useLayoutEffect(() => {
     const list = regionListRef.current
     if (list === null || liveRegion === undefined || readRange === undefined) return
     return watchPageEdges(list, liveRegion.window, readRange, holdsAuthority, openRegion, () => position.read(), liveStart, () => {
-      const next = railItems.find(item => item.anchor.kind === 'loaded' && item.turn > (liveRegion.window.anchorTurn ?? 0))
+      const visible = pagePosition(list, liveRegion.window) ?? position.read()
+      if (visible?.seq !== undefined && liveStart !== null && visible.seq >= liveStart) {
+        const { anchorKey, anchorTop, scrollTop, seq } = visible
+        setPendingAction({ kind: 'resume', position: { anchorKey, anchorTop, scrollTop, seq } })
+        setRegion(undefined)
+        return
+      }
+      const turn = visible?.historyPage?.turn ?? liveRegion.window.anchorTurn ?? 0
+      const next = railItems.find(item => item.anchor.kind === 'loaded' && item.turn > turn)
       if (next === undefined) closeRegion()
       else {
         setPendingAction({ kind: 'navigate', item: next })
@@ -406,6 +428,7 @@ export function ChatView({
     // The live list is hidden for exactly as long as a region is mounted.
     if (list === null || list.getAttribute('aria-hidden') === 'true') return
     setPendingAction(undefined)
+    if (pendingAction.kind === 'resume') { scroll.restorePosition(pendingAction.position); return }
     if (pendingAction.kind === 'follow') { scroll.returnToBottom(); return }
     // A click the reader made runs the ordinary navigation, which reaches a loaded Turn by
     // scrolling and an unloaded one through the exact reader first. Routing it through the
@@ -561,7 +584,7 @@ export function ChatView({
               fileImages={fileImages}
               renderCode={renderCode}
             >
-              {renderSlot('conversation.chat.flow', {
+              {awaitingStream ? <div className={css.hint}>{t('chat.loadingHistory')}</div> : renderSlot('conversation.chat.flow', {
                 entries, pendingInputs, lastInputTurn, deferCollapse,
                 cwd, openFile: requestOpenFile, inspectCall, forkAt, loadImage,
               }, { hookContext: flowContext })}
