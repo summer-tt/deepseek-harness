@@ -72,7 +72,8 @@ export const ChatFlow = memo(function ChatFlow(props: ChatFlowSlotProps) {
     cwd, openFile, inspectCall, loadImage,
     ...(live && forkAt !== undefined ? { forkAt } : {}),
   }
-  const groups = props.useConversation(snapshot => live ? snapshot.views.grouped('chat') : undefined)
+  const liveGroups = props.useConversation(snapshot => live ? snapshot.views.grouped('chat') : undefined)
+  const groups = scope === undefined ? liveGroups : scope.grouped
   const { marker, start, end, before, after } = useVirtualFlow(entries, nodeStore, groups, props.targetTurn, props.targetKey)
   const rows = entries.slice(start, end).map((entry) => {
     switch (entry.kind) {
@@ -118,9 +119,9 @@ export const ChatFlow = memo(function ChatFlow(props: ChatFlowSlotProps) {
   // the status slot (hidden) until its actions row takes the slot in the same commit.
   return [
     <div key="virtual-head" ref={marker} data-chat-virtual-spacer="before" aria-hidden="true"
-      hidden={!before} style={{ height: before }} />,
+      hidden={!before} style={{ height: before, marginTop: 0 }} />,
     ...rows,
-    ...after ? [<div key="virtual-tail" data-chat-virtual-spacer="after" aria-hidden="true" style={{ height: after }} />] : [],
+    ...after ? [<div key="virtual-tail" data-chat-virtual-spacer="after" aria-hidden="true" style={{ height: after, marginTop: 0 }} />] : [],
     ...leadingRows, ...openingRows,
     ...live && (running || holding) ? [<RunningStatus key="running" startTime={runningStartTime} paused={disconnected}
       holding={holding} t={t} />] : [],

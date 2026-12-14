@@ -8,6 +8,8 @@
  * of stores without widening any public slot or changing ordinary key resolution.
  */
 import { createContext, useContext, type ReactNode } from 'react'
+import type { ConversationGroupedView } from '@deepseek-ai/dsh-client-ui-conversation/client'
+import type { ProcessGroupData } from '../contract/process-groups.ts'
 import type { ChatSnapshot } from '../contract/snapshot.ts'
 import type {
   ChatFlowSlotProps, UseChat, UseChatNode, UseChatNodeProcess,
@@ -20,6 +22,7 @@ export interface ChatFlowScope {
   readonly useChatNodeBottom: ChatFlowSlotProps['useChatNodeBottom']
   readonly useChatNodeProcess: UseChatNodeProcess
   readonly useChatGroup: ChatFlowSlotProps['useChatGroup']
+  readonly grouped: ConversationGroupedView<ProcessGroupData> | undefined
   readonly nodeStore: ChatSnapshot['nodes']
 }
 

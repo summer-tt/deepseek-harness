@@ -1,10 +1,9 @@
 /**
  * The rows one historical region shows, rendered through the ordinary Chat flow.
  *
- * The region's own order is the entry list, so the flow draws exactly the rows the region
- * assembled. Nothing here reads the live window.
+ * Group membership and row order belong to this region's assembler.
  */
-import { useSyncExternalStore, type ReactNode } from 'react'
+import { useMemo, useSyncExternalStore, type ReactNode } from 'react'
 import type { NodeKey } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type { ChatFlowOwnerProps } from '../contract/slots.ts'
 import type { HistoryRegion } from './history-region.ts'
@@ -27,11 +26,14 @@ export function HistoryRows({ region, children, deferCollapse, ...owner }: Histo
     () => region.getSnapshot(),
     () => region.getSnapshot(),
   )
-  if (snapshot === undefined) return null
+  const grouped = region.scope.grouped?.entries
+  const entries = useMemo(() => grouped ?? snapshot?.order.map(key => ({ kind: 'node' as const, key: key as NodeKey })),
+    [grouped, snapshot?.order])
+  if (snapshot === undefined || entries === undefined) return null
   return children({
     ...owner,
     deferCollapse,
-    entries: snapshot.order.map(key => ({ kind: 'node' as const, key: key as NodeKey })),
+    entries,
     pendingInputs: [],
     lastInputTurn: undefined,
   })

@@ -176,6 +176,7 @@ function buildScope(subscribe: (listener: () => void) => () => void, assembler: 
       requireSnapshot().nodes.bottomSource(key).getSnapshot()),
     useChatGroup: keyedHook(subscribe, (key: string) =>
       assembler.grouped('chat')?.groupSource(key as never).getSnapshot()),
+    get grouped() { return assembler.grouped('chat') },
     get nodeStore() { return requireSnapshot().nodes },
   }
 }

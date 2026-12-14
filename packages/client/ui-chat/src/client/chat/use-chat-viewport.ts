@@ -814,18 +814,21 @@ export class ChatViewport {
     if (item === undefined) return null
     const row = this.anchor(item.anchorKey, 'node')
     if (row !== null) return this.align(row, 24, turn)
-    return this.reveal(item.anchorKey, 24, turn)
+    return this.reveal(item.anchorKey, 24, turn) ?? this.reveal(JSON.stringify([item.anchorKey, 'reasoning']), 24, turn)
   }
 
-  private reveal(key: string, offset: number, turn: number | null): ViewportLanding | null {
+  private reveal(key: string, offset: number, turn: number | null, saved?: ChatScrollPosition): ViewportLanding | null {
     const elements = this.elements
     if (elements === null) return null
     const top = elements.column[VIRTUAL_FLOW]?.reveal(key, () => {
       if (this.elements !== elements) return
       const row = this.anchor(key, turn === null ? 'position' : 'node')
       if (row === null) return
-      const landing = this.align(row, offset, turn)
-      if (landing !== null) this.events?.navigationLanding?.(landing)
+      if (saved?.seq !== undefined && (readingSeq(row) !== saved.seq || row.dataset.chatAnchorKey !== key)) return
+      const paging = saved?.groupTop === undefined ? null : this.measurePaging(row, saved)
+      const landing = paging === null ? this.align(row, offset, turn) : this.applyPaging(paging)
+      // Durable restoration commits the final position on its own reconciliation frame.
+      if (landing !== null && saved?.seq === undefined) this.events?.navigationLanding?.(landing)
     })
     return top === undefined ? null : this.write(top - offset, scrollMetrics(elements.scroller), turn)
   }
@@ -837,6 +840,11 @@ export class ChatViewport {
    */
   scrollToTurnAtOrAfter(turn: number): ViewportLanding | null {
     if (this.elements === null) return null
+    const loaded = this.turns.find(item => item.turn >= turn)
+    if (loaded !== undefined) {
+      const landing = this.scrollToTurn(loaded.turn)
+      if (landing !== null) return landing
+    }
     for (const row of this.elements.list.querySelectorAll<HTMLElement>('[data-chat-turn]:not([hidden]):not([hidden] *)')) {
       const candidate = Number(row.dataset.chatTurn)
       if (Number.isSafeInteger(candidate) && candidate >= turn) return this.align(row, 24, candidate)
@@ -855,7 +863,7 @@ export class ChatViewport {
       const paging = position.groupTop === undefined ? null : this.measurePaging(row, position)
       return paging === null ? this.align(row, position.anchorTop, null) : this.applyPaging(paging)
     }
-    const estimated = this.reveal(position.anchorKey, position.anchorTop, null)
+    const estimated = this.reveal(position.anchorKey, position.anchorTop, null, position)
     if (estimated !== null) return estimated
     const metrics = this.metrics()
     return metrics === null ? null : this.write(position.scrollTop, metrics, null)
@@ -871,15 +879,15 @@ export class ChatViewport {
     const list = this.elements?.list
     const seq = position.seq
     if (list === undefined || seq === undefined) return null
-    const saved = [...list.querySelectorAll<HTMLElement>('[data-chat-anchor-key][data-chat-reading-seq]')]
-      .find(row => row.dataset.chatAnchorKey === position.anchorKey && readingSeq(row) === seq)
-    if (saved !== undefined) {
+    const saved = [...list.querySelectorAll<HTMLElement>('[data-chat-anchor-key]')]
+      .find(row => row.dataset.chatAnchorKey === position.anchorKey)
+    if (saved !== undefined && readingSeq(saved) === seq) {
       if (saved.closest('[hidden]') === null && !saved.matches(':empty')) {
         const paging = position.groupTop === undefined ? null : this.measurePaging(saved, position)
         return paging === null ? this.align(saved, position.anchorTop, null) : this.applyPaging(paging)
       }
       if (revealHidden(saved, list)) return 'revealing'
-    } else if (this.anchor(position.anchorKey) === null && this.reveal(position.anchorKey, position.anchorTop, null) !== null) {
+    } else if (saved === undefined && this.reveal(position.anchorKey, position.anchorTop, null, position) !== null) {
       return 'revealing'
     }
     if (!allowFallback) return null
@@ -1229,7 +1237,6 @@ export class ChatViewport {
   }
 
   private readonly onIntent = (event: Event): void => {
-    this.elements?.column[VIRTUAL_FLOW]?.cancel()
     if ((event.type === 'pointerdown' || event.type === 'touchstart'
       || (event.type === 'keydown' && event instanceof KeyboardEvent && event.key === ' '))
       && event.target instanceof Element && this.historyEdge?.contains(event.target)) return
@@ -1237,6 +1244,7 @@ export class ChatViewport {
       if (event.target instanceof Element && event.target.closest('[data-composer-seat]') !== null) return
       if (event.type === 'keydown' && (!(event instanceof KeyboardEvent) || !SCROLL_KEYS.has(event.key))) return
     }
+    this.elements?.column[VIRTUAL_FLOW]?.cancel()
     this.innerIntent = event.target instanceof Element
       ? event.target.closest<HTMLElement>('[data-step-process-body]') : null
     this.events?.intent?.()

@@ -98,13 +98,12 @@
 }
 
 /* The virtual flow compensates height changes above the reading line. */
-.column:has([data-chat-virtual-spacer]:not([hidden])) {
+.column[data-chat-windowed] {
   overflow-anchor: none;
 }
 
 .column [data-chat-virtual-spacer] {
   flex: none;
-  margin: 0 !important;
   pointer-events: none;
 }
 
