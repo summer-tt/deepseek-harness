@@ -416,8 +416,8 @@ export class SessionHistoryCache {
   canSeek(address: SessionAddress): boolean {
     const live = this.authorization(address)
     return address.kind === 'session' && live !== undefined && (!live.route || live.route.historyPageVersion === 4)
-      && this.access?.(address.sessionId)?.getSnapshot() !== false
-      && this.access?.(address.sessionId, 'session/page')?.getSnapshot() !== false
+      && this.access?.(address.sessionId).getSnapshot() !== false
+      && this.access?.(address.sessionId, 'session/page').getSnapshot() !== false
   }
 
   /**

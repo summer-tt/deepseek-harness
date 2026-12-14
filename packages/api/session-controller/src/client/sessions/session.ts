@@ -1146,7 +1146,9 @@ export class Session implements SessionFace {
       remoteHistoryEpoch: this.historyEpoch, historyVersion,
     }
     if (!this.holdsSeekAuthority(authority)) return undefined
-    this.stopObservingSeekAccess ??= this.options.history?.seekCache?.()?.watchSeekAccess(this.sessionId, () => this.retireBrowserSeek())
+    this.stopObservingSeekAccess ??= this.options.history?.seekCache?.()?.watchSeekAccess(this.sessionId, () => {
+      this.retireBrowserSeek()
+    })
     return authority
   }
 
@@ -1168,7 +1170,8 @@ export class Session implements SessionFace {
   private async seekBrowserHistory(startSeq: number, endSeq: number): Promise<SeekHistoryWindow | undefined> {
     const events = this.events
     const cut = this.acceptedCut
-    if (!events || !cut || this.openState !== 'open' || this.historyAvailability !== 'confirmed') return undefined
+    const confirmed = (): boolean => this.openState === 'open' && this.historyAvailability === 'confirmed'
+    if (!events || !cut || !confirmed()) return undefined
     const authority = this.browserSeekAuthority(startSeq, endSeq)
     if (!authority || cut.historyVersion !== authority.historyVersion || startSeq >= cut.endSeq) return undefined
     const { address, historyVersion } = authority
@@ -1183,7 +1186,7 @@ export class Session implements SessionFace {
       if (this.holdsSeekAuthority(authority)) await this.handleHistoryFailure(error)
       return undefined
     }
-    if (!entries || !this.holdsSeekAuthority(authority) || this.historyAvailability !== 'confirmed') return undefined
+    if (!entries || !this.holdsSeekAuthority(authority) || !confirmed()) return undefined
     cache?.retainSeek(address, historyVersion, entries)
     return { authority, entries, startSeq, endSeq, historyVersion }
   }
