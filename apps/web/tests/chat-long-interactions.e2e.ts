@@ -247,7 +247,7 @@ describe('web e2e: long Chat interaction contract', () => {
     await page.setViewportSize({ width: 1_680, height: 900 })
     await turnNavigation.waitFor({ state: 'visible', timeout: 5_000 })
 
-    await page.getByRole('button', { name: 'Back to bottom', exact: true }).click()
+    await page.getByLabel('Back to bottom', { exact: true }).click()
     await wheelUntilMounted(page, `[data-turn-process="${TOOL_TURN}"]`, -600)
     const process = page.locator(`[data-turn-process="${TOOL_TURN}"]`)
     if (await process.getAttribute('aria-expanded') === 'false') await process.click()
