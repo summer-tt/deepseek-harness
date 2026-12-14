@@ -427,6 +427,40 @@ describe('Session image drafts: verified relay continuity', () => {
     expect(b.revoked).not.toHaveBeenCalled()
   })
 
+  it('withholds a queued image when both upload slots become free during relay suspension', async () => {
+    const b = await verified()
+    const { shell } = await shellFor(b, VIRTUAL)
+    const first = Promise.withResolvers<unknown>()
+    const second = Promise.withResolvers<unknown>()
+    const finish = () => {
+      first.resolve({ ok: true, value: { receiptId: 'first', image: IMAGE_REF } })
+      second.resolve({ ok: true, value: { receiptId: 'second', image: IMAGE_REF } })
+    }
+    onTestFinished(finish)
+    const upload = vi.spyOn(b.runtime.fileUpload, 'uploadImage')
+      .mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise)
+    const files = ['first.png', 'second.png', 'queued.png'].map(imageFile)
+    expect(b.composer(VIRTUAL).addFiles?.(files)).toBeNull()
+    const ids = [...shell.snapshot.attachmentIds]
+    expect(ids).toHaveLength(3)
+    expect(upload).toHaveBeenCalledTimes(2)
+    b.runtime.remote.emit('api-session/history-route', [suspended])
+    finish()
+    await b.runtime.flush()
+    const uploads = b.controller().fileUploads
+    expect(ids.slice(0, 2).map(id => uploads.getSnapshot()[id]?.status)).toEqual(['ready', 'ready'])
+    expect(upload).toHaveBeenCalledTimes(2)
+    b.runtime.remote.emit('api-session/history-route', [resumed])
+    expect(shell.snapshot.attachmentIds).toEqual(ids)
+    const queued = ids[2]!
+    if (uploads.getSnapshot()[queued]?.status === 'error') b.composer(VIRTUAL).retryFileUpload?.(queued)
+    await b.runtime.flush()
+    expect(upload).toHaveBeenCalledTimes(3)
+    expect(upload.mock.calls[2]?.[0]).toBe(VIRTUAL)
+    expect(upload.mock.calls[2]?.[1]).toBe(files[2])
+    expect(uploads.getSnapshot()[queued]?.status).toBe('ready')
+  })
+
   it('withholds the mounted draft from submission while its relay route is suspended', async () => {
     const b = await verified()
     const { shell } = await shellFor(b, VIRTUAL)
