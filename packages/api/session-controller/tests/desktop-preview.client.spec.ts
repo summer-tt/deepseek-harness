@@ -19,7 +19,7 @@ afterEach(() => { vi.unstubAllGlobals() })
 
 async function previewSession(
   mock: RemoteMock, start: () => Promise<TestClient>, remote: boolean,
-  options: { checkout?: object; delay?: boolean; invalid?: 'address' | 'gap' | 'version' | 'ipc' } = {},
+  options: { checkout?: object; delay?: boolean; warm?: boolean; invalid?: 'address' | 'gap' | 'version' | 'ipc' } = {},
 ) {
   const id = SessionId(remote ? `zr~${scope.serverId}~preview` : 'preview')
   const address = { kind: 'session' as const, sessionId: id }
@@ -37,6 +37,10 @@ async function previewSession(
     if (command === 'owner') return true
     if (command === 'usage') return { revision: 1, budgetBytes: 20 * 1024 * 1024, sessionBudgetBytes: 20 * 1024 * 1024, usedBytes: 0, entries: [] }
     if (command === 'open') return options.checkout ?? paged
+    if (options.warm && command === 'candidate') {
+      return { historyVersion: 'cached-version', startSeq: 766, endSeq: 768, entries: initial.records.slice(-2) }
+    }
+    if (options.warm && command === 'verify') return true
     if (command === 'preview') {
       if (options.delay) await delayed.promise
       if (options.invalid === 'ipc') throw new Error('preview unavailable')
@@ -52,7 +56,12 @@ async function previewSession(
     { sessionId: id, agentAvailable: true, blank: false, running: false, updatedAt: 1 },
   ] }))
   const opened = Promise.withResolvers<SessionFollowRequest>()
-  mock.stream(FOLLOW, ([value]) => { opened.resolve(value as SessionFollowRequest) })
+  const follows: SessionFollowRequest[] = []
+  mock.stream(FOLLOW, ([value]) => {
+    const followRequest = value as SessionFollowRequest
+    follows.push(followRequest)
+    opened.resolve(followRequest)
+  })
   const { ctx } = await start()
   await ctx.sessions.refresh()
   mock.streams.push('$events', { type: 'emit', event: 'api-session/history-owner', args: [{ ownerEpoch: 'owner', supportsHistoryWindowStart: true }] })
@@ -63,7 +72,9 @@ async function previewSession(
   const follow = await opened.promise
   const confirm = async (version: string, startSeq = events.length - 2) => {
     const frame = followSnapshot(historyValue(events.slice(startSeq), startSeq > 0), follow)
-    mock.streams.push(FOLLOW, { ...frame, historyVersion: version })
+    const acknowledgement = options.warm && follow.desktopHistoryOpening
+    mock.streams.push(FOLLOW, { ...frame, historyVersion: version,
+      ...(acknowledgement ? { records: [], desktopHistoryOpening: acknowledgement } : {}) })
     await ref.ready
   }
   const revoke = () => notify?.({ type: 'revoked', sessionId: id, ...(remote ? { scope } : {}) })
@@ -73,7 +84,32 @@ async function previewSession(
   }
   const snapshot = () => ref.binding.session.getSnapshot().historyAvailability
   const records = () => ref.binding.eventSource.getSnapshot().entries
-  return { request, follow, snapshot, records, confirm, revoke, deliver }
+  return { request, follow, follows, snapshot, records, confirm, revoke, deliver }
+}
+
+for (const preview of [true, false]) {
+  it(`opens one v4 follow and uses only the advertised ${preview ? 'preview' : 'candidate'} path`, async ({ mock, start }) => {
+    const checkout = preview ? paged : { ticket, paged: true }
+    const f = await previewSession(mock, start, true, { checkout, delay: true, warm: true })
+    const reads = () => f.request.mock.calls.filter(([command]) => ['preview', 'candidate', 'verify'].includes(command))
+    expect(f.follows).toHaveLength(1)
+    expect(f.follow).toMatchObject({ remoteHistoryPageVersion: 4 })
+    if (preview) expect(f.request).toHaveBeenCalledWith('preview', ticket)
+    expect(f.snapshot()).toBe('unavailable')
+    await f.confirm('cached-version')
+    expect(f.snapshot()).toBe('confirmed')
+    await f.deliver()
+    expect(f.follows).toHaveLength(1)
+    expect(f.records().map(entry => entry.event.seq)).toEqual([766, 767])
+    if (preview) {
+      expect(reads()).toEqual([['preview', ticket]])
+      expect(f.follow.desktopHistoryOpening).toBeUndefined()
+    } else {
+      const opening = { historyVersion: 'cached-version', startSeq: 766, endSeq: 768 }
+      expect(reads()).toEqual([['candidate', ticket], ['verify', ticket, opening]])
+      expect(f.follow.desktopHistoryOpening).toEqual(opening)
+    }
+  })
 }
 
 for (const remote of [false, true]) {
