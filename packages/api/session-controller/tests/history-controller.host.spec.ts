@@ -136,6 +136,42 @@ describe('History version reuse', () => {
     expect((await f.history.events(request, signal, browserPeer)).historyVersion).toEqual(expect.any(String))
   })
 
+  it.each([
+    { window: { maxMessages: 88 }, count: 263 },
+    { window: { maxMessages: 88, turnWindow: { minMessages: 1, minTurns: 87 } }, count: 261 },
+  ])('keeps the relay version across Desktop page boundaries for browser history $window', async ({ window, count }) => {
+    const f = await rewindFixture()
+    for (let turn = 1; turn <= 90; turn++) {
+      f.session.append('turn/start', { turn })
+      f.append()
+      f.session.append('turn/end', { turn, reason: { kind: 'completed' } })
+    }
+    const beforeSeq = f.append()
+    const request = { address: f.address, remoteHistoryPageVersion: 4, beforeSeq, throughSeq: beforeSeq } as const
+    const { signal } = f.abort
+    const desktop = await f.history.relayEvents(request, signal, () => true)
+    expect(desktop?.historyVersion).toEqual(expect.any(String))
+    const ordinary = await f.history.events({ address: f.address, beforeSeq, throughSeq: beforeSeq, ...window }, signal)
+    expect(ordinary.records).toHaveLength(count)
+    const browser = { ...request, ...window, browserHistoryVersion: true } as const
+    const page = await f.history.relayEvents(browser, signal, () => true)
+    expect(page).toMatchObject({ historyVersion: desktop?.historyVersion, hasMore: true, cursor: beforeSeq })
+    const records = page && 'records' in page ? page.records : []
+    expect(records).toHaveLength(count)
+    expect(records).toEqual(ordinary.records)
+  })
+
+  it('withholds browser history when the relay has no authorization or loses it during the read', async () => {
+    const f = await rewindFixture()
+    const request = { address: f.address, remoteHistoryPageVersion: 4, browserHistoryVersion: true } as const
+    const { signal } = f.abort
+    const observe = vi.spyOn(f.ctx.sessionQuery, 'observeSession')
+    expect(await f.history.relayEvents(request, signal, () => false)).toBeUndefined()
+    expect(observe).not.toHaveBeenCalled()
+    expect(await f.history.relayEvents(request, signal, () => observe.mock.calls.length === 0)).toBeUndefined()
+    expect(observe).toHaveBeenCalledOnce()
+  })
+
   it('returns a fresh relay page only for a verified predecessor and a current authorized cut', async () => {
     const f = await rewindFixture()
     const target = f.append()
