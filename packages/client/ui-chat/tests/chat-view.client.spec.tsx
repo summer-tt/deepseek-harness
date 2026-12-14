@@ -5486,6 +5486,131 @@ describe('historical region mount', () => {
     await vi.waitFor(() => { expect(view.container.querySelector('[data-chat-history-region]')).toBeNull() })
   })
 
+  it('restores the last historical row from its Turn start after remount and forgets it on return', async () => {
+    const entries = [
+      { type: 'event', event: { type: 'turn/start', seq: 3, time: 4, data: { turn: 2 } } },
+      { type: 'event', event: { type: 'user/message', seq: 4, time: 5, surfaceOp: 'append',
+        data: { id: 'old', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'saved historical row' }] } } },
+    ]
+    const readWindow = vi.fn(async (seq: number) => ({
+      entries, startSeq: seq, endSeq: seq + entries.length, historyVersion: 'v1', authority,
+    }))
+    const h = makeHarness({
+      nodes: [userInTurn(8, 'live row', 3)], readWindow,
+      createHistoryAssembler: await historyAssemblerFactory(), holdsHistoryAuthority: () => true,
+    }, { hasMore: true })
+    h.setOutline([{ turn: 2, seq: 3, prompt: 'older turn', response: '' }, { turn: 3, seq: 8, prompt: 'latest turn', response: '' }])
+    const first = render(<h.ChatView {...h.props} />)
+    fireEvent.click(await first.findByRole('button', { name: '加载并跳转到第 2 轮' }))
+    const row = (await first.findByText('saved historical row')).closest<HTMLElement>('[data-chat-anchor-key]')!
+    expect(row.dataset.chatReadingSeq).toBe('4')
+    const anchorKey = row.dataset.chatAnchorKey
+    expect(anchorKey).toBeTruthy()
+    expect(h.chatScroll.read()).toMatchObject({ seq: 4, anchorKey })
+    first.unmount()
+    expect(h.chatScroll.read()).toMatchObject({ seq: 4, anchorKey })
+
+    const second = render(<h.ChatView {...h.props} />)
+    const restored = await second.findByText('saved historical row')
+    expect(readWindow.mock.calls).toEqual([[3], [3]])
+    expect(h.loadThrough).not.toHaveBeenCalled()
+    expect(restored.closest<HTMLElement>('[data-chat-anchor-key]')?.dataset.chatAnchorKey).toBe(anchorKey)
+    const region = restored.closest<HTMLElement>('[data-chat-history-region]')!
+    fireEvent.click(within(region).getAllByRole('button')[0]!)
+    expect(region.isConnected).toBe(false)
+    expect(h.chatScroll.read()).toBeNull()
+  })
+
+  it.each(['wheel', 'PageDown'])('extends a short historical region at its lower edge with %s without replacing the reading anchor', async (gesture) => {
+    const entries = [
+      { type: 'event', event: { type: 'turn/start', seq: 3, time: 4, data: { turn: 2 } } },
+      { type: 'event', event: { type: 'user/message', seq: 4, time: 5, surfaceOp: 'append',
+        data: { id: 'old', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'historical anchor' }] } } },
+    ]
+    const readWindow = vi.fn(async () => ({ entries, startSeq: 3, endSeq: 5, historyVersion: 'v1', authority }))
+    const readRange = vi.fn<NonNullable<ChatViewSlotProps['readRange']>>(() => ({
+      entries: [
+        { type: 'event', event: { type: 'turn/end', seq: 5, time: 6, data: { turn: 2, reason: { kind: 'completed' } } } },
+        { type: 'event', event: { type: 'turn/start', seq: 6, time: 7, data: { turn: 3 } } },
+        { type: 'event', event: { type: 'user/message', seq: 7, time: 8, surfaceOp: 'append',
+          data: { id: 'next', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'adjacent prompt' }] } } },
+      ],
+      startSeq: 5, endSeq: 8, historyVersion: 'v1', authority,
+    }))
+    const holdsHistoryAuthority = vi.fn(() => true)
+    const h = makeHarness({
+      nodes: [userInTurn(12, 'live row', 4)], readWindow,
+      createHistoryAssembler: await historyAssemblerFactory(), holdsHistoryAuthority,
+    }, { hasMore: true })
+    h.setOutline([{ turn: 2, seq: 3, prompt: 'older turn', response: '' }, { turn: 4, seq: 12, prompt: 'latest turn', response: '' }])
+    const view = render(<h.ChatView {...h.props} readRange={readRange} />)
+    fireEvent.click(await view.findByRole('button', { name: '加载并跳转到第 2 轮' }))
+    const original = await view.findByText('historical anchor')
+    const region = original.closest<HTMLElement>('[data-chat-history-region]')!
+    const anchorKey = original.closest<HTMLElement>('[data-chat-anchor-key]')!.dataset.chatAnchorKey
+    expect(h.chatScroll.read()).toMatchObject({ seq: 4, anchorKey })
+    if (gesture === 'wheel') fireEvent.wheel(region, { deltaY: 100 })
+    else fireEvent.keyDown(region, { key: 'PageDown' })
+    expect(readRange).toHaveBeenCalledWith(5, 261, false)
+    expect(await within(region).findByText('adjacent prompt')).toBeTruthy()
+    expect(within(region).getByText('historical anchor').closest('[data-chat-anchor-key]')?.getAttribute('data-chat-anchor-key')).toBe(anchorKey)
+    expect(h.chatScroll.read()).toMatchObject({ seq: 4, anchorKey })
+    expect(readWindow).toHaveBeenCalledTimes(1)
+    expect(h.loadThrough).not.toHaveBeenCalled()
+    holdsHistoryAuthority.mockReturnValue(false)
+    fireEvent.keyDown(region, { key: 'PageDown' })
+    expect(readRange).toHaveBeenCalledTimes(1)
+  })
+
+  async function mountAuthorizedRegion() {
+    const entries = [
+      { type: 'event', event: { type: 'turn/start', seq: 3, time: 4, data: { turn: 2 } } },
+      { type: 'event', event: { type: 'user/message', seq: 4, time: 5, surfaceOp: 'append',
+        data: { id: 'old', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'authorized prompt' }] } } },
+    ]
+    const readWindow = vi.fn(async () => ({ entries, startSeq: 3, endSeq: 5, historyVersion: 'v1', authority }))
+    const holdsHistoryAuthority = vi.fn(() => true)
+    const h = makeHarness({
+      nodes: [userInTurn(8, 'live prompt', 3)], readWindow,
+      createHistoryAssembler: await historyAssemblerFactory(), holdsHistoryAuthority,
+    }, { hasMore: true, historyEpoch: 1 })
+    const bindingId = 'region-binding' as NonNullable<NonNullable<ConversationSnapshot['history']>['bindingId']>
+    h.setHistory({ firstSeq: 8, reconciliation: 1, historyEpoch: 1, bindingId })
+    h.setOutline([{ turn: 2, seq: 3, prompt: 'older turn', response: '' }, { turn: 3, seq: 8, prompt: 'latest turn', response: '' }])
+    const view = render(<h.ChatView {...h.props} />)
+    fireEvent.click(await view.findByRole('button', { name: '加载并跳转到第 2 轮' }))
+    const prompt = await view.findByText('authorized prompt')
+    const region = prompt.closest<HTMLElement & {
+      getChatHistoryRegion?: () => { sessionId: string; bindingId: string; historyEpoch: number; chat: ChatSnapshot } | undefined
+    }>('[data-chat-history-region]')!
+    return { h, view, region, prompt, holdsHistoryAuthority, bindingId }
+  }
+
+  it('removes a region on seek revision alone when page authority expires', async () => {
+    const { h, view, region, holdsHistoryAuthority } = await mountAuthorizedRegion()
+    holdsHistoryAuthority.mockReturnValue(false)
+    act(() => { h.setSession({ seekRevision: 2 }) })
+    expect(region.isConnected).toBe(false)
+    expect(view.container.querySelector('[data-chat-history-region]')).toBeNull()
+    expect(h.loadThrough).not.toHaveBeenCalled()
+  })
+
+  it('exposes only the currently authorized region snapshot to a retained getter', async () => {
+    const { region, bindingId, holdsHistoryAuthority, prompt } = await mountAuthorizedRegion()
+    const read = region.getChatHistoryRegion
+    expect(read).toBeTypeOf('function')
+    const current = read!()
+    expect(current).toMatchObject({ sessionId: SID, bindingId, historyEpoch: 1 })
+    const key = prompt.closest<HTMLElement>('[data-chat-node-key]')!.dataset.chatNodeKey!
+    expect(current?.chat.nodes.get(key)?.anchorSeq).toBe(4)
+    holdsHistoryAuthority.mockReturnValue(false)
+    expect(read!()).toBeUndefined()
+    holdsHistoryAuthority.mockReturnValue(true)
+    fireEvent.click(within(region).getAllByRole('button')[0]!)
+    expect(region.isConnected).toBe(false)
+    expect(read!()).toBeUndefined()
+  })
+
   it('removes a displayed exact history region when its authorization expires', async () => {
     const live = [userInTurn(8, 'latest visible prompt', 3)]
     const entries = [
@@ -5768,16 +5893,13 @@ describe('historical region mount', () => {
     fireEvent.click(await view.findByRole('button', { name: '加载并跳转到第 2 轮' }))
     await vi.waitFor(() => { expect(view.container.querySelector('[data-chat-history-region]')).not.toBeNull() })
 
-    // Turn 3 is the live window's latest; the click targets Turn 2, which the live window holds
-    // but is not current. Routing this through the recovery path would drop it outright.
-    const before = view.getByRole('button', { name: '跳转到第 4 轮' }).getAttribute('aria-current')
-    expect(before).toBe('true')
+    expect(view.getByRole('button', { name: '跳转到第 2 轮' }).getAttribute('aria-current')).toBe('true')
+    expect(view.getByRole('button', { name: '跳转到第 4 轮' }).getAttribute('aria-current')).not.toBe('true')
     fireEvent.click(view.getByRole('button', { name: '跳转到第 3 轮' }))
 
     await vi.waitFor(() => { expect(view.container.querySelector('[data-chat-history-region]')).toBeNull() })
     const liveList = view.container.querySelector('[data-chat-flow]')?.parentElement ?? null
     expect(liveList?.getAttribute('aria-hidden')).toBeNull()
-    // The click moved the rail's current mark off the latest Turn onto the one it targeted.
     await vi.waitFor(() => {
       expect(view.getByRole('button', { name: '跳转到第 3 轮' }).getAttribute('aria-current')).toBe('true')
     })
