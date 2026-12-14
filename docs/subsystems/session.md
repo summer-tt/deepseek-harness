@@ -886,7 +886,7 @@ Host service backing the generated `ctx.remote.session` namespace.
  * @param revoked Sends a Session revocation to Desktop Main.
  * @returns The current receipt lookup for Desktop Main's private control channel.
  */
-registerDesktopHistory(peer: PeerScope, revoked: (id: SessionId) => void): (id: SessionId, range?: DesktopHistoryVersionRange) => DesktopHistoryVersionReceipt | undefined
+registerDesktopHistory(peer: PeerScope, revoked: (id: SessionId) => void): (id: SessionId, range?: DesktopHistoryVersionRange, knownHistoryVersion?: string) => DesktopHistoryVersionReceipt | undefined
 
 /**
  * Register the Desktop callback for invalidated remote history.

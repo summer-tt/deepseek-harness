@@ -901,6 +901,7 @@ export class Session implements SessionFace {
   }
 
   /**
+   * Expose confirmed history for retention when this view closes.
    * @returns Confirmed durable blocks for synchronous admission under the receiving cache's budget.
    */
   releasedHistory(): {

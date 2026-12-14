@@ -2913,12 +2913,17 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         parameters: [],
       },
       {
+        signature: 'readonly supportsBrowserHistoryVersion: true = true',
+        description: 'Verified browser reads retain the ordinary message and Turn pagination policy.',
+        parameters: [],
+      },
+      {
         signature: 'readonly supportsExpectedPromptTurn: true = true',
         description: 'This Host enforces an exact-turn precondition for opted-in `session/prompt` steering.',
         parameters: [],
       },
       {
-        signature: 'registerDesktopHistory(peer: PeerScope, revoked: (id: SessionId) => void): (id: SessionId, range?: DesktopHistoryVersionRange) => DesktopHistoryVersionReceipt | undefined',
+        signature: 'registerDesktopHistory(peer: PeerScope, revoked: (id: SessionId) => void): (id: SessionId, range?: DesktopHistoryVersionRange, knownHistoryVersion?: string) => DesktopHistoryVersionReceipt | undefined',
         description: 'Enable process-local history receipts on the private Desktop Host.',
         parameters: [{ name: 'peer', description: 'Authenticated browser peer of this Desktop Host.' }, { name: 'revoked', description: 'Sends a Session revocation to Desktop Main.' }],
         returns: 'The current receipt lookup for Desktop Main\'s private control channel.',
@@ -6765,7 +6770,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'DesktopHistoryVersionReceipt',
-    declaration: 'export interface DesktopHistoryVersionReceipt {\n    readonly version: string;\n    readonly cursor: number;\n    readonly liveCursor: number;\n    readonly header?: SessionWireHeader;\n    readonly records?: readonly SessionHistoryRecord[];\n}',
+    declaration: 'export interface DesktopHistoryVersionReceipt extends HistoryPrefix {\n    readonly version: string;\n    readonly cursor: number;\n    readonly liveCursor: number;\n    readonly header?: SessionWireHeader;\n    readonly records?: readonly SessionHistoryRecord[];\n}',
   },
   {
     name: 'DeveloperMessage',
@@ -7309,7 +7314,11 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'HistoryController',
-    declaration: 'export class HistoryController {\n    readonly streamsListener: SessionAssistantStreamsListener;\n    registerDesktopHistory(peer: PeerScope, revoked: (id: SessionId) => void): (id: SessionId, range?: DesktopHistoryVersionRange) => DesktopHistoryVersionReceipt | undefined;\n    localHistory(request: SessionPageRequest, peer: PeerScope | undefined): ((observation: SessionObservation, page: SessionEventsPage) => SessionEventsPage) | undefined;\n    isCurrentDesktopOpening(request: SessionPageRequest, peer: PeerScope | undefined, page: SessionEventsPage): boolean;\n    constructor(private readonly ctx: Context);\n    async events(request: SessionPageRequest, signal: AbortSignal, peer?: PeerScope): Promise<SessionEventsPage>;\n    async relayEvents(request: SessionPageRequest, signal: AbortSignal, authorized: () => boolean): Promise<SessionEventsPage | {\n        readonly historyVersion: string;\n        readonly notModified: true;\n    } | undefined>;\n    relayOpening(request: SessionPageRequest, authorized: () => boolean): ReturnType<HistoryController[\'localHistory\']>;\n    isCurrentRelayOpening(id: SessionId, page: SessionEventsPage): boolean;\n    isCurrentRelayHistoryVersion(id: SessionId, version: string): boolean;\n    async *observeEvent(request: SessionObserveEventRequest, signal: AbortSignal): AsyncIterable<SessionEventFrame>;\n    async projections(request: SessionProjectionsRequest, signal: AbortSignal): Promise<SessionProjectionsValue>;\n    async *observeProjections(request: Sessi /* …truncated — full shape in source */',
+    declaration: 'export class HistoryController {\n    readonly streamsListener: SessionAssistantStreamsListener;\n    registerDesktopHistory(peer: PeerScope, revoked: (id: SessionId) => void): (id: SessionId, range?: DesktopHistoryVersionRange, knownHistoryVersion?: string) => DesktopHistoryVersionReceipt | undefined;\n    localHistory(request: SessionPageRequest, peer: PeerScope | undefined): ((observation: SessionObservation, page: SessionEventsPage) => SessionEventsPage) | undefined;\n    isCurrentDesktopOpening(request: SessionPageRequest, peer: PeerScope | undefined, page: SessionEventsPage): boolean;\n    constructor(private readonly ctx: Context);\n    async events(request: SessionPageRequest, signal: AbortSignal, peer?: PeerScope): Promise<SessionEventsPage>;\n    async relayEvents(request: SessionPageRequest, signal: AbortSignal, authorized: () => boolean): Promise<SessionEventsPage | {\n        readonly historyVersion: string;\n        readonly notModified: true;\n    } | undefined>;\n    relayOpening(request: SessionPageRequest, authorized: () => boolean): ReturnType<HistoryController[\'localHistory\']>;\n    isCurrentRelayOpening(id: SessionId, page: SessionEventsPage): boolean;\n    isCurrentRelayHistoryVersion(id: SessionId, version: string): boolean;\n    async *observeEvent(request: SessionObserveEventRequest, signal: AbortSignal): AsyncIterable<SessionEventFrame>;\n    async projections(request: SessionProjectionsRequest, signal: AbortSignal): Promise<SessionProjectionsValue>;\n    async *obs /* …truncated — full shape in source */',
+  },
+  {
+    name: 'HistoryPrefix',
+    declaration: 'export interface HistoryPrefix {\n    readonly previousHistoryVersion?: string;\n    readonly unchangedBeforeSeq?: number;\n}',
   },
   {
     name: 'HookBudget',
@@ -9049,7 +9058,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SessionController',
-    declaration: 'export class SessionController extends TypertRemoteService {\n    static inject;\n    static Config;\n    readonly supportsHistoryWindowStart: true;\n    readonly supportsExpectedPromptTurn: true;\n    registerDesktopHistory(peer: PeerScope, revoked: (id: SessionId) => void): (id: SessionId, range?: DesktopHistoryVersionRange) => DesktopHistoryVersionReceipt | undefined;\n    registerDesktopRelayHistory(revoked: (id: SessionId, scope: DesktopHistoryScope) => void): void;\n    registerDesktopRelayPageReader(reader: NonNullable<SessionController[\'desktopRelayPageReader\']>): () => void;\n    readDesktopRelayPage(id: SessionId, scope: DesktopHistoryScope, throughSeq: number, beforeSeq: number, signal: AbortSignal, ifVersion?: string): Promise<unknown>;\n    invalidateDesktopRelayHistory(id: SessionId, scope: DesktopHistoryScope): void;\n    readRelayHistoryPage(request: SessionPageRequest, signal: AbortSignal, authorized: () => boolean): ReturnType<HistoryController[\'relayEvents\']>;\n    followRelayHistory(request: SessionFollowRequest, signal: AbortSignal, authorized: () => boolean): AsyncIterable<SessionFollowFrame>;\n    isCurrentRelayHistoryVersion(id: SessionId, version: string): boolean;\n    readonly queueActionsVersion: NonNullable<SessionHistoryRoute[\'queueActionsVersion\']>;\n    constructor(ctx: Context, config: Config, internals: SessionControllerInternals = {});\n    resolveAgent(sessionId: SessionId): Promise<ApiSessionAgentResult>;\n    @Remote(\'list\')\n    async list(_request: Sess /* …truncated — full shape in source */',
+    declaration: 'export class SessionController extends TypertRemoteService {\n    static inject;\n    static Config;\n    readonly supportsHistoryWindowStart: true;\n    readonly supportsBrowserHistoryVersion: true;\n    readonly supportsExpectedPromptTurn: true;\n    registerDesktopHistory(peer: PeerScope, revoked: (id: SessionId) => void): (id: SessionId, range?: DesktopHistoryVersionRange, knownHistoryVersion?: string) => DesktopHistoryVersionReceipt | undefined;\n    registerDesktopRelayHistory(revoked: (id: SessionId, scope: DesktopHistoryScope) => void): void;\n    registerDesktopRelayPageReader(reader: NonNullable<SessionController[\'desktopRelayPageReader\']>): () => void;\n    readDesktopRelayPage(id: SessionId, scope: DesktopHistoryScope, throughSeq: number, beforeSeq: number, signal: AbortSignal, ifVersion?: string): Promise<unknown>;\n    invalidateDesktopRelayHistory(id: SessionId, scope: DesktopHistoryScope): void;\n    readRelayHistoryPage(request: SessionPageRequest, signal: AbortSignal, authorized: () => boolean): ReturnType<HistoryController[\'relayEvents\']>;\n    followRelayHistory(request: SessionFollowRequest, signal: AbortSignal, authorized: () => boolean): AsyncIterable<SessionFollowFrame>;\n    isCurrentRelayHistoryVersion(id: SessionId, version: string): boolean;\n    readonly queueActionsVersion: NonNullable<SessionHistoryRoute[\'queueActionsVersion\']>;\n    constructor(ctx: Context, config: Config, internals: SessionControllerInternals = {});\n    resolveAgent(sessionId: SessionId): P /* …truncated — full shape in source */',
   },
   {
     name: 'SessionControllerInternals',
@@ -9129,7 +9138,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SessionEventsPage',
-    declaration: 'export interface SessionEventsPage extends SessionPage {\n    readonly cursor: number;\n    readonly historyVersion?: string;\n}',
+    declaration: 'export interface SessionEventsPage extends SessionPage, HistoryPrefix {\n    readonly cursor: number;\n    readonly historyVersion?: string;\n}',
   },
   {
     name: 'SessionEventSurface',
@@ -9173,11 +9182,11 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SessionFollowFrame',
-    declaration: 'export type SessionFollowFrame = {\n    readonly type: \'snapshot\';\n    readonly header: SessionWireHeader;\n    readonly cursor: number;\n    readonly records: readonly SessionHistoryRecord[];\n    readonly hasMore: boolean;\n    readonly historyVersion?: string;\n    readonly desktopHistoryOpening?: DesktopHistoryOpening;\n    readonly projections: SessionProjectionBaseline;\n    readonly assistantStream?: SessionAssistantStreamBaseline;\n} | SessionEventEntry | {\n    readonly type: \'assistant-stream\';\n    readonly frame: SessionAssistantStreamFrame;\n};',
+    declaration: 'export type SessionFollowFrame = {\n    readonly type: \'snapshot\';\n    readonly header: SessionWireHeader;\n    readonly cursor: number;\n    readonly records: readonly SessionHistoryRecord[];\n    readonly hasMore: boolean;\n    readonly historyVersion?: string;\n    readonly previousHistoryVersion?: string;\n    readonly unchangedBeforeSeq?: number;\n    readonly desktopHistoryOpening?: DesktopHistoryOpening;\n    readonly projections: SessionProjectionBaseline;\n    readonly assistantStream?: SessionAssistantStreamBaseline;\n} | SessionEventEntry | {\n    readonly type: \'assistant-stream\';\n    readonly frame: SessionAssistantStreamFrame;\n};',
   },
   {
     name: 'SessionFollowRequest',
-    declaration: 'export interface SessionFollowRequest extends Pick<SessionPageRequest, \'maxMessages\' | \'turnWindow\' | \'localHistoryVersion\' | \'verifiedHistoryWindow\' | \'historyRouteEpoch\'> {\n    readonly address: SessionAddress;\n    readonly historyWindowStart?: number;\n    readonly activate?: boolean;\n    readonly assistantStream?: true;\n    readonly desktopHistoryOpening?: DesktopHistoryOpening;\n}',
+    declaration: 'export interface SessionFollowRequest extends Pick<SessionPageRequest, \'maxMessages\' | \'turnWindow\' | \'localHistoryVersion\' | \'browserHistoryVersion\' | \'knownHistoryVersion\' | \'verifiedHistoryWindow\' | \'historyRouteEpoch\'> {\n    readonly address: SessionAddress;\n    readonly historyWindowStart?: number;\n    readonly activate?: boolean;\n    readonly assistantStream?: true;\n    readonly desktopHistoryOpening?: DesktopHistoryOpening;\n}',
   },
   {
     name: 'SessionForkRequest',
@@ -9329,7 +9338,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SessionPageRequest',
-    declaration: 'export interface SessionPageRequest {\n    readonly address: SessionAddress;\n    readonly throughSeq?: number;\n    readonly beforeSeq?: number;\n    readonly maxMessages?: number;\n    readonly localHistoryVersion?: true;\n    readonly remoteHistoryPageVersion?: 4;\n    readonly ifRemoteHistoryVersion?: string;\n    readonly verifiedHistoryWindow?: true;\n    readonly historyRouteEpoch?: string;\n    readonly turnWindow?: {\n        readonly minMessages: number;\n        readonly minTurns: number;\n    };\n}',
+    declaration: 'export interface SessionPageRequest {\n    readonly address: SessionAddress;\n    readonly throughSeq?: number;\n    readonly beforeSeq?: number;\n    readonly maxMessages?: number;\n    readonly localHistoryVersion?: true;\n    readonly browserHistoryVersion?: true;\n    readonly knownHistoryVersion?: string;\n    readonly remoteHistoryPageVersion?: 4;\n    readonly ifRemoteHistoryVersion?: string;\n    readonly verifiedHistoryWindow?: true;\n    readonly historyRouteEpoch?: string;\n    readonly turnWindow?: {\n        readonly minMessages: number;\n        readonly minTurns: number;\n    };\n}',
   },
   {
     name: 'SessionPendingInput',

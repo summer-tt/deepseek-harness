@@ -196,7 +196,11 @@ export class InputHub implements SessionInputResolver {
     if (images.failure !== undefined && present.length > 0) mounted.shell.notify('error', images.failure)
   }
 
-  /** Release all draft images. A departing queue editor can release only its own shell's images. */
+  /**
+   * Release mounted and parked images belonging to a draft.
+   * @param id Session owning the draft.
+   * @param shell Limit queue editor disposal to the original composer.
+   */
   releaseDraftSession(id: SessionId, shell?: SessionInputShell): void {
     if (shell && this.mounted.get(id)?.shell !== shell) return
     const images = this.mountedImages(id)
@@ -248,10 +252,18 @@ export class InputHub implements SessionInputResolver {
     return host && route?.available && route.routeEpoch ? { ownerEpoch, route } : undefined
   }
 
-  /** A suspended queue edit still owns its saved files while its composer shows no images. */
+  /**
+   * Check the original queue edit before persisting a change to its attachments.
+   * @param id Session with the active composer.
+   * @returns Whether the queue editor still owns temporarily hidden images.
+   */
   queueImagesHidden(id: SessionId): boolean { return this.parkedImages.get(id)?.queueEdit === true }
 
-  /** Keep a hidden draft intact until the current binding can display its images again. */
+  /**
+   * Guard draft actions while waiting for reauthorization.
+   * @param id Session with the active composer.
+   * @returns Whether the route or draft is awaiting authorization.
+   */
   draftSuspended(id: SessionId): boolean {
     const host = remoteHost(id)
     return (host !== undefined && this.routes.get(host)?.suspended === true)

@@ -129,6 +129,7 @@ export class DesktopHistoryVersions {
   }
 
   /**
+   * Check whether the Host still knows the requested generation.
    * @param session Session whose earlier receipt the relay presented.
    * @param version Previously attested history version.
    * @returns Whether a conditional read may attempt to confirm a surviving prefix.

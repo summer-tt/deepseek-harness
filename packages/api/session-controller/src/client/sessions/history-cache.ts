@@ -353,6 +353,7 @@ export class SessionHistoryCache {
   }
 
   /**
+   * Read the display start independently of retained records.
    * @param address Session or subagent whose displayed head the next opening should request.
    * @returns The last expanded start even when byte compaction discarded its records.
    */
@@ -411,6 +412,7 @@ export class SessionHistoryCache {
   }
 
   /**
+   * Read a withdrawn window only to check a new Host prefix proof.
    * @param address Address of the pending follow.
    * @param retire Discard the candidate after accepting the replacement opening.
    * @returns A non-displayable candidate under the original presentation grant only.
