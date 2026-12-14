@@ -1,5 +1,5 @@
 /** Chromium timing and frame checks for disjoint history in a tool-heavy Web Session. */
-import { chromium, type Locator, type Page } from 'playwright'
+import { chromium, type Locator, type Page, type Request } from 'playwright'
 import { expect, it } from 'vitest'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { createChatScrollFixture } from './chat-scroll-fixture.ts'
@@ -11,7 +11,8 @@ const other = 'history-seek-other'
 const turns = 128
 const early = 4
 const toolCallsPerTurn = 8
-const samples = 3
+const samples = Number(process.env.DSH_HISTORY_SEEK_SAMPLES ?? 3)
+if (!Number.isSafeInteger(samples) || samples < 3) throw new Error('DSH_HISTORY_SEEK_SAMPLES must be an integer of at least 3')
 const fixture = createChatScrollFixture({ markerPrefix: 'SEEK', title: 'Tool-heavy history', turns, toolCallsPerTurn })
 const small = createChatScrollFixture({ markerPrefix: 'OTHER', title: 'Other session', turns: 2 })
 const events = fixture.log.trim().split('\n').slice(1).map(line => JSON.parse(line) as SessionEvent)
@@ -25,18 +26,34 @@ type HistoryRequest = {
   beforeSeq?: number
   historyWindowStart?: number
   maxMessages?: number
+  maxEvents?: number
+  verifiedHistoryWindow?: boolean
   browserHistoryVersion?: boolean
 }
 
+function pageRequest(request: Request): HistoryRequest {
+  const body = request.postDataJSON() as { payload: { args: { request: HistoryRequest } } }
+  return body.payload.args.request
+}
+
+/** Inspect response bodies after the landing so reading the payload does not affect the measurement. */
+async function pageRead(request: Request) {
+  const response = await request.response()
+  if (!response?.ok()) throw new Error(`History page failed with ${response?.status() ?? 'no response'}`)
+  const { result } = await response.json() as { result: { ok: boolean; value?: { records: { event: SessionEvent }[] } } }
+  if (!result.ok || !result.value) throw new Error('History page returned no events page')
+  const { records } = result.value
+  return { ...pageRequest(request), received: records.length, firstSeq: records[0]?.event.seq, lastSeq: records.at(-1)?.event.seq }
+}
+
 async function observeHistory(page: Page) {
-  const pages: HistoryRequest[] = []
+  const pages: Request[] = []
   const starts: (number | undefined)[] = []
   const openings: number[] = []
   let hold: Promise<void> | undefined
   page.on('request', (request) => {
     if (!new URL(request.url()).pathname.endsWith('/api/session/page')) return
-    const body = request.postDataJSON() as { payload: { args: { request: HistoryRequest } } }
-    if (body.payload.args.request.address.sessionId === target) pages.push(body.payload.args.request)
+    if (pageRequest(request).address.sessionId === target) pages.push(request)
   })
   await page.routeWebSocket('**/api/remote.mux', (socket) => {
     const server = socket.connectToServer()
@@ -132,7 +149,7 @@ async function measure(
     const result = await probe.evaluate(probe => probe.stop())
     return { ...result, pages: history.pages.length - count }
   } catch (error) {
-    console.error('History landing failed', await probe.evaluate(probe => probe.stop()), history.pages.slice(count))
+    console.error('History landing failed', await probe.evaluate(probe => probe.stop()), history.pages.slice(count).map(pageRequest))
     throw error
   } finally {
     resume?.()
@@ -162,6 +179,7 @@ async function runSample() {
       }
       await leave()
       const open = await measure(page, row(target), true, history)
+      // Seek on the first opening, before a second follow can supply a missing version.
       const rail = page.getByRole('navigation', { name: 'Turn navigation' })
       const scroller = rail.locator('[class*="scroller"]')
       const reveal = async (cold: boolean) => {
@@ -177,9 +195,12 @@ async function runSample() {
       expect(await page.locator(`${root} ${prompt}`).count()).toBe(0)
       const cut = history.pages.length
       const seek = await measure(page, jump, false, history)
-      const reads = history.pages.slice(cut)
+      const reads = await Promise.all(history.pages.slice(cut).map(pageRead))
       console.log('History jump', { open, seek, anchor, reads })
-      expect.soft(reads).toMatchObject([{ beforeSeq: anchor + 256, maxMessages: 256, browserHistoryVersion: true }])
+      expect.soft(reads).toMatchObject([{
+        beforeSeq: anchor + 256, maxEvents: 256, maxMessages: 256, verifiedHistoryWindow: true, browserHistoryVersion: true,
+        received: 256, firstSeq: anchor, lastSeq: anchor + 255,
+      }])
       await leave()
       const restore = await measure(page, row(target), false, history, true)
       expect.soft(restore.wrongFrames).toBe(0)
@@ -191,13 +212,17 @@ async function runSample() {
       const reopen = await measure(page, row(target), true, history, true)
       expect.soft(reopen.wrongFrames).toBe(0)
       expect.soft(reopen.pages).toBe(0)
+      await leave()
+      const normal = await measure(page, row(target), true, history, true)
+      expect.soft(normal.wrongFrames).toBe(0)
+      expect.soft(normal.pages).toBe(0)
       const cachedSeek = await measure(page, await reveal(false), false, history)
       expect.soft(cachedSeek.pages).toBe(0)
       expect.soft(Math.abs(cachedSeek.top - seek.top)).toBeLessThanOrEqual(2)
-      expect.soft(history.pages.slice(cut + reads.length)).toEqual([])
-      expect.soft(history.starts.slice(1)).toEqual([history.openings[0], history.openings[0]])
+      expect.soft(history.pages.slice(cut + reads.length).map(pageRequest)).toEqual([])
+      expect.soft(history.starts.slice(1)).toEqual([history.openings[0], history.openings[0], history.openings[0]])
       expect(tripwire).toEqual({ warnings: [], pageErrors: [] })
-      return { open, seek, restore, bottom, reopen, cachedSeek }
+      return { open, normal, seek, restore, bottom, reopen, cachedSeek }
     } finally { await browser.close() }
   } finally { await scaffold.close() }
 }
@@ -210,7 +235,7 @@ it.skipIf(webSnapshotMode() === 'record')('seeks unloaded turns and restores the
     console.log('History sample', i + 1, result)
     results.push(result)
   }
-  for (const phase of ['open', 'seek', 'restore', 'bottom', 'reopen', 'cachedSeek'] as const) {
+  for (const phase of ['open', 'normal', 'seek', 'restore', 'bottom', 'reopen', 'cachedSeek'] as const) {
     const timings = results.map(result => result[phase].visibleMs).sort((a, b) => a - b)
     const p95Ms = timings[Math.ceil(samples * 0.95) - 1]!
     console.log('History timings', phase, {
@@ -219,4 +244,4 @@ it.skipIf(webSnapshotMode() === 'record')('seeks unloaded turns and restores the
     })
     if (phase !== 'open' && phase !== 'seek') expect.soft(p95Ms, `${phase} p95`).toBeLessThanOrEqual(300)
   }
-}, 180_000)
+}, samples * 60_000)

@@ -86,7 +86,7 @@ Desktop 私有区间读取和 v4 中继分页可以从字节偏移 0 开始请�
 
 通过认证的本地浏览器和满足授权条件的 Peer 可以在普通分页请求中指定 `browserHistoryVersion`，保留原有消息和 Turn 数量限制。对于仍在运行的 Session，客户端可通过 `knownHistoryVersion` 请求 Host 确认回退前后共有的历史前缀。Host 在内存中最多保留 32 个旧版本号。确认成功时，`previousHistoryVersion` 指明客户端提供的旧版本，`unchangedBeforeSeq` 表示历次回退中最早受影响的事件序号，该事件本身不在可复用范围内。客户端仍需核实当前访问权限。缺少版本证明、Host 事件通知不连续或 Session 实例已更换时，客户端不能跨版本复用历史。
 
-本地 Web 和满足授权条件的 Peer 可以利用 `follow` 首屏的历史版本，单独读取最多 256 个事件。`session/page` 通过 `beforeSeq` 指定区间终点（不包含该事件），通过 `throughSeq` 指定首屏游标。客户端先核对历史版本、游标和事件连续性，再裁去按消息分页多返回的记录。独立区间与普通历史共用缓存预算。授权仍有效时，`peekHistory` 可在缓存预览期间直接返回已覆盖的区间。缺少版本号或区间不完整时，调用方可以回退到普通分页。独立读取不会改变 `historyWindowStart` 或 `loadOlder` 游标。
+本地 Web 和满足授权条件的 Peer 可以利用 `follow` 首屏的历史版本，单独读取最多 256 个事件。`session/page` 通过 `beforeSeq` 指定区间终点（不包含该事件），通过 `throughSeq` 指定首屏游标。已验证的请求同时指定这两个游标时，`maxEvents` 将读取量限制在 1 至 256 个事件内，工具调用和结果都计入上限。请求保留 `maxMessages` 以兼容旧版 Host。客户端先核对历史版本、游标和事件连续性，再裁去旧版 Host 按消息分页多返回的记录。独立区间与普通历史共用缓存预算。授权仍有效时，`peekHistory` 可在缓存预览期间直接返回已覆盖的区间。缺少版本号或区间不完整时，调用方可以回退到普通分页。独立读取不会改变 `historyWindowStart` 或 `loadOlder` 游标。
 
 本机 Desktop Host 可以为仍附着在该进程的顶层 Session 签发历史版本，调用方须在精确的 `follow` 首屏或 `events` 分页请求中显式启用。Desktop Main 通过私有 Host 通道核验版本，仅采用 Host 在限量区间响应中返回的原始记录。窗口会跳过自己发出私有证明之前已进入共享池的偏移，并在每次确认后重新计算下一个缺口。两个窗口若在任一响应返回前请求同一批仍缺失的偏移，可能各自取一次；池中只保留一份，之后的窗口跳过该区间。单次请求最多使用 4 次私有见证，并在首次不可用时停止；未补取的偏移仍按普通旧页缺失处理。已持有某次首屏字节的本机 Desktop 调用方，可以在 `follow` 上把这些字节作为 `desktopHistoryOpening` 回传；只有当本次请求重新算出同一个版本、且区间与本次普通首屏完全一致时 Host 才确认——比较的是该版本当前普通首屏的首条记录 seq，以及恰好等于 cursor 的末条记录 seq。被确认的首屏在空 `records` 旁返回同一个 `desktopHistoryOpening`，其余计算字段一律照常；无法识别、已过期或对不上的声明直接忽略，响应就是普通首屏。提交 rewind marker 或卸载 Session 会撤销版本，早于当前 rewind marker 的读取继续走普通历史路径。
 
@@ -131,6 +131,7 @@ GUI 模型选择要求确切提供方／模型对出现在可用目录中；不�
 |---|---:|---|
 | `nativeOpen` | 平台探测 | 是否能把 Session 工作区路径交给原生桌面打开器 |
 | `listWorkSliceMs` | `16` | 列表工作时间片，单位为正整数毫秒，在完整条目之间检查 |
+| `historyOpeningWaitMs` | `100` | 已验证的 Web 或 Peer 请求激活会话且有更早历史时，Host 等待激活和重新读取实时快照的总时限，取 0 至 100 的整数毫秒。设为 0 或超时时，Host 返回已准备好的快照，仍可按普通方式翻页。 |
 | `historyCacheSessionMiB` | `20` | 每个 Session 地址的缓存估算权重，单位为 MiB |
 | `historyCachePageMiB` | `200` | Desktop App 或单个 Web 页面的缓存总估算权重，单位为 MiB |
 
