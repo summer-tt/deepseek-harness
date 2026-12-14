@@ -404,3 +404,73 @@ it('keeps a later Chat after a stale Renderer allocation report is refused', asy
     expect(f.chat(back)[0]).toBe(rows[0])
   } finally { f.resume(); await back.ready }
 })
+
+const routeChanges = [
+  { reason: 'cache epoch', update: { ...route, cacheEpoch: 'new-cache' } },
+  { reason: 'cache revision', update: { ...route, cacheRevision: 2 } },
+  { reason: 'v4 capability', update: { ...scope, routeEpoch: route.routeEpoch, continuityEpoch: route.continuityEpoch, available: true } },
+]
+
+for (const { reason, update } of routeChanges) {
+  it(`rejects the Desktop preview after a ${reason} change on the same live route`, async ({ mock, start }) => {
+    const f = await setup(mock, start)
+    const { sessions, uiConversation } = f.ctx
+    using first = sessions.retain(REMOTE, main)
+    await first.ready
+    expect(f.chat(first)).toHaveLength(2)
+    const original = uiConversation.binding(first.binding).snapshot.getSnapshot().history
+    using second = sessions.retain(B, main)
+    first.release()
+    await second.ready
+    await emit(mock, 'api-session/history-route', update)
+    f.pause()
+    using back = sessions.retain(REMOTE, main)
+    second.release()
+    try {
+      const next = uiConversation.binding(back.binding).snapshot.getSnapshot().history
+      expect(next?.bindingId).toBeDefined()
+      expect(next?.bindingId).not.toBe(original?.bindingId)
+      expect(back.binding.eventSource.getSnapshot().entries.length).toBe(0)
+      expect(f.chat(back)).toHaveLength(0)
+    } finally { f.resume(); await back.ready }
+  })
+}
+
+for (const { reason, update } of [...routeChanges, { reason: 'route suspension', update: { ...route, available: false, suspended: true } }]) {
+  it(`withdraws the Desktop preview on ${reason} while Main.open is pending`, async ({ mock, start }) => {
+    const f = await setup(mock, start)
+    const { sessions, uiConversation } = f.ctx
+    using first = sessions.retain(REMOTE, main)
+    await first.ready
+    const original = f.chat(first)
+    expect(original).toHaveLength(2)
+    const oldBinding = first.binding
+    const oldId = uiConversation.binding(oldBinding).snapshot.getSnapshot().history?.bindingId
+    using second = sessions.retain(B, main)
+    first.release()
+    await second.ready
+    f.pause()
+    using back = sessions.retain(REMOTE, main)
+    second.release()
+    try {
+      const { session, eventSource } = back.binding
+      expect(f.chat(back)[0]).toBe(original[0])
+      const view = uiConversation.binding(back.binding)
+      const preview = view.snapshot.getSnapshot().history
+      expect(preview?.bindingId).toBeDefined()
+      expect(preview?.bindingId).not.toBe(oldId)
+      expect(preview?.historyEpoch).toBe(session.getSnapshot().historyEpoch)
+      expect(() => uiConversation.binding(oldBinding)).toThrow('inactive session')
+      await emit(mock, 'api-session/history-route', update)
+      expect(eventSource.getSnapshot().entries.length).toBe(0)
+      expect(f.chat(back)).toHaveLength(0)
+      expect(session.getSnapshot().historyAvailability).toBe('unavailable')
+      expect(session.getSnapshot().historyEpoch).not.toBe(preview?.historyEpoch)
+      expect(view.snapshot.getSnapshot().history?.historyEpoch).not.toBe(preview?.historyEpoch)
+    } finally {
+      f.resume()
+      if (reason === 'route suspension') await emit(mock, 'api-session/history-route', { ...route, routeEpoch: 'restored' })
+      await back.ready
+    }
+  })
+}
