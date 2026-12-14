@@ -74,6 +74,126 @@ async function opening(
   }
 }
 
+describe('Web incremental opening', () => {
+  const base = { browserHistoryVersion: true, verifiedHistoryWindow: true, assistantStream: true } as const
+
+  async function browserFixture(maxMessages?: number) {
+    const f = await fixture()
+    const browserPeer = new Peer(f.ctx, { principal: { kind: 'owner' } })
+    f.ctx.provide('connection', { browserPeer } as never)
+    seed(f.session)
+    const browser = { ...f, peer: browserPeer }
+    const request = maxMessages === undefined ? base : { ...base, maxMessages }
+    const first = await opening(browser, request)
+    const historyWindowStart = first.records[0]?.event.seq
+    if (!first.historyVersion || historyWindowStart === undefined) throw new Error('expected a verified browser opening')
+    const offer = { ...request, historyWindowStart, knownHistoryVersion: first.historyVersion, knownHistoryEndSeq: first.cursor + 1 }
+    return { browser, offer }
+  }
+
+  it.each([0, 2])('reads only the overlap and %i appended events, retaining the current metadata', async (added) => {
+    const { browser, offer } = await browserFixture()
+    for (let i = 0; i < added; i++) append(browser.session, 'fixture/new', { i })
+    const full = await opening(browser, base)
+    const reads = vi.spyOn(browser.session, 'snapshotEvents')
+    const delta = await opening(browser, offer)
+    expect.soft(reads.mock.calls.some(([start]) => (start ?? 0) < offer.knownHistoryEndSeq - 1)).toBe(false)
+    expect(delta).toEqual({
+      ...full, knownHistoryEndSeq: offer.knownHistoryEndSeq, hasMore: true,
+      records: full.records.slice(offer.knownHistoryEndSeq - 1),
+    })
+  })
+
+  it.each(['local', 'authorized v4 relay'])('reads a nonzero window through the first unseen append via %s', async (route) => {
+    const { browser } = await browserFixture()
+    const relay = route !== 'local'
+    const request = relay ? { maxMessages: 1, assistantStream: true, remoteHistoryPageVersion: 4 } as const : { ...base, maxMessages: 1 }
+    const read = async (hint: {
+      historyWindowStart?: number
+      knownHistoryVersion?: string
+      knownHistoryEndSeq?: number
+    } = {}, authorized = true) => {
+      const stream = browser.web.follow({ ...request, address: browser.address, ...hint }, browser.abort.signal,
+        relay ? undefined : browser.peer, relay ? () => authorized : undefined)[Symbol.asyncIterator]()
+      try {
+        const frame = await stream.next()
+        if (frame.done || frame.value.type !== 'snapshot') throw new Error('expected a follow snapshot')
+        return frame.value
+      } finally { await stream.return?.() }
+    }
+    const held = await read()
+    expect(held.records.map(item => item.event.seq)).toEqual([3, 4])
+    if (!held.historyVersion) throw new Error('expected a verified history version')
+    const hint = { historyWindowStart: 3, knownHistoryVersion: held.historyVersion, knownHistoryEndSeq: 5 }
+    append(browser.session, 'fixture/new', { n: 4 })
+    const reads = vi.spyOn(browser.session, 'snapshotEvents')
+    const delta = await read(hint)
+    expect.soft(reads.mock.calls.some(([start]) => (start ?? 0) < 4)).toBe(false)
+    expect(delta).toMatchObject({ historyVersion: held.historyVersion, knownHistoryEndSeq: 5, hasMore: true, cursor: 5 })
+    expect(delta.records.map(item => item.event.seq)).toEqual([4, 5])
+    if (relay) expect(await read(hint, false)).toEqual(await read({}, false))
+  })
+
+  it('keeps the complete opening when the browser offer is incomplete, stale or outside the live cut', async () => {
+    const { browser, offer } = await browserFixture()
+    const full = await opening(browser, base)
+    const { knownHistoryVersion, knownHistoryEndSeq, historyWindowStart } = offer
+    for (const request of [
+      { ...base, knownHistoryVersion, historyWindowStart },
+      { ...base, knownHistoryEndSeq, historyWindowStart },
+      { ...base, knownHistoryVersion, knownHistoryEndSeq },
+      { ...offer, knownHistoryVersion: 'another-version' },
+      { ...offer, historyWindowStart: 1 },
+      ...[-1, 0, 1, 3.5, knownHistoryEndSeq + 1, Number.MAX_SAFE_INTEGER + 1].map(end => ({ ...offer, knownHistoryEndSeq: end })),
+    ]) expect(await opening(browser, request)).toEqual(full)
+    expect(await opening(browser, offer, false)).toEqual(await opening(browser, base, false))
+    const unverified = { ...offer, historyRouteEpoch: 'remote' }
+    expect(await opening(browser, unverified)).toEqual(await opening(browser, { ...base, historyRouteEpoch: 'remote' }))
+  })
+
+  it.each(['new message', 'wider message window', '257 new events'])(
+    'falls back when the previous overlap no longer fits the opening policy (%s)', async (change) => {
+      const { browser, offer } = await browserFixture(1)
+      expect(offer).toMatchObject({ historyWindowStart: 3, knownHistoryEndSeq: 5 })
+      if (change === 'new message') {
+        append(browser.session, 'user/message', createUserMessage({
+          content: [{ type: 'text', text: 'third message' }], source: { kind: 'user' },
+        }), { surfaceOp: 'append' })
+      } else if (change === '257 new events') {
+        for (let i = 0; i < 257; i++) append(browser.session, 'fixture/new', { i })
+      }
+      const maxMessages = change === 'wider message window' ? 2 : 1
+      const reply = await opening(browser, { ...offer, maxMessages })
+      expect(reply).not.toHaveProperty('knownHistoryEndSeq')
+      expect(reply).toEqual(await opening(browser, { ...base, historyWindowStart: 3, maxMessages }))
+    },
+  )
+
+  it('falls back to a complete opening for an overlap larger than 512 KiB', async () => {
+    const { browser, offer } = await browserFixture()
+    append(browser.session, 'fixture/large', { text: '界'.repeat(180_000) })
+    const held = await opening(browser, base)
+    append(browser.session, 'fixture/new', { n: 6 })
+    const full = await opening(browser, base)
+    const request = { ...offer, knownHistoryEndSeq: held.cursor + 1 }
+    expect(await opening(browser, request)).toEqual(full)
+  })
+
+  it('sends the complete authoritative opening after a rewind even with a known prefix', async () => {
+    const { browser, offer } = await browserFixture()
+    browser.session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'revised' }], source: { kind: 'dsh-rewind' },
+    }), {
+      surfaceOp: { op: 'replace', startSeq: SessionSeq(1), endSeq: SessionSeq(3) },
+      sourceEventSeqs: [SessionSeq(1), SessionSeq(3)],
+    })
+    const full = await opening(browser, { ...base, knownHistoryVersion: offer.knownHistoryVersion })
+    expect(full.historyVersion).not.toBe(offer.knownHistoryVersion)
+    expect(full.records).toHaveLength(6)
+    expect(await opening(browser, offer)).toEqual(full)
+  })
+})
+
 describe('Desktop opening acknowledgement', () => {
   it('acknowledges the exact held range and keeps every computed field', async () => {
     const f = await fixture()

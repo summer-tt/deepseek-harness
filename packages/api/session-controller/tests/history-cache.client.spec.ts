@@ -4,6 +4,7 @@ import { RemoteStreamCarrierError } from '@deepseek-ai/dsh-api-gateway/client'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { SessionManager } from '../src/client/sessions/manager.ts'
 import { SessionId, SessionSeq } from '@deepseek-ai/dsh-session/types'
+import { LlmAttemptId } from '@deepseek-ai/dsh-llm'
 import { MessageId } from '@deepseek-ai/dsh-llm/brand'
 import { RemoteError, type PeerId, type RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
 import { ok, type RemoteMock } from '@deepseek-ai/dsh-remote-mock'
@@ -190,6 +191,137 @@ it('displays a verified remote tail across a same-route switch before the replac
   }
 })
 
+it('checks a sliding Web opening once and reuses the verified overlap including live appends', async ({ mock, start }) => {
+  catalog(mock, A, B)
+  const count = 256
+  const skipped = 4
+  const events = Array.from({ length: count + 2 }, (_, i) => i === 0
+    ? ev.turnStart(SessionSeq(i), 52)
+    : ev.toolResult(SessionSeq(i), 52, `call-${i}`, `result ${i} ${'x'.repeat(16_384)}`))
+  const opening = historyValue(events)
+  const historyVersion = 'journal-one'
+  const requests: SessionFollowRequest[] = []
+  const confirm = Promise.withResolvers<undefined>()
+  let reads = 0
+  mock.stream(FOLLOW, async ([value], stream) => {
+    const request = followRequest(value)
+    if (request.address.kind === 'session' && request.address.sessionId === B) {
+      stream.push(followSnapshot(page(0, 1), request))
+      return
+    }
+    requests.push(request)
+    if (requests.length === 1) {
+      stream.push({ ...followSnapshot(opening, request, count - 1), historyVersion })
+      return
+    }
+    await confirm.promise
+    const decoded = structuredClone(events.slice(skipped))
+    // Count traversals of the newly decoded overlap separately from the new tail.
+    for (const event of decoded) {
+      if (event.seq > count || event.type !== 'tool/result') continue
+      const block = event.data.message.content[0]
+      if (block?.type !== 'text') continue
+      const text = block.text
+      Object.defineProperty(block, 'text', { enumerable: true, get() { reads++; return text } })
+    }
+    stream.push({ ...followSnapshot(historyValue(decoded, true), request), historyVersion })
+  })
+  const { ctx } = await start()
+  await ctx.sessions.refresh()
+  await emit(mock, 'api-session/history-owner', OWNER)
+  using first = ctx.sessions.retain(A, { source: 'gateway' })
+  await first.ready
+  mock.streams.push(FOLLOW, opening.records[count]!)
+  await mock.streams.drained(FOLLOW)
+  const prior = first.binding.eventSource.getSnapshot().entries
+  expect(prior).toHaveLength(count + 1)
+  first.release()
+  using other = ctx.sessions.retain(B, { source: 'gateway' })
+  await other.ready
+  other.release()
+  using returned = ctx.sessions.retain(A, { source: 'gateway' })
+  const { session, eventSource } = returned.binding
+  try {
+    expect(session.getSnapshot().historyAvailability).toBe('cached')
+    expect(eventSource.getSnapshot().entries.at(-1)).toBe(prior.at(-1))
+  } finally {
+    confirm.resolve(undefined)
+  }
+  await returned.ready
+  expect(requests[1]).toMatchObject({ verifiedHistoryWindow: true, browserHistoryVersion: true })
+  expect(session.getSnapshot().historyAvailability).toBe('confirmed')
+  const confirmed = eventSource.getSnapshot()
+  expect(confirmed.entries.map(entry => entry.event.seq)).toEqual(opening.records.map(entry => entry.event.seq))
+  expect(confirmed.entries.slice(0, prior.length).every((entry, index) => entry === prior[index])).toBe(true)
+  expect(confirmed.change.kind).toBe('history-append')
+  expect(reads).toBeLessThanOrEqual(count + 1 - skipped)
+})
+
+for (const response of ['unchanged', 'appended', 'older Host', 'missing version', 'wrong version', 'wrong end',
+  'missing overlap', 'conflicting overlap', 'missing tail', 'gap', 'wrong header']) {
+  it(`Web incremental opening with ${response} keeps the verified prefix and publishes only accepted records`, async ({ mock, start }) => {
+    catalog(mock, A)
+    const requests: SessionFollowRequest[] = []
+    const version = 'journal-one'
+    const retry = !['unchanged', 'appended', 'older Host'].includes(response)
+    const last = response === 'unchanged' ? 7 : 9
+    mock.stream(FOLLOW, ([value], stream) => {
+      const request = followRequest(value)
+      requests.push(request)
+      if (requests.length === 1 || requests.length > 2 || response === 'older Host') {
+        stream.push({ ...followSnapshot(page(2, requests.length === 1 ? 6 : last), request), historyVersion: version })
+        return
+      }
+      const frame = followSnapshot(page(7, last), request)
+      const records = frame.records.flatMap((item) => {
+        const seq = item.event.seq
+        if (response === 'missing overlap' && seq === 7 || response === 'missing tail' && seq === last
+          || response === 'gap' && seq === 8) return []
+        if (response === 'conflicting overlap' && seq === 7) return [record(seq, 'wrong overlap')]
+        return [retry && seq > 7 ? record(seq, 'unverified tail') : item]
+      })
+      stream.push({
+        ...frame, records, knownHistoryEndSeq: response === 'wrong end' ? 9 : 8,
+        ...(response === 'wrong header' ? { header: { ...frame.header, createdAt: 99 } } : {}),
+        ...(response === 'missing version' ? {} : { historyVersion: response === 'wrong version' ? 'journal-two' : version }),
+      })
+    })
+    const { ctx } = await start()
+    await ctx.sessions.refresh()
+    await emit(mock, 'api-session/history-owner', OWNER)
+    using first = ctx.sessions.retain(A, { source: 'gateway' })
+    await first.ready
+    expect(requests[0]).not.toHaveProperty('knownHistoryEndSeq')
+    mock.streams.push(FOLLOW, record(7))
+    await mock.streams.drained(FOLLOW)
+    const prior = first.binding.eventSource.getSnapshot().entries
+    expect(prior.at(-1)?.event.seq).toBe(7)
+    first.release()
+    using returned = ctx.sessions.retain(A, { source: 'gateway' })
+    const { eventSource, session } = returned.binding
+    expect(session.getSnapshot().historyAvailability).toBe('cached')
+    const published: (typeof prior)[] = []
+    const off = eventSource.subscribe(() => { published.push(eventSource.getSnapshot().entries) })
+    try {
+      await mock.streams.opened(FOLLOW, 2)
+      expect(requests[1]).toMatchObject({
+        knownHistoryVersion: version, historyWindowStart: 2, knownHistoryEndSeq: 8,
+        verifiedHistoryWindow: true, browserHistoryVersion: true,
+      })
+      await vi.waitFor(() => { expect(session.getSnapshot().historyAvailability).toBe('confirmed') })
+      expect(requests).toHaveLength(retry ? 3 : 2)
+      if (retry) expect(requests[2]).not.toHaveProperty('knownHistoryEndSeq')
+      const snapshot = eventSource.getSnapshot()
+      expect(snapshot.entries.map(item => item.event)).toEqual(page(2, last).records.map(item => item.event))
+      expect(prior.every((item, i) => snapshot.entries[i] === item)).toBe(true)
+      expect(published).toEqual(last === 7 ? [] : [snapshot.entries])
+      if (last > 7) expect(snapshot.change.kind).toBe('history-append')
+      expect(snapshot.hasMore).toBe(true)
+      expect(mock.remote.session.page).not.toHaveBeenCalled()
+    } finally { off() }
+  })
+}
+
 it('reuses the complete window after A → B → A with zero notifications and excludes any unconsumed page', async ({ mock, start }) => {
   catalog(mock, A, B)
   const requests: SessionFollowRequest[] = []
@@ -374,6 +506,104 @@ it('retains an entire 1,500-record window with a nonzero head even when its firs
 })
 
 const versionedRoute = { ...ROUTE, cacheEpoch: 'paired', cacheRevision: 1, historyPageVersion: 4 } as const
+
+for (const scenario of ['complete', 'complete relay', 'live assistant', 'cropped at release', 'cropped while parked']) {
+  it(`marks a cached running tail as complete only when the entire visible feed survived (${scenario})`, async ({ mock, start }) => {
+    const id = scenario === 'complete relay' ? PARENT : A
+    const cropped = scenario.startsWith('cropped')
+    const streaming = scenario === 'live assistant'
+    const opening = historyValue([
+      ev.turnStart(SessionSeq(0), 1), ev.user(SessionSeq(1), cropped ? 'x'.repeat(600_000) : 'question'),
+      ev.toolResult(SessionSeq(2), 1, 'completed-tool', 'durable result'),
+    ])
+    mock.remote.session.list.mockResolvedValue(ok({ items: [{
+      sessionId: id, agentAvailable: true, blank: false, running: true, updatedAt: 1,
+    }] }))
+    mock.stream(FOLLOW, ([value], stream) => {
+      const frame = followSnapshot(opening, followRequest(value), 2, streaming ? {
+        revision: 1, activeAttempt: {
+          attemptId: LlmAttemptId('running-attempt'), turn: 1, step: 2, startedAfterSeq: SessionSeq(2), nextIndex: 1,
+          stream: [{ type: 'text-chunks', time0: 20, index: 0, dt: [], texts: ['streaming answer'] }],
+        },
+      } : { revision: 0 })
+      stream.push({ ...frame, historyVersion: 'running-version' })
+    })
+    const { ctx } = await start()
+    const shrink = () => { ctx.sessionHistoryCache.setBudget({ historyCacheSessionMiB: 1, historyCachePageMiB: 8 }) }
+    await ctx.sessions.refresh()
+    await emit(mock, 'api-session/history-owner', OWNER)
+    if (id === PARENT) await emit(mock, 'api-session/history-route', versionedRoute)
+    using first = ctx.sessions.retain(id, { source: 'gateway' })
+    await first.ready
+    const shown = first.binding.eventSource.getSnapshot().entries
+    expect(shown.at(-1)?.event.type).toBe(streaming ? 'assistant/live-chunk' : 'tool/result')
+    if (scenario === 'cropped at release') shrink()
+    first.release()
+    if (scenario === 'cropped while parked') shrink()
+    using returned = ctx.sessions.retain(id, { source: 'gateway' })
+    const { session, eventSource } = returned.binding
+    const preview = session.getSnapshot()
+    expect(preview).toMatchObject({ running: true, historyAvailability: 'cached', openState: 'loading' })
+    expect(eventSource.getSnapshot().entries.map(entry => entry.event.seq)).toEqual(cropped ? [2] : [0, 1, 2])
+    if (streaming || cropped) expect(preview).not.toHaveProperty('cachedTailComplete', true)
+    else expect(preview).toMatchObject({ cachedTailComplete: true })
+    await returned.ready
+    expect(session.getSnapshot().historyAvailability).toBe('confirmed')
+    expect(eventSource.getSnapshot().entries.map(entry => entry.event)).toEqual(shown.map(entry => entry.event))
+  })
+}
+
+for (const response of ['delta', 'older Host', 'revoked route']) {
+  it(`Web incremental opening on a v4 relay accepts only an authorized window with ${response}`, async ({ mock, start }) => {
+    catalog(mock, PARENT)
+    const requests: SessionFollowRequest[] = []
+    const historyVersion = 'remote-journal'
+    const release = Promise.withResolvers<undefined>()
+    mock.stream(FOLLOW, async ([value], stream) => {
+      const request = followRequest(value)
+      requests.push(request)
+      if (requests.length === 1) {
+        stream.push({ ...followSnapshot(page(3, 4), request), historyVersion })
+        return
+      }
+      await release.promise
+      const frame = response === 'older Host' ? followSnapshot(page(3, 5), request)
+        : { ...followSnapshot(page(4, 5), request), knownHistoryEndSeq: 5 }
+      stream.push({ ...frame, historyVersion })
+    })
+    const { ctx } = await start()
+    await ctx.sessions.refresh()
+    await emit(mock, 'api-session/history-owner', OWNER)
+    await emit(mock, 'api-session/history-route', versionedRoute)
+    using first = ctx.sessions.retain(PARENT, { source: 'gateway' })
+    await first.ready
+    const old = first.binding.eventSource.getSnapshot().entries
+    first.release()
+    using reopened = ctx.sessions.retain(PARENT, { source: 'gateway' })
+    const { session, eventSource } = reopened.binding
+    try {
+      await mock.streams.opened(FOLLOW, 2)
+      expect(session.getSnapshot().historyAvailability).toBe('cached')
+      expect.soft(requests[1]).toMatchObject({
+        verifiedHistoryWindow: true, historyRouteEpoch: ROUTE.routeEpoch, remoteHistoryPageVersion: 4,
+        knownHistoryVersion: historyVersion, historyWindowStart: 3, knownHistoryEndSeq: 5,
+      })
+      if (response === 'revoked route') await emit(mock, 'api-session/history-route', { ...versionedRoute, available: false })
+    } finally { release.resolve(undefined) }
+    if (response === 'revoked route') {
+      await mock.streams.drained(FOLLOW)
+      expect(eventSource.getSnapshot().entries).toEqual([])
+      expect(session.getSnapshot().historyAvailability).toBe('unavailable')
+      return
+    }
+    await reopened.ready
+    expect(session.getSnapshot().historyAvailability).toBe('confirmed')
+    const entries = eventSource.getSnapshot().entries
+    expect(entries.map(item => item.event.seq)).toEqual([3, 4, 5])
+    expect(entries[0]).toBe(old[0])
+    expect(requests).toHaveLength(2)
+  })
+}
 
 it('reopens only the original Web history window at the explicit tail and keeps older rows seekable', async ({ mock, start }) => {
   catalog(mock, A)

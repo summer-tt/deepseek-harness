@@ -1216,6 +1216,212 @@ describe('ChatView', () => {
     expect(uncapped(body)).toBe(false)
   })
 
+  it.each([true, false])('shows a cached running tail before follow only with a complete preview (%s)', (complete) => {
+    const preview = {
+      running: true, openState: 'loading', historyAvailability: 'cached', historyEpoch: 1,
+      ...(complete ? { cachedTailComplete: true } : {}),
+    } as const
+    const h = makeHarness({ nodes: [userInTurn(1, 'active prompt', 1), assistant(2, 'last settled step', 1, 1)] }, preview)
+    h.setHistory({ firstSeq: 1, reconciliation: 1 })
+    const view = render(<h.ChatView {...h.props} />)
+    const initial = view.queryByText('last settled step')
+    expect(initial !== null).toBe(complete)
+    expect(view.queryByText(zh['chat.loadingHistory']) === null).toBe(complete)
+    act(() => {
+      if (!complete) h.setChat({ partial: { turn: 1, step: 2, blocks: [{ kind: 'text', text: 'streaming answer' }] } })
+      h.setSession({ openState: 'open', historyAvailability: 'confirmed' })
+    })
+    expect(view.queryByText(zh['chat.loadingHistory'])).toBeNull()
+    if (complete) expect(view.getByText('last settled step')).toBe(initial)
+    else expect(view.getByText('streaming answer')).toBeTruthy()
+  })
+
+  async function runningTools(mode: 'standard' | 'detailed', sizes: readonly number[], withDisclosure = false) {
+    vi.useFakeTimers()
+    const observers = new Set<Observer>()
+    class Observer implements ResizeObserver {
+      constructor(readonly callback: ResizeObserverCallback) { observers.add(this) }
+      observe(): void {}
+      unobserve(): void {}
+      disconnect(): void { observers.delete(this) }
+    }
+    vi.stubGlobal('ResizeObserver', Observer)
+    const turn = 52
+    const count = sizes.reduce<number>((sum, n) => sum + n, 0)
+    const groups = new ConversationGroupStore<ProcessGroupData>()
+    const nodes = [userInTurn(1, 'question', turn)]
+    let index = 0
+    for (const size of sizes) {
+      if (index > 0) nodes.push(steering(nodes.length + 1, `direction ${index}`, turn))
+      for (let i = 0; i < size && index < count - 1; i++, index++) {
+        const tool = { ...toolResult(nodes.length + 1, `work-${index}`), turn }
+        nodes.push(tool)
+      }
+    }
+    const builder = new ChatSnapshotBuilder()
+    const state = new ProcessState()
+    const project = (last: number) => installGroupedSnapshot(builder, state, groups, chatSnapshotFixture({
+      nodes: [...nodes], runningCalls: [{ ...runningCall(`work-${last}`), turn }],
+      turnTimings: new Map([[turn, { startTime: 0 }]]),
+    }))
+    const h = makeHarness({ chat: project(count - 1) }, { running: true, historyEpoch: 1 })
+    const append = () => {
+      const tool = { ...toolResult(nodes.length + 1, `work-${count - 1}`), turn }
+      nodes.push(tool)
+      act(() => {
+        h.set({ chat: project(count) })
+        h.setGrouped(groups)
+      })
+    }
+    if (withDisclosure) {
+      function Disclosure({ context }: { context: ChatNodeHookContext }) {
+        const useDisclosure = CHAT_NODE_INJECT.hooks.disclosure(h.props, context)
+        const { expanded, toggle } = useDisclosure('tool-detail')
+        return <button type="button" aria-expanded={expanded} onClick={toggle}>Details</button>
+      }
+      h.setNodeRenderer((_key, owner, opts) => owner.node.kind === 'tool-call'
+        ? <Disclosure context={opts.hookContext} /> : opts.fallback)
+    }
+    const bindingId = 'running-tools' as NonNullable<NonNullable<ConversationSnapshot['history']>['bindingId']>
+    h.setHistory({ bindingId, historyEpoch: 1, firstSeq: 1, reconciliation: 1 })
+    h.setGrouped(groups)
+    h.setTranscriptView(mode)
+    const host = document.createElement('div')
+    host.setAttribute('data-conversation-scroll', '')
+    document.body.append(host)
+    const capped = mode === 'standard'
+    const contents = () => [...host.querySelectorAll<HTMLElement>('[data-step-process-content]')]
+    const size = (child: Element) => child.hasAttribute('data-chat-node-key') ? 60
+      : child instanceof HTMLElement ? Number.parseFloat(child.style.height) || 0 : 0
+    const fullHeight = (content: HTMLElement) => Array.from(content.children).reduce((sum, child) => sum + size(child), 0)
+    const total = () => contents().reduce((sum, content, i) => sum + fullHeight(content) + (i ? 60 : 0), 0)
+    const metrics = (port: HTMLElement, height: number, full: () => number) => {
+      let top = 0
+      Object.defineProperties(port, {
+        scrollHeight: { get: full }, clientHeight: { value: height },
+        scrollTop: { get: () => top, set: (value: number) => { top = Math.max(0, Math.min(value, full() - height)) } },
+      })
+    }
+    metrics(host, 360, () => 120 + (capped ? 240 : total()) + 60)
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this === host) return new DOMRect(0, 0, 640, 360)
+      const parent = this.closest('[data-chat-group-key]')?.querySelector<HTMLElement>('[data-step-process-content]')
+      if (!parent) return new DOMRect(0, -host.scrollTop, 640, host.scrollHeight)
+      let y = 120 - host.scrollTop
+      for (const previous of contents()) {
+        if (previous === parent) break
+        y += fullHeight(previous) + 60
+      }
+      if (this.matches('[data-step-process-body], [data-chat-group-key]')) return new DOMRect(0, y, 640, capped ? 240 : fullHeight(parent))
+      y -= parent.parentElement!.scrollTop
+      if (this === parent) return new DOMRect(0, y, 640, fullHeight(parent))
+      for (let sibling = this.previousElementSibling; sibling; sibling = sibling.previousElementSibling) y += size(sibling)
+      return new DOMRect(0, y, 640, size(this))
+    })
+    render(<h.ChatView {...h.props} />, { container: host })
+    expect(host.querySelectorAll('[data-chat-group-key]')).toHaveLength(sizes.length)
+    const body = host.querySelector<HTMLElement>('[data-step-process-body]')!
+    if (capped) {
+      metrics(body, 240, total)
+      fireEvent.click(host.querySelector('[data-process-activity]')!)
+    }
+    const settle = async () => {
+      for (let i = 0; i < 3; i++) {
+        act(() => { for (const observer of [...observers]) observer.callback([], observer) })
+        await act(async () => { await vi.advanceTimersByTimeAsync(32) })
+      }
+    }
+    await settle()
+    const port = capped ? body : host
+    const member = (i: number) => host.querySelector<HTMLElement>(`[data-chat-node-key="fixture:tool:work-${i}"]`)
+    const mounted = () => host.querySelectorAll('[data-step-process-content] [data-chat-node-key]').length
+    const limit = sizes.length === 1 ? 60 : 160
+    const visible = (i: number) => {
+      const row = member(i)!
+      expect(row, `Expected tool work-${i} to be mounted`).not.toBeNull()
+      expect(row.closest('[hidden]')).toBeNull()
+      expect(row.getBoundingClientRect().bottom).toBeGreaterThan(port.getBoundingClientRect().top)
+      expect(row.getBoundingClientRect().top).toBeLessThan(port.getBoundingClientRect().bottom)
+    }
+    const reveal = async (target: number) => {
+      const detail = { sessionId: SID, bindingId, historyEpoch: 1, key: `fixture:tool:work-${target}` }
+      fireEvent(host.querySelector('[data-chat-history-session]')!, new CustomEvent('dsh:chat-reveal', { detail }))
+      await settle()
+    }
+    return { h, count, port, member, mounted, visible, limit, settle, reveal, append, host }
+  }
+
+  it.each([
+    { mode: 'standard', sizes: [300] }, { mode: 'detailed', sizes: [300] },
+    { mode: 'detailed', sizes: [96, 94, 38, 25, 15, 8, 3] },
+  ] as const)('windows a running tool group and reveals unmounted members in $mode mode ($sizes)', async ({ mode, sizes }) => {
+    const { h, count, port, member, mounted, visible, limit, settle, reveal } = await runningTools(mode, sizes)
+    expect(port.scrollHeight).toBeGreaterThan(port.clientHeight)
+    visible(count - 1)
+    expect.soft(new Set(h.toolOwners.map(tool => tool.callId)).size).toBeLessThan(limit)
+    expect.soft(mounted()).toBeLessThan(limit)
+    expect.soft(member(0) === null).toBe(true)
+    readerScroll(port, 0)
+    await settle()
+    visible(0)
+    expect.soft(mounted()).toBeLessThan(limit)
+    if (sizes.length === 1) expect.soft(member(count - 1) === null).toBe(true)
+    const target = 150
+    expect.soft(member(target) === null).toBe(true)
+    await reveal(target)
+    visible(target)
+    expect(mounted()).toBeLessThan(limit)
+  })
+
+  it('reopens a collapsed running tool group and reveals the same search hit again after scrolling away', async () => {
+    const { host, port, member, visible, settle, reveal } = await runningTools('standard', [300])
+    fireEvent.click(host.querySelector('[data-process-activity]')!)
+    await settle()
+    expect(port.hidden).toBe(true)
+    await reveal(150)
+    visible(150)
+    readerScroll(port, 0)
+    await settle()
+    visible(0)
+    expect(member(150) === null).toBe(true)
+    await reveal(150)
+    visible(150)
+  })
+
+  it('restores an expanded detail after its running tool group member leaves the window', async () => {
+    const { port, member, visible, settle } = await runningTools('standard', [300], true)
+    readerScroll(port, 0)
+    await settle()
+    visible(0)
+    const details = () => member(0)!.querySelector('button')!
+    fireEvent.click(details())
+    expect(details().getAttribute('aria-expanded')).toBe('true')
+    readerScroll(port, port.scrollHeight)
+    await settle()
+    visible(299)
+    expect.soft(member(0) === null).toBe(true)
+    readerScroll(port, 0)
+    await settle()
+    visible(0)
+    expect(details().getAttribute('aria-expanded')).toBe('true')
+  })
+
+  it('preserves the reading position when a running tool group gains a new tail', async () => {
+    const { port, member, settle, append, visible } = await runningTools('standard', [300])
+    readerScroll(port, 0)
+    await settle()
+    visible(0)
+    const top = member(0)!.getBoundingClientRect().top
+    append()
+    await settle()
+    visible(0)
+    expect(member(0)!.getBoundingClientRect().top).toBe(top)
+    expect.soft(member(300) === null).toBe(true)
+    readerScroll(port, port.scrollHeight)
+    await settle()
+    visible(300)
+  })
+
   it.each([
     { initialHeight: 200, closed: true },
     { initialHeight: 600, closed: true },
