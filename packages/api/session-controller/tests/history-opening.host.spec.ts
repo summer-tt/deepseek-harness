@@ -77,19 +77,72 @@ async function opening(
 describe('Web incremental opening', () => {
   const base = { browserHistoryVersion: true, verifiedHistoryWindow: true, assistantStream: true } as const
 
-  async function browserFixture(maxMessages?: number) {
+  async function verifiedBrowser() {
     const f = await fixture()
     const browserPeer = new Peer(f.ctx, { principal: { kind: 'owner' } })
     f.ctx.provide('connection', { browserPeer } as never)
-    seed(f.session)
-    const browser = { ...f, peer: browserPeer }
+    return { ...f, peer: browserPeer }
+  }
+
+  async function browserFixture(maxMessages?: number) {
+    const browser = await verifiedBrowser()
+    seed(browser.session)
     const request = maxMessages === undefined ? base : { ...base, maxMessages }
+    return holdWindow(browser, request)
+  }
+
+  async function holdWindow(browser: Awaited<ReturnType<typeof verifiedBrowser>>, request: Omit<SessionFollowRequest, 'address'>) {
     const first = await opening(browser, request)
     const historyWindowStart = first.records[0]?.event.seq
     if (!first.historyVersion || historyWindowStart === undefined) throw new Error('expected a verified browser opening')
     const offer = { ...request, historyWindowStart, knownHistoryVersion: first.historyVersion, knownHistoryEndSeq: first.cursor + 1 }
-    return { browser, offer }
+    return { browser, request, offer, first }
   }
+
+  async function turnWindowWithEarlierSource(maxMessages: number) {
+    const browser = await verifiedBrowser()
+    const { session } = browser
+    append(session, 'fixture/source', {})
+    const source = SessionSeq(0)
+    for (const turn of [1, 2]) {
+      session.append('turn/start', { turn })
+      for (let i = 0; i < 25; i++) {
+        session.append('user/message', createUserMessage({
+          content: [{ type: 'text', text: `input ${turn}/${i}` }], source: { kind: 'user' },
+        }), { surfaceOp: 'append', ...(turn === 1 && i === 0 ? { sourceEventSeqs: [source] } : {}) })
+      }
+      session.append('turn/end', { turn, reason: { kind: 'completed' } })
+    }
+    const held = await holdWindow(browser, { ...base, maxMessages, turnWindow: { minMessages: 50, minTurns: 2 } })
+    expect(held.first.records[0]?.event).toMatchObject({ type: 'turn/start', seq: 1 })
+    expect(held.first.records[1]?.event).toMatchObject({ type: 'user/message', sourceEventSeqs: [source] })
+    expect(held.first.hasMore).toBe(true)
+    return held
+  }
+
+  it.each([0, 1])('reopens a turn window citing an earlier source with only the overlap and %i new events', async (added) => {
+    const { browser, offer, first } = await turnWindowWithEarlierSource(500)
+    if (added) append(browser.session, 'fixture/new', {})
+    const delta = await opening(browser, offer)
+    expect(delta.records.map(record => record.event.seq)).toEqual(added ? [first.cursor, first.cursor + 1] : [first.cursor])
+    expect(delta.records[0]).toEqual(first.records.at(-1))
+    expect(delta).toMatchObject({
+      historyVersion: first.historyVersion, knownHistoryEndSeq: first.cursor + 1, cursor: first.cursor + added, hasMore: true,
+    })
+  })
+
+  it('falls back when an append makes the cited message the cutoff and brings its earlier source into the page', async () => {
+    const { browser, request, offer } = await turnWindowWithEarlierSource(51)
+    browser.session.append('turn/start', { turn: 3 })
+    browser.session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'next' }], source: { kind: 'user' },
+    }), { surfaceOp: 'append' })
+    const reply = await opening(browser, offer)
+    expect(reply).not.toHaveProperty('knownHistoryEndSeq')
+    expect(reply.records[0]?.event).toMatchObject({ type: 'fixture/source', seq: 0 })
+    expect(reply.hasMore).toBe(false)
+    expect(reply).toEqual(await opening(browser, request))
+  })
 
   it.each([0, 2])('reads only the overlap and %i appended events, retaining the current metadata', async (added) => {
     const { browser, offer } = await browserFixture()
