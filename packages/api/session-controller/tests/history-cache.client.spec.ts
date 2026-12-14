@@ -628,6 +628,83 @@ it('sends offline suffix as history, keeps live appends separate, and rewinds th
   })
 })
 
+for (const source of ['active relay', 'parked relay', 'local marker']) {
+  for (const proof of ['valid', 'same version', 'missing', 'revoked']) {
+    it(`hides the rewind candidate until a new version proves its prefix (${source}, ${proof})`, async ({ mock, start }) => {
+      const local = source === 'local marker'
+      const parked = source === 'parked relay'
+      const id = local ? A : PARENT
+      const notice = { serverId: ROUTE.serverId, sessionId: id, routeEpoch: ROUTE.routeEpoch }
+      const initial = historyValue([
+        ev.turnStart(SessionSeq(2), 1), ev.user(SessionSeq(3), 'keep'), ev.turnEnd(SessionSeq(4), 1),
+        ev.turnStart(SessionSeq(5), 2), ev.user(SessionSeq(6), 'rewind'), ev.turnEnd(SessionSeq(7), 2),
+      ], true)
+      const marker = { type: 'event' as const, event: {
+        type: 'user/message', seq: 8, time: 8,
+        data: { id: 'rewound', content: [], source: { kind: 'dsh-rewind' } },
+        surfaceOp: { op: 'replace', startSeq: 6, endSeq: 6 }, sourceEventSeqs: [6],
+      } }
+      const requests: SessionFollowRequest[] = []
+      const pending = Promise.withResolvers<undefined>()
+      catalog(mock, id)
+      mock.stream(FOLLOW, async ([value], stream) => {
+        const request = followRequest(value)
+        requests.push(request)
+        if (requests.length === 1) {
+          stream.push({ ...followSnapshot(initial, request), historyVersion: 'v1' })
+          return
+        }
+        await pending.promise
+        const tail = { records: [...initial.records.slice(4), marker], hasMore: true }
+        stream.push({ ...followSnapshot(tail, request), historyVersion: proof === 'same version' ? 'v1' : 'v2',
+          ...(proof === 'missing' ? {} : { previousHistoryVersion: 'v1', unchangedBeforeSeq: 6 }) })
+      })
+      const { ctx } = await start()
+      await ctx.sessions.refresh()
+      await emit(mock, 'api-session/history-owner', OWNER)
+      if (!local) await emit(mock, 'api-session/history-route', versionedRoute)
+      using first = ctx.sessions.retain(id, { source: 'gateway' })
+      await first.ready
+      const old = first.binding.eventSource.getSnapshot().entries
+      const position = first.binding.session.readingPosition?.('chat')
+      position?.write({ seq: 3 })
+      expect(position?.read()).toEqual({ seq: 3 })
+      if (parked) first.release()
+      try {
+        if (local) {
+          mock.streams.push(FOLLOW, marker)
+          await mock.streams.drained(FOLLOW)
+        } else await emit(mock, 'api-session/history-rewound', notice)
+        if (proof === 'revoked' && parked) {
+          await emit(mock, 'api-session/history-route', { ...versionedRoute, routeEpoch: 'new', cacheEpoch: 'new', cacheRevision: 2 })
+        }
+        using reopened = parked ? ctx.sessions.retain(id, { source: 'gateway' }) : undefined
+        const { eventSource, session } = (reopened ?? first).binding
+        expect(eventSource.getSnapshot().entries.map(entry => entry.event.seq)).toEqual([])
+        expect(session.getSnapshot().historyAvailability).toBe('unavailable')
+        await mock.streams.opened(FOLLOW, 2)
+        if (proof === 'revoked' && !parked) {
+          if (local) await emit(mock, 'api-session/history-owner', { ...OWNER, ownerEpoch: 'new' })
+          else await emit(mock, 'api-session/history-unshared', notice)
+          pending.resolve(undefined)
+          await mock.streams.drained(FOLLOW)
+          expect(eventSource.getSnapshot().entries.some(entry => entry.event.seq < 6)).toBe(false)
+          expect(position?.read()).toBeUndefined()
+          return
+        }
+        pending.resolve(undefined)
+        await vi.waitFor(() => { expect(session.getSnapshot().historyAvailability).toBe('confirmed') })
+        const entries = eventSource.getSnapshot().entries
+        expect(session.readingPosition?.('chat')?.read()).toBeUndefined()
+        expect(entries.map(entry => entry.event.seq)).toEqual(proof === 'valid' ? [2, 3, 4, 5, 6, 7, 8] : [6, 7, 8])
+        if (proof === 'valid') expect(entries[0]).toBe(old[0])
+        if (proof === 'revoked') expect(requests[1]).not.toHaveProperty('knownHistoryVersion')
+        else expect(requests[1]).toMatchObject({ knownHistoryVersion: 'v1' })
+      } finally { pending.resolve(undefined) }
+    })
+  }
+}
+
 for (const kind of ['page', 'event']) {
   it(`reopens rewound history after a ${kind} without revoking the remote route`, async ({ mock, start }) => {
     catalog(mock, PARENT)
