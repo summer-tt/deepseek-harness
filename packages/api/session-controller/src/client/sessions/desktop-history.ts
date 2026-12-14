@@ -87,8 +87,8 @@ export interface SeekHistoryAuthority {
   /** Attested history generation the read was issued for. */
   readonly historyVersion: string
   /** Binding identity the read started on. */
-  readonly binding: DesktopHistoryBinding
-  /** Renderer history epoch for a remote read outside the local IPC version path. */
+  readonly binding: DesktopHistoryBinding | { readonly browser: true }
+  /** Session history epoch for a browser or Desktop relay read. */
   readonly remoteHistoryEpoch?: number
   /** Exact address the read addressed. */
   readonly address: SessionAddress

@@ -74,8 +74,9 @@ export interface SessionReadingPosition {
   /**
    * Save a small JSON position while this handle remains valid.
    * @param value - a small JSON value, or undefined to remove it.
+   * @param options - the main view may request a tail opening without replaying its consumed pages.
    */
-  write(value: unknown): void
+  write(value: unknown, options?: { atTail: boolean }): void
 }
 
 /** Identity plus the behavior verbs features may invoke on a session. */
@@ -203,6 +204,13 @@ export interface ISession {
    *   caller resolves through its ordinary paging path.
    */
   seekHistory(startSeq: number, endSeq: number): Promise<SeekHistoryWindow | undefined>
+  /**
+   * Read a retained target synchronously, including while a cached opening awaits follow.
+   * @param startSeq Inclusive first offset.
+   * @param endSeq Exclusive last offset, at most one logical page wide.
+   * @returns A fully covered range under current authority, or a miss without starting a read.
+   */
+  peekHistory?(startSeq: number, endSeq: number): SeekHistoryWindow | undefined
   /**
    * Whether a captured read authority still describes this Session.
    * @param authority - the authority recorded when the read was dispatched.

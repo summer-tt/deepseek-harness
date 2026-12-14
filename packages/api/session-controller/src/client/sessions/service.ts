@@ -274,7 +274,7 @@ export class ClientSessions implements ISessions {
    * @param ctx - client root context (scope fibers mount under it).
    * @param remote - generated Remote namespaces shared with every Session.
    * @param restartControl - stop the current projection-control generation before a journal reset.
-   * @param historyAccess - current Remote follow permission for the Session resource.
+   * @param historyAccess - current Remote follow or page permission for the Session resource.
    * @param desktopHistory - Desktop main-process history bridge, when available.
    * @param reconnectHistory - reopen the authenticated event carrier after an app-wide authority reset.
    */
@@ -282,7 +282,7 @@ export class ClientSessions implements ISessions {
     private readonly rootCtx: Context,
     remote: SessionRemotes,
     restartControl?: () => void,
-    historyAccess?: (sessionId: SessionId) => ObservableSnapshot<boolean>,
+    historyAccess?: (sessionId: SessionId, action?: 'session/page') => ObservableSnapshot<boolean>,
     desktopHistory?: DesktopHistoryBridge,
     reconnectHistory?: () => void,
   ) {

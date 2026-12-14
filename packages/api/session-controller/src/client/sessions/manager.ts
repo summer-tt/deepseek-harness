@@ -173,14 +173,14 @@ export class SessionManager {
   /**
    * @param remote - generated Remote namespaces used by catalog and history readers.
    * @param restartControl - synchronously abort the previous control generation before accepting new projection cuts.
-   * @param historyAccess - current Remote follow permission for the Session resource.
+   * @param historyAccess - current Remote follow or page permission for the Session resource.
    * @param desktopHistory - Desktop main-process history bridge, when available.
    * @param reconnectHistory - reopen the authenticated event carrier after an app-wide authority reset.
    */
   constructor(
     private readonly remote: SessionRemotes,
     private readonly restartControl?: () => void,
-    historyAccess?: (sessionId: SessionId) => ObservableSnapshot<boolean>,
+    historyAccess?: (sessionId: SessionId, action?: 'session/page') => ObservableSnapshot<boolean>,
     desktopHistory?: DesktopHistoryBridge,
     private readonly reconnectHistory?: () => void,
   ) {
@@ -307,7 +307,7 @@ export class SessionManager {
       const renderer = visited && session.canRetainRendererHistory()
       this.history.retain(session.historyAddress(), released.grant,
         this.desktopHistory === undefined || renderer ? released.window : undefined, released.older, released.displayedStart,
-        renderer, retained => session.retainHistoryView(retained))
+        renderer, retained => session.retainHistoryView(retained), released.atTail)
     }
     if (this.desktopHistory !== undefined) session.releaseDesktopHistory(true)
     this.sessions.delete(sessionId)
@@ -411,6 +411,7 @@ export class SessionManager {
         authorization: candidate => this.history.authorization(candidate),
         presentation: candidate => this.history.presentation(candidate),
         read: (candidate, grant) => this.history.read(candidate, grant),
+        seekCache: () => this.desktopHistory === undefined && this.sessions.get(sessionId) === session ? this.history : undefined,
         displayedStart: candidate => this.history.displayedStart(candidate),
         rewind: (retain) => {
           if (this.sessions.get(sessionId) !== session) return

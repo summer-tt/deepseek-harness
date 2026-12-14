@@ -33,7 +33,15 @@ export interface HistoryCacheAllocation {
   readonly estimatedBytes: number
 }
 
+interface CachedSeek {
+  readonly authorization: HistoryAuthorization
+  readonly historyVersion: string
+  readonly entries: readonly SessionLiveEventEntry[]
+  readonly weight: number
+}
+
 interface CacheEntry {
+  readonly seeks: readonly CachedSeek[]
   readonly proofOnly?: HistoryAuthorization
   readonly renderer?: true
   readonly address: SessionAddress
@@ -97,11 +105,11 @@ export class SessionHistoryCache {
 
   /**
    * @param allocationChanged - marks an allocation snapshot dirty after a mutation or access update.
-   * @param access - existing Remote follow authorization for the addressed Session.
+   * @param access - current Remote follow or page permission for the addressed Session.
    */
   constructor(
     private readonly allocationChanged?: () => void,
-    private readonly access?: (sessionId: SessionId) => ObservableSnapshot<boolean>,
+    private readonly access?: (sessionId: SessionId, action?: 'session/page') => ObservableSnapshot<boolean>,
   ) {}
 
   /** Accepted page limit in estimated bytes. */
@@ -143,7 +151,7 @@ export class SessionHistoryCache {
         this.weight -= entry.history.weight
         this.entries.set(key, {
           address: entry.address, route: entry.route, positions: entry.positions,
-          history: undefined, weight: entry.weight - entry.history.weight,
+          history: undefined, seeks: [], weight: entry.weight - entry.history.weight,
         })
         this.allocationChanged?.()
       }
@@ -182,15 +190,16 @@ export class SessionHistoryCache {
       for (const [key, entry] of this.entries) {
         const historyBudget = this.historyLimit(key)
         const current = entry.history
-        if (current !== undefined && current.weight > historyBudget) {
-          const history = selectHistory(withoutView(current.window), historyBudget, false)
-          const weight = entry.weight - current.weight + (history?.weight ?? 0)
-          if ((history === undefined && entry.positions.size === 0) || weight > this.entryLimit) this.delete(key)
-          else {
-            this.entries.set(key, { ...entry, history, weight })
-            this.weight -= entry.weight - weight
-          }
-        } else if (entry.weight > this.entryLimit) this.delete(key)
+        const seekBytes = entry.seeks.reduce((sum, seek) => sum + seek.weight, 0)
+        if ((current?.weight ?? 0) + seekBytes <= historyBudget && entry.weight <= this.entryLimit) continue
+        const history = current && current.weight > historyBudget
+          ? selectHistory(withoutView(current.window), historyBudget, false) : current
+        const weight = entry.weight - (current?.weight ?? 0) - seekBytes + (history?.weight ?? 0)
+        if ((history === undefined && entry.positions.size === 0) || weight > this.entryLimit) this.delete(key)
+        else {
+          this.entries.set(key, { ...entry, history, weight, seeks: [] })
+          this.weight -= entry.weight - weight
+        }
       }
     }
     this.evictToFit(this.pageBudget, MAX_HISTORY_CACHE_ENTRIES)
@@ -400,6 +409,81 @@ export class SessionHistoryCache {
   }
 
   /**
+   * Check both Remote actions synchronously before publishing a browser window.
+   * @param address Ordinary Session or Zen peer resource.
+   * @returns Whether the current route supports verified pages and the caller can still read them.
+   */
+  canSeek(address: SessionAddress): boolean {
+    const live = this.authorization(address)
+    return address.kind === 'session' && live !== undefined && (!live.route || live.route.historyPageVersion === 4)
+      && this.access?.(address.sessionId)?.getSnapshot() !== false
+      && this.access?.(address.sessionId, 'session/page')?.getSnapshot() !== false
+  }
+
+  /**
+   * Retire active reads even when access returns before an outstanding reply arrives.
+   * @param id Addressed Session resource.
+   * @param revoke Withdraw the active Session's authorization.
+   * @returns Unsubscribe when the reader leaves.
+   */
+  watchSeekAccess(id: SessionId, revoke: () => void): () => void {
+    const follow = this.access?.(id)
+    const page = this.access?.(id, 'session/page')
+    const stopFollow = follow?.subscribe(() => { if (!follow.getSnapshot()) revoke() })
+    const stopPage = page?.subscribe(() => { if (!page.getSnapshot()) revoke() })
+    return () => { stopFollow?.(); stopPage?.() }
+  }
+
+  /**
+   * Reuse contiguous cached records under one live grant and journal version.
+   * @param address Current Session resource.
+   * @param version Accepted history version.
+   * @param start Inclusive offset.
+   * @param end Exclusive offset.
+   * @returns An exact range, or a miss at the first gap.
+   */
+  readSeek(address: SessionAddress, version: string, start: number, end: number): readonly SessionLiveEventEntry[] | undefined {
+    const grant = this.presentation(address)
+    if (!grant || !this.canSeek(address)) return undefined
+    const live = this.authorization(address)
+    const seeks = this.touch(cacheKey(address, grant))?.seeks
+    if (!seeks?.length) return undefined
+    const result: SessionLiveEventEntry[] = []
+    while (start < end) {
+      const seek = seeks.find((item) => {
+        const first = item.entries[0]?.event.seq
+        return item.authorization === live && item.historyVersion === version
+          && first !== undefined && first <= start && first + item.entries.length > start
+      })
+      const first = seek?.entries[0]?.event.seq
+      if (!seek || first === undefined) return undefined
+      result.push(...seek.entries.slice(start - first, end - first))
+      start = first + seek.entries.length
+    }
+    return result
+  }
+
+  /**
+   * Charge an independent browser target to the same Session and page budgets as its tail.
+   * @param address Current Session resource.
+   * @param historyVersion Accepted history version.
+   * @param entries Validated, contiguous records of one seek.
+   */
+  retainSeek(address: SessionAddress, historyVersion: string, entries: readonly SessionLiveEventEntry[]): void {
+    const grant = this.presentation(address)
+    const authorization = this.authorization(address)
+    if (!grant || !authorization || !this.canSeek(address)) return
+    const key = cacheKey(address, grant)
+    const entry = this.entries.get(key)
+    if (entry?.proofOnly) return
+    const candidate = { authorization, historyVersion, entries, weight: 0 }
+    const weight = retainedWeightWithin(candidate, this.historyLimit(key) - (entry?.history?.weight ?? 0))
+    if (weight === undefined) return
+    const prior = entry?.seeks.filter(item => item.authorization === authorization && item.historyVersion === historyVersion) ?? []
+    this.store(key, address, grant, entry?.history, entry?.positions ?? new Map(), false, [{ ...candidate, weight }, ...prior])
+  }
+
+  /**
    * Read the display start independently of retained records.
    * @param address Session or subagent whose displayed head the next opening should request.
    * @returns The last expanded start even when byte compaction discarded its records.
@@ -418,21 +502,36 @@ export class SessionHistoryCache {
    * @param displayedStart Earliest displayed sequence independent of the current reading position.
    * @param renderer Retain this Desktop main view in place of the last one.
    * @param viewKey Claim a settled assembly only after its whole feed fits in the remaining budget.
+   * @param atTail Keep consumed pages separate from the next opening.
    */
   retain(address: SessionAddress, grant: HistoryAuthorization, window: DurableHistoryWindow | undefined,
     older: readonly DurableHistoryWindow['entries'][] = [], displayedStart?: number, renderer = false,
-    viewKey?: (retained: DurableHistoryWindow) => object | undefined): void {
+    viewKey?: (retained: DurableHistoryWindow) => object | undefined, atTail = false): void {
     if (this.presentation(address) !== grant) return
     const key = cacheKey(address, grant)
     const positions = this.entries.get(key)?.positions ?? new Map()
     if (renderer) this.clearRendererAllocation()
     const historyBudget = this.historyLimit(key)
-    let history = window === undefined ? undefined : selectHistory(withoutView(window), historyBudget, false, older)
+    let history = window === undefined ? undefined : selectHistory(withoutView(window), historyBudget, false, atTail ? [] : older)
     if (renderer && viewKey && history && history.weight <= historyBudget / 2) {
       const identity = viewKey(history.window)
       if (identity) history = { window: { ...history.window, viewKey: identity }, weight: history.weight * 2 }
     }
-    this.store(key, address, grant, history, positions, renderer)
+    const authorization = this.authorization(address)
+    const historyVersion = window?.historyVersion
+    const seeks = this.entries.get(key)?.seeks.filter(item =>
+      item.historyVersion === historyVersion && item.authorization === authorization) ?? []
+    if (atTail && !renderer && history && historyVersion && authorization && this.canSeek(address)) {
+      let remaining = historyBudget - history.weight - seeks.reduce((sum, seek) => sum + seek.weight, 0)
+      for (const entries of older) {
+        const candidate = { authorization, historyVersion, entries, weight: 0 }
+        const weight = retainedWeightWithin(candidate, remaining)
+        if (weight === undefined) break
+        remaining -= weight
+        seeks.push({ ...candidate, weight })
+      }
+    }
+    this.store(key, address, grant, history, positions, renderer, seeks)
     if (displayedStart === undefined) return
     const bytes = cacheEntryOverhead(key)
     const limit = MAX_POSITION_BYTES * MAX_HISTORY_CACHE_ENTRIES
@@ -463,7 +562,7 @@ export class SessionHistoryCache {
       }
       const weight = cacheEntryOverhead(key) + entry.history.weight
       this.weight -= entry.weight - weight
-      this.entries.set(key, { ...entry, proofOnly: grant, weight, positions: new Map() })
+      this.entries.set(key, { ...entry, proofOnly: grant, weight, positions: new Map(), seeks: [] })
       this.allocationChanged?.()
     }
   }
@@ -534,7 +633,7 @@ export class SessionHistoryCache {
       if (otherBytes + retained > MAX_POSITION_BYTES) return
       positions.set(key, { value: encoded, bytes: retained })
     }
-    this.store(id, address, grant, existing?.history, positions, existing?.renderer)
+    this.store(id, address, grant, existing?.history, positions, existing?.renderer, existing?.seeks)
   }
 
   private freeze(): void {
@@ -587,11 +686,24 @@ export class SessionHistoryCache {
     const source = this.access?.(sessionId)
     if (source === undefined) return true
     if (!source.getSnapshot()) return false
-    this.allocationAccess.set(key, source.subscribe(() => {
+    const stopFollow = source.subscribe(() => {
       if (source.getSnapshot()) return
       this.deleteStart(key)
       this.delete(key)
-    }))
+    })
+    const page = this.access?.(sessionId, 'session/page')
+    const stopPage = page?.subscribe(() => {
+      const entry = this.entries.get(key)
+      if (page.getSnapshot() || !entry?.seeks.length) return
+      if (!entry.history && !entry.positions.size) this.delete(key)
+      else {
+        const bytes = entry.seeks.reduce((sum, seek) => sum + seek.weight, 0)
+        this.entries.set(key, { ...entry, seeks: [], weight: entry.weight - bytes })
+        this.weight -= bytes
+        this.allocationChanged?.()
+      }
+    })
+    this.allocationAccess.set(key, () => { stopFollow(); stopPage?.() })
     return true
   }
 
@@ -602,15 +714,24 @@ export class SessionHistoryCache {
     history: RetainedWindow<DurableHistoryWindow> | undefined,
     positions: CacheEntry['positions'],
     renderer = false,
+    candidates: readonly CachedSeek[] = [],
   ): void {
     this.delete(key)
-    if (history === undefined && positions.size === 0) return
+    const seeks: CachedSeek[] = []
     let weight = cacheEntryOverhead(key) + (history?.weight ?? 0)
+    for (const seek of candidates) {
+      if (seek.weight > this.entryLimit - MAX_POSITION_BYTES - weight) continue
+      weight += seek.weight
+      seeks.push(seek)
+    }
+    if (history === undefined && positions.size === 0 && seeks.length === 0) return
     for (const position of positions.values()) weight += position.bytes
     if (weight > this.entryLimit || !this.watchAccess(key, address)) return
     // Reserve room before adding the entry so combined weight stays a safe integer.
     this.evictToFit(this.pageBudget - weight, MAX_HISTORY_CACHE_ENTRIES - 1)
-    this.entries.set(key, { address, route: grant.route, history, positions, weight, ...(renderer && history ? { renderer: true } : {}) })
+    this.entries.set(key, {
+      address, route: grant.route, history, seeks, positions, weight, ...(renderer && history ? { renderer: true } : {}),
+    })
     this.weight += weight
     this.allocationChanged?.()
   }

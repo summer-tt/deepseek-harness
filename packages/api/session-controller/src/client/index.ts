@@ -140,7 +140,7 @@ export function apply(ctx: Context): void {
   })
   const desktopHistory = desktopHistoryBridge()
   const sessions = new ClientSessions(ctx, remotes, () => { control.restart() },
-    sessionId => ctx.remoteAccess.source('session', sessionId, 'session/follow'), desktopHistory, () => { connection.reconnect() })
+    (sessionId, action) => ctx.remoteAccess.source('session', sessionId, action ?? 'session/follow'), desktopHistory, () => { connection.reconnect() })
   ctx.remote.$on('api-session/added', (summary) => { sessions.handleSessionAdded(summary) })
   ctx.remote.$on('api-session/removed', (sessionId) => { sessions.handleSessionRemoved(sessionId) })
   ctx.remote.$on('api-session/title-refreshed', (sessionId, hints) => { sessions.handleTitleRefresh(sessionId, hints) })

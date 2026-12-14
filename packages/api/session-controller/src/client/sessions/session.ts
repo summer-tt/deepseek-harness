@@ -43,7 +43,7 @@ import {
   desktopHistoryScope, desktopHistorySeed,
   type DesktopHistoryBinding, type DesktopHistoryClient, type SeekHistoryAuthority, type SeekHistoryWindow,
 } from './desktop-history.ts'
-import { historyServer, type DurableHistoryWindow, type HistoryAuthorization } from './history-cache.ts'
+import { historyServer, type DurableHistoryWindow, type HistoryAuthorization, type SessionHistoryCache } from './history-cache.ts'
 import type { RemoteFailure, RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
 import type { SessionRemotes } from './remotes.ts'
 import { ProjectionValueStore } from './projection-store.ts'
@@ -111,6 +111,7 @@ export interface SessionOptions {
   /** Capability scoped to the Manager's current authorization and this exact resident binding. */
   history?: {
     readonly desktop?: DesktopHistoryClient
+    seekCache?(): Pick<SessionHistoryCache, 'canSeek' | 'watchSeekAccess' | 'readSeek' | 'retainSeek'> | undefined
     authorization(address: SessionAddress): HistoryAuthorization | undefined
     presentation(address: SessionAddress): HistoryAuthorization | undefined
     read(address: SessionAddress, grant: HistoryAuthorization): DurableHistoryWindow | undefined
@@ -860,6 +861,7 @@ export class Session implements SessionFace {
     this.finishSuspendedOpening()
     this.cancelHistoryFallback()
     this.stopObservingInbox()
+    this.stopObservingSeekAccess?.()
     // Unsettled echoes retire as failed so their owners can restore or
     // release browser resources; admitted echoes keep their observed outcome.
     for (const [requestId, settlement] of [...this.submissionSettlements]) {
@@ -888,6 +890,8 @@ export class Session implements SessionFace {
     this.readingPositionFlushers.clear()
   }
 
+  private reopenAtTail = false
+
   /** @inheritdoc */
   readingPosition(key: string): SessionReadingPosition | undefined {
     const history = this.options.history
@@ -898,7 +902,11 @@ export class Session implements SessionFace {
     const current = (): boolean => this.historyEpoch === epoch && history.presentation(address) === grant
     return {
       read: () => current() ? history.readPosition(address, key) : undefined,
-      write: (value) => { if (current()) history.writePosition(address, key, value) },
+      write: (value, options) => {
+        if (!current()) return
+        if (options) this.reopenAtTail = options.atTail
+        history.writePosition(address, key, value)
+      },
     }
   }
 
@@ -911,12 +919,15 @@ export class Session implements SessionFace {
     window: DurableHistoryWindow
     older: readonly DurableHistoryWindow['entries'][]
     displayedStart: number | undefined
+    atTail: boolean
   } | undefined {
     if (!this.historyConfirmed || this.historyGrant === undefined || this.historyHeader === undefined) return undefined
+    const atTail = this.reopenAtTail && this.desktopHistoryVersion !== undefined && this.address === undefined
     return {
-      grant: this.historyGrant, older: this.consumedPages, displayedStart: this.displayedStart,
+      grant: this.historyGrant, older: this.consumedPages, atTail,
+      displayedStart: atTail ? this.durableEntries[0]?.event.seq : this.displayedStart,
       window: {
-        header: this.historyHeader, entries: this.durableEntries, hasMore: this.hasMore,
+        header: this.historyHeader, entries: this.durableEntries, hasMore: this.hasMore || (atTail && this.consumedPages.length > 0),
         ...(this.desktopHistoryVersion === undefined ? {} : { historyVersion: this.desktopHistoryVersion }),
       },
     }
@@ -1097,15 +1108,84 @@ export class Session implements SessionFace {
 
   /** Recheck the exact binding and address captured before dispatch, including on a relay retry. */
   private ownsSeek(read: Omit<SeekHistoryAuthority, 'historyVersion'>): boolean {
-    return this.openState === 'open' && this.historyAvailability === 'confirmed' && !this.desktopHistoryCompatibility
+    const preview = this.openState === 'loading' && this.historyAvailability === 'cached' && !!this.desktopHistoryVersion
+      && this.desktopHistoryBinding?.paged === true && this.historyGrant !== undefined
+      && this.options.history?.presentation(read.address) === this.historyGrant
+      && this.options.history.authorization(read.address) !== undefined
+    return (preview || (this.openState === 'open' && this.historyAvailability === 'confirmed')) && !this.desktopHistoryCompatibility
       && this.openGeneration === read.generation && this.desktopHistoryBinding === read.binding
       && (read.remoteHistoryEpoch === undefined || read.remoteHistoryEpoch === this.historyEpoch)
       && sameHistoryValue(this.sessionAddress(), read.address) && this.options.history?.desktop?.available(read.binding) === true
   }
 
+  private seekRevision = 0
+  private browserHistoryBinding = { browser: true } as const
+  private stopObservingSeekAccess: (() => void) | undefined
+
   holdsSeekAuthority(authority: SeekHistoryAuthority): boolean {
+    if (authority.binding === this.browserHistoryBinding) {
+      const history = this.options.history
+      const address = authority.address
+      const live = history?.authorization(address)
+      return !this.removed && address.kind === 'session' && this.address === undefined && address.sessionId === this.sessionId
+        && this.openGeneration === authority.generation && this.historyEpoch === authority.remoteHistoryEpoch
+        && this.desktopHistoryVersion === authority.historyVersion && this.historyGrant !== undefined
+        && live !== undefined && history?.presentation(address) === this.historyGrant && history.seekCache?.()?.canSeek(address) === true
+        && (this.historyAvailability === 'confirmed' ? this.openingAuthorization === live : this.historyAvailability === 'cached')
+    }
     const version = authority.remoteHistoryEpoch === undefined ? this.desktopHistoryVersion : this.remoteSeekVersion
     return version === authority.historyVersion && this.ownsSeek(authority)
+  }
+
+  private browserSeekAuthority(startSeq: number, endSeq: number): SeekHistoryAuthority | undefined {
+    const historyVersion = this.desktopHistoryVersion
+    if (!historyVersion || !Number.isSafeInteger(startSeq) || !Number.isSafeInteger(endSeq)
+      || startSeq < 0 || endSeq <= startSeq || endSeq - startSeq > DESKTOP_HISTORY_PAGE_SIZE) return undefined
+    const authority = {
+      generation: this.openGeneration, binding: this.browserHistoryBinding, address: this.sessionAddress(),
+      remoteHistoryEpoch: this.historyEpoch, historyVersion,
+    }
+    if (!this.holdsSeekAuthority(authority)) return undefined
+    this.stopObservingSeekAccess ??= this.options.history?.seekCache?.()?.watchSeekAccess(this.sessionId, () => this.retireBrowserSeek())
+    return authority
+  }
+
+  private retireBrowserSeek(): void {
+    this.browserHistoryBinding = { browser: true }
+    this.seekRevision++
+    this.notifier.markDirty()
+  }
+
+  /** @inheritdoc */
+  peekHistory(startSeq: number, endSeq: number): SeekHistoryWindow | undefined {
+    const authority = this.browserSeekAuthority(startSeq, endSeq)
+    if (!authority) return undefined
+    const { address, historyVersion } = authority
+    const entries = this.options.history?.seekCache?.()?.readSeek(address, historyVersion, startSeq, endSeq)
+    return entries && { authority, entries, startSeq, endSeq, historyVersion }
+  }
+
+  private async seekBrowserHistory(startSeq: number, endSeq: number): Promise<SeekHistoryWindow | undefined> {
+    const events = this.events
+    const cut = this.acceptedCut
+    if (!events || !cut || this.openState !== 'open' || this.historyAvailability !== 'confirmed') return undefined
+    const authority = this.browserSeekAuthority(startSeq, endSeq)
+    if (!authority || cut.historyVersion !== authority.historyVersion || startSeq >= cut.endSeq) return undefined
+    const { address, historyVersion } = authority
+    endSeq = Math.min(endSeq, cut.endSeq)
+    const cache = this.options.history?.seekCache?.()
+    const cached = cache?.readSeek(address, historyVersion, startSeq, endSeq)
+    if (cached) return { authority, entries: cached, startSeq, endSeq, historyVersion }
+    let entries: readonly SessionLiveEventEntry[] | undefined
+    try {
+      entries = await events.seek(startSeq, endSeq, cut.endSeq - 1, historyVersion)
+    } catch (error) {
+      if (this.holdsSeekAuthority(authority)) await this.handleHistoryFailure(error)
+      return undefined
+    }
+    if (!entries || !this.holdsSeekAuthority(authority) || this.historyAvailability !== 'confirmed') return undefined
+    cache?.retainSeek(address, historyVersion, entries)
+    return { authority, entries, startSeq, endSeq, historyVersion }
   }
 
   private acceptRelayVersion(version: string): boolean {
@@ -1120,7 +1200,8 @@ export class Session implements SessionFace {
   async seekHistory(startSeq: number, endSeq: number): Promise<SeekHistoryWindow | undefined> {
     const binding = this.desktopHistoryBinding
     const desktop = this.options.history?.desktop
-    if (binding === undefined || desktop === undefined) return undefined
+    if (desktop === undefined) return this.seekBrowserHistory(startSeq, endSeq)
+    if (binding === undefined) return undefined
     const read = {
       generation: this.openGeneration, binding, address: this.sessionAddress(),
       ...(binding.scope === undefined ? {} : { remoteHistoryEpoch: this.historyEpoch }),
@@ -1132,6 +1213,7 @@ export class Session implements SessionFace {
       : await desktop.relayWindow(binding, startSeq, endSeq, this.durableEntries.at(-1)?.event.seq, () => this.ownsSeek(read))
     if (window === undefined || !this.ownsSeek(read)) return undefined
     const { historyVersion } = window
+    if (this.historyAvailability === 'cached' && this.desktopHistoryVersion !== historyVersion) return undefined
     const valid = binding.scope === undefined ? this.desktopHistoryVersion === historyVersion : this.acceptRelayVersion(historyVersion)
     if (!valid) return undefined
     return {
@@ -1267,6 +1349,7 @@ export class Session implements SessionFace {
     this.historyGrant = undefined
     this.historyHeader = undefined
     this.historyViewKey = undefined
+    this.reopenAtTail = false
     this.displayedStart = undefined
     this.desktopHistoryVersion = undefined
     this.remoteSeekVersion = undefined
@@ -1378,7 +1461,11 @@ export class Session implements SessionFace {
           || this.historyGrant !== this.options.history?.presentation(this.sessionAddress())) return undefined
         return { header: this.historyHeader, entries: this.durableWindow() }
       },
-      forgetVersion: () => { this.desktopHistoryVersion = undefined },
+      forgetVersion: () => {
+        if (generation !== this.openGeneration || this.events !== events) return
+        this.desktopHistoryVersion = undefined
+        this.retireBrowserSeek()
+      },
       rewound: () => {
         if (generation !== this.openGeneration || this.events !== events) return
         void this.invalidateRewoundHistory().catch((error: unknown) => {
@@ -1814,6 +1901,7 @@ export class Session implements SessionFace {
       openError: this.openError,
       historyAvailability: this.historyAvailability,
       historyEpoch: this.historyEpoch,
+      ...(this.seekRevision === 0 ? {} : { seekRevision: this.seekRevision }),
       ...this.promptAuthority(),
       ...this.queueAuthority(),
       hasMore: this.hasMore,

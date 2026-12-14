@@ -1,9 +1,11 @@
 /** Verified history through the assembled Gateway, Connection, and Session references. */
 import { createClientTest, webApp } from '@deepseek-ai/dsh-client-test-runtime/src/assembly/index.ts'
 import { RemoteStreamCarrierError } from '@deepseek-ai/dsh-api-gateway/client'
+import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
+import { SessionManager } from '../src/client/sessions/manager.ts'
 import { SessionId, SessionSeq } from '@deepseek-ai/dsh-session/types'
 import { MessageId } from '@deepseek-ai/dsh-llm/brand'
-import { RemoteError, type RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
+import { RemoteError, type PeerId, type RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
 import { ok, type RemoteMock } from '@deepseek-ai/dsh-remote-mock'
 import { expect, vi } from 'vitest'
 import type { SessionEventsPage, SessionFollowRequest } from '../src/types.ts'
@@ -373,7 +375,317 @@ it('retains an entire 1,500-record window with a nonzero head even when its firs
 
 const versionedRoute = { ...ROUTE, cacheEpoch: 'paired', cacheRevision: 1, historyPageVersion: 4 } as const
 
+it('reopens only the original Web history window at the explicit tail and keeps older rows seekable', async ({ mock, start }) => {
+  catalog(mock, A)
+  const historyVersion = 'journal-one'
+  const continuation = Promise.withResolvers<undefined>()
+  const requests: SessionFollowRequest[] = []
+  mock.stream(FOLLOW, async ([value], stream) => {
+    const request = followRequest(value)
+    requests.push(request)
+    if (requests.length > 1) await continuation.promise
+    stream.push({ ...followSnapshot(page(request.historyWindowStart ?? 900, 910), request), historyVersion })
+  })
+  const { ctx } = await start()
+  await ctx.sessions.refresh()
+  await emit(mock, 'api-session/history-owner', OWNER)
+  using first = ctx.sessions.retain(A, { source: 'gateway' })
+  await first.ready
+  const { session, eventSource } = first.binding
+  const tail = eventSource.getSnapshot().entries
+  mock.remote.session.page.mockResolvedValueOnce(ok({ ...page(890, 899), cursor: 910, historyVersion }))
+  await session.loadOlder()
+  expect(eventSource.getSnapshot().entries[0]?.event.seq).toBe(890)
+  session.readingPosition?.('chat:main')?.write(undefined, { atTail: true })
+  first.release()
+  using next = ctx.sessions.retain(A, { source: 'gateway' })
+  const checkTail = () => {
+    const snapshot = next.binding.eventSource.getSnapshot()
+    expect.soft(snapshot.entries.map(entry => entry.event.seq)).toEqual(tail.map(entry => entry.event.seq))
+    expect.soft(snapshot.hasMore).toBe(true)
+    const cached = next.binding.session.peekHistory?.(890, 897)
+    expect.soft(cached?.entries.map(entry => entry.event.seq)).toEqual([890, 891, 892, 893, 894, 895, 896])
+  }
+  try {
+    expect(next.binding.session.getSnapshot().historyAvailability).toBe('cached')
+    checkTail()
+  } finally { continuation.resolve(undefined) }
+  await next.ready
+  expect(next.binding.session.getSnapshot().historyAvailability).toBe('confirmed')
+  expect.soft(requests[1]?.historyWindowStart ?? 900).toBeGreaterThanOrEqual(900)
+  checkTail()
+  expect(mock.remote.session.page).toHaveBeenCalledOnce()
+})
+
+it('discards both cached and pending Web history windows across a brief page permission loss', async ({ mock, start }) => {
+  catalog(mock, A)
+  const historyVersion = 'journal-one'
+  mock.stream(FOLLOW, ([value], stream) => {
+    stream.push({ ...followSnapshot(page(900, 910), followRequest(value)), historyVersion })
+  })
+  const { ctx } = await start()
+  const pages = createSnapshotStore(true)
+  const follow = createSnapshotStore(true)
+  const manager = new SessionManager(ctx.remote, undefined, (_, action) => action === PAGE ? pages : follow)
+  const delayed = Promise.withResolvers<RemoteResult<SessionEventsPage>>()
+  try {
+    manager.connectHistory(1)
+    manager.handleHistoryOwner({ ownerEpoch: OWNER.ownerEpoch as PeerId, supportsHistoryWindowStart: true })
+    await manager.refreshList()
+    const session = manager.get(A)
+    await session.open()
+    const initial = { ...page(40, 43), cursor: 910, historyVersion }
+    mock.remote.session.page.mockResolvedValueOnce(ok(initial)).mockReturnValueOnce(delayed.promise)
+    const held = await session.seekHistory(40, 44)
+    expect(held && session.holdsSeekAuthority(held.authority)).toBe(true)
+    const pending = session.seekHistory(80, 84)
+    await vi.waitFor(() => { expect(mock.remote.session.page).toHaveBeenCalledTimes(2) })
+    const revision = session.getSnapshot().seekRevision ?? 0
+    const revisions: number[] = []
+    const unsubscribe = session.subscribe(() => { revisions.push(session.getSnapshot().seekRevision ?? 0) })
+    try {
+      pages.set(false)
+      expect(session.peekHistory?.(40, 44)).toBeUndefined()
+      expect(held && session.holdsSeekAuthority(held.authority)).toBe(false)
+      pages.set(true)
+      await vi.waitFor(() => { expect(revisions.at(-1) ?? 0).toBeGreaterThan(revision) })
+      expect(session.getSnapshot().historyAvailability).toBe('confirmed')
+      expect(session.eventSource.getSnapshot().entries.at(-1)?.event.seq).toBe(910)
+    } finally { unsubscribe() }
+    delayed.resolve(ok({ ...page(80, 83), cursor: 910, historyVersion }))
+    const stale = await pending
+    expect.soft(held && session.holdsSeekAuthority(held.authority)).toBe(false)
+    expect.soft(session.peekHistory?.(40, 44)).toBeUndefined()
+    expect.soft(stale).toBeUndefined()
+    expect.soft(session.peekHistory?.(80, 84)).toBeUndefined()
+    mock.remote.session.page.mockResolvedValueOnce(ok(initial))
+    expect((await session.seekHistory(40, 44))?.entries).toHaveLength(4)
+    expect(mock.remote.session.page).toHaveBeenCalledTimes(3)
+  } finally {
+    delayed.resolve(ok({ ...page(80, 83), cursor: 910, historyVersion }))
+    await manager.dispose()
+  }
+})
+
+it('joins adjacent Web history windows and withdraws their authority when a remote page is denied', async ({ mock, start }) => {
+  catalog(mock, PARENT)
+  const historyVersion = 'journal-one'
+  mock.stream(FOLLOW, ([value], stream) => {
+    stream.push({ ...followSnapshot(page(900, 910), followRequest(value)), historyVersion })
+  })
+  const { ctx } = await start()
+  await ctx.sessions.refresh()
+  await emit(mock, 'api-session/history-owner', OWNER)
+  await emit(mock, 'api-session/history-route', versionedRoute)
+  using retained = ctx.sessions.retain(PARENT, { source: 'gateway' })
+  await retained.ready
+  const { session, eventSource } = retained.binding
+  for (const start of [40, 44]) {
+    mock.remote.session.page.mockResolvedValueOnce(ok({ ...page(start, start + 3), cursor: 910, historyVersion }))
+    expect((await session.seekHistory(start, start + 4))?.entries).toHaveLength(4)
+  }
+  const joined = session.peekHistory?.(42, 46)
+  expect(joined?.entries.map(entry => entry.event.seq)).toEqual([42, 43, 44, 45])
+  expect((await session.seekHistory(42, 46))?.entries).toEqual(joined?.entries)
+  expect(mock.remote.session.page).toHaveBeenCalledTimes(2)
+  const delayed = Promise.withResolvers<RemoteResult<SessionEventsPage>>()
+  mock.remote.session.page.mockReturnValueOnce(delayed.promise)
+  const pending = session.seekHistory(80, 84)
+  try {
+    await vi.waitFor(() => { expect(mock.remote.session.page).toHaveBeenCalledTimes(3) })
+    expect(joined && session.holdsSeekAuthority(joined.authority)).toBe(true)
+  } finally {
+    delayed.resolve({ ok: false, error: new RemoteError('remote-access/denied', 'refused', { action: PAGE, reason: 'no-allow' }) })
+  }
+  expect(await pending).toBeUndefined()
+  expect(joined && session.holdsSeekAuthority(joined.authority)).toBe(false)
+  expect(session.peekHistory?.(42, 46)).toBeUndefined()
+  expect(session.getSnapshot()).toMatchObject({
+    openState: 'error', openError: { code: 'remote-access/denied' }, historyAvailability: 'unavailable',
+  })
+  expect(eventSource.getSnapshot().entries).toHaveLength(0)
+})
+
+for (const failure of ['gap', 'cursor', 'short', 'missing version', 'rewind']) {
+  it(`rejects a Web history window with ${failure}`, async ({ mock, start }) => {
+    catalog(mock, A)
+    let version = 'initial'
+    const openings: string[] = []
+    mock.stream(FOLLOW, ([value], stream) => {
+      openings.push(version)
+      stream.push({ ...followSnapshot(page(900, 910), followRequest(value)), historyVersion: version })
+    })
+    const { ctx } = await start()
+    await ctx.sessions.refresh()
+    await emit(mock, 'api-session/history-owner', OWNER)
+    using retained = ctx.sessions.retain(A, { source: 'gateway' })
+    await retained.ready
+    const { session } = retained.binding
+    mock.remote.session.page.mockResolvedValueOnce(ok({ ...page(40, 43), cursor: 910, historyVersion: version }))
+    const prior = await session.seekHistory(40, 44)
+    expect(prior && session.holdsSeekAuthority(prior.authority)).toBe(true)
+    const revision = session.getSnapshot().seekRevision ?? 0
+    if (failure === 'rewind') version = 'replacement'
+    const records = page(failure === 'short' ? 81 : 80, 83).records
+    mock.remote.session.page.mockResolvedValueOnce(ok({
+      records: failure === 'gap' ? records.filter(record => record.event.seq !== 82) : records,
+      cursor: failure === 'cursor' ? 909 : 910, hasMore: true,
+      ...(failure === 'missing version' ? {} : { historyVersion: version }),
+    }))
+    expect(await session.seekHistory(80, 84)).toBeUndefined()
+    expect(mock.remote.session.page).toHaveBeenCalledTimes(2)
+    expect(session.peekHistory?.(80, 84)).toBeUndefined()
+    if (failure === 'rewind' || failure === 'missing version') {
+      expect(prior && session.holdsSeekAuthority(prior.authority)).toBe(false)
+      expect(session.peekHistory?.(40, 44)).toBeUndefined()
+    }
+    if (failure === 'missing version') await vi.waitFor(() => { expect(session.getSnapshot().seekRevision ?? 0).toBeGreaterThan(revision) })
+    if (failure === 'rewind') await vi.waitFor(() => { expect(openings).toEqual(['initial', 'replacement']) })
+  })
+}
+
+it('keeps ordinary paging available on an older Peer without versioned Web history windows', async ({ mock, start }) => {
+  catalog(mock, PARENT)
+  mock.stream(FOLLOW, ([value], stream) => { stream.push(followSnapshot(page(900, 910), followRequest(value))) })
+  const { ctx } = await start()
+  await ctx.sessions.refresh()
+  await emit(mock, 'api-session/history-owner', OWNER)
+  await emit(mock, 'api-session/history-route', ROUTE)
+  using retained = ctx.sessions.retain(PARENT, { source: 'gateway' })
+  await retained.ready
+  const { session, eventSource } = retained.binding
+  expect(await session.seekHistory(40, 44)).toBeUndefined()
+  expect(mock.remote.session.page).not.toHaveBeenCalled()
+  mock.remote.session.page.mockResolvedValueOnce(ok({ ...page(890, 899), cursor: 910 }))
+  await session.loadOlder()
+  expect(eventSource.getSnapshot().entries[0]?.event.seq).toBe(890)
+})
+
+it('bounds Web history windows before dispatch and does not retain an oversized result', async ({ mock, start }) => {
+  catalog(mock, A)
+  const historyVersion = 'initial'
+  mock.stream(FOLLOW, ([value], stream) => {
+    stream.push({ ...followSnapshot(page(900, 910), followRequest(value)), historyVersion })
+  })
+  const { ctx } = await start()
+  ctx.sessionHistoryCache.setBudget({ historyCacheSessionMiB: 1, historyCachePageMiB: 8 })
+  await ctx.sessions.refresh()
+  await emit(mock, 'api-session/history-owner', OWNER)
+  using retained = ctx.sessions.retain(A, { source: 'gateway' })
+  await retained.ready
+  const { session } = retained.binding
+  for (const [first, end] of [[-1, 8], [2, 2], [8, 4], [2, 259], [911, 920]] as const) {
+    expect(await session.seekHistory(first, end)).toBeUndefined()
+  }
+  expect(mock.remote.session.page).not.toHaveBeenCalled()
+  const entries = historyValue(Array.from({ length: 256 }, (_, i) => ev.user(SessionSeq(i), 'x'.repeat(5_000))))
+  mock.remote.session.page.mockResolvedValue(ok({ ...entries, cursor: 910, historyVersion }))
+  expect((await session.seekHistory(0, 256))?.entries).toHaveLength(256)
+  expect(session.peekHistory?.(0, 256)).toBeUndefined()
+  expect((await session.seekHistory(0, 256))?.entries).toHaveLength(256)
+  expect(mock.remote.session.page).toHaveBeenCalledTimes(2)
+})
+
 for (const id of [A, PARENT]) {
+  it(`seeks a disjoint Web history window and restores it before follow confirms for ${id}`, async ({ mock, start }) => {
+    catalog(mock, id, B)
+    const followReady = Promise.withResolvers<undefined>()
+    const requests: SessionFollowRequest[] = []
+    const historyVersion = 'journal-one'
+    mock.stream(FOLLOW, async ([value], stream) => {
+      const request = followRequest(value)
+      if (request.address.kind === 'session' && request.address.sessionId === B) {
+        stream.push(followSnapshot(page(0, 2), request))
+        return
+      }
+      requests.push(request)
+      if (requests.length > 1) await followReady.promise
+      stream.push({ ...followSnapshot(page(10_000, 10_010), request), historyVersion })
+    })
+    const target = historyValue([ev.turnStart(SessionSeq(40), 3), ev.user(SessionSeq(41), 'early request'),
+      ev.assistant(SessionSeq(42), 3, 'early answer'), ev.turnEnd(SessionSeq(43), 3)], true)
+    mock.remote.session.page.mockResolvedValue(ok({
+      ...target, cursor: 10_010, records: [...page(36, 39).records, ...target.records], historyVersion,
+    }))
+    const { ctx } = await start()
+    await ctx.sessions.refresh()
+    await emit(mock, 'api-session/history-owner', OWNER)
+    if (id === PARENT) await emit(mock, 'api-session/history-route', versionedRoute)
+    using first = ctx.sessions.retain(id, { source: 'gateway' })
+    await first.ready
+    const { session, eventSource } = first.binding
+    const tail = eventSource.getSnapshot()
+    expect(tail.entries[0]?.event.seq).toBe(10_000)
+    const result = await session.seekHistory(40, 44)
+    expect(result).toMatchObject({ startSeq: 40, endSeq: 44, historyVersion })
+    expect(result?.entries.map(entry => entry.event)).toEqual(target.records.map(record => record.event))
+    expect(result && session.holdsSeekAuthority(result.authority)).toBe(true)
+    expect(mock.remote.session.page.mock.calls[0]?.[0]).toMatchObject({
+      address: { kind: 'session', sessionId: id }, throughSeq: 10_010, beforeSeq: 44, maxMessages: 4,
+      verifiedHistoryWindow: true, browserHistoryVersion: true,
+      ...(id === PARENT ? { historyRouteEpoch: ROUTE.routeEpoch } : {}),
+    })
+    expect((await session.seekHistory(40, 44))?.entries).toEqual(result?.entries)
+    expect(eventSource.getSnapshot()).toBe(tail)
+    session.readingPosition?.('chat')?.write({ seq: 41, offset: 17 })
+    first.release()
+    using middle = ctx.sessions.retain(B, { source: 'gateway' })
+    await middle.ready
+    middle.release()
+    using reopened = ctx.sessions.retain(id, { source: 'gateway' })
+    const returning = reopened.binding.session
+    try {
+      expect(returning.getSnapshot().historyAvailability).toBe('cached')
+      expect(returning.readingPosition?.('chat')?.read()).toEqual({ seq: 41, offset: 17 })
+      const cached = returning.peekHistory?.(40, 44)
+      expect(cached?.entries).toEqual(result?.entries)
+      expect(cached && returning.holdsSeekAuthority(cached.authority)).toBe(true)
+      expect(returning).not.toBe(session)
+      expect(result && returning.holdsSeekAuthority(result.authority)).toBe(false)
+      expect(result && session.holdsSeekAuthority(result.authority)).toBe(false)
+      expect(returning.peekHistory?.(35, 44)).toBeUndefined()
+    } finally {
+      followReady.resolve(undefined)
+    }
+    await reopened.ready
+    expect(requests[1]?.historyWindowStart).toBe(10_000)
+    expect((await returning.seekHistory(40, 44))?.entries).toEqual(result?.entries)
+    expect(mock.remote.session.page).toHaveBeenCalledOnce()
+    expect(reopened.binding.eventSource.getSnapshot().entries[0]?.event.seq).toBe(10_000)
+  })
+
+  it(`rejects retained and pending Web history windows when authority changes for ${id}`, async ({ mock, start }) => {
+    catalog(mock, id)
+    const historyVersion = 'journal-one'
+    mock.stream(FOLLOW, ([value], stream) => {
+      stream.push({ ...followSnapshot(page(10_000, 10_010), followRequest(value)), historyVersion })
+    })
+    const { ctx } = await start()
+    await ctx.sessions.refresh()
+    await emit(mock, 'api-session/history-owner', OWNER)
+    if (id === PARENT) await emit(mock, 'api-session/history-route', versionedRoute)
+    using retained = ctx.sessions.retain(id, { source: 'gateway' })
+    await retained.ready
+    const { session } = retained.binding
+    mock.remote.session.page.mockResolvedValueOnce(ok({ ...page(40, 43), cursor: 10_010, historyVersion }))
+    const held = await session.seekHistory(40, 44)
+    expect(held && session.holdsSeekAuthority(held.authority)).toBe(true)
+    const delayed = Promise.withResolvers<RemoteResult<SessionEventsPage>>()
+    mock.remote.session.page.mockReturnValueOnce(delayed.promise)
+    const pending = session.seekHistory(80, 84)
+    try {
+      await vi.waitFor(() => { expect(mock.remote.session.page).toHaveBeenCalledTimes(2) })
+      if (id === PARENT) await emit(mock, 'api-session/history-route', { ...versionedRoute, available: false })
+      else await emit(mock, 'api-session/history-owner', { ...OWNER, ownerEpoch: 'replacement' })
+      expect(held && session.holdsSeekAuthority(held.authority)).toBe(false)
+      expect(session.peekHistory?.(40, 44)).toBeUndefined()
+    } finally {
+      delayed.resolve(ok({ ...page(80, 83), cursor: 10_010, historyVersion }))
+    }
+    expect(await pending).toBeUndefined()
+    expect(session.peekHistory?.(80, 84)).toBeUndefined()
+  })
+
   it(`keeps the displayed prefix and pages from its head after a smaller verified opening for ${id}`, async ({ mock, start }) => {
     catalog(mock, id)
     const requests: SessionFollowRequest[] = []

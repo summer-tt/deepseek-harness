@@ -157,6 +157,84 @@ it('keeps consumed relay pages across a same-version reconnect and remembers the
   expect(mock.remote.session.page).not.toHaveBeenCalled()
 })
 
+for (const relay of [false, true]) {
+  it(`seeks a ${relay ? 'Zen' : 'local'} Desktop preview through its Main ticket before follow replies`, async ({ mock, start }) => {
+    const desktop = cache()
+    const id = relay ? SessionId('zr~1234abcd~remote-session') : ID
+    const scope = { serverId: '1234abcd', cacheEpoch: 'paired', cacheRevision: 1 }
+    const historyVersion = 'preview-version'
+    const tail = historyValue([ev.turnStart(SessionSeq(400), 11)], true)
+    const address = { kind: 'session', sessionId: id } as const
+    const header = { ...followSnapshot(tail, { address }).header, id }
+    const preview = Promise.withResolvers<undefined>()
+    const follow = Promise.withResolvers<undefined>()
+    const late = Promise.withResolvers<undefined>()
+    const ticket = 31
+    const read = relay ? 'relaySeek' : 'seek'
+    const base = desktop.request.getMockImplementation()!
+    const answer = (startSeq: number) => ({
+      header, historyVersion, startSeq, endSeq: startSeq + 4,
+      entries: pageRecords([ev.turnStart(SessionSeq(startSeq), 2), ev.user(SessionSeq(startSeq + 1), 'earlier question'),
+        ev.assistant(SessionSeq(startSeq + 2), 2, 'earlier answer'), ev.turnEnd(SessionSeq(startSeq + 3), 2)]),
+    })
+    desktop.request.mockImplementation((command, ...args) => {
+      if (command === 'open') return { ticket, paged: true, preview: true }
+      if (command === 'preview' && args[0] === ticket) {
+        return preview.promise.then(() => ({ header, historyVersion, entries: tail.records, hasMore: true }))
+      }
+      if (command === read && args[0] === ticket) {
+        const { startSeq } = args[1] as { startSeq: number }
+        return startSeq === 80 ? late.promise.then(() => answer(startSeq)) : answer(startSeq)
+      }
+      return base(command, ...args)
+    })
+    mock.remote.session.list.mockResolvedValue(ok({ items: [{
+      sessionId: id, agentAvailable: true, blank: false, running: false, updatedAt: 1,
+    }] }))
+    mock.stream(FOLLOW, async ([value], stream) => {
+      await follow.promise
+      stream.push({ ...followSnapshot(tail, value as SessionFollowRequest), header, historyVersion })
+    })
+    const { ctx } = await start()
+    await ctx.sessions.refresh()
+    await authorize(mock)
+    if (relay) {
+      mock.streams.push('$events', { type: 'emit', event: 'api-session/history-route', args: [{
+        ...scope, routeEpoch: 'verified', available: true, historyPageVersion: 4,
+      }] })
+      await mock.streams.drained('$events')
+    }
+    using ref = ctx.sessions.retain(id, { source: 'gateway' })
+    const { session, eventSource } = ref.binding
+    try {
+      await vi.waitFor(() => { expect(desktop.request).toHaveBeenCalledWith('preview', ticket) })
+      expect(await session.seekHistory(40, 44)).toBeUndefined()
+      expect(desktop.request.mock.calls.some(([cmd]) => cmd === read)).toBe(false)
+      preview.resolve(undefined)
+      await vi.waitFor(() => { expect(session.getSnapshot().historyAvailability).toBe('cached') })
+      const result = await session.seekHistory(40, 44)
+      expect(result?.entries.map(entry => entry.event.seq)).toEqual([40, 41, 42, 43])
+      expect(result && session.holdsSeekAuthority(result.authority)).toBe(true)
+      expect(desktop.request).toHaveBeenCalledWith(read, ticket, {
+        startSeq: 40, endSeq: 44, ...(relay ? { throughSeq: 400 } : { historyVersion }),
+      })
+      expect(eventSource.getSnapshot().entries.map(entry => entry.event.seq)).toEqual([400])
+      expect(mock.remote.session.page).not.toHaveBeenCalled()
+      const pending = session.seekHistory(80, 84)
+      await vi.waitFor(() => { expect(desktop.request).toHaveBeenCalledWith(read, ticket, expect.objectContaining({ startSeq: 80 })) })
+      desktop.notify({ type: 'revoked', sessionId: id, ...(relay ? { scope } : {}) })
+      late.resolve(undefined)
+      expect(await pending).toBeUndefined()
+      expect(result && session.holdsSeekAuthority(result.authority)).toBe(false)
+      expect(await session.seekHistory(40, 44)).toBeUndefined()
+    } finally {
+      preview.resolve(undefined)
+      follow.resolve(undefined)
+      late.resolve(undefined)
+    }
+  })
+}
+
 it('seeks remote anchors through Main and rejects a late result after rewind', async ({ mock, start }) => {
   const { state, desktop, id, route, version, late, answer, retained } = await relayDesktop(mock, start)
   using ref = retained

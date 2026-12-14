@@ -84,6 +84,8 @@ export interface SessionSnapshot {
   readonly historyAvailability?: HistoryAvailability
   /** Binding-local generation of the history and its associated reading position handles. */
   readonly historyEpoch?: number
+  /** Changes when independently displayed history loses authority without a follow replacement. */
+  readonly seekRevision?: number
   /** Owner of the accepted verified opening on a carrier supporting staged prompt delivery. */
   readonly mutationAuthority?: SessionHistoryOwner['ownerEpoch']
   /** Owner of verified cached history while waiting for reconnection or a fresh follow baseline. */

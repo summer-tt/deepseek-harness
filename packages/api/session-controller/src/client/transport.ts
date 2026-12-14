@@ -208,6 +208,7 @@ export class SessionEventStream extends RemoteJournalStream<
   SessionAssistantStreamFrame
 > {
   private followAuthorization: HistoryAuthorization | undefined
+  private followSignal: AbortSignal | undefined
   private requestedAuthorization: HistoryAuthorization | undefined
   private historyVersion: string | undefined
   /** A rejected warm acknowledgement forbids another hint from this stream. */
@@ -335,6 +336,7 @@ export class SessionEventStream extends RemoteJournalStream<
           throw new RemoteStreamCarrierError('session warm opening lost permission before publication')
         }
         assistantRevision = frame.assistantStream.revision
+        this.followSignal = signal
         this.followAuthorization = authorization
         const version = versioned ? readVersion(frame.historyVersion) : undefined
         this.historyVersion = version
@@ -408,6 +410,23 @@ export class SessionEventStream extends RemoteJournalStream<
       // A failed cache read is a miss; the Host sends its ordinary opening.
       return undefined
     }
+  }
+
+  /**
+   * Read a separate range through the current follow without advancing the journal's paging cursor.
+   * @param startSeq Inclusive first event.
+   * @param endSeq Exclusive last event.
+   * @param throughSeq Inclusive cut from the accepted opening.
+   * @param version Required journal version.
+   * @returns Just the requested records when the message-aligned page covers them.
+   */
+  async seek(startSeq: number, endSeq: number, throughSeq: number, version: string): Promise<readonly SessionLiveEventEntry[] | undefined> {
+    const signal = this.followSignal
+    if (!signal || signal.aborted || !this.followAuthorization || this.historyVersion !== version) return undefined
+    const count = endSeq - startSeq
+    const page = await this.readPage({ beforeSeq: endSeq, maxMessages: count }, throughSeq, signal)
+    if (signal.aborted || signal !== this.followSignal || page.historyVersion !== version || page.records.length < count) return undefined
+    return historyEntries(page.records.slice(-count))
   }
 
   /** @inheritdoc */
