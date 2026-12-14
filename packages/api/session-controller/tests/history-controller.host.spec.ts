@@ -54,6 +54,108 @@ async function rewindFixture() {
   return { ...f, append, rewind, attest, versions }
 }
 
+async function coldFollow() {
+  const f = await rewindFixture()
+  f.append()
+  const cold = await f.ctx.sessionQuery.observeSession(f.session.id)
+  const ctx = new Context()
+  roots.push(ctx)
+  await ctx.plugin(SessionStore)
+  installSessionReadTestServices(ctx)
+  const browserPeer = new Peer(ctx, { principal: { kind: 'owner' } })
+  const connection = { browserPeer }
+  ctx.provide('connection', connection as never)
+  const observe = vi.spyOn(ctx.sessionQuery, 'observeSession').mockResolvedValueOnce({
+    ...cold, source: 'prepared', retain: () => ({ ...cold.retain(), source: 'prepared' }),
+  })
+  const started = Promise.withResolvers<undefined>()
+  const release = Promise.withResolvers<undefined>()
+  const promote = vi.fn(async (lease: typeof cold) => {
+    using retained = lease
+    started.resolve(undefined)
+    await release.promise
+    const live = ctx.sessions.create(retained.header.id, { meta: { cwd: '/new-live' } })
+    for (const event of retained.events) {
+      if (event.type === 'user/message') live.append('user/message', event.data, { surfaceOp: 'append' })
+    }
+    live.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'new opening' }], source: { kind: 'user' } }),
+      { surfaceOp: 'append' })
+  })
+  const web = new WebController(ctx, new HistoryController(ctx), promote)
+  const stream = web.follow({ address: f.address, activate: true, browserHistoryVersion: true,
+    verifiedHistoryWindow: true, maxMessages: 1 }, f.abort.signal, browserPeer)[Symbol.asyncIterator]()
+  const pending = stream.next()
+  await Promise.race([started.promise, pending])
+  expect(promote).toHaveBeenCalledOnce()
+  return { ctx, id: f.session.id, abort: f.abort, stream, observe, connection, pending, release() { release.resolve(undefined) } }
+}
+
+describe('Cold browser activation', () => {
+  afterEach(() => { vi.useRealTimers() })
+
+  it('opens the promoted live cut once with its header, projections and browser version', async () => {
+    const f = await coldFollow()
+    const { pending } = f
+    expect(f.ctx.sessions.get(f.id)).toBeUndefined()
+    f.release()
+    const opening = await pending
+    expect(opening).toMatchObject({ done: false, value: {
+      type: 'snapshot', header: { cwd: '/new-live' }, cursor: 2, hasMore: true, projections: { asOfSeq: 2 },
+      records: [{ event: { seq: 2, type: 'user/message' } }],
+    } })
+    if (opening.done || opening.value.type !== 'snapshot') throw new Error('Expected the live opening')
+    expect(opening.value.historyVersion).toBeTypeOf('string')
+    const live = f.ctx.sessions.get(f.id)!
+    const next = live.append('turn/start', { turn: 1 })
+    expect(await f.stream.next()).toMatchObject({ value: { type: 'event', event: next } })
+    await f.stream.return?.()
+  })
+
+  it('aborts the opening without waiting for promotion or reading a live cut', async () => {
+    vi.useFakeTimers()
+    const f = await coldFollow()
+    const { pending } = f
+    try {
+      f.abort.abort()
+      await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+      expect(f.observe).toHaveBeenCalledOnce()
+    } finally {
+      f.release()
+    }
+  })
+
+  it('rechecks the browser peer before acquiring the live opening', async () => {
+    const f = await coldFollow()
+    const { pending } = f
+    f.connection.browserPeer = new Peer(f.ctx, { principal: { kind: 'owner' } })
+    f.release()
+    const result = await pending
+    expect(result).toMatchObject({ value: { type: 'snapshot', header: { cwd: '/history-test' }, cursor: 1 } })
+    expect(result).not.toHaveProperty('value.historyVersion')
+    expect(f.observe).toHaveBeenCalledOnce()
+    await f.stream.return?.()
+  })
+
+  it('limits the activation wait and keeps a prepared fallback unversioned', async () => {
+    vi.useFakeTimers()
+    const f = await coldFollow()
+    const { pending } = f
+    const early = Symbol('still pending')
+    try {
+      await vi.advanceTimersByTimeAsync(0)
+      expect(await Promise.race([pending, Promise.resolve(early)])).toBe(early)
+      await vi.advanceTimersByTimeAsync(500)
+      const result = await Promise.race([pending, Promise.resolve(early)])
+      expect(result).toMatchObject({ value: { type: 'snapshot', header: { cwd: '/history-test' }, cursor: 1,
+        hasMore: true, projections: { asOfSeq: 1 }, records: [{ event: { seq: 1 } }] } })
+      expect(result).not.toHaveProperty('value.historyVersion')
+    } finally {
+      f.release()
+      await f.stream.return?.()
+    }
+  })
+})
+
 describe('History version reuse', () => {
   it('keeps the version on append and confirms the exclusive rewind target on a new page', async () => {
     const f = await rewindFixture()
