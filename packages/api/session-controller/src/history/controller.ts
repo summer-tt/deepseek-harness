@@ -118,6 +118,17 @@ export class HistoryController {
     const versions = this.versions()
     const session = this.ctx.sessions.get(sessionId)
     const spec = resolveHistoryRequest(request)
+    if (request.browserHistoryVersion === true) {
+      if (request.ifRemoteHistoryVersion !== undefined || session === undefined) return undefined
+      const page = await this.usingObservation({ sessionId, projection: false }, signal, (observation) => {
+        validateObservationAddress(request.address, observation)
+        return versions.attest(session, observation, history(observation, spec), request.knownHistoryVersion)
+      })
+      signal.throwIfAborted()
+      if (!authorized() || page.historyVersion === undefined
+        || versions.current(sessionId)?.version !== page.historyVersion) return undefined
+      return page
+    }
     const version = request.ifRemoteHistoryVersion
     if (version !== undefined) {
       if (typeof version !== 'string' || version.length === 0 || version.length > 256

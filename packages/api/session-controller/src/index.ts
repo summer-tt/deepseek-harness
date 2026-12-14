@@ -176,6 +176,9 @@ export class SessionController extends TypertRemoteService {
   /** This Host can extend a follow opening's history window within the protocol budget. */
   readonly supportsHistoryWindowStart: true = true
 
+  /** Verified browser reads retain the ordinary message and Turn pagination policy. */
+  readonly supportsBrowserHistoryVersion: true = true
+
   /** This Host enforces an exact-turn precondition for opted-in `session/prompt` steering. */
   readonly supportsExpectedPromptTurn: true = true
 
