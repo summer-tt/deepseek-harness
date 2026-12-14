@@ -417,7 +417,7 @@ function hostSession(
   events: readonly SessionEvent[],
   onFollow?: (stream: { push(frame: unknown): void }) => void,
 ) {
-  const counter = { pages: 0 }
+  const counter = { pages: 0, expandOpening: true }
   mock.remote.session.list.mockResolvedValue(ok({ items: [{
     sessionId: ID, agentAvailable: true, blank: false, running: false, updatedAt: 1,
   }] }))
@@ -433,7 +433,8 @@ function hostSession(
   mock.stream(FOLLOW, ([value], stream) => {
     const request = value as SessionFollowRequest
     requests.push(request)
-    const start = request.historyWindowStart ?? Math.max(0, events.length - 16)
+    const start = counter.expandOpening && request.historyWindowStart !== undefined
+      ? request.historyWindowStart : Math.max(0, events.length - 16)
     stream.push({ ...followSnapshot({ cursor: events.length - 1,
       records: pageRecords(events).slice(start), hasMore: start > 0 } as never, request), historyVersion: 'v1' })
     // Hands the still-open live follow to the case, which is how appended rows reach the
@@ -473,10 +474,32 @@ function pullOlderPage(
   }
 }
 
-it('serves a confirmed older page from the pool in another window with no Host page or canonical range', async ({ mock, start }) => {
+it('requests the displayed head when the same local Desktop window reopens at the tail', async ({ mock, start }) => {
+  const events = olderScript(40)
+  pooledDesktop(events)
+  const host = hostSession(mock, events)
+  const { ctx } = await start()
+  await ctx.sessions.refresh()
+  await authorize(mock)
+  using first = ctx.sessions.retain(ID, { source: 'gateway' })
+  await first.ready
+  expect(requests[0]?.historyWindowStart).toBeUndefined()
+  await first.binding.session.loadOlder()
+  const displayed = first.binding.eventSource.getSnapshot().entries
+  expect(displayed.length).toBeGreaterThan(16)
+  first.release()
+  using next = ctx.sessions.retain(ID, { source: 'gateway' })
+  await next.ready
+  expect(requests[1]?.historyWindowStart).toBe(displayed[0]!.event.seq)
+  expect(next.binding.eventSource.getSnapshot().entries).toEqual(displayed)
+  expect(host.pages).toBe(1)
+})
+
+it('shares a confirmed older page between Main clients when the Host declines to expand the opening', async ({ mock, start }) => {
   const events = olderScript(40)
   const desktop = pooledDesktop(events)
   const host = hostSession(mock, events)
+  host.expandOpening = false
   const { ctx } = await start()
   await ctx.sessions.refresh()
   await authorize(mock)
@@ -503,6 +526,7 @@ it('falls back to the Host when a cached page no longer covers the requested ran
   const events = olderScript(40)
   const desktop = pooledDesktop(events)
   const host = hostSession(mock, events)
+  host.expandOpening = false
   const { ctx } = await start()
   await ctx.sessions.refresh()
   await authorize(mock)
