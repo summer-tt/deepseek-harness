@@ -3,8 +3,9 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { join } from 'node:path'
 import { z } from 'zod'
-import type { SessionHistoryInvalidation } from '@deepseek-ai/dsh-api-session-controller/types'
-import type { DesktopHistoryRetentionRequest, DesktopHistoryScope } from '@deepseek-ai/dsh-api-session-controller/desktop-history-cache'
+import type { HistoryChunkRequest, SessionHistoryInvalidation } from '@deepseek-ai/dsh-api-session-controller/types'
+import { DESKTOP_HISTORY_PAGE_SIZE, type DesktopHistoryRetentionRequest, type DesktopHistoryScope } from '@deepseek-ai/dsh-api-session-controller/desktop-history-cache'
+import { HostHistoryChunks } from './host-history-chunks.ts'
 import type { DesktopHistoryVersion } from './history-cache.ts'
 import { historyFields, readHistoryPrefix, readPrivateHistoryWindow } from './history-cache-validation.ts'
 
@@ -49,6 +50,7 @@ type DesktopHostEvent = ReadyEvent | FatalEvent | PlatformSessionEvent | {
   readonly liveCursor?: number
   readonly header?: unknown
   readonly records?: unknown
+  readonly historyChunk?: unknown
   readonly error?: never
 } | {
   readonly type: 'relay-history-page'
@@ -208,6 +210,7 @@ export class DesktopHostProcess {
   private failureReported = false
   private stopping = false
   private shutdownCompleted = false
+  private readonly historyChunks = new HostHistoryChunks()
   private nextControlId = 1
   private readonly controlRequests = new Map<number, {
     resolve: (response: DesktopHostControlResponse) => void
@@ -287,8 +290,10 @@ export class DesktopHostProcess {
       if (message.type === 'starting') this.runId = message.runId
       else if (message.type === 'ready') this.readyResolve({ url: message.url, injections: message.injections,
         historyOwner: message.historyOwner, supportsHistoryVersion: message.supportsHistoryVersion })
-      else if (message.type === 'history-version-revoked') this.onHistoryVersionRevoked?.(message.sessionId, message.scope)
-      else if (message.type === 'platform-session') this.onPlatformSession?.(message.session)
+      else if (message.type === 'history-version-revoked') {
+        this.historyChunks.revoke(message.sessionId)
+        this.onHistoryVersionRevoked?.(message.sessionId, message.scope)
+      } else if (message.type === 'platform-session') this.onPlatformSession?.(message.session)
       else if (message.type === 'shutdown-complete') {
         if (this.stopping) this.shutdownCompleted = true
         else this.fail(new Error('dsh desktop host acknowledged an unrequested shutdown'))
@@ -357,16 +362,17 @@ export class DesktopHostProcess {
   async historyVersion(sessionId: SessionHistoryInvalidation['sessionId'], range?: HistoryRange,
     knownHistoryVersion?: string): Promise<DesktopHistoryVersion | undefined> {
     try {
-      const response = await this.control({ type: 'history-version', sessionId, ...range,
+      const request = (historyChunk?: HistoryChunkRequest) => this.control({ type: 'history-version', sessionId, ...range,
+        ...(historyChunk === undefined ? {} : { historyChunk }),
         ...(knownHistoryVersion === undefined ? {} : { knownHistoryVersion }) }, 250, 'desktop history version timed out', 'desktop history')
+      const response = await request(range === undefined ? undefined : { offset: 0 })
       if (response.type === 'history-version' && response.version !== null && response.cursor !== undefined) {
         const receipt = { version: response.version, cursor: response.cursor, ...readHistoryPrefix(response, response.cursor),
           ...(response.liveCursor === undefined ? {} : { liveCursor: response.liveCursor }) }
-        if (range === undefined) return receipt
-        const window = readPrivateHistoryWindow(
-          { header: response.header, entries: response.records, hasMore: range.startSeq > 0 },
-          range.startSeq,
-        )
+        if (range === undefined) return response.historyChunk === undefined ? receipt : undefined
+        const window = response.historyChunk === undefined
+          ? readPrivateHistoryWindow({ header: response.header, entries: response.records, hasMore: range.startSeq > 0 }, range.startSeq)
+          : await this.historyChunks.receive(response, { sessionId, ...range, next: request })
         if (window !== undefined) return { ...receipt, window }
       }
       return undefined
@@ -377,18 +383,33 @@ export class DesktopHostProcess {
     sessionId: SessionHistoryInvalidation['sessionId'], scope: DesktopHistoryScope,
     throughSeq: number, beforeSeq: number, signal?: AbortSignal, ifVersion?: string,
   ): Promise<unknown> {
-    const response = await this.control({ type: 'relay-history-page', sessionId, scope, throughSeq, beforeSeq,
-      ...(ifVersion === undefined ? {} : { ifVersion }) },
-    2_000, 'desktop relay history page timed out', 'desktop relay history', signal).catch(() => undefined)
-    if (response?.type !== 'relay-history-page') return undefined
-    if (response.error !== undefined) throw Object.assign(new Error(response.error), { code: response.error })
-    return response.page
+    const next = async (historyChunk: HistoryChunkRequest): Promise<unknown> => {
+      const response = await this.control({ type: 'relay-history-page', sessionId, scope, throughSeq, beforeSeq, historyChunk,
+        ...(ifVersion === undefined ? {} : { ifVersion }) },
+      2_000, 'desktop relay history page timed out', 'desktop relay history', signal).catch(() => undefined)
+      if (response?.type !== 'relay-history-page' || signal?.aborted) return undefined
+      if (response.error !== undefined) throw Object.assign(new Error(response.error), { code: response.error })
+      return response.page
+    }
+    const page = await next({ offset: 0 })
+    if (!page || typeof page !== 'object' || !('historyChunk' in page)) return page
+    const startSeq = Math.floor((beforeSeq - 1) / DESKTOP_HISTORY_PAGE_SIZE) * DESKTOP_HISTORY_PAGE_SIZE
+    const window = await this.historyChunks.receive(page, { sessionId, startSeq, endSeq: beforeSeq, throughSeq, next,
+      ...(signal === undefined ? {} : { signal }) })
+    if (!window || !('historyVersion' in page)) return undefined
+    return { historyVersion: page.historyVersion, header: window.header, records: window.entries, cursor: throughSeq,
+      hasMore: window.hasMore, ...readHistoryPrefix(page, throughSeq) }
   }
 
   private async control(
     request: { readonly type: 'update-tasks'; readonly action: 'inspect' | 'lock' | 'unlock' } | { readonly type: 'quit-inspection' }
       | { readonly type: 'file-drag-resource'; readonly address: string }
-      | ({ readonly type: 'history-version'; readonly sessionId: SessionHistoryInvalidation['sessionId']; readonly knownHistoryVersion?: string } & Partial<HistoryRange>)
+      | ({
+        readonly type: 'history-version'
+        readonly sessionId: SessionHistoryInvalidation['sessionId']
+        readonly knownHistoryVersion?: string
+        readonly historyChunk?: HistoryChunkRequest
+      } & Partial<HistoryRange>)
       | {
         readonly type: 'relay-history-page'
         readonly sessionId: SessionHistoryInvalidation['sessionId']
@@ -396,6 +417,7 @@ export class DesktopHostProcess {
         readonly throughSeq: number
         readonly beforeSeq: number
         readonly ifVersion?: string
+        readonly historyChunk: HistoryChunkRequest
       },
     deadlineMs: number, deadlineMessage: string, operation: string, signal?: AbortSignal,
   ): Promise<DesktopHostControlResponse> {

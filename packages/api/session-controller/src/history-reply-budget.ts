@@ -37,6 +37,9 @@ export const DESKTOP_HISTORY_SEEK_RECORDS = PAGE_SIZE
  */
 export const DESKTOP_HISTORY_SEEK_BYTES = 256 * 1024
 
+/** Maximum UTF-8 JSON bytes to reassemble for one physical Desktop page. */
+export const DESKTOP_HISTORY_PAGE_BYTES = 32 * 1024 * 1024
+
 /**
  * The metadata every seek reply is built from.
  *

@@ -35,7 +35,7 @@ import { ArchivedSessionGate } from './archived-session-gate.ts'
 import { DEFAULT_HISTORY_CACHE_BUDGET, MAX_HISTORY_CACHE_MIB } from './history-cache-budget.ts'
 import type { DesktopHistoryScope } from './desktop-history-cache.ts'
 import type {
-  DesktopHistoryVersionRange,
+  DesktopHistoryVersionRange, HistoryChunkRequest,
   DesktopHistoryVersionReceipt,
   ModelCatalog,
   ModelSelection,
@@ -205,7 +205,8 @@ export class SessionController extends TypertRemoteService {
   }
 
   private desktopRelayPageReader: ((id: SessionId, scope: DesktopHistoryScope,
-    throughSeq: number, beforeSeq: number, signal: AbortSignal, ifVersion?: string) => Promise<unknown>) | undefined
+    throughSeq: number, beforeSeq: number, signal: AbortSignal, ifVersion?: string,
+    historyChunk?: HistoryChunkRequest) => Promise<unknown>) | undefined
 
   /**
    * Register the reader for older Desktop history pages.
@@ -225,12 +226,15 @@ export class SessionController extends TypertRemoteService {
    * @param beforeSeq - exclusive upper bound of the page.
    * @param signal - cancels the read.
    * @param ifVersion - expected history version, when known.
+   * @param historyChunk - optional byte position within a versioned physical page.
    * @returns The reader response, or undefined when no reader is registered.
    */
   readDesktopRelayPage(
     id: SessionId, scope: DesktopHistoryScope, throughSeq: number, beforeSeq: number, signal: AbortSignal, ifVersion?: string,
+    historyChunk?: HistoryChunkRequest,
   ): Promise<unknown> {
-    return this.desktopRelayPageReader?.(id, scope, throughSeq, beforeSeq, signal, ifVersion) ?? Promise.resolve(undefined)
+    return this.desktopRelayPageReader?.(id, scope, throughSeq, beforeSeq, signal, ifVersion,
+      ...historyChunk === undefined ? [] : [historyChunk]) ?? Promise.resolve(undefined)
   }
 
   /**

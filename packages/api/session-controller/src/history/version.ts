@@ -7,6 +7,9 @@ import type { SessionObservation } from '@deepseek-ai/dsh-session-query'
 import { fitsHistoryJson, pageRecords } from '../history.ts'
 import { DESKTOP_WARM_OPENING_BYTES, DESKTOP_WARM_OPENING_RECORDS } from '../history-cache-budget.ts'
 import { DESKTOP_HISTORY_SEEK_RECORDS, fitsHistoryReply, type SeekReplyMetadata } from '../history-reply-budget.ts'
+import { fitsPrivateSeekWindow } from '../desktop-history-cache.ts'
+import { retainedWeightWithin } from '../history-cache-retention.ts'
+import { HistoryChunks, isChunkRequest } from './chunks.ts'
 import { isHistoryRewindMarker } from '../history-version-marker.ts'
 import type { DesktopHistoryOpening, DesktopHistoryVersionRange, DesktopHistoryVersionReceipt, HistoryPrefix, SessionEventsPage, SessionHistoryRecord, SessionPageRequest } from '../types.ts'
 
@@ -82,6 +85,8 @@ function prefixOf(generation: SessionVersion, version: string | undefined): Hist
 /** Authorizes cache reuse only within a live Session, with explicit prefix evidence after rewind. */
 export class DesktopHistoryVersions {
   private readonly sessions = new WeakMap<Session, SessionVersion>()
+  /** Local and relay readers share immutable bytes under the exact same live generation. */
+  readonly chunks = new HistoryChunks()
 
   /**
    * @param ctx Host context carrying the live Session store and append notifications.
@@ -109,12 +114,18 @@ export class DesktopHistoryVersions {
       } else {
         this.sessions.delete(session)
       }
-      if (previous?.receipt !== undefined) revoked(session.id)
+      if (previous?.receipt !== undefined) {
+        this.chunks.revoke(previous.receipt.version)
+        revoked(session.id)
+      }
     })
     ctx.on('session/disposed', (session) => {
-      const hadReceipt = this.sessions.get(session)?.receipt !== undefined
+      const receipt = this.sessions.get(session)?.receipt
       this.sessions.delete(session)
-      if (hadReceipt) revoked(session.id)
+      if (receipt !== undefined) {
+        this.chunks.revoke(receipt.version)
+        revoked(session.id)
+      }
     })
   }
 
@@ -190,18 +201,23 @@ export class DesktopHistoryVersions {
     const { startSeq, endSeq } = range
     if (!Number.isSafeInteger(startSeq) || !Number.isSafeInteger(endSeq) || startSeq < 0
       || startSeq >= endSeq || endSeq > receipt.cursor + 1 || endSeq - startSeq > MAX_RANGE_RECORDS) return undefined
-    // This synchronous IPC authorizer reads only the requested bounded slice of the live append-only log.
-    const slice = live.snapshotEvents(SessionLogOffset(startSeq), SessionLogOffset(endSeq))
+    const chunk = range.historyChunk
+    if (chunk !== undefined && !isChunkRequest(chunk)) return undefined
+    const first = chunk === undefined || chunk.offset === 0
+    const slice = first ? live.snapshotEvents(SessionLogOffset(startSeq), SessionLogOffset(endSeq)) : []
     const metadata: SeekReplyMetadata = {
       header: live.header, version: receipt.version, cursor: receipt.cursor,
       liveCursor: receipt.liveCursor, startSeq, endSeq, ...prefix,
     }
-    // `fitsHistoryReply` bounds each record before allocating its JSON, so an oversized
-    // body never becomes a large serialization.
     const records = pageRecords(slice)
-    const response = { ...receipt, header: live.header, records }
-    // One shared measurement, built from this read's own header and generation, so this
-    // reply and the Desktop cache answer price the same bytes for the same window.
-    return fitsHistoryReply(metadata, records) ? response : undefined
+    const response = { ...receipt, header: live.header }
+    if (first && fitsHistoryReply(metadata, records)
+      && (chunk === undefined || fitsPrivateSeekWindow(live.header, records, startSeq, retainedWeightWithin))) {
+      return { ...response, records }
+    }
+    if (chunk === undefined) return undefined
+    const historyChunk = this.chunks.read(chunk, receipt.version, startSeq, endSeq, records,
+      { type: 'history-version', requestId: Number.MAX_SAFE_INTEGER, ...response })
+    return historyChunk === undefined ? undefined : { ...response, historyChunk }
   }
 }

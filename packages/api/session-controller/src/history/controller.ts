@@ -5,6 +5,7 @@ import { SessionLogOffset, SessionSeq, isAppendSurfaceEvent } from '@deepseek-ai
 import type { SessionId, SessionEvent } from '@deepseek-ai/dsh-session'
 import type { SessionObservation } from '@deepseek-ai/dsh-session-query'
 import { RemoteError, remoteErrorOf, type PeerScope } from '@deepseek-ai/dsh-typert-protocol'
+import { isChunkRequest } from './chunks.ts'
 import { DesktopHistoryVersions } from './version.ts'
 import { DESKTOP_HISTORY_SEEK_BYTES, DESKTOP_HISTORY_SEEK_RECORDS } from '../history-reply-budget.ts'
 import {
@@ -15,10 +16,22 @@ import { EventListener, ProjectionListener } from './listener.ts'
 import { SessionAssistantStreamsListener } from './assistant-stream.ts'
 import type {
   DesktopHistoryVersionRange, DesktopHistoryVersionReceipt, SessionEventFrame, SessionEventsPage, SessionPageRequest,
+  HistoryChunk, HistoryPrefix, SessionWireHeader,
   SessionObserveEventRequest, SessionProjectionsRequest, SessionProjectionFrame,
   SessionAddress, SessionProjectionBaseline, SessionProjectionValues, SessionProjectionsValue, SessionWaitOutput, SessionHistoryRecord,
 } from '../types.ts'
 
+
+const relayOverhead = Buffer.byteLength(JSON.stringify({ type: 'relay-history-page', requestId: Number.MAX_SAFE_INTEGER, page: null }))
+  - 'null'.length + 'zr~00000000~'.length
+
+interface RelayHistoryChunk extends HistoryPrefix {
+  readonly header: SessionWireHeader
+  readonly cursor: number
+  readonly hasMore: boolean
+  readonly historyVersion: string
+  readonly historyChunk: HistoryChunk
+}
 
 /** Session snapshots do not share lifetime with passive subscriptions. */
 export class HistoryController {
@@ -110,7 +123,7 @@ export class HistoryController {
    * @returns The page only while the authorization and the attested history version are current.
    */
   async relayEvents(request: SessionPageRequest, signal: AbortSignal, authorized: () => boolean):
-  Promise<SessionEventsPage | { readonly historyVersion: string; readonly notModified: true } | undefined> {
+  Promise<SessionEventsPage | RelayHistoryChunk | { readonly historyVersion: string; readonly notModified: true } | undefined> {
     signal.throwIfAborted()
     if (!authorized() || request.remoteHistoryPageVersion !== 4 || request.address.kind !== 'session') return undefined
     const { sessionId } = request.address
@@ -118,6 +131,8 @@ export class HistoryController {
     const versions = this.versions()
     const session = this.ctx.sessions.get(sessionId)
     const spec = resolveHistoryRequest(request)
+    const chunk = request.historyChunk
+    if (chunk !== undefined && (!isChunkRequest(chunk) || request.browserHistoryVersion === true)) return undefined
     if (request.browserHistoryVersion === true) {
       if (request.ifRemoteHistoryVersion !== undefined || session === undefined) return undefined
       const page = await this.usingObservation({ sessionId, projection: false }, signal, (observation) => {
@@ -135,7 +150,8 @@ export class HistoryController {
         || spec.throughSeq === undefined || spec.beforeSeq === undefined || spec.beforeSeq - 1 > spec.throughSeq) return undefined
       const receipt = versions.current(sessionId)
       if (receipt?.version === version) {
-        return spec.throughSeq <= receipt.cursor && authorized() ? { historyVersion: version, notModified: true } : undefined
+        return !chunk?.offset && spec.throughSeq <= receipt.cursor && authorized()
+          ? { historyVersion: version, notModified: true } : undefined
       }
       // A conditional miss can return a new page only for a known rewind of this live Session.
       if (!versions.hasPredecessor(session, version)) return undefined
@@ -149,7 +165,7 @@ export class HistoryController {
       if (session === undefined || observation.source !== 'live' || observation.header !== session.header) return undefined
       // The observation fixes the cut and the live journal is append-only within its version.
       // Reading directly avoids materializing the entire observation for every aligned page.
-      const records = pageRecords(session.snapshotEvents(SessionLogOffset(start), SessionLogOffset(end)))
+      const records = chunk?.offset ? [] : pageRecords(session.snapshotEvents(SessionLogOffset(start), SessionLogOffset(end)))
       const proven = versions.attest(session, observation, { cursor, records, hasMore: start > 0 }, version ?? request.knownHistoryVersion)
       if (version !== undefined && proven.previousHistoryVersion !== version) return undefined
       return { ...proven, header: observation.header }
@@ -157,8 +173,15 @@ export class HistoryController {
     signal.throwIfAborted()
     if (!authorized() || page?.historyVersion === undefined
       || versions.current(sessionId)?.version !== page.historyVersion) return undefined
-    if (!fitsHistoryJson([page], DESKTOP_HISTORY_SEEK_BYTES)) return undefined
-    return page
+    // The receiving Host wraps the page for Desktop Main and adds the virtual Session prefix to its header.
+    const wireLimit = chunk === undefined ? DESKTOP_HISTORY_SEEK_BYTES : DESKTOP_HISTORY_SEEK_BYTES - relayOverhead
+    if (!chunk?.offset && fitsHistoryJson([page], wireLimit)) return page
+    if (chunk === undefined) return undefined
+    const { records, historyVersion, ...metadata } = page
+    const end = Math.min(page.cursor + 1, spec.beforeSeq ?? page.cursor + 1)
+    const start = Math.floor((end - 1) / DESKTOP_HISTORY_SEEK_RECORDS) * DESKTOP_HISTORY_SEEK_RECORDS
+    const historyChunk = versions.chunks.read(chunk, historyVersion, start, end, records, { ...metadata, historyVersion }, wireLimit)
+    return historyChunk === undefined ? undefined : { ...metadata, historyVersion, historyChunk }
   }
 
   /** Attest a follow opening reached through the private authenticated relay service. */

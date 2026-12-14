@@ -537,6 +537,25 @@ export interface SessionWireEvent {
   readonly surfaceOp?: JsonValue
 }
 
+/** Opt in to a bounded history transfer. Every continuation pins the first reply's version. */
+export interface HistoryChunkRequest {
+  /** Byte offset into the UTF-8 JSON records array, starting at zero. */
+  readonly offset: number
+  /** Required on continuations only. */
+  readonly version?: string
+}
+
+/** A physical slice of one versioned records array. */
+export interface HistoryChunk {
+  /** Offset and complete size before base64 encoding. */
+  readonly offset: number
+  readonly totalBytes: number
+  /** Canonical base64 of this slice, which can split a UTF-8 code point. */
+  readonly data: string
+  /** Lowercase hex digest of the complete UTF-8 records array. */
+  readonly sha256: string
+}
+
 /** One message-aligned backwards-history request. */
 export interface SessionPageRequest {
   readonly address: SessionAddress
@@ -555,6 +574,8 @@ export interface SessionPageRequest {
   readonly knownHistoryVersion?: string
   /** Request one aligned relay page carrying the serving Host's current history version. */
   readonly remoteHistoryPageVersion?: 4
+  /** Private relay page reads may opt in to bounded transfers of larger records. */
+  readonly historyChunk?: HistoryChunkRequest
   /** Check whether a previously read relay page still belongs to the current version. */
   readonly ifRemoteHistoryVersion?: string
   /** Relay request for an authoritative Host read. Omit for the relay's ordinary pagination policy. */
@@ -796,6 +817,8 @@ export interface SessionEventsPage extends SessionPage, HistoryPrefix {
 
 /** A bounded half-open event range requested by Desktop Main. */
 export interface DesktopHistoryVersionRange {
+  /** A partial transfer of the same half-open interval. */
+  readonly historyChunk?: HistoryChunkRequest
   readonly startSeq: number
   readonly endSeq: number
 }
@@ -810,6 +833,8 @@ export interface HistoryPrefix {
 
 /** Private Desktop Host receipt for the current exact history generation. */
 export interface DesktopHistoryVersionReceipt extends HistoryPrefix {
+  /** Present instead of records during a partial transfer. */
+  readonly historyChunk?: HistoryChunk
   readonly version: string
   /** Highest cut from an attested exact response. */
   readonly cursor: number

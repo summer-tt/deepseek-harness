@@ -23,6 +23,7 @@
     "src/file-references.ts",
     "src/history.ts",
     "src/history/controller.ts",
+    "src/history/chunks.ts",
     "src/history/version.ts",
     "src/history/listener.ts",
     "src/history/assistant-stream.ts",

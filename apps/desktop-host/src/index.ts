@@ -7,7 +7,7 @@ import { formatFatalDiagnostic } from './fatal-diagnostic.ts'
 import { loadLayeredEnv, loadProfileDirectory, reportSkippedBundles } from '@deepseek-ai/dsh-app-boot'
 import { runProfile } from '@deepseek-ai/dsh/profile-boot'
 import type { SessionController } from '@deepseek-ai/dsh-api-session-controller'
-import type { DesktopHistoryVersionRange, DesktopHistoryVersionReceipt } from '@deepseek-ai/dsh-api-session-controller/types'
+import type { DesktopHistoryVersionRange, DesktopHistoryVersionReceipt, HistoryChunkRequest } from '@deepseek-ai/dsh-api-session-controller/types'
 import type {} from '@deepseek-ai/dsh-client-connection'
 import { SessionId } from '@deepseek-ai/dsh-session/types'
 import type {} from '@deepseek-ai/dsh-host-webserver'
@@ -18,6 +18,13 @@ import { installDesktopUpdateTaskControl } from './update-tasks.ts'
 import { installDesktopQuitInspection } from './quit-inspection.ts'
 import { installPlatformSessionPublisher } from './platform-session.ts'
 import { installOperationDiagnostics } from './operation-diagnostics.ts'
+
+function chunkRequest(value: unknown): value is HistoryChunkRequest {
+  if (typeof value !== 'object' || value === null || !('offset' in value)) return false
+  const version = 'version' in value ? value.version : undefined
+  return typeof value.offset === 'number' && Number.isSafeInteger(value.offset) && value.offset >= 0
+    && (value.offset === 0 ? version === undefined : typeof version === 'string' && version.length > 0 && version.length <= 256)
+}
 
 async function main(): Promise<void> {
   const runId = randomUUID() as PluginOperationRunId
@@ -108,7 +115,7 @@ async function main(): Promise<void> {
     }
     if (message.type === 'relay-history-page') {
       const value = message as Record<string, unknown>
-      const { requestId, sessionId, beforeSeq, throughSeq, ifVersion } = value
+      const { requestId, sessionId, beforeSeq, throughSeq, ifVersion, historyChunk } = value
       const scope = value.scope as Record<string, unknown> | undefined
       if (typeof requestId !== 'number' || !Number.isSafeInteger(requestId) || historyReads.has(requestId)) return
       const read = async (): Promise<void> => {
@@ -119,6 +126,7 @@ async function main(): Promise<void> {
           || typeof scope?.serverId !== 'string' || !/^[0-9a-f]{8}$/u.test(scope.serverId)
           || typeof scope.cacheEpoch !== 'string' || scope.cacheEpoch.length === 0 || scope.cacheEpoch.length > 256
           || typeof scope.cacheRevision !== 'number' || !Number.isSafeInteger(scope.cacheRevision) || scope.cacheRevision < 0
+          || (historyChunk !== undefined && !chunkRequest(historyChunk))
           || (ifVersion !== undefined && (typeof ifVersion !== 'string' || ifVersion.length === 0 || ifVersion.length > 256))) {
           await send({ type: 'relay-history-page', requestId })
           return
@@ -130,7 +138,7 @@ async function main(): Promise<void> {
           const grant = { serverId: scope.serverId, cacheEpoch: scope.cacheEpoch, cacheRevision: scope.cacheRevision }
           const history: Partial<SessionController> | undefined = ctx.get('sessionController')
           const page = await history?.readDesktopRelayPage?.(
-            SessionId(sessionId), grant, throughSeq, beforeSeq, abort.signal, ifVersion,
+            SessionId(sessionId), grant, throughSeq, beforeSeq, abort.signal, ifVersion, historyChunk,
           )
           if (!abort.signal.aborted) await send({ type: 'relay-history-page', requestId, page: page ?? null })
         } catch (error) {
@@ -149,9 +157,11 @@ async function main(): Promise<void> {
       const hasRange = 'startSeq' in message || 'endSeq' in message
       const id = SessionId(message.sessionId)
       const known = 'knownHistoryVersion' in message ? message.knownHistoryVersion : undefined
+      const chunk = 'historyChunk' in message ? message.historyChunk : undefined
       const range = 'startSeq' in message && typeof message.startSeq === 'number' && 'endSeq' in message && typeof message.endSeq === 'number'
-        ? { startSeq: message.startSeq, endSeq: message.endSeq } : undefined
-      const receipt = stopping === undefined && (!hasRange || range !== undefined)
+        && (chunk === undefined || chunkRequest(chunk))
+        ? { startSeq: message.startSeq, endSeq: message.endSeq, ...(chunk === undefined ? {} : { historyChunk: chunk }) } : undefined
+      const receipt = stopping === undefined && ((!hasRange && chunk === undefined) || range !== undefined)
         && (known === undefined || (typeof known === 'string' && known.length > 0 && known.length <= 256))
         ? control.historyVersion?.(id, range, known) : undefined
       void send({ type: 'history-version', requestId: message.requestId, ...receipt ?? { version: null } })

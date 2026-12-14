@@ -82,6 +82,8 @@ Client 的首次 `follow`、重连首屏与 `loadOlder()` 至少请求 50 条以
 
 调用方确认 `ctx.sessionController.supportsHistoryWindowStart` 或通过载体收到等效能力通告后，可以给 `follow` 传入 `historyWindowStart`。Host 通过同一份 observation 读取普通开场和扩展窗口，起点为请求指定的非负安全整数序号。只有完整候选窗口含至多 1,500 条记录，且 `records` 数组的 JSON UTF-8 编码至多为 2 MiB，Host 才扩展窗口。起点较晚或候选窗口超限时，Host 返回普通开场。通过已鉴权 relay 发起权威读取时，`follow` 和 `page` 可以携带 `verifiedHistoryWindow` 和 `historyRouteEpoch`。relay 检查该 epoch，并在转发前移除它。
 
+Desktop 私有区间读取和 v4 中继分页可以从字节偏移 0 开始请求 `historyChunk`。小页直接返回记录。数据量较大时，Host 将记录数组的 UTF-8 JSON 按字节分片，逐片编码为 base64，单独传递会话头。每次响应连同控制字段最多 256 KiB。Desktop 主进程核实分片偏移连续、会话和历史版本一致、总长度和 SHA-256 匹配、事件序号完整后，才会发布整页。读取取消、授权撤销、数据不完整或单页超过 32 MiB 重组预算时，缓存读取失败。未启用分片的调用方沿用原有单次响应限制。
+
 通过认证的本地浏览器和满足授权条件的 Peer 可以在普通分页请求中指定 `browserHistoryVersion`，保留原有消息和 Turn 数量限制。对于仍在运行的 Session，客户端可通过 `knownHistoryVersion` 请求 Host 确认回退前后共有的历史前缀。Host 在内存中最多保留 32 个旧版本号。确认成功时，`previousHistoryVersion` 指明客户端提供的旧版本，`unchangedBeforeSeq` 表示历次回退中最早受影响的事件序号，该事件本身不在可复用范围内。客户端仍需核实当前访问权限。缺少版本证明、Host 事件通知不连续或 Session 实例已更换时，客户端不能跨版本复用历史。
 
 本机 Desktop Host 可以为仍附着在该进程的顶层 Session 签发历史版本，调用方须在精确的 `follow` 首屏或 `events` 分页请求中显式启用。Desktop Main 通过私有 Host 通道核验版本，仅采用 Host 在限量区间响应中返回的原始记录。窗口会跳过自己发出私有证明之前已进入共享池的偏移，并在每次确认后重新计算下一个缺口。两个窗口若在任一响应返回前请求同一批仍缺失的偏移，可能各自取一次；池中只保留一份，之后的窗口跳过该区间。单次请求最多使用 4 次私有见证，并在首次不可用时停止；未补取的偏移仍按普通旧页缺失处理。已持有某次首屏字节的本机 Desktop 调用方，可以在 `follow` 上把这些字节作为 `desktopHistoryOpening` 回传；只有当本次请求重新算出同一个版本、且区间与本次普通首屏完全一致时 Host 才确认——比较的是该版本当前普通首屏的首条记录 seq，以及恰好等于 cursor 的末条记录 seq。被确认的首屏在空 `records` 旁返回同一个 `desktopHistoryOpening`，其余计算字段一律照常；无法识别、已过期或对不上的声明直接忽略，响应就是普通首屏。提交 rewind marker 或卸载 Session 会撤销版本，早于当前 rewind marker 的读取继续走普通历史路径。

@@ -66,7 +66,7 @@ export function fitsPrivateSeekWindow(
   return measure(seekWindowShape(header, entries, startSeq), DESKTOP_HISTORY_PRIVATE_WINDOW_BYTES) !== undefined
 }
 export {
-  DESKTOP_HISTORY_SEEK_RECORDS, DESKTOP_HISTORY_SEEK_BYTES,
+  DESKTOP_HISTORY_SEEK_RECORDS, DESKTOP_HISTORY_SEEK_BYTES, DESKTOP_HISTORY_PAGE_BYTES,
   desktopSeekEnvelope, fitsHistoryReply, fitsMeasuredHistoryReply,
   hostReplyEnvelope, seekEnvelope, type SeekReplyMetadata,
 } from './history-reply-budget.ts'
