@@ -31,13 +31,13 @@ The source is active whenever the composition mounts this package and a Host `ct
 
 A file closes completion as an atomic inline reference displayed with a file glyph and business-color filename. A directory row carries two verbs: the settling pick (row click or Enter) resolves the folder itself as the same kind of atomic reference — folder glyph, trailing-slash label, canonical `@dir/` mention as its serialized form — while the drill action (Tab or the row's chevron) keeps plain editable path text with a folder glyph and the menu active at its trailing slash, so you can descend another level. Paths containing whitespace use `@"path with spaces"`, and a quote the user opened explicitly remains quoted.
 
-A session pick inserts a chat-bubble chip with the session title. A same-Host pick uses the canonical `@[label](dsh-session:…)` mention for sending and copying. The session-reference service validates that mention and captures context at `agent/pre-step`.
+A session pick inserts a chat-bubble chip with the candidate’s display title. A same-Host pick uses the canonical `@[label](dsh-session:…)` mention for sending and copying. The session-reference service validates that mention and captures context at `agent/pre-step`.
 
 A cross-Host pick sends and copies `@title [DSH session target: …]` when Zen supplies a trusted peer address. Without an address, the chip displays “Address unavailable” and its text carries `[DSH session target unavailable from this Host]`. Both forms are plain text to the receiving Host.
 
 ### Failure behavior
 
-One unavailable or failed candidate domain yields no rows for that domain while the other still lists. A session-reference preparation failure occurs after prompt acceptance and terminates that agent turn.
+File and session lookups settle independently. A failed file lookup yields no files. A temporary session lookup failure keeps available catalog candidates. An explicit access denial clears same-Host suggestions for that query. Failure to prepare a session reference after prompt acceptance ends that agent turn.
 
 Click a file reference in the composer to preview its current contents in the right Sidebar. Quoted paths retain their spaces, and paths resolve in the composer Session. Folder and Session references retain their editing behavior.
 
@@ -55,7 +55,7 @@ The source keeps candidate encoding internal to the registration effect: the `/c
 
 ### Candidate flow
 
-For an unquoted token, the browser starts the `fileReferences/list` and `sessionReferenceResolver/candidates` Remote calls together, then deterministically orders files, direct subagents of the current Session, and other Sessions. Rows use the resolver's display title, which prefers a subagent's creation label while ordinary Sessions retain their projected title, and render under locale-owned group headings without a redundant raw `reference` source title. A session row is dated from the Host session list's `updatedAt` through the same relative-time bucket that list uses, so one session reads the same age on both surfaces; a session the list does not carry falls back to the candidate's creation time. A drilled query publishes a breadcrumb from the workspace root to the current directory; each crumb carries the drill payload a folder row would, so returning to a step and descending into one are one outcome.
+For an unquoted token, the browser publishes catalog candidates and runs `fileReferences/list` and `sessionReferenceResolver/candidates` in parallel. The menu groups files, direct subagents, then other sessions. A successful Host reply replaces the initial same-Host candidates even when empty. Both lists show subagents by task and name, distinguish equal names by full session ID, and exclude archived sessions. Ordinary sessions match by title, ID or working directory, and cross-Host rows also match by Host name. Session age uses the Host list’s `updatedAt` or the creation time for an unlisted candidate. A drilled query offers breadcrumbs back to each parent directory.
 
 The optional `ctx.zenSessionTargets` service supplies Host labels with `hostLabel`, refreshes the target list with `refresh`, and resolves a selected Session relative to the composer with `locate`.
 
@@ -99,9 +99,9 @@ Candidate browsing has no model effect. A selected file or session changes only 
 
 These limits define when the reference source cannot help; they are current package constraints.
 
-- **Candidate failure is intentionally quiet** — one unavailable or failed Remote discovery call yields no rows for that domain. A session-reference preparation failure occurs after prompt acceptance and terminates that agent turn.
+- **Candidate lookup on older Hosts** — an older Host may not search subagent names. A successful empty reply clears temporary same-Host matches.
 - **No browser-side file scan** — Web completion requires a mounted Host `ctx.fileReferences` provider; the browser cannot fall back to its own filesystem.
-- **Session search remains metadata-only** — discovery filters session id, cwd, and the latest log-backed title through `ctx.sessionReferenceResolver`; message bodies and full transcripts are not searched.
+- **Metadata-only session search** — candidate queries omit message bodies and transcripts.
 
 <a id="dev-note"></a>
 ### Dev Note

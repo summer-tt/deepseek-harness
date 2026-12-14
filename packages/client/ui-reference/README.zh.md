@@ -31,13 +31,13 @@ Web 用户需要从同一个 `@` 补全菜单提及文件、文件夹或会话�
 
 选择文件会关闭补全，并显示为带文件图标与业务色文件名的原子行内引用。目录行携带两个动词：选定 pick（点击行主体或 Enter）把文件夹本身解析为同类原子引用——文件夹图标、带尾斜杠的标签、以规范 `@dir/` mention 为序列化形式；钻取动作（Tab 或行尾 chevron）则保持带文件夹图标的可编辑路径纯文本，并让菜单在尾部斜杠处保持活跃，用户可以继续进入下一层。包含空白的路径使用 `@"path with spaces"`，用户显式打开的引号会继续保留。
 
-选择会话会插入带聊天气泡图标和会话标题的 chip。同 Host 引用在发送和复制时使用规范的 `@[label](dsh-session:…)` mention。session-reference 服务会在 `agent/pre-step` 校验该 mention 并捕获模型上下文。
+选择会话会插入带聊天气泡图标和候选显示名称的 chip。同 Host 引用在发送和复制时使用规范的 `@[label](dsh-session:…)` mention。session-reference 服务会在 `agent/pre-step` 校验该 mention 并捕获模型上下文。
 
 Zen 提供可信的 peer 地址时，跨 Host 引用在发送和复制时使用 `@title [DSH session target: …]`。缺少地址时，chip 会显示“地址不可用”，文本携带 `[DSH session target unavailable from this Host]`。接收 Host 将这两种形式均按普通文本处理。
 
 ### 失败行为
 
-某个候选领域不可用或失败时，该领域不产生任何行，另一领域仍正常列出。会话引用准备失败发生在提示词接受后，并会终止该 agent 轮次。
+文件查询和会话查询独立完成。文件查询失败时不显示文件。会话查询暂时失败时保留可用的目录候选。如果 Host 明确拒绝访问，则清除本次查询中该 Host 的会话候选。提示词获接受后，若会话引用准备失败，当前智能体轮次会终止。
 
 点击输入框中的文件引用，可在右侧栏预览文件当前的内容。带引号路径中的空格会保留，路径按输入框所属 Session 解析。文件夹和 Session 引用保留原有的编辑行为。
 
@@ -55,7 +55,7 @@ Zen 提供可信的 peer 地址时，跨 Host 引用在发送和复制时使用 
 
 ### 候选流程
 
-对于未加引号的 token，浏览器会同时启动 `fileReferences/list` 与 `sessionReferenceResolver/candidates` Remote 调用，再按文件、当前 Session 的直接 subagent、其他 Session 的确定性顺序排列。各行使用 resolver 的显示标题；subagent 优先使用创建标签，普通 Session 保持投影标题，并渲染在 locale 管理的分组标题下，不显示重复的原始 `reference` source 标题。会话行用宿主会话列表的 `updatedAt` 经该列表相同的相对时间分档标注时间，因此同一个会话在两处读到的时长一致；列表中没有的会话回落到候选自带的创建时间。下钻后的查询会发布一条从工作区根目录到当前目录的面包屑；每一节携带的下钻载荷与文件夹行相同，因此「回到某一步」与「进入某一层」是同一个结果。
+浏览器先从会话目录提供候选，并行调用 `fileReferences/list` 和 `sessionReferenceResolver/candidates`，按文件、当前会话的直接子智能体、其他会话分组。Host 成功返回的列表替换同 Host 的初始候选，即使列表为空。两次展示均使用子智能体的任务描述和名称，按完整会话 ID 区分同名项，排除归档会话。普通会话可按标题、ID 或工作目录查找，跨 Host 时还可按 Host 名称查找。会话的相对时间使用 Host 列表的 `updatedAt`，缺少该行时使用候选创建时间。下钻目录时，用户可通过面包屑回到任意上级目录。
 
 可选服务 `ctx.zenSessionTargets` 通过 `hostLabel` 提供 Host 名称，通过 `refresh` 刷新目标列表，并通过 `locate` 根据当前输入框所属的会话解析选中会话的地址。
 
@@ -99,9 +99,9 @@ Zen 提供可信的 peer 地址时，跨 Host 引用在发送和复制时使用 
 
 这些限制说明引用 source 何时帮不上忙；它们是当前包约束。
 
-- **候选失败有意保持静默**：Remote 发现调用不可用或失败时，该领域不产生候选行。会话引用准备失败发生在提示词接受后，并会终止该 agent 轮次。
+- **旧版 Host 的候选查询**。旧版 Host 可能无法按子智能体名称查询。成功返回的空列表会清除同 Host 的临时候选。
 - **浏览器侧不扫描文件**：Web 补全需要挂载宿主 `ctx.fileReferences` 提供方；浏览器无法回退到自身文件系统。
-- **会话搜索仍仅使用元数据**：发现流程通过 `ctx.sessionReferenceResolver` 筛选 session id、cwd 与以日志为依据的最新标题；不搜索消息主体或完整 transcript。
+- **会话搜索仅使用元数据**。候选查询不搜索消息正文或完整会话记录。
 
 <a id="dev-note"></a>
 ### 开发备注

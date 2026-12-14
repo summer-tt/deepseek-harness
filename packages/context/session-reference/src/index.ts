@@ -177,7 +177,7 @@ export class SessionReferenceResolver extends TypertRemoteService {
    * Discovery runs at keystroke rate, so titles and subagent labels only ever
    * come from projection reads; sessions without either fall back to their id.
    * @param agent - target agent; self is excluded and its cwd drives ranking.
-   * @param query - optional case-insensitive session-id/cwd/title/display-title substring.
+   * @param query - case-insensitive substring of an ID, ordinary title or path, or subagent task or name.
    * @param limit - optional positive result cap.
    * @param signal - optional cancellation boundary for host autocomplete teardown.
    * @returns candidates with canonical mention labels and presentation titles.
@@ -195,15 +195,14 @@ export class SessionReferenceResolver extends TypertRemoteService {
     const targetCwd = agent.session.header.cwd
     assertNotCancelled(signal)
     const records = (await settleWithCancellation(this.ctx.sessionQuery.listSessions(signal), signal))
-      .filter(record => record.header.id !== agent.id)
+      .filter(({ header }) => header.id !== agent.id && (header.origin !== 'subagent' || header.parentSession === agent.id))
       .map((record, index) => ({ record, index }))
-    const labelled = this.projectedLabels(records)
-    return labelled.filter(({ record, label, displayTitle }) => {
+    const labelled = this.projectedLabels(agent, records)
+    return labelled.filter(({ record, displayTitle, child }) => {
       if (needle === '') return true
       return record.header.id.toLocaleLowerCase().includes(needle)
-        || record.header.cwd?.toLocaleLowerCase().includes(needle) === true
-        || label.toLocaleLowerCase().includes(needle)
         || displayTitle.toLocaleLowerCase().includes(needle)
+        || (!child && record.header.cwd?.toLocaleLowerCase().includes(needle) === true)
     }).sort((a, b) => candidateRank(a.record.header.cwd, targetCwd) - candidateRank(b.record.header.cwd, targetCwd)
       || a.index - b.index)
       .slice(0, limit)
@@ -238,13 +237,16 @@ export class SessionReferenceResolver extends TypertRemoteService {
    *
    * Services are resolved once per call and the cache's snapshot method is
    * bound once: a service lookup per listed session would dominate the call.
+   * @param agent - the requesting parent whose catalog owns child names.
    * @param items - the listed sessions, live or cold.
-   * @returns each item with its title-backed mention label and subagent-label-first display title.
+   * @returns each item with its projected title and the display text used for discovery.
    */
   private projectedLabels<T extends { readonly record: SessionRecord }>(
-    items: readonly T[],
-  ): Array<T & { label: string; displayTitle: string }> {
+    agent: Agent, items: readonly T[],
+  ): Array<T & { label: string; displayTitle: string; child: boolean }> {
     const projections = this.ctx.get('sessionProjections')
+    const catalog = projections?.snapshot(agent.session, ['subagentCatalog']).values.subagentCatalog ?? []
+    const children = new Map(catalog.filter(entry => entry.mode !== 'external').map(entry => [entry.id, entry]))
     const sessions = this.ctx.get('sessions')
     // An attached session answers from its live cut only while the registry is mounted.
     const attached = new Map(sessions === undefined || projections === undefined
@@ -257,15 +259,15 @@ export class SessionReferenceResolver extends TypertRemoteService {
       const snapshot = session !== undefined && projections !== undefined
         ? projections.snapshot(session, LABEL_KEYS)
         : cachedSnapshot?.(item.record.header, LABEL_KEYS)
-      const label = titleOf(snapshot) ?? item.record.header.id
-      const subagent = snapshot?.values.subagent
-      return {
-        ...item,
-        label,
-        displayTitle: subagent === undefined || subagent === null
-          ? label
-          : subagent.label ?? label,
-      }
+      const { id, origin } = item.record.header
+      const label = titleOf(snapshot) ?? id
+      const descriptor = snapshot?.values.subagent
+      const entry = children.get(id)
+      const child = origin === 'subagent' || entry !== undefined || descriptor != null
+      const task = entry?.label?.trim() || descriptor?.label?.trim()
+      const name = entry?.mode === 'continuable' ? entry.name?.trim() : undefined
+      const displayTitle = child ? [task, name].filter(Boolean).join(' · ') || id : label
+      return { ...item, label, displayTitle, child }
     })
   }
 
@@ -274,7 +276,7 @@ export class SessionReferenceResolver extends TypertRemoteService {
    * applies, and every candidate carries the canonical mention a host inserts
    * into the prompt draft.
    * @param agent - target agent; self is excluded and its cwd drives ranking.
-   * @param query - optional case-insensitive session-id/cwd/title substring.
+   * @param query - case-insensitive substring of an ID, ordinary title or path, or subagent task or name.
    * @param signal - caller cancellation.
    * @returns mention-carrying candidates in rank order.
    */

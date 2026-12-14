@@ -92,27 +92,10 @@ export function apply(ctx: ClientContext): void {
         throw new Error(`reference candidates require a retained session "${session.sessionId}"`)
       }
       const catalogQuery = quoted !== true && query !== '~' && !/[\\/]/u.test(query)
-      const target = sessions.list.getSnapshot().byId[session.sessionId]
       const route = sessionRoute(session.sessionId)
       const peerTargets = ctx.get('zenSessionTargets')
-      const catalog = (crossHost: boolean, archived: ReadonlySet<string>) => {
-        if (!catalogQuery) return []
-        const { ids, byId } = sessions.list.getSnapshot()
-        const needle = query.toLocaleLowerCase()
-        return ids.flatMap((id) => {
-          const row = byId[id]
-          if (id === session.sessionId || row === undefined || row.blank || archived.has(id)) return []
-          const candidateRoute = sessionRoute(id)
-          const otherHost = candidateRoute !== route
-          if (otherHost !== crossHost || (row.origin === 'subagent' && (otherHost || row.parentId !== session.sessionId))) return []
-          const label = row.displayTitle?.trim() || row.title?.trim() || id
-          if (![id, label, row.cwd].some(value => value?.toLocaleLowerCase().includes(needle))) return []
-          const mention = otherHost ? '' : catalogSessionMention(label, id)
-          return [{ sessionId: id, label, mention, createdAt: row.updatedAt,
-            ...row.cwd === undefined ? {} : { cwd: row.cwd },
-            sameWorkspace: !otherHost && row.cwd !== undefined && row.cwd === target?.cwd }]
-        }).sort((left, right) => Number(right.sameWorkspace) - Number(left.sameWorkspace) || right.createdAt - left.createdAt).slice(0, 50)
-      }
+      const needle = query.toLocaleLowerCase()
+      const matches = (...values: (string | undefined)[]) => values.some(value => value?.toLocaleLowerCase().includes(needle))
       const rows = (fileItems: readonly FileReferenceCandidate[], sessionItems: readonly SessionReferenceMentionCandidate[]) => {
         const withLocation = crumbsFor(query, quoted === true, drilled, t) === undefined
         const now = Date.now()
@@ -136,13 +119,58 @@ export function apply(ctx: ClientContext): void {
       let fileItems: readonly FileReferenceCandidate[] = []
       let nativeSessions: readonly SessionReferenceMentionCandidate[] | undefined
       const currentRows = () => {
+        if (signal.aborted) return []
         const workspace = ctx.workspaces.list.getSnapshot()
         if (workspace.phase === 'pending') return rows(fileItems, [])
         const archived = new Set<string>(workspace.archivedSessionIds)
-        return rows(fileItems, [
-          ...(nativeSessions?.filter(candidate => !archived.has(candidate.sessionId)) ?? catalog(false, archived)),
-          ...catalog(true, archived),
-        ])
+        const { ids, byId, projectionsBySession } = sessions.list.getSnapshot()
+        const target = byId[session.sessionId]
+        const catalog = projectionsBySession[session.sessionId]?.values.subagentCatalog ?? target?.projectionValues?.subagentCatalog ?? []
+        const children = new Map(catalog.filter(entry => entry.mode !== 'external').map(entry => [entry.id, entry]))
+        const childLabel = (id: SessionReferenceMentionCandidate['sessionId'], candidate?: SessionReferenceMentionCandidate) => {
+          const child = children.get(id)
+          const name = child?.mode === 'continuable' ? child.name?.trim() : undefined
+          // A legacy resolver can supply a task in displayTitle but repeat the inherited title in label.
+          const resolved = candidate?.displayTitle?.trim()
+          const task = child?.label?.trim() || byId[id]?.projectionValues?.subagent?.label?.trim()
+          if (task || name) return [task, name].filter(Boolean).join(' · ')
+          if (resolved && resolved !== candidate?.label && resolved !== byId[id]?.title && resolved !== target?.title) return resolved
+          return id
+        }
+        const seen = new Set<string>()
+        const eligible = (id: SessionReferenceMentionCandidate['sessionId'], otherHost: boolean) => {
+          const row = byId[id]
+          return id !== session.sessionId && !row?.blank && !archived.has(id) && !seen.has(id)
+            && (row?.origin !== 'subagent' || (!otherHost && row.parentId === session.sessionId))
+        }
+        const cached = (otherHost: boolean) => {
+          if (!catalogQuery) return []
+          return ids.flatMap((id) => {
+            const row = byId[id]
+            const foreign = sessionRoute(id) !== route
+            if (!row || foreign !== otherHost || !eligible(id, otherHost)) return []
+            const child = row.origin === 'subagent'
+            const label = child ? childLabel(id) : row.displayTitle.trim() || row.title?.trim() || id
+            if (!matches(id, label) && (child || !matches(row.cwd, otherHost ? peerTargets?.hostLabel(id) : undefined))) return []
+            seen.add(id)
+            return [{ sessionId: id, label, mention: otherHost ? '' : catalogSessionMention(label, id), createdAt: row.updatedAt,
+              ...row.cwd === undefined ? {} : { cwd: row.cwd },
+              sameWorkspace: !otherHost && row.cwd !== undefined && row.cwd === target?.cwd }]
+          }).sort((left, right) => Number(right.sameWorkspace) - Number(left.sameWorkspace) || right.createdAt - left.createdAt)
+            .slice(0, 50)
+        }
+        const native = nativeSessions?.flatMap((candidate) => {
+          const id = candidate.sessionId
+          if (sessionRoute(id) !== route || !eligible(id, false)) return []
+          const row = byId[id]
+          if (route !== undefined && !row) return []
+          seen.add(id)
+          if (row?.origin !== 'subagent') return [candidate]
+          const displayTitle = childLabel(id, candidate)
+          if (!matches(id, displayTitle)) return []
+          return [{ ...candidate, displayTitle, mention: catalogSessionMention(displayTitle, id) }]
+        })
+        return rows(fileItems, [...(native ?? cached(false)), ...cached(true)])
       }
       const publishCurrent = () => {
         if (!signal.aborted) publish?.(currentRows())
@@ -170,6 +198,8 @@ export function apply(ctx: ClientContext): void {
             : ctx.remote.sessionReferenceResolver.candidates(session.sessionId, query, signal)
               .then((result) => {
                 if (result.ok) nativeSessions = result.value
+                else if (['remote-access/denied', 'session/not-found', 'subagent/not-found', 'subagent/unauthorized',
+                  'unshared', 'not-shared'].includes(result.error.code)) nativeSessions = []
                 publishCurrent()
               }, () => {})
           await Promise.all([fileLookup, sessionLookup])
@@ -177,7 +207,7 @@ export function apply(ctx: ClientContext): void {
       )
       if (signal.aborted) return []
       if (refreshingCatalog !== undefined) await refreshingCatalog
-      return signal.aborted ? [] : currentRows()
+      return currentRows()
     },
     header(_session: ClientSessionContext, req) {
       return crumbsFor(req.query, req.quoted === true, req.drilled, t)
