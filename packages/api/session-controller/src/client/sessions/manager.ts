@@ -184,7 +184,29 @@ export class SessionManager {
     desktopHistory?: DesktopHistoryBridge,
     private readonly reconnectHistory?: () => void,
   ) {
-    this.history = new SessionHistoryCache(() => { this.historyUsageNotifier.markDirty() }, historyAccess)
+    let pendingReport = false
+    let reported: ReturnType<SessionHistoryCache['rendererAllocation']>
+    const report = (): void => {
+      pendingReport = false
+      if (!desktopHistory) return
+      const held = this.history.rendererAllocation()
+      if (held === reported) return
+      reported = held
+      const scope = held && desktopHistoryScope(this.history.presentation(held.address)?.route)
+      const allocation = held && { address: held.address, estimatedBytes: held.estimatedBytes, ...(scope ? { scope } : {}) }
+      // An earlier refusal cannot clear the next view, even for another visit to the same Session.
+      const refuse = (): void => {
+        if (held && this.history.rendererAllocation() === held) this.history.clearRendererAllocation()
+      }
+      void desktopHistory.request('renderer', allocation).then((accepted) => { if (accepted !== true) refuse() }, refuse)
+    }
+    this.history = new SessionHistoryCache(() => {
+      this.historyUsageNotifier.markDirty()
+      if (desktopHistory && !pendingReport) {
+        pendingReport = true
+        queueMicrotask(report)
+      }
+    }, historyAccess)
     this.desktopHistory = desktopHistory === undefined ? undefined : new DesktopHistoryClient(desktopHistory, historyAccess,
       () => { this.historyUsageNotifier.markDirty() }, (notice) => { this.handleDesktopHistoryNotice(notice) })
     this.historyUsageSnapshot = this.buildHistoryUsage()
