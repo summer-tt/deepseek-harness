@@ -751,7 +751,7 @@ export class SessionController extends TypertRemoteService {
   }
 
   /**
-   * Read one cold-safe, message-aligned Session history page.
+   * Read a cold-safe Session history page with message alignment or a verified event limit.
    * @deprecated Use `events`; this entry point remains for existing Web callers.
    * @param request - durable address, optional fixed cut, backward cursor, and page budget.
    * @param signal - cancellation for persistence reads.
@@ -763,7 +763,7 @@ export class SessionController extends TypertRemoteService {
   }
 
   /**
-   * Read one cold-safe, message-aligned Session history page.
+   * Read a cold-safe Session history page with message alignment or a verified event limit.
    * @param request - durable address, optional fixed cut, backward cursor, and page budget.
    * @param signal - cancellation for persistence reads.
    * @returns one chronological page with its inclusive cursor.

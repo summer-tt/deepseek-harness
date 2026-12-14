@@ -556,7 +556,7 @@ export interface HistoryChunk {
   readonly sha256: string
 }
 
-/** One message-aligned backwards-history request. */
+/** A backward history page, aligned to messages unless a browser requests an exact event count. */
 export interface SessionPageRequest {
   readonly address: SessionAddress
   /**
@@ -566,6 +566,12 @@ export interface SessionPageRequest {
   readonly throughSeq?: number
   readonly beforeSeq?: number
   readonly maxMessages?: number
+  /**
+   * Read up to 256 events immediately before `beforeSeq` at an explicit `throughSeq` cut.
+   * Verified browser pages only. Replaces message alignment and excludes `turnWindow`.
+   * Send `maxMessages` as well for Hosts that only support message alignment.
+   */
+  readonly maxEvents?: number
   /** Request a process-local history version after the private Desktop Host advertises support. */
   readonly localHistoryVersion?: true
   /** Opt in to history continuity checks on the authenticated local browser connection. */

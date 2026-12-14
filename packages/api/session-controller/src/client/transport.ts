@@ -424,8 +424,10 @@ export class SessionEventStream extends RemoteJournalStream<
     const signal = this.followSignal
     if (!signal || signal.aborted || !this.followAuthorization || this.historyVersion !== version) return undefined
     const count = endSeq - startSeq
-    const page = await this.readPage({ beforeSeq: endSeq, maxMessages: count }, throughSeq, signal)
-    if (signal.aborted || signal !== this.followSignal || page.historyVersion !== version || page.records.length < count) return undefined
+    // Older Hosts only honor maxMessages and may send additional records before the target.
+    const page = await this.readPage({ beforeSeq: endSeq, maxMessages: count, maxEvents: count }, throughSeq, signal)
+    if (signal !== this.followSignal || this.followSignal.aborted
+      || page.historyVersion !== version || page.records.length < count) return undefined
     return historyEntries(page.records.slice(-count))
   }
 

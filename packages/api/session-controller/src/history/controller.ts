@@ -105,7 +105,7 @@ export class HistoryController {
     try {
       return await this.usingObservation({ sessionId: addressId(request.address), projection: request.address.kind === 'subagent' }, signal, (observation) => {
         validateObservationAddress(request.address, observation)
-        const page = history(observation, spec)
+        const page = history(observation, spec, desktop && this.desktopVersions)
         return desktop?.(observation, page) ?? page
       })
     } catch (error: unknown) {
@@ -130,14 +130,15 @@ export class HistoryController {
     if (sessionId.startsWith('zr~')) return undefined
     const versions = this.versions()
     const session = this.ctx.sessions.get(sessionId)
-    const spec = resolveHistoryRequest(request)
+    // The relay consumes the browser's route proof before forwarding the private request.
+    const spec = resolveHistoryRequest({ ...request, verifiedHistoryWindow: true })
     const chunk = request.historyChunk
     if (chunk !== undefined && (!isChunkRequest(chunk) || request.browserHistoryVersion === true)) return undefined
     if (request.browserHistoryVersion === true) {
       if (request.ifRemoteHistoryVersion !== undefined || session === undefined) return undefined
       const page = await this.usingObservation({ sessionId, projection: false }, signal, (observation) => {
         validateObservationAddress(request.address, observation)
-        return versions.attest(session, observation, history(observation, spec), request.knownHistoryVersion)
+        return versions.attest(session, observation, history(observation, spec, versions), request.knownHistoryVersion)
       })
       signal.throwIfAborted()
       if (!authorized() || page.historyVersion === undefined
@@ -362,13 +363,24 @@ export function validateObservationAddress(address: SessionAddress, observation:
  * Convert a borrowed observation to one page without acquiring or retaining it.
  * @param observation - exact read cut owned by the caller.
  * @param request - validated page window and optional inclusive cut.
+ * @param versions - current live ranges available without materializing the entire observation.
  * @returns a chronological page at the requested cut.
  */
-export function history(observation: SessionObservation, request: Omit<SessionPageRequest, 'address'> & { readonly maxMessages: number }): SessionEventsPage {
+export function history(
+  observation: SessionObservation, request: Omit<SessionPageRequest, 'address'> & { readonly maxMessages: number },
+  versions?: DesktopHistoryVersions,
+): SessionEventsPage {
   const cursor = request.throughSeq === undefined ? observation.cursor
     : request.throughSeq === -1 ? -1 : SessionSeq(request.throughSeq)
   if (cursor > observation.cursor) {
     throw new RemoteError('gateway/bad-request', `session history cut ${String(cursor)} exceeds ${String(observation.cursor)}`, {})
+  }
+  if (request.maxEvents !== undefined && request.beforeSeq !== undefined) {
+    const end = request.beforeSeq
+    const start = Math.max(0, end - request.maxEvents)
+    const range = observation.source === 'live' ? versions?.current(observation.header.id, { startSeq: start, endSeq: end }) : undefined
+    const records = range?.header === observation.header ? range.records : undefined
+    return { cursor, records: records ?? pageRecords(observation.events.slice(start, end)), hasMore: start > 0 }
   }
   const page = paginate(
     observation.events,
@@ -404,6 +416,12 @@ export function resolveHistoryRequest(request: SessionPageRequest): SessionPageR
   if (request.beforeSeq !== undefined
     && (!Number.isSafeInteger(request.beforeSeq) || request.beforeSeq < 0 || Object.is(request.beforeSeq, -0))) {
     throw new RemoteError('gateway/bad-request', 'beforeSeq must be a non-negative safe integer', {})
+  }
+  if (request.maxEvents !== undefined && (!Number.isSafeInteger(request.maxEvents)
+    || request.maxEvents <= 0 || request.maxEvents > DESKTOP_HISTORY_SEEK_RECORDS || request.turnWindow !== undefined
+    || request.browserHistoryVersion !== true || request.verifiedHistoryWindow !== true || request.address.kind !== 'session'
+    || request.throughSeq === undefined || request.beforeSeq === undefined || request.beforeSeq > request.throughSeq + 1)) {
+    throw new RemoteError('gateway/bad-request', 'maxEvents requires a bounded, verified browser history page', {})
   }
   validateHistoryWindow(request)
   return { ...request, maxMessages: request.maxMessages ?? DEFAULT_MAX_MESSAGES }

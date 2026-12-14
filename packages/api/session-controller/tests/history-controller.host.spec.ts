@@ -161,6 +161,60 @@ describe('History version reuse', () => {
     expect(records).toEqual(ordinary.records)
   })
 
+  for (const source of ['local', 'relay']) {
+    it(`bounds ${source} browser history by maxEvents across message and Turn boundaries`, async () => {
+      const f = await rewindFixture()
+      const browserPeer = new Peer(f.ctx, { principal: { kind: 'owner' } })
+      f.ctx.provide('connection', { browserPeer } as never)
+      for (let turn = 1; turn <= 90; turn++) {
+        f.session.append('turn/start', { turn })
+        f.append()
+        f.session.append('turn/end', { turn, reason: { kind: 'completed' } })
+      }
+      const throughSeq = f.append()
+      f.append()
+      const request = { address: f.address, browserHistoryVersion: true, throughSeq } as const
+      const { signal } = f.abort
+      // Zen removes the caller's verification flag when forwarding to the authorized relay.
+      const read = (window: { beforeSeq: number; maxMessages: number; maxEvents?: number }) => source === 'local'
+        ? f.history.events({ ...request, ...window, verifiedHistoryWindow: true }, signal, browserPeer)
+        : f.history.relayEvents({ ...request, ...window, remoteHistoryPageVersion: 4 }, signal, () => true)
+      const version = (await read({ beforeSeq: throughSeq + 1, maxMessages: 1 }))?.historyVersion
+      expect(version).toEqual(expect.any(String))
+      const snapshot = vi.spyOn(f.session, 'snapshotEvents')
+      for (const [beforeSeq, maxEvents] of [[259, 256], [throughSeq + 1, 1], [3, 4]] as const) {
+        snapshot.mockClear()
+        const page = await read({ beforeSeq, maxEvents, maxMessages: maxEvents })
+        const first = Math.max(0, beforeSeq - maxEvents)
+        expect(snapshot.mock.calls).toEqual([[first, beforeSeq]])
+        expect(page).toMatchObject({ cursor: throughSeq, historyVersion: version, hasMore: first > 0 })
+        const records = page && 'records' in page ? page.records : []
+        expect(records.map(record => record.event.seq)).toEqual(Array.from({ length: beforeSeq - first }, (_, i) => first + i))
+      }
+    })
+  }
+
+  it('rejects maxEvents outside a bounded, verified browser history request', async () => {
+    const f = await rewindFixture()
+    const bounds = { address: f.address, maxEvents: 1, throughSeq: f.append(), beforeSeq: 1 }
+    const browser = { browserHistoryVersion: true, verifiedHistoryWindow: true } as const
+    const request = { ...bounds, ...browser }
+    const { signal } = f.abort
+    await expect(f.history.events({ ...bounds, browserHistoryVersion: true }, signal)).rejects.toMatchObject({ code: 'gateway/bad-request' })
+    for (const invalid of [
+      ...[0, -1, 1.5, 257].map(maxEvents => ({ ...request, maxEvents })),
+      { ...bounds, verifiedHistoryWindow: true } as const,
+      { ...browser, address: f.address, maxEvents: 1, beforeSeq: 1 },
+      { ...browser, address: f.address, maxEvents: 1, throughSeq: bounds.throughSeq },
+      { ...request, beforeSeq: bounds.throughSeq + 2 },
+      { ...request, turnWindow: { minMessages: 1, minTurns: 1 } },
+    ]) {
+      await expect(f.history.events(invalid, signal)).rejects.toMatchObject({ code: 'gateway/bad-request' })
+      await expect(f.history.relayEvents({ ...invalid, remoteHistoryPageVersion: 4 }, signal, () => true))
+        .rejects.toMatchObject({ code: 'gateway/bad-request' })
+    }
+  })
+
   it('withholds browser history when the relay has no authorization or loses it during the read', async () => {
     const f = await rewindFixture()
     const request = { address: f.address, remoteHistoryPageVersion: 4, browserHistoryVersion: true } as const

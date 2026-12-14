@@ -621,7 +621,7 @@ for (const id of [A, PARENT]) {
     expect(result?.entries.map(entry => entry.event)).toEqual(target.records.map(record => record.event))
     expect(result && session.holdsSeekAuthority(result.authority)).toBe(true)
     expect(mock.remote.session.page.mock.calls[0]?.[0]).toMatchObject({
-      address: { kind: 'session', sessionId: id }, throughSeq: 10_010, beforeSeq: 44, maxMessages: 4,
+      address: { kind: 'session', sessionId: id }, throughSeq: 10_010, beforeSeq: 44, maxMessages: 4, maxEvents: 4,
       verifiedHistoryWindow: true, browserHistoryVersion: true,
       ...(id === PARENT ? { historyRouteEpoch: ROUTE.routeEpoch } : {}),
     })
