@@ -469,6 +469,103 @@ describe('Session image drafts: verified relay continuity', () => {
     },
   )
 
+  describe('connection reauthorization', () => {
+    it.each(['owner first', 'route first'] as const)('waits for both grants after reconnect, %s', async (order) => {
+      const b = await verified()
+      const { shell } = await shellFor(b, VIRTUAL)
+      const image = await b.addImage(VIRTUAL, imageFile('reconnect.png'))
+      b.generation.set(undefined)
+      await b.runtime.flush()
+      expect(shell.snapshot.attachmentIds).toEqual([])
+      b.generation.set({ id: 8 })
+      await b.runtime.flush()
+      const owner = () => { b.runtime.remote.emit('api-session/history-owner', [OWNER]) }
+      const grant = () => { b.runtime.remote.emit('api-session/history-route', [resumed]) }
+      const [first, second] = order === 'owner first' ? [owner, grant] as const : [grant, owner] as const
+      first()
+      expect(shell.snapshot.attachmentIds).toEqual([])
+      second()
+      expect(shell.snapshot.attachmentIds).toEqual([image.id])
+      expect(b.previewsOf(VIRTUAL)).toEqual([image.previewUrl])
+      expect(b.revoked).not.toHaveBeenCalled()
+    })
+
+    it.each([401, 403] as const)('discards the prior owner’s suspended image after a %i rejection', async (status) => {
+      const b = await verified()
+      const { shell } = await shellFor(b, VIRTUAL)
+      const image = await b.addImage(VIRTUAL, imageFile('auth.png'))
+      b.generation.set(undefined)
+      await b.runtime.flush()
+      expect(b.revoked).not.toHaveBeenCalled()
+      b.runtime.ctx.emit('connection/authentication-rejected', { generation: 7, status })
+      expect(b.revoked).toHaveBeenCalledExactlyOnceWith(image.previewUrl)
+      b.generation.set({ id: 8 })
+      await b.runtime.flush()
+      b.runtime.remote.emit('api-session/history-owner', [OWNER])
+      b.runtime.remote.emit('api-session/history-route', [resumed])
+      expect(shell.snapshot.attachmentIds).toEqual([])
+      expect(b.live(image.id)).toBe(0)
+    })
+
+    it('honors a cache revocation on a different event route even if continuity matches', async () => {
+      const b = await verified()
+      const grant = { ...resumed, cacheEpoch: 'cache-2', cacheRevision: 2 }
+      b.runtime.remote.emit('api-session/history-route', [grant])
+      const { shell } = await shellFor(b, VIRTUAL)
+      const image = await b.addImage(VIRTUAL, imageFile('revoked.png'))
+      const revoke = (revokedCacheEpoch: string, cacheRevision: number) => {
+        b.runtime.remote.emit('api-session/history-route', [{
+          serverId: SERVER, routeEpoch: 'independent-notification', available: false, revokedCacheEpoch, cacheRevision,
+        }])
+      }
+      revoke('cache-1', 1)
+      expect(shell.snapshot.attachmentIds).toEqual([image.id])
+      revoke('cache-2', 2)
+      expect(b.revoked).toHaveBeenCalledExactlyOnceWith(image.previewUrl)
+      b.runtime.remote.emit('api-session/history-route', [{ ...grant, routeEpoch: 'route-3', cacheEpoch: 'cache-3', cacheRevision: 3 }])
+      expect(shell.snapshot.attachmentIds).toEqual([])
+      expect(b.live(image.id)).toBe(0)
+    })
+
+    it('does not send the text alone while its image is hidden', async () => {
+      const b = await verified()
+      const { shell } = await shellFor(b, VIRTUAL)
+      const image = await b.addImage(VIRTUAL, imageFile('with-caption.png'))
+      shell.setDraft('caption')
+      b.runtime.remote.emit('api-session/history-route', [suspended])
+      shell.submit('queue', 'click')
+      await b.runtime.flush()
+      expect(b.echoes).toHaveLength(0)
+      expect(b.prompt).not.toHaveBeenCalled()
+      b.runtime.remote.emit('api-session/history-route', [resumed])
+      expect(shell.snapshot).toMatchObject({ draft: 'caption', attachmentIds: [image.id] })
+    })
+
+    it('defers a failed image retry until its relay authorization resumes', async () => {
+      const b = await verified()
+      const { shell } = await shellFor(b, VIRTUAL)
+      const upload = vi.spyOn(b.runtime.fileUpload, 'uploadImage').mockResolvedValueOnce({
+        ok: false, error: new RemoteError('gateway/internal', 'offline', {}),
+      })
+      const composer = b.composer(VIRTUAL)
+      expect(composer.addFiles?.([imageFile('retry.png')])).toBeNull()
+      await b.runtime.flush()
+      const id = shell.snapshot.attachmentIds[0]!
+      expect(b.controller().fileUploads.getSnapshot()[id]?.status).toBe('error')
+      b.runtime.remote.emit('api-session/history-route', [suspended])
+      composer.retryFileUpload?.(id)
+      await b.runtime.flush()
+      expect(upload).toHaveBeenCalledOnce()
+      b.runtime.remote.emit('api-session/history-route', [resumed])
+      expect(shell.snapshot.attachmentIds).toEqual([id])
+      expect(upload).toHaveBeenCalledOnce()
+      b.composer(VIRTUAL).retryFileUpload?.(id)
+      await b.runtime.flush()
+      expect(upload).toHaveBeenCalledTimes(2)
+      expect(b.controller().fileUploads.getSnapshot()[id]?.status).toBe('ready')
+    })
+  })
+
   it('rejects another Session’s retry of a failed image upload', async () => {
     const b = await verified()
     const a = await shellFor(b, VIRTUAL)
