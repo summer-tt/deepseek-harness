@@ -5562,6 +5562,52 @@ describe('historical region mount', () => {
     expect(readRange).toHaveBeenCalledTimes(1)
   })
 
+  it('keeps the visible fourth Turn at the same offset when the history page overlaps live Turns 3 and 4', async () => {
+    const { createHistoryRegion } = await import('../src/client/chat/history-region.ts')
+    const createHistoryAssembler = await historyAssemblerFactory()
+    const events = [2, 3, 4, 5].flatMap((turn) => {
+      const seq = (turn - 1) * 3
+      return [
+        { type: 'event', event: { type: 'turn/start', seq: SessionSeq(seq), time: seq + 1, data: { turn } } },
+        { type: 'event', event: { type: 'user/message', seq: SessionSeq(seq + 1), time: seq + 2, surfaceOp: 'append',
+          data: { id: `prompt-${turn}`, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: `prompt ${turn}` }] } } },
+        { type: 'event', event: { type: 'turn/end', seq: SessionSeq(seq + 2), time: seq + 3, data: { turn, reason: { kind: 'completed' } } } },
+      ] as const
+    })
+    const live = createHistoryRegion(createHistoryAssembler())
+    live.replace(events.slice(3) as Parameters<typeof live.replace>[0], 6)
+    const readWindow = vi.fn(async () => ({ entries: events.slice(0, 9), startSeq: 3, endSeq: 12, historyVersion: 'v1', authority }))
+    const readRange = vi.fn(() => undefined)
+    const h = makeHarness({
+      chat: live.getSnapshot()!, readWindow, createHistoryAssembler, holdsHistoryAuthority: () => true,
+    }, { hasMore: true })
+    h.setOutline([2, 3, 4, 5].map(turn => ({ turn, seq: (turn - 1) * 3, prompt: `turn ${turn}`, response: '' })))
+    const view = render(<h.ChatView {...h.props} readRange={readRange} />)
+    const list = view.container.querySelector<HTMLElement>('[data-chat-flow]')!.parentElement!
+    installScrollMetrics(list, 900, 200)
+    fireEvent.click(await view.findByRole('button', { name: '加载并跳转到第 2 轮' }))
+    const region = (await view.findByText('prompt 2')).closest<HTMLElement>('[data-chat-history-region]')!
+    installScrollMetrics(region, 825, 200)
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this === region || this === list) return new DOMRect(0, 0, 600, 200)
+      const turn = Number(this.dataset.chatTurn)
+      if (!turn || this.dataset.chatFlowKind !== 'user') return new DOMRect()
+      const historical = region.contains(this)
+      const port = historical ? region : list
+      return new DOMRect(0, (turn - (historical ? 2 : 3)) * 300 - port.scrollTop, 600, 225)
+    })
+    region.scrollTop = 625
+    const row = within(region).getByText('prompt 4').closest<HTMLElement>('[data-chat-anchor-key]')!
+    expect(row.getBoundingClientRect().top).toBe(-25)
+    fireEvent.wheel(region, { deltaY: 100 })
+    await vi.waitFor(() => { expect(region.isConnected).toBe(false) })
+    const landed = within(list).getByText('prompt 4').closest<HTMLElement>('[data-chat-anchor-key]')!
+    expect(landed.dataset.chatAnchorKey).toBe(row.dataset.chatAnchorKey)
+    expect(landed.getBoundingClientRect().top).toBeCloseTo(-25)
+    expect(readRange).not.toHaveBeenCalled()
+    expect(h.loadThrough).not.toHaveBeenCalled()
+  })
+
   async function mountAuthorizedRegion() {
     const entries = [
       { type: 'event', event: { type: 'turn/start', seq: 3, time: 4, data: { turn: 2 } } },
@@ -5585,6 +5631,54 @@ describe('historical region mount', () => {
     }>('[data-chat-history-region]')!
     return { h, view, region, prompt, holdsHistoryAuthority, bindingId }
   }
+
+  it('keeps the historical anchor during live streaming, queued submissions and other clients’ updates', async () => {
+    const { h, region, prompt } = await mountAuthorizedRegion()
+    const position = h.chatScroll.read()
+    expect(position).toMatchObject({ seq: 4 })
+    const stillReading = () => {
+      expect(region.isConnected).toBe(true)
+      expect(within(region).getByText('authorized prompt')).toBe(prompt)
+      expect(h.chatScroll.read()).toEqual(position)
+    }
+    act(() => {
+      h.setSession({ running: true })
+      h.setChat({ partial: { turn: 3, step: 1, blocks: [{ kind: 'text', text: 'streaming answer' }] } })
+    })
+    stillReading()
+    act(() => { h.setSession({ pendingSubmissions: [{
+      requestId: 'queue' as never, placement: 'queued', time: 5_000, text: 'queued input', attachments: [],
+    }] }) })
+    stillReading()
+    act(() => { h.setSession({ testInbox: { 'next-turn': [], 'next-step': [{
+      id: 'other-steer' as never, role: 'user', source: { kind: 'user', rpcId: 'remote' as never },
+      content: [{ type: 'text', text: 'remote direction' }],
+    }] } }) })
+    stillReading()
+    act(() => {
+      h.setSession({ running: false })
+      h.setChat({ nodes: [userInTurn(8, 'live prompt', 3), assistant(9, 'answer', 3), userInTurn(11, 'remote question', 4)] })
+    })
+    stillReading()
+  })
+
+  it.each(['transcript', 'steering'] as const)('leaves history and follows the tail on a new local %s submission', async (placement) => {
+    const { h, view, region } = await mountAuthorizedRegion()
+    const list = view.container.querySelector<HTMLElement>('[data-chat-flow]')!.parentElement!
+    installScrollMetrics(list, 1_000, 300)
+    if (placement === 'steering') act(() => { h.setSession({ running: true }) })
+    expect(list.hidden).toBe(true)
+    expect(region.isConnected).toBe(true)
+    act(() => { h.setSession({ pendingSubmissions: [{
+      requestId: 'local' as never, placement, time: 5_000, text: 'local input', attachments: [],
+    }] }) })
+    expect(region.isConnected).toBe(false)
+    expect(list.hidden).toBe(false)
+    expect(within(list).getByText('local input').closest('[data-submission-echo]')).not.toBeNull()
+    expect(list.scrollTop).toBe(700)
+    expect(h.chatScroll.read()).toBeNull()
+    expect(view.queryByLabelText('回到底部')).toBeNull()
+  })
 
   it('removes a region on seek revision alone when page authority expires', async () => {
     const { h, view, region, holdsHistoryAuthority } = await mountAuthorizedRegion()
