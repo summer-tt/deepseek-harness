@@ -396,12 +396,18 @@ it.skipIf(MODE === 'record')('reopens an oversized history from a complete cache
       nextGate = warmGate.promise
       await row(a).click()
       await expect.poll(() => starts.length).toBe(3)
-      const retainedStart = starts[2]
-      if (retainedStart === undefined) throw new Error('warm follow did not carry a cached history start')
-      expect(retainedStart).toBeGreaterThan(cold.records[0].event.seq)
-      expect(cold.records.find(record => record.event.seq === retainedStart)?.event.type).toBe('turn/start')
+      const requestedStart = starts[2]
+      expect(requestedStart).toBe(cold.records[0].event.seq)
       await prompt(40).waitFor({ timeout: 5_000 })
       expect(await prompt(16).count()).toBe(0)
+      const cachedPrompts = await chat.getByText(/^Large history prompt \d+$/u).allTextContents()
+      const firstTurn = Number(cachedPrompts[0]?.split(' ').at(-1))
+      expect(firstTurn).toBeGreaterThan(16)
+      expect(firstTurn).toBeLessThanOrEqual(39)
+      expect(cachedPrompts).toEqual(Array.from({ length: 41 - firstTurn }, (_, i) => `Large history prompt ${String(firstTurn + i)}`))
+      const retainedStart = cold.records.find(({ event }) => event.type === 'turn/start' && event.data.turn === firstTurn)?.event.seq
+      expect(retainedStart).toBeGreaterThan(cold.records[0].event.seq)
+      expect(await chat.getByText(`Large history reply ${String(firstTurn - 1)}`, { exact: true }).count()).toBe(0)
       await expect.poll(offset).toBeCloseTo(saved, 0)
       expect(pageCuts).toEqual([])
       await expect.poll(() => openings.length).toBe(3)
@@ -419,7 +425,8 @@ it.skipIf(MODE === 'record')('reopens an oversized history from a complete cache
       const cut = { beforeSeq: confirmed.records[0].event.seq, throughSeq: confirmed.cursor }
       expect(pageCuts).toEqual([cut, cut])
       console.info('[history-cache] oversized opening', JSON.stringify({
-        records: cold.records.length, jsonBytes, estimatedLowerBound, retainedStart, confirmedStart: confirmed.records[0].event.seq,
+        records: cold.records.length, jsonBytes, estimatedLowerBound,
+        requestedStart, retainedStart, confirmedStart: confirmed.records[0].event.seq,
         pageCut: pageCuts[0], savedOffset: saved,
       }))
     } finally {
