@@ -4510,8 +4510,10 @@ describe('ChatView', () => {
     const view = render(<h.ChatView {...h.props} />)
     const flow = view.container.querySelector<HTMLElement>('[data-chat-flow]')!
     expect(flow.dataset.chatHistoryEpoch).toBeUndefined()
+    type History = NonNullable<ConversationSnapshot['history']>
+    const bindingId = 'committed-binding' as NonNullable<History['bindingId']>
     const commit = (historyEpoch: number, text: string) => {
-      const history = { firstSeq: 5, reconciliation: historyEpoch, historyEpoch, bindingId: 'committed-binding' }
+      const history = { firstSeq: 5, reconciliation: historyEpoch, historyEpoch, bindingId }
       act(() => {
         h.setHistory(history)
         h.setChat({ nodes: [user(5, text)] })
