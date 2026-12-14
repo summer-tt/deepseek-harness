@@ -27,9 +27,9 @@ function fixture(remote: boolean, size = 700) {
   }
   const reads: number[] = []
   const cursor = total - 1
+  const receipt = { version, cursor, liveCursor: cursor }
   pool.setHistoryVersionReader(async (_id, range) => {
     reads.push(range?.endSeq ?? -1)
-    const receipt = { version, cursor, liveCursor: cursor }
     if (!range) return receipt
     return { ...receipt, window: { header, entries: entries.slice(range.startSeq, range.endSeq), hasMore: range.startSeq > 0 } }
   })
@@ -54,7 +54,7 @@ function fixture(remote: boolean, size = 700) {
     reads.length = 0
   }
   const open = () => pool.open(second, address, scope)
-  return { pool, first, second, firstOpen, header, entries, id, scope, address, reads, admit, seed, open }
+  return { pool, first, second, firstOpen, header, entries, id, scope, address, reads, admit, seed, open, receipt }
 }
 
 it.each([false, true])('previews a large verified tail in another document without a Host read (relay=%s)', async (remote) => {
@@ -125,6 +125,98 @@ it.each(['revoke', 'rewind', 'owner', 'grant', 'publication'])('refuses a previe
   if (reason === 'revoke' || reason === 'rewind') expect(f.open()).not.toHaveProperty('preview')
   if (reason === 'grant') expect(f.pool.open(f.second, f.address, { ...relay, cacheEpoch: 'new', cacheRevision: 2 })).not.toHaveProperty('preview')
   expect(f.reads).toEqual([])
+})
+
+it.each(['version', 'liveCursor'])('withdraws the local preview when the Host reports a newer %s', async (change) => {
+  const f = fixture(false, 0)
+  await f.seed()
+  const checkout = f.open()!
+  f.pool.adopt(f.second, checkout.ticket, { historyVersion: version, startSeq: total - 2, endSeq: total })
+  expect(f.pool.preview(f.second, checkout.ticket)?.historyVersion).toBe(version)
+  if (change === 'version') f.receipt.version = 'replacement'
+  else f.receipt.liveCursor++
+  expect(await f.pool.candidate(f.second, checkout.ticket)).toBeUndefined()
+  expect(f.reads).toEqual([-1])
+  expect(f.pool.preview(f.second, checkout.ticket)?.historyVersion).toBeUndefined()
+  expect(f.open()?.preview).toBeUndefined()
+  if (change === 'liveCursor') {
+    const held = await f.pool.seek(f.second, checkout.ticket, { historyVersion: version, startSeq: 3, endSeq: 4 })
+    expect(held?.entries).toEqual(f.entries.slice(3, 4))
+    expect(f.reads).toEqual([-1, -1])
+  }
+})
+
+it('ignores an obsolete candidate response after another document retained a replacement version', async () => {
+  const f = fixture(false, 0)
+  await f.seed()
+  const old = f.open()!
+  f.pool.adopt(f.second, old.ticket, { historyVersion: version, startSeq: total - 2, endSeq: total })
+  const pending = Promise.withResolvers<typeof f.receipt>()
+  const entered = Promise.withResolvers<undefined>()
+  f.pool.setHistoryVersionReader(async (_id, range) => {
+    if (!range) {
+      entered.resolve(undefined)
+      return pending.promise
+    }
+    return { ...f.receipt, version: 'latest', window: {
+      header: f.header, entries: f.entries.slice(range.startSeq, range.endSeq), hasMore: true,
+    } }
+  })
+  const candidate = f.pool.candidate(f.second, old.ticket)
+  try {
+    await entered.promise
+    const writer = f.pool.open(f.first, f.address, undefined)!
+    const fresh = { historyVersion: 'latest', startSeq: total - 2, endSeq: total }
+    await f.pool.retain(f.first, writer.ticket, fresh)
+    f.pool.adopt(f.first, writer.ticket, fresh)
+  } finally { pending.resolve({ ...f.receipt, version: 'intermediate' }) }
+  expect(await candidate).toBeUndefined()
+  expect(f.pool.preview(f.second, f.open()!.ticket)?.historyVersion).toBe('latest')
+})
+
+it.each(['suspended', 'offline', 'downgraded'])('restricts only the affected document when its route is %s', async (change) => {
+  const f = fixture(true, 0)
+  await f.seed()
+  const old = f.open()!
+  const healthy = f.pool.open(f.first, f.address, relay)!
+  expect(old.preview).toBe(true)
+  if (change === 'downgraded') {
+    f.pool.route(f.second, { ...relay, available: true, routeEpoch: 'legacy' })
+  } else {
+    f.pool.route(f.second, { serverId: relay.serverId, routeEpoch: route.routeEpoch, available: false,
+      ...(change === 'suspended' ? { suspended: true as const } : {}) })
+  }
+  expect(f.pool.preview(f.second, old.ticket)?.historyVersion).toBeUndefined()
+  expect(f.open()?.preview).toBeUndefined()
+  expect(f.pool.preview(f.first, healthy.ticket)?.historyVersion).toBe(version)
+  expect(f.pool.open(f.first, f.address, relay)?.preview).toBe(true)
+  f.pool.route(f.second, { ...route, routeEpoch: 'resumed' })
+  expect(f.pool.preview(f.second, old.ticket)?.historyVersion).toBeUndefined()
+  expect(f.pool.preview(f.second, f.open()!.ticket)?.historyVersion).toBe(version)
+})
+
+it('stops a pending preview transfer when only its document loses the relay route', async () => {
+  const f = fixture(true, 1600)
+  await f.seed()
+  const { ticket } = f.open()!
+  const first = await f.pool.transfers.start(f.second, ticket, async () => f.pool.preview(f.second, ticket))
+  if (!first || !('transferId' in first) || first.done) throw new Error('Expected a split preview')
+  try {
+    f.pool.route(f.second, { serverId: relay.serverId, routeEpoch: route.routeEpoch, available: false, suspended: true })
+    const next = await f.pool.transfers.pull(f.second, ticket, first.transferId, 1)
+    expect(next !== undefined).toBe(false)
+    expect(f.pool.open(f.first, f.address, relay)?.preview).toBe(true)
+  } finally { f.pool.transfers.cancel(f.second, ticket, first.transferId) }
+})
+
+it('keeps the replacement route readable when the original route closes late', async () => {
+  const f = fixture(true, 0)
+  await f.seed()
+  f.pool.route(f.second, { ...route, routeEpoch: 'replacement' })
+  const current = f.open()!
+  f.pool.route(f.second, { serverId: relay.serverId, routeEpoch: route.routeEpoch, available: false, suspended: true })
+  expect(f.pool.preview(f.second, current.ticket)?.historyVersion).toBe(version)
+  expect(f.open()?.preview).toBe(true)
 })
 
 it('does not turn a renderer opening or release payload into a trusted preview', () => {
