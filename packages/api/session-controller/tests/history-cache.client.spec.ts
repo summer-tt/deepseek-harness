@@ -446,6 +446,32 @@ for (const cause of ['conflict', 'missing', 'changed', 'unnegotiated', 'gap', 's
   })
 }
 
+for (const version of ['v1', 'v2']) {
+  it(`publishes an identical prefix and a new tail as a history append only within the same epoch (${version})`, async ({ mock, start }) => {
+    catalog(mock, A)
+    let firstOpening = true
+    mock.stream(FOLLOW, ([value], stream) => {
+      const opening = page(2, firstOpening ? 5 : 6)
+      stream.push({ ...followSnapshot(opening, followRequest(value)), historyVersion: firstOpening ? 'v1' : version })
+      firstOpening = false
+    })
+    const { ctx } = await start()
+    await ctx.sessions.refresh()
+    await emit(mock, 'api-session/history-owner', OWNER)
+    using first = ctx.sessions.retain(A, { source: 'gateway' })
+    await first.ready
+    first.release()
+    using next = ctx.sessions.retain(A, { source: 'gateway' })
+    const { session, eventSource } = next.binding
+    const epoch = session.getSnapshot().historyEpoch
+    expect(eventSource.getSnapshot().entries).toHaveLength(4)
+    await next.ready
+    expect(eventSource.getSnapshot().change.kind).toBe(version === 'v1' ? 'history-append' : 'replace')
+    if (version === 'v1') expect(session.getSnapshot().historyEpoch).toBe(epoch)
+    else expect(session.getSnapshot().historyEpoch).toBeGreaterThan(epoch!)
+  })
+}
+
 for (const proof of ['valid', 'absent', 'foreign', 'gap', 'contradiction']) {
   it(`checks the Host proof (${proof}) before carrying a previous version's prefix across a rewind`, async ({ mock, start }) => {
     catalog(mock, A)
@@ -471,10 +497,20 @@ for (const proof of ['valid', 'absent', 'foreign', 'gap', 'contradiction']) {
     await first.ready
     const previous = first.binding.eventSource.getSnapshot().entries
     expect(previous).toHaveLength(401)
+    first.binding.session.readingPosition?.('chat')?.write({ seq: 999 })
     first.release()
     using next = ctx.sessions.retain(A, { source: 'gateway' })
+    const { session } = next.binding
+    const epoch = session.getSnapshot().historyEpoch
+    const oldPosition = session.readingPosition?.('chat')
+    expect(oldPosition?.read()).toEqual({ seq: 999 })
     await next.ready
     const current = next.binding.eventSource.getSnapshot()
+    expect.soft(session.getSnapshot().historyEpoch).toBeGreaterThan(epoch!)
+    expect.soft(oldPosition?.read()).toBeUndefined()
+    oldPosition?.write({ seq: 998 })
+    expect.soft(session.readingPosition?.('chat')?.read()).toBeUndefined()
+    expect(current.change.kind).toBe('replace')
     expect(current.entries.slice(-4).map(entry => entry.event)).toEqual(replacement.map(entry => entry.event))
     expect(current.hasMore).toBe(true)
     if (proof === 'valid') {
