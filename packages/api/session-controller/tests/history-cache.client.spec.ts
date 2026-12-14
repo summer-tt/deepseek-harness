@@ -532,6 +532,53 @@ it('remembers the consumed head at the tail across byte eviction, abandoned open
   expect(requests.at(-1)?.historyWindowStart).toBe(2)
 })
 
+for (const pressure of ['LRU', 'total bytes']) {
+  it(`remembers only the displayed head across ${pressure} eviction until the owner changes`, async ({ mock, start }) => {
+    const peers = Array.from({ length: pressure === 'LRU' ? 12 : 2 }, (_, n) => SessionId(`other-${String(n)}`))
+    const requests: SessionFollowRequest[] = []
+    catalog(mock, A, ...peers)
+    mock.stream(FOLLOW, ([value], stream) => {
+      const request = followRequest(value)
+      const target = request.address.kind === 'session' && request.address.sessionId === A
+      if (target) requests.push(request)
+      const opening = target ? page(4, 6) : {
+        records: [record(0, pressure === 'LRU' ? 'small' : 'x'.repeat(350_000))], hasMore: false,
+      }
+      stream.push(followSnapshot(opening, request))
+    })
+    const { ctx, connection } = await start()
+    ctx.sessionHistoryCache.setBudget({ historyCacheSessionMiB: 1, historyCachePageMiB: 1 })
+    await ctx.sessions.refresh()
+    await emit(mock, 'api-session/history-owner', OWNER)
+    using first = ctx.sessions.retain(A, { source: 'gateway' })
+    await first.ready
+    mock.remote.session.page.mockResolvedValueOnce(ok({ ...page(2, 3), cursor: 6 }))
+    await first.binding.session.loadOlder()
+    expect(first.binding.eventSource.getSnapshot().entries[0]?.event.seq).toBe(2)
+    first.release()
+    for (const id of peers) {
+      using other = ctx.sessions.retain(id, { source: 'gateway' })
+      await other.ready
+    }
+    expect(ctx.sessionHistoryCache.usage.getSnapshot().usedBytes).toBeLessThanOrEqual(1_048_576)
+    using reopened = ctx.sessions.retain(A, { source: 'gateway' })
+    expect(reopened.binding.eventSource.getSnapshot().entries).toHaveLength(0)
+    await reopened.ready
+    expect.soft(requests[1]?.historyWindowStart).toBe(2)
+    expect(mock.remote.session.page).toHaveBeenCalledOnce()
+    reopened.release()
+    connection.reconnect()
+    await mock.streams.opened('$events', 2)
+    await vi.waitFor(() => { expect(connection.generation.getSnapshot()?.id).toBe(2) })
+    await emit(mock, 'api-session/history-owner', { ...OWNER, ownerEpoch: 'other-owner' })
+    using replacement = ctx.sessions.retain(A, { source: 'gateway' })
+    expect(replacement.binding.eventSource.getSnapshot().entries).toHaveLength(0)
+    await replacement.ready
+    expect(requests).toHaveLength(3)
+    expect(requests[2]).not.toHaveProperty('historyWindowStart')
+  })
+}
+
 it('accepts a disjoint authoritative baseline at the old projection watermark', async ({ mock, start }) => {
   catalog(mock, A)
   let opening = page(2, 4)
