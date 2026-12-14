@@ -146,6 +146,7 @@ export class Session implements SessionFace {
   private historyConfirmed = false
   private desktopHistoryBinding: DesktopHistoryBinding | undefined
   private previewTicket: number | undefined
+  private historyViewKey: object | undefined
   private desktopJournalReplaced = false
   private desktopHistoryVersion: string | undefined
   private remoteSeekVersion: string | undefined
@@ -922,6 +923,40 @@ export class Session implements SessionFace {
   }
 
   /**
+   * Check Desktop retention authority when releasing a main view.
+   * @returns Whether this live versioned checkout can supply a Renderer preview.
+   */
+  canRetainRendererHistory(): boolean {
+    return !this.removed && this.address === undefined && this.historyAvailability === 'confirmed' && !!this.desktopHistoryVersion
+      && this.desktopHistoryBinding?.paged === true && this.options.history?.desktop?.available(this.desktopHistoryBinding) === true
+      && this.options.history.authorization(this.sessionAddress()) !== undefined
+  }
+
+  /**
+   * Identify a whole settled feed after the byte limit has selected the retainable records.
+   * @param retained Accepted history suffix from the departing Session.
+   * @returns An identity for an intact feed, or undefined for cropped or transient content.
+   */
+  retainHistoryView(retained: DurableHistoryWindow): object | undefined {
+    const visible = this.eventSource.getSnapshot()
+    if (visible.historyEpoch !== this.historyEpoch || visible.hasMore !== retained.hasMore
+      || retained.entries[0]?.event.seq !== Number(this.baseSeq) || visible.entries.length !== retained.entries.length
+      || visible.entries.some((entry, i) => entry !== retained.entries[i])) return undefined
+    this.historyViewKey = {}
+    return this.historyViewKey
+  }
+
+  /**
+   * Transfer the current view identity once when a Conversation binding enters or leaves.
+   * @returns An opaque Renderer-local key or undefined when a fresh assembly is required.
+   */
+  takeHistoryViewKey(): object | undefined {
+    const key = this.historyViewKey
+    this.historyViewKey = undefined
+    return key
+  }
+
+  /**
    * Finish the main-process checkout for this Session.
    * @param retain Whether the inactive pool may retain the latest confirmed durable suffix.
    */
@@ -1043,7 +1078,8 @@ export class Session implements SessionFace {
    * @returns The epoch that cleared the old history, or undefined if the session did not apply the notice.
    */
   invalidateDesktopHistoryVersion(compatibility = false, beforeOpen?: Promise<void>): number | undefined {
-    if (this.desktopHistoryBinding?.paged !== true) return
+    if (this.desktopHistoryBinding?.paged !== true
+      && !(this.options.history?.desktop !== undefined && this.historyAvailability === 'cached' && this.desktopHistoryVersion)) return
     return this.clearDesktopHistory(compatibility, beforeOpen)
   }
 
@@ -1118,7 +1154,9 @@ export class Session implements SessionFace {
     const address = this.sessionAddress()
     const grant = this.options.history?.presentation(address)
     const current = this.options.history?.authorization(address)
-    if (this.historyGrant !== undefined && this.historyGrant !== grant) this.discardHistory()
+    const interruptedPreview = current === undefined && this.options.history?.desktop !== undefined
+      && this.historyAvailability === 'cached' && !this.historyConfirmed && this.desktopHistoryVersion !== undefined
+    if (this.historyGrant !== undefined && (this.historyGrant !== grant || interruptedPreview)) this.discardHistory()
     if (this.historyGrant === undefined || current === undefined) this.releaseDesktopHistory(false)
     if (grant !== undefined && this.historyAvailability === 'unavailable') {
       const seed = this.options.history?.read(address, grant)
@@ -1206,6 +1244,7 @@ export class Session implements SessionFace {
 
   private installHistorySeed(seed: DurableHistoryWindow, grant: HistoryAuthorization): void {
     this.historyGrant = grant
+    this.historyViewKey = seed.viewKey
     this.historyHeader = seed.header
     this.desktopHistoryVersion = seed.historyVersion
     this.historyConfirmed = false
@@ -1225,6 +1264,7 @@ export class Session implements SessionFace {
     this.openingAuthorization = undefined
     this.historyGrant = undefined
     this.historyHeader = undefined
+    this.historyViewKey = undefined
     this.displayedStart = undefined
     this.desktopHistoryVersion = undefined
     this.remoteSeekVersion = undefined
@@ -1463,6 +1503,7 @@ export class Session implements SessionFace {
     if (relay) this.remoteSeekVersion = page.historyVersion
     this.historyGrant = grant
     this.openingAuthorization = page.authorization
+    this.historyViewKey = undefined
     this.historyHeader = page.header ?? (page.authorization === undefined ? undefined : this.historyHeader)
     this.desktopHistoryVersion = page.historyVersion
     this.retainDesktopHistory(entries, page.historyVersion)

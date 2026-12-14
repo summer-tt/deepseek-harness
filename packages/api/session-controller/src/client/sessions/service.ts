@@ -110,6 +110,8 @@ export interface SessionBinding {
   readonly session: SessionFace
   /** Contiguous event window reserved for Conversation assembly. */
   readonly eventSource: SessionEventSource
+  /** Single-use key for the exact history accepted or released by this Desktop binding. */
+  readonly takeHistoryViewKey?: () => object | undefined
   readonly ctx: AgentContext
 }
 
@@ -175,6 +177,7 @@ interface ScopeRecord {
   binding: SessionBinding
   session: Session
   retention: SessionRetainInfo
+  visited: boolean
   live: boolean
 }
 
@@ -642,6 +645,7 @@ export class ClientSessions implements ISessions {
       referenceCount: previous.referenceCount + 1,
       retainedBy: freezeRetainedBy({ ...previous.retainedBy, [source]: (previous.retainedBy[source] ?? 0) + 1 }),
     })
+    record.visited ||= Object.hasOwn(record.retention.retainedBy, 'mainView')
     const reference = new ClientSessionReference(id, record, () => {
       if (!record.live) return
       const count = record.retention.referenceCount - 1
@@ -683,7 +687,7 @@ export class ClientSessions implements ISessions {
     record.live = false
     if (this.scopes.get(id) === record) this.scopes.delete(id)
     record.session.unbindScope()
-    const sessionDisposal = this.manager.drop(id, record.session)
+    const sessionDisposal = this.manager.drop(id, record.session, record.visited && disposeFiber)
     this.projectList()
     this.publishRetention(id)
     this.startScopeDrop(id, record, disposeFiber, sessionDisposal)
@@ -696,13 +700,17 @@ export class ClientSessions implements ISessions {
     // The Session owns its scoped dispatch point (host Agent.loopCtx mirror);
     // mint and bind are one step so a live scope record implies a bound actx.
     session.bindScope(ctx)
-    const binding: SessionBinding = { sessionId: id, session, eventSource: session.eventSource, ctx }
+    const binding: SessionBinding = {
+      sessionId: id, session, eventSource: session.eventSource, ctx,
+      takeHistoryViewKey: () => session.takeHistoryViewKey(),
+    }
     const record: ScopeRecord = {
       fiber,
       ctx,
       binding,
       session,
       retention: EMPTY_RETAIN_INFO,
+      visited: false,
       live: true,
     }
     this.scopes.set(id, record)

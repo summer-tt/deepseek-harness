@@ -13,6 +13,8 @@ const MAX_POSITION_BYTES = 4 * 1024
 export interface DurableHistoryWindow {
   readonly header: SessionWireHeader
   readonly historyVersion?: string
+  /** Window-local identity for the corresponding immutable, fully assembled history. */
+  readonly viewKey?: object
   readonly entries: readonly SessionLiveEventEntry[]
   readonly hasMore: boolean
 }
@@ -33,6 +35,7 @@ export interface HistoryCacheAllocation {
 
 interface CacheEntry {
   readonly proofOnly?: HistoryAuthorization
+  readonly renderer?: true
   readonly address: SessionAddress
   readonly route: SessionHistoryRoute | undefined
   readonly history: RetainedWindow<DurableHistoryWindow> | undefined
@@ -74,6 +77,7 @@ function cacheKey(address: SessionAddress, authorization: HistoryAuthorization):
 /** LRU owned by the Client Session Manager, scoped to the displayed owner and route. */
 export class SessionHistoryCache {
   private readonly entries = new Map<string, CacheEntry>()
+  private readonly charges = new WeakMap<RetainedWindow<DurableHistoryWindow>, HistoryCacheAllocation>()
   // Per-view navigation metadata survives eviction of the records. It has its own bounded allowance,
   // equivalent to the position storage reserved for one full set of inactive windows.
   private readonly starts = new Map<string, Pick<CacheEntry, 'address' | 'route'> & { start: number }>()
@@ -114,6 +118,40 @@ export class SessionHistoryCache {
   }
 
   /**
+   * Report the single inactive Desktop view without exposing any event data.
+   * @returns The charge of the retained records and their assembled view, if available.
+   */
+  rendererAllocation(): HistoryCacheAllocation | undefined {
+    for (const { renderer, address, route, history } of this.entries.values()) {
+      if (!renderer || !history) continue
+      let charge = this.charges.get(history)
+      if (charge === undefined) {
+        charge = { address, serverId: route?.serverId, estimatedBytes: history.weight }
+        this.charges.set(history, charge)
+      }
+      return charge
+    }
+    return undefined
+  }
+
+  /** Discard Renderer data while preserving independently stored reading positions and display starts. */
+  clearRendererAllocation(): void {
+    for (const [key, entry] of this.entries) {
+      if (!entry.renderer || !entry.history) continue
+      if (entry.positions.size === 0) this.delete(key)
+      else {
+        this.weight -= entry.history.weight
+        this.entries.set(key, {
+          address: entry.address, route: entry.route, positions: entry.positions,
+          history: undefined, weight: entry.weight - entry.history.weight,
+        })
+        this.allocationChanged?.()
+      }
+      return
+    }
+  }
+
+  /**
    * Check whether the page retains the requested Session identity.
    * @param sessionId - Session whose presentation metadata may have changed.
    * @returns Whether the cache charges an entry to that Session.
@@ -145,7 +183,7 @@ export class SessionHistoryCache {
         const historyBudget = this.historyLimit(key)
         const current = entry.history
         if (current !== undefined && current.weight > historyBudget) {
-          const history = selectHistory(current.window, historyBudget, false)
+          const history = selectHistory(withoutView(current.window), historyBudget, false)
           const weight = entry.weight - current.weight + (history?.weight ?? 0)
           if ((history === undefined && entry.positions.size === 0) || weight > this.entryLimit) this.delete(key)
           else {
@@ -199,6 +237,13 @@ export class SessionHistoryCache {
   updateRoute(route: SessionHistoryRoute): void {
     if (this.generation === undefined || this.rejected) return
     const { serverId, continuityEpoch } = route
+    const known = this.routes.get(serverId)
+    if (route.available && known && (known.cacheEpoch !== route.cacheEpoch || known.cacheRevision !== route.cacheRevision
+      || known.historyPageVersion !== route.historyPageVersion)) {
+      this.invalidateRoute(serverId)
+      this.routes.set(serverId, route)
+      return
+    }
     if (typeof continuityEpoch !== 'string' || continuityEpoch.length === 0) {
       if (route.available) {
         const current = this.routes.get(serverId)
@@ -231,6 +276,7 @@ export class SessionHistoryCache {
   suspendRoute(serverId: string): void {
     const route = this.routes.get(serverId)
     if (route?.available !== true) return
+    if (this.rendererAllocation()?.serverId === serverId) this.clearRendererAllocation()
     this.routes.set(serverId, { ...route, available: false, suspended: true })
     this.routeGrants.delete(serverId)
   }
@@ -349,6 +395,7 @@ export class SessionHistoryCache {
   read(address: SessionAddress, grant: HistoryAuthorization): DurableHistoryWindow | undefined {
     if (this.presentation(address) !== grant) return undefined
     const entry = this.touch(cacheKey(address, grant))
+    if (entry?.renderer && this.authorization(address) === undefined) return undefined
     return entry?.proofOnly === undefined ? entry?.history?.window : undefined
   }
 
@@ -369,14 +416,23 @@ export class SessionHistoryCache {
    * @param window Latest durable events. Desktop keeps the records in Main.
    * @param older Consumed pages, newest page first.
    * @param displayedStart Earliest displayed sequence independent of the current reading position.
+   * @param renderer Retain this Desktop main view in place of the last one.
+   * @param viewKey Claim a settled assembly only after its whole feed fits in the remaining budget.
    */
   retain(address: SessionAddress, grant: HistoryAuthorization, window: DurableHistoryWindow | undefined,
-    older: readonly DurableHistoryWindow['entries'][] = [], displayedStart?: number): void {
+    older: readonly DurableHistoryWindow['entries'][] = [], displayedStart?: number, renderer = false,
+    viewKey?: (retained: DurableHistoryWindow) => object | undefined): void {
     if (this.presentation(address) !== grant) return
     const key = cacheKey(address, grant)
     const positions = this.entries.get(key)?.positions ?? new Map()
-    const history = window === undefined ? undefined : selectHistory(window, this.historyLimit(key), false, older)
-    this.store(key, address, grant, history, positions)
+    if (renderer) this.clearRendererAllocation()
+    const historyBudget = this.historyLimit(key)
+    let history = window === undefined ? undefined : selectHistory(withoutView(window), historyBudget, false, older)
+    if (renderer && viewKey && history && history.weight <= historyBudget / 2) {
+      const identity = viewKey(history.window)
+      if (identity) history = { window: { ...history.window, viewKey: identity }, weight: history.weight * 2 }
+    }
+    this.store(key, address, grant, history, positions, renderer)
     if (displayedStart === undefined) return
     const bytes = cacheEntryOverhead(key)
     const limit = MAX_POSITION_BYTES * MAX_HISTORY_CACHE_ENTRIES
@@ -398,6 +454,7 @@ export class SessionHistoryCache {
     for (const [key, target] of this.starts) if (matches(target.address)) this.deleteStart(key)
     for (const [key, entry] of this.entries) {
       if (!matches(entry.address)) continue
+      if (entry.renderer) { this.delete(key); continue }
       const grant = this.presentation(entry.address)
       if (grant === undefined || entry.history?.window.historyVersion === undefined || entry.address.kind !== 'session'
         || cacheKey(entry.address, grant) !== key) {
@@ -477,10 +534,11 @@ export class SessionHistoryCache {
       if (otherBytes + retained > MAX_POSITION_BYTES) return
       positions.set(key, { value: encoded, bytes: retained })
     }
-    this.store(id, address, grant, existing?.history, positions)
+    this.store(id, address, grant, existing?.history, positions, existing?.renderer)
   }
 
   private freeze(): void {
+    this.clearRendererAllocation()
     this.authorizedOwner = undefined
     for (const serverId of this.routes.keys()) {
       if (this.retainedRoutes.has(serverId)) this.suspendRoute(serverId)
@@ -543,6 +601,7 @@ export class SessionHistoryCache {
     grant: HistoryAuthorization,
     history: RetainedWindow<DurableHistoryWindow> | undefined,
     positions: CacheEntry['positions'],
+    renderer = false,
   ): void {
     this.delete(key)
     if (history === undefined && positions.size === 0) return
@@ -551,7 +610,7 @@ export class SessionHistoryCache {
     if (weight > this.entryLimit || !this.watchAccess(key, address)) return
     // Reserve room before adding the entry so combined weight stays a safe integer.
     this.evictToFit(this.pageBudget - weight, MAX_HISTORY_CACHE_ENTRIES - 1)
-    this.entries.set(key, { address, route: grant.route, history, positions, weight })
+    this.entries.set(key, { address, route: grant.route, history, positions, weight, ...(renderer && history ? { renderer: true } : {}) })
     this.weight += weight
     this.allocationChanged?.()
   }
@@ -570,6 +629,12 @@ export class SessionHistoryCache {
       this.delete(oldest)
     }
   }
+}
+
+function withoutView(window: DurableHistoryWindow): DurableHistoryWindow {
+  if (window.viewKey === undefined) return window
+  const { viewKey: _, ...durable } = window
+  return durable
 }
 
 function sameOwner(current: HistoryAuthorization | undefined, next: HistoryAuthorization): boolean {

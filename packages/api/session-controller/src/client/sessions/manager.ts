@@ -295,16 +295,19 @@ export class SessionManager {
    * Withdraw an exact Client instance before running its teardown callbacks.
    * @param sessionId - identity to withdraw.
    * @param expected - instance being released; a replacement is left untouched.
+   * @param visited - true for a main-view binding leaving this Renderer.
    * @returns completion of the detached instance's stream teardown.
    */
-  drop(sessionId: SessionId, expected: Session): Promise<void> {
+  drop(sessionId: SessionId, expected: Session, visited = false): Promise<void> {
     const session = this.sessions.get(sessionId)
     if (session !== expected) return Promise.resolve()
     session.flushReadingPositions()
     const released = session.releasedHistory()
     if (released !== undefined) {
+      const renderer = visited && session.canRetainRendererHistory()
       this.history.retain(session.historyAddress(), released.grant,
-        this.desktopHistory === undefined ? released.window : undefined, released.older, released.displayedStart)
+        this.desktopHistory === undefined || renderer ? released.window : undefined, released.older, released.displayedStart,
+        renderer, retained => session.retainHistoryView(retained))
     }
     if (this.desktopHistory !== undefined) session.releaseDesktopHistory(true)
     this.sessions.delete(sessionId)
@@ -1202,6 +1205,7 @@ export class SessionManager {
       const scope = desktopHistoryScope(this.history.presentation(address)?.route)
       if (scope?.serverId !== notice.scope?.serverId || scope?.cacheEpoch !== notice.scope?.cacheEpoch
         || scope?.cacheRevision !== notice.scope?.cacheRevision) return
+      this.history.invalidate(candidate => historyDependsOn(candidate, notice.sessionId))
       const session = this.sessions.get(notice.sessionId)
       if (notice.type === 'retire-document') session?.retireDesktopHistory(notice.revision, notice.acknowledge)
       else session?.invalidateDesktopHistoryVersion()

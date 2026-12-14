@@ -12,7 +12,6 @@ import {
 } from '@deepseek-ai/dsh-client-store'
 import type {
   ConversationPublication, ConversationViewSnapshotMap,
-  ConversationViewSnapshotStore,
 } from '../contract/conversation.ts'
 import type { ConversationHistoryWindow, ConversationSnapshot } from '../contract/snapshot.ts'
 import type {
@@ -56,7 +55,8 @@ export interface ConversationBinding {
 class BoundConversation implements ConversationBinding {
   readonly snapshot: SnapshotStore<ConversationSnapshot>
   readonly openTurn: SnapshotStore<number | undefined>
-  private readonly viewStore: ConversationViewSnapshotStore
+  private readonly targets = new Set<string>()
+  private disposed = false
   private readonly targetSources = new Map<string, ObservableSnapshot<unknown>>()
   private readonly bindingId = randomUUID() as NonNullable<ConversationHistoryWindow['bindingId']>
   private revision = -1
@@ -65,13 +65,17 @@ class BoundConversation implements ConversationBinding {
   private disposeFeed: () => void = () => {}
 
   constructor(
-    feed: SessionEventSource,
+    private readonly feed: SessionEventSource,
     private readonly assembler: ConversationNodeAssembler,
+    private preview?: ConversationNodeAssembler,
   ) {
-    this.viewStore = assembler
     this.snapshot = createSnapshotStore(this.currentSnapshot())
-    this.openTurn = createSnapshotStore(assembler.openTurn())
-    this.replace(feed.getSnapshot())
+    this.openTurn = createSnapshotStore((preview ?? assembler).openTurn())
+    const window = feed.getSnapshot()
+    if (preview) {
+      this.recordWindow(window)
+      this.publishSnapshot(false)
+    } else this.replace(window)
     this.disposeFeed = feed.subscribe(() => {
       this.accept(feed.getSnapshot())
     })
@@ -82,9 +86,8 @@ class BoundConversation implements ConversationBinding {
   ): ObservableSnapshot<ConversationViewSnapshotMap[Target] | undefined> {
     let source = this.targetSources.get(target)
     if (source === undefined) {
-      const views = this.viewStore as { get(key: string): unknown }
       source = {
-        getSnapshot: () => views.get(target),
+        getSnapshot: () => (this.preview ?? this.assembler).snapshot(target),
         subscribe: (listener) => {
           const unsubscribe = this.snapshot.subscribe(listener)
           this.activate(target)
@@ -97,17 +100,29 @@ class BoundConversation implements ConversationBinding {
   }
 
   activate(target: string): void {
+    if (this.disposed) return
+    this.targets.add(target)
+    if (this.preview !== undefined) {
+      if (this.preview.snapshot(target) !== undefined) return
+      this.replace(this.feed.getSnapshot())
+    }
     this.publishing(() => this.assembler.activateTarget(target))
   }
 
-  rebuild(): void { this.publish(this.assembler.rebuildRegistry()) }
-
-  dispose(): void {
-    this.cancelFrame()
-    this.disposeFeed()
+  rebuild(): void {
+    if (this.preview) this.replace(this.feed.getSnapshot())
+    this.publish(this.assembler.rebuildRegistry())
   }
 
-  private replace(window: SessionEventWindow): void {
+  dispose(): ConversationNodeAssembler | undefined {
+    this.disposed = true
+    const settled = this.frame === undefined && this.revision === this.feed.getSnapshot().revision
+    this.cancelFrame()
+    this.disposeFeed()
+    return settled ? this.preview ?? this.assembler : undefined
+  }
+
+  private recordWindow(window: SessionEventWindow): void {
     this.revision = window.revision
     this.history = {
       firstSeq: window.entries.find(entry => entry.type === 'event')?.event.seq ?? null,
@@ -115,7 +130,16 @@ class BoundConversation implements ConversationBinding {
       bindingId: this.bindingId,
       ...(window.historyEpoch === undefined ? {} : { historyEpoch: window.historyEpoch }),
     }
-    this.publish(this.assembler.replaceWindow(window.entries, window.hasMore))
+  }
+
+  private replace(window: SessionEventWindow): void {
+    this.recordWindow(window)
+    // Never publish a new generation through stores retained by an old reader.
+    const replacingPreview = this.preview !== undefined
+    this.preview = undefined
+    const publication = this.assembler.replaceWindow(window.entries, window.hasMore)
+    if (replacingPreview) for (const target of this.targets) this.assembler.activateTarget(target)
+    this.publish(publication)
   }
 
   private extendHistory(entries: readonly SessionEventLikeEntry[], reconcile = false): void {
@@ -129,7 +153,7 @@ class BoundConversation implements ConversationBinding {
 
   private accept(window: SessionEventWindow): void {
     if (window.revision === this.revision) return
-    if (window.revision !== this.revision + 1 || window.change.kind === 'replace') {
+    if (this.preview || window.revision !== this.revision + 1 || window.change.kind === 'replace') {
       this.replace(window)
       return
     }
@@ -207,13 +231,13 @@ class BoundConversation implements ConversationBinding {
 
   private publishSnapshot(changed: boolean): void {
     if (changed || this.snapshot.getSnapshot().history !== this.history) this.snapshot.set(this.currentSnapshot())
-    this.openTurn.set(this.assembler.openTurn())
+    this.openTurn.set((this.preview ?? this.assembler).openTurn())
   }
 
   private currentSnapshot(): ConversationSnapshot {
     return {
-      views: this.viewStore,
-      activeTargets: this.assembler.activityTargets(),
+      views: this.preview ?? this.assembler,
+      activeTargets: (this.preview ?? this.assembler).activityTargets(),
       history: this.history,
     }
   }
@@ -249,6 +273,7 @@ export class UiConversation extends Service {
     return new ConversationNodeAssembler(this.events, this.views, this.groups)
   }
 
+  private previews = new WeakMap<object, ConversationNodeAssembler>()
   private readonly bindings = new WeakMapWithValues<SessionBinding, BindingRecord>()
   private readonly images: HistoricalImageCache
 
@@ -269,6 +294,7 @@ export class UiConversation extends Service {
     }
     let rebuildQueued = false
     const scheduleRebuild = (): void => {
+      this.previews = new WeakMap()
       if (rebuildQueued) return
       rebuildQueued = true
       queueMicrotask(() => {
@@ -304,9 +330,11 @@ export class UiConversation extends Service {
     }
     const current = this.bindings.get(owner)
     if (current !== undefined) return current.binding
+    const key = owner.takeHistoryViewKey?.()
     const binding = new BoundConversation(
       owner.eventSource,
       new ConversationNodeAssembler(this.events, this.views, this.groups),
+      key && this.previews.get(key),
     )
     const record: BindingRecord = { source: owner, binding, disposeScope: () => {} }
     this.bindings.set(owner, record)
@@ -385,7 +413,9 @@ export class UiConversation extends Service {
   private drop(record: BindingRecord, releaseScope: boolean): void {
     if (this.bindings.get(record.source) !== record) return
     this.bindings.delete(record.source)
-    record.binding.dispose()
+    const preview = record.binding.dispose()
+    const key = record.source.takeHistoryViewKey?.()
+    if (!releaseScope && preview && key) this.previews.set(key, preview)
     if (releaseScope) record.disposeScope()
   }
 }
