@@ -2,7 +2,7 @@
 import { z } from 'zod'
 import type { HistoryPrefix } from './history-cache-pages.ts'
 import {
-  DESKTOP_HISTORY_PAGE_SIZE, fitsPrivateSeekWindow, MAX_HISTORY_CACHE_RECORDS,
+  DESKTOP_HISTORY_PAGE_SIZE, fitsPrivateSeekWindow,
   retainedWeightWithin, type DesktopHistoryScope, type DesktopHistoryWindow,
 } from '@deepseek-ai/dsh-api-session-controller/desktop-history-cache'
 import type { SessionHistoryInvalidation, SessionHistoryRecord, SessionWireHeader } from '@deepseek-ai/dsh-api-session-controller/types'
@@ -67,7 +67,13 @@ export function readPrivateRelayPage(value: unknown, throughSeq: number, beforeS
     ...(parsed.data.header === undefined ? {} : { header: parsed.data.header as SessionWireHeader }) }
 }
 
-const window = z.object({ header, entries: z.array(entry).max(MAX_HISTORY_CACHE_RECORDS),
+// Validate each structured-cloned entry independently. The pool selects the suffix under its current byte budget.
+const entries = z.custom<z.infer<typeof entry>[]>((value) => {
+  if (!Array.isArray(value)) return false
+  for (const item of value) if (!entry.safeParse(item).success) return false
+  return true
+})
+const window = z.object({ header, entries,
   hasMore: z.boolean(), historyVersion: epoch.optional() })
 
 /**

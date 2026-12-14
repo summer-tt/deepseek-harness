@@ -279,10 +279,12 @@ export class SessionManager {
     const session = this.sessions.get(sessionId)
     if (session !== expected) return Promise.resolve()
     session.flushReadingPositions()
-    if (this.desktopHistory === undefined) {
-      const released = session.releasedHistory()
-      if (released !== undefined) this.history.retain(session.historyAddress(), released.grant, released.window, released.truncated)
-    } else session.releaseDesktopHistory(true)
+    const released = session.releasedHistory()
+    if (released !== undefined) {
+      this.history.retain(session.historyAddress(), released.grant,
+        this.desktopHistory === undefined ? released.window : undefined, released.older, released.displayedStart)
+    }
+    if (this.desktopHistory !== undefined) session.releaseDesktopHistory(true)
     this.sessions.delete(sessionId)
     this.addresses.delete(sessionId)
     this.pruneEngagement(sessionId, this.retainedIds(this.summaries))
@@ -384,6 +386,19 @@ export class SessionManager {
         authorization: candidate => this.history.authorization(candidate),
         presentation: candidate => this.history.presentation(candidate),
         read: (candidate, grant) => this.history.read(candidate, grant),
+        displayedStart: candidate => this.history.displayedStart(candidate),
+        rewind: (retain) => {
+          if (this.sessions.get(sessionId) !== session) return
+          if (!retain) {
+            this.history.invalidate(candidate => historyDependsOn(candidate, sessionId))
+            return
+          }
+          const held = session.releasedHistory()
+          if (held !== undefined) this.history.retain(session.historyAddress(), held.grant, held.window, held.older)
+          this.history.rewind(candidate => historyDependsOn(candidate, sessionId))
+        },
+        rewindCandidate: (candidate, retire) => this.sessions.get(sessionId) === session
+          ? this.history.rewindCandidate(candidate, retire) : undefined,
         ...(this.desktopHistory === undefined ? {} : { desktop: this.desktopHistory }),
         readPosition: (candidate, key) => this.sessions.get(sessionId) === session
           ? this.history.readPosition(candidate, key) : undefined,
@@ -920,8 +935,8 @@ export class SessionManager {
    * @param revision - accepted Desktop Settings revision.
    */
   setHistoryCacheBudget(budget: SessionHistoryCacheBudget, revision?: number): void {
-    if (this.desktopHistory === undefined) this.history.setBudget(budget)
-    else if (revision !== undefined) this.desktopHistory.setBudget(budget, revision)
+    this.history.setBudget(budget)
+    if (revision !== undefined) this.desktopHistory?.setBudget(budget, revision)
   }
 
   /**
@@ -1021,7 +1036,7 @@ export class SessionManager {
     if (!this.history.isCurrentRoute(invalidation)) return
     const affected = (address: SessionAddress): boolean => historyServer(address) === invalidation.serverId
       && historyDependsOn(address, invalidation.sessionId)
-    this.history.invalidate(affected)
+    this.history.rewind(affected)
     for (const session of this.sessions.values()) {
       if (affected(session.historyAddress())) void session.invalidateRewoundHistory().catch((error: unknown) => {
         console.error('[session-controller] rewind history resync failed:', error)

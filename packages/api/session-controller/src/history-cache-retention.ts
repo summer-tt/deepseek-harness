@@ -2,8 +2,6 @@
 import type { SessionWireHeader } from './types.ts'
 import { MAX_HISTORY_CACHE_MIB } from './history-cache-budget.ts'
 
-/** Maximum durable records retained for one inactive binding. */
-export const MAX_HISTORY_CACHE_RECORDS = 1_500
 /** Maximum inactive entries per cache. */
 export const MAX_HISTORY_CACHE_ENTRIES = 12
 // Window object, property slots and names, empty entries array, and hasMore boolean.
@@ -15,6 +13,7 @@ export interface RetainableHistoryWindow {
   readonly header: SessionWireHeader
   readonly entries: readonly { readonly type: 'event'; readonly event: { readonly type: string; readonly seq: number } }[]
   readonly hasMore: boolean
+  readonly historyVersion?: string
 }
 
 /** One admitted suffix and its estimated weight. */
@@ -46,39 +45,53 @@ export function cacheEntryOverhead(key: string): number {
  * @param window Confirmed history.
  * @param budget Estimated byte limit.
  * @param truncated Whether the caller omitted older records.
+ * @param older Consumed pages, newest page first. Only records within the byte budget are copied.
  * @returns The retained suffix.
  */
 export function selectHistory<Window extends RetainableHistoryWindow>(
-  window: Window, budget: number, truncated: boolean,
+  window: Window, budget: number, truncated: boolean, older: readonly Window['entries'][] = [],
 ): RetainedWindow<Window> | undefined {
   const headerWeight = retainedWeightWithin(window.header, budget - WINDOW_OVERHEAD, 1)
   if (headerWeight === undefined) return undefined
-  let weight = WINDOW_OVERHEAD + headerWeight
-  const { entries } = window
-  const firstAllowed = Math.max(0, entries.length - MAX_HISTORY_CACHE_RECORDS)
-  let start = entries.length
-  let firstRetained = entries.length
-  let suffixWeight = weight
-  for (let index = entries.length - 1; index >= firstAllowed; index -= 1) {
-    const entry = entries[index]
-    if (entry === undefined) break
-    const measured = retainedWeightWithin(entry, budget - weight - ARRAY_ELEMENT_OVERHEAD, 2)
-    if (measured === undefined) break
-    weight += ARRAY_ELEMENT_OVERHEAD + measured
-    firstRetained = index
-    if (index === 0 && !truncated) return { window, weight }
-    if (entry.event.type === 'turn/start') {
-      start = index
-      suffixWeight = weight
+  const versionWeight = window.historyVersion === undefined ? 0
+    : 32 + 'historyVersion'.length * 2 + 24 + window.historyVersion.length * 2
+  let weight = WINDOW_OVERHEAD + headerWeight + versionWeight
+  if (weight > budget) return undefined
+  const retained: Window['entries'][number][] | undefined = older.length === 0 ? undefined : []
+  let count = 0
+  let complete = 0
+  let completeWeight = weight
+  // The live journal may be far larger than the inactive cache. Stop at the first record that cannot fit.
+  pages: for (let page = -1; page < older.length; page++) {
+    const block = page < 0 ? window.entries : older[page]
+    if (block === undefined) return undefined
+    for (let index = block.length - 1; index >= 0; index--) {
+      const entry = block[index]
+      if (entry === undefined) return undefined
+      const measured = retainedWeightWithin(entry, budget - weight - ARRAY_ELEMENT_OVERHEAD, 2)
+      if (measured === undefined) {
+        truncated = true
+        break pages
+      }
+      weight += ARRAY_ELEMENT_OVERHEAD + measured
+      retained?.push(entry)
+      count++
+      if (entry.event.type === 'turn/start') {
+        complete = count
+        completeWeight = weight
+      }
     }
   }
-  if (entries.length === 0 && !truncated) return { window, weight }
-  if (firstRetained === entries.length) return undefined
-  // Prefer a complete Turn. A long latest Turn can still provide a usable contiguous tail.
-  if (start === entries.length) {
-    return { window: { ...window, entries: entries.slice(firstRetained), hasMore: true }, weight }
+  if (!truncated && older.length === 0) return { window, weight }
+  if (truncated && count === 0) return undefined
+  // A partial latest Turn remains useful when no complete one fits.
+  if (truncated && complete > 0) {
+    count = complete
+    weight = completeWeight
   }
-  return { window: { ...window, entries: entries.slice(start), hasMore: true }, weight: suffixWeight }
+  if (retained !== undefined) retained.length = count
+  const entries = retained?.reverse() ?? window.entries.slice(window.entries.length - count)
+  return { window: { ...window, entries, hasMore: window.hasMore || truncated }, weight }
 }
 
 /**

@@ -28,8 +28,9 @@ import {
   historyEntries,
   historyRecordFirstSeq,
   historyRecordLastSeq,
+  sameHistoryValue,
 } from './sessions/history-records.ts'
-import type { HistoryAuthorization } from './sessions/history-cache.ts'
+import type { DurableHistoryWindow, HistoryAuthorization } from './sessions/history-cache.ts'
 import type { SessionLiveEventEntry } from './contract/events.ts'
 import type { SessionRemotes } from './sessions/remotes.ts'
 import { assertSessionWireEvent } from './session-wire-event.ts'
@@ -115,7 +116,18 @@ export interface SessionControlStreamOptions {
 /** Domain sinks used by one addressed Session event journal. */
 export interface SessionEventStreamOptions {
   /** Resolve the current verified grant and the start of the visible durable window. */
-  readonly history?: () => { readonly authorization: HistoryAuthorization; readonly start?: number } | undefined
+  readonly history?: () => {
+    readonly authorization: HistoryAuthorization
+    readonly start?: number
+    readonly version?: string
+    readonly rewound?: boolean
+  } | undefined
+  /** Read only the currently authorized, previously displayed records of the requested version. */
+  readonly priorWindow?: (version: string, rewound: boolean) => Pick<DurableHistoryWindow, 'header' | 'entries'> | undefined
+  /** Stop offering a version when an ordinary browser page cannot confirm the journal. */
+  readonly forgetVersion?: () => void
+  /** Withdraw a browser opening before a replacement can arrive. */
+  readonly rewound?: () => void
   /** Read an aligned older page through the authenticated Desktop relay. */
   readonly readRelayPage?: (throughSeq: number, beforeSeq: number) => Promise<SessionPage | undefined>
   /** Local Desktop cache capability, bound to this journal's active ticket. */
@@ -250,8 +262,12 @@ export class SessionEventStream extends RemoteJournalStream<
       && authorization !== undefined && authorization.route === undefined
     // The warm body is only offered beside the exact version it was accepted under, and only
     // until this stream learns the held range is stale for its own generation.
-    const relayVersion = this.sessionOptions.desktopHistory !== undefined && authorization?.route?.historyPageVersion === 4
-    const staged = (localVersion || relayVersion) && !this.warmOpeningRefused ? await this.stagedOpening() : undefined
+    const relayVersion = authorization?.route?.historyPageVersion === 4
+    const browserVersion = !localVersion && authorization !== undefined && authorization.route === undefined && this.address.kind === 'session'
+    const versioned = localVersion || browserVersion || relayVersion
+    const known = versioned ? history?.version : undefined
+    const staged = (localVersion || relayVersion) && !this.warmOpeningRefused && !history?.rewound
+      ? await this.stagedOpening() : undefined
     signal.throwIfAborted()
     for await (const frame of this.remote.session.follow({
       address: this.address,
@@ -261,6 +277,8 @@ export class SessionEventStream extends RemoteJournalStream<
       ...verifiedFields(authorization),
       ...(localVersion ? { localHistoryVersion: true } : {}),
       ...(relayVersion ? { remoteHistoryPageVersion: 4 } : {}),
+      ...(browserVersion ? { browserHistoryVersion: true } : {}),
+      ...(known === undefined ? {} : { knownHistoryVersion: known }),
       ...(staged === undefined ? {} : { desktopHistoryOpening: openingOf(staged) }),
       ...(history?.start === undefined ? {} : { historyWindowStart: history.start }),
     }, signal)) {
@@ -318,17 +336,21 @@ export class SessionEventStream extends RemoteJournalStream<
         }
         assistantRevision = frame.assistantStream.revision
         this.followAuthorization = authorization
-        const version = (localVersion || relayVersion) && 'historyVersion' in frame && typeof frame.historyVersion === 'string'
-          ? frame.historyVersion : undefined
-        this.historyVersion = localVersion ? version : undefined
+        const version = versioned ? readVersion(frame.historyVersion) : undefined
+        this.historyVersion = version
+        // The stream derives its older-page cursor from the first published record. Keep Main's
+        // acknowledged range separate: only the Host's original window can be offered on a later open.
+        const rewound = history?.rewound === true
+        const merged = known === undefined || version === undefined || !frame.hasMore || (rewound && known === version)
+          ? undefined : mergeOpening(this.sessionOptions.priorWindow?.(known, rewound), records, frame, known, version)
         // assertOpening established that the published records end exactly at this cursor.
         const openingEnd = frame.cursor + 1
         yield {
           type: 'opened',
           cursor: frame.cursor,
           page: {
-            records,
-            hasMore: frame.hasMore,
+            records: merged ?? records,
+            hasMore: frame.hasMore && merged?.[0]?.event.seq !== 0,
             authority: authorization !== undefined,
             ...(authorization === undefined ? {} : { authorization, header: frame.header }),
             ...(version === undefined ? {} : { historyVersion: version }),
@@ -355,7 +377,8 @@ export class SessionEventStream extends RemoteJournalStream<
       assertSessionWireEvent(frame.event)
       if (this.historyVersion !== undefined && isHistoryRewindMarker(frame.event)) {
         this.historyVersion = undefined
-        this.sessionOptions.desktopHistory?.versionLost(false)
+        if (this.sessionOptions.desktopHistory !== undefined) this.sessionOptions.desktopHistory.versionLost(false)
+        else this.sessionOptions.rewound?.()
         signal.throwIfAborted()
       }
       yield { type: 'entry', entry: frame }
@@ -406,10 +429,10 @@ export class SessionEventStream extends RemoteJournalStream<
       if (page !== undefined) {
         for (const record of page.records) assertSessionWireEvent(record.event)
         assertRange(page.records, page.hasMore, end)
-        return { ...page, authority: false, authorization }
+        return { ...page, authority: false, authorization, ...(version === undefined ? {} : { historyVersion: version }) }
       }
     }
-    if (version !== undefined && request.beforeSeq === end) {
+    if (version !== undefined && authorization?.route === undefined && request.beforeSeq === end) {
       const cached = await this.sessionOptions.desktopHistory?.read(request, throughSeq, version)
       current()
       if (cached !== undefined && version === this.historyVersion) {
@@ -422,7 +445,10 @@ export class SessionEventStream extends RemoteJournalStream<
     }
     const localVersion = this.sessionOptions.desktopHistory !== undefined
       && authorization !== undefined && authorization.route === undefined
-    const versionFields = localVersion ? { localHistoryVersion: true as const } : {}
+    const browserVersion = !localVersion && authorization !== undefined && this.address.kind === 'session'
+      && (authorization.route === undefined || authorization.route.historyPageVersion === 4)
+    const versionFields = localVersion ? { localHistoryVersion: true as const }
+      : browserVersion ? { browserHistoryVersion: true as const } : {}
     const result = await this.remote.session.page(
       { address: this.address, throughSeq, ...request, ...verifiedFields(authorization), ...versionFields },
       signal,
@@ -435,12 +461,16 @@ export class SessionEventStream extends RemoteJournalStream<
       if (cursor !== throughSeq) throw invalidHistory('page cursor differs from the requested log cut')
       assertRange(records, hasMore, end)
     }
-    const pageVersion = localVersion && 'historyVersion' in result.value && typeof result.value.historyVersion === 'string'
-      ? result.value.historyVersion : undefined
+    const pageVersion = (localVersion || browserVersion) && 'historyVersion' in result.value
+      ? readVersion(result.value.historyVersion) : undefined
     if (version !== undefined && version !== pageVersion) {
       this.historyVersion = undefined
-      this.sessionOptions.desktopHistory?.versionLost(pageVersion === undefined)
-      throw new RemoteStreamCarrierError('session history version changed during page read')
+      if (localVersion || pageVersion !== undefined) {
+        if (this.sessionOptions.desktopHistory !== undefined) this.sessionOptions.desktopHistory.versionLost(pageVersion === undefined)
+        else this.sessionOptions.rewound?.()
+        throw new RemoteStreamCarrierError('session history version changed during page read')
+      }
+      this.sessionOptions.forgetVersion?.()
     }
     return { records, hasMore, authority: false,
       ...(pageVersion === undefined ? {} : { historyVersion: pageVersion }), ...(authorization === undefined ? {} : { authorization }) }
@@ -455,6 +485,32 @@ export class SessionEventStream extends RemoteJournalStream<
       ...(request.turnWindow === undefined ? {} : { turnWindow: request.turnWindow }),
     }
   }
+}
+
+function readVersion(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0 && value.length <= 256 ? value : undefined
+}
+
+/** A changed generation must attest every reused offset. Overlap beyond its exclusive cut belongs to the new opening. */
+function mergeOpening(
+  previous: Pick<DurableHistoryWindow, 'header' | 'entries'> | undefined,
+  records: readonly SessionHistoryRecord[], frame: Extract<SessionFollowFrame, { type: 'snapshot' }>, known: string, version: string,
+): readonly SessionHistoryRecord[] | undefined {
+  if (previous === undefined || !sameHistoryValue(previous.header, frame.header)) return undefined
+  const prior = previous.entries
+  const start = prior[0]?.event.seq
+  const next = records[0]?.event.seq
+  if (start === undefined || next === undefined || start >= next) return undefined
+  const end = start + prior.length
+  if (end < next || end > frame.cursor + 1) return undefined
+  const cut = known === version ? end : frame.previousHistoryVersion === known ? frame.unchangedBeforeSeq : undefined
+  if (cut === undefined || !Number.isSafeInteger(cut) || cut < next || cut > frame.cursor + 1) return undefined
+  for (let seq = next; seq < Math.min(cut, end); seq++) {
+    if (!sameHistoryValue(prior[seq - start], records[seq - next])) return undefined
+  }
+  // Durable entries retain the original wire envelopes; live assistant chunks never enter this list.
+  const prefix = prior.slice(0, next - start) as (SessionLiveEventEntry & SessionHistoryRecord)[]
+  return [...prefix, ...records]
 }
 
 function verifiedFields(authorization: HistoryAuthorization | undefined): Pick<SessionPageRequest, 'verifiedHistoryWindow' | 'historyRouteEpoch'> {

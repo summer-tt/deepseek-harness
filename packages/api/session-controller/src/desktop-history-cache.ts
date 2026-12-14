@@ -7,7 +7,7 @@ import type { SessionHistoryCacheBudget } from './history-cache-budget.ts'
 import type { RetainableHistoryWindow } from './history-cache-retention.ts'
 
 export { BYTES_PER_MIB, DEFAULT_HISTORY_CACHE_BUDGET, DESKTOP_WARM_OPENING_BYTES, DESKTOP_WARM_OPENING_RECORDS } from './history-cache-budget.ts'
-export { cacheEntryOverhead, isBudgetMiB, MAX_HISTORY_CACHE_ENTRIES, MAX_HISTORY_CACHE_RECORDS, retainedWeightWithin, selectHistory } from './history-cache-retention.ts'
+export { cacheEntryOverhead, isBudgetMiB, MAX_HISTORY_CACHE_ENTRIES, retainedWeightWithin, selectHistory } from './history-cache-retention.ts'
 export type { DesktopHistoryOpening } from './types.ts'
 
 /** Number of sequence offsets in one Desktop logical page. */

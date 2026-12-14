@@ -43,7 +43,7 @@ import {
   desktopHistoryScope, desktopHistorySeed,
   type DesktopHistoryBinding, type DesktopHistoryClient, type SeekHistoryAuthority, type SeekHistoryWindow,
 } from './desktop-history.ts'
-import { historyServer, MAX_HISTORY_CACHE_RECORDS, type DurableHistoryWindow, type HistoryAuthorization } from './history-cache.ts'
+import { historyServer, type DurableHistoryWindow, type HistoryAuthorization } from './history-cache.ts'
 import type { RemoteFailure, RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
 import type { SessionRemotes } from './remotes.ts'
 import { ProjectionValueStore } from './projection-store.ts'
@@ -114,6 +114,9 @@ export interface SessionOptions {
     authorization(address: SessionAddress): HistoryAuthorization | undefined
     presentation(address: SessionAddress): HistoryAuthorization | undefined
     read(address: SessionAddress, grant: HistoryAuthorization): DurableHistoryWindow | undefined
+    displayedStart?(address: SessionAddress): number | undefined
+    rewind?(retain: boolean): void
+    rewindCandidate?(address: SessionAddress, retire?: boolean): DurableHistoryWindow | undefined
     readPosition(address: SessionAddress, key: string): unknown
     writePosition(address: SessionAddress, key: string, value: unknown): void
     invalidate(address: SessionAddress, grant: HistoryAuthorization | undefined, error: RemoteFailure): void
@@ -130,6 +133,7 @@ export interface SessionOptions {
 export class Session implements SessionFace {
   // ---- Window and derived state (all private; the snapshot is the only read API) ----
   private baseSeq = SessionLogOffset(0)
+  private displayedStart: number | undefined
   private hasMore = false
   private historyWasPartial = false
   private openState: OpenState = 'cold'
@@ -897,29 +901,21 @@ export class Session implements SessionFace {
   }
 
   /**
-   * Snapshot up to the cache's record limit before release or local authorization freeze.
-   * @returns the accepted durable suffix and whether it lost records, or undefined without confirmed history.
+   * @returns Confirmed durable blocks for synchronous admission under the receiving cache's budget.
    */
-  releasedHistory(): { grant: HistoryAuthorization; window: DurableHistoryWindow; truncated: boolean } | undefined {
+  releasedHistory(): {
+    grant: HistoryAuthorization
+    window: DurableHistoryWindow
+    older: readonly DurableHistoryWindow['entries'][]
+    displayedStart: number | undefined
+  } | undefined {
     if (!this.historyConfirmed || this.historyGrant === undefined || this.historyHeader === undefined) return undefined
-    const entries: SessionLiveEventEntry[] = []
-    const appendReversed = (block: readonly SessionLiveEventEntry[]): void => {
-      for (let index = block.length - 1; index >= 0 && entries.length < MAX_HISTORY_CACHE_RECORDS; index -= 1) {
-        const entry = block[index]
-        if (entry === undefined) break
-        entries.push(entry)
-      }
-    }
-    appendReversed(this.durableEntries)
-    for (const page of this.consumedPages) {
-      if (entries.length === MAX_HISTORY_CACHE_RECORDS) break
-      appendReversed(page)
-    }
-    entries.reverse()
-    const truncated = entries[0] !== undefined && entries[0].event.seq > this.baseSeq
     return {
-      grant: this.historyGrant, truncated,
-      window: { header: this.historyHeader, entries, hasMore: this.hasMore || truncated },
+      grant: this.historyGrant, older: this.consumedPages, displayedStart: this.displayedStart,
+      window: {
+        header: this.historyHeader, entries: this.durableEntries, hasMore: this.hasMore,
+        ...(this.desktopHistoryVersion === undefined ? {} : { historyVersion: this.desktopHistoryVersion }),
+      },
     }
   }
 
@@ -932,7 +928,7 @@ export class Session implements SessionFace {
     if (binding === undefined) return
     this.desktopHistoryBinding = undefined
     const window = retain && binding.paged !== true ? this.releasedHistory()?.window : undefined
-    this.options.history?.desktop?.release(binding, window, this.desktopJournalReplaced)
+    this.options.history?.desktop?.release(binding, window, this.desktopJournalReplaced, this.consumedPages)
     this.desktopJournalReplaced = false
   }
 
@@ -973,7 +969,9 @@ export class Session implements SessionFace {
     }
     this.desktopHistoryBinding = binding
     const seed = desktopHistorySeed(result)
-    if (seed !== undefined && this.historyAvailability === 'unavailable') this.installHistorySeed(seed, grant)
+    if (seed !== undefined && this.historyAvailability === 'unavailable' && history.rewindCandidate?.(address) === undefined) {
+      this.installHistorySeed(seed, grant)
+    }
   }
 
   private historyRetirementObserver: Parameters<NonNullable<SessionFace['observeDesktopHistoryRetirement']>>[0] | undefined
@@ -1019,6 +1017,7 @@ export class Session implements SessionFace {
 
   /** Clear visible and parked history while preserving the authenticated route. */
   invalidateRewoundHistory(): Promise<void> {
+    this.options.history?.rewind?.(true)
     this.discardHistory()
     return this.resync()
   }
@@ -1035,6 +1034,7 @@ export class Session implements SessionFace {
   }
 
   private clearDesktopHistory(compatibility: boolean, beforeOpen?: Promise<void>): number {
+    if (!compatibility) this.options.history?.rewind?.(true)
     this.desktopHistoryCompatibility ||= compatibility
     this.options.history?.resetProjections()
     this.discardHistory()
@@ -1193,6 +1193,7 @@ export class Session implements SessionFace {
   private installHistorySeed(seed: DurableHistoryWindow, grant: HistoryAuthorization): void {
     this.historyGrant = grant
     this.historyHeader = seed.header
+    this.desktopHistoryVersion = seed.historyVersion
     this.historyConfirmed = false
     this.durableEntries = [...seed.entries]
     this.consumedPages = []
@@ -1210,6 +1211,7 @@ export class Session implements SessionFace {
     this.openingAuthorization = undefined
     this.historyGrant = undefined
     this.historyHeader = undefined
+    this.displayedStart = undefined
     this.desktopHistoryVersion = undefined
     this.remoteSeekVersion = undefined
     this.historyConfirmed = false
@@ -1300,9 +1302,32 @@ export class Session implements SessionFace {
       history: () => {
         const authorization = this.options.history?.authorization(this.sessionAddress())
         if (authorization === undefined) return undefined
-        return this.historyGrant === this.options.history?.presentation(this.sessionAddress()) && this.durableEntries.length > 0
-          ? { authorization, start: this.baseSeq }
-          : { authorization }
+        const address = this.sessionAddress()
+        const held = this.historyGrant !== undefined && this.historyGrant === this.options.history?.presentation(address)
+        const candidate = this.options.history?.rewindCandidate?.(address)
+        if (candidate?.historyVersion !== undefined) return { authorization, version: candidate.historyVersion, rewound: true }
+        const start = this.displayedStart ?? this.options.history?.displayedStart?.(address)
+          ?? (held && this.durableEntries.length > 0 ? this.baseSeq : undefined)
+        return {
+          authorization, ...(start === undefined ? {} : { start }),
+          ...(held && this.desktopHistoryVersion !== undefined ? { version: this.desktopHistoryVersion } : {}),
+        }
+      },
+      priorWindow: (version, rewound) => {
+        if (rewound) {
+          const candidate = this.options.history?.rewindCandidate?.(this.sessionAddress())
+          return candidate?.historyVersion === version ? candidate : undefined
+        }
+        if (this.desktopHistoryVersion !== version || this.historyHeader === undefined || this.historyGrant === undefined
+          || this.historyGrant !== this.options.history?.presentation(this.sessionAddress())) return undefined
+        return { header: this.historyHeader, entries: this.durableWindow() }
+      },
+      forgetVersion: () => { this.desktopHistoryVersion = undefined },
+      rewound: () => {
+        if (generation !== this.openGeneration || this.events !== events) return
+        void this.invalidateRewoundHistory().catch((error: unknown) => {
+          console.error('[session-controller] rewind history resync failed:', error)
+        })
       },
       carrierFailed: () => { this.pauseHistoryPagination() },
       // Runs before the stream accepts the generation and moves its cursor. A staged window
@@ -1395,13 +1420,20 @@ export class Session implements SessionFace {
     assistantStream: SessionAssistantStreamBaseline | undefined,
     page: Extract<SessionJournalChange, { type: 'replace' | 'prepend' }>['page'],
   ): void {
+    const priorEpoch = this.historyEpoch
+    const versionChanged = this.desktopHistoryVersion !== undefined && page.historyVersion !== undefined
+      && this.desktopHistoryVersion !== page.historyVersion
     const prior = page.authority && (this.desktopHistoryVersion === undefined || this.desktopHistoryVersion === page.historyVersion)
       ? this.durableWindow() : []
     const before = this.eventSource.getSnapshot()
     const reconciled = page.authority && this.historyHeader !== undefined && page.header !== undefined
       ? reconcileHistory(prior, this.historyHeader, entries, page.header)
       : { entries, continuity: 'shared', sharedPrefix: 0 }
-    if (reconciled.continuity !== 'shared') {
+    if (versionChanged) {
+      this.displayedStart = undefined
+      this.options.history?.rewind?.(false)
+    }
+    if (versionChanged || reconciled.continuity !== 'shared') {
       if (reconciled.continuity === 'branched' && page.authorization !== undefined) this.desktopJournalReplaced = true
       if (this.options.history !== undefined) this.options.history.resetProjections()
       else this.projections.clear()
@@ -1411,7 +1443,8 @@ export class Session implements SessionFace {
     // A v4 follow and its private pages attest the same journal. Even on the same
     // route, a replacement must fence pending reads unless it proves continuity.
     const relay = this.desktopHistoryBinding?.scope !== undefined
-    if (grant !== this.historyGrant || (relay && (page.historyVersion === undefined || page.historyVersion !== this.remoteSeekVersion))) {
+    if (versionChanged || grant !== this.historyGrant
+      || (relay && (page.historyVersion === undefined || page.historyVersion !== this.remoteSeekVersion))) {
       this.historyEpoch++
     }
     if (relay) this.remoteSeekVersion = page.historyVersion
@@ -1440,6 +1473,7 @@ export class Session implements SessionFace {
       && accepted.historyVersion === page.historyVersion) {
       this.options.history?.desktop?.adopt(binding, accepted)
     }
+    this.options.history?.rewindCandidate?.(this.sessionAddress(), true)
     this.historyConfirmed = page.authorization !== undefined
     this.historyAvailability = 'confirmed'
     this.durableEntries = [...reconciled.entries]
@@ -1448,12 +1482,13 @@ export class Session implements SessionFace {
     this.clearOlderHistory()
     this.baseSeq = SessionLogOffset(entries[0]?.event.seq ?? 0)
     this.hasMore = hasMore
+    if (entries.length > 0) this.rememberDisplayedStart()
     this.historyWasPartial ||= hasMore
     if (visible.some(entry => entry.event.type === 'turn/start')) this.firstPromptPendingTurn = false
     if (projections !== undefined) this.projections.seed(projections)
     const priorVisibleIsDurable = before.entries.length === prior.length
       && before.entries.every((entry, index) => entry === prior[index])
-    if (page.authority && reconciled.continuity === 'shared' && priorVisibleIsDurable
+    if (page.authority && priorEpoch === this.historyEpoch && reconciled.continuity === 'shared' && priorVisibleIsDurable
       && visible.length === entries.length && before.hasMore === hasMore && reconciled.sharedPrefix === prior.length) {
       if (entries.length > prior.length) this.eventSource.appendHistory(reconciled.entries.slice(prior.length))
     } else this.eventSource.replace(visible, hasMore)
@@ -1521,6 +1556,12 @@ export class Session implements SessionFace {
     }
   }
 
+  private rememberDisplayedStart(): void {
+    if (this.historyGrant === undefined) return
+    const previous = this.displayedStart ?? this.options.history?.displayedStart?.(this.sessionAddress())
+    this.displayedStart = Math.min(this.baseSeq, previous ?? this.baseSeq)
+  }
+
   /** Prepend one stream-validated history page. */
   private prependWindow(entries: readonly SessionLiveEventEntry[], hasMore: boolean): void {
     if (this.pendingHistory !== null) {
@@ -1532,6 +1573,7 @@ export class Session implements SessionFace {
     }
     this.baseSeq = entries[0] === undefined ? this.baseSeq : SessionLogOffset(entries[0].event.seq)
     this.hasMore = hasMore
+    if (entries.length > 0) this.rememberDisplayedStart()
     this.historyWasPartial ||= hasMore
     if (entries.length > 0) this.consumedPages.push(entries)
     this.eventSource.prepend(entries, hasMore)

@@ -199,8 +199,10 @@ export class DesktopHistoryClient {
    * @param checkout Active binding ticket.
    * @param window Confirmed history, if held.
    * @param reset Whether the Host replaced the retained journal.
+   * @param older Consumed pages, newest page first.
    */
-  release(checkout: DesktopHistoryBinding, window?: DurableHistoryWindow, reset = false): void {
+  release(checkout: DesktopHistoryBinding, window?: DurableHistoryWindow, reset = false,
+    older: readonly DurableHistoryWindow['entries'][] = []): void {
     const pending = this.pendingRetain.get(checkout.ticket)
     if (pending !== undefined) {
       const release = () => this.bridge.request('release', checkout.ticket, undefined, false)
@@ -209,7 +211,7 @@ export class DesktopHistoryClient {
     }
     const selected = checkout.paged !== true && this.active && window !== undefined && this.allowed(checkout.address)
       ? selectHistory(window, Math.min(this.usage.sessionBudgetBytes, this.budgetBytes)
-        - cacheEntryOverhead(desktopHistoryKey(checkout.address, checkout.scope)), false) : undefined
+        - cacheEntryOverhead(desktopHistoryKey(checkout.address, checkout.scope)), false, older) : undefined
     // The Session's accepted wire records are narrowed to merge-extensible event types by historyEntries().
     // They preserve the exact structured-cloneable envelopes received from the Host.
     const durable = selected?.window as RetainableWireWindow | undefined
