@@ -15,7 +15,7 @@ import {
 import { EventListener, ProjectionListener } from './listener.ts'
 import { SessionAssistantStreamsListener } from './assistant-stream.ts'
 import type {
-  DesktopHistoryVersionRange, DesktopHistoryVersionReceipt, SessionEventFrame, SessionEventsPage, SessionPageRequest,
+  DesktopHistoryVersionRange, DesktopHistoryVersionReceipt, SessionEventFrame, SessionEventsPage, SessionFollowRequest, SessionPageRequest,
   HistoryChunk, HistoryPrefix, SessionWireHeader,
   SessionObserveEventRequest, SessionProjectionsRequest, SessionProjectionFrame,
   SessionAddress, SessionProjectionBaseline, SessionProjectionValues, SessionProjectionsValue, SessionWaitOutput, SessionHistoryRecord,
@@ -83,6 +83,26 @@ export class HistoryController {
     const session = versions.candidate(browser ? { ...request, localHistoryVersion: true } : request)
     if (session === undefined) return undefined
     return (observation, page) => versions.attest(session, observation, page, request.knownHistoryVersion)
+  }
+
+  /**
+   * @param request Follow request with resolved pagination settings.
+   * @param peer Transport-supplied caller identity.
+   * @param relayAuthorized Current authorization on a verified relay leg.
+   * @param observation Exact opening cut.
+   * @param attest Receipt issuer captured before acquiring the observation.
+   * @param ordinary Complete opening on a cache miss.
+   * @returns A versioned browser opening only while its route is authorized.
+   */
+  browserOpening(
+    request: SessionFollowRequest & { maxMessages: number }, peer: PeerScope | undefined,
+    relayAuthorized: (() => boolean) | undefined, observation: SessionObservation,
+    attest: (observation: SessionObservation, page: SessionEventsPage) => SessionEventsPage,
+    ordinary: () => SessionEventsPage,
+  ): (SessionEventsPage & { knownHistoryEndSeq?: number }) | undefined {
+    const verified = relayAuthorized === undefined ? this.verifiedBrowser(request, peer)
+      : request.remoteHistoryPageVersion === 4 && relayAuthorized()
+    return verified ? this.desktopVersions?.browserOpening(request, observation, attest, ordinary) : undefined
   }
 
   /**

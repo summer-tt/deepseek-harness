@@ -11,7 +11,10 @@ import { fitsPrivateSeekWindow } from '../desktop-history-cache.ts'
 import { retainedWeightWithin } from '../history-cache-retention.ts'
 import { HistoryChunks, isChunkRequest } from './chunks.ts'
 import { isHistoryRewindMarker } from '../history-version-marker.ts'
-import type { DesktopHistoryOpening, DesktopHistoryVersionRange, DesktopHistoryVersionReceipt, HistoryPrefix, SessionEventsPage, SessionHistoryRecord, SessionPageRequest } from '../types.ts'
+import type {
+  DesktopHistoryOpening, DesktopHistoryVersionRange, DesktopHistoryVersionReceipt, HistoryPrefix, SessionEventsPage,
+  SessionFollowRequest, SessionHistoryRecord, SessionPageRequest,
+} from '../types.ts'
 
 // One attested range and one exact seek answer are the same size, so a window Main
 // retains and a window the Host re-reads are accepted or refused by the same numbers.
@@ -73,6 +76,8 @@ interface SessionVersion {
   readonly prefixes?: ReadonlyMap<string, number>
   readonly firstCut: number
   checkedCursor: number
+  /** Lower bound on the start of a later opening with the same pagination settings. */
+  opening?: { start: number; maxMessages: number; minMessages?: number; minTurns?: number }
   receipt?: Pick<DesktopHistoryVersionReceipt, 'version' | 'cursor'>
 }
 
@@ -110,6 +115,10 @@ export class DesktopHistoryVersions {
         this.sessions.set(session, { firstCut: event.seq, checkedCursor: event.seq, prefixes })
       } else if (previous?.checkedCursor === event.seq - 1) {
         previous.checkedCursor = event.seq
+        const opening = previous.opening
+        if (opening !== undefined && event.type === 'user/message') {
+          for (const seq of event.sourceEventSeqs ?? []) opening.start = Math.min(opening.start, seq)
+        }
         return
       } else {
         this.sessions.delete(session)
@@ -171,6 +180,64 @@ export class DesktopHistoryVersions {
       : { version: receipt.version, cursor: Math.max(receipt.cursor, page.cursor) }
     this.sessions.set(session, generation)
     return { ...page, historyVersion: generation.receipt.version, ...prefixOf(generation, knownHistoryVersion) }
+  }
+
+  /**
+   * @param request Verified browser follow with resolved pagination settings.
+   * @param observation Live cut captured for this opening.
+   * @param attest Recheck the Session and grant captured before the observation.
+   * @param ordinary Read and attest the complete opening on a miss.
+   * @returns One overlapping event and the unseen tail when the held window covers the ordinary page.
+   */
+  browserOpening(
+    request: SessionFollowRequest & { maxMessages: number }, observation: SessionObservation,
+    attest: (observation: SessionObservation, page: SessionEventsPage) => SessionEventsPage,
+    ordinary: () => SessionEventsPage,
+  ): SessionEventsPage & { knownHistoryEndSeq?: number } {
+    const { id } = observation.header
+    const live = this.ctx.sessions.get(id)
+    if (live === undefined || observation.source !== 'live' || live.header !== observation.header
+      || observation.cursor !== live.seq - 1) return ordinary()
+    const { historyWindowStart: start, knownHistoryEndSeq: end, knownHistoryVersion, maxMessages, turnWindow } = request
+    const previous = this.sessions.get(live)?.opening
+    const cursor = observation.cursor
+    if (previous !== undefined && previous.maxMessages === maxMessages
+      && previous.minMessages === turnWindow?.minMessages && previous.minTurns === turnWindow?.minTurns
+      && start !== undefined && start <= previous.start && bounded(end) && end > start + 1 && end <= cursor + 1
+      && knownHistoryVersion !== undefined && this.current(id)?.version === knownHistoryVersion) {
+      // Live appends can extend the checked journal beyond the last receipt. Attest this exact cut before reading it.
+      const page = attest(observation, { cursor, records: [], hasMore: true })
+      if (page.historyVersion === knownHistoryVersion) {
+        const range = this.current(id, { startSeq: end - 1, endSeq: cursor + 1 })
+        if (range?.records !== undefined && range.version === knownHistoryVersion && range.liveCursor === cursor) {
+          // If the unseen messages alone could end the page, let ordinary pagination select the exact cutoff.
+          let messages = 0
+          for (const { event } of range.records) {
+            if (event.seq >= end && (event.type === 'user/message' || event.type === 'assistant/message')) messages++
+          }
+          if (messages < (turnWindow?.minMessages ?? maxMessages)) {
+            return { ...page, records: range.records, knownHistoryEndSeq: end }
+          }
+        }
+      }
+    }
+    const page = ordinary()
+    const generation = this.sessions.get(live)
+    const first = page.records[0]?.event.seq
+    if (generation !== undefined && page.historyVersion !== undefined && first !== undefined
+      && generation.receipt?.version === page.historyVersion && generation.checkedCursor === cursor) {
+      // Appends can only move a message or Turn cutoff forward. A message may still pull earlier sources into its group.
+      let earliest = first
+      for (const { event } of page.records) {
+        if (event.type !== 'user/message' || !Array.isArray(event.sourceEventSeqs)) continue
+        for (const seq of event.sourceEventSeqs) if (typeof seq === 'number') earliest = Math.min(earliest, seq)
+      }
+      generation.opening = {
+        start: earliest, maxMessages,
+        ...(turnWindow === undefined ? {} : { minMessages: turnWindow.minMessages, minTurns: turnWindow.minTurns }),
+      }
+    }
+    return page
   }
 
   /**

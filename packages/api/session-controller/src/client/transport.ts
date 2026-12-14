@@ -270,6 +270,10 @@ export class SessionEventStream extends RemoteJournalStream<
     const staged = (localVersion || relayVersion) && !this.warmOpeningRefused && !history?.rewound
       ? await this.stagedOpening() : undefined
     signal.throwIfAborted()
+    const start = history?.start
+    const end = (browserVersion || relayVersion) && this.sessionOptions.desktopHistory === undefined
+      && !this.warmOpeningRefused && !history?.rewound && start !== undefined && known !== undefined
+      ? heldEnd(this.sessionOptions.priorWindow?.(known, false), start) : undefined
     for await (const frame of this.remote.session.follow({
       address: this.address,
       activate: true,
@@ -281,7 +285,8 @@ export class SessionEventStream extends RemoteJournalStream<
       ...(browserVersion ? { browserHistoryVersion: true } : {}),
       ...(known === undefined ? {} : { knownHistoryVersion: known }),
       ...(staged === undefined ? {} : { desktopHistoryOpening: openingOf(staged) }),
-      ...(history?.start === undefined ? {} : { historyWindowStart: history.start }),
+      ...(start === undefined ? {} : { historyWindowStart: start }),
+      ...(end === undefined ? {} : { knownHistoryEndSeq: end }),
     }, signal)) {
       signal.throwIfAborted()
       if (authorization !== undefined && this.sessionOptions.history?.()?.authorization !== authorization) {
@@ -300,7 +305,16 @@ export class SessionEventStream extends RemoteJournalStream<
         // This stream already gave up its hint and re-followed without one. A second unusable
         // answer proves the Host itself is faulty, so retrying again would loop forever.
         const refused = this.warmOpeningRefused
-        const unusable = unsolicited
+        const version = versioned ? readVersion(frame.historyVersion) : undefined
+        // Re-read the grant-bound window after dispatch. A delta is never an independent opening.
+        const incremental = frame.knownHistoryEndSeq !== undefined
+        const previous = incremental && end !== undefined && known !== undefined && version === known
+          ? this.sessionOptions.priorWindow?.(known, false) : undefined
+        const resumed = previous !== undefined && start !== undefined && end !== undefined && version !== undefined
+          && frame.knownHistoryEndSeq === end && heldEnd(previous, start) === end
+          && frame.records[0]?.event.seq === end - 1 && openingMatches(frame, frame.records)
+          ? mergeOpening(previous, frame.records, frame, version, version) : undefined
+        const unusable = unsolicited || (incremental && resumed === undefined)
           || (staged !== undefined && !usableAcknowledgement(staged, frame, acknowledged, authorization))
         if (unusable) {
           this.warmOpeningRefused = true
@@ -338,15 +352,14 @@ export class SessionEventStream extends RemoteJournalStream<
         assistantRevision = frame.assistantStream.revision
         this.followSignal = signal
         this.followAuthorization = authorization
-        const version = versioned ? readVersion(frame.historyVersion) : undefined
         this.historyVersion = version
         // The stream derives its older-page cursor from the first published record. Keep Main's
         // acknowledged range separate: only the Host's original window can be offered on a later open.
         const rewound = history?.rewound === true
         // An already authorized preview can arrive after follow dispatch. Reuse it only under its exact version.
         const held = known ?? (version === this.sessionOptions.history?.()?.version ? version : undefined)
-        const merged = held === undefined || version === undefined || !frame.hasMore || (rewound && held === version)
-          ? undefined : mergeOpening(this.sessionOptions.priorWindow?.(held, rewound), records, frame, held, version)
+        const merged = resumed ?? (held === undefined || version === undefined || !frame.hasMore || (rewound && held === version)
+          ? undefined : mergeOpening(this.sessionOptions.priorWindow?.(held, rewound), records, frame, held, version))
         // assertOpening established that the published records end exactly at this cursor.
         const openingEnd = frame.cursor + 1
         yield {
@@ -512,6 +525,13 @@ export class SessionEventStream extends RemoteJournalStream<
 
 function readVersion(value: unknown): string | undefined {
   return typeof value === 'string' && value.length > 0 && value.length <= 256 ? value : undefined
+}
+
+/** Only offer a complete window with at least one record before the overlap. */
+function heldEnd(previous: Pick<DurableHistoryWindow, 'entries'> | undefined, start: number): number | undefined {
+  const entries = previous?.entries
+  if (entries === undefined || entries.length < 2 || entries.some((entry, i) => entry.event.seq !== start + i)) return undefined
+  return start + entries.length
 }
 
 /** A changed generation must attest every reused offset. Overlap beyond its exclusive cut belongs to the new opening. */

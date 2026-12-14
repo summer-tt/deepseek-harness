@@ -60,10 +60,17 @@ export class WebController {
       : undefined
     const snapshot = (observation: SessionObservation, attest: Attester): Opening => {
       validateObservationAddress(request.address, observation)
-      const page = expandOpeningHistory(observation, history(observation, spec), start)
+      const ordinary = () => {
+        const page = expandOpeningHistory(observation, history(observation, spec), start)
+        return attest?.(observation, page) ?? page
+      }
+      const page = attest !== undefined && request.desktopHistoryOpening === undefined
+        && spec.beforeSeq === undefined && spec.throughSeq === undefined
+        ? this.historyController.browserOpening(spec, peer, relayAuthorized, observation, attest, ordinary)
+        : undefined
       return {
         type: 'snapshot', header: { ...observation.header }, projections: projections(observation),
-        ...(attest?.(observation, page) ?? page),
+        ...(page ?? ordinary()),
       }
     }
     const query = { sessionId, projection: true }

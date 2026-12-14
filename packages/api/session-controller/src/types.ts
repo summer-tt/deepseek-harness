@@ -612,10 +612,13 @@ export interface DesktopHistoryOpening {
 
 /** One live event request for a durable Session address. */
 export interface SessionFollowRequest extends Pick<SessionPageRequest,
-  'maxMessages' | 'turnWindow' | 'localHistoryVersion' | 'browserHistoryVersion' | 'knownHistoryVersion' | 'verifiedHistoryWindow' | 'historyRouteEpoch'> {
+  'maxMessages' | 'turnWindow' | 'localHistoryVersion' | 'browserHistoryVersion' | 'knownHistoryVersion'
+  | 'verifiedHistoryWindow' | 'historyRouteEpoch' | 'remoteHistoryPageVersion'> {
   readonly address: SessionAddress
   /** Extend the opening page to this non-negative safe integer seq if the whole expanded window fits. */
   readonly historyWindowStart?: number
+  /** Exclusive end of a contiguous browser window held from historyWindowStart under knownHistoryVersion. */
+  readonly knownHistoryEndSeq?: number
   /** Request background activation; omission leaves the read passive. */
   readonly activate?: boolean
   /** Include process-local assistant presentation frames for the Web client. */
@@ -707,6 +710,8 @@ export type SessionFollowFrame =
      * and carries its records as usual.
      */
     readonly desktopHistoryOpening?: DesktopHistoryOpening
+    /** Acknowledged browser window. Records start at its last held event for overlap verification. */
+    readonly knownHistoryEndSeq?: number
     readonly projections: SessionProjectionBaseline
     readonly assistantStream?: SessionAssistantStreamBaseline
   }
