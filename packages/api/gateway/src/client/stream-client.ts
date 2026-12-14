@@ -126,7 +126,8 @@ export class RemoteStreamMuxClient {
     const abort = (): void => { inbox.fail(signal.reason) }
     signal.addEventListener('abort', abort, { once: true })
     try {
-      const socket = await this.waitForSocket(signal)
+      // A resolved promise would defer the first send until after the caller's synchronous render.
+      const socket = this.socket?.readyState === 1 ? this.socket : await this.waitForSocket(signal)
       signal.throwIfAborted()
       carrier = socket
       this.streams.set(streamId, stream)
@@ -297,7 +298,6 @@ export class RemoteStreamMuxClient {
 
   private waitForSocket(signal: AbortSignal): Promise<ConnectionWebSocket> {
     signal.throwIfAborted()
-    if (this.socket?.readyState === 1) return Promise.resolve(this.socket)
     if (this.disposed) return Promise.reject(new Error('api gateway: Remote stream client disposed'))
     if (!this.running) return Promise.reject(new Error('api gateway: Remote stream client not started'))
     if (this.failure !== undefined) return Promise.reject(this.failure)

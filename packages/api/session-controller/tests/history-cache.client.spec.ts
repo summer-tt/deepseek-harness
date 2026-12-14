@@ -553,6 +553,31 @@ for (const scenario of ['complete', 'complete relay', 'live assistant', 'cropped
   })
 }
 
+it('starts the Web v4 relay follow before retain returns on both the first and cached opening', async ({ mock, start }) => {
+  catalog(mock, PARENT)
+  const requests: SessionFollowRequest[] = []
+  mock.stream(FOLLOW, ([value], stream) => {
+    const request = followRequest(value)
+    requests.push(request)
+    stream.push({ ...followSnapshot(page(3, 4), request), historyVersion: 'remote-journal' })
+  })
+  const { ctx } = await start()
+  await ctx.sessions.refresh()
+  await emit(mock, 'api-session/history-owner', OWNER)
+  await emit(mock, 'api-session/history-route', versionedRoute)
+  using first = ctx.sessions.retain(PARENT, { source: 'mainView' })
+  expect.soft(requests).toHaveLength(1)
+  await first.ready
+  first.release()
+  using reopened = ctx.sessions.retain(PARENT, { source: 'mainView' })
+  expect.soft(requests).toHaveLength(2)
+  await reopened.ready
+  expect(requests).toMatchObject([
+    { remoteHistoryPageVersion: 4, historyRouteEpoch: ROUTE.routeEpoch },
+    { remoteHistoryPageVersion: 4, historyRouteEpoch: ROUTE.routeEpoch, knownHistoryVersion: 'remote-journal' },
+  ])
+})
+
 for (const response of ['delta', 'older Host', 'revoked route']) {
   it(`Web incremental opening on a v4 relay accepts only an authorized window with ${response}`, async ({ mock, start }) => {
     catalog(mock, PARENT)

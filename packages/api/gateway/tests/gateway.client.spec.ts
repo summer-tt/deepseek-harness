@@ -2454,6 +2454,36 @@ describe('Client Typert API', () => {
     }
   })
 
+  it('sends open on the first pull over a connected WebSocket and cancels only a started stream', async () => {
+    await withFakeWebSocket('https://harness.example/', async () => {
+      const ctx = await bench(vi.fn<ConnectionHandle['rpc']['call']>(), 'web')
+      const dispose = await ctx.remote.$mount({ package: '@fixture/stream', descriptors: [streamDescriptor()] })
+      try {
+        const socket = FakeWebSocket.sockets[0]!
+        socket.open()
+        const reason = new Error('caller cancelled')
+        const skipped = ctx.remote.probe.watch('skipped', AbortSignal.abort(reason))
+        await expect(skipped[Symbol.asyncIterator]().next()).rejects.toBe(reason)
+        expect(socket.sent).toEqual([])
+
+        const caller = new AbortController()
+        const pending = ctx.remote.probe.watch('active', caller.signal)[Symbol.asyncIterator]().next()
+        const sentAtFirstPull = socket.sent.map(parseRemoteStreamClientMessage)
+        caller.abort(reason)
+        await expect(pending).rejects.toBe(reason)
+        expect(sentAtFirstPull).toEqual([{
+          type: 'open', streamId: expect.any(String), endpoint: 'probe/watch', payload: { args: { topic: 'active' } },
+        }])
+        expect(socket.sent.map(parseRemoteStreamClientMessage)).toEqual([
+          ...sentAtFirstPull, { type: 'cancel', streamId: sentAtFirstPull[0]!.streamId },
+        ])
+      } finally {
+        await dispose()
+        await ctx.fiber.dispose()
+      }
+    })
+  })
+
   it('multiplexes Remote streams without using the Connection RPC caller', async () => {
     const originalWebSocket = globalThis.WebSocket
     const documentDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'document')
@@ -3278,6 +3308,7 @@ describe('Remote stream client carrier lifecycle', () => {
       expect(FakeWebSocket.sockets).toHaveLength(1)
       const socket = FakeWebSocket.sockets[0]!
       expect(socket.url).toBe('wss://harness.example/mounted/app/api/remote.mux')
+      expect(socket.sent).toEqual([])
 
       socket.open()
       await vi.waitFor(() => { expect(socket.sent).toHaveLength(2) })

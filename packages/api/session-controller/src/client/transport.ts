@@ -267,8 +267,9 @@ export class SessionEventStream extends RemoteJournalStream<
     const browserVersion = !localVersion && authorization !== undefined && authorization.route === undefined && this.address.kind === 'session'
     const versioned = localVersion || browserVersion || relayVersion
     const known = versioned ? history?.version : undefined
-    const staged = (localVersion || relayVersion) && !this.warmOpeningRefused && !history?.rewound
-      ? await this.stagedOpening() : undefined
+    // Web relays can start the follow immediately. Only Desktop can supply a staged opening.
+    const staged = (localVersion || relayVersion) && this.sessionOptions.desktopHistory?.opening !== undefined
+      && !this.warmOpeningRefused && !history?.rewound ? await this.stagedOpening() : undefined
     signal.throwIfAborted()
     const start = history?.start
     const end = (browserVersion || relayVersion) && this.sessionOptions.desktopHistory === undefined
