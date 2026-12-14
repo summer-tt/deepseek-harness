@@ -3,7 +3,8 @@ import { Peer } from '@deepseek-ai/dsh-client-connection/src/peer.ts'
 import { createMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import SessionStore, { SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { HistoryController } from '../src/history/controller.ts'
+import { history, HistoryController } from '../src/history/controller.ts'
+import { DesktopHistoryVersions } from '../src/history/version.ts'
 import { WebController } from '../src/web/controller.ts'
 import { installSessionReadTestServices } from './test-remote.ts'
 
@@ -33,6 +34,127 @@ async function fixture() {
   const address = { kind: 'session' as const, sessionId: session.id }
   return { ctx, history, web, session, abort, address }
 }
+
+async function rewindFixture() {
+  const f = await fixture()
+  const versions = new DesktopHistoryVersions(f.ctx, () => {})
+  const content = [{ type: 'text' as const, text: 'message' }]
+  const append = () => f.session.append('user/message', createUserMessage({ content, source: { kind: 'user' } }),
+    { surfaceOp: 'append' }).seq
+  const rewind = (startSeq: SessionSeq, ...rest: SessionSeq[]) => f.session.append('user/message',
+    createUserMessage({ content, source: { kind: 'dsh-rewind' } }), {
+      surfaceOp: { op: 'replace', startSeq, endSeq: rest.at(-1) ?? startSeq }, sourceEventSeqs: [startSeq, ...rest],
+    }).seq
+  const attest = async (knownHistoryVersion?: string, throughSeq?: SessionSeq) => {
+    using observation = await f.ctx.sessionQuery.observeSession(f.session.id)
+    const page = history(observation, { maxMessages: 1, ...(throughSeq === undefined ? {} : { throughSeq }) })
+    return versions.attest(f.session, observation, page, knownHistoryVersion)
+  }
+  append()
+  return { ...f, append, rewind, attest, versions }
+}
+
+describe('History version reuse', () => {
+  it('keeps the version on append and confirms the exclusive rewind target on a new page', async () => {
+    const f = await rewindFixture()
+    const original = (await f.attest()).historyVersion
+    expect(original).toEqual(expect.any(String))
+    const target = f.append()
+    const last = f.append()
+    const appended = await f.attest(original)
+    expect(appended.historyVersion).toBe(original)
+    expect(appended).not.toHaveProperty('previousHistoryVersion')
+    expect(appended).not.toHaveProperty('unchangedBeforeSeq')
+    const marker = f.rewind(target, last)
+    expect(f.versions.current(f.session.id)).toBeUndefined()
+    const fresh = await f.attest(original)
+    expect(fresh.historyVersion).toEqual(expect.any(String))
+    expect(fresh.historyVersion).not.toBe(original)
+    const proof = { previousHistoryVersion: original, unchangedBeforeSeq: target }
+    expect(fresh).toMatchObject({ ...proof, cursor: marker })
+  })
+
+  it('attaches evidence to private version and range reads only when the caller names the predecessor', async () => {
+    const f = await rewindFixture()
+    const target = f.append()
+    const original = (await f.attest()).historyVersion
+    f.rewind(target)
+    const fresh = await f.attest()
+    const proof = { previousHistoryVersion: original, unchangedBeforeSeq: target, version: fresh.historyVersion }
+    expect(f.versions.current(f.session.id, undefined, original)).toMatchObject(proof)
+    expect(f.versions.current(f.session.id, { startSeq: 0, endSeq: 1 }, original)).toMatchObject({
+      ...proof, records: [{ event: { seq: 0 } }],
+    })
+    expect(f.versions.current(f.session.id)).not.toHaveProperty('previousHistoryVersion')
+  })
+
+  it('uses the minimum target since the requested version even across an unobserved rewind', async () => {
+    const f = await rewindFixture()
+    const early = f.append()
+    const later = f.append()
+    const original = (await f.attest()).historyVersion
+    const firstMarker = f.rewind(later)
+    f.rewind(early, firstMarker)
+    const replacement = f.append()
+    const middle = (await f.attest()).historyVersion
+    f.rewind(replacement)
+    const latest = await f.attest(original)
+    expect(latest).toMatchObject({ previousHistoryVersion: original, unchangedBeforeSeq: early })
+    expect(await f.attest(middle)).toMatchObject({
+      historyVersion: latest.historyVersion, previousHistoryVersion: middle, unchangedBeforeSeq: replacement,
+    })
+  })
+
+  it('withholds prefix evidence for an unknown predecessor, missing hint or pre-rewind cut', async () => {
+    const f = await rewindFixture()
+    const target = f.append()
+    const original = (await f.attest()).historyVersion
+    f.rewind(target)
+    const stale = await f.attest(original, target)
+    expect(stale.historyVersion).toBeUndefined()
+    const fresh = await f.attest()
+    expect(fresh.historyVersion).toEqual(expect.any(String))
+    const unrelated = await f.attest('unknown')
+    expect(unrelated.historyVersion).toBe(fresh.historyVersion)
+    for (const result of [stale, fresh, unrelated, f.versions.current(f.session.id, undefined, 'unknown')]) {
+      expect(result).toBeDefined()
+      expect(result).not.toHaveProperty('previousHistoryVersion')
+      expect(result).not.toHaveProperty('unchangedBeforeSeq')
+    }
+  })
+
+  it('attests Web history only for the authenticated local browser peer', async () => {
+    const f = await rewindFixture()
+    const browserPeer = new Peer(f.ctx, { principal: { kind: 'owner' } })
+    const other = new Peer(f.ctx, { principal: { kind: 'owner' } })
+    f.ctx.provide('connection', { browserPeer } as never)
+    const request = { address: f.address, browserHistoryVersion: true, verifiedHistoryWindow: true } as const
+    const { signal } = f.abort
+    expect((await f.history.events(request, signal)).historyVersion).toBeUndefined()
+    expect((await f.history.events(request, signal, other)).historyVersion).toBeUndefined()
+    expect((await f.history.events({ ...request, historyRouteEpoch: 'relay' }, signal, browserPeer)).historyVersion).toBeUndefined()
+    expect((await f.history.events(request, signal, browserPeer)).historyVersion).toEqual(expect.any(String))
+  })
+
+  it('returns a fresh relay page only for a verified predecessor and a current authorized cut', async () => {
+    const f = await rewindFixture()
+    const target = f.append()
+    const request = { address: f.address, remoteHistoryPageVersion: 4, verifiedHistoryWindow: true } as const
+    const { signal } = f.abort
+    const old = await f.history.relayEvents(request, signal, () => true)
+    expect(old?.historyVersion).toEqual(expect.any(String))
+    const marker = f.rewind(target)
+    const conditional = { ...request, throughSeq: marker, beforeSeq: marker + 1, ifRemoteHistoryVersion: old!.historyVersion! }
+    expect(await f.history.relayEvents(conditional, signal, () => false)).toBeUndefined()
+    expect(await f.history.relayEvents({ ...conditional, ifRemoteHistoryVersion: 'unknown' }, signal, () => true)).toBeUndefined()
+    const page = await f.history.relayEvents(conditional, signal, () => true)
+    expect(page).toMatchObject({
+      historyVersion: expect.any(String), cursor: marker, previousHistoryVersion: old?.historyVersion, unchangedBeforeSeq: target,
+      records: expect.arrayContaining([expect.objectContaining({ event: expect.objectContaining({ seq: marker }) })]),
+    })
+    expect(page?.historyVersion).not.toBe(old?.historyVersion)
+  })
+})
 
 describe('HistoryController passive reads', () => {
   it('subscribes without reading an Observation and emits later durable events', async () => {
