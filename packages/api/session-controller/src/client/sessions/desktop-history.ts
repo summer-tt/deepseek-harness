@@ -44,6 +44,8 @@ export interface DesktopHistoryBinding {
   readonly ticket: number
   readonly address: SessionAddress
   readonly scope: DesktopHistoryScope | undefined
+  /** Main already offered a preview, so follow need not wait for the older exact-opening probe. */
+  readonly preview?: true
   readonly paged?: true
 }
 

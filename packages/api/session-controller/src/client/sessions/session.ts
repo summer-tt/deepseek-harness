@@ -983,6 +983,7 @@ export class Session implements SessionFace {
     const desktop = this.options.history?.desktop
     if (desktop === undefined || this.desktopHistoryBinding !== binding
       || generation !== this.openGeneration || this.events !== events) return undefined
+    if (binding.preview || (this.historyAvailability === 'cached' && this.desktopHistoryVersion)) return undefined
     const staged = await desktop.candidate(binding)
     return staged === undefined || this.desktopHistoryBinding !== binding
       || generation !== this.openGeneration || this.events !== events ? undefined : staged
@@ -1000,6 +1001,7 @@ export class Session implements SessionFace {
     if (result === undefined) return
     const binding: DesktopHistoryBinding = {
       ticket: result.ticket, address, scope: desktopHistoryScope(live.route), ...(result.paged === true ? { paged: true } : {}),
+      ...(result.paged && result.preview ? { preview: true } : {}),
     }
     if (generation !== this.openGeneration || history.authorization(address) !== live || history.presentation(address) !== grant) {
       desktop.release(binding)
