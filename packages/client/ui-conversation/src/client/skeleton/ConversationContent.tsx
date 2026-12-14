@@ -62,11 +62,11 @@ export function ConversationContent(props: ConversationContentProps) {
     const scroller = seat?.parentElement ?? null
     if (seat === null || scroller === null) return
     seatObserver.current = new ResizeObserver(() => {
-      scroller.style.setProperty('--dsh-composer-height', `${seat.offsetHeight}px`)
-      scroller.style.setProperty(
-        '--dsh-conversation-viewport-height',
-        `${scroller.clientHeight}px`,
-      )
+      // Both variables inherit into the transcript. A layout read between writes restyles it twice.
+      const composerHeight = seat.offsetHeight
+      const viewportHeight = scroller.clientHeight
+      scroller.style.setProperty('--dsh-composer-height', `${composerHeight}px`)
+      scroller.style.setProperty('--dsh-conversation-viewport-height', `${viewportHeight}px`)
     })
     seatObserver.current.observe(seat)
     seatObserver.current.observe(scroller)

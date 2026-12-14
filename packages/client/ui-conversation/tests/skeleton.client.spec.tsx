@@ -983,6 +983,32 @@ describe('ConversationRoot resident composer', () => {
     expect(b.view.queryByRole('button', { name: 'Retry' })).toBeNull()
   })
 
+  it('reads both composer and viewport heights before updating either CSS variable on resize', () => {
+    const { view } = mount(sessionSnapshotOf())
+    const seat = view.container.querySelector<HTMLElement>('[data-composer-seat]')!
+    const scroller = view.container.querySelector<HTMLElement>('[data-conversation-scroll]')!
+    const cssHeights = () => ({
+      composer: scroller.style.getPropertyValue('--dsh-composer-height'),
+      viewport: scroller.style.getPropertyValue('--dsh-conversation-viewport-height'),
+    })
+    const seatHeight = vi.spyOn(seat, 'offsetHeight', 'get')
+    const viewportHeight = vi.spyOn(scroller, 'clientHeight', 'get')
+
+    for (const [target, composer, viewport] of [[seat, 96, 600], [scroller, 128, 560]] as const) {
+      const before = cssHeights()
+      seatHeight.mockImplementation(() => {
+        expect.soft(cssHeights(), 'CSS when reading seat.offsetHeight').toEqual(before)
+        return composer
+      })
+      viewportHeight.mockImplementation(() => {
+        expect.soft(cssHeights(), 'CSS when reading scroller.clientHeight').toEqual(before)
+        return viewport
+      })
+      act(() => { fireResize(target) })
+      expect(cssHeights()).toEqual({ composer: `${composer}px`, viewport: `${viewport}px` })
+    }
+  })
+
   it('publishes the column width as a px variable for the shared width axis', () => {
     const b = mount(sessionSnapshotOf())
     const content = b.view.container.querySelector('[data-conversation-content]') as HTMLElement
