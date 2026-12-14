@@ -1,11 +1,9 @@
 /** Byte-weighted Desktop logical pages for one version-checked local Host. */
-import { Buffer } from 'node:buffer'
 import { isDeepStrictEqual } from 'node:util'
 import {
-  DESKTOP_HISTORY_IPC_BYTES, DESKTOP_HISTORY_IPC_RECORDS, DESKTOP_HISTORY_PAGE_SIZE,
-  DESKTOP_HISTORY_SEEK_RECORDS, fitsPrivateSeekWindow,
+  DESKTOP_HISTORY_PAGE_SIZE,
   cacheEntryOverhead, retainedWeightWithin, type DesktopHistoryAllocation,
-  type DesktopHistoryOpening, type DesktopHistoryPageRequest, type DesktopHistorySeekRequest,
+  type DesktopHistoryOpening, type DesktopHistoryPageRequest,
   type DesktopHistoryWindow,
 } from '@deepseek-ai/dsh-api-session-controller/desktop-history-cache'
 import type { SessionHistoryInvalidation } from '@deepseek-ai/dsh-api-session-controller/types'
@@ -30,70 +28,8 @@ export type Journal = {
 type Page = {
   readonly journal: Journal
   readonly index: number
-  /**
-   * `bytes` is the retained heap estimate used for LRU accounting; `encoded` is the
-   * real JSON byte length, which is the only figure comparable with the private
-   * Host's own ceiling. Keeping both avoids pricing one answer with two rulers.
-   */
-  readonly entries: Map<number, { readonly entry: Entry; readonly bytes: number; readonly encoded: number }>
+  readonly entries: Map<number, { readonly entry: Entry; readonly bytes: number }>
   bytes: number
-}
-
-/**
- * Measure one record the way the private Host measures its own answer.
- * @param entry Retained wire record.
- * @returns UTF-8 JSON byte length of the record alone.
- */
-function encodedBytes(entry: Entry): number {
-  return Buffer.byteLength(JSON.stringify(entry))
-}
-
-/**
- * Read the exact offsets one seek named, without prices or a contiguous window.
- *
- * Every requested offset must already be retained under this generation; a single
- * missing offset is a complete miss rather than a shorter answer. The caller prices
- * the result itself, because only it holds the receipt the private Host just attested.
- * @param store Pages store that owns the LRU order and the journals.
- * @param id Authorized local Session.
- * @param request Exact half-open target window and verified journal generation.
- * @returns Every requested entry with its own measured size, or a miss.
- */
-export function readSeekEntries(
-  store: DesktopHistoryPages, id: SessionId, request: DesktopHistorySeekRequest,
-): SeekEntries | undefined {
-  const journal = store.journalOf(id)
-  if (journal?.version !== request.historyVersion || request.startSeq >= request.endSeq) return undefined
-  if (request.endSeq - request.startSeq > DESKTOP_HISTORY_SEEK_RECORDS) return undefined
-  const entries: Entry[] = []
-  const measured: number[] = []
-  const touched = new Set<Page>()
-  for (let seq = request.startSeq; seq < request.endSeq; seq++) {
-    const page = journal.pages.get(Math.floor(seq / DESKTOP_HISTORY_PAGE_SIZE))
-    const stored = page?.entries.get(seq)
-    if (page === undefined || stored === undefined) return undefined
-    touched.add(page)
-    entries.push(stored.entry)
-    measured.push(stored.encoded)
-  }
-  // The answer must cover exactly the window that was named: a caller that asked for
-  // `[start, end)` cannot use a prefix, and claiming one would describe a shorter run.
-  if (entries.length !== request.endSeq - request.startSeq) return undefined
-  // The private Host refuses a window whose estimated heap exceeds this defence, and the
-  // cache holds the very same shape, so it must refuse it too. Records may each have been
-  // admitted under the wider checkout budget; combined, they can exceed this bound even
-  // though their encoded bytes are far below the wire ceiling.
-  if (!fitsPrivateSeekWindow(journal.header, entries, request.startSeq, retainedWeightWithin)) return undefined
-  for (const page of touched) store.touch(page)
-  return { journal, entries, measured }
-}
-
-/** One exact retained window before it is priced against the shared ceiling. */
-export interface SeekEntries {
-  readonly journal: { readonly header: DesktopHistoryWindow['header']; readonly version: string }
-  readonly entries: Entry[]
-  /** Pre-measured UTF-8 byte length of each entry, recorded when it was retained. */
-  readonly measured: number[]
 }
 
 /** A single page LRU shared by all approved local Sessions. */
@@ -184,10 +120,11 @@ export class DesktopHistoryPages {
    * @param totalLimit Remaining app-wide byte budget.
    * @param scope Current relay authorization, omitted for a local Session.
    * @param prefix Host-confirmed offsets preserved across a version change. Without proof the old pages expire.
+   * @param backfill Retain earlier records only when newer pages remain within both budgets.
    * @returns Whether retention changed the cache allocation.
    */
   retain(version: string, window: DesktopHistoryWindow, sessionLimit: number, totalLimit: number,
-    scope?: DesktopHistoryAllocation['scope'], prefix?: HistoryPrefix): boolean {
+    scope?: DesktopHistoryAllocation['scope'], prefix?: HistoryPrefix, backfill = false): boolean {
     const id = window.header.id
     let changed = false
     let journal = this.journals.get(id)
@@ -222,14 +159,18 @@ export class DesktopHistoryPages {
     }
     const limit = Math.min(sessionLimit, totalLimit)
     const overhead = cacheEntryOverhead(id) + (retainedWeightWithin(window.header, limit) ?? limit)
-    for (const entry of window.entries) {
+    for (let i = 0; i < window.entries.length; i++) {
+      const entry = window.entries[backfill ? window.entries.length - i - 1 : i]
+      if (entry === undefined) break
       const seq = entry.event.seq
       const index = Math.floor(seq / DESKTOP_HISTORY_PAGE_SIZE)
       let page = journal.pages.get(index)
       if (page?.entries.has(seq)) { this.touch(page); continue }
-      const stored = retainedWeightWithin(entry, Math.min(limit, DESKTOP_HISTORY_IPC_BYTES) - overhead - 64)
+      const stored = retainedWeightWithin(entry, limit - overhead - 64)
       if (stored === undefined) continue
       const bytes = stored + 64
+      const cost = bytes + (page === undefined ? overhead : 0)
+      if (backfill && (this.bytes + cost > totalLimit || journal.bytes + cost > sessionLimit)) break
       if (page === undefined) {
         page = { journal, index, entries: new Map(), bytes: overhead }
         journal.pages.set(index, page)
@@ -245,7 +186,7 @@ export class DesktopHistoryPages {
       }
       if (page.bytes + bytes > limit) continue
       changed = true
-      page.entries.set(seq, { entry, bytes, encoded: encodedBytes(entry) })
+      page.entries.set(seq, { entry, bytes })
       page.bytes += bytes
       journal.bytes += bytes
       this.bytes += bytes
@@ -362,24 +303,20 @@ export class DesktopHistoryPages {
   /**
    * @param id Authorized local Session.
    * @param request Exact older-page criteria and verified journal generation.
-   * @returns The full requested page, or a miss when bytes, offsets, or Turn alignment are uncertain.
+   * @returns The full requested page, or a miss when offsets or Turn alignment are uncertain.
    */
   read(id: SessionId, request: DesktopHistoryPageRequest): DesktopHistoryWindow | undefined {
     const journal = this.journalOf(id)
     if (journal?.version !== request.historyVersion || request.beforeSeq === 0) return undefined
     const entries: Entry[] = []
     const touched = new Set<Page>()
-    const overhead = retainedWeightWithin(journal.header, DESKTOP_HISTORY_IPC_BYTES)
-    if (overhead === undefined) return undefined
-    let bytes = 1024 + overhead
     let messages = 0
     let turns = 0
     let cut = 0
     for (let seq = request.beforeSeq - 1; seq >= cut; seq--) {
-      if (entries.length === DESKTOP_HISTORY_IPC_RECORDS) return undefined
       const page = journal.pages.get(Math.floor(seq / DESKTOP_HISTORY_PAGE_SIZE))
       const stored = page?.entries.get(seq)
-      if (page === undefined || stored === undefined || (bytes += stored.bytes) > DESKTOP_HISTORY_IPC_BYTES) return undefined
+      if (page === undefined || stored === undefined) return undefined
       touched.add(page)
       entries.push(stored.entry)
       if (cut > 0 || messages === request.maxMessages) continue

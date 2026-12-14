@@ -14,27 +14,11 @@ export type { DesktopHistoryOpening } from './types.ts'
 export const DESKTOP_HISTORY_PAGE_SIZE = 256
 /** Maximum estimated bytes for one IPC history payload, including its envelope. */
 export const DESKTOP_HISTORY_IPC_BYTES = 2 * 1024 * 1024
-/** Maximum sequence offsets returned by one validated older-page checkout. */
-export const DESKTOP_HISTORY_IPC_RECORDS = 4 * DESKTOP_HISTORY_PAGE_SIZE
-/**
- * Maximum estimated heap for one private Host window, entry count and structure included.
- *
- * This is an allocation defence, not a wire budget: it bounds what one accepted window may
- * hold in memory regardless of how the same bytes would encode on the wire. A window that
- * passes the wire ceiling can still fail it, because many small objects cost far more heap
- * than their JSON suggests. Both the private Host answer and the cached exact seek apply it
- * to the same shape, so neither side admits a window the other refuses.
- */
+/** Maximum estimated heap for a legacy single-reply private Host window. */
 export const DESKTOP_HISTORY_PRIVATE_WINDOW_BYTES = 1024 * 1024
 
 /**
- * The exact shape every seek window is measured as.
- *
- * The private range reply also carries `hasMore`; a cached window does not. Measuring one
- * declared shape on both sides removes that difference instead of approximating it, so two
- * windows holding the same entries are accepted or refused identically. `hasMore` stays in
- * the shape because the cold decoder always supplies it, and a caller that measured without
- * it would diverge in the other direction.
+ * Include the continuation flag in the legacy private window's estimated heap.
  * @param header Session header the entries belong to.
  * @param entries Entries the window holds.
  * @param startSeq Inclusive first offset of the window.
@@ -47,10 +31,7 @@ export function seekWindowShape(
 }
 
 /**
- * Decide whether one window is within the private allocation defence.
- *
- * Both the private range decoder and the cached exact seek call this with the same declared
- * shape, so neither can admit a window the other refuses.
+ * Check a legacy private range before accepting it for retention.
  * @param header Session header the entries belong to.
  * @param entries Entries the window holds.
  * @param startSeq Inclusive first offset of the window.
@@ -106,7 +87,7 @@ export interface DesktopHistorySeekRequest {
   readonly historyVersion: string
   /** Inclusive first offset of the requested window. */
   readonly startSeq: number
-  /** Exclusive last offset of the requested window; at most one logical page wide. */
+  /** Exclusive last offset of the requested window. */
   readonly endSeq: number
 }
 
@@ -182,6 +163,17 @@ export interface DesktopHistoryCheckout {
   readonly preview?: true
 }
 
+/** One sequenced fragment of an authorized history response. */
+export interface DesktopHistoryReadChunk {
+  readonly transferId: number
+  readonly index: number
+  readonly data: string
+  readonly done: boolean
+}
+
+/** Maximum UTF-16 code units per fragment. JSON escaping can expand each unit to six UTF-8 bytes. */
+export const DESKTOP_HISTORY_CHUNK_UNITS = Math.floor((DESKTOP_HISTORY_IPC_BYTES - 1024) / 6)
+
 /** Fixed Desktop IPC vocabulary. The native window, live document and Host are identified by main. */
 export interface DesktopHistoryCommands {
   withdraw: { args: []; result: void }
@@ -191,15 +183,23 @@ export interface DesktopHistoryCommands {
   release: { args: [ticket: number, window: DesktopHistoryWindow | undefined, reset: boolean]; result: void }
   retain: { args: [ticket: number, range: DesktopHistoryRetentionRequest]; result: void }
   adopt: { args: [ticket: number, opening: DesktopHistoryOpening]; result: void }
-  preview: { args: [ticket: number]; result: DesktopHistoryWindow | undefined }
+  preview: { args: [ticket: number]; result: DesktopHistoryWindow | DesktopHistoryReadChunk | undefined }
   candidate: { args: [ticket: number]; result: DesktopHistoryStagedOpening | undefined }
   verify: { args: [ticket: number, opening: DesktopHistoryOpening]; result: boolean }
-  page: { args: [ticket: number, request: DesktopHistoryPageRequest]; result: DesktopHistoryWindow | undefined }
-  seek: { args: [ticket: number, request: DesktopHistorySeekRequest]; result: DesktopHistorySeekWindow | undefined }
-  relayWarm: { args: DesktopHistoryCommands['relaySeek']['args']; result: void }
+  continueRead: { args: [ticket: number, transferId: number, index: number]; result: DesktopHistoryReadChunk | undefined }
+  cancelRead: { args: [ticket: number, transferId: number]; result: void }
+  page: { args: [ticket: number, request: DesktopHistoryPageRequest]; result: DesktopHistoryWindow | DesktopHistoryReadChunk | undefined }
+  seek: {
+    args: [ticket: number, request: DesktopHistorySeekRequest]
+    result: DesktopHistorySeekWindow | DesktopHistoryReadChunk | undefined
+  }
+  relayWarm: {
+    args: [ticket: number, request: DesktopHistoryCommands['relaySeek']['args'][1] & { readonly historyVersion?: string }]
+    result: void
+  }
   relaySeek: {
     args: [ticket: number, request: Omit<DesktopHistorySeekRequest, 'historyVersion'> & { readonly throughSeq: number }]
-    result: Omit<DesktopHistorySeekWindow, 'header'> | undefined
+    result: Omit<DesktopHistorySeekWindow, 'header'> | DesktopHistoryReadChunk | undefined
   }
   revoke: { args: [id: SessionId, scope: DesktopHistoryScope | undefined]; result: void }
   budget: { args: [budget: SessionHistoryCacheBudget, revision: number]; result: void }

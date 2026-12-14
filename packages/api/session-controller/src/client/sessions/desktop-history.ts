@@ -2,7 +2,7 @@
 import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import {
-  BYTES_PER_MIB, DEFAULT_HISTORY_CACHE_BUDGET, DESKTOP_HISTORY_PAGE_SIZE, DESKTOP_HISTORY_SEEK_RECORDS,
+  BYTES_PER_MIB, DEFAULT_HISTORY_CACHE_BUDGET, DESKTOP_HISTORY_PAGE_SIZE, DESKTOP_HISTORY_CHUNK_UNITS, type DesktopHistoryReadChunk,
   cacheEntryOverhead, desktopHistoryKey, selectHistory,
   type DesktopHistoryBridge, type DesktopHistoryCheckout, type DesktopHistoryCommands, type DesktopHistoryNotice,
   type DesktopHistoryOpening, type DesktopHistoryScope, type DesktopHistorySeekRequest,
@@ -100,6 +100,8 @@ export class DesktopHistoryClient {
   private readonly routes = new Map<string, SessionHistoryRoute>()
   private readonly subscriptions = new Map<SessionId, () => void>()
   private readonly unsubscribe: () => void
+  private readonly released = new WeakSet<DesktopHistoryBinding>()
+  private readonly transfers = new Map<number, number>()
   private readonly pendingRetain = new Map<number, Promise<void>>()
   private refreshPending = false
   private refreshAgain = false
@@ -134,6 +136,7 @@ export class DesktopHistoryClient {
         return
       }
       this.authorizationRevision++
+      this.cancelTransfers()
       if (notice.type === 'reset') {
         this.clear()
       } else if (notice.type === 'revoked' && notice.sessionId === undefined && notice.scope !== undefined) {
@@ -204,6 +207,8 @@ export class DesktopHistoryClient {
    */
   release(checkout: DesktopHistoryBinding, window?: DurableHistoryWindow, reset = false,
     older: readonly DurableHistoryWindow['entries'][] = []): void {
+    this.released.add(checkout)
+    this.cancelTransfers(checkout.ticket)
     const pending = this.pendingRetain.get(checkout.ticket)
     if (pending !== undefined) {
       const release = () => this.bridge.request('release', checkout.ticket, undefined, false)
@@ -252,7 +257,7 @@ export class DesktopHistoryClient {
     if (checkout.address.kind !== 'session' || !this.available(checkout)) return undefined
     const revision = this.authorizationRevision
     try {
-      const window = await this.bridge.request('preview', checkout.ticket)
+      const window = await this.receive(checkout, this.bridge.request('preview', checkout.ticket))
       if (!window || revision !== this.authorizationRevision || !this.available(checkout)
         || window.header.id !== checkout.address.sessionId || window.header.origin === 'subagent'
         || typeof window.historyVersion !== 'string' || !window.historyVersion || window.historyVersion.length > 256) return undefined
@@ -341,7 +346,9 @@ export class DesktopHistoryClient {
       || !this.active || !this.allowed(checkout.address)) return undefined
     const revision = this.authorizationRevision
     try {
-      const page = await this.bridge.request('page', checkout.ticket, { historyVersion: version, beforeSeq, throughSeq, maxMessages, ...turnWindow })
+      const page = await this.receive(checkout, this.bridge.request('page', checkout.ticket, {
+        historyVersion: version, beforeSeq, throughSeq, maxMessages, ...turnWindow,
+      }))
       if (revision === this.authorizationRevision && this.allowed(checkout.address) && page?.historyVersion === version) return page
       return undefined
     } catch (_error) { return undefined /* An unavailable cache falls back to the Host. */ }
@@ -377,9 +384,9 @@ export class DesktopHistoryClient {
    */
   async relayWindow(
     binding: DesktopHistoryBinding, startSeq: number, endSeq: number, throughSeq: number | undefined, current: () => boolean,
-  ): Promise<DesktopHistoryCommands['relaySeek']['result']> {
+  ): Promise<Omit<DesktopHistorySeekWindow, 'header'> | undefined> {
     if (throughSeq === undefined || !Number.isSafeInteger(startSeq) || !Number.isSafeInteger(endSeq)
-      || startSeq < 0 || endSeq - startSeq > DESKTOP_HISTORY_SEEK_RECORDS) return undefined
+      || startSeq < 0) return undefined
     const end = Math.min(endSeq, throughSeq + 1)
     if (end <= startSeq) return undefined
     const window = await this.relaySeek(binding, { startSeq, endSeq: end, throughSeq })
@@ -410,7 +417,7 @@ export class DesktopHistoryClient {
     const { historyVersion } = request
     const revision = this.authorizationRevision
     try {
-      const window = await this.bridge.request('seek', checkout.ticket, request)
+      const window = await this.receive(checkout, this.bridge.request('seek', checkout.ticket, request))
       if (revision !== this.authorizationRevision || !this.allowed(checkout.address)) return undefined
       return window?.historyVersion === historyVersion ? window : undefined
     } catch (_error) { return undefined /* An unavailable cache falls back to the Host. */ }
@@ -433,13 +440,89 @@ export class DesktopHistoryClient {
    * @returns The authorized window or a miss.
    */
   async relaySeek(checkout: DesktopHistoryBinding, request: DesktopHistoryCommands['relaySeek']['args'][1]):
-  Promise<DesktopHistoryCommands['relaySeek']['result']> {
+  Promise<Omit<DesktopHistorySeekWindow, 'header'> | undefined> {
     if (checkout.scope === undefined || !this.available(checkout)) return undefined
     const revision = this.authorizationRevision
     try {
-      const answer = await this.bridge.request('relaySeek', checkout.ticket, request)
+      const answer = await this.receive(checkout, this.bridge.request('relaySeek', checkout.ticket, request))
       return revision === this.authorizationRevision && this.available(checkout) ? answer : undefined
     } catch (_error) { return undefined }
+  }
+
+  private cancelTransfers(ticket?: number): void {
+    for (const [id, owner] of this.transfers) {
+      if (ticket !== undefined && ticket !== owner) continue
+      this.transfers.delete(id)
+      this.send(this.bridge.request('cancelRead', owner, id))
+    }
+  }
+
+  /** Decode incrementally and publish only the final complete response under the original permission. */
+  private async receive<W extends DesktopHistoryWindow | Omit<DesktopHistorySeekWindow, 'header'>>(
+    checkout: DesktopHistoryBinding, response: Promise<W | DesktopHistoryReadChunk | undefined>,
+  ): Promise<W | undefined> {
+    const revision = this.authorizationRevision
+    const current = (): boolean => revision === this.authorizationRevision && !this.released.has(checkout)
+      && (checkout.scope === undefined ? this.active && this.allowed(checkout.address) : this.available(checkout))
+    const first = await response
+    if (first === undefined || !('transferId' in first)) return current() ? first : undefined
+    const { transferId } = first
+    if (!Number.isSafeInteger(transferId) || transferId < 1) return undefined
+    this.transfers.set(transferId, checkout.ticket)
+    let complete = false
+    let chunk: DesktopHistoryReadChunk | undefined = first
+    const entries: DesktopHistoryWindow['entries'][number][] = []
+    let metadata: Record<string, unknown> | undefined
+    const fragments: string[] = []
+    let ended = false
+    let expected: number | undefined
+    try {
+      for (let index = 0; current() && this.transfers.has(transferId); index++) {
+        if (chunk === undefined || chunk.transferId !== transferId || chunk.index !== index || typeof chunk.done !== 'boolean'
+          || typeof chunk.data !== 'string' || chunk.data.length > DESKTOP_HISTORY_CHUNK_UNITS
+          || (!chunk.done && chunk.data.length === 0)) return undefined
+        const lines = chunk.data.split('\n')
+        const tail = lines.pop()
+        for (const part of lines) {
+          if (ended) return undefined
+          if (fragments.length) fragments.push(part)
+          const value: unknown = JSON.parse(fragments.length ? fragments.join('') : part)
+          fragments.length = 0
+          if (value === null) { ended = true; continue }
+          if (typeof value !== 'object') return undefined
+          if (metadata === undefined) {
+            if (!('historyVersion' in value) || typeof value.historyVersion !== 'string' || !value.historyVersion) return undefined
+            metadata = { ...value }
+          } else {
+            if (!('type' in value) || value.type !== 'event' || !('event' in value) || typeof value.event !== 'object'
+              || !value.event || !('seq' in value.event) || typeof value.event.seq !== 'number'
+              || !Number.isSafeInteger(value.event.seq) || value.event.seq < 0
+              || (expected !== undefined && expected !== value.event.seq)) return undefined
+            expected = value.event.seq + 1
+            entries.push(value as DesktopHistoryWindow['entries'][number])
+          }
+        }
+        if (tail) fragments.push(tail)
+        if (chunk.done) {
+          if (!ended || fragments.length || metadata === undefined || entries.length === 0 || checkout.address.kind !== 'session'
+            || typeof metadata.historyVersion !== 'string' || metadata.historyVersion.length > 256) return undefined
+          const header = metadata.header
+          if (checkout.scope === undefined || header !== undefined) {
+            if (typeof header !== 'object' || !header || !('id' in header) || header.id !== checkout.address.sessionId) return undefined
+          }
+          if ('startSeq' in metadata) {
+            if (metadata.startSeq !== entries[0]?.event.seq || metadata.endSeq !== expected) return undefined
+          } else if (typeof metadata.hasMore !== 'boolean' || header === undefined) return undefined
+          complete = true
+          const decoded: object = { ...metadata, entries }
+          return decoded as W
+        }
+        chunk = await this.bridge.request('continueRead', checkout.ticket, transferId, index + 1)
+      }
+      return undefined
+    } finally {
+      if (this.transfers.delete(transferId) && !complete) this.send(this.bridge.request('cancelRead', checkout.ticket, transferId))
+    }
   }
 
   /**
@@ -477,6 +560,7 @@ export class DesktopHistoryClient {
     this.routes.clear()
     this.epoch++
     this.authorizationRevision++
+    this.cancelTransfers()
     for (const stop of this.subscriptions.values()) stop()
     this.subscriptions.clear()
     this.usage = { ...this.usage, revision: -1, entries: [], usedBytes: 0 }

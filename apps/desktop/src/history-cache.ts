@@ -1,8 +1,8 @@
 /** Authorized, weighted history LRU owned by the Desktop main process. */
+import { isDeepStrictEqual } from 'node:util'
 import {
   BYTES_PER_MIB, DEFAULT_HISTORY_CACHE_BUDGET, DESKTOP_WARM_OPENING_BYTES, DESKTOP_WARM_OPENING_RECORDS,
-  DESKTOP_HISTORY_PAGE_SIZE, DESKTOP_HISTORY_SEEK_RECORDS, type DesktopHistoryCommands,
-  fitsMeasuredHistoryReply, fitsPrivateSeekWindow, type SeekReplyMetadata, MAX_HISTORY_CACHE_ENTRIES,
+  DESKTOP_HISTORY_PAGE_SIZE, type DesktopHistoryCommands, MAX_HISTORY_CACHE_ENTRIES,
   cacheEntryOverhead, desktopHistoryKey, isBudgetMiB, retainedWeightWithin, selectHistory,
   type DesktopHistoryAllocation,
   type DesktopHistoryCheckout, type DesktopHistoryNotice, type DesktopHistoryOpening,
@@ -10,7 +10,8 @@ import {
   type DesktopHistoryScope, type DesktopHistorySeekRequest, type DesktopHistorySeekWindow,
   type DesktopHistoryStagedOpening, type DesktopHistoryUsage, type DesktopHistoryWindow,
 } from '@deepseek-ai/dsh-api-session-controller/desktop-history-cache'
-import { DesktopHistoryPages, readSeekEntries, type HistoryPrefix } from './history-cache-pages.ts'
+import { DesktopHistoryTransfers, collectWindows, type HistoryBlocks } from './history-cache-transfer.ts'
+import { DesktopHistoryPages, type HistoryPrefix } from './history-cache-pages.ts'
 import { isHistoryRange, readPrivateRelayPage } from './history-cache-validation.ts'
 import type { SessionAddress, SessionHistoryInvalidation, SessionHistoryRoute } from '@deepseek-ai/dsh-api-session-controller/types'
 
@@ -22,6 +23,7 @@ type Ticket = {
   readonly scope: DesktopHistoryScope | undefined
   readonly paged?: true
   freshest?: Cut
+  warming?: boolean
 }
 /** Exact local history cut confirmed over the private Host channel. */
 export interface DesktopHistoryVersion extends Partial<HistoryPrefix> {
@@ -63,6 +65,8 @@ function dependsOn(address: SessionAddress, id: string): boolean {
 /** One app/profile pool. Each document must confirm the current Host peer before acquiring tickets. */
 export class DesktopHistoryPool {
   private readonly pages = new DesktopHistoryPages()
+  /** Transfer state lives no longer than the document's active checkout. */
+  readonly transfers = new DesktopHistoryTransfers((client, ticket) => this.admittedTicket(client, ticket) !== undefined)
   private readVersion: VersionReader | undefined
   private readRelayPage: RelayPageReader | undefined
   private readonly relayReads = new Map<string, {
@@ -124,6 +128,8 @@ export class DesktopHistoryPool {
 
   /** @param readVersion Private version reader owned by the current authenticated Host. */
   setHistoryVersionReader(readVersion: VersionReader | undefined): void {
+    if (this.readVersion === readVersion) return
+    for (const [ticket, value] of this.tickets) if (value.scope === undefined) this.transfers.drop(ticket)
     this.readVersion = readVersion
   }
 
@@ -157,6 +163,7 @@ export class DesktopHistoryPool {
     this.entries.clear()
     this.pages.clear()
     this.routes.clear()
+    this.transfers.clear()
     this.tickets.clear()
     this.weight = 0
     this.revision++
@@ -167,7 +174,7 @@ export class DesktopHistoryPool {
   detach(client: object): void {
     this.clients.delete(client)
     if (this.renderers.delete(client)) this.changed()
-    for (const [ticket, value] of this.tickets) if (value.client === client) this.tickets.delete(ticket)
+    for (const [ticket, value] of this.tickets) if (value.client === client) this.dropTicket(ticket)
   }
 
   /**
@@ -239,7 +246,7 @@ export class DesktopHistoryPool {
   release(client: object, ticket: number, window: DesktopHistoryWindow | undefined, reset: boolean): void {
     const active = this.tickets.get(ticket)
     if (active?.client !== client) return
-    this.tickets.delete(ticket)
+    this.dropTicket(ticket)
     if (active.paged === true || window?.historyVersion !== undefined) return
     const { address, scope } = active
     if (address.kind === 'session' && scope !== undefined && this.routes.get(scope.serverId)?.historyPageVersion === 4) return
@@ -249,7 +256,7 @@ export class DesktopHistoryPool {
     if (!reset && active.freshest !== undefined && olderCut(cut, active.freshest)) return
     for (const [id, other] of this.tickets) {
       if (desktopHistoryKey(other.address, other.scope) !== key) continue
-      if (reset) this.tickets.delete(id)
+      if (reset) this.dropTicket(id)
       else other.freshest = cut
     }
     const overhead = cacheEntryOverhead(key)
@@ -465,34 +472,43 @@ export class DesktopHistoryPool {
    * @returns The requested entries and their exact range, or a miss.
    */
   async seek(client: object, ticket: number, request: DesktopHistorySeekRequest): Promise<DesktopHistorySeekWindow | undefined> {
-    // A retained target costs one version probe and no record bytes: the probe confirms the
-    // ticket, the admission, the generation and the attested cut before any local answer.
-    // The receipt that probe returns is also what prices the answer, so a cached window is
-    // measured with the same cursors the private Host would report for this generation.
-    const retained = await this.checked(client, ticket, request.historyVersion, request.endSeq - 1, (id, proof) => {
-      const entries = readSeekEntries(this.pages, id, request)
-      if (entries === undefined) return undefined
-      // Every field is the receipt's own. A reply missing one cannot be priced against the
-      // Host's ceiling, so it is a miss rather than a guess that would understate the bytes.
-      const { liveCursor } = proof
-      if (typeof liveCursor !== 'number') return undefined
-      const metadata: SeekReplyMetadata = {
-        header: entries.journal.header, version: proof.version, cursor: proof.cursor,
-        liveCursor, startSeq: request.startSeq, endSeq: request.endSeq,
-      }
-      return fitsMeasuredHistoryReply(metadata, entries.measured)
-        ? { header: entries.journal.header, entries: entries.entries, ...request, historyVersion: proof.version }
-        : undefined
-    }, { publication: true })
-    if (retained !== undefined) return retained
-    // Only a miss asks the private Host, and it asks for exactly this half-open range.
-    return await this.checked(client, ticket, request.historyVersion, request.endSeq - 1,
-      (_id, current) => seekWindowOf(current.window, request, current.version),
-      { range: { startSeq: request.startSeq, endSeq: request.endSeq }, publication: true })
+    return collectWindows(this.seekBlocks(client, ticket, request))
+  }
+
+  /** Read one logical range without allocating an array sized by the IPC request. */
+  async *seekBlocks(client: object, ticket: number, request: DesktopHistorySeekRequest): HistoryBlocks<DesktopHistorySeekWindow> {
+    const { historyVersion, startSeq, endSeq } = request
+    if (!validRange(startSeq, endSeq)) return undefined
+    // Verify the entire cut before scheduling any physical read. The page width controls the Host
+    // request, not the offsets an authorized caller can ask for.
+    const probe = await this.checked(client, ticket, historyVersion, endSeq - 1, (id, receipt) => ({
+      id, canReuse: receipt.liveCursor !== undefined && receipt.liveCursor >= receipt.cursor,
+    }))
+    if (probe === undefined) return undefined
+    const { id, canReuse } = probe
+    const active = this.admittedTicket(client, ticket)
+    if (active === undefined) return undefined
+    let header: DesktopHistoryWindow['header'] | undefined
+    for (let start = startSeq; start < endSeq;) {
+      const end = pageEnd(start, endSeq)
+      const held = canReuse ? this.pages.readRange(id, historyVersion, start, end) : undefined
+      const block = held === undefined
+        ? await this.checked(client, ticket, historyVersion, endSeq - 1, (_id, proof) => proof.window,
+          { range: { startSeq: start, endSeq: end } })
+        : { entries: held, header: this.pages.journalOf(id)?.header }
+      if (!block?.header || (header !== undefined && !isDeepStrictEqual(header, block.header))) return undefined
+      header = block.header
+      if (this.admittedTicket(client, ticket) !== active
+        || (start === startSeq && this.admitPublication?.(client, active.address, historyVersion) === false)) return undefined
+      yield { header, entries: block.entries, startSeq, endSeq, historyVersion }
+      start = end
+    }
+    return true
   }
 
   setRelayPageReader(read: RelayPageReader | undefined): void {
     if (this.readRelayPage === read) return
+    for (const [ticket, value] of this.tickets) if (value.scope !== undefined) this.transfers.drop(ticket)
     this.cancelRelayReads(() => true)
     this.readRelayPage = read
   }
@@ -526,25 +542,56 @@ export class DesktopHistoryPool {
   }
 
   async relayWarm(client: object, ticket: number, request: DesktopHistoryCommands['relayWarm']['args'][1]): Promise<void> {
-    const active = this.tickets.get(ticket)
-    const window = await this.relaySeek(client, ticket, request, false)
-    if (window === undefined || active === undefined || this.tickets.get(ticket) !== active) return
-    this.adopt(client, ticket, { startSeq: window.startSeq, endSeq: window.endSeq, historyVersion: window.historyVersion })
+    const active = this.admittedTicket(client, ticket)
+    if (active?.scope === undefined || active.warming || !validRange(request.startSeq, request.endSeq)
+      || !Number.isSafeInteger(request.throughSeq) || request.endSeq - 1 > request.throughSeq) return
+    active.warming = true
+    try {
+      let version = request.historyVersion
+      const id = active.address.sessionId
+      // Prefer the newest range. An older page must never displace the tail we just retained.
+      for (let end = request.endSeq; end > request.startSeq;) {
+        if (this.admittedTicket(client, ticket) !== active) return
+        const start = Math.max(request.startSeq, Math.floor((end - 1) / DESKTOP_HISTORY_PAGE_SIZE) * DESKTOP_HISTORY_PAGE_SIZE)
+        const held = this.pages.journalOf(id)
+        // A matching hint may skip speculative work only. Any later publication still verifies its authority.
+        if (!version || !sameScope(held?.scope, active.scope) || this.pages.missingRange(id, version, start, end)) {
+          const page = await collectWindows(this.relayBlocks(client, ticket, {
+            startSeq: start, endSeq: end, throughSeq: request.throughSeq,
+          }, { version, backfill: end !== request.endSeq }))
+          if (!page || this.admittedTicket(client, ticket) !== active) return
+          version = page.historyVersion
+          if (this.pages.missingRange(id, version, start, end)) return
+        }
+        end = start
+      }
+      if (version !== undefined) this.adopt(client, ticket, { startSeq: request.startSeq, endSeq: request.endSeq, historyVersion: version })
+    } finally { delete active.warming }
   }
 
-  async relaySeek(client: object, ticket: number, request: DesktopHistoryCommands['relaySeek']['args'][1], publish = true):
-  Promise<DesktopHistoryCommands['relaySeek']['result']> {
+  async relaySeek(client: object, ticket: number, request: DesktopHistoryCommands['relaySeek']['args'][1]):
+  Promise<Omit<DesktopHistorySeekWindow, 'header'> | undefined> {
+    return collectWindows(this.relayBlocks(client, ticket, request))
+  }
+
+  /** Stream only records confirmed by one relay route and one journal version. */
+  async *relayBlocks(client: object, ticket: number, request: DesktopHistoryCommands['relaySeek']['args'][1],
+    warm?: { version: string | undefined; backfill: boolean }):
+  HistoryBlocks<Omit<DesktopHistorySeekWindow, 'header'>> {
     const active = this.tickets.get(ticket)
     const read = this.readRelayPage
     if (active?.client !== client || active.scope === undefined || active.address.kind !== 'session' || read === undefined) return undefined
     const { address, scope } = active
     const current = (): boolean => read === this.readRelayPage && this.tickets.get(ticket) === active
       && this.admitted(client, address, scope)
-    if (!current() || request.endSeq - request.startSeq > DESKTOP_HISTORY_SEEK_RECORDS) return undefined
-    const entries: DesktopHistorySeekWindow['entries'][number][] = []
+    if (!current() || !validRange(request.startSeq, request.endSeq) || !Number.isSafeInteger(request.throughSeq)
+      || request.endSeq - 1 > request.throughSeq) return undefined
     let historyVersion: string | undefined
+    let header: DesktopHistoryWindow['header'] | undefined
+    const allowed = (start: number, version: string): boolean => current() && (warm !== undefined || start !== request.startSeq
+      || this.admitPublication?.(client, address, version, scope) !== false)
     for (let start = request.startSeq; start < request.endSeq;) {
-      const end = Math.min(request.endSeq, (Math.floor(start / DESKTOP_HISTORY_PAGE_SIZE) + 1) * DESKTOP_HISTORY_PAGE_SIZE)
+      const end = pageEnd(start, request.endSeq)
       let value: unknown
       const suspended = this.pages.suspendedVersion(address.sessionId)
       try {
@@ -555,9 +602,13 @@ export class DesktopHistoryPool {
           const proof = await this.relayPage(read, address.sessionId, scope, request.throughSeq, end, version)
           if (!current()) return undefined
           if (confirmsRelayVersion(proof, version) && this.pages.journalOf(address.sessionId) === journal) {
-            if (historyVersion !== undefined && historyVersion !== version) return undefined
+            if ((historyVersion !== undefined && historyVersion !== version)
+              || (warm?.version !== undefined && warm.version !== version)) return undefined
             historyVersion = version
-            entries.push(...held)
+            if (journal === undefined || (header !== undefined && !isDeepStrictEqual(header, journal.header))
+              || !allowed(start, version)) return undefined
+            header = journal.header
+            yield { entries: held, historyVersion, startSeq: request.startSeq, endSeq: request.endSeq }
             start = end
             continue
           }
@@ -571,7 +622,8 @@ export class DesktopHistoryPool {
       } catch (_error) { return undefined /* An unavailable relay leaves this read to the Host. */ }
       if (!current()) return undefined
       const page = readPrivateRelayPage(value, request.throughSeq, end)
-      if (page === undefined || (page.historyVersion === suspended && page.header === undefined)
+      if (page === undefined || (warm?.version !== undefined && page.historyVersion !== warm.version)
+        || (page.historyVersion === suspended && page.header === undefined)
         || (page.header !== undefined && !matchesAddress(address, page.header))) return undefined
       if (historyVersion !== undefined && historyVersion !== page.historyVersion) {
         this.invalidateHistoryVersion(address.sessionId, scope)
@@ -582,17 +634,19 @@ export class DesktopHistoryPool {
         this.invalidateHistoryVersion(address.sessionId, scope)
         return undefined
       }
+      if (page.header !== undefined && header !== undefined && !isDeepStrictEqual(header, page.header)) return undefined
+      header ??= page.header
       historyVersion = page.historyVersion
       if (page.header !== undefined && this.pages.retain(historyVersion, {
         header: page.header, entries: page.records, hasMore: (page.records[0]?.event.seq ?? 0) > 0,
-      }, this.freeFor(address, scope), this.freeTotal() - this.weight, scope, page.prefix)) this.changed()
+      }, this.freeFor(address, scope), this.freeTotal() - this.weight, scope, page.prefix, warm?.backfill)) this.changed()
       if (page.header !== undefined) this.pages.observeCut(address.sessionId, historyVersion, request.throughSeq)
-      entries.push(...page.records.slice(start % DESKTOP_HISTORY_PAGE_SIZE))
+      if (!allowed(start, historyVersion)) return undefined
+      yield { entries: page.records.slice(start % DESKTOP_HISTORY_PAGE_SIZE), historyVersion,
+        startSeq: request.startSeq, endSeq: request.endSeq }
       start = end
     }
-    if (historyVersion === undefined) return undefined
-    if (publish && this.admitPublication?.(client, address, historyVersion, scope) === false) return undefined
-    return { entries, historyVersion, startSeq: request.startSeq, endSeq: request.endSeq }
+    return true
   }
 
   private async checked<Result>(
@@ -797,7 +851,12 @@ export class DesktopHistoryPool {
   private invalidate(matches: (value: Pick<Ticket, 'address' | 'scope'>) => boolean): void {
     for (const [client, entry] of this.renderers) if (matches({ address: entry.address, scope: entry.scope })) this.renderers.delete(client)
     for (const [key, entry] of this.entries) if (matches({ address: entry.address, scope: entry.scope })) this.delete(key)
-    for (const [ticket, value] of this.tickets) if (matches(value)) this.tickets.delete(ticket)
+    for (const [ticket, value] of this.tickets) if (matches(value)) this.dropTicket(ticket)
+  }
+
+  private dropTicket(ticket: number): void {
+    this.transfers.drop(ticket)
+    this.tickets.delete(ticket)
   }
 
   private delete(key: string): void {
@@ -824,29 +883,12 @@ function matchesAddress(address: SessionAddress, header: DesktopHistoryWindow['h
     : header.id === address.childSessionId && header.origin === 'subagent' && header.parentSession === address.parentSessionId
 }
 
-/**
- * Read the requested window out of a private Host answer the Host's own range read produced.
- * The Host returns one window whose entries it read at exactly `[startSeq, endSeq)`; anything
- * that does not line up with the request is a miss, never a shorter stand-in.
- * @param window Window the private Host returned for this exact range.
- * @param request Requested half-open range.
- * @returns The seek answer, or undefined when the returned bytes are not the requested ones.
- */
-function seekWindowOf(
-  window: DesktopHistoryWindow | undefined, request: DesktopHistorySeekRequest, version: string,
-): DesktopHistorySeekWindow | undefined {
-  // `version` is the generation the private Host just confirmed, not a field carried by the
-  // window: the private range answer sets none, so comparing the window's own field would
-  // reject every cold seek.
-  if (window === undefined) return undefined
-  const { entries } = window
-  const { startSeq, endSeq } = request
-  // The private Host bounds the encoded reply, so its bytes are checked there. Heap is a
-  // different quantity and a different defence: many small objects cost far more heap than
-  // their JSON suggests, and the cache holds the identical shape. Applying the same
-  // allocation defence on both sides is what keeps their verdicts equal.
-  if (!fitsPrivateSeekWindow(window.header, entries, startSeq, retainedWeightWithin)) return undefined
-  return { header: window.header, entries, startSeq, endSeq, historyVersion: version }
+function validRange(start: number, end: number): boolean {
+  return Number.isSafeInteger(start) && Number.isSafeInteger(end) && start >= 0 && end > start
+}
+
+function pageEnd(start: number, end: number): number {
+  return Math.min(end, (Math.floor(start / DESKTOP_HISTORY_PAGE_SIZE) + 1) * DESKTOP_HISTORY_PAGE_SIZE)
 }
 
 function cutOf(window: DesktopHistoryWindow, ticket: number): Cut {

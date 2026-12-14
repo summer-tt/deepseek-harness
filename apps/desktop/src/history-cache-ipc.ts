@@ -2,7 +2,7 @@
 import { ipcMain, type IpcMainInvokeEvent, type WebContents } from 'electron'
 import { z } from 'zod'
 import {
-  DESKTOP_HISTORY_PAGE_SIZE, DESKTOP_HISTORY_SEEK_RECORDS, DESKTOP_WARM_OPENING_RECORDS, type DesktopHistoryScope,
+  DESKTOP_HISTORY_PAGE_SIZE, DESKTOP_WARM_OPENING_RECORDS, type DesktopHistoryScope,
 } from '@deepseek-ai/dsh-api-session-controller/desktop-history-cache'
 import type { SessionAddress, SessionHistoryInvalidation } from '@deepseek-ai/dsh-api-session-controller/types'
 import { DesktopHistoryPool } from './history-cache.ts'
@@ -26,15 +26,9 @@ const page = z.object({ historyVersion: epoch, beforeSeq: seq.min(1), throughSeq
 const interval = z.object({ historyVersion: epoch, startSeq: seq, endSeq: seq.min(1) })
 const range = interval.refine(({ startSeq, endSeq }) =>
   endSeq > startSeq && Math.floor(startSeq / DESKTOP_HISTORY_PAGE_SIZE) === Math.floor((endSeq - 1) / DESKTOP_HISTORY_PAGE_SIZE))
-/**
- * One exact target window. It is accepted anywhere in the journal and at most one
- * logical page wide, because a seek never continues the window before it.
- */
-const seek = interval
-  .refine(({ startSeq, endSeq }) => endSeq > startSeq && endSeq - startSeq <= DESKTOP_HISTORY_SEEK_RECORDS)
-const relaySeek = z.object({ startSeq: seq, endSeq: seq.min(1), throughSeq: seq })
-  .refine(({ startSeq, endSeq, throughSeq }) =>
-    endSeq > startSeq && endSeq - startSeq <= DESKTOP_HISTORY_SEEK_RECORDS && endSeq - 1 <= throughSeq)
+const seek = interval.refine(({ startSeq, endSeq }) => endSeq > startSeq)
+const relaySeek = z.object({ startSeq: seq, endSeq: seq.min(1), throughSeq: seq, historyVersion: epoch.optional() })
+  .refine(({ startSeq, endSeq, throughSeq }) => endSeq > startSeq && endSeq - 1 <= throughSeq)
 const opening = interval
   .refine(({ startSeq, endSeq }) => endSeq > startSeq && endSeq - startSeq <= DESKTOP_WARM_OPENING_RECORDS)
 const budget = z.object({ historyCacheSessionMiB: seq, historyCachePageMiB: seq })
@@ -135,13 +129,35 @@ export function installDesktopHistoryCache(
       case 'adopt':
         pool.adopt(client, seq.parse(a), opening.parse(b))
         return
-      case 'preview': return pool.preview(client, seq.parse(a))
+      case 'preview': {
+        const ticket = seq.parse(a)
+        return pool.transfers.start(client, ticket, async () => pool.preview(client, ticket))
+      }
       case 'candidate': return pool.candidate(client, seq.parse(a))
       case 'verify': return pool.verify(client, seq.parse(a), opening.parse(b))
-      case 'page': return pool.page(client, seq.parse(a), page.parse(b))
-      case 'seek': return pool.seek(client, seq.parse(a), seek.parse(b))
-      case 'relaySeek': return pool.relaySeek(client, seq.parse(a), relaySeek.parse(b))
-      case 'relayWarm': return pool.relayWarm(client, seq.parse(a), relaySeek.parse(b))
+      case 'page': {
+        const ticket = seq.parse(a)
+        const request = page.parse(b)
+        return pool.transfers.start(client, ticket, () => pool.page(client, ticket, request))
+      }
+      case 'seek': {
+        const ticket = seq.parse(a)
+        const request = seek.parse(b)
+        return pool.transfers.start(client, ticket, () => pool.seekBlocks(client, ticket, request))
+      }
+      case 'relaySeek':
+      case 'relayWarm': {
+        const ticket = seq.parse(a)
+        const { historyVersion, ...request } = relaySeek.parse(b)
+        if (command === 'relayWarm') {
+          return pool.relayWarm(client, ticket, { ...request, ...(historyVersion === undefined ? {} : { historyVersion }) })
+        }
+        return pool.transfers.start(client, ticket, () => pool.relayBlocks(client, ticket, request))
+      }
+      case 'continueRead': return pool.transfers.pull(client, seq.parse(a), seq.parse(b), seq.parse(c))
+      case 'cancelRead':
+        pool.transfers.cancel(client, seq.parse(a), seq.parse(b))
+        return
       case 'revoke':
         pool.revoke(client, id.parse(a), scope.optional().parse(b))
         return
