@@ -4511,13 +4511,14 @@ describe('ChatView', () => {
     const flow = view.container.querySelector<HTMLElement>('[data-chat-flow]')!
     expect(flow.dataset.chatHistoryEpoch).toBeUndefined()
     const commit = (historyEpoch: number, text: string) => {
-      const history = { firstSeq: 5, reconciliation: historyEpoch, historyEpoch }
+      const history = { firstSeq: 5, reconciliation: historyEpoch, historyEpoch, bindingId: 'committed-binding' }
       act(() => {
         h.setHistory(history)
         h.setChat({ nodes: [user(5, text)] })
       })
       expect(view.getByText(text).closest('[data-chat-flow]')).toBe(flow)
       expect(flow.dataset.chatHistorySession).toBe(SID)
+      expect(flow.dataset.chatHistoryBinding).toBe(history.bindingId)
       expect(flow.dataset.chatHistoryEpoch).toBe(String(historyEpoch))
     }
     act(() => { h.setSession({ openState: 'open', historyAvailability: 'confirmed' }) })
@@ -4554,8 +4555,28 @@ describe('ChatView', () => {
       act(() => { measure() })
       const prompt = view.getByText('short prompt')
       expect(prompt.closest('[data-chat-following-tail]')).not.toBeNull()
-      return { h, host, prompt, view }
+      return { h, host, prompt, view, measure }
     }
+
+    it('waits for fresh wheel input when the first page still fits in the viewport', async () => {
+      const { h, host, prompt, view, measure } = mountShortChat()
+      fireEvent.wheel(prompt, { deltaY: -80 })
+      await historyFrame()
+      expect(h.loadOlder).toHaveBeenCalledOnce()
+      act(() => { h.prepareOlder(() => {
+        h.setChat({ nodes: [user(3, 'one more message'), user(5, 'short prompt')] })
+      }) })
+      await historyFrame()
+      const earlier = view.getByText('one more message')
+      expect(h.consumeOlder).toHaveBeenCalledOnce()
+      expect(host.scrollHeight).toBe(host.clientHeight)
+      act(() => { measure() })
+      await historyFrame()
+      expect(h.loadOlder).toHaveBeenCalledOnce()
+      fireEvent.wheel(earlier, { deltaY: -80 })
+      await historyFrame()
+      expect(h.loadOlder).toHaveBeenCalledTimes(2)
+    })
 
     it('requests and consumes one earlier page on upward wheel input without a scroll event', async () => {
       const { h, host, prompt, view } = mountShortChat()

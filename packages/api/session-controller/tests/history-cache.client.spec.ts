@@ -615,6 +615,34 @@ for (const pressure of ['LRU', 'total bytes']) {
   })
 }
 
+it('publishes the Session epoch with confirmed, cached and rewound event windows', async ({ mock, start }) => {
+  catalog(mock, PARENT)
+  let opening = page(2, 4)
+  mock.stream(FOLLOW, ([request], stream) => { stream.push(followSnapshot(opening, followRequest(request))) })
+  const { ctx } = await start()
+  await ctx.sessions.refresh()
+  await emit(mock, 'api-session/history-owner', OWNER)
+  await emit(mock, 'api-session/history-route', ROUTE)
+  using original = ctx.sessions.retain(PARENT, { source: 'gateway' })
+  await original.ready
+  const first = original.binding.eventSource.getSnapshot()
+  expect(first.historyEpoch).toBeTypeOf('number')
+  expect(first.historyEpoch).toBe(original.binding.session.getSnapshot().historyEpoch)
+  original.release()
+  using cached = ctx.sessions.retain(PARENT, { source: 'gateway' })
+  const { session, eventSource } = cached.binding
+  const seed = eventSource.getSnapshot()
+  expect(session.getSnapshot().historyAvailability).toBe('cached')
+  expect(seed.historyEpoch).toBe(session.getSnapshot().historyEpoch)
+  await cached.ready
+  expect(eventSource.getSnapshot().historyEpoch).toBe(session.getSnapshot().historyEpoch)
+  opening = page(0, 1)
+  await emit(mock, 'api-session/history-rewound', { ...ROUTE, sessionId: PARENT })
+  await vi.waitFor(() => { expect(eventSource.getSnapshot().entries.map(entry => entry.event.seq)).toEqual([0, 1]) })
+  expect(eventSource.getSnapshot().historyEpoch).toBe(session.getSnapshot().historyEpoch)
+  expect(eventSource.getSnapshot().historyEpoch).not.toBe(seed.historyEpoch)
+})
+
 it('accepts a disjoint authoritative baseline at the old projection watermark', async ({ mock, start }) => {
   catalog(mock, A)
   let opening = page(2, 4)

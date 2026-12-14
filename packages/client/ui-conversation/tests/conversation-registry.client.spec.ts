@@ -201,6 +201,34 @@ describe('Conversation registries', () => {
     unsubscribeAgain()
   })
 
+  it('publishes the history epoch of the consumed event window even when the Session snapshot is ahead', async () => {
+    const { uiConversation, binding } = await bootRegistries()
+    const source = binding.eventSource as MutableSessionEventSource
+    const snapshot = vi.spyOn(binding.session, 'getSnapshot').mockReturnValue({ ...sessionSnapshot(), historyEpoch: 8 })
+    onTestFinished(() => { snapshot.mockRestore() })
+    const row = (seq: number) => ({
+      type: 'event' as const, event: { type: 'turn/start' as const, seq: SessionSeq(seq), time: seq, data: { turn: seq } },
+    })
+    source.replace([row(5)], true, 7)
+    const conversation = uiConversation.binding(binding)
+    const history = () => conversation.snapshot.getSnapshot().history!
+    expect(history().historyEpoch).toBe(7)
+    const bindingId = history().bindingId
+    expect(bindingId).toBeTruthy()
+    source.prepend([row(4)], true)
+    expect(history()).toMatchObject({ firstSeq: 4, historyEpoch: 7, bindingId })
+    source.appendHistory([row(6)])
+    expect(history().historyEpoch).toBe(7)
+    source.append(row(7))
+    expect(source.getSnapshot().historyEpoch).toBe(7)
+    source.replace([row(9)], true, 8)
+    expect(history()).toMatchObject({ firstSeq: 9, historyEpoch: 8, bindingId })
+    const other = await bootRegistries()
+    const next = other.uiConversation.binding(other.binding).snapshot.getSnapshot().history?.bindingId
+    expect(next).toBeTruthy()
+    expect(next).not.toBe(bindingId)
+  })
+
   it('requires a loaded turn start and follows prepended history and replacement windows', async () => {
     const { uiConversation, binding } = await bootRegistries()
     const source = binding.eventSource as MutableSessionEventSource
@@ -249,7 +277,9 @@ describe('Conversation registries', () => {
     replace.mockClear()
     source.appendHistory([{ type: 'event', event: { type: 'turn/start', seq: SessionSeq(6), time: 6, data: { turn: 2 } } }])
     expect(conversation.target('chat').getSnapshot()).toEqual(['1', '2'])
-    expect(conversation.snapshot.getSnapshot().history).toEqual({ firstSeq: 5, reconciliation: (before?.reconciliation ?? 0) + 1 })
+    expect(conversation.snapshot.getSnapshot().history).toEqual({
+      ...before, firstSeq: 5, reconciliation: (before?.reconciliation ?? 0) + 1,
+    })
     expect(match).toHaveBeenCalledOnce()
     expect(replace).not.toHaveBeenCalled()
   })
