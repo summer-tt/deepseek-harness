@@ -169,6 +169,7 @@
     "tests/hmr-live.e2e.ts",
     "tests/preview-boot.e2e.ts",
     "tests/seeded-history.e2e.ts",
+    "tests/desktop-history-l1.e2e.ts",
     "tests/stats-paged-history.e2e.ts",
     "tests/stats-truncated-tooltip.e2e.ts",
     "tests/sidebar-scrollbar.e2e.ts",
