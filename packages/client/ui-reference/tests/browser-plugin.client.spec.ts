@@ -202,6 +202,27 @@ describe('subagent mention discovery', () => {
     expect(publish.mock.calls[0]?.[0]).toMatchObject([{ id: 'session:child-19' }])
   })
 
+  it.each(['remote-access/denied', 'unshared', 'not-shared'])('withdraws cached same-Host choices after %s', async (code) => {
+    const remote = { sessionId: sid('zr~01234567~parent') }
+    const id = sid('zr~01234567~child')
+    const ordinary = sid('zr~01234567~ordinary')
+    const child = { id, createdAt: CREATED_AT, mode: 'one-shot' as const, label: '验证权限' }
+    const denial = code === 'remote-access/denied'
+      ? new RemoteError('remote-access/denied', 'denied', { action: 'sessionReferenceResolver/candidates', reason: 'no-allow' })
+      : { code, message: 'sharing was withdrawn', details: {} }
+    const { source, ctx, sessions } = await bench(noFiles, async () => ({ ok: false, error: denial }), {
+      [remote.sessionId]: { projectionValues: { subagentCatalog: [child] } },
+      [id]: { ...childSummary, parentId: remote.sessionId }, [ordinary]: { displayTitle: 'Research' },
+    })
+    sessions.retainFor(ctx, remote.sessionId)
+    const publish = vi.fn<(items: readonly InputTriggerCandidate[]) => void>()
+    const final = await source.candidates(remote, { ...request(''), publish })
+    const sameHost = (items: readonly InputTriggerCandidate[]) => items.filter(item => item.id?.startsWith('session:zr~01234567~'))
+    expect(sameHost(publish.mock.calls[0]![0]).map(row => row.id)).toEqual([`session:${id}`, `session:${ordinary}`])
+    expect.soft(sameHost(publish.mock.lastCall![0])).toEqual([])
+    expect.soft(sameHost(final)).toEqual([])
+  })
+
   it('uses only the available task, name or exact child ID when metadata is missing', async () => {
     const task = { id: sid('task'), createdAt: CREATED_AT, mode: 'one-shot' as const, label: '只读审查' }
     const named = { id: sid('named'), createdAt: CREATED_AT, mode: 'continuable' as const, label: '  ', name: 'builder' }
@@ -210,6 +231,20 @@ describe('subagent mention discovery', () => {
       task: childSummary, named: childSummary, unknown: childSummary,
     })
     expect((await source.candidates(session, request(''))).map(item => item.name).sort()).toEqual(['builder', 'unknown', '只读审查'])
+  })
+
+  it('displays a name-only child once when the Host has already formatted its name', async () => {
+    const child = { id: sid('named'), createdAt: CREATED_AT, mode: 'continuable' as const, label: '', name: 'builder' }
+    const native = candidate(child.id, child.name, title)
+    const { source } = await bench(noFiles, async () => ({ ok: true, value: [native] }), {
+      target: { projectionValues: { subagentCatalog: [child] } }, named: childSummary,
+    })
+    const publish = vi.fn<(items: readonly InputTriggerCandidate[]) => void>()
+    const final = await source.candidates(session, { ...request('builder'), publish })
+    const expected = [{ name: 'builder', id: 'session:named' }]
+    expect(publish.mock.calls[0]?.[0]).toMatchObject(expected)
+    expect(final).toMatchObject(expected)
+    expect(pick(source, final[0]!)).toMatchObject({ insert: { ref: native.mention, label: 'builder' } })
   })
 
   it('deduplicates exact IDs without merging equally named children or accepting a different parent or Host', async () => {

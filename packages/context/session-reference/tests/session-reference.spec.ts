@@ -756,6 +756,21 @@ describe('session reference discovery and preparation', () => {
     }
   })
 
+  it('excludes another parent’s child from Host suggestions even for an exact id query', async () => {
+    const ctx = await harness()
+    try {
+      const parent = ctx.sessions.create(SessionId('mine'))
+      const other = ctx.sessions.create(SessionId('theirs'))
+      const own = ctx.sessions.create(SessionId('child-one'), { meta: { origin: 'subagent', parentSession: parent.id } })
+      const foreign = ctx.sessions.create(SessionId('child-two'), { meta: { origin: 'subagent', parentSession: other.id } })
+      const agent = fakeAgent(parent)
+      expect(await ctx.sessionReferenceResolver.listCandidates(agent, 'child')).toMatchObject([{ sessionId: own.id }])
+      expect(await ctx.sessionReferenceResolver.remoteExportCandidates(agent, foreign.id, new AbortController().signal)).toEqual([])
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('keeps the projected title as the mention label and prefers the subagent label for display', async () => {
     const ctx = await harness()
     const target = ctx.sessions.create(SessionId('target'), { meta: { cwd: '/same' } })
