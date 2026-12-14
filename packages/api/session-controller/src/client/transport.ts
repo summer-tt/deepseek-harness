@@ -528,12 +528,13 @@ function mergeOpening(
   if (end < next || end > frame.cursor + 1) return undefined
   const cut = known === version ? end : frame.previousHistoryVersion === known ? frame.unchangedBeforeSeq : undefined
   if (cut === undefined || !Number.isSafeInteger(cut) || cut < next || cut > frame.cursor + 1) return undefined
-  for (let seq = next; seq < Math.min(cut, end); seq++) {
+  const sharedEnd = Math.min(cut, end)
+  for (let seq = next; seq < sharedEnd; seq++) {
     if (!sameHistoryValue(prior[seq - start], records[seq - next])) return undefined
   }
-  // Durable entries retain the original wire envelopes; live assistant chunks never enter this list.
-  const prefix = prior.slice(0, next - start) as (SessionLiveEventEntry & SessionHistoryRecord)[]
-  return [...prefix, ...records]
+  // Reuse the verified overlap by identity so Session reconciliation need not compare its contents again.
+  const prefix = prior.slice(0, sharedEnd - start) as (SessionLiveEventEntry & SessionHistoryRecord)[]
+  return [...prefix, ...records.slice(sharedEnd - next)]
 }
 
 function verifiedFields(authorization: HistoryAuthorization | undefined): Pick<SessionPageRequest, 'verifiedHistoryWindow' | 'historyRouteEpoch'> {
