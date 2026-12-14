@@ -446,6 +446,48 @@ for (const cause of ['conflict', 'missing', 'changed', 'unnegotiated', 'gap', 's
   })
 }
 
+for (const proof of ['valid', 'absent', 'foreign', 'gap', 'contradiction']) {
+  it(`checks the Host proof (${proof}) before carrying a previous version's prefix across a rewind`, async ({ mock, start }) => {
+    catalog(mock, A)
+    const requests: SessionFollowRequest[] = []
+    const replacement = [998, 999, 1_000, 1_001].map(seq => record(seq, `replacement ${seq}`))
+    mock.stream(FOLLOW, ([value], stream) => {
+      const request = followRequest(value)
+      requests.push(request)
+      if (requests.length === 1) {
+        stream.push({ ...followSnapshot(page(600, 1_000), request), historyVersion: 'v1' })
+        return
+      }
+      const proofFields = proof === 'absent' ? {} : {
+        previousHistoryVersion: proof === 'foreign' ? 'other' : 'v1',
+        unchangedBeforeSeq: proof === 'gap' ? 997 : proof === 'contradiction' ? 999 : 998,
+      }
+      stream.push({ ...followSnapshot({ records: replacement, hasMore: true }, request), historyVersion: 'v2', ...proofFields })
+    })
+    const { ctx } = await start()
+    await ctx.sessions.refresh()
+    await emit(mock, 'api-session/history-owner', OWNER)
+    using first = ctx.sessions.retain(A, { source: 'gateway' })
+    await first.ready
+    const previous = first.binding.eventSource.getSnapshot().entries
+    expect(previous).toHaveLength(401)
+    first.release()
+    using next = ctx.sessions.retain(A, { source: 'gateway' })
+    await next.ready
+    const current = next.binding.eventSource.getSnapshot()
+    expect(current.entries.slice(-4).map(entry => entry.event)).toEqual(replacement.map(entry => entry.event))
+    expect(current.hasMore).toBe(true)
+    if (proof === 'valid') {
+      expect(current.entries).toHaveLength(402)
+      expect(current.entries[0]).toBe(previous[0])
+      expect(current.entries[397]).toBe(previous[397])
+      expect(current.entries.map(entry => entry.event.seq)).toEqual(Array.from({ length: 402 }, (_, index) => 600 + index))
+      expect(requests[1]).toMatchObject({ browserHistoryVersion: true, knownHistoryVersion: 'v1' })
+      expect(mock.remote.session.page).not.toHaveBeenCalled()
+    } else expect(current.entries).toHaveLength(4)
+  })
+}
+
 it('remembers the consumed head at the tail across byte eviction, abandoned opens and an unconsumed prefetch', async ({ mock, start }) => {
   catalog(mock, A)
   const requests: SessionFollowRequest[] = []
