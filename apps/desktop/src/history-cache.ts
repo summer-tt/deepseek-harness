@@ -10,7 +10,7 @@ import {
   type DesktopHistoryScope, type DesktopHistorySeekRequest, type DesktopHistorySeekWindow,
   type DesktopHistoryStagedOpening, type DesktopHistoryUsage, type DesktopHistoryWindow,
 } from '@deepseek-ai/dsh-api-session-controller/desktop-history-cache'
-import { DesktopHistoryPages, readSeekEntries } from './history-cache-pages.ts'
+import { DesktopHistoryPages, readSeekEntries, type HistoryPrefix } from './history-cache-pages.ts'
 import { isHistoryRange, readPrivateRelayPage } from './history-cache-validation.ts'
 import type { SessionAddress, SessionHistoryInvalidation, SessionHistoryRoute } from '@deepseek-ai/dsh-api-session-controller/types'
 
@@ -24,7 +24,7 @@ type Ticket = {
   freshest?: Cut
 }
 /** Exact local history cut confirmed over the private Host channel. */
-export interface DesktopHistoryVersion {
+export interface DesktopHistoryVersion extends Partial<HistoryPrefix> {
   readonly version: string
   /** Newest cut the private Host has attested for this generation. */
   readonly cursor: number
@@ -42,7 +42,8 @@ type HistoryRange = Pick<DesktopHistoryRetentionRequest, 'startSeq' | 'endSeq'>
  * while leaving every ordinary contiguous request a single witness.
  */
 const MAX_RETAIN_PROOFS = 4
-type VersionReader = (id: SessionHistoryInvalidation['sessionId'], range?: HistoryRange) => Promise<DesktopHistoryVersion | undefined>
+type VersionReader = (id: SessionHistoryInvalidation['sessionId'], range?: HistoryRange,
+  knownHistoryVersion?: string) => Promise<DesktopHistoryVersion | undefined>
 type RelayPageReader = (id: SessionHistoryInvalidation['sessionId'], scope: DesktopHistoryScope,
   throughSeq: number, beforeSeq: number, signal?: AbortSignal, ifVersion?: string) => Promise<unknown>
 type Route = DesktopHistoryScope & { readonly revoked: boolean; readonly historyPageVersion?: 4 }
@@ -131,7 +132,8 @@ export class DesktopHistoryPool {
    */
   invalidateHistoryVersion(id: SessionHistoryInvalidation['sessionId'], scope?: DesktopHistoryScope): void {
     if (serverOf(id) !== scope?.serverId || !this.activeRoute(scope)) return
-    this.discardSession(id, scope)
+    this.pages.suspend(id)
+    this.discardSessionReaders(id, scope)
     this.retireSession(id, scope)
     this.changed()
   }
@@ -280,7 +282,10 @@ export class DesktopHistoryPool {
       const retained = await this.checked(client, ticket, historyVersion, gap.endSeq - 1, (_id, current) => {
         const window = current.window
         if (window === undefined) return false
-        if (this.pages.retain(historyVersion, window, this.sessionLimit, this.totalLimit - this.weight)) this.changed()
+        const { previousHistoryVersion, unchangedBeforeSeq } = current
+        const prefix = previousHistoryVersion !== undefined && unchangedBeforeSeq !== undefined
+          ? { previousHistoryVersion, unchangedBeforeSeq } : undefined
+        if (this.pages.retain(historyVersion, window, this.sessionLimit, this.totalLimit - this.weight, undefined, prefix)) this.changed()
         return true
       }, { range: gap })
       // Stop this retention when the first proof is unavailable instead of paying for further witnesses.
@@ -518,6 +523,7 @@ export class DesktopHistoryPool {
     for (let start = request.startSeq; start < request.endSeq;) {
       const end = Math.min(request.endSeq, (Math.floor(start / DESKTOP_HISTORY_PAGE_SIZE) + 1) * DESKTOP_HISTORY_PAGE_SIZE)
       let value: unknown
+      const suspended = this.pages.suspendedVersion(address.sessionId)
       try {
         const journal = this.pages.journalOf(address.sessionId)
         const version = sameScope(journal?.scope, scope) ? journal?.version : undefined
@@ -533,11 +539,15 @@ export class DesktopHistoryPool {
             continue
           }
         }
-        value = await this.relayPage(read, address.sessionId, scope, request.throughSeq, end)
+        value = await this.relayPage(read, address.sessionId, scope, request.throughSeq, end, suspended)
+        if (suspended !== undefined && value == null && current()) {
+          value = await this.relayPage(read, address.sessionId, scope, request.throughSeq, end)
+        }
       } catch (_error) { return undefined /* An unavailable relay leaves this read to the Host. */ }
       if (!current()) return undefined
       const page = readPrivateRelayPage(value, request.throughSeq, end)
-      if (page === undefined || (page.header !== undefined && !matchesAddress(address, page.header))) return undefined
+      if (page === undefined || page.historyVersion === suspended
+        || (page.header !== undefined && !matchesAddress(address, page.header))) return undefined
       if (historyVersion !== undefined && historyVersion !== page.historyVersion) {
         this.invalidateHistoryVersion(address.sessionId, scope)
         return undefined
@@ -550,7 +560,7 @@ export class DesktopHistoryPool {
       historyVersion = page.historyVersion
       if (page.header !== undefined && this.pages.retain(historyVersion, {
         header: page.header, entries: page.records, hasMore: (page.records[0]?.event.seq ?? 0) > 0,
-      }, this.sessionLimit, this.totalLimit - this.weight, scope)) this.changed()
+      }, this.sessionLimit, this.totalLimit - this.weight, scope, page.prefix)) this.changed()
       entries.push(...page.records.slice(start % DESKTOP_HISTORY_PAGE_SIZE))
       start = end
     }
@@ -569,10 +579,12 @@ export class DesktopHistoryPool {
     if (active?.client !== client || active.scope !== undefined || active.paged !== true
       || active.address.kind !== 'session' || readVersion === undefined) return undefined
     const id = active.address.sessionId
-    const current = await readVersion(id, options?.range)
+    const known = this.pages.suspendedVersion(id) ?? this.pages.journalOf(id)?.version
+    const current = known === undefined || known === version || options?.range === undefined
+      ? await readVersion(id, options?.range) : await readVersion(id, options.range, known)
     if (readVersion !== this.readVersion || this.tickets.get(ticket) !== active
       || !this.admitted(client, active.address, active.scope)) return undefined
-    if (current?.version !== version || cursor > current.cursor) return undefined
+    if (current?.version !== version || cursor > current.cursor || version === this.pages.suspendedVersion(id)) return undefined
     const range = options?.range
     if (range !== undefined) {
       const window = current.window
@@ -592,7 +604,8 @@ export class DesktopHistoryPool {
    */
   revoke(client: object, id: SessionHistoryInvalidation['sessionId'], scope: DesktopHistoryScope | undefined): void {
     if (!this.clients.has(client) || serverOf(id) !== scope?.serverId || !this.current(client, scope)) return
-    this.discardSession(id, scope)
+    this.pages.invalidate(id)
+    this.discardSessionReaders(id, scope)
     this.publish({ type: 'revoked', ...(scope === undefined ? {} : { scope }), sessionId: id })
     this.changed()
   }
@@ -634,7 +647,8 @@ export class DesktopHistoryPool {
     let usedBytes = 0
     if (this.clients.has(client)) {
       for (const page of this.pages.allocations()) {
-        if (!this.current(client, page.scope)) continue
+        if (!this.current(client, page.scope)
+          || (page.address.kind === 'session' && this.pages.suspendedVersion(page.address.sessionId) !== undefined)) continue
         entries.push(page)
         usedBytes += page.estimatedBytes
       }
@@ -647,8 +661,7 @@ export class DesktopHistoryPool {
     return { revision: this.revision, budgetBytes: this.totalLimit, sessionBudgetBytes: this.sessionLimit, usedBytes, entries }
   }
 
-  private discardSession(id: SessionHistoryInvalidation['sessionId'], scope: DesktopHistoryScope | undefined): void {
-    this.pages.invalidate(id)
+  private discardSessionReaders(id: SessionHistoryInvalidation['sessionId'], scope: DesktopHistoryScope | undefined): void {
     this.cancelRelayReads((session, authorization) => session === id && sameScope(authorization, scope))
     this.invalidate(value => sameScope(value.scope, scope) && dependsOn(value.address, id))
   }

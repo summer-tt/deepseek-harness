@@ -12,10 +12,14 @@ import type { SessionHistoryInvalidation } from '@deepseek-ai/dsh-api-session-co
 
 type SessionId = SessionHistoryInvalidation['sessionId']
 
+/** A private Host attests the old offsets strictly below this boundary for the new version. */
+export type HistoryPrefix = { readonly previousHistoryVersion: string; readonly unchangedBeforeSeq: number }
+
 export type Entry = DesktopHistoryWindow['entries'][number]
 export type Journal = {
   readonly id: SessionId
-  readonly version: string
+  version: string
+  suspended?: true
   readonly header: DesktopHistoryWindow['header']
   readonly scope?: DesktopHistoryAllocation['scope']
   readonly pages: Map<number, Page>
@@ -98,7 +102,26 @@ export class DesktopHistoryPages {
    * @param id Local Session.
    * @returns Its retained journal, or undefined when nothing is retained.
    */
-  journalOf(id: SessionId): Journal | undefined { return this.journals.get(id) }
+  journalOf(id: SessionId): Journal | undefined {
+    const journal = this.journals.get(id)
+    return journal?.suspended ? undefined : journal
+  }
+
+  /** @param id Session whose bytes remain charged while awaiting a private Host proof. */
+  suspend(id: SessionId): void {
+    this.openings.delete(id)
+    const journal = this.journals.get(id)
+    if (journal !== undefined) journal.suspended = true
+  }
+
+  /**
+   * @param id Session whose cached offsets require verification.
+   * @returns The prior version to ask the Host about. This grants no access to the records.
+   */
+  suspendedVersion(id: SessionId): string | undefined {
+    const journal = this.journals.get(id)
+    return journal?.suspended ? journal.version : undefined
+  }
   /** Latest follow opening each Session's renderer accepted, independent of retained pages. */
   private readonly openings = new Map<SessionId, DesktopHistoryOpening>()
   private readonly lru = new Set<Page>()
@@ -139,7 +162,7 @@ export class DesktopHistoryPages {
   missingRange(
     id: SessionId, version: string, startSeq: number, endSeq: number,
   ): { readonly startSeq: number; readonly endSeq: number } | undefined {
-    const journal = this.journals.get(id)
+    const journal = this.journalOf(id)
     const held = journal !== undefined && journal.version === version ? journal : undefined
     const retains = (seq: number): boolean =>
       held?.pages.get(Math.floor(seq / DESKTOP_HISTORY_PAGE_SIZE))?.entries.has(seq) === true
@@ -157,21 +180,31 @@ export class DesktopHistoryPages {
    * @param window Contiguous exact records from one approved cut.
    * @param sessionLimit Per-Session byte budget.
    * @param totalLimit Remaining app-wide byte budget.
+   * @param scope Current relay authorization, omitted for a local Session.
+   * @param prefix Host-confirmed offsets preserved across a version change. Without proof the old pages expire.
    * @returns Whether retention changed the cache allocation.
    */
   retain(version: string, window: DesktopHistoryWindow, sessionLimit: number, totalLimit: number,
-    scope?: DesktopHistoryAllocation['scope']): boolean {
+    scope?: DesktopHistoryAllocation['scope'], prefix?: HistoryPrefix): boolean {
     const id = window.header.id
     let changed = false
     let journal = this.journals.get(id)
-    if (journal !== undefined && (journal.version !== version || journal.scope?.serverId !== scope?.serverId
-      || journal.scope?.cacheEpoch !== scope?.cacheEpoch || journal.scope?.cacheRevision !== scope?.cacheRevision)) {
-      // A replaced generation keeps no pages and no accepted opening. A Session with
-      // no retained pages yet keeps its descriptor: the candidate read re-checks the
-      // version, the current cut and the full range on every use.
-      changed = true
-      this.invalidate(id)
-      journal = undefined
+    if (journal !== undefined) {
+      const sameGrant = journal.scope?.serverId === scope?.serverId && journal.scope?.cacheEpoch === scope?.cacheEpoch
+        && journal.scope?.cacheRevision === scope?.cacheRevision
+      if (sameGrant && journal.suspended && journal.version === version) return false
+      if (!sameGrant || journal.version !== version) {
+        changed = true
+        if (sameGrant && prefix?.previousHistoryVersion === journal.version && isDeepStrictEqual(journal.header, window.header)) {
+          this.openings.delete(id)
+          this.truncate(journal, prefix.unchangedBeforeSeq)
+          journal.version = version
+          delete journal.suspended
+        } else {
+          this.invalidate(id)
+          journal = undefined
+        }
+      }
     }
     journal ??= { id, version, header: window.header, pages: new Map(), bytes: 0, ...(scope === undefined ? {} : { scope }) }
     for (const entry of window.entries) {
@@ -203,10 +236,7 @@ export class DesktopHistoryPages {
       for (const [oldSeq, old] of page.entries) {
         if (page.bytes + bytes <= limit) break
         if (oldSeq >= seq) break
-        page.entries.delete(oldSeq)
-        page.bytes -= old.bytes
-        journal.bytes -= old.bytes
-        this.bytes -= old.bytes
+        this.removeEntry(page, oldSeq, old.bytes)
       }
       if (page.bytes + bytes > limit) continue
       changed = true
@@ -227,6 +257,7 @@ export class DesktopHistoryPages {
    * @returns Whether the new descriptor replaced a different retained one.
    */
   acceptOpening(id: SessionId, opening: DesktopHistoryOpening): boolean {
+    if (opening.historyVersion === this.suspendedVersion(id)) return false
     const previous = this.openings.get(id)
     // A descriptor is recorded independently of retained pages: retention and this
     // record arrive as separate IPC calls, and the read is re-checked on every use.
@@ -260,7 +291,7 @@ export class DesktopHistoryPages {
    * @returns Every claimed entry in order, or undefined when any offset is absent or the version differs.
    */
   readRange(id: SessionId, version: string, startSeq: number, endSeq: number): Entry[] | undefined {
-    const journal = this.journals.get(id)
+    const journal = this.journalOf(id)
     if (journal?.version !== version || endSeq <= startSeq) return undefined
     const entries: Entry[] = []
     const touched = new Set<Page>()
@@ -281,7 +312,7 @@ export class DesktopHistoryPages {
    * @returns The full requested page, or a miss when bytes, offsets, or Turn alignment are uncertain.
    */
   read(id: SessionId, request: DesktopHistoryPageRequest): DesktopHistoryWindow | undefined {
-    const journal = this.journals.get(id)
+    const journal = this.journalOf(id)
     if (journal?.version !== request.historyVersion || request.beforeSeq === 0) return undefined
     const entries: Entry[] = []
     const touched = new Set<Page>()
@@ -324,6 +355,24 @@ export class DesktopHistoryPages {
   trim(sessionLimit: number, totalLimit: number): void {
     for (const journal of this.journals.values()) this.trimSession(journal, sessionLimit)
     this.trimTotal(totalLimit)
+  }
+
+  private removeEntry(page: Page, seq: number, bytes: number): void {
+    page.entries.delete(seq)
+    page.bytes -= bytes
+    page.journal.bytes -= bytes
+    this.bytes -= bytes
+  }
+
+  private truncate(journal: Journal, endSeq: number): void {
+    for (const page of journal.pages.values()) {
+      const start = page.index * DESKTOP_HISTORY_PAGE_SIZE
+      if (start >= endSeq) this.delete(page)
+      else if (start + DESKTOP_HISTORY_PAGE_SIZE > endSeq) {
+        for (const [seq, entry] of page.entries) if (seq >= endSeq) this.removeEntry(page, seq, entry.bytes)
+        if (page.entries.size === 0) this.delete(page)
+      }
+    }
   }
 
   private trimSession(journal: Journal, limit: number): void {

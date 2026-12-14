@@ -6,7 +6,7 @@ import { z } from 'zod'
 import type { SessionHistoryInvalidation } from '@deepseek-ai/dsh-api-session-controller/types'
 import type { DesktopHistoryRetentionRequest, DesktopHistoryScope } from '@deepseek-ai/dsh-api-session-controller/desktop-history-cache'
 import type { DesktopHistoryVersion } from './history-cache.ts'
-import { historyFields, readPrivateHistoryWindow } from './history-cache-validation.ts'
+import { historyFields, readHistoryPrefix, readPrivateHistoryWindow } from './history-cache-validation.ts'
 
 import type { PlatformSession } from '@deepseek-ai/dsh-deepseek-account'
 import { desktopNodeEnvironment } from './node-environment.ts'
@@ -351,23 +351,23 @@ export class DesktopHostProcess {
   /**
    * @param sessionId Ordinary local Session checked by the Desktop Host.
    * @param range Optional bounded sequence range; records cross only the private channel.
+   * @param knownHistoryVersion Previous version for which the Host may confirm unchanged offsets.
    * @returns The exact currently authorized cut, or a cache miss if private control is unavailable.
    */
-  async historyVersion(sessionId: SessionHistoryInvalidation['sessionId'], range?: HistoryRange): Promise<DesktopHistoryVersion | undefined> {
+  async historyVersion(sessionId: SessionHistoryInvalidation['sessionId'], range?: HistoryRange,
+    knownHistoryVersion?: string): Promise<DesktopHistoryVersion | undefined> {
     try {
-      const response = await this.control({ type: 'history-version', sessionId, ...range }, 250, 'desktop history version timed out', 'desktop history')
+      const response = await this.control({ type: 'history-version', sessionId, ...range,
+        ...(knownHistoryVersion === undefined ? {} : { knownHistoryVersion }) }, 250, 'desktop history version timed out', 'desktop history')
       if (response.type === 'history-version' && response.version !== null && response.cursor !== undefined) {
-        if (range === undefined) return { version: response.version, cursor: response.cursor,
+        const receipt = { version: response.version, cursor: response.cursor, ...readHistoryPrefix(response, response.cursor),
           ...(response.liveCursor === undefined ? {} : { liveCursor: response.liveCursor }) }
+        if (range === undefined) return receipt
         const window = readPrivateHistoryWindow(
           { header: response.header, entries: response.records, hasMore: range.startSeq > 0 },
           range.startSeq,
         )
-        // The range reply carries the same receipt as a no-range one, so it forwards both
-        // cuts too: a cached answer is priced with the cursors the Host reported beside it,
-        // never with a value derived from the requested range.
-        if (window !== undefined) return { version: response.version, cursor: response.cursor,
-          ...(response.liveCursor === undefined ? {} : { liveCursor: response.liveCursor }), window }
+        if (window !== undefined) return { ...receipt, window }
       }
       return undefined
     } catch (_error) { return undefined /* An unavailable cache leaves exact history reads to the Host. */ }
@@ -388,7 +388,7 @@ export class DesktopHostProcess {
   private async control(
     request: { readonly type: 'update-tasks'; readonly action: 'inspect' | 'lock' | 'unlock' } | { readonly type: 'quit-inspection' }
       | { readonly type: 'file-drag-resource'; readonly address: string }
-      | ({ readonly type: 'history-version'; readonly sessionId: SessionHistoryInvalidation['sessionId'] } & Partial<HistoryRange>)
+      | ({ readonly type: 'history-version'; readonly sessionId: SessionHistoryInvalidation['sessionId']; readonly knownHistoryVersion?: string } & Partial<HistoryRange>)
       | {
         readonly type: 'relay-history-page'
         readonly sessionId: SessionHistoryInvalidation['sessionId']

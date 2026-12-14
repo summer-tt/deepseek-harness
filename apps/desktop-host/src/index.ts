@@ -7,6 +7,7 @@ import { formatFatalDiagnostic } from './fatal-diagnostic.ts'
 import { loadLayeredEnv, loadProfileDirectory, reportSkippedBundles } from '@deepseek-ai/dsh-app-boot'
 import { runProfile } from '@deepseek-ai/dsh/profile-boot'
 import type { SessionController } from '@deepseek-ai/dsh-api-session-controller'
+import type { DesktopHistoryVersionRange, DesktopHistoryVersionReceipt } from '@deepseek-ai/dsh-api-session-controller/types'
 import type {} from '@deepseek-ai/dsh-client-connection'
 import { SessionId } from '@deepseek-ai/dsh-session/types'
 import type {} from '@deepseek-ai/dsh-host-webserver'
@@ -53,7 +54,8 @@ async function main(): Promise<void> {
   const control: {
     updateTasks?: ReturnType<typeof installDesktopUpdateTaskControl>
     quitInspection?: ReturnType<typeof installDesktopQuitInspection>
-    historyVersion?: ReturnType<SessionController['registerDesktopHistory']> | undefined
+    historyVersion?: ((id: SessionId, range?: DesktopHistoryVersionRange, knownHistoryVersion?: string) =>
+      DesktopHistoryVersionReceipt | undefined) | undefined
   } = {}
   const send = (message: object): Promise<void> => new Promise((resolve, reject) => {
     if (!process.connected || process.send === undefined) { resolve(); return }
@@ -126,7 +128,8 @@ async function main(): Promise<void> {
         try {
           const { ctx } = await application
           const grant = { serverId: scope.serverId, cacheEpoch: scope.cacheEpoch, cacheRevision: scope.cacheRevision }
-          const page = await ctx.get('sessionController')?.readDesktopRelayPage?.(
+          const history: Partial<SessionController> | undefined = ctx.get('sessionController')
+          const page = await history?.readDesktopRelayPage?.(
             SessionId(sessionId), grant, throughSeq, beforeSeq, abort.signal, ifVersion,
           )
           if (!abort.signal.aborted) await send({ type: 'relay-history-page', requestId, page: page ?? null })
@@ -145,9 +148,12 @@ async function main(): Promise<void> {
         || !('sessionId' in message) || typeof message.sessionId !== 'string' || message.sessionId.length === 0) return
       const hasRange = 'startSeq' in message || 'endSeq' in message
       const id = SessionId(message.sessionId)
-      const receipt = stopping !== undefined ? undefined : !hasRange ? control.historyVersion?.(id)
-        : 'startSeq' in message && typeof message.startSeq === 'number' && 'endSeq' in message && typeof message.endSeq === 'number'
-          ? control.historyVersion?.(id, { startSeq: message.startSeq, endSeq: message.endSeq }) : undefined
+      const known = 'knownHistoryVersion' in message ? message.knownHistoryVersion : undefined
+      const range = 'startSeq' in message && typeof message.startSeq === 'number' && 'endSeq' in message && typeof message.endSeq === 'number'
+        ? { startSeq: message.startSeq, endSeq: message.endSeq } : undefined
+      const receipt = stopping === undefined && (!hasRange || range !== undefined)
+        && (known === undefined || (typeof known === 'string' && known.length > 0 && known.length <= 256))
+        ? control.historyVersion?.(id, range, known) : undefined
       void send({ type: 'history-version', requestId: message.requestId, ...receipt ?? { version: null } })
         .catch((error: unknown) => { console.error(error) })
       return
@@ -190,7 +196,7 @@ async function main(): Promise<void> {
     if (process.connected) process.send?.({ type: 'platform-session', session })
   })
   const peer = ctx.connection.browserPeer
-  const history = ctx.get('sessionController')
+  const history: Partial<SessionController> | undefined = ctx.get('sessionController')
   control.historyVersion = history?.registerDesktopHistory?.(peer, (sessionId) => {
     void send({ type: 'history-version-revoked', sessionId }).catch((error: unknown) => { console.error(error) })
   })

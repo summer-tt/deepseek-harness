@@ -1,5 +1,6 @@
 /** Structured-clone history window validation shared by Desktop IPC handlers. */
 import { z } from 'zod'
+import type { HistoryPrefix } from './history-cache-pages.ts'
 import {
   DESKTOP_HISTORY_PAGE_SIZE, fitsPrivateSeekWindow, MAX_HISTORY_CACHE_RECORDS,
   retainedWeightWithin, type DesktopHistoryScope, type DesktopHistoryWindow,
@@ -37,8 +38,22 @@ export function isHistoryRange(records: readonly { event: { seq: number; type: s
     && records.every(({ event }, index) => event.seq === start + index && event.type !== 'assistant/live-chunk')
 }
 
+const prefixProof = z.object({ previousHistoryVersion: epoch, unchangedBeforeSeq: seq })
+
+/**
+ * @param value Private local or relay page response.
+ * @param cursor Last event the Host attested.
+ * @returns A bounded version transition, or no permission to reuse previous offsets.
+ */
+export function readHistoryPrefix(value: unknown, cursor: number): HistoryPrefix | undefined {
+  if (typeof value !== 'object' || value === null || !('previousHistoryVersion' in value)) return undefined
+  const proof = prefixProof.safeParse(value)
+  return proof.success && proof.data.unchangedBeforeSeq <= cursor + 1 ? proof.data : undefined
+}
+
 export function readPrivateRelayPage(value: unknown, throughSeq: number, beforeSeq: number): {
   readonly historyVersion: string
+  readonly prefix?: HistoryPrefix
   readonly records: readonly SessionHistoryRecord[]
   readonly header?: SessionWireHeader
 } | undefined {
@@ -47,7 +62,8 @@ export function readPrivateRelayPage(value: unknown, throughSeq: number, beforeS
   const { records, historyVersion, hasMore } = parsed.data
   const start = Math.floor((beforeSeq - 1) / DESKTOP_HISTORY_PAGE_SIZE) * DESKTOP_HISTORY_PAGE_SIZE
   if (hasMore !== (start > 0) || !isHistoryRange(records, start, beforeSeq)) return undefined
-  return { historyVersion, records: records as readonly SessionHistoryRecord[],
+  const prefix = readHistoryPrefix(value, throughSeq)
+  return { historyVersion, records: records as readonly SessionHistoryRecord[], ...(prefix === undefined ? {} : { prefix }),
     ...(parsed.data.header === undefined ? {} : { header: parsed.data.header as SessionWireHeader }) }
 }
 
