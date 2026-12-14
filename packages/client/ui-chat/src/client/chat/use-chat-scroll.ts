@@ -161,6 +161,7 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
         navigation.requestHistoryCheck()
       },
       interact: () => { navigation.readerInteracted() },
+      shortWheel: () => { if (content.current.opened) navigation.onShortWheel() },
       history: () => {
         setHistoryInputHeld(viewport.historyInputHeld)
         if (content.current.opened) navigation.requestHistoryCheck()

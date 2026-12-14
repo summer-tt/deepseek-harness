@@ -29,6 +29,7 @@ interface ViewportEvents {
   interact: () => void
   /** Any reading gesture, before paging ownership is consulted. */
   intent?: () => void
+  shortWheel?: () => void
   /** Recheck a prepared history page after an input or transition settles. */
   history?: () => void
 }
@@ -140,6 +141,7 @@ export class ChatViewport {
       scroller.ownerDocument.addEventListener(type, this.onHistoryRelease, true)
     }
     scroller.addEventListener('scroll', this.onScroll, { passive: true })
+    scroller.addEventListener('wheel', this.onWheel, { passive: true })
     scroller.addEventListener('scrollend', this.onScrollEnd, { passive: true, capture: true })
     for (const type of READING_INTENTS) scroller.addEventListener(type, this.onIntent, { passive: true, capture: true })
     if (typeof ResizeObserver !== 'undefined') {
@@ -171,6 +173,7 @@ export class ChatViewport {
     this.dropClosing()
     const scroller = this.elements?.scroller
     scroller?.removeEventListener('scroll', this.onHistoryScroll, true)
+    scroller?.removeEventListener('wheel', this.onWheel)
     scroller?.removeEventListener('pointerdown', this.onHistoryPointerDown, true)
     scroller?.removeEventListener('touchstart', this.onHistoryTouch, true)
     for (const type of ['pointerup', 'pointercancel', 'touchend', 'touchcancel', 'transitionend', 'transitioncancel']) {
@@ -1063,6 +1066,8 @@ export class ChatViewport {
   confirmHistoryStart(): boolean {
     const scroller = this.elements?.scroller
     if (scroller === undefined || this.historyEdge === null || this.historyHeight <= 0) return false
+    // A page that still fits needs a fresh gesture before fetching another.
+    if (scroller.scrollHeight === this.historyHeight) return false
     const distance = scroller.getBoundingClientRect().top - this.historyEdge.getBoundingClientRect().bottom
     return distance <= this.historyHeight * 2
   }
@@ -1172,6 +1177,19 @@ export class ChatViewport {
       this.events?.scrollEnd(true)
       this.reclaimBelow()
     } else if (event.target instanceof HTMLElement && event.target.hasAttribute('data-step-process-body')) this.events?.scrollEnd(false)
+  }
+
+  private readonly onWheel = (event: WheelEvent): void => {
+    const elements = this.elements
+    if (!elements || !this.historyEdge || event.defaultPrevented || event.ctrlKey || event.metaKey || event.shiftKey
+      || -event.deltaY <= Math.abs(event.deltaX) || !(event.target instanceof Element)) return
+    const { scroller, list } = elements
+    if (scroller.clientHeight <= 0 || scroller.scrollHeight > scroller.clientHeight
+      || (event.target !== scroller && !list.contains(event.target))) return
+    for (let node: Element | null = event.target; node && node !== scroller; node = node.parentElement) {
+      if (node.scrollHeight > node.clientHeight && /^(auto|scroll|overlay)$/.test(getComputedStyle(node).overflowY)) return
+    }
+    this.events?.shortWheel?.()
   }
 
   private readonly onIntent = (event: Event): void => {

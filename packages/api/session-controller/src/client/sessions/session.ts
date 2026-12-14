@@ -1120,7 +1120,7 @@ export class Session implements SessionFace {
       const durable = this.durableWindow()
       const visible = this.eventSource.getSnapshot().entries
       if (visible.length !== durable.length || visible.some((entry, index) => entry !== durable[index])) {
-        this.eventSource.replace(this.assistantStream.replace(durable), this.hasMore)
+        this.eventSource.replace(this.assistantStream.replace(durable), this.hasMore, this.historyEpoch)
       }
     }
     this.historyFollowPaused = previous?.route === undefined ? 'local' : grant === undefined ? 'relay' : 'continuous-relay'
@@ -1201,7 +1201,7 @@ export class Session implements SessionFace {
     this.hasMore = seed.hasMore
     this.historyWasPartial ||= seed.hasMore
     this.historyAvailability = 'cached'
-    this.eventSource.replace(seed.entries, seed.hasMore)
+    this.eventSource.replace(seed.entries, seed.hasMore, this.historyEpoch)
     this.notifier.markDirty()
   }
 
@@ -1420,7 +1420,6 @@ export class Session implements SessionFace {
     assistantStream: SessionAssistantStreamBaseline | undefined,
     page: Extract<SessionJournalChange, { type: 'replace' | 'prepend' }>['page'],
   ): void {
-    const priorEpoch = this.historyEpoch
     const versionChanged = this.desktopHistoryVersion !== undefined && page.historyVersion !== undefined
       && this.desktopHistoryVersion !== page.historyVersion
     const prior = page.authority && (this.desktopHistoryVersion === undefined || this.desktopHistoryVersion === page.historyVersion)
@@ -1488,10 +1487,10 @@ export class Session implements SessionFace {
     if (projections !== undefined) this.projections.seed(projections)
     const priorVisibleIsDurable = before.entries.length === prior.length
       && before.entries.every((entry, index) => entry === prior[index])
-    if (page.authority && priorEpoch === this.historyEpoch && reconciled.continuity === 'shared' && priorVisibleIsDurable
+    if (page.authority && before.historyEpoch === this.historyEpoch && reconciled.continuity === 'shared' && priorVisibleIsDurable
       && visible.length === entries.length && before.hasMore === hasMore && reconciled.sharedPrefix === prior.length) {
       if (entries.length > prior.length) this.eventSource.appendHistory(reconciled.entries.slice(prior.length))
-    } else this.eventSource.replace(visible, hasMore)
+    } else this.eventSource.replace(visible, hasMore, this.historyEpoch)
     // A new follow baseline replaces confirmed optimistic inputs with Host-owned rows.
     // Receipt-backed inputs are accepted, not failed, even if their history is outside this window.
     if (projections !== undefined) {

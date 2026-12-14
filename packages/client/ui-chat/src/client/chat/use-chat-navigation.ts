@@ -228,6 +228,14 @@ export class ChatNavigation {
     } else this.requestHistoryCheck()
   }
 
+  /** Treat upward wheel input without scroll displacement as a single explicit page request. */
+  onShortWheel(): void {
+    const input = this.input
+    if (!input.isOpen || input.liveListVisible === false || !input.hasMore || input.loadingOlder
+      || input.historyLoadStatus === 'error' || this.historyIntent !== 'none' || this.historyRequested) return
+    this.loadEarlier()
+  }
+
   private setHistoryIntent(intent: HistoryIntent): void {
     if (intent === this.historyIntent) return
     this.historyIntent = intent

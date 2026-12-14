@@ -5,6 +5,7 @@ import type {
   ISessions, SessionBinding, SessionEventLikeEntry, SessionEventSource, SessionEventWindow,
 } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session/types'
+import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
 import { WeakMapWithValues } from '@deepseek-ai/dsh-util-values'
 import {
   createSnapshotStore, type ObservableSnapshot, type SnapshotStore,
@@ -13,7 +14,7 @@ import type {
   ConversationPublication, ConversationViewSnapshotMap,
   ConversationViewSnapshotStore,
 } from '../contract/conversation.ts'
-import type { ConversationSnapshot } from '../contract/snapshot.ts'
+import type { ConversationHistoryWindow, ConversationSnapshot } from '../contract/snapshot.ts'
 import type {
   ConversationPromptSnapshot, RequestPromptInspection, SystemPromptNode,
 } from '../contract/request-inspection.ts'
@@ -57,6 +58,7 @@ class BoundConversation implements ConversationBinding {
   readonly openTurn: SnapshotStore<number | undefined>
   private readonly viewStore: ConversationViewSnapshotStore
   private readonly targetSources = new Map<string, ObservableSnapshot<unknown>>()
+  private readonly bindingId = randomUUID() as NonNullable<ConversationHistoryWindow['bindingId']>
   private revision = -1
   private history: NonNullable<ConversationSnapshot['history']> = { firstSeq: null, reconciliation: 0 }
   private frame: number | undefined
@@ -110,6 +112,8 @@ class BoundConversation implements ConversationBinding {
     this.history = {
       firstSeq: window.entries.find(entry => entry.type === 'event')?.event.seq ?? null,
       reconciliation: this.history.reconciliation + 1,
+      bindingId: this.bindingId,
+      ...(window.historyEpoch === undefined ? {} : { historyEpoch: window.historyEpoch }),
     }
     this.publish(this.assembler.replaceWindow(window.entries, window.hasMore))
   }
@@ -119,7 +123,7 @@ class BoundConversation implements ConversationBinding {
     const previous = this.history
     const firstSeq = first === undefined ? previous.firstSeq : Math.min(previous.firstSeq ?? first, first)
     if (firstSeq !== previous.firstSeq || reconcile) {
-      this.history = { firstSeq, reconciliation: previous.reconciliation + Number(reconcile) }
+      this.history = { ...previous, firstSeq, reconciliation: previous.reconciliation + Number(reconcile) }
     }
   }
 

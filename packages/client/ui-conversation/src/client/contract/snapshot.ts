@@ -1,4 +1,5 @@
 /** Target-neutral Conversation state assembled from one Session event window. */
+import type { Branded } from '@deepseek-ai/dsh-brand'
 import type { SessionSnapshot } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { ConversationViewSnapshotStore } from './conversation.ts'
 
@@ -8,6 +9,10 @@ export interface ConversationHistoryWindow {
   readonly firstSeq: number | null
   /** Changes on a full window replacement or a non-live suffix. */
   readonly reconciliation: number
+  /** Epoch of the event window consumed by this assembly. */
+  readonly historyEpoch?: number
+  /** Unique for this binding even if a replacement reuses the Session id and epoch. */
+  readonly bindingId?: Branded<'ConversationBindingId'>
 }
 
 /** Latest registered target snapshots and their shell-level activity. */

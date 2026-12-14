@@ -166,6 +166,8 @@ export function ChatView({
   const historyEpoch = useSession(s => s.historyEpoch)
   const historyWindow = useConversation(s => s.history)
   const historyVisible = availability !== 'unavailable'
+  const removed = useSession(s => s.removed)
+  const committedHistory = historyVisible && !removed && historyEpoch !== undefined && historyWindow?.historyEpoch === historyEpoch
   const position = useMemo(() => historyVisible ? chatReadingPosition?.(historyEpoch, occurrence) ?? chatScroll : chatScroll,
     [chatReadingPosition, historyEpoch, occurrence, chatScroll, historyVisible])
   const canPage = openState === 'open' && availability === 'confirmed'
@@ -443,6 +445,9 @@ export function ChatView({
         <div ref={scroll.listRef} className={css.scroll}
           {...(liveRegion === undefined ? {} : { hidden: true, 'aria-hidden': true })}>
           <div ref={scroll.columnRef} className={css.column} data-chat-flow=""
+            data-chat-history-binding={historyWindow?.bindingId}
+            data-chat-history-session={committedHistory ? sessionId : undefined}
+            data-chat-history-epoch={committedHistory ? historyEpoch : undefined}
             data-chat-motion={deferCompletedTurns && scroll.initialized
               && (running || motionTail || pendingInputs.length > 0) ? '' : undefined}>
             {openState === 'loading' && availability === 'unavailable' && <div className={css.hint}>{t('chat.loadingHistory')}</div>}

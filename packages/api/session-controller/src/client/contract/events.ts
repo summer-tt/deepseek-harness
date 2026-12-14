@@ -81,6 +81,7 @@ function windowSnapshot(
   hasMore: boolean,
   revision: number,
   change: SessionEventChange,
+  historyEpoch?: number,
 ): SessionEventWindow {
   let entries: readonly SessionEventLikeEntry[] | undefined
   return {
@@ -91,6 +92,7 @@ function windowSnapshot(
     hasMore,
     revision,
     change,
+    ...(historyEpoch === undefined ? {} : { historyEpoch }),
   }
 }
 
@@ -111,6 +113,8 @@ export interface SessionEventWindow {
   readonly entries: readonly SessionEventLikeEntry[]
   readonly hasMore: boolean
   readonly revision: number
+  /** Epoch of the installed window, preserved by subsequent incremental publications. */
+  readonly historyEpoch?: number
   readonly change: SessionEventChange
 }
 
@@ -145,10 +149,11 @@ export class MutableSessionEventSource implements SessionEventSource {
    * Replace the complete contiguous window.
    * @param entries - complete window.
    * @param hasMore - whether older history remains.
+   * @param historyEpoch - Session epoch that authorized this window, omitted for unversioned feeds.
    */
-  replace(entries: readonly SessionEventLikeEntry[], hasMore: boolean): void {
+  replace(entries: readonly SessionEventLikeEntry[], hasMore: boolean, historyEpoch?: number): void {
     this.window = leaf(entries)
-    this.publish(hasMore, { kind: 'replace', entries })
+    this.publish(hasMore, { kind: 'replace', entries }, historyEpoch)
   }
 
   /**
@@ -208,8 +213,10 @@ export class MutableSessionEventSource implements SessionEventSource {
   private publish(
     hasMore: boolean,
     change: SessionEventChange,
+    historyEpoch?: number,
   ): void {
-    this.snapshot = windowSnapshot(this.window, hasMore, this.snapshot.revision + 1, change)
+    const epoch = change.kind === 'replace' ? historyEpoch : this.snapshot.historyEpoch
+    this.snapshot = windowSnapshot(this.window, hasMore, this.snapshot.revision + 1, change, epoch)
     notifySubscribers(this.listeners, '[session-controller] event feed')
   }
 }
