@@ -1609,7 +1609,9 @@ describe('web e2e: long Chat scroll contract', () => {
       await firstUnloaded.waitFor({ state: 'visible' })
       expect((await scrollGeometry(world.page)).scrollTop).toBe(bodyBeforeRailScroll.scrollTop)
 
-      const beforeRows = await loadedFlowRows(world.page)
+      const marker = world.page.locator('[data-conversation-scroll]')
+        .getByText(HISTORY_FIXTURE.markers.user(1), { exact: false })
+      expect(await marker.count()).toBe(0)
       await firstUnloaded.focus()
       const tooltip = world.page.getByRole('tooltip')
       await expect.poll(() => tooltip.count(), { timeout: 15_000 }).toBe(1)
@@ -1642,20 +1644,16 @@ describe('web e2e: long Chat scroll contract', () => {
       expect(transcriptLayers.rail).toBeGreaterThan(transcriptLayers.codeBanner)
       await world.page.keyboard.press('Enter')
 
-      // The jump pages history in and lands on turn 1: its mark flips to the
-      // loaded label and becomes current, the window grew, and the turn-1
-      // user row sits at the reading line.
+      // The loaded mark becomes current and the turn-1 user row lands at the reading line.
       const firstLoaded = rail.getByRole('button', { name: 'Jump to turn 1', exact: true })
       await expect.poll(() => firstLoaded.count(), { timeout: 60_000 }).toBe(1)
       await expect.poll(() => firstLoaded.getAttribute('aria-current'), { timeout: 15_000 }).toBe('true')
-      expect(await loadedFlowRows(world.page)).toBeGreaterThan(beforeRows)
       // Drop mark focus so its hover/focus preview (which echoes the prompt
       // marker) leaves the DOM before the transcript count below.
       await firstLoaded.evaluate((el) => { (el as HTMLElement).blur() })
       await expect.poll(() => world.page.getByRole('tooltip').count(), { timeout: 15_000 }).toBe(0)
       await nextPaint(world.page)
-      const marker = world.page.locator('[data-conversation-scroll]')
-        .getByText(HISTORY_FIXTURE.markers.user(1), { exact: false })
+      await marker.waitFor({ state: 'visible' })
       expect(await marker.count()).toBe(1)
       const scrollport = await world.page.locator('[data-conversation-scroll]').boundingBox()
       const row = await marker.boundingBox()

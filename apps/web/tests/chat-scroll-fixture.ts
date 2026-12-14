@@ -25,6 +25,8 @@ export interface ChatScrollFixtureOptions {
   readonly title: string
   /** Number of closed turns to generate. */
   readonly turns?: number
+  /** When specified, every turn issues this many calls instead of two every eighth turn. */
+  readonly toolCallsPerTurn?: number
 }
 
 /** Semantic marker helpers returned with a generated fixture. */
@@ -111,8 +113,10 @@ function appendToolStep(
   session: Session,
   markers: ChatScrollMarkers,
   turn: number,
+  count = 2,
 ): void {
-  const calls = [1, 2].map((index) => {
+  const calls = Array.from({ length: count }, (_, offset) => {
+    const index = offset + 1
     const marker = markers.tool(turn, index)
     const callId = ToolCallId(`chat-scroll-${suffix(turn)}-${String(index)}`)
     const args = JSON.stringify({
@@ -128,7 +132,7 @@ function appendToolStep(
     step: 1,
     message: createAssistantMessage({
       content: [
-        { type: 'reasoning', text: `Inspecting two scroll fixtures for turn ${String(turn)}.` },
+        { type: 'reasoning', text: `Inspecting ${count === 2 ? 'two' : String(count)} scroll fixtures for turn ${String(turn)}.` },
         ...calls.map(call => ({
           type: 'tool-call' as const,
           id: call.callId,
@@ -215,8 +219,8 @@ export function createChatScrollFixture(options: ChatScrollFixtureOptions): Chat
     }
 
     appendRequestHeader(session, turn, 1)
-    if (turn % TOOL_INTERVAL === 0) {
-      appendToolStep(session, markers, turn)
+    if (options.toolCallsPerTurn !== undefined || turn % TOOL_INTERVAL === 0) {
+      appendToolStep(session, markers, turn, options.toolCallsPerTurn)
       session.append('step/end', { turn, step: 1 })
       session.append('step/start', { turn, step: 2 })
       appendRequestHeader(session, turn, 2)
@@ -224,7 +228,7 @@ export function createChatScrollFixture(options: ChatScrollFixtureOptions): Chat
         session,
         turn,
         2,
-        `${markers.assistant(turn)} Both tool results are accounted for. `
+        `${markers.assistant(turn)} ${options.toolCallsPerTurn === undefined ? 'Both' : 'All'} tool results are accounted for. `
         + `This settled response keeps turn ${String(turn)} identifiable after paging.${codeBlock(turn)}`,
       )
       session.append('step/end', { turn, step: 2 })
