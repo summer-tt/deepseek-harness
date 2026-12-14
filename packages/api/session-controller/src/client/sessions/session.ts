@@ -148,6 +148,7 @@ export class Session implements SessionFace {
   private desktopHistoryBinding: DesktopHistoryBinding | undefined
   private previewTicket: number | undefined
   private historyViewKey: object | undefined
+  private cachedTailComplete = false
   private desktopJournalReplaced = false
   private desktopHistoryVersion: string | undefined
   private remoteSeekVersion: string | undefined
@@ -923,13 +924,16 @@ export class Session implements SessionFace {
   } | undefined {
     if (!this.historyConfirmed || this.historyGrant === undefined || this.historyHeader === undefined) return undefined
     const atTail = this.reopenAtTail && this.desktopHistoryVersion !== undefined && this.address === undefined
+    const window: DurableHistoryWindow = {
+      header: this.historyHeader, entries: this.durableEntries, hasMore: this.hasMore || (atTail && this.consumedPages.length > 0),
+      ...(this.desktopHistoryVersion === undefined ? {} : { historyVersion: this.desktopHistoryVersion }),
+    }
+    const complete = this.running && window.historyVersion !== undefined && this.historyAvailability === 'confirmed'
+      && this.options.history?.desktop === undefined && this.matchesHistoryView(window)
     return {
       grant: this.historyGrant, older: this.consumedPages, atTail,
       displayedStart: atTail ? this.durableEntries[0]?.event.seq : this.displayedStart,
-      window: {
-        header: this.historyHeader, entries: this.durableEntries, hasMore: this.hasMore || (atTail && this.consumedPages.length > 0),
-        ...(this.desktopHistoryVersion === undefined ? {} : { historyVersion: this.desktopHistoryVersion }),
-      },
+      window: complete ? { ...window, cachedTailComplete: true } : window,
     }
   }
 
@@ -949,12 +953,16 @@ export class Session implements SessionFace {
    * @returns An identity for an intact feed, or undefined for cropped or transient content.
    */
   retainHistoryView(retained: DurableHistoryWindow): object | undefined {
-    const visible = this.eventSource.getSnapshot()
-    if (visible.historyEpoch !== this.historyEpoch || visible.hasMore !== retained.hasMore
-      || retained.entries[0]?.event.seq !== Number(this.baseSeq) || visible.entries.length !== retained.entries.length
-      || visible.entries.some((entry, i) => entry !== retained.entries[i])) return undefined
+    if (!this.matchesHistoryView(retained)) return undefined
     this.historyViewKey = {}
     return this.historyViewKey
+  }
+
+  private matchesHistoryView(retained: DurableHistoryWindow): boolean {
+    const visible = this.eventSource.getSnapshot()
+    return this.acceptedSubmissions.length === 0 && visible.historyEpoch === this.historyEpoch && visible.hasMore === retained.hasMore
+      && retained.entries[0]?.event.seq === Number(this.baseSeq) && visible.entries.length === retained.entries.length
+      && visible.entries.every((entry, i) => entry === retained.entries[i])
   }
 
   /**
@@ -1332,6 +1340,7 @@ export class Session implements SessionFace {
   private installHistorySeed(seed: DurableHistoryWindow, grant: HistoryAuthorization): void {
     this.historyGrant = grant
     this.historyViewKey = seed.viewKey
+    this.cachedTailComplete = seed.viewKey !== undefined || seed.cachedTailComplete === true
     this.historyHeader = seed.header
     this.desktopHistoryVersion = seed.historyVersion
     this.historyConfirmed = false
@@ -1627,6 +1636,7 @@ export class Session implements SessionFace {
     }
     this.options.history?.rewindCandidate?.(this.sessionAddress(), true)
     this.historyConfirmed = page.authorization !== undefined
+    this.cachedTailComplete = false
     this.historyAvailability = 'confirmed'
     this.durableEntries = [...reconciled.entries]
     this.consumedPages = []
@@ -1903,6 +1913,7 @@ export class Session implements SessionFace {
       openState: this.openState,
       openError: this.openError,
       historyAvailability: this.historyAvailability,
+      ...(this.historyAvailability === 'cached' && this.cachedTailComplete ? { cachedTailComplete: true as const } : {}),
       historyEpoch: this.historyEpoch,
       ...(this.seekRevision === 0 ? {} : { seekRevision: this.seekRevision }),
       ...this.promptAuthority(),

@@ -289,9 +289,10 @@ export function ChatView({
     ? region
     : undefined
   const initialPosition = useMemo(() => position.read(), [position])
-  // The durable preview omits the in-progress assistant response. Mounting its
-  // tail would show an earlier step until follow supplies the streaming baseline.
-  const awaitingStream = running && openState === 'loading' && availability === 'cached' && initialPosition === null
+  // A running tool can have a complete durable tail. Wait for follow only when
+  // the cache cannot prove that the last visible step survived intact.
+  const cachedTailComplete = useSession(s => s.cachedTailComplete)
+  const awaitingStream = running && !cachedTailComplete && openState === 'loading' && availability === 'cached' && initialPosition === null
   const regionListRef = useRef<HTMLDivElement>(null)
   const bindingId = historyWindow?.bindingId
   useLayoutEffect(() => {

@@ -15,6 +15,8 @@ export interface DurableHistoryWindow {
   readonly historyVersion?: string
   /** Window-local identity for the corresponding immutable, fully assembled history. */
   readonly viewKey?: object
+  /** A complete feed without a retained Renderer assembly. */
+  readonly cachedTailComplete?: true
   readonly entries: readonly SessionLiveEventEntry[]
   readonly hasMore: boolean
 }
@@ -516,6 +518,10 @@ export class SessionHistoryCache {
     if (renderer && viewKey && history && history.weight <= historyBudget / 2) {
       const identity = viewKey(history.window)
       if (identity) history = { window: { ...history.window, viewKey: identity }, weight: history.weight * 2 }
+    } else if (window?.cachedTailComplete && history && history.window.entries === window.entries) {
+      // Selection (including later budget shrinkage) clears the proof on any crop.
+      const weight = history.weight + 32 + 2 * 'cachedTailComplete'.length + 8
+      if (weight <= historyBudget) history = { window: { ...history.window, cachedTailComplete: true }, weight }
     }
     const authorization = this.authorization(address)
     const historyVersion = window?.historyVersion
@@ -753,8 +759,8 @@ export class SessionHistoryCache {
 }
 
 function withoutView(window: DurableHistoryWindow): DurableHistoryWindow {
-  if (window.viewKey === undefined) return window
-  const { viewKey: _, ...durable } = window
+  if (window.viewKey === undefined && window.cachedTailComplete === undefined) return window
+  const { viewKey: _, cachedTailComplete: _complete, ...durable } = window
   return durable
 }
 
