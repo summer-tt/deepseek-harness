@@ -76,8 +76,15 @@ interface SessionVersion {
   readonly prefixes?: ReadonlyMap<string, number>
   readonly firstCut: number
   checkedCursor: number
-  /** Lower bound on the start of a later opening with the same pagination settings. */
-  opening?: { start: number; maxMessages: number; minMessages?: number; minTurns?: number }
+  /** Track the delivered cut separately from sources that could move a later message cutoff. */
+  opening?: {
+    start: number
+    earliestSource: number
+    messages: number
+    maxMessages: number
+    minMessages?: number
+    minTurns?: number
+  }
   receipt?: Pick<DesktopHistoryVersionReceipt, 'version' | 'cursor'>
 }
 
@@ -116,8 +123,12 @@ export class DesktopHistoryVersions {
       } else if (previous?.checkedCursor === event.seq - 1) {
         previous.checkedCursor = event.seq
         const opening = previous.opening
-        if (opening !== undefined && event.type === 'user/message') {
-          for (const seq of event.sourceEventSeqs ?? []) opening.start = Math.min(opening.start, seq)
+        if (opening !== undefined && (event.type === 'user/message' || event.type === 'assistant/message')) {
+          for (const seq of event.sourceEventSeqs ?? []) opening.earliestSource = Math.min(opening.earliestSource, seq)
+          // Turn boundaries only advance. A source can pull the cut backwards only when
+          // a new message lets paginate reach maxMessages before the previous turn boundary.
+          opening.messages++
+          if (opening.messages >= opening.maxMessages) opening.start = opening.earliestSource
         }
         return
       } else {
@@ -226,14 +237,17 @@ export class DesktopHistoryVersions {
     const first = page.records[0]?.event.seq
     if (generation !== undefined && page.historyVersion !== undefined && first !== undefined
       && generation.receipt?.version === page.historyVersion && generation.checkedCursor === cursor) {
-      // Appends can only move a message or Turn cutoff forward. A message may still pull earlier sources into its group.
-      let earliest = first
+      // Count all messages conservatively, including any extra records from a range extension.
+      let earliestSource = first
+      let messages = 0
       for (const { event } of page.records) {
-        if (event.type !== 'user/message' || !Array.isArray(event.sourceEventSeqs)) continue
-        for (const seq of event.sourceEventSeqs) if (typeof seq === 'number') earliest = Math.min(earliest, seq)
+        if (event.type !== 'user/message' && event.type !== 'assistant/message') continue
+        messages++
+        if (!Array.isArray(event.sourceEventSeqs)) continue
+        for (const seq of event.sourceEventSeqs) if (typeof seq === 'number') earliestSource = Math.min(earliestSource, seq)
       }
       generation.opening = {
-        start: earliest, maxMessages,
+        start: first, earliestSource, messages, maxMessages,
         ...(turnWindow === undefined ? {} : { minMessages: turnWindow.minMessages, minTurns: turnWindow.minTurns }),
       }
     }
