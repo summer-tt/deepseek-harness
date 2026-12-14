@@ -2,7 +2,7 @@
 /** Same-window returns use the real Session Controller, Conversation assembly and Chat view. */
 import { createClientTest, TestClient, webApp } from '@deepseek-ai/dsh-client-test-runtime/src/assembly/index.ts'
 import type { SessionReference } from '@deepseek-ai/dsh-api-session-controller/client'
-import type { DesktopHistoryCommands, DesktopHistoryNotice } from '@deepseek-ai/dsh-api-session-controller/desktop-history-cache'
+import type { DesktopHistoryAllocation, DesktopHistoryNotice } from '@deepseek-ai/dsh-api-session-controller/desktop-history-cache'
 import type { SessionFollowRequest } from '@deepseek-ai/dsh-api-session-controller/types'
 import { SessionId, SessionSeq } from '@deepseek-ai/dsh-session/types'
 import { ok, type RemoteMock } from '@deepseek-ai/dsh-remote-mock'
@@ -40,6 +40,7 @@ async function setup(mock: RemoteMock, start: () => Promise<TestClient>, options
   id?: SessionId
   mode?: 'web' | 'legacy' | 'unversioned'
   data?: ReturnType<typeof transcript>
+  report?: (allocation: DesktopHistoryAllocation | undefined) => boolean | Promise<boolean>
 } = {}) {
   const id = options.id ?? REMOTE
   const data = options.data ?? transcript(2, 12)
@@ -48,7 +49,9 @@ async function setup(mock: RemoteMock, start: () => Promise<TestClient>, options
   const barrier = Promise.withResolvers<undefined>()
   let block = false
   let ticket = 0
-  const request = async (command: keyof DesktopHistoryCommands) => {
+  const reports = vi.fn((...args: [DesktopHistoryAllocation | undefined]) => options.report?.(...args) ?? true)
+  const request = async (command: string, ...args: unknown[]) => {
+    if (command === 'renderer') return reports(...args as [DesktopHistoryAllocation | undefined])
     if (command === 'owner') return true
     if (command === 'usage') return { revision: ticket, budgetBytes: 200 * 1024 * 1024, sessionBudgetBytes: 20 * 1024 * 1024, usedBytes: 0, entries: [] }
     if (command === 'open') {
@@ -89,7 +92,7 @@ async function setup(mock: RemoteMock, start: () => Promise<TestClient>, options
     return value?.order.map(key => value.nodes.get(key)).filter(node => node?.kind === 'user') ?? []
   }
   return {
-    ctx, chat, requests, mount,
+    ctx, chat, requests, mount, reports,
     pause() { block = true },
     resume() { block = false; barrier.resolve(undefined) },
     notify(notice: DesktopHistoryNotice) { for (const listener of listeners) listener(notice) },
@@ -301,4 +304,103 @@ it('isolates Desktop views between two clients sharing the same owner and remote
     f.resume()
     await peer.dispose()
   }
+})
+
+const remoteReport = { address: { kind: 'session', sessionId: REMOTE }, scope }
+
+it('restores Chat without waiting for a pending Renderer allocation report', async ({ mock, start }) => {
+  const pending = Promise.withResolvers<boolean>()
+  const f = await setup(mock, start, { report: value => value === undefined || pending.promise })
+  const { sessions } = f.ctx
+  using first = sessions.retain(REMOTE, main)
+  await first.ready
+  const rows = f.chat(first)
+  using second = sessions.retain(B, main)
+  first.release()
+  try {
+    await second.ready
+    expect(f.reports).toHaveBeenCalledWith(expect.objectContaining(remoteReport))
+    expect(f.reports.mock.calls.at(-1)?.[0]?.estimatedBytes).toBeGreaterThan(0)
+    f.pause()
+    using back = sessions.retain(REMOTE, main)
+    try {
+      expect(f.chat(back)[0]).toBe(rows[0])
+      expect(back.binding.eventSource.getSnapshot().entries).toHaveLength(6)
+    } finally { f.resume(); await back.ready }
+  } finally { pending.resolve(true) }
+})
+
+for (const result of ['false', 'rejected'] as const) {
+  it(`clears the corresponding cached Chat when a Renderer allocation report is ${result}`, async ({ mock, start }) => {
+    const f = await setup(mock, start, { report: (value) => {
+      if (!value) return true
+      return result === 'false' ? false : Promise.reject(new Error('Main refused renderer retention'))
+    } })
+    const { sessions } = f.ctx
+    using first = sessions.retain(REMOTE, main)
+    await first.ready
+    expect(f.chat(first)).toHaveLength(2)
+    using second = sessions.retain(B, main)
+    first.release()
+    await second.ready
+    await (await start()).flush()
+    expect(f.reports).toHaveBeenCalledWith(expect.objectContaining(remoteReport))
+    f.pause()
+    using back = sessions.retain(REMOTE, main)
+    try {
+      expect(back.binding.eventSource.getSnapshot().entries).toHaveLength(0)
+      expect(f.chat(back)).toHaveLength(0)
+    } finally { f.resume(); await back.ready }
+  })
+}
+
+it('withdraws the Renderer allocation report on revocation and ignores the late approval', async ({ mock, start }) => {
+  const pending = Promise.withResolvers<boolean>()
+  const f = await setup(mock, start, { report: value => value === undefined || pending.promise })
+  const { sessions } = f.ctx
+  using first = sessions.retain(REMOTE, main)
+  await first.ready
+  expect(f.chat(first)).toHaveLength(2)
+  using second = sessions.retain(B, main)
+  first.release()
+  try {
+    await second.ready
+    expect(f.reports).toHaveBeenCalledWith(expect.objectContaining(remoteReport))
+    f.reports.mockClear()
+    f.notify({ type: 'revoked', scope, sessionId: REMOTE })
+  } finally { pending.resolve(true) }
+  await (await start()).flush()
+  expect(f.reports).toHaveBeenLastCalledWith(undefined)
+  f.pause()
+  using back = sessions.retain(REMOTE, main)
+  try {
+    expect(f.chat(back)).toHaveLength(0)
+  } finally { f.resume(); await back.ready }
+})
+
+it('keeps a later Chat after a stale Renderer allocation report is refused', async ({ mock, start }) => {
+  const pending = Promise.withResolvers<boolean>()
+  const f = await setup(mock, start, { report: value => value?.scope === undefined || pending.promise })
+  const { sessions } = f.ctx
+  using first = sessions.retain(REMOTE, main)
+  await first.ready
+  expect(f.chat(first)).toHaveLength(2)
+  using second = sessions.retain(B, main)
+  first.release()
+  await second.ready
+  const rows = f.chat(second)
+  expect(rows).toHaveLength(1)
+  using third = sessions.retain(C, main)
+  second.release()
+  try {
+    await third.ready
+    expect(f.reports).toHaveBeenCalledWith(expect.objectContaining(remoteReport))
+  } finally { pending.resolve(false) }
+  await (await start()).flush()
+  expect(f.reports).toHaveBeenLastCalledWith(expect.objectContaining({ address: { kind: 'session', sessionId: B } }))
+  f.pause()
+  using back = sessions.retain(B, main)
+  try {
+    expect(f.chat(back)[0]).toBe(rows[0])
+  } finally { f.resume(); await back.ready }
 })
