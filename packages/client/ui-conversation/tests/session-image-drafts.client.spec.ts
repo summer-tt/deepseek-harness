@@ -344,6 +344,182 @@ describe('Session image drafts: native shell release and rebind', () => {
   })
 })
 
+describe('Session image drafts: verified relay continuity', () => {
+  const route = { ...ROUTE, continuityEpoch: 'sharing-1' }
+  const suspended: SessionHistoryRoute = { ...route, available: false, suspended: true }
+  const resumed = { ...route, routeEpoch: 'route-2' }
+
+  async function verified() {
+    const b = await bench({ remote: true })
+    b.runtime.remote.emit('api-session/history-owner', [OWNER])
+    b.runtime.remote.emit('api-session/history-route', [route])
+    return b
+  }
+
+  function pendingUpload(b: Bench) {
+    const completion = Promise.withResolvers<{ ok: true; value: { receiptId: string; image: ImageAttachmentRef } }>()
+    const finish = () => { completion.resolve({ ok: true, value: { receiptId: 'uploaded', image: IMAGE_REF } }) }
+    onTestFinished(finish)
+    const upload = vi.spyOn(b.runtime.fileUpload, 'uploadImage').mockReturnValueOnce(completion.promise)
+    const file = imageFile('pending.png')
+    expect(b.composer(VIRTUAL).addFiles?.([file])).toBeNull()
+    const [image] = b.controller().resolveDraftAttachments(b.hub().shell(VIRTUAL).snapshot.attachmentIds)
+    if (image?.kind !== 'image') throw new Error('missing upload preview')
+    expect(upload.mock.calls[0]?.[0]).toBe(VIRTUAL)
+    expect(upload.mock.calls[0]?.[1]).toBe(file)
+    expect(b.controller().fileUploads.getSnapshot()[image.id]?.status).toBe('uploading')
+    return { image, upload, finish }
+  }
+
+  it('finishes a pending upload only for its original Session while another composer is open', async () => {
+    const b = await verified()
+    const first = await shellFor(b, VIRTUAL)
+    const { image, upload, finish } = pendingUpload(b)
+    await b.release(first.reference)
+    expect(b.runtime.sessions.binding(VIRTUAL)).toBeUndefined()
+    const other = await shellFor(b, VIRTUAL_B)
+    expect(other.shell.snapshot.attachmentIds).toEqual([])
+    finish()
+    await b.runtime.flush()
+    const back = await shellFor(b, VIRTUAL)
+    expect(back.shell.snapshot.attachmentIds).toEqual([image.id])
+    expect(b.previewsOf(VIRTUAL)).toEqual([image.previewUrl])
+    expect(b.controller().fileUploads.getSnapshot()[image.id]).toEqual({ status: 'ready', receiptId: 'uploaded' })
+    expect(other.shell.snapshot.attachmentIds).toEqual([])
+    expect(upload).toHaveBeenCalledOnce()
+    expect(b.revoked).not.toHaveBeenCalled()
+  })
+
+  it('restores a parked image on an already reopened composer only after the same relay authorization resumes', async () => {
+    const b = await verified()
+    const first = await shellFor(b, VIRTUAL)
+    const image = await b.addImage(VIRTUAL, imageFile('resume.png'))
+    await b.release(first.reference)
+    b.runtime.remote.emit('api-session/history-route', [suspended])
+    const back = await shellFor(b, VIRTUAL)
+    expect(back.shell.snapshot.attachmentIds).toEqual([])
+    b.runtime.remote.emit('api-session/history-route', [resumed])
+    expect(back.shell.snapshot.attachmentIds).toEqual([image.id])
+    expect(b.previewsOf(VIRTUAL)).toEqual([image.previewUrl])
+    expect(b.revoked).not.toHaveBeenCalled()
+    b.runtime.remote.emit('api-session/history-unshared', [{ ...ROUTE, sessionId: VIRTUAL }])
+    expect(b.live(image.id)).toBe(1)
+    b.runtime.remote.emit('api-session/history-unshared', [{ ...resumed, sessionId: VIRTUAL }])
+    expect(back.shell.snapshot.attachmentIds).toEqual([])
+    expect(b.revoked).toHaveBeenCalledExactlyOnceWith(image.previewUrl)
+  })
+
+  it('keeps a pending upload private across a suspended route and restores its receipt without uploading twice', async () => {
+    const b = await verified()
+    const first = await shellFor(b, VIRTUAL)
+    const { image, upload, finish } = pendingUpload(b)
+    b.runtime.remote.emit('api-session/history-route', [suspended])
+    await b.release(first.reference)
+    const other = await shellFor(b, VIRTUAL_B)
+    finish()
+    await b.runtime.flush()
+    b.runtime.remote.emit('api-session/history-route', [resumed])
+    const back = await shellFor(b, VIRTUAL)
+    expect(other.shell.snapshot.attachmentIds).toEqual([])
+    expect(back.shell.snapshot.attachmentIds).toEqual([image.id])
+    expect(b.controller().fileUploads.getSnapshot()[image.id]).toEqual({ status: 'ready', receiptId: 'uploaded' })
+    expect(upload).toHaveBeenCalledOnce()
+    expect(b.revoked).not.toHaveBeenCalled()
+  })
+
+  it('withholds the mounted draft from submission while its relay route is suspended', async () => {
+    const b = await verified()
+    const { shell } = await shellFor(b, VIRTUAL)
+    const image = await b.addImage(VIRTUAL, imageFile('mounted.png'))
+    b.runtime.remote.emit('api-session/history-route', [suspended])
+    expect(shell.snapshot.attachmentIds).toEqual([])
+    shell.submit('queue', 'click')
+    await b.runtime.flush()
+    expect(b.echoes).toHaveLength(0)
+    expect(b.prompt).not.toHaveBeenCalled()
+    b.runtime.remote.emit('api-session/history-route', [resumed])
+    expect(shell.snapshot.attachmentIds).toEqual([image.id])
+    expect(b.revoked).not.toHaveBeenCalled()
+  })
+
+  it.each(['owner change', 'continuity change', 'unshare', 'terminal close'] as const)(
+    'discards a suspended upload on %s and ignores its late completion', async (loss) => {
+      const b = await verified()
+      const first = await shellFor(b, VIRTUAL)
+      const { image, upload, finish } = pendingUpload(b)
+      await b.release(first.reference)
+      b.runtime.remote.emit('api-session/history-route', [suspended])
+      expect(b.revoked).not.toHaveBeenCalled()
+      if (loss === 'owner change') b.runtime.remote.emit('api-session/history-owner', [NEXT_OWNER])
+      if (loss === 'unshare') b.runtime.remote.emit('api-session/history-unshared', [{ ...route, sessionId: VIRTUAL }])
+      if (loss === 'terminal close') b.runtime.remote.emit('api-session/history-route', [{ ...route, available: false }])
+      if (loss === 'continuity change') b.runtime.remote.emit('api-session/history-route', [{ ...resumed, continuityEpoch: 'sharing-2' }])
+      expect(upload.mock.calls[0]?.[4]).toMatchObject({ aborted: true })
+      expect(b.live(image.id)).toBe(0)
+      expect(b.revoked).toHaveBeenCalledExactlyOnceWith(image.previewUrl)
+      if (loss !== 'continuity change') b.runtime.remote.emit('api-session/history-route', [resumed])
+      const back = await shellFor(b, VIRTUAL)
+      expect(back.shell.snapshot.attachmentIds).toEqual([])
+      const fresh = await b.addImage(VIRTUAL, imageFile('fresh.png'))
+      finish()
+      await b.runtime.flush()
+      expect(back.shell.snapshot.attachmentIds).toEqual([fresh.id])
+      expect(b.controller().fileUploads.getSnapshot()[image.id]).toBeUndefined()
+      expect(b.revoked).toHaveBeenCalledOnce()
+    },
+  )
+
+  it('rejects another Session’s retry of a failed image upload', async () => {
+    const b = await verified()
+    const a = await shellFor(b, VIRTUAL)
+    await shellFor(b, VIRTUAL_B)
+    const upload = vi.spyOn(b.runtime.fileUpload, 'uploadImage').mockResolvedValueOnce({
+      ok: false, error: new RemoteError('gateway/internal', 'interrupted', {}),
+    })
+    expect(b.composer(VIRTUAL).addFiles?.([imageFile('failed.png')])).toBeNull()
+    await b.runtime.flush()
+    const id = a.shell.snapshot.attachmentIds[0]!
+    expect(b.controller().fileUploads.getSnapshot()[id]?.status).toBe('error')
+    b.composer(VIRTUAL_B).retryFileUpload?.(id)
+    await b.runtime.flush()
+    expect(upload).toHaveBeenCalledOnce()
+    expect(b.controller().fileUploads.getSnapshot()[id]?.status).toBe('error')
+    b.composer(VIRTUAL).retryFileUpload?.(id)
+    await b.runtime.flush()
+    expect(upload.mock.calls.map(call => call[0])).toEqual([VIRTUAL, VIRTUAL])
+  })
+
+  it('retries an expired receipt with the original image and sends only the replacement receipt', async () => {
+    const b = await verified()
+    const { shell } = await shellFor(b, VIRTUAL)
+    const file = imageFile('expired.png')
+    const image = await b.addImage(VIRTUAL, file)
+    const upload = vi.spyOn(b.runtime.fileUpload, 'uploadImage').mockResolvedValueOnce({
+      ok: true, value: { receiptId: 'replacement', image: IMAGE_REF },
+    })
+    shell.setDraft('keep me')
+    const receipt = Promise.withResolvers<Awaited<ReturnType<ISession['prompt']>>>()
+    await submitPending(b, shell, receipt.promise)
+    receipt.resolve({ ok: false, error: new RemoteError('session/attachment-invalid', 'Not staged', { reason: 'FILE_NOT_STAGED' }) })
+    await vi.waitFor(() => { expect(shell.snapshot.phase).toBe('plain') })
+    b.retire(1, 'failed')
+    expect(shell.snapshot).toMatchObject({ draft: 'keep me', attachmentIds: [image.id] })
+    expect(b.previewsOf(VIRTUAL)).toEqual([image.previewUrl])
+    expect(b.revoked).not.toHaveBeenCalled()
+    expect(b.controller().fileUploads.getSnapshot()[image.id]?.status).toBe('error')
+    b.composer(VIRTUAL).retryFileUpload?.(image.id)
+    await b.runtime.flush()
+    expect(upload).toHaveBeenCalledOnce()
+    expect(upload.mock.calls[0]?.[0]).toBe(VIRTUAL)
+    expect(upload.mock.calls[0]?.[1]).toBe(file)
+    expect(b.prompt).toHaveBeenCalledOnce()
+    shell.submit('queue', 'click')
+    await vi.waitFor(() => { expect(b.prompt).toHaveBeenCalledTimes(2) })
+    expect(b.prompt.mock.calls[1]?.[0]).toEqual([{ type: 'file', receiptId: 'replacement' }, { type: 'text', text: 'keep me' }])
+    b.retire(2, 'observed')
+  })
+})
+
 describe('Session image drafts: send outcomes', () => {
   it('sends text and an image together by receipt and hands the preview to the transcript until the binding is released', async () => {
     const b = await bench()
