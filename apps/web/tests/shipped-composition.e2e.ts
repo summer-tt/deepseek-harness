@@ -531,6 +531,25 @@ afterEach(async () => {
   }
 })
 
+it('attests live Session pages for the authenticated Web browser only when requested', async () => {
+  scaffold = await launchWebScaffold({ deepSeekMissingCredential: true })
+  const host = scaffold
+  const { sessionId } = await remote<{ sessionId: string }>(host, 'session/create', { request: { cwd: host.workspaceCwd } })
+  const live = host.ctx.sessions.get(SessionId(sessionId))
+  if (!live) throw new Error('Session creation did not retain a live Session')
+  const page = (options: object) => remote<{ historyVersion?: string; cursor: number }>(host, 'session/page', {
+    request: { address: { kind: 'session', sessionId }, ...options },
+  })
+  const verified = { browserHistoryVersion: true, verifiedHistoryWindow: true }
+  const opening = await page(verified)
+  expect(opening.cursor).toBe(live.seq - 1)
+  expect(opening.historyVersion).toEqual(expect.any(String))
+  expect((await page(verified)).historyVersion).toBe(opening.historyVersion)
+  expect((await page({ verifiedHistoryWindow: true })).historyVersion).toBeUndefined()
+  expect((await page({ browserHistoryVersion: true })).historyVersion).toBeUndefined()
+  expect((await page({ localHistoryVersion: true, verifiedHistoryWindow: true })).historyVersion).toBeUndefined()
+})
+
 it('assembles the shipped Web transport, catalog, guidance, and defaults', async () => {
   scaffold = await launchWebScaffold({ deepSeekMissingCredential: true })
   const ctx = scaffold.ctx
