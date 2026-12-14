@@ -38,6 +38,57 @@ function authorized(budget: typeof BASELINE_BUDGET | null = BASELINE_BUDGET): { 
   return { cache, grant }
 }
 
+it('retains only the latest Renderer history and keeps navigation metadata when its allocation is cleared', () => {
+  const { cache, grant } = authorized()
+  const first = address(0)
+  const second = address(1)
+  const initial = { ...windowOf(first.sessionId, 'a', 5, 30), hasMore: true, historyVersion: 'a1' }
+  const latest = { ...windowOf(second.sessionId, 'b', 9, 10), hasMore: true, historyVersion: 'b1' }
+  cache.writePosition(first, 'chat', { seq: 32 })
+  cache.retain(first, grant, initial, [], 25, true)
+  cache.retain(second, grant, latest, [], 8, true)
+  expect(cache.read(first, grant)).toBeUndefined()
+  expect(cache.readPosition(first, 'chat')).toEqual({ seq: 32 })
+  expect(cache.displayedStart(first)).toBe(25)
+  expect(cache.read(second, grant)).toBe(latest)
+  expect(cache.rendererAllocation()?.address).toEqual(second)
+  expect(cache.rendererAllocation()?.estimatedBytes).toBeGreaterThan(0)
+  cache.writePosition(second, 'chat', { seq: 17 })
+  cache.clearRendererAllocation()
+  expect(cache.rendererAllocation()).toBeUndefined()
+  expect(cache.read(second, grant)).toBeUndefined()
+  expect(cache.displayedStart(second)).toBe(8)
+  expect(cache.readPosition(second, 'chat')).toEqual({ seq: 17 })
+  cache.retain(first, grant, initial, [], 25, true)
+  expect(cache.rendererAllocation()?.address).toEqual(first)
+  cache.authorize(alternate)
+  expect(cache.rendererAllocation()).toBeUndefined()
+  expect(cache.displayedStart(first)).toBeUndefined()
+  expect(cache.readPosition(first, 'chat')).toBeUndefined()
+})
+
+it('charges only the Renderer history that remains after a budget reduction and drops the charge on lost access', () => {
+  const allowed = createSnapshotStore(true)
+  const cache = new SessionHistoryCache(undefined, () => allowed)
+  cache.connect(1)
+  cache.authorize(OWNER)
+  const target = address(2)
+  const grant = cache.presentation(target)!
+  const large = { ...windowOf(target.sessionId, 'x'.repeat(300_000), 3), historyVersion: 'v1' }
+  cache.retain(target, grant, large, [], 0, true)
+  expect(cache.rendererAllocation()?.estimatedBytes).toBeGreaterThan(1_048_576)
+  cache.setBudget({ historyCacheSessionMiB: 1, historyCachePageMiB: 8 })
+  expect(cache.read(target, grant)?.entries.length).toBe(1)
+  expect(cache.rendererAllocation()?.estimatedBytes).toBeGreaterThan(600_000)
+  expect(cache.rendererAllocation()?.estimatedBytes).toBeLessThanOrEqual(1_048_576)
+  allowed.set(false)
+  expect(cache.rendererAllocation()).toBeUndefined()
+  expect(cache.read(target, grant)).toBeUndefined()
+  expect(cache.displayedStart(target)).toBeUndefined()
+  allowed.set(true)
+  expect(cache.rendererAllocation()).toBeUndefined()
+})
+
 it('retains up to 12 entries and refreshes recency on reads, including positions-only entries', () => {
   const { cache, grant } = authorized()
   for (let index = 0; index < 12; index += 1) {
