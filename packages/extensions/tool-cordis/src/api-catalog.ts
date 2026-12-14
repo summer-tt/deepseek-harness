@@ -9266,11 +9266,11 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SessionListRequest',
-    declaration: 'export interface SessionListRequest {\n    readonly cursor?: string;\n}',
+    declaration: 'export interface SessionListRequest {\n    readonly cursor?: string;\n    readonly incrementalRelay?: boolean;\n}',
   },
   {
     name: 'SessionListValue',
-    declaration: 'export interface SessionListValue {\n    readonly items: readonly SessionSummary[];\n}',
+    declaration: 'export interface SessionListValue {\n    readonly deferredRelayServers?: readonly SessionHistoryRoute[\'serverId\'][];\n    readonly items: readonly SessionSummary[];\n}',
   },
   {
     name: 'SessionLocation',
