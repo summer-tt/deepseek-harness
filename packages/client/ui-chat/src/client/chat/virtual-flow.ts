@@ -54,16 +54,35 @@ interface Request {
   readonly search?: SearchTarget | undefined
 }
 
-const SMALL_FLOW = 16
+const TAIL_ROWS = 16
+const MAX_SMALL_CONTENT = 32
+const MAX_SMALL_ROWS = 48
+
+function flowColumn(parent: HTMLElement | null): VirtualColumn | null {
+  return parent?.dataset.slot === 'conversation.chat.flow' ? parent.parentElement : parent
+}
+
+// A short transcript also publishes Turn controls and action rows. Keep those with their
+// content so a fold never has to exchange measured rows for estimates mid-transition.
+function isSmall(entries: readonly RenderEntry[], nodes: ChatNodeStore): boolean {
+  if (entries.length <= MAX_SMALL_CONTENT) return true
+  if (entries.length > MAX_SMALL_ROWS) return false
+  let content = entries.length
+  for (const entry of entries) {
+    if (entry.kind !== 'node') continue
+    const kind = nodes.get(entry.key)?.kind
+    if (kind === 'turn-process' || kind === 'turn-tail') content--
+  }
+  return content <= MAX_SMALL_CONTENT
+}
 
 function around(layout: VirtualLayout, index: number): Range {
-  const count = layout.entries.length
-  return count <= SMALL_FLOW ? { layout, start: 0, end: count }
-    : { layout, start: Math.max(0, index - 12), end: Math.min(count, index + 13) }
+  return { layout, start: Math.max(0, index - 12), end: Math.min(layout.entries.length, index + 13) }
 }
 
 function initial(layout: VirtualLayout, nodes: ChatNodeStore, grouped: ConversationGroupedView<ProcessGroupData> | undefined,
-  turn?: number, key?: string): Range {
+  large: boolean, turn?: number, key?: string): Range {
+  if (!large) return { layout, start: 0, end: layout.entries.length }
   const exact = key === undefined ? undefined : layout.locate(key, grouped)
   if (exact !== undefined) return around(layout, exact)
   if (turn !== undefined) {
@@ -74,7 +93,7 @@ function initial(layout: VirtualLayout, nodes: ChatNodeStore, grouped: Conversat
     })
     if (index >= 0) return around(layout, index)
   }
-  return { layout, start: layout.entries.length <= SMALL_FLOW ? 0 : layout.entries.length - 8, end: layout.entries.length }
+  return { layout, start: layout.entries.length - 8, end: layout.entries.length }
 }
 
 /**
@@ -102,16 +121,18 @@ export function revealHidden(element: HTMLElement, column: HTMLElement): boolean
  */
 export function useVirtualFlow(entries: readonly RenderEntry[], nodes: ChatNodeStore,
   grouped: ConversationGroupedView<ProcessGroupData> | undefined, targetTurn?: number, targetKey?: string) {
+  const large = !isSmall(entries, nodes)
   const marker = useRef<HTMLDivElement>(null)
   const pending = useRef<Request | null>(null)
   const previous = useRef<Range | null>(null)
   const [target, setTarget] = useState({ targetTurn, targetKey })
-  const [range, setRange] = useState(() => initial(new VirtualLayout(entries), nodes, grouped, targetTurn, targetKey))
+  const [range, setRange] = useState(() => initial(new VirtualLayout(entries), nodes, grouped, large, targetTurn, targetKey))
   const { layout, start, end } = range
   if (target.targetKey !== targetKey || target.targetTurn !== targetTurn) {
     // A reused history region aligns in its parent's layout effect on the very first commit.
     setTarget({ targetTurn, targetKey })
-    setRange(initial(layout.entries === entries ? layout : new VirtualLayout(entries, layout), nodes, grouped, targetTurn, targetKey))
+    const next = layout.entries === entries ? layout : new VirtualLayout(entries, layout)
+    setRange(initial(next, nodes, grouped, large, targetTurn, targetKey))
   } else if (entries !== layout.entries) {
     const next = new VirtualLayout(entries, layout)
     let moved: number | undefined
@@ -119,11 +140,26 @@ export function useVirtualFlow(entries: readonly RenderEntry[], nodes: ChatNodeS
       moved = next.root(virtualKey(entry))
       if (moved !== undefined) break
     }
-    if (moved === undefined || entries.length <= SMALL_FLOW) setRange(initial(next, nodes, grouped, targetTurn, targetKey))
-    else setRange({ layout: next, start: moved, end: Math.min(entries.length, moved + end - start) })
+    if (moved === undefined || !large) setRange(initial(next, nodes, grouped, large, targetTurn, targetKey))
+    else {
+      // Mount the next streaming rows with the tail. An estimated spacer would move the
+      // floor before their actual heights could fill the space reserved by a fold.
+      const limit = moved + end - start
+      const atTail = end === layout.entries.length && entries.length - limit <= TAIL_ROWS && entries.length - moved <= MAX_SMALL_ROWS
+      setRange({ layout: next, start: moved, end: atTail ? entries.length : Math.min(entries.length, limit) })
+    }
   }
   const before = layout.offset(start)
   const after = layout.offset(layout.entries.length) - layout.offset(end)
+
+  // Keep native anchoring disabled across range changes. Restoring it even during layout
+  // cleanup lets Chromium adjust the scroll position before we measure the new window.
+  useLayoutEffect(() => {
+    if (!large) return
+    const column = flowColumn(marker.current?.parentElement ?? null)
+    column?.setAttribute('data-chat-windowed', '')
+    return () => { column?.removeAttribute('data-chat-windowed') }
+  }, [large])
 
   // Correct the range before paint. Slot anchors use display:contents, so only their children
   // report actual box heights, including layout changes from images, fonts and streamed Markdown.
@@ -131,15 +167,14 @@ export function useVirtualFlow(entries: readonly RenderEntry[], nodes: ChatNodeS
     const head = marker.current
     const parent = head?.parentElement
     if (!head || !parent) return
-    const column: VirtualColumn | null = parent.dataset.slot === 'conversation.chat.flow' ? parent.parentElement : parent
+    const column = flowColumn(parent)
     const list = column?.parentElement
     if (!column || !list) return
     const scroller = list.closest<HTMLElement>('[data-conversation-scroll]') ?? list
     const history = list.hasAttribute('data-chat-history-region')
     const source = history ? list : column
     // An unmeasurable scrollport can still show a bounded page, e.g. during host initialization.
-    const large = entries.length > SMALL_FLOW
-    if (large && entries.length <= 48 && !scroller.clientHeight && (start !== 0 || end !== entries.length)) {
+    if (large && entries.length <= MAX_SMALL_ROWS && !scroller.clientHeight && (start !== 0 || end !== entries.length)) {
       setRange({ layout, start: 0, end: entries.length })
     }
     const rows = new Map<number, HTMLElement>()
@@ -177,7 +212,7 @@ export function useVirtualFlow(entries: readonly RenderEntry[], nodes: ChatNodeS
       if (index === undefined) return undefined
       cancel()
       pending.current = { key, ready, search }
-      mount(around(layout, index))
+      mount(large ? around(layout, index) : { ...range })
       return origin() + layout.offset(index)
     }
     const search = (event: Event) => {
@@ -196,8 +231,10 @@ export function useVirtualFlow(entries: readonly RenderEntry[], nodes: ChatNodeS
       const height = scroller.clientHeight
       if (!height) return
       const top = scroller.scrollTop - origin()
-      const low = Math.max(0, layout.index(top - height) - 1)
+      let low = Math.max(0, layout.index(top - height) - 1)
       const high = Math.min(entries.length, layout.index(top + height * 2) + 2)
+      // Keep the closing rows above a tall answer available to the fold driver.
+      if (high === entries.length) low = Math.min(low, entries.length - TAIL_ROWS)
       if (low !== start || high !== end) mount({ layout, start: low, end: high })
     }
     const compensate = (delta: number) => {
@@ -247,7 +284,6 @@ export function useVirtualFlow(entries: readonly RenderEntry[], nodes: ChatNodeS
     }
     column[VIRTUAL_FLOW] = { reveal, update, cancel, large, get revealing() { return pending.current !== null } }
     source.dataset.chatVirtual = 'true'
-    column.toggleAttribute('data-chat-windowed', large)
     source.addEventListener('dsh:chat-reveal', search)
     const request = pending.current
     const abandon = () => {
@@ -294,10 +330,9 @@ export function useVirtualFlow(entries: readonly RenderEntry[], nodes: ChatNodeS
       observer?.disconnect()
       scroller.removeEventListener('scroll', update)
       source.removeEventListener('dsh:chat-reveal', search)
-      column.removeAttribute('data-chat-windowed')
       delete source.dataset.chatVirtual
       column[VIRTUAL_FLOW] = undefined
     }
-  }, [range, grouped, entries, layout, start, end, before])
+  }, [range, grouped, entries, layout, start, end, before, large])
   return { marker, start, end, before, after }
 }
