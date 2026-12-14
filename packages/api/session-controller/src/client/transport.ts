@@ -341,8 +341,10 @@ export class SessionEventStream extends RemoteJournalStream<
         // The stream derives its older-page cursor from the first published record. Keep Main's
         // acknowledged range separate: only the Host's original window can be offered on a later open.
         const rewound = history?.rewound === true
-        const merged = known === undefined || version === undefined || !frame.hasMore || (rewound && known === version)
-          ? undefined : mergeOpening(this.sessionOptions.priorWindow?.(known, rewound), records, frame, known, version)
+        // An already authorized preview can arrive after follow dispatch. Reuse it only under its exact version.
+        const held = known ?? (version === this.sessionOptions.history?.()?.version ? version : undefined)
+        const merged = held === undefined || version === undefined || !frame.hasMore || (rewound && held === version)
+          ? undefined : mergeOpening(this.sessionOptions.priorWindow?.(held, rewound), records, frame, held, version)
         // assertOpening established that the published records end exactly at this cursor.
         const openingEnd = frame.cursor + 1
         yield {

@@ -1163,6 +1163,10 @@ export class SessionManager {
   }
 
   private handleDesktopHistoryNotice(notice: Exclude<DesktopHistoryNotice, { type: 'usage' }>): void {
+    if (notice.type === 'trim-renderer') {
+      this.history.clearRendererAllocation()
+      return
+    }
     if (notice.type === 'reset') {
       // Hold every existing opening until the replacement carrier announces its owner and routes.
       // The normal authorization updates resume the same referenced Sessions.

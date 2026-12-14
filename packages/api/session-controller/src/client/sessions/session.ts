@@ -37,7 +37,7 @@ import { isRemoteFailure } from '@deepseek-ai/dsh-api-gateway/client'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
 import { historyEntries, sameHistoryValue } from './history-records.ts'
 import {
-  DESKTOP_HISTORY_PAGE_SIZE, DESKTOP_HISTORY_SEEK_RECORDS, type DesktopHistoryOpening, type DesktopHistoryStagedOpening,
+  DESKTOP_HISTORY_PAGE_SIZE, type DesktopHistoryOpening, type DesktopHistoryStagedOpening,
 } from '../../desktop-history-cache.ts'
 import {
   desktopHistoryScope, desktopHistorySeed,
@@ -145,6 +145,7 @@ export class Session implements SessionFace {
   private historyGrant: HistoryAuthorization | undefined
   private historyConfirmed = false
   private desktopHistoryBinding: DesktopHistoryBinding | undefined
+  private previewTicket: number | undefined
   private desktopJournalReplaced = false
   private desktopHistoryVersion: string | undefined
   private remoteSeekVersion: string | undefined
@@ -928,6 +929,7 @@ export class Session implements SessionFace {
     const binding = this.desktopHistoryBinding
     if (binding === undefined) return
     this.desktopHistoryBinding = undefined
+    this.previewTicket = undefined
     const window = retain && binding.paged !== true ? this.releasedHistory()?.window : undefined
     this.options.history?.desktop?.release(binding, window, this.desktopJournalReplaced, this.consumedPages)
     this.desktopJournalReplaced = false
@@ -972,6 +974,17 @@ export class Session implements SessionFace {
     const seed = desktopHistorySeed(result)
     if (seed !== undefined && this.historyAvailability === 'unavailable' && history.rewindCandidate?.(address) === undefined) {
       this.installHistorySeed(seed, grant)
+    } else if (result.paged && result.preview && this.historyAvailability === 'unavailable'
+      && history.rewindCandidate?.(address) === undefined) {
+      void desktop.preview(binding).then((window) => {
+        if (window && generation === this.openGeneration && this.desktopHistoryBinding === binding
+          && this.historyAvailability === 'unavailable' && this.openState === 'loading' && desktop.available(binding)
+          && history.authorization(address) === live && history.presentation(address) === grant
+          && history.rewindCandidate?.(address) === undefined) {
+          this.previewTicket = binding.ticket
+          this.installHistorySeed(window, grant)
+        }
+      })
     }
   }
 
@@ -1458,9 +1471,15 @@ export class Session implements SessionFace {
     const binding = this.desktopHistoryBinding
     const tail = entries.at(-1)?.event.seq
     if (page.authority && page.staged !== true && binding?.scope !== undefined && tail !== undefined) {
-      const startSeq = Math.max(entries[0]?.event.seq ?? tail, tail - DESKTOP_HISTORY_SEEK_RECORDS + 1)
-      this.options.history?.desktop?.relayWarm(binding, { startSeq, endSeq: tail + 1, throughSeq: tail })
+      const startSeq = entries[0]?.event.seq ?? tail
+      const held = binding.ticket === this.previewTicket && page.historyVersion !== undefined && !versionChanged
+        && reconciled.continuity === 'shared' && prior[0]?.event.seq === startSeq && prior.at(-1)?.event.seq === tail
+      if (!held) this.options.history?.desktop?.relayWarm(binding, {
+        startSeq, endSeq: tail + 1, throughSeq: tail,
+        ...(page.historyVersion === undefined ? {} : { historyVersion: page.historyVersion }),
+      })
     }
+    this.previewTicket = undefined
     // A window installed without an accepted opening - a gap repair, or a follow that carried
     // no version - says nothing new about the cut. Keeping the previous one is what lets a read
     // stay bounded after such a window lands; a changed version still drops it.

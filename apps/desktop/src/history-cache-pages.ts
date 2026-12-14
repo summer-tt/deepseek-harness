@@ -20,6 +20,8 @@ export type Journal = {
   readonly id: SessionId
   version: string
   suspended?: true
+  /** Newest cut observed directly on the private reader, independent of renderer hints. */
+  verifiedEnd?: number
   readonly header: DesktopHistoryWindow['header']
   readonly scope?: DesktopHistoryAllocation['scope']
   readonly pages: Map<number, Page>
@@ -201,6 +203,7 @@ export class DesktopHistoryPages {
           this.openings.delete(id)
           this.truncate(journal, prefix.unchangedBeforeSeq)
           journal.version = version
+          delete journal.verifiedEnd
           delete journal.suspended
         } else {
           this.invalidate(id)
@@ -251,6 +254,54 @@ export class DesktopHistoryPages {
     this.trimSession(journal, sessionLimit)
     this.trimTotal(totalLimit)
     return changed
+  }
+
+  /**
+   * Record a cut only after its private Host response was admitted to this journal.
+   * @param id Local or relay Session identity.
+   * @param version Current history generation.
+   * @param cursor Inclusive Host cut, possibly newer than the retained records.
+   */
+  observeCut(id: SessionId, version: string, cursor: number): void {
+    const journal = this.journalOf(id)
+    if (journal?.version === version && Number.isSafeInteger(cursor + 1)) {
+      journal.verifiedEnd = Math.max(journal.verifiedEnd ?? 0, cursor + 1)
+    }
+  }
+
+  /**
+   * Check the last proven record without assembling a window for each checkout.
+   * @param id Session being reopened.
+   * @returns The journal if the latest observed cut is still available.
+   */
+  previewJournal(id: SessionId): Journal | undefined {
+    const journal = this.journalOf(id)
+    if (!journal?.verifiedEnd) return undefined
+    const last = journal.verifiedEnd - 1
+    return journal.pages.get(Math.floor(last / DESKTOP_HISTORY_PAGE_SIZE))?.entries.has(last) ? journal : undefined
+  }
+
+  /**
+   * Read only the contiguous tail of an authoritative journal. Leave earlier gaps for ordinary paging.
+   * @param journal Verified, currently admitted journal.
+   * @returns A bounded first display. Older records remain available to exact reads.
+   */
+  preview(journal: Journal): DesktopHistoryWindow | undefined {
+    const end = journal.verifiedEnd
+    if (end === undefined) return undefined
+    let start = end
+    // Bound transient assembly separately from the user's cache size, even with a multi-GiB budget.
+    let remaining = 32 * 1024 * 1024
+    while (start > 0) {
+      const seq = start - 1
+      const stored = journal.pages.get(Math.floor(seq / DESKTOP_HISTORY_PAGE_SIZE))?.entries.get(seq)
+      if (stored === undefined || stored.bytes > remaining) break
+      remaining -= stored.bytes
+      start = seq
+    }
+    if (start === end) return undefined
+    const entries = this.readRange(journal.id, journal.version, start, end)
+    return entries && { header: journal.header, entries, historyVersion: journal.version, hasMore: start > 0 }
   }
 
   /**
@@ -353,9 +404,13 @@ export class DesktopHistoryPages {
   /**
    * @param sessionLimit Current per-Session byte budget.
    * @param totalLimit Remaining app-wide byte budget.
+   * @param remaining Subtract any per-document reservations for the same Session.
    */
-  trim(sessionLimit: number, totalLimit: number): void {
-    for (const journal of this.journals.values()) this.trimSession(journal, sessionLimit)
+  trim(sessionLimit: number, totalLimit: number,
+    remaining?: (address: DesktopHistoryAllocation['address'], scope?: DesktopHistoryAllocation['scope']) => number): void {
+    for (const journal of this.journals.values()) {
+      this.trimSession(journal, remaining?.({ kind: 'session', sessionId: journal.id }, journal.scope) ?? sessionLimit)
+    }
     this.trimTotal(totalLimit)
   }
 

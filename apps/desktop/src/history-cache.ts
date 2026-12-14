@@ -74,6 +74,7 @@ export class DesktopHistoryPool {
   private ownerEpoch: string | undefined
   private readonly clients = new Map<object, Map<string, DesktopHistoryScope>>()
   private readonly entries = new Map<string, Allocation>()
+  private readonly renderers = new Map<object, DesktopHistoryAllocation>()
   private readonly routes = new Map<string, Route>()
   private readonly tickets = new Map<number, Ticket>()
   private nextTicket = 0
@@ -152,6 +153,7 @@ export class DesktopHistoryPool {
   private clearHistory(): void {
     this.cancelRelayReads(() => true)
     this.clients.clear()
+    this.renderers.clear()
     this.entries.clear()
     this.pages.clear()
     this.routes.clear()
@@ -164,6 +166,7 @@ export class DesktopHistoryPool {
   /** @param client Document being replaced, closed, or torn down. */
   detach(client: object): void {
     this.clients.delete(client)
+    if (this.renderers.delete(client)) this.changed()
     for (const [ticket, value] of this.tickets) if (value.client === client) this.tickets.delete(ticket)
   }
 
@@ -214,7 +217,9 @@ export class DesktopHistoryPool {
     if (address.kind === 'session' && (scope === undefined ? this.readVersion !== undefined
       : this.routes.get(scope.serverId)?.historyPageVersion === 4)) {
       this.tickets.set(ticket, { client, address, scope, paged: true })
-      return { ticket, paged: true }
+      const journal = this.pages.previewJournal(address.sessionId)
+      return journal !== undefined && sameScope(journal.scope, scope)
+        ? { ticket, paged: true, preview: true } : { ticket, paged: true }
     }
     const key = desktopHistoryKey(address, scope)
     const entry = this.entries.get(key)
@@ -248,12 +253,12 @@ export class DesktopHistoryPool {
       else other.freshest = cut
     }
     const overhead = cacheEntryOverhead(key)
-    const history = selectHistory(window, Math.min(this.sessionLimit, this.totalLimit) - overhead, false)
+    const history = selectHistory(window, Math.min(this.freeFor(address, scope), this.freeTotal()) - overhead, false)
     this.delete(key)
     if (history !== undefined) {
       const estimatedBytes = history.weight + overhead
-      this.evict(this.totalLimit - estimatedBytes, MAX_HISTORY_CACHE_ENTRIES - 1)
-      this.pages.trim(this.sessionLimit, this.totalLimit - this.weight - estimatedBytes)
+      this.evict(this.freeTotal() - estimatedBytes, MAX_HISTORY_CACHE_ENTRIES - 1)
+      this.pages.trim(this.sessionLimit, this.freeTotal() - this.weight - estimatedBytes)
       this.entries.set(key, { address, ...(scope === undefined ? {} : { scope }), estimatedBytes, window: history.window, ticket })
       this.weight += estimatedBytes
     }
@@ -285,7 +290,9 @@ export class DesktopHistoryPool {
         const { previousHistoryVersion, unchangedBeforeSeq } = current
         const prefix = previousHistoryVersion !== undefined && unchangedBeforeSeq !== undefined
           ? { previousHistoryVersion, unchangedBeforeSeq } : undefined
-        if (this.pages.retain(historyVersion, window, this.sessionLimit, this.totalLimit - this.weight, undefined, prefix)) this.changed()
+        const sessionBytes = this.freeFor(active.address)
+        if (this.pages.retain(historyVersion, window, sessionBytes, this.freeTotal() - this.weight, undefined, prefix)) this.changed()
+        this.pages.observeCut(id, historyVersion, current.liveCursor ?? current.cursor)
         return true
       }, { range: gap })
       // Stop this retention when the first proof is unavailable instead of paying for further witnesses.
@@ -308,6 +315,22 @@ export class DesktopHistoryPool {
     if (active?.client !== client || active.paged !== true || active.address.kind !== 'session'
       || !retainableOpening(opening)) return
     if (this.pages.acceptOpening(active.address.sessionId, opening)) this.changed()
+  }
+
+  /**
+   * Return already admitted records under the current document grant, without requesting a remote acknowledgement.
+   * @param client Authorized main document.
+   * @param ticket Live paged checkout.
+   * @returns A cached preview or a miss. A preview never establishes a new authoritative cut.
+   */
+  preview(client: object, ticket: number): DesktopHistoryWindow | undefined {
+    const active = this.admittedTicket(client, ticket)
+    if (active === undefined) return undefined
+    const journal = this.pages.previewJournal(active.address.sessionId)
+    if (journal === undefined || !sameScope(active.scope, journal.scope)) return undefined
+    const preview = this.pages.preview(journal)
+    if (!preview || this.admitPublication?.(client, active.address, journal.version, active.scope) === false) return undefined
+    return preview
   }
 
   /**
@@ -562,7 +585,8 @@ export class DesktopHistoryPool {
       historyVersion = page.historyVersion
       if (page.header !== undefined && this.pages.retain(historyVersion, {
         header: page.header, entries: page.records, hasMore: (page.records[0]?.event.seq ?? 0) > 0,
-      }, this.sessionLimit, this.totalLimit - this.weight, scope, page.prefix)) this.changed()
+      }, this.freeFor(address, scope), this.freeTotal() - this.weight, scope, page.prefix)) this.changed()
+      if (page.header !== undefined) this.pages.observeCut(address.sessionId, historyVersion, request.throughSeq)
       entries.push(...page.records.slice(start % DESKTOP_HISTORY_PAGE_SIZE))
       start = end
     }
@@ -614,6 +638,56 @@ export class DesktopHistoryPool {
   }
 
   /**
+   * Replace one document's retained allocation. A window can release only its own reservation.
+   * @param client Authenticated document.
+   * @param allocation Absolute retained weight, omitted when no view is parked.
+   * @returns Whether the reservation fits alongside the other documents.
+   */
+  renderer(client: object, allocation: DesktopHistoryAllocation | undefined): boolean {
+    if (!this.clients.has(client)) return false
+    const previous = this.renderers.get(client)
+    if (allocation === undefined) {
+      if (this.renderers.delete(client)) this.changed()
+      return true
+    }
+    const { address, scope, estimatedBytes } = allocation
+    if (address.kind !== 'session' || !this.admitted(client, address, scope) || !Number.isSafeInteger(estimatedBytes)
+      || estimatedBytes <= 0 || estimatedBytes > this.freeFor(address, scope, client)
+      || estimatedBytes > this.freeTotal(client)) return false
+    const key = desktopHistoryKey(address, scope)
+    if (previous?.estimatedBytes === estimatedBytes && desktopHistoryKey(previous.address, previous.scope) === key) return true
+    this.renderers.set(client, allocation)
+    this.trimShared()
+    this.changed()
+    return true
+  }
+
+  private freeFor(address: SessionAddress, scope?: DesktopHistoryScope, skip?: object): number {
+    let limit = this.sessionLimit
+    if (address.kind !== 'session') return limit
+    for (const [client, held] of this.renderers) {
+      if (client !== skip && held.address.kind === 'session' && held.address.sessionId === address.sessionId
+        && sameScope(held.scope, scope)) limit -= held.estimatedBytes
+    }
+    return limit
+  }
+
+  private freeTotal(skip?: object): number {
+    let limit = this.totalLimit
+    for (const [client, held] of this.renderers) if (client !== skip) limit -= held.estimatedBytes
+    return limit
+  }
+
+  private trimShared(): void {
+    const total = this.freeTotal()
+    for (const [key, entry] of this.entries) {
+      if (entry.estimatedBytes > this.freeFor(entry.address, entry.scope)) this.delete(key)
+    }
+    this.evict(total, MAX_HISTORY_CACHE_ENTRIES)
+    this.pages.trim(this.sessionLimit, total - this.weight, (address, scope) => this.freeFor(address, scope))
+  }
+
+  /**
    * @param client Authorized document.
    * @param sessionMiB Per-Session MiB.
    * @param totalMiB Pool MiB.
@@ -636,8 +710,11 @@ export class DesktopHistoryPool {
         this.entries.set(key, { ...entry, estimatedBytes, window: history.window })
       }
     }
-    this.evict(this.totalLimit, MAX_HISTORY_CACHE_ENTRIES)
-    this.pages.trim(this.sessionLimit, this.totalLimit - this.weight)
+    if (this.freeTotal() < 0 || [...this.renderers.values()].some(entry => this.freeFor(entry.address, entry.scope) < 0)) {
+      this.renderers.clear()
+      this.publish({ type: 'trim-renderer' })
+    }
+    this.trimShared()
     this.changed()
   }
 
@@ -659,6 +736,17 @@ export class DesktopHistoryPool {
         if (!this.current(client, scope)) continue
         entries.push({ address, ...(scope === undefined ? {} : { scope }), estimatedBytes })
         usedBytes += estimatedBytes
+      }
+      const indexes = new Map(entries.map((entry, index) => [desktopHistoryKey(entry.address, entry.scope), index]))
+      for (const held of this.renderers.values()) {
+        if (!this.current(client, held.scope)) continue
+        const key = desktopHistoryKey(held.address, held.scope)
+        const index = indexes.get(key)
+        if (index === undefined) {
+          indexes.set(key, entries.length)
+          entries.push(held)
+        } else entries[index] = { ...held, estimatedBytes: (entries[index]?.estimatedBytes ?? 0) + held.estimatedBytes }
+        usedBytes += held.estimatedBytes
       }
     }
     return { revision: this.revision, budgetBytes: this.totalLimit, sessionBudgetBytes: this.sessionLimit, usedBytes, entries }
@@ -707,6 +795,7 @@ export class DesktopHistoryPool {
   }
 
   private invalidate(matches: (value: Pick<Ticket, 'address' | 'scope'>) => boolean): void {
+    for (const [client, entry] of this.renderers) if (matches({ address: entry.address, scope: entry.scope })) this.renderers.delete(client)
     for (const [key, entry] of this.entries) if (matches({ address: entry.address, scope: entry.scope })) this.delete(key)
     for (const [ticket, value] of this.tickets) if (matches(value)) this.tickets.delete(ticket)
   }

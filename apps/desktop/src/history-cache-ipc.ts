@@ -19,6 +19,7 @@ const address = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('session'), sessionId: id }),
   z.object({ kind: z.literal('subagent'), parentSessionId: id, childSessionId: id, mode: z.enum(['one-shot', 'continuable', 'unknown']) }),
 ]) satisfies z.ZodType<SessionAddress>
+const allocation = z.object({ address, scope: scope.optional(), estimatedBytes: seq.min(1) })
 const page = z.object({ historyVersion: epoch, beforeSeq: seq.min(1), throughSeq: seq, minMessages: seq.min(1),
   minTurns: seq.min(1), maxMessages: seq.min(1) })
   .refine(value => value.minMessages <= value.maxMessages && value.beforeSeq - 1 <= value.throughSeq)
@@ -134,6 +135,7 @@ export function installDesktopHistoryCache(
       case 'adopt':
         pool.adopt(client, seq.parse(a), opening.parse(b))
         return
+      case 'preview': return pool.preview(client, seq.parse(a))
       case 'candidate': return pool.candidate(client, seq.parse(a))
       case 'verify': return pool.verify(client, seq.parse(a), opening.parse(b))
       case 'page': return pool.page(client, seq.parse(a), page.parse(b))
@@ -147,6 +149,12 @@ export function installDesktopHistoryCache(
         const value = budget.parse(a)
         pool.budget(client, value.historyCacheSessionMiB, value.historyCachePageMiB, seq.parse(b))
         return
+      }
+      case 'renderer': {
+        if (a === undefined) return pool.renderer(client, undefined)
+        const report = allocation.parse(a)
+        return pool.renderer(client, { address: report.address, estimatedBytes: report.estimatedBytes,
+          ...(report.scope === undefined ? {} : { scope: report.scope }) })
       }
       case 'usage': return pool.usage(client)
       default: throw new Error('Unknown Desktop history cache operation')

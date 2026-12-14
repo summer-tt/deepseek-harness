@@ -16,6 +16,7 @@ import type { ClientSessionPageRequest } from '../transport.ts'
 import type { DurableHistoryWindow, HistoryAuthorization } from './history-cache.ts'
 import { historyDependsOn, historyServer } from './history-cache.ts'
 import { historyEntries } from './history-records.ts'
+import { assertSessionWireEvent } from '../session-wire-event.ts'
 
 /**
  * Read the native preload bridge when running in the product renderer.
@@ -240,6 +241,29 @@ export class DesktopHistoryClient {
     const next = (pending ?? Promise.resolve()).then(send).catch(() => { /* Retention is opportunistic. */ })
     this.pendingRetain.set(checkout.ticket, next)
     void next.then(() => { if (this.pendingRetain.get(checkout.ticket) === next) this.pendingRetain.delete(checkout.ticket) })
+  }
+
+  /**
+   * Fetch a preview independently of the live follow. A failed preview cannot delay the Host.
+   * @param checkout Live paged checkout for this Session.
+   * @returns A continuous, previously verified window, or a cache miss.
+   */
+  async preview(checkout: DesktopHistoryBinding): Promise<DurableHistoryWindow | undefined> {
+    if (checkout.address.kind !== 'session' || !this.available(checkout)) return undefined
+    const revision = this.authorizationRevision
+    try {
+      const window = await this.bridge.request('preview', checkout.ticket)
+      if (!window || revision !== this.authorizationRevision || !this.available(checkout)
+        || window.header.id !== checkout.address.sessionId || window.header.origin === 'subagent'
+        || typeof window.historyVersion !== 'string' || !window.historyVersion || window.historyVersion.length > 256) return undefined
+      const start = window.entries[0]?.event.seq
+      if (start === undefined || start < 0 || !Number.isSafeInteger(start) || window.hasMore !== (start > 0)) return undefined
+      for (const [index, entry] of window.entries.entries()) {
+        if (entry.type !== 'event' || entry.event.seq !== start + index) return undefined
+        assertSessionWireEvent(entry.event)
+      }
+      return { ...window, entries: historyEntries(window.entries) }
+    } catch (_error) { return undefined /* A detached document or rejected page leaves follow in charge. */ }
   }
 
   /**

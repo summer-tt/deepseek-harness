@@ -178,6 +178,8 @@ export interface DesktopHistoryCheckout {
   readonly window?: DesktopHistoryWindow
   /** Main authenticated a local Host with private version support. */
   readonly paged?: true
+  /** The pool has a contiguous tail for this authorized checkout. */
+  readonly preview?: true
 }
 
 /** Fixed Desktop IPC vocabulary. The native window, live document and Host are identified by main. */
@@ -189,6 +191,7 @@ export interface DesktopHistoryCommands {
   release: { args: [ticket: number, window: DesktopHistoryWindow | undefined, reset: boolean]; result: void }
   retain: { args: [ticket: number, range: DesktopHistoryRetentionRequest]; result: void }
   adopt: { args: [ticket: number, opening: DesktopHistoryOpening]; result: void }
+  preview: { args: [ticket: number]; result: DesktopHistoryWindow | undefined }
   candidate: { args: [ticket: number]; result: DesktopHistoryStagedOpening | undefined }
   verify: { args: [ticket: number, opening: DesktopHistoryOpening]; result: boolean }
   page: { args: [ticket: number, request: DesktopHistoryPageRequest]; result: DesktopHistoryWindow | undefined }
@@ -200,11 +203,12 @@ export interface DesktopHistoryCommands {
   }
   revoke: { args: [id: SessionId, scope: DesktopHistoryScope | undefined]; result: void }
   budget: { args: [budget: SessionHistoryCacheBudget, revision: number]; result: void }
+  renderer: { args: [allocation: DesktopHistoryAllocation | undefined]; result: boolean }
   usage: { args: []; result: DesktopHistoryUsage }
 }
 
 /** A definitive loss of presentation authority, or a metadata-only cache usage change. */
-export type DesktopHistoryNotice = { readonly type: 'usage' } | { readonly type: 'reset' }
+export type DesktopHistoryNotice = { readonly type: 'trim-renderer' } | { readonly type: 'usage' } | { readonly type: 'reset' }
   | { readonly type: 'revoked'; readonly scope?: DesktopHistoryScope; readonly sessionId?: SessionId }
   | { readonly type: 'version-invalidated'; readonly sessionId: SessionId; readonly scope?: DesktopHistoryScope }
   | {
