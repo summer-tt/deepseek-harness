@@ -110,7 +110,7 @@ for (const { name, count, turns, labelLength, baselineOffset } of [
     const after = baseline.binding.eventSource.getSnapshot()
     expect(after.entries).toHaveLength(count)
     expect(baseline.binding.session.getSnapshot().historyAvailability).toBe('confirmed')
-    expect(requests.at(-1)?.historyWindowStart).toBe(baselineOffset === undefined ? undefined : head + baselineOffset)
+    expect(requests.at(-1)?.historyWindowStart).toBe(head)
     if (baselineOffset !== undefined) expect(after.entries[baselineOffset]).toBe(before.entries[0])
     if (baselineOffset === 0) expect(after).toBe(before)
     if (baselineOffset === 205) {
@@ -163,17 +163,18 @@ it('displays a verified remote tail across a same-route switch before the replac
   try {
     expect(session.getSnapshot().historyAvailability).toBe('cached')
     const shown = eventSource.getSnapshot()
-    expect(shown.entries).toHaveLength(1_500)
-    expect(shown.entries[0]?.event.seq).toBe(101)
-    expect(shown.hasMore).toBe(true)
+    expect(shown.entries).toHaveLength(count)
+    expect(shown.entries[0]?.event.seq).toBe(0)
+    expect(shown.hasMore).toBe(false)
     expect(session.readingPosition?.('chat')?.read()).toEqual({ seq: 1_580 })
     await session.loadOlder()
     expect(mock.remote.session.page).not.toHaveBeenCalled()
-    await vi.waitFor(() => { expect(requests[1]?.historyWindowStart).toBe(101) })
+    await vi.waitFor(() => { expect(requests[1]?.historyWindowStart).toBe(0) })
     followReady.resolve(undefined)
     await reopened.ready
     expect(session.getSnapshot().historyAvailability).toBe('confirmed')
-    expect(eventSource.getSnapshot()).toBe(shown)
+    expect(eventSource.getSnapshot().entries[0]?.event.seq).toBe(101)
+    expect(eventSource.getSnapshot().hasMore).toBe(true)
     mock.remote.session.page.mockResolvedValueOnce(ok({
       records: opening.records.slice(0, 101), cursor: opening.cursor, hasMore: false,
     }))
@@ -274,10 +275,10 @@ for (const mode of ['release', 'freeze']) {
     const middle = page(600, 1_199)
     mock.remote.session.page.mockResolvedValueOnce(ok({ ...middle, cursor: 1_799 }))
     const oldest = page(0, 599)
-    const oversized = mode === 'freeze'
+    const oversizedSeq = mode === 'freeze' ? 350 : 249
     const records = oldest.records.map((entry) => {
-      if (entry.event.seq === 300) return { ...entry, event: { ...entry.event, type: 'turn/end' } }
-      return oversized && entry.event.seq === 350 ? record(350, 'x'.repeat(1_100_000)) : entry
+      if (entry.event.seq === 250) return { ...entry, event: { ...entry.event, type: 'turn/end' } }
+      return entry.event.seq === oversizedSeq ? record(oversizedSeq, 'x'.repeat(1_100_000)) : entry
     })
     mock.remote.session.page.mockResolvedValueOnce(ok({ ...oldest, records, cursor: 1_799 }))
     const { ctx, connection } = await start()
@@ -292,7 +293,7 @@ for (const mode of ['release', 'freeze']) {
     const complete = eventSource.getSnapshot()
     expect(complete.hasMore).toBe(false)
     expect(complete.entries).toHaveLength(1_800)
-    const expectedStart = oversized ? 351 : 301
+    const expectedStart = mode === 'freeze' ? 351 : 251
     session.readingPosition?.('chat')?.write({ seq: 100, offset: 8 })
     if (mode === 'freeze') {
       const generation = connection.generation.getSnapshot()?.id
@@ -317,7 +318,7 @@ for (const mode of ['release', 'freeze']) {
     const off = source.subscribe(published)
     try {
       await wider.ready
-      expect(requests.at(-1)?.historyWindowStart).toBe(expectedStart)
+      expect(requests.at(-1)?.historyWindowStart).toBe(0)
       expect(published).toHaveBeenCalledOnce()
       expect(source.getSnapshot().change.kind).toBe('replace')
       expect(source.getSnapshot().entries[expectedStart - 200]).toBe(cached.entries[0])
@@ -368,6 +369,125 @@ it('retains an entire 1,500-record window with a nonzero head even when its firs
   expect(cached.entries[0]).toBe(before.entries[0])
   await next.ready
   expect(next.binding.eventSource.getSnapshot()).toBe(cached)
+})
+
+const versionedRoute = { ...ROUTE, cacheEpoch: 'paired', cacheRevision: 1, historyPageVersion: 4 } as const
+
+for (const id of [A, PARENT]) {
+  it(`keeps the displayed prefix and pages from its head after a smaller verified opening for ${id}`, async ({ mock, start }) => {
+    catalog(mock, id)
+    const requests: SessionFollowRequest[] = []
+    const version = 'journal-one'
+    mock.stream(FOLLOW, ([value], stream) => {
+      const request = followRequest(value)
+      requests.push(request)
+      const opening = requests.length === 1 ? page(2, 6) : page(5, 8)
+      stream.push({ ...followSnapshot(opening, request), historyVersion: version })
+    })
+    const { ctx } = await start()
+    await ctx.sessions.refresh()
+    await emit(mock, 'api-session/history-owner', OWNER)
+    if (id === PARENT) await emit(mock, 'api-session/history-route', versionedRoute)
+    using first = ctx.sessions.retain(id, { source: 'gateway' })
+    await first.ready
+    const prefix = first.binding.eventSource.getSnapshot().entries
+    first.release()
+    using returned = ctx.sessions.retain(id, { source: 'gateway' })
+    const { session, eventSource } = returned.binding
+    await returned.ready
+    const merged = eventSource.getSnapshot()
+    expect(merged.entries.map(entry => entry.event.seq)).toEqual([2, 3, 4, 5, 6, 7, 8])
+    expect(merged.entries[0]).toBe(prefix[0])
+    expect(merged.hasMore).toBe(true)
+    for (const request of requests) expect(request).toMatchObject(id === PARENT
+      ? { verifiedHistoryWindow: true, historyRouteEpoch: ROUTE.routeEpoch, remoteHistoryPageVersion: 4 }
+      : { verifiedHistoryWindow: true, browserHistoryVersion: true })
+    expect(mock.remote.session.page).not.toHaveBeenCalled()
+    mock.remote.session.page.mockResolvedValueOnce(ok({ ...page(0, 1), cursor: 8, historyVersion: version }))
+    await session.loadOlder()
+    expect(mock.remote.session.page).toHaveBeenCalledWith(expect.objectContaining({
+      beforeSeq: 2, throughSeq: 8, ...(id === A ? { browserHistoryVersion: true } : {}),
+    }))
+    expect(eventSource.getSnapshot().entries.map(entry => entry.event.seq)).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8])
+    expect(eventSource.getSnapshot().hasMore).toBe(false)
+  })
+}
+
+for (const cause of ['conflict', 'missing', 'changed', 'unnegotiated', 'gap', 'shortened', 'reauthorized']) {
+  it(`excludes the previous prefix on a ${cause} relay opening`, async ({ mock, start }) => {
+    catalog(mock, PARENT)
+    const route = cause === 'unnegotiated' ? ROUTE : versionedRoute
+    let opening = page(1, 6)
+    let version: string | undefined = 'journal-one'
+    mock.stream(FOLLOW, ([value], stream) => {
+      const frame = followSnapshot(opening, followRequest(value))
+      stream.push(version === undefined ? frame : { ...frame, historyVersion: version })
+    })
+    const { ctx } = await start()
+    await ctx.sessions.refresh()
+    await emit(mock, 'api-session/history-owner', OWNER)
+    await emit(mock, 'api-session/history-route', route)
+    using first = ctx.sessions.retain(PARENT, { source: 'gateway' })
+    await first.ready
+    first.release()
+    if (cause === 'reauthorized') {
+      await emit(mock, 'api-session/history-route', { ...route, routeEpoch: 'other', cacheEpoch: 'other', cacheRevision: 2 })
+    }
+    if (cause === 'missing') version = undefined
+    if (cause === 'changed') version = 'journal-two'
+    opening = page(cause === 'gap' ? 9 : 4, cause === 'shortened' ? 5 : 10)
+    if (cause === 'conflict') opening = { ...opening, records: opening.records.map(item =>
+      item.event.seq === 5 ? record(5, 'changed') : item) }
+    using returned = ctx.sessions.retain(PARENT, { source: 'gateway' })
+    await returned.ready
+    const current = returned.binding.eventSource.getSnapshot()
+    expect(current.entries.map(entry => entry.event)).toEqual(opening.records.map(record => record.event))
+    expect(current.hasMore).toBe(true)
+  })
+}
+
+it('remembers the consumed head at the tail across byte eviction, abandoned opens and an unconsumed prefetch', async ({ mock, start }) => {
+  catalog(mock, A)
+  const requests: SessionFollowRequest[] = []
+  const pending = Promise.withResolvers<undefined>()
+  mock.stream(FOLLOW, async ([value], stream) => {
+    const request = followRequest(value)
+    requests.push(request)
+    if (requests.length === 2) await pending.promise
+    stream.push(followSnapshot(page(4, 6), request))
+  })
+  const { ctx } = await start()
+  await ctx.sessions.refresh()
+  await emit(mock, 'api-session/history-owner', OWNER)
+  using first = ctx.sessions.retain(A, { source: 'gateway' })
+  await first.ready
+  const { session } = first.binding
+  mock.remote.session.page.mockResolvedValueOnce(ok({ records: [record(2), record(3, 'x'.repeat(600_000))], cursor: 6, hasMore: true }))
+  await session.loadOlder()
+  const position = session.readingPosition?.('chat')
+  expect(position).toBeDefined()
+  position?.write({ seq: 2 })
+  position?.write(undefined)
+  mock.remote.session.page.mockResolvedValueOnce(ok({ ...page(0, 1), cursor: 6 }))
+  await session.loadOlder({ deferConsumption: true })
+  expect(session.getSnapshot().historyLoadStatus).toBe('pendingConsumption')
+  expect(first.binding.eventSource.getSnapshot().entries[0]?.event.seq).toBe(2)
+  first.release()
+  ctx.sessionHistoryCache.setBudget({ historyCacheSessionMiB: 1, historyCachePageMiB: 8 })
+  try {
+    using abandoned = ctx.sessions.retain(A, { source: 'gateway' })
+    await mock.streams.opened(FOLLOW, 2)
+    expect(abandoned.binding.eventSource.getSnapshot().entries.map(entry => entry.event.seq)).toEqual([4, 5, 6])
+    expect(abandoned.binding.session.readingPosition?.('chat')?.read()).toBeUndefined()
+  } finally { pending.resolve(undefined) }
+  using next = ctx.sessions.retain(A, { source: 'gateway' })
+  await next.ready
+  expect(requests.slice(1).map(request => request.historyWindowStart)).toEqual([2, 2])
+  expect(mock.remote.session.page).toHaveBeenCalledTimes(2)
+  next.release()
+  using again = ctx.sessions.retain(A, { source: 'gateway' })
+  await again.ready
+  expect(requests.at(-1)?.historyWindowStart).toBe(2)
 })
 
 it('accepts a disjoint authoritative baseline at the old projection watermark', async ({ mock, start }) => {

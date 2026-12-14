@@ -117,8 +117,9 @@ it('keeps a whole admitted window by identity, including partial Turns and empty
   }))) }
   cache.retain(target, grant, partial)
   expect(cache.read(target, grant)).toBe(partial)
-  cache.retain(target, grant, partial, true)
-  expect(cache.read(target, grant)).toEqual({ ...partial, hasMore: true })
+  const incomplete = { ...partial, hasMore: true }
+  cache.retain(target, grant, incomplete)
+  expect(cache.read(target, grant)).toBe(incomplete)
   const empty = windowOf(target.sessionId, '', 0)
   cache.retain(target, grant, empty)
   expect(cache.read(target, grant)).toBe(empty)
@@ -147,18 +148,17 @@ it('skips an oversized prefix and retains the oldest fitting Turn boundary with 
   expect(cache.read(target, grant)?.entries[0]).toBe(afterHugeHead[1])
 })
 
-it('measures only the last 1,500 direct records and retains a suffix from a Turn boundary', () => {
+it('retains more than 1,500 records and stops measuring when the byte budget excludes a record', () => {
   const { cache, grant } = authorized()
   const target = address(0)
-  const window = windowOf(target.sessionId, 'short', 1_502)
+  const window = windowOf(target.sessionId, 'short', 1_602)
   const entries = [...window.entries]
-  for (const index of [0, 1]) {
-    Object.defineProperty(entries, index, { get: () => { throw new Error('discarded prefix was read') } })
-  }
+  entries[1] = windowOf(target.sessionId, 'x'.repeat(1_100_000), 1, 1).entries[0]!
+  Object.defineProperty(entries, 0, { get: () => { throw new Error('discarded prefix was read') } })
   cache.retain(target, grant, { ...window, entries })
   const retained = cache.read(target, grant)
   expect(retained?.hasMore).toBe(true)
-  expect(retained?.entries).toHaveLength(1_500)
+  expect(retained?.entries).toHaveLength(1_600)
   expect(retained?.entries[0]).toBe(window.entries[2])
   expect(retained?.entries.at(-1)).toBe(window.entries.at(-1))
 })
@@ -349,7 +349,7 @@ it('isolates the complete parent/child address and rejects ambiguous relay route
   if (replacement === undefined) throw new Error('expected replacement route authorization')
   const current = windowOf(childSessionId, 'replacement')
   cache.retain(one, replacement, current)
-  cache.retain(one, grant, windowOf(childSessionId, 'obsolete'), true)
+  cache.retain(one, grant, windowOf(childSessionId, 'obsolete'))
   expect(cache.read(one, grant)).toBeUndefined()
   expect(cache.read(one, replacement)).toBe(current)
   expect(cache.readPosition(one, 'chat')).toBeUndefined()

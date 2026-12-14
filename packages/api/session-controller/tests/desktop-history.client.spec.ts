@@ -102,6 +102,7 @@ async function relayDesktop(mock: RemoteMock, start: () => Promise<TestClient>, 
     entries: pageRecords([ev.turnStart(SessionSeq(400), 1)]) }
   mock.stream(FOLLOW, ([value], stream) => {
     const follow = value as SessionFollowRequest
+    requests.push(follow)
     const frame = followSnapshot(historyValue([ev.turnStart(SessionSeq(400), 1)], true), follow)
     stream.push(follow.desktopHistoryOpening === undefined ? { ...frame, historyVersion: state.version } : {
       ...frame, records: [], desktopHistoryOpening: follow.desktopHistoryOpening, historyVersion: version,
@@ -133,8 +134,28 @@ async function relayDesktop(mock: RemoteMock, start: () => Promise<TestClient>, 
   await authorize(mock)
   mock.streams.push('$events', { type: 'emit', event: 'api-session/history-route', args: [route] })
   await mock.streams.drained('$events')
-  return { state, desktop, id, route, version, late, answer, retained: ctx.sessions.retain(id, { source: 'gateway' }) }
+  return { state, desktop, id, route, version, late, answer, ctx, retained: ctx.sessions.retain(id, { source: 'gateway' }) }
 }
+
+it('keeps consumed relay pages across a same-version reconnect and remembers the displayed head without a warm seed', async ({ mock, start }) => {
+  const { retained, id, ctx } = await relayDesktop(mock, start, 'cold')
+  using ref = retained
+  await ref.ready
+  const { session, eventSource } = ref.binding
+  await session.loadOlder()
+  const displayed = eventSource.getSnapshot().entries
+  expect(displayed[0]?.event.seq).toBe(256)
+  mock.streams.fail(FOLLOW, new RemoteStreamCarrierError('reconnect with a narrower opening'))
+  await mock.streams.opened(FOLLOW, 2)
+  await mock.streams.drained(FOLLOW)
+  expect(eventSource.getSnapshot().entries).toHaveLength(145)
+  expect(eventSource.getSnapshot().entries[0]).toBe(displayed[0])
+  ref.release()
+  using next = ctx.sessions.retain(id, { source: 'gateway' })
+  await next.ready
+  expect(requests.at(-1)?.historyWindowStart).toBe(256)
+  expect(mock.remote.session.page).not.toHaveBeenCalled()
+})
 
 it('seeks remote anchors through Main and rejects a late result after rewind', async ({ mock, start }) => {
   const { state, desktop, id, route, version, late, answer, retained } = await relayDesktop(mock, start)
