@@ -345,7 +345,7 @@ export function apply(ctx: Context, config: Config = Config({})): void {
         return (phase === 'plain' || phase === 'claimed') && composerBlocks.storeFor(id).getSnapshot() === undefined
       },
       canTransfer: () => transferAllowed,
-      canPrompt: () => promptAllowed,
+      canPrompt: () => promptAllowed && !inputHub.draftSuspended(id),
       activeTurn: () => {
         if (turnSource.getSnapshot() === undefined) return undefined
         const events = binding.eventSource.getSnapshot().entries
@@ -369,6 +369,7 @@ export function apply(ctx: Context, config: Config = Config({})): void {
       },
       release: (ids) => { conversation.releaseDraftAttachments(conversation.resolveDraftAttachments(ids)) },
       vacate: (ids) => {
+        if (inputHub.queueImagesHidden(id)) inputHub.releaseDraftSession(id, shell)
         shell.adoptDraft('', [])
         conversation.releaseDraftAttachments(conversation.resolveDraftAttachments(ids))
       },
@@ -378,6 +379,7 @@ export function apply(ctx: Context, config: Config = Config({})): void {
         return {
           text: state.draft,
           attachmentIds: state.attachmentIds,
+          imagesHidden: inputHub.queueImagesHidden(id),
           images: present.flatMap(attachment => attachment.kind === 'image'
             ? [{ id: attachment.id, file: attachment.file }]
             : []),
@@ -406,6 +408,7 @@ export function apply(ctx: Context, config: Config = Config({})): void {
     queueEditors.set(binding, editor)
     binding.ctx.effect(() => () => {
       editor.dispose()
+      if (editor.ownsComposer) inputHub.releaseDraftSession(id, shell)
       stopTurn()
       allowPrompt()
       allowTransfer()

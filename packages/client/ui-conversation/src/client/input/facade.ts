@@ -376,6 +376,9 @@ export class SessionInputShell implements SessionInput {
     return this.disposed || frozen(this.core.state.phase)
   }
 
+  /** Only the active queue editor may reclaim its temporarily hidden images. */
+  get editingQueue(): boolean { return this.deps.queueEditorBusy?.() === true }
+
   /** Append ordered attachment ids unless an admission transaction is locked. */
   addAttachments(ids: readonly DraftAttachmentId[]): boolean {
     if (this.disposed || frozen(this.snapshot.phase)) return false
@@ -458,7 +461,7 @@ export class SessionInputShell implements SessionInput {
     if (this.disposed) return
     // One submission handler: while a queue row occupies the composer, the
     // gesture delivers that row and never runs the ordinary submit machine.
-    if (this.deps.queueEditorBusy?.() === true) { this.deps.queueEditorSubmit?.(mode); return }
+    if (this.editingQueue) { this.deps.queueEditorSubmit?.(mode); return }
     const blocked = this.deps.draftGuard?.()
     if (blocked !== undefined) { this.notify('error', blocked); return }
     const timestamp = Date.now()

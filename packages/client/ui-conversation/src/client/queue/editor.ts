@@ -58,6 +58,8 @@ export interface QueueComposerState {
   readonly text: string
   /** Ordered rail ids, images and generic files alike. */
   readonly attachmentIds: readonly DraftAttachmentId[]
+  /** A temporary loss of authorization hides the rail without changing the user's selection. */
+  readonly imagesHidden?: boolean
   /** Picked images the edit created, so an untouched row keeps its own ordering. */
   readonly images: readonly { readonly id: DraftAttachmentId; readonly file: File }[]
 }
@@ -345,7 +347,7 @@ export class QueueEditor {
       if (this.write({ ...intent, text: composer.text })) this.savedText = composer.text
       else this.update()
     }
-    if (sameFiles(picked, this.pickedFiles)) return
+    if (composer.imagesHidden || sameFiles(picked, this.pickedFiles)) return
     this.pickedFiles = picked
     void this.savePicked(picked)
   }

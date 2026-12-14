@@ -88,6 +88,7 @@ export class InputHub implements SessionInputResolver {
   private readonly mounted = new Map<SessionId, { session: SessionFace; shell: SessionInputShell }>()
   private readonly parkedImages = new Map<SessionId, DraftAuthorization & {
     readonly ids: readonly DraftAttachmentId[]
+    readonly queueEdit?: boolean
     readonly failure?: string
   }>()
   private readonly routes = new Map<string, SessionHistoryRoute>()
@@ -175,7 +176,7 @@ export class InputHub implements SessionInputResolver {
       this.releaseDraftSession(id)
       return
     }
-    this.parkedImages.set(id, { ids, ...grant })
+    this.parkedImages.set(id, { ids, ...grant, queueEdit: mounted.shell.editingQueue })
     mounted.shell.discardAttachments(ids)
   }
 
@@ -184,7 +185,7 @@ export class InputHub implements SessionInputResolver {
     const mounted = this.mounted.get(id)
     const grant = this.authorization(id)
     if (!images || !mounted || !grant) return
-    if (mounted.session.getSnapshot().removed || images.ownerEpoch !== grant.ownerEpoch
+    if (mounted.session.getSnapshot().removed || images.ownerEpoch !== grant.ownerEpoch || !!images.queueEdit !== mounted.shell.editingQueue
       || (images.route && (!grant.route || !sameDraftRoute(images.route, grant.route)))) {
       this.releaseDraftSession(id)
       return
@@ -195,8 +196,9 @@ export class InputHub implements SessionInputResolver {
     if (images.failure !== undefined && present.length > 0) mounted.shell.notify('error', images.failure)
   }
 
-  /** Release both mounted and parked images for a withdrawn Session. */
-  releaseDraftSession(id: SessionId): void {
+  /** Release all draft images. A departing queue editor can release only its own shell's images. */
+  releaseDraftSession(id: SessionId, shell?: SessionInputShell): void {
+    if (shell && this.mounted.get(id)?.shell !== shell) return
     const images = this.mountedImages(id)
     this.mounted.get(id)?.shell.discardAttachments(images)
     const parked = this.parkedImages.get(id)?.ids ?? []
@@ -212,12 +214,16 @@ export class InputHub implements SessionInputResolver {
   private detachShell(session: SessionFace, shell: SessionInputShell): void {
     const id = session.sessionId
     const drafts = shell.dispose()
-    if (this.mounted.get(id)?.shell === shell) this.mounted.delete(id)
+    if (this.mounted.get(id)?.shell === shell) {
+      this.mounted.delete(id)
+      // A later binding recovers an edited row explicitly from the queue editor's saved record.
+      if (this.parkedImages.get(id)?.queueEdit) this.releaseDraftSession(id)
+    }
     if (drafts.length === 0) return
     const conversation = this.rootCtx.get('conversation') as ConversationAttachmentFace | undefined
     if (conversation === undefined) return
     const attachments = conversation.resolveDraftAttachments(drafts)
-    const grant = session.getSnapshot().removed ? undefined : this.authorization(id)
+    const grant = session.getSnapshot().removed || shell.editingQueue ? undefined : this.authorization(id)
     const images: DraftAttachmentId[] = []
     for (const attachment of attachments) {
       if (grant && attachment.kind === 'image') images.push(attachment.id)
@@ -241,6 +247,9 @@ export class InputHub implements SessionInputResolver {
     const route = this.routes.get(host)
     return host && route?.available && route.routeEpoch ? { ownerEpoch, route } : undefined
   }
+
+  /** A suspended queue edit still owns its saved files while its composer shows no images. */
+  queueImagesHidden(id: SessionId): boolean { return this.parkedImages.get(id)?.queueEdit === true }
 
   /** Keep a hidden draft intact until the current binding can display its images again. */
   draftSuspended(id: SessionId): boolean {
