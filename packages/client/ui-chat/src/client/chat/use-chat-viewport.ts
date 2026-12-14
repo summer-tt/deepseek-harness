@@ -377,6 +377,9 @@ export class ChatViewport {
           elements.scroller.scrollTop = priorTop
         }
         start = elements.scroller.scrollTop
+        // Clearing the composer can clamp the scrollport before this input adds its rows.
+        // A delayed scroll from that clamp belongs to the fold, even before its first frame.
+        if (tail && input) this.observation = { top: start, landing: null }
         const originalRoom = this.spacerHeight()
         initialHeight = Math.max(elements.column.offsetHeight, elements.scroller.scrollHeight - originalRoom)
         if (tail && !input) {
