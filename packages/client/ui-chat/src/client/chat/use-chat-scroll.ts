@@ -42,9 +42,11 @@ interface ChatScrollState extends ChatReadingState {
   readonly loadEarlier: ChatNavigation['loadEarlier']
   readonly historyInputHeld: boolean
   readonly historyProcessing: boolean
+  readonly restoring: boolean
   readonly historyPending: boolean
   readonly historyEdgeRef: (element: HTMLDivElement | null) => void
   readonly returnToBottom: () => void
+  readonly pauseForReveal: () => void
   readonly motion: FlowMotionRows
 }
 
@@ -67,11 +69,11 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
   const durableFirstSeq = historyWindow?.firstSeq
   const navigationInput = useMemo(() => ({
     firstSeq, durableFirstSeq, loadingOlder, hasMore, historyLoadStatus, isOpen, loadOlder, consumeOlder, loadThrough,
-    liveListVisible,
+    liveListVisible, restoreWindow: input.restoreWindow,
     ...(input.readWindow === undefined ? {} : { readWindow: input.readWindow }),
     ...(input.onExactWindow === undefined ? {} : { onExactWindow: input.onExactWindow }),
   }), [firstSeq, durableFirstSeq, loadingOlder, hasMore, historyLoadStatus, isOpen, loadOlder, consumeOlder, loadThrough,
-    liveListVisible, input.readWindow, input.onExactWindow])
+    liveListVisible, input.restoreWindow, input.readWindow, input.onExactWindow])
   const { navigation, busyTurn, historyPending, historyProcessing } = useChatNavigation(viewport, reading, navigationInput)
   const content = useRef<{ input: ChatScrollInput; applied: ChatScrollInput | null; opened: boolean }>({
     input, applied: null, opened: false,
@@ -97,6 +99,10 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
       const position = current.chatScroll.read()
       if (position?.seq !== undefined) navigation.restorePosition(position)
       else reading.restore(position)
+      return
+    }
+    if (current.liveListVisible === false) {
+      content.current.applied = current
       return
     }
     const reconciled = (current.historyWindow?.reconciliation !== previous?.historyWindow?.reconciliation)
@@ -142,21 +148,24 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
   }, [reading, navigation])
 
   useLayoutEffect(() => {
+    const active = () => content.current.opened && content.current.input.liveListVisible !== false
     const disconnectViewport = viewport.connect({
+      navigationLanding: (landing) => { if (active()) reading.acceptNavigation(landing) },
       scroll: (event) => {
-        if (!content.current.opened) return
+        if (!active()) return
         if (!event.movedByReader && viewport.motion.foldActive()) return
         if (event.movedByReader) navigation.cancelRestoration()
         else if (navigation.restoring) return
         reading.onScroll(event)
       },
-      beforeDetach: () => { reading.savePendingPosition() },
+      beforeDetach: () => { if (active()) reading.savePendingPosition() },
       innerScroll: (capture) => {
-        if (!content.current.opened) return
+        if (!active()) return
         navigation.cancelRestoration()
         reading.onInnerScroll(capture)
       },
       scrollEnd: (outer) => {
+        if (!active()) return
         reading.onScrollEnd(outer)
         navigation.requestHistoryCheck()
       },
@@ -173,7 +182,7 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
         reading.interruptFollow()
       },
       resize: () => {
-        if (!content.current.opened) return
+        if (!active()) return
         navigation.requestHistoryCheck()
         if (navigation.contentCommitted()) {
           navigation.reconcile()
@@ -217,7 +226,7 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
     if (layoutChanged) viewport.invalidate()
     viewport.reclaimBelow()
     processContent()
-    if (layoutChanged && content.current.opened) reading.refreshActiveTurn()
+    if (liveListVisible && layoutChanged && content.current.opened) reading.refreshActiveTurn()
     if (content.current.opened) navigation.requestHistoryCheck()
   }, [
     viewport, reading, processContent, navigationInput, isOpen, order, lastKey, lastIsUser,
@@ -237,6 +246,14 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
     })
   }, [transcriptView, viewport, reading, cancelPendingFollow])
 
+  const pauseForReveal = useCallback(() => {
+    cancelPendingFollow()
+    navigation.cancel()
+    reading.interruptFollow()
+    reading.interruptReconciliation()
+    reading.pauseFollowing()
+  }, [navigation, reading, cancelPendingFollow])
+
   const returnToBottom = useCallback(() => {
     cancelPendingFollow()
     navigation.cancel()
@@ -248,10 +265,11 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
     navigateToTurn: navigation.navigateToTurn,
     navigateToTurnLegacy: (item) => { navigation.navigateToTurnLegacy(item) },
     loadEarlier: navigation.loadEarlier,
+    restoring: navigation.restoring && historyLoadStatus !== 'error',
     historyPending,
     historyProcessing,
     historyInputHeld,
     historyEdgeRef: viewport.setHistoryEdge,
-    returnToBottom,
+    returnToBottom, pauseForReveal,
   }
 }

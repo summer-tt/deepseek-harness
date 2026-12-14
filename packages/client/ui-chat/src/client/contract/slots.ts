@@ -319,6 +319,8 @@ export interface ChatScrollPosition {
   readonly scrollTop: number
   /** Durable position used for paging and for choosing a surviving row. */
   readonly seq?: number
+  /** Last detached page containing this row. Reauthorize the range on every visit. */
+  readonly historyPage?: { readonly start: number; readonly end: number; readonly turn: number }
   /** Offset inside a capped process group when the anchor was in its body. */
   readonly groupTop?: number
 }
@@ -377,6 +379,9 @@ export interface ChatViewInjected {
    * window. Omitted when this Session has no local exact reader, so a jump pages as before.
    */
   readWindow?: ((seq: number) => Promise<ChatReadingWindow | undefined>) | undefined
+  /** Read a contiguous history page. Cache hits can be used before the first paint. */
+  readRange?: ((start: number, end: number, cacheOnly: boolean) =>
+    ChatReadingWindow | Promise<ChatReadingWindow | undefined> | undefined) | undefined
   /**
    * Build one detached assembler over the Conversation registries, for a historical region.
    * Omitted when this view cannot host a region, so no region is ever created.

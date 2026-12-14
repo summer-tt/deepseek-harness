@@ -22,6 +22,9 @@ export interface ChatNavigationInput extends Pick<ChatViewSlotProps, 'loadOlder'
    * @returns whether the window was actually published; false falls back to paging.
    */
   readonly onExactWindow?: ((window: ChatReadingWindow) => boolean) | undefined
+  /** Return a cached page before opening, or read the missing range once confirmed. */
+  readonly restoreWindow?: ((position: ChatScrollPosition, cacheOnly: boolean) =>
+    ChatReadingWindow | Promise<ChatReadingWindow | undefined> | undefined) | undefined
   readonly firstSeq: ChatNode['anchorSeq'] | null
   readonly hasMore: boolean
   readonly loadingOlder: boolean
@@ -54,6 +57,7 @@ export interface ChatReadingWindow {
   readonly anchorTurn?: number
   /** The exact rail mark that started this jump, kept so a failed region can recover once. */
   readonly anchorItem?: TurnRailItem
+  readonly position?: ChatScrollPosition
 }
 
 interface TurnJump {
@@ -69,7 +73,7 @@ type HistoryIntent = 'none' | 'auto' | 'manual'
 /** Owns one replaceable turn jump and the anchor retained while history loads. */
 export class ChatNavigation {
   private jump: TurnJump | null = null
-  private restoration: { readonly position: ChatScrollPosition; readonly seq: number; requestedHead?: number | null } | null = null
+  private restoration: { readonly position: ChatScrollPosition; readonly seq: number; requestedHead?: number | null; exact?: 'pending' | 'miss' } | null = null
   private settleFrame: number | null = null
   private historyFrame: number | null = null
   private historyIntent: HistoryIntent = 'none'
@@ -182,8 +186,8 @@ export class ChatNavigation {
     }
     this.jump = jump
     this.onBusyTurn(jump.turn)
-    // An exact local window is tried first: it reaches the target without pulling every
-    // offset between the tail and it. Every other outcome pages as before, so a remote Host,
+    // An exact window is tried first: it reaches the target without pulling every
+    // offset between the tail and it. Every other outcome pages as before, so an older Host,
     // a cold journal, a missing Turn or a failed read still lands the ordinary way.
     const readWindow = this.input.readWindow
     const target = item.anchor.seq
@@ -368,6 +372,32 @@ export class ChatNavigation {
     const { isOpen, hasMore, loadingOlder, historyLoadStatus, firstSeq, durableFirstSeq } = this.input
     const head = durableFirstSeq === undefined ? firstSeq : durableFirstSeq
     const missingPrefix = hasMore && (head === null || head > seq)
+    if (missingPrefix && this.input.restoreWindow !== undefined) {
+      if (restoration.exact === 'pending') return
+      if (restoration.exact === undefined) {
+        const page = this.input.restoreWindow(position, !isOpen)
+        if (page instanceof Promise) {
+          restoration.exact = 'pending'
+          const finish = (window?: ChatReadingWindow) => {
+            if (this.restoration !== restoration) return
+            if (window !== undefined && this.input.onExactWindow?.(window)) this.restoration = null
+            else {
+              if (isOpen) restoration.exact = 'miss'
+              else delete restoration.exact
+              if (this.input.isOpen) this.reconcileRestoration()
+            }
+          }
+          void page.then(finish, () => { finish() })
+          return
+        }
+        if (page !== undefined && this.input.onExactWindow?.(page)) {
+          this.restoration = null
+          return
+        }
+        if (!isOpen) return
+        restoration.exact = 'miss'
+      }
+    }
     const landing = missingPrefix ? null : this.viewport.restoreDurable(position, isOpen)
     if (landing === 'revealing') {
       if (this.settleFrame === null && typeof requestAnimationFrame === 'function') {

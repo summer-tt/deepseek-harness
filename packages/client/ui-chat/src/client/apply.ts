@@ -364,6 +364,11 @@ export function apply(ctx: Context): void {
           readWindow: seq => ctx.sessions.binding(sessionId) === binding
             ? readExactTurn(session, seq)
             : Promise.resolve(undefined),
+          readRange: (start, end) => {
+            if (ctx.sessions.binding(sessionId) !== binding) return undefined
+            const cached = session.peekHistory?.(start, end)
+            return cached ?? session.seekHistory(start, end)
+          },
           // A historical region assembles through the registries this conversation already
           // registered, so its rows use the same definitions as the live window.
           createHistoryAssembler: () => ctx.uiConversation.createAssembler(),

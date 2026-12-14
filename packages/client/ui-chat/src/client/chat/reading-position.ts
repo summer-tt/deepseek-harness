@@ -43,7 +43,9 @@ export function chatReadingPosition(
     }),
     read: () => positionOf(handle.read()),
     save: (value) => {
-      if (value === null || value.seq !== undefined) handle.write(value ?? undefined)
+      if (value !== null && value.seq === undefined) return
+      if (occurrence === 'main') handle.write(value ?? undefined, { atTail: value === null })
+      else handle.write(value ?? undefined)
     },
   }
 }
