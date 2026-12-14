@@ -7,7 +7,7 @@ import { build } from 'vite'
 import { beforeAll, expect, it, onTestFinished, vi } from 'vitest'
 import {
   BYTES_PER_MIB, fitsHistoryReply, retainedWeightWithin, type SeekReplyMetadata,
-  type DesktopHistoryBridge, type DesktopHistoryNotice,
+  type DesktopHistoryBridge, type DesktopHistoryCommands, type DesktopHistoryNotice,
   type DesktopHistoryScope, type DesktopHistoryWindow,
 } from '@deepseek-ai/dsh-api-session-controller/desktop-history-cache'
 import type { SessionAddress, SessionHistoryRoute } from '@deepseek-ai/dsh-api-session-controller/types'
@@ -221,6 +221,11 @@ function historyFor(target: ReturnType<typeof address>, text: string, count = 1)
       },
     })),
   }
+}
+
+function inlineEntries(read: DesktopHistoryCommands['page' | 'seek' | 'relaySeek']['result']) {
+  if (!read || !('entries' in read)) throw new Error('Expected a complete inline history reply')
+  return read.entries
 }
 
 async function checkout(bridge: DesktopHistoryBridge, target: SessionAddress, scope?: DesktopHistoryScope) {
@@ -766,7 +771,7 @@ it('cancels only the revoked Host while another shared read survives a window cl
   expect(signals.get(a.scope.serverId)?.aborted).toBe(true)
   expect(signals.get(b.scope.serverId)?.aborted).toBe(false)
   expect(results.slice(0, 3)).toEqual([undefined, undefined, undefined])
-  expect(results[3]?.entries).toEqual(b.page.records)
+  expect(inlineEntries(results[3])).toEqual(b.page.records)
   expect((await second.history.request('usage')).entries).toMatchObject([{ address: b.target, scope: b.scope }])
 })
 
@@ -942,11 +947,11 @@ it('reuses bounded, aligned pages across windows with current private Host recor
   await first.history.request('retain', a.ticket, { historyVersion: 'v1', startSeq: 1536, endSeq: 1700 })
   expect(await second.history.request('usage')).toEqual(before)
   const window = await second.history.request('page', b.ticket, probe)
-  expect(window?.entries).toEqual(canonical.entries.slice(1400, 1700))
+  expect(inlineEntries(window)).toEqual(canonical.entries.slice(1400, 1700))
   expect(window).toMatchObject({ historyVersion: 'v1', hasMore: true })
   const extended = await second.history.request('page', b.ticket, { ...probe, maxMessages: 1100 })
-  expect(extended?.entries).toHaveLength(1100)
-  expect(extended?.entries).toEqual(canonical.entries.slice(600, 1700))
+  expect(inlineEntries(extended)).toHaveLength(1100)
+  expect(inlineEntries(extended)).toEqual(canonical.entries.slice(600, 1700))
   expect(await second.history.request('page', b.ticket, { ...probe, throughSeq: 1800 })).toBeUndefined()
   expect(await second.history.request('page', b.ticket, { ...probe, historyVersion: 'renderer-version' })).toBeUndefined()
   await expect(first.history.request('retain', a.ticket, { historyVersion: 'v1', startSeq: 255, endSeq: 257 })).rejects.toThrow()
@@ -1169,7 +1174,7 @@ it('answers one exact target window without reading the journal between the targ
   // Retention itself spends one private witness; the seek below must add none.
   calls.length = 0
   const window = await second.history.request('seek', b.ticket, { historyVersion: 'v1', startSeq: 1600, endSeq: 1602 })
-  expect(window?.entries.map(entry => entry.event.seq)).toEqual([1600, 1601])
+  expect(inlineEntries(window).map(entry => entry.event.seq)).toEqual([1600, 1601])
   expect(window).toMatchObject({ startSeq: 1600, endSeq: 1602, historyVersion: 'v1' })
   // Retained offsets answer from one version probe: no record body crosses the private channel.
   expect(calls).toEqual([undefined])
@@ -1195,7 +1200,7 @@ it('reads an unretained target window as exactly that range from the private Hos
   const opened = await checkout(history, target)
   calls.length = 0
   const window = await history.request('seek', opened.ticket, { historyVersion: 'v1', startSeq: 700, endSeq: 702 })
-  expect(window?.entries.map(entry => entry.event.seq)).toEqual([700, 701])
+  expect(inlineEntries(window).map(entry => entry.event.seq)).toEqual([700, 701])
   // The miss probes the version, then names the target range itself: nothing between it and
   // the tail is ever requested, and no call asks for a range reaching the tail.
   expect(calls).toEqual([undefined, { startSeq: 700, endSeq: 702 }])
@@ -1219,11 +1224,11 @@ it('refuses a seek whose window is only partly retained instead of returning a p
   // [1538, 1544) straddles the retained block: the retained part must not be returned as the
   // window, so the answer is the complete span from the private Host, never a shorter run.
   const window = await history.request('seek', opened.ticket, { historyVersion: 'v1', startSeq: 1538, endSeq: 1544 })
-  expect(window?.entries.map(entry => entry.event.seq)).toEqual([1538, 1539, 1540, 1541, 1542, 1543])
+  expect(inlineEntries(window).map(entry => entry.event.seq)).toEqual([1538, 1539, 1540, 1541, 1542, 1543])
   expect(window).toMatchObject({ startSeq: 1538, endSeq: 1544 })
   // A window fully inside the retained block answers without asking for its bytes.
-  expect((await history.request('seek', opened.ticket, { historyVersion: 'v1', startSeq: 1536, endSeq: 1540 }))
-    ?.entries.map(entry => entry.event.seq)).toEqual([1536, 1537, 1538, 1539])
+  const retained = await history.request('seek', opened.ticket, { historyVersion: 'v1', startSeq: 1536, endSeq: 1540 })
+  expect(inlineEntries(retained).map(entry => entry.event.seq)).toEqual([1536, 1537, 1538, 1539])
 })
 
 it('refuses a seek that leaves its generation, its range, or its bounds', async () => {
@@ -1246,8 +1251,8 @@ it('refuses a seek that leaves its generation, its range, or its bounds', async 
   // An empty window is refused by the transport before any read is attempted.
   await expect(seek({ historyVersion: 'v1', startSeq: 5, endSeq: 5 })).rejects.toThrow()
   const across = await seek({ historyVersion: 'v1', startSeq: 0, endSeq: 257 })
-  expect(across?.entries).toHaveLength(257)
-  expect(across?.entries).toEqual(canonical.entries.slice(0, 257))
+  expect(inlineEntries(across)).toHaveLength(257)
+  expect(inlineEntries(across)).toEqual(canonical.entries.slice(0, 257))
   await expect(seek({ historyVersion: 'v1', startSeq: 7, endSeq: 5 })).rejects.toThrow()
   await expect(seek({ historyVersion: 'v1', startSeq: -1, endSeq: 2 })).rejects.toThrow()
   // A valid neighbour still answers, so a refusal is per request rather than a stuck ticket.
@@ -1287,7 +1292,7 @@ it('accepts one legal large record on both the cold and the cached path', async 
   const opened = await checkout(history, target)
   // Cold: the private Host re-reads the range and answers, because the bytes really fit.
   const cold = await history.request('seek', opened.ticket, { historyVersion: 'v1', startSeq: 0, endSeq: 1 })
-  expect(cold?.entries.map(entry => entry.event.seq)).toEqual([0])
+  expect(inlineEntries(cold).map(entry => entry.event.seq)).toEqual([0])
   expect(calls).toContainEqual({ startSeq: 0, endSeq: 1 })
   // Warm: the same record is retained and must answer from the cache with the same verdict.
   await history.request('retain', opened.ticket, { historyVersion: 'v1', startSeq: 0, endSeq: 1 })
@@ -1324,13 +1329,13 @@ it('returns both records across the physical Host reply ceiling on cold and reta
   })
   const opened = await checkout(history, target)
   const range = { historyVersion: 'v1', startSeq: 0, endSeq: 2 }
-  expect((await history.request('seek', opened.ticket, range))?.entries).toEqual(canonical.entries)
+  expect(inlineEntries(await history.request('seek', opened.ticket, range))).toEqual(canonical.entries)
   await history.request('retain', opened.ticket, { historyVersion: 'v1', startSeq: 0, endSeq: 1 })
   await history.request('retain', opened.ticket, { historyVersion: 'v1', startSeq: 1, endSeq: 2 })
   expect(await history.request('seek', opened.ticket, { historyVersion: 'v1', startSeq: 0, endSeq: 1 })).toBeDefined()
   expect(await history.request('seek', opened.ticket, { historyVersion: 'v1', startSeq: 1, endSeq: 2 })).toBeDefined()
   reads.length = 0
-  expect((await history.request('seek', opened.ticket, range))?.entries).toEqual(canonical.entries)
+  expect(inlineEntries(await history.request('seek', opened.ticket, range))).toEqual(canonical.entries)
   expect(reads).toEqual([])
 })
 
@@ -1354,7 +1359,7 @@ it('falls back rather than pricing a cached window without the receipt cursors',
   await history.request('retain', opened.ticket, { historyVersion: 'v1', startSeq: 0, endSeq: 2 })
   probes.length = 0
   const window = await history.request('seek', opened.ticket, { historyVersion: 'v1', startSeq: 0, endSeq: 2 })
-  expect(window?.entries.map(entry => entry.event.seq)).toEqual([0, 1])
+  expect(inlineEntries(window).map(entry => entry.event.seq)).toEqual([0, 1])
   expect(probes).toEqual(['no-range', 'range'])
 })
 
@@ -1387,8 +1392,8 @@ it('reads a dense window over one MiB on both the cold and cached paths', async 
   expect(retainedWeightWithin(canonical, BYTES_PER_MIB)).toBeUndefined()
   const range = { historyVersion: 'v1', startSeq: 0, endSeq: 2 }
   const cold = await history.request('seek', opened.ticket, range)
-  expect(cold?.entries).toHaveLength(2)
-  expect(cold?.entries).toEqual(canonical.entries)
+  expect(inlineEntries(cold)).toHaveLength(2)
+  expect(inlineEntries(cold)).toEqual(canonical.entries)
   // Each record is small enough to retain on its own.
   await history.request('retain', opened.ticket, { historyVersion: 'v1', startSeq: 0, endSeq: 1 })
   await history.request('retain', opened.ticket, { historyVersion: 'v1', startSeq: 1, endSeq: 2 })
@@ -1439,8 +1444,8 @@ it('measures both paths over one canonical shape, so a trailing flag cannot flip
   recording = true
   const warm = await history.request('seek', opened.ticket, { historyVersion: 'v1', startSeq: 0, endSeq: 2 })
   // This window is inside the defence, so both paths answer it with the same entries.
-  expect(cold?.entries.map(entry => entry.event.seq)).toEqual([0, 1])
-  expect(warm?.entries.map(entry => entry.event.seq)).toEqual([0, 1])
+  expect(inlineEntries(cold).map(entry => entry.event.seq)).toEqual([0, 1])
+  expect(inlineEntries(warm).map(entry => entry.event.seq)).toEqual([0, 1])
   // The cold answer spent one exact range read; the warm one answered from the cache after a
   // version probe alone, so no record bytes crossed the private channel for it.
   // The checkout opens with its own version probe; the cold seek then reads exactly the
@@ -1610,7 +1615,7 @@ it('reuses every prewarmed relay page in a second window when the displayed rang
   const { ticket } = await checkout(next.history, binding.address, binding.scope)
   reads.length = 0
   const window = await next.history.request('relaySeek', ticket, request)
-  expect(window?.entries).toEqual(log.entries)
+  expect(inlineEntries(window)).toEqual(log.entries)
   expect(reads.length).toBeGreaterThan(0)
   expect(reads.every(([, version]) => version === 'v1')).toBe(true)
 })
