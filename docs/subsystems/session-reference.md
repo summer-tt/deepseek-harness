@@ -185,7 +185,7 @@ Exact-read consumer that prepares immutable cross-session message context.
  * Discovery runs at keystroke rate, so titles and subagent labels only ever
  * come from projection reads; sessions without either fall back to their id.
  * @param agent - target agent; self is excluded and its cwd drives ranking.
- * @param query - optional case-insensitive session-id/cwd/title/display-title substring.
+ * @param query - case-insensitive substring of an ID, ordinary title or path, or subagent task or name.
  * @param limit - optional positive result cap.
  * @param signal - optional cancellation boundary for host autocomplete teardown.
  * @returns candidates with canonical mention labels and presentation titles.
@@ -197,7 +197,7 @@ async listCandidates( agent: Agent, query: string = '', limit: number = this.con
  * applies, and every candidate carries the canonical mention a host inserts
  * into the prompt draft.
  * @param agent - target agent; self is excluded and its cwd drives ranking.
- * @param query - optional case-insensitive session-id/cwd/title substring.
+ * @param query - case-insensitive substring of an ID, ordinary title or path, or subagent task or name.
  * @param signal - caller cancellation.
  * @returns mention-carrying candidates in rank order.
  */
