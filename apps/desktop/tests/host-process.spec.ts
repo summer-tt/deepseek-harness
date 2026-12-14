@@ -120,6 +120,11 @@ process.on('message', message => {
   if (!next) writeFileSync(join(process.argv[3], 'requested-' + mode), String(requestId))
   if (next && mode === 'limit') writeFileSync(join(process.argv[3], 'oversized-continuation'), String(requestId))
   if (next) {
+    if (mode === 'withdraw' || mode === 'downgrade') {
+      writeFileSync(join(process.argv[3], 'continued-' + mode), String(requestId))
+      if (mode === 'downgrade') return send({ ...meta, records: [first, record(1, 'last')] })
+      process.send({ type: 'history-version-revoked', sessionId, ...(relay ? { scope: message.scope } : {}) })
+    }
     if (mode === 'revoked') return send(undefined)
     if (mode === 'changed') return process.send({ type, requestId, error: 'history-version-changed' })
     if (mode === 'cancel') {
@@ -209,6 +214,18 @@ describe('private history chunks over child IPC', () => {
     }
     expect(existsSync(join(runtime, 'oversized-continuation'))).toBe(false)
     expect((await host.historyVersion(SessionId('legacy'), range))?.window?.entries).toHaveLength(2)
+  })
+
+  it.each(['local', 'relay'])('discards %s bytes after a revocation notice or a switch back to an ordinary page', async (kind) => {
+    const runtime = projectWithHost(CHUNK_HOST)
+    const host = hostProcess(runtime)
+    await host.start()
+    for (const mode of ['withdraw', 'downgrade']) {
+      const result = kind === 'relay' ? await host.relayHistoryPage(id(mode), scope, 1, 2)
+        : await host.historyVersion(SessionId(mode), range)
+      expect(existsSync(join(runtime, `continued-${mode}`)), mode).toBe(true)
+      expect(result, mode).toBeUndefined()
+    }
   })
 
   it('forwards a definitive relay version change after receiving the first chunk', async () => {

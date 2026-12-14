@@ -27,14 +27,14 @@ afterEach(async () => {
   vi.restoreAllMocks()
 })
 
-async function fixture() {
+async function fixture(cwd = '/range-test') {
   const ctx = new Context()
   roots.push(ctx)
   await ctx.plugin(SessionStore)
   installSessionReadTestServices(ctx)
   const history = new HistoryController(ctx)
   const web = new WebController(ctx, history, (observation) => { observation[Symbol.dispose]() })
-  const session = ctx.sessions.create(SessionId('range-target'), { meta: { cwd: '/range-test' } })
+  const session = ctx.sessions.create(SessionId('range-target'), { meta: { cwd } })
   const peer = new Peer(ctx, { principal: { kind: 'owner' } })
   const revoked = vi.fn()
   const current = history.registerDesktopHistory(peer, revoked)
@@ -193,8 +193,8 @@ describe('private history chunks', () => {
     return part
   }
 
-  async function largePage() {
-    const f = await fixture()
+  async function largePage(cwd?: string) {
+    const f = await fixture(cwd)
     message(f.session, 'start')
     message(f.session, '🔍数据'.repeat(110_000))
     message(f.session, 'last')
@@ -224,12 +224,20 @@ describe('private history chunks', () => {
     expect(await f.history.relayEvents(same, f.abort.signal, () => true)).toEqual({ historyVersion: f.version, notModified: true })
   })
 
+  it('refuses a history header that alone exceeds the wire budget on both chunk transports', async () => {
+    const f = await largePage('/' + '文'.repeat(90_000))
+    expect(Buffer.byteLength(JSON.stringify(f.session.header))).toBeGreaterThan(256 * 1024)
+    expect(f.local({ offset: 0 })).toBeUndefined()
+    expect(await f.relay({ offset: 0 })).toBeUndefined()
+  })
+
   it.each(['local', 'relay'] as const)('delivers a complete %s page with a single oversized event in bounded chunks', async (kind) => {
     const f = await largePage()
     const ordinary = await f.history.events({ address: f.address }, f.abort.signal)
     const encoded = Buffer.from(JSON.stringify(ordinary.records))
     const sha256 = createHash('sha256').update(encoded).digest('hex')
     expect(encoded.length).toBeGreaterThan(1024 * 1024)
+    const slices = vi.spyOn(f.session, 'snapshotEvents')
     const parts: Buffer[] = []
     let offset = 0
     while (offset < encoded.length) {
@@ -249,6 +257,7 @@ describe('private history chunks', () => {
       offset += part.length
     }
     expect(parts.length).toBeGreaterThan(1)
+    expect(slices).toHaveBeenCalledExactlyOnceWith(0, 3)
     expect(Buffer.concat(parts).equals(encoded)).toBe(true)
     expect(await f[kind]({ offset, version: f.version })).toBeUndefined()
   })
