@@ -74,16 +74,18 @@
   border-left: 0;
 }
 
-/* Covered content stays laid out but cannot receive keyboard focus. The rule
-   names its row through `data-files-navigator-row`: a `:has()` without a
-   subject makes the browser restyle the whole document after any DOM change. */
-[data-files-navigator-row]:has(> .navigator.fill) > :not(.navigator) {
+/* Keep covered siblings laid out and out of keyboard navigation. Match both
+   sides of the tree directly. A :has() on the row followed by a universal
+   child selector can make Chromium restyle unrelated chat rows on every edit. */
+[data-files-navigator-row] > :not(.navigator):has(~ .navigator.fill),
+[data-files-navigator-row] > .navigator.fill ~ :not(.navigator) {
   visibility: hidden;
 }
 
 /* navigator-layout `FULLSCREEN_QUERY`: every layout fills the row. */
 @media (width < 768px) {
-  [data-files-navigator-row]:has(> .navigator:not(.wholePage)) > :not(.navigator) {
+  [data-files-navigator-row] > :not(.navigator):has(~ .navigator:not(.wholePage)),
+  [data-files-navigator-row] > .navigator:not(.wholePage) ~ :not(.navigator) {
     visibility: hidden;
   }
 

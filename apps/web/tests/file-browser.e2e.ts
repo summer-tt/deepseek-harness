@@ -78,6 +78,65 @@ async function openWorkspace(
   return { page, input, errors }
 }
 
+it.each([767, 768])('limits file navigator restyling to its row at %i px', async (width) => {
+  const browser = await chromium.launch()
+  onTestFinished(() => browser.close())
+  const page = await browser.newPage({ viewport: { width, height: 800 } })
+  const rows = 400
+  // The browser pane's docking rule needs a matching webview to exercise document-wide invalidation.
+  await page.setContent(`<!doctype html><style>html:has([data-dockkit-pointer]) .webview { pointer-events: none }</style>
+    <div class="webview"></div><main>${'<div>message</div>'.repeat(rows)}</main>
+    <div data-files-navigator-row class="content">
+      <button>Before</button><nav data-files-navigator><button>Tree</button></nav><button>After</button>
+    </div>`)
+  await page.addStyleTag({ path: fileURLToPath(new URL('../../../packages/client/ui-sidebar-files/src/client/FilesBody.module.css', import.meta.url)) })
+  for (const mode of ['wholePage', 'overlay', 'push', 'fill']) {
+    const buttons = await page.evaluate((layout) => {
+      const tree = document.querySelector('nav')!
+      tree.className = `navigator ${layout}`
+      if (layout === 'wholePage') tree.removeAttribute('data-files-navigator-mode')
+      else tree.setAttribute('data-files-navigator-mode', layout)
+      return Array.from(document.querySelectorAll('button'), (button) => {
+        button.focus()
+        return { focused: document.activeElement === button, visibility: getComputedStyle(button).visibility }
+      })
+    }, mode)
+    const visible = { focused: true, visibility: 'visible' }
+    const covered = mode === 'fill' || (width < 768 && mode !== 'wholePage')
+    const sibling = covered ? { focused: false, visibility: 'hidden' } : visible
+    expect(buttons, mode).toEqual([sibling, visible, sibling])
+  }
+
+  const cdp = await page.context().newCDPSession(page)
+  const counts: number[] = []
+  cdp.on('Tracing.dataCollected', ({ value }) => {
+    for (const event of value) {
+      if (event.name !== 'UpdateLayoutTree') continue
+      const args: unknown = event.args
+      if (typeof args === 'object' && args !== null && 'elementCount' in args && typeof args.elementCount === 'number') {
+        counts.push(args.elementCount)
+      }
+    }
+  })
+  const complete = Promise.withResolvers<undefined>()
+  cdp.once('Tracing.tracingComplete', () => { complete.resolve(undefined) })
+  await page.evaluate(() => document.body.offsetHeight)
+  await cdp.send('Tracing.start', { categories: 'devtools.timeline' })
+  await page.evaluate(() => {
+    const marker = document.createElement('span')
+    marker.hidden = true
+    document.querySelector('main')!.append(marker)
+    void document.body.offsetHeight
+    marker.remove()
+    void document.body.offsetHeight
+  })
+  await cdp.send('Tracing.end')
+  await complete.promise
+  await cdp.detach()
+  expect(Math.max(...counts)).toBeGreaterThan(0)
+  expect(Math.max(...counts)).toBeLessThan(rows)
+})
+
 it('browses workspace files in tabs that share one pane tree', async () => {
   const { page, input, errors } = await openWorkspace('web-e2e-file-browser')
   await page.locator('[data-sidebar-right-expand]').click()
