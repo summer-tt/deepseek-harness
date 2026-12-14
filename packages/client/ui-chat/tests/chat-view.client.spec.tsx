@@ -5648,6 +5648,71 @@ describe('historical region mount', () => {
   const address = { kind: 'session', sessionId: SID } as const
   const authority = { generation: 1, historyVersion: 'v1', address, binding: { ticket: 1, address, scope: undefined } }
 
+  describe('turn navigation during a cached preview', () => {
+    async function preview(cacheHit = false) {
+      const page = (startSeq: number) => {
+        const turn = startSeq === 0 ? 1 : 2
+        const entries = [
+          { type: 'event', event: { type: 'turn/start', seq: startSeq, time: 1, data: { turn } } },
+          { type: 'event', event: { type: 'user/message', seq: startSeq + 1, time: 2, surfaceOp: 'append',
+            data: { id: `old-${turn}`, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: `historical row ${turn}` }] } } },
+        ]
+        return { entries, startSeq, endSeq: startSeq + entries.length, historyVersion: 'v1', authority }
+      }
+      const readWindow = vi.fn(async (seq: number) => page(seq))
+      const readRange: ChatViewSlotProps['readRange'] = seq => cacheHit && seq === 0 ? page(seq) : undefined
+      const h = makeHarness({
+        nodes: [userInTurn(8, 'latest row', 3)], readWindow,
+        createHistoryAssembler: await historyAssemblerFactory(), holdsHistoryAuthority: token => token === authority,
+      }, { hasMore: true, historyEpoch: 1, openState: 'loading', historyAvailability: 'cached' })
+      h.setHistory({ firstSeq: 8, reconciliation: 1, historyEpoch: 1 })
+      h.setOutline([
+        { turn: 1, seq: 0, prompt: 'first prompt', response: '' },
+        { turn: 2, seq: 3, prompt: 'second prompt', response: '' },
+        { turn: 3, seq: 8, prompt: 'latest row', response: '' },
+      ])
+      const view = render(<h.ChatView {...h.props} readRange={readRange} />)
+      fireEvent.click(await view.findByRole('button', { name: '加载并跳转到第 1 轮' }))
+      expect(readWindow).not.toHaveBeenCalled()
+      expect(h.loadThrough).not.toHaveBeenCalled()
+      const confirm = async (historyEpoch = 1) => {
+        await act(async () => {
+          h.setHistory({ firstSeq: 8, reconciliation: 2, historyEpoch })
+          h.setSession({ historyEpoch, openState: 'open', historyAvailability: 'confirmed' })
+        })
+        expect(h.loadThrough).not.toHaveBeenCalled()
+      }
+      return { view, readWindow, confirm }
+    }
+
+    it('shows an authorized cached turn immediately and keeps it after confirmation', async () => {
+      const { view, readWindow, confirm } = await preview(true)
+      expect(view.queryByText('historical row 1')).toBeTruthy()
+      await confirm()
+      expect(view.getByText('historical row 1').closest('[data-chat-history-region]')).toBeTruthy()
+      expect(readWindow).not.toHaveBeenCalled()
+    })
+
+    it.each([1, 2])('opens only the last requested turn (%i) once after a cache miss', async (turn) => {
+      const { view, readWindow, confirm } = await preview()
+      if (turn === 2) fireEvent.click(view.getByRole('button', { name: '加载并跳转到第 2 轮' }))
+      expect(view.queryByText(/historical row/)).toBeNull()
+      expect(readWindow).not.toHaveBeenCalled()
+      await confirm()
+      expect(readWindow).toHaveBeenCalledOnce()
+      expect(view.getByText(`historical row ${turn}`).closest('[data-chat-history-region]')).toBeTruthy()
+    })
+
+    it.each(['loaded turn', 'new epoch'])('discards a pending jump after selecting a %s', async (change) => {
+      const { view, readWindow, confirm } = await preview()
+      if (change === 'loaded turn') fireEvent.click(view.getByRole('button', { name: '跳转到第 3 轮' }))
+      await confirm(change === 'new epoch' ? 2 : 1)
+      expect(readWindow).not.toHaveBeenCalled()
+      expect(view.queryByText(/historical row/)).toBeNull()
+      expect(view.getByRole('button', { name: '跳转到第 3 轮' }).getAttribute('aria-current')).toBe('true')
+    })
+  })
+
   it('mounts a historical region with real rows and returns to the newest rows', async () => {
     const later = [userInTurn(8, 'third prompt', 3), assistant(9, 'third response', 3)]
     const entries = [
