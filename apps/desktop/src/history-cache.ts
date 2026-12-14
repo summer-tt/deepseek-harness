@@ -540,13 +540,15 @@ export class DesktopHistoryPool {
           }
         }
         value = await this.relayPage(read, address.sessionId, scope, request.throughSeq, end, suspended)
-        if (suspended !== undefined && value == null && current()) {
+        // A late revocation can suspend the current version. Its conditional reply cannot restore old records.
+        if (suspended !== undefined && current() && (value == null
+          || (typeof value === 'object' && 'historyVersion' in value && value.historyVersion === suspended))) {
           value = await this.relayPage(read, address.sessionId, scope, request.throughSeq, end)
         }
       } catch (_error) { return undefined /* An unavailable relay leaves this read to the Host. */ }
       if (!current()) return undefined
       const page = readPrivateRelayPage(value, request.throughSeq, end)
-      if (page === undefined || page.historyVersion === suspended
+      if (page === undefined || (page.historyVersion === suspended && page.header === undefined)
         || (page.header !== undefined && !matchesAddress(address, page.header))) return undefined
       if (historyVersion !== undefined && historyVersion !== page.historyVersion) {
         this.invalidateHistoryVersion(address.sessionId, scope)
@@ -584,8 +586,9 @@ export class DesktopHistoryPool {
       ? await readVersion(id, options?.range) : await readVersion(id, options.range, known)
     if (readVersion !== this.readVersion || this.tickets.get(ticket) !== active
       || !this.admitted(client, active.address, active.scope)) return undefined
-    if (current?.version !== version || cursor > current.cursor || version === this.pages.suspendedVersion(id)) return undefined
+    if (current?.version !== version || cursor > current.cursor) return undefined
     const range = options?.range
+    if (range === undefined && version === this.pages.suspendedVersion(id)) return undefined
     if (range !== undefined) {
       const window = current.window
       if (window === undefined || !matchesAddress(active.address, window.header)

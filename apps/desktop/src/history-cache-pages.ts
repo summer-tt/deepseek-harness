@@ -192,10 +192,12 @@ export class DesktopHistoryPages {
     if (journal !== undefined) {
       const sameGrant = journal.scope?.serverId === scope?.serverId && journal.scope?.cacheEpoch === scope?.cacheEpoch
         && journal.scope?.cacheRevision === scope?.cacheRevision
-      if (sameGrant && journal.suspended && journal.version === version) return false
-      if (!sameGrant || journal.version !== version) {
+      const replaced = journal.version !== version
+      if (!sameGrant || replaced || journal.suspended) {
         changed = true
-        if (sameGrant && prefix?.previousHistoryVersion === journal.version && isDeepStrictEqual(journal.header, window.header)) {
+        // A fresh read of the suspended version authorizes only the records supplied in this window.
+        if (sameGrant && replaced && prefix?.previousHistoryVersion === journal.version
+          && isDeepStrictEqual(journal.header, window.header)) {
           this.openings.delete(id)
           this.truncate(journal, prefix.unchangedBeforeSeq)
           journal.version = version
