@@ -48,6 +48,7 @@ type VersionReader = (id: SessionHistoryInvalidation['sessionId'], range?: Histo
   knownHistoryVersion?: string) => Promise<DesktopHistoryVersion | undefined>
 type RelayPageReader = (id: SessionHistoryInvalidation['sessionId'], scope: DesktopHistoryScope,
   throughSeq: number, beforeSeq: number, signal?: AbortSignal, ifVersion?: string) => Promise<unknown>
+type DocumentRoute = DesktopHistoryScope & { readonly routeEpoch: string; readonly paged: boolean }
 type Route = DesktopHistoryScope & { readonly revoked: boolean; readonly historyPageVersion?: 4 }
 
 function serverOf(id: string): string | undefined {
@@ -74,9 +75,10 @@ export class DesktopHistoryPool {
     readonly scope: DesktopHistoryScope
     readonly controller: AbortController
     readonly result: Promise<unknown>
+    readonly readers: Map<() => void, number>
   }>()
   private ownerEpoch: string | undefined
-  private readonly clients = new Map<object, Map<string, DesktopHistoryScope>>()
+  private readonly clients = new Map<object, Map<string, DocumentRoute>>()
   private readonly entries = new Map<string, Allocation>()
   private readonly renderers = new Map<object, DesktopHistoryAllocation>()
   private readonly routes = new Map<string, Route>()
@@ -183,6 +185,12 @@ export class DesktopHistoryPool {
    */
   route(client: object, route: SessionHistoryRoute): void {
     const local = this.clients.get(client)
+    const previous = local?.get(route.serverId)
+    if (previous && route.revokedCacheEpoch === undefined && !route.available && previous.routeEpoch === route.routeEpoch) {
+      local?.delete(route.serverId)
+      this.withdrawRoute(client, route.serverId)
+      return
+    }
     const revision = route.cacheRevision
     const epoch = route.revokedCacheEpoch ?? route.cacheEpoch
     if (local === undefined || epoch === undefined || revision === undefined) return
@@ -202,13 +210,24 @@ export class DesktopHistoryPool {
     const historyPageVersion = route.historyPageVersion === 4 ? 4 : undefined
     this.routes.set(serverId, { ...scope, revoked: false, ...(historyPageVersion === undefined ? {} : { historyPageVersion }) })
     if (current !== undefined && !sameScope(current, scope)) this.revokeRoute(current)
-    local.set(serverId, scope)
+    if (previous && (previous.paged !== (historyPageVersion === 4) || previous.routeEpoch !== route.routeEpoch)) {
+      this.withdrawRoute(client, serverId)
+    }
+    local.set(serverId, { ...scope, routeEpoch: route.routeEpoch, paged: historyPageVersion === 4 })
     if (historyPageVersion === 4) {
       for (const [key, entry] of this.entries) {
         if (entry.scope?.serverId === serverId && entry.scope.cacheEpoch === scope.cacheEpoch) this.delete(key)
       }
     }
     // A newly admitted document can now see this Host's allocations, even if the LRU did not change.
+    this.changed()
+  }
+
+  private withdrawRoute(client: object, serverId: string): void {
+    for (const [ticket, value] of this.tickets) {
+      if (value.client === client && value.scope?.serverId === serverId) this.dropTicket(ticket)
+    }
+    if (this.renderers.get(client)?.scope?.serverId === serverId) this.renderers.delete(client)
     this.changed()
   }
 
@@ -222,7 +241,7 @@ export class DesktopHistoryPool {
     if (!this.admitted(client, address, scope)) return undefined
     const ticket = ++this.nextTicket
     if (address.kind === 'session' && (scope === undefined ? this.readVersion !== undefined
-      : this.routes.get(scope.serverId)?.historyPageVersion === 4)) {
+      : this.clients.get(client)?.get(scope.serverId)?.paged === true)) {
       this.tickets.set(ticket, { client, address, scope, paged: true })
       const journal = this.pages.previewJournal(address.sessionId)
       return journal !== undefined && sameScope(journal.scope, scope)
@@ -421,7 +440,7 @@ export class DesktopHistoryPool {
       const { endSeq, historyVersion } = opening
       const journal = this.pages.journalOf(id)
       if (!sameScope(journal?.scope, scope)) return undefined
-      const proof = await this.relayPage(read, id, scope, endSeq - 1, endSeq, historyVersion).catch(() => undefined)
+      const proof = await this.relayPage(ticket, read, id, scope, endSeq - 1, endSeq, historyVersion).catch(() => undefined)
       if (!confirmsRelayVersion(proof, historyVersion) || read !== this.readRelayPage || this.pages.journalOf(id) !== journal
         || this.tickets.get(ticket) !== active
         || !this.admitted(client, active.address, scope) || this.pages.acceptedOpening(id) !== opening) return undefined
@@ -433,6 +452,11 @@ export class DesktopHistoryPool {
     if (readVersion !== this.readVersion || this.tickets.get(ticket) !== active
       || !this.admitted(client, active.address, active.scope)) return undefined
     if (this.pages.acceptedOpening(id) !== opening) return undefined
+    const retained = this.pages.journalOf(id)
+    if (current && retained?.version === opening.historyVersion) {
+      if (current.version !== retained.version) this.invalidateHistoryVersion(id)
+      else this.pages.observeCut(id, current.version, current.liveCursor ?? current.cursor)
+    }
     if (current === undefined || current.version !== opening.historyVersion) return undefined
     // A follow opens at the live journal end, so the Host confirms only a body reaching that
     // cut. A stale attested cursor says nothing about the live end and yields no candidate.
@@ -521,11 +545,27 @@ export class DesktopHistoryPool {
     }
   }
 
-  private relayPage(read: RelayPageReader, id: SessionHistoryInvalidation['sessionId'],
-    scope: DesktopHistoryScope, throughSeq: number, beforeSeq: number, ifVersion?: string): Promise<unknown> {
+  private relayPage(ticket: number, read: RelayPageReader, id: SessionHistoryInvalidation['sessionId'],
+    scope: DesktopHistoryScope, throughSeq: number, beforeSeq: number, ifVersion?: string, signal?: AbortSignal): Promise<unknown> {
     const key = JSON.stringify([id, scope.serverId, scope.cacheEpoch, scope.cacheRevision, throughSeq, beforeSeq, ifVersion])
-    const current = this.relayReads.get(key)
-    if (current !== undefined) return current.result
+    if (signal?.aborted || !this.tickets.has(ticket)) return Promise.resolve(undefined)
+    const readers = this.relayReads
+    // Cancelling a single renderer must not abort a page still needed by another window.
+    const join = (result: Promise<unknown>, users: Map<() => void, number>): Promise<unknown> => {
+      const leave = (): void => {
+        signal?.removeEventListener('abort', leave)
+        if (!users.delete(leave) || users.size > 0) return
+        const pending = readers.get(key)
+        if (pending?.readers !== users) return
+        readers.delete(key)
+        pending.controller.abort()
+      }
+      users.set(leave, ticket)
+      signal?.addEventListener('abort', leave, { once: true })
+      return result.finally(leave)
+    }
+    const current = readers.get(key)
+    if (current !== undefined) return join(current.result, current.readers)
     if (this.relayReads.size >= 32) return Promise.resolve(undefined)
     const controller = new AbortController()
     const result = Promise.resolve()
@@ -537,8 +577,9 @@ export class DesktopHistoryPool {
         throw error
       })
       .finally(() => { if (this.relayReads.get(key)?.controller === controller) this.relayReads.delete(key) })
-    this.relayReads.set(key, { id, scope, controller, result })
-    return result
+    const users = new Map<() => void, number>()
+    readers.set(key, { id, scope, controller, result, readers: users })
+    return join(result, users)
   }
 
   async relayWarm(client: object, ticket: number, request: DesktopHistoryCommands['relayWarm']['args'][1]): Promise<void> {
@@ -576,13 +617,13 @@ export class DesktopHistoryPool {
 
   /** Stream only records confirmed by one relay route and one journal version. */
   async *relayBlocks(client: object, ticket: number, request: DesktopHistoryCommands['relaySeek']['args'][1],
-    warm?: { version: string | undefined; backfill: boolean }):
+    warm?: { version: string | undefined; backfill: boolean }, signal?: AbortSignal):
   HistoryBlocks<Omit<DesktopHistorySeekWindow, 'header'>> {
     const active = this.tickets.get(ticket)
     const read = this.readRelayPage
     if (active?.client !== client || active.scope === undefined || active.address.kind !== 'session' || read === undefined) return undefined
     const { address, scope } = active
-    const current = (): boolean => read === this.readRelayPage && this.tickets.get(ticket) === active
+    const current = (): boolean => !signal?.aborted && read === this.readRelayPage && this.tickets.get(ticket) === active
       && this.admitted(client, address, scope)
     if (!current() || !validRange(request.startSeq, request.endSeq) || !Number.isSafeInteger(request.throughSeq)
       || request.endSeq - 1 > request.throughSeq) return undefined
@@ -599,7 +640,7 @@ export class DesktopHistoryPool {
         const version = sameScope(journal?.scope, scope) ? journal?.version : undefined
         const held = version === undefined ? undefined : this.pages.readRange(address.sessionId, version, start, end)
         if (held !== undefined && version !== undefined) {
-          const proof = await this.relayPage(read, address.sessionId, scope, request.throughSeq, end, version)
+          const proof = await this.relayPage(ticket, read, address.sessionId, scope, request.throughSeq, end, version, signal)
           if (!current()) return undefined
           if (confirmsRelayVersion(proof, version) && this.pages.journalOf(address.sessionId) === journal) {
             if ((historyVersion !== undefined && historyVersion !== version)
@@ -613,11 +654,11 @@ export class DesktopHistoryPool {
             continue
           }
         }
-        value = await this.relayPage(read, address.sessionId, scope, request.throughSeq, end, suspended)
+        value = await this.relayPage(ticket, read, address.sessionId, scope, request.throughSeq, end, suspended, signal)
         // A late revocation can suspend the current version. Its conditional reply cannot restore old records.
         if (suspended !== undefined && current() && (value == null
           || (typeof value === 'object' && 'historyVersion' in value && value.historyVersion === suspended))) {
-          value = await this.relayPage(read, address.sessionId, scope, request.throughSeq, end)
+          value = await this.relayPage(ticket, read, address.sessionId, scope, request.throughSeq, end, undefined, signal)
         }
       } catch (_error) { return undefined /* An unavailable relay leaves this read to the Host. */ }
       if (!current()) return undefined
@@ -664,6 +705,10 @@ export class DesktopHistoryPool {
       ? await readVersion(id, options?.range) : await readVersion(id, options.range, known)
     if (readVersion !== this.readVersion || this.tickets.get(ticket) !== active
       || !this.admitted(client, active.address, active.scope)) return undefined
+    if (current && known === version && this.pages.journalOf(id)?.version === version) {
+      if (current.version !== version) this.invalidateHistoryVersion(id)
+      else this.pages.observeCut(id, version, current.liveCursor ?? current.cursor)
+    }
     if (current?.version !== version || cursor > current.cursor) return undefined
     const range = options?.range
     if (range === undefined && version === this.pages.suspendedVersion(id)) return undefined
@@ -857,6 +902,9 @@ export class DesktopHistoryPool {
   private dropTicket(ticket: number): void {
     this.transfers.drop(ticket)
     this.tickets.delete(ticket)
+    for (const { readers } of this.relayReads.values()) {
+      for (const [leave, owner] of readers) if (owner === ticket) leave()
+    }
   }
 
   private delete(key: string): void {

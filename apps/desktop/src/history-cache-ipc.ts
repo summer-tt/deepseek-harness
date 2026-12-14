@@ -152,7 +152,7 @@ export function installDesktopHistoryCache(
         if (command === 'relayWarm') {
           return pool.relayWarm(client, ticket, { ...request, ...(historyVersion === undefined ? {} : { historyVersion }) })
         }
-        return pool.transfers.start(client, ticket, () => pool.relayBlocks(client, ticket, request))
+        return pool.transfers.start(client, ticket, signal => pool.relayBlocks(client, ticket, request, undefined, signal))
       }
       case 'continueRead': return pool.transfers.pull(client, seq.parse(a), seq.parse(b), seq.parse(c))
       case 'cancelRead':

@@ -14,6 +14,7 @@ type Transfer = {
   client: object
   ticket: number
   reader: Reader
+  controller: AbortController
   index: number
   pulling: boolean
   timeout?: NodeJS.Timeout
@@ -108,14 +109,15 @@ export class DesktopHistoryTransfers {
 
   constructor(private readonly admitted: (client: object, ticket: number) => boolean) {}
 
-  start(client: object, ticket: number, read: () => Promise<Window | undefined> | HistoryBlocks<Window>) {
+  start(client: object, ticket: number, read: (signal: AbortSignal) => Promise<Window | undefined> | HistoryBlocks<Window>) {
     if (!this.admitted(client, ticket) || this.reads.size >= 16) return undefined
     let count = 0
     for (const item of this.reads.values()) if (item.client === client && ++count >= 4) return undefined
     const id = ++this.serial
-    const source = read()
+    const controller = new AbortController()
+    const source = read(controller.signal)
     const reader = replies('next' in source ? source : single(source), () => this.reads.has(id) && this.admitted(client, ticket))
-    this.reads.set(id, { client, ticket, index: 0, reader, pulling: false })
+    this.reads.set(id, { client, ticket, index: 0, reader, controller, pulling: false })
     return this.pull(client, ticket, id, 0)
   }
 
@@ -146,6 +148,7 @@ export class DesktopHistoryTransfers {
     if (item?.client !== client || item.ticket !== ticket) return
     clearTimeout(item.timeout)
     this.reads.delete(id)
+    item.controller.abort()
     void item.reader.return(undefined)
   }
 
