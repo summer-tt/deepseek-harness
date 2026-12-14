@@ -5,6 +5,7 @@ import SessionStore, { SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { history, HistoryController } from '../src/history/controller.ts'
 import { DesktopHistoryVersions } from '../src/history/version.ts'
+import SessionController from '../src/index.ts'
 import { WebController } from '../src/web/controller.ts'
 import { installSessionReadTestServices } from './test-remote.ts'
 
@@ -54,7 +55,7 @@ async function rewindFixture() {
   return { ...f, append, rewind, attest, versions }
 }
 
-async function coldFollow() {
+async function coldFollow(historyOpeningWaitMs?: number, verifiedHistoryWindow = true, maxMessages = 1) {
   const f = await rewindFixture()
   f.append()
   const cold = await f.ctx.sessionQuery.observeSession(f.session.id)
@@ -65,6 +66,7 @@ async function coldFollow() {
   const browserPeer = new Peer(ctx, { principal: { kind: 'owner' } })
   const connection = { browserPeer }
   ctx.provide('connection', connection as never)
+  const readLive = ctx.sessionQuery.observeSession.bind(ctx.sessionQuery)
   const observe = vi.spyOn(ctx.sessionQuery, 'observeSession').mockResolvedValueOnce({
     ...cold, source: 'prepared', retain: () => ({ ...cold.retain(), source: 'prepared' }),
   })
@@ -81,17 +83,92 @@ async function coldFollow() {
     live.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'new opening' }], source: { kind: 'user' } }),
       { surfaceOp: 'append' })
   })
-  const web = new WebController(ctx, new HistoryController(ctx), promote)
+  const web = new WebController(ctx, new HistoryController(ctx), promote, historyOpeningWaitMs)
   const stream = web.follow({ address: f.address, activate: true, browserHistoryVersion: true,
-    verifiedHistoryWindow: true, maxMessages: 1 }, f.abort.signal, browserPeer)[Symbol.asyncIterator]()
+    ...(verifiedHistoryWindow ? { verifiedHistoryWindow: true } : {}), maxMessages }, f.abort.signal, browserPeer)[Symbol.asyncIterator]()
   const pending = stream.next()
   await Promise.race([started.promise, pending])
   expect(promote).toHaveBeenCalledOnce()
-  return { ctx, id: f.session.id, abort: f.abort, stream, observe, connection, pending, release() { release.resolve(undefined) } }
+  return { ctx, id: f.session.id, abort: f.abort, stream, observe, readLive, connection, pending, release() { release.resolve(undefined) } }
 }
 
 describe('Cold browser activation', () => {
   afterEach(() => { vi.useRealTimers() })
+
+  it('accepts only integer opening waits from zero through 100 ms', () => {
+    expect(SessionController.Config({}).historyOpeningWaitMs).toBe(100)
+    for (const historyOpeningWaitMs of [0, 35, 100]) {
+      expect(SessionController.Config({ historyOpeningWaitMs }).historyOpeningWaitMs).toBe(historyOpeningWaitMs)
+    }
+    for (const historyOpeningWaitMs of [-1, 0.5, 101, Number.NaN, Infinity]) {
+      expect(() => SessionController.Config({ historyOpeningWaitMs })).toThrow()
+    }
+  })
+
+  it.each([
+    { scenario: 'zero wait', wait: 0, verified: true, messages: 1 },
+    { scenario: 'unverified window', wait: 35, verified: false, messages: 1 },
+    { scenario: 'complete window', wait: 35, verified: true, messages: 2 },
+  ])('opens prepared immediately while activation continues for a $scenario', async ({ wait, verified, messages }) => {
+    vi.useFakeTimers()
+    const f = await coldFollow(wait, verified, messages)
+    try {
+      await vi.advanceTimersByTimeAsync(0)
+      const result = await Promise.race([f.pending, Promise.resolve('pending')])
+      expect(result).toMatchObject({ value: { type: 'snapshot', cursor: 1, header: { cwd: '/history-test' } } })
+      expect(result).not.toHaveProperty('value.historyVersion')
+      expect(f.observe).toHaveBeenCalledOnce()
+      expect(f.ctx.sessions.get(f.id)).toBeUndefined()
+    } finally {
+      f.release()
+      await f.stream.return?.()
+    }
+  })
+
+  it('withholds the live opening if the browser peer changes during the second read', async () => {
+    const f = await coldFollow(35)
+    f.observe.mockImplementationOnce(async (id) => {
+      const live = await f.readLive(id)
+      f.connection.browserPeer = new Peer(f.ctx, { principal: { kind: 'owner' } })
+      return live
+    })
+    f.release()
+    const result = await f.pending
+    expect(f.observe).toHaveBeenCalledTimes(2)
+    expect(result).toMatchObject({ value: { type: 'snapshot', cursor: 1, header: { cwd: '/history-test' } } })
+    expect(result).not.toHaveProperty('value.historyVersion')
+    await f.stream.return?.()
+  })
+
+  it('shares one deadline across activation and live observation and disposes a late lease', async () => {
+    vi.useFakeTimers()
+    const f = await coldFollow(35)
+    const deferred = Promise.withResolvers<undefined>()
+    const dispose = vi.fn()
+    f.observe.mockImplementationOnce(async (id) => {
+      // A query that ignores cancellation may still return an owned observation after the deadline.
+      const live = await f.readLive(id)
+      await deferred.promise
+      return { ...live, [Symbol.dispose]() { dispose(); live[Symbol.dispose]() } }
+    })
+    try {
+      await vi.advanceTimersByTimeAsync(20)
+      f.release()
+      await vi.advanceTimersByTimeAsync(14)
+      expect(f.observe).toHaveBeenCalledTimes(2)
+      expect(await Promise.race([f.pending, Promise.resolve('pending')])).toBe('pending')
+      await vi.advanceTimersByTimeAsync(1)
+      const result = await Promise.race([f.pending, Promise.resolve('pending')])
+      expect(result).toMatchObject({ value: { type: 'snapshot', cursor: 1, header: { cwd: '/history-test' } } })
+      expect(result).not.toHaveProperty('value.historyVersion')
+      expect(dispose).not.toHaveBeenCalled()
+    } finally {
+      deferred.resolve(undefined)
+      await vi.advanceTimersByTimeAsync(0)
+      await f.stream.return?.()
+    }
+    expect(dispose).toHaveBeenCalledOnce()
+  })
 
   it('opens the promoted live cut once with its header, projections and browser version', async () => {
     const f = await coldFollow()
