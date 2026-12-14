@@ -4505,6 +4505,101 @@ describe('ChatView', () => {
     }
   })
 
+  it('marks the committed Chat only when its assembled history belongs to the active Session epoch', () => {
+    const h = makeHarness({ nodes: [] }, { historyAvailability: 'unavailable', historyEpoch: 1, openState: 'loading' })
+    const view = render(<h.ChatView {...h.props} />)
+    const flow = view.container.querySelector<HTMLElement>('[data-chat-flow]')!
+    expect(flow.dataset.chatHistoryEpoch).toBeUndefined()
+    const commit = (historyEpoch: number, text: string) => {
+      const history = { firstSeq: 5, reconciliation: historyEpoch, historyEpoch }
+      act(() => {
+        h.setHistory(history)
+        h.setChat({ nodes: [user(5, text)] })
+      })
+      expect(view.getByText(text).closest('[data-chat-flow]')).toBe(flow)
+      expect(flow.dataset.chatHistorySession).toBe(SID)
+      expect(flow.dataset.chatHistoryEpoch).toBe(String(historyEpoch))
+    }
+    act(() => { h.setSession({ openState: 'open', historyAvailability: 'confirmed' }) })
+    commit(1, 'old message')
+    act(() => { h.setSession({ historyEpoch: 2 }) })
+    expect(flow.dataset.chatHistoryEpoch).not.toBe('2')
+    commit(2, 'replacement message')
+    expect(view.queryByText('old message')).toBeNull()
+    act(() => { h.setSession({ historyAvailability: 'unavailable' }) })
+    expect(flow.dataset.chatHistoryEpoch).toBeUndefined()
+  })
+
+  describe('wheel input on a short Chat', () => {
+    function mountShortChat() {
+      const host = document.createElement('div')
+      host.dataset.conversationScroll = ''
+      document.body.append(host)
+      Object.defineProperties(host, { scrollHeight: { value: 400 }, clientHeight: { value: 400 } })
+      const observer = ResizeObserver
+      let measure: () => void = () => { throw new Error('Chat did not observe the outer scroller') }
+      vi.stubGlobal('ResizeObserver', class extends observer {
+        constructor(private readonly notify: ResizeObserverCallback) { super(notify) }
+        override observe(target: Element): void {
+          super.observe(target)
+          if (target === host) measure = () => {
+            const size = [{ inlineSize: 500, blockSize: 400 }]
+            this.notify([{ target, borderBoxSize: size, contentBoxSize: size, devicePixelContentBoxSize: size,
+              contentRect: new DOMRectReadOnly(0, 0, 500, 400) }], this)
+          }
+        }
+      })
+      const h = makeHarness({ nodes: [user(5, 'short prompt')] }, { hasMore: true })
+      const view = render(<h.ChatView {...h.props} />, { container: host })
+      act(() => { measure() })
+      const prompt = view.getByText('short prompt')
+      expect(prompt.closest('[data-chat-following-tail]')).not.toBeNull()
+      return { h, host, prompt, view }
+    }
+
+    it('requests and consumes one earlier page on upward wheel input without a scroll event', async () => {
+      const { h, host, prompt, view } = mountShortChat()
+      await historyFrame()
+      expect(h.loadOlder).not.toHaveBeenCalled()
+      fireEvent.wheel(prompt, { deltaY: -60 })
+      fireEvent.wheel(prompt, { deltaY: -20 })
+      await historyFrame()
+      expect(host.scrollTop).toBe(0)
+      expect(h.loadOlder).toHaveBeenCalledOnce()
+      fireEvent.wheel(prompt, { deltaY: -10 })
+      await historyFrame()
+      expect(h.loadOlder).toHaveBeenCalledOnce()
+      act(() => { h.prepareOlder(() => {
+        h.setSession({ hasMore: false })
+        h.setChat({ nodes: [user(1, 'earlier message'), user(5, 'short prompt')] })
+      }) })
+      await historyFrame()
+      expect(h.consumeOlder).toHaveBeenCalledOnce()
+      expect(view.getByText('earlier message')).toBeTruthy()
+    })
+
+    it.each([
+      { name: 'downward', deltaY: 50 },
+      { name: 'horizontal', deltaY: -2, deltaX: 70 },
+      { name: 'zoom', deltaY: -40, ctrlKey: true },
+      { name: 'nested', deltaY: -40 },
+    ])('keeps following the tail for $name wheel input', async ({ name, ...wheel }) => {
+      const { h, prompt } = mountShortChat()
+      const target = document.createElement('div')
+      if (name === 'nested') {
+        target.dataset.stepProcessBody = ''
+        target.style.overflowY = 'auto'
+        Object.defineProperties(target, { scrollHeight: { value: 300 }, clientHeight: { value: 100 } })
+        target.scrollTop = 80
+      }
+      prompt.append(target)
+      fireEvent.wheel(target, wheel)
+      await historyFrame()
+      expect(h.loadOlder).not.toHaveBeenCalled()
+      expect(prompt.closest('[data-chat-following-tail]')).not.toBeNull()
+    })
+  })
+
   it('restores a one-shot prepend landing after immediate remount before scroll delivery', async () => {
     const host = document.createElement('div')
     host.dataset.conversationScroll = ''
