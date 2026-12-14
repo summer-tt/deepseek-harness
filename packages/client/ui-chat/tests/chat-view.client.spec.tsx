@@ -1219,7 +1219,7 @@ describe('ChatView', () => {
   it.each([true, false])('shows a cached running tail before follow only with a complete preview (%s)', (complete) => {
     const preview = {
       running: true, openState: 'loading', historyAvailability: 'cached', historyEpoch: 1,
-      ...(complete ? { cachedTailComplete: true } : {}),
+      ...(complete ? { cachedTailComplete: true as const } : {}),
     } as const
     const h = makeHarness({ nodes: [userInTurn(1, 'active prompt', 1), assistant(2, 'last settled step', 1, 1)] }, preview)
     h.setHistory({ firstSeq: 1, reconciliation: 1 })
