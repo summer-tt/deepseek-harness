@@ -7,6 +7,7 @@
  * budget and an oversized record, so a later deep-anchor candidate builds on
  * measured behaviour instead of an assumption.
  */
+import { createHash } from 'node:crypto'
 import { Context } from '@deepseek-ai/cordis'
 import { Peer } from '@deepseek-ai/dsh-client-connection/src/peer.ts'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
@@ -179,6 +180,101 @@ describe('private Desktop receipt range', () => {
     const plain = await opening(f, { verifiedHistoryWindow: true })
     expect(plain.historyVersion).toBeUndefined()
     expect(f.current(f.session.id)).toBeUndefined()
+  })
+})
+
+describe('private history chunks', () => {
+  function decodeChunk(chunk: unknown): Buffer {
+    if (!chunk || typeof chunk !== 'object' || !('data' in chunk) || typeof chunk.data !== 'string') throw new Error('missing data')
+    const part = Buffer.from(chunk.data, 'base64')
+    expect(part.toString('base64') === chunk.data).toBe(true)
+    expect(part.length).toBeGreaterThan(0)
+    expect(part.length).toBeLessThanOrEqual(192 * 1024)
+    return part
+  }
+
+  async function largePage() {
+    const f = await fixture()
+    message(f.session, 'start')
+    message(f.session, '🔍数据'.repeat(110_000))
+    message(f.session, 'last')
+    const version = await attested(f)
+    const range = { startSeq: 0, endSeq: 3 }
+    const request = { address: f.address, remoteHistoryPageVersion: 4, beforeSeq: 3, throughSeq: 2 } as const
+    const local = (historyChunk?: { offset: number; version?: string }) => {
+      const slice = historyChunk === undefined ? range : { ...range, historyChunk }
+      return f.current(f.session.id, slice)
+    }
+    const relay = (historyChunk?: { offset: number; version?: string }, authorized = () => true) => {
+      const options = historyChunk === undefined ? request : { ...request, historyChunk }
+      return f.history.relayEvents(options, f.abort.signal, authorized)
+    }
+    return { ...f, version, local, relay }
+  }
+
+  it('keeps large reads bounded for callers without chunk support and leaves ordinary pages intact', async () => {
+    const f = await largePage()
+    expect(f.local()).toBeUndefined()
+    expect(await f.relay()).toBeUndefined()
+    const request = { address: f.address, remoteHistoryPageVersion: 4, beforeSeq: 1, throughSeq: 2, historyChunk: { offset: 0 } } as const
+    const small = await f.history.relayEvents(request, f.abort.signal, () => true)
+    expect(small).toMatchObject({ historyVersion: f.version, records: [{ event: { seq: 0 } }] })
+    expect(small).not.toHaveProperty('historyChunk')
+    const same = { ...request, beforeSeq: 3, ifRemoteHistoryVersion: f.version }
+    expect(await f.history.relayEvents(same, f.abort.signal, () => true)).toEqual({ historyVersion: f.version, notModified: true })
+  })
+
+  it.each(['local', 'relay'] as const)('delivers a complete %s page with a single oversized event in bounded chunks', async (kind) => {
+    const f = await largePage()
+    const ordinary = await f.history.events({ address: f.address }, f.abort.signal)
+    const encoded = Buffer.from(JSON.stringify(ordinary.records))
+    const sha256 = createHash('sha256').update(encoded).digest('hex')
+    expect(encoded.length).toBeGreaterThan(1024 * 1024)
+    const parts: Buffer[] = []
+    let offset = 0
+    while (offset < encoded.length) {
+      const chunk = offset === 0 ? { offset } : { offset, version: f.version }
+      const value = await f[kind](chunk)
+      expect(value).toBeDefined()
+      if (!value || !('historyChunk' in value) || !value.historyChunk) throw new Error('missing history chunk')
+      const { historyChunk } = value
+      expect(value).toMatchObject({ header: { id: f.session.id }, cursor: 2, ...(kind === 'local'
+        ? { version: f.version, liveCursor: 2 } : { historyVersion: f.version, hasMore: false }) })
+      expect(value).not.toHaveProperty('records')
+      expect(historyChunk).toMatchObject({ offset, totalBytes: encoded.length, sha256 })
+      const reply = kind === 'local' ? { type: 'history-version', requestId: Number.MAX_SAFE_INTEGER, ...value } : value
+      expect(Buffer.byteLength(JSON.stringify(reply))).toBeLessThanOrEqual(256 * 1024)
+      const part = decodeChunk(historyChunk)
+      parts.push(part)
+      offset += part.length
+    }
+    expect(parts.length).toBeGreaterThan(1)
+    expect(Buffer.concat(parts).equals(encoded)).toBe(true)
+    expect(await f[kind]({ offset, version: f.version })).toBeUndefined()
+  })
+
+  it('requires the same authorized generation throughout a chunked read', async () => {
+    const f = await largePage()
+    const first = await f.relay({ offset: 0 })
+    if (!first || !('historyChunk' in first) || !first.historyChunk) throw new Error('missing history chunk')
+    const offset = decodeChunk(first.historyChunk).length
+    const next = { offset, version: f.version }
+    for (const read of [f.local, f.relay]) {
+      expect(await read({ offset })).toBeUndefined()
+      expect(await read({ offset, version: 'unrelated' })).toBeUndefined()
+      expect(await read({ offset: -1, version: f.version })).toBeUndefined()
+      expect(await read({ offset: 0.5, version: f.version })).toBeUndefined()
+    }
+    expect(await f.relay(next, () => false)).toBeUndefined()
+    const observe = vi.spyOn(f.ctx.sessionQuery, 'observeSession')
+    expect(await f.relay(next, () => observe.mock.calls.length === 0)).toBeUndefined()
+    const target = SessionSeq(1)
+    f.session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'rewound' }], source: { kind: 'dsh-rewind' },
+    }), { surfaceOp: { op: 'replace', startSeq: target, endSeq: target }, sourceEventSeqs: [target] })
+    expect(await attested(f)).not.toBe(f.version)
+    expect(f.local(next)).toBeUndefined()
+    expect(await f.relay(next)).toBeUndefined()
   })
 })
 

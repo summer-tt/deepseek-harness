@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
@@ -80,6 +80,64 @@ process.on('message', message => {
 })
 `
 
+const CHUNK_HOST = `
+import { createHash } from 'node:crypto'
+import { writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+const version = 'current'
+const record = (seq, text) => ({ type: 'event', event: { type: 'fixture/history', seq, time: 1, data: { text } } })
+const page = (records) => {
+  const bytes = Buffer.from(JSON.stringify(records))
+  return { bytes, sha256: createHash('sha256').update(bytes).digest('hex') }
+}
+const text = '🔍数据'.repeat(160000)
+const first = record(0, 'first')
+const valid = page([first, record(1, text)])
+const gap = page([first, record(2, text)])
+process.on('message', message => {
+  const { type, requestId, sessionId, historyChunk: chunk } = message
+  if (type === 'shutdown') {
+    process.send({ type: 'shutdown-complete' }, () => process.disconnect())
+    return
+  }
+  if (type === 'relay-history-page-cancel') {
+    writeFileSync(join(process.argv[3], 'cancelled'), String(requestId))
+    return
+  }
+  const relay = type === 'relay-history-page'
+  const mode = sessionId.split('~').at(-1)
+  const send = body => process.send({ type, requestId, ...(relay ? { page: body } : body ?? { version: null }) })
+  const offset = chunk?.offset ?? 0
+  const next = offset > 0
+  const header = { version: 1, id: mode === 'header' && next ? 'foreign' : sessionId, createdAt: 0, isSeeded: false }
+  const generation = mode === 'version' && next ? 'replacement' : version
+  const meta = { cursor: 1, header, previousHistoryVersion: 'prior', unchangedBeforeSeq: 1,
+    ...(relay ? { historyVersion: generation, hasMore: false } : { version: generation, liveCursor: 1 }) }
+  if (mode === 'legacy') return send({ ...meta, records: [first, record(1, 'last')] })
+  if (mode === 'legacy-large') return send({ ...meta, records: [first, record(1, text)] })
+  if (!chunk || chunk.version !== (next ? version : undefined)) return send(undefined)
+  if (!next && mode === 'complete' && (relay ? message.ifVersion : message.knownHistoryVersion) !== 'prior') return send(undefined)
+  if (!next) writeFileSync(join(process.argv[3], 'requested-' + mode), String(requestId))
+  if (next && mode === 'limit') writeFileSync(join(process.argv[3], 'oversized-continuation'), String(requestId))
+  if (next) {
+    if (mode === 'revoked') return send(undefined)
+    if (mode === 'changed') return process.send({ type, requestId, error: 'history-version-changed' })
+    if (mode === 'cancel') {
+      writeFileSync(join(process.argv[3], 'continuation'), String(requestId))
+      return
+    }
+  }
+  const { bytes, sha256 } = mode === 'gap' ? gap : valid
+  const data = bytes.subarray(offset, offset + 131071).toString('base64')
+  send({ ...meta, historyChunk: {
+    offset: mode === 'offset' && next ? offset + 1 : offset,
+    totalBytes: mode === 'limit' ? 32 * 1024 * 1024 + 1 : bytes.length,
+    data, sha256: mode === 'digest' ? '0'.repeat(64) : sha256,
+  } })
+})
+process.send({ type: 'ready', url: 'http://127.0.0.1:3080/', supportsHistoryVersion: true })
+`
+
 function projectWithHost(source = HTTP_HOST): string {
   const project = mkdtempSync(join(tmpdir(), 'dsh-desktop-host-test-'))
   roots.push(project)
@@ -101,6 +159,76 @@ function hostProcess(
 afterEach(async () => {
   await Promise.all(hosts.splice(0).map(host => host.stop()))
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true })
+})
+
+describe('private history chunks over child IPC', () => {
+  const scope = { serverId: '12345678', cacheEpoch: 'test-pairing', cacheRevision: 1 }
+  const range = { startSeq: 0, endSeq: 2 }
+  const id = (name: string) => SessionId(`zr~12345678~${name}`)
+
+  it('reassembles the entire local window before exposing its version and rewind prefix', async () => {
+    const host = hostProcess(projectWithHost(CHUNK_HOST))
+    await host.start()
+    const value = await host.historyVersion(SessionId('complete'), range, 'prior')
+    expect(value).toMatchObject({ version: 'current', cursor: 1, liveCursor: 1, previousHistoryVersion: 'prior', unchangedBeforeSeq: 1 })
+    expect(value?.window?.header.id).toBe('complete')
+    expect(value?.window?.entries.map(entry => entry.event.seq)).toEqual([0, 1])
+    expect(value?.window?.entries[1]?.event.data).toEqual({ text: '🔍数据'.repeat(160_000) })
+  })
+
+  it('reassembles a versioned relay page across a multibyte character without returning intermediate frames', async () => {
+    const host = hostProcess(projectWithHost(CHUNK_HOST))
+    await host.start()
+    const value = await host.relayHistoryPage(id('complete'), scope, 1, 2, undefined, 'prior')
+    expect(value).toBeDefined()
+    expect(value).toMatchObject({
+      historyVersion: 'current', cursor: 1, hasMore: false, header: { id: id('complete') },
+      previousHistoryVersion: 'prior', unchangedBeforeSeq: 1,
+      records: [{ event: { seq: 0 } }, { event: { seq: 1, data: { text: '🔍数据'.repeat(160_000) } } }],
+    })
+    expect(value).not.toHaveProperty('historyChunk')
+  })
+
+  it('preserves legacy page replies and rejects an oversized unchunked private window', async () => {
+    const host = hostProcess(projectWithHost(CHUNK_HOST))
+    await host.start()
+    expect((await host.historyVersion(SessionId('legacy'), range))?.window?.entries).toHaveLength(2)
+    await expect(host.historyVersion(SessionId('legacy-large'), range)).resolves.toBeUndefined()
+    await expect(host.relayHistoryPage(id('legacy'), scope, 1, 2)).resolves.toMatchObject({ records: [{}, {}] })
+  })
+
+  it.each(['relay', 'local'])('rejects invalid %s continuations, with no partial publication', async (kind) => {
+    const runtime = projectWithHost(CHUNK_HOST)
+    const host = hostProcess(runtime)
+    await host.start()
+    for (const fault of ['offset', 'version', 'header', 'revoked', 'digest', 'gap', 'limit']) {
+      const result = kind === 'relay' ? await host.relayHistoryPage(id(fault), scope, 1, 2)
+        : await host.historyVersion(SessionId(fault), range)
+      expect(existsSync(join(runtime, `requested-${fault}`)), fault).toBe(true)
+      expect(result, fault).toBeUndefined()
+    }
+    expect(existsSync(join(runtime, 'oversized-continuation'))).toBe(false)
+    expect((await host.historyVersion(SessionId('legacy'), range))?.window?.entries).toHaveLength(2)
+  })
+
+  it('forwards a definitive relay version change after receiving the first chunk', async () => {
+    const host = hostProcess(projectWithHost(CHUNK_HOST))
+    await host.start()
+    await expect(host.relayHistoryPage(id('changed'), scope, 1, 2)).rejects.toMatchObject({ code: 'history-version-changed' })
+  })
+
+  it('cancels the active relay continuation and discards all partial bytes', async () => {
+    const runtime = projectWithHost(CHUNK_HOST)
+    const host = hostProcess(runtime)
+    await host.start()
+    const abort = new AbortController()
+    const pending = host.relayHistoryPage(id('cancel'), scope, 1, 2, abort.signal)
+    try {
+      await vi.waitFor(() => { expect(existsSync(join(runtime, 'continuation'))).toBe(true) })
+    } finally { abort.abort() }
+    await expect(pending).resolves.toBeUndefined()
+    await vi.waitFor(() => { expect(readFileSync(join(runtime, 'cancelled'), 'utf8')).toBe(readFileSync(join(runtime, 'continuation'), 'utf8')) })
+  })
 })
 
 describe('desktop host process', () => {

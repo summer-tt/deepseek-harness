@@ -23,6 +23,26 @@ describe('SessionController facade', () => {
     expect(SessionController.inject).not.toContain('tools')
   })
 
+  it('forwards the byte offset and version to the registered Desktop relay reader', async () => {
+    const ctx = new Context()
+    onTestFinished(() => ctx.fiber.dispose())
+    await mountAgentLoopTestDependencies(ctx)
+    await mountAgentLoopTestHarness(ctx)
+    const gateway: Partial<TypertGatewayService> = { getPendingRemoteEvents: () => [] }
+    ctx.provide('typertGateway', gateway as TypertGatewayService)
+    const controller = await createSessionTestController(ctx, defaults)
+    const reader = vi.fn(async () => undefined)
+    const unregister = controller.registerDesktopRelayPageReader(reader)
+    const id = SessionId('zr~12345678~history')
+    const scope = { serverId: '12345678', cacheEpoch: 'pairing', cacheRevision: 1 }
+    const signal = new AbortController().signal
+    const chunk = { offset: 16_384, version: 'history-v1' }
+    try {
+      await controller.readDesktopRelayPage(id, scope, 302, 287, signal, 'prior', chunk)
+      expect(reader).toHaveBeenCalledExactlyOnceWith(id, scope, 302, 287, signal, 'prior', chunk)
+    } finally { unregister() }
+  })
+
   it('keeps assistant stream observation live while list initialization awaits', async () => {
     const ctx = new Context()
     onTestFinished(() => ctx.fiber.dispose())
