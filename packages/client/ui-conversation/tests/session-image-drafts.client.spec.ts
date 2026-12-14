@@ -601,7 +601,7 @@ describe('Session image drafts: verified relay continuity', () => {
     })
   })
 
-  it.each(['mounted', 'reopened'] as const)('preserves picked queue edit images during relay suspension for a %s Session', async (mode) => {
+  it.each(['suspended', 'reopened after suspension', 'reopened online'] as const)('preserves picked queue edit images when %s', async (mode) => {
     const b = await verified()
     const files = new Map<string, readonly File[]>()
     const key = `dsh.queue-edit.v3:${VIRTUAL}`
@@ -650,19 +650,25 @@ describe('Session image drafts: verified relay continuity', () => {
     const revision = saved().imageRevision
     if (revision === undefined) throw new Error('missing queue image revision')
     expect(files.get(revision)?.[0]).toBe(file)
-    await b.runtime.sessions.updateSessionSnapshot(VIRTUAL, (state) => {
-      Object.assign(state, { openState: 'loading', historyAvailability: 'cached', queueActionsAvailable: false })
-    })
-    b.runtime.remote.emit('api-session/history-route', [suspended])
-    await b.runtime.flush()
-    expect(first.shell.snapshot.attachmentIds).toEqual([])
-    if (mode === 'reopened') await b.release(first.reference)
+    if (mode !== 'reopened online') {
+      await b.runtime.sessions.updateSessionSnapshot(VIRTUAL, (state) => {
+        Object.assign(state, { openState: 'loading', historyAvailability: 'cached', queueActionsAvailable: false })
+      })
+      b.runtime.remote.emit('api-session/history-route', [suspended])
+      await b.runtime.flush()
+      expect(first.shell.snapshot.attachmentIds).toEqual([])
+    }
+    if (mode !== 'suspended') await b.release(first.reference)
     expect.soft(saved()).toMatchObject({ picked: 1, imageRevision: revision })
     expect.soft(files.get(revision)?.[0]).toBe(file)
-    b.runtime.remote.emit('api-session/history-route', [resumed])
-    if (mode === 'reopened') {
+    if (mode !== 'reopened online') b.runtime.remote.emit('api-session/history-route', [resumed])
+    if (mode !== 'suspended') {
       const back = await open()
       expect.soft(back.shell.snapshot.attachmentIds).toEqual([])
+      if (mode === 'reopened online') {
+        const ordinary = await b.addImage(VIRTUAL, imageFile('ordinary.png'))
+        expect.soft(back.shell.snapshot.attachmentIds).toEqual([ordinary.id])
+      }
       await recover()
     } else {
       await b.runtime.sessions.updateSessionSnapshot(VIRTUAL, (state) => {
