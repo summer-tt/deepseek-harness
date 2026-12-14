@@ -26,6 +26,7 @@ import { apply, inject, type ComposerBarInjected } from '@deepseek-ai/dsh-client
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import type { ComposerImageAttachment } from '../src/client/contract/slots.ts'
 import type { InputHub } from '../src/client/input/hub.ts'
+import { queueEditImages } from '../src/client/queue/edit-images.ts'
 import type { ConversationController } from '../src/client/service.ts'
 
 declare module '@deepseek-ai/dsh-api-session-controller/client' {
@@ -598,6 +599,80 @@ describe('Session image drafts: verified relay continuity', () => {
       expect(upload).toHaveBeenCalledTimes(2)
       expect(b.controller().fileUploads.getSnapshot()[id]?.status).toBe('ready')
     })
+  })
+
+  it.each(['mounted', 'reopened'] as const)('preserves picked queue edit images during relay suspension for a %s Session', async (mode) => {
+    const b = await verified()
+    const files = new Map<string, readonly File[]>()
+    const key = `dsh.queue-edit.v3:${VIRTUAL}`
+    const previous = sessionStorage.getItem(key)
+    const write = vi.spyOn(queueEditImages, 'write').mockImplementation(async (revision, images) => { files.set(revision, images) })
+    const read = vi.spyOn(queueEditImages, 'read').mockImplementation(async revision => files.get(revision))
+    const clear = vi.spyOn(queueEditImages, 'clear').mockImplementation(async (revision) => { files.delete(revision) })
+    onTestFinished(() => {
+      write.mockRestore()
+      read.mockRestore()
+      clear.mockRestore()
+      if (previous === null) sessionStorage.removeItem(key)
+      else sessionStorage.setItem(key, previous)
+    })
+    const identity = JSON.stringify([SERVER, VIRTUAL])
+    sessionStorage.setItem(key, JSON.stringify({
+      itemId: 'edited', transferId: '0c8a87d4-6a56-4567-89ab-0123456789ab', route: identity,
+      revision: 1, adopted: 0, picked: 0, text: 'caption',
+    }))
+    const open = async () => {
+      const view = await shellFor(b, VIRTUAL)
+      Object.assign(view.reference.binding.session, {
+        canUpdateQueue: () => true,
+        updateQueue: vi.fn<ISession['updateQueue']>(async () => ({
+          ok: true, value: { accepted: true, queueRevision: 2, editContent: [{ type: 'text', text: 'caption' }] },
+        })),
+      })
+      await b.runtime.sessions.setProjection(VIRTUAL, 'inbox', { 'next-turn': [], 'next-step': [], queueRevision: 2 })
+      await b.runtime.sessions.updateSessionSnapshot(VIRTUAL, (state) => {
+        Object.assign(state, { queueRouteIdentity: identity, queueActionsAvailable: true, openState: 'open', historyAvailability: 'confirmed' })
+      })
+      return view
+    }
+    const recover = async () => {
+      const composer = b.composer(VIRTUAL)
+      composer.queueEditor!.recover()
+      await b.runtime.flush()
+      expect(composer.hooks.queueEdit.getSnapshot()).toMatchObject({ active: true, lostImages: false })
+    }
+    const first = await open()
+    await recover()
+    const file = imageFile('queue-pick.png')
+    const image = await b.addImage(VIRTUAL, file)
+    const saved = () => JSON.parse(sessionStorage.getItem(key)!) as { picked: number; imageRevision?: string }
+    expect(saved().picked).toBe(1)
+    const revision = saved().imageRevision
+    if (revision === undefined) throw new Error('missing queue image revision')
+    expect(files.get(revision)?.[0]).toBe(file)
+    await b.runtime.sessions.updateSessionSnapshot(VIRTUAL, (state) => {
+      Object.assign(state, { openState: 'loading', historyAvailability: 'cached', queueActionsAvailable: false })
+    })
+    b.runtime.remote.emit('api-session/history-route', [suspended])
+    await b.runtime.flush()
+    expect(first.shell.snapshot.attachmentIds).toEqual([])
+    if (mode === 'reopened') await b.release(first.reference)
+    expect.soft(saved()).toMatchObject({ picked: 1, imageRevision: revision })
+    expect.soft(files.get(revision)?.[0]).toBe(file)
+    b.runtime.remote.emit('api-session/history-route', [resumed])
+    if (mode === 'reopened') {
+      const back = await open()
+      expect.soft(back.shell.snapshot.attachmentIds).toEqual([])
+      await recover()
+    } else {
+      await b.runtime.sessions.updateSessionSnapshot(VIRTUAL, (state) => {
+        Object.assign(state, { openState: 'open', historyAvailability: 'confirmed', queueActionsAvailable: true })
+      })
+      expect(first.shell.snapshot.attachmentIds).toEqual([image.id])
+    }
+    const state = b.hub().shell(VIRTUAL).snapshot
+    expect(state.draft).toBe('caption')
+    expect(b.controller().resolveDraftAttachments(state.attachmentIds).map(entry => entry.file.name)).toEqual(['queue-pick.png'])
   })
 
   it('rejects another Session’s retry of a failed image upload', async () => {
