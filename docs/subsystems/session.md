@@ -1112,7 +1112,7 @@ workspaceDesktop(): { name: string; available: boolean; fileManager: 'finder' | 
 @Remote('cancel') cancel(request: SessionCancelRequest): SessionCancelValue
 
 /**
- * Read one cold-safe, message-aligned Session history page.
+ * Read a cold-safe Session history page with message alignment or a verified event limit.
  * @param request - durable address, optional fixed cut, backward cursor, and page budget.
  * @param signal - cancellation for persistence reads.
  * @returns one chronological page with its inclusive cursor.
