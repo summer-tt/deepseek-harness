@@ -1,5 +1,5 @@
-/** Markdown blockquotes produce atomic quote nodes and inline separator replacements. */
-import { messageQuoteRanges, quoteTextOf } from './quote-text.ts'
+/** Only explicit quote ranges produce atomic nodes and inline separator replacements. */
+import { quoteTextOf } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { UserTextRule } from '@deepseek-ai/dsh-client-ui-conversation/client'
 
 declare module '@deepseek-ai/dsh-client-ui-conversation/client' {
@@ -8,12 +8,13 @@ declare module '@deepseek-ai/dsh-client-ui-conversation/client' {
   }
 }
 
-/** Recognize blockquote lines and display adjacent paragraph separators as inline spaces. */
+/** Display selected excerpts and their adjacent paragraph separators as inline content. */
 export const quoteRule: UserTextRule<'quote'> = {
   id: 'quote',
   order: -10,
-  match(text, from) {
-    for (const range of messageQuoteRanges(text)) {
+  match(text, from, context) {
+    for (const range of context.read('quoteRanges') ?? []) {
+      if (range.end < from) continue
       for (const start of [range.start - 2, range.start, range.end]) {
         if (start < from) continue
         if (start === range.start) {

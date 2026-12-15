@@ -155,9 +155,9 @@ export class SessionReferenceResolver extends TypertRemoteService {
       const references: SessionReferenceInput[] = []
       const content = message.content.map((block): ContentBlock => {
         if (block.type !== 'text') return block
-        const parsed = parseSessionReferenceText(block.text)
-        references.push(...parsed.references)
-        return { type: 'text', text: parsed.text }
+        const { references: found, ...parsed } = parseSessionReferenceText(block.text, block.quoteRanges)
+        references.push(...found)
+        return { type: 'text', ...parsed }
       })
       if (references.length === 0) return [message]
       const resolved = await this.prepare(agent, content, references, route, signal)

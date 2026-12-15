@@ -137,6 +137,6 @@ export type { ImageLightboxLabels } from './ImageLightbox.tsx'
 
 export { QuotePreview } from './QuotePreview.tsx'
 export type { QuotePreviewProps, QuotePreviewRemoval, QuoteSummary } from './QuotePreview.tsx'
-export { formatQuoteText } from './markdown/quote-text.ts'
+export { formatQuoteText, joinUserTextBlocks, quoteTextOf } from './markdown/quote-text.ts'
 
 export type { MarkdownMenuTarget } from './markdown/MarkdownDelegate.tsx'

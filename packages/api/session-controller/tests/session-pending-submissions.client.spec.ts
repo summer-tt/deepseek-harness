@@ -85,7 +85,8 @@ describe('beginSubmission', () => {
   it('uses a staged request identity and forwards the expected Turn to the prompt RPC', async ({ mock, start }) => {
     const session = await sessionBench(mock, start, SID)
     const requestId = 'offline-request-id' as SessionRequestId
-    const input = { requestId, mode: 'steer' as const, text: 'staged', attachments: [] }
+    const quoted = { text: '> staged', quoteRanges: [{ start: 0, end: 8 }] }
+    const input = { requestId, mode: 'steer' as const, ...quoted, attachments: [] }
     const old = session.beginSubmission(input)
     expect(() => session.beginSubmission(input)).toThrow('Session submission already registered')
     old.abandon()
@@ -95,7 +96,8 @@ describe('beginSubmission', () => {
     old.abandon()
 
     const expectedTurn = { startSeq: SessionSeq(4) }
-    await session.prompt([{ type: 'text', text: 'staged' }], 'steer', undefined, handle.requestId, expectedTurn)
+    await session.prompt([{ type: 'text', ...quoted }], 'steer', undefined, handle.requestId, expectedTurn)
+    expect(session.getSnapshot().pendingSubmissions).toMatchObject([quoted])
     expect(mock.remote.session.prompt).toHaveBeenCalledWith(expect.objectContaining({ requestId, expectedTurn }), undefined)
     expect(onAccept).toHaveBeenCalledOnce()
   })

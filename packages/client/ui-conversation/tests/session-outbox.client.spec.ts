@@ -29,6 +29,19 @@ function setup() {
 const settled = () => new Promise<void>((resolve) => { setTimeout(resolve, 0) })
 
 describe('offline Session prompt delivery', () => {
+  it('keeps the same explicit quote in the local echo and prompt after an offline edit', async () => {
+    const { outbox, prompt, beginSubmission, recover, proveTarget, entries } = setup()
+    outbox.stage(ID, '> one\n\n> literal', 'queue', [{ start: 0, end: 5 }])
+    const text = '🚲\n\n> one\n\n> literal'
+    const quoteRanges = [{ start: 4, end: 9 }]
+    expect(outbox.edit(ID, entries()[0]!.id, text, 'queue')).toBe(true)
+    recover()
+    proveTarget()
+    await settled()
+    expect(beginSubmission).toHaveBeenCalledWith(expect.objectContaining({ text, quoteRanges }))
+    expect(prompt.mock.calls[0]?.[0]).toStrictEqual([{ type: 'text', text, quoteRanges }])
+  })
+
   it('tracks an ordinary online send on its own Session and keeps waiting and refused rows actionable', async () => {
     const { outbox, prompt, recover, proveTarget, entries } = setup()
     const { promise, resolve } = Promise.withResolvers<Awaited<ReturnType<ISession['prompt']>>>()

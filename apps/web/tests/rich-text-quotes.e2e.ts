@@ -38,6 +38,12 @@ const DIRECT_SYNTAX_TEXT = [
 const SELECTED_SYNTAX_TEXT = DIRECT_SYNTAX_TEXT.replaceAll('\n', ' ')
 const SENT_SYNTAX_TEXT = SELECTED_SYNTAX_TEXT.replace(SESSION_MENTION, '@Quote source')
 const REPLY = 'Quote received.'
+const SHELL_TRANSCRIPT = "$ jq '\n>   .items[]\n> ' data.json"
+
+function quotedBlock(body: string) {
+  const text = formatQuoteText(body)
+  return { text, quoteRanges: [{ start: 0, end: text.length }] }
+}
 
 async function quoteAppearance(quote: Locator): Promise<Record<string, string>> {
   return quote.evaluate((element) => {
@@ -95,7 +101,7 @@ function quoteHistoryFixture(raw: string): string {
         role: 'user',
         content: [{
           type: 'text',
-          text: ordinal === 2 ? formatQuoteText(DIRECT_SYNTAX_TEXT) : `Filler message ${String(ordinal)}`,
+          ...ordinal === 2 ? quotedBlock(DIRECT_SYNTAX_TEXT) : { text: ordinal === 4 ? SHELL_TRANSCRIPT : `Filler message ${String(ordinal)}` },
         }],
         source: { kind: 'user', rpcId: `{{rpc:${String(ordinal)}}}` },
       },
@@ -108,7 +114,7 @@ function quoteHistoryFixture(raw: string): string {
       id: '{{message:52}}',
       role: 'user',
       content: [
-        { type: 'text', text: `> ${SOURCE_TEXT}` },
+        { type: 'text', ...quotedBlock(SOURCE_TEXT) },
         { type: 'text', text: '\n\nUse that excerpt.' },
       ],
       source: {
@@ -546,6 +552,9 @@ describe.skipIf(MODE === 'record')('web e2e: rich-text quotes', () => {
       element.scrollTop = 0
       element.dispatchEvent(new Event('scroll'))
     })
+    const shellMessage = page.locator('[data-message-bubble]').filter({ hasText: '$ jq' })
+    await expect.poll(() => shellMessage.textContent()).toContain(SHELL_TRANSCRIPT)
+    expect(await shellMessage.locator('[data-quote-preview]').count()).toBe(0)
     const syntaxSource = page.locator('[data-text-interaction-source]').filter({ hasText: DIRECT_SYNTAX_TEXT }).first()
     await syntaxSource.waitFor({ timeout: 15_000 })
     await syntaxSource.scrollIntoViewIfNeeded()
@@ -591,7 +600,7 @@ describe.skipIf(MODE === 'record')('web e2e: rich-text quotes', () => {
       && event.data.source.kind === 'user')
     expect(submitted).toMatchObject({
       data: {
-        content: [{ type: 'text', text: formatQuoteText(SENT_SYNTAX_TEXT) }],
+        content: [{ type: 'text', ...quotedBlock(SENT_SYNTAX_TEXT) }],
       },
     })
     expect(submitted).not.toHaveProperty('data.source.quotes')

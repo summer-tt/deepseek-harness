@@ -117,7 +117,9 @@ describe('QuoteNode composer lifecycle', () => {
       .read(() => $nodesOfType(QuoteNode).map(node => node.getQuoteSummary()))).toEqual([undefined])
 
     shell.submit('queue')
-    expect(sink).toHaveBeenCalledWith('> selected source text', [], 'queue', expect.any(AbortSignal), expect.any(Function))
+    expect(sink).toHaveBeenCalledWith(
+      '> selected source text', [], 'queue', expect.any(AbortSignal), expect.any(Function), [{ start: 0, end: 22 }],
+    )
     await vi.waitFor(() => { expect(shell.snapshot.draft).toBe('') })
   })
 
@@ -206,7 +208,7 @@ describe('QuoteNode composer lifecycle', () => {
     shell.paste('answer')
     shell.submit('queue')
     expect(sink).toHaveBeenCalledWith(
-      '> selected source text\n\nanswer', [], 'queue', expect.any(AbortSignal), expect.any(Function),
+      '> selected source text\n\nanswer', [], 'queue', expect.any(AbortSignal), expect.any(Function), [{ start: 0, end: 22 }],
     )
     await vi.waitFor(() => { expect(shell.snapshot.draft).toBe('') })
     shell.editor.getEditorState().read(() => { expect($getRoot().getTextContent()).toBe('') })
@@ -217,7 +219,10 @@ describe('QuoteNode composer lifecycle', () => {
     shell.insertQuote('first')
     shell.insertQuote('second')
     shell.submit('queue')
-    expect(sink).toHaveBeenCalledWith('> first\n\n> second', [], 'queue', expect.any(AbortSignal), expect.any(Function))
+    expect(sink).toHaveBeenCalledWith(
+      '> first\n\n> second', [], 'queue', expect.any(AbortSignal), expect.any(Function),
+      [{ start: 0, end: 7 }, { start: 9, end: 17 }],
+    )
   })
 
   it('keeps the complete rich document in the editor when a send fails', async () => {

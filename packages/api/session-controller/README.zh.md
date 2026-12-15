@@ -151,7 +151,7 @@ Desktop Main（L2）在多个窗口间共享已验证的历史分页。用量包
 
 -----
 
-Blockquote 作为普通 prompt 文本传递，不携带 quote 元数据。本地提交回显与持久消息使用同一文本渲染规则；队列编辑替换 content，同时保留 prompt 关联信息。
+提示词文本块可用 `quoteRanges` 标记[用户主动引用的片段](../../session/message-quotes/README.zh.md)。本地回显与持久消息都保留这些区间。编辑队列消息时，正文和区间一起更新，原请求标识保持不变。
 
 空的 `prompt.content` 数组仅在普通 Session 空闲、最新失败符合继续条件且使用 queue 模式时请求新轮次。待消费的用户输入阻止准入，非唤醒的注入上下文保留。`conversationContinuation` 提供共用的六码手动策略，独立于提供方重试配置。输入遵循普通 inbox 和 Loop 准入，记录带 `source.kind: 'retry'` 的空 `user/message`；输入身份与调用方元数据用于去重和恢复。仅含空白的文本块仍无效。
 

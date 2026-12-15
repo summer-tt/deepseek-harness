@@ -336,9 +336,9 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
     description: 'Workspace archive and directory operations consumed by Client UI domains.',
     methods: [
       {
-        signature: 'openSession(target: SessionTarget): void',
+        signature: 'openSession(target: SessionTarget, options?: OpenSessionOptions): void',
         description: 'Select a Session and show its Conversation as one UI navigation action.',
-        parameters: [{ name: 'target', description: 'known Session identity or durable direct-parent subagent address to display.' }],
+        parameters: [{ name: 'target', description: 'known Session identity or durable direct-parent subagent address to display.' }, { name: 'options', description: 'optional behavior for the visible sidebar in the current window.' }],
       },
       {
         signature: 'openWorkspace( workspaceId: WorkspaceId, beforeOpen?: (sessionId: SessionId) => void, options?: Pick<StartSessionOptions, \'agentPreset\'>, ): Promise<void>',
@@ -480,6 +480,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type ActionsDecl<T> = Record<string, (draft: T, ...params: any[]) => void>;',
   },
   {
+    name: 'AdvancedQueueAction',
+    declaration: 'export type AdvancedQueueAction = {\n    readonly kind: \'move\';\n    readonly anchorItemId: MessageId;\n    readonly position: \'before\' | \'after\';\n    readonly expectedQueueRevision: number;\n} | {\n    readonly kind: \'transferEdit\';\n    readonly transferId: string;\n    readonly expectedQueueRevision: number;\n    readonly receiptOnly?: true;\n};',
+  },
+  {
     name: 'AgentContext',
     declaration: 'export type AgentContext = Omit<Context, \'remote\'> & {\n    readonly remote: ClientRemote & TypertRemoteScopeApi<\'agent\'>;\n};',
   },
@@ -493,7 +497,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'BeginSubmissionInput',
-    declaration: 'export interface BeginSubmissionInput {\n    readonly mode: \'queue\' | \'steer\';\n    readonly text: string;\n    readonly attachments: readonly PendingSubmissionAttachment[];\n    readonly onAccept?: () => void;\n    readonly onRetire?: (retirement: PendingSubmissionRetirement) => void;\n}',
+    declaration: 'export interface BeginSubmissionInput {\n    readonly requestId?: SessionRequestId;\n    readonly mode: \'queue\' | \'steer\';\n    readonly text: string;\n    readonly quoteRanges?: PromptQuoteRange[];\n    readonly attachments: readonly PendingSubmissionAttachment[];\n    readonly onAccept?: () => void;\n    readonly onRetire?: (retirement: PendingSubmissionRetirement) => void;\n}',
   },
   {
     name: 'BoundActions',
@@ -592,6 +596,14 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface ConnectionWebSocketEventMap {\n    readonly open: object;\n    readonly error: object;\n    readonly close: object;\n    readonly message: {\n        readonly data: unknown;\n    };\n}',
   },
   {
+    name: 'DesktopHistoryBinding',
+    declaration: 'export interface DesktopHistoryBinding {\n    readonly ticket: number;\n    readonly address: SessionAddress;\n    readonly scope: DesktopHistoryScope | undefined;\n    readonly preview?: true;\n    readonly paged?: true;\n}',
+  },
+  {
+    name: 'DesktopHistoryScope',
+    declaration: 'export interface DesktopHistoryScope {\n    readonly serverId: string;\n    readonly cacheEpoch: string;\n    readonly cacheRevision: number;\n}',
+  },
+  {
     name: 'DraftInitializationOptions',
     declaration: 'export interface DraftInitializationOptions {\n    readonly prompt?: string;\n    readonly clearPreviousDraft?: boolean;\n    readonly whenDraftExists?: \'replace\' | \'append\' | \'keep\';\n}',
   },
@@ -640,6 +652,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type HandleOf<H> = H extends () => infer R ? R : H;',
   },
   {
+    name: 'HistoryAvailability',
+    declaration: 'export type HistoryAvailability = \'unavailable\' | \'cached\' | \'confirmed\';',
+  },
+  {
     name: 'HocShare',
     declaration: 'export type HocShare<E extends SlotEntryDef> = E[\'kind\'] extends \'hoc\' ? {\n    children: ReactNode;\n} : object;',
   },
@@ -677,7 +693,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'ISession',
-    declaration: 'export interface ISession {\n    readonly sessionId: SessionId;\n    readonly projections: ProjectionsFace;\n    beginSubmission(input: BeginSubmissionInput): SubmissionHandle;\n    prompt(content: PromptContentPart[], mode: \'queue\' | \'steer\', signal?: AbortSignal, requestId?: SessionRequestId): Promise<RemoteResult<{\n        accepted: true;\n    }>>;\n    readAttachment(attachment: ImageAttachmentRef): Promise<RemoteResult<{\n        attachment: ImageAttachmentRef;\n        data: Uint8Array;\n    }>>;\n    updateQueue(itemId: MessageId, action: QueueAction): Promise<RemoteResult<{\n        accepted: true;\n    }>>;\n    cancel(): Promise<RemoteResult<{\n        accepted: true;\n    }>>;\n    rename(title: string): Promise<RemoteResult<{\n        title: string;\n        seq: SessionSeq;\n    }>>;\n    loadOlder(options?: {\n        deferConsumption?: boolean;\n    }): Promise<void>;\n    consumeOlder(): boolean;\n    loadThrough(seq: SessionSeq): Promise<void>;\n    command(line: string): Promise<RemoteResult<{\n        matched: boolean;\n    }>>;\n}',
+    declaration: 'export interface ISession {\n    registerReadingPositionFlush?(flush: () => void): () => void;\n    readonly sessionId: SessionId;\n    readonly projections: ProjectionsFace;\n    readingPosition?(key: string): SessionReadingPosition | undefined;\n    beginSubmission(input: BeginSubmissionInput): SubmissionHandle;\n    prompt(content: PromptContentPart[], mode: \'queue\' | \'steer\', signal?: AbortSignal, requestId?: SessionRequestId, expectedTurn?: SessionPromptRequest[\'expectedTurn\'], expectedRouteEpoch?: string, queueEditDelivery?: SessionPromptRequest[\'queueEditDelivery\']): Promise<RemoteResult<{\n        accepted: true;\n    }>>;\n    readAttachment(attachment: ImageAttachmentRef): Promise<RemoteResult<{\n        attachment: ImageAttachmentRef;\n        data: Uint8Array;\n    }>>;\n    canUpdateQueue?(): boolean;\n    updateQueue(itemId: MessageId, action: QueueAction): Promise<RemoteResult<SessionUpdateQueueValue>>;\n    cancel(): Promise<RemoteResult<{\n        accepted: true;\n    }>>;\n    rename(title: string): Promise<RemoteResult<{\n        title: string;\n        seq: SessionSeq;\n    }>>;\n    loadOlder(options?: {\n        deferConsumption?: boolean;\n    }): Promise<void>;\n    consumeOlder(): boolean;\n    loadThrough(seq: SessionSeq): Promise<void>;\n    seekHistory(startSeq: number, endSeq: number): Promise<SeekHistoryWindow | undefined>;\n    peekHistory?(startSeq: number, endSeq: number): SeekHistoryWindow | undefined;\n    holdsSeekAuthority(authority: SeekHistoryAuthority): boolean;\n    observeDesktopHistoryRetirement?(observer: (revision: number, apply: () => number | undefined, acknowledge: () => void) => void): () => void;\n    command(line: string): Promise<RemoteResult<{\n        matched: boolean;\n    }>>;\n}',
   },
   {
     name: 'ISessions',
@@ -702,6 +718,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'LanguageRegistration',
     declaration: 'export interface LanguageRegistration {\n    id: LocaleId;\n    label: string;\n    fallback: LocaleId;\n}',
+  },
+  {
+    name: 'LegacyQueueAction',
+    declaration: 'export type LegacyQueueAction = {\n    readonly kind: \'edit\';\n    readonly content: readonly TextBlock[];\n} | {\n    readonly kind: \'remove\';\n} | {\n    readonly kind: \'steer\';\n};',
   },
   {
     name: 'LiveCompositionNode',
@@ -760,6 +780,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface ObservableSnapshot<T> {\n    getSnapshot(): T;\n    subscribe(fn: () => void): () => void;\n}',
   },
   {
+    name: 'OpenSessionOptions',
+    declaration: 'export interface OpenSessionOptions {\n    readonly revealInSidebar?: boolean;\n}',
+  },
+  {
     name: 'OpenState',
     declaration: 'export type OpenState = \'cold\' | \'loading\' | \'open\' | \'error\';',
   },
@@ -769,7 +793,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'PendingSubmission',
-    declaration: 'export interface PendingSubmission {\n    readonly requestId: SessionRequestId;\n    readonly placement: PendingSubmissionPlacement;\n    readonly time: number;\n    readonly text: string;\n    readonly attachments: readonly PendingSubmissionAttachment[];\n}',
+    declaration: 'export interface PendingSubmission {\n    readonly requestId: SessionRequestId;\n    readonly placement: PendingSubmissionPlacement;\n    readonly time: number;\n    readonly text: string;\n    readonly quoteRanges?: PromptQuoteRange[];\n    readonly attachments: readonly PendingSubmissionAttachment[];\n}',
   },
   {
     name: 'PendingSubmissionAttachment',
@@ -801,7 +825,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'PromptContentPart',
-    declaration: 'export type PromptContentPart = {\n    readonly type: \'text\';\n    readonly text: string;\n} | {\n    readonly type: \'image\';\n    readonly mediaType: ImageMediaType;\n    readonly data: string;\n    readonly name?: string;\n} | {\n    readonly type: \'file\';\n    readonly receiptId: Branded<\'file-upload-receipt-id\'>;\n};',
+    declaration: 'export type PromptContentPart = PromptTextPart | {\n    readonly type: \'image\';\n    readonly mediaType: ImageMediaType;\n    readonly data: string;\n    readonly name?: string;\n} | {\n    readonly type: \'file\';\n    readonly receiptId: Branded<\'file-upload-receipt-id\'>;\n};',
   },
   {
     name: 'PromptError',
@@ -841,7 +865,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'QueueAction',
-    declaration: 'export type QueueAction = {\n    readonly kind: \'edit\';\n    readonly content: readonly TextBlock[];\n} | {\n    readonly kind: \'remove\';\n} | {\n    readonly kind: \'steer\';\n};',
+    declaration: 'export type QueueAction = LegacyQueueAction | AdvancedQueueAction;',
   },
   {
     name: 'RegisterFactory',
@@ -884,6 +908,18 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type ScopeStandardProps<S extends SlotScope> = (S extends \'session\' ? SessionStandardProps : S extends \'session-maybe\' ? SessionMaybeStandardProps : object) & GlobalStandardProps;',
   },
   {
+    name: 'SeekHistoryAuthority',
+    declaration: 'export interface SeekHistoryAuthority {\n    readonly generation: number;\n    readonly historyVersion: string;\n    readonly binding: DesktopHistoryBinding | {\n        readonly browser: true;\n    };\n    readonly remoteHistoryEpoch?: number;\n    readonly address: SessionAddress;\n}',
+  },
+  {
+    name: 'SeekHistoryWindow',
+    declaration: 'export interface SeekHistoryWindow {\n    readonly entries: readonly SessionLiveEventEntry[];\n    readonly startSeq: number;\n    readonly endSeq: number;\n    readonly historyVersion: string;\n    readonly authority: SeekHistoryAuthority;\n}',
+  },
+  {
+    name: 'SessionAddress',
+    declaration: 'export type SessionAddress = {\n    readonly kind: \'session\';\n    readonly sessionId: SessionId;\n} | {\n    readonly kind: \'subagent\';\n    readonly parentSessionId: SessionId;\n    readonly childSessionId: SessionId;\n    readonly mode: \'one-shot\' | \'continuable\' | \'unknown\';\n};',
+  },
+  {
     name: 'SessionAreaProps',
     declaration: 'export interface SessionAreaProps {\n    readonly session?: SlotScopeTargetMap[keyof SlotScopeTargetMap & \'session\'] | undefined;\n    empty?: (() => ReactNode) | undefined;\n    children: ReactNode;\n}',
   },
@@ -893,11 +929,11 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SessionBinding',
-    declaration: 'export interface SessionBinding {\n    readonly sessionId: SessionId;\n    readonly session: SessionFace;\n    readonly eventSource: SessionEventSource;\n    readonly ctx: AgentContext;\n}',
+    declaration: 'export interface SessionBinding {\n    readonly sessionId: SessionId;\n    readonly session: SessionFace;\n    readonly eventSource: SessionEventSource;\n    readonly takeHistoryViewKey?: () => object | undefined;\n    readonly ctx: AgentContext;\n}',
   },
   {
     name: 'SessionEventChange',
-    declaration: 'export type SessionEventChange = {\n    readonly kind: \'replace\';\n    readonly entries: readonly SessionEventLikeEntry[];\n} | {\n    readonly kind: \'prepend\';\n    readonly entries: readonly SessionEventLikeEntry[];\n} | {\n    readonly kind: \'append\';\n    readonly entries: readonly SessionEventLikeEntry[];\n} | {\n    readonly kind: \'settle-assistant\';\n    readonly attemptId: LlmAttemptId;\n    readonly entry?: SessionAssistantSettlementEntry;\n};',
+    declaration: 'export type SessionEventChange = {\n    readonly kind: \'replace\';\n    readonly entries: readonly SessionEventLikeEntry[];\n} | {\n    readonly kind: \'prepend\';\n    readonly entries: readonly SessionEventLikeEntry[];\n} | {\n    readonly kind: \'append\';\n    readonly entries: readonly SessionEventLikeEntry[];\n} | {\n    readonly kind: \'history-append\';\n    readonly entries: readonly SessionLiveEventEntry[];\n} | {\n    readonly kind: \'settle-assistant\';\n    readonly attemptId: LlmAttemptId;\n    readonly entry?: SessionAssistantSettlementEntry;\n};',
   },
   {
     name: 'SessionEventLikeEntry',
@@ -909,11 +945,15 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SessionEventWindow',
-    declaration: 'export interface SessionEventWindow {\n    readonly entries: readonly SessionEventLikeEntry[];\n    readonly hasMore: boolean;\n    readonly revision: number;\n    readonly change: SessionEventChange;\n}',
+    declaration: 'export interface SessionEventWindow {\n    readonly entries: readonly SessionEventLikeEntry[];\n    readonly hasMore: boolean;\n    readonly revision: number;\n    readonly historyEpoch?: number;\n    readonly change: SessionEventChange;\n}',
   },
   {
     name: 'SessionFace',
     declaration: 'export type SessionFace = ISession & ObservableSnapshot<SessionSnapshot>;',
+  },
+  {
+    name: 'SessionHistoryOwner',
+    declaration: 'export interface SessionHistoryOwner {\n    readonly ownerEpoch: PeerId;\n    readonly supportsHistoryWindowStart: true;\n    readonly supportsExpectedPromptTurn?: true;\n}',
   },
   {
     name: 'SessionIdOf',
@@ -928,6 +968,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface SessionListState {\n    ids: SessionId[];\n    byId: Record<SessionId, SessionSummary>;\n    phase: SessionListPhase;\n    projectionsBySession: Readonly<Record<SessionId, SessionProjectionSnapshot>>;\n}',
   },
   {
+    name: 'SessionLiveEventEntry',
+    declaration: 'export type SessionLiveEventEntry = Extract<SessionEventLikeEntry, {\n    readonly type: \'event\';\n}>;',
+  },
+  {
     name: 'SessionMaybeStandardProps',
     declaration: 'export interface SessionMaybeStandardProps {\n}',
   },
@@ -936,8 +980,16 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface SessionProjectionSnapshot {\n    readonly values: Readonly<Partial<SessionProjectionViewValues>>;\n    readonly state: \'idle\' | \'loading\' | \'ready\' | \'migration-required\' | \'error\';\n    readonly error: RemoteFailure | null;\n}',
   },
   {
+    name: 'SessionPromptRequest',
+    declaration: 'export interface SessionPromptRequest {\n    readonly requestId: SessionRequestId;\n    readonly sessionId: SessionId;\n    readonly mode: \'queue\' | \'steer\';\n    readonly expectedTurn?: {\n        readonly startSeq: SessionSeq;\n    };\n    readonly expectedRouteEpoch?: string;\n    readonly content: readonly PromptContentPart[];\n    readonly clientTimeZone?: string;\n    readonly queueEditDelivery?: \'send\' | \'check\';\n}',
+  },
+  {
     name: 'SessionProviderComponent',
     declaration: 'export type SessionProviderComponent = (props: SessionAreaProps) => ReactNode;',
+  },
+  {
+    name: 'SessionReadingPosition',
+    declaration: 'export interface SessionReadingPosition {\n    read(): unknown;\n    write(value: unknown, options?: {\n        atTail: boolean;\n    }): void;\n}',
   },
   {
     name: 'SessionReference',
@@ -969,7 +1021,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SessionSnapshot',
-    declaration: 'export interface SessionSnapshot {\n    readonly sessionId: SessionId;\n    readonly pendingSubmissions: readonly PendingSubmission[];\n    readonly running: boolean;\n    readonly subagent: {\n        readonly address: SubagentAddress;\n    } | null;\n    readonly removed: boolean;\n    readonly openState: OpenState;\n    readonly openError: RemoteFailure | null;\n    readonly hasMore: boolean;\n    readonly historyWasPartial: boolean;\n    readonly loadingOlder: boolean;\n    readonly historyLoadStatus: \'idle\' | \'loading\' | \'pendingConsumption\' | \'error\';\n    readonly promptError: PromptError | null;\n    readonly blank: boolean;\n    readonly lastAgentError: string | null;\n    readonly promptAttempted: boolean;\n    readonly awaitingFirstTurn: boolean;\n}',
+    declaration: 'export interface SessionSnapshot {\n    readonly sessionId: SessionId;\n    readonly pendingSubmissions: readonly PendingSubmission[];\n    readonly running: boolean;\n    readonly subagent: {\n        readonly address: SubagentAddress;\n    } | null;\n    readonly removed: boolean;\n    readonly openState: OpenState;\n    readonly openError: RemoteFailure | null;\n    readonly historyAvailability?: HistoryAvailability;\n    readonly cachedTailComplete?: true;\n    readonly historyEpoch?: number;\n    readonly seekRevision?: number;\n    readonly mutationAuthority?: SessionHistoryOwner[\'ownerEpoch\'];\n    readonly parkedHistoryOwner?: SessionHistoryOwner[\'ownerEpoch\'];\n    readonly promptHistoryOwner?: SessionHistoryOwner[\'ownerEpoch\'];\n    readonly promptRouteIdentity?: string;\n    readonly promptRouteEpoch?: string;\n    readonly queueActionsAvailable?: true;\n    readonly queueRouteIdentity?: string;\n    readonly hasMore: boolean;\n    readonly historyWasPartial: boolean;\n    readonly loadingOlder: boolean;\n    readonly historyLoadStatus: \'idle\' | \'loading\' | \'pendingConsumption\' | \'error\';\n    readonly promptError: PromptError | null;\n    readonly blank: boolean;\n    readonly lastAgentError: string | null;\n    readonly promptAttempted: boolean;\n    readonly awaitingFirstTurn: boolean;\n}',
   },
   {
     name: 'SessionStandardProps',
@@ -978,6 +1030,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'SessionTarget',
     declaration: 'export type SessionTarget = SessionId | SubagentAddress;',
+  },
+  {
+    name: 'SessionUpdateQueueValue',
+    declaration: 'export interface SessionUpdateQueueValue {\n    readonly accepted: true;\n    readonly queueRevision?: number;\n    readonly editContent?: UserMessage[\'content\'];\n}',
   },
   {
     name: 'SlotComponent',

@@ -69,7 +69,8 @@ describe('Quote browser plugin', () => {
   it('mounts with late Slot declarations, reattaches after their replacement, and releases every contribution', async () => {
     const { ctx, conversation, fiber, declareSlots, sessionId } = await fixture()
     const evaluate = conversation.userText.createEvaluator()
-    expect(evaluate({ text: '> excerpt', facts: {} })[0]?.id).toBe('quote')
+    const input = { text: '> excerpt', facts: { quoteRanges: [{ start: 0, end: 9 }] } }
+    expect(evaluate(input)[0]?.id).toBe('quote')
     const firstDeclaration = declareSlots()
     expect(ctx.slots.entries('conversation.chat.text-interaction').map(entry => entry.options.key)).toEqual(['quote'])
     expect(ctx.slots.entries('conversation.user.text.node').map(entry => entry.options.key)).toEqual(['quote'])
@@ -80,13 +81,13 @@ describe('Quote browser plugin', () => {
 
     await fiber.dispose()
     expect(conversation.interactions.dispatch(sessionId, selection())).toBeNull()
-    expect(evaluate({ text: '> excerpt', facts: {} })[0]?.id).toBe('text')
+    expect(evaluate(input)[0]?.id).toBe('text')
     expect(ctx.slots.entries('conversation.chat.text-interaction')).toEqual([])
     expect(ctx.slots.entries('conversation.user.text.node')).toEqual([])
 
     await ctx.plugin(plugin).await()
     expect(conversation.interactions.dispatch(sessionId, selection())).toBe('quote')
-    expect(evaluate({ text: '> excerpt', facts: {} })[0]?.id).toBe('quote')
+    expect(evaluate(input)[0]?.id).toBe('quote')
     expect(ctx.slots.entries('conversation.chat.text-interaction')).toHaveLength(1)
     replacement()
   })

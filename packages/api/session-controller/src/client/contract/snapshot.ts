@@ -1,5 +1,5 @@
 /** Session-owned observable state excluding Conversation target data. */
-import type { FileAttachmentRef } from '@deepseek-ai/dsh-attachment'
+import type { FileAttachmentRef, PromptQuoteRange } from '@deepseek-ai/dsh-attachment'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { SubagentAddress } from '@deepseek-ai/dsh-subagent/client'
 import type { RemoteFailure } from '@deepseek-ai/dsh-typert-protocol'
@@ -52,6 +52,8 @@ export interface PendingSubmission {
   readonly time: number
   /** Prompt text exactly as it will be sent (one text block). */
   readonly text: string
+  /** Explicit quotations in the submitted text, including Markdown prefixes. */
+  readonly quoteRanges?: PromptQuoteRange[]
   /** Ordered image previews and durable file metadata matching the prompt attachments. */
   readonly attachments: readonly PendingSubmissionAttachment[]
 }

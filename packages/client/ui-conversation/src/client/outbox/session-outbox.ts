@@ -1,12 +1,14 @@
 import type { ISessions, SessionBinding, SessionReference } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/types'
 import { createSnapshotStore, type ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
+import type { SerializedPrompt } from '../contract/composer-submission.ts'
 import type { InboxState } from '@deepseek-ai/dsh-agent/types'
 import type { SessionId, SessionSeq } from '@deepseek-ai/dsh-session/types'
+import { editPrompt } from '../edited-prompt.ts'
 import { OfflineOutbox, type OutboxDelivery, type OutboxEntry } from './store.ts'
 
-export interface OfflinePrompt {
-  readonly text: string
+/** Message and routing information retained until the Host accepts delivery. */
+export interface OfflinePrompt extends SerializedPrompt {
   readonly mode: 'queue' | 'steer'
   readonly immediate?: { readonly connection: number; readonly routeEpoch: string | undefined }
   readonly turn?: { readonly seq: SessionSeq; readonly time: number }
@@ -104,7 +106,7 @@ export class SessionOutbox {
         const head = entries.getSnapshot()[0]
         return head?.state === 'sending' && !showOutboxRow(head) ? head.id : undefined
       },
-      subscribe: entries.subscribe,
+      subscribe: (notify: () => void) => entries.subscribe(notify),
     }
     this.onlineSendFaces.set(entries, source)
     return source
@@ -121,7 +123,15 @@ export class SessionOutbox {
     return this.connected && authority !== undefined && authority === this.owner
   }
 
-  stage(id: SessionId, text: string, mode: OfflinePrompt['mode']): boolean {
+  /**
+   * Retain a prompt under the current Session owner until delivery.
+   * @param id - recipient Session.
+   * @param text - serialized composer text.
+   * @param mode - queue or steering placement.
+   * @param quoteRanges - explicit quotes in that text.
+   * @returns whether the outbox accepted this prompt.
+   */
+  stage(id: SessionId, text: string, mode: OfflinePrompt['mode'], quoteRanges?: SerializedPrompt['quoteRanges']): boolean {
     const binding = this.sessions.binding(id)
     if (binding === undefined || (!this.available(id) && !this.canTrack(id)) || text.trim() === '') return false
     const staged = this.available(id)
@@ -142,18 +152,26 @@ export class SessionOutbox {
         stop: () => { for (const off of unsubscribe) off() },
       })
     }
-    this.queue.enqueue(id, { text, mode, ...this.turnFor(id, mode), ...staged ? {} : {
+    this.queue.enqueue(id, { text, mode, ...quoteRanges === undefined ? {} : { quoteRanges }, ...this.turnFor(id, mode), ...staged ? {} : {
       immediate: { connection: this.connection, routeEpoch: binding.session.getSnapshot().promptRouteEpoch },
     } })
     this.update(id)
     return true
   }
 
+  /**
+   * Replace a waiting prompt and preserve complete quotes outside the edit.
+   * @param id - recipient Session.
+   * @param requestId - outbox entry to edit.
+   * @param text - complete replacement text.
+   * @param mode - new placement.
+   * @returns whether the entry accepted the edit.
+   */
   edit(id: SessionId, requestId: SessionRequestId, text: string, mode: OfflinePrompt['mode']): boolean {
     const entry = this.queue.snapshotFor(id).getSnapshot().find(row => row.id === requestId)
     if (entry === undefined || text.trim() === '') return false
     const turn = mode === entry.payload.mode && entry.reason !== 'turn-ended' ? entry.payload.turn : this.turnFor(id, mode).turn
-    return this.queue.edit(id, requestId, { text, mode, ...turn === undefined ? {} : { turn } })
+    return this.queue.edit(id, requestId, { ...editPrompt(entry.payload, text), mode, ...turn === undefined ? {} : { turn } })
   }
 
   retry(id: SessionId, requestId: SessionRequestId): boolean {
@@ -217,7 +235,8 @@ export class SessionOutbox {
       || state.promptRouteIdentity !== routeIdentity || (routeIdentity !== undefined && state.promptRouteEpoch === undefined)) {
       return { kind: 'deferred' }
     }
-    const { text, mode, turn, immediate } = entry.payload
+    const { text, quoteRanges, mode, turn, immediate } = entry.payload
+    const prompt = quoteRanges === undefined ? { text } : { text, quoteRanges }
     const strict = mode === 'steer' && (immediate?.connection !== this.connection || immediate.routeEpoch !== state.promptRouteEpoch)
     if (strict) {
       const current = this.turnFor(entry.sessionId, mode).turn
@@ -226,9 +245,9 @@ export class SessionOutbox {
       }
     }
     try {
-      session.beginSubmission({ requestId: entry.id, mode, text, attachments: [],
+      session.beginSubmission({ requestId: entry.id, mode, ...prompt, attachments: [],
         onAccept: () => { this.queue.resolve(entry.sessionId, entry.id, 'accepted') } })
-      const result = await session.prompt([{ type: 'text', text }], mode, signal, entry.id,
+      const result = await session.prompt([{ type: 'text', ...prompt }], mode, signal, entry.id,
         !strict || turn === undefined ? undefined : { startSeq: turn.seq }, state.promptRouteEpoch)
       if (result.ok) return { kind: 'accepted' }
       switch (result.error.code as string) {

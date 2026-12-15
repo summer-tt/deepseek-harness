@@ -23,7 +23,7 @@ import type {
 import type {
   ArbitrateKey, ArbitrateOutcome, ComposerKeyboard, ComposerOccurrenceId, DraftInput, DraftSnapshot, ReferenceInsert, TokenSpan,
 } from '../contract/draft-editor.ts'
-import type { InputSubmitMode, MessageSubmission, MessageSubmissionState } from '../contract/composer-submission.ts'
+import type { InputSubmitMode, MessageSubmission, MessageSubmissionState, SerializedPrompt } from '../contract/composer-submission.ts'
 import { serializeDraftPrompt } from './prompt.ts'
 import { SubmitMachine } from './machine.ts'
 import { resolveDraftInput, snapshotDraft } from '../draft.ts'
@@ -83,6 +83,7 @@ export interface SessionInputDeps {
     mode: InputSubmitMode,
     signal: AbortSignal,
     accept: () => void,
+    quoteRanges?: SerializedPrompt['quoteRanges'],
   ): Promise<SubmitOutcome>
   /** Live Session and composer-block policy for transcript insertion. */
   quoteInsertionAllowed?: () => boolean
@@ -266,11 +267,11 @@ export class SessionInputShell implements SessionInput {
    * Replace the whole draft with adopted queued-message content and cut the
    * undo history, so the dropped draft cannot return through Undo/Redo and the
    * persisted draft records only the adoption.
-   * @param text - the adopted document text.
+   * @param text - the adopted text or document with explicit quotes.
    * @param attachments - images to seat in the draft rail, replacing the ones there.
    * @returns the draft attachment ids the adoption displaced, or undefined when the composer refused it.
    */
-  adoptDraft(text: string, attachments: readonly DraftAttachmentId[]): readonly DraftAttachmentId[] | undefined {
+  adoptDraft(text: DraftInput, attachments: readonly DraftAttachmentId[]): readonly DraftAttachmentId[] | undefined {
     if (this.disposed || frozen(this.snapshot.phase)) return undefined
     const displaced = this.attachmentIds
     this.cancelCommandRestore()
@@ -823,13 +824,16 @@ export class SessionInputShell implements SessionInput {
       if (inputTriggers === undefined) throw new Error(`no serializer for reference source "${source}"`)
       return inputTriggers.serializeReference(source, ref, attempt.signal)
     })
-    const send = (text: string): void => {
+    const send = ({ text, quoteRanges }: SerializedPrompt): void => {
       if (this.dead(attempt)) return
       if (text === '' && draft !== '' && attachmentIds.length === 0) {
         this.settleSink(attempt, Promise.resolve({ kind: 'success' }))
         return
       }
-      this.settleSink(attempt, this.deps.defaultSink(text, attachmentIds, mode, attempt.signal, () => { this.acceptSink(attempt) }))
+      this.settleSink(attempt, this.deps.defaultSink(
+        text, attachmentIds, mode, attempt.signal, () => { this.acceptSink(attempt) },
+        ...quoteRanges === undefined ? [] : [quoteRanges],
+      ))
     }
     if (!(prompt instanceof Promise)) { send(prompt); return }
     void prompt.then(send, (error: unknown) => { this.failSink(attempt, error) })

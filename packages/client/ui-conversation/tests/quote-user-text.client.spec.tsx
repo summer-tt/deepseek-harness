@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { formatQuoteText } from '@deepseek-ai/dsh-client-ui-primitives'
 import { parseStoredDraft } from '../src/client/draft.ts'
 import { serializeDraftPrompt } from '../src/client/input/prompt.ts'
+import { editPrompt } from '../src/client/edited-prompt.ts'
 
 describe('quote draft spans', () => {
   it('validates canonical clipboard text and refuses overlapping references or empty quotes', () => {
@@ -26,6 +27,16 @@ describe('quote draft spans', () => {
     expect(parseStoredDraft({ ...draft, quotes: [{ offset: 0, length: 7, text: 'quote', summary: { label: 'a.ts' } }] })).toBeUndefined()
   })
 
+  it('leaves pasted shell continuations unmarked and drops a quote edited into a continuation', () => {
+    const text = "jq '\n> .items[]\n> ' data.json"
+    const plain = serializeDraftPrompt({ text, references: [] }, vi.fn())
+    expect(plain).toStrictEqual({ text })
+    const quoted = { text: '> .items', quoteRanges: [{ start: 0, end: 8 }] }
+    expect(editPrompt(quoted, text)).toStrictEqual({ text })
+    expect(editPrompt(quoted, '> .items[]')).toStrictEqual({ text: '> .items[]' })
+    expect(editPrompt(quoted, 'cmd > .items')).toStrictEqual({ text: 'cmd > .items' })
+  })
+
   it('serializes reference owners outside quotes into ordinary Markdown text', async () => {
     const serialize = vi.fn(() => Promise.resolve('@[Session](dsh-session:id)'))
     const quote = '/review @literal'
@@ -36,6 +47,10 @@ describe('quote draft spans', () => {
       quotes: [{ offset: 9, length: quoted.length, text: quote }],
     }, serialize)
     expect(serialize).toHaveBeenCalledExactlyOnceWith('session', 'id')
-    expect(prompt).toBe('@[Session](dsh-session:id)\n\n' + quoted)
+    const prefix = '@[Session](dsh-session:id)\n\n'
+    expect(prompt).toEqual({
+      text: prefix + quoted,
+      quoteRanges: [{ start: prefix.length, end: prefix.length + quoted.length }],
+    })
   })
 })

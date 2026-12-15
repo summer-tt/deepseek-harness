@@ -156,9 +156,14 @@ function imageRow(id: string, refId: string, text = ''): UserMessage {
 describe('QueueDock', () => {
   it('keeps the same quote preview when a queued echo hands off to Host content', () => {
     const requestId = 'quote-handoff' as SessionSnapshot['pendingSubmissions'][number]['requestId']
-    const content = [{ type: 'text' as const, text: '> @literal /review' }]
+    const prefix = '🙂 bash\n> continuation\n\n'
+    const text = '> @literal /review'
+    const content = [
+      { type: 'text' as const, text: prefix },
+      { type: 'text' as const, text, quoteRanges: [{ start: 0, end: text.length }] },
+    ]
     const initial = { ...snapshotWith([]), pendingSubmissions: [{ requestId, placement: 'queued' as const,
-      time: 1000, text: content[0]!.text, attachments: [] }] }
+      time: 1000, text: prefix + text, attachments: [], quoteRanges: [{ start: prefix.length, end: prefix.length + text.length }] }] }
     const source = liveSession(initial)
     const view = render(<QueueDock {...kitFor(initial)} useSession={source.useSession} useProjection={source.useProjection} />)
     expect(view.container.querySelector('[data-quote-preview-text]')?.textContent).toBe('@literal /review')
@@ -477,6 +482,30 @@ describe('QueueDock', () => {
     expect(view.getByRole('listitem').textContent).toBe(`before ${'🙂'.repeat(201)} after`)
     fireEvent.click(view.getByLabelText('编辑排队消息'))
     expect((view.getByRole('textbox') as HTMLTextAreaElement).value).toBe(text)
+  })
+
+  it('keeps only unedited explicit quotes when a plain text queue editor shifts surrounding lines', async () => {
+    const text = '> first\n\n> second\n\n> third'
+    const snap = snapshotWith([{ ...row('legacy', ''), content: [{
+      type: 'text', text, quoteRanges: [{ start: 0, end: 7 }, { start: 9, end: 17 }, { start: 19, end: text.length }],
+    }] }])
+    const source = liveSession(snap)
+    const updateQueue = vi.fn(() => Promise.resolve())
+    const view = render(
+      <QueueDock {...kitFor(snap, { updateQueue })} useSession={source.useSession} useProjection={source.useProjection} />,
+    )
+    fireEvent.click(view.getByLabelText('编辑排队消息'))
+    const editor = view.getByRole('textbox')
+    const prefix = '> shell 🙂\n'
+    fireEvent.change(editor, { target: { value: prefix + text } })
+    fireEvent.change(editor, { target: { value: prefix + text.replace('second', 'edited') } })
+    fireEvent.change(editor, { target: { value: prefix + text } })
+    fireEvent.keyDown(editor, { key: 'Enter' })
+    await waitFor(() => { expect(updateQueue).toHaveBeenCalledWith(iid('legacy'), {
+      kind: 'edit', content: [{ type: 'text', text: prefix + text, quoteRanges: [
+        { start: prefix.length, end: prefix.length + 7 }, { start: prefix.length + 19, end: prefix.length + text.length },
+      ] }],
+    }) })
   })
 
   it('keeps line breaks while re-editing a multiline queued message', async () => {

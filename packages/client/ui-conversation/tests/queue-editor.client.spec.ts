@@ -10,6 +10,7 @@ import type { MessageId } from '@deepseek-ai/dsh-llm/brand'
 import type { UserMessage } from '@deepseek-ai/dsh-llm/types'
 import type { SessionId, SessionSeq } from '@deepseek-ai/dsh-session/types'
 import { canEditQueueRow, QueueEditor } from '../src/client/queue/editor.ts'
+import type { DraftQuote } from '../src/client/contract/draft-editor.ts'
 import type { DraftAttachmentId } from '../src/client/contract/input.ts'
 
 const itemId = 'editable' as MessageId
@@ -34,8 +35,8 @@ async function settled(picked: number): Promise<void> {
   })
 }
 
-function fixture() {
-  const inbox = createSnapshotStore<InboxState>({ 'next-turn': [original], 'next-step': [], queueRevision: 1 })
+function fixture(message: UserMessage = original) {
+  const inbox = createSnapshotStore<InboxState>({ 'next-turn': [message], 'next-step': [], queueRevision: 1 })
   const initial = {
     sessionId: 's-test' as SessionId, queueActionsAvailable: true as const, queueRouteIdentity: 'host-session',
     removed: false, running: true, openState: 'open', openError: null, pendingSubmissions: [],
@@ -46,7 +47,7 @@ function fixture() {
   const view = createSnapshotStore<SessionSnapshot>(initial)
   const updateQueue = vi.fn<SessionFace['updateQueue']>(async () => {
     inbox.set({ 'next-turn': [], 'next-step': [], queueRevision: 2 })
-    return { ok: true, value: { accepted: true, queueRevision: 2, editContent: original.content } }
+    return { ok: true, value: { accepted: true, queueRevision: 2, editContent: message.content } }
   })
   const prompt = vi.fn<SessionFace['prompt']>(async () => ({ ok: true, value: { accepted: true } }))
   const session = {
@@ -55,14 +56,14 @@ function fixture() {
     canUpdateQueue: () => view.getSnapshot().queueActionsAvailable === true,
     updateQueue, prompt,
     readAttachment: async (ref: ImageAttachmentRef) => ({ ok: true as const, value: { attachment: ref, data: Uint8Array.of(97) } }),
-    beginSubmission: (input: Parameters<SessionFace['beginSubmission']>[0]) => ({ requestId: input.requestId!, abandon: () => {} }),
+    beginSubmission: vi.fn((input: Parameters<SessionFace['beginSubmission']>[0]) => ({ requestId: input.requestId!, abandon: () => {} })),
   } satisfies ConstructorParameters<typeof QueueEditor>[0]['session']
   const onStart = vi.fn()
   const allowed = { transfer: true, prompt: true }
   const turn = { active: 10 as SessionSeq | undefined }
   const files = new Map<string, readonly File[]>()
   // The resident composer this edit adopts into.
-  const composer = { text: '', images: [] as { id: DraftAttachmentId; file: File }[] }
+  const composer = { text: '', quotes: undefined as readonly DraftQuote[] | undefined, images: [] as { id: DraftAttachmentId; file: File }[] }
   const listeners = new Set<() => void>()
   const notify = (): void => { for (const listener of listeners) listener() }
   const released: DraftAttachmentId[][] = []
@@ -79,6 +80,7 @@ function fixture() {
     adopt: (draft) => {
       const displaced = composer.images.map(image => image.id)
       composer.text = draft.text
+      composer.quotes = draft.quotes
       composer.images = [...draft.images.map((image, index) => ({
         id: `adopted-${String(index)}` as DraftAttachmentId, file: image.file,
       })), ...draft.picked.map((file, index) => ({
@@ -93,6 +95,7 @@ function fixture() {
     vacate: (ids) => { released.push([...ids]); composer.text = ''; composer.images = [] },
     composer: () => ({
       text: composer.text,
+      ...composer.quotes === undefined ? {} : { quotes: composer.quotes },
       attachmentIds: composer.images.map(image => image.id),
       images: composer.images,
     }),
@@ -104,7 +107,10 @@ function fixture() {
       read: async id => files.get(id), write, clear: async (id) => { files.delete(id) },
     },
   })
-  return { open, write, view, updateQueue, prompt, onStart, initial, allowed, turn, composer, notify, released, files, ready }
+  return {
+    open, write, view, beginSubmission: session.beginSubmission, updateQueue, prompt, onStart, initial,
+    allowed, turn, composer, notify, released, files, ready,
+  }
 }
 
 afterEach(() => { sessionStorage.clear(); vi.restoreAllMocks(); vi.unstubAllGlobals() })
@@ -149,6 +155,43 @@ describe('queued message editor', () => {
     expect(await editor.begin(itemId, 1)).toBe(false)
     expect(f.updateQueue).not.toHaveBeenCalled()
     editor.dispose()
+  })
+
+  it.each(['unchanged', 'plain', 'shifted'])('tracks explicit quotes through edit recovery and steer (%s)', async (edit) => {
+    const shell = '🙂\n> continuation'
+    const markdown = '> first\n> second'
+    const content = [
+      { type: 'text' as const, text: shell },
+      { type: 'text' as const, text: markdown, quoteRanges: [{ start: 0, end: markdown.length }] },
+    ]
+    const f = fixture({ ...original, content })
+    const first = f.open()
+    expect(await first.begin(itemId, 1)).toBe(true)
+    const quote = { offset: shell.length + 1, length: markdown.length, text: 'first\nsecond' }
+    expect(f.composer.quotes).toEqual([quote])
+    if (edit === 'plain') f.composer.quotes = undefined
+    if (edit === 'shifted') {
+      f.composer.text = 'a' + markdown
+      f.composer.quotes = [{ ...quote, offset: 1 }]
+    }
+    f.notify()
+    const saved = f.composer.quotes
+    first.dispose()
+    f.composer.text = ''
+    f.composer.quotes = undefined
+    const refreshed = f.open()
+    refreshed.actions.recover()
+    await vi.waitFor(() => { expect(refreshed.view.getSnapshot().active).toBe(true) })
+    expect(f.composer.quotes).toEqual(saved)
+    refreshed.actions.send('steer')
+    await vi.waitFor(() => { expect(refreshed.ownsComposer).toBe(false) })
+    const prefix = edit === 'shifted' ? 'a\n\n' : shell + '\n'
+    const text = prefix + markdown
+    const prompt = edit === 'plain' ? { text } : { text, quoteRanges: [{ start: prefix.length, end: text.length }] }
+    expect(f.prompt.mock.calls[0]?.[0]).toStrictEqual(edit === 'unchanged' ? content : [{ type: 'text', ...prompt }])
+    expect(f.beginSubmission).toHaveBeenCalledWith(expect.objectContaining({ mode: 'steer', ...prompt }))
+    if (edit === 'plain') expect(f.beginSubmission.mock.calls[0]?.[0]).not.toHaveProperty('quoteRanges')
+    refreshed.dispose()
   })
 
   it('delivers an untouched transfer with its original blocks, repeats, and empty text', async () => {

@@ -634,6 +634,39 @@ describe('sendSession submission echo', () => {
     return { ...b, beginSubmission, begun: begun.promise, abandon, retire, revoked, restore }
   }
 
+  it('sends pasted Bash continuation lines without quote metadata', async () => {
+    const b = await echoBench()
+    try {
+      const text = 'bash\n> continuation\n> next'
+      b.shell.paste(text)
+      b.shell.submit('queue')
+      expect(await b.begun).not.toHaveProperty('quoteRanges')
+      await vi.waitFor(() => { expect(b.prompt).toHaveBeenCalledOnce() })
+      expect(b.prompt.mock.calls[0]?.[0]).toStrictEqual([{ type: 'text', text }])
+    } finally {
+      b.restore()
+      await b.runtime.dispose()
+    }
+  })
+
+  it.each(['steer', 'queue'] as const)('marks only inserted quotes in the %s echo and prompt', async (mode) => {
+    const b = await echoBench()
+    try {
+      const shellText = '🙂 bash\n> continuation'
+      b.shell.setDraft(`  ${shellText} `)
+      b.shell.insertQuote('first\r\nsecond')
+      b.shell.submit(mode)
+      const text = `${shellText}\n\n> first\n> second`
+      const quoteRanges = [{ start: shellText.length + 2, end: text.length }]
+      expect(await b.begun).toMatchObject({ mode, text, quoteRanges })
+      await vi.waitFor(() => { expect(b.prompt).toHaveBeenCalledOnce() })
+      expect(b.prompt.mock.calls[0]?.[0]).toStrictEqual([{ type: 'text', text, quoteRanges }])
+    } finally {
+      b.restore()
+      await b.runtime.dispose()
+    }
+  })
+
   it('registers the echo before serialization and prompts with its identity', async () => {
     const b = await echoBench()
     try {

@@ -3,7 +3,7 @@
 import type {} from '@deepseek-ai/dsh-agent/types'
 import type { NativeFileApplication } from '@deepseek-ai/dsh-native-command/types'
 import type {
-  ImageAttachmentLimits, ImageAttachmentRef, ImageMediaType,
+  ImageAttachmentLimits, ImageAttachmentRef, ImageMediaType, PromptTextPart,
 } from '@deepseek-ai/dsh-attachment'
 import type { Branded } from '@deepseek-ai/dsh-brand'
 import type { LlmAttemptId, MessageId } from '@deepseek-ai/dsh-llm/brand'
@@ -80,7 +80,7 @@ export type SessionProjectionValues = Partial<SessionProjectionMap>
  * message as that image.
  */
 export type PromptContentPart =
-  | { readonly type: 'text'; readonly text: string }
+  | PromptTextPart
   | {
     readonly type: 'image'
     readonly mediaType: ImageMediaType

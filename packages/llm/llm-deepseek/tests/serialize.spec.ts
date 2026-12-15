@@ -23,6 +23,14 @@ const capable = resolveAdapterOptions({ models: [{ id: MODEL, systemPromptUpdate
 const nativeBody = (messages: Message[]) => serialize(options({ messages }), capable, messages, new Map(), () => undefined)
 
 describe('Messages request conversion', () => {
+  it('sends explicitly quoted text and literal shell continuations verbatim without range metadata', () => {
+    const text = '> excerpt\n\n$ echo \\\n> more'
+    const message = createUserMessage({
+      content: [{ type: 'text', text, quoteRanges: [{ start: 0, end: 9 }] }], source: { kind: 'user' },
+    })
+    expect(body([message]).messages).toEqual([{ role: 'user', content: [{ type: 'text', text }] }])
+  })
+
   it('omits saved empty assistant text without changing tool ids or thinking signatures', () => {
     const id = 'toolu_example|toolu_example'
     const content: ContentBlock[] = [

@@ -258,6 +258,13 @@ function promptData(text: string): unknown {
 }
 
 describe('session reference URI and inline mentions', () => {
+  it('drops offsets that split a mention while preserving the resolved text', () => {
+    const mention = formatSessionReferenceMention({ sessionId: SessionId('target'), label: 'a\n> b' })
+    const parsed = parseSessionReferenceText(mention, [{ start: mention.indexOf('>'), end: mention.length }])
+    expect(parsed.text).toBe('@a\n> b')
+    expect(parsed.quoteRanges).toBeUndefined()
+  })
+
   it('round-trips arbitrary session ids and replaces mentions with readable labels', () => {
     const sessionId = SessionId('unicode/引号"/slash\\/line\n')
     const uri = encodeSessionReferenceUri(sessionId)

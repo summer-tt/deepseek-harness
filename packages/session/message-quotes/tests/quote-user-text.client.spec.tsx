@@ -11,33 +11,48 @@ import { createUserTextFixture } from '../../../client/ui-conversation/tests/use
 
 afterEach(() => { cleanup(); vi.restoreAllMocks() })
 
+function quoted(excerpt: string, prefix = '', facts: Partial<UserTextFacts> = {}) {
+  const text = prefix + formatQuoteText(excerpt)
+  return { text, facts: { ...facts, quoteRanges: [{ start: prefix.length, end: text.length }] } }
+}
+
 describe('quote UserText', () => {
   it('keeps ordinary text masking and reference decoration outside quotes', () => {
     const secret = 'sk-1234567890abcdefghijklmnopqrstuvwxyz'
     const excerpt = `${secret} @inside.md /review **literal**`
     const renderText = createUserTextFixture()
-    const view = render(<>{renderText({
-      text: `${secret} @outside.md\n\n${formatQuoteText(excerpt)}`,
-      facts: { skillNames: ['review'] },
-    })}</>)
+    const input = quoted(excerpt, `${secret} @outside.md\n\n`, { skillNames: ['review'] })
+    const view = render(<>{renderText(input)}</>)
     expect(view.container.querySelectorAll('[data-secret]')).toHaveLength(1)
     expect(view.container.querySelector('[data-ref-chip]')?.textContent).toBe('outside.md')
     expect(view.container.querySelector('[data-quote-preview-text]')?.textContent).toBe(excerpt)
     expect(view.container.querySelector('[data-quote-preview] [data-secret], [data-quote-preview] [data-ref-chip]')).toBeNull()
   })
 
-  it('renders typed blockquotes without metadata and leaves their references literal', () => {
-    const text = 'before\n\n> @file.ts /review\n\nafter'
+  it.each([
+    'before\n\n> typed\n\nafter',
+    '$ echo \\\n> first \\\n> second',
+    '```bash\n> output.txt\n```',
+    '> pasted\r\n> text',
+  ])('preserves unmarked text and line breaks in %j', (text) => {
     const renderText = createUserTextFixture()
-    const view = render(<>{renderText({ text, facts: { skillNames: ['review'] } })}</>)
-    expect(view.container.querySelector('[data-quote-preview-text]')?.textContent).toBe('@file.ts /review')
-    expect(view.container.querySelector('[data-ref-chip]')).toBeNull()
-    expect(view.container.textContent).toBe('before @file.ts /review after')
+    const view = render(<>{renderText({ text, facts: {} })}</>)
+    expect(view.container.querySelector('[data-quote-preview]')).toBeNull()
+    expect(view.container.textContent).toBe(text)
+  })
+
+  it('previews only the selected occurrence when the same text is pasted and quoted', () => {
+    const prefix = '📝\n> same\n\n'
+    const input = quoted('same', prefix)
+    const renderText = createUserTextFixture()
+    const view = render(<>{renderText({ ...input, text: input.text + '\n\n> same' })}</>)
+    expect(view.container.querySelectorAll('[data-quote-preview]')).toHaveLength(1)
+    expect(view.container.textContent).toBe('📝\n> same same > same')
   })
 
   it('keeps nested quote markers literal in the excerpt', () => {
     const renderText = createUserTextFixture()
-    const view = render(<>{renderText({ text: '> > nested', facts: {} })}</>)
+    const view = render(<>{renderText(quoted('> nested'))}</>)
     expect(view.container.querySelectorAll('[data-quote-preview]')).toHaveLength(1)
     expect(view.container.querySelector('[data-quote-preview-text]')?.textContent).toBe('> nested')
   })
@@ -45,10 +60,8 @@ describe('quote UserText', () => {
   it('keeps recognized Session labels in the same plain text as the rest of the quote', () => {
     const renderText = createUserTextFixture()
     const excerpt = 'before @Quote source after'
-    const view = render(<>{renderText({
-      text: `@Quote source\n\n${formatQuoteText(excerpt)}`,
-      facts: { sessionLabels: ['Quote source'] },
-    })}</>)
+    const input = quoted(excerpt, '@Quote source\n\n', { sessionLabels: ['Quote source'] })
+    const view = render(<>{renderText(input)}</>)
     expect(view.container.querySelectorAll('[data-ref-chip]')).toHaveLength(1)
     const quotedText = view.container.querySelector('[data-quote-preview-text]')!
     expect(quotedText.textContent).toBe(excerpt)
@@ -59,9 +72,9 @@ describe('quote UserText', () => {
     const scrollWidth = vi.spyOn(HTMLElement.prototype, 'scrollWidth', 'get').mockReturnValue(200)
     const clientWidth = vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(100)
     const secret = 'sk-1234567890abcdefghijklmnopqrstuvwxyz'
-    const text = formatQuoteText(`${secret} @notes.md /review`)
+    const input = quoted(`${secret} @notes.md /review`)
     const renderText = createUserTextFixture()
-    const view = render(<>{renderText({ text, facts: {}, interactive: true })}</>)
+    const view = render(<>{renderText({ ...input, interactive: true })}</>)
     expect(view.container.querySelector('[data-quote-preview-text]')?.textContent).toBe(`${secret} @notes.md /review`)
     expect(view.container.querySelector('[data-secret]')).toBeNull()
     expect(view.container.querySelector('[data-ref-chip]')).toBeNull()
@@ -82,9 +95,13 @@ describe('quote UserText', () => {
       registry.register(quoteRule)
       const evaluate = registry.createEvaluator()
       const text = 'before\n\n> quote\n\nafter'
-      const initial = evaluate({ text, facts: {} })
+      const plain = evaluate({ text, facts: {} })
+      expect(plain).toEqual([{ id: 'text', start: 0, end: text.length, data: { text } }])
+      const facts = { quoteRanges: [{ start: 8, end: 15 }] }
+      const initial = evaluate({ text, facts })
       expect(initial.find(node => node.id === 'quote')).toMatchObject({ start: 8, end: 15, data: { text: 'quote' } })
-      expect(evaluate({ text, facts: {} })).toBe(initial)
+      expect(evaluate({ text, facts })).toBe(initial)
+      expect(evaluate({ text, facts: {} })).toBe(plain)
     } finally { await ctx.fiber.dispose() }
   })
 
@@ -93,15 +110,9 @@ describe('quote UserText', () => {
     try {
       const registry = new UserTextRegistry(ctx)
       registry.register(quoteRule)
-      const content = [
-        { type: 'text', text: 'before\n\n' },
-        { type: 'text', text: '> first\n> line' },
-        { type: 'text', text: '\n\n' },
-        { type: 'text', text: '> second' },
-        { type: 'text', text: '\n\nafter' },
-      ]
-      const text = content.map(block => block.text).join('')
-      const nodes = registry.createEvaluator()({ text, facts: {} })
+      const text = 'before\n\n> first\n> line\n\n> second\n\nafter'
+      const facts: Readonly<Partial<UserTextFacts>> = { quoteRanges: [{ start: 8, end: 22 }, { start: 24, end: 32 }] }
+      const nodes = registry.createEvaluator()({ text, facts })
       expect(nodes.filter(node => node.id === 'quote')).toEqual([
         { id: 'quote', start: 8, end: 22, data: { text: 'first\nline' } },
         { id: 'quote', start: 24, end: 32, data: { text: 'second' } },
@@ -112,7 +123,6 @@ describe('quote UserText', () => {
         { id: 'text', start: 32, end: 34, data: { text: '\n\n', display: ' ' } },
       ])
       expect(nodes.map(node => text.slice(node.start, node.end)).join('')).toBe(text)
-      const facts: Readonly<Partial<UserTextFacts>> = {}
       const context = { read: <Key extends keyof UserTextFacts>(key: Key) => facts[key] }
       expect(quoteRule.match(text, 10, context)).toMatchObject({ id: 'text', start: 22, end: 24 })
       expect(quoteRule.match(text, 23, context)).toMatchObject({ id: 'quote', start: 24, end: 32 })

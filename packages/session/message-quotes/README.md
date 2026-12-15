@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-`dsh-message-quotes` registers quotation controls and transcript rendering on the Client. Messages retain ordinary Markdown text without quote metadata or content indexes.
+Select text in a conversation and choose Quote to insert a preview in your message. Lines you type or paste with a leading `>` stay visible as written, including shell continuation prompts.
 
 ## Table of Contents
 
@@ -35,7 +35,7 @@ The Web bundle mounts this plugin. Its Client entry registers the selection acti
 <details>
 <summary>Implementation internals — click to expand</summary>
 
-The shared [Markdown formatter](../../client/ui-primitives/README.md#rendering-agent-output) encodes quoted text for the composer. The plugin owns [quote recognition and decoding](src/client/quote-text.ts). Quote previews render their contents as plain text, including recognized Session labels, with uniform typography and no reference-chip decoration. Selection eligibility, local positioning, and dismissal belong to the conversation interaction service; the quote action extracts its text from the DOM. The composer owns QuoteNode editing and serialization.
+The shared [Markdown formatter](../../client/ui-primitives/README.md#rendering-agent-output) encodes quoted text for the composer. Each explicit selection occupies a half-open UTF-16 range in the final text block, including the `> ` prefixes. The [UserText rule](src/client/quote-rule.ts) reads validated `quoteRanges` and decodes only those passages. Quote previews render their contents as plain text, including recognized Session labels, with uniform typography and no reference-chip decoration. Selection eligibility, local positioning, and dismissal belong to the conversation interaction service; the quote action extracts its text from the DOM. The composer owns QuoteNode editing and serialization.
 
 </details>
 
@@ -70,7 +70,7 @@ The plugin rewrites no history. Consumers append the encoded text as user conten
 
 <a id="known-limitations-and-deferred-work"></a>
 
-- Recognition covers explicitly marked lines with up to three leading spaces; it does not implement Markdown lazy continuation or fenced-code parsing.
+- Messages without valid quote ranges, including older selections saved as Markdown alone, show the full text with its `>` prefixes. The text alone cannot distinguish a selected quote from a pasted command.
 
 <a id="dev-note"></a>
 ### Dev Note

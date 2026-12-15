@@ -2488,6 +2488,49 @@ describe('ChatView', () => {
     expect(view.container.querySelectorAll('[data-pending-steering]')).toHaveLength(1)
   })
 
+  it('keeps explicit quotes distinct from pasted continuations across local, steering and admitted rows', () => {
+    const prefix = '📝 bash \\\n> first\n\n'
+    const quoted = '>   second\n> \n>   third'
+    const text = prefix + quoted
+    const requestId = 'quote-echo' as SessionSnapshot['pendingSubmissions'][number]['requestId']
+    const h = makeHarness({}, { running: true, pendingSubmissions: [{
+      requestId, placement: 'steering', time: 1_000, text, attachments: [],
+      quoteRanges: [{ start: prefix.length, end: text.length }],
+    }] })
+    const view = render(<h.ChatView {...h.props} />)
+    const checkBubble = (row: string) => {
+      const bubble = view.container.querySelector(`${row} [data-message-bubble]`)!
+      expect(bubble.querySelectorAll('[data-quote-preview]')).toHaveLength(1)
+      expect(bubble.querySelector('[data-quote-preview-text]')?.textContent).toBe('  second\n\n  third')
+      expect(bubble.textContent).toBe(prefix.slice(0, -2) + '   second\n\n  third')
+    }
+    checkBubble('[data-submission-echo]')
+    const content: UserMessageNode['content'] = [
+      { type: 'text', text: prefix },
+      { type: 'text', text: quoted, quoteRanges: [{ start: 0, end: quoted.length }] },
+    ]
+    const id = MessageId('steer-quote')
+    const source = { kind: 'user' as const, rpcId: requestId }
+    act(() => { h.setSession({ pendingSubmissions: [], testInbox: {
+      'next-turn': [], 'next-step': [{ id, role: 'user', source, content }],
+    } }) })
+    checkBubble('[data-pending-steering]')
+    act(() => { h.setChat({ nodes: [{ kind: 'steering', seq: 2, time: 2_000, messageId: id, content, source }] }) })
+    checkBubble('[data-chat-flow-kind="steering"]')
+  })
+
+  it('keeps the whole message visible when quote metadata extends beyond its own text block', () => {
+    const h = makeHarness({ nodes: [{
+      ...user(1, ''), content: [
+        { type: 'text', text: '> old', quoteRanges: [{ start: 0, end: 10 }] },
+        { type: 'text', text: ' text' },
+      ],
+    }] })
+    const view = render(<h.ChatView {...h.props} />)
+    expect(view.container.querySelector('[data-quote-preview]')).toBeNull()
+    expect(view.container.querySelector('[data-message-bubble]')?.textContent).toBe('> old text')
+  })
+
   it('renders local submission echoes at the flow tail and swaps atomically with the durable node', () => {
     const h = makeHarness(
       { nodes: [assistant(1, 'working')] },
@@ -5713,17 +5756,20 @@ describe('historical region mount', () => {
     })
   })
 
-  it('mounts a historical region with real rows and returns to the newest rows', async () => {
+  it('mounts historical rows preserving legacy text and explicit quotes and returns to the newest rows', async () => {
+    const legacy = 'earlier prompt\n\n> pasted command'
     const later = [userInTurn(8, 'third prompt', 3), assistant(9, 'third response', 3)]
     const entries = [
       // The window opens before the target, so the clicked Turn is not its first row.
       { type: 'event', event: { type: 'turn/start', seq: 0, time: 1, data: { turn: 1 } } },
       { type: 'event', event: { type: 'user/message', seq: 1, time: 2, surfaceOp: 'append',
-        data: { id: 'filler', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'earlier prompt' }] } } },
+        data: { id: 'filler', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: legacy }] } } },
       { type: 'event', event: { type: 'turn/end', seq: 2, time: 3, data: { turn: 1, reason: { kind: 'completed' } } } },
       { type: 'event', event: { type: 'turn/start', seq: 3, time: 4, data: { turn: 2 } } },
       { type: 'event', event: { type: 'user/message', seq: 4, time: 5, surfaceOp: 'append',
-        data: { id: 'old', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'deep prompt' }] } } },
+        data: { id: 'old', role: 'user', source: { kind: 'user' }, content: [
+          { type: 'text', text: '> deep prompt', quoteRanges: [{ start: 0, end: 13 }] },
+        ] } } },
     ]
     const readWindow = vi.fn(async (seq: number) => ({
       entries, startSeq: seq, endSeq: seq + entries.length, historyVersion: 'v1',
@@ -5747,6 +5793,10 @@ describe('historical region mount', () => {
     fireEvent.click(first)
     // The region becomes the visible conversation list and carries assembled rows.
     await vi.waitFor(() => { expect(view.container.querySelector('[data-chat-history-region]')).not.toBeNull() })
+    const region = view.container.querySelector('[data-chat-history-region]')!
+    expect(region.querySelector('[data-message-bubble]')?.textContent).toBe(legacy)
+    expect(region.querySelectorAll('[data-quote-preview]')).toHaveLength(1)
+    expect(region.querySelector('[data-quote-preview-text]')?.textContent).toBe('deep prompt')
     // A published region answers the jump: history is never paged for a Turn already on screen.
     expect(h.loadThrough).not.toHaveBeenCalled()
     // The click targeted Turn 2, which is not the window's first row, and that row was aligned.

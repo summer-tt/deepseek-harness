@@ -116,7 +116,9 @@ async function bench(renderQuote = false) {
     'quote-probe': { kind: 'single', scope: 'session' },
   }, ({ renderFactorySlot, SessionProvider }) => renderQuote ? (
     <SessionProvider session={rootReference}>
-      {renderFactorySlot('conversation.user.text', { text: '> @literal /review', facts: {} })}
+      {renderFactorySlot('conversation.user.text', {
+        text: '> @literal /review', facts: { quoteRanges: [{ start: 0, end: 18 }] },
+      })}
     </SessionProvider>
   ) : null)
 

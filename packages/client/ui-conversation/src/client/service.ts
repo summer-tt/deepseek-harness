@@ -30,7 +30,7 @@ import type { ComposerBlocks } from './contract/composer-blocks.ts'
 import type {
   DraftAttachmentId, DraftAttachmentSerializationResult, SessionInputResolver, SubmitAttachment, SubmitOutcome,
 } from './contract/input.ts'
-import type { InputSubmitMode } from './contract/composer-submission.ts'
+import type { InputSubmitMode, SerializedPrompt } from './contract/composer-submission.ts'
 
 /**
  * The outward conversation face (`ctx.conversation`): the scope-addressed
@@ -232,6 +232,7 @@ export class ConversationController extends Service implements IConversation {
    * @param mode - queue or steer delivery selected by composer policy.
    * @param signal - optional cancellation for the complete Host admission.
    * @param accept - called inside the Session's acceptance, before the echo renders, so the composer settles with it.
+   * @param quoteRanges - explicit quote offsets in the serialized prompt.
    * @returns the Host admission outcome; local attachment preparation failures reject.
    */
   async sendSession(
@@ -241,6 +242,7 @@ export class ConversationController extends Service implements IConversation {
     mode: InputSubmitMode,
     signal?: AbortSignal,
     accept?: () => void,
+    quoteRanges?: SerializedPrompt['quoteRanges'],
   ): Promise<SubmitOutcome> {
     const attachments = this.resolveDraftAttachments(attachmentIds)
     const stillOwned = () => attachmentIds.every(id => this.draftAttachments.get(id)?.sessionId === session.sessionId)
@@ -284,9 +286,10 @@ export class ConversationController extends Service implements IConversation {
     // The composer owns the attachments until the Host accepts the prompt.
     const ownership = { accepted: false, retiredUnobserved: false }
     const acceptance = Promise.withResolvers<undefined>()
+    const prompt: SerializedPrompt = quoteRanges === undefined ? { text } : { text, quoteRanges }
     const submission = session.beginSubmission({
       mode,
-      text,
+      ...prompt,
       attachments: pendingAttachments,
       onAccept: () => {
         ownership.accepted = true
@@ -307,7 +310,7 @@ export class ConversationController extends Service implements IConversation {
       if (!stillOwned()) throw new Error('conversation.sendSession: draft attachments changed during preparation')
       const blocked = attachments.length ? this.draftBlock?.(session.sessionId) : undefined
       if (blocked !== undefined) throw new Error(blocked)
-      content = [...uploaded, ...(text === '' ? [] : [{ type: 'text' as const, text }])]
+      content = [...uploaded, ...(text === '' ? [] : [{ type: 'text' as const, ...prompt }])]
     } catch (error) {
       submission.abandon()
       throw error

@@ -1,4 +1,4 @@
-/** Literal display for text-derived quote nodes. */
+/** Literal display for explicitly selected excerpts. */
 import { QuotePreview } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { UserTextNodeProps } from '@deepseek-ai/dsh-client-ui-conversation/client'
 

@@ -310,6 +310,7 @@ export class Session implements SessionFace {
       placement,
       time: Date.now(),
       text: input.text,
+      ...input.quoteRanges === undefined ? {} : { quoteRanges: input.quoteRanges },
       attachments: input.attachments,
     }]
     const settlement = { placement, accepted: false, onAccept: input.onAccept, onRetire: input.onRetire, retiring: false }

@@ -315,7 +315,7 @@ export function apply(ctx: Context, config: Config = Config({})): void {
     for (const editor of queueEditors.values()) editor.dispose()
     queueEditors.clear()
   }, 'conversation: release queue editors')
-  const inputHub = new InputHub(ctx, t, (id, text, attachments, mode) => {
+  const inputHub = new InputHub(ctx, t, (id, text, attachments, mode, quoteRanges) => {
     const staged = outbox.available(id)
     const state = sessions.binding(id)?.session.getSnapshot()
     if (staged && attachments.length > 0) throw new Error(t('offline.attachmentsUnsupported'))
@@ -323,7 +323,7 @@ export function apply(ctx: Context, config: Config = Config({})): void {
       return Promise.resolve({ kind: 'error', text: t('offline.reasonUnknown') })
     }
     if (attachments.length > 0 || text.trim() === '' || (!staged && !outbox.canTrack(id))) return undefined
-    return Promise.resolve(outbox.stage(id, text, mode)
+    return Promise.resolve(outbox.stage(id, text, mode, quoteRanges)
       ? { kind: 'success' } : { kind: 'error', text: t('offline.stageUnavailable') })
   }, id => sessions.binding(id)?.session.getSnapshot().historyAvailability === 'cached',
   binding => queueEditors.get(binding)?.ownsComposer === true,
@@ -355,7 +355,7 @@ export function apply(ctx: Context, config: Config = Config({})): void {
       onStart: () => { shell.dismissPopup() },
       adopt: (draft) => {
         const seated = conversation.createDrafts(id, [...draft.images.map(image => image.file), ...draft.picked], false)
-        const displaced = shell.adoptDraft(draft.text, seated.map(entry => entry.id))
+        const displaced = shell.adoptDraft({ ...draft, references: [] }, seated.map(entry => entry.id))
         // A refused adoption keeps the draft that was there and releases only the new images.
         if (displaced === undefined) {
           conversation.releaseDraftAttachments(seated)
@@ -377,7 +377,7 @@ export function apply(ctx: Context, config: Config = Config({})): void {
         const state = shell.snapshot
         const present = conversation.resolveDraftAttachments(state.attachmentIds)
         return {
-          text: state.draft,
+          ...shell.draftSnapshot,
           attachmentIds: state.attachmentIds,
           imagesHidden: inputHub.queueImagesHidden(id),
           images: present.flatMap(attachment => attachment.kind === 'image'

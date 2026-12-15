@@ -4,6 +4,7 @@ import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type { SessionFace } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { PromptContentPart, SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/types'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
+import { joinUserTextBlocks, quoteTextOf } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { MessageId } from '@deepseek-ai/dsh-llm/brand'
 import type { UserMessage } from '@deepseek-ai/dsh-llm/types'
 import type { SessionSeq } from '@deepseek-ai/dsh-session/types'
@@ -12,6 +13,8 @@ import { z } from 'zod'
 import type { InputSubmitMode } from '../contract/composer-submission.ts'
 import type { AdoptedQueueDraft, QueueEditorActions, QueueEditView } from '../contract/queue-edit.ts'
 import type { DraftAttachmentId, SubmitAttachment } from '../contract/input.ts'
+import { parseStoredDraft } from '../draft.ts'
+import { serializePrompt } from '../edited-prompt.ts'
 import { queueEditImages } from './edit-images.ts'
 
 type Block = Extract<UserMessage['content'][number], { type: 'text' | 'image' | 'file' }>
@@ -25,6 +28,7 @@ const intentSchema = z.object({
   revision: z.number().int().nonnegative(),
   /** Composer text the user reached while editing, so a reload restores it. */
   text: z.string().optional(),
+  quotes: z.unknown().optional(),
   /**
    * How many durable images the adoption seated in the composer rail. The
    * references themselves come from the live transfer, so the record keeps the
@@ -38,9 +42,11 @@ const intentSchema = z.object({
     requestId: z.uuidv4(), mode: modeSchema, turn: z.number().int().nonnegative().optional(),
   }).optional(),
 })
-type Intent = Omit<z.infer<typeof intentSchema>, 'itemId'> & {
+type QueueDocument = Pick<AdoptedQueueDraft, 'text' | 'quotes'>
+type Intent = Omit<z.infer<typeof intentSchema>, 'itemId' | 'quotes'> & {
   itemId: MessageId
   text?: string | undefined
+  quotes?: QueueDocument['quotes']
   imageRevision?: string | undefined
 }
 
@@ -54,8 +60,7 @@ interface AdoptedImage {
 const EMPTY_EDIT: QueueEditView = { active: false, busy: false, canSend: false, canSteer: false, lostImages: false }
 
 /** Resident composer content read back before a transfer is delivered. */
-export interface QueueComposerState {
-  readonly text: string
+export interface QueueComposerState extends QueueDocument {
   /** Ordered rail ids, images and generic files alike. */
   readonly attachmentIds: readonly DraftAttachmentId[]
   /** A temporary loss of authorization hides the rail without changing the user's selection. */
@@ -136,8 +141,21 @@ function sameFiles(left: readonly File[], right: readonly File[]): boolean {
 }
 
 /** The document a transferred content becomes: its text blocks joined in original order. */
-function documentOf(blocks: readonly Block[]): string {
-  return blocks.flatMap(block => block.type === 'text' ? [block.text] : []).join('\n')
+function documentOf(blocks: readonly Block[]): QueueDocument {
+  const { text, quoteRanges } = joinUserTextBlocks(blocks.filter(block => block.type === 'text'), '\n')
+  if (quoteRanges === undefined) return { text }
+  const quotes = quoteRanges.map(({ start, end }) => ({
+    offset: start, length: end - start, text: quoteTextOf(text.slice(start, end)),
+  }))
+  return { text, quotes }
+}
+
+function sameDocument(left: QueueDocument, right: QueueDocument): boolean {
+  return left.text === right.text && left.quotes?.length === right.quotes?.length
+    && (left.quotes ?? []).every(({ offset, length }, i) => {
+      const other = right.quotes?.[i]
+      return other?.offset === offset && other.length === length
+    })
 }
 
 /**
@@ -167,7 +185,10 @@ function readIntent(key: string): Intent | undefined {
     const raw = sessionStorage.getItem(key)
     if (raw === null) return undefined
     const saved = intentSchema.safeParse(JSON.parse(raw))
-    return saved.success ? { ...saved.data, itemId: saved.data.itemId as MessageId } : undefined
+    if (!saved.success) return undefined
+    const { quotes, ...intent } = saved.data
+    const draft = parseStoredDraft({ text: intent.text, references: [], quotes })
+    return { ...intent, itemId: intent.itemId as MessageId, quotes: draft?.quotes }
   } catch (_error) { /* Browser storage may be unavailable or contain incomplete data. */ }
 }
 
@@ -202,7 +223,6 @@ export class QueueEditor {
   private adoptedIds: readonly DraftAttachmentId[] = []
   /** Whether the resident composer currently holds this edit's document. */
   private occupying = false
-  private savedText: string | undefined
   /** A new selection replaces this array, invalidating any pending write for the previous selection. */
   private pickedFiles: readonly File[] = []
   private error: QueueEditView['error']
@@ -284,7 +304,6 @@ export class QueueEditor {
     this.adoptedIds = []
     this.attached = []
     this.occupying = false
-    this.savedText = undefined
     this.error = undefined
     this.delivery = undefined
     this.transferCheckedMissing = false
@@ -343,9 +362,8 @@ export class QueueEditor {
     // editing; generic files stay with the draft and are not saved here.
     const adoptedIds = new Set(this.adoptedIds)
     const picked = composer.images.filter(entry => !adoptedIds.has(entry.id)).map(entry => entry.file)
-    if (composer.text !== this.savedText) {
-      if (this.write({ ...intent, text: composer.text })) this.savedText = composer.text
-      else this.update()
+    if (composer.text !== intent.text || composer.quotes !== intent.quotes) {
+      if (!this.write({ ...intent, text: composer.text, quotes: composer.quotes })) this.update()
     }
     if (composer.imagesHidden || sameFiles(picked, this.pickedFiles)) return
     this.pickedFiles = picked
@@ -469,7 +487,9 @@ export class QueueEditor {
     // so occupancy must already hold when observers run.
     this.occupying = true
     const adoption = this.deps.adopt({
-      text: intent.text ?? documentOf(blocks),
+      ...intent.text === undefined ? documentOf(blocks) : {
+        text: intent.text, ...intent.quotes === undefined ? {} : { quotes: intent.quotes },
+      },
       images: images.map(image => ({ ref: image.ref, file: image.file })),
       picked: restored,
     })
@@ -485,10 +505,9 @@ export class QueueEditor {
     // revokes their previews and aborts their uploads.
     if (adoption.displaced.length > 0) this.deps.release(adoption.displaced)
     const composer = this.deps.composer()
-    this.savedText = composer.text
     this.pickedFiles = restored
     if (intent.adopted === undefined) {
-      this.write({ ...intent, adopted: images.length, text: composer.text, picked: restored.length })
+      this.write({ ...intent, adopted: images.length, text: composer.text, quotes: composer.quotes, picked: restored.length })
     }
     this.error = undefined
     return true
@@ -515,20 +534,19 @@ export class QueueEditor {
    * composer rail exactly as an ordinary draft does, so surviving original
    * images, newly picked images, and generic files all reach the prompt.
    */
-  private async contentFor(original: UserMessage['content']): Promise<PromptContentPart[]> {
+  private async contentFor(original: UserMessage['content'], composer: QueueComposerState): Promise<PromptContentPart[]> {
     const blocks = editableBlocks(original) ?? []
-    const composer = this.deps.composer()
     const surviving = this.adopted.filter(image => composer.images.some(entry => entry.file === image.file))
     // A rail entry the adoption did not create — a newly picked image or a
     // generic file — is an edit even when the text and every original image
     // survived; replaying the original blocks would silently drop it.
     const adoptedIds = new Set(this.adoptedIds)
     const extras = composer.attachmentIds.filter(id => !adoptedIds.has(id))
-    const untouched = extras.length === 0 && composer.text === documentOf(blocks)
+    const untouched = extras.length === 0 && sameDocument(composer, documentOf(blocks))
       && surviving.length === this.adopted.length
     if (untouched) {
       return blocks.map((block): PromptContentPart => {
-        if (block.type === 'text') return { type: 'text', text: block.text }
+        if (block.type === 'text') return block
         const adopted = this.adopted.find(image => image.ref.attachmentId === block.attachment.attachmentId)
         if (adopted === undefined) throw new Error(`queue edit: adopted image ${block.attachment.attachmentId} is unavailable`)
         return adopted.part
@@ -543,10 +561,11 @@ export class QueueEditor {
       : (await this.deps.serializeAttachments(picked)).map(part => part.type === 'file'
         ? { type: 'file' as const, receiptId: part.receiptId as Extract<PromptContentPart, { type: 'file' }>['receiptId'] }
         : part)
+    const prompt = composer.quotes === undefined ? { text: composer.text } : serializePrompt(composer)
     return [
       ...surviving.map(image => image.part),
       ...serialized,
-      ...composer.text.trim() === '' ? [] : [{ type: 'text' as const, text: composer.text }],
+      ...prompt.text.trim() === '' ? [] : [{ type: 'text' as const, ...prompt }],
     ]
   }
 
@@ -580,12 +599,13 @@ export class QueueEditor {
           : 'unknown'
         return
       }
-      const content = await this.contentFor(replayed.content)
+      const content = await this.contentFor(replayed.content, composer)
       if (this.isDisposed() || !this.canTransfer() || !this.canPrompt(intent)) return
       const requestId = (intent.submission?.requestId ?? randomUUID()) as SessionRequestId
       if (this.intent?.transferId !== intent.transferId) return
       if (intent.submission === undefined && !this.write({ ...this.intent, submission: { requestId, mode, turn } })) return
-      const echo = this.deps.session.beginSubmission({ requestId, mode, attachments: [], text: composer.text })
+      const prompt = joinUserTextBlocks(content.filter(block => block.type === 'text'), '\n')
+      const echo = this.deps.session.beginSubmission({ requestId, mode, attachments: [], ...prompt })
       abandon = () => { echo.abandon() }
       dispatched = true
       const result = await this.deps.session.prompt(content, mode, undefined, requestId,

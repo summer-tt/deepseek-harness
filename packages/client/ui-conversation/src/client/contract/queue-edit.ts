@@ -1,6 +1,7 @@
 /** State and commands for editing an extracted queued message in the resident composer. */
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type { InputSubmitMode } from './composer-submission.ts'
+import type { DraftSnapshot } from './draft-editor.ts'
 
 /** One durable queued image adopted into the composer rail. */
 export interface AdoptedQueueImage {
@@ -9,9 +10,7 @@ export interface AdoptedQueueImage {
 }
 
 /** Content the resident composer adopts from one transferred queue row. */
-export interface AdoptedQueueDraft {
-  /** Adopted document text: the original text blocks joined in content order. */
-  readonly text: string
+export interface AdoptedQueueDraft extends Pick<DraftSnapshot, 'text' | 'quotes'> {
   /** Durable images in original content order. */
   readonly images: readonly AdoptedQueueImage[]
   /** Images picked while editing an earlier attempt and restored from browser storage. */

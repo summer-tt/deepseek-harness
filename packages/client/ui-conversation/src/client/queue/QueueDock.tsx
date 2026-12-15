@@ -7,13 +7,15 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import {
   IconCheckOutlineRegular, IconChevronDownOutlineRegular, IconChevronUpOutlineRegular, IconCloseOutlineRegular,
   FileTypeIcon, fileSizeText, IconEditOutlineRegular, InlineEditor, IconQueueOutlineRegular, IconSendOutlineRegular,
-  IconDragHandleOutlineRegular, IconTrashOutlineRegular, Menu, Tooltip,
+  IconDragHandleOutlineRegular, IconTrashOutlineRegular, joinUserTextBlocks, Menu, Tooltip,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 import type { InboxState } from '@deepseek-ai/dsh-agent/types'
 import type { QueueAction } from '@deepseek-ai/dsh-api-session-controller/types'
 import type { MessageId } from '@deepseek-ai/dsh-llm/brand'
 import type { UserTextFacts } from '../index.ts'
+import type { SerializedPrompt } from '../contract/composer-submission.ts'
+import { editPrompt } from '../edited-prompt.ts'
 import { NS } from '../locales.ts'
 import type { QueueEditView } from '../contract/queue-edit.ts'
 import { canEditQueueRow, noQueueEdit, queueActionsAvailable, type QueueEditor } from './editor.ts'
@@ -25,9 +27,8 @@ const QUEUE_TEXT_FACTS: Readonly<Partial<UserTextFacts>> = {
   trimWhitespace: true,
 }
 
-function textOf(content: InboxState['next-turn'][number]['content']): string | null {
-  if (!content.every(block => block.type === 'text')) return null
-  return content.map(block => block.text).join('')
+function queueTextFacts({ quoteRanges }: SerializedPrompt): Readonly<Partial<UserTextFacts>> {
+  return quoteRanges === undefined ? QUEUE_TEXT_FACTS : { ...QUEUE_TEXT_FACTS, quoteRanges }
 }
 
 /** Queue operations injected by the session-scoped registration. */
@@ -146,7 +147,7 @@ export function QueueDock({
   const drag = useRef<{ itemId: MessageId; revision: number; startY: number; startX: number; moved: boolean }>(undefined)
   const mutation = useRef(false)
   const suppressHandleClick = useRef(false)
-  const [editing, setEditing] = useState<{ id: MessageId; text: string } | null>(null)
+  const [editing, setEditing] = useState<{ id: MessageId; prompt: SerializedPrompt } | null>(null)
   const [busy, setBusy] = useState<MessageId | null>(null)
   const [collapsed, setCollapsed] = useState(true)
   const listId = useId()
@@ -230,10 +231,10 @@ export function QueueDock({
   }
 
   const saveEdit = async (): Promise<void> => {
-    if (editing === null || !legacyAllowed || editing.text.trim() === '') return
+    if (editing === null || !legacyAllowed || editing.prompt.text.trim() === '') return
     if (await applyAction(
       editing.id,
-      { kind: 'edit', content: [{ type: 'text', text: editing.text }] },
+      { kind: 'edit', content: [{ type: 'text', ...editing.prompt }] },
       t('queue.editFailed'),
     )) setEditing(null)
   }
@@ -263,10 +264,11 @@ export function QueueDock({
         <ul id={listId} className={css.list} hidden={!listVisible}>
           {listVisible && queue.map((row) => {
             const attachments = queueAttachments(row.content)
-            const text = textOf(row.content)
+            const prompt = joinUserTextBlocks(row.content.filter(block => block.type === 'text'))
+            const textOnly = row.content.every(block => block.type === 'text')
             const canMove = movable && row.source.kind === 'user'
             const enhancedEdit = advanced && promptAllowed && verified && canEditQueueRow(row)
-            const canEdit = enhancedEdit || (text !== null && legacyAllowed)
+            const canEdit = enhancedEdit || (textOnly && legacyAllowed)
             return (
               <li key={row.id} className={css.row} data-queue-move-row={canMove ? row.id : undefined}
                 data-queue-drop={drop?.itemId === row.id ? drop.position : undefined}>
@@ -332,9 +334,9 @@ export function QueueDock({
                 {editing?.id === row.id
                   ? (
                     <InlineEditor
-                      value={editing.text}
+                      value={editing.prompt.text}
                       label={t('queue.edit')}
-                      onChange={(text) => { setEditing({ id: row.id, text }) }}
+                      onChange={(text) => { setEditing({ id: row.id, prompt: editPrompt(editing.prompt, text) }) }}
                       onSave={() => { void saveEdit() }}
                       onCancel={() => { setEditing(null) }}
                     />
@@ -362,8 +364,8 @@ export function QueueDock({
                         </span>
                       )}
                       <span className={css.preview}>{renderFactorySlot('conversation.user.text', {
-                        text: row.content.filter(block => block.type === 'text').map(block => block.text).join(''),
-                        facts: QUEUE_TEXT_FACTS,
+                        text: prompt.text,
+                        facts: queueTextFacts(prompt),
                         interactive: false, ellipsis: true,
                       })}</span>
                     </>
@@ -377,7 +379,7 @@ export function QueueDock({
                             type="button"
                             className={css.action}
                             aria-label={t('queue.save')}
-                            disabled={busyQueue || !legacyAllowed || editing.text.trim() === ''}
+                            disabled={busyQueue || !legacyAllowed || editing.prompt.text.trim() === ''}
                             onClick={() => { void saveEdit() }}
                           >
                             <IconCheckOutlineRegular size={14} />
@@ -407,7 +409,7 @@ export function QueueDock({
                             disabled={(enhancedEdit ? beginBusy : busyQueue) || !canEdit}
                             onClick={() => {
                               if (enhancedEdit) requestEdit(row.id)
-                              else if (text !== null) setEditing({ id: row.id, text })
+                              else if (textOnly) setEditing({ id: row.id, prompt })
                             }}
                           >
                             <IconEditOutlineRegular size={14} />
@@ -480,7 +482,7 @@ export function QueueDock({
                 )}
                 <span className={css.preview}>{renderFactorySlot('conversation.user.text', {
                   text: submission.text,
-                  facts: QUEUE_TEXT_FACTS,
+                  facts: queueTextFacts(submission),
                   interactive: false, ellipsis: true,
                 })}</span>
                 <span className={css.status} role="status">{t('queue.sending')}</span>

@@ -25,7 +25,7 @@ import type {
 import type { ComposerKeyboard } from '../contract/draft-editor.ts'
 import type { ComposerAttachment } from '../contract/slots.ts'
 import type { ComposerBlocks } from '../contract/composer-blocks.ts'
-import type { InputSubmitMode } from '../contract/composer-submission.ts'
+import type { InputSubmitMode, SerializedPrompt } from '../contract/composer-submission.ts'
 import type { PopupDismissFace } from './facade.ts'
 import { SessionInputShell } from './facade.ts'
 import { reportMessageSubmission } from './submission-analytics.ts'
@@ -53,6 +53,7 @@ interface ConversationAttachmentFace {
     mode: InputSubmitMode,
     signal?: AbortSignal,
     accept?: () => void,
+    quoteRanges?: SerializedPrompt['quoteRanges'],
   ): Promise<SubmitOutcome>
   serializeDraftAttachments(attachmentIds: readonly DraftAttachmentId[]): Promise<DraftAttachmentSerializationResult>
   resolveDraftAttachments(ids: readonly DraftAttachmentId[]): readonly ComposerAttachment[]
@@ -290,6 +291,7 @@ export class InputHub implements SessionInputResolver {
     private readonly t: TranslateNS<'conversation'>,
     private readonly stage?: (
       id: SessionId, text: string, ids: readonly DraftAttachmentId[], mode: InputSubmitMode,
+      quoteRanges?: SerializedPrompt['quoteRanges'],
     ) => Promise<SubmitOutcome> | undefined,
     private readonly deferCommands?: (id: SessionId) => boolean,
     private readonly queueEditorBusy?: (binding: SessionBinding) => boolean,
@@ -361,8 +363,9 @@ export class InputHub implements SessionInputResolver {
       queueEditorBusy: () => this.queueEditorBusy?.(binding) === true,
       queueEditorSubmit: (mode) => { this.queueEditorSubmit?.(binding, mode) },
       inbox: session.projections.faceOf('inbox') as ObservableSnapshot<InboxState | undefined>,
-      defaultSink: async (text, attachmentIds, mode, signal, accept) =>
-        this.stage?.(sessionId, text, attachmentIds, mode) ?? this.sink(session, text, attachmentIds, mode, signal, accept),
+      defaultSink: async (text, attachmentIds, mode, signal, accept, quoteRanges) =>
+        this.stage?.(sessionId, text, attachmentIds, mode, quoteRanges)
+          ?? this.sink(session, text, attachmentIds, mode, signal, accept, quoteRanges),
       commandGuard: () => this.deferCommands?.(sessionId) === true ? this.t('offline.commandsUnavailable') : undefined,
       quoteRemoveLabel: () => this.t('quote.remove'),
       quoteInsertionAllowed: () => {
@@ -511,11 +514,12 @@ export class InputHub implements SessionInputResolver {
     mode: InputSubmitMode,
     signal: AbortSignal,
     accept: () => void,
+    quoteRanges?: SerializedPrompt['quoteRanges'],
   ): Promise<SubmitOutcome> {
     if (text === '' && attachmentIds.length === 0) {
       return session.prompt([], mode, signal).then(result => result.ok ? { kind: 'success' } : { kind: 'error' })
     }
-    return this.conversation().sendSession(session, text, attachmentIds, mode, signal, accept)
+    return this.conversation().sendSession(session, text, attachmentIds, mode, signal, accept, quoteRanges)
   }
 
   /**
