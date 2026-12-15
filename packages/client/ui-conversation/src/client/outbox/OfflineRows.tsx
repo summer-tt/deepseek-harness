@@ -5,6 +5,8 @@ import {
   IconCheckOutlineRegular, IconCloseOutlineRegular, IconEditOutlineRegular, IconRefreshOutlineRegular,
   IconTrashOutlineRegular, InlineEditor, SegmentedControl, StateDot, Tag, Tooltip,
 } from '@deepseek-ai/dsh-client-ui-primitives'
+import type { SerializedPrompt } from '../contract/composer-submission.ts'
+import { editPrompt } from '../edited-prompt.ts'
 import type { OutboxEntry } from './store.ts'
 import css from './OfflineRows.module.css'
 
@@ -12,8 +14,7 @@ import css from './OfflineRows.module.css'
 export type OfflinePromptMode = 'queue' | 'steer'
 
 /** Prompt content of one outbox entry; the store owns the identity and state around it. */
-export interface OfflinePrompt {
-  readonly text: string
+export interface OfflinePrompt extends SerializedPrompt {
   readonly mode: OfflinePromptMode
 }
 
@@ -129,9 +130,12 @@ export interface OfflineRowsProps {
    * @param id - entry identity.
    * @param text - replacement prompt text.
    * @param mode - replacement delivery mode.
+   * @param ranges - surviving quote offsets, empty if all original quotes were removed.
    * @returns whether the store accepted the edit; false keeps the editor open.
    */
-  readonly edit: (id: SessionRequestId, text: string, mode: OfflinePromptMode) => boolean
+  readonly edit: (
+    id: SessionRequestId, text: string, mode: OfflinePromptMode, ranges?: SerializedPrompt['quoteRanges'],
+  ) => boolean
   /**
    * Forget an entry locally. The store refuses entries that are actively sending.
    * @param id - entry identity.
@@ -150,9 +154,8 @@ export interface OfflineRowsProps {
   readonly labels: OfflineRowsLabels
 }
 
-interface Draft {
+interface Draft extends SerializedPrompt {
   readonly id: SessionRequestId
-  readonly text: string
   readonly mode: OfflinePromptMode
 }
 
@@ -203,12 +206,15 @@ export function OfflineRows({ entries, edit, remove, retry, labels }: OfflineRow
 
   const openEditor = (entry: OutboxEntry<OfflinePrompt>): void => {
     setFailed(null)
-    setDraft({ id: entry.id, text: entry.payload.text, mode: entry.payload.mode })
+    const { text, mode, quoteRanges } = entry.payload
+    setDraft({ id: entry.id, text, mode, ...quoteRanges === undefined ? {} : { quoteRanges } })
   }
 
   const save = (): void => {
     if (draft === null || draft.text.trim() === '') return
-    if (edit(draft.id, draft.text, draft.mode)) {
+    const saved = draft.quoteRanges === undefined ? edit(draft.id, draft.text, draft.mode)
+      : edit(draft.id, draft.text, draft.mode, draft.quoteRanges)
+    if (saved) {
       setDraft(null)
       setFailed(null)
     } else {
@@ -237,7 +243,11 @@ export function OfflineRows({ entries, edit, remove, retry, labels }: OfflineRow
                     <InlineEditor
                       value={draft.text}
                       label={labels.edit}
-                      onChange={(text) => { setDraft({ ...draft, text }) }}
+                      onEdit={(text, caret, selection) => {
+                        const prompt = editPrompt(draft, text, caret, selection)
+                        // An empty array prevents save from reattaching deleted quotes to pasted text.
+                        setDraft({ ...draft, text, ...draft.quoteRanges === undefined ? {} : { quoteRanges: prompt.quoteRanges ?? [] } })
+                      }}
                       onSave={save}
                       onCancel={() => { setDraft(null); setFailed(null) }}
                     />

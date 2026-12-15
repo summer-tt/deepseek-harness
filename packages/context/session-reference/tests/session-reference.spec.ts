@@ -258,6 +258,24 @@ function promptData(text: string): unknown {
 }
 
 describe('session reference URI and inline mentions', () => {
+  it.each([
+    ['non-array', '{}'],
+    ['null entry', '[null]'],
+    ['out of order', '[{"start":7,"end":12},{"start":0,"end":5}]'],
+    ['out of bounds', '[{"start":0,"end":999}]'],
+    ['fractional offset', '[{"start":0,"end":4.5}]'],
+    ['empty range', '[{"start":0,"end":0}]'],
+  ])('ignores malformed restored quote ranges (%s) without losing text or mentions', (_kind, json) => {
+    const ranges = JSON.parse(json) as Parameters<typeof parseSessionReferenceText>[1]
+    const text = '> one\n\n> two'
+    expect(parseSessionReferenceText(text, ranges)).toStrictEqual({ text, references: [] })
+    const reference = { sessionId: SessionId('target'), label: 'Research' }
+    const mention = formatSessionReferenceMention(reference)
+    expect(parseSessionReferenceText(`${text}\n${mention}`, ranges)).toStrictEqual({
+      text: `${text}\n@Research`, references: [reference],
+    })
+  })
+
   it('drops offsets that split a mention while preserving the resolved text', () => {
     const mention = formatSessionReferenceMention({ sessionId: SessionId('target'), label: 'a\n> b' })
     const parsed = parseSessionReferenceText(mention, [{ start: mention.indexOf('>'), end: mention.length }])

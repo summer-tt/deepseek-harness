@@ -165,13 +165,19 @@ export class SessionOutbox {
    * @param requestId - outbox entry to edit.
    * @param text - complete replacement text.
    * @param mode - new placement.
+   * @param ranges - surviving quotes tracked by the editor, empty if all were removed.
    * @returns whether the entry accepted the edit.
    */
-  edit(id: SessionId, requestId: SessionRequestId, text: string, mode: OfflinePrompt['mode']): boolean {
+  edit(
+    id: SessionId, requestId: SessionRequestId, text: string, mode: OfflinePrompt['mode'],
+    ranges?: SerializedPrompt['quoteRanges'],
+  ): boolean {
     const entry = this.queue.snapshotFor(id).getSnapshot().find(row => row.id === requestId)
     if (entry === undefined || text.trim() === '') return false
     const turn = mode === entry.payload.mode && entry.reason !== 'turn-ended' ? entry.payload.turn : this.turnFor(id, mode).turn
-    return this.queue.edit(id, requestId, { ...editPrompt(entry.payload, text), mode, ...turn === undefined ? {} : { turn } })
+    const prompt = ranges === undefined ? editPrompt(entry.payload, text)
+      : ranges.length === 0 ? { text } : { text, quoteRanges: ranges }
+    return this.queue.edit(id, requestId, { ...prompt, mode, ...turn === undefined ? {} : { turn } })
   }
 
   retry(id: SessionId, requestId: SessionRequestId): boolean {

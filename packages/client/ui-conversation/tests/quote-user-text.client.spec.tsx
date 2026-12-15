@@ -37,6 +37,18 @@ describe('quote draft spans', () => {
     expect(editPrompt(quoted, 'cmd > .items')).toStrictEqual({ text: 'cmd > .items' })
   })
 
+  it('distinguishes deletion of the explicit quote from deletion of its identical plain copy', () => {
+    const quoteRanges = [{ start: 0, end: 5 }]
+    const previous = { text: '> foo\n\n> foo', quoteRanges }
+    expect(editPrompt(previous, '> foo', 5)).toStrictEqual({ text: '> foo', quoteRanges })
+    expect(editPrompt(previous, '> foo', 0)).toStrictEqual({ text: '> foo' })
+  })
+
+  it('drops an explicit quote when its selection is replaced with identical text', () => {
+    const previous = { text: '> foo', quoteRanges: [{ start: 0, end: 5 }] }
+    expect(editPrompt(previous, previous.text, 5, { start: 0, end: 5 })).toStrictEqual({ text: previous.text })
+  })
+
   it('serializes reference owners outside quotes into ordinary Markdown text', async () => {
     const serialize = vi.fn(() => Promise.resolve('@[Session](dsh-session:id)'))
     const quote = '/review @literal'

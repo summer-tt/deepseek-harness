@@ -1,13 +1,14 @@
 // @vitest-environment jsdom
 import { apply as applyMenus, inject as injectMenus } from '@deepseek-ai/dsh-client-ui-context-menu/client'
-import { render, cleanup } from '@testing-library/react'
+import { render, cleanup, fireEvent } from '@testing-library/react'
+import { OfflineRows, type OfflineRowsProps } from '../src/client/outbox/OfflineRows.tsx'
 import { $getRoot, $isTextNode, PASTE_COMMAND } from 'lexical'
 import { createUserTextFixture } from './user-text-component-fixture.client.tsx'
 import { registerComposerKeymap } from '../src/client/input/editor/keymap.ts'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import type { CommandContribution, CommandUiContract } from '@deepseek-ai/dsh-client-ui-commands/client'
-import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/types'
+import type { SessionHistoryOwner, SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/types'
 import type { ISession, SessionReference } from '@deepseek-ai/dsh-api-session-controller/client'
 import { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
 import * as messageQuotes from '@deepseek-ai/dsh-message-quotes/client'
@@ -285,6 +286,50 @@ describe('Conversation inject API', () => {
     else expect(composer.hooks.notices.getSnapshot()).toMatchObject({ level: 'error', text: 'connection lost' })
     composer.retry!(SessionSeq(5))
     await vi.waitFor(() => { expect(b.sessionFake.prompt).toHaveBeenCalledTimes(2) })
+  })
+
+  const original = 'a\n\n> foo\n\nb'
+  const quoteRanges = [{ start: 3, end: 8 }]
+  const surroundingEdits = { first: 'x\n\n> foo\n\nb', caret: 1, text: 'x\n\n> foo\n\ny' }
+  it.each([
+    { name: 'preserve the middle quote', ...surroundingEdits, ranges: quoteRanges },
+    { name: 'replace the quote then restore its text', first: 'a\n\n> bar\n\nb', caret: 8, text: original, ranges: [] },
+    { name: 'leave plain text unquoted', ...surroundingEdits, ranges: undefined },
+  ])('saves two offline edits that $name', async ({ first, caret, text, ranges }) => {
+    const b = await bench()
+    onTestFinished(() => b.runtime.dispose())
+    b.runtime.ctx.provide('connection', { generation: createSnapshotStore({ id: 1 }) } as never)
+    await b.runtime.flush()
+    const ownerEpoch = 'owner' as SessionHistoryOwner['ownerEpoch']
+    const owner: SessionHistoryOwner = { ownerEpoch, supportsHistoryWindowStart: true, supportsExpectedPromptTurn: true }
+    b.runtime.remote.emit('api-session/history-owner', [owner])
+    await b.runtime.sessions.updateSessionSnapshot(ROOT, (state) => {
+      state.parkedHistoryOwner = ownerEpoch
+      state.promptHistoryOwner = ownerEpoch
+    })
+    const shell = b.inputApi(ROOT).actions as SessionInputShell
+    const quoted = { text: original, references: [], quotes: [{ offset: 3, length: 5, text: 'foo' }] }
+    shell.setDraft(ranges === undefined ? original : quoted)
+    shell.submit('queue', 'click')
+    const dock = b.slots.entries('conversation.input.dock').find(entry => entry.options.id === 'offline-prompts')!
+    const { hooks, ...props } = (dock.inject as (id: SessionId) => Omit<OfflineRowsProps, 'entries'> & {
+      hooks: { offlineEntries: ObservableSnapshot<OfflineRowsProps['entries']> }
+    })(ROOT)
+    const entries = () => hooks.offlineEntries.getSnapshot()
+    await vi.waitFor(() => { expect(entries()).toHaveLength(1) })
+    const { id, payload } = entries()[0]!
+    expect(payload).toStrictEqual({ text: original, mode: 'queue', ...ranges === undefined ? {} : { quoteRanges } })
+    const edit = vi.fn(props.edit)
+    const view = render(<OfflineRows {...props} entries={entries()} edit={edit} />)
+    onTestFinished(cleanup)
+    fireEvent.click(view.getByRole('button', { name: props.labels.edit }))
+    const editor = view.getByRole('textbox')
+    fireEvent.change(editor, { target: { value: first, selectionStart: caret, selectionEnd: caret } })
+    const end = text === original ? 8 : text.length
+    fireEvent.change(editor, { target: { value: text, selectionStart: end, selectionEnd: end } })
+    fireEvent.keyDown(editor, { key: 'Enter' })
+    expect.soft(edit.mock.calls).toStrictEqual([[id, text, 'queue', ...ranges === undefined ? [] : [ranges]]])
+    expect(entries()[0]!.payload).toStrictEqual({ text, mode: 'queue', ...ranges?.length ? { quoteRanges: ranges } : {} })
   })
 
   it('renders literal quote text through the actual Factory and keyed node registration', async () => {

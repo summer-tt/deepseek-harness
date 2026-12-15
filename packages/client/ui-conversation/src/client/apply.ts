@@ -782,7 +782,7 @@ export function apply(ctx: Context, config: Config = Config({})): void {
     inject: (sessionId: SessionId): OfflineDockInjected => ({
       hooks: { offlineEntries: outbox.queue.snapshotFor(sessionId) },
       labels: outboxLabels(t),
-      edit: (id, text, mode) => outbox.edit(sessionId, id, text, mode),
+      edit: (id, text, mode, ranges) => outbox.edit(sessionId, id, text, mode, ranges),
       remove: id => outbox.queue.remove(sessionId, id),
       retry: id => outbox.retry(sessionId, id),
     }),

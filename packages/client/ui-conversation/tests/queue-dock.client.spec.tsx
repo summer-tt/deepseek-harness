@@ -484,6 +484,23 @@ describe('QueueDock', () => {
     expect((view.getByRole('textbox') as HTMLTextAreaElement).value).toBe(text)
   })
 
+  it('leaves the identical plain copy unmarked after deleting the first quoted line', async () => {
+    const snap = snapshotWith([{ ...row('copy', ''), content: [{
+      type: 'text', text: '> foo\n\n> foo', quoteRanges: [{ start: 0, end: 5 }],
+    }] }])
+    const source = liveSession(snap)
+    const updateQueue = vi.fn(() => Promise.resolve())
+    const view = render(
+      <QueueDock {...kitFor(snap, { updateQueue })} useSession={source.useSession} useProjection={source.useProjection} />,
+    )
+    fireEvent.click(view.getByLabelText(t('queue.edit')))
+    const editor = view.getByRole('textbox')
+    fireEvent.change(editor, { target: { value: '> foo', selectionStart: 0, selectionEnd: 0 } })
+    fireEvent.keyDown(editor, { key: 'Enter' })
+    await waitFor(() => { expect(updateQueue).toHaveBeenCalledOnce() })
+    expect(updateQueue.mock.calls[0]).toStrictEqual([iid('copy'), { kind: 'edit', content: [{ type: 'text', text: '> foo' }] }])
+  })
+
   it('keeps only unedited explicit quotes when a plain text queue editor shifts surrounding lines', async () => {
     const text = '> first\n\n> second\n\n> third'
     const snap = snapshotWith([{ ...row('legacy', ''), content: [{

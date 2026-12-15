@@ -336,7 +336,9 @@ export function QueueDock({
                     <InlineEditor
                       value={editing.prompt.text}
                       label={t('queue.edit')}
-                      onChange={(text) => { setEditing({ id: row.id, prompt: editPrompt(editing.prompt, text) }) }}
+                      onEdit={(text, caret, selection) => {
+                        setEditing({ id: row.id, prompt: editPrompt(editing.prompt, text, caret, selection) })
+                      }}
                       onSave={() => { void saveEdit() }}
                       onCancel={() => { setEditing(null) }}
                     />

@@ -25,6 +25,29 @@ describe('InlineEditor', () => {
     expect(onChange).toHaveBeenCalledWith('one\ntwo\nthree')
   })
 
+  it('reports the replaced selection and final caret once when pasting identical text', () => {
+    const value = 'a\n\n> foo\n\nb'
+    const onEdit = vi.fn()
+    render(<InlineEditor value={value} label="Edit" onEdit={onEdit} onSave={vi.fn()} onCancel={vi.fn()} />)
+    const box = screen.getByRole<HTMLTextAreaElement>('textbox')
+    const paste = { inputType: 'insertFromPaste', data: '> foo', bubbles: true }
+    box.setSelectionRange(3, 8)
+    fireEvent(box, new InputEvent('beforeinput', { ...paste, cancelable: true }))
+    box.setRangeText(paste.data, box.selectionStart, box.selectionEnd, 'end')
+    fireEvent(box, new InputEvent('input', paste))
+    expect(onEdit).toHaveBeenCalledExactlyOnceWith(value, 8, { start: 3, end: 8 })
+
+    fireEvent.input(box, { target: { value: value + '!', selectionStart: 12, selectionEnd: 12 } })
+    expect(onEdit).toHaveBeenLastCalledWith(value + '!', 12, undefined)
+  })
+
+  it('calls plain onChange once with only the text for a native input', () => {
+    const { box, onChange } = renderEditor()
+    fireEvent(box, new InputEvent('beforeinput', { bubbles: true, inputType: 'insertText', data: '!' }))
+    fireEvent.input(box, { inputType: 'insertText', data: '!', target: { value: 'draft!' } })
+    expect(onChange.mock.calls).toStrictEqual([['draft!']])
+  })
+
   it('saves on plain Enter only, and cancels on Escape', () => {
     const { box, onSave, onCancel } = renderEditor()
     expect(fireEvent.keyDown(box, { key: 'Enter', shiftKey: true })).toBe(true)

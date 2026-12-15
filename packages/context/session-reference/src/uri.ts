@@ -90,7 +90,9 @@ export function parseSessionReferenceText(text: string, quoteRanges?: TextBlock[
     return replacement
   })
   const result = { text: rendered, references }
-  if (!quoteRanges) return result
+  // Restored messages may predate prompt admission. Never let bad display offsets block a mention.
+  const offsets: (NonNullable<TextBlock['quoteRanges']>[number] | null)[] | undefined = quoteRanges
+  if (!Array.isArray(offsets) || offsets.length === 0 || offsets.length > text.length) return result
   let cursor = 0
   let delta = 0
   const shift = (position: number): number | undefined => {
@@ -102,7 +104,11 @@ export function parseSessionReferenceText(text: string, quoteRanges?: TextBlock[
     return edit && edit.start < position ? undefined : position + delta
   }
   const ranges = []
-  for (const range of quoteRanges) {
+  let previousEnd = 0
+  for (const range of offsets) {
+    if (range == null || !Number.isInteger(range.start) || !Number.isInteger(range.end)
+      || range.start < previousEnd || range.end <= range.start || range.end > text.length) return result
+    previousEnd = range.end
     const start = shift(range.start)
     const end = shift(range.end)
     if (start === undefined || end === undefined) return result
