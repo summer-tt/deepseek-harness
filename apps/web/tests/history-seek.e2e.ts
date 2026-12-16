@@ -56,7 +56,7 @@ async function observeHistory(page: Page) {
     if (!new URL(request.url()).pathname.endsWith('/api/session/page')) return
     if (pageRequest(request).address.sessionId === target) pages.push(request)
   })
-  await page.routeWebSocket('**/api/remote.mux', (socket) => {
+  await page.routeWebSocket(url => url.pathname.endsWith('/api/remote.mux'), (socket) => {
     const server = socket.connectToServer()
     const streams = new Map<string, Promise<void> | undefined>()
     socket.onMessage((message) => {

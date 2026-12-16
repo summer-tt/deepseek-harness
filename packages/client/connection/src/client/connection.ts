@@ -313,7 +313,7 @@ export class ConnectionController {
   }
 }
 
-class ReadyTimeoutError extends Error {}
+class ReadyTimeoutError extends /* plain-error: Only the local abort handler distinguishes this handshake deadline. */ Error {}
 
 /** Report a slow handshake before the hard deadline ends its generation. */
 function waitForReady<T>(

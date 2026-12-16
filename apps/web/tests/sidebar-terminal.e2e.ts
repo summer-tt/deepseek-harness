@@ -32,7 +32,7 @@ async function command(page: Page, text: string): Promise<void> {
 async function controlTransport(page: Page) {
   let blocked = false
   let close: (() => Promise<void>) | undefined
-  await page.routeWebSocket('**/api/remote.mux', async (socket) => {
+  await page.routeWebSocket(url => url.pathname.endsWith('/api/remote.mux'), async (socket) => {
     if (blocked) { await socket.close(); return }
     const upstream = socket.connectToServer()
     close = async () => { await upstream.close(); await socket.close() }

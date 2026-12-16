@@ -30,7 +30,7 @@ class HistoryDeliveryGate {
   holding = false
 
   async install(page: Page): Promise<void> {
-    await page.routeWebSocket('**/api/remote.mux', (socket) => {
+    await page.routeWebSocket(url => url.pathname.endsWith('/api/remote.mux'), (socket) => {
       const server = socket.connectToServer()
       socket.onMessage((message) => {
         const frame = parseRemoteStreamClientMessage(String(message))

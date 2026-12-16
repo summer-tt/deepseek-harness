@@ -77,7 +77,7 @@ describe('web e2e: fresh round trip through the real assembly', () => {
     browser = await chromium.launch()
     page = await newEnglishPage(browser)
     await page.clock.setFixedTime(browserNow)
-    await page.routeWebSocket('**/api/remote.mux', (route) => {
+    await page.routeWebSocket(url => url.pathname.endsWith('/api/remote.mux'), (route) => {
       remoteSocket = route
       route.connectToServer()
     })

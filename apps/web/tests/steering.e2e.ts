@@ -388,7 +388,7 @@ describe.each(['reconnect', 'delayed-inbox'] as const)('web e2e: composer shortc
     scaffold.ctx.on('session/event', (_session, event) => { sessionEvents.push(event) })
     browser = await chromium.launch()
     page = await newEnglishPage(browser)
-    await page.routeWebSocket('**/api/remote.mux', (route) => {
+    await page.routeWebSocket(url => url.pathname.endsWith('/api/remote.mux'), (route) => {
       remoteSocket = route
       const server = route.connectToServer()
       server.onMessage((message) => {

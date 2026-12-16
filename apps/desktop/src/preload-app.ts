@@ -117,7 +117,7 @@ if (productDocument && process.isMainFrame) {
       const record = connectionRecord(input, 'renderer')
       if (record === undefined) return
       try { ipcRenderer.send(DESKTOP_IPC.connectionDiagnostic, record) }
-      catch { /* The window can lose its IPC channel during shutdown. */ }
+      catch (_ipcClosed) { /* The window can lose its IPC channel during shutdown. */ }
     },
   })
 }

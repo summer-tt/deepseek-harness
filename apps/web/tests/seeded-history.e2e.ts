@@ -83,7 +83,7 @@ it.skipIf(MODE === 'record')('displays visited history before a delayed follow a
       let delayedRequests = 0
       let responseGate: Promise<void> | undefined
       let lastRequest: { readonly started: number; readonly forwarded: Promise<number>; readonly opened: Promise<void> } | undefined
-      await page.routeWebSocket('**/api/remote.mux', (socket) => {
+      await page.routeWebSocket(url => url.pathname.endsWith('/api/remote.mux'), (socket) => {
         const server = socket.connectToServer()
         const openings = new Map<string, { readonly release: () => void; readonly gate: Promise<void> | undefined }>()
         server.onMessage((message) => {
@@ -281,7 +281,7 @@ it.skipIf(MODE === 'record')('reopens an oversized history from a complete cache
       const fullGate = Promise.withResolvers<undefined>()
       const warmGate = Promise.withResolvers<undefined>()
       let nextGate: Promise<undefined> | undefined
-      await page.routeWebSocket('**/api/remote.mux', (socket) => {
+      await page.routeWebSocket(url => url.pathname.endsWith('/api/remote.mux'), (socket) => {
         const server = socket.connectToServer()
         const streams = new Map<string, Promise<undefined> | undefined>()
         socket.onMessage((message) => {
@@ -644,7 +644,7 @@ describe('web e2e: seeded history renders through cold resume', () => {
     if (MODE !== 'record') {
       // A one-message tail makes this short recording exercise the real Load earlier path.
       let pagedOpening = false
-      await page.routeWebSocket('**/api/remote.mux', (socket) => {
+      await page.routeWebSocket(url => url.pathname.endsWith('/api/remote.mux'), (socket) => {
         const server = socket.connectToServer()
         socket.onMessage((message) => {
           const frame = JSON.parse(String(message)) as {
@@ -1299,7 +1299,7 @@ async function checkTooltip(tooltip: Locator, { title, host, expectedMiB }: type
 /** Announce the fixture's remote route over the same stream that carries the real browser owner's notice. */
 async function announceFixtureRoute(page: Page, onVerifiedFollow: () => void): Promise<() => void> {
   let invalidate: (() => void) | undefined
-  await page.routeWebSocket('**/api/remote.mux', (socket) => {
+  await page.routeWebSocket(url => url.pathname.endsWith('/api/remote.mux'), (socket) => {
     const server = socket.connectToServer()
     socket.onMessage((message) => {
       const frame = JSON.parse(String(message)) as {

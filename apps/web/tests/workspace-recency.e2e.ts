@@ -40,7 +40,7 @@ describe('web e2e: workspace recency', () => {
     }
     browser = await chromium.launch()
     page = await newEnglishPage(browser)
-    await page.routeWebSocket('**/api/remote.mux', (route) => {
+    await page.routeWebSocket(url => url.pathname.endsWith('/api/remote.mux'), (route) => {
       socket = route
       const server = route.connectToServer()
       let heldStream: string | undefined

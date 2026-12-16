@@ -495,7 +495,7 @@ describe('web e2e: lifecycle & chrome (workspace flow / reload / dark mode)', ()
     const sockets: WebSocketRoute[] = []
     let rejectConnections = false
     let holdConnections = false
-    await recoveryPage.routeWebSocket('**/api/remote.mux', (route) => {
+    await recoveryPage.routeWebSocket(url => url.pathname.endsWith('/api/remote.mux'), (route) => {
       sockets.push(route)
       if (rejectConnections || holdConnections) return
       route.connectToServer()

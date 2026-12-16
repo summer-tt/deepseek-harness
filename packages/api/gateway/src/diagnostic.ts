@@ -66,25 +66,23 @@ function createSink(ctx?: Context, override?: { until: number }): DiagnosticSink
   const logger = ctx?.logger('connection')
   let pending = 0
   return (input) => {
-    try {
-      const { level } = input
-      if (!enabled(level, override?.until ?? 0)) return
-      const record = project(input, Date.now())
-      if (record === undefined) return
-      if (process.env.DSH_DESKTOP_DIAGNOSTICS === '1' && process.send !== undefined) {
-        if (!process.connected || pending >= 128) return
-        pending++
-        try { process.send({ type: 'connection-diagnostic', record }, () => { pending-- }) }
-        catch { pending-- }
-        return
-      }
-      const line = JSON.stringify({ ...record, ts: new Date(Number(record.ts)).toISOString() })
-      // A stock Cordis installation may only have the in-memory exporter.
-      if (!process.stderr.writableNeedDrain) console.error(line)
-      logger?.[level](line)
-    } catch {
-      // A closed IPC channel or failing exporter must never interrupt teardown.
+    const { level } = input
+    if (!enabled(level, override?.until ?? 0)) return
+    const record = project(input, Date.now())
+    if (record === undefined) return
+    if (process.env.DSH_DESKTOP_DIAGNOSTICS === '1' && process.send !== undefined) {
+      if (!process.connected || pending >= 128) return
+      pending++
+      try { process.send({ type: 'connection-diagnostic', record }, () => { pending-- }) }
+      catch { pending-- }
+      return
     }
+    const line = JSON.stringify({ ...record, ts: new Date(Number(record.ts)).toISOString() })
+    // A stock Cordis installation may only have the in-memory exporter.
+    try { if (!process.stderr.writableNeedDrain) console.error(line) }
+    catch (_stderrClosed) { /* Teardown can close stderr while the exporter is still available. */ }
+    try { logger?.[level](line) }
+    catch (_exportFailed) { /* An unavailable exporter must not interrupt socket teardown. */ }
   }
 }
 

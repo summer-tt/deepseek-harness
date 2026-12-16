@@ -53,8 +53,10 @@ it('records only allowed renderer fields and keeps the event timestamp on delaye
   emitDiagnostic({ ...data, event: 'gateway.started' })
   emitDiagnostic({ ...data, event: 'ws.closed', level: 'debug' })
   expect(write).toHaveBeenCalledTimes(1)
+  const instanceId: unknown = expect.any(String)
+  const receivedAt: unknown = expect.any(Number)
   expect(JSON.parse(String(write.mock.calls[0]?.[0]))).toEqual({ event: 'ws.closed', component: 'renderer',
-    level: 'warn', code: 1006, wasClean: false, connectionId, instanceId: expect.any(String) as unknown, receivedAt: expect.any(Number) as unknown,
+    level: 'warn', code: 1006, wasClean: false, connectionId, instanceId, receivedAt,
     ts: new Date(123).toISOString() })
 })
 

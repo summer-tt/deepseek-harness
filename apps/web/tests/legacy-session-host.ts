@@ -7,7 +7,7 @@ import { parseRemoteStreamClientMessage, parseRemoteStreamServerMessage } from '
  * @param page - Browser page before navigation.
  */
 export async function emulateLegacySessionHost(page: Page): Promise<void> {
-  await page.routeWebSocket('**/api/remote.mux', (socket) => {
+  await page.routeWebSocket(url => url.pathname.endsWith('/api/remote.mux'), (socket) => {
     const server = socket.connectToServer()
     const streams = new Map<string, string>()
     socket.onMessage((message) => {
