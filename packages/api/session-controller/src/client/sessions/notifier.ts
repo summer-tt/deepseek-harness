@@ -1,16 +1,21 @@
 import { notifySubscribers } from '@deepseek-ai/dsh-client-store'
 
+// Pace bursts at roughly one publication per 60 Hz display interval, including in hidden tabs.
+const PUBLICATION_INTERVAL_MS = 16
+
 /**
  * Batches structural updates in microtasks and stream updates by animation
- * frame. Reads may rebuild a dirty snapshot without consuming the pending
+ * frame or elapsed time. Reads may rebuild a dirty snapshot without consuming the pending
  * subscriber notification.
  */
 export class Notifier {
   private listeners = new Set<() => void>()
   private dirty = false
   private notifyPending = false
-  private scheduled: 'none' | 'microtask' | 'frame' = 'none'
+  private scheduled: 'none' | 'microtask' | 'frame' | 'timer' = 'none'
   private scheduleGeneration = 0
+  private timer: ReturnType<typeof setTimeout> | undefined
+  private nextPublication: number | undefined
 
   /** @param rebuild - snapshot rebuild function injected by the owner (writes the owner's snapshotCache). */
   constructor(private readonly rebuild: () => void) {}
@@ -33,6 +38,20 @@ export class Notifier {
     this.notifyPending = true
     if (this.scheduled === 'microtask') return
     this.schedule('microtask')
+  }
+
+  /** Publish isolated changes in a microtask. Bursts share a fixed deadline independent of animation frames. */
+  markPacedDirty(): void {
+    const now = performance.now()
+    // A busy event loop or a hidden document can defer the timer past its deadline.
+    if (this.nextPublication === undefined || now >= this.nextPublication) {
+      this.nextPublication = now + PUBLICATION_INTERVAL_MS
+      this.markDirty()
+      return
+    }
+    this.dirty = true
+    this.notifyPending = true
+    if (this.scheduled === 'none') this.schedule('timer', this.nextPublication - now)
   }
 
   /** Mark the snapshot dirty and publish cumulative state at most once per frame. */
@@ -64,22 +83,42 @@ export class Notifier {
     this.rebuild()
   }
 
-  private schedule(kind: 'microtask' | 'frame'): void {
+  /** Cancel pending publication and release subscribers when the owner stops. */
+  dispose(): void {
+    this.invalidateSchedule()
+    this.listeners.clear()
+    this.notifyPending = false
+  }
+
+  private schedule(kind: 'microtask' | 'frame' | 'timer', delay = 0): void {
+    this.cancelTimer()
     const generation = ++this.scheduleGeneration
     this.scheduled = kind
     const publish = () => {
       if (generation !== this.scheduleGeneration) return
       this.scheduled = 'none'
+      if (kind === 'timer') this.timer = undefined
       this.flush()
+      // A slow list subscriber can take longer than a frame. Leave room for incoming messages after it returns.
+      if (this.nextPublication !== undefined) this.nextPublication = performance.now() + PUBLICATION_INTERVAL_MS
     }
     if (kind === 'frame') {
       globalThis.requestAnimationFrame(publish)
+    } else if (kind === 'timer') {
+      this.timer = setTimeout(publish, Math.ceil(delay))
     } else {
       queueMicrotask(publish)
     }
   }
 
+  private cancelTimer(): void {
+    if (this.timer === undefined) return
+    clearTimeout(this.timer)
+    this.timer = undefined
+  }
+
   private invalidateSchedule(): void {
+    this.cancelTimer()
     this.scheduleGeneration++
     this.scheduled = 'none'
   }

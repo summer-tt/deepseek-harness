@@ -9,6 +9,7 @@ import { Notifier } from '../src/client/sessions/notifier.ts'
 const microtask = (): Promise<void> => new Promise((resolve) => { queueMicrotask(resolve) })
 
 afterEach(() => {
+  vi.useRealTimers()
   vi.unstubAllGlobals()
 })
 
@@ -113,6 +114,48 @@ describe('Session notifier', () => {
     expect(notifications).toBe(0)
     await microtask()
     expect(notifications).toBe(1)
+  })
+
+  it('leaves time to consume more messages after a slow list subscriber returns', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    let time = 0
+    vi.stubGlobal('performance', { now: () => time })
+    const notifier = new Notifier(() => {})
+    const published = vi.fn(() => { time += 30 })
+    notifier.subscribe(published)
+    notifier.markPacedDirty()
+    await microtask()
+    for (let i = 0; i < 10; ++i) {
+      notifier.markPacedDirty()
+      await microtask()
+    }
+    expect(published).toHaveBeenCalledOnce()
+    expect(vi.getTimerCount()).toBe(1)
+    await vi.advanceTimersByTimeAsync(16)
+    expect(published).toHaveBeenCalledTimes(2)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('publishes an overdue burst even if the page receives neither timers nor animation frames', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    let time = 0
+    vi.stubGlobal('performance', { now: () => time })
+    vi.stubGlobal('requestAnimationFrame', () => 0)
+    const notifier = new Notifier(() => {})
+    const published = vi.fn()
+    notifier.subscribe(published)
+    notifier.markPacedDirty()
+    await microtask()
+    expect(published).toHaveBeenCalledOnce()
+    time = 1
+    notifier.markPacedDirty()
+    await microtask()
+    expect(vi.getTimerCount()).toBe(1)
+    time = 1_000
+    notifier.markPacedDirty()
+    await microtask()
+    expect(vi.getTimerCount()).toBe(0)
+    expect(published).toHaveBeenCalledTimes(2)
   })
 
   it('unsubscribed listeners stop receiving notifications', async () => {

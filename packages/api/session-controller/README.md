@@ -57,6 +57,8 @@ Client list rows and resident Sessions use the current `sessionListMetadata` pro
 
 Client list refreshes retain unchanged row objects and reuse the items array when order and values match. Each row's `retainedBy` contains positive local reference-source counts; Host metadata refreshes cannot overwrite them. Cache membership checks use a per-refresh ID set, so reconciliation grows linearly with the current list and retained cache sizes. Host summary updates replace running and Agent availability; local create/fork responses only fill missing metadata on existing rows. Removed ordinary Sessions retain projection stores only when their catalogs contain children.
 
+`ctx.sessions.list.getSnapshot()` reflects accepted control updates immediately. Reading the snapshot leaves pending notifications intact. The Client notifies list subscribers in a microtask for isolated updates and combines notifications during bursts. Changes to membership, running state or access can publish the latest snapshot sooner. A control frame that neither writes nor removes a projection sends no list notification.
+
 A Client subscribed to events can request `incrementalRelay` on `session.list`. It keeps rows for `deferredRelayServers` and negotiates `relaySnapshotVersion: 1` with its `relayEventClientId` per connection. Only a complete `api-session/relay-snapshot` can remove missing primary Sessions. A revoked route, duplicate or foreign IDs, or a stale revision invalidates the batch.
 
 Background-job rows and observation streams belong to [`dsh-api-job-controller`](../job-controller/README.md); the control stream carries projections only.

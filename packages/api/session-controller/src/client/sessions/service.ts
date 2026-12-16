@@ -6,9 +6,7 @@ import { workspaceTitleOf } from '@deepseek-ai/dsh-util-workspace-path'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import { SESSION_SEARCH_RESULT_LIMIT } from '../../types.ts'
 import type { SessionProjectionSummaryValues } from '@deepseek-ai/dsh-session-projection/types'
-import {
-  createSnapshotStore, notifySubscribers, type ObservableSnapshot, type SnapshotStore,
-} from '@deepseek-ai/dsh-client-store'
+import { createSnapshotStore, notifySubscribers, type ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 import type { RemoteFailure, RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
 import type { SessionEventSource } from '../contract/events.ts'
 import type { SessionFace } from '../contract/session.ts'
@@ -20,7 +18,7 @@ import { createScope, scopeIdentityOf, scopeOf as scopeTagOf } from '../scope.ts
 import { EMPTY_RETAIN_INFO, heldFacets, shiftRetention } from './facets.ts'
 import { SessionManager } from './manager.ts'
 import type { SessionRemotes } from './remotes.ts'
-import type { SessionListPhase, SessionSearchResultItem, SessionProjectionSnapshot } from './manager.ts'
+import type { SessionListPhase, SessionListSnapshot, SessionSearchResultItem, SessionProjectionSnapshot } from './manager.ts'
 import type { Session } from './session.ts'
 import type { SessionListEntry } from './lineage.ts'
 import type { SessionHistoryCacheBudget } from '../../history-cache-budget.ts'
@@ -271,8 +269,15 @@ export class ClientSessions implements ISessions {
    * reports the same number.
    */
   readonly searchResultLimit = SESSION_SEARCH_RESULT_LIMIT
-  /** Catalog metadata and local reference-source projection. */
-  readonly list: SnapshotStore<SessionListState>
+  private readonly publishedList = createSnapshotStore<SessionListState>({
+    ids: [], byId: {}, phase: 'pending', projectionsBySession: {},
+  })
+  private listProjection: { source: SessionListSnapshot; state: SessionListState }
+  /** Reads can precede publication. A read never notifies subscribers or consumes the pending update. */
+  readonly list: ObservableSnapshot<SessionListState> = {
+    getSnapshot: () => this.readList().state,
+    subscribe: listener => this.publishedList.subscribe(listener),
+  }
   /** The object-layer instance cluster and frame dispatch entry. */
   private readonly manager: SessionManager
   private readonly scopes = new Map<SessionId, ScopeRecord>()
@@ -298,10 +303,8 @@ export class ClientSessions implements ISessions {
     reconnectHistory?: () => void,
   ) {
     this.manager = new SessionManager(remote, restartControl, historyAccess, desktopHistory, reconnectHistory)
-    this.list = createSnapshotStore<SessionListState>({
-      ids: [], byId: {}, phase: 'pending', projectionsBySession: {},
-    })
-    const disposeManagerProjection = this.manager.subscribe(() => { this.projectList() })
+    this.listProjection = { source: this.manager.getListSnapshot(), state: this.publishedList.getSnapshot() }
+    const disposeManagerProjection = this.manager.subscribe(() => { this.publishedList.set(this.list.getSnapshot()) })
     rootCtx.effect(() => async () => {
       this.closed = true
       disposeManagerProjection()
@@ -706,11 +709,15 @@ export class ClientSessions implements ISessions {
   }
 
   private publishRetention(id: SessionId): void {
-    const state = this.list.getSnapshot()
+    const projection = this.readList()
+    const { state } = projection
     const row = state.byId[id]
     const retainedBy = this.retentionSnapshot(id).retainedBy
-    if (row !== undefined && row.retainedBy !== retainedBy) {
-      this.list.set({ ...state, byId: { ...state.byId, [id]: { ...row, retainedBy } } })
+    if (row !== undefined) {
+      if (row.retainedBy !== retainedBy) {
+        projection.state = { ...state, byId: { ...state.byId, [id]: { ...row, retainedBy } } }
+      }
+      this.publishedList.set(projection.state)
     }
     const observer = this.retainObservers.get(id)
     const snapshot = this.retentionSnapshot(id)
@@ -755,11 +762,20 @@ export class ClientSessions implements ISessions {
     return record
   }
 
-  /** Project the manager's list snapshot into the store (title derivation is display-only). */
+  private readList() {
+    const source = this.manager.getListSnapshot()
+    if (this.listProjection.source !== source) this.listProjection = { source, state: this.buildList(source) }
+    return this.listProjection
+  }
+
+  /** Scope changes can add or withdraw fallback rows independently of the Host catalog. */
   private projectList(): void {
-    const {
-      items, phase, projectionsBySession,
-    } = this.manager.getListSnapshot()
+    const source = this.manager.getListSnapshot()
+    this.listProjection = { source, state: this.buildList(source) }
+    this.publishedList.set(this.listProjection.state)
+  }
+
+  private buildList({ items, phase, projectionsBySession }: SessionListSnapshot): SessionListState {
     const ids: SessionId[] = []
     const byId: Record<SessionId, SessionSummary> = {}
     for (const entry of items) {
@@ -826,7 +842,7 @@ export class ClientSessions implements ISessions {
         ...(title === undefined ? {} : { title, displayTitle: title }),
       }
     }
-    this.list.set({ ids, byId, phase, projectionsBySession })
+    return { ids, byId, phase, projectionsBySession }
   }
 
   private startScopeDrop(

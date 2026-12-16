@@ -158,6 +158,8 @@ export class SessionManager {
    *  is instantiated (list rows read the 'title' key), and an instantiated Session adopts the
    *  same store so history-baseline seeding and frames converge on one row set. */
   private readonly projectionStores = new Map<SessionId, ProjectionValueStore>()
+  /** Control writes already invalidated the list. A later write to the same store has a new values reference. */
+  private readonly controlValues = new WeakSet<Readonly<Partial<SessionProjectionMap>>>()
   private summaries: SessionSummary[] = []
   private listState: 'idle' | 'loading' | 'error' = 'idle'
   /** Arrival phase; the pending → ready edge fires on the first successful pull (see SessionListPhase). */
@@ -343,6 +345,7 @@ export class SessionManager {
    */
   async dispose(): Promise<void> {
     this.disposed = true
+    this.notifier.dispose()
     this.relaySubscription?.confirmation?.abort()
     this.relaySubscription = undefined
     this.desktopHistory?.dispose()
@@ -504,11 +507,15 @@ export class SessionManager {
         store = new ProjectionValueStore()
         const projections = store
         store.subscribeAny(() => {
+          if (this.disposed || this.projectionStores.get(sessionId) !== projections) return
+          const values = projections.values()
           // Newer history or control metadata corrects a resident Session's stale list hint.
-          if (projections.values().sessionListMetadata?.blank === false) {
+          if (values.sessionListMetadata?.blank === false) {
             this.sessions.get(sessionId)?.handleBlank(false)
           }
-          this.notifier.markDirty()
+          if (!this.controlValues.delete(values) && this.listSnapshotCache.projectionsBySession[sessionId]?.values !== values) {
+            this.notifier.markDirty()
+          }
           if (this.history.hasAllocationFor(sessionId)
             || this.desktopHistory?.entries.some(row => historyDependsOn(row.address, sessionId))) {
             this.historyUsageNotifier.markDirty()
@@ -894,28 +901,39 @@ export class SessionManager {
    * @param frame - baseline or live per-event projection change from Session Controller.
    */
   handleControlFrame(frame: SessionControlFrame): void {
-    if (this.catalogBlocked || this.history.awaitingOwner || (this.generation === undefined && this.lastGeneration !== undefined)) return
+    if (this.disposed || this.catalogBlocked || this.history.awaitingOwner
+      || (this.generation === undefined && this.lastGeneration !== undefined)) return
     if (frame.type === 'baseline') {
       this.replaceControlBaseline(frame.value)
       return
     }
-    if (this.relayHistorySuspended(frame.sessionId)) return
+    if (!frame.changes.length || this.relayHistorySuspended(frame.sessionId)) return
     const store = this.projectionStore(frame.sessionId)
     const seq = SessionSeq(frame.seq)
+    const before = store.values()
     for (const change of frame.changes) store.apply(change.key, change.val, seq)
-    this.notifier.markDirty()
+    const values = store.values()
+    if (values === before) return
+    this.controlValues.add(values)
+    this.notifier.markPacedDirty()
   }
 
   private replaceControlBaseline(baseline: SessionControlBaseline): void {
-
+    let changed = false
     for (const [sessionId, block] of Object.entries(baseline.projections)) {
       const id = sessionId as SessionId
       if (this.relayHistorySuspended(id)) continue
+      if (!this.projectionStores.has(id) && !Object.keys(block.values).length) continue
       const store = this.projectionStore(id)
       const asOfSeq = sessionSeqCursor(block.asOfSeq)
+      const before = store.values()
       store.seed({ ...block, asOfSeq })
+      const values = store.values()
+      if (values === before) continue
+      this.controlValues.add(values)
+      changed = true
     }
-    this.notifier.markDirty()
+    if (changed) this.notifier.markDirty()
   }
 
   /**
