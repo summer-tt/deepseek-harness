@@ -1,6 +1,6 @@
 /** Client catalog projection, explicitly retained scopes, streams, and Host operations. */
 import { Context } from '@deepseek-ai/cordis'
-import { describe, expect, vi } from 'vitest'
+import { describe, expect, onTestFinished, vi } from 'vitest'
 import type { SessionId } from '@deepseek-ai/dsh-api-remotes/client'
 import type { SessionReference } from '../src/client/contract/sessions.ts'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
@@ -80,6 +80,72 @@ async function feedList(b: Bench, rows: FeedRow[]): Promise<void> {
 }
 
 describe('list store projection', () => {
+  it('coalesces control events across tasks without losing synchronous reads or the last notification', async ({ bench }) => {
+    const b = bench()
+    await feedList(b, [{ id: 's1' }, { id: 's2' }])
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] })
+    onTestFinished(() => { vi.useRealTimers() })
+    const { list } = b.svc
+    const published = vi.fn(() => list.getSnapshot())
+    onTestFinished(list.subscribe(published))
+    const update = (id: string, seq: number) => {
+      b.svc.handleControlFrame({ type: 'projection', sessionId: sid(id), changes: [{ key: 'title', val: `title-${seq}` }], seq })
+    }
+    update('s1', 1)
+    const first = list.getSnapshot()
+    expect(first.byId[sid('s1')]?.title).toBe('title-1')
+    expect(published).not.toHaveBeenCalled()
+    await Promise.resolve()
+    expect(published).toHaveBeenCalledOnce()
+    expect(published.mock.results[0]?.value).toBe(first)
+
+    for (let seq = 2; seq <= 16; seq++) {
+      await vi.advanceTimersByTimeAsync(1)
+      update(seq % 2 ? 's1' : 's2', seq)
+    }
+    const latest = list.getSnapshot()
+    expect(latest.byId[sid('s1')]?.title).toBe('title-15')
+    expect(latest.projectionsBySession[sid('s2')]?.values.title).toBe('title-16')
+    expect(published).toHaveBeenCalledOnce()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(published).toHaveBeenCalledTimes(2)
+    expect(published.mock.results[1]?.value).toBe(latest)
+    expect(list.getSnapshot()).toBe(latest)
+
+    await vi.advanceTimersByTimeAsync(100)
+    update('s1', 17)
+    await Promise.resolve()
+    expect(published).toHaveBeenCalledTimes(3)
+    expect(list.getSnapshot().byId[sid('s1')]?.title).toBe('title-17')
+  })
+
+  it('uses a pending title for a fork and preserves retention writes made before publication', async ({ bench }) => {
+    const b = bench()
+    await feedList(b, [{ id: 'source' }])
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] })
+    onTestFinished(() => { vi.useRealTimers() })
+    const sessionId = sid('source')
+    const title = (val: string, seq: number) => {
+      b.svc.handleControlFrame({ type: 'projection', sessionId, seq, changes: [{ key: 'title', val }] })
+    }
+    title('Original', 1)
+    await Promise.resolve()
+    title('Renamed', 2)
+    const before = b.svc.list.getSnapshot()
+    using reference = b.svc.retainAgentScope(sessionId)
+    expect(b.svc.list.getSnapshot().byId[sessionId]).toMatchObject({ title: 'Renamed', retainedBy: { gateway: 1 } })
+    expect(before.byId[sessionId]?.retainedBy).toEqual({})
+    title('Latest', 3)
+    b.mock.remote.session.fork.mockResolvedValue(ok({ sessionId: sid('child') }))
+    b.mock.remote.session.rename.mockResolvedValue(ok({ title: 'Latest (1)', seq: 4 }))
+    await b.svc.fork({ sessionId, increaseTitle: true })
+    expect(b.mock.remote.session.rename).toHaveBeenCalledExactlyOnceWith({ sessionId: 'child', title: 'Latest (1)' })
+    await vi.advanceTimersByTimeAsync(100)
+    expect(b.svc.list.getSnapshot().byId[sessionId]).toMatchObject({ title: 'Latest', retainedBy: { gateway: 1 } })
+    reference.release()
+    expect(b.svc.list.getSnapshot().byId[sessionId]?.retainedBy).toEqual({})
+  })
+
   it('publishes format-status changes and preserves a newer update over an in-flight list', async ({ bench }) => {
     const b = bench()
     const historical = {

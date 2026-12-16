@@ -968,22 +968,93 @@ describe('list lifecycle', () => {
     const manager = makeManager(mock, remote)
     onTestFinished(() => manager.dispose())
     await manager.refreshList()
-    manager.handleControlFrame({ type: 'projection', sessionId: S1, changes: [{ key: 'title', val: 'Newest' }], seq: 4 })
-    await new Promise(resolve => setTimeout(resolve, 0))
-    // Bracket access reaches the private list notifier; projection-store notifiers stay out of the count.
-    const markDirty = vi.spyOn(manager['notifier'], 'markDirty')
+    manager.handleControlFrame({ type: 'baseline', value: { projections: { [S1]: { values: { title: 'Newest' }, asOfSeq: 4 } } } })
+    await Promise.resolve()
+    const notifications: string[] = []
+    const { projections } = manager.get(S1)
+    for (const key of ['title', 'sessionListMetadata', 'sessionLastTurnAt']) {
+      onTestFinished(projections.faceOf(key).subscribe(() => { notifications.push(key) }))
+    }
+    onTestFinished(manager.subscribe(() => { notifications.push('list') }))
 
     manager.handleControlFrame({
       type: 'projection', sessionId: S1, seq: 3, changes: [
         { key: 'title', val: 'Stale' },
         { key: 'sessionListMetadata', val: { blank: false, lastPromptAt: 1200 } },
+        { key: 'sessionLastTurnAt', val: 1500 },
       ],
     })
-    expect(markDirty).toHaveBeenCalledOnce()
-    await new Promise(resolve => setTimeout(resolve, 0))
-
-    expect(manager.getListSnapshot().items[0]).toMatchObject({ sessionId: S1, title: 'Newest', blank: false })
+    const snapshot = manager.getListSnapshot()
+    expect(snapshot.items[0]).toMatchObject({ sessionId: S1, title: 'Newest', blank: false, updatedAt: 1500 })
     expect(manager.projectionValues(S1)).toMatchObject({ sessionListMetadata: { blank: false, lastPromptAt: 1200 } })
+    await new Promise<void>((resolve) => { queueMicrotask(resolve) })
+    expect(notifications).toEqual(['sessionListMetadata', 'sessionLastTurnAt', 'list'])
+    expect(manager.getListSnapshot()).toBe(snapshot)
+  })
+
+  it('ignores empty and fully stale updates but applies baseline removals', async ({ mock, remote }) => {
+    const manager = makeManager(mock, remote)
+    onTestFinished(() => manager.dispose())
+    const baseline = (asOfSeq: number, values: { title?: string }) => {
+      manager.handleControlFrame({ type: 'baseline', value: { projections: { [S1]: { asOfSeq, values } } } })
+    }
+    baseline(5, { title: 'Current' })
+    await Promise.resolve()
+    const before = manager.getListSnapshot()
+    const notify = vi.fn()
+    onTestFinished(manager.subscribe(notify))
+    for (const seq of [4, 5]) {
+      manager.handleControlFrame({ type: 'projection', sessionId: S1, seq, changes: [{ key: 'title', val: 'Ignored' }] })
+      baseline(seq, { title: 'Ignored' })
+    }
+    baseline(4, {})
+    manager.handleControlFrame({ type: 'projection', sessionId: S2, seq: 7, changes: [] })
+    manager.handleControlFrame({ type: 'baseline', value: { projections: {} } })
+    manager.handleControlFrame({ type: 'baseline', value: { projections: { [S2]: { asOfSeq: -1, values: {} } } } })
+    await new Promise<void>((resolve) => { queueMicrotask(resolve) })
+    expect(notify).not.toHaveBeenCalled()
+    expect(manager.getListSnapshot()).toBe(before)
+    expect(manager.projectionValues(S2)).toBeUndefined()
+
+    baseline(6, {})
+    expect(manager.getListSnapshot().projectionsBySession[S1]?.values).toEqual({})
+    await Promise.resolve()
+    expect(notify).toHaveBeenCalledOnce()
+  })
+
+  it.for(['status', 'rejection', 'dispose'] as const)('supersedes pending control updates on %s', async (action, { mock, remote }) => {
+    const manager = makeManager(mock, remote)
+    onTestFinished(() => manager.dispose())
+    manager.connectHistory(1)
+    manager.handleSessionAdded(summary(S1))
+    await Promise.resolve()
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] })
+    onTestFinished(() => { vi.useRealTimers() })
+    const change = (seq: number) => {
+      manager.handleControlFrame({ type: 'projection', sessionId: S1, seq, changes: [{ key: 'title', val: String(seq) }] })
+    }
+    const notify = vi.fn()
+    onTestFinished(manager.subscribe(notify))
+    change(1)
+    await Promise.resolve()
+    change(2)
+    expect(vi.getTimerCount()).toBe(1)
+    if (action === 'dispose') await manager.dispose()
+    else if (action === 'rejection') manager.endHistoryAuthorization(1, true)
+    else manager.handleSessionStatus(S1, true)
+    await Promise.resolve()
+    expect(vi.getTimerCount()).toBe(0)
+    const expected = action === 'dispose' ? 1 : 2
+    expect(notify).toHaveBeenCalledTimes(expected)
+    if (action !== 'status') change(3)
+    await vi.advanceTimersByTimeAsync(100)
+    expect(notify).toHaveBeenCalledTimes(expected)
+    if (action === 'rejection') {
+      expect(manager.getListSnapshot().items).toEqual([])
+      expect(manager.projectionValues(S1)).toEqual({})
+    } else {
+      expect(manager.getListSnapshot().items[0]).toMatchObject({ running: action === 'status', title: '2' })
+    }
   })
 
   it('fills cold titles from the list rows\' projections block as cached values', async ({ mock, remote }) => {
