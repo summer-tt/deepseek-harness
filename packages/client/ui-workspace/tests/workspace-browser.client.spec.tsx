@@ -455,6 +455,30 @@ describe('WorkspaceBrowser', () => {
     }
   })
 
+  it.each(['workspace', 'flat'] as const)('keeps the active Session and saved preferences through incremental %s updates', (mode) => {
+    const active = summary('active', 10, { running: true })
+    const preferences = createWorkspaceViewStore().create()
+    preferences.actions.setGroupBy(mode)
+    preferences.actions.setGroupExpanded('local', true)
+    preferences.actions.setSessionOrder('local', ['active'], {})
+    const local = workspace('local', ['active', 'archived'])
+    const workspaces = createSnapshotStore(workspaceState([local]))
+    const b = mount({
+      useSessions: hook(sessionState([active, summary('archived', 5)], { main: active.id })),
+      useWorkspaces: bindSnapshotSelector(workspaces),
+    })
+    const saved = b.store.getSnapshot()
+    const archived = [sid('archived')]
+    act(() => { workspaces.set(workspaceState([local], archived)) })
+    for (let i = 0; i < 35; i++) {
+      const items = [...workspaces.getSnapshot().items, workspace(`remote-${i}`, [])]
+      act(() => { workspaces.set(workspaceState(items, archived)) })
+    }
+    expect(screen.getByText('active').closest('[role="treeitem"]')?.getAttribute('aria-selected')).toBe('true')
+    expect(screen.queryByText('archived')).toBeNull()
+    expect(b.store.getSnapshot()).toBe(saved)
+  })
+
   it('prunes deleted Workspace view state only after the Workspace baseline is ready', async () => {
     const pending = {
       ...workspaceState([]),
