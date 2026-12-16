@@ -61,7 +61,9 @@ Token 插件拥有供 API 调用方使用的 `GET /connect?token=...&interaction
 
 `$events` 结束、Remote 流报错、收到非 ready 首项或畸形事件项，都会使当前 generation 失效。默认情况下，挂起的握手在 3 秒后记录 Host 响应缓慢告警，在 15 秒后记录就绪超时并中止，包含等待物理 socket 的时间。取消后，source 必须停止投递、释放资源并结束，替换 source 才能启动；已取消 source 迟到的 ready 不能发布 generation。浏览器报告网络可用时，Controller 发布 `connecting`，并在 500ms、1s、2s、4s、8s 与 10s 上限内采用 50%–100% 抖动重试，达到终档后继续尝试直到恢复。每次重试都要求 Gateway 替换一次物理 WebSocket，再重开 `$events`。
 
-`ctx.connection.reconnect()` 会中断活动工作、重置序列，并立即开始 retry 1。浏览器 `offline` 会中断活动工作、发布 `disconnected` 并暂停自动尝试；下一次 `online` 转换会重置序列并从 500ms 档开始。`recovery.followBrowserNetwork` 设为 `false` 时，循环忽略这些报告以及浏览器初始的离线状态，适用于不经网络就能应答的载体。只有 ready 项会发布 `connected`。Gateway mux 不拥有独立重试调度。
+控制器收到 `ready` 后立即发布 `connected`。同一代连接持续就绪满 `recovery.backoffResetAfterMs`（默认 30 秒）后，自动重试才会从第一档延迟重新开始。握手失败或提前断开都会让下一次重试沿用当前退避序列，握手耗时不计入这段时间。恢复诊断中的 `attempt` 表示建立这一代连接的重试序号，`attempts` 记录本次中断期间实际重试的次数。
+
+`ctx.connection.reconnect()` 会中断当前操作、重置序列，并立即发起第 1 次重试。下一次自动重试从第一档延迟开始。浏览器报告 `offline` 时，控制器中断当前操作、发布 `disconnected` 并暂停自动重试。下一次切换到 `online` 时，控制器重置序列并从 500ms 档开始重试。`recovery.followBrowserNetwork` 设为 `false` 时，循环忽略这些报告以及浏览器初始的离线状态，适用于不经网络就能应答的载体。Gateway mux 不单独调度重试。
 
 HTTP RPC 调用收到载体返回的 401 或 403 时，通过 `connection/authentication-rejected` 通告。通知携带发出请求时的 generation ID，当时尚无就绪 generation 则为 `undefined`。授权状态的消费者清除保留状态前，先将其与当前 generation 比较。转发过历史授权通知的 Gateway 事件流结束时，Gateway 会在等待进行中的事件处理器结束前，发出该 generation 的 `connection/history-authorization-ended`。
 

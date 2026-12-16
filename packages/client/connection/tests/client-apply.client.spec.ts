@@ -15,6 +15,7 @@ import {
   type ConnectionState,
 } from '../src/client/index.ts'
 import type { ConnectionRecoveryConfig } from '../src/recovery-config.ts'
+import { FakeGenerationSource } from './fake-generation.client.ts'
 import { syncedConnectionConfig as synced } from './synced-config.client.ts'
 
 type Win = {
@@ -139,7 +140,47 @@ describe('connection client apply', () => {
     }
   })
 
-  it.each([{ generationReadyTimeoutMs: 0 }, { backoffFactor: NaN }])('rejects malformed synced recovery before publishing the service: %j', (recovery) => {
+  it('counts only continuous time after readiness toward the Host-synced backoff reset', async () => {
+    vi.useFakeTimers()
+    const randomSpy = vi.spyOn(Math, 'random').mockReturnValue(0)
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const handle = await mount({ backoffBaseMs: 10, backoffResetAfterMs: 30 })
+    const source = new FakeGenerationSource()
+    source.holdReady = true
+    handle.registerGenerationSource(source.source)
+    const loop = handle.start({})
+    try {
+      await vi.advanceTimersByTimeAsync(100)
+      source.fail(new Error('cold connection failed'))
+      await vi.advanceTimersByTimeAsync(5 + 100)
+      source.holdReady = false
+      source.releaseReady()
+      await vi.advanceTimersByTimeAsync(29)
+      expect(handle.generation.getSnapshot()?.id).toBe(1)
+
+      source.end()
+      await vi.advanceTimersByTimeAsync(9)
+      expect(handle.generation.getSnapshot()).toBeUndefined()
+      await vi.advanceTimersByTimeAsync(1)
+      expect(handle.generation.getSnapshot()?.id).toBe(2)
+
+      await vi.advanceTimersByTimeAsync(30)
+      source.end()
+      await vi.advanceTimersByTimeAsync(5)
+      expect(handle.generation.getSnapshot()?.id).toBe(3)
+    } finally {
+      loop.stop()
+      await vi.advanceTimersByTimeAsync(0)
+      randomSpy.mockRestore()
+      warnSpy.mockRestore()
+    }
+  })
+
+  it.each([
+    { generationReadyTimeoutMs: 0 },
+    { backoffFactor: NaN },
+    { backoffResetAfterMs: 0 },
+  ])('rejects malformed synced recovery before publishing the service: %j', (recovery) => {
     const ctx = new Context()
     expect(() => { apply(ctx, synced(recovery)) }).toThrow()
     expect(ctx.get('connection')).toBeUndefined()

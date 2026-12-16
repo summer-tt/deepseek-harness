@@ -230,6 +230,8 @@ export interface Config {
 export interface Config {
   /** WebSocket Ping interval from 1 through 2,147,483,647 milliseconds. @default 2000 */
   readonly websocketHeartbeatIntervalMs?: number
+  /** Missed Ping intervals allowed after downlink buffering, including the two idle intervals. @default 8 */
+  readonly websocketBusyHeartbeatLimit?: number
   /** Buffered uplink frame bytes one logical stream may hold before it fails with `gateway/uplink-overflow`. @default 262144 */
   readonly streamInboxBytes?: number
   /**
@@ -603,6 +605,8 @@ export interface ConnectionRecoveryConfig {
   backoffFactor?: number
   /** Maximum retry delay cap in ms; retries continue at this cap. Default: 10000. */
   backoffMaxMs?: number
+  /** Minimum continuous time in ms after readiness for the next loss to restart at the first retry cap. Defaults to 30000. */
+  backoffResetAfterMs?: number
   /**
    * Delay before reporting a slow handshake, without cancelling it. Default: 3000.
    * Omitted when readiness, failure, cancellation, or the hard deadline occurs first.

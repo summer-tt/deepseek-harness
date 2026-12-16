@@ -111,7 +111,7 @@ export class ConnectionDiagnostics {
 
   /** Preserve the earliest loss through repeated failures and offline waits. */
   interrupt(): void {
-    this.lostAt ??= Date.now()
+    this.lostAt ??= performance.now()
   }
 
   /** Count actual retries separately from the controller's resettable backoff.
@@ -124,13 +124,14 @@ export class ConnectionDiagnostics {
   }
 
   /** The caller has published the new generation.
-   * @param started - Generation start time in milliseconds since the epoch.
+   * @param started - Generation start on the performance clock, in milliseconds.
+   * @param attempt - Backoff attempt that established this generation, zero for the initial connection.
    */
-  ready(started: number): void {
+  ready(started: number, attempt: number): void {
     if (this.current !== undefined) this.current.generation = this.generation()
     const recovered = this.lostAt !== undefined
     this.emit(recovered ? 'connection.recovered' : 'connection.ready', 'info', {
-      durationMs: Math.max(0, Date.now() - (this.lostAt ?? started)), attempts: this.attempts,
+      durationMs: Math.round(performance.now() - (this.lostAt ?? started)), attempt, attempts: this.attempts,
       ...this.established === undefined ? {} : { previousConnectionId: this.established },
     })
     this.established = this.current?.connectionId
@@ -161,7 +162,7 @@ export class ConnectionDiagnostics {
     // Retain this socket's published generation even if its close arrives after a replacement.
     const physical = { connectionId }
     this.current = physical
-    const started = Date.now()
+    const started = performance.now()
     let socket: ConnectionWebSocket
     try { socket = factory(`${path}?connectionId=${connectionId}`) } catch (error) {
       this.emit('ws.error', 'warn', { connectionId })
@@ -172,7 +173,7 @@ export class ConnectionDiagnostics {
       const code = 'code' in event && typeof event.code === 'number' ? event.code : undefined
       const wasClean = 'wasClean' in event && typeof event.wasClean === 'boolean' ? event.wasClean : undefined
       this.emit('ws.closed', wasClean && (code === 1000 || code === 4000) ? 'info' : 'warn', {
-        ...physical, durationMs: Math.max(0, Date.now() - started),
+        ...physical, durationMs: Math.round(performance.now() - started),
         ...code === undefined ? {} : { code }, ...wasClean === undefined ? {} : { wasClean },
       })
     }, { once: true })

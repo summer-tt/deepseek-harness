@@ -214,9 +214,9 @@ export class ConnectionController {
       }
 
       const gen = ++this.generation
-      const started = Date.now()
+      const started = performance.now()
       const attempt = this.attempt
-      let established = false
+      let readyAt: number | undefined
       const ac = new AbortController()
       this.current = ac
 
@@ -268,13 +268,12 @@ export class ConnectionController {
           sourceLost,
         ])
         if (ac.signal.aborted) throw new Error('generation aborted during readiness handshake')
-        established = true
-        this.attempt = 0
+        readyAt = performance.now()
         this.emitState('connected')
         // A state sink may synchronously stop this controller.
         if (this.isGenerationActive(ac)) {
           this.callSink(() => { this.sinks.onConnected?.(host) })
-          if (this.isGenerationActive(ac)) this.diagnostics?.ready(started)
+          if (this.isGenerationActive(ac)) this.diagnostics?.ready(started, attempt)
         }
       } catch (error) {
         if (error instanceof ReadyTimeoutError) {
@@ -286,9 +285,11 @@ export class ConnectionController {
       await failed
       if (!this.isRunning()) return
       if (ac.signal.reason !== MANUAL_RECONNECT && ac.signal.reason !== NETWORK_STATE_CHANGED) {
+        const ended = performance.now()
+        if (readyAt !== undefined && ended - readyAt >= this.config.backoffResetAfterMs) this.attempt = 0
         this.diagnostics?.interrupt()
-        this.diagnostics?.emit(established ? 'connection.lost' : 'connection.retry_failed', 'warn', {
-          attempt, durationMs: Math.max(0, Date.now() - started),
+        this.diagnostics?.emit(readyAt !== undefined ? 'connection.lost' : 'connection.retry_failed', 'warn', {
+          attempt, durationMs: Math.round(ended - started),
         })
       }
       if (manualAttempt) this.attempt = 0
