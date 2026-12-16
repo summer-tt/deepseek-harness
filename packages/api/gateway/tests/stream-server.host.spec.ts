@@ -30,7 +30,7 @@ afterEach(async () => {
 
 describe('Remote stream mux server carrier lifecycle', () => {
   it('correlates active reconnects without logging arbitrary query or caller text', async () => {
-    const entry = await startMux(async () => [])
+    const entry = await startMux(async (_endpoint, _payload, _uplink, _peer, control) => waitForAbort(control.signal))
     const connectionId = randomUUID()
     const client = await connect(`${entry.url}/?connectionId=${connectionId}&token=private-token`)
     const closed = once(client, 'close')
