@@ -30,6 +30,8 @@ Host 插件改变流式请求的路由后，可以调用 `ctx.typertGateway.reco
 
 可选的 `BrowserReconnectContext` 参数提供 `source`、`reason` 和 `operationId`，仅供诊断使用。Gateway 接受预定义的标签和 UUIDv4 关联标识。用 `connectionId` 匹配浏览器和 Host 记录，通过 `previousConnectionId` 追溯恢复前的连接。单凭关闭码 `1006` 无法判断谁断开了连接，请对照 Host 的 `ws.terminate` 和 `ws.heartbeat_timeout` 记录。
 
+默认情况下，`ws.heartbeat_grace` 表示 Host 延长了等待时间。心跳超时后，每条逻辑流结束时都会生成一条 `ws.stream` 记录。`debug` 级别记录所有结束的流。记录包含进入队列的数据帧数、编码后压缩前的字节数、从打开流到首帧入队的耗时（`firstItemMs`）及从入队到写入完成的最长耗时（`maxWriteMs`）。在同一连接内可用 `streamNumber` 关联 `ws.backpressure`。仅 `$events`、`session/control`、`session/follow` 和 `workspace/follow` 显示名称，其他端点统一标为 `other`。
+
 启动前可将 `DSH_CONNECTION_LOG_LEVEL` 设为 `off`、`error`、`warn`、`info`（默认）或 `debug`。Web 将 JSON 写入 stderr，同时使用 Cordis 的 `connection` 日志分类。服务端负责配置日志保留策略。浏览器通过需要认证的 `POST /api/connection/diagnostics` 上报，每次最多 10 条、16 KiB。断网期间页面最多在内存中暂存 200 条，关闭页面可能丢失尚未上报的记录。Desktop 通过本地 IPC 收集事件，在 Electron 日志目录写入 `connection.jsonl`，含当前文件在内最多保留 5 份，每份上限 10 MiB。诊断字段排除消息正文、凭据及未经筛选的关闭原因文本。
 
 每次调用时，`ctx.typertGateway.invoke()` 都会解析当前的描述符和 Cordis 服务，校验具名参数是否完全匹配，解析已注册的对象或 Context 身份标识，并调用公开的业务方法。业务服务继承 [`dsh-typert-protocol`](../../typert/protocol/README.zh.md) 的 `TypertRemoteService`，并用 `@Remote` 或 `@RemoteScope` 标记方法；已有其他基类时仍可改用 `bindTypertRemote()`。
@@ -46,7 +48,7 @@ Connection 可用时，Host 入口会在 Connection 共享的 `/api` FetchHandle
 
 支持取消的 Remote 方法会把 `signal: AbortSignal` 声明为最后一个 Host 参数。signal 是 descriptor 元数据，而不是 wire 参数：Connection 将它提供给 Gateway，Gateway 则在已解码的业务参数之后注入它。SRC 识别这个保留的末位参数名，严格生成还要求它具有全局 `AbortSignal` 类型。
 
-流式 Remote 使用 `@Remote({ mode: 'stream' })` 并返回 `Iterable` 或 `AsyncIterable`。`ctx.typertGateway.stream()` 执行与一元调用相同的 endpoint、参数、lookup 和取消校验，再返回可取消的业务项 iterable。Client 插件激活时打开 Gateway 自有的 `/api/remote.mux` WebSocket，并让它在空闲时保持连接。Connection 拥有重试调度；每次 retry 前，它要求 mux 取消候选或活动 socket，并且只做一次全新的物理连接尝试。Host 按配置的 `websocketHeartbeatIntervalMs` 间隔（默认 2 秒）发送 Ping 控制帧，浏览器在 WebSocket 协议层自动回复 Pong，使空闲网络中间层持续看到流量，而不新增 Remote 流帧。Pong、收到的任意帧，或未一次性完成的下行写入，都视为对端活动；默认 `'deflate'` 下，JSON 文本达到压缩阈值的帧异步 deflate，因此其完成总是计入。连续两个 Ping 间隔没有活动的 socket 会被终止，因此 Pong 被数据阻塞在拥塞链路上时连接仍会保持。`websocketCompression` 保持默认的 `'deflate'` 时，携带 `permessage-deflate` 的升级会协商该扩展，Host 压缩自己发出的、JSON 文本达到 1024 个字符 的帧；更短的帧不压缩，上行帧是否压缩由对端决定，设为 `'none'` 时接受同样的升级但不带该扩展。可独立取消的逻辑流共享这条连接。每个下行项在其流的源产出时立即进入整条连接共用的写出队列，因此不同流的项按各源产出的先后写出；一条流不会等自己的上一项写完。排队且尚未写出的字节超过 `streamOutboxBytes`（默认 1048576）时，这条连接上的所有流暂停读取各自的源，直到队列消化。这一顺序只覆盖源产出的先后：源在产出某项之前多做了异步步骤，这一项就产出得更晚。进程内 Connection 载体直接提供等价的流，不打开该 WebSocket。
+流式 Remote 使用 `@Remote({ mode: 'stream' })` 并返回 `Iterable` 或 `AsyncIterable`。`ctx.typertGateway.stream()` 执行与一元调用相同的 endpoint、参数、lookup 和取消校验，再返回可取消的业务项 iterable。Client 插件激活时打开 Gateway 自有的 `/api/remote.mux` WebSocket，并让它在空闲时保持连接。Connection 拥有重试调度；每次 retry 前，它要求 mux 取消候选或活动 socket，并且只做一次全新的物理连接尝试。Host 按配置的 `websocketHeartbeatIntervalMs` 间隔（默认 2 秒）发送 Ping 控制帧，浏览器在 WebSocket 协议层自动回复 Pong，使空闲网络中间层持续看到流量，而不新增 Remote 流帧。收到消息或 Pong 后，Host 将未响应的 Ping 次数清零。空闲连接连续两个周期没有响应时，Host 会关闭连接。下行队列超过预算或 `ws` 缓冲写入时，Host 允许的未响应周期总数增至 `websocketBusyHeartbeatLimit`（默认 8 个周期）。继续写入不会延长这一上限。`websocketCompression` 保持默认的 `'deflate'` 时，携带 `permessage-deflate` 的升级会协商该扩展，Host 压缩自己发出的、JSON 文本达到 1024 个字符 的帧；更短的帧不压缩，上行帧是否压缩由对端决定，设为 `'none'` 时接受同样的升级但不带该扩展。可独立取消的逻辑流共享这条连接。每个下行项在其流的源产出时立即进入整条连接共用的写出队列，因此不同流的项按各源产出的先后写出；一条流不会等自己的上一项写完。排队且尚未写出的字节超过 `streamOutboxBytes`（默认 1048576）时，这条连接上的所有流暂停读取各自的源，直到队列消化。这一顺序只覆盖源产出的先后：源在产出某项之前多做了异步步骤，这一项就产出得更晚。进程内 Connection 载体直接提供等价的流，不打开该 WebSocket。
 
 启动器提供 `ctx.appReady` 时，Gateway 仅在应用成功启动后注册 WebSocket 升级路由。此前的连接尝试仍属于载体故障，由 Connection 的重试策略处理，因此重启中的 Host 不会在控制器仍在初始化时接受流。卸载会取消尚未触发的就绪订阅，并关闭已注册的载体。不提供 `appReady` 的嵌入式 Host 会立即注册，并自行负责启动顺序；进程内调用不变。
 
@@ -103,9 +105,9 @@ Client waterfall 的 Context 解析保持同步。解析器可以返回借用的
 - `$stream()` 只在 Remote mux WebSocket 丢失时把重开推迟到下一个就绪代次；worker 与 LiveShare 载体把丢失报告为普通载体故障，仍保留一次立即重试。socket 断开期间首次打开的流会在替换 socket 连接后立即发送打开帧，因此仍可能排在 `$events` 就绪项之前。
 - lookup 解析器按 key 配置；当前无法让单个 Remote 参数或 endpoint 在同一 `agent`/`session` key 下选择 live-only 策略。
 - 被转发的事件到达 `$on` 时不做业务载荷投影或脱敏。普通通知在重连后不重放；Agent-scoped waterfall 只投影选择 Client Context 所需的顶层 Agent 身份，并自行携带 pending 生命周期。
-- `websocketHeartbeatIntervalMs` 同时是 Ping 周期和活动截止时间。对端连续两个周期没有活动时，Host 会终止连接；如果部署的事件循环或网络可能停顿超过该间隔，必须调大此配置。
-- `websocketCompression` 默认 `'deflate'`，会协商 `permessage-deflate`；Host 压缩自己发出的、JSON 文本达到 1024 个字符 的帧，更短的帧不压缩，因为 `ws` 在默认上下文接管下会忽略自己的 `threshold` 选项。压缩后的下行写入完成会计入心跳规则中的缓冲活动，而阈值以下的写入只有在本机发送缓冲区已满时才计入；换不到带宽的 loopback 部署可设为 `'none'`。
-- 未压缩的排队写入完成说明 TCP 对端确认了数据；压缩写入则在 `ws` 完成 deflate 并写出后即完成，只证明本地流水线已排空。经过带缓冲的反向代理时，该对端是代理，因此持续下行期间 Client 消失，要等代理不再接收数据后才会被检测到。
+- `websocketBusyHeartbeatLimit` 的取值范围为 2 到 120。设为 2 时，即使有缓冲也沿用空闲连接的等待上限。两种情况下的 Ping 周期均由 `websocketHeartbeatIntervalMs` 控制。
+- `websocketCompression` 默认值为 `'deflate'`。即使在回环连接上，异步压缩也可能缓冲写入。压缩无法节省带宽时可以设为 `'none'`。
+- 写入完成时，数据可能只到达了代理。Host 仍需在等待期内收到 Pong 或入站消息。
 - Gateway 通过 `invocation.uplinkWindow` 提供每条 WebSocket 流的 inbox 容量与 JSON 封装开销；没有编码帧 inbox 限额的载体省略该字段。领域协议可以公布该窗口并通过确认约束在途字节数。Gateway 本身不发放额度：Client 发送快于方法读取，或发给从未取用 uplink 的方法时，其流以 `gateway/uplink-overflow` 失败；上行项不会跨载体代际重放，需要恢复上行的领域在重开的请求里自带确认游标。
 
 

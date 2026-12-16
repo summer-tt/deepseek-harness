@@ -2,6 +2,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { installConnection, type ConnectionHandle } from '../src/client/index.ts'
 import { rendererDiagnostics } from '../src/client/diagnostics.ts'
+import { FakeGenerationSource } from './fake-generation.client.ts'
 
 beforeEach(() => {
   vi.useFakeTimers()
@@ -66,6 +67,84 @@ describe('connection diagnostics', () => {
     expect(JSON.stringify(report.mock.calls)).not.toContain('secret')
     expect(fetch).not.toHaveBeenCalled()
     loop.stop()
+  })
+
+  it('keeps backoff through short recoveries and resets after 30 seconds despite wall clock changes', async () => {
+    const { handle, report } = desktop()
+    const source = new FakeGenerationSource()
+    vi.spyOn(Math, 'random').mockReturnValue(0)
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    handle.registerGenerationSource(source.source)
+    const reconnect = vi.fn()
+    const loop = handle.start({ onReconnectRequested: reconnect }, { backoffMaxMs: 40 })
+    try {
+      await vi.advanceTimersByTimeAsync(0)
+      expect(report).toHaveBeenCalledWith(expect.objectContaining({ event: 'connection.ready', attempt: 0 }))
+      for (const [index, delayMs] of [5, 10, 20, 20].entries()) {
+        await vi.advanceTimersByTimeAsync(29_999)
+        vi.setSystemTime(Date.now() + 60_000)
+        source.end()
+        await vi.advanceTimersByTimeAsync(delayMs - 1)
+        expect(handle.state.getSnapshot()).toBe('connecting')
+        expect(reconnect).toHaveBeenCalledTimes(index)
+        expect(report).toHaveBeenCalledWith(expect.objectContaining({
+          event: 'connection.lost', attempt: index, durationMs: 29_999,
+        }))
+        await vi.advanceTimersByTimeAsync(1)
+        const attempt = index + 1
+        expect(handle.state.getSnapshot()).toBe('connected')
+        expect(report).toHaveBeenCalledWith(expect.objectContaining({ event: 'connection.retry', attempt, delayMs }))
+        expect(report).toHaveBeenLastCalledWith(expect.objectContaining({
+          event: 'connection.recovered', attempt, attempts: 1, durationMs: delayMs,
+        }))
+      }
+      await vi.advanceTimersByTimeAsync(30_000)
+      vi.setSystemTime(Date.now() - 60_000)
+      source.fail(new Error('stream lost'))
+      await vi.advanceTimersByTimeAsync(5)
+      expect(reconnect).toHaveBeenCalledTimes(5)
+      expect(report).toHaveBeenCalledWith(expect.objectContaining({ event: 'connection.lost', attempt: 4, durationMs: 30_000 }))
+      expect(report).toHaveBeenLastCalledWith(expect.objectContaining({ event: 'connection.recovered', attempt: 1, durationMs: 5 }))
+    } finally {
+      loop.stop()
+      await vi.advanceTimersByTimeAsync(0)
+    }
+    expect(source.activeCount).toBe(0)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('resets accumulated backoff on manual reconnect and browser network restoration', async () => {
+    const { handle, report } = desktop()
+    const source = new FakeGenerationSource()
+    vi.spyOn(Math, 'random').mockReturnValue(0)
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    handle.registerGenerationSource(source.source)
+    const loop = handle.start({})
+    try {
+      await vi.advanceTimersByTimeAsync(0)
+      const lose = async (attempt: number, delayMs: number): Promise<void> => {
+        source.end()
+        await vi.advanceTimersByTimeAsync(delayMs)
+        expect(report).toHaveBeenLastCalledWith(expect.objectContaining({ event: 'connection.recovered', attempt, durationMs: delayMs }))
+      }
+      await lose(1, 5)
+      await lose(2, 10)
+      handle.reconnect()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(report).toHaveBeenLastCalledWith(expect.objectContaining({ event: 'connection.recovered', attempt: 1, durationMs: 0 }))
+      await lose(1, 5)
+      await lose(2, 10)
+      window.dispatchEvent(new Event('offline'))
+      await vi.advanceTimersByTimeAsync(100)
+      expect(handle.state.getSnapshot()).toBe('disconnected')
+      window.dispatchEvent(new Event('online'))
+      await vi.advanceTimersByTimeAsync(5)
+      expect(report).toHaveBeenLastCalledWith(expect.objectContaining({ event: 'connection.recovered', attempt: 1, durationMs: 105 }))
+      await lose(2, 10)
+    } finally {
+      loop.stop()
+      await vi.advanceTimersByTimeAsync(0)
+    }
   })
 
   it('observes offline status without forcing a reconnect when recovery ignores it', async () => {

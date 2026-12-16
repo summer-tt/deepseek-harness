@@ -42,6 +42,23 @@ it.each([['off', 0], ['error', 1], ['warn', 2], ['info', 3], ['debug', 4], ['inv
   expect(existsSync(file) ? read().trim().split('\n').length : 0).toBe(count)
 })
 
+it('preserves Host stream counters and rejects untrusted endpoint names and renderer attribution', async () => {
+  const { log, read } = fixture()
+  const connectionId = randomUUID()
+  const report = { component: 'host', event: 'ws.stream', level: 'info', connectionId,
+    stream: 'session/control', frames: 17, bytes: 2048, firstItemMs: 12, maxWriteMs: 5, streamNumber: 1 }
+  log.host(report, 42)
+  log.host({ ...report, event: 'ws.heartbeat_grace', stream: 'private', peakQueuedBytes: 2048 }, 42)
+  log.renderer({ ...report, component: 'renderer', event: 'ws.closed' }, 7)
+  await log.drain()
+  const events = read().trim().split('\n').map(line => JSON.parse(line) as Record<string, unknown>)
+  expect(events[0]).toMatchObject(report)
+  expect(events[1]).toMatchObject({ event: 'ws.heartbeat_grace', peakQueuedBytes: 2048 })
+  expect(events[1]).not.toHaveProperty('stream')
+  expect(events[2]).not.toHaveProperty('streamNumber')
+  expect(events[2]).not.toHaveProperty('stream')
+})
+
 it('accepts browser reports forwarded by the Host under the renderer budget without inventing a window', async () => {
   const { log, read } = fixture()
   const connectionId = randomUUID()

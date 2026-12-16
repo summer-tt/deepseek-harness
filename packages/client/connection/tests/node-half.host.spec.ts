@@ -363,7 +363,7 @@ describe('connection node half', () => {
 
   it('declares browser recovery timing as a synced field and injects nothing into served pages', async () => {
     expect(Config({ recovery: { generationReadyTimeoutMs: 25_000 } }).recovery?.get()).toEqual({
-      backoffBaseMs: 500, backoffFactor: 2, backoffMaxMs: 10_000,
+      backoffBaseMs: 500, backoffFactor: 2, backoffMaxMs: 10_000, backoffResetAfterMs: 30_000,
       generationReadyWarnMs: 3_000, generationReadyTimeoutMs: 25_000, followBrowserNetwork: true,
     })
     const { ctx, dispose } = await mounted(Config({ recovery: { generationReadyTimeoutMs: 25_000 } }))
@@ -379,6 +379,7 @@ describe('connection node half', () => {
   it.each([
     { recovery: { backoffBaseMs: 0 }, error: /backoffBaseMs/ },
     { recovery: { backoffFactor: NaN }, error: /backoffFactor.*finite/ },
+    { recovery: { backoffResetAfterMs: 0 }, error: /backoffResetAfterMs/ },
   ])('rejects invalid recovery timing before acquiring Host resources: $recovery', ({ recovery, error }) => {
     const ctx = new Context()
     expect(() => { apply(ctx, Config({ recovery })) }).toThrow(error)

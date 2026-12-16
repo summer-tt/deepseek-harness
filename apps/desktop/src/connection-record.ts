@@ -7,6 +7,7 @@ const rendererEvents = new Set([
 const uuid = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/iu
 const hostEvents = new Set([
   'ws.accepted', 'ws.closed', 'ws.terminate', 'ws.heartbeat_timeout', 'ws.ping', 'ws.pong', 'ws.error',
+  'ws.heartbeat_grace', 'ws.stream',
   'ws.protocol_error', 'ws.backpressure', 'gateway.reconnect_requested', 'gateway.started', 'gateway.stopped', 'event_loop.lag',
 ])
 const zenEvents = new Set([
@@ -24,6 +25,8 @@ const labels = {
 }
 const numeric = ['code', 'attempt', 'attempts', 'generation', 'durationMs', 'delayMs', 'missedHeartbeats',
   'lastAliveAgoMs', 'timeoutMs', 'affected', 'bytes', 'rttMs', 'lagMs', 'ts']
+const hostNumeric = [...numeric, 'streamNumber', 'frames', 'firstItemMs', 'maxWriteMs', 'peakQueuedBytes']
+const streams = new Set(['session/control', 'session/follow', 'workspace/follow', '$events', 'other'])
 
 /** Project only diagnostic fields. Renderer input cannot name another component or supply free text. */
 export function connectionRecord(input: unknown, origin: 'renderer' | 'host') {
@@ -36,7 +39,8 @@ export function connectionRecord(input: unknown, origin: 'renderer' | 'host') {
     if (component !== 'renderer' || !rendererEvents.has(event)) return undefined
   } else if (component === 'host' ? !hostEvents.has(event) : component !== 'zen-remote' || !zenEvents.has(event)) return undefined
   const fields: Record<string, string | number | boolean> = {}
-  for (const key of numeric) {
+  if (component === 'host' && typeof data.stream === 'string' && streams.has(data.stream)) fields.stream = data.stream
+  for (const key of component === 'host' ? hostNumeric : numeric) {
     const value = data[key]
     if (typeof value === 'number' && value >= 0 && value <= Number.MAX_SAFE_INTEGER) fields[key] = value
   }

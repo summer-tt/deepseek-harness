@@ -21,6 +21,17 @@ const counters = [
   'code', 'attempt', 'attempts', 'generation', 'durationMs', 'delayMs', 'missedHeartbeats',
   'lastAliveAgoMs', 'timeoutMs', 'affected', 'bytes', 'rttMs', 'lagMs',
 ]
+const hostCounters = [...counters, 'streamNumber', 'frames', 'firstItemMs', 'maxWriteMs', 'peakQueuedBytes']
+const streams = new Set(['session/control', 'session/follow', 'workspace/follow', '$events'])
+
+/**
+ * Bound stream labels before writing any diagnostic, including custom sinks.
+ * @param endpoint - caller-supplied logical stream endpoint.
+ * @returns an allowlisted label or a common label for all other endpoints.
+ */
+export function diagnosticStream(endpoint: string): string {
+  return streams.has(endpoint) ? endpoint : 'other'
+}
 
 type RecordFields = Record<string, unknown>
 type DiagnosticSink = (record: RecordFields) => void
@@ -48,13 +59,14 @@ function project(input: RecordFields, now: number): RecordFields | undefined {
     const value = input[key]
     if (typeof value === 'string' && uuid.test(value)) record[key] = value
   }
-  for (const key of counters) {
+  for (const key of client ? counters : hostCounters) {
     const value = input[key]
     if (typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= Number.MAX_SAFE_INTEGER) record[key] = value
   }
   if (typeof input.wasClean === 'boolean') record.wasClean = input.wasClean
   if (!client) {
     record.pid = process.pid
+    if (typeof input.stream === 'string') record.stream = diagnosticStream(input.stream)
     if (source === 'dsh-zen-remote' || source === 'gateway' || source === 'unknown') record.source = source
     if (typeof reason === 'string' && reasons.has(reason)) record.reason = reason
     if (typeof errorCode === 'string' && ['ECONNRESET', 'EPIPE', 'ETIMEDOUT', 'ECONNABORTED', 'unknown'].includes(errorCode)) record.errorCode = errorCode

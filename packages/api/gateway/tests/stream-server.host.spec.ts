@@ -109,7 +109,7 @@ describe('Remote stream mux server carrier lifecycle', () => {
     await vi.waitFor(() => { expect(terminated).toHaveBeenCalledOnce() })
   })
 
-  it('counts a downlink write that waited in the send buffer as liveness', async () => {
+  it('limits the grace period even while local writes keep filling the send buffer', async () => {
     const stop = Promise.withResolvers<undefined>()
     const entry = await startMux(async () => steadyItems(stop.promise), 20)
     const client = await connect(entry.url, false)
@@ -120,11 +120,43 @@ describe('Remote stream mux server carrier lifecycle', () => {
     try {
       await pings(client, 4)
       expect(terminated).not.toHaveBeenCalled()
+      await vi.waitFor(() => { expect(terminated).toHaveBeenCalledOnce() })
+      expect(entry.records.filter(record => record.event === 'ws.heartbeat_grace')).toHaveLength(1)
+      expect(entry.records).toContainEqual(expect.objectContaining({ event: 'ws.heartbeat_timeout', missedHeartbeats: 8, timeoutMs: 160 }))
     } finally {
       stop.resolve(undefined)
       Reflect.deleteProperty(serverSocket, 'bufferedAmount')
     }
-    await vi.waitFor(() => { expect(terminated).toHaveBeenCalledOnce() })
+  })
+
+  it('returns to the idle deadline after a delayed Pong clears the buffered window', async () => {
+    const entry = await startMux(async () => (async function *() { yield 'x' })(), 40, 262_144, false, undefined, 1)
+    const client = await connect(entry.url, false)
+    client.send(openFrame('slow'))
+    await pings(client, 3)
+    const server = acceptedSocket(entry.mux)
+    const confirmed = once(server, 'pong')
+    client.pong()
+    await confirmed
+    const closed: unknown[] = await once(client, 'close')
+    expect(closed[0]).toBe(1006)
+    expect(entry.records).toContainEqual(expect.objectContaining({ event: 'ws.heartbeat_grace', timeoutMs: 320 }))
+    expect(entry.records).toContainEqual(expect.objectContaining({ event: 'ws.heartbeat_timeout', missedHeartbeats: 2, timeoutMs: 80 }))
+  })
+
+  it('summarizes streams by connection-local number without caller identifiers or payloads', async () => {
+    const entry = await startMux(async () => (async function *() { yield 'private-value'; yield 2 })())
+    const client = await connect(entry.url)
+    client.send(openFrame('private-id', 'session/control'))
+    client.send(openFrame('other-private-id', 'private/endpoint'))
+    await vi.waitFor(() => { expect(entry.records.filter(row => row.event === 'ws.stream')).toHaveLength(2) })
+    const first = entry.records.find(row => row.event === 'ws.stream' && row.streamNumber === 1)
+    expect(first).toMatchObject({ stream: 'session/control', frames: 2, level: 'debug', connectionId: entry.records[0]?.connectionId,
+      bytes: Buffer.byteLength(itemFrame('private-id', 'private-value')) + Buffer.byteLength(itemFrame('private-id', 2)) })
+    expect(first?.firstItemMs).toBeGreaterThanOrEqual(0)
+    expect(first?.maxWriteMs).toBeGreaterThanOrEqual(0)
+    expect(entry.records).toContainEqual(expect.objectContaining({ event: 'ws.stream', streamNumber: 2, stream: 'other' }))
+    expect(JSON.stringify(entry.records)).not.toContain('private')
   })
 
   it('does not count a downlink write that completed at once as liveness', async () => {
@@ -656,7 +688,7 @@ describe('Remote stream mux server compression', () => {
     await once(client, 'close')
   })
 
-  it('keeps a socket alive while compressed frames are written without a Pong', { timeout: 20_000 }, async () => {
+  it('allows delayed Pongs during compression but still expires an unresponsive peer', { timeout: 20_000 }, async () => {
     const stop = Promise.withResolvers<undefined>()
     // A 500 ms interval leaves a 1 s activity window, so thread-pool deflate
     // latency cannot trip the two-interval termination before a write lands.
@@ -673,8 +705,6 @@ describe('Remote stream mux server compression', () => {
     } finally {
       stop.resolve(undefined)
     }
-    // The weakening is bounded: after the compressed downlink stops, the
-    // missing Pongs terminate the socket.
     await vi.waitFor(() => { expect(terminated).toHaveBeenCalledOnce() }, { timeout: 5_000 })
   })
 })
