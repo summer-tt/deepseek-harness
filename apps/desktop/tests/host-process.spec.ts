@@ -582,6 +582,22 @@ process.send({ type: 'starting', runId: randomUUID() })
     expect(String(failures[0])).not.toContain(secret)
   })
 
+  it('accepts diagnostic IPC without treating invalid diagnostic payloads as fatal control messages', async () => {
+    const runtime = projectWithHost(`
+if (process.env.DSH_DESKTOP_DIAGNOSTICS !== '1') throw new Error('missing diagnostics capability')
+process.send({ type: 'connection-diagnostic' })
+process.send({ type: 'connection-diagnostic', record: { component: 'host', event: 'ws.closed', level: 'warn' } })
+${HTTP_HOST}`)
+    const diagnostics = { main: vi.fn(), host: vi.fn() }
+    const host = new DesktopHostProcess(process.execPath, runtime, runtime, { diagnostics })
+    hosts.push(host)
+    await host.start()
+    await host.stop()
+    expect(diagnostics.host).toHaveBeenCalledWith({ component: 'host', event: 'ws.closed', level: 'warn' }, expect.any(Number))
+    expect(diagnostics.main).toHaveBeenCalledWith(expect.objectContaining({ event: 'host.started' }))
+    expect(diagnostics.main).toHaveBeenCalledWith(expect.objectContaining({ event: 'host.exited', expected: true }))
+  })
+
   it('returns the ordinary Host URL and waits for graceful shutdown', async () => {
     const runtime = projectWithHost()
     const failure = vi.fn()

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { createServer, type Server } from 'node:http'
 import { Context } from '@deepseek-ai/cordis'
@@ -12,6 +13,7 @@ import {
 
 interface RunningMux {
   readonly http: Server
+  readonly records: Record<string, unknown>[]
   readonly mux: RemoteStreamMuxServer
   readonly url: string
 }
@@ -27,6 +29,25 @@ afterEach(async () => {
 })
 
 describe('Remote stream mux server carrier lifecycle', () => {
+  it('correlates active reconnects without logging arbitrary query or caller text', async () => {
+    const entry = await startMux(async () => [])
+    const connectionId = randomUUID()
+    const client = await connect(`${entry.url}/?connectionId=${connectionId}&token=private-token`)
+    const closed = once(client, 'close')
+    entry.mux.disconnectPeers(() => true, { source: 'dsh-zen-remote', reason: 'interceptor-installed', operationId: 'private-token' })
+    await closed
+    const request = entry.records.find(record => record.event === 'gateway.reconnect_requested')
+    expect(request).toMatchObject({ source: 'dsh-zen-remote', reason: 'interceptor-installed', affected: 1 })
+    expect(request?.operationId).toBeTypeOf('string')
+    expect(entry.records).toContainEqual(expect.objectContaining({ event: 'ws.terminate', connectionId, operationId: request?.operationId }))
+    const next = await connect(`${entry.url}/?connectionId=private-token`)
+    const nextClosed = once(next, 'close')
+    entry.mux.disconnectPeers(() => true, { source: 'private-token', reason: 'private-token' })
+    await nextClosed
+    expect(entry.records).toContainEqual(expect.objectContaining({ source: 'unknown', reason: 'gateway-reconnect' }))
+    expect(JSON.stringify(entry.records)).not.toContain('private-token')
+  })
+
   it('sends WebSocket Ping control frames without application messages', async () => {
     const entry = await startMux(async (_endpoint, _payload, _uplink, _peer, control) => waitForAbort(control.signal), 20)
     const client = await connect(entry.url)
@@ -38,6 +59,9 @@ describe('Remote stream mux server carrier lifecycle', () => {
     const pong = once(serverSocket, 'pong')
     expect((await ping)[0]).toEqual(Buffer.alloc(0))
     expect((await pong)[0]).toEqual(Buffer.alloc(0))
+    const reply = entry.records.find(record => record.event === 'ws.pong')
+    expect(reply?.level).toBe('debug')
+    expect(reply?.rttMs).toBeTypeOf('number')
     expect(messages).not.toHaveBeenCalled()
 
     const closingPing = vi.spyOn(serverSocket, 'ping')
@@ -65,6 +89,10 @@ describe('Remote stream mux server carrier lifecycle', () => {
     expect(terminated).not.toHaveBeenCalled()
     await vi.waitFor(() => { expect(terminated).toHaveBeenCalledOnce() })
     await closed
+    const timeout = entry.records.find(record => record.event === 'ws.heartbeat_timeout')
+    expect(timeout?.missedHeartbeats).toBe(2)
+    expect(timeout?.lastAliveAgoMs).toBeTypeOf('number')
+    expect(entry.records).toContainEqual(expect.objectContaining({ event: 'ws.terminate', reason: 'heartbeat-timeout' }))
   })
 
   it('counts inbound frames as liveness while Pong is delayed', async () => {
@@ -171,6 +199,7 @@ describe('Remote stream mux server carrier lifecycle', () => {
     const unknownTypeEvent = await once(unknownType, 'close')
     expect(unknownTypeEvent[0]).toBe(1008)
     expect(String(unknownTypeEvent[1])).toBe('invalid Remote stream request')
+    expect(entry.records).toContainEqual(expect.objectContaining({ event: 'ws.protocol_error', code: 1008, reason: 'invalid-frame' }))
   })
 
   it('accepts all ws text representations and terminates a carrier error', async () => {
@@ -183,8 +212,10 @@ describe('Remote stream mux server carrier lifecycle', () => {
     serverSocket.emit('message', Uint8Array.from(Buffer.from(cancel)).buffer, false)
 
     const closed = once(client, 'close')
-    serverSocket.emit('error', new Error('fixture carrier failure'))
+    serverSocket.emit('error', Object.assign(new Error('fixture carrier failure'), { code: 'ECONNRESET' }))
     await closed
+    expect(entry.records).toContainEqual(expect.objectContaining({ event: 'ws.error', errorCode: 'ECONNRESET' }))
+    expect(JSON.stringify(entry.records)).not.toContain('fixture carrier failure')
   })
 
   it('does not send an end frame after clean source cancellation', async () => {
@@ -532,6 +563,9 @@ describe('Remote stream mux server downlink order', () => {
     expect(pulled).toEqual(['x1'])
     held.release()
     await vi.waitFor(() => { expect(frames.map(frame => frame.value)).toEqual(['x1', 'x2']) })
+    const congestion = entry.records.filter(record => record.event === 'ws.backpressure')
+    expect(congestion).toHaveLength(1)
+    expect(congestion[0]?.bytes).toBeGreaterThan(1)
     client.close()
     await once(client, 'close')
   })
@@ -856,7 +890,9 @@ async function startMux(
   streamOutboxBytes = 1_048_576,
 ): Promise<RunningMux> {
   const admitted = peer ?? await fixturePeer()
+  const records: Record<string, unknown>[] = []
   const mux = new RemoteStreamMuxServer(open, mapFailure, {
+    emitDiagnostic: (record) => { records.push(record) },
     heartbeatIntervalMs,
     streamInboxBytes,
     streamOutboxBytes,
@@ -873,7 +909,7 @@ async function startMux(
   })
   const address = http.address()
   if (address === null || typeof address === 'string') throw new Error('fixture HTTP server has no TCP port')
-  const entry = { http, mux, url: `ws://127.0.0.1:${String(address.port)}` }
+  const entry = { http, mux, records, url: `ws://127.0.0.1:${String(address.port)}` }
   running.add(entry)
   return entry
 }

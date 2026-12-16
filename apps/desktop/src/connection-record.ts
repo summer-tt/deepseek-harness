@@ -1,0 +1,55 @@
+/** Data-only projection shared by the sandboxed preload and the main process. */
+const rendererEvents = new Set([
+  'connection.ready', 'connection.lost', 'connection.reconnect_requested', 'connection.retry',
+  'connection.retry_failed', 'connection.recovered', 'connection.ready_timeout', 'connection.disposed',
+  'network.offline', 'network.online', 'ws.closed', 'ws.error',
+])
+const uuid = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/iu
+const hostEvents = new Set([
+  'ws.accepted', 'ws.closed', 'ws.terminate', 'ws.heartbeat_timeout', 'ws.ping', 'ws.pong', 'ws.error',
+  'ws.protocol_error', 'ws.backpressure', 'gateway.reconnect_requested', 'gateway.started', 'gateway.stopped', 'event_loop.lag',
+])
+const zenEvents = new Set([
+  'plugin.started', 'plugin.stopped', 'gateway.reconnect_requested', 'gateway.opening', 'gateway.error',
+  'gateway.closed', 'gateway.auth_timeout', 'gateway.denied', 'gateway.replaced', 'gateway.retry',
+  'gateway.recovered', 'gateway.authorized', 'gateway.pending', 'gateway.paused', 'gateway.mismatch',
+  'path.direct', 'path.relay', 'path.none', 'edge.send_ready', 'edge.receive_ready', 'edge.closed', 'edge.error', 'edge.timeout',
+  'gateway.heartbeat_timeout', 'gateway.handshake_timeout', 'edge.heartbeat_timeout', 'edge.handshake_timeout',
+])
+const labels = {
+  source: ['dsh-zen-remote', 'unknown', 'gateway'],
+  reason: ['interceptor-installed', 'gateway-reconnect', 'heartbeat-timeout', 'host-shutdown', 'socket-error',
+    'peer-left', 'invalid-frame', 'stream-failure', 'backpressure', 'unknown'],
+  errorCode: ['ECONNRESET', 'EPIPE', 'ETIMEDOUT', 'ECONNABORTED', 'unknown'],
+}
+const numeric = ['code', 'attempt', 'attempts', 'generation', 'durationMs', 'delayMs', 'missedHeartbeats',
+  'lastAliveAgoMs', 'timeoutMs', 'affected', 'bytes', 'rttMs', 'lagMs', 'ts']
+
+/** Project only diagnostic fields. Renderer input cannot name another component or supply free text. */
+export function connectionRecord(input: unknown, origin: 'renderer' | 'host') {
+  if (typeof input !== 'object' || input === null || Array.isArray(input)) return undefined
+  const data = input as Record<string, unknown>
+  const { event, level, component } = data
+  if (level !== 'info' && level !== 'debug' && level !== 'warn' && level !== 'error') return undefined
+  if (typeof event !== 'string' || event.length > 80) return undefined
+  if (origin === 'renderer') {
+    if (component !== 'renderer' || !rendererEvents.has(event)) return undefined
+  } else if (component === 'host' ? !hostEvents.has(event) : component !== 'zen-remote' || !zenEvents.has(event)) return undefined
+  const fields: Record<string, string | number | boolean> = {}
+  for (const key of numeric) {
+    const value = data[key]
+    if (typeof value === 'number' && value >= 0 && value <= Number.MAX_SAFE_INTEGER) fields[key] = value
+  }
+  if (typeof data.wasClean === 'boolean') fields.wasClean = data.wasClean
+  for (const key of ['connectionId', 'previousConnectionId', 'operationId', 'instanceId', 'peerId']) {
+    const value = data[key]
+    if (typeof value === 'string' && value.length === 36 && uuid.test(value)) fields[key] = value
+  }
+  if (origin === 'host') {
+    for (const [key, allowed] of Object.entries(labels)) {
+      const value = data[key]
+      if (typeof value === 'string' && allowed.includes(value)) fields[key] = value
+    }
+  }
+  return { component, event, level, ...fields } as const
+}

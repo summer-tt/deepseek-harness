@@ -545,6 +545,8 @@ beforeEach(() => {
   vi.stubEnv('DSH_DESKTOP_DEV_PROJECT_DIR', undefined)
   vi.stubEnv('DSH_DESKTOP_MANDATORY_UPDATE_CONFIG', undefined)
   vi.stubEnv('DSH_DESKTOP_UPDATE_JOURNAL_DIR', undefined)
+  // Keep filesystem and periodic lag monitoring out of unrelated fake-clock startup tests.
+  vi.stubEnv('DSH_CONNECTION_LOG_LEVEL', 'off')
   vi.stubEnv('DSH_CLIENT_VERSION', '1.2.3')
   harness.analyticsEnabled = true
 })
@@ -844,6 +846,25 @@ describe('desktop main startup', () => {
       kind: 'failed', reason: 'format', state: { channel: null, error: 'channel' },
     })
     expect(await invoke(DESKTOP_IPC.updatesStatus, 'app')).toMatchObject({ configurationError: 'channel' })
+  })
+
+  it('journals owned renderer and power events without accepting foreign senders', async () => {
+    vi.stubEnv('DSH_CONNECTION_LOG_LEVEL', 'info')
+    const host = await readyForUpdate()
+    const window = harness.windows[0]!
+    const listener = harness.ipcOn.mock.calls.find(([channel]) => channel === DESKTOP_IPC.connectionDiagnostic)![1]
+    const sender = window.webContents
+    listener({ sender, senderFrame: { url: 'dsh-app://app/' } }, { component: 'renderer', event: 'ws.closed', level: 'warn' })
+    listener({ sender, senderFrame: sender.mainFrame }, { component: 'renderer', event: 'connection.ready', level: 'info' })
+    window.emit('unresponsive')
+    window.emit('responsive')
+    harness.powerMonitor.emit('suspend')
+    harness.powerMonitor.emit('resume')
+    const path = join(harness.app.getPath('logs'), 'connection.jsonl')
+    await vi.waitFor(() => { expect(readFileSync(path, 'utf8')).toContain('system.resume') })
+    const events = readFileSync(path, 'utf8').trim().split('\n').map(line => (JSON.parse(line) as { event: string }).event)
+    expect(events).toEqual(['window.created', 'connection.ready', 'renderer.unresponsive', 'renderer.responsive', 'system.suspend', 'system.resume'])
+    expect(host.options.diagnostics).toBeDefined()
   })
 
   it('starts the Host without resolving Kit or writing a diagnostic file', async () => {

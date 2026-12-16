@@ -6151,9 +6151,9 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         parameters: [],
       },
       {
-        signature: 'reconnectBrowserStreams(): void',
-        description: 'Restart the browser carrier so open subscriptions use the current Host routing.',
-        parameters: [],
+        signature: 'reconnectBrowserStreams(context?: BrowserReconnectContext): void',
+        description: 'Restart browser streams against current Host routing.',
+        parameters: [{ name: 'context', description: 'optional caller attribution for connection diagnostics.' }],
       },
       {
         signature: 'hasLiveClient(): boolean',
@@ -8083,6 +8083,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'BrowserDeviceKind',
     declaration: 'export type BrowserDeviceKind = \'phone\' | \'desktop\' | \'browser\' | \'unknown\';',
+  },
+  {
+    name: 'BrowserReconnectContext',
+    declaration: 'export interface BrowserReconnectContext {\n    readonly source?: string;\n    readonly reason?: string;\n    readonly operationId?: string;\n}',
   },
   {
     name: 'BrowserUseProviderName',

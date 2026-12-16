@@ -1,10 +1,14 @@
 /** Host WebSocket owner for multiplexed Typert Remote streams. */
 
+import { randomUUID } from 'node:crypto'
 import type { IncomingMessage } from 'node:http'
 import type { Duplex } from 'node:stream'
 import { Deque } from '@deepseek-ai/dsh-deque'
 import { RemoteError, remoteErrorOf, type PeerScope, type RemoteUplinkWindow } from '@deepseek-ai/dsh-typert-protocol'
 import WebSocket, { WebSocketServer, type RawData } from 'ws'
+import { emitDiagnostic } from './diagnostic.ts'
+import { diagnosticId, type DiagnosticSink } from './browser-diagnostics.ts'
+import type { BrowserReconnectContext } from './types.ts'
 import {
   parseRemoteStreamClientMessage,
   type RemoteStreamClientMessage,
@@ -41,8 +45,44 @@ export type RemoteStreamFailureMapper = (error: unknown) => RemoteStreamFailure
 
 const MAX_MISSED_HEARTBEATS = 2
 
+class SocketDiagnostics {
+  private readonly started = performance.now()
+  private readonly connectionId: string
+  private lastBackpressure = -Infinity
+  lastAlive = this.started
+  pingAt: number | undefined
+
+  constructor(req: IncomingMessage, socket: WebSocket, private readonly emit: DiagnosticSink) {
+    const query = new URLSearchParams(req.url?.split('?', 2)[1])
+    this.connectionId = diagnosticId(query.get('connectionId')) ?? randomUUID()
+    this.log('ws.accepted', 'info')
+    socket.once('close', (code) => {
+      this.log('ws.closed', code === 1000 || code === 1001 ? 'info' : 'warn', {
+        code, durationMs: Math.round(performance.now() - this.started),
+      })
+    })
+    socket.on('pong', () => {
+      if (this.pingAt === undefined) return
+      this.log('ws.pong', 'debug', { rttMs: Math.round(performance.now() - this.pingAt) })
+      this.pingAt = undefined
+    })
+  }
+
+  log(event: string, level: string, fields: Record<string, unknown> = {}): void {
+    this.emit({ event, level, connectionId: this.connectionId, ...fields })
+  }
+
+  backpressure(bytes: number): void {
+    const now = performance.now()
+    if (now - this.lastBackpressure < 10_000) return
+    this.lastBackpressure = now
+    this.log('ws.backpressure', 'warn', { reason: 'backpressure', bytes })
+  }
+}
+
 /** Carrier options for {@link RemoteStreamMuxServer}. */
 export interface RemoteStreamMuxServerOptions {
+  readonly emitDiagnostic?: DiagnosticSink
   /** Interval between WebSocket Ping control frames. */
   readonly heartbeatIntervalMs: number
   /** Buffered uplink frame bytes one logical stream may hold before it fails. */
@@ -63,6 +103,8 @@ export class RemoteStreamMuxServer {
   private readonly connections = new Set<Promise<void>>()
   private readonly missedHeartbeats = new WeakMap<WebSocket, number>()
   private readonly socketPeers = new WeakMap<WebSocket, PeerScope>()
+  private readonly diagnostics = new WeakMap<WebSocket, SocketDiagnostics>()
+  private readonly emit: DiagnosticSink
   private heartbeatTimer: NodeJS.Timeout | undefined
 
   /**
@@ -76,6 +118,7 @@ export class RemoteStreamMuxServer {
     options: RemoteStreamMuxServerOptions,
   ) {
     this.heartbeatIntervalMs = options.heartbeatIntervalMs
+    this.emit = options.emitDiagnostic ?? emitDiagnostic
     this.streamInboxBytes = options.streamInboxBytes
     this.streamOutboxBytes = options.streamOutboxBytes
     this.compression = options.compression
@@ -98,16 +141,21 @@ export class RemoteStreamMuxServer {
    */
   handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer, peer: PeerScope): void {
     this.server.handleUpgrade(req, socket, head, (websocket) => {
-      const release = bindPeer(websocket, peer)
+      const diagnostic = new SocketDiagnostics(req, websocket, this.emit)
+      this.diagnostics.set(websocket, diagnostic)
+      const release = bindPeer(websocket, peer, diagnostic)
       if (release === undefined) return
       this.socketPeers.set(websocket, peer)
-      const alive = (): void => { this.missedHeartbeats.set(websocket, 0) }
+      const alive = (): void => {
+        diagnostic.lastAlive = performance.now()
+        this.missedHeartbeats.set(websocket, 0)
+      }
       alive()
       this.startHeartbeat()
       const bound: BoundStreamOpener = (endpoint, payload, uplink, control, window) =>
         this.open(endpoint, payload, uplink, peer, control, window)
       const connection = new RemoteStreamMuxConnection(
-        websocket, bound, this.failure, this.streamInboxBytes, this.streamOutboxBytes, this.compression, alive,
+        websocket, bound, this.failure, this.streamInboxBytes, this.streamOutboxBytes, this.compression, alive, diagnostic,
       )
       const done = connection.run().catch((error: unknown) => {
         console.error('[api-gateway] Remote stream connection failed:', error)
@@ -122,11 +170,21 @@ export class RemoteStreamMuxServer {
   /**
    * End the matching carrier connections without withdrawing admission.
    * @param matches - synchronous predicate on the Peer admitted for each socket.
+   * @param context - caller-supplied diagnostic metadata, restricted to recognized values.
    */
-  disconnectPeers(matches: (peer: PeerScope) => boolean): void {
+  disconnectPeers(matches: (peer: PeerScope) => boolean, context?: BrowserReconnectContext): void {
+    const targets: WebSocket[] = []
     for (const socket of this.server.clients) {
       const peer = this.socketPeers.get(socket)
-      if (peer !== undefined && matches(peer)) socket.terminate()
+      if (peer !== undefined && matches(peer)) targets.push(socket)
+    }
+    const operationId = diagnosticId(context?.operationId) ?? randomUUID()
+    const source = context?.source === 'dsh-zen-remote' ? context.source : 'unknown'
+    const reason = context?.reason === 'interceptor-installed' ? context.reason : 'gateway-reconnect'
+    this.emit({ event: 'gateway.reconnect_requested', level: 'info', source, reason, operationId, affected: targets.length })
+    for (const socket of targets) {
+      this.diagnostics.get(socket)?.log('ws.terminate', 'warn', { operationId, source, reason: 'gateway-reconnect' })
+      socket.terminate()
     }
   }
 
@@ -134,7 +192,10 @@ export class RemoteStreamMuxServer {
   async close(): Promise<void> {
     clearInterval(this.heartbeatTimer)
     this.heartbeatTimer = undefined
-    for (const socket of this.server.clients) socket.terminate()
+    for (const socket of this.server.clients) {
+      this.diagnostics.get(socket)?.log('ws.terminate', 'info', { reason: 'host-shutdown' })
+      socket.terminate()
+    }
     const closed = Promise.withResolvers<void>()
     this.server.close((error) => {
       if (error === undefined) closed.resolve()
@@ -154,12 +215,23 @@ export class RemoteStreamMuxServer {
         if (missed >= MAX_MISSED_HEARTBEATS) {
           setImmediate(() => {
             if ((this.missedHeartbeats.get(socket) as number) >= MAX_MISSED_HEARTBEATS) {
+              const diagnostic = this.diagnostics.get(socket)
+              diagnostic?.log('ws.heartbeat_timeout', 'warn', {
+                missedHeartbeats: missed, lastAliveAgoMs: Math.round(performance.now() - diagnostic.lastAlive),
+                timeoutMs: this.heartbeatIntervalMs * MAX_MISSED_HEARTBEATS,
+              })
+              diagnostic?.log('ws.terminate', 'warn', { reason: 'heartbeat-timeout' })
               socket.terminate()
             }
           })
           continue
         }
         this.missedHeartbeats.set(socket, missed + 1)
+        const diagnostic = this.diagnostics.get(socket)
+        if (diagnostic !== undefined) {
+          diagnostic.pingAt = performance.now()
+          diagnostic.log('ws.ping', 'debug', { missedHeartbeats: missed })
+        }
         socket.ping()
       }
     }, this.heartbeatIntervalMs)
@@ -195,6 +267,7 @@ class RemoteStreamMuxConnection {
     private readonly streamOutboxBytes: number,
     private readonly compression: boolean,
     private readonly alive: () => void,
+    private readonly diagnostic: SocketDiagnostics,
   ) {}
 
   /**
@@ -208,17 +281,25 @@ class RemoteStreamMuxConnection {
   async run(): Promise<void> {
     const closed = new Promise<void>((resolve) => {
       this.socket.once('close', resolve)
-      this.socket.once('error', () => { this.socket.terminate() })
+      this.socket.once('error', (error) => {
+        const code = (error as NodeJS.ErrnoException).code
+        const errorCode = code && ['ECONNRESET', 'EPIPE', 'ETIMEDOUT', 'ECONNABORTED'].includes(code) ? code : 'unknown'
+        this.diagnostic.log('ws.error', 'warn', { errorCode })
+        this.diagnostic.log('ws.terminate', 'warn', { reason: 'socket-error' })
+        this.socket.terminate()
+      })
       this.socket.on('pong', this.alive)
       this.socket.on('message', (data, isBinary) => {
         this.alive()
         if (isBinary) {
+          this.diagnostic.log('ws.protocol_error', 'error', { code: 1003, reason: 'invalid-frame' })
           this.socket.close(1003, 'text messages required')
           return
         }
         try {
           this.receive(rawText(data))
         } catch {
+          this.diagnostic.log('ws.protocol_error', 'error', { code: 1008, reason: 'invalid-frame' })
           this.socket.close(1008, 'invalid Remote stream request')
         }
       })
@@ -345,6 +426,7 @@ class RemoteStreamMuxConnection {
     } catch {
       // A terminal frame that cannot be encoded or written leaves the
       // logical stream ambiguous, so fail the physical generation.
+      this.diagnostic.log('ws.error', 'error', { code: 1011, reason: 'stream-failure' })
       this.socket.close(1011, 'Remote stream failure could not be delivered')
     }
   }
@@ -355,6 +437,7 @@ class RemoteStreamMuxConnection {
    */
   private async backlogDrained(signal: AbortSignal): Promise<void> {
     while (this.queuedBytes > this.streamOutboxBytes && this.socket.readyState === WebSocket.OPEN && !signal.aborted) {
+      if (this.drained === undefined) this.diagnostic.backpressure(this.queuedBytes)
       this.drained ??= Promise.withResolvers<void>()
       const cancelled = Promise.withResolvers<void>()
       const onAbort = (): void => { cancelled.resolve() }
@@ -526,14 +609,18 @@ class UplinkInbox implements AsyncIterable<unknown>, AsyncIterator<unknown> {
  * disposed leaves no Peer for the socket to speak for, so the socket closes now.
  * @returns the registration's disposer, or `undefined` when the socket was closed.
  */
-function bindPeer(websocket: WebSocket, peer: PeerScope): (() => unknown) | undefined {
+function bindPeer(websocket: WebSocket, peer: PeerScope, diagnostic: SocketDiagnostics): (() => unknown) | undefined {
+  const close = (): void => {
+    if (websocket.readyState === WebSocket.OPEN) diagnostic.log('ws.terminate', 'info', { code: 1001, reason: 'peer-left' })
+    websocket.close(1001, 'peer left')
+  }
   try {
     return peer.ctx.effect(
-      () => () => { websocket.close(1001, 'peer left') },
+      () => close,
       'api-gateway: Remote stream socket bound to its Peer',
     )
   } catch {
-    websocket.close(1001, 'peer left')
+    close()
     return undefined
   }
 }

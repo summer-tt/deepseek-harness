@@ -1,5 +1,6 @@
 /** Connection generation readiness, cancellation, and continuous recovery. */
 import { resolveConnectionConfig, type ConnectionRecoveryConfig } from '../recovery-config.ts'
+import type { ConnectionDiagnostics } from './diagnostics.ts'
 
 export type { ConnectionRecoveryConfig } from '../recovery-config.ts'
 
@@ -91,6 +92,7 @@ export class ConnectionController {
     private readonly source: ConnectionGenerationSource,
     private readonly sinks: ConnectionSinks = {},
     config: ConnectionRecoveryConfig = {},
+    private readonly diagnostics?: ConnectionDiagnostics,
   ) {
     this.config = resolveConnectionConfig(config)
   }
@@ -109,6 +111,7 @@ export class ConnectionController {
 
   /** Stop the loop and abort the current generation source. */
   stop(): void {
+    if (this.running) this.diagnostics?.dispose()
     this.running = false
     this.current?.abort()
     this.current = null
@@ -119,6 +122,8 @@ export class ConnectionController {
   /** Reset the retry sequence and replace the current generation or retry delay immediately. */
   reconnect(): void {
     if (!this.running) return
+    this.diagnostics?.interrupt()
+    this.diagnostics?.emit('connection.reconnect_requested', 'info')
     this.attempt = 0
     this.immediateRetry = true
     this.emitState('connecting')
@@ -134,6 +139,7 @@ export class ConnectionController {
   setNetworkAvailable(available: boolean): void {
     if (this.networkAvailable === available) return
     this.networkAvailable = available
+    this.diagnostics?.interrupt()
     this.attempt = 0
     this.immediateRetry = false
     if (!this.running) return
@@ -192,20 +198,25 @@ export class ConnectionController {
         this.emitState('connecting')
         if (!this.isRunning()) return
         if (this.isRetryInterrupted(immediate)) continue
+        const delayMs = immediate ? 0 : this.backoffDelay(attempt)
         if (!immediate) {
           const retryDelay = new AbortController()
           this.retryDelay = retryDelay
-          await sleep(this.backoffDelay(attempt), retryDelay.signal)
+          await sleep(delayMs, retryDelay.signal)
           if (this.retryDelay === retryDelay) this.retryDelay = null
           if (!this.isRunning()) return
           if (retryDelay.signal.aborted) continue
         }
+        this.diagnostics?.retry(attempt, delayMs)
         console.warn(`[connection] connection lost, retry #${String(attempt)}`)
         this.callSink(() => { this.sinks.onReconnectRequested?.() })
         if (!this.isRunning()) return
       }
 
       const gen = ++this.generation
+      const started = Date.now()
+      const attempt = this.attempt
+      let established = false
       const ac = new AbortController()
       this.current = ac
 
@@ -257,18 +268,29 @@ export class ConnectionController {
           sourceLost,
         ])
         if (ac.signal.aborted) throw new Error('generation aborted during readiness handshake')
+        established = true
         this.attempt = 0
         this.emitState('connected')
         // A state sink may synchronously stop this controller.
         if (this.isGenerationActive(ac)) {
           this.callSink(() => { this.sinks.onConnected?.(host) })
+          if (this.isGenerationActive(ac)) this.diagnostics?.ready(started)
         }
       } catch (error) {
+        if (error instanceof ReadyTimeoutError) {
+          this.diagnostics?.emit('connection.ready_timeout', 'warn', { attempt, timeoutMs: this.config.generationReadyTimeoutMs })
+        }
         if (!ac.signal.aborted) ac.abort(error)
       }
 
       await failed
       if (!this.isRunning()) return
+      if (ac.signal.reason !== MANUAL_RECONNECT && ac.signal.reason !== NETWORK_STATE_CHANGED) {
+        this.diagnostics?.interrupt()
+        this.diagnostics?.emit(established ? 'connection.lost' : 'connection.retry_failed', 'warn', {
+          attempt, durationMs: Math.max(0, Date.now() - started),
+        })
+      }
       if (manualAttempt) this.attempt = 0
       retry = true
     }
@@ -291,6 +313,8 @@ export class ConnectionController {
   }
 }
 
+class ReadyTimeoutError extends Error {}
+
 /** Report a slow handshake before the hard deadline ends its generation. */
 function waitForReady<T>(
   ready: Promise<T>,
@@ -303,7 +327,7 @@ function waitForReady<T>(
       console.warn(`[connection] generation is still not ready after ${String(config.generationReadyWarnMs)}ms`)
     }, config.generationReadyWarnMs)
     const timeout = setTimeout(() => {
-      const error = new Error(`connection generation was not ready within ${String(config.generationReadyTimeoutMs)}ms`)
+      const error = new ReadyTimeoutError(`connection generation was not ready within ${String(config.generationReadyTimeoutMs)}ms`)
       console.warn(`[connection] ${error.message}; cancelling generation`)
       finish({ error })
     }, config.generationReadyTimeoutMs)

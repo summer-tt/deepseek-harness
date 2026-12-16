@@ -51,6 +51,7 @@ import { serveWebDocument, forwardWebRequest, removeLegacyHostCookies } from './
 import { DesktopFatalRecovery } from './fatal-recovery.ts'
 import { pruneCrashReports, RendererConsoleTail, writeCrashReport, type CrashReportSource } from './crash-report.ts'
 import { OperationJournal } from './operation-journal.ts'
+import { ConnectionDiagnostics } from './connection-diagnostics.ts'
 import { runOperationReportJob, type OperationReportJobResult } from './operation-report-job.ts'
 import { openWelcomeWindow } from './welcome-window.ts'
 import { WELCOME_IPC, needsWelcome, type WelcomeNotice } from './welcome-api.ts'
@@ -397,6 +398,21 @@ async function main(): Promise<void> {
   const updateJournal = journalDirectory === undefined ? undefined : new DesktopUpdateJournal(journalDirectory, app.getVersion())
   const resources = runtimeResources()
   const paths = resolveDesktopPaths()
+  const diagnostics = new ConnectionDiagnostics(app.getPath('logs'))
+  let lastTick = performance.now()
+  const lagTimer = !diagnostics.monitorLag ? undefined : setInterval(() => {
+    const now = performance.now()
+    const lagMs = Math.round(now - lastTick - 1000)
+    lastTick = now
+    if (lagMs >= 2000) diagnostics.main({ event: 'event_loop.lag', level: 'warn', lagMs })
+  }, 1000)
+  lagTimer?.unref()
+  app.on('will-quit', () => { clearInterval(lagTimer) })
+  powerMonitor.on('suspend', () => { diagnostics.main({ event: 'system.suspend', level: 'info' }) })
+  powerMonitor.on('resume', () => {
+    lastTick = performance.now()
+    diagnostics.main({ event: 'system.resume', level: 'info' })
+  })
   const development = !app.isPackaged
   const primaryRuntime = development
     ? developmentPrimaryRuntime()
@@ -565,6 +581,7 @@ async function main(): Promise<void> {
     const host = new DesktopHostProcess(resources.node, resources.dsh, activeProject, {
       inspectPort: developmentHostInspectPort(development),
       environment: { ...hostEnvironment, DSH_CLIENT_VERSION: desktopClientVersion() },
+      diagnostics,
       primaryRuntime,
       packageManager: resources,
       frameReceiverPath: resources.frameReceiverPath,
@@ -751,7 +768,7 @@ async function main(): Promise<void> {
   stopForRecovery = async () => {
     const reports = stopOperationReports()
     try { await backend.close() }
-    finally { await Promise.all([operationJournal?.drain(500), reports]) }
+    finally { await Promise.all([operationJournal?.drain(500), diagnostics.drain(), reports]) }
   }
 
   const reconcileBackend = (window: BrowserWindow): Promise<void> => {
@@ -829,7 +846,7 @@ async function main(): Promise<void> {
         // The backend's async cleanup callback can assign this after the reset above.
         const stopFailure = updateStopFailure as DesktopHostUncleanExitError | undefined
         if (stopFailure !== undefined) throw new DesktopUpdatePreparationError('stop-failed', locale.messages.updateStopFailed, stopFailure.message)
-        await operationJournal?.drain(500)
+        await Promise.all([operationJournal?.drain(500), diagnostics.drain()])
         updateJournal?.action('install-confirmed')
         shellInstallerOwnsQuit = true
       } catch (error) {
@@ -909,6 +926,10 @@ async function main(): Promise<void> {
     assertProductSender, (owner) => { if (canOpenWindow()) openAdditionalWindow(owner) })
   app.on('will-quit', () => { shortcuts.dispose() })
 
+  ipcMain.on(DESKTOP_IPC.connectionDiagnostic, (event, input: unknown) => {
+    const window = productWindows.sender(event)
+    if (window !== undefined) diagnostics.renderer(input, window.id)
+  })
   ipcMain.handle(DESKTOP_IPC.boot, async (event) => {
     assertProductSender(event)
     await startup
@@ -1458,6 +1479,11 @@ async function main(): Promise<void> {
     productWindows.add(window)
     browserGuests.bind(window, (guest, name) => shortcuts.attachGuest(window, guest, name))
     shortcuts.attach(window)
+    const windowId = window.id
+    diagnostics.main({ event: 'window.created', level: 'info', windowId })
+    window.on('closed', () => { diagnostics.main({ event: 'window.closed', level: 'info', windowId }) })
+    window.on('unresponsive', () => { diagnostics.main({ event: 'renderer.unresponsive', level: 'warn', windowId }) })
+    window.on('responsive', () => { diagnostics.main({ event: 'renderer.responsive', level: 'info', windowId }) })
     window.on('focus', automaticCheck)
     window.on('close', (event) => {
       if (quitting || shellInstallerOwnsQuit || sessionEnding) return
@@ -1512,6 +1538,8 @@ async function main(): Promise<void> {
       void textures.reset({ window }).catch((error: unknown) => { console.error('Shared texture cleanup after navigation failed', error) })
     })
     window.webContents.on('render-process-gone', (_event, details) => {
+      diagnostics.main({ event: 'renderer.gone', level: details.reason === 'clean-exit' ? 'info' : 'error',
+        windowId, reason: details.reason, code: details.exitCode })
       void textures.reset({ window }).catch((error: unknown) => { console.error('Shared texture cleanup failed', error) })
       if (!quitting && !window.isDestroyed() && details.reason !== 'clean-exit') {
         reportFatal(new Error(`Desktop renderer exited: ${details.reason}`), 'renderer')
@@ -1698,8 +1726,10 @@ async function main(): Promise<void> {
     updateDialog.dispose()
     mandatoryUI?.dispose()
     void Promise.all([stopOperationReports(), Promise.resolve(mandatoryPolicy?.dispose()).then(() => policyAuth?.dispose()),
-      backend.close().then(async () => { await operationJournal?.drain(500) }, async (error: unknown) => {
-        await operationJournal?.drain(500)
+      backend.close().then(async () => {
+        await Promise.all([operationJournal?.drain(500), diagnostics.drain()])
+      }, async (error: unknown) => {
+        await Promise.all([operationJournal?.drain(500), diagnostics.drain()])
         throw error
       }),
       platformView.dispose(),
