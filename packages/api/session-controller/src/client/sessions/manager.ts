@@ -578,7 +578,7 @@ export class SessionManager {
   }
 
   // The first list remains usable while the relay binds snapshots to this window's event stream.
-  private async confirmRelay(subscription: RelaySubscription): Promise<void> {
+  private async confirmRelay(subscription: RelaySubscription, retryMs = 1000): Promise<void> {
     const controller = new AbortController()
     subscription.confirmation = controller
     subscription.enabled = true
@@ -586,14 +586,21 @@ export class SessionManager {
       const result = await this.remote.session.list({
         incrementalRelay: true, relaySnapshotVersion: 1, relayEventClientId: subscription.clientId,
       }, controller.signal)
-      if (!controller.signal.aborted && (!result.ok || result.value.relaySnapshotVersion !== 1)) subscription.enabled = false
+      if (!controller.signal.aborted && result.ok) {
+        subscription.enabled = result.value.relaySnapshotVersion === 1
+        delete subscription.confirmation
+        return
+      }
     } catch (error) {
-      if (controller.signal.aborted) return
-      subscription.enabled = false
-      if (!isRemoteFailure(error)) console.error('[session-controller] relay snapshot confirmation failed:', error)
-    } finally {
-      if (subscription.confirmation === controller) delete subscription.confirmation
+      if (!controller.signal.aborted && !isRemoteFailure(error)) console.error('[session-controller] relay snapshot confirmation failed:', error)
     }
+    // The relay may have switched this stream before its reply was lost.
+    // Accept its snapshots and retry the same binding until either proves it.
+    if (controller.signal.aborted) return
+    const timer = setTimeout(() => {
+      void this.confirmRelay(subscription, Math.min(retryMs * 2, 60_000))
+    }, retryMs)
+    controller.signal.addEventListener('abort', () => clearTimeout(timer), { once: true })
   }
 
   /** Full refresh via session.list (single-flight within one Host generation). */
@@ -916,6 +923,8 @@ export class SessionManager {
     if (revision <= (subscription.revisions.get(serverId) ?? 0)
       || subscription.revoked.has(serverId) || this.history.currentRoute(serverId)?.suspended) return
     const { belongs, protectedIds, incoming } = validated
+    subscription.confirmation?.abort()
+    delete subscription.confirmation
     subscription.revisions.set(serverId, revision)
     const removed = new Set<SessionId>()
     const rows = new Map<SessionId, SessionSummary>()

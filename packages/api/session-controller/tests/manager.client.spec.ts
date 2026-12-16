@@ -114,14 +114,73 @@ describe('relay Session snapshots', () => {
     await response.promise
     manager.handleRelaySnapshot(snapshot)
     expect(ids(manager)).toEqual([S1, first])
-    manager.connectHistory(2, clientId)
-    list.mockResolvedValueOnce(offer).mockRejectedValueOnce(new RemoteError('gateway/internal', 'offline', {}))
-    await manager.refreshList()
-    manager.handleRelaySnapshot({ ...snapshot, items: [] })
-    expect(ids(manager)).toEqual([S1, first])
-    await manager.refreshList()
-    expect(list.mock.calls.at(-2)?.[0]).toEqual({ incrementalRelay: true })
   })
+
+  const confirmation = { incrementalRelay: true, relaySnapshotVersion: 1, relayEventClientId: clientId }
+
+  it.for(['result', 'transport'] as const)(
+    'accepts snapshots on the same stream after losing the confirmation response through %s',
+    async (source, { mock, remote }) => {
+      const manager = makeManager(mock, remote)
+      onTestFinished(() => manager.dispose())
+      manager.connectHistory(1, clientId)
+      manager.handleSessionAdded(summary(second))
+      const list = remote.session.list
+      const failure = new RemoteError('gateway/internal', 'confirmation response lost', {})
+      list.mockResolvedValue(offer).mockResolvedValueOnce(offer)
+      if (source === 'result') list.mockResolvedValueOnce(err(failure))
+      else list.mockRejectedValueOnce(failure)
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      try {
+        await manager.refreshList()
+        expect(list.mock.calls[1]?.[0]).toEqual(confirmation)
+        expect(ids(manager)).toEqual([S1, second])
+        manager.handleRelaySnapshot(snapshot)
+        expect(ids(manager)).toEqual([S1, first])
+        await vi.runOnlyPendingTimersAsync()
+        expect(list).toHaveBeenCalledTimes(2)
+        await manager.refreshList()
+        expect(list.mock.calls[2]?.[0]).toEqual(confirmation)
+        manager.connectHistory(undefined)
+        manager.handleRelaySnapshot({ ...snapshot, revision: 2, items: [] })
+        expect(ids(manager)).toEqual([S1, first])
+      } finally {
+        vi.useRealTimers()
+      }
+    },
+  )
+
+  it.for(['success', 'disconnect'] as const)(
+    'retries confirmation with the same stream identity and stops on %s',
+    async (outcome, { mock, remote }) => {
+      const manager = makeManager(mock, remote)
+      onTestFinished(() => manager.dispose())
+      manager.connectHistory(1, clientId)
+      const list = remote.session.list
+      const failure = new RemoteError('gateway/internal', 'offline', {})
+      list.mockResolvedValueOnce(offer).mockResolvedValue(err(failure))
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      try {
+        await manager.refreshList()
+        expect(list.mock.calls.map(([request]) => request)).toEqual([{ incrementalRelay: true }, confirmation])
+        const delays = [1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000]
+        for (const [index, delay] of delays.entries()) {
+          await vi.advanceTimersByTimeAsync(delay - 1)
+          expect(list).toHaveBeenCalledTimes(index + 2)
+          if (outcome === 'success' && index === delays.length - 1) list.mockResolvedValueOnce(offer)
+          await vi.advanceTimersByTimeAsync(1)
+          expect(list.mock.calls[index + 2]?.[0]).toEqual(confirmation)
+        }
+        if (outcome === 'disconnect') manager.connectHistory(undefined)
+        await vi.advanceTimersByTimeAsync(60_000)
+        expect(list).toHaveBeenCalledTimes(delays.length + 2)
+        manager.handleRelaySnapshot(snapshot)
+        expect(ids(manager)).toEqual(outcome === 'success' ? [S1, first] : [S1])
+      } finally {
+        vi.useRealTimers()
+      }
+    },
+  )
 
   it('retains a concurrent local refresh when a shared Session with projections is removed', async ({ mock, remote }) => {
     const manager = await subscribe(mock, remote)
