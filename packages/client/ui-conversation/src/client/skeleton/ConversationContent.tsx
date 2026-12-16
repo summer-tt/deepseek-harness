@@ -48,28 +48,19 @@ export function ConversationContent(props: ConversationContentProps) {
   const [pendingWorkspaceId, setPendingWorkspaceId] = useState<WorkspaceId | undefined>()
   const pickerAnchor = useRef<HTMLButtonElement>(null)
 
-  // Publishes the two live measurements floating View chrome reads off the
-  // scroll body: the seat's height as --dsh-composer-height, so controls clear
-  // the composer as it grows, and the scrollport's own height as
-  // --dsh-conversation-viewport-height, so a control can sit in the band the
-  // seat leaves visible. Callback ref, not an effect; stable identity prevents
-  // observer churn while the first blank session fills the resident body
-  // outlet.
+  // Floating controls share the sticky seat's height. Keep viewport changes
+  // local to the turn rail so resizing never restyles the whole transcript.
   const seatObserver = useRef<ResizeObserver | null>(null)
   const seatResizeRef = useCallback((seat: HTMLDivElement | null): void => {
     seatObserver.current?.disconnect()
     seatObserver.current = null
     const scroller = seat?.parentElement ?? null
     if (seat === null || scroller === null) return
-    seatObserver.current = new ResizeObserver(() => {
-      // Both variables inherit into the transcript. A layout read between writes restyles it twice.
-      const composerHeight = seat.offsetHeight
-      const viewportHeight = scroller.clientHeight
-      scroller.style.setProperty('--dsh-composer-height', `${composerHeight}px`)
-      scroller.style.setProperty('--dsh-conversation-viewport-height', `${viewportHeight}px`)
+    seatObserver.current = new ResizeObserver(([entry]) => {
+      const height = Math.round(entry?.borderBoxSize[0]?.blockSize ?? seat.offsetHeight)
+      scroller.style.setProperty('--dsh-composer-height', `${height}px`)
     })
-    seatObserver.current.observe(seat)
-    seatObserver.current.observe(scroller)
+    seatObserver.current.observe(seat, { box: 'border-box' })
   }, [])
 
   const sessionWorkspace = sessionId === undefined

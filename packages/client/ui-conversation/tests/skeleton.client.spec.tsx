@@ -983,30 +983,25 @@ describe('ConversationRoot resident composer', () => {
     expect(b.view.queryByRole('button', { name: 'Retry' })).toBeNull()
   })
 
-  it('reads both composer and viewport heights before updating either CSS variable on resize', () => {
+  it('shares composer growth without reading or publishing the viewport height on the transcript', () => {
     const { view } = mount(sessionSnapshotOf())
     const seat = view.container.querySelector<HTMLElement>('[data-composer-seat]')!
     const scroller = view.container.querySelector<HTMLElement>('[data-conversation-scroll]')!
-    const cssHeights = () => ({
-      composer: scroller.style.getPropertyValue('--dsh-composer-height'),
-      viewport: scroller.style.getPropertyValue('--dsh-conversation-viewport-height'),
-    })
-    const seatHeight = vi.spyOn(seat, 'offsetHeight', 'get')
+    const seatHeight = vi.spyOn(seat, 'offsetHeight', 'get').mockReturnValue(96)
     const viewportHeight = vi.spyOn(scroller, 'clientHeight', 'get')
-
-    for (const [target, composer, viewport] of [[seat, 96, 600], [scroller, 128, 560]] as const) {
-      const before = cssHeights()
-      seatHeight.mockImplementation(() => {
-        expect.soft(cssHeights(), 'CSS when reading seat.offsetHeight').toEqual(before)
-        return composer
-      })
-      viewportHeight.mockImplementation(() => {
-        expect.soft(cssHeights(), 'CSS when reading scroller.clientHeight').toEqual(before)
-        return viewport
-      })
-      act(() => { fireResize(target) })
-      expect(cssHeights()).toEqual({ composer: `${composer}px`, viewport: `${viewport}px` })
-    }
+    act(() => { fireResize(seat) })
+    expect(scroller.style.getPropertyValue('--dsh-composer-height')).toBe('96px')
+    seatHeight.mockClear()
+    act(() => { fireResize(scroller) })
+    expect(seatHeight).not.toHaveBeenCalled()
+    expect(viewportHeight).not.toHaveBeenCalled()
+    expect(scroller.style.getPropertyValue('--dsh-conversation-viewport-height')).toBe('')
+    const observer = resizeObservers.find(entry => entry.targets.includes(seat))!
+    const size = [{ inlineSize: 640, blockSize: 127.75 }]
+    observer.callback([{ target: seat, borderBoxSize: size, contentBoxSize: size, devicePixelContentBoxSize: size,
+      contentRect: new DOMRectReadOnly(0, 0, 640, 120) }], undefined as never)
+    expect(scroller.style.getPropertyValue('--dsh-composer-height')).toBe('128px')
+    expect(seatHeight).not.toHaveBeenCalled()
   })
 
   it('publishes the column width as a px variable for the shared width axis', () => {

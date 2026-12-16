@@ -1344,6 +1344,11 @@ describe('web e2e: long Chat scroll contract', () => {
       await wheelTranscript(world.page, -1_200)
       await backToBottom.waitFor({ timeout: 10_000 })
       await expectControls()
+      const viewport = world.page.viewportSize()!
+      for (const height of [620, 940, viewport.height]) {
+        await world.page.setViewportSize({ width: viewport.width, height })
+        await expectControls()
+      }
       await wheelTranscript(world.page, -1_200)
       await expectControls()
 

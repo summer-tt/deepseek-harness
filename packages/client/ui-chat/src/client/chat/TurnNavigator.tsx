@@ -85,6 +85,19 @@ function TurnNavigatorRail(
   const [previewTurn, setPreviewTurn] = useState<number | null>(null)
   const [focusedTurn, setFocusedTurn] = useState<number | null>(null)
   const scrollerRef = useRef<HTMLDivElement | null>(null)
+  // Keep this measurement on the rail. A size container on the scrollport
+  // would also change container queries for unrelated transcript content.
+  const viewportObserver = useRef<ResizeObserver | null>(null)
+  const setRail = useCallback((rail: HTMLElement | null) => {
+    viewportObserver.current?.disconnect()
+    viewportObserver.current = null
+    const viewport = rail?.closest('[data-conversation-scroll]')
+    if (!rail || !viewport) return
+    viewportObserver.current = new ResizeObserver(([entry]) => {
+      if (entry) rail.style.setProperty('--turn-viewport-height', `${entry.contentRect.height}px`)
+    })
+    viewportObserver.current.observe(viewport)
+  }, [])
   const initialization = useRef({
     placed: false,
     index: 0,
@@ -233,6 +246,7 @@ function TurnNavigatorRail(
   return (
     <div className={css.slot}>
       <nav
+        ref={setRail}
         className={css.frame}
         aria-label={t('chat.turnNavigation.label')}
         onPointerEnter={() => { pointerInsideRef.current = true }}
