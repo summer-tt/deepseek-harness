@@ -4,17 +4,28 @@
  * @module @deepseek-ai/dsh-agent-loop/inbox
  */
 
-import type { MessageId } from '@deepseek-ai/dsh-llm'
+import { createHash } from 'node:crypto'
+import { HarnessError, MessageId } from '@deepseek-ai/dsh-llm'
+import { deepEqualJson } from '@deepseek-ai/dsh-util-values'
 import type { ProjectionDefinition } from '@deepseek-ai/dsh-session-projection'
 import type { Session, SessionEvent, SessionEventMap, UserMessage } from '@deepseek-ai/dsh-session'
 import type {
   AgentEventDispatch,
   Inbox as InboxContract,
-  InboxState,
+  InboxQueueMutation,
+  InboxQueuePosition,
+  InboxQueueTransfer,
+  InboxQueueTransferReceipt,
   InboxTarget,
   InboxWireState,
 } from '@deepseek-ai/dsh-agent'
 import { z } from 'zod'
+
+const receiptSchema = z.object({
+  itemId: z.string().min(1).transform(MessageId),
+  transferKey: z.string().regex(/^[0-9a-f]{64}$/),
+  content: z.array(z.custom<UserMessage['content'][number]>()).readonly(),
+}).readonly()
 
 const messages = z.array(z.custom<UserMessage>(
   value => typeof value === 'object' && value !== null && typeof Reflect.get(value, 'id') === 'string',
@@ -23,6 +34,8 @@ const messages = z.array(z.custom<UserMessage>(
 const inboxProjectionSchema = z.object({
   'next-turn': messages,
   'next-step': messages,
+  queueRevision: z.number().int().nonnegative(),
+  queueActionsVersion: z.literal(2),
 }).readonly()
 
 /** Claims for an unopened step: the current batch, and the batch an interrupted turn left behind. */
@@ -35,15 +48,47 @@ const inboxClaimSchema = z.object({
 const inboxStateSchema = z.object({
   queues: inboxProjectionSchema,
   claim: inboxClaimSchema,
+  // Recovery needs the original ordered content. Storage grows with transferred content,
+  // and lookup and append cost grow with the number of transfers.
+  receipts: z.array(receiptSchema).readonly(),
 }).readonly()
 
 /** Pending queues and the claims for an unopened step. */
 export type InboxProjectionState = z.infer<typeof inboxStateSchema>
 
+type QueueMove = { itemId: MessageId; anchorItemId: MessageId; position: InboxQueuePosition }
+
+function isOrdinary(message: UserMessage): boolean {
+  return message.source.kind === 'user'
+}
+
+function moveDestination(state: InboxProjectionState, move: QueueMove):
+  { kind: 'move'; from: number; to: number } | { kind: 'missing' | 'ineligible' | 'invalid-anchor' } {
+  const queue = state.queues['next-turn']
+  const from = queue.findIndex(message => message.id === move.itemId)
+  const item = queue[from]
+  if (item === undefined) return { kind: 'missing' }
+  if (!isOrdinary(item)) return { kind: 'ineligible' }
+  const anchor = queue.findIndex(message => message.id === move.anchorItemId)
+  const anchorItem = queue[anchor]
+  if (anchorItem === undefined || anchor === from || !isOrdinary(anchorItem)) return { kind: 'invalid-anchor' }
+  return { kind: 'move', from, to: anchor - Number(from < anchor) + Number(move.position === 'after') }
+}
+
+function matchesReceipt(receipt: InboxQueueTransferReceipt, itemId: MessageId, transferKey: string): boolean {
+  return receipt.itemId === itemId && receipt.transferKey === transferKey
+}
+
+function canTransfer(message: UserMessage): boolean {
+  return isOrdinary(message)
+    && message.content.every(block => block.type === 'text' || (block.type === 'image' && block.offloaded !== true))
+    && message.content.some(block => block.type === 'image' || (block.type === 'text' && block.text.trim().length > 0))
+}
+
 type InboxSplice = SessionEventMap['agent/inbox/spliced']
 
 /** Apply a normalized splice and check message identities across both queues. */
-function spliceQueue(inbox: InboxState, splice: InboxSplice, removedCount: number) {
+function spliceQueue(inbox: InboxProjectionState['queues'], splice: InboxSplice, removedCount: number) {
   const { target, start, inserted } = splice
   const queue = inbox[target].slice()
   const removed = queue.splice(start, removedCount, ...inserted)
@@ -69,24 +114,40 @@ function foldInboxSplice(state: InboxProjectionState, event: SessionEvent<'agent
       throw new Error('invalid inbox splice')
     }
     const { queues, removed } = spliceQueue(state.queues, splice, removedCount)
+    const receipt = splice.editReceipt
+    let receipts = state.receipts
+    if (receipt !== undefined) {
+      const item = removed[0]
+      if (target !== 'next-turn' || removedCount !== 1 || inserted.length !== 0 || outcome !== undefined
+        || item === undefined || !receiptSchema.safeParse(receipt).success || item.id !== receipt.itemId
+        || !canTransfer(item) || !deepEqualJson(receipt.content, item.content)
+        || receipts.some(row => matchesReceipt(row, receipt.itemId, receipt.transferKey))) {
+        throw new HarnessError('invalid inbox transfer receipt', 'INBOX_INVALID_TRANSFER_RECEIPT')
+      }
+      receipts = [...receipts, receipt]
+    }
+    if (removedCount === 0 && inserted.length === 0) return state
+    if (target === 'next-turn') queues.queueRevision = seq + 1
     if (removed.length === 0) return { ...state, queues }
     const { claim } = state
-    // A removal without an outcome records a claim.
-    if (outcome !== 'canceled') {
-      return { queues, claim: { ...claim, pending: [...claim.pending, ...removed] } }
+    // Reordering keeps the same ids pending. Transferring to an editor also
+    // retires a returned claim so a later resume cannot enqueue it again.
+    if (outcome !== 'canceled' && receipt === undefined) {
+      if (inserted.length > 0) return { ...state, queues }
+      return { ...state, queues, claim: { ...claim, pending: [...claim.pending, ...removed] } }
     }
 
     const discarded = new Set(removed.map(message => message.id))
     for (const { id } of inserted) discarded.delete(id)
     const keep = (message: UserMessage) => !discarded.has(message.id)
-    return { queues, claim: { pending: claim.pending.filter(keep), interrupted: claim.interrupted.filter(keep) } }
+    return { receipts, queues, claim: { pending: claim.pending.filter(keep), interrupted: claim.interrupted.filter(keep) } }
   } catch (error: unknown) {
     throw new Error(`invalid persisted inbox splice at session seq ${seq}`, { cause: error })
   }
 }
 
 /** The Session log stores losslessly serializable messages. Reuse the queue object for wire change detection. */
-function toInboxWireState(state: InboxState): InboxWireState {
+function toInboxWireState(state: InboxProjectionState['queues']): InboxWireState {
   return state as unknown as InboxWireState
 }
 
@@ -95,7 +156,8 @@ export const inboxProjectionDefinition = {
   key: 'inbox',
   stateSchema: inboxStateSchema,
   init: (): InboxProjectionState => ({
-    queues: { 'next-turn': [], 'next-step': [] },
+    queues: { 'next-turn': [], 'next-step': [], queueRevision: 0, queueActionsVersion: 2 },
+    receipts: [],
     claim: { pending: [], interrupted: [] },
   }),
   apply(state: InboxProjectionState, event): InboxProjectionState {
@@ -111,10 +173,10 @@ export const inboxProjectionDefinition = {
         return { ...state, claim: { pending: [], interrupted: event.data.reason.kind === 'interrupted' ? pending : [] } }
       }
       case 'session/end-seed': {
-        // A fork inherits its parent's queue, never a claim the parent's turn left unopened.
+        // A fork inherits only its parent's queues.
         const { pending, interrupted } = state.claim
-        if (event.data.inherited !== true || (pending.length === 0 && interrupted.length === 0)) return state
-        return { ...state, claim: { pending: [], interrupted: [] } }
+        if (event.data.inherited !== true || (pending.length === 0 && interrupted.length === 0 && state.receipts.length === 0)) return state
+        return { ...state, receipts: [], claim: { pending: [], interrupted: [] } }
       }
       default:
         // Other Session events leave the inbox unchanged.
@@ -125,7 +187,7 @@ export const inboxProjectionDefinition = {
     viewSchema: inboxProjectionSchema as unknown as z.ZodType<InboxWireState>,
     view: ({ queues }) => toInboxWireState(queues),
   },
-  stateVersion: 3,
+  stateVersion: 4,
 } satisfies ProjectionDefinition<'inbox', InboxProjectionState>
 
 /**
@@ -179,10 +241,52 @@ export class ReactLoopInbox implements InboxContract {
     this.splice('next-turn', 0, 0, claims.filter(message => !queued.has(message.id)))
   }
 
+  /** Latest durable next-turn mutation, or zero before the first one. */
+  get queueRevision(): number {
+    return this.readState().queues.queueRevision
+  }
+
   /** Whether either pending-message list contains work. */
   get hasPending(): boolean {
     const { queues } = this.readState()
     return queues['next-turn'].length > 0 || queues['next-step'].length > 0
+  }
+
+  /** @inheritdoc */
+  moveNextTurn(itemId: MessageId, anchorItemId: MessageId, position: InboxQueuePosition, expectedRevision: number): InboxQueueMutation {
+    const state = this.readState()
+    const { queueRevision } = state.queues
+    if (queueRevision !== expectedRevision) return { kind: 'stale', queueRevision }
+    const move = { itemId, anchorItemId, position }
+    const moved = moveDestination(state, move)
+    if (moved.kind !== 'move') return { kind: moved.kind, queueRevision }
+    if (moved.from === moved.to) return { kind: 'unchanged', queueRevision }
+    const { from, to } = moved
+    const start = Math.min(from, to)
+    const removedCount = Math.abs(from - to) + 1
+    const inserted = state.queues['next-turn'].slice(start, start + removedCount)
+    if (from < to) inserted.push(...inserted.splice(0, 1))
+    else inserted.unshift(...inserted.splice(-1, 1))
+    const event = this.session.append('agent/inbox/spliced', { target: 'next-turn', start, removedCount, inserted })
+    return { kind: 'applied', queueRevision: event.seq + 1 }
+  }
+
+  /** @inheritdoc */
+  transferQueueEdit(itemId: MessageId, transferId: string, expectedRevision: number, receiptOnly?: true): InboxQueueTransfer {
+    const state = this.readState()
+    const { queueRevision } = state.queues
+    const transferKey = createHash('sha256').update(transferId).digest('hex')
+    const prior = state.receipts.findLast(receipt => matchesReceipt(receipt, itemId, transferKey))
+    if (prior !== undefined) return { kind: 'replayed', queueRevision, editContent: prior.content }
+    if (receiptOnly) return { kind: 'receipt-missing', queueRevision }
+    if (queueRevision !== expectedRevision) return { kind: 'stale', queueRevision }
+    const start = state.queues['next-turn'].findIndex(message => message.id === itemId)
+    const item = state.queues['next-turn'][start]
+    if (item === undefined) return { kind: 'missing', queueRevision }
+    if (!canTransfer(item)) return { kind: 'ineligible', queueRevision }
+    const editReceipt = { itemId, transferKey, content: item.content }
+    const event = this.session.append('agent/inbox/spliced', { target: 'next-turn', start, removedCount: 1, inserted: [], editReceipt })
+    return { kind: 'applied', queueRevision: event.seq + 1, editContent: item.content }
   }
 
   /** Durably cancel all pending input, clearing next-step before next-turn. */

@@ -54,6 +54,7 @@ export function TrajectoryCell({
   systemSectionsDetail: _systemSectionsDetail,
   outputDetail: _outputDetail,
   resultSeq: _resultSeq,
+  resultIdentity: _resultIdentity,
   thinkingDetail: _thinkingDetail,
   sourceBlocks: _sourceBlocks,
   outputBlocks: _outputBlocks,

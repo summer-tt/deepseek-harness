@@ -1,6 +1,6 @@
 /** Text-area presentation over the InputBar's borrowed editor. */
 import { useId } from 'react'
-import type { CSSProperties, KeyboardEventHandler, ReactNode, Ref } from 'react'
+import type { CSSProperties, KeyboardEventHandler, ReactNode, Ref, RefObject } from 'react'
 import type { LexicalEditor } from 'lexical'
 import clsx from 'clsx'
 import { HoverCardGroup } from '@deepseek-ai/dsh-client-ui-primitives/client'
@@ -14,6 +14,10 @@ import { DecoratorPortals } from './DecoratorPortals.tsx'
 export interface DraftEditorProps {
   readonly classNames: Readonly<Record<string, string>>
   readonly editor: LexicalEditor | null
+  /** Composer-owned ref. A standalone editor uses its own ref. */
+  readonly editorRef?: RefObject<HTMLDivElement | null>
+  /** Report shared editor ownership to the composer. */
+  readonly onEditorBinding?: (bound: boolean) => void
   readonly scrollRef: Ref<HTMLDivElement>
   readonly editable: boolean
   readonly editorDisabled: boolean
@@ -36,7 +40,7 @@ export interface DraftEditorProps {
  * @returns the existing text-area DOM without an additional wrapper.
  */
 export function DraftEditor({
-  classNames: css, editor, scrollRef, editable, editorDisabled, phase, placeholderText, ariaLabel,
+  classNames: css, editor, editorRef, onEditorBinding, scrollRef, editable, editorDisabled, phase, placeholderText, ariaLabel,
   workspaceTrigger, workspacePickerOpen, onWorkspaceKeyDown, hint, showPlaceholder, placeholderSessionId, renderSlotChain,
 }: DraftEditorProps): ReactNode {
   const placeholderId = useId()
@@ -45,6 +49,8 @@ export function DraftEditor({
       <HoverCardGroup className={css.grow}>
         <ComposerContentEditable
           editor={workspaceTrigger ? null : editor}
+          {...editorRef === undefined ? {} : { editorRef }}
+          {...onEditorBinding === undefined ? {} : { onEditorBinding }}
           editable={editable}
           className={clsx(css.input, editorDisabled && css.inputDisabled)}
           data-phase={phase}

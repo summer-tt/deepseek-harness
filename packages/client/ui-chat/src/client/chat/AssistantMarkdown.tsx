@@ -104,7 +104,7 @@ export const AssistantMarkdown = memo(function AssistantMarkdown({
             reveal={revealProcess}
             useGroupAction={useGroupAction}
           >
-            <ReasoningRow text={block.text} running={streaming && i === last} usePresentation={usePresentation}
+            <ReasoningRow disclosureId={`reasoning:${i}`} text={block.text} running={streaming && i === last} usePresentation={usePresentation}
               useDisclosure={useDisclosure} renderSlot={renderSlot} textInteractionSource={textInteractionSource} t={t} />
           </ProcessReasoning>,
         )

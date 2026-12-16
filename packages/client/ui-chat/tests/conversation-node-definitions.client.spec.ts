@@ -708,6 +708,18 @@ describe('built-in conversation node Definitions', () => {
     }
   })
 
+  it.each(['relay', 'other'])('places only in-Turn relay context outside work groups (%s)', (form) => {
+    const source = { kind: 'dsh-agent-message', form }
+    const value = assembler([
+      at(1, 'turn/start', { turn: 1 }),
+      at(2, 'step/start', { turn: 1, step: 1 }),
+      at(3, 'user/message', { ...textMessage('incoming', 'hello'), source }, { surfaceOp: 'append' }),
+    ])
+    const input = node(snapshot(value), 'context')
+    expect(input?.groupTree).toBe(form === 'relay' ? 'turn' : undefined)
+    expect(input).toMatchObject({ anchorSeq: 3, data: { source } })
+  })
+
   it('opens exchanges only for human input claimed for Step 1; every other input stays an input', () => {
     const human = textMessage('block-human', 'first task')
     const steer = textMessage('block-steer', 'adjust course')
@@ -1277,6 +1289,7 @@ describe('built-in conversation node Definitions', () => {
     const runningSnapshot = snapshot(value)
     const running = node(runningSnapshot, 'assistant-step')
     expect(running?.data).toMatchObject({ status: 'running', blocks: [{ kind: 'text', text: 'streaming' }] })
+    expect(running?.readingSeq).toBeNull()
     expect(running?.location.kind === 'step'
       ? running.location.step.data.get('assistant-step')
       : undefined).toBe(running?.data)
@@ -1294,6 +1307,7 @@ describe('built-in conversation node Definitions', () => {
     expect(settled?.key).toBe(running?.key)
     expect(settledSnapshot.order).toBe(order)
     expect(settled?.data).toMatchObject({ status: 'settled', blocks: [{ kind: 'text', text: 'settled' }] })
+    expect(settled?.readingSeq).toBe(4)
     expect(settled?.location.kind === 'step'
       ? settled.location.step.data.get('assistant-step')
       : undefined).toBe(settled?.data)
@@ -1310,6 +1324,7 @@ describe('built-in conversation node Definitions', () => {
     ])
     const interrupted = node(snapshot(interruptedValue), 'assistant-step')
     expect(interrupted?.data).toMatchObject({ status: 'interrupted' })
+    expect(interrupted?.readingSeq).toBe(13)
     expect((interrupted?.data as AssistantChatData).finalNode?.interrupted).toBe(true)
 
     const markedValue = assembler([
@@ -1688,6 +1703,80 @@ describe('built-in conversation node Definitions', () => {
     })
   })
 
+  it.each(['send_agent_message', 'send_message'])('keeps %s at its original position through preparation and settlement', (name) => {
+    const coords = { turn: 1, step: 1 }
+    const value = assembler([
+      at(1, 'turn/start', { turn: 1 }),
+      at(2, 'step/start', coords),
+      at(3, 'tool/call', { ...coords, callId: 'before', name: 'read', arguments: '{}' }),
+      at(4, 'assistant/live-chunk', { ...coords, chunk: {
+        type: 'tool-call-delta', index: 0, id: 'outgoing', name, argumentsDelta: '{"unknown":',
+      } }),
+      at(5, 'tool/call', { ...coords, callId: 'after', name: 'bash', arguments: '{}' }),
+    ])
+    const tools = () => {
+      const view = snapshot(value)
+      return view.order.map(key => view.nodes.get(key)).filter(candidate => candidate?.kind === 'tool-call')
+    }
+    const preparing = tools()[1]
+    expect(tools().map(candidate => [candidate?.anchorSeq, candidate?.groupTree])).toEqual([
+      [3, undefined], [4, 'turn'], [5, undefined],
+    ])
+    expect(preparing?.data).toMatchObject({ root: { name, phase: 'preparing' } })
+    value.append(at(6, 'tool/result', { ...coords, message: toolResult('outgoing', 'done') }, { surfaceOp: 'append' }))
+    value.flush()
+    const settled = tools()[1]
+    expect(settled).toMatchObject({ key: preparing?.key, anchorSeq: 4, groupTree: 'turn', data: {
+      root: { kind: 'tool-result', name, call: null },
+    } })
+  })
+
+  it('keeps an unidentified result generic until its historical send_message call loads', () => {
+    const coords = { turn: 2, step: 1 }
+    const args = '{"agent_id":"reviewer","message":"hello"}'
+    const history = assembler([
+      at(16, 'tool/result', {
+        ...coords, message: toolResult('history-send', 'message delivered to agent reviewer'),
+      }, { surfaceOp: 'append' }),
+    ], true)
+    const before = node(snapshot(history), 'tool-call')
+    expect(before?.groupTree).toBeUndefined()
+    expect(before?.data).toMatchObject({ root: { name: '', call: null } })
+
+    history.prepend([
+      at(10, 'turn/start', { turn: 2 }),
+      at(11, 'step/start', coords),
+      at(13, 'tool/call', { ...coords, callId: 'history-send', name: 'send_message', arguments: args }),
+    ], false)
+    history.flush()
+
+    const view = snapshot(history)
+    expect(view.order.filter(key => view.nodes.get(key)?.kind === 'tool-call')).toEqual([before?.key])
+    expect(node(view, 'tool-call')).toMatchObject({ anchorSeq: 13, groupTree: 'turn', data: {
+      root: { kind: 'tool-result', name: 'send_message', call: { name: 'send_message', argsRaw: args } },
+    } })
+  })
+
+  it.each([
+    [{ tool: 'send_agent_message', state: 'accepted', to: 'target', messageId: 'receipt' }, false, true],
+    [{ state: 'accepted', to: 'target', messageId: 'receipt' }, false, false],
+    [{ tool: 'send_agent_message', state: 'accepted', to: 'target', messageId: 42 }, false, false],
+    [{ tool: 'send_agent_message', state: 'queued', to: 'target', messageId: 'receipt' }, false, false],
+    [{ tool: 'send_agent_message', state: 'accepted', to: 42, messageId: 'receipt' }, false, false],
+    [{ tool: 'send_agent_message', state: 'accepted', to: 'target', messageId: 'receipt' }, true, false],
+    [undefined, false, false],
+  ] as const)('recovers only identified successful result-only relays (%j, error: %s)', (meta, isError, identified) => {
+    const history = assembler([
+      at(16, 'tool/result', {
+        turn: 2, step: 1, message: toolResult('history-relay', 'accepted', isError), meta,
+      }, { surfaceOp: 'append' }),
+    ], true)
+    const result = node(snapshot(history), 'tool-call')
+    expect(result?.anchorSeq).toBe(16)
+    expect(result?.groupTree).toBe(identified ? 'turn' : undefined)
+    expect(result?.data).toMatchObject({ root: { name: identified ? 'send_agent_message' : '', call: null } })
+  })
+
   it('keeps one keyed Tool node from running through settlement and replays nested dispatch after prepend', () => {
     const value = assembler([
       at(1, 'turn/start', { turn: 1 }),
@@ -1784,12 +1873,17 @@ describe('built-in conversation node Definitions', () => {
       rootCallId: 'history-root',
       parentCallId: 'history-root',
       subCallId: 'second-child',
-      name: 'write',
-      arguments: { path: 'out.txt' },
+      name: 'send_message',
+      arguments: { agent: 'reviewer', message: 'hello' },
     }))
     history.flush()
-    const withSecondChild = node(snapshot(history), 'tool-call')
-    expect((withSecondChild?.data as ToolChatData).root.subCalls[0]).toBe(firstChild)
+    const withChildView = snapshot(history)
+    const withSecondChild = node(withChildView, 'tool-call')
+    expect(withChildView.order.filter(key => withChildView.nodes.get(key)?.kind === 'tool-call')).toEqual([after?.key])
+    expect(withSecondChild?.groupTree).toBeUndefined()
+    const subCalls = (withSecondChild?.data as ToolChatData).root.subCalls
+    expect(subCalls[0]).toBe(firstChild)
+    expect(subCalls[1]).toMatchObject({ callId: 'second-child', parentCallId: 'history-root', name: 'send_message' })
   })
 
   it('joins mixed historical and current subcall IDs by explicit fields through replay', () => {

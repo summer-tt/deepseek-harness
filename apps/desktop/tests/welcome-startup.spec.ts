@@ -3,7 +3,10 @@ vi.mock('../src/web-document.ts', () => ({
 }))
 /** Welcome startup uses the Host before transitioning to the workspace. */
 
-import { afterEach, expect, it, vi } from 'vitest'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, expect, it, onTestFinished, vi } from 'vitest'
 import type { BrowserWindowConstructorOptions } from 'electron'
 import type { DesktopLocale } from '../src/locale.ts'
 import type { AccountView } from '@deepseek-ai/dsh-deepseek-account/types'
@@ -11,6 +14,7 @@ import type { WelcomeOperations } from '../src/welcome-api.ts'
 import { DESKTOP_IPC } from '../src/ipc.ts'
 
 const state = vi.hoisted(() => ({
+  userData: '',
   appListeners: new Map<string, (...args: unknown[]) => void>(),
   dialogLocale: undefined as (() => DesktopLocale) | undefined,
   beforeRead: vi.fn(async () => {}),
@@ -61,7 +65,7 @@ vi.mock('electron', () => ({
     getVersion: () => '1.0.0',
     setAboutPanelOptions: vi.fn(),
     getAppPath: () => '/development-app',
-    getPath: (name: string) => name === 'userData' ? '/desktop-user-data' : `/development-${name}`,
+    getPath: (name: string) => name === 'userData' ? state.userData : join(state.userData, name),
     setAppLogsPath: vi.fn(),
     getPreferredSystemLanguages: () => ['en-US'],
     on: (name: string, callback: (...args: unknown[]) => void) => { state.appListeners.set(name, callback) },
@@ -72,20 +76,23 @@ vi.mock('electron', () => ({
   BrowserWindow: class {
     constructor(options: BrowserWindowConstructorOptions) { state.windowOptions = options }
     private ready: (() => void) | undefined
-    webContents = { mainFrame: { url: 'dsh-app://app/' }, setWindowOpenHandler: vi.fn(),
+    webContents = { id: 1, isDestroyed: () => false, mainFrame: { url: 'dsh-app://app/' }, setWindowOpenHandler: vi.fn(),
       on: vi.fn(), once: vi.fn(), send: vi.fn(), openDevTools: state.openDevTools }
     static getAllWindows() { return [] }
     once(name: string, callback: () => void) { if (name === 'ready-to-show') this.ready = callback; return this }
     on() { return this }
     isDestroyed() { return false }
     isMinimized() { return false }
+    isVisible() { return this.visible }
+    isFocused() { return this.visible }
+    private visible = false
     restore = vi.fn()
     focus = state.focusWorkspace
     moveTop = state.moveTopWorkspace
-    hide = vi.fn()
+    hide() { this.visible = false }
     setBackgroundColor = vi.fn()
-    show = state.showWorkspace
-    showInactive = state.showInactiveWorkspace
+    show() { this.visible = true; state.showWorkspace() }
+    showInactive() { this.visible = true; state.showInactiveWorkspace() }
     async loadURL(url: string) { state.contents = this.webContents; await state.loadWorkspace(url); this.ready?.() }
   },
   nativeTheme: state.nativeTheme,
@@ -166,7 +173,7 @@ vi.mock('../src/welcome-window.ts', () => ({
     state.operations = operations
     await state.beforeWelcome()
     return { once: vi.fn(), close: state.closeWelcome, isDestroyed: () => false,
-      show: vi.fn(), focus: vi.fn(), webContents: { send: vi.fn() } }
+      show: vi.fn(), isVisible: () => true, focus: vi.fn(), webContents: { send: vi.fn() } }
   },
 }))
 
@@ -181,6 +188,9 @@ afterEach(() => {
 it.each([false, true])('starts welcome onboarding without carrying update focus into login or skip (Windows update=%s)', async (updated) => {
   vi.resetModules()
   vi.clearAllMocks()
+  const userData = mkdtempSync(join(tmpdir(), 'dsh-welcome-'))
+  state.userData = userData
+  onTestFinished(() => { rmSync(userData, { recursive: true, force: true }) })
   state.preference = 'zh'
   state.themePreference = updated ? 'dark' : 'light'
   state.hasApiKey = false

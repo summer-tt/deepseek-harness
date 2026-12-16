@@ -2,6 +2,7 @@
 import type { ReactNode, RefObject } from 'react'
 import type { FileAttachmentRef, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type { SessionSnapshot } from '@deepseek-ai/dsh-api-session-controller/client'
+import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/types'
 import type { FileUploadReceiptId } from '@deepseek-ai/dsh-client-file-upload/client'
 import type { FileDragActions, ImageLightboxLabels } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { WorkspaceSnapshot } from '@deepseek-ai/dsh-api-workspace-controller/client'
@@ -17,8 +18,9 @@ import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import type { SessionId, SessionSeq } from '@deepseek-ai/dsh-session/types'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import type { ComposerBlock } from './composer-blocks.ts'
-import type { DraftAttachmentId, InputActions, InputNotice, InputState } from './input.ts'
-import type { ComposerKeyboard, DraftSnapshot, EditSelection } from './draft-editor.ts'
+import type { DraftAttachmentId, InputActions, InputNotice, InputTriggerLauncher, InputState } from './input.ts'
+import type { ComposerKeyboard, ComposerOccurrenceId, DraftSnapshot, EditSelection } from './draft-editor.ts'
+import type { SessionlessDraftEditorProps } from './draft-editor.ts'
 import type { createConversationStore } from '../stores.ts'
 import type { BusyEnterBehavior } from './composer-submission.ts'
 import type { ConversationSnapshot } from './snapshot.ts'
@@ -231,7 +233,7 @@ declare module '@deepseek-ai/dsh-client-ui-slots/client' {
     'conversation.session': {
       kind: 'single'
       scope: 'session'
-      owner: { view?: string }
+      owner: { view?: string; occurrence?: ConversationContentInputProps['variant'] }
     }
     /** Resident navigation container, including when no Session is selected. */
     'conversation.header': { kind: 'single'; scope: 'session-maybe' }
@@ -294,6 +296,16 @@ declare module '@deepseek-ai/dsh-client-ui-slots/client' {
     'conversation.composer': { kind: 'chain'; scope: 'session'; owner: ComposerChainProps }
     /** Workspace picker shown by the blank-session Hero. */
     'conversation.hero.workspace': { kind: 'single'; scope: 'root'; owner: EmptyWorkspaceOwnerProps }
+    /**
+     * Wrap the Hero's target controls. A layer can reuse the native controls with a restricted Workspace list
+     * or render its own draft target. Without a layer, the native controls render directly.
+     */
+    'conversation.hero.draftTarget': { kind: 'hoc'; scope: 'root'; owner: HeroDraftTargetOwnerProps }
+    /**
+     * Wrap the resident Hero composer. A layer can render its draft composer when `draftAvailable` is true
+     * and pass through `children` otherwise. Without a layer, the resident composer renders directly.
+     */
+    'conversation.hero.draftComposer': { kind: 'hoc'; scope: 'root'; owner: HeroDraftComposerOwnerProps }
     /** Layers wrapping the Conversation scroll body; `hero` reports a blank, standalone home. */
     'conversation.hero.frame': { kind: 'hoc'; scope: 'root'; owner: HeroFrameOwnerProps }
     /** Brand mark shown before the blank-session headline. */
@@ -311,7 +323,7 @@ declare module '@deepseek-ai/dsh-client-ui-slots/client' {
      * Floating entries rendered inside the resident composer card; fixed overlays must portal to
      * the document body because the docked composer contains them.
      */
-    'conversation.input.overlay': { kind: 'list'; scope: 'session' }
+    'conversation.input.overlay': { kind: 'list'; scope: 'session'; owner: ComposerOverlayOwnerProps }
     /**
      * Ambient entries below the composer card; fixed overlays must portal to the document body
      * because the docked composer contains them.
@@ -326,7 +338,7 @@ declare module '@deepseek-ai/dsh-client-ui-slots/client' {
      * Compact controls before the composer submit action; fixed overlays must portal to the
      * document body because the docked composer contains them.
      */
-    'conversation.input.right': { kind: 'list'; scope: 'session' }
+    'conversation.input.right': { kind: 'list'; scope: 'session'; owner: ComposerOccurrenceOwnerProps }
     /**
      * Compact action after the model selector; it can expand across the toolbar while retaining the
      * editor and submit action, and fixed overlays must portal to the document body because the
@@ -373,7 +385,7 @@ declare module '@deepseek-ai/dsh-client-ui-slots/client' {
      * --dsh-composer-model-icon-display to block for an occupant's compact display.
      * Fixed overlays must portal to the document body because the docked composer contains them.
      */
-    'conversation.input.model': { kind: 'single'; scope: 'session'; owner: InputControlOwnerProps }
+    'conversation.input.model': { kind: 'single'; scope: 'session'; owner: InputControlOwnerProps & ComposerOccurrenceOwnerProps }
   }
 
   interface SlotFactoryMap {
@@ -389,6 +401,8 @@ declare module '@deepseek-ai/dsh-client-ui-slots/client' {
         'conversation.hero.frame': { kind: 'hoc'; scope: 'root' }
         'conversation.hero.brand.mark': { kind: 'single'; scope: 'root' }
         'conversation.hero.workspace': { kind: 'single'; scope: 'root' }
+        'conversation.hero.draftTarget': { kind: 'hoc'; scope: 'root' }
+        'conversation.hero.draftComposer': { kind: 'hoc'; scope: 'root' }
         'conversation.hero.agentPreset': { kind: 'single'; scope: 'session-maybe' }
         'conversation.hero.options': { kind: 'list'; scope: 'session' }
       }
@@ -425,10 +439,21 @@ declare module '@deepseek-ai/dsh-client-ui-slots/client' {
   }
 }
 
+/** Preset options controlled by a draft that has no Session binding. */
+export interface HeroDraftPresetControl {
+  readonly options: readonly { id: string; name?: string; description?: string }[]
+  readonly selectedId?: string | undefined
+  readonly disabled?: boolean | undefined
+  /** Remote options are filtered by the selected Host. */
+  readonly remote?: boolean | undefined
+  readonly onSelect: (id: string) => void
+}
+
 /** Owner share of the Hero agent-preset control. */
 export interface HeroAgentPresetOwnerProps {
-  /** Marker field: the occupant owns its roster and staged selection. */
-  children?: never
+  draftPreset?: HeroDraftPresetControl | undefined
+  /** Optional display policy for the mode menu. A missing result hides the preset. */
+  presetDisplay?: ((id: string, name: string) => string | undefined) | undefined
 }
 
 /** Header actions derive their state from standard Session props. */
@@ -467,6 +492,8 @@ export interface InputZone {
 
 /** Conversation View entries obtain their data from registered standard hooks. */
 export interface ConvViewOwnerProps {
+  /** The embedded Sidebar and main view maintain independent reading positions. */
+  readonly occurrence?: 'main' | 'embedded'
   /** Open a tool call's inspector when an inspection target is available. */
   inspectCall: ((callId: string) => void) | undefined
   /** Open one model request's inspector record when an inspection target is available. */
@@ -508,6 +535,8 @@ export interface ConversationInjected {
    * with a submission in flight stays where it is.
    */
   moveDraft: WorkspaceSessionAdopter
+  /** Render the shared Lexical surface for a draft owned outside a Session. */
+  renderDraftEditor: (props: SessionlessDraftEditorProps) => ReactNode
   /** Session-addressed composer block source, or the stable absent source. */
   hooks: { composerBlock: ObservableSnapshot<ComposerBlock | undefined> }
 }
@@ -587,7 +616,7 @@ export interface ComposerBarOwnerProps {
   /** Conversation content occurrence rendering this composer; an unaddressed document paste reaches the main one. */
   occurrence: ConversationContentInputProps['variant']
   /** A feature-owned reason that makes message input inert while leaving model selection live. */
-  blocked?: { readonly reason: string }
+  blocked?: ComposerBlock
   /** Lock all message actions while preserving the resident composer surface. */
   disabled?: boolean
   /** Whether the shared Workspace picker is expanded. */
@@ -626,6 +655,8 @@ export type ComposerFileIntake = (target: ComposerFileIntakeTarget) => () => voi
 export interface ComposerBarInjected {
   /** Document paste routing across mounted composers. */
   registerFileIntake: ComposerFileIntake
+  /** Transferred queued-message edit the resident composer carries, for a bound Session. */
+  queueEditor?: import('./queue-edit.ts').QueueEditorActions
   keyboard: ComposerKeyboard | undefined
   /**
    * Register one picked batch; resolves to the rejection copy or null. Where
@@ -639,7 +670,7 @@ export interface ComposerBarInjected {
   resolveDraftAttachments: ((ids: readonly DraftAttachmentId[]) => readonly ComposerAttachment[]) | undefined
   /** Restart one failed file upload; absent without a session. */
   retryFileUpload: ((id: DraftAttachmentId) => void) | undefined
-  toggleCommandMenu: ((selection: EditSelection) => void) | undefined
+  toggleCommandMenu: ((selection: EditSelection, composerId: ComposerOccurrenceId) => void) | undefined
   stop: (() => void) | undefined
   /**
    * Submit empty input to retry the displayed failed generation.
@@ -647,6 +678,12 @@ export interface ComposerBarInjected {
    */
   retry: ((failureSeq: SessionSeq) => void) | undefined
   hooks: {
+    /** Session-local queue editing state, empty without a binding. */
+    queueEdit: ObservableSnapshot<import('./queue-edit.ts').QueueEditView>
+    /** Whether ordinary prompts for this Session are being staged in page memory. */
+    offlineStaging: ObservableSnapshot<boolean>
+    /** Online Outbox request awaiting Host confirmation for this Session. */
+    onlineOutboxSend: ObservableSnapshot<SessionRequestId | undefined>
     /** Readable sequence while the fixed Stop command is registered. */
     stopShortcut: ObservableSnapshot<readonly string[]>
     /**
@@ -658,8 +695,20 @@ export interface ComposerBarInjected {
     fileUploads: ObservableSnapshot<DraftFileUploads>
     notices: ObservableSnapshot<InputNotice | null>
     lexicon: ObservableSnapshot<ReadonlyMap<'/' | '@', readonly string[]>>
-    menuLauncher: ObservableSnapshot<string | null>
+    menuLauncher: ObservableSnapshot<InputTriggerLauncher | null>
   }
+}
+
+/** Identity passed by the mounted composer to its child slots. */
+export interface ComposerOccurrenceOwnerProps {
+  /** Absent when an independent renderer mounts the slot outside the composer. */
+  readonly composerId?: ComposerOccurrenceId
+}
+
+/** Mounted composer identity and focus restoration for input overlays. */
+export interface ComposerOverlayOwnerProps extends ComposerOccurrenceOwnerProps {
+  /** Restore focus to this view’s editor. Absent for independently mounted overlays. */
+  readonly focusComposer?: () => void
 }
 
 /** Owner share of the named plan, permission, and model controls. */
@@ -797,12 +846,60 @@ export type ConversationSessionHeaderSlotProps =
 export type ComposerAttachmentsProps =
   PropsRuntime<'conversation.input.attachments'> & PropsLocale<'conversation'>
 
+/** Command menu controls shared by the main and sessionless composers. */
+export interface ComposerCommandTriggerProps {
+  label: string
+  open: boolean
+  disabled: boolean
+  onToggle: () => void
+  controls?: string | undefined
+  onPress?: (() => void) | undefined
+}
+
+/** Native controls available to a plugin that supplies its own draft before Session creation. */
+export interface HeroDraftComposerOwnerProps {
+  readonly draftAvailable: boolean
+  readonly renderDraftEditor?: ConversationInjected['renderDraftEditor']
+  readonly renderCommandTrigger?: (props: ComposerCommandTriggerProps) => ReactNode
+}
+
+/** Native workspace control available to a sessionless hero draft. */
+export interface HeroDraftTargetOwnerProps {
+  readonly draftAvailable: boolean
+  readonly targetSessionId?: SessionId | undefined
+  readonly renderDraftPreset?: ((control: HeroDraftPresetControl, fallback: ReactNode) => ReactNode) | undefined
+  /** Render the native target controls with optional preset labels and a restricted Workspace list. */
+  readonly renderNativeTarget?: ((
+    display: NonNullable<HeroAgentPresetOwnerProps['presetDisplay']>,
+    filterWorkspace?: (id: WorkspaceId) => boolean,
+  ) => ReactNode) | undefined
+  /** Whether the native Workspace menu can delegate its Add Workspace action. */
+  readonly supportsWorkspaceAddAction?: true
+  readonly renderWorkspace: (options: {
+    label?: string | undefined
+    selectedId?: WorkspaceId | undefined
+    filterWorkspace: (id: WorkspaceId) => boolean
+    workspaceTitle?: ((id: WorkspaceId, title: string) => string) | undefined
+    allowAddWorkspace: boolean
+    onAddWorkspace?: (() => void) | undefined
+    buttonRef?: RefObject<HTMLButtonElement | null> | undefined
+    onPick: (id: WorkspaceId) => void
+  }) => ReactNode
+}
+
 /** Owner share common to blank-session Workspace pickers. */
 export interface EmptyWorkspaceOwnerProps {
   open: boolean
   anchorRef?: RefObject<HTMLElement | null>
   /** Currently selected Workspace, when available. */
   selectedId?: WorkspaceId | undefined
+  /** Optional restriction applied to the native list. */
+  filterWorkspace?: ((id: WorkspaceId) => boolean) | undefined
+  /** Display-only title override for the filtered list. */
+  workspaceTitle?: ((id: WorkspaceId, title: string) => string) | undefined
+  /** Whether the native local directory picker is available for this target. */
+  allowAddWorkspace?: boolean | undefined
+  onAddWorkspace?: (() => void) | undefined
   onPick: (workspaceId: WorkspaceId) => void
   onClose: () => void
 }

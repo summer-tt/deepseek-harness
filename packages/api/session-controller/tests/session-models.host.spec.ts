@@ -4,7 +4,7 @@
  * boundary for a running selection change.
  */
 import { AgentModel, modelSelectionProjectionDefinition } from '@deepseek-ai/dsh-agent'
-import { createInboxStub, createLiveSession } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createInboxStub, createLiveSession, mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 
@@ -21,11 +21,13 @@ import type {
   UserMessage,
 } from '@deepseek-ai/dsh-llm'
 import SessionStore from '@deepseek-ai/dsh-session-store'
-import type { SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
+import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
+import { join } from 'node:path'
 import type { SessionPromptRequest, SessionRequestId } from '../src/types.ts'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
-import { createSessionTestRemote } from './test-remote.ts'
+import { createSessionTestController, createSessionTestRemote } from './test-remote.ts'
 
 function request<P>(payload: P): P {
   return payload
@@ -176,6 +178,80 @@ function currentSelection(ctx: Context, sessionId: SessionId) {
 }
 
 describe('Web session model selection', () => {
+  it('records a session-only selection without saving or changing another Session default', async () => {
+    const { ctx, agent, sessionId } = await harness()
+    onTestFinished(() => ctx.fiber.dispose())
+    const profile = { provider: 'deepseek-official', model: 'deepseek-chat' }
+    const saveDefaultModelSelection = vi.fn()
+    const remote = await createSessionTestRemote(ctx, {
+      defaultModelSelection: () => profile, saveDefaultModelSelection, cwd: '/tmp',
+    })
+    const selection = { provider: 'deepseek-official', model: 'deepseek-reasoner', reasoningEffort: 'max' }
+    const untouched = await createLiveSession(ctx, { id: SessionId('untouched') })
+    await expect(remote.selectSessionModel({ sessionId, ...selection })).resolves.toEqual({
+      ok: true, value: { selected: selection },
+    })
+    expect(agent.model.current()).toEqual(selection)
+    expect(currentSelection(ctx, untouched.id)).toEqual(profile)
+    expect(saveDefaultModelSelection).not.toHaveBeenCalled()
+    await expect(remote.selectModel({ sessionId, ...selection })).resolves.toMatchObject({ ok: true })
+    expect(saveDefaultModelSelection).toHaveBeenCalledExactlyOnceWith(selection)
+  })
+
+  it('persists the first model before publication, and uses it for the first provider request', async () => {
+    const { configurationFixture } = await import('../../../settings/settings/tests/configuration-fixture.ts')
+    const { ctx, home } = await configurationFixture({ hmr: false })
+    await mountAgentLoopTestDependencies(ctx)
+    await ctx.plugin(JsonlSessionPersistence, { root: join(home, 'sessions') })
+    ctx.provide('workspaceRegistry', { archivedSessionIds: [] } as never)
+    await mountAgentLoopTestHarness(ctx)
+    const streamed = vi.fn<(options: GenerateOptions) => void>()
+    ctx.llm.registerAdapter(['test'], new class extends CatalogAdapter {
+      override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+        streamed(options)
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: 'response' } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      }
+    }('Models', ['original', 'initial'].map(id => ({ provider: 'test', id, name: id })), REASONING))
+    const defaults = { defaultModelSelection: () => ({ provider: 'test', model: 'original' }), cwd: home }
+    const controller = await createSessionTestController(ctx, defaults)
+    const remote = await createSessionTestRemote(ctx, defaults)
+    const sessionId = SessionId('initial-model-selected')
+    const initial = { provider: 'test', model: 'initial', reasoningEffort: 'max' }
+    const published = vi.fn()
+    ctx.on('session/created', (session) => {
+      if (session.id === sessionId) published(session.eventAt(SessionSeq(0)))
+    })
+    await expect(controller.validateInitialModelSelection(initial)).resolves.toEqual(initial)
+    await expect(remote.create({ sessionId, initialModelSelection: { ...initial, reasoningEffort: 'invalid' } }))
+      .resolves.toMatchObject({ ok: false, error: { code: 'session/model-unavailable' } })
+    expect(ctx.sessions.get(sessionId)).toBeUndefined()
+    await expect(ctx.sessionPersistence.stat(sessionId)).resolves.toBeUndefined()
+    expect(published).not.toHaveBeenCalled()
+
+    const create = { sessionId, initialModelSelection: initial }
+    await expect(controller.createWithInitialModel(create)).resolves.toMatchObject({ sessionId })
+    expect(published).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ type: 'model/selection', data: initial }))
+    await using persisted = await ctx.sessionPersistence.open(sessionId, 'read')
+    expect((await persisted.read()).events[0]).toMatchObject({ type: 'model/selection', data: initial })
+    await expect(controller.createWithInitialModel(create)).resolves.toMatchObject({ sessionId })
+    expect(ctx.sessions.get(sessionId)?.snapshotEvents().filter(event => event.type === 'model/selection')).toHaveLength(1)
+    await expect(controller.createWithInitialModel({
+      ...create, initialModelSelection: { provider: 'test', model: 'original' },
+    })).rejects.toMatchObject({ code: 'session/reuse-conflict' })
+    expect(ctx.agentDefaultModel.currentSelection()).toEqual({ provider: 'test', model: 'original' })
+
+    await expect(remote.prompt(promptRequest({
+      sessionId, mode: 'queue', content: [{ type: 'text', text: 'first prompt' }],
+    }))).resolves.toMatchObject({ ok: true })
+    await ctx.agents.get(sessionId)?.whenIdle()
+    expect(streamed).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      provider: 'test', model: 'initial', reasoningEffort: 'max',
+    }))
+    await expect(controller.createWithInitialModel(create)).rejects.toMatchObject({ code: 'session/reuse-conflict' })
+  })
+
   it('validates an ordered image batch before persisting any member', async () => {
     const { ctx, agent, sessionId } = await harness()
     const validateImage = vi.fn((_input: { data: Uint8Array }) => Promise.resolve())

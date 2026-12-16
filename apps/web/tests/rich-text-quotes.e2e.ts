@@ -5,8 +5,8 @@ import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
 import type { Browser, Locator, Page } from 'playwright'
 import { chromium } from 'playwright'
-import { afterAll, beforeAll, describe, expect, it, onTestFailed } from 'vitest'
-import type { ReplayOverrideDoc } from '@deepseek-ai/dsh-llm-replay'
+import { afterAll, beforeAll, describe, expect, it, onTestFailed, onTestFinished } from 'vitest'
+import type { ReplayEntry } from '@deepseek-ai/dsh-llm-replay'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { formatSessionReferenceMention } from '@deepseek-ai/dsh-session-reference'
 import { formatQuoteText } from '@deepseek-ai/dsh-client-ui-primitives/client'
@@ -41,6 +41,20 @@ const DIRECT_SYNTAX_TEXT = [
 const SELECTED_SYNTAX_TEXT = DIRECT_SYNTAX_TEXT.replaceAll('\n', ' ')
 const SENT_SYNTAX_TEXT = SELECTED_SYNTAX_TEXT.replace(SESSION_MENTION, '@Quote source')
 const REPLY = 'Quote received.'
+const SHELL_TRANSCRIPT = [
+  "$ jq '",
+  ...Array.from({ length: 21 }, (_, index) => `>   .items[${String(index)}],`),
+  ">   .total' data.json",
+].join('\n')
+const SHELL_CASES = [
+  { format: 'plain text', text: SHELL_TRANSCRIPT },
+  { format: 'a Bash code fence', text: ['```bash', SHELL_TRANSCRIPT, '```'].join('\n') },
+]
+
+function quotedBlock(body: string) {
+  const text = formatQuoteText(body)
+  return { text, quoteRanges: [{ start: 0, end: text.length }] }
+}
 
 async function quoteAppearance(quote: Locator): Promise<Record<string, string>> {
   return quote.evaluate((element) => {
@@ -58,7 +72,7 @@ async function quoteAppearance(quote: Locator): Promise<Record<string, string>> 
   })
 }
 
-const REPLAY: ReplayOverrideDoc = [{
+const QUOTE_REPLY: ReplayEntry = {
   kind: 'chunks',
   chunks: [
     { type: 'block-start', index: 0, blockType: 'text' },
@@ -67,7 +81,8 @@ const REPLAY: ReplayOverrideDoc = [{
     { type: 'usage', usage: { inputTokens: 128, outputTokens: 8 } },
     { type: 'finish', reason: { kind: 'stop' } },
   ],
-}]
+}
+const REPLAY = [QUOTE_REPLY, QUOTE_REPLY, ...SHELL_CASES.map(() => QUOTE_REPLY)]
 
 function quoteHistoryFixture(raw: string): string {
   const { headerLine } = parseSeedFixture(raw)
@@ -98,7 +113,7 @@ function quoteHistoryFixture(raw: string): string {
         role: 'user',
         content: [{
           type: 'text',
-          text: ordinal === 2 ? formatQuoteText(DIRECT_SYNTAX_TEXT) : `Filler message ${String(ordinal)}`,
+          ...ordinal === 2 ? quotedBlock(DIRECT_SYNTAX_TEXT) : { text: `Filler message ${String(ordinal)}` },
         }],
         source: { kind: 'user', rpcId: `{{rpc:${String(ordinal)}}}` },
       },
@@ -111,7 +126,7 @@ function quoteHistoryFixture(raw: string): string {
       id: '{{message:52}}',
       role: 'user',
       content: [
-        { type: 'text', text: `> ${SOURCE_TEXT}` },
+        { type: 'text', ...quotedBlock(SOURCE_TEXT) },
         { type: 'text', text: '\n\nUse that excerpt.' },
       ],
       source: {
@@ -174,13 +189,20 @@ function otherSessionFixture(raw: string): string {
     type: 'user/message', surfaceOp: 'append',
     data: {
       id: '{{message:1}}', role: 'user',
-      content: [{ type: 'text', text: 'Other session.' }],
+      content: [{ type: 'text', text: SHELL_TRANSCRIPT }],
       source: { kind: 'user', rpcId: '{{rpc:1}}' },
     },
   })
   at({ type: 'session/title', data: { title: 'Other session', messageSeqs: [1], source: { kind: 'fallback' } } })
   at({ type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
   return renderSeedFixture(headerLine, events)
+}
+
+async function expectShellTranscript(page: Page, text: string): Promise<void> {
+  const bubble = page.locator('[data-message-bubble]').filter({ hasText: '$ jq' }).last()
+  await expect.poll(() => bubble.innerText(), { timeout: 15_000 }).toBe(text)
+  expect(await bubble.locator('[data-quote-preview]').count()).toBe(0)
+  expect(await bubble.evaluate(element => element.scrollHeight <= element.clientHeight)).toBe(true)
 }
 
 async function selectAllText(locator: Locator): Promise<void> {
@@ -385,6 +407,10 @@ describe.skipIf(MODE === 'record')('web e2e: rich-text quotes', () => {
     await page.mouse.move(0, 0)
     await expect.poll(() => quotePopover.count()).toBe(0)
 
+    // Keep the selected row mounted while scrolling it out of view and back.
+    const viewport = page.viewportSize()!
+    onTestFinished(() => page.setViewportSize(viewport))
+    await page.setViewportSize({ width: viewport.width, height: 3200 })
     const sourceBlocks = page.locator('[data-text-interaction-source]').filter({ hasText: SOURCE_TEXT })
     const olderSource = page.getByRole('button', { name: 'Load earlier' })
     if (await sourceBlocks.count() < 2 && await olderSource.isVisible()) await olderSource.click()
@@ -488,6 +514,7 @@ describe.skipIf(MODE === 'record')('web e2e: rich-text quotes', () => {
     await expect.poll(() => draftQuote.count()).toBe(1)
 
     await page.locator(`[data-row-key="session:${OTHER_ID}"]`).click()
+    await expectShellTranscript(page, SHELL_TRANSCRIPT)
     await openQuoteSession(page)
     await expect.poll(() => draftQuote.count()).toBe(1)
 
@@ -555,7 +582,7 @@ describe.skipIf(MODE === 'record')('web e2e: rich-text quotes', () => {
     await syntaxSource.scrollIntoViewIfNeeded()
     await selectAllText(syntaxSource)
     await quoteAction.click()
-    const viewport = page.viewportSize()!
+    await page.setViewportSize(viewport)
     try {
       await expectScrollableQuote(page, draftPreview, SELECTED_SYNTAX_TEXT)
       await page.setViewportSize({ width: 420, height: 420 })
@@ -595,7 +622,7 @@ describe.skipIf(MODE === 'record')('web e2e: rich-text quotes', () => {
       && event.data.source.kind === 'user')
     expect(submitted).toMatchObject({
       data: {
-        content: [{ type: 'text', text: formatQuoteText(SENT_SYNTAX_TEXT) }],
+        content: [{ type: 'text', ...quotedBlock(SENT_SYNTAX_TEXT) }],
       },
     })
     expect(submitted).not.toHaveProperty('data.source.quotes')
@@ -604,6 +631,7 @@ describe.skipIf(MODE === 'record')('web e2e: rich-text quotes', () => {
     expect(persisted).toMatchObject({ draft: { text: '', references: [] } })
     await page.reload({ waitUntil: 'load' })
     await page.getByText(REPLY, { exact: true }).waitFor({ timeout: 20_000 })
+    await expect.poll(() => sentSource.textContent()).toBe(SENT_SYNTAX_TEXT)
     await expectScrollableQuote(page, longSentQuote, SENT_SYNTAX_TEXT)
     const literalQuote = await captureStableAria(
       page, `[data-message-bubble]:has([data-quote-preview-text]):has-text("${LITERAL_CREDENTIAL}") >> nth=-1`, scaffold.workspaceCwd,
@@ -691,4 +719,29 @@ describe.skipIf(MODE === 'record')('web e2e: rich-text quotes', () => {
     }
   })
 
+  it.each(SHELL_CASES)('keeps pasted shell continuations in $format visible after sending and reloading', async ({ text }) => {
+    const input = page.locator('[data-composer-input]').first()
+    await input.click()
+    await input.press('ControlOrMeta+A')
+    await input.evaluate((element, body) => {
+      const clipboardData = new DataTransfer()
+      clipboardData.setData('text/plain', body)
+      element.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }))
+    }, text)
+    await expect.poll(() => input.textContent()).toContain('data.json')
+    expect(await input.locator('[data-quote-preview]').count()).toBe(0)
+    const session = scaffold.ctx.agents.get(brandString<SessionId>(SESSION_ID))!.session
+    const offset = session.seq
+    const settled = scaffold.whenTurnSettled()
+    await page.getByRole('button', { name: 'Send message' }).click()
+    await settled
+    const submitted = session.snapshotEvents(offset).find(event => event.type === 'user/message' && event.data.source.kind === 'user')
+    if (submitted?.type !== 'user/message') throw new Error('missing shell message')
+    expect(submitted.data.content).toStrictEqual([{ type: 'text', text }])
+
+    await expectShellTranscript(page, text)
+    await page.reload({ waitUntil: 'load' })
+    await expectShellTranscript(page, text)
+    expect(tripwire.pageErrors).toEqual([])
+  })
 })

@@ -1,8 +1,5 @@
-// Keyless browser coverage for Host acceptance through the shipped Web
-// composition and the real wire: while the prompt request of a sent message is
-// held, the composer stays read-only behind the sending control and Chat shows
-// no echo; once the Host accepts the prompt the composer clears and takes the
-// keyboard back. queue-actions covers a refused prompt keeping its draft.
+/** Host admission and keyboard focus for direct and outbox-backed prompt delivery. */
+import { emulateLegacySessionHost } from './legacy-session-host.ts'
 import { fileURLToPath } from 'node:url'
 import type { Browser, Route } from 'playwright'
 import { chromium } from 'playwright'
@@ -32,7 +29,7 @@ describe('web e2e: prompt admission', () => {
     if (failures.length > 1) throw new AggregateError(failures, 'prompt-admission teardown failed')
   })
 
-  it.skipIf(MODE === 'record')('holds a message in the read-only composer until the Host accepts it', async () => {
+  it.skipIf(MODE === 'record').each(['direct', 'outbox'] as const)('waits for Host acceptance before displaying a %s message in Chat', async (delivery) => {
     const sessionEvents: SessionEvent[] = []
     scaffold = await launchWebScaffold({ replayFixture: FIXTURE, compareReplaySession: false })
     const host = scaffold
@@ -42,6 +39,7 @@ describe('web e2e: prompt admission', () => {
     browser = await chromium.launch()
     const page = await newEnglishPage(browser)
     const tripwire = watchConsole(page)
+    if (delivery === 'direct') await emulateLegacySessionHost(page)
     await page.goto(host.authenticatedUrl, { waitUntil: 'load' })
     await page.waitForSelector('[class*="frame"]', { timeout: 30_000 })
     await connectFreshWorkspace(page, host.workspaceCwd)
@@ -55,18 +53,23 @@ describe('web e2e: prompt admission', () => {
     const prompt = await held.promise
     const sending = page.getByRole('button', { name: 'Sending message', exact: true })
     await expect.poll(() => sending.getAttribute('aria-busy')).toBe('true')
-    expect(await input.getAttribute('contenteditable')).toBe('false')
-    expect(await input.textContent()).toBe(HELD)
+    expect(await input.getAttribute('contenteditable')).toBe(delivery === 'direct' ? 'false' : 'true')
+    expect(await input.textContent()).toBe(delivery === 'direct' ? HELD : '')
     expect(await page.locator('[data-submission-echo]').count()).toBe(0)
     expect(userMessages()).toBe(0)
+    if (delivery === 'outbox') {
+      await page.keyboard.type(FOLLOW_UP)
+      await expect.poll(() => input.textContent()).toBe(FOLLOW_UP)
+    }
 
     const settled = host.whenTurnSettled()
     await prompt.continue()
     await settled
-    await expect.poll(() => input.textContent()).toBe('')
+    if (delivery === 'direct') {
+      await expect.poll(() => input.textContent()).toBe('')
+      await page.keyboard.type(FOLLOW_UP)
+    }
     expect(await input.getAttribute('contenteditable')).toBe('true')
-    // The keyboard returns to the composer, so the next message can be typed at once.
-    await page.keyboard.type(FOLLOW_UP)
     await expect.poll(() => input.textContent()).toBe(FOLLOW_UP)
     await page.locator('[data-chat-flow-kind="user"]', { hasText: HELD }).waitFor()
     expect(userMessages()).toBe(1)

@@ -9,13 +9,13 @@
  */
 import type { ComponentType } from 'react'
 import type {
-  CommandClaim, PickOutcome, ReferenceInsert, TokenSpan,
+  CommandClaim, ComposerOccurrenceId, PickOutcome, ReferenceInsert, TokenSpan,
 } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type { IconProps } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 
 export type {
-  ArbitrateKey, ArbitrateOutcome, BeginCommandRequest, CommandClaim, ConsumeTokenRequest,
+  ArbitrateKey, ArbitrateOutcome, BeginCommandRequest, CommandClaim, ComposerOccurrenceId, ConsumeTokenRequest,
   InsertReferenceRequest, InsertTextRequest, PickOutcome, ReferenceInsert, SubmitAttachment,
   SubmitOutcome, TokenSpan,
 } from '@deepseek-ai/dsh-client-ui-conversation/client'
@@ -57,6 +57,8 @@ export interface InputTriggerCandidate {
    */
   readonly label?: string
   readonly description?: string
+  /** Stable identity within one source when a refresh can change row order or labels. */
+  readonly id?: string
   /** Reference glyph token, or an icon component from the shared icon set. */
   readonly icon?: InputTriggerCandidateIcon | ComponentType<IconProps>
   readonly hint?: string
@@ -108,6 +110,8 @@ export interface HeaderRequest {
 export interface SubmitEnvelope {
   /** Number of attachments accompanying the draft. */
   readonly attachments: number
+  /** Initiating composer, absent for view-independent submissions. */
+  readonly composerId?: ComposerOccurrenceId
 }
 
 /** Candidate request passed to a source. The signal is superseded on query change / menu close. */
@@ -119,12 +123,16 @@ export interface CandidateRequest {
   /** Whether this menu was opened or last re-scoped by a drill pick; see {@link HeaderRequest.drilled}. */
   readonly drilled: boolean
   readonly signal: AbortSignal
+  /** Publish candidates for this query while the final result is still loading. */
+  readonly publish?: (items: readonly InputTriggerCandidate[]) => void
 }
 
 /** Everything a source receives on pick: candidate + session projection + the span snapshot for CAS. */
 export interface InputTriggerPick {
   readonly candidate: InputTriggerCandidate
   readonly session: ClientSessionContext
+  /** Initiating composer, absent for picks outside a mounted composer. */
+  readonly composerId?: ComposerOccurrenceId
   readonly position: TriggerPosition
   readonly via: PickVia
   /** Settling pick, or the candidate's drill action (Tab / row chevron). */

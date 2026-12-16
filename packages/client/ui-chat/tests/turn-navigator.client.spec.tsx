@@ -25,6 +25,44 @@ const items: readonly TurnRailItem[] = Array.from({ length: 1_000 }, (_, index) 
 const t = makeTranslate(zh, commonZh)
 
 describe('TurnNavigator', () => {
+  it('tracks only its nearest scrollport and disconnects when the rail disappears', () => {
+    const observer = installTurnNavigatorObserver(null)
+    const renderRail = (count: number) => (
+      <div data-conversation-scroll="outer">
+        <div data-conversation-scroll="inner">
+          <TurnNavigator items={items.slice(0, count)} activeTurn={1} busyTurn={null} onNavigate={vi.fn()} t={t} />
+        </div>
+      </div>
+    )
+    const view = render(renderRail(2))
+    const rail = view.getByRole('navigation')
+    const inner = rail.closest<HTMLElement>('[data-conversation-scroll]')!
+    const readHeight = vi.spyOn(inner, 'clientHeight', 'get')
+    const height = () => rail.style.getPropertyValue('--dsh-conversation-viewport-height')
+    observer.resizeViewport(inner, 620)
+    observer.resizeViewport(inner.parentElement!, 900)
+    expect(height()).toBe('620px')
+    expect(inner.style.getPropertyValue('--dsh-conversation-viewport-height')).toBe('')
+    observer.resizeViewport(inner, 720)
+    expect(height()).toBe('720px')
+    expect(readHeight).not.toHaveBeenCalled()
+    view.rerender(renderRail(1))
+    observer.resizeViewport(inner, 800)
+    expect(height()).toBe('720px')
+  })
+
+  it('inherits the seat observer’s viewport height inside the Conversation body', () => {
+    const observer = installTurnNavigatorObserver(null)
+    const view = render(
+      <div data-conversation-content=""><div data-conversation-scroll="">
+        <TurnNavigator items={items} activeTurn={1} busyTurn={null} onNavigate={vi.fn()} t={t} />
+      </div></div>,
+    )
+    const rail = view.getByRole('navigation')
+    observer.resizeViewport(rail.closest<HTMLElement>('[data-conversation-scroll]')!, 720)
+    expect(rail.style.getPropertyValue('--dsh-conversation-viewport-height')).toBe('')
+  })
+
   it('places the latest committed active turn on its first viewport size without scroll commands', () => {
     const observer = installTurnNavigatorObserver(null)
     const onNavigate = vi.fn()

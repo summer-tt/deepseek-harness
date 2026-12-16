@@ -4,9 +4,14 @@ import type { ImageAttachmentRef, RequestImageAttachment } from '@deepseek-ai/ds
 import type { ImageBlock, LlmFailure, LlmImageRequestBudget, RequestMessage } from './types.ts'
 import { IMAGE_OFFLOAD_REQUIRED_CODE } from './error.ts'
 
-/** Base64 length of raw image bytes, including padding. */
-function base64Length(bytes: number): number {
-  return Math.ceil(bytes / 3) * 4
+/**
+ * Measure a request image before its JSON wrapper, including base64 padding.
+ * @param bytes - Raw bytes of the encoded image.
+ * @param representation - Transport encoding.
+ * @returns Bytes charged for one occurrence.
+ */
+export function imagePayloadBytes(bytes: number, representation: 'raw' | 'base64'): number {
+  return representation === 'base64' ? Math.ceil(bytes / 3) * 4 : bytes
 }
 
 /** Retained image occurrences in wire order, including repeated references. */
@@ -82,7 +87,7 @@ export function requiredImageOffload(
   const lengths: number[] = []
   for (const block of retainedImageBlocks(messages)) {
     const bytes = versionBytes(block)
-    lengths.push(budget.representation === 'base64' ? base64Length(bytes) : bytes)
+    lengths.push(imagePayloadBytes(bytes, budget.representation))
   }
   return offloadedImagePrefixCount(lengths, budget)
 }

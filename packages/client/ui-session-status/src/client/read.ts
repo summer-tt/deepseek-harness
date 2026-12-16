@@ -11,6 +11,7 @@ import type { UiSessionStatus } from './status.ts'
 
 type SessionReadBaseline = Extract<SessionReadFrame, { type: 'baseline' }>
 type SessionReadChange = Extract<SessionReadFrame, { type: 'changed' }>
+  | { readonly type: 'replace'; readonly items: SessionReadBaseline['items'] }
 
 const CARRIER_LOST: RemoteStreamCarrierFailure['code'] = 'gateway/carrier-lost'
 
@@ -32,10 +33,18 @@ export function installReading(ctx: Context, status: UiSessionStatus): void {
     const token = {}
     active = token
     const current = (): boolean => active === token
-    const stream = ctx.remote.$stream<SessionReadFrame>({
+    const stream = ctx.remote.$stream<SessionReadBaseline | SessionReadChange>({
       name: 'Session reading state',
-      open: signal => ctx.remote.sessionStatus.follow(signal),
-      carrierFailed: () => { reading.disconnected() },
+      async *open(signal) {
+        // A relay can replace its merged table when a remote Host leaves the current connection.
+        let opened = false
+        for await (const frame of ctx.remote.sessionStatus.follow(signal)) {
+          if (opened && frame.type === 'baseline') yield { type: 'replace', items: frame.items }
+          else yield frame
+          opened = true
+        }
+      },
+      carrierFailed: () => { if (current()) reading.disconnected() },
       ended: (): RemoteStreamCarrierFailure => Object.assign(
         new Error('Session reading state stream ended'), { code: CARRIER_LOST },
       ),
@@ -44,8 +53,13 @@ export function installReading(ctx: Context, status: UiSessionStatus): void {
       name: 'Session reading state',
       isSnapshot: (frame): frame is SessionReadBaseline => frame.type === 'baseline',
       replace: (frame) => { if (current()) reading.replace(frame.items) },
-      update: (frame) => { if (current()) reading.accept(frame.state) },
+      update: (frame) => {
+        if (!current()) return
+        if (frame.type === 'replace') reading.replace(frame.items)
+        else reading.accept(frame.state)
+      },
       failed: (error) => {
+        if (!current()) return
         reading.disconnected()
         console.error('[session-status] Reminders could not be synchronized. Reload the page to reconnect:', error)
       },
@@ -53,7 +67,7 @@ export function installReading(ctx: Context, status: UiSessionStatus): void {
     control.start()
     yield async () => {
       active = undefined
-      reading.disconnected()
+      reading.revoked()
       await control.dispose()
       // A later grant owns readiness once it starts; otherwise reading stays unavailable.
       if (!granted()) reading.disconnected()

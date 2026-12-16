@@ -25,7 +25,7 @@ import {
   webSnapshotMode,
   type WebScaffold,
 } from './scaffold.ts'
-import { expandOwningTurnProcess, newEnglishPage, openSettings, saveFailureShot } from './support.ts'
+import { expandOwningTurnProcess, expandTurnProcess, newEnglishPage, openSettings, saveFailureShot } from './support.ts'
 
 const MODE = webSnapshotMode()
 const HISTORY_SESSION_ID = 'chat-scroll-history-e2e'
@@ -80,7 +80,7 @@ interface FoldMotionSample {
   readonly ordinaryGrowth: boolean
   readonly top: number
   readonly bodyY: number
-  readonly earlierY: number
+  readonly earlierY: number | null
   readonly messageY: number | null
   readonly stepY: number | null
   readonly flowHeight: number
@@ -685,10 +685,29 @@ describe('web e2e: long Chat scroll contract', () => {
         await page.getByRole('menuitem', { name: 'Detailed', exact: true }).click()
         await dialog.getByRole('button', { name: 'Close', exact: true }).click()
         const thoughts = page.locator('[data-chat-turn="8"] [data-variant="think"]')
+        const earlierPrompt = '[data-chat-turn="8"][data-chat-flow-kind="user"]'
+        await wheelUntilVisible(page, earlierPrompt, -300)
+        await page.locator(earlierPrompt).getByText('VISIBLE_FOLD_EARLIER_ANCHOR', { exact: true }).waitFor()
         await expect.poll(() => thoughts.count()).toBe(6)
-        for (let index = 0; index < 6; index++) {
-          const button = thoughts.nth(index).getByRole('button').first()
+        const keys = await thoughts.evaluateAll(rows => rows.map(row => row.closest<HTMLElement>('[data-chat-group-key]')!.dataset.chatGroupKey!))
+        // Collect each box while mounted. The answer can consume the entire viewport at the floor.
+        const measured = new Map<string, { key: string; height: number; groupHeight: number }>()
+        const foldRows = '[data-chat-turn="8"][data-chat-group-key], [data-chat-turn="8"][data-turn-process-member="true"]'
+        for (const key of keys) {
+          const selector = `[data-chat-group-key=${JSON.stringify(key)}] [data-variant="think"]`
+          await wheelUntilVisible(page, selector, 300)
+          const button = page.locator(selector).getByRole('button').first()
           if (await button.getAttribute('aria-expanded') !== 'true') await button.click()
+          await expect.poll(() => button.getAttribute('aria-expanded')).toBe('true')
+          await nextPaint(page)
+          const boxes = await page.locator(foldRows).evaluateAll((rows, selector) => rows
+            .filter(row => !row.parentElement?.closest(selector))
+            .map((row) => {
+              const height = row.getBoundingClientRect().height
+              return { key: row.getAttribute('data-chat-flow-key')!, height: height + (Number.parseFloat(getComputedStyle(row).marginTop) || 0),
+                groupHeight: row.hasAttribute('data-chat-group-key') ? height : 0 }
+            }), foldRows)
+          for (const box of boxes) measured.set(box.key, box)
         }
         await wheelTranscript(page, -600)
         await page.getByRole('button', { name: 'Back to bottom', exact: true }).click()
@@ -706,29 +725,30 @@ describe('web e2e: long Chat scroll contract', () => {
           }, offset)
           await nextPaint(page)
         }
-        const before = await page.locator('[data-conversation-scroll]').evaluate((host) => {
+        const before = await page.locator('[data-conversation-scroll]').evaluate((host, { boxes, foldRows }) => {
           const viewport = host.getBoundingClientRect()
           const composer = host.querySelector<HTMLElement>('[data-composer-seat]')!
           const body = [...host.querySelectorAll<HTMLElement>('[data-chat-turn="8"][data-chat-group-part="response"]')].at(-1)!
           const groups = [...host.querySelectorAll<HTMLElement>('[data-chat-turn="8"][data-chat-group-key]')]
-          const candidates = [...host.querySelectorAll<HTMLElement>('[data-chat-turn="8"][data-chat-group-key], [data-chat-turn="8"][data-turn-process-member="true"]')]
-            .filter(element => !element.parentElement?.closest('[data-chat-turn="8"][data-chat-group-key], [data-chat-turn="8"][data-turn-process-member="true"]'))
+          const candidates = new Map([...host.querySelectorAll<HTMLElement>(foldRows)].map(row => [row.dataset.chatFlowKey, row]))
           return { top: host.scrollTop, height: host.scrollHeight, viewportTop: viewport.top,
-            removed: candidates.map((element) => {
+            removed: boxes.map(({ key, height }) => {
+              const element = candidates.get(key)
+              if (!element) return { above: height, height }
               const rect = element.getBoundingClientRect()
               const margin = Number.parseFloat(getComputedStyle(element).marginTop) || 0
-              return { top: rect.top - viewport.top - margin, height: rect.height + margin }
+              return { above: Math.max(0, viewport.top - rect.top + margin), height: rect.height + margin }
             }),
             floor: Math.max(0, host.scrollHeight - host.clientHeight),
             viewport: host.clientHeight, visibleHeight: composer.getBoundingClientRect().top - viewport.top,
             bodyTop: body.getBoundingClientRect().top, bodyHeight: body.getBoundingClientRect().height,
             flowHeight: host.querySelector<HTMLElement>('[data-chat-flow]:has(> [data-slot="conversation.chat.flow"])')!.getBoundingClientRect().height,
-            groupHeight: groups.reduce((sum, group) => sum + group.getBoundingClientRect().height, 0),
+            groupHeight: boxes.reduce((sum, box) => sum + box.groupHeight, 0),
             visibleSteps: groups.reduce((sum, group) => {
               const rect = group.getBoundingClientRect()
               return sum + Math.max(0, Math.min(rect.bottom, composer.getBoundingClientRect().top) - Math.max(rect.top, viewport.top))
             }, 0) }
-        })
+        }, { boxes: [...measured.values()], foldRows })
         expect(before.groupHeight).toBeGreaterThan(before.visibleHeight * 3)
         if (scenario.bodyParagraphs === 32) expect(before.visibleSteps).toBe(0)
         else expect(before.visibleSteps).toBeGreaterThan(0)
@@ -755,12 +775,12 @@ describe('web e2e: long Chat scroll contract', () => {
         // Maintenance keeps the accepted message in the inbox, so its echo folds the earlier work before the Turn starts.
         const promptGate = Promise.withResolvers<undefined>()
         const maintenance = resolved.agent.runMaintenance(() => promptGate.promise)
-        const trace = page.evaluate(({ marker, race }) => new Promise<FoldMotionSample[]>((resolveTrace) => {
+        const trace = page.evaluate(({ marker, race, earlierPrompt }) => new Promise<FoldMotionSample[]>((resolveTrace) => {
           const host = document.querySelector<HTMLElement>('[data-conversation-scroll]')!
           const column = host.querySelector<HTMLElement>('[data-chat-flow]:has(> [data-slot="conversation.chat.flow"])')!
           const body = [...column.querySelectorAll<HTMLElement>('[data-chat-turn="8"][data-chat-group-part="response"]')].at(-1)!
-          const earlier = [...column.querySelectorAll<HTMLElement>('*')].find(element =>
-            element.children.length === 0 && element.textContent === 'VISIBLE_FOLD_EARLIER_ANCHOR')!
+          const earlier = () => [...column.querySelectorAll<HTMLElement>(`${earlierPrompt} *`)].find(element =>
+            element.children.length === 0 && element.textContent === 'VISIBLE_FOLD_EARLIER_ANCHOR')
           const samples: FoldMotionSample[] = []
           const visibleStep = [...column.querySelectorAll<HTMLElement>('[data-chat-turn="8"] [data-variant="think"] [role="button"]')].at(-1)
           let frame = 0
@@ -806,7 +826,8 @@ describe('web e2e: long Chat scroll contract', () => {
               .find(element => element.textContent?.includes(marker))
             const step = stepPosition()
             samples.push({ t: performance.now(), ordinaryGrowth, top: host.scrollTop, bodyY: body.getBoundingClientRect().top,
-              earlierY: earlier.getBoundingClientRect().top, messageY: message?.getBoundingClientRect().top ?? null,
+              earlierY: earlier()?.getBoundingClientRect().top ?? null,
+              messageY: message?.getBoundingClientRect().top ?? null,
               stepY: step,
               flowHeight: column.getBoundingClientRect().height, height: host.scrollHeight,
               spacer: host.querySelector<HTMLElement>('[data-chat-turn-spacer]')!.getBoundingClientRect().height,
@@ -821,7 +842,7 @@ describe('web e2e: long Chat scroll contract', () => {
             host.removeAttribute('data-fold-probe-ready'); resolveTrace(samples)
           }, { once: true })
           sample(); host.setAttribute('data-fold-probe-ready', ''); frame = requestAnimationFrame(tick)
-        }), { marker: 'VISIBLE_FOLD_NEXT_0', race: scenario.name })
+        }), { marker: 'VISIBLE_FOLD_NEXT_0', race: scenario.name, earlierPrompt })
         await page.locator('[data-fold-probe-ready]').waitFor()
         let settled: ReturnType<WebScaffold['whenTurnSettled']> | undefined
         let samples: Awaited<typeof trace> = []
@@ -894,7 +915,7 @@ describe('web e2e: long Chat scroll contract', () => {
         const removedHeight = first.bodyY + first.top - last.bodyY - last.top
         const boundaryGrowth = closedBoxesHeight - removedHeight
         const aboveRemoved = Math.min(removedHeight,
-          before.removed.reduce((sum, box) => sum + Math.min(box.height, Math.max(0, -box.top)), 0))
+          before.removed.reduce((sum, box) => sum + Math.min(box.height, box.above), 0))
         const remainingHeight = last.height - last.spacer
         const newHeight = remainingHeight - before.height + removedHeight
         const baseTop = Math.max(0, before.top - aboveRemoved)
@@ -926,7 +947,7 @@ describe('web e2e: long Chat scroll contract', () => {
           .map((sample, index) => Math.abs(sample.bodyY - samples[index]!.bodyY))
         const secondMovement = range(afterFold.map(sample => sample.bodyY))
         const secondInputMovement = range(afterFold.flatMap(sample => sample.messageY === null ? [] : [sample.messageY]))
-        const earlierShift = first.earlierY - last.earlierY
+        const earlierShift = first.earlierY === null || last.earlierY === null ? null : first.earlierY - last.earlierY
         await writeFile(join(evidence, 'motion.json'), JSON.stringify({ scenario, before, closedBoxesHeight, removedHeight, boundaryGrowth, aboveRemoved,
           remainingHeight, newHeight, expectedTop, expectedSpacer, expectedBodyShift, bodyShift, ordinaryFollow,
           earlierShift, reversal, inputReversal, stepReversal, secondMovement, secondInputMovement,
@@ -973,8 +994,9 @@ describe('web e2e: long Chat scroll contract', () => {
         expect.soft(ordinaryInputReversal).toBeLessThanOrEqual(GEOMETRY_TOLERANCE)
         expect.soft(secondMovement).toBeLessThanOrEqual(GEOMETRY_TOLERANCE)
         expect.soft(secondInputMovement).toBeLessThanOrEqual(GEOMETRY_TOLERANCE)
-        if (first.earlierY >= before.viewportTop) {
-          expect.soft(Math.abs(earlierShift - ordinaryFollow)).toBeLessThanOrEqual(GEOMETRY_TOLERANCE)
+        if (first.earlierY !== null && first.earlierY >= before.viewportTop) {
+          expect(earlierShift).not.toBeNull()
+          expect.soft(Math.abs(earlierShift! - ordinaryFollow)).toBeLessThanOrEqual(GEOMETRY_TOLERANCE)
         }
         if (scenario.name === 'body-only' || scenario.name === 'large-input') expect.soft(last.spacer).toBeLessThanOrEqual(GEOMETRY_TOLERANCE)
         expect.soft(last.messageY).not.toBeNull()
@@ -1058,6 +1080,7 @@ describe('web e2e: long Chat scroll contract', () => {
   })
 
   it.skipIf(MODE === 'record')('keeps a running Session stationary when returning with output held', async () => {
+    const targetSession = 'chat-running-return-a-e2e'
     const fixtureA = await createChatScrollFixture({ markerPrefix: 'RETURN_A', title: 'CHAT_RUNNING_RETURN_A' })
     const fixtureB = await createChatScrollFixture({ markerPrefix: 'RETURN_B', title: 'CHAT_RUNNING_RETURN_B', turns: 32 })
     const heldMarker = 'CHAT_RUNNING_RETURN_HELD'
@@ -1085,7 +1108,7 @@ describe('web e2e: long Chat scroll contract', () => {
       failureShot: 'screenshots/chat-running-return/web-e2e-chat-running-return',
       replay: [replayEntry(chunks)],
       seeds: [
-        { fixture: fixtureA, id: 'chat-running-return-a-e2e' },
+        { fixture: fixtureA, id: targetSession },
         { fixture: fixtureB, id: 'chat-running-return-b-e2e' },
       ],
     }, async (world) => {
@@ -1153,7 +1176,8 @@ describe('web e2e: long Chat scroll contract', () => {
               const node = [...column.querySelectorAll<HTMLElement>('p')]
                 .find(element => element.textContent?.trim() === marker)
               const rect = node?.getBoundingClientRect()
-              const sessionA = column.textContent.includes(identity)
+              const sessionA = host.closest<HTMLElement>('[data-conversation-session]')?.dataset.conversationSession === identity
+                && column.querySelector('[data-chat-flow-key], [data-streaming="true"]') !== null
               samples.push({
                 frame: ordinal++, t: performance.now(), sessionA,
                 markerY: rect === undefined ? null : rect.top - viewport.top,
@@ -1178,7 +1202,7 @@ describe('web e2e: long Chat scroll contract', () => {
           document.addEventListener('dsh-test-return-stop', finish, { once: true })
           document.documentElement.dataset.returnProbe = 'ready'
           frame = requestAnimationFrame(tick)
-        }), { marker, identity: 'CHAT_SCROLL_RETURN_A_' })
+        }), { marker, identity: targetSession })
         try {
           await page.locator('html[data-return-probe="ready"]').waitFor()
           await result.click()
@@ -1314,6 +1338,11 @@ describe('web e2e: long Chat scroll contract', () => {
       await wheelTranscript(world.page, -1_200)
       await backToBottom.waitFor({ timeout: 10_000 })
       await expectControls()
+      const viewport = world.page.viewportSize()!
+      for (const height of [620, 940, viewport.height]) {
+        await world.page.setViewportSize({ width: viewport.width, height })
+        await expectControls()
+      }
       await wheelTranscript(world.page, -1_200)
       await expectControls()
 
@@ -1479,7 +1508,6 @@ describe('web e2e: long Chat scroll contract', () => {
 
       await settled
       await expect.poll(() => world.page.locator('[data-streaming="true"]').count(), { timeout: 15_000 }).toBe(0)
-      await world.page.getByText(LIVE_TEXT_DONE, { exact: false }).last().waitFor({ timeout: 15_000 })
       await world.page.unroute('**/api/session/page')
 
       let additionalPages = 0
@@ -1490,6 +1518,7 @@ describe('web e2e: long Chat scroll contract', () => {
         if (await world.page.locator('[data-chat-history]').getByRole('button').isDisabled()) break
       }
       expect(additionalPages).toBeGreaterThan(0)
+      await wheelToHistoryStart(world.page)
       // The whole log is loaded: turn 1's unique marker renders in the
       // transcript (scoped: the sidebar search row also carries it) and no
       // page remains.
@@ -1498,6 +1527,10 @@ describe('web e2e: long Chat scroll contract', () => {
       const history = world.page.locator('[data-chat-history]')
       expect(await history.getAttribute('data-chat-history')).toBe('idle')
       expect(await history.getByRole('button', { name: 'Start of conversation', exact: true }).isDisabled()).toBe(true)
+      await world.page.getByRole('button', { name: 'Back to bottom', exact: true }).click()
+      await expectBottom(world.page)
+      await world.page.getByText(LIVE_TEXT_DONE, { exact: false }).last().waitFor({ timeout: 15_000 })
+      await expectMarkerAboveComposer(world.page, LIVE_TEXT_DONE)
       assertClean(world)
     })
   }, 180_000)
@@ -1548,7 +1581,7 @@ describe('web e2e: long Chat scroll contract', () => {
           'Inspect the recorded operations while I scroll the conversation.',
         )
         await world.page.getByRole('button', { name: 'Send message', exact: true }).click()
-        const group = world.page.locator('[data-step-process]:has([data-variant="think"][data-state="running"])')
+        const group = world.page.locator(`[data-step-process][data-chat-turn="${HISTORY_FIXTURE.turns + 1}"]`)
         await group.locator('[data-process-activity]').click()
         await group.locator('[data-variant="think"][data-state="running"] [data-disclosure-row]').click()
         const body = group.locator('[data-step-process-body]')
@@ -1659,7 +1692,9 @@ describe('web e2e: long Chat scroll contract', () => {
       await firstUnloaded.waitFor({ state: 'visible' })
       expect((await scrollGeometry(world.page)).scrollTop).toBe(bodyBeforeRailScroll.scrollTop)
 
-      const beforeRows = await loadedFlowRows(world.page)
+      const marker = world.page.locator('[data-conversation-scroll]')
+        .getByText(HISTORY_FIXTURE.markers.user(1), { exact: false })
+      expect(await marker.count()).toBe(0)
       await firstUnloaded.focus()
       const tooltip = world.page.getByRole('tooltip')
       await expect.poll(() => tooltip.count(), { timeout: 15_000 }).toBe(1)
@@ -1692,20 +1727,16 @@ describe('web e2e: long Chat scroll contract', () => {
       expect(transcriptLayers.rail).toBeGreaterThan(transcriptLayers.codeBanner)
       await world.page.keyboard.press('Enter')
 
-      // The jump pages history in and lands on turn 1: its mark flips to the
-      // loaded label and becomes current, the window grew, and the turn-1
-      // user row sits at the reading line.
+      // The loaded mark becomes current and the turn-1 user row lands at the reading line.
       const firstLoaded = rail.getByRole('button', { name: 'Jump to turn 1', exact: true })
       await expect.poll(() => firstLoaded.count(), { timeout: 60_000 }).toBe(1)
       await expect.poll(() => firstLoaded.getAttribute('aria-current'), { timeout: 15_000 }).toBe('true')
-      expect(await loadedFlowRows(world.page)).toBeGreaterThan(beforeRows)
       // Drop mark focus so its hover/focus preview (which echoes the prompt
       // marker) leaves the DOM before the transcript count below.
       await firstLoaded.evaluate((el) => { (el as HTMLElement).blur() })
       await expect.poll(() => world.page.getByRole('tooltip').count(), { timeout: 15_000 }).toBe(0)
       await nextPaint(world.page)
-      const marker = world.page.locator('[data-conversation-scroll]')
-        .getByText(HISTORY_FIXTURE.markers.user(1), { exact: false })
+      await marker.waitFor({ state: 'visible' })
       expect(await marker.count()).toBe(1)
       const scrollport = await world.page.locator('[data-conversation-scroll]').boundingBox()
       const row = await marker.boundingBox()
@@ -1786,7 +1817,9 @@ describe('web e2e: long Chat scroll contract', () => {
 
       const liveRowSelector = `[data-chat-call-id="${LIVE_TOOL_CALL_ID}"] [data-sample="bash"] [data-disclosure-row]`
       const liveRow = world.page.locator(liveRowSelector)
-      await expandOwningTurnProcess(world.page, liveRow)
+      const process = `[data-turn-process="${TOOL_FIXTURE.turns + 1}"]`
+      await wheelUntilVisible(world.page, process, -300)
+      await expandTurnProcess(world.page, TOOL_FIXTURE.turns + 1)
       await wheelUntilVisible(world.page, liveRowSelector, -300)
       const toolAnchor = await liveRow.evaluate((row) => {
         const flow = row.closest<HTMLElement>('[data-chat-anchor-key]')
@@ -1805,19 +1838,22 @@ describe('web e2e: long Chat scroll contract', () => {
       // This cycle tests disclosure retention, not pagination: keep auto-prefetch from moving its scroll-away endpoint.
       const historyGate = Promise.withResolvers<undefined>()
       const pendingHistory = new Set<Promise<void>>()
-      let historyHeld = false
+      let historyCut: number | undefined
       const holdHistory = (route: Route): Promise<void> => {
-        historyHeld = true
+        const body = route.request().postDataJSON() as { payload: { args: { request: { beforeSeq: number } } } }
+        historyCut = body.payload.args.request.beforeSeq
         const work = historyGate.promise.then(() => route.continue())
         pendingHistory.add(work)
         return work.finally(() => { pendingHistory.delete(work) })
       }
       await world.page.route('**/api/session/page', holdHistory, { times: 1 })
       try {
-        const beforeRows = await loadedFlowRows(world.page)
         await wheelToHistoryStart(world.page)
-        await expect.poll(() => historyHeld, { timeout: 10_000 }).toBe(true)
-        expect(await loadedFlowRows(world.page)).toBe(beforeRows)
+        await expect.poll(() => historyCut, { timeout: 10_000 }).toBeDefined()
+        // Offscreen rows unmount, so compare the first mounted prompt with the held page boundary.
+        const firstPrompt = parseSeedFixture(TOOL_FIXTURE.log).events.find(event => event.type === 'user/message' && event.seq >= historyCut!)!
+        const prompt = world.page.locator('[data-chat-flow-kind="user"]').first()
+        expect(await prompt.getAttribute('data-chat-reading-seq')).toBe(String(firstPrompt.seq))
         await world.page.getByRole('button', { name: 'Back to bottom', exact: true }).click()
         await expectBottom(world.page)
       } finally {
@@ -1955,7 +1991,8 @@ describe('web e2e: long Chat scroll contract', () => {
       const lastToolRow = world.page.locator(
         `[data-chat-call-id="chat-scroll-${String(INPUTS_FIXTURE.turns).padStart(3, '0')}-1"] [data-sample="bash"] [data-disclosure-row]`,
       )
-      await expandOwningTurnProcess(world.page, lastToolRow)
+      await expandTurnProcess(world.page, INPUTS_FIXTURE.turns)
+      await expect.poll(() => world.page.locator('[data-chat-motion="reveal"]').count()).toBe(0)
       await lastToolRow.focus()
       await world.page.keyboard.press('End')
       await expectBottom(world.page)

@@ -2,13 +2,13 @@
 import type { RefObject } from 'react'
 import type { MessageId } from '@deepseek-ai/dsh-llm/types'
 import type { SessionId, SessionSeq } from '@deepseek-ai/dsh-session/types'
-import type { PendingSubmission } from '@deepseek-ai/dsh-api-session-controller/client'
+import type { PendingSubmission, SessionFace } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { FileAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type { InboxState } from '@deepseek-ai/dsh-agent/types'
 import type {
-  CommandNode, CompactionSummaryNode, ConversationLocationDataStore, ConversationTurnDataMap,
+  CommandNode, CompactionSummaryNode, ContextMessageNode, ConversationLocationDataStore, ConversationTurnDataMap,
   TextInteractionGesture, TextInteractionSurface,
-  ConversationGroupData, GroupSnapshot,
+  ConversationGroupData, ConversationGroupedView, ConversationNodeAssembler, GroupSnapshot,
   MessageImageLoader, MessageImageSource, MessageImagesOwnerProps, RenderEntry, TurnLocation, UserTextFacts, UserTextInput,
 } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {
@@ -26,7 +26,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-session/client'
 import type { createChatStore } from '../stores.ts'
 import type { ChatPresentationPolicy } from '../presentation-policy.ts'
 import type { FlowMotionRows } from '../chat/flow-motion.ts'
-import type { ToolCallId } from './store.ts'
+import type { DisclosureOwner, ToolCallId } from './store.ts'
 import type { ChatConversationViewNode, ChatNode, ChatNodeKind } from './chat-nodes.ts'
 import type {
   ChatNodeProcessSource, ChatNodeSource, ChatSnapshot, ChatTurnProcessPresentation,
@@ -172,23 +172,28 @@ export type UseChatNodeTurnData = <Key extends Extract<keyof ConversationTurnDat
 
 /**
  * Subscribe to enclosing-Turn resets and own one initially collapsed disclosure.
- * Each invocation has independent open state; display-mode changes do not reset it.
+ * @param id - stable key within this Node for restoration after remount. Omit for invocation-local state.
  * @returns the current open state, explicit setter, and toggle action.
  */
-export type UseDisclosure = () => {
-  readonly expanded: boolean
-  /** @param open - whether this disclosure is expanded. */
-  readonly setExpanded: (open: boolean) => void
-  readonly toggle: () => void
+export type UseDisclosure = {
+  (id?: string): {
+    readonly expanded: boolean
+    /** @param open - whether this disclosure is expanded. */
+    readonly setExpanded: (open: boolean) => void
+    readonly toggle: () => void
+  }
+  /** Nest named details so their parent can reset them independently of virtual remounts. */
+  readonly group?: (id: string) => { useDisclosure: UseDisclosure; reset: () => void }
 }
 
 /**
  * Searchable process hiding bound to the current node render's viewport.
  * @param hidden - desired hidden state.
  * @param reveal - browser-find and focus-protection callback.
+ * @param onHidden - optional callback for releasing content after the fold commits.
  * @returns the stable process-container ref.
  */
-export type UseGroupAction = (hidden: boolean, reveal: () => void) => RefObject<HTMLDivElement | null>
+export type UseGroupAction = (hidden: boolean, reveal: () => void, onHidden?: () => void) => RefObject<HTMLDivElement | null>
 
 /**
  * Plain header visibility bound to the flow's viewport, including growth on reveal.
@@ -197,14 +202,30 @@ export type UseGroupAction = (hidden: boolean, reveal: () => void) => RefObject<
  */
 export type UseGroupHeaderAction = (ref: RefObject<HTMLElement | null>, hidden: boolean) => void
 
+/** The sources for one detached Chat page on the same Session as the live transcript. */
+export interface ChatFlowScope {
+  readonly useChat: UseChat
+  readonly useChatNode: UseChatNode
+  readonly useChatNodeBottom: ChatFlowSlotProps['useChatNodeBottom']
+  readonly useChatNodeProcess: UseChatNodeProcess
+  readonly useChatGroup: ChatFlowSlotProps['useChatGroup']
+  readonly grouped: ConversationGroupedView<ConversationGroupData<'chat'>> | undefined
+}
+
+/** The authorized page returned by the Session reader, before attaching a Chat target. */
+export type ChatHistoryPage = NonNullable<Awaited<ReturnType<SessionFace['seekHistory']>>>
+
 /** Viewport capability supplied once for each rendered Chat flow. */
 export interface ChatFlowHookContext {
   readonly motion: FlowMotionRows
+  /** Detached pages share a Session with the live viewport but own independent row sources. */
+  readonly history?: ChatFlowScope
 }
 
 /** Flow-wide behavior hooks bound to one viewport, independently of Session identity. */
 export interface ChatFlowInjected {
   hooks: {
+    historyScope: SlotHookFactory<'conversation.chat.flow', () => ChatFlowScope | undefined>
     groupAction: SlotHookFactory<'conversation.chat.flow', UseGroupAction>
     groupHeaderAction: SlotHookFactory<'conversation.chat.flow', UseGroupHeaderAction>
   }
@@ -214,6 +235,8 @@ export interface ChatFlowInjected {
 export interface ChatNodeHookContext {
   readonly turnData: ConversationLocationDataStore<ConversationTurnDataMap> | undefined
   readonly disclosureReset: ObservableSnapshot<number>
+  /** Optional Session state for a Node's named disclosures. Unnamed disclosures remain local. */
+  readonly disclosureScope?: PropsStore<ChatStore> & { readonly nodeKey: string; readonly owner: DisclosureOwner }
   readonly useGroupAction: UseGroupAction
   readonly usePresentation: UsePresentation
 }
@@ -252,7 +275,8 @@ export interface ChatNodeOwnerProps {
   inspectCall: ((callId: ToolCallId) => void) | undefined
   /** Open one model request's inspector record; absent without an inspection target. */
   inspectRequest: ((turn: number, step: number) => void) | undefined
-  forkAt: (seq: number) => void
+  /** The live Session validates the rendered Turn end. Historical regions omit this action. */
+  forkAt?: ((seq: number, turn?: TurnLocation) => void) | undefined
   /** Session-authorized image loader supplied by the Chat view. */
   loadImage: MessageImageLoader
   /** Turn-process state when this Node belongs to a projected Turn. */
@@ -319,6 +343,20 @@ export interface ChatScrollPosition {
   readonly anchorKey: string
   readonly anchorTop: number
   readonly scrollTop: number
+  /** Durable position used for paging and for choosing a surviving row. */
+  readonly seq?: number
+  /** Last detached page containing this row. Reauthorize the range on every visit. */
+  readonly historyPage?: { readonly start: number; readonly end: number; readonly turn: number }
+  /** Offset inside a capped process group when the anchor was in its body. */
+  readonly groupTop?: number
+}
+
+/** Read and update this view's current semantic position. */
+export interface ChatScrollMemory {
+  /** Register the viewport's final capture before the Session reference releases. */
+  readonly registerFlush?: (flush: () => void) => () => void
+  save: (position: ChatScrollPosition | null) => void
+  read: () => ChatScrollPosition | null
 }
 
 /** Shared settings source for the performance row, composer, and turn tail. */
@@ -362,12 +400,35 @@ export interface ChatViewInjected {
   consumeOlder: () => boolean
   /** Jump loader: page history back through seq; resolves when the window covers it. */
   loadThrough: (seq: SessionSeq) => Promise<void>
+  /**
+   * Read one exact bounded window around an unloaded Turn, without touching the committed
+   * window. Omitted when this Session has no local exact reader, so a jump pages as before.
+   */
+  readWindow?: ((seq: number) => Promise<ChatHistoryPage | undefined>) | undefined
+  /** Read a contiguous history page. Cache hits can be used before the first paint. */
+  readRange?: ((start: number, end: number, cacheOnly: boolean) =>
+    ChatHistoryPage | Promise<ChatHistoryPage | undefined> | undefined) | undefined
+  /**
+   * Build one detached assembler over the Conversation registries, for a historical region.
+   * Omitted when this view cannot host a region, so no region is ever created.
+   */
+  createHistoryAssembler?: (() => ConversationNodeAssembler) | undefined
+  /**
+   * Re-check a captured read authority against the live Session.
+   * Omitted when the view cannot host a region, in which case no region is created.
+   */
+  holdsHistoryAuthority?: ((authority: NonNullable<ChatHistoryPage['authority']>) => boolean) | undefined
+  /** Registers this view with the renderer document's history retirement coordinator. */
+  registerHistoryView?: (() => { cleared(epoch: number): void; unmount(removed: boolean): void } | undefined) | undefined
   loadImage: MessageImageLoader
-  chatScroll: {
-    save: (position: ChatScrollPosition | null) => void
-    read: () => ChatScrollPosition | null
-  }
-  forkAt: (seq: number) => void
+  /** Resolve position access for one committed authorization generation. */
+  chatReadingPosition?: (epoch: number | undefined, occurrence: 'main' | 'embedded') => ChatScrollMemory
+  /** Position access used when no generation resolver is supplied. */
+  chatScroll: ChatScrollMemory
+  /** Register this main view's committed reading state until it changes or the view unmounts. */
+  setReadingView: (epoch: number | undefined, active: boolean) => () => void
+  /** The live Session validates the rendered Turn end. Historical regions omit this action. */
+  forkAt?: ((seq: number, turn?: TurnLocation) => void) | undefined
 }
 
 /** Session-owned node sources shared with the view, plus the flow's connection state. */
@@ -382,6 +443,10 @@ export type ChatFlowDataInjected = Pick<ChatViewInjected, 'keyedHooks'> & {
 export interface ChatFlowOwnerProps extends Pick<ChatNodeOwnerProps,
   'cwd' | 'openFile' | 'inspectCall' | 'inspectRequest' | 'forkAt' | 'loadImage'> {
   readonly entries: readonly RenderEntry[]
+  /** A detached history region must mount its target before its first alignment. */
+  readonly targetTurn?: number | undefined
+  /** Exact reading anchor within the initial history Turn, when known. */
+  readonly targetKey?: string | undefined
   readonly pendingInputs: readonly (PendingSubmission | InboxState['next-step'][number])[]
   readonly lastInputTurn: number | undefined
   readonly deferCollapse: boolean
@@ -407,6 +472,13 @@ export type ChatViewSlotProps =
 /** Full props shared by the user and output image entries. */
 export type MessageImagesProps =
   PropsRuntime<'conversation.chat.user.images' | 'conversation.chat.message.images'> & PropsRenderFactories
+
+/** Durable context offered to a relay renderer in its current Chat position. */
+export interface RelayOwnerProps {
+  readonly message: ContextMessageNode
+  /** Whether the recorded input renders as a Turn trigger. */
+  readonly waking: boolean
+}
 
 declare module '@deepseek-ai/dsh-client-ui-slots/client' {
   interface SessionStandardProps {
@@ -487,6 +559,10 @@ declare module '@deepseek-ai/dsh-client-ui-slots/client' {
       scope: 'session'
       owner: UserBeforeOwnerProps
     }
+    /** Relay presentation offered by the in-Turn context entry. All selectors declining keeps the context row. */
+    'conversation.chat.context.relay': { kind: 'chain'; scope: 'session'; owner: RelayOwnerProps }
+    /** Relay presentation offered by the Turn-trigger entry. All selectors declining keeps the trigger notice. */
+    'conversation.chat.turn-trigger.relay': { kind: 'chain'; scope: 'session'; owner: RelayOwnerProps }
     /**
      * Renderer for one consecutive group of durable message images. The owner
      * supplies image references, an authorized loader, and alignment. A

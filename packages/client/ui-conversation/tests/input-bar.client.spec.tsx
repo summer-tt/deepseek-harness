@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { contextMenuHook, responsiveHooks, themeHooks } from '@deepseek-ai/dsh-client-test-runtime'
+import type { InputTriggerLauncher } from '../src/client/contract/input.ts'
 // InputBar behavior over the editor + submit-machine wiring: Enter-send
 // semantics (IME guard, Shift newline, busy Enter policy, Ctrl/Meta steering,
 // repeat suppression), running semantics (input stays free; continuable
@@ -23,6 +24,7 @@ import {
 } from '@deepseek-ai/dsh-client-test-runtime'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type { SessionListState, SessionSnapshot } from '@deepseek-ai/dsh-api-session-controller/client'
+import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/types'
 import type { ContextPressureProjection } from '@deepseek-ai/dsh-token-meter/client'
 import { zh as commonZh } from '@deepseek-ai/dsh-client-locale/src/locales/zh.ts'
 import type { Context } from '@deepseek-ai/cordis'
@@ -39,6 +41,7 @@ import { InputBar } from '../src/client/skeleton/InputBar.tsx'
 import type { InputBarProps } from '../src/client/skeleton/InputBar.tsx'
 import { en, zh } from '../src/client/locales.ts'
 import { createComposerFileIntake } from '../src/client/input/file-intake.ts'
+import type { QueueEditView } from '../src/client/contract/queue-edit.ts'
 
 // Every fixture carries the resource hook the resources plugin merges into GlobalStandardProps.
 const useResource = (() => ({ status: 'none' as const, value: undefined, failure: undefined })) as GlobalStandardProps['useResource']
@@ -87,7 +90,8 @@ interface BenchOptions {
   subagent?: Exclude<SessionSnapshot['subagent'], null>
   disabled?: boolean
   inert?: boolean
-  blocked?: { readonly reason: string }
+  blocked?: NonNullable<InputBarProps['blocked']>
+  offlineStaging?: boolean
   workspacePickerOpen?: boolean
   onRequestWorkspace?: () => void
   promptError?: SessionSnapshot['promptError']
@@ -120,6 +124,7 @@ interface BenchOptions {
   toggleCommandMenu?: (selection: { start: number; end: number }) => void
   /** The page's `useMobile` answer (absent = a desktop device). */
   mobile?: boolean
+  queueEditor?: InputBarProps['queueEditor']
 }
 
 /** One pending queue row (the runtime snapshot shape, as the dock tests build it). */
@@ -132,15 +137,20 @@ function row(id: string): InboxState['next-turn'][number] {
 
 /** Real machine behind the bar entry: sink spy, no slash pipeline (plain text goes straight to the sink). */
 function bench(over?: BenchOptions) {
+  const queueSubmit = vi.fn<(mode: string) => void>()
   const sink = vi.fn<(
     text: string,
     attachmentIds: readonly DraftAttachmentId[],
     mode: 'queue' | 'steer',
     signal: AbortSignal,
   ) => Promise<SubmitOutcome>>(() => Promise.resolve({ kind: 'success' }))
+  const queueEdit = createSnapshotStore<QueueEditView>({
+    active: false, busy: false, canSend: false, canSteer: false, lostImages: false,
+  })
   const lex = over?.lexicon
   const session = createSnapshotStore<SessionSnapshot>(snapshotOf({
     running: over?.running ?? false,
+    ...(over?.offlineStaging === true ? { parkedHistoryOwner: 'verified' as never } : {}),
     subagent: over?.subagent ?? null,
     removed: over?.disabled ?? false,
     promptError: over?.promptError ?? null,
@@ -149,6 +159,8 @@ function bench(over?: BenchOptions) {
   const shell = new SessionInputShell({
     actx: SCTX,
     defaultSink: sink,
+    queueEditorBusy: () => queueEdit.getSnapshot().active,
+    queueEditorSubmit: (mode) => { queueSubmit(mode) },
     commandAttachments: { serialize: () => Promise.resolve([]), release: () => {}, unsupportedNotice: (token: string) => `${token.trim()} attachments-unsupported` },
     inbox: createSnapshotStore<InboxState>({
       'next-turn': over?.queue ?? [],
@@ -171,9 +183,10 @@ function bench(over?: BenchOptions) {
   const stop = vi.fn()
   const retry = vi.fn()
   const removeAttachment = vi.fn((id: DraftAttachmentId) => { shell.removeAttachment(id) })
-  const menuLauncher = createSnapshotStore<string | null>(over?.commandMenuOpen === true ? 'command' : null)
+  const menuLauncher = createSnapshotStore<InputTriggerLauncher | null>(over?.commandMenuOpen === true ? { source: 'command' } : null)
   const busyEnter = createSnapshotStore<'queue' | 'steer'>(over?.busyEnter ?? 'queue')
   const stopShortcut = createSnapshotStore<readonly string[]>(['Esc', 'Esc'])
+  const onlineOutboxSend = createSnapshotStore<SessionRequestId | undefined>(undefined)
   const slotCalls: { key: string; owner: unknown }[] = []
   const renderSlot = ((key: string, owner: object) => {
     slotCalls.push({ key, owner })
@@ -218,6 +231,10 @@ function bench(over?: BenchOptions) {
     useInput: bindSnapshotSelector(shell.state),
     inputActions: shell.actions,
     keyboard: shell,
+    useOfflineStaging: bindSnapshotSelector(createSnapshotStore(over?.offlineStaging === true)),
+    useOnlineOutboxSend: bindSnapshotSelector(onlineOutboxSend),
+    useQueueEdit: bindSnapshotSelector(queueEdit),
+    ...(over?.queueEditor === undefined ? {} : { queueEditor: over.queueEditor }),
     addFiles: over?.addFiles ?? (() => null),
     useFileUploads: bindSnapshotSelector(createSnapshotStore<DraftFileUploads>(over?.fileUploads ?? {})),
     retryFileUpload: undefined,
@@ -279,12 +296,236 @@ function bench(over?: BenchOptions) {
   const interruptButton = view.container.querySelector<HTMLButtonElement>('button[aria-label="停止生成"]')
   return {
     view, textarea, button, interruptButton, props, sink, shell, wiring: shell, session, stop, removeAttachment, slotCalls,
-    menuLauncher, busyEnter, stopShortcut, retry,
+    menuLauncher, busyEnter, stopShortcut, retry, onlineOutboxSend, queueEdit, queueSubmit,
     steerQueue: over?.steerQueue,
     get placeholder() { return placeholderOf(view.container) },
     get inputDisabled() { return textarea.getAttribute('aria-disabled') === 'true' },
   }
 }
+
+it('allows Queue and Steer under a verified transient relay block, and still honors other blocks', async () => {
+  const b = bench({ offlineStaging: true, running: true, draft: 'keep composing', blocked: { reason: 'Offline', allowOfflineStaging: true } })
+  const queue = b.view.getByRole('button', { name: zh['input.send.queue'] }) as HTMLButtonElement
+  const steer = b.view.getByRole('button', { name: zh['offline.stageSteer'] }) as HTMLButtonElement
+  expect(queue.disabled).toBe(false)
+  expect(steer.disabled).toBe(false)
+  expect(b.inputDisabled).toBe(false)
+  fireEvent.click(steer)
+  await vi.waitFor(() => { expect(b.sink.mock.calls[0]?.[2]).toBe('steer') })
+
+  b.view.rerender(<InputBar {...b.props} blocked={{ reason: 'Access ended' }} />)
+  expect(b.inputDisabled).toBe(true)
+})
+
+it('waits for slow Outbox confirmation and leaves Send usable for a new draft', () => {
+  vi.useFakeTimers()
+  onTestFinished(() => { vi.useRealTimers() })
+  const b = bench({ retryableFailure: 2 as SessionSeq })
+  const sending = () => b.view.queryByRole('button', { name: zh['input.sending'] })
+
+  act(() => { b.onlineOutboxSend.set('fast' as SessionRequestId) })
+  expect(b.view.queryByRole('button', { name: zh['input.continue'] })).toBeNull()
+  act(() => {
+    vi.advanceTimersByTime(100)
+    b.onlineOutboxSend.set(undefined)
+  })
+  act(() => { vi.advanceTimersByTime(250) })
+  expect(sending()).toBeNull()
+
+  act(() => { b.onlineOutboxSend.set('slow' as SessionRequestId) })
+  const send = b.view.getByRole('button', { name: zh['input.send'] }) as HTMLButtonElement
+  act(() => { vi.advanceTimersByTime(249) })
+  expect(sending()).toBeNull()
+  act(() => { vi.advanceTimersByTime(1) })
+  expect(sending()).toBe(send)
+  expect(send.disabled).toBe(true)
+  expect(send.getAttribute('aria-busy')).toBe('true')
+
+  writeDraft(b.shell, 'next prompt')
+  expect(sending()).toBeNull()
+  expect(send.disabled).toBe(false)
+  fireEvent.click(send)
+  expect(b.sink).toHaveBeenCalledOnce()
+})
+
+it('keeps one composer for a queue edit and routes every submission gesture to the queue delivery', async () => {
+  const queueEditor = {
+    send: vi.fn(), discard: vi.fn(), recover: vi.fn(), checkResult: vi.fn(), dismissMissingImages: vi.fn(),
+  } satisfies NonNullable<InputBarProps['queueEditor']>
+  const b = bench({ draft: 'The draft the adoption discards', queueEditor })
+  const ordinary = b.textarea
+  act(() => {
+    b.queueEdit.set({
+      active: true, busy: false, canSend: true, canSteer: false, lostImages: false,
+    })
+  })
+  // The same element now carries the queued message: no second text field exists.
+  expect(b.view.container.querySelector('[data-composer-input]')).toBe(ordinary)
+  expect(b.view.container.querySelectorAll('[data-composer-input]')).toHaveLength(1)
+  expect(b.view.container.querySelector('[data-composer-card]')?.hasAttribute('data-queue-edit')).toBe(true)
+  // The toolbar stays the ordinary one: command trigger, model seat, and attachments are untouched.
+  expect(b.view.getByRole('button', { name: zh['input.commands'] })).toBeTruthy()
+  // Every submission gesture delivers the queued row, never the ordinary sink.
+  writeDraft(b.shell, 'Edited queued text')
+  fireEvent.keyDown(ordinary, { key: 'Enter' })
+  await vi.waitFor(() => { expect(b.queueSubmit).toHaveBeenCalledOnce() })
+  expect(b.sink).not.toHaveBeenCalled()
+  fireEvent.click(b.button)
+  await vi.waitFor(() => { expect(b.queueSubmit).toHaveBeenCalledTimes(2) })
+  // One handler: the ordinary sink never admits the queued row as its own prompt.
+  expect(b.sink).not.toHaveBeenCalled()
+  expect(b.view.container.querySelector('[data-queue-edit-bar]')).toBeNull()
+  act(() => { b.queueEdit.set({ active: false, busy: false, canSend: false, canSteer: false, lostImages: false }) })
+  expect(b.view.container.querySelector('[data-composer-card]')?.hasAttribute('data-queue-edit')).toBe(false)
+  expect(b.view.container.querySelector('[data-composer-input]')).toBe(ordinary)
+})
+
+it('lets no undo step revive the draft an adoption discarded', () => {
+  const { textarea, shell } = bench({ draft: '' })
+  vi.useFakeTimers()
+  onTestFinished(() => { vi.useRealTimers() })
+  // An ordinary draft with its own undo history, made of separate steps.
+  writeDraft(shell, 'first')
+  vi.advanceTimersByTime(1100)
+  act(() => {
+    shell.editor.update(() => {
+      const first = $getRoot().getAllTextNodes()[0]
+      if ($isTextNode(first)) first.select(5, 5).insertText(' second')
+    }, { discrete: true })
+  })
+  expect(shell.snapshot.draft).toBe('first second')
+  // The adoption replaces the document and cuts that history.
+  const displaced = shell.adoptDraft('Queued message body', [])
+  expect(displaced).toEqual([])
+  expect(shell.snapshot.draft).toBe('Queued message body')
+  const flush = (): void => { act(() => { shell.editor.update(() => {}, { discrete: true }) }) }
+  // Not one step, nor two, nor three, returns any part of the dropped draft.
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    fireEvent.keyDown(textarea, { key: 'z', keyCode: 90, ctrlKey: true })
+    flush()
+    expect(shell.snapshot.draft).toBe('Queued message body')
+  }
+  // Redo cannot walk forward into it either.
+  fireEvent.keyDown(textarea, { key: 'z', keyCode: 90, ctrlKey: true, shiftKey: true })
+  flush()
+  expect(shell.snapshot.draft).toBe('Queued message body')
+})
+
+it('adopts multi-block queue text into the same editor without losing paragraph breaks', () => {
+  const { textarea, shell } = bench({ draft: 'The draft the adoption discards' })
+  const displaced = shell.adoptDraft('before\nafter\n', [])
+  expect(displaced).toEqual([])
+  // The real editor keeps every paragraph break the queue row carried, including
+  // the trailing empty block a pure-image row appends.
+  expect(shell.snapshot.draft).toBe('before\nafter\n')
+  expect(shell.snapshot.draft.trim()).toBe('before\nafter')
+  expect(textarea.textContent).toContain('before')
+  expect(textarea.textContent).toContain('after')
+})
+
+it.each(['queue', 'steer'] as const)('keeps the queue-edit shortcuts with the %s busy-Enter preference', async (busyEnter) => {
+  const queueEditor = {
+    send: vi.fn(), discard: vi.fn(), recover: vi.fn(), checkResult: vi.fn(), dismissMissingImages: vi.fn(),
+  } satisfies NonNullable<InputBarProps['queueEditor']>
+  const b = bench({ queueEditor, running: true, busyEnter })
+  act(() => { b.queueEdit.set({ active: true, busy: false, canSend: true, canSteer: true, lostImages: false }) })
+  writeDraft(b.shell, 'Edited queued text')
+  expect(b.view.container.querySelector('[data-queue-edit-bar]')).toBeNull()
+  expect(b.view.container.querySelectorAll('[data-composer-primary-action]')).toHaveLength(1)
+  fireEvent.keyDown(b.textarea, { key: 'Enter' })
+  await vi.waitFor(() => { expect(b.queueSubmit).toHaveBeenNthCalledWith(1, 'queue') })
+  fireEvent.click(b.view.getByRole('button', { name: zh['input.send.queue'] }))
+  await vi.waitFor(() => { expect(b.queueSubmit).toHaveBeenNthCalledWith(2, 'queue') })
+  fireEvent.keyDown(b.textarea, { key: 'Enter', metaKey: true })
+  await vi.waitFor(() => { expect(b.queueSubmit).toHaveBeenNthCalledWith(3, 'steer') })
+  expect(b.sink).not.toHaveBeenCalled()
+})
+
+it('keeps the transferred row in the composer while a plugin blocks input', () => {
+  const queueEditor = {
+    send: vi.fn(), discard: vi.fn(), recover: vi.fn(), checkResult: vi.fn(), dismissMissingImages: vi.fn(),
+  } satisfies NonNullable<InputBarProps['queueEditor']>
+  const b = bench({ queueEditor, draft: 'Edited queued text', blocked: { reason: 'Offline' } })
+  act(() => { b.queueEdit.set({ active: true, busy: false, canSend: true, canSteer: true, lostImages: false }) })
+  const send = b.view.getByRole('button', { name: zh['input.send.queue'] })
+  expect(send).toHaveProperty('disabled', true)
+  fireEvent.click(send)
+  expect(b.queueSubmit).not.toHaveBeenCalled()
+  expect(b.shell.snapshot.draft).toBe('Edited queued text')
+})
+
+it('offers no Steer for a queue edit whose target turn has ended', async () => {
+  const queueEditor = {
+    send: vi.fn(), discard: vi.fn(), recover: vi.fn(), checkResult: vi.fn(), dismissMissingImages: vi.fn(),
+  } satisfies NonNullable<InputBarProps['queueEditor']>
+  const b = bench({ queueEditor, running: true, busyEnter: 'steer' })
+  act(() => { b.queueEdit.set({ active: true, busy: false, canSend: true, canSteer: false, lostImages: false }) })
+  writeDraft(b.shell, 'Edited queued text')
+  // An accelerator against a closed turn queues the edit.
+  fireEvent.keyDown(b.textarea, { key: 'Enter', metaKey: true })
+  await vi.waitFor(() => { expect(b.queueSubmit).toHaveBeenNthCalledWith(1, 'queue') })
+  expect(b.sink).not.toHaveBeenCalled()
+})
+
+it('offers Resume and keeps ordinary submission outside the edit while it holds no document', async () => {
+  const queueEditor = {
+    send: vi.fn(), discard: vi.fn(), recover: vi.fn(), checkResult: vi.fn(), dismissMissingImages: vi.fn(),
+  } satisfies NonNullable<InputBarProps['queueEditor']>
+  const b = bench({ queueEditor })
+  // A saved edit awaiting an explicit gesture: nothing occupies the composer yet.
+  act(() => { b.queueEdit.set({ active: false, busy: false, canSend: false, canSteer: false, lostImages: false, recovery: 'draft', canRecover: true }) })
+  expect(b.view.container.querySelector('[data-composer-card]')?.hasAttribute('data-queue-edit')).toBe(false)
+  fireEvent.click(b.view.getByRole('button', { name: zh['queue.resume'] }))
+  expect(queueEditor.recover).toHaveBeenCalledOnce()
+  // The ordinary composer still works while the notice is up.
+  writeDraft(b.shell, 'An ordinary prompt')
+  fireEvent.keyDown(b.textarea, { key: 'Enter' })
+  await vi.waitFor(() => { expect(b.sink).toHaveBeenCalledOnce() })
+  expect(queueEditor.send).not.toHaveBeenCalled()
+})
+
+it('keeps ordinary submission working while a recovery is in flight', async () => {
+  const queueEditor = {
+    send: vi.fn(), discard: vi.fn(), recover: vi.fn(), checkResult: vi.fn(), dismissMissingImages: vi.fn(),
+  } satisfies NonNullable<InputBarProps['queueEditor']>
+  const b = bench({ queueEditor })
+  act(() => { b.queueEdit.set({ active: false, busy: true, canSend: false, canSteer: false, lostImages: false, recovery: 'transfer', canRecover: true }) })
+  writeDraft(b.shell, 'Typed while Resume resolves')
+  fireEvent.keyDown(b.textarea, { key: 'Enter' })
+  // A recovery in flight must never swallow the gesture that belongs to the draft.
+  await vi.waitFor(() => { expect(b.sink).toHaveBeenCalledOnce() })
+  expect(queueEditor.send).not.toHaveBeenCalled()
+})
+
+it('reports an unconfirmed delivery and offers Check outside the edit', async () => {
+  const queueEditor = {
+    send: vi.fn(), discard: vi.fn(), recover: vi.fn(), checkResult: vi.fn(), dismissMissingImages: vi.fn(),
+  } satisfies NonNullable<InputBarProps['queueEditor']>
+  const b = bench({ queueEditor })
+  act(() => { b.queueEdit.set({ active: false, busy: false, canSend: false, canSteer: false, lostImages: false, delivery: 'unknown', canCheck: true }) })
+  fireEvent.click(b.view.getByRole('button', { name: zh['queue.checkResult'] }))
+  expect(queueEditor.checkResult).toHaveBeenCalledOnce()
+  // The ordinary composer keeps working beside the verdict.
+  writeDraft(b.shell, 'An ordinary prompt')
+  fireEvent.keyDown(b.textarea, { key: 'Enter' })
+  await vi.waitFor(() => { expect(b.sink).toHaveBeenCalledOnce() })
+})
+
+it('keeps a queued draft literal instead of adjudicating it as a command', async () => {
+  const queueEditor = {
+    send: vi.fn(), discard: vi.fn(), recover: vi.fn(), checkResult: vi.fn(), dismissMissingImages: vi.fn(),
+  } satisfies NonNullable<InputBarProps['queueEditor']>
+  const b = bench({ queueEditor })
+  act(() => { b.queueEdit.set({ active: true, busy: false, canSend: true, canSteer: false, lostImages: false }) })
+  // Queue text that happens to start with "/" is delivered verbatim, not run as a command.
+  writeDraft(b.shell, '/model gpt-5')
+  fireEvent.keyDown(b.textarea, { key: 'Enter' })
+  await vi.waitFor(() => { expect(b.queueSubmit).toHaveBeenCalledOnce() })
+  expect(b.sink).not.toHaveBeenCalled()
+  // Adjudication never ran: the machine never entered a command phase.
+  expect(b.shell.snapshot.phase).toBe('plain')
+  expect(b.shell.snapshot.claim).toBeUndefined()
+})
 
 it('offers the play action only for an empty, idle composer with an eligible failure', async () => {
   const b = bench({ retryableFailure: 2 as SessionSeq })
@@ -807,6 +1048,8 @@ describe('image draft rail', () => {
       { kind: 'image' as const, id: 'draft-1' as DraftAttachmentId, file, previewUrl: 'blob:draft-1' },
       { kind: 'image' as const, id: 'draft-2' as DraftAttachmentId, file: extra, previewUrl: 'blob:draft-2' },
     ]
+    vi.useFakeTimers()
+    onTestFinished(() => { vi.useRealTimers() })
     const result = bench({ attachments })
     const { view, textarea, sink, removeAttachment } = result
     expect((view.getByRole('button', { name: '发送消息' }) as HTMLButtonElement).disabled).toBe(false)
@@ -817,8 +1060,9 @@ describe('image draft rail', () => {
     sink.mockImplementationOnce(() => new Promise<SubmitOutcome>((resolve) => { settle = resolve }))
     fireEvent.keyDown(textarea, { key: 'Enter' })
     expect(sink).toHaveBeenCalledWith('', ['draft-1'], 'queue', expect.any(AbortSignal), expect.any(Function))
-    // The rail keeps the sent image, and Send shows progress, until the Host accepts the message.
     expect(attachmentOwner(result.slotCalls).attachments).toEqual([attachments[0]])
+    expect(view.queryByRole('button', { name: '正在发送消息' })).toBeNull()
+    act(() => { vi.advanceTimersByTime(250) })
     const sending = view.getByRole('button', { name: '正在发送消息' }) as HTMLButtonElement
     expect(sending.disabled).toBe(true)
     expect(sending.getAttribute('aria-busy')).toBe('true')
@@ -1214,10 +1458,9 @@ describe('running and lock semantics', () => {
       act(() => { vi.advanceTimersByTime(500) })
       expect(view.getByRole('tooltip').getAttribute('aria-label')).toBe('停止生成 Esc Esc')
 
-      // Disabling a hovered native button need not deliver mouseleave.
       act(() => { session.set(snapshotOf({ running: false })) })
-      expect(button.disabled).toBe(true)
-      expect(button.getAttribute('aria-label')).toBe('发送消息')
+      expect(view.queryByRole('button', { name: '停止生成' })).toBeNull()
+      expect((view.getByRole('button', { name: '发送消息' }) as HTMLButtonElement).disabled).toBe(true)
       expect(view.queryByRole('tooltip')).toBeNull()
     } finally {
       vi.useRealTimers()
@@ -1225,45 +1468,54 @@ describe('running and lock semantics', () => {
   })
 
   it('running switches the primary between Stop and Queue Send with the draft', async () => {
-    const { textarea, button, stop, sink, shell } = bench({ running: true })
+    const { textarea, button, stop, sink, shell, view } = bench({ running: true })
     expect(textarea.getAttribute('aria-disabled')).not.toBe('true')
     expect(button.getAttribute('aria-label')).toBe('停止生成')
     fireEvent.click(button)
     expect(stop).toHaveBeenCalledTimes(1)
 
     writeDraft(shell, '排队消息')
-    expect(button.getAttribute('aria-label')).toBe('排队发送')
+    expect(view.getByRole('button', { name: '排队发送' })).toBeDefined()
     writeDraft(shell, '   ')
-    expect(button.getAttribute('aria-label')).toBe('停止生成')
+    expect(view.getByRole('button', { name: '停止生成' })).toBeDefined()
     writeDraft(shell, '排队消息2')
-    expect(button.getAttribute('aria-label')).toBe('排队发送')
-    fireEvent.click(button)
+    fireEvent.click(view.getByRole('button', { name: '排队发送' }))
     expect(sink).toHaveBeenCalledWith('排队消息2', [], 'queue', expect.any(AbortSignal), expect.any(Function))
-    await vi.waitFor(() => { expect(button.getAttribute('aria-label')).toBe('停止生成') })
+    await vi.waitFor(() => { expect(view.getByRole('button', { name: '停止生成' })).toBeDefined() })
     expect(stop).toHaveBeenCalledTimes(1)
   })
 
   it('running keeps Stop beside the sending control until the Host accepts the message', async () => {
+    vi.useFakeTimers()
+    onTestFinished(() => { vi.useRealTimers() })
     const { view, textarea, stop, sink } = bench({ running: true, draft: '排队消息' })
     let settle!: (outcome: SubmitOutcome) => void
     sink.mockImplementationOnce(() => new Promise<SubmitOutcome>((resolve) => { settle = resolve }))
     fireEvent.keyDown(textarea, { key: 'Enter' })
+    const stopButton = view.getByRole('button', { name: '停止生成' })
+    stopButton.focus()
+    act(() => { vi.advanceTimersByTime(250) })
     const sending = view.getByRole('button', { name: '正在发送消息' }) as HTMLButtonElement
     expect(sending.disabled).toBe(true)
-    fireEvent.click(view.getByRole('button', { name: '停止生成' }))
+    expect(document.activeElement).toBe(stopButton)
+    fireEvent.click(stopButton)
     expect(stop).toHaveBeenCalledTimes(1)
 
     await act(async () => { settle({ kind: 'success' }) })
 
     expect(view.queryByRole('button', { name: '正在发送消息' })).toBeNull()
-    expect(view.getAllByRole('button', { name: '停止生成' })).toHaveLength(1)
+    expect(view.getByRole('button', { name: '停止生成' })).toBe(stopButton)
+    expect(document.activeElement).toBe(stopButton)
   })
 
   it('running continuable subagent keeps Stop beside the sending control until the Host accepts', async () => {
+    vi.useFakeTimers()
+    onTestFinished(() => { vi.useRealTimers() })
     const { view, textarea, stop, sink } = bench({ running: true, draft: '排队消息', subagent: CONTINUABLE_CHILD })
     let settle!: (outcome: SubmitOutcome) => void
     sink.mockImplementationOnce(() => new Promise<SubmitOutcome>((resolve) => { settle = resolve }))
     fireEvent.keyDown(textarea, { key: 'Enter' })
+    act(() => { vi.advanceTimersByTime(250) })
     const sending = view.getByRole('button', { name: '正在发送消息' }) as HTMLButtonElement
     expect(sending.disabled).toBe(true)
     fireEvent.click(view.getByRole('button', { name: '停止生成' }))
@@ -1402,11 +1654,11 @@ describe('running and lock semantics', () => {
       file: new File([Uint8Array.of(1)], 'pixel.png', { type: 'image/png' }),
       previewUrl: 'blob:pixel',
     }
-    const { button, sink } = bench({ running: true, attachments: [attachment] })
+    const { button, sink, view } = bench({ running: true, attachments: [attachment] })
     expect(button.getAttribute('aria-label')).toBe('排队发送')
     fireEvent.click(button)
     expect(sink).toHaveBeenCalledWith('', ['draft-1'], 'queue', expect.any(AbortSignal), expect.any(Function))
-    await vi.waitFor(() => { expect(button.getAttribute('aria-label')).toBe('停止生成') })
+    await vi.waitFor(() => { expect(view.getByRole('button', { name: '停止生成' })).toBeDefined() })
   })
 
   it('running blocked composer keeps Stop with a retained draft', () => {
@@ -1492,11 +1744,11 @@ describe('running and lock semantics', () => {
     expect(stop).toHaveBeenCalledTimes(1)
 
     writeDraft(shell, '后续消息')
-    expect(button.getAttribute('aria-label')).toBe('排队发送')
+    const send = view.getByRole('button', { name: '排队发送' })
     expect(view.queryByRole('button', { name: '停止生成' })).toBeNull()
-    fireEvent.click(button)
+    fireEvent.click(send)
     expect(sink).toHaveBeenCalledWith('后续消息', [], 'queue', expect.any(AbortSignal), expect.any(Function))
-    await vi.waitFor(() => { expect(button.getAttribute('aria-label')).toBe('停止生成') })
+    await vi.waitFor(() => { expect(view.getByRole('button', { name: '停止生成' })).toBeTruthy() })
   })
 
   it('running continuable subagent Send follows the Steer preference like an ordinary session', () => {
@@ -1516,7 +1768,7 @@ describe('running and lock semantics', () => {
     const empty = bench({ running: true, busyEnter: 'steer', subagent })
     expect(empty.button.getAttribute('aria-label')).toBe('停止生成')
     expect(empty.button.disabled).toBe(false)
-    expect(empty.view.queryByRole('button', { name: '发送消息' })).toBeNull()
+    expect(within(empty.view.container).queryByRole('button', { name: '发送消息' })).toBeNull()
   })
 
   it.each([
@@ -2039,20 +2291,27 @@ describe('decorations', () => {
     expect(shell.snapshot).toMatchObject({ draft: '前  后', occurrences: [] })
   })
 
-  it('copy and cut expand a selected chip to its clipboard projection natively', async () => {
-    const { shell, textarea } = bench()
+  it.each([
+    { label: '会话一', text: '@[会话一](dsh-session:IncxIg)' },
+    { label: '协作会话', text: '@协作会话 [DSH session target: zr~89abcdef~session-peer]' },
+    { label: '地址不可用 · 协作会话', text: '@协作会话 [DSH session target unavailable from this Host]' },
+  ])('renders $label as a session chip and copies its outbound text', async ({ label, text }) => {
+    const { view, shell, textarea } = bench()
     act(() => {
       shell.setDraft('前 @w1 后')
       shell.insertReference({
-        source: 'reference', ref: 'w1', label: '会话一', appearance: 'session', clipboardText: '@w1',
+        source: 'reference', ref: text, label, appearance: 'session', clipboardText: text,
       }, { start: 2, end: 5, draftRev: shell.snapshot.draftRev })
       // Select the chip plus its flanking spaces: detect [1, 4).
       shell.editor.update(() => { $selectDetectSpan({ start: 1, end: 4 }) }, { discrete: true })
     })
+    const chip = view.container.querySelector('[data-composer-chip="reference"]')
+    expect(chip?.textContent).toBe(label)
+    expect(chip?.querySelector('svg')).not.toBeNull()
     const setData = vi.fn()
     fireEvent.copy(textarea, { clipboardData: { setData, getData: () => '' } })
-    expect(setData).toHaveBeenCalledWith('text/plain', ' @w1 ')
-    expect(shell.snapshot.draft).toBe('前 @w1 后')
+    expect(setData).toHaveBeenCalledWith('text/plain', ` ${text} `)
+    expect(shell.snapshot.draft).toBe(`前 ${text} 后`)
 
     act(() => {
       shell.editor.update(() => { $selectDetectSpan({ start: 1, end: 4 }) }, { discrete: true })
@@ -2061,7 +2320,7 @@ describe('decorations', () => {
     await vi.waitFor(() => {
       expect(shell.snapshot).toMatchObject({ draft: '前后', occurrences: [] })
     })
-    expect(setData).toHaveBeenLastCalledWith('text/plain', ' @w1 ')
+    expect(setData).toHaveBeenLastCalledWith('text/plain', ` ${text} `)
   })
 
   it('a lexicon-matched plain token renders the text-ref node', () => {
@@ -2229,8 +2488,8 @@ describe('command launcher chrome and control seats', () => {
     const launcher = view.getByLabelText('添加文件或调用指令')
     expect(launcher.getAttribute('aria-expanded')).toBe('false')
     fireEvent.click(launcher)
-    expect(toggleCommandMenu).toHaveBeenCalledExactlyOnceWith({ start: 2, end: 7 })
-    act(() => { menuLauncher.set('command') })
+    expect(toggleCommandMenu).toHaveBeenCalledExactlyOnceWith({ start: 2, end: 7 }, expect.any(String))
+    act(() => { menuLauncher.set({ source: 'command' }) })
     expect(launcher.getAttribute('aria-expanded')).toBe('true')
   })
 

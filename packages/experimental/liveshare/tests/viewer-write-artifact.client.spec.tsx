@@ -94,6 +94,7 @@ describe('Assembled liveshare viewer page on a writable share', () => {
 
     // The shared Session is running, and a read-only share leaves the composer inert with the reason
     // stated: the owner's run is not this page's to end.
+    await inputFixture.showHistory()
     await waitFor(() => {
       expect(document.querySelector('[data-sample="bash"]')).not.toBeNull()
     }, { timeout: 30_000 })
@@ -170,6 +171,7 @@ describe('Assembled liveshare viewer page on a writable share', () => {
     expect(document.querySelector('[contenteditable="true"]')?.textContent).toBe('')
     await act(async () => { owner?.completeReply('fx-alpha') })
     const replyText = `回声：${userText}。这是 fixture 的流式回复，用于验证打字机增长与定稿切换。`
+    await inputFixture.showHistory('reply')
     await waitFor(() => { expect(document.body.textContent).toContain(replyText) }, { timeout: 15_000 })
     expect(owner.history('fx-alpha').filter(event => event.type === 'assistant/message'
       && event.data.message.content.some(block => block.type === 'text' && block.text === replyText))).toHaveLength(1)

@@ -1,5 +1,5 @@
 ---
-description: "提供引用控件与 Markdown blockquote 展示的插件。"
+description: "提供选区操作并预览用户明确引用的文本。"
 kind: "package-reference"
 ---
 
@@ -9,7 +9,7 @@ kind: "package-reference"
 
 ## 概述
 
-`dsh-message-quotes` 在 Client 注册引用控件和转录渲染。消息保留普通 Markdown 文本，无需 quote 元数据或 content 索引。
+`dsh-message-quotes` 在客户端注册选区操作和引用预览。输入框通过各文本块内的 `quoteRanges` 记录选中的 Markdown 引用。粘贴以 `>` 开头的文本时，仍按普通文本显示。
 
 ## 目录
 
@@ -35,7 +35,7 @@ Web bundle 挂载此插件。Client 入口向 `ctx.uiConversation.interactions` 
 <details>
 <summary>实现细节 — 点击展开</summary>
 
-输入框使用共享的 [Markdown 格式化工具](../../client/ui-primitives/README.zh.md#rendering-agent-output) 编码引用文本；插件负责[引用识别与解码](src/client/quote-text.ts)。Quote 预览将正文及已识别的 Session 标签作为纯文本呈现，统一文字样式，不展示 reference chip 装饰。转录将引用旁的空行显示为一个空格，将该处其余的每个换行显示为换行，因此已发送消息保留草稿中的分行。选区是否可操作、原地定位与关闭由 conversation 交互服务负责；[`QuoteSelectionAction`](src/client/QuoteSelection.tsx) 从 DOM 提取文本，并在同一裁剪胶囊内以 `{ readText, clearSelection, dismiss }` 渲染 `conversation.chat.selection-actions` 次级条目。输入框负责 QuoteNode 编辑和序列化。
+共享的 [Markdown 工具](../../client/ui-primitives/README.zh.md#rendering-agent-output) 编解码摘录，并在合并文本块时校验偏移。[引用规则](src/client/quote-rule.ts) 只处理已标记的范围。Quote 预览将正文及已识别的 Session 标签作为纯文本呈现，统一文字样式，不展示 reference chip 装饰。转录将引用旁的空行显示为一个空格，将该处其余的每个换行显示为换行，因此已发送消息保留草稿中的分行。选区是否可操作、原地定位与关闭由 conversation 交互服务负责；[`QuoteSelectionAction`](src/client/QuoteSelection.tsx) 从 DOM 提取文本，并在同一裁剪胶囊内以 `{ readText, clearSelection, dismiss }` 渲染 `conversation.chat.selection-actions` 次级条目。输入框负责 QuoteNode 编辑和序列化。
 
 </details>
 
@@ -70,7 +70,7 @@ Web bundle 挂载此插件。Client 入口向 `ctx.uiConversation.interactions` 
 
 <a id="known-limitations-and-deferred-work"></a>
 
-- 识别范围为最多带三个前导空格的显式引用行；不实现 Markdown 懒惰续行或代码围栏解析。
+- 消息缺少引用偏移或偏移无效时保留原文。客户端无法从未标记的命令或 Markdown 引用推断文本是否来自选区。
 
 <a id="dev-note"></a>
 ### 开发备注

@@ -50,10 +50,26 @@ afterEach(async () => {
   lifetimes.clear()
   for (const host of hosts.splice(0)) host.remove()
   localStorage.clear()
+  sessionStorage.clear()
+  vi.unstubAllGlobals()
   vi.restoreAllMocks()
 })
 
 describe('BrowserController', () => {
+  it('restores a secondary window’s checkpoint independently for the same Session and tab id', () => {
+    const session = 'simultaneous-browser-tabs'
+    const primary = browserAddressCheckpoint({ kind: 'https', url: 'https://primary.example/', title: 'Primary page' }, 1)
+    const secondary = browserAddressCheckpoint({ kind: 'https', url: 'https://secondary.example/', title: 'Secondary page' }, 1)
+    createBrowserStore().create(session).actions.replace(TAB, primary)
+    vi.stubGlobal('dshDesktop', { isSecondaryWindow: true })
+    const store = createBrowserStore().create(session)
+    expect(store.getSnapshot().byTab[TAB]).toBeUndefined()
+    store.actions.replace(TAB, secondary)
+    expect(createBrowserStore().create(session).getSnapshot().byTab[TAB]).toEqual(secondary)
+    vi.unstubAllGlobals()
+    expect(createBrowserStore().create(session).getSnapshot().byTab[TAB]).toEqual(primary)
+  })
+
   it('restores only on request and redirects saved checkpoints to a replacement binding', () => {
     const h = harness()
     const saved = browserAddressCheckpoint({ kind: 'https', url: 'https://saved.example/', title: 'Saved page' }, 2)

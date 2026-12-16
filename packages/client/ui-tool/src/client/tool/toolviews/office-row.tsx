@@ -35,7 +35,7 @@ export function OfficeRow({
       fileContextMenuProps={getTriggerProps(path === undefined ? undefined : () => ({
         kind: 'file', value: { sessionId, path: resolveFilePath(path) },
       }))}
-      useDisclosure={useDisclosure}
+      useDisclosure={useDisclosure} disclosureId={block.callId}
       t={t}
       variant="read"
       toolName={toolName}

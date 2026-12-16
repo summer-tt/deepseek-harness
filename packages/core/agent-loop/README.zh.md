@@ -45,7 +45,9 @@ const handle = await ctx.agents.create({
 
 恢复会保留 Session 已记录的模型选择，除非其 `setup` 显式记录另一条路由；仅传入初始 `agentOptions` 不会覆盖已保存历史。
 
-每次 inbox 变更都会提交一条规范化的 `agent/inbox/spliced` 事件。投影注册表会同步折叠该事件，因此 `Session.append()` 返回时，实时投影已经反映该 splice。插入、编辑、移除、领取与取消都通过同一组标准 splice 坐标回放。普通删除携带 `outcome: 'canceled'` 并发出 `agent/inbox/discarded { message }`；领取使用不带 outcome 的纯删除，并发出 `agent/inbox/claimed`。每次插入都会发出 `agent/inbox/inserted { message }`。`MessageId` 在两个待处理列表之间保持唯一。需要被移除消息的消费方应使用 claimed 或 discarded 通知，而不依赖 splice 前的 `session/event` 投影视图。
+inbox 变更会提交规范化的 `agent/inbox/spliced` 事件，`Session.append()` 返回时投影已反映该操作。普通删除记录 `outcome: 'canceled'` 并发出 `agent/inbox/discarded`。领取记录没有 outcome 和回执的纯删除，并发出 `agent/inbox/claimed`。插入新消息时发出 `agent/inbox/inserted`。`MessageId` 在两个待处理列表之间保持唯一。
+
+`queueActionsVersion: 2` 支持按已读取的 `queueRevision` 移动或移交下一轮队列中的普通提示词。移动用一条 splice 记录原消息的新顺序。编辑操作按原顺序把文本和图片移交给调用方，并在 `editReceipt` 中记录内容和移交令牌的摘要。两种操作都不会唤醒驱动器或发出逐条消息通知。使用相同的消息 ID 和令牌重试移交，会返回已记录的内容，不再移除任何消息。
 
 ### 一个步骤做什么
 
@@ -112,7 +114,7 @@ loop 在发布工厂前等待必需的注册完成。它对模型选择和 inbox
 
 <a id="returned-input"></a>
 
-`inbox` 投影从同一组 splice 推导队列和已领取的消息。Host 检查点保存队列以及为尚未开启的步骤领取的消息。这些消息来自当前轮次，或来自因中断而结束的最近一个轮次。客户端视图提供队列。
+`inbox` 投影从同一组 splice 还原队列、为尚未开启的步骤领取的消息和编辑回执。Host 检查点保留当前轮次或中断轮次已领取的消息，以及每次移交的内容，供恢复时使用。fork 仅继承队列。客户端视图提供队列、队列版本和支持的操作版本。
 
 如果轮次在 `step/start` 前因失败或保留队列的 Stop 而结束，inbox 在循环记录 `turn/end` 前把已领取的整批消息按领取顺序放回 next-turn 队首；inbox 根据自己的 `clear()` 和 `claim()` 调用做决定，循环不持有放回状态。放回的输入等待正常唤醒。步骤开始、轮次被阻止或正常结束、以及清空队列的取消都会落定领取。Session 从中断轮次恢复时，inbox 在 `agent/created` 前放回为尚未开启的步骤领取的消息；fork 保留父会话的队列，但不放回父会话轮次留下的未开启领取。每次唤醒都在步骤开始前失败的消息留在队首，直到原因修复或拥有者移除它。
 

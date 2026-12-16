@@ -8,7 +8,7 @@ import {
   assertFixtureInventory, captureStableAria, compareOrRefreshGolden, fixtureUserPrompts,
   launchWebScaffold, seedSession, watchConsole, webSnapshotMode, type WebScaffold,
 } from './scaffold.ts'
-import { expandOwningTurnProcess, newEnglishPage, saveFailureShot, scrollIntoView } from './support.ts'
+import { expandOwningTurnProcess, expandTurnProcess, newEnglishPage, saveFailureShot, scrollIntoView } from './support.ts'
 
 const SNAPSHOT_DIR = fileURLToPath(new URL('../../../snapshots/web/tool-details', import.meta.url))
 const FIXTURE = fileURLToPath(new URL('../../../snapshots/web/tool-details/session.v3.jsonl', import.meta.url))
@@ -41,7 +41,7 @@ describe.skipIf(MODE === 'record')('web e2e: compact Tool details', () => {
     await sessionRow.waitFor({ timeout: 10_000 })
     await sessionRow.click()
     const skillRow = page.locator('[data-tool="create_goal"]')
-    await expandOwningTurnProcess(page, skillRow)
+    await expandTurnProcess(page, 1)
     await skillRow.waitFor({ timeout: 15_000 })
   }, 120_000)
 
@@ -55,49 +55,64 @@ describe.skipIf(MODE === 'record')('web e2e: compact Tool details', () => {
     // turn-tail create card carries the same `data-tool` marker without being
     // one of the keyed call views this case walks.
     const rows = page.locator('[data-chat-call-id] [data-tool]')
-    expect(await rows.count()).toBe(50)
-    for (const row of await rows.all()) {
-      await row.getByRole('button', { expanded: false }).first().click()
-      expect(await row.getByRole('listitem').count()).toBeGreaterThan(0)
-      expect(await row.locator('[class*="ioCard"]').count()).toBe(0)
-      expect(await row.getByRole('button', { name: 'Inspect', exact: true }).count()).toBe(1)
-    }
-    const agentRow = page.locator('[data-tool="list_agents"]').getByRole('listitem').first()
-    expect(await agentRow.getByRole('button').count()).toBe(0)
-    expect(await agentRow.locator('svg').count()).toBe(0)
-    // Read both positions in one browser task so scrolling cannot move the viewport between measurements.
-    const agentLayout = await agentRow.evaluate((element) => {
-      const description = element.querySelector('[class*="heading"] > span')!.getBoundingClientRect()
-      const name = element.querySelector('[class*="subtitle"]')!.getBoundingClientRect()
-      return { descriptionBottom: description.bottom, nameTop: name.top }
-    })
-    expect(agentLayout.descriptionBottom).toBeLessThanOrEqual(agentLayout.nameTop)
-    const changedTodos = page.locator('[data-tool="todo_write"]').nth(1)
-    await changedTodos.getByText('1 added · 1 updated · 1 removed', { exact: true }).waitFor()
-    for (const summary of await page.locator('[data-tool] details > summary').all()) await summary.click()
-    await page.locator('[data-tool="create_goal"]').getByText('Awaiting continuation', { exact: true }).waitFor()
-    const schema = page.locator('[data-tool="cordis_inspect_list"] pre').first()
-    await expect.poll(() => schema.textContent()).toContain('"properties"')
     const callIds = [
       ...Array.from({ length: 3 }, (_, index) => `details-call-${index + 1}`),
-      // The authored schedule_update round sits beside its schedule_create sibling, and the rounds of the current
-      // Schedule tools follow them.
       'details-call-3b',
       ...['c', 'd', 'e', 'f', 'g'].map(suffix => `details-call-3${suffix}`),
       ...Array.from({ length: 41 }, (_, index) => `details-call-${index + 4}`),
     ]
-    const snapshots = await Promise.all(callIds.map(id =>
-      captureStableAria(page, `[data-chat-call-id="${id}"] [data-tool]`, scaffold.workspaceCwd)))
+    await expect.poll(() => rows.count()).toBe(callIds.length)
+    const snapshots: string[] = []
+    for (const id of callIds) {
+      const selector = `[data-chat-call-id="${id}"] [data-tool]`
+      const row = page.locator(selector)
+      await expandOwningTurnProcess(page, row)
+      await row.getByRole('button', { expanded: false }).first().click()
+      await expect.poll(() => row.getByRole('listitem').count(), { message: id }).toBeGreaterThan(0)
+      expect(await row.locator('[class*="ioCard"]').count()).toBe(0)
+      expect(await row.getByRole('button', { name: 'Inspect', exact: true }).count()).toBe(1)
+      for (const summary of await row.locator('details > summary').all()) await summary.click()
+      if (id === 'details-call-1') await row.getByText('Awaiting continuation', { exact: true }).waitFor()
+      if (id === 'details-call-8') await row.getByText('1 added · 1 updated · 1 removed', { exact: true }).waitFor({ timeout: 5_000 })
+      if (id === 'details-call-9') await expect.poll(() => row.locator('pre').first().textContent()).toContain('"properties"')
+      if (id === 'details-call-21') {
+        const agentRow = row.getByRole('listitem').first()
+        expect(await agentRow.getByRole('button').count()).toBe(0)
+        expect(await agentRow.locator('svg').count()).toBe(0)
+        // Read both positions in one browser task so scrolling cannot move the viewport between measurements.
+        const agentLayout = await agentRow.evaluate((element) => {
+          const description = element.querySelector('[class*="heading"] > span')!.getBoundingClientRect()
+          const name = element.querySelector('[class*="subtitle"]')!.getBoundingClientRect()
+          return { descriptionBottom: description.bottom, nameTop: name.top }
+        })
+        expect(agentLayout.descriptionBottom).toBeLessThanOrEqual(agentLayout.nameTop)
+      }
+      // A later disclosure can move this call outside the mounted group window.
+      snapshots.push(await captureStableAria(page, selector, scaffold.workspaceCwd))
+    }
     const snapshot = snapshots.join('\n')
     await compareOrRefreshGolden(UI_EXPECTED, snapshot, MODE)
     await page.setViewportSize({ width: 360, height: 800 })
-    const cards = page.locator('[data-chat-call-id] [data-tool="schedule_create"]')
-    expect(await cards.count()).toBe(2)
-    for (const card of await cards.all()) {
+    await page.locator('[data-sidebar-collapsed="true"]').waitFor()
+    // Revisit the Schedule cards in recording order, including rows outside the virtual group window.
+    const group = page.locator('[data-step-process-body]').first()
+    await group.evaluate((element) => { element.scrollTop = 0 })
+    const revisit = async (id: string, name: string) => {
+      const row = group.locator(`[data-chat-call-id="${id}"] [data-tool="${name}"]`)
+      await expect.poll(async () => {
+        if (await row.count() === 1) return true
+        await group.evaluate((element) => { element.scrollTop += element.clientHeight / 2 })
+        return false
+      }, { timeout: 10_000, message: id }).toBe(true)
+      await scrollIntoView(row)
+      await row.getByRole('listitem').first().waitFor({ timeout: 5_000 })
+      return row
+    }
+    for (const id of ['details-call-3', 'details-call-3c']) {
+      const card = await revisit(id, 'schedule_create')
       expect(await card.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true)
     }
-    const reminders = page.locator('[data-chat-call-id="details-call-6"] [data-tool="schedule_list"]')
-    await scrollIntoView(reminders)
+    const reminders = await revisit('details-call-6', 'schedule_list')
     const list = reminders.getByRole('list').first()
     await list.evaluate((element) => {
       const second = element.children[1]!

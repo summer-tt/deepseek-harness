@@ -118,14 +118,17 @@ export const VIEWER_ENDPOINT_CLASSES = {
   'commands/execute': 'owner-only', // owner executes a slash command
   'job/kill': 'owner-only', // owner background jobs
   'session/create': 'owner-only', // owner creates a Session
+  'models/localCatalog': 'owner-only', // only the owner configures local model routes
   'models/initializeDefaultModel': 'owner-only', // owner initializes the deployment default model
   'desktopFiles/open': 'owner-only', // owner opens or reveals a Host path on the desktop
   'session/search': 'owner-only', // owner searches across Sessions
-  'session/selectModel': 'owner-only', // owner selects a Session model
+  'session/selectModel': 'owner-only', // legacy selection also changes the profile default
+  'session/selectSessionModel': 'owner-only', // owner selects a Session model
   'session/updateQueue': 'owner-only', // owner edits queued input
   'desktopFiles/applications': 'owner-only', // owner lists a Host file's desktop applications
   'sessionStatus/follow': 'owner-only', // owner reading reminders
   'sessionStatus/mark': 'owner-only', // owner reading reminders
+  'session/updateQueueAdvanced': 'owner-only', // owner reorders or restores queued input
   'credentials/describe': 'owner-only', // owner credentials; secrets never reach a reader
   'credentials/set': 'owner-only', // owner credentials; secrets never reach a reader
   'credentials/unset': 'owner-only', // owner credentials; secrets never reach a reader

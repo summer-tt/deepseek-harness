@@ -1,7 +1,7 @@
-import { checkpointRowsOf, createLiveSession, createUnpublishedSession, MemorySessionDataService, unsupportedModel } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { checkpointRowsOf, restoreCheckpoint, createLiveSession, createUnpublishedSession, MemorySessionDataService, unsupportedModel } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { Context } from '@deepseek-ai/cordis'
 import { agentEvents, type Agent } from '@deepseek-ai/dsh-agent'
-import { createUserMessage, freezeMessage } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, freezeMessage, type ImageBlock } from '@deepseek-ai/dsh-llm'
 import { buildForkSeed, type SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session'
 import type { Session as SessionInterface } from '@deepseek-ai/dsh-session'
 import SessionStore from '@deepseek-ai/dsh-session-store'
@@ -114,6 +114,7 @@ describe('ReactLoopInbox', () => {
     expect(ctx.sessionProjections.getProjections(session).values.inbox).toEqual({
       'next-turn': [pending],
       'next-step': [],
+      queueRevision: 1, queueActionsVersion: 2,
     })
     const row = checkpointRowsOf(ctx, session).inbox
 
@@ -165,6 +166,9 @@ describe('ReactLoopInbox', () => {
       content: [{ type: 'text', text: 'parent pending' }],
       source: { kind: 'user' },
     })
+    const edited = createUserMessage({ content: [{ type: 'text', text: 'parent draft' }], source: { kind: 'user' } })
+    parentInbox.append('next-turn', edited)
+    expect(parentInbox.transferQueueEdit(edited.id, 'token', parentInbox.queueRevision)).toMatchObject({ kind: 'applied' })
     parentInbox.append('next-turn', inherited)
     const events = parent.snapshotEvents()
     const cut = events.at(-1)!.seq
@@ -179,6 +183,7 @@ describe('ReactLoopInbox', () => {
 
     expect(child.inheritedEventCount).toBe(parent.snapshotEvents().length)
     expect(childInbox.nextTurn).toEqual([inherited])
+    expect(childInbox.transferQueueEdit(edited.id, 'token', 0, true)).toMatchObject({ kind: 'receipt-missing' })
 
     const own = createUserMessage({
       content: [{ type: 'text', text: 'child pending' }],
@@ -187,6 +192,128 @@ describe('ReactLoopInbox', () => {
     childInbox.append('next-turn', own)
     expect(childInbox.nextTurn).toEqual([inherited, own])
 
+  })
+
+  it('moves a prompt with one durable event and leaves other queue and step work in order', async () => {
+    const { ctx, session, inbox } = await inboxAgent('inbox-move')
+    const prompt = (text: string) => createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } })
+    const first = prompt('first')
+    const middle = prompt('middle')
+    const last = prompt('last')
+    const step = prompt('step')
+    const auxiliary = createUserMessage({ content: [], source: { kind: 'system-prompt' } })
+    inbox.splice('next-turn', 0, 0, [first, auxiliary, middle, last])
+    const revision = session.seq
+    inbox.append('next-step', step)
+    const before = session.seq
+    const notifications: string[] = []
+    ctx.on('agent/inbox/discarded', () => { notifications.push('discarded') })
+    ctx.on('agent/inbox/inserted', () => { notifications.push('inserted') })
+
+    expect(inbox.moveNextTurn(first.id, last.id, 'after', 0)).toEqual({ kind: 'stale', queueRevision: revision })
+    expect(inbox.moveNextTurn(first.id, auxiliary.id, 'after', revision)).toMatchObject({ kind: 'invalid-anchor' })
+    expect(inbox.moveNextTurn(auxiliary.id, first.id, 'after', revision)).toMatchObject({ kind: 'ineligible' })
+    expect(inbox.moveNextTurn(first.id, first.id, 'before', revision)).toMatchObject({ kind: 'invalid-anchor' })
+    expect(inbox.moveNextTurn(step.id, first.id, 'after', revision)).toMatchObject({ kind: 'missing' })
+    expect(inbox.moveNextTurn(middle.id, last.id, 'before', revision)).toMatchObject({ kind: 'unchanged' })
+    expect(session.seq).toBe(before)
+
+    expect(inbox.moveNextTurn(first.id, last.id, 'after', revision)).toEqual({ kind: 'applied', queueRevision: before + 1 })
+    expect(inbox.nextTurn).toEqual([auxiliary, middle, last, first])
+    expect(inbox.nextStep).toEqual([step])
+    expect(notifications).toEqual([])
+    expect(session.snapshotEvents().at(-1)).toMatchObject({
+      type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount: 4, inserted: [auxiliary, middle, last, first] },
+    })
+  })
+
+  it('transfers one prompt, keeps its original receipt private, and leaves ordinary work claimable', async () => {
+    const { ctx, session, inbox } = await inboxAgent('inbox-transfer')
+    const original = createUserMessage({ content: [{ type: 'text', text: 'original' }], source: { kind: 'user' } })
+    const later = createUserMessage({ content: [{ type: 'text', text: 'later' }], source: { kind: 'user' } })
+    const transferId = 'original-owner'
+    const notifications: string[] = []
+    ctx.on('agent/inbox/discarded', () => { notifications.push('discarded') })
+    ctx.on('agent/inbox/claimed', () => { notifications.push('claimed') })
+    inbox.splice('next-turn', 0, 0, [original, later])
+    expect(inbox.transferQueueEdit(original.id, transferId, 1, true)).toEqual({ kind: 'receipt-missing', queueRevision: 1 })
+    expect(inbox.transferQueueEdit(original.id, transferId, 0)).toEqual({ kind: 'stale', queueRevision: 1 })
+    expect(inbox.transferQueueEdit(original.id, transferId, 1)).toEqual({ kind: 'applied', queueRevision: 2, editContent: original.content })
+    expect(ctx.sessionProjections.getProjections(session).values.inbox).toEqual({
+      'next-turn': [later], 'next-step': [], queueRevision: 2, queueActionsVersion: 2,
+    })
+    expect(JSON.stringify(session.snapshotEvents())).not.toContain(transferId)
+    expect(notifications).toEqual([])
+    expect(inbox.remove(original.id)).toBe(false)
+    expect(inbox.claim('next-turn', 1)).toEqual([later])
+    expect(inbox.transferQueueEdit(later.id, transferId, 3, true)).toMatchObject({ kind: 'receipt-missing' })
+    expect(inbox.transferQueueEdit(original.id, 'another-owner', 3)).toMatchObject({ kind: 'missing' })
+    expect(inbox.transferQueueEdit(original.id, transferId, 1)).toEqual({ kind: 'replayed', queueRevision: 3, editContent: original.content })
+    expect(session.seq).toBe(3)
+  })
+
+  it('transfers mixed text, quotes and images in order and leaves unavailable attachments queued', async () => {
+    const { session, inbox } = await inboxAgent('inbox-images')
+    const image = {
+      type: 'image' as const,
+      attachment: {
+        attachmentId: brandString<ImageBlock['attachment']['attachmentId']>('image'),
+        mediaType: 'image/png' as const, bytes: 80, width: 1, height: 1,
+      },
+    }
+    const prompt = createUserMessage({
+      content: [image, { type: 'text', text: '> text', quoteRanges: [{ start: 0, end: 6 }] }, image],
+      source: { kind: 'user' },
+    })
+    const unavailable = createUserMessage({ content: [{ ...image, offloaded: true }], source: { kind: 'user' } })
+    const storedFile = createUserMessage({
+      content: [{ type: 'file', attachment: { attachmentId: image.attachment.attachmentId, bytes: 1, name: 'test.txt' } }],
+      source: { kind: 'user' },
+    })
+    inbox.splice('next-turn', 0, 0, [prompt, unavailable, storedFile])
+    expect(inbox.transferQueueEdit(unavailable.id, 'token', 1)).toEqual({ kind: 'ineligible', queueRevision: 1 })
+    expect(inbox.transferQueueEdit(storedFile.id, 'token', 1)).toEqual({ kind: 'ineligible', queueRevision: 1 })
+    expect(inbox.transferQueueEdit(prompt.id, 'token', 1)).toEqual({ kind: 'applied', queueRevision: 2, editContent: prompt.content })
+    expect(inbox.transferQueueEdit(prompt.id, 'token', 1, true)).toEqual({ kind: 'replayed', queueRevision: 2, editContent: prompt.content })
+    expect(inbox.nextTurn).toEqual([unavailable, storedFile])
+    expect(session.seq).toBe(2)
+  })
+
+  it('replays queue changes from usable, missing, and obsolete checkpoints', async () => {
+    const { ctx, session, inbox } = await inboxAgent('inbox-checkpoint')
+    const prompt = createUserMessage({ content: [{ type: 'text', text: 'transfer' }], source: { kind: 'user' } })
+    const next = createUserMessage({ content: [], source: { kind: 'user' } })
+    inbox.splice('next-turn', 0, 0, [prompt, next])
+    inbox.transferQueueEdit(prompt.id, 'owner', 1)
+    const checkpoint = checkpointRowsOf(ctx, session)
+    expect(checkpoint.inbox?.ver).toBe(4)
+    expect(inbox.claim('next-turn', 1)).toEqual([next])
+    const log = {
+      header: session.header, events: session.snapshotEvents(), inheritedEventCount: session.inheritedEventCount,
+      eventState: 'shared-frozen' as const,
+    }
+    const full = restoreCheckpoint(ctx, {}, log)
+    expect(restoreCheckpoint(ctx, checkpoint, log)).toEqual(full)
+    const obsolete = { inbox: {
+      ver: 3, seq: checkpoint.inbox!.seq,
+      val: { 'next-turn': [next], 'next-step': [], queueRevision: 2, receipts: [] },
+    } }
+    expect(restoreCheckpoint(ctx, obsolete, log)).toEqual(full)
+    expect(full.checkpoint.inbox?.val).toMatchObject({ claim: { pending: [next] }, receipts: [{ itemId: prompt.id }] })
+    expect(full.snapshot.values.inbox).toEqual({ 'next-turn': [], 'next-step': [], queueRevision: 3, queueActionsVersion: 2 })
+  })
+
+  it('does not restore a returned claim again once transferred to the editor', async () => {
+    const { session, inbox } = await inboxAgent('transfer-interrupted')
+    const prompt = createUserMessage({ content: [{ type: 'text', text: 'draft' }], source: { kind: 'user' } })
+    inbox.append('next-turn', prompt)
+    session.append('turn/start', { turn: 1 })
+    expect(inbox.claim('next-turn', 1)).toEqual([prompt])
+    session.append('turn/end', { turn: 1, reason: { kind: 'interrupted' } })
+    inbox.restoreInterrupted()
+    expect(inbox.transferQueueEdit(prompt.id, 'owner', inbox.queueRevision)).toMatchObject({ kind: 'applied' })
+    inbox.restoreInterrupted()
+    expect(inbox.hasPending).toBe(false)
   })
 
   it('updates the projection cell before session observers run', async () => {
@@ -206,7 +333,7 @@ describe('ReactLoopInbox', () => {
 
     expect(observed).toEqual([pending])
     expect(ctx.sessionProjections.getProjections(session).values.inbox).toEqual({
-      'next-turn': [pending], 'next-step': [],
+      'next-turn': [pending], 'next-step': [], queueRevision: 1, queueActionsVersion: 2,
     })
   })
 

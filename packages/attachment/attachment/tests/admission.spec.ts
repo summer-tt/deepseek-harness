@@ -118,6 +118,21 @@ describe('admitEncodedFile', () => {
 })
 
 describe('AttachmentStore.admitPromptContent', () => {
+  it('admits only ordered quote offsets and preserves every text block verbatim', async () => {
+    const { store } = storeOf()
+    const plain = { type: 'text' as const, text: '> one\n\n> two' }
+    const first = { start: 0, end: 5 }
+    const second = { start: 7, end: 12 }
+    const quoted = { ...plain, quoteRanges: [first, second] }
+    const missing = JSON.parse('[null]') as typeof first[]
+    const malformed = [[], missing, [second, first], [first, first], [{ start: -1, end: 5 }], [{ start: 1, end: 1 }],
+      [{ start: 0.5, end: 3 }], [{ start: 0, end: 1.5 }], [{ start: 0, end: 13 }], Array(13).fill(first)]
+    const admitted = await store.admitPromptContent([quoted, ...malformed.map(quoteRanges => ({ ...plain, quoteRanges }))])
+    expect(admitted).toStrictEqual([quoted, ...malformed.map(() => plain)])
+    first.end = 2
+    expect(admitted[0]).toMatchObject({ quoteRanges: [{ start: 0, end: 5 }, second] })
+  })
+
   it('passes through text and durable files without touching image storage', async () => {
     const store = Object.setPrototypeOf({
       saveImages: () => { throw new Error('prompts without image uploads must not reach the store') },

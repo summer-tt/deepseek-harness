@@ -1,4 +1,5 @@
 import type {} from '@deepseek-ai/dsh-client-ui-context-menu/client'
+import type { TextBlock } from '@deepseek-ai/dsh-llm/types'
 /** Browser Conversation assemble core, React adapter, shell, input, and text projection plugin. */
 export type {} from './user-text/session-reference-rule.ts'
 
@@ -14,6 +15,8 @@ export interface UserTextDataMap {
 
 /** Caller-supplied JSON business facts and text-transform flags, never services or actions; absent flags are disabled. */
 export interface UserTextFacts {
+  /** Explicit Markdown quotes in the joined text, as ordered half-open UTF-16 ranges without separators. */
+  readonly quoteRanges: NonNullable<TextBlock['quoteRanges']>
   /** Collapse whitespace runs in ordinary display text to one space. */
   readonly collapseWhitespace: boolean
   /** Remove display whitespace only at the document's outer edges, without crossing business nodes. */
@@ -101,11 +104,11 @@ export type {
 } from './contract/slots.ts'
 export type {
   BeginCommandRequest, CommandClaim, ConsumeTokenRequest, DraftAttachmentId, DraftInitializationOptions,
-  DraftInitializationResult, InputActions,
+  DraftInitializationResult, InputActions, InputTriggerLauncher,
   InputState, InsertReferenceRequest, InsertTextRequest, PickOutcome, SessionInput,
   SessionInputResolver, SubmitAttachment, SubmitOutcome,
 } from './contract/input.ts'
-export type { ArbitrateKey, ArbitrateOutcome, DraftInput, DraftQuote, DraftReference, DraftSnapshot, ReferenceInsert, TokenSpan } from './contract/draft-editor.ts'
+export type { ArbitrateKey, ArbitrateOutcome, ComposerOccurrenceId, DraftInput, DraftQuote, DraftReference, DraftSnapshot, ReferenceInsert, TokenSpan } from './contract/draft-editor.ts'
 export type { ComposerBlock, ComposerBlocks } from './contract/composer-blocks.ts'
 
 declare module '@deepseek-ai/cordis' {

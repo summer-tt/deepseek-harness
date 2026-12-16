@@ -2,6 +2,9 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-agent/types'
+import type {} from '@deepseek-ai/dsh-api-remote-access/client'
+import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
+import type { SessionHistoryCacheUsage } from './sessions/manager.ts'
 import type { ConnectionHandle } from '@deepseek-ai/dsh-client-connection/client'
 import type {} from '@deepseek-ai/dsh-client-file-upload/client'
 import { typertOwnedValue } from '@deepseek-ai/dsh-typert-protocol'
@@ -9,6 +12,10 @@ import { createSessionControlStream } from './transport.ts'
 import { ClientSessions } from './sessions/service.ts'
 import type { SessionRemotes } from './sessions/remotes.ts'
 import type {} from '../remote-events.ts'
+import { desktopHistoryBridge } from './sessions/desktop-history.ts'
+import type { SessionHistoryCacheBudget } from '../history-cache-budget.ts'
+
+export type { SessionHistoryCacheBudget } from '../history-cache-budget.ts'
 
 export {
   createSessionControlStream,
@@ -47,6 +54,7 @@ export type {
   PendingSubmissionRetirement,
   ProjectionsFace,
   SessionFace,
+  SessionReadingPosition,
   SubmissionHandle,
 } from './contract/session.ts'
 export type {
@@ -65,6 +73,7 @@ export type {
   SessionTransientEventEntry,
 } from './contract/events.ts'
 export type {
+  HistoryAvailability,
   OpenState,
   PendingSubmission,
   PendingSubmissionAttachment,
@@ -100,6 +109,18 @@ declare module '@deepseek-ai/cordis' {
   interface Context {
     /** Client Session object layer and Agent scope owner. */
     sessions: import('./contract/sessions.ts').ISessions
+    /** Inactive history cache policy for this product document. */
+    sessionHistoryCache: {
+      /** Desktop shares its retained history cache across the profile’s product windows. */
+      readonly scope?: 'desktop-app'
+      /** Estimated page budget and authorized allocations, without history records. */
+      readonly usage: ObservableSnapshot<SessionHistoryCacheUsage>
+      /**
+       * Apply both limits immediately to inactive entries. Ignore invalid budgets.
+       * @param budget - positive whole MiB values whose byte counts are safe integers.
+       */
+      setBudget(budget: SessionHistoryCacheBudget, revision?: number): void
+    }
   }
 }
 
@@ -109,6 +130,7 @@ export const inject = [
   'fileUpload',
   'typert',
   'remote',
+  'remoteAccess',
   'remote.commands',
   'remote.session',
   'remote.subagents',
@@ -121,11 +143,22 @@ export const inject = [
 export function apply(ctx: Context): void {
   const remotes = ctx.remote as unknown as SessionRemotes
   const connection = ctx.get('connection') as ConnectionHandle
-  const sessions = new ClientSessions(ctx, remotes)
+  const control = createSessionControlStream(remotes, {
+    accept: (frame) => { sessions.handleControlFrame(frame) },
+    failed: (error) => { console.error('[session-controller] control stream failed:', error) },
+  })
+  const desktopHistory = desktopHistoryBridge()
+  const sessions = new ClientSessions(ctx, remotes, () => { control.restart() },
+    (sessionId, action) => ctx.remoteAccess.source('session', sessionId, action ?? 'session/follow'), desktopHistory, () => { connection.reconnect() })
+  ctx.remote.$on('api-session/relay-snapshot', (snapshot) => { sessions.handleRelaySnapshot(snapshot) })
   ctx.remote.$on('api-session/added', (summary) => { sessions.handleSessionAdded(summary) })
-  ctx.remote.$on('api-session/removed', (sessionId) => { sessions.handleSessionRemoved(sessionId) })
-  ctx.remote.$on('api-session/status', (sessionId, running) => {
-    sessions.handleSessionStatus(sessionId, running)
+  // Relay snapshots own the roster update. Their companion events serve other subscribers even if this window missed a snapshot.
+  ctx.remote.$on('api-session/removed', (sessionId, source) => {
+    if (source === undefined) sessions.handleSessionRemoved(sessionId)
+  })
+  ctx.remote.$on('api-session/title-refreshed', (sessionId, hints) => { sessions.handleTitleRefresh(sessionId, hints) })
+  ctx.remote.$on('api-session/status', (sessionId, running, source) => {
+    if (source === undefined) sessions.handleSessionStatus(sessionId, running)
   })
   ctx.remote.$on('api-session/activity', (sessionId, updatedAt) => {
     sessions.handleSessionActivity(sessionId, updatedAt)
@@ -134,12 +167,17 @@ export function apply(ctx: Context): void {
     sessions.handleSessionError(sessionId, message)
   })
 
-  const control = createSessionControlStream(remotes, {
-    accept: (frame) => { sessions.handleControlFrame(frame) },
-    failed: (error) => { console.error('[session-controller] control stream failed:', error) },
-  })
+  ctx.remote.$on('api-session/history-owner', (owner) => { sessions.handleHistoryOwner(owner) })
+  ctx.remote.$on('api-session/history-route', (route) => { sessions.handleHistoryRoute(route) })
+  ctx.remote.$on('api-session/history-unshared', (invalidation) => { sessions.handleHistoryUnshared(invalidation) })
+  ctx.remote.$on('api-session/history-rewound', (invalidation) => { sessions.handleHistoryRewound(invalidation) })
+  ctx.on('connection/history-authorization-ended', ({ generation }) => { sessions.endHistoryAuthorization(generation, false) })
+  ctx.on('connection/authentication-rejected', ({ generation }) => { sessions.endHistoryAuthorization(generation, true) })
+
   const connected = (): void => {
-    if (connection.generation.getSnapshot() === undefined) return
+    const generation = connection.generation.getSnapshot()
+    sessions.connectHistory(generation?.id, generation?.host.eventClientId)
+    if (generation === undefined) return
     // A ready control baseline may arrive before Cordis delivers connection/reset.
     sessions.handleConnected()
     control.restart()
@@ -155,4 +193,9 @@ export function apply(ctx: Context): void {
     },
   })
   ctx.effect(() => async () => { await control.dispose() }, 'session-controller.client.control')
+  ctx.provide('sessionHistoryCache', {
+    usage: sessions.historyUsage,
+    ...(desktopHistory === undefined ? {} : { scope: 'desktop-app' as const }),
+    setBudget: (budget: SessionHistoryCacheBudget, revision?: number) => { sessions.setHistoryCacheBudget(budget, revision) },
+  })
 }

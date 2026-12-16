@@ -39,6 +39,10 @@ export interface PresetPickerProps extends PropsLocale<'settings.agentPreset'> {
   readonly state: AgentPresetSeatState
   /** Shared Developer tools preference; off hides the PTC and Minimal menu choices. */
   readonly developerTools: boolean
+  /** A draft may have a roster before the Host assigns a current preset. */
+  readonly draft?: boolean
+  /** Customize names or hide entries in a Host-specific roster. */
+  readonly presetDisplay?: ((id: string, name: string) => string | undefined) | undefined
   /** Select one preset; resolves to a refusal, or undefined. */
   readonly select: (id: string) => Promise<string | undefined>
   /** Acknowledge the refusal whose Toast finished. */
@@ -66,7 +70,7 @@ export interface PresetPickerProps extends PropsLocale<'settings.agentPreset'> {
  * @returns the trigger with its menu once the roster and the shown preset are known, and any pending refusal Toast.
  */
 export function PresetPicker({
-  state, developerTools, select, dismissRefusal, hint, triggerLabel, side, classes, label, notice, t,
+  state, developerTools, draft, presetDisplay, select, dismissRefusal, hint, triggerLabel, side, classes, label, notice, t,
 }: PresetPickerProps) {
   const [open, setOpen] = useState(false)
   // The seq keys the banner, so picking the same broken preset twice replays
@@ -82,8 +86,13 @@ export function PresetPicker({
   }, [state.error])
 
   const options = useMemo(
-    () => state.options.filter(option => developerTools || !requiresCodingTools(option)),
-    [state.options, developerTools],
+    () => state.options.flatMap((option) => {
+      if (!developerTools && requiresCodingTools(option)) return []
+      const text = presetDisplayText(option, t)
+      const name = presetDisplay === undefined ? text.name : presetDisplay(option.id, text.name)
+      return name === undefined ? [] : [{ id: option.id, text: { ...text, name } }]
+    }),
+    [state.options, developerTools, presetDisplay, t],
   )
 
   useEffect(() => {
@@ -96,7 +105,7 @@ export function PresetPicker({
     void select(id)
   }, [select])
 
-  const ready = state.options.length > 0 && state.current !== ''
+  const ready = draft === true || state.options.length > 0 && state.current !== ''
   const menuOpen = open && options.length > 0
 
   return (
@@ -104,10 +113,9 @@ export function PresetPicker({
       {ready && <Menu
         open={menuOpen}
         onClose={closeMenu}
-        items={options.map((option) => {
-          const text = presetDisplayText(option, t)
+        items={options.map(({ id, text }) => {
           return {
-            id: option.id,
+            id,
             // Name and description together: the id alone never says what a
             // preset does, which is why the roster carries display copy.
             label: (

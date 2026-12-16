@@ -8,12 +8,14 @@ import { act } from '@testing-library/react'
  */
 export function installTurnNavigatorObserver(initialHeight: number | null = 300) {
   const rails = new Map<Element, Observer>()
+  const viewports = new Map<Element, Observer>()
   let height = initialHeight
 
   class Observer implements ResizeObserver {
     constructor(private readonly callback: ResizeObserverCallback) {}
 
     observe(element: Element): void {
+      if (element.hasAttribute('data-conversation-scroll')) viewports.set(element, this)
       if (!(element instanceof HTMLElement) || element.parentElement?.tagName !== 'NAV') return
       rails.set(element, this)
       element.scrollTo = (options: ScrollToOptions | number = {}, y?: number) => {
@@ -33,8 +35,10 @@ export function installTurnNavigatorObserver(initialHeight: number | null = 300)
     unobserve(element: Element): void { rails.delete(element) }
 
     disconnect(): void {
-      for (const [element, observer] of rails) {
-        if (observer === this) rails.delete(element)
+      for (const targets of [rails, viewports]) {
+        for (const [element, observer] of targets) {
+          if (observer === this) targets.delete(element)
+        }
       }
     }
 
@@ -52,6 +56,9 @@ export function installTurnNavigatorObserver(initialHeight: number | null = 300)
 
   vi.stubGlobal('ResizeObserver', Observer)
   return {
+    resizeViewport(element: Element, nextHeight: number): void {
+      viewports.get(element)?.deliver(element, nextHeight)
+    },
     resize(nextHeight: number): void {
       height = nextHeight
       for (const [element, observer] of rails) observer.deliver(element, height)

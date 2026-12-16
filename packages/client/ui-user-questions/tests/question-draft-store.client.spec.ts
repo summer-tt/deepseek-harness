@@ -8,9 +8,10 @@ const FIRST: QuestionDraftProgress = {
 }
 
 describe('createQuestionDraftStore', () => {
-  it('persists unfinished answers across Session store recreation', () => {
+  it.each(['localStorage', 'sessionStorage'] as const)('persists unfinished answers in %s across store recreation', (storage) => {
     const values = new Map<string, string>()
-    vi.stubGlobal('localStorage', {
+    if (storage === 'sessionStorage') vi.stubGlobal('dshDesktop', { isSecondaryWindow: true })
+    vi.stubGlobal(storage, {
       getItem: (key: string) => values.get(key) ?? null,
       setItem: (key: string, value: string) => { values.set(key, value) },
       removeItem: (key: string) => { values.delete(key) },

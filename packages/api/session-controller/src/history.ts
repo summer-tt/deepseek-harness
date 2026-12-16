@@ -1,5 +1,6 @@
 /** Shared Session history pagination, address validation and wire conversion. */
 
+import { Buffer } from 'node:buffer'
 import {
   isAppendSurfaceEvent,
   SessionLogOffset,
@@ -11,6 +12,7 @@ import type {
   SessionLogOffset as SessionLogOffsetType,
   SessionSeqCursor,
 } from '@deepseek-ai/dsh-session'
+import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import type { SessionObservation } from '@deepseek-ai/dsh-session-query'
 import type {} from '@deepseek-ai/dsh-subagent'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
@@ -24,6 +26,12 @@ import type {
 
 /** Message budget applied when a history request omits `maxMessages`. */
 export const DEFAULT_MAX_MESSAGES = 50
+/**
+ * Largest record count one opening may carry through window extension. A local
+ * Desktop caller's claimed opening wider than this cannot match, so it is
+ * dropped before comparison and the ordinary opening is sent.
+ */
+export const MAX_OPENING_RECORDS = 1_500
 const MESSAGE_TYPES = new Set(['user/message', 'assistant/message'])
 
 /**
@@ -172,11 +180,12 @@ export function paginate(
  * @returns the wire event entry.
  */
 export function entryFor(event: SessionEvent): SessionEventEntry {
-  return {
-    type: 'event',
-    // Session.append validates and freezes event data as JSON before publication.
-    event: event as unknown as SessionWireEvent,
-  }
+  // Session.append validates and freezes event data as JSON before publication.
+  const wire = event as unknown as SessionWireEvent
+  if (event.type !== 'agent/inbox/spliced' || event.data.editReceipt === undefined) return { type: 'event', event: wire }
+  // Only the transfer RPC can return the saved draft.
+  const { editReceipt: _receipt, ...splice } = wire.data as Record<string, JsonValue>
+  return { type: 'event', event: { ...wire, data: { ...splice, queueEditTransferred: true } } }
 }
 
 /**
@@ -186,4 +195,50 @@ export function entryFor(event: SessionEvent): SessionEventEntry {
  */
 export function pageRecords(events: readonly SessionEvent[]): SessionHistoryRecord[] {
   return events.map(entryFor)
+}
+
+/**
+ * Check bounded serialization before writing a history response.
+ * @param values Complete values to serialize without their separators.
+ * @param remaining UTF-8 byte budget after separators and wrappers.
+ * @returns Whether every encoded value fits within the aggregate budget.
+ */
+export function fitsHistoryJson(values: readonly unknown[], remaining: number): boolean {
+  for (const value of values) {
+    if (!fitsJsonLowerBound(value, remaining)) return false
+    remaining -= Buffer.byteLength(JSON.stringify(value))
+    if (remaining < 0) return false
+  }
+  return true
+}
+
+/** Bound serialization work before allocating JSON for one committed record. */
+function fitsJsonLowerBound(value: unknown, remaining: number): boolean {
+  const ancestors: Iterator<unknown, void>[] = []
+  let current = value
+  for (;;) {
+    remaining -= typeof current === 'string' ? current.length + 2 : 1
+    if (remaining < 0) return false
+    if (typeof current === 'object' && current !== null) {
+      ancestors.push(jsonChildren(current))
+    }
+    for (;;) {
+      const children = ancestors.at(-1)
+      if (children === undefined) return true
+      const next = children.next()
+      if (!next.done) {
+        current = next.value
+        break
+      }
+      ancestors.pop()
+    }
+  }
+}
+
+function* jsonChildren(value: object): Generator<unknown, void> {
+  for (const key in value) {
+    if (!Object.hasOwn(value, key)) continue
+    if (!Array.isArray(value)) yield key
+    yield Reflect.get(value, key)
+  }
 }

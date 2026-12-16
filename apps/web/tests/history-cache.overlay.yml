@@ -1,0 +1,4 @@
+# Idle Sessions must release their live follow before these scenarios exercise cached reopening.
+- id: ui-workspace
+  config:
+    recentViewLimit: 0

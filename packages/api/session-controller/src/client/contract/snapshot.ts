@@ -1,9 +1,9 @@
 /** Session-owned observable state excluding Conversation target data. */
-import type { FileAttachmentRef } from '@deepseek-ai/dsh-attachment'
+import type { FileAttachmentRef, PromptQuoteRange } from '@deepseek-ai/dsh-attachment'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { SubagentAddress } from '@deepseek-ai/dsh-subagent/client'
 import type { RemoteFailure } from '@deepseek-ai/dsh-typert-protocol'
-import type { SessionRequestId } from '../../types.ts'
+import type { SessionHistoryOwner, SessionRequestId } from '../../types.ts'
 
 /** One image displayed by a local submission echo before durable admission. */
 export interface PendingSubmissionImage {
@@ -52,12 +52,17 @@ export interface PendingSubmission {
   readonly time: number
   /** Prompt text exactly as it will be sent (one text block). */
   readonly text: string
+  /** Explicit quotations in the submitted text, including Markdown prefixes. */
+  readonly quoteRanges?: PromptQuoteRange[]
   /** Ordered image previews and durable file metadata matching the prompt attachments. */
   readonly attachments: readonly PendingSubmissionAttachment[]
 }
 
 /** History-open lifecycle of a Session event window. */
 export type OpenState = 'cold' | 'loading' | 'open' | 'error'
+
+/** History presentation state, independent of follow readiness for operations and pagination. */
+export type HistoryAvailability = 'unavailable' | 'cached' | 'confirmed'
 
 /** Send/stop failure surfaced by Session consumers. */
 export interface PromptError {
@@ -78,6 +83,28 @@ export interface SessionSnapshot {
   readonly removed: boolean
   readonly openState: OpenState
   readonly openError: RemoteFailure | null
+  /** Cached history is visible while its authorized follow opening is pending. Omitted by older sources. */
+  readonly historyAvailability?: HistoryAvailability
+  /** The cached feed contains every row shown at release, with no omitted streaming output. */
+  readonly cachedTailComplete?: true
+  /** Binding-local generation of the history and its associated reading position handles. */
+  readonly historyEpoch?: number
+  /** Changes when independently displayed history loses authority without a follow replacement. */
+  readonly seekRevision?: number
+  /** Owner of the accepted verified opening on a carrier supporting staged prompt delivery. */
+  readonly mutationAuthority?: SessionHistoryOwner['ownerEpoch']
+  /** Owner of verified cached history while waiting for reconnection or a fresh follow baseline. */
+  readonly parkedHistoryOwner?: SessionHistoryOwner['ownerEpoch']
+  /** Owner of history eligible for staged prompts, stable while the displayed history remains authorized. */
+  readonly promptHistoryOwner?: SessionHistoryOwner['ownerEpoch']
+  /** Ordinary relay target identity, stable across authorized transport rotation. Omitted for local targets. */
+  readonly promptRouteIdentity?: string
+  /** Current physical route epoch of an ordinary relay target with mutation authority. */
+  readonly promptRouteEpoch?: string
+  /** Both the live transport and the current Inbox support queue actions version 2. */
+  readonly queueActionsAvailable?: true
+  /** Stable Session location for finding a local draft; mutations still require a current authorized route. */
+  readonly queueRouteIdentity?: string
   readonly hasMore: boolean
   /** This Client Session has exposed an incomplete history window; remains true across replacements. */
   readonly historyWasPartial: boolean

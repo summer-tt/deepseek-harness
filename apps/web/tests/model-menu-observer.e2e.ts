@@ -401,6 +401,7 @@ describe.skipIf(webSnapshotMode() === 'record').each([
   it.runIf(engine === chromium)('keeps reasoning efforts selectable after zooming with and without list overflow', async () => {
     const cdp = await page.context().newCDPSession(page)
     try {
+      const trigger = page.getByRole('button', { name: /^选择模型/ })
       for (const { height, scrolls } of [{ height: 500, scrolls: false }, { height: 310, scrolls: true }]) {
         await cdp.send('Emulation.setPageScaleFactor', { pageScaleFactor: 1 })
         await page.setViewportSize({ width: 402, height })
@@ -410,9 +411,10 @@ describe.skipIf(webSnapshotMode() === 'record').each([
         // The model declares Off, so Off leads the levels and is its default: the
         // first pass leaves the selection without an effort, the second replaces max.
         await menu.getByRole('menuitemradio').first().click()
-        await expect.poll(() => scaffold.ctx.agentDefaultModel.currentSelection().reasoningEffort ?? 'off').toBe('off')
-        await page.getByRole('button', { name: /^选择模型/ }).click()
+        await menu.waitFor({ state: 'detached' })
+        await trigger.click()
         await page.getByRole('menuitem', { name: /^推理等级/ }).click()
+        await expect.poll(() => menu.getByRole('menuitemradio').first().getAttribute('aria-checked')).toBe('true')
         const last = menu.getByRole('menuitemradio').last()
         await expect.poll(() => last.getAttribute('aria-checked')).toBe('false')
         await cdp.send('Emulation.setPageScaleFactor', { pageScaleFactor: 2.5 })
@@ -459,7 +461,7 @@ describe.skipIf(webSnapshotMode() === 'record').each([
         })
         await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] })
         await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
-        await expect.poll(() => scaffold.ctx.agentDefaultModel.currentSelection()).toMatchObject({ reasoningEffort: 'max' })
+        await expect.poll(() => trigger.getAttribute('aria-label')).toMatch(/推理等级 Max/i)
         await menu.waitFor({ state: 'detached' })
       }
     } finally {

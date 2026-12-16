@@ -13,11 +13,12 @@
  * trigger instead of a parallel tree.
  */
 
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { ChangeEvent, KeyboardEvent, MouseEvent } from 'react'
 import clsx from 'clsx'
+import { ComposerCommandTrigger } from './ComposerCommandTrigger.tsx'
 import {
-  focusWithoutRing, IconPlusOutlineMedium, IconTriangleRightFillRegular, IconWarningOutlineRegular, Toast, Tooltip,
+  Button, focusWithoutRing, IconTriangleRightFillRegular, IconWarningOutlineRegular, Toast, Tooltip,
 } from '@deepseek-ai/dsh-client-ui-primitives/client'
 // Type-only: the `useMobile` standard prop merge.
 import type {} from '@deepseek-ai/dsh-client-ui-responsive/client'
@@ -29,15 +30,17 @@ import type {} from '@deepseek-ai/dsh-goal/client'
 // The `imageLimits` projection key merge (intake pre-check) arrives with the
 // wire types: apiproxy's sessions contract declares it, and client-runtime's
 // api-remotes import already places it in every client program.
-import type { Translate } from '@deepseek-ai/dsh-client-ui-slots/client'
+import type { PropsLocale, Translate } from '@deepseek-ai/dsh-client-ui-slots/client'
+import type { ComposerOccurrenceId } from '../contract/draft-editor.ts'
 import type { ComposerBarProps, inputBarChildren } from '../contract/slots.ts'
+import type { QueueEditorActions, QueueEditView } from '../contract/queue-edit.ts'
 import { DraftEditor } from '../input/editor/DraftEditor.tsx'
 import {
   focusDraftEditor, installDraftFilePicker, installDraftKeyboardDismissal, installDraftKeymap, installDraftWheel,
-  keepDraftFocus, revealDraftSelection,
+  revealDraftSelection,
 } from '../input/editor/view-binding.ts'
 import { resolveSubmitMode } from '../input/submission-policy.ts'
-import { attachmentErrorText, imageSizeText } from '../image-labels.ts'
+import { attachmentErrorText, imageSizeText, promptErrorText } from '../image-labels.ts'
 import { IMAGE_MEDIA_TYPES, isImageMediaType } from '../service.ts'
 import { ContextMeter } from './ContextMeter.tsx'
 import { observeControlRow } from './control-row-layout.ts'
@@ -45,16 +48,64 @@ import css from './InputBar.module.css'
 
 export type InputBarProps = ComposerBarProps<keyof typeof inputBarChildren>
 
+const QUEUE_EDIT_ERRORS = {
+  'transfer-missing': 'queue.transferMissing', begin: 'queue.editFailed', send: 'queue.commitFailed', unknown: 'queue.editUnknown',
+  turn: 'queue.editTurnEnded', storage: 'queue.editStorage', image: 'image.unsupportedType',
+} as const
+
+/** Delivery feedback and recovery for queue edits that need attention. */
+function QueueEditNotice({ state, actions, canRecover, missingImages, t }: PropsLocale<'conversation'> & {
+  state: QueueEditView
+  actions: QueueEditorActions
+  canRecover: boolean
+  /** Whether this edit holds the composite document, so its missing images block the composer. */
+  missingImages: boolean
+}) {
+  const error = state.error === undefined ? undefined : t(QUEUE_EDIT_ERRORS[state.error])
+  const hasPendingDelivery = state.delivery !== undefined
+  const checkResult = hasPendingDelivery && (
+    <Button size="sm" disabled={state.busy || !state.canCheck} onClick={actions.checkResult}>{t('queue.checkResult')}</Button>
+  )
+  return (
+    <div className={css.queueEditBar} role="status" aria-busy={state.busy} data-queue-edit-bar>
+      {checkResult}
+      {error !== undefined && <span className={css.queueEditFeedback} role="alert">{error}</span>}
+      {hasPendingDelivery && (
+        <span className={css.queueEditFeedback}>
+          {t(state.delivery === 'missing' ? 'queue.editReceiptMissing' : 'queue.editUnknown')}
+        </span>
+      )}
+      {error === undefined && !state.canSend && !state.busy && (
+        <span className={css.queueEditFeedback}>{t('queue.editWaiting')}</span>
+      )}
+      {missingImages && state.lostImages && (
+        <span className={css.queueEditFeedback} role="alert">
+          {t('queue.imagesLost')}
+          <Button size="sm" disabled={state.busy} onClick={actions.dismissMissingImages}>{t('queue.withoutImages')}</Button>
+        </span>
+      )}
+      {state.recovery !== undefined && (
+        <Button size="sm" disabled={state.busy || state.canRecover !== true || !canRecover} onClick={actions.recover}>
+          {t(state.recovery === 'retry-transfer' ? 'queue.retryTransfer' : 'queue.resume')}
+        </Button>
+      )}
+    </div>
+  )
+}
+
+const SEND_PROGRESS_DELAY_MS = 250
+
 export const InputBar = memo(function InputBar({
   useSession, useInput, inputActions, keyboard, addFiles, removeAttachment, resolveDraftAttachments,
   retryFileUpload, registerFileIntake,
-  toggleCommandMenu, stop, retry, t,
+  toggleCommandMenu, stop, retry, useOfflineStaging, useOnlineOutboxSend, t,
   renderSlot, renderSlotChain, useBusyEnter, useFileUploads, useNotices, useLexicon, useMenuLauncher, useStopShortcut,
-  useAccess, useMobile, useDocumentPortal,
+  useAccess, useMobile, useDocumentPortal, queueEditor, useQueueEdit,
   useProjection, sessionId, variant, occurrence, disabled: inert = false, blocked,
   workspacePickerOpen = false, onRequestWorkspace,
   placeholder, accessory,
 }: InputBarProps) {
+  const composerId = useId() as ComposerOccurrenceId
   const input = useInput(s => s)
   const notice = useNotices(s => s)
   const busyEnter = useBusyEnter(s => s)
@@ -67,9 +118,21 @@ export const InputBar = memo(function InputBar({
   const promptDenied = useAccess('session/prompt') === false
   const cancelDenied = useAccess('session/cancel') === false
   const uploadDenied = useAccess('fileUploads/upload') === false
+  const queueEditDenied = useAccess('session/updateQueueAdvanced') === false
+  const queueEdit = useQueueEdit(state => state)
+  // A transferred queue row owns this composer: the same document, rail, and
+  // toolbar carry it, and every submission gesture delivers it through the
+  // queue edit instead of the ordinary sink.
+  const queueEditing = queueEdit.active
+  // The edit also speaks while it does not occupy the composer: a saved edit
+  // awaiting Resume or Retry, an unconfirmed delivery, and the errors that
+  // explain why it could not open.
+  const queueNotice = queueEdit.recovery !== undefined || queueEdit.delivery !== undefined
+    || queueEdit.error !== undefined || (queueEditing && (queueEdit.lostImages || (!queueEdit.canSend && !queueEdit.busy)))
   const stopAction = cancelDenied ? undefined : stop
   void useLexicon // hook seat stays bound by the inject compartment; text-ref decoration rides the shell's editor transforms
-  const commandMenuOpen = useMenuLauncher(source => source === 'command')
+  const commandMenuOpen = useMenuLauncher(launcher => launcher?.source === 'command'
+    && (launcher.composerId === undefined || launcher.composerId === composerId))
   const [activity, setActivity] = useState(false)
   useEffect(() => { setActivity(false) }, [sessionId])
   const promptError = useSession(s => s.promptError) ?? null
@@ -81,6 +144,9 @@ export const InputBar = memo(function InputBar({
       && typeof message.source === 'object' && message.source !== null && 'kind' in message.source
       && message.source.kind === 'user') ?? false)
   const historyOpen = useSession(s => s.openState === 'open') ?? false
+  const parked = useSession(s => s.parkedHistoryOwner)
+  const staging = useOfflineStaging(value => value)
+  const canStageSteer = staging && parked !== undefined && running
   const submissionPending = useSession(s => s.pendingSubmissions.length > 0) ?? false
   const subagent = useSession(s => s.subagent) ?? null
   const removed = useSession(s => s.removed) ?? false
@@ -134,14 +200,7 @@ export const InputBar = memo(function InputBar({
   // failures retain the diagnostic message and code.
   useEffect(() => {
     if (promptError === null) return
-    const { error } = promptError
-    if (error.code === 'session/writer-held') {
-      showToast(t('error.sessionInUse'))
-      return
-    }
-    showToast(error.code === 'session/attachment-invalid' || error.code === 'subagent/attachment-invalid'
-      ? attachmentErrorText(t, error.details.reason, imageLimits)
-      : `${error.message} (${error.code})`)
+    showToast(promptErrorText(t, promptError.error, imageLimits))
   }, [promptError, showToast, t, imageLimits])
   useEffect(() => {
     if (notice?.level === 'error') showToast(notice.text)
@@ -153,19 +212,34 @@ export const InputBar = memo(function InputBar({
     return observeControlRow(row)
   }, [])
   const cardRef = useRef<HTMLDivElement | null>(null)
+  const editorRef = useRef<HTMLDivElement>(null)
+  const onEditorBinding = useCallback((bound: boolean): void => {
+    keyboard?.setEditorComposer?.(bound ? composerId : undefined)
+  }, [keyboard, composerId])
   const scrollRef = useRef<HTMLDivElement | null>(null)
 
   const continuable = subagent?.address.mode === 'continuable'
-  const disabled = removed || inert || !live || blocked !== undefined
+  const disabled = removed || inert || !live || (blocked !== undefined && !(staging && blocked.allowOfflineStaging === true))
   const locked = disabled
   // The model seat is the ONE control a block leaves live: every block this
   // contract has is cleared by choosing a model, so locking it too would leave
   // the composer asking for the only thing it prevents. The other reasons to
   // be disabled do lock it — there is no session to choose a model for.
   const modelSeatLocked = removed || inert || !live
-  const machineBusy = input?.phase === 'adjudicating' || input?.phase === 'submitting' || input?.phase === 'sending'
-  // The message waits for the Host to accept it; Send shows progress instead of the arrow.
+  // A queue edit freezes the composer only while it holds the document; a
+  // recovery still resolving in the background leaves the ordinary draft free.
+  const machineBusy = (queueEditing && queueEdit.busy) || input?.phase === 'adjudicating'
+    || input?.phase === 'submitting' || input?.phase === 'sending'
   const sending = input?.phase === 'sending'
+  const onlineOutboxSend = useOnlineOutboxSend(id => id)
+  const sendKey = sending ? input.sendingAttempt : onlineOutboxSend
+  const [progress, setProgress] = useState<{ sessionId: typeof sessionId; key: typeof sendKey }>()
+  useEffect(() => {
+    if (sendKey === undefined) return
+    const timer = setTimeout(() => { setProgress({ sessionId, key: sendKey }) }, SEND_PROGRESS_DELAY_MS)
+    return () => { clearTimeout(timer) }
+  }, [sessionId, sendKey])
+  const bannerReason = blocked?.presentation === 'banner' ? blocked.reason : undefined
   // The no-workspace surface remains the resident DOM node but acts as the
   // existing picker trigger. Message controls stay locked until a Session
   // exists; the trigger itself is read-only rather than disabled so pointer
@@ -174,8 +248,8 @@ export const InputBar = memo(function InputBar({
   const editorDisabled = removed || (locked && !workspaceTrigger)
   const editable = live && !locked && !machineBusy
   const steeringAvailable = subagent === null || subagent.address.mode === 'continuable'
-  const canSteerQueue = !locked && !machineBusy && !commandMenuOpen && empty && running && steeringAvailable
-    && input.queue.length > 0
+  const canSteerQueue = !staging && !locked && !machineBusy && !queueEditing && !commandMenuOpen && empty && running
+    && steeringAvailable && input.queue.length > 0
 
   useEffect(() => {
     if (input === undefined || inputActions === undefined) return
@@ -196,7 +270,7 @@ export const InputBar = memo(function InputBar({
   // Automatic desktop focus restores and reveals the draft selection without
   // scrolling the conversation.
   useEffect(() => {
-    if (locked || editor === null) return
+    if (locked || queueEditing || editor === null || editor.getRootElement() !== editorRef.current) return
     if (mobile) return
     focusDraftEditor(editor, revealSelection)
   }, [locked, sessionId, editor, mobile])
@@ -212,7 +286,7 @@ export const InputBar = memo(function InputBar({
     }
     if (!busyPhaseSeen.current) return
     busyPhaseSeen.current = false
-    if (locked || editor === null) return
+    if (locked || editor === null || editor.getRootElement() !== editorRef.current) return
     if (document.activeElement !== null && document.activeElement !== document.body) return
     if (mobile) {
       if (cardRef.current !== null) focusWithoutRing(cardRef.current, { preventScroll: true })
@@ -249,7 +323,7 @@ export const InputBar = memo(function InputBar({
   // The host enforces the same image limits at submit for callers that bypass
   // this composer.
   const intakeFiles = useCallback((files: readonly File[], directories?: ReadonlySet<File>): void => {
-    if (uploadDenied || locked || machineBusy || (subagent !== null && !continuable)
+    if (staging || uploadDenied || locked || machineBusy || (subagent !== null && !continuable)
       || addFiles === undefined || files.length === 0) return
     const rejected = ((): string | null => {
       // Child prompts support images, but not generic file receipts or the
@@ -276,9 +350,9 @@ export const InputBar = memo(function InputBar({
       return addFiles(files, directories)
     })()
     if (rejected !== null) showToast(rejected)
-  }, [uploadDenied, locked, machineBusy, subagent, continuable, addFiles, attachments, imageLimits, showToast, t])
+  }, [staging, uploadDenied, locked, machineBusy, subagent, continuable, addFiles, attachments, imageLimits, showToast, t])
 
-  const canAcceptDrop = !uploadDenied && (subagent === null || continuable) && !locked && !machineBusy && addFiles !== undefined
+  const canAcceptDrop = !staging && !uploadDenied && (subagent === null || continuable) && !locked && !machineBusy && addFiles !== undefined
 
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const onPickFiles = (e: ChangeEvent<HTMLInputElement>): void => {
@@ -291,12 +365,13 @@ export const InputBar = memo(function InputBar({
   // The keymap handlers read live bar state through this ref so the editor
   // registration survives re-renders without re-arming per keystroke.
   const gate = useRef({
-    locked, machineBusy, canSteerQueue, running, steeringAvailable, busyEnter,
+    locked, machineBusy, queueEditing, queueCanSteer: queueEdit.canSteer, canSteerQueue, running, steeringAvailable,
+    busyEnter, staging,
     intakeFiles, uploadsPending, uploadsHeldText, showToast, canAcceptDrop,
   })
   gate.current = {
-    locked, machineBusy, canSteerQueue, running, steeringAvailable, busyEnter,
-    intakeFiles, uploadsPending, uploadsHeldText, showToast, canAcceptDrop,
+    locked, machineBusy, queueEditing, queueCanSteer: queueEdit.canSteer, canSteerQueue, running, steeringAvailable,
+    busyEnter, staging, intakeFiles, uploadsPending, uploadsHeldText, showToast, canAcceptDrop,
   }
 
   useEffect(() => {
@@ -306,12 +381,12 @@ export const InputBar = memo(function InputBar({
 
   useEffect(() => {
     if (editor === null || keyboard === undefined) return
-    return installDraftKeymap(editor, keyboard, gate)
-  }, [editor, keyboard])
+    return installDraftKeymap(editor, keyboard, gate, composerId, editorRef)
+  }, [editor, keyboard, composerId])
 
   useEffect(() => {
     if (editor === null) return
-    return installDraftKeyboardDismissal(editor, cardRef)
+    return installDraftKeyboardDismissal(editor, cardRef, editorRef)
   }, [editor])
 
   // A document paste outside an editable control addresses at most one
@@ -330,7 +405,8 @@ export const InputBar = memo(function InputBar({
   // restores the previous selection, so no reveal is needed: the caret has
   // not moved, and the next keystroke gets the browser's native one.
   const keepFocus = (e: MouseEvent<HTMLButtonElement>): void => {
-    keepDraftFocus(e, editor)
+    e.preventDefault()
+    editorRef.current?.focus({ preventScroll: true })
   }
 
   const onCardMouseDown = (e: MouseEvent<HTMLDivElement>): void => {
@@ -345,18 +421,25 @@ export const InputBar = memo(function InputBar({
     e.preventDefault()
     // Lexical's stored selection can lag behind native caret moves, so calling
     // editor.focus() on a focused editor can restore an older caret.
-    if (document.activeElement !== editor.getRootElement()) focusDraftEditor(editor, revealSelection)
+    if (document.activeElement !== editorRef.current) focusComposer()
   }
 
-  const onToggleCommandMenu = (): void => {
+  const focusComposer = useCallback((): void => {
+    if (editor === null || editorRef.current === null) return
+    editorRef.current.focus({ preventScroll: true })
+    focusDraftEditor(editor, () => { revealDraftSelection(scrollRef) })
+  }, [editor])
+
+  const onCommandPress = useCallback(() => { editorRef.current?.focus({ preventScroll: true }) }, [])
+  const onToggleCommandMenu = useCallback((): void => {
     if (keyboard === undefined) return
     // The menu is a combobox over the editor, so the keyboard has to be there
     // before the launcher opens it: activating the button from the keyboard
     // leaves focus on the button, and restoring it afterwards would re-track an
     // empty draft and close the menu again.
-    if (editor !== null) focusDraftEditor(editor, revealSelection)
-    toggleCommandMenu?.(keyboard.caretSpan())
-  }
+    focusComposer()
+    toggleCommandMenu?.(keyboard.caretSpan(), composerId)
+  }, [composerId, focusComposer, keyboard, toggleCommandMenu])
 
   // The no-session Workspace trigger: the resident editable div acts as the
   // picker trigger for keyboard users (no editor is bound in this state).
@@ -368,45 +451,41 @@ export const InputBar = memo(function InputBar({
     }
   }, [onRequestWorkspace, workspaceTrigger])
 
-  // A running composer keeps Stop while its draft is empty or the owner blocks
-  // input; an actionable draft gets the busy Send action, delivered through
-  // the same mode plain Enter resolves to. Continuable children use the same
-  // seat as ordinary Sessions. The label names the delivery mode only when the
-  // click would deliver a plain message right now — an enabled button (no
-  // pending upload) over a non-empty draft that is neither a claimed command
-  // nor a `/` line headed for adjudication — so it never describes a delivery
-  // the click cannot or does not perform; every other state keeps plain Send.
-  const primaryStops = running && steeringAvailable && !sending && (empty || blocked !== undefined)
-  const primaryRetries = !running && subagent === null && empty && retryableFailure !== undefined
+  const waitingOnSendButton = sending || (onlineOutboxSend !== undefined && empty && !disabled && !promptDenied)
+  const showSendProgress = waitingOnSendButton && sendKey !== undefined
+    && progress?.key === sendKey && progress.sessionId === sessionId && !disabled && !promptDenied
+  const primaryStops = !queueEditing && !waitingOnSendButton && !staging && running && steeringAvailable
+    && (empty || blocked !== undefined)
+  const primaryRetries = !queueEditing && !waitingOnSendButton && !staging && !running && subagent === null && empty
+    && retryableFailure !== undefined
     && !pendingHumanInput && historyOpen && !submissionPending && !disabled && input.queue.length === 0
     && input.phase === 'plain' && retry !== undefined
-  // Disabled native buttons may omit mouseleave; their tooltip must close from state.
-  const primaryDisabled = primaryStops ? stopAction === undefined
-    : (!primaryRetries && empty) || disabled || machineBusy || uploadsPending
-  const interruptible = running && steeringAvailable && sending
-  const primarySubmitMode = resolveSubmitMode(busyEnter, running, 'enter', steeringAvailable)
+  // A queue edit sends only when the Host still accepts the transfer and no
+  // reload left the picked images unrestorable.
+  const queueEditingSendDisabled = !queueEdit.canSend || queueEdit.lostImages || promptDenied
+  // Disabled native buttons may omit mouseleave, so their tooltip must close from state.
+  const primaryDisabled = disabled || machineBusy || uploadsPending || (!primaryRetries && empty)
+    || (queueEditing ? queueEditingSendDisabled : waitingOnSendButton)
+  const showStop = !queueEditing && running && steeringAvailable && (primaryStops || waitingOnSendButton)
+  const primarySubmitMode = staging ? 'queue' : resolveSubmitMode(busyEnter, running, 'enter', steeringAvailable)
   const plainMessageDraft = !empty && input?.phase === 'plain' && !draft.trimStart().startsWith('/')
-  const primaryLabel = primaryStops
-    ? t('input.stop')
-    : sending
-      ? t('input.sending')
-      : primaryRetries
-        ? t('input.continue')
-        : running && steeringAvailable && !disabled && !uploadsPending && plainMessageDraft
-          ? t(primarySubmitMode === 'steer' ? 'input.send.steer' : 'input.send.queue')
-          : t('input.send')
+  let primaryLabel: string
+  if (queueEditing) primaryLabel = t(queueEdit.delivery !== undefined ? 'queue.retrySend' : 'input.send.queue')
+  else if (showSendProgress) primaryLabel = t('input.sending')
+  else if (primaryRetries) primaryLabel = t('input.continue')
+  else if (running && steeringAvailable && !disabled && !uploadsPending && plainMessageDraft) {
+    primaryLabel = t(primarySubmitMode === 'steer' ? 'input.send.steer' : 'input.send.queue')
+  } else primaryLabel = t('input.send')
   const onPrimary = (): void => {
-    if (primaryStops) {
-      stopAction?.()
-      return
-    }
     if (primaryRetries) {
       retry(retryableFailure)
       return
     }
     if (keyboard === undefined) return // absent machine: the button is disabled
     /* v8 ignore next -- defensive: the primary button is disabled for empty, disabled, and pending-upload states. */
-    if (!empty && !disabled && !machineBusy && !uploadsPending) keyboard.submit(primarySubmitMode, 'click')
+    if (!empty && !disabled && !machineBusy && !uploadsPending) {
+      keyboard.submit(queueEditing ? 'queue' : primarySubmitMode, 'click', composerId)
+    }
   }
 
   // Claim ghost hint: rendered by CSS as generated content after the last
@@ -463,139 +542,144 @@ export const InputBar = memo(function InputBar({
         tabIndex={-1}
         className={clsx(css.card, workspaceTrigger && css.cardWorkspaceTrigger)}
         data-composer-card
+        data-queue-edit={queueEditing ? '' : undefined}
         onClick={workspaceTrigger ? onRequestWorkspace : undefined}
         onPointerDown={workspaceTrigger ? (e) => { e.stopPropagation() } : undefined}
         onMouseDown={onCardMouseDown}
       >
-        {sessionId !== undefined && (
-          <div className={css.overlayAnchor} data-composer-overlay>{renderSlot('conversation.input.overlay', {})}</div>
+        {bannerReason !== undefined && (
+          <div className={css.blockBanner} role="status" data-composer-block-banner>{bannerReason}</div>
         )}
-        {accessory !== undefined && <div className={css.accessory}>{accessory}</div>}
-        {renderSlot('conversation.input.attachments', {
-          attachments,
-          canAcceptDrop,
-          onAddFiles: intakeFiles,
-          onRemoveAttachment: (id) => { removeAttachment?.(id) },
-          uploads,
-          onRetryFile: (id) => { retryFileUpload?.(id) },
-          uploadFailureText: reason => attachmentErrorText(t, reason, imageLimits),
-          dropLimits: imageLimits === undefined ? undefined : {
-            count: imageLimits.maxImagesPerMessage,
-            size: imageSizeText(imageLimits.maxImageBytes),
-          },
-        })}
-        {/* One scrollport, one text surface: the contenteditable grows with
-            its content and .scroll — capped at 14 lines in CSS — is the only
-            thing that scrolls. Chips are decorator portals inside the same
-            surface, so wrapping, caret geometry, and scrolling are the
-            browser's own. */}
-        <DraftEditor
-          classNames={css}
-          editor={editor}
-          scrollRef={scrollRef}
-          editable={editable}
-          editorDisabled={editorDisabled}
-          phase={input?.phase ?? 'inert'}
-          placeholderText={placeholderText}
-          placeholderSessionId={editable && !canSteerQueue ? sessionId : undefined}
-          renderSlotChain={renderSlotChain}
-          ariaLabel={workspaceTrigger ? t('hero.chooseWorkspace') : placeholderText}
-          workspaceTrigger={workspaceTrigger}
-          workspacePickerOpen={workspacePickerOpen}
-          onWorkspaceKeyDown={onWorkspaceKeyDown}
-          hint={hint}
-          showPlaceholder={draft === '' && attachments.length === 0 && !claimActive}
-        />
-        <div ref={rowRef} className={css.row}>
-          <div className={css.tools} hidden={activity}>
-            <Tooltip label={t('input.commands')} side="top" delayMs={500} portal>
-              <button
-                type="button"
-                className={css.add}
-                aria-label={t('input.commands')}
-                aria-haspopup="listbox"
-                aria-expanded={commandMenuOpen}
-                disabled={locked || toggleCommandMenu === undefined}
-                onMouseDown={keepFocus}
-                onClick={onToggleCommandMenu}
-              >
-                <IconPlusOutlineMedium size={14} />
-              </button>
-            </Tooltip>
-            <input
-              ref={fileInputRef}
-              type="file"
-              multiple
-              accept={continuable ? IMAGE_MEDIA_TYPES.join(',') : undefined}
-              disabled={!canAcceptDrop}
-              hidden
-              onChange={onPickFiles}
-            />
-            <div className={css.modes}>
-              {sessionId === undefined ? null : renderSlot('conversation.input.permission', { locked })}
-              {sessionId === undefined ? null : renderSlot('conversation.input.plan', { locked })}
-            </div>
-            {input === undefined || sessionId === undefined
-              ? null
-              : renderSlot('conversation.input.left', {})}
-          </div>
-          <div className={clsx(css.trailing, activity && css.trailingActive)}>
-            <div className={css.standardControls} hidden={activity}>
+        {queueEditor !== undefined && queueNotice && (
+          <QueueEditNotice state={queueEdit} actions={queueEditor} t={t}
+            missingImages={queueEditing} canRecover={!queueEditDenied && !promptDenied} />
+        )}
+        <div className={css.ordinaryDraft}>
+          {sessionId !== undefined && (
+            <div className={css.overlayAnchor} data-composer-overlay>{renderSlot('conversation.input.overlay', { composerId, focusComposer })}</div>
+          )}
+          {accessory !== undefined && <div className={css.accessory}>{accessory}</div>}
+          {renderSlot('conversation.input.attachments', {
+            attachments,
+            canAcceptDrop,
+            onAddFiles: intakeFiles,
+            onRemoveAttachment: (id) => { removeAttachment?.(id) },
+            uploads,
+            onRetryFile: (id) => { retryFileUpload?.(id) },
+            uploadFailureText: reason => attachmentErrorText(t, reason, imageLimits),
+            dropLimits: imageLimits === undefined ? undefined : {
+              count: imageLimits.maxImagesPerMessage,
+              size: imageSizeText(imageLimits.maxImageBytes),
+            },
+          })}
+          {/* One scrollport, one text surface: the contenteditable grows with
+              its content and .scroll — capped at 14 lines in CSS — is the only
+              thing that scrolls. Chips are decorator portals inside the same
+              surface, so wrapping, caret geometry, and scrolling are the
+              browser's own. */}
+          <DraftEditor
+            classNames={css}
+            editor={editor}
+            editorRef={editorRef}
+            onEditorBinding={onEditorBinding}
+            scrollRef={scrollRef}
+            editable={editable}
+            editorDisabled={editorDisabled}
+            phase={input?.phase ?? 'inert'}
+            placeholderText={placeholderText}
+            placeholderSessionId={editable && !canSteerQueue ? sessionId : undefined}
+            renderSlotChain={renderSlotChain}
+            ariaLabel={workspaceTrigger ? t('hero.chooseWorkspace') : placeholderText}
+            workspaceTrigger={workspaceTrigger}
+            workspacePickerOpen={workspacePickerOpen}
+            onWorkspaceKeyDown={onWorkspaceKeyDown}
+            hint={hint}
+            showPlaceholder={draft === '' && attachments.length === 0 && !claimActive}
+          />
+          <div ref={rowRef} className={css.row}>
+            <div className={css.tools} hidden={activity}>
+              <ComposerCommandTrigger label={t('input.commands')} open={commandMenuOpen}
+                disabled={staging || locked || toggleCommandMenu === undefined} onToggle={onToggleCommandMenu}
+                onPress={onCommandPress} />
+              <input
+                ref={fileInputRef}
+                type="file"
+                multiple
+                accept={continuable ? IMAGE_MEDIA_TYPES.join(',') : undefined}
+                disabled={!canAcceptDrop}
+                hidden
+                onChange={onPickFiles}
+              />
+              <div className={css.modes}>
+                {sessionId === undefined ? null : renderSlot('conversation.input.permission', { locked })}
+                {sessionId === undefined ? null : renderSlot('conversation.input.plan', { locked })}
+              </div>
               {input === undefined || sessionId === undefined
                 ? null
-                : renderSlot('conversation.input.right', {})}
-              {sessionId === undefined ? null : renderSlot('conversation.input.model', { locked: modelSeatLocked })}
+                : renderSlot('conversation.input.left', {})}
             </div>
-            {input === undefined || sessionId === undefined ? null : <div className={activity ? css.activityExpanded : css.activity}>
-              {renderSlot('conversation.input.activity', { locked, onActiveChange: setActivity })}
-            </div>}
-            {interruptible && !cancelDenied && (
-              <Tooltip label={t('input.stop')} shortcutKeys={stopKeys} side="top" delayMs={500} disabled={stopAction === undefined} portal>
-                <button
-                  type="button"
-                  className={css.primary}
-                  aria-label={t('input.stop')}
-                  disabled={stopAction === undefined}
-                  onMouseDown={keepFocus}
-                  onClick={stopAction}
-                >
-                  <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden>
-                    <rect x="3" y="3" width="10" height="10" rx="3" fill="currentColor" />
-                  </svg>
-                </button>
-              </Tooltip>
-            )}
-            {(primaryStops ? cancelDenied : promptDenied) ? null : (
-              <Tooltip label={primaryStops ? t('input.stop') : primaryLabel} shortcutKeys={primaryStops ? stopKeys : undefined} side="top" delayMs={500} disabled={primaryDisabled} portal>
-                <button
-                  type="button"
-                  className={css.primary}
-                  aria-label={primaryLabel}
-                  aria-busy={sending}
-                  data-sending={sending ? '' : undefined}
-                  disabled={primaryDisabled}
-                  onMouseDown={keepFocus}
-                  onClick={onPrimary}
-                >
-                  {primaryStops ? (
+            <div className={clsx(css.trailing, activity && css.trailingActive)}>
+              <div className={css.standardControls} hidden={activity}>
+                {input === undefined || sessionId === undefined
+                  ? null
+                  : renderSlot('conversation.input.right', { composerId })}
+                {sessionId === undefined ? null : renderSlot('conversation.input.model', { locked: modelSeatLocked, composerId })}
+              </div>
+              {input === undefined || sessionId === undefined ? null : <div className={activity ? css.activityExpanded : css.activity}>
+                {renderSlot('conversation.input.activity', { locked, onActiveChange: setActivity })}
+              </div>}
+              {showStop && !cancelDenied && (
+                <Tooltip label={t('input.stop')} shortcutKeys={stopKeys} side="top" delayMs={500} disabled={stopAction === undefined} portal>
+                  <button
+                    type="button"
+                    className={css.primary}
+                    aria-label={t('input.stop')}
+                    data-composer-primary-action={primaryStops ? '' : undefined}
+                    disabled={stopAction === undefined}
+                    onMouseDown={keepFocus}
+                    onClick={stopAction}
+                  >
                     <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden>
                       <rect x="3" y="3" width="10" height="10" rx="3" fill="currentColor" />
                     </svg>
-                  ) : sending ? (
-                    <svg className={css.sendingSpinner} viewBox="0 0 16 16" width="16" height="16" aria-hidden>
-                      <circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" strokeOpacity="0.35" strokeWidth="2" />
-                      <path d="M8 2a6 6 0 0 1 6 6" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
-                    </svg>
-                  ) : primaryRetries ? (
-                    <IconTriangleRightFillRegular size={16} className={css.continueIcon} />
-                  ) : (
-                    <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden>
-                      <path d="M8.3125 0.980183C8.66767 1.0531 8.97902 1.20418 9.2627 1.43233C9.48724 1.61297 9.73029 1.85793 9.97949 2.10714L14.707 6.83468L13.293 8.24874L9 3.95577V15.0417H7V3.95577L2.70703 8.24874L1.29297 6.83468L6.02051 2.10714C6.26971 1.85793 6.51277 1.61297 6.7373 1.43233C6.97662 1.23986 7.28445 1.04402 7.6875 0.980183C7.8973 0.947006 8.1031 0.95516 8.3125 0.980183Z" fill="currentColor" />
-                    </svg>
-                  )}
+                  </button>
+                </Tooltip>
+              )}
+              {!queueEditing && canStageSteer && !empty && !disabled && !machineBusy && !uploadsPending && !promptDenied && (
+                <button type="button" className={css.add} title={t('offline.stageSteer')} aria-label={t('offline.stageSteer')}
+                  onMouseDown={keepFocus} onClick={() => { keyboard.submit('steer', 'click', composerId) }}>
+                  <IconTriangleRightFillRegular size={14} />
                 </button>
-              </Tooltip>
-            )}
+              )}
+              {!primaryStops && !promptDenied && (
+                <Tooltip label={primaryLabel} side="top" delayMs={500} disabled={primaryDisabled} portal>
+                  <button
+                    type="button"
+                    className={css.primary}
+                    aria-label={primaryLabel}
+                    aria-busy={showSendProgress}
+                    data-composer-primary-action=""
+                    data-sending={showSendProgress ? '' : undefined}
+                    disabled={primaryDisabled}
+                    onMouseDown={keepFocus}
+                    onClick={onPrimary}
+                  >
+                    {showSendProgress ? (
+                      <svg className={css.sendingSpinner} viewBox="0 0 16 16" width="16" height="16" aria-hidden>
+                        <circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" strokeOpacity="0.35" strokeWidth="2" />
+                        <path d="M8 2a6 6 0 0 1 6 6" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+                      </svg>
+                    ) : primaryRetries ? (
+                      <IconTriangleRightFillRegular size={16} className={css.continueIcon} />
+                    ) : (
+                      <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden>
+                        <path d="M8.3125 0.980183C8.66767 1.0531 8.97902 1.20418 9.2627 1.43233C9.48724 1.61297 9.73029 1.85793 9.97949 2.10714L14.707 6.83468L13.293 8.24874L9 3.95577V15.0417H7V3.95577L2.70703 8.24874L1.29297 6.83468L6.02051 2.10714C6.26971 1.85793 6.51277 1.61297 6.7373 1.43233C6.97662 1.23986 7.28445 1.04402 7.6875 0.980183C7.8973 0.947006 8.1031 0.95516 8.3125 0.980183Z" fill="currentColor" />
+                      </svg>
+                    )}
+                  </button>
+                </Tooltip>
+              )}
+            </div>
           </div>
         </div>
       </div>

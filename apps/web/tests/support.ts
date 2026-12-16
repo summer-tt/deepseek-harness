@@ -306,12 +306,52 @@ export async function expandTurnProcesses(page: Page): Promise<void> {
 }
 
 /**
- * Expand the settled Turn process and secondary group containing a hidden descendant.
+ * Open a known Turn before looking for its tool or reasoning rows. Folded groups can leave their members unmounted.
+ * @param page - Page containing the Chat view.
+ * @param turn - Number of the mounted Turn.
+ */
+export async function expandTurnProcess(page: Page, turn: number): Promise<void> {
+  const process = page.locator(`[data-turn-process="${turn}"]`)
+  if (await process.getAttribute('aria-expanded') === 'false') await process.click()
+  const activity = page.locator(`[data-chat-turn="${turn}"] [data-process-activity]`)
+  for (const header of await activity.all()) {
+    if (await header.getAttribute('aria-expanded') === 'false') await header.click()
+  }
+}
+
+/**
+ * Reveal a mounted descendant or one inside the only folded group. For multiple unmounted groups,
+ * use {@link expandTurnProcess} with the Turn number from the fixture before locating the descendant.
  * @param page - page containing the Chat view.
  * @param target - descendant whose outer process disclosures should open.
  */
 export async function expandOwningTurnProcess(page: Page, target: Locator): Promise<void> {
   if (await target.isVisible()) return
+  const folded = page.locator('[data-chat-group-key][data-chat-turn]:has([data-process-activity][aria-expanded="false"])')
+  await target.or(folded).first().waitFor({ state: 'attached' })
+  if (await target.count() === 0 && await folded.count() === 1) {
+    const owner = await folded.getAttribute('data-chat-turn')
+    const body = await folded.locator('[data-process-activity]').getAttribute('aria-controls')
+    const process = page.locator(`[data-turn-process="${owner}"]`)
+    const header = page.locator(`[data-process-activity][aria-controls="${body}"]`)
+    const closed = await process.count() === 1 && await process.getAttribute('aria-expanded') === 'false'
+    if (closed) await process.click()
+    await header.click()
+    // A live row may have arrived in a different Turn while the disclosure opened.
+    let inside = false
+    try {
+      inside = await target.evaluate((row, id) => row.closest('[data-step-process-body]')?.id === id, body)
+      if (inside) {
+        await target.waitFor({ state: 'visible' })
+        return
+      }
+    } finally {
+      if (!inside) {
+        await header.click()
+        if (closed) await process.click()
+      }
+    }
+  }
   const turn = await target.evaluate(element => element.closest<HTMLElement>('[data-chat-turn]')?.dataset.chatTurn)
   if (turn !== undefined) {
     const control = page.locator(`[data-turn-process="${turn}"]`)

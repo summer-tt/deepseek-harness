@@ -145,6 +145,7 @@ describe('Assembled viewer page global configuration privacy', () => {
     reader = createPrivacyOwnerReader(dispatch)
     relay = installPrivacyRelay(owner, reader)
     await act(async () => { await input?.mount(container, { shareId: 'share-1', sessionId: 'fx-alpha' }) })
+    await input.showHistory()
     await waitFor(() => { expect(document.querySelector('[data-sample="bash"]')).not.toBeNull() }, { timeout: 30_000 })
 
     const context = input.context()
@@ -204,6 +205,7 @@ describe('Assembled viewer page global configuration privacy', () => {
     }, { timeout: 15_000 })
     await waitFor(() => { expect(document.querySelector('[data-liveshare-viewer-seat="model"]')?.textContent).toMatch(/deepseek/iu) })
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: earlier })) })
+    await input.showHistory('earlier')
     await waitFor(() => { expect(document.body.textContent).toContain('问题 50') }, { timeout: 15_000 })
     expect(relay.ordinaryCalls).toEqual(expect.arrayContaining(['session/page', 'session/attachment', 'models/catalog']))
 
@@ -219,6 +221,7 @@ describe('Assembled viewer page global configuration privacy', () => {
     expect(request).toMatchObject({ sessionId: 'fx-alpha', content: [{ type: 'text', text }] })
     promptEcho(owner.history('fx-alpha'), request)
     await act(async () => { owner?.completeReply('fx-alpha') })
+    await input.showHistory('reply')
     await waitFor(() => { expect(document.body.textContent).toContain(`回声：${text}`) }, { timeout: 15_000 })
     expect(dispatch).not.toHaveBeenCalled()
   }, 180_000)

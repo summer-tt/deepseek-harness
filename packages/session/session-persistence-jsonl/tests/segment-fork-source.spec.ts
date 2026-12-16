@@ -45,7 +45,7 @@ async function closingParent() {
       await release.promise
       if (failure !== undefined) throw failure
     }
-    await persist(...args)
+    return persist(...args)
   })
   const completed: SessionEvent<'turn/end'> = {
     type: 'turn/end', seq: SessionSeq(1), time: 0, data: { turn: 1, reason: { kind: 'completed' } },

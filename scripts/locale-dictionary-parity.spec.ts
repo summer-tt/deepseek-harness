@@ -94,10 +94,10 @@ interface Dictionary {
  * name identifies a locale dictionary, plus inline `register(ns, locale, {...})`
  * literals. Read from the AST so the gate never executes package code.
  * @param file - absolute path of a candidate module.
+ * @param text - source text for the candidate module.
  * @returns discovered dictionaries, keyed by locale-bearing name.
  */
-function dictionariesIn(file: string): Dictionary[] {
-  const text = readFileSync(file, 'utf8')
+function dictionariesIn(file: string, text = readFileSync(file, 'utf8')): Dictionary[] {
   // Cheap pre-filter: parsing every package source is wasteful. The pattern
   // must admit every shape `localeOf` accepts, or a file would be skipped
   // before parsing — the silent narrowing this gate exists to prevent. A bare
@@ -108,10 +108,6 @@ function dictionariesIn(file: string): Dictionary[] {
   const found: Dictionary[] = []
   const rel = relative(file)
 
-  // Module-scope variable declarations, keyed by name. A 3-arg
-  // `register(NS, 'zh'|'en', dict)` whose third argument is an identifier —
-  // e.g. a local dictionary variable rather than an inline literal — resolves
-  // through here so the gate still verifies its symmetry.
   const moduleConsts = new Map<string, ts.Expression>()
   for (const statement of source.statements) {
     if (!ts.isVariableStatement(statement)) continue
@@ -142,6 +138,9 @@ function dictionariesIn(file: string): Dictionary[] {
     throw new Error(`cannot verify register('${ns}', '${tag}', ...) in ${rel}: ${why}`)
   }
 
+  const resolveDictionary = (raw: ts.Expression | undefined): ts.Expression | undefined =>
+    raw !== undefined && ts.isIdentifier(raw) ? unwrap(moduleConsts.get(raw.text)) : raw
+
   // Inline registrations, two shapes. A `[['zh', {...}], ['en', {...}]]` pair
   // handed to a registration loop keys off the enclosing array; separate
   // `register(NS, 'zh', {...})` / `register(NS, 'en', {...})` calls key off the
@@ -157,12 +156,7 @@ function dictionariesIn(file: string): Dictionary[] {
         if (ns === undefined || tag === undefined || !ts.isStringLiteral(tag)) return
         if (!SHIPPED_LOCALE_IDS.some(id => id === tag.text)) return
         const raw = unwrap(dict)
-        const literal = raw !== undefined && ts.isIdentifier(raw)
-          ? (() => {
-            const resolved = moduleConsts.get(raw.text)
-            return resolved === undefined ? undefined : unwrap(resolved)
-          })()
-          : raw
+        const literal = resolveDictionary(raw)
         const why = raw !== undefined && ts.isIdentifier(raw)
           ? `third argument ${raw.text} does not resolve to an inline or module-scope object literal`
           : 'third argument is neither an object literal nor a resolvable dictionary variable'
@@ -184,7 +178,7 @@ function dictionariesIn(file: string): Dictionary[] {
       for (const element of node.elements) {
         if (!ts.isArrayLiteralExpression(element) || element.elements.length !== 2) continue
         const [tag, dict] = element.elements
-        const literal = unwrap(dict)
+        const literal = resolveDictionary(unwrap(dict))
         if (tag === undefined || !ts.isStringLiteral(tag)) continue
         if (literal === undefined || !ts.isObjectLiteralExpression(literal)) continue
         if (!SHIPPED_LOCALE_IDS.some(id => id === tag.text)) continue
@@ -309,6 +303,14 @@ function registrationProblems(file: string): string[] {
 }
 
 describe('shipped locale dictionaries', () => {
+  it('includes a referenced dictionary alongside inline translations even when the keys differ', () => {
+    const dictionaries = dictionariesIn(import.meta.filename, `
+      const zh = { title: '标题' } as const
+      const pairs = [['zh', zh], ['en', { label: 'Title' }]]
+    `)
+    expect(dictionaries.map(dict => dict.keys)).toEqual([['title'], ['label']])
+  })
+
   it('registers every shipped language alongside every object-form bilingual dictionary', () => {
     expect(sourceFiles().flatMap(registrationProblems)).toEqual([])
   })

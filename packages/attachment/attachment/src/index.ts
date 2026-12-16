@@ -13,6 +13,8 @@ import type {
   ImageAttachmentRef,
   ImageRequestTarget,
   PromptContentPart,
+  PromptQuoteRange,
+  PromptTextPart,
   RequestImageAttachment,
   SaveFileAttachment,
   SaveFileStreamAttachment,
@@ -38,12 +40,34 @@ export type {
   ImageRequestTarget,
   ImageMediaType,
   PromptContentPart,
+  PromptQuoteRange,
+  PromptTextPart,
   RequestImageAttachment,
   SaveFileAttachment,
   SaveFileStreamAttachment,
   SaveImageAttachment,
   StoredImageAttachment,
 } from './types.ts'
+
+/**
+ * Copy explicit quote offsets from a prompt without retaining extra wire fields.
+ * @param part - text submitted through a prompt or queue edit.
+ * @returns unchanged text, omitting all offsets if they overlap or exceed the block.
+ */
+export function admitPromptText(part: PromptTextPart): PromptTextPart {
+  const plain = { type: 'text' as const, text: part.text }
+  const ranges: (PromptQuoteRange | null)[] | undefined = part.quoteRanges
+  if (!Array.isArray(ranges) || ranges.length === 0 || ranges.length > part.text.length) return plain
+  const quoteRanges = []
+  let previousEnd = 0
+  for (const range of ranges) {
+    if (range == null || !Number.isInteger(range.start) || !Number.isInteger(range.end) || range.start < previousEnd
+      || range.end <= range.start || range.end > part.text.length) return plain
+    quoteRanges.push({ start: range.start, end: range.end })
+    previousEnd = range.end
+  }
+  return { ...plain, quoteRanges }
+}
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -149,7 +173,7 @@ export abstract class AttachmentStore extends Service {
     const refs = encoded.length === 0 ? [] : await admitEncodedImages(this, encoded)
     let next = 0
     return content.map((part) => {
-      if (part.type === 'text') return { type: 'text', text: part.text }
+      if (part.type === 'text') return admitPromptText(part)
       if (part.type === 'file') return { type: 'file', attachment: part.attachment }
       if ('attachment' in part) return { type: 'image', attachment: part.attachment }
       return { type: 'image', attachment: refs[next++] as ImageAttachmentRef }

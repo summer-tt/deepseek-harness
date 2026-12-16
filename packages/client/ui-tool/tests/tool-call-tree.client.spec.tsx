@@ -7,7 +7,8 @@ import { bindDisclosure, useDisclosure } from '@deepseek-ai/dsh-client-ui-chat/s
 import { presentationPolicyFor } from '@deepseek-ai/dsh-client-ui-chat/src/client/presentation-policy.ts'
 import type { SessionSnapshot } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { ToolCallBlock, ToolResultNode } from '@deepseek-ai/dsh-client-ui-chat/client'
-import { contextMenuHook, makeTranslate } from '@deepseek-ai/dsh-client-test-runtime'
+import { bindSnapshotSelector, contextMenuHook, makeTranslate } from '@deepseek-ai/dsh-client-test-runtime'
+import { createChatStore } from '@deepseek-ai/dsh-client-ui-chat/src/client/stores.ts'
 import { zh as commonZh } from '@deepseek-ai/dsh-client-locale/src/locales/zh.ts'
 import type { ToolCallOwnerProps, ToolTreeProps } from '../src/client/contract/slots.ts'
 import { ToolCallTree } from '../src/client/tool/ToolCallTree.tsx'
@@ -196,6 +197,33 @@ describe('ToolCallTree', () => {
     fireEvent.click(rows[1]!)
     expect(view.getByText('Child output')).toBeTruthy()
     expect(view.queryByText('Parent output')).toBeNull()
+  })
+
+  it('keeps sub-call details through virtualization and resets them when their program closes', () => {
+    const store = createChatStore().create()
+    const useBound = bindDisclosure(createSnapshotStore(0), {
+      nodeKey: 'tool:program', owner: 1, useStore: bindSnapshotSelector(store), actions: store.actions,
+    })
+    const program = {
+      ...root('parent', { name: 'run_code', argsRaw: '{"code":"return 1","description":"Count"}' }),
+      subCalls: [{
+        ...root('child', { name: 'custom_child', argsRaw: '{}' }),
+        content: [{ type: 'text' as const, text: 'Nested output' }],
+      }],
+    }
+    const tree = <ToolCallTree {...props(program)} useDisclosure={useBound} />
+    const view = render(tree)
+    openProgramCalls(view.container)
+    fireEvent.click(view.container.querySelector('[data-chat-call-id="child"] [data-expandable]')!)
+    expect(view.getByText('Nested output')).toBeTruthy()
+    view.rerender(null)
+    view.rerender(tree)
+    expect(view.getByText('Nested output')).toBeTruthy()
+    fireEvent.click(view.container.querySelector('[data-program-call] [data-disclosure-row]')!)
+    expect(view.container.querySelector('[data-chat-call-id="child"]')).toBeNull()
+    openProgramCalls(view.container)
+    expect(view.container.querySelector('[data-chat-call-id="child"]')).not.toBeNull()
+    expect(view.queryByText('Nested output')).toBeNull()
   })
 
   it('closes an open program call when its Turn resets', () => {

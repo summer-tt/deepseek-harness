@@ -9,7 +9,7 @@ import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { describe, expect, it, vi } from 'vitest'
 import type { AttachmentId } from '@deepseek-ai/dsh-attachment/types'
 import { brandString } from '@deepseek-ai/dsh-brand'
-import type { ISession, SessionReference } from '@deepseek-ai/dsh-api-session-controller/client'
+import type { ISession, SessionEventLikeEntry, SessionReference } from '@deepseek-ai/dsh-api-session-controller/client'
 import { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
 import {
   SlotTestRuntime, stubConfigForm, usePinnedBrowserLanguages,
@@ -19,7 +19,7 @@ import type { ClientRemote } from '@deepseek-ai/dsh-api-remotes/client'
 import type { ConnectionHandle } from '@deepseek-ai/dsh-client-connection/client'
 import {
   apply as applyConversation, inject as injectConversation,
-  type GroupKey,
+  type GroupKey, type TurnLocation,
 } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import {
   apply as applyChat, inject as injectChat, type ChatFlowDataInjected, type ChatViewInjected,
@@ -48,7 +48,12 @@ type ChatInstance = ReturnType<ReturnType<typeof createChatStore>['create']>
 type ChatActions = ChatInstance['actions']
 
 function sessionFakeFor() {
+  const positions = new Map<string, unknown>()
   return {
+    readingPosition: (key: string) => ({
+      read: () => positions.get(key),
+      write: (value: unknown) => { positions.set(key, value) },
+    }),
     loadOlder: vi.fn<ISession['loadOlder']>(() => Promise.resolve()),
     consumeOlder: vi.fn<ISession['consumeOlder']>(() => true),
     loadThrough: vi.fn<ISession['loadThrough']>(() => Promise.resolve()),
@@ -284,20 +289,46 @@ describe('Chat inject API', () => {
     const track = vi.fn()
     b.runtime.ctx.provide('productAnalytics', { track } as never)
     const forkCreated = vi.spyOn(b.runtime.sessions, 'fork').mockImplementation(async (input) => { input.onCreated?.(ROOT); return ROOT })
-    injected.forkAt(17)
-    expect(track).toHaveBeenCalledWith('branch_session_click', { session_id: ROOT, parent_session_id: ROOT, click_position: 'footer' })
-    await b.runtime.sessions.replaceEvents(ROOT, [
+    const entries: SessionEventLikeEntry[] = [
       { type: 'event', event: { type: 'turn/start', seq: SessionSeq(10), time: 10, data: { turn: 1 } } },
       { type: 'event', event: { type: 'step/start', seq: SessionSeq(11), time: 11, data: { turn: 1, step: 1 } } },
       { type: 'event', event: { type: 'assistant/message', seq: SessionSeq(12), time: 12, surfaceOp: 'append', data: {
         turn: 1, step: 1, stream: [], message: { id: brandString<MessageId>('reply'), role: 'assistant', content: [{ type: 'text', text: 'answer' }], source: { kind: 'model', provider: 'fixture', model: 'fixture' } },
       } } },
-      { type: 'event', event: { type: 'turn/end', seq: SessionSeq(17), time: 17, data: { turn: 1, reason: { kind: 'completed' } } } },
-    ])
-    injected.forkAt(17)
-    expect(track).toHaveBeenLastCalledWith('branch_session_click', { session_id: ROOT, parent_session_id: ROOT, parent_message_id: 'reply', click_position: 'footer' })
+    ]
+    const replace = async (time: number) => {
+      await b.runtime.sessions.replaceEvents(ROOT, [
+        ...entries,
+        { type: 'event', event: { type: 'turn/end', seq: SessionSeq(17), time, data: { turn: 1, reason: { kind: 'completed' } } } },
+      ])
+      const binding = b.runtime.sessions.binding(ROOT)!
+      const snapshot = b.runtime.ctx.uiConversation.binding(binding).target('chat').getSnapshot()!
+      const turn: TurnLocation = snapshot.timeline.turns.get(1)!
+      return turn
+    }
+    const { forkAt } = injected
+    if (forkAt === undefined) throw new Error('missing fork callback')
+    const rendered = await replace(17)
+    await b.runtime.sessions.updateSessionSnapshot(ROOT, (state) => { state.historyAvailability = 'cached' })
+    forkAt(17, rendered)
+    expect(forkCreated).not.toHaveBeenCalled()
+    await b.runtime.sessions.updateSessionSnapshot(ROOT, (state) => {
+      state.openState = 'open'
+      state.historyAvailability = 'confirmed'
+    })
+    forkAt(17, rendered)
+    expect(track).toHaveBeenCalledExactlyOnceWith('branch_session_click', { session_id: ROOT, parent_session_id: ROOT, parent_message_id: 'reply', click_position: 'footer' })
+    forkAt(17)
+    expect(forkCreated).toHaveBeenCalledTimes(2)
+    const replacement = await replace(18)
+    expect(replacement.end).not.toBe(rendered.end)
+    const staleClick = () => { forkAt(17, rendered) }
+    staleClick()
+    expect(forkCreated).toHaveBeenCalledTimes(2)
+    forkAt(17)
+    expect(forkCreated).toHaveBeenCalledTimes(3)
     forkCreated.mockRestore()
-    injected.forkAt(17)
+    forkAt(17, replacement)
     await vi.waitFor(() => {
       expect(b.openSession).toHaveBeenCalledWith(ROOT)
     })
@@ -306,12 +337,11 @@ describe('Chat inject API', () => {
     })
 
     const fork = vi.spyOn(b.runtime.sessions, 'fork').mockRejectedValueOnce(new Error('fork failed'))
-    injected.forkAt(18)
-    await vi.waitFor(() => {
-      expect(fork).toHaveBeenCalledWith({
-        sessionId: ROOT, atSeq: 18, increaseTitle: true, onCreated: expect.any(Function) as (childId: SessionId) => void,
-      })
-    })
+    forkAt(17, replacement)
+    expect(fork).toHaveBeenCalledOnce()
+    b.rootReference.release()
+    forkAt(17, replacement)
+    expect(fork).toHaveBeenCalledOnce()
     await b.runtime.dispose()
   })
 
@@ -625,12 +655,19 @@ describe('Chat inject API', () => {
     expect(fileMentions(owner, getFileTriggerProps)).toBe(mentions)
     expect(forClosing).toHaveBeenCalledWith(owner, ROOT, getFileTriggerProps)
 
-    expect(injected.chatScroll.read()).toBeNull()
-    const position = { anchorKey: 'node-1', anchorTop: 4, scrollTop: 12 }
-    injected.chatScroll.save(position)
-    expect(injected.chatScroll.read()).toEqual(position)
-    injected.chatScroll.save(null)
-    expect(injected.chatScroll.read()).toBeNull()
+    const main = injected.chatReadingPosition!(undefined, 'main')
+    const embedded = injected.chatReadingPosition!(undefined, 'embedded')
+    expect(main.read()).toBeNull()
+    const position = { anchorKey: 'node-1', anchorTop: 4, scrollTop: 12, seq: 1 }
+    main.save(position)
+    expect(main.read()).toEqual(position)
+    expect(embedded.read()).toBeNull()
+    const stale = injected.chatReadingPosition!(42, 'main')
+    expect(stale.read()).toBeNull()
+    stale.save({ ...position, seq: 42 })
+    expect(main.read()).toEqual(position)
+    main.save(null)
+    expect(main.read()).toBeNull()
 
     const loaded = await injected.loadImage(ATTACHMENT)
     expect(loaded).toEqual(expect.any(String))

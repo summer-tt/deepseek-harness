@@ -19,8 +19,10 @@ import { createLaunchEnvironmentSnapshot } from '@deepseek-ai/dsh-launch-environ
 import { createMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, ContextFormed, Message, MessageSource } from '@deepseek-ai/dsh-llm'
 import { deriveEventMessage, type SessionId } from '@deepseek-ai/dsh-session'
+import { cacheHistoryFixture, HISTORY_CACHE_OVERLAY } from './history-cache-fixture.ts'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import type { TokenMeter } from '@deepseek-ai/dsh-token-meter'
+import type { SessionHistoryRoute } from '@deepseek-ai/dsh-api-session-controller/types'
 import type {} from '@deepseek-ai/dsh-api-terminal-controller'
 import { join } from 'node:path'
 import {
@@ -29,7 +31,7 @@ import {
   launchWebScaffold, parseSeedFixture, realizeSeedFixture, recordFixture, renderSeedFixture, seedSession, watchConsole,
   webSnapshotMode, type WebScaffold,
 } from './scaffold.ts'
-import { expandOwningTurnProcess, newEnglishPage, pinBrowserClock, pinHostClock, saveFailureShot, WEB_FIXTURE_TIME } from './support.ts'
+import { expandTurnProcess, newEnglishPage, pinBrowserClock, pinHostClock, saveFailureShot, WEB_FIXTURE_TIME } from './support.ts'
 import { brandString } from '@deepseek-ai/dsh-brand'
 
 declare module '@deepseek-ai/dsh-llm' {
@@ -59,6 +61,367 @@ const MODE = webSnapshotMode()
 const SEED_ID = 'seeded-history-web-e2e'
 
 const PROMPT = 'Use the read tool twice in one assistant message: read a.txt and b.txt. Then reply with the single word DONE and stop.'
+
+it.skipIf(MODE === 'record')('displays visited history before a delayed follow and retains the reading anchor', async () => {
+  const scaffold = await launchWebScaffold({ extraOverlayPath: HISTORY_CACHE_OVERLAY })
+  const executablePath = process.env.DSH_PLAYWRIGHT_EXECUTABLE_PATH
+  try {
+    const source = await readFile(SEED, 'utf8')
+    const a = 'history-cache-a'
+    const b = 'history-cache-b'
+    const promptA = 'Recorded history from Session A'
+    const promptB = 'Recorded history from Session B'
+    const body = (prompt: string): string => source.replaceAll(PROMPT, `${prompt}\n${'\nReading position fixture.'.repeat(55)}`.replaceAll('\n', '\\n'))
+    await seedSession(scaffold, body(promptA), a)
+    await seedSession(scaffold, body(promptB), b)
+    const browser = await chromium.launch(executablePath === undefined ? {} : { executablePath })
+    try {
+      const page = await newEnglishPage(browser)
+      await page.setViewportSize({ width: 1100, height: 550 })
+      const delay = 500
+      let deferred = false
+      let delayedRequests = 0
+      let responseGate: Promise<void> | undefined
+      let lastRequest: { readonly started: number; readonly forwarded: Promise<number>; readonly opened: Promise<void> } | undefined
+      await page.routeWebSocket('**/api/remote.mux', (socket) => {
+        const server = socket.connectToServer()
+        const openings = new Map<string, { readonly release: () => void; readonly gate: Promise<void> | undefined }>()
+        server.onMessage((message) => {
+          const frame = JSON.parse(String(message)) as { type: string; streamId?: string; value?: { type: string } }
+          const opening = frame.streamId === undefined ? undefined : openings.get(frame.streamId)
+          const forward = (): void => {
+            socket.send(message)
+            if (frame.type === 'item' && frame.streamId !== undefined && frame.value?.type === 'snapshot') {
+              opening?.release()
+              openings.delete(frame.streamId)
+            }
+          }
+          if (opening?.gate === undefined) forward()
+          else void opening.gate.then(forward)
+        })
+        socket.onMessage((message) => {
+          const frame = JSON.parse(String(message)) as {
+            type: string
+            endpoint?: string
+            streamId?: string
+            payload?: { args?: { request?: { address?: { sessionId?: string } } } }
+          }
+          if (deferred && frame.type === 'open' && frame.endpoint === 'session/follow'
+            && frame.payload?.args?.request?.address?.sessionId === a && typeof frame.streamId === 'string') {
+            delayedRequests += 1
+            const started = performance.now()
+            const opening = Promise.withResolvers<undefined>()
+            openings.set(frame.streamId, { release: () => { opening.resolve(undefined) }, gate: responseGate })
+            const forwarded = new Promise<number>((resolve) => {
+              setTimeout(() => { server.send(message); resolve(performance.now()) }, delay)
+            })
+            lastRequest = { started, forwarded, opened: opening.promise }
+          } else server.send(message)
+        })
+      })
+      await page.goto(scaffold.authenticatedUrl, { waitUntil: 'load' })
+      const row = (id: string) => page.locator(`[data-row-key="session:${id}"]`)
+      const group = page.locator('[data-row-key^="workspace:"]').first()
+      await group.waitFor({ timeout: 15_000 })
+      if (await group.getAttribute('aria-expanded') === 'false') await group.click()
+      const chat = page.locator('[data-conversation-scroll]')
+      const contentA = chat.getByText(promptA, { exact: false }).first()
+      const contentB = chat.getByText(promptB, { exact: false }).first()
+      const waitForRequest = async (): Promise<NonNullable<typeof lastRequest>> => {
+        await expect.poll(() => lastRequest).toBeDefined()
+        if (lastRequest === undefined) throw new Error('session follow was not opened')
+        return lastRequest
+      }
+
+      // Select B first to allow the browser owner announcement to reach the normal Client runtime.
+      await row(b).click()
+      await contentB.waitFor({ state: 'visible' })
+      deferred = true
+      const coldReply = Promise.withResolvers<undefined>()
+      responseGate = coldReply.promise
+      await row(a).click()
+      const cold = await waitForRequest()
+      expect(await contentA.count()).toBe(0)
+      coldReply.resolve(undefined)
+      await contentA.waitFor({ state: 'visible' })
+      const coldVisibleMs = performance.now() - cold.started
+      expect(coldVisibleMs).toBeGreaterThanOrEqual(delay)
+
+      const readAnchor = async () => contentA.evaluate((element) => {
+        const row = element.closest('[data-chat-anchor-key]')
+        const scroller = element.closest('[data-conversation-scroll]')
+        if (row === null || scroller === null) throw new Error('missing transcript reading anchor')
+        const bounds = row.getBoundingClientRect()
+        const viewport = scroller.getBoundingClientRect()
+        return {
+          key: row.getAttribute('data-chat-anchor-key'), offset: bounds.top - viewport.top,
+          inViewport: bounds.bottom > viewport.top && bounds.top < viewport.bottom,
+        }
+      })
+      // The two samples and the selector click share one browser turn, before scrollend or the 500 ms sampler.
+      const anchor = await contentA.evaluate((element) => {
+        const scroller = element.closest('[data-conversation-scroll]')
+        const anchorRow = element.closest('[data-chat-anchor-key]')
+        const target = document.querySelector<HTMLElement>('[data-row-key="session:history-cache-b"]')
+        if (scroller === null || anchorRow === null || target === null) throw new Error('missing reading fixture elements')
+        for (const top of [80, 120]) {
+          scroller.scrollTop = top
+          scroller.dispatchEvent(new Event('scroll'))
+        }
+        const saved = {
+          key: anchorRow.getAttribute('data-chat-anchor-key'),
+          offset: anchorRow.getBoundingClientRect().top - scroller.getBoundingClientRect().top,
+          position: scroller.scrollTop,
+        }
+        target.click()
+        return saved
+      })
+      const { position } = anchor
+      expect(position).toBe(120)
+      await contentB.waitFor({ state: 'visible' })
+      lastRequest = undefined
+      const reply = Promise.withResolvers<undefined>()
+      responseGate = reply.promise
+      await row(a).click()
+      const warm = await waitForRequest()
+      await contentA.waitFor({ state: 'visible' })
+      const warmVisibleMs = performance.now() - warm.started
+      await expect.poll(() => chat.evaluate(element => element.scrollTop), { interval: 10 }).toBeCloseTo(position, 0)
+      const warmPositionMs = performance.now() - warm.started
+      const forwardedAfterMs = await warm.forwarded - warm.started
+      expect(warmVisibleMs).toBeLessThan(forwardedAfterMs)
+      expect(warmPositionMs).toBeLessThan(forwardedAfterMs)
+      const restored = await readAnchor()
+      expect(restored.key).toBe(anchor.key)
+      expect(restored.inViewport).toBe(true)
+      expect(restored.offset).toBeCloseTo(anchor.offset, 0)
+      // A fresh follow actually reached the Host and its equal opening preserved the mounted content.
+      const nodeBeforeVerification = await contentA.elementHandle()
+      if (nodeBeforeVerification === null) throw new Error('cached transcript was not mounted before verification')
+      const transcript = await nodeBeforeVerification.evaluateHandle((node) => {
+        const counts = { batches: 0, mutations: 0 }
+        const observer = new MutationObserver((records) => {
+          counts.batches += 1
+          counts.mutations += records.length
+        })
+        observer.observe(node, { childList: true, characterData: true, subtree: true })
+        return { counts, observer }
+      })
+      reply.resolve(undefined)
+      await warm.opened
+      await page.evaluate(() => new Promise<void>((resolve) => {
+        requestAnimationFrame(() => { requestAnimationFrame(() => { resolve() }) })
+      }))
+      expect(await chat.evaluate(element => element.scrollTop)).toBeCloseTo(position, 0)
+      expect(await contentA.evaluate((element, before) => element === before, nodeBeforeVerification)).toBe(true)
+      const transcriptMutations = await transcript.evaluate(({ counts, observer }) => {
+        observer.disconnect()
+        return counts
+      })
+      expect(transcriptMutations.mutations).toBe(0)
+      await transcript.dispose()
+      await nodeBeforeVerification.dispose()
+      expect(delayedRequests).toBe(2)
+      console.info('[history-cache] Chromium switch', JSON.stringify({
+        browser: browser.version(), delay, coldVisibleMs, warmVisibleMs, warmPositionMs, position,
+        anchorOffset: anchor.offset, restoredOffset: restored.offset, delayedRequests, transcriptMutations,
+      }))
+    } finally {
+      await browser.close()
+    }
+  } finally {
+    await scaffold.close()
+  }
+}, 60_000)
+
+it.skipIf(MODE === 'record')('reopens an oversized history from a complete cached tail before the Host replies', async () => {
+  const scaffold = await launchWebScaffold({ extraOverlayPath: HISTORY_CACHE_OVERLAY })
+  const executablePath = process.env.DSH_PLAYWRIGHT_EXECUTABLE_PATH
+  try {
+    const a = 'large-history-a'
+    const b = 'large-history-b'
+    const payload = 'bulky synthetic input '.repeat(4_200)
+    const source = await cacheHistoryFixture(a, Array.from({ length: 40 }, (_, index) => {
+      const turn = index + 1
+      return {
+        prompt: `Large history prompt ${String(turn)}`,
+        reply: `Large history reply ${String(turn)}`,
+        ...turn >= 16 && turn <= 36 ? { reasoning: payload } : {},
+      }
+    }))
+    await seedSession(scaffold, source, a)
+    await seedSession(scaffold, (await readFile(SEED, 'utf8')).replaceAll(PROMPT, 'Switch away from large history'), b)
+    const browser = await chromium.launch(executablePath === undefined ? {} : { executablePath })
+    try {
+      // Keep every Turn mark in the navigation rail while Chat virtualizes the transcript.
+      const page = await newEnglishPage(browser, 1300)
+      const rail = page.getByRole('navigation', { name: 'Turn navigation' })
+      const loaded = (turn: number) => rail.getByRole('button', { name: `Jump to turn ${String(turn)}`, exact: true })
+      type Opening = { readonly records: readonly { event: SessionEvent }[]; readonly hasMore: boolean; readonly cursor: number }
+      const openings: Opening[] = []
+      const starts: (number | undefined)[] = []
+      const pageCuts: { beforeSeq: number | undefined; throughSeq: number | undefined }[] = []
+      page.on('request', (request) => {
+        if (!new URL(request.url()).pathname.endsWith('/api/session/page')) return
+        const body = request.postDataJSON() as {
+          payload?: { args?: { request?: { address?: { sessionId?: string }; beforeSeq?: number; throughSeq?: number } } }
+        }
+        const history = body.payload?.args?.request
+        if (history?.address?.sessionId === a) pageCuts.push({ beforeSeq: history.beforeSeq, throughSeq: history.throughSeq })
+      })
+      let failNextPage = false
+      await page.route('**/api/session/page', async (route) => {
+        if (!failNextPage) return route.continue()
+        failNextPage = false
+        const { rpcId } = route.request().postDataJSON() as { rpcId: string }
+        await route.fulfill({ json: { type: 'server-response', rpcId, result: {
+          ok: false, error: { code: 'gateway/internal', message: 'Injected history page failure', data: {} },
+        } } })
+      })
+      const fullGate = Promise.withResolvers<undefined>()
+      const warmGate = Promise.withResolvers<undefined>()
+      let nextGate: Promise<undefined> | undefined
+      await page.routeWebSocket('**/api/remote.mux', (socket) => {
+        const server = socket.connectToServer()
+        const streams = new Map<string, Promise<undefined> | undefined>()
+        socket.onMessage((message) => {
+          const frame = JSON.parse(String(message)) as {
+            type: string
+            endpoint?: string
+            streamId?: string
+            payload?: { args?: { request?: { address?: { sessionId?: string }; historyWindowStart?: number } } }
+          }
+          const request = frame.payload?.args?.request
+          if (request?.address?.sessionId === a) {
+            if (frame.type === 'open' && frame.endpoint === 'session/follow' && frame.streamId !== undefined) {
+              streams.set(frame.streamId, nextGate)
+              starts.push(request.historyWindowStart)
+            }
+          }
+          server.send(message)
+        })
+        server.onMessage((message) => {
+          const frame = JSON.parse(String(message)) as { streamId?: string; value?: { type: string } & Opening }
+          if (frame.streamId !== undefined && streams.has(frame.streamId) && frame.value?.type === 'snapshot') {
+            openings.push(frame.value)
+          }
+          const held = frame.streamId === undefined ? undefined : streams.get(frame.streamId)
+          if (held !== undefined) void held.then(() => { socket.send(message) })
+          else socket.send(message)
+        })
+      })
+      await page.goto(scaffold.authenticatedUrl, { waitUntil: 'load' })
+      const group = page.locator('[data-row-key^="workspace:"]').first()
+      await group.waitFor({ timeout: 15_000 })
+      if (await group.getAttribute('aria-expanded') === 'false') await group.click()
+      const row = (id: string) => page.locator(`[data-row-key="session:${id}"]`)
+      const chat = page.locator('[data-conversation-scroll]')
+      const prompt = (turn: number) => chat.locator('[data-chat-flow-kind="user"]').getByText(`Large history prompt ${String(turn)}`, { exact: true })
+      const switched = chat.getByText('Switch away from large history', { exact: true })
+      await row(b).click()
+      await switched.waitFor()
+      await row(a).click()
+      await prompt(40).waitFor()
+      await loaded(16).waitFor({ timeout: 5_000 })
+      const cold = openings[0]
+      if (cold === undefined || cold.records[0] === undefined) throw new Error('missing cold opening')
+      const jsonBytes = Buffer.byteLength(JSON.stringify(cold.records))
+      const estimatedLowerBound = cold.records.reduce((bytes, { event }) => event.type === 'assistant/message'
+        ? bytes + event.data.message.content.reduce((total, block) => block.type === 'reasoning' ? total + 2 * block.text.length : total, 0)
+        : bytes, 0)
+      expect(estimatedLowerBound).toBeGreaterThan(2 * 1024 * 1024)
+      expect(cold.hasMore).toBe(true)
+      await rail.getByRole('button', { name: 'Load and jump to turn 1', exact: true }).waitFor({ timeout: 5_000 })
+
+      await prompt(39).evaluate((element) => {
+        element.scrollIntoView({ block: 'center' })
+        element.closest('[data-conversation-scroll]')?.dispatchEvent(new Event('scroll'))
+      })
+      const offset = () => prompt(39).evaluate((element) => {
+        const scroller = element.closest('[data-conversation-scroll]')
+        if (scroller === null) throw new Error('missing history scroller')
+        return element.getBoundingClientRect().top - scroller.getBoundingClientRect().top
+      })
+      const saved = await offset()
+      await row(b).click()
+      await switched.waitFor()
+      nextGate = fullGate.promise
+      await row(a).click()
+      await expect.poll(() => starts.length).toBe(2)
+      expect(starts[1]).toBe(cold.records[0].event.seq)
+      await loaded(16).waitFor({ timeout: 5_000 })
+      fullGate.resolve(undefined)
+      await expect.poll(() => openings.length).toBe(2)
+      await row(b).click()
+      await switched.waitFor()
+      // Shrink the complete inactive entry from a different page before reopening.
+      const settingsPage = await newEnglishPage(browser)
+      await settingsPage.goto(scaffold.authenticatedUrl, { waitUntil: 'load' })
+      await settingsPage.getByRole('button', { name: 'Plugins', exact: true }).first().click()
+      const plugins = settingsPage.locator('[data-plugin-panel]')
+      await plugins.getByRole('button', { name: 'View Session history cache', exact: true }).click()
+      const sessionLimit = plugins.getByLabel('Per-session limit (MiB)', { exact: true })
+      const pageLimit = plugins.getByLabel('Page total limit (MiB)', { exact: true })
+      await expect.poll(() => sessionLimit.inputValue()).toBe('20')
+      await expect.poll(() => pageLimit.inputValue()).toBe('200')
+      const refreshedBudget = page.waitForResponse(async (response) => {
+        if (!new URL(response.url()).pathname.endsWith('/api/settings/describe')) return false
+        const envelope = await response.json() as {
+          result?: { value?: { namespaces?: { ns: string; value?: { historyCacheSessionMiB?: number } }[] } }
+        }
+        return envelope.result?.value?.namespaces?.some(view => view.ns === 'session-controller' && view.value?.historyCacheSessionMiB === 2) === true
+      })
+      await sessionLimit.fill('2')
+      await pageLimit.fill('8')
+      await plugins.getByRole('button', { name: 'Save', exact: true }).click()
+      await refreshedBudget
+      await page.evaluate(() => new Promise<void>((resolve) => { requestAnimationFrame(() => { resolve() }) }))
+      await settingsPage.close()
+      nextGate = warmGate.promise
+      await row(a).click()
+      await expect.poll(() => starts.length).toBe(3)
+      const requestedStart = starts[2]
+      expect(requestedStart).toBe(cold.records[0].event.seq)
+      await prompt(40).waitFor({ timeout: 5_000 })
+      expect(await loaded(16).count()).toBe(0)
+      const cachedTurns = await rail.getByRole('button', { name: /^Jump to turn / }).evaluateAll(buttons =>
+        buttons.map(button => Number(button.getAttribute('aria-label')?.split(' ').at(-1))))
+      const firstTurn = cachedTurns[0]!
+      expect(firstTurn).toBeGreaterThan(16)
+      expect(firstTurn).toBeLessThanOrEqual(39)
+      expect(cachedTurns).toEqual(Array.from({ length: 41 - firstTurn }, (_, i) => firstTurn + i))
+      const retainedStart = cold.records.find(({ event }) => event.type === 'turn/start' && event.data.turn === firstTurn)?.event.seq
+      expect(retainedStart).toBeGreaterThan(cold.records[0].event.seq)
+      expect(await chat.getByText(`Large history reply ${String(firstTurn - 1)}`, { exact: true }).count()).toBe(0)
+      await expect.poll(offset).toBeCloseTo(saved, 0)
+      expect(pageCuts).toEqual([])
+      await expect.poll(() => openings.length).toBe(3)
+      const confirmed = openings[2]
+      if (confirmed === undefined || confirmed.records[0] === undefined) throw new Error('missing warm authoritative opening')
+      expect(confirmed.records[0].event.seq).toBe(cold.records[0].event.seq)
+      expect(confirmed.cursor).toBeGreaterThanOrEqual(cold.cursor)
+      warmGate.resolve(undefined)
+      await loaded(16).waitFor({ timeout: 5_000 })
+      await expect.poll(offset).toBeCloseTo(saved, 0)
+      failNextPage = true
+      await chat.getByRole('button', { name: 'Load earlier', exact: true }).click()
+      await chat.getByRole('button', { name: 'Retry loading', exact: true }).click()
+      await loaded(1).click({ timeout: 10_000 })
+      await prompt(1).waitFor({ timeout: 10_000 })
+      const cut = { beforeSeq: confirmed.records[0].event.seq, throughSeq: confirmed.cursor }
+      expect(pageCuts).toEqual([cut, cut])
+      console.info('[history-cache] oversized opening', JSON.stringify({
+        records: cold.records.length, jsonBytes, estimatedLowerBound,
+        requestedStart, retainedStart, confirmedStart: confirmed.records[0].event.seq,
+        pageCut: pageCuts[0], savedOffset: saved,
+      }))
+    } finally {
+      await browser.close()
+    }
+  } finally {
+    await scaffold.close()
+  }
+}, 60_000)
 
 /** Trajectory visibility confirms Client receipt; Host persistence alone does not. */
 async function waitForContextInClient(page: Page, seq: number): Promise<void> {
@@ -273,7 +636,8 @@ describe('web e2e: seeded history renders through cold resume', () => {
       seededThroughSeq = parseSeedFixture(realizedWithCompaction).events.at(-1)?.seq ?? -1
       await seedSession(scaffold, realizedWithCompaction, SEED_ID, undefined, { createdAt: WEB_FIXTURE_TIME })
     }
-    browser = await chromium.launch()
+    const executablePath = process.env.DSH_PLAYWRIGHT_EXECUTABLE_PATH
+    browser = await chromium.launch(executablePath === undefined ? {} : { executablePath })
     page = await newEnglishPage(browser)
     if (MODE !== 'record') await pinBrowserClock(page)
     tripwire = watchConsole(page)
@@ -396,9 +760,11 @@ describe('web e2e: seeded history renders through cold resume', () => {
     expect(await page.getByText('Context compacted', { exact: true }).count()).toBe(0)
     // Tool cards render from logged tool/call + tool/result alone (views are
     // host-recomputed per page; the generic card is the documented default).
-    const toolRows = page.locator('[data-variant], [data-sample]')
-    await expect.poll(() => toolRows.count(), { timeout: 10_000 }).toBeGreaterThanOrEqual(2)
-    expect(await page.getByText('a.txt', { exact: false }).count()).toBeGreaterThan(0)
+    await expandTurnProcess(page, 1)
+    const toolRows = page.locator('[data-variant="read"]:visible')
+    await expect.poll(() => toolRows.count(), { timeout: 10_000 }).toBe(2)
+    await toolRows.getByRole('button', { name: 'a.txt', exact: true }).waitFor()
+    await process.click()
     // The pinned hazard: compaction shadows the surface on the model side
     // only — the prompt and full tool output must stay on screen.
     expect(await page.getByText(PROMPT, { exact: true }).count()).toBe(1)
@@ -461,9 +827,8 @@ describe('web e2e: seeded history renders through cold resume', () => {
     onTestFailed(() => saveFailureShot(page, 'web-e2e-seeded-thinking'))
     const turnProcess = page.locator('[data-turn-process]').first()
     const wasExpanded = await turnProcess.getAttribute('aria-expanded') === 'true'
-    if (!wasExpanded) await turnProcess.click()
+    await expandTurnProcess(page, 1)
     const thinking = page.locator('[data-variant="think"]').first()
-    await expandOwningTurnProcess(page, thinking)
     const toggle = thinking.getByRole('button').first()
     const secondarySize = await thinking.locator('[class*="summaryText"]').evaluate(element => getComputedStyle(element).fontSize)
     await toggle.click()
@@ -540,7 +905,7 @@ describe('web e2e: seeded history renders through cold resume', () => {
     // that open a text-preview tab in the right Sidebar (not expand-in-place).
     // Runs after the golden capture; still zero model calls.
     const fileLink = page.locator('[data-variant="read"] button').first()
-    await expandOwningTurnProcess(page, fileLink)
+    await expandTurnProcess(page, 1)
     await fileLink.waitFor({ timeout: 10_000 })
     const frame = page.locator('[style*="grid-template-columns"]').first()
     expect(await frame.getAttribute('data-rightbar-collapsed')).toBe('true')
@@ -804,8 +1169,8 @@ describe('web e2e: seeded history renders through cold resume', () => {
     await page.getByText(answer, { exact: true }).waitFor({ timeout: 10_000 })
     const selector = `[data-chat-turn="${turn}"][data-chat-group-part="reasoning"]`
     const rows = page.locator(selector).locator('[data-variant="think"]')
+    await expandTurnProcess(page, turn)
     await expect.poll(() => rows.count(), { timeout: 10_000 }).toBe(1)
-    await expandOwningTurnProcess(page, rows.first())
     const toggle = rows.getByRole('button').first()
     expect(await toggle.getAttribute('aria-expanded')).toBe('false')
     await toggle.click()
@@ -890,5 +1255,239 @@ describe('web e2e: seeded history renders through cold resume', () => {
       'automatic-compaction-running.expected.md', 'automatic-compaction-completed.expected.md', 'checkpoint-sidebar.expected.md', 'session.v3.jsonl', 'thinking-expanded.expected.md',
       'ui.expected.md', 'ui-expanded.expected.md',
     ])
+  })
+})
+
+// A virtual remote Session uses real seeded history in the isolated Host. Only the relay route notice is injected.
+const relay: SessionHistoryRoute = {
+  serverId: 'b9e78f8e', routeEpoch: 'cache-e2e-route', continuityEpoch: 'cache-e2e-owner', available: true,
+}
+const smaller = { id: 'cache-usage-first', title: 'History cache field notes', host: 'Local', expectedMiB: 0.5 }
+const larger = {
+  id: `zr~${relay.serverId}~cache-usage-second`, title: 'History cache design review',
+  host: `Remote · ${relay.serverId}`, expectedMiB: 0.97,
+}
+const active = { id: 'cache-usage-active', title: 'Current conversation', host: 'Local', expectedMiB: 0 }
+const MIB_VALUE = /([\d.]+)\s*MiB/u
+
+/** Navigate from the application frame into the installed Session history cache settings page. */
+async function openCacheUsage(page: Page): Promise<Locator> {
+  await page.getByRole('navigation', { name: 'Global panels', exact: true })
+    .getByRole('button', { name: 'Plugins', exact: true }).click()
+  const plugins = page.locator('[data-plugin-panel]')
+  await plugins.getByRole('button', { name: 'View Session history cache', exact: true }).click()
+  const usage = plugins.getByRole('region', { name: 'Current window cache usage', exact: true })
+  await usage.waitFor({ state: 'visible' })
+  return usage
+}
+
+/** Read the visible used, remaining and total amounts from the named usage region. */
+async function amounts(usage: Locator): Promise<number[]> {
+  const values = await usage.locator('dd').allTextContents()
+  return values.map(value => Number(MIB_VALUE.exec(value)?.[1]))
+}
+
+/** Read a tooltip in full even if its title is visually truncated. */
+async function checkTooltip(tooltip: Locator, { title, host, expectedMiB }: typeof smaller): Promise<void> {
+  await tooltip.waitFor({ state: 'visible' })
+  const text = await tooltip.innerText()
+  expect(text).toContain(title)
+  expect(text).toContain(host)
+  expect(Number(MIB_VALUE.exec(text)?.[1])).toBeCloseTo(expectedMiB, 1)
+}
+
+/** Announce the fixture's remote route over the same stream that carries the real browser owner's notice. */
+async function announceFixtureRoute(page: Page, onVerifiedFollow: () => void): Promise<() => void> {
+  let invalidate: (() => void) | undefined
+  await page.routeWebSocket('**/api/remote.mux', (socket) => {
+    const server = socket.connectToServer()
+    socket.onMessage((message) => {
+      const frame = JSON.parse(String(message)) as {
+        type?: string
+        endpoint?: string
+        payload?: { args?: { request?: { address?: { sessionId?: string }; historyRouteEpoch?: string } } }
+      }
+      const request = frame.payload?.args?.request
+      if (frame.type === 'open' && frame.endpoint === 'session/follow'
+        && request?.address?.sessionId === larger.id && request.historyRouteEpoch === relay.routeEpoch) {
+        onVerifiedFollow()
+      }
+      server.send(message)
+    })
+    server.onMessage((message) => {
+      socket.send(message)
+      const frame = JSON.parse(String(message)) as { streamId?: string; type?: string; value?: { event?: string } }
+      if (frame.type === 'item' && frame.value?.event === 'api-session/history-owner') {
+        const emit = (event: string, arg: object): void => {
+          socket.send(JSON.stringify({
+            streamId: frame.streamId, type: 'item', value: { type: 'emit', event, args: [arg] },
+          }))
+        }
+        emit('api-session/history-route', relay)
+        invalidate = () => {
+          emit('api-session/history-unshared', {
+            serverId: relay.serverId, routeEpoch: relay.routeEpoch, sessionId: larger.id,
+          })
+        }
+      }
+    })
+  })
+  return () => {
+    if (invalidate === undefined) throw new Error('Fixture route was never announced')
+    invalidate()
+  }
+}
+
+describe.skipIf(MODE === 'record')('web e2e: Session history cache usage', () => {
+  let scaffold: WebScaffold
+  let browser: Browser
+
+  beforeAll(async () => {
+    scaffold = await launchWebScaffold({ extraOverlayPath: HISTORY_CACHE_OVERLAY })
+    for (const { id, title, expectedMiB } of [smaller, larger, active]) {
+      // The retained-weight estimate counts two bytes per string character.
+      const log = await cacheHistoryFixture(id, [{
+        prompt: `Review ${title}.`, reply: `Reply for ${title}.`,
+        ...expectedMiB > 0 ? { reasoning: 'x'.repeat(expectedMiB * 512 * 1024) } : {},
+      }], title)
+      await seedSession(scaffold, log, id)
+    }
+    const executablePath = process.env.DSH_PLAYWRIGHT_EXECUTABLE_PATH
+    browser = await chromium.launch(executablePath === undefined ? {} : { executablePath })
+  }, 120_000)
+
+  afterAll(async () => {
+    try {
+      await browser?.close()
+    } finally {
+      await scaffold?.close()
+    }
+  })
+
+  it('shows zero use in a new window with unvisited history', async () => {
+    const page = await newEnglishPage(browser)
+    try {
+      const tripwire = watchConsole(page)
+      await page.goto(scaffold.authenticatedUrl, { waitUntil: 'load' })
+      const usage = await openCacheUsage(page)
+      await expect.poll(() => amounts(usage)).toEqual([0, 200, 200])
+      expect(await usage.getByRole('group', { name: 'Session cache allocation', exact: true }).getByRole('button').count()).toBe(0)
+      expect(await page.getByRole('tooltip').count()).toBe(0)
+      expect(tripwire.pageErrors).toEqual([])
+    } finally {
+      await page.close()
+    }
+  })
+
+  it('inspects, evicts, and revokes retained history in the cache settings', async () => {
+    const page = await newEnglishPage(browser)
+    try {
+      const tripwire = watchConsole(page)
+      let relayFollowVerified = false
+      const invalidate = await announceFixtureRoute(page, () => { relayFollowVerified = true })
+      await page.goto(scaffold.authenticatedUrl, { waitUntil: 'load' })
+      const workspace = page.locator('[data-row-key^="workspace:"]').first()
+      await workspace.waitFor({ state: 'visible' })
+      if (await workspace.getAttribute('aria-expanded') === 'false') await workspace.click()
+      for (const { id, title } of [smaller, larger, active]) {
+        await page.locator(`[data-row-key="session:${id}"]`).click()
+        await page.locator('[data-conversation-scroll]').getByText(`Reply for ${title}.`, { exact: true }).waitFor()
+      }
+
+      await expect.poll(() => relayFollowVerified).toBe(true)
+      const usage = await openCacheUsage(page)
+      const allocation = usage.getByRole('group', { name: 'Session cache allocation', exact: true })
+      const first = allocation.getByRole('button', { name: new RegExp(`^${smaller.title}.*Local.*MiB`) })
+      const second = allocation.getByRole('button', { name: new RegExp(`^${larger.title}.*${larger.host}.*MiB`) })
+      await expect.poll(() => allocation.getByRole('button').count()).toBe(2)
+      const [used, remaining, total] = await amounts(usage)
+      expect(used).toBeCloseTo(1.5, 1)
+      expect(remaining).toBeCloseTo(198.5, 1)
+      expect(total).toBe(200)
+      expect(await allocation.getByRole('button', { name: new RegExp(active.title) }).count()).toBe(0)
+      expect(await usage.getByRole('list').count()).toBe(0)
+      expect(await usage.getByRole('table').count()).toBe(0)
+
+      // Use a smaller effective budget so the two populated segments have distinct pointer targets.
+      const pageLimit = page.getByLabel('Page total limit (MiB)', { exact: true })
+      await pageLimit.fill('4')
+      await page.getByRole('button', { name: 'Save', exact: true }).click()
+      await expect.poll(async () => (await amounts(usage))[2]).toBe(4)
+      for (const colorScheme of ['light', 'dark'] as const) {
+        await page.emulateMedia({ colorScheme })
+        await expect.poll(() => page.locator('body[data-ds-dark-theme]').count()).toBe(colorScheme === 'dark' ? 1 : 0)
+        const [localColor, remoteColor] = await Promise.all(
+          [first, second].map(segment => segment.evaluate(element => getComputedStyle(element).backgroundColor)),
+        )
+        expect(localColor).not.toBe(remoteColor)
+      }
+      const [localBounds, remoteBounds, barBounds] = await Promise.all([
+        first.boundingBox(), second.boundingBox(), allocation.boundingBox(),
+      ])
+      if (localBounds === null || remoteBounds === null || barBounds === null) {
+        throw new Error('Cache allocation segments have no bounding boxes')
+      }
+      expect(localBounds.width / barBounds.width).toBeCloseTo(0.125, 2)
+      expect(remoteBounds.width / barBounds.width).toBeCloseTo(larger.expectedMiB / 4, 2)
+      const tooltip = page.getByRole('tooltip')
+      await first.hover()
+      await checkTooltip(tooltip, smaller)
+      await second.hover()
+      await checkTooltip(tooltip, larger)
+      await usage.getByRole('heading').hover()
+      await tooltip.waitFor({ state: 'hidden' })
+
+      await page.setViewportSize({ width: 390, height: 700 })
+      await first.scrollIntoViewIfNeeded()
+      await first.focus()
+      await page.keyboard.press('Shift+Tab')
+      await expect.poll(() => second.evaluate(element => document.activeElement === element)).toBe(true)
+      await checkTooltip(tooltip, larger)
+      await page.keyboard.press('ArrowRight')
+      await expect.poll(() => first.evaluate(element => document.activeElement === element)).toBe(true)
+      await checkTooltip(tooltip, smaller)
+      expect(await usage.evaluate((element) => {
+        const { left, right } = element.getBoundingClientRect()
+        return element.scrollWidth <= element.clientWidth + 1 && left >= 0 && right <= innerWidth + 1
+      })).toBe(true)
+      const bounds = await tooltip.boundingBox()
+      if (bounds === null) throw new Error('Visible cache tooltip has no bounding box')
+      expect(bounds.x).toBeGreaterThanOrEqual(0)
+      expect(bounds.x + bounds.width).toBeLessThanOrEqual(391)
+      await page.keyboard.press('Escape')
+      await tooltip.waitFor({ state: 'hidden' })
+      expect(await first.evaluate(element => document.activeElement === element)).toBe(true)
+
+      // The saved budget follows the profile, while previously visited history stays in this window.
+      const other = await newEnglishPage(browser)
+      try {
+        await other.goto(scaffold.authenticatedUrl, { waitUntil: 'load' })
+        const otherUsage = await openCacheUsage(other)
+        await expect.poll(() => amounts(otherUsage)).toEqual([0, 4, 4])
+        const [currentUsed, currentRemaining, currentTotal] = await amounts(usage)
+        expect(currentUsed).toBe(used)
+        expect(currentRemaining).toBeCloseTo(2.5, 1)
+        expect(currentTotal).toBe(4)
+
+        await other.getByLabel('Page total limit (MiB)', { exact: true }).fill('1')
+        await other.getByRole('button', { name: 'Save', exact: true }).click()
+        await expect.poll(async () => (await amounts(usage))[2]).toBe(1)
+        await first.waitFor({ state: 'detached' })
+        await expect.poll(async () => (await amounts(usage))[0]).toBeCloseTo(larger.expectedMiB, 1)
+
+        await second.click()
+        await usage.getByRole('heading').hover()
+        await checkTooltip(tooltip, larger)
+        invalidate()
+        await second.waitFor({ state: 'detached' })
+        await tooltip.waitFor({ state: 'hidden' })
+        await expect.poll(() => amounts(usage)).toEqual([0, 1, 1])
+      } finally {
+        await other.close()
+      }
+      expect(tripwire.pageErrors).toEqual([])
+    } finally {
+      await page.close()
+    }
   })
 })

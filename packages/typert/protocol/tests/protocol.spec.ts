@@ -77,8 +77,16 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
     'meta-fixture-id': TypertResource<string>
   }
 
-  interface TypertRemoteEventSelection extends
-    Record<'meta-fixture/forwardable' | 'meta-fixture/waterfall' | 'meta-fixture/absent', true> {}
+  interface TypertPeerEvents {
+    'meta-fixture/peer'(owner: string): void
+    'meta-fixture/unselected'(): void
+    'meta-fixture/not-a-notification'(): number
+  }
+
+  interface TypertRemoteEventSelection extends Record<
+    'meta-fixture/forwardable' | 'meta-fixture/waterfall' | 'meta-fixture/absent' | 'meta-fixture/peer' | 'meta-fixture/not-a-notification',
+    true
+  > {}
 }
 
 describe('typert-protocol Remote declarations', () => {
@@ -422,6 +430,14 @@ describe('typert-protocol Remote declarations', () => {
     expect(() => bindTypertRemote({}, '')).toThrow('service key')
     expect(() => bindTypertRemote({}, 'goals', { namespace: 'api/goals' })).toThrow('namespace')
     expect(() => bindTypertRemote({}, 'goals', { namespace: 'api goals' })).toThrow('namespace')
+  })
+
+  it('types Peer notifications without admitting them to the Host broadcast source', () => {
+    expectTypeOf<'meta-fixture/peer'>().toExtend<TypertRemoteEvent>()
+    expectTypeOf<'meta-fixture/unselected'>().not.toExtend<TypertRemoteEvent>()
+    expectTypeOf<'meta-fixture/not-a-notification'>().not.toExtend<TypertRemoteEvent>()
+    expectTypeOf<TypertClientEventListener<'meta-fixture/peer'>>().toEqualTypeOf<(owner: string) => void>()
+    expectTypeOf<{ event: 'meta-fixture/peer'; mode: 'emit' }>().not.toExtend<TypertForwardableEventEntry>()
   })
 
   it('admits notifications and same-result scoped waterfalls selected from Cordis Events', () => {

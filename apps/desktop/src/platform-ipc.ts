@@ -6,6 +6,7 @@ export const PLATFORM_IPC = {
   open: 'dsh-platform:open',
   bounds: 'dsh-platform:bounds',
   close: 'dsh-platform:close',
+  closed: 'dsh-platform:closed',
 } as const
 
 /** Resolved Platform language; Desktop resolves the system preference before sending it. */

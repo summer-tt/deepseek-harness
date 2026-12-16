@@ -42,6 +42,8 @@ export interface AgentPresetOption {
   id: string
   /** Display name the preset published, absent when it published none. */
   name?: string
+  /** Unqualified name for the session header when supplied by the roster. */
+  currentSessionName?: string
   /** One sentence on what the preset is for. */
   description?: string
 }
@@ -117,13 +119,19 @@ export async function beginRosterRead<S extends { status: string; error: string 
  * @returns one option per selectable preset, in roster order.
  */
 export function presetOptions(
-  presets: readonly { id: string; name?: string; description?: string; broken?: string }[],
+  presets: readonly RosterPreset[],
 ): AgentPresetOption[] {
-  return presets.filter(preset => preset.broken === undefined).map(preset => ({
-    id: preset.id,
-    ...preset.name === undefined ? {} : { name: preset.name },
-    ...preset.description === undefined ? {} : { description: preset.description },
-  }))
+  return presets.filter(preset => preset.broken === undefined).map(presetDisplayOption)
+}
+
+function presetDisplayOption(preset: RosterPreset): AgentPresetOption {
+  const { id, name, currentSessionName, description } = preset
+  return {
+    id,
+    ...name === undefined ? {} : { name },
+    ...currentSessionName === undefined ? {} : { currentSessionName },
+    ...description === undefined ? {} : { description },
+  }
 }
 
 /** Agent-preset roster snapshot for the display surfaces. */
@@ -131,12 +139,15 @@ export interface AgentPresetSettingsState {
   status: 'idle' | 'loading' | 'ready' | 'unavailable' | 'error'
   error: string | null
   options: readonly AgentPresetOption[]
+  /** Every declared preset, for sessions that may already be running it. */
+  sessionOptions: readonly AgentPresetOption[]
 }
 
 const INITIAL: AgentPresetSettingsState = {
   status: 'idle',
   error: null,
   options: [],
+  sessionOptions: [],
 }
 
 /** Reads the roster for the surfaces that only display it. */
@@ -166,13 +177,14 @@ export class AgentPresetSettingsController {
     if (roster === undefined) return
     const { presets } = roster
     if (presets.length === 0) {
-      this.set({ status: 'unavailable', options: [] })
+      this.set({ status: 'unavailable', options: [], sessionOptions: [] })
       return
     }
     this.set({
       status: 'ready',
       error: null,
       options: presetOptions(presets),
+      sessionOptions: presets.map(presetDisplayOption),
     })
   }
 

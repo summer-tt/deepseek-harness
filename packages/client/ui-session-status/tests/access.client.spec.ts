@@ -123,10 +123,12 @@ it('starts the stream when access is granted and stops it when access is revoked
 it('discards frames a revoked stream still delivers and leaves reading unavailable', async () => {
   const b = await harness(true, true)
   const first = b.streams[0]!
-  first.push({ type: 'baseline', items: [] })
+  first.push({ type: 'baseline', items: [record('revoked')] })
   await vi.waitFor(() => { expect(b.ready()).toBe(true) })
+  expect(b.status.getSnapshot().get('revoked' as SessionId)?.completionUnread).toBe(true)
   b.allowed.set(false)
   expect(b.ready()).toBe(false)
+  expect(b.status.getSnapshot().size).toBe(0)
   first.reconnect()
   first.push({ type: 'baseline', items: [record('late')] })
   first.push({ type: 'changed', state: record('later') })

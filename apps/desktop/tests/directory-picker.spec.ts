@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { BrowserWindow, IpcMainInvokeEvent, OpenDialogReturnValue } from 'electron'
 import { DESKTOP_IPC } from '../src/ipc.ts'
+import { DesktopProductWindows } from '../src/product-windows.ts'
+import { EventEmitter } from 'node:events'
 
 const electron = vi.hoisted(() => ({
   handle: vi.fn<(channel: string, handler: (event: IpcMainInvokeEvent) => Promise<string | null>) => void>(),
@@ -12,21 +14,26 @@ const { installDesktopDirectoryPicker } = await import('../src/directory-picker.
 beforeEach(() => { vi.resetAllMocks() })
 
 function fixture() {
-  const frame = { url: 'dsh-app://app/' }
-  const window = {
-    webContents: { mainFrame: frame },
+  const frame = Object.assign({} as Electron.WebFrameMain, { url: 'dsh-app://app/' })
+  const window = Object.assign(new EventEmitter() as BrowserWindow, {
+    webContents: Object.assign(new EventEmitter() as Electron.WebContents, { id: 1, mainFrame: frame, isDestroyed: () => false }),
     isDestroyed: vi.fn(() => false),
     isMinimized: vi.fn(() => false),
     restore: vi.fn(),
     show: vi.fn(),
     focus: vi.fn(),
-  }
-  let current: BrowserWindow | undefined = window as unknown as BrowserWindow
-  installDesktopDirectoryPicker(() => current)
+  })
+  const registry = new DesktopProductWindows()
+  registry.add(window)
+  installDesktopDirectoryPicker((event) => {
+    const owner = registry.sender(event)
+    if (owner === undefined) throw new Error('unowned renderer')
+    return owner
+  })
   expect(electron.handle.mock.calls[0]?.[0]).toBe(DESKTOP_IPC.directoryPick)
   const handler = electron.handle.mock.calls[0]![1]
-  const event = { sender: window.webContents, senderFrame: frame } as unknown as IpcMainInvokeEvent
-  return { window, frame, event, handler, detach: () => { current = undefined } }
+  const event = { sender: window.webContents, senderFrame: frame } as IpcMainInvokeEvent
+  return { window, frame, event, handler, detach: () => { window.emit('closed') } }
 }
 
 describe('Desktop directory picker', () => {

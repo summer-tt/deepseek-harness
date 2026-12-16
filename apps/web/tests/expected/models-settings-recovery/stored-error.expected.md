@@ -31,3 +31,4 @@
         - link "模型配置指南":
           - /url: https://deepseek-harness.github.io/deepseek-harness/guide/providers
   - button "添加模型提供商"
+  - button "更改默认模型"

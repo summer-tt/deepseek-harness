@@ -39,13 +39,14 @@ vi.mock('../src/shared-texture/probe.ts', () => ({ probeSharedTexture: f.probe }
 import { DESKTOP_IPC } from '../src/ipc.ts'
 import { loadSharedTextureIngressBindings } from '../src/shared-texture/ingress.ts'
 import { IMPORT_IDLE_MS } from '../src/shared-texture/import-cache.ts'
-import { DesktopSharedTexturePresenter } from '../src/shared-texture/presenter.ts'
+import { DesktopSharedTexturePresenter, type PresentationWindow } from '../src/shared-texture/presenter.ts'
 import { createDesktopSharedTextures } from '../src/shared-texture/main.ts'
 
 const platform = Object.getOwnPropertyDescriptor(process, 'platform')!
 function setPlatform(value: NodeJS.Platform): void { Object.defineProperty(process, 'platform', { value, configurable: true }) }
 
 let presenter: DesktopSharedTexturePresenter
+let owner: PresentationWindow
 let ingressEvents: ((event: SharedTextureIngressEvent) => void) | undefined
 let ingressPeer: number | undefined
 let openFailure: Error | undefined
@@ -79,8 +80,8 @@ beforeEach(() => {
   ingressEvents = undefined; ingressPeer = undefined; openFailure = undefined; loadFailure = undefined
   replies = []
   const mainFrame = { send: f.send } as Partial<Electron.WebFrameMain> as Electron.WebFrameMain
-  const window = { isDestroyed: () => f.destroyed, webContents: { isDestroyed: () => f.rendererDestroyed, mainFrame } }
-  presenter = new DesktopSharedTexturePresenter(() => f.ownerAvailable ? window : undefined, '/app/lib/native/shared-texture-hop.node', () => {
+  owner = { isDestroyed: () => f.destroyed, webContents: { isDestroyed: () => f.rendererDestroyed, mainFrame } }
+  presenter = new DesktopSharedTexturePresenter(() => f.ownerAvailable ? owner : undefined, '/app/lib/native/shared-texture-hop.node', () => {
     if (loadFailure !== undefined) throw loadFailure
     return bindings
   })
@@ -165,6 +166,25 @@ describe('capabilities', () => {
 })
 
 describe('frames', () => {
+  it('accepts acknowledgements only from the receiving window and preserves other deliveries on navigation', async () => {
+    await capabilities()
+    const first = owner
+    frame(1)
+    const firstReceipt = receipt()
+    owner = { ...first, webContents: { ...first.webContents } }
+    frame(2, { handle: secondSurface })
+    const secondReceipt = receipt()
+    presenter.rendererImported(owner, firstReceipt, { error: 'foreign' })
+    presenter.rendererImported(first, firstReceipt, { syncToken: 'first' })
+    presenter.rendererReleased(owner, firstReceipt)
+    presenter.rendererImported(owner, secondReceipt, { syncToken: 'second' })
+    expect(await repliesFor(2)).toEqual([[1, delivered], [2, delivered]])
+    await presenter.reset({ window: owner })
+    presenter.rendererReleased(first, firstReceipt)
+    expect(await repliesFor(4)).toEqual([[1, delivered], [2, delivered], [2, invalidated], [1, released]])
+    expect(ingressClose).not.toHaveBeenCalled()
+  })
+
   it.each([
     ['darwin', { ioSurface: surface }],
     ['win32', { ntHandle: surface }],
@@ -175,11 +195,11 @@ describe('frames', () => {
     expect(f.importTexture.mock.calls[0]?.[0]).toMatchObject({ handle, pixelFormat: 'bgra', codedSize: { width: 4, height: 2 } })
     expect(f.send).toHaveBeenCalledWith(DESKTOP_IPC.sharedTexture,
       { id: receipt(), transfer: { transfer: 'transfer-data' }, metadata: '{"viewId":"view","requestId":"r"}' })
-    presenter.rendererImported(receipt(), { syncToken: 'created' })
+    presenter.rendererImported(owner, receipt(), { syncToken: 'created' })
     expect(await repliesFor(1)).toEqual([[7, delivered]])
-    presenter.rendererReleased(-1)
-    presenter.rendererReleased(receipt())
-    presenter.rendererReleased(receipt())
+    presenter.rendererReleased(owner, -1)
+    presenter.rendererReleased(owner, receipt())
+    presenter.rendererReleased(owner, receipt())
     expect(await repliesFor(2)).toEqual([[7, delivered], [7, released]])
     // The texture stays imported for its next frame.
     expect(releaseHandle).not.toHaveBeenCalled()
@@ -197,22 +217,22 @@ describe('frames', () => {
   it('transfers one import for every frame of a texture and imports another texture separately', async () => {
     await capabilities()
     frame(1)
-    presenter.rendererImported(receipt(), { syncToken: 'first' })
-    presenter.rendererReleased(receipt())
+    presenter.rendererImported(owner, receipt(), { syncToken: 'first' })
+    presenter.rendererReleased(owner, receipt())
     await repliesFor(2)
     const again = Buffer.from(surface)
     frame(2, { handle: again })
     expect(f.importTexture).toHaveBeenCalledOnce()
     // The handle of a texture already imported goes back at once; the import keeps the first one.
     expect(releaseHandle).toHaveBeenCalledExactlyOnceWith(again)
-    presenter.rendererImported(receipt(), { syncToken: 'second' })
-    presenter.rendererReleased(receipt())
+    presenter.rendererImported(owner, receipt(), { syncToken: 'second' })
+    presenter.rendererReleased(owner, receipt())
     await repliesFor(4)
     frame(3, { handle: secondSurface })
     expect(f.importTexture).toHaveBeenCalledTimes(2)
     expect(f.imported.startTransferSharedTexture).toHaveBeenCalledTimes(3)
-    presenter.rendererImported(receipt(), { syncToken: 'third' })
-    presenter.rendererReleased(receipt())
+    presenter.rendererImported(owner, receipt(), { syncToken: 'third' })
+    presenter.rendererReleased(owner, receipt())
     expect(await repliesFor(6)).toEqual([[1, delivered], [1, released], [2, delivered], [2, released], [3, delivered], [3, released]])
     expect(releaseHandle).toHaveBeenCalledOnce()
     expect(f.imported.release).not.toHaveBeenCalled()
@@ -221,8 +241,8 @@ describe('frames', () => {
     vi.useFakeTimers()
     await capabilities()
     frame(1)
-    presenter.rendererImported(receipt(), { syncToken: 'created' })
-    presenter.rendererReleased(receipt())
+    presenter.rendererImported(owner, receipt(), { syncToken: 'created' })
+    presenter.rendererReleased(owner, receipt())
     await vi.advanceTimersByTimeAsync(IMPORT_IDLE_MS - 1)
     expect(f.imported.release).not.toHaveBeenCalled()
     await vi.advanceTimersByTimeAsync(1)
@@ -231,8 +251,8 @@ describe('frames', () => {
     expect(releaseHandle).toHaveBeenCalledExactlyOnceWith(surface)
     frame(2)
     expect(f.importTexture).toHaveBeenCalledTimes(2)
-    presenter.rendererImported(receipt(), { syncToken: 'again' })
-    presenter.rendererReleased(receipt())
+    presenter.rendererImported(owner, receipt(), { syncToken: 'again' })
+    presenter.rendererReleased(owner, receipt())
     await vi.advanceTimersByTimeAsync(0)
     expect(replies).toEqual([[1, delivered], [1, released], [2, delivered], [2, released]])
   })
@@ -264,7 +284,7 @@ describe('frames', () => {
     expect(replies).toEqual([[129, failed('Shared-texture presentation limit reached', false)]])
     expect(releaseHandle).toHaveBeenCalledExactlyOnceWith(secondSurface)
     expect(f.importTexture).toHaveBeenCalledTimes(128)
-    presenter.rendererImported(receipt(0), { error: 'GPU is not available' })
+    presenter.rendererImported(owner, receipt(0), { error: 'GPU is not available' })
     await repliesFor(3)
     frame(130)
     expect(f.importTexture).toHaveBeenCalledTimes(129)
@@ -295,11 +315,11 @@ describe('frames', () => {
     setPlatform('win32')
     await capabilities()
     frame(1)
-    presenter.rendererImported(receipt(), { error: 'GPU is not available' })
-    presenter.rendererImported(receipt(), { syncToken: 'ignored' })
+    presenter.rendererImported(owner, receipt(), { error: 'GPU is not available' })
+    presenter.rendererImported(owner, receipt(), { syncToken: 'ignored' })
     expect(await repliesFor(2)).toEqual([[1, failed('The product renderer could not import the shared texture: GPU is not available', true)], [1, released]])
     frame(2)
-    presenter.rendererImported(receipt(), 42)
+    presenter.rendererImported(owner, receipt(), 42)
     expect((await repliesFor(4)).slice(2)).toEqual([[2, failed('The product renderer could not import the shared texture: Invalid renderer import result', true)], [2, released]])
     // Failed renderer imports leave no token to release behind.
     await presenter.reset()
@@ -309,15 +329,15 @@ describe('frames', () => {
   it('invalidates a frame the renderer imported without its GPU token', async () => {
     await capabilities()
     frame(1)
-    presenter.rendererImported(receipt(), { error: 'GPU sync lost', invalidated: true })
+    presenter.rendererImported(owner, receipt(), { error: 'GPU sync lost', invalidated: true })
     expect(await repliesFor(2)).toEqual([[1, failed('GPU sync lost', true)], [1, invalidated]])
     expect(releaseHandle).not.toHaveBeenCalled()
   })
   it('sends the delivery reply before the settlement when the renderer releases before its import report arrives', async () => {
     await capabilities()
     frame(1)
-    presenter.rendererReleased(receipt())
-    presenter.rendererImported(receipt(), { syncToken: 'created' })
+    presenter.rendererReleased(owner, receipt())
+    presenter.rendererImported(owner, receipt(), { syncToken: 'created' })
     expect(await repliesFor(2)).toEqual([[1, delivered], [1, released]])
   })
   it('keeps the import for a busy renderer until it reports its own reference, however long that takes', async () => {
@@ -328,17 +348,17 @@ describe('frames', () => {
     await vi.advanceTimersByTimeAsync(IMPORT_IDLE_MS * 5)
     expect(replies).toEqual([])
     expect(f.imported.release).not.toHaveBeenCalled()
-    presenter.rendererImported(receipt(), { syncToken: 'late' })
+    presenter.rendererImported(owner, receipt(), { syncToken: 'late' })
     await vi.advanceTimersByTimeAsync(0)
     expect(replies).toEqual([[1, delivered]])
-    presenter.rendererReleased(receipt())
+    presenter.rendererReleased(owner, receipt())
     await vi.advanceTimersByTimeAsync(IMPORT_IDLE_MS)
     expect(f.imported.release).toHaveBeenCalledOnce()
   })
   it('reset invalidates frames sent to the document, whether or not the renderer imported them, drops every import, and admits later frames', async () => {
     await capabilities()
     frame(1)
-    presenter.rendererImported(receipt(), { syncToken: 'created' })
+    presenter.rendererImported(owner, receipt(), { syncToken: 'created' })
     frame(2, { handle: secondSurface })
     await repliesFor(1)
     const resetting = presenter.reset()
@@ -353,19 +373,19 @@ describe('frames', () => {
     expect(f.imported.setReleaseSyncToken).toHaveBeenCalledExactlyOnceWith({ syncToken: 'created' })
     // Stale receipts change nothing.
     const stale = receipt()
-    presenter.rendererImported(stale, { syncToken: 'late' })
-    presenter.rendererReleased(receipt(0))
+    presenter.rendererImported(owner, stale, { syncToken: 'late' })
+    presenter.rendererReleased(owner, receipt(0))
     expect(openIngress).toHaveBeenCalledOnce()
     expect(ingressClose).not.toHaveBeenCalled()
     frame(3)
     expect(f.importTexture).toHaveBeenCalledTimes(3)
-    presenter.rendererImported(receipt(), { syncToken: 'current' })
+    presenter.rendererImported(owner, receipt(), { syncToken: 'current' })
     expect((await repliesFor(5))[4]).toEqual([3, delivered])
   })
   it('dispose closes the ingress after abandoning sent frames; a frame the ingress still delivers is released without a reply', async () => {
     await capabilities()
     frame(1)
-    presenter.rendererImported(receipt(), { syncToken: 'created' })
+    presenter.rendererImported(owner, receipt(), { syncToken: 'created' })
     await repliesFor(1)
     const events = ingressEvents!
     // A dispose that starts during a reset waits for it.
@@ -388,8 +408,8 @@ describe('frames', () => {
     // The renderer may still be importing the transfer, so Main's reference stays until the renderer's is gone.
     expect(f.imported.release).not.toHaveBeenCalled()
     expect(releaseHandle).not.toHaveBeenCalled()
-    presenter.rendererImported(receipt(), { syncToken: 'created' })
-    presenter.rendererReleased(receipt())
+    presenter.rendererImported(owner, receipt(), { syncToken: 'created' })
+    presenter.rendererReleased(owner, receipt())
     expect(f.imported.setReleaseSyncToken).toHaveBeenCalledExactlyOnceWith({ syncToken: 'created' })
     expect(f.imported.release).toHaveBeenCalledOnce()
     expect(releaseHandle).toHaveBeenCalledExactlyOnceWith(surface)
@@ -401,15 +421,15 @@ describe('frames', () => {
   it('replacing the ingress for another Host drops the idle imports of the first and keeps those of its frames in flight', async () => {
     await capabilities()
     frame(1)
-    presenter.rendererImported(receipt(), { syncToken: 'created' })
-    presenter.rendererReleased(receipt())
+    presenter.rendererImported(owner, receipt(), { syncToken: 'created' })
+    presenter.rendererReleased(owner, receipt())
     await repliesFor(2)
     frame(2, { handle: secondSurface })
     await capabilities(otherHost)
     expect(releaseHandle).toHaveBeenCalledExactlyOnceWith(surface)
     expect(f.imported.release).toHaveBeenCalledOnce()
-    presenter.rendererImported(receipt(), { syncToken: 'second' })
-    presenter.rendererReleased(receipt())
+    presenter.rendererImported(owner, receipt(), { syncToken: 'second' })
+    presenter.rendererReleased(owner, receipt())
     expect(f.imported.setReleaseSyncToken).toHaveBeenLastCalledWith({ syncToken: 'second' })
     expect(f.imported.release).toHaveBeenCalledTimes(2)
     expect(releaseHandle).toHaveBeenLastCalledWith(secondSurface)
@@ -601,8 +621,8 @@ describe('Main entry', () => {
     expect(reply).toMatchObject({ type: 'shared-texture', requestId: 1, value: { supported: false, pid: process.pid } })
     expect(reply?.value.reason).toContain(join('/missing-app', 'lib', 'native'))
     expect(fail).not.toHaveBeenCalled()
-    textures.rendererImported(-1, { syncToken: 'created' })
-    textures.rendererReleased(-1)
+    textures.rendererImported(owner, -1, { syncToken: 'created' })
+    textures.rendererReleased(owner, -1)
     await textures.reset()
     await textures.dispose()
   })

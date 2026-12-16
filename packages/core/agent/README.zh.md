@@ -105,7 +105,9 @@ await handle.agent.whenIdle()
 
 `Agent.inbox` 暴露结构型 `Inbox` 接口。[标准 inbox 投影](../agent-loop/README.zh.md#returned-input) 维护两个队列与可恢复的领取。重建过程会拒绝不安全或越界的 splice 坐标，以及跨两个待处理队列重复的 `MessageId`，并报告出错事件的 seq。
 
-`Inbox` 暴露待处理的 `nextTurn` 与 `nextStep` 消息，并通过 `append`、`prepend`、`replace`、`remove`、`clear` 与 `splice` 变更它们。普通删除和 `clear()` 都是持久取消。在步骤边界，循环的内部实现会通过纯删除 splice 领取待处理输入。实时通知刻意采用逐消息的最小载荷：`agent/inbox/inserted { message }`、`agent/inbox/claimed { message, turn }` 与 `agent/inbox/discarded { message }`。
+`Inbox` 暴露待处理的 `nextTurn` 与 `nextStep` 消息，并通过 `append`、`prepend`、`replace`、`remove`、`clear` 与 `splice` 变更它们。普通删除和 `clear()` 都是持久取消。在步骤边界，循环的内部实现会通过纯删除 splice 领取待处理输入。逐消息的实时通知包括 `agent/inbox/inserted { message }`、`agent/inbox/claimed { message, turn }` 与 `agent/inbox/discarded { message }`。
+
+标准驱动器还支持用 `moveNextTurn` 移动排队的普通提示词，用 `transferQueueEdit` 将其移交给编辑器。两种操作都会检查 `queueRevision`。使用相同的消息 ID 和移交令牌重试，可以恢复原始文本和图片。`steerIfTurn` 接收中途引导前，会检查当前轮次的起始序号和取消状态。
 
 ### 持久模型选择
 

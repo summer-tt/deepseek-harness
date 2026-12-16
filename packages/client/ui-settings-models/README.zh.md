@@ -41,6 +41,11 @@ kind: "package-reference"
 
 Host 配置 `credentialOnboarding` 默认为 `true`。Electron preload 标记会抑制自动凭证引导和 Web 欢迎须知；模型设置页与显式 API Key 编辑仍然可用。[账号插件](../ui-settings-account/README.zh.md#desktop-onboarding)负责 Desktop 引导。其他原生壳可以通过 `credentialOnboarding: false` 仅禁用凭证步骤。该字段是 volatile 字段，经插件的[同步 Config](../modules/README.zh.md#synced-plugin-configuration) 送达浏览器：修改决定尚未挂载的凭证步骤是否自动打开，已挂载的步骤保留其决定，因此已打开的步骤不会被收回。浏览器未收到值时使用 `true`。该字段是配置，不是持久化的完成标记。
 
+<a id="default-model-for-new-sessions"></a>
+### 新会话默认模型
+
+连接本地 Host 时，点击**更改默认模型**，选择可用模型，再点击**设为新会话默认**。保存需要设置写入权限。已记录模型选择的会话继续使用已选模型。
+
 ### API 密钥
 
 API 密钥输入框通过 `autocomplete="new-password"` 请求浏览器不要自动填入已保存的登录密码。可编辑的草稿非空时，显示与会话密钥遮罩一致的眼睛按钮：**显示密钥**展示当前输入，**隐藏密钥**重新遮住输入。修改或清空输入后会重新遮住密钥，离开输入框后也是如此。已保存的密钥是只读文字，不是输入框：先是 Host 生成的脱敏预览，然后是**更换 API 密钥**和**清除 API 密钥**两个图标按钮。凭据提供方未提供预览时，显示八个点。本地提供方的[预览规则](../../credentials/credentials-local/README.zh.md)保留部分识别字符和 Unicode 码点数。**更换 API 密钥**打开一个已聚焦的空输入框。焦点离开该字段或按 Enter 时，通过校验的草稿恢复为只读文字，每个码点显示一个点，**更换 API 密钥**可再次打开它。未通过校验的草稿连同报错留在输入框中。焦点移到显示按钮时仍算在该字段内；窗口失去激活时输入框保持打开，在别处复制的密钥回来后可以直接粘贴。字段禁用时两个按钮都禁用；凭据存储拒绝写入时不提供**清除 API 密钥**按钮。已保存凭据从不读入输入框，完整的已保存密钥仅保留在 Host。原生密码框不提供剪切；可选中后按 Backspace 清空草稿，或显示明文后再剪切。

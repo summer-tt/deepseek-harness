@@ -94,6 +94,19 @@ describe('real Loader composition', () => {
     session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
     expect(loaded.sessionProjections.getProjections(session).values.turnOutline)
       .toEqual([{ turn: 1, seq: boundary, prompt: 'composed prompt', response: 'composed answer' }])
+
+    session.append('turn/start', { turn: 2 })
+    const cut = session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'rewound prompt' }], source: { kind: 'user' },
+    }), { surfaceOp: 'append' }).seq
+    session.append('user/message', createUserMessage({ content: [], source: { kind: 'dsh-rewind' } }), {
+      surfaceOp: { op: 'replace', startSeq: cut, endSeq: cut }, sourceEventSeqs: [cut],
+    })
+    const next = session.append('turn/start', { turn: 3 }).seq
+    expect(loaded.sessionProjections.getProjections(session).values.turnOutline).toEqual([
+      { turn: 1, seq: boundary, prompt: 'composed prompt', response: 'composed answer' },
+      { turn: 3, seq: next, prompt: '', response: '' },
+    ])
   })
 
   it('keeps the function-plugin namespace free of a default export', () => {

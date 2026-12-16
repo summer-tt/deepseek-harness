@@ -86,6 +86,18 @@ function TurnNavigatorRail(
   const [previewTurn, setPreviewTurn] = useState<number | null>(null)
   const [focusedTurn, setFocusedTurn] = useState<number | null>(null)
   const scrollerRef = useRef<HTMLDivElement | null>(null)
+  // ConversationContent publishes this measurement. A standalone embedded scrollport has no seat observer.
+  const viewportObserver = useRef<ResizeObserver | null>(null)
+  const setRail = useCallback((rail: HTMLElement | null) => {
+    viewportObserver.current?.disconnect()
+    viewportObserver.current = null
+    const viewport = rail?.closest('[data-conversation-scroll]')
+    if (!rail || !viewport || viewport.closest('[data-conversation-content]')) return
+    viewportObserver.current = new ResizeObserver(([entry]) => {
+      if (entry) rail.style.setProperty('--dsh-conversation-viewport-height', `${entry.contentRect.height}px`)
+    })
+    viewportObserver.current.observe(viewport)
+  }, [])
   const initialization = useRef({
     placed: false,
     index: 0,
@@ -234,6 +246,7 @@ function TurnNavigatorRail(
   return (
     <div className={css.slot}>
       <nav
+        ref={setRail}
         className={css.frame}
         aria-label={t('chat.turnNavigation.label')}
         onBlur={(event) => {

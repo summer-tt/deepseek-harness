@@ -17,3 +17,4 @@
       - button "编辑 minimax-cn": 编辑
       - button "删除 minimax-cn": 删除
   - button "添加模型提供商"
+  - button "更改默认模型"

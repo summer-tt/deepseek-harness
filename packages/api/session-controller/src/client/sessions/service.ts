@@ -23,6 +23,8 @@ import type { SessionRemotes } from './remotes.ts'
 import type { SessionListPhase, SessionSearchResultItem, SessionProjectionSnapshot } from './manager.ts'
 import type { Session } from './session.ts'
 import type { SessionListEntry } from './lineage.ts'
+import type { SessionHistoryCacheBudget } from '../../history-cache-budget.ts'
+import type { DesktopHistoryBridge } from '../../desktop-history-cache.ts'
 
 /** Session list row projected from the host list RPC plus live stream increments. */
 export interface SessionSummary {
@@ -109,6 +111,8 @@ export interface SessionBinding {
   readonly session: SessionFace
   /** Contiguous event window reserved for Conversation assembly. */
   readonly eventSource: SessionEventSource
+  /** Single-use key for the exact history accepted or released by this Desktop binding. */
+  readonly takeHistoryViewKey?: () => object | undefined
   readonly ctx: AgentContext
 }
 
@@ -164,12 +168,18 @@ function incrementedTitle(title: string): string {
  * Drop what no remaining reference keeps: the connection when none keeps it, otherwise the older window pages
  * when no facet computes over them any longer.
  */
-function releaseConnectionWork(session: Session, before: SessionRetainInfo, after: SessionRetainInfo): void {
-  if ((before.connectionCount ?? 0) > 0 && after.connectionCount === undefined) {
+function releaseConnectionWork(manager: SessionManager, record: ScopeRecord, before: SessionRetainInfo, after: SessionRetainInfo): void {
+  // Subscribers can release the last reference or acquire a new one while counts are published.
+  if (!record.live) return
+  const { session, retention } = record
+  if (before.connectionCount !== undefined && after.connectionCount === undefined && retention.connectionCount === undefined) {
+    manager.releaseHistory(session, false)
     void session.disconnect()
     return
   }
-  if (before.retainedFacets !== undefined && after.retainedFacets === undefined) session.bufferOlder()
+  if (before.retainedFacets !== undefined && after.retainedFacets === undefined && retention.retainedFacets === undefined) {
+    session.bufferOlder()
+  }
 }
 
 interface ScopeRecord {
@@ -178,6 +188,7 @@ interface ScopeRecord {
   binding: SessionBinding
   session: Session
   retention: SessionRetainInfo
+  visited: boolean
   live: boolean
 }
 
@@ -273,12 +284,20 @@ export class ClientSessions implements ISessions {
   /**
    * @param ctx - client root context (scope fibers mount under it).
    * @param remote - generated Remote namespaces shared with every Session.
+   * @param restartControl - stop the current projection-control generation before a journal reset.
+   * @param historyAccess - current Remote follow or page permission for the Session resource.
+   * @param desktopHistory - Desktop main-process history bridge, when available.
+   * @param reconnectHistory - reopen the authenticated event carrier after an app-wide authority reset.
    */
   constructor(
     private readonly rootCtx: Context,
     remote: SessionRemotes,
+    restartControl?: () => void,
+    historyAccess?: (sessionId: SessionId, action?: 'session/page') => ObservableSnapshot<boolean>,
+    desktopHistory?: DesktopHistoryBridge,
+    reconnectHistory?: () => void,
   ) {
-    this.manager = new SessionManager(remote)
+    this.manager = new SessionManager(remote, restartControl, historyAccess, desktopHistory, reconnectHistory)
     this.list = createSnapshotStore<SessionListState>({
       ids: [], byId: {}, phase: 'pending', projectionsBySession: {},
     })
@@ -402,11 +421,27 @@ export class ClientSessions implements ISessions {
   }
 
   /**
+   * Reconcile the visible Sessions of one relay Host.
+   * @param snapshot - authorized rows and changes observed during the relay read.
+   */
+  handleRelaySnapshot(snapshot: Parameters<SessionManager['handleRelaySnapshot']>[0]): void {
+    this.manager.handleRelaySnapshot(snapshot)
+  }
+
+  /**
    * Apply one remotely forwarded Session-list addition.
    * @param summary - current Host summary for the added Session.
    */
   handleSessionAdded(summary: Parameters<SessionManager['handleSessionAdded']>[0]): void {
     this.manager.handleSessionAdded(summary)
+  }
+
+  /**
+   * Apply a title refresh to an existing Session-list entry.
+   * @param args - Session identity and title projection.
+   */
+  handleTitleRefresh(...args: Parameters<SessionManager['handleTitleRefresh']>): void {
+    this.manager.handleTitleRefresh(...args)
   }
 
   /**
@@ -439,6 +474,68 @@ export class ClientSessions implements ISessions {
    */
   handleSessionError(...args: Parameters<SessionManager['handleSessionError']>): void {
     this.manager.handleSessionError(...args)
+  }
+
+  /** Estimated allocations visible under the current page's history grants. */
+  get historyUsage(): SessionManager['historyUsage'] { return this.manager.historyUsage }
+
+  /**
+   * Apply the page's retention budget while this service is mounted.
+   * @param budget - both estimated-weight limits in MiB.
+   * @param revision - accepted Desktop Settings revision.
+   */
+  setHistoryCacheBudget(budget: SessionHistoryCacheBudget, revision?: number): void {
+    if (!this.closed) this.manager.setHistoryCacheBudget(budget, revision)
+  }
+
+  /**
+   * Forward the Connection generation to the history owner.
+   * @param generation - current Connection generation, or undefined after loss.
+   * @param eventClientId - event stream identity when the carrier supports targeted snapshots.
+   */
+  connectHistory(generation: number | undefined, eventClientId?: string): void {
+    this.manager.connectHistory(generation, eventClientId)
+  }
+
+  /**
+   * Forward an authenticated owner announcement to the Manager.
+   * @param owner - authenticated owner and local capability announcement.
+   */
+  handleHistoryOwner(owner: Parameters<SessionManager['handleHistoryOwner']>[0]): void {
+    this.manager.handleHistoryOwner(owner)
+  }
+
+  /**
+   * Forward a verified relay route change to the Manager.
+   * @param route - verified relay route announcement.
+   */
+  handleHistoryRoute(route: Parameters<SessionManager['handleHistoryRoute']>[0]): void {
+    this.manager.handleHistoryRoute(route)
+  }
+
+  /**
+   * Forward an addressed history revocation to the Manager.
+   * @param invalidation - revoked Session in the current relay route.
+   */
+  handleHistoryUnshared(invalidation: Parameters<SessionManager['handleHistoryUnshared']>[0]): void {
+    this.manager.handleHistoryUnshared(invalidation)
+  }
+
+  /**
+   * Forward a rewind on an authorized relay route.
+   * @param invalidation - rewound Session, relay Host and route epoch.
+   */
+  handleHistoryRewound(invalidation: Parameters<SessionManager['handleHistoryRewound']>[0]): void {
+    this.manager.handleHistoryRewound(invalidation)
+  }
+
+  /**
+   * Forward the loss of an event stream or rejection of credentials.
+   * @param generation - generation of the lost events connection or rejected HTTP request.
+   * @param rejected - whether credentials were definitively rejected.
+   */
+  endHistoryAuthorization(generation: number | undefined, rejected: boolean): void {
+    this.manager.endHistoryAuthorization(generation, rejected)
   }
 
   /** Rebuild the Session baseline and every opened window after connection. */
@@ -584,16 +681,18 @@ export class ClientSessions implements ISessions {
     const record = this.scopes.get(id) ?? this.materializeScope(id)
     const use = { source, facets, connected }
     record.retention = shiftRetention(record.retention, use, 1)
+    record.visited ||= Object.hasOwn(record.retention.retainedBy, 'mainView')
     const reference = new ClientSessionReference(id, record, () => {
       if (!record.live) return
       const before = record.retention
-      record.retention = shiftRetention(before, use, -1)
-      if (record.retention.referenceCount === 0) {
+      const after = shiftRetention(before, use, -1)
+      record.retention = after
+      if (after.referenceCount === 0) {
         this.retireScope(id, record)
         return
       }
       this.publishRetention(id)
-      releaseConnectionWork(record.session, before, record.retention)
+      releaseConnectionWork(this.manager, record, before, after)
     })
     if (this.list.getSnapshot().byId[id] === undefined && this.manager.subagentAddress(id) !== undefined) {
       this.projectList()
@@ -625,7 +724,7 @@ export class ClientSessions implements ISessions {
     record.live = false
     if (this.scopes.get(id) === record) this.scopes.delete(id)
     record.session.unbindScope()
-    const sessionDisposal = this.manager.drop(id, record.session)
+    const sessionDisposal = this.manager.drop(id, record.session, record.visited && disposeFiber)
     this.projectList()
     this.publishRetention(id)
     this.startScopeDrop(id, record, disposeFiber, sessionDisposal)
@@ -638,13 +737,17 @@ export class ClientSessions implements ISessions {
     // The Session owns its scoped dispatch point (host Agent.loopCtx mirror);
     // mint and bind are one step so a live scope record implies a bound actx.
     session.bindScope(ctx)
-    const binding: SessionBinding = { sessionId: id, session, eventSource: session.eventSource, ctx }
+    const binding: SessionBinding = {
+      sessionId: id, session, eventSource: session.eventSource, ctx,
+      takeHistoryViewKey: () => session.takeHistoryViewKey(),
+    }
     const record: ScopeRecord = {
       fiber,
       ctx,
       binding,
       session,
       retention: EMPTY_RETAIN_INFO,
+      visited: false,
       live: true,
     }
     this.scopes.set(id, record)
@@ -654,7 +757,6 @@ export class ClientSessions implements ISessions {
 
   /** Project the manager's list snapshot into the store (title derivation is display-only). */
   private projectList(): void {
-    const previousById = this.list.getSnapshot().byId
     const {
       items, phase, projectionsBySession,
     } = this.manager.getListSnapshot()
@@ -709,13 +811,12 @@ export class ClientSessions implements ISessions {
       if (byId[id] !== undefined) continue
       const address = this.manager.subagentAddress(id)
       if (address === undefined) continue
-      const previous = previousById[id]
       const snapshot = record.session.getSnapshot()
       const projectionValues = this.manager.projectionValues(id)
       const projectedTitle = projectionValues?.title
-      const title = typeof projectedTitle === 'string' && projectedTitle !== '' ? projectedTitle : previous?.title
+      const title = typeof projectedTitle === 'string' && projectedTitle !== '' ? projectedTitle : undefined
       byId[id] = {
-        ...(previous ?? { id, displayTitle: id, updatedAt: 0 }),
+        id, displayTitle: title ?? id, updatedAt: 0,
         running: snapshot.running,
         retainedBy: record.retention.retainedBy,
         blank: snapshot.blank,

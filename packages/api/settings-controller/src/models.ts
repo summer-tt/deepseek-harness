@@ -144,4 +144,14 @@ export class ModelController extends TypertRemoteService {
   catalog(): Promise<ModelCatalog> {
     return buildModelCatalog(this.ctx)
   }
+
+  /**
+   * List only this Host's routes for settings saved in this profile. A relay can
+   * extend the Session picker without offering another Host's routes as defaults.
+   * @returns This Host's provider groups, default selection, and provider failures.
+   */
+  @Remote
+  localCatalog(): Promise<ModelCatalog> {
+    return buildModelCatalog(this.ctx)
+  }
 }

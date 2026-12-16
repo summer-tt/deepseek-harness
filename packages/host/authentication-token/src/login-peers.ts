@@ -184,7 +184,7 @@ export class TokenLoginPeers {
   }
 
   private create(fingerprint: string, device: DeviceLogin, expiresAt: number): Login {
-    const peer = this.ctx.connection.createPeer({ principal: { kind: 'owner' } })
+    const peer = this.ctx.connection.createPeer({ principal: { kind: 'owner' }, browser: true })
     const login: Login = { peer, fingerprint, device, expiresAt, carriers: new Map(), requests: new Set(), upgrades: new Map() }
     this.logins.set(fingerprint, login)
     this.owned.set(peer, login)

@@ -1155,7 +1155,7 @@ describe('JSONL immutable generation publication', () => {
       barrier,
       fs: {
         rm: async (path: string) => {
-          if (path.includes('.tmp')) throw cleanup
+          if (path.endsWith('.tmp')) throw cleanup
           await rm(path, { force: true })
         },
       },
@@ -1410,7 +1410,7 @@ describe('JSONL immutable generation publication', () => {
     let injected = false
     const openFile = async (path: string, flags: string, mode?: number) => {
       const handle = await open(path, flags, mode)
-      if (!injected && path.includes('.tmp')) {
+      if (!injected && path.endsWith('.tmp')) {
         injected = true
         vi.spyOn(handle, 'sync').mockRejectedValueOnce(new Error('simulated stage fsync failure'))
       }
@@ -1432,10 +1432,10 @@ describe('JSONL immutable generation publication', () => {
       const openFile = async (path: string, flags: string, fileMode?: number) => {
         if (mode === 'open' && flags === 'wx') throw fsError('EACCES', 'stage open denied')
         const handle = await open(path, flags, fileMode)
-        if (mode === 'write-close' && path.includes('.tmp')) {
+        if (mode === 'write-close' && path.endsWith('.tmp')) {
           vi.spyOn(handle, 'sync').mockRejectedValueOnce(new Error('stage write failed'))
         }
-        if (mode !== 'open' && path.includes('.tmp')) {
+        if (mode !== 'open' && path.endsWith('.tmp')) {
           const close = handle.close.bind(handle)
           vi.spyOn(handle, 'close').mockImplementationOnce(async () => {
             await close()
@@ -1462,11 +1462,11 @@ describe('JSONL immutable generation publication', () => {
     await writeFile(request.sourcePath, line(header(0)) + line(event0))
     const openFile = async (path: string, flags: string, mode?: number) => {
       const handle = await open(path, flags, mode)
-      if (path.includes('.tmp')) vi.spyOn(handle, 'sync').mockRejectedValueOnce('non-error failure')
+      if (path.endsWith('.tmp')) vi.spyOn(handle, 'sync').mockRejectedValueOnce('non-error failure')
       return handle
     }
     const removeFile = async (path: string) => {
-      if (cleanupFails && path.includes('.tmp')) throw new Error('stage cleanup failed')
+      if (cleanupFails && path.endsWith('.tmp')) throw new Error('stage cleanup failed')
       await rm(path, { force: true })
     }
 
@@ -1485,7 +1485,7 @@ describe('JSONL immutable generation publication', () => {
     const cleanup = new Error('stage cleanup failed')
     await writeFile(request.sourcePath, line(header(0)) + line(event0))
     const removeFile = async (path: string) => {
-      if (path.includes('.tmp')) throw cleanup
+      if (path.endsWith('.tmp')) throw cleanup
       await rm(path, { force: true })
     }
 
@@ -1515,7 +1515,7 @@ describe('JSONL immutable generation publication', () => {
       platform: 'darwin',
       fs: posixSimulationFs({
         rm: async (path: string) => {
-          if (path.includes('.tmp')) throw cleanup
+          if (path.endsWith('.tmp')) throw cleanup
           await rm(path, { force: true })
         },
       }),
@@ -1553,7 +1553,7 @@ describe('JSONL immutable generation publication', () => {
       await writeFile(request.sourcePath, line(header(0)) + line(event0))
       const readFileForStage = async (path: string, signal?: AbortSignal) => {
         const bytes = await readFile(path, signal === undefined ? undefined : { signal })
-        if (!path.includes('.tmp')) return bytes
+        if (!path.endsWith('.tmp')) return bytes
         if (mode === 'torn') return bytes.subarray(0, -1)
         if (mode === 'old') return Buffer.from(line(header(0)) + line(event0))
         return Buffer.from(line(header(SESSION_FORMAT_VERSION)) + '{not-json}\n')

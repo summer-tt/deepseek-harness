@@ -5,7 +5,7 @@
  * - WorkspaceBrowser fills the sidebar shell's `sidebar.workspaces` hole —
  *   the whole browsing region (section header, search, grouped/flat session
  *   list, workspace dialogs). It registers this package's viewing store and
- *   consumes the shell's two-fact owner share (wide / expandSidebar).
+ *   consumes the shell's width, visibility and expansion controls.
  * - WorkspacePicker fills the conversation empty-state hole (menu + error
  *   dialog shared with the browser).
  * - The `workspace.picker` Factory renders the same picker for other
@@ -18,9 +18,8 @@
  * entry, present only while the hole is occupied) and the adoption
  * semantics (`createWorkspace({ path })`, the retryable error dialog,
  * Choose again); the occupant owns everything between `open` and the picked path,
- * including creating a new directory to hand back. That occupant-owned
- * creation is why adding a workspace has a single route: an unoccupied hole
- * leaves the surface with no add affordance at all.
+ * including creating a new directory to hand back. Picker owners may supply
+ * `onAddWorkspace` to delegate selection and creation to another Host.
  * Three holes exist because the menu surfaces are independent declarations
  * and a hole has exactly one declaring entry or Factory — they carry the
  * same owner contract and the same occupant.
@@ -33,9 +32,8 @@
  *
  * The browser entry additionally declares `list` seats per Session row
  * (`sidebar.session.row.leading`, `sidebar.session.row.trailing`, and
- * `sidebar.session.row.hover`) for ambient row decorations. They receive only
- * the row's Session identity; a Session binding would activate and retain
- * every listed Session.
+ * `sidebar.session.row.hover`) for ambient row decorations. These root-scoped
+ * seats identify the Session without activating or retaining it.
  */
 import type {} from '@deepseek-ai/dsh-client-ui-context-menu/client'
 import type {
@@ -53,7 +51,7 @@ import type { SessionActivity, WorkspaceId, WorkspaceView } from '@deepseek-ai/d
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { ShortcutCatalogEntry } from '@deepseek-ai/dsh-client-shortcuts/client'
 import type { WorkspaceShortcutState } from '../shortcuts.ts'
-import type { StartSessionOptions } from '../navigation.ts'
+import type { SidebarRevealRequest, StartSessionOptions } from '../navigation.ts'
 import type {} from './toast.ts'
 import type { createWorkspaceViewStore } from '../stores.ts'
 
@@ -139,6 +137,24 @@ export interface SessionRowScheduleOwnerProps {
 export interface SessionRowTrailingOwnerProps {
   /** Session this row shows. */
   readonly sessionId: SessionId
+  /** Backing Workspace only for a real group in the By Workspace view. */
+  readonly workspaceGroupId?: WorkspaceId
+}
+
+/** Owner share of a real Workspace row's title area in the By Workspace view. */
+export interface WorkspaceRowIdentityOwnerProps {
+  /** Workspace this row shows. */
+  readonly workspaceId: WorkspaceId
+  /** Localized display title. */
+  readonly title: string
+  /** Localized original title, when the Workspace projection supplies one. */
+  readonly originalTitle?: string
+  /** Display-ready status text, when the Workspace projection supplies it. */
+  readonly statusLabel?: string
+  /** Whether the row's Session group is expanded. */
+  readonly expanded: boolean
+  /** Whether the folder icon has the active treatment. */
+  readonly active: boolean
 }
 
 declare module '@deepseek-ai/dsh-client-ui-slots/client' {
@@ -151,10 +167,29 @@ declare module '@deepseek-ai/dsh-client-ui-slots/client' {
      * Directory-flow hole under every `workspace.picker` Factory occurrence
      * (declared by the Factory definition). A directory-picker package
      * registers the same occupant here as in the other two directory-flow
-     * holes; while this hole is empty, Factory occurrences offer no
-     * "Add workspace…" entry.
+     * holes. An empty slot hides the built-in Add workspace action.
+     * An owner-supplied `onAddWorkspace` remains available.
      */
     'workspace.picker.directoryFlow': { kind: 'single'; scope: 'root'; owner: DirectoryFlowOwnerProps }
+    /**
+     * Title area of a real Workspace header in the By Workspace view. Mark the
+     * replacement's DOM root with `data-workspace-row-custom-identity` to replace
+     * the native title and keep the folder visible during hover and keyboard focus.
+     * Return null to keep the native presentation for that row.
+     * @example
+     * return {
+     *   inject: ['slots'],
+     *   apply(ctx) {
+     *     ctx.slots.inject('sidebar.workspace.row.identity', () => ctx.slots.register(
+     *       { name: 'sidebar.workspace.row.identity' },
+     *       ({ title, statusLabel }) => statusLabel === undefined ? null : React.createElement(
+     *         'span', { 'data-workspace-row-custom-identity': '' }, `${title} · ${statusLabel}`,
+     *       ),
+     *     ))
+     *   },
+     * }
+     */
+    'sidebar.workspace.row.identity': { kind: 'single'; scope: 'root'; owner: WorkspaceRowIdentityOwnerProps }
     /**
      * Leading decoration of one Session row, in the 16px cell before the title
      * that the row's own state dot otherwise occupies. A higher-priority state
@@ -292,7 +327,10 @@ export type WorkspaceBrowserInjected = {
     hostInfo: HostObservable<RemoteHostFacts>
     workspaceShortcuts: HostObservable<WorkspaceShortcutState>
     shortcuts: HostObservable<readonly ShortcutCatalogEntry[]>
+    sidebarReveal: HostObservable<SidebarRevealRequest | undefined>
   }
+  /** Acknowledge a pending reveal if it still belongs to the current navigation. */
+  consumeSidebarReveal: (request: SidebarRevealRequest) => boolean
   /** Open the browser search and focus its input. */
   requestSearch: () => void
   /** Request the existing directory picker. */
@@ -541,6 +579,7 @@ export type WorkspaceBrowserProps =
   & PropsRenderFactories
   & PropsRenderSlots<
     | 'sidebar.workspaces.directoryFlow'
+    | 'sidebar.workspace.row.identity'
     | 'sidebar.workspaces.session.row.action'
     | 'sidebar.session.row.trailing'
     | 'sidebar.session.row.leading'
@@ -581,8 +620,10 @@ export type WorkspacePickerProps =
  * marks one row. `onPick` receives an existing Workspace the user chose or
  * the Workspace created from a picked directory; the caller closes the menu
  * there. `onClose` fires on outside press, Escape, and before the directory
- * flow opens. Once the list is ready with no Workspaces, an open request
- * raises the directory flow directly and calls `onClose`.
+ * flow opens. `filterWorkspace` and `workspaceTitle` scope the searchable list.
+ * If no rows remain, the built-in Add workspace action opens directly unless
+ * `allowAddWorkspace` is false. An owner-supplied `onAddWorkspace` replaces
+ * that action and always waits for an explicit menu choice.
  */
 export type WorkspacePickerInput = EmptyWorkspaceOwnerProps
 

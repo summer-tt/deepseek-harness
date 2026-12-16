@@ -85,7 +85,7 @@ An owner throws at the failure point; no package writes an error-class family or
 
 ### Receiving forwarded Host events on the Client
 
-The Host assembly extends `TypertRemoteEventSelection` with the Cordis events it forwards to consumers, which narrows the `ctx.remote.$on` key set. `TypertForwardableEvent` accepts unscoped `void` notifications and scoped async waterfalls whose final `next()` callback returns the event's result type. `TypertClientEventListener` derives the Client listener from that same `Events` member while preserving signals, optional and readonly fields, arrays, callbacks, and result types. `TypertClientRemote` exposes only `$mount()` and `$on()`; event transport remains private to Gateway.
+The Host assembly selects `ctx.remote.$on` keys through `TypertRemoteEventSelection`. A Gateway or relay can send a one-way `TypertPeerEvents` notification directly to an authorized Peer. This keeps per-login capabilities and relay history changes out of the Host broadcast source. `TypertForwardableEvent` accepts unscoped `void` notifications and scoped async waterfalls whose final `next()` callback returns the event's result type. `TypertClientEventListener` derives the Client listener from that same `Events` member while preserving signals, optional and readonly fields, arrays, callbacks, and result types. `TypertClientRemote` exposes only `$mount()` and `$on()`; event transport remains private to Gateway.
 
 -----
 

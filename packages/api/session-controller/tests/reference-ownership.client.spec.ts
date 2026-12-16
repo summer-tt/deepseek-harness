@@ -357,6 +357,55 @@ describe('Client connection retention', () => {
     expect(b.svc.retainInfo(ID).getSnapshot().connectionCount).toBe(1)
   })
 
+  for (const keepDraft of [false, true]) {
+    it(`releases the connection once when another view leaves during notification (draft: ${keepDraft})`, async ({ mock, start }) => {
+      const b = await bench(mock, start)
+      using draft = keepDraft ? b.svc.retain(ID, { source: workSource, connection: false }) : undefined
+      using main = b.svc.retain(ID, { source: viewSource, facets: { referenceTestFacet: true } })
+      using secondary = b.svc.retain(ID, { source: workSource, facets: { referenceTestFacet: true } })
+      await Promise.all([main.ready, secondary.ready])
+      const binding = main.binding
+      const info = b.svc.retainInfo(ID)
+      const disconnect = vi.spyOn(Session.prototype, 'disconnect')
+      const stop = info.subscribe(() => {
+        if (info.getSnapshot().retainedBy[viewSource] !== undefined) return
+        stop()
+        secondary.release()
+      })
+      main.release()
+      expect(disconnect).toHaveBeenCalledTimes(keepDraft ? 1 : 0)
+      expect(b.svc.binding(ID)).toBe(draft?.binding)
+      if (draft) {
+        expect(draft.binding).toBe(binding)
+        expect(binding.session.getSnapshot().openState).toBe('cold')
+        using reopened = b.svc.retain(ID, { source: viewSource })
+        await reopened.ready
+        expect(reopened.binding).toBe(binding)
+        expect(mock.log.requests(FOLLOW)).toHaveLength(2)
+      }
+    })
+  }
+
+  it('keeps the same connection when an observer reacquires it while a draft remains', async ({ mock, start }) => {
+    const b = await bench(mock, start)
+    using draft = b.svc.retain(ID, { source: workSource, connection: false })
+    using main = b.svc.retain(ID, { source: viewSource })
+    await main.ready
+    const info = b.svc.retainInfo(ID)
+    const back = Promise.withResolvers<SessionReference>()
+    const stop = info.subscribe(() => {
+      if (info.getSnapshot().connectionCount !== undefined) return
+      stop()
+      back.resolve(b.svc.retain(ID, { source: viewSource }))
+    })
+    main.release()
+    using replacement = await back.promise
+    await replacement.ready
+    expect(replacement.binding).toBe(draft.binding)
+    expect(replacement.binding.session.getSnapshot().openState).toBe('open')
+    expect(mock.log.requests(FOLLOW)).toHaveLength(1)
+  })
+
   it('buffers the older window pages when the last facet is released', async ({ mock, start }) => {
     const b = await bench(mock, start)
     const buffered = vi.spyOn(Session.prototype, 'bufferOlder')

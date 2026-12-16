@@ -105,7 +105,9 @@ The package is built on one separation: the public `Agent` surface and registry 
 
 `Agent.inbox` exposes the structural `Inbox` interface. The [standard inbox projection](../agent-loop/README.md#returned-input) maintains both queues and the claims available for recovery. Reconstruction rejects unsafe or out-of-range splice coordinates and duplicate `MessageId` values across both pending lists and reports the offending event seq.
 
-`Inbox` exposes pending `nextTurn` and `nextStep` messages and mutates them through `append`, `prepend`, `replace`, `remove`, `clear`, and `splice`. Ordinary removals and `clear()` are durable cancellations. At a step boundary, the loop's internal implementation claims pending input through pure deletion splices. Live notifications are deliberately per-message and minimal: `agent/inbox/inserted { message }`, `agent/inbox/claimed { message, turn }`, and `agent/inbox/discarded { message }`.
+`Inbox` exposes pending `nextTurn` and `nextStep` messages and mutates them through `append`, `prepend`, `replace`, `remove`, `clear`, and `splice`. Ordinary removals and `clear()` are durable cancellations. At a step boundary, the loop's internal implementation claims pending input through pure deletion splices. Per-message notifications include `agent/inbox/inserted { message }`, `agent/inbox/claimed { message, turn }`, and `agent/inbox/discarded { message }`.
+
+The standard driver also supports `moveNextTurn` and `transferQueueEdit` for ordinary queued prompts. Check `queueRevision` before changing the order or transferring a prompt. A retry with the same item and transfer token can recover the original text and images. `steerIfTurn` checks the open turn’s start sequence and cancellation state before accepting steering.
 
 ### Durable model selection
 

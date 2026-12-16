@@ -18,9 +18,13 @@ export const sessionReferenceRule: UserTextRule<'session'> = {
     let labels: readonly string[] | undefined
     let readLabels = false
     const wire = /@\[([^\]\n]+)\]\(dsh-session:[^)\s]+\)/uy
+    // Remote targets carry a plain label so the owning Host can read the address.
+    // Stop at another mention even when the Session is absent from the current list.
+    const remote = /@(?!\s)([^@\[\]\p{Cc}\p{Bidi_Control}]+) \[DSH session target: zr~[a-f0-9]{8}~[A-Za-z0-9][A-Za-z0-9._-]{0,255}\]/uy
     for (let start = text.indexOf('@', from); start >= 0; start = text.indexOf('@', start + 1)) {
       wire.lastIndex = start
-      const explicit = wire.exec(text)
+      remote.lastIndex = start
+      const explicit = wire.exec(text) ?? remote.exec(text)
       if (explicit !== null) return {
         id: 'session', start, end: start + explicit[0].length, data: { label: explicit[1] as string },
       }

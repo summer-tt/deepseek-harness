@@ -76,13 +76,14 @@ export type CheckpointIdentity = z.infer<typeof checkpointIdentity>
 
 /**
  * One session's stored record: the log identity it was folded from plus its
- * checkpoint rows keyed by projection key. The whole record is replaced on
- * every write (whole-value discipline — the registry checkpoint is always
- * the complete per-session cut).
+ * checkpoint rows keyed by projection key. A title update replaces that row
+ * while preserving all other rows for the same log.
  */
 export const checkpointRecord = z.object({
   identity: checkpointIdentity,
   rows: z.custom<Record<string, CheckpointRow>>(isCheckpointRows, { message: 'checkpoint rows must map keys to {ver, seq, val} rows' }),
+  /** The title was checkpointed in write order or verified against the stored log. */
+  titleVerified: z.literal(true).optional(),
 })
 
 /** One stored per-session checkpoint record, inferred from {@link checkpointRecord}. */

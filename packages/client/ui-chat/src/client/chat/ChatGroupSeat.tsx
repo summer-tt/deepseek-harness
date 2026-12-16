@@ -15,13 +15,15 @@ import { ChatNodeSeat } from './ChatNodeSeat.tsx'
 import { hiddenOrCollapsing } from './flow-motion.ts'
 import { chatRenderKey } from './render-entry.ts'
 import { processTitle, stepRunsGrouped, thinkingTitle } from './step-process.ts'
-import { useDisclosure } from './use-disclosure.ts'
+import { useGroupContent } from './use-group-content.ts'
 import { useProcessScroll } from './use-process-scroll.ts'
+import { useVirtualGroup } from './virtual-group.ts'
 import css from './ChatGroupSeat.module.css'
 
 type SeatProps = Omit<ComponentProps<typeof ChatNodeSeat>, 'nodeKey' | 'groupPart'>
 type ChatGroupSeatProps = SeatProps & {
   readonly groupKey: GroupKey
+  readonly memberTarget?: { readonly key: string } | undefined
   readonly useChatGroup: ChatFlowSlotProps['useChatGroup']
   readonly useGroupHeaderAction: ChatFlowSlotProps['useGroupHeaderAction']
 }
@@ -86,11 +88,22 @@ function useStableLiveProcessTitle(desired: LiveProcessTitle, active: boolean): 
 }
 
 
-const GroupMembers = memo(function GroupMembers({ members, ...props }: SeatProps & {
+const GroupMembers = memo(function GroupMembers({ members, capped, startAtEnd, memberTarget, ...props }: SeatProps & {
   readonly members: readonly NodeReference[]
+  readonly capped: boolean
+  readonly startAtEnd: boolean
+  readonly memberTarget?: ChatGroupSeatProps['memberTarget']
 }) {
-  return members.map(member => <ChatNodeSeat {...props} key={chatRenderKey(member)} nodeKey={member.key}
+  const { marker, start, end, before, after, large } = useVirtualGroup(members, capped, startAtEnd, memberTarget)
+  const rows = members.slice(start, end).map(member => <ChatNodeSeat {...props} key={chatRenderKey(member)} nodeKey={member.key}
     {...member.groupPart === undefined ? {} : { groupPart: member.groupPart }} />)
+  if (!large) return rows
+  return [
+    <div key="group-head" ref={marker} data-chat-virtual-spacer="before" aria-hidden="true"
+      hidden={!before} style={{ height: before }} />,
+    ...rows,
+    ...after ? [<div key="group-tail" data-chat-virtual-spacer="after" aria-hidden="true" style={{ height: after }} />] : [],
+  ]
 })
 
 const ProcessGroupHeader = memo(function ProcessGroupHeader({ groupKey, useChatGroup, usePresentation, t, open, bodyId, toggle }: {
@@ -133,14 +146,19 @@ const ProcessGroupHeader = memo(function ProcessGroupHeader({ groupKey, useChatG
   )
 })
 
-/** Render a process group with local disclosure and the existing outer-Turn visibility. */
+/** Keep the group anchor mounted while settled members follow the Session's disclosure state. */
 export const ChatGroupSeat = memo(function ChatGroupSeat({ groupKey, useChatGroup, useGroupHeaderAction, ...props }: ChatGroupSeatProps) {
   const members = useChatGroup(groupKey, group => group?.members)
   const turn = useChatGroup(groupKey, group => group?.data.turn)
   const closed = useChatGroup(groupKey, group => group?.data.closed)
   const foldCompleted = props.usePresentation(policy => policy.foldCompletedTurns)
-  const { expanded: open, setExpanded: setOpen } = useDisclosure()
+  const disclosureKey = JSON.stringify([groupKey])
+  const open = props.useStore(state => turn !== undefined && state.expandedDisclosures[turn]?.[disclosureKey] === true)
+  const setOpen = useCallback((value: boolean) => {
+    if (turn !== undefined) props.actions.setDisclosureOpen(turn, disclosureKey, value)
+  }, [props.actions, turn, disclosureKey])
   const firstKey = members?.[0]?.key ?? ''
+  const readingSeq = props.useChatNode(firstKey, node => node?.readingSeq === undefined ? node?.anchorSeq : node.readingSeq)
   const bottom = props.useChatNodeBottom(firstKey)
   const deferCollapse = bottom === true && props.deferCollapse
   const presentation = props.useChatNodeProcess(firstKey)
@@ -163,17 +181,25 @@ export const ChatGroupSeat = memo(function ChatGroupSeat({ groupKey, useChatGrou
   const revealOuter = useCallback(() => {
     if (spec !== undefined && !alwaysOpen) props.actions.setTurnProcessOpen(spec.turn, spec.answerStep ?? 0, true)
   }, [props.actions, spec, alwaysOpen])
-  const rootRef = props.useGroupAction(outerHidden, revealOuter)
+  const bodyHidden = grouped && !open
+  const { mounted, onHidden } = useGroupContent(outerHidden || bodyHidden, closed === false)
+  const rootRef = props.useGroupAction(outerHidden, revealOuter, onHidden)
   // The header appears when a flat latest Turn becomes historical; it grows on the fold clock while the
   // body closes. A group whose whole Turn is folding never shows one in the frame it starts closing.
   const headerRef = useRef<HTMLDivElement>(null)
   const deferCompletedTurns = props.usePresentation(policy => policy.collapseTiming === 'next-input')
   useGroupHeaderAction(headerRef, !grouped || (deferCompletedTurns && outerHidden))
+  const reset = props.useStore(state => outerHidden && turn !== undefined && state.expandedDisclosures[turn] !== undefined)
   useEffect(() => {
-    if (outerHidden && rootRef.current !== null && hiddenOrCollapsing(rootRef.current)) setOpen(false)
-  }, [outerHidden, rootRef, setOpen])
-  const reveal = useCallback(() => { setOpen(true) }, [setOpen])
-  const bodyRef = props.useGroupAction(grouped && !open, reveal)
+    if (reset && turn !== undefined && rootRef.current !== null && hiddenOrCollapsing(rootRef.current)) {
+      props.actions.resetDisclosures(turn)
+    }
+  }, [reset, turn, rootRef, props.actions])
+  const reveal = useCallback(() => {
+    if (outerHidden) revealOuter()
+    setOpen(true)
+  }, [setOpen, outerHidden, revealOuter])
+  const bodyRef = props.useGroupAction(bodyHidden, reveal, onHidden)
   const contentRef = useRef<HTMLDivElement>(null)
   const bodyId = useId()
   const { edges, events, initialize } = useProcessScroll(bodyRef, contentRef, open, grouped)
@@ -195,6 +221,7 @@ export const ChatGroupSeat = memo(function ChatGroupSeat({ groupKey, useChatGrou
     <div ref={rootRef} className={css.root} data-chat-group-key={groupKey}
       data-chat-flow-key={groupKey} data-chat-anchor-key={`group:${groupKey}`} data-chat-turn={turn}
       data-chat-paging-anchor={grouped && !open || undefined}
+      data-chat-reading-seq={readingSeq !== null && Number.isSafeInteger(readingSeq) ? readingSeq : undefined}
       data-step-process data-group-expanded-mode={!grouped || undefined}>
       <div ref={headerRef}>
         <ProcessGroupHeader groupKey={groupKey} useChatGroup={useChatGroup}
@@ -204,7 +231,7 @@ export const ChatGroupSeat = memo(function ChatGroupSeat({ groupKey, useChatGrou
         data-scroll-up={edges.canScrollUp || undefined} data-scroll-down={edges.canScrollDown || undefined}
         {...events}>
         <div ref={contentRef} className={css.content} data-step-process-content data-chat-flow="">
-          <GroupMembers {...props} members={members} />
+          {mounted && <GroupMembers {...props} members={members} capped={capped} startAtEnd={!capped || closed === false} />}
         </div>
       </div>
     </div>

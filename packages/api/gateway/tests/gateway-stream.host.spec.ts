@@ -1108,6 +1108,58 @@ describe('Typert Remote streams', () => {
     await once(socket, 'close')
   })
 
+  it('preserves the relay interception point for physical stream calls', () => {
+    const open: unknown = Reflect.get(TypertGatewayService.prototype, 'openWireStream')
+    expect(typeof open === 'function' && open.length).toBe(7)
+    expect(String(TypertGatewayService)).toContain(
+      'this.openWireStream(endpoint, payload, uplink, peer, control.signal, control, window)',
+    )
+  })
+
+  it('announces the same history owner for a live login and replaces it after the Peer closes', async () => {
+    const { ctx } = await setup(true)
+    const controller: { supportsHistoryWindowStart: true; supportsExpectedPromptTurn?: true } = { supportsHistoryWindowStart: true }
+    ctx.provide('sessionController', controller)
+    ctx.typertGateway.registerRemoteEvents(async function* (signal) {
+      if (!signal.aborted) await new Promise<void>((resolve) => {
+        signal.addEventListener('abort', () => { resolve() }, { once: true })
+      })
+    }, REMOTE_HOST)
+
+    const headers = { host: `127.0.0.1:${String(ctx.webServer.port)}`, cookie: await browserCookie(ctx) }
+    const hold = new AbortController()
+    const initial = ctx.connection.admit({ headers, signal: hold.signal })
+    if ('rejection' in initial) throw new Error('browser Cookie was rejected')
+    expect(initial.peer).not.toBe(ctx.connection.browserPeer)
+    for (const streamId of ['first', 'reconnect', 'upgraded']) {
+      if (streamId === 'upgraded') {
+        hold.abort()
+        await vi.waitFor(() => { expect(initial.peer.signal.aborted).toBe(true) })
+        controller.supportsExpectedPromptTurn = true
+      }
+      const client = await openEventClient(ctx, streamId)
+      try {
+        const admission = ctx.connection.admit({ headers })
+        if ('rejection' in admission) throw new Error('browser Cookie was rejected')
+        expect(admission.peer === initial.peer).toBe(streamId !== 'upgraded')
+        await vi.waitFor(() => { expect(client.frames).toEqual([
+          { streamId, type: 'item', value: { type: 'ready', clientId: client.clientId, host: REMOTE_HOST } },
+          { streamId, type: 'item', value: { type: 'emit', event: 'api-session/history-owner', args: [
+            {
+              ownerEpoch: admission.peer.id,
+              supportsHistoryWindowStart: true,
+              ...(streamId === 'upgraded' ? { supportsExpectedPromptTurn: true } : {}),
+            },
+          ] } },
+        ]) })
+      } finally {
+        const closed = once(client.socket, 'close')
+        client.socket.close()
+        await closed
+      }
+    }
+  })
+
   it('carries the registered Remote event source and withdraws its active stream', async () => {
     const { ctx } = await setup(true)
     let sourceSignal: AbortSignal | undefined
@@ -1648,6 +1700,32 @@ describe('Typert Remote streams', () => {
 
     await unregister()
     socket.close()
+  })
+
+  it('reconnects existing browser streams after the Host changes stream routing', async () => {
+    const { ctx, service } = await setup(true)
+    const follow = async (label: string): Promise<WebSocket> => {
+      const socket = new WebSocket(`ws://127.0.0.1:${String(ctx.webServer.port)}/api/remote.mux`, {
+        headers: { cookie: await browserCookie(ctx) },
+      })
+      await once(socket, 'open')
+      const opening = once(socket, 'message')
+      sendOpen(socket, 'feed', 'feed/follow', { label })
+      const [data] = await opening as [RawData]
+      expect(JSON.parse(rawText(data))).toEqual({ type: 'item', streamId: 'feed', value: `${label}:ready` })
+      return socket
+    }
+
+    const old = await follow('before')
+    const closed = once(old, 'close')
+    ctx.typertGateway.reconnectBrowserStreams()
+    await closed
+    await vi.waitFor(() => { expect(service.signals[0]?.aborted).toBe(true) })
+
+    const replacement = await follow('after')
+    const replacementClosed = once(replacement, 'close')
+    replacement.close()
+    await replacementClosed
   })
 
   it('applies Connection trusted-host policy before accepting the Gateway socket', async () => {

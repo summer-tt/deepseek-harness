@@ -1,0 +1,160 @@
+/**
+ * One historical reading region, assembled through the product's own pipeline.
+ *
+ * The region owns an independent assembler and Chat view builder, so old Turns render with
+ * exactly the registered definitions the live window uses while never publishing into it. Its
+ * rows carry their own keys, which resolve only inside this region's node store.
+ */
+import { useSyncExternalStore } from 'react'
+import type { SessionLiveEventEntry } from '@deepseek-ai/dsh-api-session-controller/client'
+import type { ConversationNodeAssembler, GroupKey } from '@deepseek-ai/dsh-client-ui-conversation/client'
+import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
+import type { ChatSnapshot } from '../contract/snapshot.ts'
+import type { ChatNode } from '../contract/chat-nodes.ts'
+import { isVisibleChatNode } from '../contract/chat-visibility.ts'
+import type { ChatFlowScope, UseChat, UseChatNode, UseChatNodeProcess } from '../contract/slots.ts'
+
+/**
+ * Whether one published region actually renders the Turn a jump asked for.
+ *
+ * A snapshot that exists is not proof: a window can assemble unrelated rows, or none, when the
+ * requested Turn is absent or clipped. This reads the assembled Nodes and requires a visible
+ * row located in that Turn, which is the same identity the flow keys its rows by.
+ * @param snapshot - the region's published Chat snapshot.
+ * @param turn - the Turn the reader clicked.
+ * @returns whether that Turn has a renderable row in this region.
+ */
+export function rendersTurn(snapshot: ChatSnapshot | undefined, turn: number | undefined): boolean {
+  if (snapshot === undefined || turn === undefined) return false
+  for (const key of snapshot.order) {
+    const node = snapshot.nodes.get(key)
+    // Match the flow's own visibility rule, so a Node the flow will not draw cannot count as
+    // proof that the Turn is on screen.
+    if (node === undefined || !isVisibleChatNode(node as ChatNode)) continue
+    const location = node.location
+    if (location.kind === 'turn' || location.kind === 'step') {
+      if (location.turn.turn === turn) return true
+    }
+  }
+  return false
+}
+
+/** Everything one historical region needs once its window is published. */
+export interface HistoryRegion {
+  /** Snapshot the region renders, or undefined before its first window. */
+  getSnapshot(): ChatSnapshot | undefined
+  subscribe(listener: () => void): () => void
+  /**
+   * Replace the whole region with one exact window.
+   * @param entries - the window's rows.
+   * @param startSeq - inclusive first offset the window covers, which decides whether rows
+   *   before it exist at all.
+   */
+  replace(entries: readonly SessionLiveEventEntry[], startSeq: number): void
+  /** Drop the region's rows and stop publishing. */
+  clear(): void
+  /** The flow scope that reads this region instead of the live window. */
+  readonly scope: ChatFlowScope
+}
+
+/**
+ * Build one region over the registries the live conversation already uses.
+ * @param assembler - Detached assembler owning this region's nodes.
+ * @returns The region, ready for its first window.
+ */
+export function createHistoryRegion(assembler: ConversationNodeAssembler): HistoryRegion {
+  const snapshotStore = createSnapshotStore<ChatSnapshot | undefined>(undefined)
+  const subscribe = (listener: () => void) => snapshotStore.subscribe(listener)
+  const publish = (): void => {
+    // The views publish through a flush: activating the target and draining it is what makes
+    // the assembled rows observable, exactly as the live binding does after a window lands.
+    assembler.activateTarget('chat')
+    assembler.flush()
+    snapshotStore.set(assembler.get('chat'))
+  }
+  const scope = buildScope(subscribe, assembler)
+  return {
+    getSnapshot: () => snapshotStore.getSnapshot(),
+    subscribe,
+    replace: (entries, startSeq) => {
+      // A window that does not start at the journal head has rows before it. Saying so is what
+      // keeps the assembler from reading a deep window as a complete prefix, which would let a
+      // later Turn's content stand in for context this region never loaded.
+      const hasMore = startSeq > 0
+      assembler.replaceWindow(entries, hasMore)
+      publish()
+    },
+    clear: () => {
+      assembler.replaceWindow([], false)
+      snapshotStore.set(undefined)
+    },
+    scope,
+  }
+}
+
+/**
+ * Build a keyed selector hook over one region value source.
+ * @param subscribe - The region's change feed.
+ * @param read - Reads the source value for one key.
+ * @returns A hook accepting a bare key or a selector.
+ */
+function keyedHook<T>(
+  subscribe: (listener: () => void) => () => void,
+  read: (key: string) => T | undefined,
+): {
+  (key: string): T | undefined
+  <S>(key: string, selector: (value: T | undefined) => S, equal?: (left: S, right: S) => boolean): S
+} {
+  function useKey(key: string): T | undefined
+  function useKey<S>(key: string, selector: (value: T | undefined) => S): S
+  function useKey(key: string, selector?: (value: T | undefined) => unknown): unknown {
+    const value = useSyncExternalStore(
+      subscribe,
+      () => read(key),
+      () => read(key),
+    )
+    return selector === undefined ? value : selector(value)
+  }
+  return useKey
+}
+
+/**
+ * Read one region's stores through the shape the flow already consumes.
+ *
+ * Each hook follows the ordinary selector-hook contract over this region's own subscription,
+ * so a region publish re-renders the flow exactly as a live publish does.
+ * @param subscribe - The region's change feed.
+ * @param assembler - Detached assembler owning the region.
+ * @returns The scope for that region.
+ */
+function buildScope(subscribe: (listener: () => void) => () => void, assembler: ConversationNodeAssembler): ChatFlowScope {
+  const requireSnapshot = (): ChatSnapshot => {
+    const snapshot = assembler.get('chat')
+    if (snapshot === undefined) {
+      throw /* plain-error: HistoryRows mounts these hooks only after the assembler publishes a Chat window. */ new Error('chat history region has no window yet')
+    }
+    return snapshot
+  }
+  const read = <T>(select: (snapshot: ChatSnapshot) => T): T => select(requireSnapshot())
+  const useChat: UseChat = select => useSyncExternalStore(
+    subscribe,
+    () => read(select),
+    () => read(select),
+  )
+  // Seats call these with a bare key as well as with a selector, so both forms must hold.
+  const useChatNode: UseChatNode = keyedHook(subscribe, (key: string) => requireSnapshot().nodes.get(key))
+  const useChatNodeProcess: UseChatNodeProcess = keyedHook(
+    subscribe, (key: string) => requireSnapshot().nodes.processSource(key).getSnapshot(),
+  )
+  return {
+    useChat,
+    useChatNode,
+    useChatNodeProcess,
+    // Keyed hooks accept either a bare key or a selector, matching the slot contract.
+    useChatNodeBottom: keyedHook(subscribe, (key: string) =>
+      requireSnapshot().nodes.bottomSource(key).getSnapshot()),
+    useChatGroup: keyedHook(subscribe, (key: string) =>
+      assembler.grouped('chat')?.groupSource(key as GroupKey).getSnapshot()),
+    get grouped() { return assembler.grouped('chat') },
+  }
+}

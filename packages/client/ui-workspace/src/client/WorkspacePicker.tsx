@@ -5,9 +5,8 @@
  * registration and by WorkspacePickerFactory for the `workspace.picker`
  * Factory. Directory picking itself lives in the composed flow package's
  * slot occupant (see the contract module doc): this core only opens the flow,
- * adopts the picked path, and owns the error surface. Adding a workspace has
- * exactly one route — pick a host directory, new or existing — because the
- * occupant's own create-folder affordance already covers creating one.
+ * adopts the picked path, and owns the error surface. A picker owner may
+ * delegate Add workspace to another Host through `onAddWorkspace`.
  */
 import type { ReactElement, ReactNode, RefObject } from 'react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
@@ -39,7 +38,7 @@ export interface WorkspacePickFlowProps {
   useWorkspaces: <S>(selector: (state: WorkspaceSnapshot) => S) => S
   /** Adopt a picked host directory as a real Workspace. */
   createWorkspace: (input: { path: string }) => Promise<WorkspaceView>
-  /** Bound occupancy selector hook for this surface's directory-flow hole (empty leaves the surface with no add action). */
+  /** Occupancy of the built-in directory-flow slot. */
   useDirectoryFlow: SnapshotSelectorHook<boolean>
   /** Render this surface's directory-flow hole with the owner conversation (the entry's narrowed renderSlot). */
   renderDirectoryFlow: (owner: DirectoryFlowOwnerProps) => ReactNode
@@ -55,6 +54,14 @@ export interface WorkspacePickFlowProps {
   side?: 'bottom' | 'top' | 'right'
   /** Currently active workspace (trailing check in the picker list). */
   selectedId?: WorkspaceId | undefined
+  /** Restrict the list before searching or disambiguating titles. */
+  filterWorkspace?: ((id: WorkspaceId) => boolean) | undefined
+  /** Supply the title shown in this picker and used for its search. */
+  workspaceTitle?: ((id: WorkspaceId, title: string) => string) | undefined
+  /** Whether the built-in directory picker is available for this Host. */
+  allowAddWorkspace?: boolean | undefined
+  /** Replace the built-in action for a Host that owns directory selection. */
+  onAddWorkspace?: (() => void) | undefined
 }
 
 /**
@@ -76,11 +83,16 @@ export function WorkspacePickFlow({
   onBusyChange,
   side = 'bottom',
   selectedId,
+  filterWorkspace,
+  workspaceTitle,
+  allowAddWorkspace = true,
+  onAddWorkspace,
 }: WorkspacePickFlowProps) {
   // Without an owner-provided anchor, the menu remains hidden.
   const absentAnchor = useRef<HTMLElement>(null)
   const workspaceSnapshot = useWorkspaces(state => state)
-  const workspaces = workspaceSnapshot.items
+  const workspaces = useMemo(() => filterWorkspace === undefined ? workspaceSnapshot.items
+    : workspaceSnapshot.items.filter(row => filterWorkspace(row.workspaceId)), [workspaceSnapshot.items, filterWorkspace])
   const showSearch = !addOnly && workspaces.length > 1
   const [query, setQuery] = useState('')
   if ((!open || !showSearch) && query !== '') setQuery('')
@@ -99,7 +111,7 @@ export function WorkspacePickFlow({
   // entry simply is not there (the seam's documented no-flow default). The
   // framework-bound hook keeps occupancy live: flow plugins activate (and
   // HMR-reload) independently of this menu's renders.
-  const flowAvailable = useDirectoryFlow(occupied => occupied)
+  const flowAvailable = useDirectoryFlow(occupied => occupied && allowAddWorkspace)
   // An occupant that unloads mid-interaction leaves nobody to cancel: an
   // open flow over an empty hole withdraws so the menu actions come back.
   // flowOpen is a dependency because the flow can also OPEN over an already
@@ -108,7 +120,7 @@ export function WorkspacePickFlow({
   useEffect(() => {
     if (flowOpen && !flowAvailable) setFlowOpen(false)
   }, [flowOpen, flowAvailable])
-  const addEntries: MenuEntry[] = flowAvailable
+  const addEntries: MenuEntry[] = flowAvailable || onAddWorkspace !== undefined
     ? [{ id: ADD_WORKSPACE, label: t('menu.addWorkspace'), icon: <IconPlusOutlineRegular size={16} />, disabled: flowBusy }]
     : []
   // With workspaces listed, the add action pins below the scroll region
@@ -121,12 +133,12 @@ export function WorkspacePickFlow({
     if (!pinAdd) return []
     const rows = workspaces.map(workspace => ({
       id: workspace.workspaceId,
-      title: workspaceDisplayTitle(workspace.title, defaultWorkspaceName),
+      title: workspaceDisplayTitle(workspaceTitle?.(workspace.workspaceId, workspace.title) ?? workspace.title, defaultWorkspaceName),
       path: workspace.path,
     }))
     const suffixes = distinguishingPathSuffixes(rows)
     return rows.map(row => ({ ...row, suffix: suffixes.get(row.id) }))
-  }, [pinAdd, workspaces, defaultWorkspaceName])
+  }, [pinAdd, workspaces, defaultWorkspaceName, workspaceTitle])
   const searchIndex = useMemo(() => open && showSearch
     ? new TextSearchIndex(listed, ({ title, path }) => ({ fuzzy: [title], substring: [path] }))
     : undefined, [open, showSearch, listed])
@@ -172,10 +184,11 @@ export function WorkspacePickFlow({
 
   const openDirectoryFlow = useCallback((): void => {
     onClose()
+    if (onAddWorkspace !== undefined) { onAddWorkspace(); return }
     setErrorOpen(false)
     setModalError(null)
     setFlowOpen(true)
-  }, [onClose])
+  }, [onClose, onAddWorkspace])
 
   // A menu exists to disambiguate between targets. With no workspaces listed
   // and the add action the only entry left, the anchor gesture IS that action:
@@ -186,7 +199,7 @@ export function WorkspacePickFlow({
   // loading status instead of jumping into a flow the arriving list would have
   // made unnecessary; the add-only surface lists nothing and never waits.
   const listSettled = addOnly || workspaceSnapshot.phase === 'ready'
-  const addIsTheOnlyEntry = !pinAdd && listSettled && addEntries.length === 1
+  const addIsTheOnlyEntry = onAddWorkspace === undefined && !pinAdd && listSettled && addEntries.length === 1
   // `flowBusy` gates this exactly as it disables the equivalent menu entry: a
   // pick still being adopted owns the surface until it settles.
   useEffect(() => {
@@ -268,10 +281,12 @@ export function WorkspacePickFlow({
 type PickerSurfaceProps = Pick<
   WorkspacePickFlowProps,
   't' | 'open' | 'anchorRef' | 'useWorkspaces' | 'createWorkspace' | 'useDirectoryFlow' | 'selectedId' | 'onPick' | 'onClose'
+  | 'filterWorkspace' | 'workspaceTitle' | 'allowAddWorkspace' | 'onAddWorkspace'
 >
 
 function surfaceFlow(
-  { t, open, anchorRef, useWorkspaces, createWorkspace, useDirectoryFlow, selectedId, onPick, onClose }: PickerSurfaceProps,
+  { t, open, anchorRef, useWorkspaces, createWorkspace, useDirectoryFlow, selectedId,
+    onPick, onClose, filterWorkspace, workspaceTitle, allowAddWorkspace, onAddWorkspace }: PickerSurfaceProps,
   renderDirectoryFlow: WorkspacePickFlowProps['renderDirectoryFlow'],
 ): ReactElement {
   return (
@@ -284,6 +299,10 @@ function surfaceFlow(
       useDirectoryFlow={useDirectoryFlow}
       renderDirectoryFlow={renderDirectoryFlow}
       selectedId={selectedId}
+      filterWorkspace={filterWorkspace}
+      workspaceTitle={workspaceTitle}
+      allowAddWorkspace={allowAddWorkspace}
+      onAddWorkspace={onAddWorkspace}
       onPick={onPick}
       onClose={onClose}
     />

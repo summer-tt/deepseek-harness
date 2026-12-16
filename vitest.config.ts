@@ -274,14 +274,21 @@ const testPlugins = () => [
   sourceRemotePlugin(import.meta.dirname, '@deepseek-ai/dsh-client-remote-connection'),
 ]
 
+const isolatedFiles = {
+  globalSetup: ['./scripts/test-home-root.ts'],
+  provide: { liveProvider: false },
+  sequence: { setupFiles: 'list' as const },
+  setupFiles: [
+    './scripts/test-home.ts', './scripts/test-proxy-environment.ts', './scripts/test-dom-environment.ts', './scripts/test-official-listing-guard.ts',
+  ],
+}
+
 export default defineConfig({
   plugins: testPlugins(),
   resolve: { alias: testingAliases },
   test: {
     ...localWorkerBudget,
-    setupFiles: [
-      './scripts/test-proxy-environment.ts', './scripts/test-dom-environment.ts', './scripts/test-official-listing-guard.ts',
-    ],
+    ...isolatedFiles,
     // .tsx: client component specs (jsdom via per-file @vitest-environment pragma).
     include: testIncludes,
     exclude: platformUnsupportedTests,
@@ -299,9 +306,7 @@ export default defineConfig({
           // Linux, and Windows. Forked workers avoid that shared thread path.
           pool: 'forks',
           ...laneTestBudget,
-          setupFiles: [
-            './scripts/test-proxy-environment.ts', './scripts/test-dom-environment.ts', './scripts/test-official-listing-guard.ts',
-          ],
+          ...isolatedFiles,
           include: testIncludes,
           exclude: [
             ...platformUnsupportedTests,
@@ -319,9 +324,7 @@ export default defineConfig({
           execArgv: [...vitestExecArgv, '--experimental-vm-modules'],
           pool: 'forks',
           ...laneTestBudget,
-          setupFiles: [
-            './scripts/test-proxy-environment.ts', './scripts/test-dom-environment.ts', './scripts/test-official-listing-guard.ts',
-          ],
+          ...isolatedFiles,
           include: processBoundTests,
           exclude: [
             ...platformUnsupportedTests,

@@ -73,6 +73,7 @@ describe('Assembled liveshare viewer page on a refused branch request', () => {
       await inputFixture.mount(container, { shareId: 'share-1', sessionId: 'fx-alpha' })
     })
 
+    await inputFixture.showHistory()
     await waitFor(() => {
       expect(document.querySelector('[data-sample="bash"]')).not.toBeNull()
     }, { timeout: 30_000 })

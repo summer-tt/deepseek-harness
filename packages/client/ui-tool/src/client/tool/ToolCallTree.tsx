@@ -1,5 +1,5 @@
 /** Root/subcall Tool composition with one keyed atomic dispatch path. */
-import { memo, useCallback, useMemo, useState, type KeyboardEvent, type ReactNode } from 'react'
+import { memo, useCallback, useEffect, useMemo, useState, type KeyboardEvent, type ReactNode } from 'react'
 import clsx from 'clsx'
 import type { ToolCallBlock } from '@deepseek-ai/dsh-client-ui-chat/client'
 import { DisclosureRow, IconEllipsisOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives/client'
@@ -16,7 +16,7 @@ function toolCallPhase(block: ToolCallBlock): ToolCallPhaseProps {
 
 /** Resolve a Tool call's wire name from its current stage. */
 function callName(call: ToolCallPhaseProps): string {
-  return call.phase === 'result' ? call.block.call?.name ?? '' : call.block.name
+  return call.phase === 'result' ? call.block.call?.name ?? call.block.name : call.block.name
 }
 
 /** One atomic call dispatched through the Tool-owned keyed slot. */
@@ -118,6 +118,8 @@ type ProgramCallBranchProps = Pick<ToolTreeProps, 'useDisclosure' | 't'> & {
   block: ToolCallBlock
   /** Whether the work-details mode shows the row open without a toggle. */
   programCallsOpen: boolean
+  /** Release the details of just this program when its body closes. */
+  resetDetails: (() => void) | undefined
   /** The program's own toolview and its sub-call rows, mounted only while this row is open. */
   children: ReactNode
 }
@@ -128,11 +130,14 @@ type ProgramCallBranchProps = Pick<ToolTreeProps, 'useDisclosure' | 't'> & {
  * @returns The program call's row.
  */
 const ProgramCallBranch = memo(function ProgramCallBranch({
-  toolName, block, useDisclosure, t, programCallsOpen, children,
+  toolName, block, useDisclosure, t, programCallsOpen, resetDetails, children,
 }: ProgramCallBranchProps) {
   // The reader's own choice persists underneath, so leaving Verbose restores rows the reader opened.
-  const { expanded: opened, toggle } = useDisclosure()
+  const { expanded: opened, toggle } = useDisclosure(block.callId)
   const expanded = programCallsOpen || opened
+  useEffect(() => {
+    if (!expanded) resetDetails?.()
+  }, [expanded, resetDetails])
   return (
     <ProgramCallRow toolName={toolName} block={block} expanded={expanded} collapsible={!programCallsOpen} onToggle={toggle} t={t}>
       {children}
@@ -152,6 +157,9 @@ const ToolCallBranch = memo(function ToolCallBranch({
   const call = useMemo(() => toolCallPhase(block), [block])
   const callId = block.callId
   const toolName = callName(call)
+  const program = classifyTool(toolName) === 'code'
+  const details = useMemo(() => program ? useDisclosure.group?.(callId) : undefined, [program, useDisclosure, callId])
+  const useRowDisclosure = details?.useDisclosure ?? useDisclosure
   const view = (
     <ToolCall
       renderSlot={renderSlot}
@@ -163,7 +171,7 @@ const ToolCallBranch = memo(function ToolCallBranch({
       cwd={cwd}
       home={home}
       inspectCall={inspectCall}
-      useDisclosure={useDisclosure}
+      useDisclosure={useRowDisclosure}
       loadImage={loadImage}
     />
   )
@@ -176,7 +184,7 @@ const ToolCallBranch = memo(function ToolCallBranch({
       openFile={openFile}
       renderFallback={renderFallback}
       inspectCall={inspectCall}
-      useDisclosure={useDisclosure}
+      useDisclosure={useRowDisclosure}
       loadImage={loadImage}
       t={t}
       programCallsOpen={programCallsOpen}
@@ -188,8 +196,9 @@ const ToolCallBranch = memo(function ToolCallBranch({
       data-chat-anchor-key={`call:${callId}`}
       data-chat-call-id={callId}
     >
-      {classifyTool(toolName) === 'code' ? (
+      {program ? (
         <ProgramCallBranch
+          resetDetails={details?.reset}
           toolName={toolName}
           block={block}
           useDisclosure={useDisclosure}

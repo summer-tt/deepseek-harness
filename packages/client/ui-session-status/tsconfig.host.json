@@ -9,7 +9,8 @@
     "src/index.ts",
     "src/spec.ts",
     "src/types.ts",
-    "src/feed.ts"
+    "src/feed.ts",
+    "src/storage.ts"
   ],
   "references": [
     {
@@ -29,6 +30,12 @@
     },
     {
       "path": "../../session/session-persistence"
+    },
+    {
+      "path": "../../boot/app-boot"
+    },
+    {
+      "path": "../../util/atomic-write"
     },
     {
       "path": "../../util/deque"

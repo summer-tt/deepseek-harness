@@ -2,15 +2,17 @@
  * Session-bound input registry and default-send routing for Conversation.
  * Each retained Session binding owns one shell, its input listeners, and its
  * catalog subscription. Saved drafts enter the model before the first lookup
- * returns; Session-scope disposal releases the shell and its resources.
+ * returns. Browser image drafts can outlive the shell under the same authorization.
  */
 import type {} from '@deepseek-ai/dsh-client-product-analytics/client'
 import type { PlanProjection } from '@deepseek-ai/dsh-plan-mode/types'
 import type { GoalProjection } from '@deepseek-ai/dsh-goal/types'
 import type { Context } from '@deepseek-ai/cordis'
+import type { ImageAttachmentLimits } from '@deepseek-ai/dsh-attachment'
 import type {
-  ISessions, SessionBinding, SessionFace, SessionReference, SessionSnapshot,
+  ISessions, PromptError, SessionBinding, SessionFace, SessionReference, SessionSnapshot,
 } from '@deepseek-ai/dsh-api-session-controller/client'
+import type { SessionHistoryInvalidation, SessionHistoryRoute } from '@deepseek-ai/dsh-api-session-controller/types'
 import type { SessionId, SessionSeq } from '@deepseek-ai/dsh-session/types'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-locale/client'
 import type { InboxState } from '@deepseek-ai/dsh-agent/types'
@@ -21,11 +23,13 @@ import type {
   InputTriggerController, SessionInputResolver, SessionInput, SubmitOutcome,
 } from '../contract/input.ts'
 import type { ComposerKeyboard } from '../contract/draft-editor.ts'
+import type { ComposerAttachment } from '../contract/slots.ts'
 import type { ComposerBlocks } from '../contract/composer-blocks.ts'
-import type { InputSubmitMode } from '../contract/composer-submission.ts'
+import type { InputSubmitMode, SerializedPrompt } from '../contract/composer-submission.ts'
 import type { PopupDismissFace } from './facade.ts'
 import { SessionInputShell } from './facade.ts'
 import { reportMessageSubmission } from './submission-analytics.ts'
+import { promptErrorText } from '../image-labels.ts'
 import { readConversationDraft } from '../stores.ts'
 
 /** Structural command face for per-session popup resolution. */
@@ -49,13 +53,17 @@ interface ConversationAttachmentFace {
     mode: InputSubmitMode,
     signal?: AbortSignal,
     accept?: () => void,
+    quoteRanges?: SerializedPrompt['quoteRanges'],
   ): Promise<SubmitOutcome>
   serializeDraftAttachments(attachmentIds: readonly DraftAttachmentId[]): Promise<DraftAttachmentSerializationResult>
+  resolveDraftAttachments(ids: readonly DraftAttachmentId[]): readonly ComposerAttachment[]
   releaseDraftAttachment(id: DraftAttachmentId): void
 }
 
 declare module '@deepseek-ai/dsh-api-session-controller/client' {
   interface SessionReferenceSourceMap {
+    /** An image submission awaiting a Host outcome. */
+    composerImageSubmission: unknown
     /** A Session whose composer draft holds attachments, kept without its event connection. */
     draft: unknown
   }
@@ -91,9 +99,230 @@ function takeUnloadMark(sessionId: SessionId): boolean {
   }
 }
 
+function remoteHost(id: SessionId): string | undefined {
+  return id.startsWith('zr~') ? /^zr~([0-9a-f]{8})~/u.exec(id)?.[1] ?? '' : undefined
+}
+
+interface DraftAuthorization {
+  readonly ownerEpoch: string
+  readonly route?: SessionHistoryRoute
+}
+
+/** A rotated route can resume drafts only under the original sharing and cache authorization. */
+function sameDraftRoute(previous: SessionHistoryRoute, next: SessionHistoryRoute): boolean {
+  return previous.serverId === next.serverId && previous.cacheEpoch === next.cacheEpoch
+    && previous.cacheRevision === next.cacheRevision && previous.continuityEpoch === next.continuityEpoch
+    && (previous.routeEpoch === next.routeEpoch || !!previous.continuityEpoch)
+}
+
 /** Session-addressed input facade registry (SessionInputResolver face + composer-layer extras). */
 export class InputHub implements SessionInputResolver {
   private readonly shells = new WeakMap<SessionBinding, SessionInputShell>()
+  private readonly mounted = new Map<SessionId, { session: SessionFace; shell: SessionInputShell }>()
+  private readonly parkedImages = new Map<SessionId, DraftAuthorization & {
+    readonly ids: readonly DraftAttachmentId[]
+    readonly originalOrder?: readonly DraftAttachmentId[]
+    readonly queueEdit?: boolean
+    readonly failure?: string
+  }>()
+  private readonly routes = new Map<string, SessionHistoryRoute>()
+  private ownerEpoch: string | undefined
+
+  /**
+   * Bind retained drafts to the authenticated browser owner.
+   * @param ownerEpoch - Host identity for the current authorization.
+   */
+  authorizeDraftOwner(ownerEpoch: string): void {
+    if (this.ownerEpoch === ownerEpoch) return
+    // Zen can publish an already-online route before the local owner frame.
+    if (this.ownerEpoch !== undefined) this.routes.clear()
+    this.ownerEpoch = ownerEpoch
+    for (const id of this.draftSessions()) {
+      if (this.parkedImages.get(id)?.ownerEpoch === ownerEpoch) this.restoreImages(id)
+      else this.releaseDraftSession(id)
+    }
+  }
+
+  /** Hide drafts across a carrier interruption until the new connection confirms both grants. */
+  suspendDraftAuthorization(): void {
+    for (const id of this.draftSessions()) {
+      const host = remoteHost(id)
+      if (host !== undefined && !this.routes.get(host)?.continuityEpoch) this.releaseDraftSession(id)
+      else this.suspendImages(id)
+    }
+    this.ownerEpoch = undefined
+    for (const [host, route] of this.routes) {
+      if (route.continuityEpoch) this.routes.set(host, { ...route, available: false, suspended: true })
+      else this.routes.delete(host)
+    }
+  }
+
+  /**
+   * Replace a transport route, retaining drafts only across verified continuity.
+   * @param route - current sharing and history authorization for one remote Host.
+   */
+  authorizeDraftRoute(route: SessionHistoryRoute): void {
+    const previous = this.routes.get(route.serverId)
+    if (route.available) {
+      this.routes.set(route.serverId, route)
+    } else if (route.revokedCacheEpoch !== undefined) {
+      if (previous?.cacheEpoch !== route.revokedCacheEpoch) return
+      this.routes.delete(route.serverId)
+    } else {
+      if (previous?.routeEpoch !== route.routeEpoch) return
+      if (route.suspended && route.continuityEpoch && previous.continuityEpoch === route.continuityEpoch) {
+        for (const id of this.mounted.keys()) if (remoteHost(id) === route.serverId) this.suspendImages(id)
+        this.routes.set(route.serverId, { ...previous, available: false, suspended: true })
+        return
+      }
+      this.routes.delete(route.serverId)
+    }
+    for (const id of this.draftSessions()) {
+      if (remoteHost(id) !== route.serverId) continue
+      if (route.available && previous !== undefined && sameDraftRoute(previous, route)) this.restoreImages(id)
+      else this.releaseDraftSession(id)
+    }
+  }
+
+  /**
+   * Erase an image draft when its Session is unshared on the current route.
+   * @param invalidation - revoked Session and route identity.
+   */
+  invalidateDraftRouteSession(invalidation: SessionHistoryInvalidation): void {
+    if (this.routes.get(invalidation.serverId)?.routeEpoch === invalidation.routeEpoch
+      && remoteHost(invalidation.sessionId) === invalidation.serverId) {
+      this.releaseDraftSession(invalidation.sessionId)
+    }
+  }
+
+  /** Erase image drafts when the browser authorization ends. */
+  resetDraftAuthorization(): void {
+    this.ownerEpoch = undefined
+    this.routes.clear()
+    for (const id of this.draftSessions()) this.releaseDraftSession(id)
+  }
+
+  private mountedImages(id: SessionId): DraftAttachmentId[] {
+    const shell = this.mounted.get(id)?.shell
+    const conversation = this.rootCtx.get('conversation') as ConversationAttachmentFace | undefined
+    return conversation?.resolveDraftAttachments(shell?.snapshot.attachmentIds ?? [])
+      .filter(attachment => attachment.kind === 'image').map(attachment => attachment.id) ?? []
+  }
+
+  private suspendImages(id: SessionId): void {
+    const mounted = this.mounted.get(id)
+    if (!mounted) return
+    const ids = this.mountedImages(id)
+    if (!ids.length) return
+    const grant = this.authorization(id)
+    if (!grant || mounted.session.getSnapshot().removed) {
+      this.releaseDraftSession(id)
+      return
+    }
+    this.parkedImages.set(id, { ids, ...grant, queueEdit: mounted.shell.editingQueue, originalOrder: mounted.shell.snapshot.attachmentIds })
+    mounted.shell.discardAttachments(ids)
+  }
+
+  private restoreImages(id: SessionId): void {
+    const images = this.parkedImages.get(id)
+    const mounted = this.mounted.get(id)
+    const grant = this.authorization(id)
+    if (!images || !mounted || !grant) return
+    if (mounted.session.getSnapshot().removed || images.ownerEpoch !== grant.ownerEpoch || !!images.queueEdit !== mounted.shell.editingQueue
+      || (images.route && (!grant.route || !sameDraftRoute(images.route, grant.route)))) {
+      this.releaseDraftSession(id)
+      return
+    }
+    const present = this.conversation().resolveDraftAttachments(images.ids)
+    if (!mounted.shell.addAttachments(present.map(attachment => attachment.id), images.originalOrder)) return
+    this.parkedImages.delete(id)
+    if (images.failure !== undefined && present.length > 0) mounted.shell.notify('error', images.failure)
+  }
+
+  /**
+   * Release mounted and parked images belonging to a draft.
+   * @param id Session owning the draft.
+   * @param shell Limit queue editor disposal to the original composer.
+   */
+  releaseDraftSession(id: SessionId, shell?: SessionInputShell): void {
+    if (shell && this.mounted.get(id)?.shell !== shell) return
+    const images = this.mountedImages(id)
+    this.mounted.get(id)?.shell.discardAttachments(images)
+    const parked = this.parkedImages.get(id)?.ids ?? []
+    this.parkedImages.delete(id)
+    const conversation = this.rootCtx.get('conversation') as ConversationAttachmentFace | undefined
+    for (const image of [...images, ...parked]) conversation?.releaseDraftAttachment(image)
+  }
+
+  private draftSessions(): Set<SessionId> {
+    return new Set([...this.mounted.keys(), ...this.parkedImages.keys()])
+  }
+
+  private detachShell(session: SessionFace, shell: SessionInputShell): void {
+    const id = session.sessionId
+    const drafts = shell.dispose()
+    if (this.mounted.get(id)?.shell === shell) {
+      this.mounted.delete(id)
+      // A later binding recovers an edited row explicitly from the queue editor's saved record.
+      if (this.parkedImages.get(id)?.queueEdit) this.releaseDraftSession(id)
+    }
+    if (drafts.length === 0) return
+    const conversation = this.rootCtx.get('conversation') as ConversationAttachmentFace | undefined
+    if (conversation === undefined) return
+    const attachments = conversation.resolveDraftAttachments(drafts)
+    const grant = session.getSnapshot().removed || shell.editingQueue ? undefined : this.authorization(id)
+    const images: DraftAttachmentId[] = []
+    for (const attachment of attachments) {
+      if (grant && attachment.kind === 'image') images.push(attachment.id)
+      else conversation.releaseDraftAttachment(attachment.id)
+    }
+    if (images.length > 0 && grant) {
+      const error: PromptError | null = session.getSnapshot().promptError
+      const failure = shell.notices.getSnapshot()
+      const limits = session.projections.faceOf('imageLimits').getSnapshot() as ImageAttachmentLimits | undefined
+      const fallback = failure?.level === 'error' ? failure.text : undefined
+      const text = error?.op === 'send' ? promptErrorText(this.t, error.error, limits) : fallback
+      this.parkedImages.set(id, { ids: images, ...grant, ...text === undefined ? {} : { failure: text } })
+    }
+  }
+
+  private authorization(id: SessionId): DraftAuthorization | undefined {
+    const ownerEpoch = this.ownerEpoch
+    if (!ownerEpoch) return undefined
+    const host = remoteHost(id)
+    if (host === undefined) return { ownerEpoch }
+    const route = this.routes.get(host)
+    return host && route?.available && route.routeEpoch ? { ownerEpoch, route } : undefined
+  }
+
+  /**
+   * Check the original queue edit before persisting a change to its attachments.
+   * @param id Session with the active composer.
+   * @returns Whether the queue editor still owns temporarily hidden images.
+   */
+  queueImagesHidden(id: SessionId): boolean { return this.parkedImages.get(id)?.queueEdit === true }
+
+  /**
+   * Guard draft actions while waiting for reauthorization.
+   * @param id Session with the active composer.
+   * @returns Whether the route or draft is awaiting authorization.
+   */
+  draftSuspended(id: SessionId): boolean {
+    const host = remoteHost(id)
+    return (host !== undefined && this.routes.get(host)?.suspended === true)
+      || (this.parkedImages.has(id) && !this.authorization(id))
+  }
+
+  private retainImageSubmission(binding: SessionBinding, ids: readonly DraftAttachmentId[]): SessionReference | undefined {
+    if (ids.length === 0 || !this.authorization(binding.sessionId)) return undefined
+    const conversation = this.rootCtx.get('conversation') as ConversationAttachmentFace | undefined
+    if (conversation?.resolveDraftAttachments(ids).some(attachment => attachment.kind === 'image') !== true) return undefined
+    const child = binding.session.getSnapshot().subagent?.address
+    const reference = this.sessions().retain(child ?? binding.sessionId, { source: 'composerImageSubmission' })
+    // A reference holds the binding synchronously; image submission itself handles failures.
+    void reference.ready.catch(() => {})
+    return reference
+  }
 
   /**
    * @param ctx - client root context (services resolved lazily per call — boot order stays free).
@@ -102,8 +331,15 @@ export class InputHub implements SessionInputResolver {
   constructor(
     private readonly rootCtx: Context,
     private readonly t: TranslateNS<'conversation'>,
+    private readonly stage?: (
+      id: SessionId, text: string, ids: readonly DraftAttachmentId[], mode: InputSubmitMode,
+      quoteRanges?: SerializedPrompt['quoteRanges'],
+    ) => Promise<SubmitOutcome> | undefined,
+    private readonly deferCommands?: (id: SessionId) => boolean,
+    private readonly queueEditorBusy?: (binding: SessionBinding) => boolean,
+    private readonly queueEditorSubmit?: (binding: SessionBinding, mode: InputSubmitMode) => void,
   ) {
-    // An unloading page discards the attachments of every draft that holds its Session.
+    // A page unload discards draft attachments even while the Session is out of view.
     rootCtx.effect(() => {
       const onHide = (): void => { writeUnloadMarks(this.draftHeldSessions()) }
       // A back-forward cache restore keeps the drafts, so the marks just written are stale.
@@ -152,9 +388,14 @@ export class InputHub implements SessionInputResolver {
   shellFor(binding: SessionBinding): SessionInputShell {
     const existing = this.shells.get(binding)
     if (existing !== undefined) return existing
-    const { session, ctx: actx } = binding
+    const { session, ctx: actx, sessionId } = binding
+    // A new binding can be requested before Cordis finishes disposing the old fiber.
+    const previous = this.mounted.get(sessionId)
+    if (previous !== undefined) this.detachShell(previous.session, previous.shell)
     const shell = new SessionInputShell({
       actx,
+      retainImageSubmission: ids => this.retainImageSubmission(binding, ids),
+      draftGuard: () => this.parkedImages.has(sessionId) ? this.t('offline.attachmentsUnsupported') : undefined,
       submissionState: () => {
         const state = session.getSnapshot()
         const model = session.projections.faceOf('modelSelection').getSnapshot() as ModelSelectionProjection | undefined
@@ -177,9 +418,14 @@ export class InputHub implements SessionInputResolver {
       messageSubmitted: (submission) => { reportMessageSubmission(this.rootCtx, submission) },
       inputTriggers: () => this.controller(actx),
       popup: () => this.popup(actx),
+      queueEditorBusy: () => this.queueEditorBusy?.(binding) === true,
+      queueEditorSubmit: (mode) => { this.queueEditorSubmit?.(binding, mode) },
       inbox: session.projections.faceOf('inbox') as ObservableSnapshot<InboxState | undefined>,
       events: binding.eventSource,
-      defaultSink: (text, attachmentIds, mode, signal, accept) => this.sink(session, text, attachmentIds, mode, signal, accept),
+      defaultSink: async (text, attachmentIds, mode, signal, accept, quoteRanges) =>
+        this.stage?.(sessionId, text, attachmentIds, mode, quoteRanges)
+          ?? this.sink(session, text, attachmentIds, mode, signal, accept, quoteRanges),
+      commandGuard: () => this.deferCommands?.(sessionId) === true ? this.t('offline.commandsUnavailable') : undefined,
       quoteRemoveLabel: () => this.t('quote.remove'),
       session: () => session.getSnapshot(),
       composerBlock: () => this.conversation().blocks.storeFor(session.sessionId).getSnapshot(),
@@ -203,8 +449,9 @@ export class InputHub implements SessionInputResolver {
       },
     })
     this.shells.set(binding, shell)
-    // The one teardown axis: listeners, shell, and map entries all ride the
-    // scope fiber (nothing here outlives the scope).
+    this.mounted.set(sessionId, { session, shell })
+    // Listeners and the editor belong to the binding. Eligible image IDs move
+    // back to the browser owner when that binding is released.
     actx.effect(() => {
       const offs = [
         actx.on('slash/input-begin-command', req =>
@@ -218,11 +465,8 @@ export class InputHub implements SessionInputResolver {
       ]
       return () => {
         for (const off of offs) off()
-        const drafts = shell.dispose()
+        this.detachShell(session, shell)
         this.shells.delete(binding)
-        // The draft hold keeps this scope while the draft has attachments, so teardown releases them for good.
-        const conversation = this.rootCtx.get('conversation') as ConversationAttachmentFace | undefined
-        for (const attachmentId of drafts) conversation?.releaseDraftAttachment(attachmentId)
       }
     }, 'conversation.input: session shell')
     actx.effect(() => this.holdDraft(binding, shell), 'conversation.input: draft hold')
@@ -232,15 +476,15 @@ export class InputHub implements SessionInputResolver {
         return () => { shell.refreshLexiconSubscription() }
       }, 'conversation.input: reference catalogs')
     })
-    shell.setDraft(readConversationDraft(binding.sessionId))
+    shell.setDraft(readConversationDraft(sessionId))
+    this.restoreImages(sessionId)
     // A reload discarded the browser-owned attachments; say so instead of dropping them silently.
     if (takeUnloadMark(binding.sessionId)) shell.notify('error', this.t('attachments.unavailable'))
     return shell
   }
 
   /**
-   * Hold the Session without its event connection while its draft has attachments, so leaving the recent views
-   * keeps the scope, and with it the shell and its attachments.
+   * Retain the shell without its event connection for ordinary files and verified local image drafts.
    * @returns disposer releasing the hold.
    */
   private holdDraft(binding: SessionBinding, shell: SessionInputShell): () => void {
@@ -252,7 +496,11 @@ export class InputHub implements SessionInputResolver {
       held?.release()
     }
     const sync = (): void => {
+      // Local images stay in the authorized shell. Remote images need a route check on rebind,
+      // and a transferred queue row can only be recovered through its own saved edit.
+      const localDraft = this.ownerEpoch !== undefined && remoteHost(binding.sessionId) === undefined && !shell.editingQueue
       const needed = draftNeedsHold(shell.snapshot, binding.session.getSnapshot())
+        && (localDraft || this.conversation().resolveDraftAttachments(shell.snapshot.attachmentIds).some(file => file.kind === 'file'))
       if (needed === (reference !== undefined)) return
       if (!needed) {
         release()
@@ -269,12 +517,12 @@ export class InputHub implements SessionInputResolver {
     }
   }
 
-  /** Sessions a draft reference currently holds. */
+  /** An unloading document loses both mounted attachments and authorized images parked between bindings. */
   private draftHeldSessions(): SessionId[] {
-    const sessions = this.sessions()
-    // byId also lists retained subagent Sessions outside the Host list.
-    return (Object.keys(sessions.list.getSnapshot().byId) as SessionId[])
-      .filter(id => (sessions.retainInfo(id).getSnapshot().retainedBy.draft ?? 0) > 0)
+    return [...this.draftSessions()].filter((id) => {
+      const mounted = this.mounted.get(id)
+      return this.parkedImages.has(id) || (mounted !== undefined && draftNeedsHold(mounted.shell.snapshot, mounted.session.getSnapshot()))
+    })
   }
 
   /**
@@ -320,7 +568,7 @@ export class InputHub implements SessionInputResolver {
       || (inbox?.['next-turn'].length ?? 0) > 0
       || inbox?.['next-step'].some(message => message.source.kind === 'user')
       || this.conversation().blocks.storeFor(id).getSnapshot() !== undefined) return
-    shell.submit('queue', 'click', true)
+    shell.submit('queue', 'click', undefined, true)
   }
 
   /**
@@ -366,11 +614,12 @@ export class InputHub implements SessionInputResolver {
     mode: InputSubmitMode,
     signal: AbortSignal,
     accept: () => void,
+    quoteRanges?: SerializedPrompt['quoteRanges'],
   ): Promise<SubmitOutcome> {
     if (text === '' && attachmentIds.length === 0) {
       return session.prompt([], mode, signal).then(result => result.ok ? { kind: 'success' } : { kind: 'error' })
     }
-    return this.conversation().sendSession(session, text, attachmentIds, mode, signal, accept)
+    return this.conversation().sendSession(session, text, attachmentIds, mode, signal, accept, quoteRanges)
   }
 
   /**
@@ -387,6 +636,8 @@ export class InputHub implements SessionInputResolver {
    */
   private async steerQueue(session: SessionFace, shell: SessionInputShell): Promise<void> {
     const inbox = session.projections.faceOf('inbox').getSnapshot() as InboxState | undefined
+    const binding = this.sessions().binding(session.sessionId)
+    if (binding === undefined || this.queueEditorBusy?.(binding) === true) return
     const queued = inbox?.['next-turn'] ?? []
     if (queued.length === 0) return
     for (const item of queued) {
@@ -398,14 +649,15 @@ export class InputHub implements SessionInputResolver {
     }
   }
 
+  // Lexical commits the final selection on detach, even if the Sessions provider has already withdrawn.
   private controller(actx: Context): InputTriggerController | undefined {
-    if (this.sessions().sessionOf(actx) === undefined) return undefined
+    if (this.rootCtx.get('sessions')?.sessionOf(actx) === undefined) return undefined
     const inputTriggers = this.rootCtx.get('inputTriggers') as InputTriggerServiceFace | undefined
     return inputTriggers?.sessionOf(actx)
   }
 
   private popup(actx: Context): PopupDismissFace | undefined {
-    if (this.sessions().sessionOf(actx) === undefined) return undefined
+    if (this.rootCtx.get('sessions')?.sessionOf(actx) === undefined) return undefined
     const command = this.rootCtx.get('commandUi') as CommandFace | undefined
     return command?.popupFor(actx)
   }

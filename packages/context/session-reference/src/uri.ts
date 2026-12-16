@@ -1,6 +1,7 @@
 /** Canonical session URI decoding and inline mention parsing. */
 
 import { brandString } from '@deepseek-ai/dsh-brand'
+import type { TextBlock } from '@deepseek-ai/dsh-llm'
 import type { SessionId as SessionIdType } from '@deepseek-ai/dsh-session'
 import { SessionReferenceError } from './config.ts'
 import { encodeSessionReferenceUri, SESSION_REFERENCE_SCHEME } from './grammar.ts'
@@ -29,7 +30,7 @@ export function decodeSessionReferenceUri(uri: string): SessionIdType {
 }
 
 /** Result of extracting canonical mentions from plain text. */
-export interface ParsedSessionReferenceText {
+export interface ParsedSessionReferenceText extends Pick<TextBlock, 'quoteRanges'> {
   /** Text with opaque tokens replaced by readable `@label` spans. */
   text: string
   /** Structured references in first-appearance order, before service deduplication. */
@@ -42,16 +43,19 @@ export interface ParsedSessionReferenceText {
  * as a reference only when it has a non-empty base64url-shaped payload, then
  * still fails if that candidate is not canonical.
  * @param text - host text to normalize.
- * @returns readable text and structured references in appearance order.
+ * @param quoteRanges - ordered quote offsets before mention replacement.
+ * @returns readable text, adjusted quote offsets and references in appearance order.
  */
-export function parseSessionReferenceText(text: string): ParsedSessionReferenceText {
+export function parseSessionReferenceText(text: string, quoteRanges?: TextBlock['quoteRanges']): ParsedSessionReferenceText {
   const references: SessionReferenceInput[] = []
+  const replacements: { start: number; end: number; delta: number }[] = []
   const pattern = /@\[((?:\\.|[^\\\]])*)\]\((dsh-session:[^\s)]*)\)|(dsh-session:[A-Za-z0-9_-]+)/gu
   const rendered = text.replace(pattern, (
-    _match,
+    match: string,
     rawLabel: string | undefined,
     markdownUri: string | undefined,
     bareUri: string | undefined,
+    offset: number,
   ) => {
     const uri = markdownUri ?? bareUri
     /* v8 ignore next -- the two-alternative regex always captures exactly one URI group. */
@@ -59,9 +63,36 @@ export function parseSessionReferenceText(text: string): ParsedSessionReferenceT
     const sessionId = decodeSessionReferenceUri(uri)
     const label = rawLabel === undefined ? sessionId : unescapeLabel(rawLabel)
     references.push({ sessionId, label })
-    return `@${label}`
+    const replacement = `@${label}`
+    if (quoteRanges) replacements.push({ start: offset, end: offset + match.length, delta: replacement.length - match.length })
+    return replacement
   })
-  return { text: rendered, references }
+  const result = { text: rendered, references }
+  // Restored messages may predate prompt admission. Never let bad display offsets block a mention.
+  const offsets: (NonNullable<TextBlock['quoteRanges']>[number] | null)[] | undefined = quoteRanges
+  if (!Array.isArray(offsets) || offsets.length === 0 || offsets.length > text.length) return result
+  let cursor = 0
+  let delta = 0
+  const shift = (position: number): number | undefined => {
+    let edit = replacements[cursor]
+    while (edit && edit.end <= position) {
+      delta += edit.delta
+      edit = replacements[++cursor]
+    }
+    return edit && edit.start < position ? undefined : position + delta
+  }
+  const ranges = []
+  let previousEnd = 0
+  for (const range of offsets) {
+    if (range == null || !Number.isInteger(range.start) || !Number.isInteger(range.end)
+      || range.start < previousEnd || range.end <= range.start || range.end > text.length) return result
+    previousEnd = range.end
+    const start = shift(range.start)
+    const end = shift(range.end)
+    if (start === undefined || end === undefined) return result
+    ranges.push({ start, end })
+  }
+  return { ...result, quoteRanges: ranges }
 }
 
 function unescapeLabel(label: string): string {

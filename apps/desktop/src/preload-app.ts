@@ -1,22 +1,42 @@
+/** Exposes Desktop bridges to the application document and keeps the Host credential in Main. */
+import type { DesktopHistoryCommands, DesktopHistoryNotice } from '@deepseek-ai/dsh-api-session-controller/desktop-history-cache'
 import type { FileSaveResult } from '@deepseek-ai/dsh-client-ui-file-actions/types'
-/** Origin-scoped boot, native directory selection, host paths of picked files, and update presentation with native confirmation actions. */
-
 import type { DesktopChannelState, DesktopChannelChangeResult } from '@deepseek-ai/dsh-client-ui-settings-general/types'
 import type { DesktopShortcutInput, ShortcutConfigSnapshot, ShortcutSaveResult } from '@deepseek-ai/dsh-client-shortcuts/protocol'
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
-import { DESKTOP_IPC, SCHEME, type DshDesktopProductApi, type DesktopUpdatePresentation } from './ipc.ts'
+import { DESKTOP_IPC, isDesktopDocument, SECONDARY_WINDOW_ARGUMENT, type DshDesktopProductApi, type DesktopUpdatePresentation } from './ipc.ts'
 import { PLATFORM_IPC } from './platform-ipc.ts'
 import { markDocumentPlatform, syncWindowFullscreen } from './preload-platform.ts'
 import { syncNativeTheme } from './preload-theme.ts'
 import { syncWindowsAppearance } from './preload-windows.ts'
 import { installMandatoryUpdateOverlay } from './preload-mandatory-overlay.ts'
 import { createDesktopBrowserBridge } from './preload-browser.ts'
+import { listenForHistoryRetirement } from './preload-history-document.ts'
 import type { FileDragHandle } from '@deepseek-ai/dsh-util-file-drag'
 import { createSharedTextureClientExport } from './shared-texture/preload.ts'
 
 function createProductApi(): DshDesktopProductApi {
   return {
     protocolVersion: 1,
+    isSecondaryWindow: process.argv.includes(SECONDARY_WINDOW_ARGUMENT),
+    historyCache: {
+      request: <K extends keyof DesktopHistoryCommands>(command: K, ...args: DesktopHistoryCommands[K]['args']) =>
+        ipcRenderer.invoke(DESKTOP_IPC.historyRequest, command, ...args) as Promise<DesktopHistoryCommands[K]['result']>,
+      subscribe(listener) {
+        const handle = (_event: Electron.IpcRendererEvent, notice: DesktopHistoryNotice): void => { listener(notice) }
+        ipcRenderer.on(DESKTOP_IPC.historyNotice, handle)
+        const { port1, port2 } = new MessageChannel()
+        const closePort = listenForHistoryRetirement(port1, listener)
+        ipcRenderer.postMessage(DESKTOP_IPC.historyDocumentPort, null, [port2])
+        const dispose = (): void => {
+          ipcRenderer.off(DESKTOP_IPC.historyNotice, handle)
+          window.removeEventListener('pagehide', dispose)
+          closePort()
+        }
+        window.addEventListener('pagehide', dispose, { once: true })
+        return dispose
+      },
+    },
     fileActions: {
       save: request => ipcRenderer.invoke(DESKTOP_IPC.fileSave, request) as Promise<FileSaveResult>,
       readClipboardImage: url => ipcRenderer.invoke(DESKTOP_IPC.clipboardImageRead, url) as
@@ -89,7 +109,8 @@ function createProductApi(): DshDesktopProductApi {
   }
 }
 
-if (location.protocol === `${SCHEME}:` && location.hostname === 'app') {
+const productDocument = isDesktopDocument(location.href, 'app')
+if (productDocument) {
   // Chromium commits about:blank without Electron's cancellable navigation events.
   navigation.addEventListener('navigate', (event) => {
     if (new URL(event.destination.url).protocol === 'about:') event.preventDefault()
@@ -125,6 +146,11 @@ if (location.protocol === `${SCHEME}:` && location.hostname === 'app') {
     open: (page: 'usage' | 'top-up', bounds: { x: number; y: number; width: number; height: number }) => ipcRenderer.invoke(PLATFORM_IPC.open, page, bounds),
     setBounds: (bounds: { x: number; y: number; width: number; height: number }) => ipcRenderer.invoke(PLATFORM_IPC.bounds, bounds),
     close: () => ipcRenderer.invoke(PLATFORM_IPC.close),
+    subscribeClosed: (listener: () => void) => {
+      const handle = (): void => { listener() }
+      ipcRenderer.on(PLATFORM_IPC.closed, handle)
+      return () => { ipcRenderer.off(PLATFORM_IPC.closed, handle) }
+    },
   })
 }
 
@@ -132,9 +158,9 @@ markDocumentPlatform()
 syncWindowFullscreen()
 syncNativeTheme()
 // Main-process IPC also verifies the owning window and top frame.
-contextBridge.exposeInMainWorld('dshDesktop', location.protocol === `${SCHEME}:` && location.hostname === 'app' && process.isMainFrame ? createProductApi() : { protocolVersion: 1 })
+contextBridge.exposeInMainWorld('dshDesktop', productDocument && process.isMainFrame ? createProductApi() : { protocolVersion: 1 })
 
-if (location.protocol === `${SCHEME}:` && location.hostname === 'app') {
+if (productDocument) {
   contextBridge.exposeInMainWorld('__DSH_LOCALE__', {
     read: () => ipcRenderer.invoke(DESKTOP_IPC.localeBootstrap),
     onChange: (locale: string) => { ipcRenderer.send(DESKTOP_IPC.localeChanged, locale) },

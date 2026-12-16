@@ -1,13 +1,13 @@
 /** Session Remote owner: cold reads, explicit Agent commands, and live control state. */
 
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { Context, Service } from '@deepseek-ai/cordis'
+import { Context, Service, type Volatile } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { errorChain, type MessageSource } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-client-file-upload'
-import type { SessionId } from '@deepseek-ai/dsh-session'
+import { SessionSeq, type SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionObservation } from '@deepseek-ai/dsh-session-query'
-import { Remote, RemoteError, TypertRemoteService, principalOf } from '@deepseek-ai/dsh-typert-protocol'
+import { Remote, RemoteError, TypertRemoteService, principalOf, type PeerScope } from '@deepseek-ai/dsh-typert-protocol'
 import { canonicalClientTimeZone } from '@deepseek-ai/dsh-util-time'
 import { assertNever } from '@deepseek-ai/dsh-util-values'
 import type {} from '@deepseek-ai/dsh-api-remote-access'
@@ -20,12 +20,17 @@ import { resolveSessionResource } from './session-resource.ts'
 import { SessionControlController } from './control.ts'
 import { HistoryController } from './history/controller.ts'
 import { StateController } from './state/controller.ts'
-import { WebController } from './web/controller.ts'
+import { MAX_HISTORY_OPENING_WAIT_MS, WebController } from './web/controller.ts'
 import { ApiSessionList } from './list.ts'
 import { SessionSkillCatalog } from './skill-catalog.ts'
 import { SessionMediaReferences } from './media-references.ts'
 import { ArchivedSessionGate } from './archived-session-gate.ts'
+import { DEFAULT_HISTORY_CACHE_BUDGET, MAX_HISTORY_CACHE_MIB } from './history-cache-budget.ts'
+import type { DesktopHistoryScope } from './desktop-history-cache.ts'
 import type {
+  DesktopHistoryVersionRange, HistoryChunkRequest,
+  DesktopHistoryVersionReceipt,
+  ModelSelection,
   SessionAttachmentRequest,
   SessionAttachmentValue,
   SessionCancelRequest,
@@ -33,8 +38,10 @@ import type {
   SessionControlFrame,
   SessionCreateRequest,
   SessionCreateValue,
+  SessionCreateWithInitialModelRequest,
   SessionFollowFrame,
   SessionFollowRequest,
+  SessionHistoryRoute,
   SessionForkRequest,
   SessionForkValue,
   SessionListRequest,
@@ -51,6 +58,7 @@ import type {
   SessionSelectModelValue,
   SessionProjectionsRequest,
   SessionProjectionsValue,
+  SessionUpdateQueueAdvancedRequest,
   SessionUpdateQueueRequest,
   SessionUpdateQueueValue,
 } from './types.ts'
@@ -72,10 +80,20 @@ export interface Config {
   readonly nativeOpen?: never
   /** Positive integral milliseconds of list work before yielding between complete rows. */
   readonly listWorkSliceMs?: number
+  /** Milliseconds to wait for a live version when opening partial history. Zero skips the wait. */
+  readonly historyOpeningWaitMs?: number
+  /** Maximum estimated inactive history and position weight per Session, in MiB. */
+  readonly historyCacheSessionMiB?: number | Volatile<number>
+  /** Maximum combined estimated inactive history and position weight per page, in MiB. */
+  readonly historyCachePageMiB?: number | Volatile<number>
 }
 
-/** Deployment policy after schema defaults have been applied. */
-type ResolvedConfig = Config & { readonly listWorkSliceMs: number }
+const fixedPolicy = {
+  nativeOpen: z.never().description('Moved to the workspace-files plugin configuration.'),
+  listWorkSliceMs: z.natural().min(1).default(16),
+  historyOpeningWaitMs: z.natural().max(MAX_HISTORY_OPENING_WAIT_MS).default(MAX_HISTORY_OPENING_WAIT_MS),
+}
+const resolveFixedPolicy = z.object(fixedPolicy)
 
 /** Host service backing the generated `ctx.remote.session` namespace. */
 export class SessionController extends TypertRemoteService {
@@ -94,10 +112,141 @@ export class SessionController extends TypertRemoteService {
     'workspaceRegistry',
   ]
 
-  static Config: z<Config, ResolvedConfig> = z.object({
-    nativeOpen: z.never().description('Moved to the workspace-files plugin configuration.'),
-    listWorkSliceMs: z.natural().min(1).default(16),
+  static Config = z.object({
+    ...fixedPolicy,
+    historyCacheSessionMiB: z.number().step(1).min(1).max(MAX_HISTORY_CACHE_MIB)
+      .default(DEFAULT_HISTORY_CACHE_BUDGET.historyCacheSessionMiB).volatile()
+      .description('Estimated inactive history and reading positions per Session, in MiB.'),
+    historyCachePageMiB: z.number().step(1).min(1).max(MAX_HISTORY_CACHE_MIB)
+      .default(DEFAULT_HISTORY_CACHE_BUDGET.historyCachePageMiB).volatile()
+      .description('Combined estimated inactive history and reading positions per page, in MiB.'),
   })
+
+  /** This Host can extend a follow opening's history window within the protocol budget. */
+  readonly supportsHistoryWindowStart: true = true
+
+  /** Verified browser reads retain the ordinary message and Turn pagination policy. */
+  readonly supportsBrowserHistoryVersion: true = true
+
+  /** This Host enforces an exact-turn precondition for opted-in `session/prompt` steering. */
+  readonly supportsExpectedPromptTurn: true = true
+
+  /**
+   * Enable process-local history receipts on the private Desktop Host.
+   * @param peer Authenticated browser peer of this Desktop Host.
+   * @param revoked Sends a Session revocation to Desktop Main.
+   * @returns The current receipt lookup for Desktop Main's private control channel.
+   */
+  registerDesktopHistory(peer: PeerScope, revoked: (id: SessionId) => void):
+  (id: SessionId, range?: DesktopHistoryVersionRange, knownHistoryVersion?: string) => Promise<DesktopHistoryVersionReceipt | undefined> {
+    return this.historyController.registerDesktopHistory(peer, revoked)
+  }
+
+  /** Private Desktop Host callback for rewind notifications validated by its relay client. */
+  private remoteHistoryRevoked: ((id: SessionId, scope: DesktopHistoryScope) => void) | undefined
+
+  /**
+   * Register the Desktop callback for invalidated remote history.
+   * @param revoked - discard the named Session in the affected relay scope.
+   */
+  registerDesktopRelayHistory(revoked: (id: SessionId, scope: DesktopHistoryScope) => void): void {
+    this.remoteHistoryRevoked = revoked
+  }
+
+  private desktopRelayPageReader: ((id: SessionId, scope: DesktopHistoryScope,
+    throughSeq: number, beforeSeq: number, signal: AbortSignal, ifVersion?: string,
+    historyChunk?: HistoryChunkRequest) => Promise<unknown>) | undefined
+
+  /**
+   * Register the reader for older Desktop history pages.
+   * @param reader - fetch a page under the specified relay grant.
+   * @returns A disposer that removes only this reader.
+   */
+  registerDesktopRelayPageReader(reader: NonNullable<SessionController['desktopRelayPageReader']>): () => void {
+    this.desktopRelayPageReader = reader
+    return () => { if (this.desktopRelayPageReader === reader) this.desktopRelayPageReader = undefined }
+  }
+
+  /**
+   * Request a page from the registered Desktop relay reader.
+   * @param id - Session to read.
+   * @param scope - relay server and cache authorization.
+   * @param throughSeq - inclusive journal cut.
+   * @param beforeSeq - exclusive upper bound of the page.
+   * @param signal - cancels the read.
+   * @param ifVersion - expected history version, when known.
+   * @param historyChunk - optional byte position within a versioned physical page.
+   * @returns The reader response, or undefined when no reader is registered.
+   */
+  readDesktopRelayPage(
+    id: SessionId, scope: DesktopHistoryScope, throughSeq: number, beforeSeq: number, signal: AbortSignal, ifVersion?: string,
+    historyChunk?: HistoryChunkRequest,
+  ): Promise<unknown> {
+    return this.desktopRelayPageReader?.(id, scope, throughSeq, beforeSeq, signal, ifVersion,
+      ...historyChunk === undefined ? [] : [historyChunk]) ?? Promise.resolve(undefined)
+  }
+
+  /**
+   * Notify Desktop that a relay invalidated cached history.
+   * @param id - affected Session.
+   * @param scope - affected relay server and cache authorization.
+   */
+  invalidateDesktopRelayHistory(id: SessionId, scope: DesktopHistoryScope): void {
+    this.remoteHistoryRevoked?.(id, scope)
+  }
+
+  /**
+   * Read a page after any required Session promotion.
+   * @param request - addressed history page and version conditions.
+   * @param signal - cancels promotion waiting and the page read.
+   * @param authorized - rechecks access on the serving relay.
+   * @returns The attested page or undefined when the request cannot be served.
+   */
+  readRelayHistoryPage(
+    request: SessionPageRequest, signal: AbortSignal, authorized: () => boolean,
+  ): ReturnType<HistoryController['relayEvents']> {
+    return this.readRelayPageAfterPromotion(request, signal, authorized)
+  }
+
+  private async readRelayPageAfterPromotion(
+    request: SessionPageRequest, signal: AbortSignal, authorized: () => boolean,
+  ): ReturnType<HistoryController['relayEvents']> {
+    signal.throwIfAborted()
+    if (!authorized() || request.address.kind !== 'session' || request.remoteHistoryPageVersion !== 4) return undefined
+    const promotion = this.promotions.get(request.address.sessionId)
+    if (request.ifRemoteHistoryVersion === undefined && promotion !== undefined
+      && this.ctx.sessions.get(request.address.sessionId) === undefined) {
+      const aborted = Promise.withResolvers<undefined>()
+      const cancel = () => { aborted.resolve(undefined) }
+      signal.addEventListener('abort', cancel, { once: true })
+      try { await Promise.race([promotion, aborted.promise]) } finally { signal.removeEventListener('abort', cancel) }
+    }
+    return this.historyController.relayEvents(request, signal, authorized)
+  }
+
+  /**
+   * Open a follow stream for the serving relay.
+   * @param request - addressed Session and opening options.
+   * @param signal - cancels the stream.
+   * @param authorized - rechecks access on the serving relay.
+   * @returns The opening and subsequent history frames.
+   */
+  followRelayHistory(request: SessionFollowRequest, signal: AbortSignal, authorized: () => boolean): AsyncIterable<SessionFollowFrame> {
+    return this.webController.follow(request, signal, undefined, authorized)
+  }
+
+  /**
+   * Check a relay page immediately before publication.
+   * @param id - Session whose journal supplied the page.
+   * @param version - version attested by the page.
+   * @returns Whether the version is still current.
+   */
+  isCurrentRelayHistoryVersion(id: SessionId, version: string): boolean {
+    return this.historyController.isCurrentHistoryVersion(id, version)
+  }
+
+  /** This Host supports queue transfer and compatible atomic moves. */
+  readonly queueActionsVersion: NonNullable<SessionHistoryRoute['queueActionsVersion']> = 2
 
   private historyController!: HistoryController
   private stateController!: StateController
@@ -108,15 +257,18 @@ export class SessionController extends TypertRemoteService {
   private controlState!: SessionControlController
   private listState!: ApiSessionList
   private readonly listWorkSliceMs: number
-  private readonly promotions = new Set<Promise<void>>()
+  private readonly historyOpeningWaitMs: number
+  private readonly promotions = new Map<SessionId, Promise<void>>()
 
   /**
    * @param ctx - Host context containing the Session capability assembly.
-   * @param config - list-scheduling deployment policy.
+   * @param config - Loader-validated policy or raw configuration from a direct caller.
    */
   constructor(ctx: Context, config: Config) {
     super(ctx, 'sessionController', { namespace: 'session' })
-    this.listWorkSliceMs = SessionController.Config(config).listWorkSliceMs
+    const policy = resolveFixedPolicy(config)
+    this.listWorkSliceMs = policy.listWorkSliceMs
+    this.historyOpeningWaitMs = policy.historyOpeningWaitMs
   }
 
   protected async [Service.init](): Promise<void> {
@@ -134,13 +286,13 @@ export class SessionController extends TypertRemoteService {
     // Registered before history so reverse-order teardown closes every
     // follower before waiting for already-admitted promotions.
     ctx.effect(() => async () => {
-      await Promise.allSettled([...this.promotions])
+      await Promise.allSettled(this.promotions.values())
     }, 'session-controller.promotions')
     // Assistant-stream observation must be live before the list read yields: an Agent's
     // opening frame arriving during that await would otherwise have no listener.
     this.historyController = new HistoryController(ctx)
     this.stateController = new StateController(ctx, this.historyController)
-    this.webController = new WebController(ctx, this.historyController, (observation) => { this.promote(observation) })
+    this.webController = new WebController(ctx, this.historyController, observation => this.promote(observation), this.historyOpeningWaitMs)
     this.listState = new ApiSessionList(ctx, this.listWorkSliceMs)
     await this.commands.initialize()
     ctx.fiber.assertActive()
@@ -173,17 +325,24 @@ export class SessionController extends TypertRemoteService {
       ctx.emit('api-session/error', agent.id, errorChain(error))
     })
     ctx.on('session/event', (session, event) => {
-      if (event.type !== 'user/message' || event.data.source.kind !== 'user') return
-      ctx.emit('api-session/activity', session.id, event.time)
+      if (event.type === 'turn/start' || (event.type === 'user/message' && event.data.source.kind === 'user')) {
+        ctx.emit('api-session/activity', session.id, event.time)
+      }
     })
   }
 
   /**
    * Request background activation through the existing Session Agent controller.
    * @param observation - owned lease disposed by the background task; callers retain their own lease separately.
+   * @returns Completion of this Session's activation attempt. The caller must check for a live Session.
    */
-  private promote(observation: SessionObservation): void {
+  private promote(observation: SessionObservation): Promise<void> {
     const sessionId = observation.header.id
+    const pending = this.promotions.get(sessionId)
+    if (pending !== undefined) {
+      observation[Symbol.dispose]()
+      return pending
+    }
     const task = (async () => {
       using ownedObservation = observation
       const result = await this.agents.resolveObservedAgent(ownedObservation)
@@ -191,8 +350,9 @@ export class SessionController extends TypertRemoteService {
     })().catch((error: unknown) => {
       this.ctx.logger.error(`session-controller: background activation for "${sessionId}" failed: ${errorChain(error)}`)
     })
-    this.promotions.add(task)
-    void task.finally(() => { this.promotions.delete(task) })
+    this.promotions.set(sessionId, task)
+    void task.finally(() => { this.promotions.delete(sessionId) })
+    return task
   }
 
   /**
@@ -232,12 +392,33 @@ export class SessionController extends TypertRemoteService {
 
   /**
    * Create one ordinary Session for a new conversation, reusing the named blank Session while it is reusable.
-   * @param request - optional blank Session to reuse, location, and Agent preset.
+   * @param request - optional blank Session to reuse, location, Agent preset, and initial model.
    * @returns the created or reused Session identity and its preset when configured.
    */
   @Remote('create')
   create(request: SessionCreateRequest): Promise<SessionCreateValue> {
     return this.commands.create(request)
+  }
+
+  /**
+   * Create under the exact identity and record the initial model before publishing a new Session.
+   * @param request - exact Session identity, location, preset, and initial model.
+   * @returns the created or reused Session identity and its preset when configured.
+   * @throws RemoteError if the model is unavailable or the identity cannot be reused for this request.
+   */
+  createWithInitialModel(request: SessionCreateWithInitialModelRequest): Promise<SessionCreateValue> {
+    return this.commands.create(request, true)
+  }
+
+  /**
+   * Check the initial model against the current Host before reserving a Session identity.
+   * Creation validates again against the Host state at execution time.
+   * @param selection - requested model and optional explicit reasoning effort.
+   * @returns the validated detached selection.
+   * @throws RemoteError if the model or effort is unavailable.
+   */
+  validateInitialModelSelection(selection: ModelSelection): Promise<ModelSelection> {
+    return this.commands.validateModelSelection(selection)
   }
 
   /**
@@ -247,7 +428,17 @@ export class SessionController extends TypertRemoteService {
    */
   @Remote('selectModel')
   selectModel(request: SessionSelectModelRequest): Promise<SessionSelectModelValue> {
-    return this.commands.selectModel(request)
+    return this.commands.selectModel(request, true)
+  }
+
+  /**
+   * Select a model for one Session, resuming the Session when needed.
+   * @param request - Session identity and requested model selection.
+   * @returns the normalized selection recorded for the Session.
+   */
+  @Remote('selectSessionModel')
+  selectSessionModel(request: SessionSelectModelRequest): Promise<SessionSelectModelValue> {
+    return this.commands.selectModel(request, false)
   }
 
   /**
@@ -273,15 +464,41 @@ export class SessionController extends TypertRemoteService {
   }
 
   /**
-   * Admit one prompt after explicitly resuming its Session.
-   * @param request - Session identity, prompt content, source metadata, and delivery mode.
+   * Admit one prompt after resolving its Session.
+   * An opted-in steer whose turn is unavailable rejects with `session/prompt-turn-unavailable`.
+   * @param request - Session identity, prompt content, source metadata, delivery mode, and optional exact turn.
    * @param signal - caller cancellation before prompt admission begins.
-   * @returns acknowledgement that the Agent accepted the prompt.
+   * @returns acknowledgement that the Agent accepted the prompt on this call or an earlier call with the same request identity.
    */
   @Remote('prompt')
   async prompt(request: SessionPromptRequest, signal: AbortSignal): Promise<SessionPromptValue> {
     signal.throwIfAborted()
-    if (request.content.length > 0 && !hasPromptContent(request.content)) {
+    if (request.expectedRouteEpoch !== undefined) {
+      throw new RemoteError('gateway/bad-request', 'expectedRouteEpoch is valid only on a verified relay route', {})
+    }
+    const delivery = request.queueEditDelivery
+    const principal = principalOf(this.ctx.invocation)
+    if (delivery !== undefined && principal !== undefined) {
+      throw new RemoteError('remote-access/denied', 'Queue draft delivery requires an owner route.', {
+        action: 'session/prompt', reason: 'owner-only',
+      })
+    }
+    if ((delivery === 'check' && (request.content.length !== 1 || request.content[0]?.type !== 'text'
+      || request.content[0].text !== '' || request.mode !== 'queue' || request.expectedTurn !== undefined))
+      || (delivery === 'send' && (request.content.length === 0 || (request.mode === 'steer' && request.expectedTurn === undefined)))) {
+      throw new RemoteError('gateway/bad-request', 'Invalid queue draft delivery request.', {})
+    }
+    if (request.expectedTurn !== undefined) {
+      if (request.mode !== 'steer' || request.content.length === 0) {
+        throw new RemoteError('gateway/bad-request', 'expectedTurn requires a nonempty steer prompt', {})
+      }
+      try {
+        SessionSeq(request.expectedTurn.startSeq)
+      } catch (_error) {
+        throw new RemoteError('gateway/bad-request', 'expectedTurn.startSeq must be a non-negative safe integer', {})
+      }
+    }
+    if (delivery !== 'check' && request.content.length > 0 && !hasPromptContent(request.content)) {
       throw new RemoteError('gateway/bad-request', 'prompt content must include non-whitespace text or an attachment', {})
     }
     const clientTimeZone = request.clientTimeZone === undefined
@@ -295,7 +512,6 @@ export class SessionController extends TypertRemoteService {
       )
     }
     // The caller is recorded only when it is not the owner, so owner messages keep their exact source.
-    const principal = principalOf(this.ctx.invocation)
     const source: MessageSource = {
       kind: request.content.length === 0 ? 'retry' : 'user',
       rpcId: request.requestId,
@@ -326,6 +542,19 @@ export class SessionController extends TypertRemoteService {
   }
 
   /**
+   * Atomically move a next-turn prompt or transfer it to an editor.
+   * @param request - scope, item, and queue action; a relay route must already be verified and stripped.
+   * @returns the current revision and, for a transfer, the original ordered content.
+   */
+  @Remote('updateQueueAdvanced')
+  updateQueueAdvanced(request: SessionUpdateQueueAdvancedRequest): Promise<SessionUpdateQueueValue> {
+    if (request.queueRouteEpoch !== undefined) {
+      throw new RemoteError('gateway/bad-request', 'queueRouteEpoch is valid only on a verified relay route', {})
+    }
+    return this.commands.updateQueueAdvanced(request)
+  }
+
+  /**
    * Cancel one active Agent turn without dropping its pending inbox.
    * @param request - Session whose active Agent turn is cancelled.
    * @returns acknowledgement that cancellation was requested.
@@ -336,7 +565,7 @@ export class SessionController extends TypertRemoteService {
   }
 
   /**
-   * Read one cold-safe, message-aligned Session history page.
+   * Read a cold-safe Session history page with message alignment or a verified event limit.
    * @deprecated Use `events`; this entry point remains for existing Web callers.
    * @param request - durable address, optional fixed cut, backward cursor, and page budget.
    * @param signal - cancellation for persistence reads.
@@ -344,18 +573,18 @@ export class SessionController extends TypertRemoteService {
    */
   @Remote('page')
   page(request: SessionPageRequest, signal: AbortSignal): Promise<SessionEventsPage> {
-    return this.historyController.events(request, signal)
+    return this.historyController.events(request, signal, this.ctx.invocation?.peer)
   }
 
   /**
-   * Read one cold-safe, message-aligned Session history page.
+   * Read a cold-safe Session history page with message alignment or a verified event limit.
    * @param request - durable address, optional fixed cut, backward cursor, and page budget.
    * @param signal - cancellation for persistence reads.
    * @returns one chronological page with its inclusive cursor.
    */
   @Remote
   events(request: SessionPageRequest, signal: AbortSignal): Promise<SessionEventsPage> {
-    return this.historyController.events(request, signal)
+    return this.historyController.events(request, signal, this.ctx.invocation?.peer)
   }
 
   /**
@@ -414,15 +643,15 @@ export class SessionController extends TypertRemoteService {
   }
 
   /**
-   * Follow one Session log from its opening or resume cursor.
-   * @param request - durable address and last committed sequence already held by the caller.
+   * Follow one Session log from its current opening cut.
+   * @param request - durable address, history window, and optional live presentation and activation.
    * @param signal - cancellation owned by the Remote stream carrier.
    * @returns a complete opening snapshot followed by gap-free durable event
    *   frames and optional cursorless assistant-stream frames.
    */
   @Remote({ mode: 'stream' })
   follow(request: SessionFollowRequest, signal: AbortSignal): AsyncIterable<SessionFollowFrame> {
-    return this.webController.follow(request, signal)
+    return this.webController.follow(request, signal, this.ctx.invocation?.peer)
   }
 
   /**

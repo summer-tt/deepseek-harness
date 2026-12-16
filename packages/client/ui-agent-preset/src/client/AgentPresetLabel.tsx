@@ -52,7 +52,7 @@ export function AgentPresetLabel({
     // The composer chip names a started Session's preset while it can still change.
     return values.sessionListMetadata?.blank === false && values.agentPresetSelectable === true ? undefined : values.agentPreset
   })
-  const options = useAgentPresets(state => state.options)
+  const options = useAgentPresets(state => state.sessionOptions)
 
   useEffect(() => {
     // Deployments that compose no presets never label anything, so the roster
@@ -67,7 +67,7 @@ export function AgentPresetLabel({
   return (
     <span className={css.label} title={text?.description ?? t('headerHint')}>
       <IconAgentPresetOutlineRegular size={14} className={css.icon} />
-      {text?.name ?? preset}
+      {option?.currentSessionName ?? text?.name ?? preset}
     </span>
   )
 }

@@ -1,9 +1,10 @@
 /** Composes viewport operations, reading policy, and history navigation for Chat. */
 import { useCallback, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react'
 import type { TranscriptViewMode } from '../../chat-settings.ts'
+import type { ConversationSnapshot } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type { ChatSnapshot } from '../contract/snapshot.ts'
 import type { ChatViewSlotProps } from '../contract/slots.ts'
-import { useChatNavigation, type ChatNavigation, type ChatNavigationInput } from './use-chat-navigation.ts'
+import { useChatNavigation, type ChatNavigation, type ChatNavigationInput, type ChatReadingWindow } from './use-chat-navigation.ts'
 import { useChatReading, type ChatReadingState } from './use-chat-reading.ts'
 import { useChatViewport } from './use-chat-viewport.ts'
 import type { FlowMotionRows } from './flow-motion.ts'
@@ -11,6 +12,9 @@ import type { FlowMotionRows } from './flow-motion.ts'
 /** Committed content and Session operations used to reconcile scroll ownership. */
 export interface ChatScrollInput extends ChatNavigationInput {
   readonly chatScroll: ChatViewSlotProps['chatScroll']
+  readonly historyEpoch?: number | undefined
+  readonly historyVisible?: boolean
+  readonly historyWindow?: ConversationSnapshot['history']
   readonly order: readonly string[]
   readonly lastKey: string | null
   readonly lastIsUser: boolean
@@ -24,6 +28,8 @@ export interface ChatScrollInput extends ChatNavigationInput {
   /** A changed work-details preference resets fold reservations after the layout settles. */
   readonly transcriptView: TranscriptViewMode
   readonly loadedTurns: ReturnType<ChatSnapshot['navigation']['items']>
+  /** Receives one exact window when the reader reaches a Turn beyond the committed rows. */
+  readonly onExactWindow?: ((window: ChatReadingWindow) => boolean) | undefined
 }
 
 interface ChatScrollState extends ChatReadingState {
@@ -31,12 +37,17 @@ interface ChatScrollState extends ChatReadingState {
   readonly columnRef: RefObject<HTMLDivElement | null>
   readonly busyTurn: number | null
   readonly navigateToTurn: ChatNavigation['navigateToTurn']
+  /** Reach an unloaded Turn through paging, skipping the exact reader. */
+  readonly navigateToTurnLegacy: ChatNavigation['navigateToTurnLegacy']
   readonly loadEarlier: ChatNavigation['loadEarlier']
   readonly historyInputHeld: boolean
   readonly historyProcessing: boolean
+  readonly restoring: boolean
   readonly historyPending: boolean
   readonly historyEdgeRef: (element: HTMLDivElement | null) => void
   readonly returnToBottom: () => void
+  readonly restorePosition: ChatNavigation['restorePosition']
+  readonly pauseForReveal: () => void
   readonly motion: FlowMotionRows
 }
 
@@ -50,16 +61,22 @@ interface ChatScrollState extends ChatReadingState {
 export function useChatScroll(input: ChatScrollInput): ChatScrollState {
   const {
     isOpen, order, firstSeq, lastKey, lastIsUser, steeringId, submissionId, submissionSteers, running,
-    deferCompletedTurns, loadedTurns, chatScroll, hasMore, loadingOlder, historyLoadStatus,
-    loadOlder, consumeOlder, loadThrough, transcriptView,
+    deferCompletedTurns, loadedTurns, chatScroll, hasMore, loadingOlder, historyLoadStatus, liveListVisible = true,
+    loadOlder, consumeOlder, loadThrough, transcriptView, historyVisible = isOpen, historyWindow, historyEpoch,
   } = input
   const { viewport, listRef, columnRef } = useChatViewport()
   const [historyInputHeld, setHistoryInputHeld] = useState(false)
   const { reading, state } = useChatReading(viewport, chatScroll, loadedTurns.at(-1)?.turn ?? null)
+  const durableFirstSeq = historyWindow?.firstSeq
   const navigationInput = useMemo(() => ({
-    firstSeq, loadingOlder, hasMore, historyLoadStatus, isOpen, loadOlder, consumeOlder, loadThrough,
-  }), [firstSeq, loadingOlder, hasMore, historyLoadStatus, isOpen, loadOlder, consumeOlder, loadThrough])
-  const { navigation, busyTurn, historyPending, historyProcessing } = useChatNavigation(viewport, reading, navigationInput)
+    firstSeq, durableFirstSeq, loadingOlder, hasMore, historyLoadStatus, isOpen, loadOlder, consumeOlder, loadThrough,
+    liveListVisible, restoreWindow: input.restoreWindow,
+    previewing: input.previewing, readRange: input.readRange, railItems: input.railItems,
+    ...(input.readWindow === undefined ? {} : { readWindow: input.readWindow }),
+    ...(input.onExactWindow === undefined ? {} : { onExactWindow: input.onExactWindow }),
+  }), [firstSeq, durableFirstSeq, loadingOlder, hasMore, historyLoadStatus, isOpen, loadOlder, consumeOlder, loadThrough,
+    liveListVisible, input.previewing, input.readRange, input.railItems, input.restoreWindow, input.readWindow, input.onExactWindow])
+  const { navigation, busyTurn, restoring, historyPending, historyProcessing } = useChatNavigation(viewport, reading, navigationInput)
   const content = useRef<{ input: ChatScrollInput; applied: ChatScrollInput | null; opened: boolean }>({
     input, applied: null, opened: false,
   })
@@ -69,21 +86,50 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
 
   const processContent = useCallback(() => {
     const current = content.current.input
-    if (!current.isOpen && !content.current.opened) return
     const previous = content.current.applied
+    const visible = current.historyVisible ?? current.isOpen
+    if (previous !== null && (previous.chatScroll !== current.chatScroll || previous.historyEpoch !== current.historyEpoch
+      || previous.historyWindow?.bindingId !== current.historyWindow?.bindingId)) {
+      navigation.reset()
+      content.current.opened = false
+      content.current.applied = null
+    }
+    if (!content.current.opened) {
+      if (!visible) return
+      content.current.opened = true
+      content.current.applied = current
+      navigation.reset()
+      const position = current.chatScroll.read()
+      if (position?.seq !== undefined) navigation.restorePosition(position)
+      else reading.restore(position)
+      return
+    }
+    if (current.liveListVisible === false) {
+      content.current.applied = current
+      return
+    }
+    const reconciled = (current.historyWindow?.reconciliation !== previous?.historyWindow?.reconciliation)
     const steeringInput = current.steeringId !== null && current.steeringId !== previous?.steeringId
       && current.steeringId !== previous?.submissionId
     const submissionInput = current.submissionId !== null && current.submissionId !== previous?.submissionId
       && current.submissionId !== previous?.steeringId
+    if (!steeringInput && !submissionInput && navigation.resumePreviewJump()) {
+      content.current.applied = current
+      return
+    }
+    if (reconciled && !steeringInput && !submissionInput) {
+      if (reading.pending) return
+      content.current.applied = current
+      const position = reading.currentPosition
+      if (navigation.restoring) navigation.reconcile()
+      else if (position?.seq !== undefined) navigation.restorePosition(position)
+      else if (reading.followingTail && !reading.pendingReconciliationInterruption) reading.followTail()
+      else navigation.reconcile()
+      return
+    }
     const ownInput = (current.lastIsUser && current.lastKey !== previous?.lastKey) || steeringInput || submissionInput
     if (reading.pending && !ownInput) return
     content.current.applied = current
-    if (current.isOpen && !content.current.opened) {
-      content.current.opened = true
-      navigation.reset()
-      reading.restore()
-      return
-    }
     if (ownInput) {
       navigation.cancel()
       if (current.deferCompletedTurns && reading.followInputFold(true)) return
@@ -109,24 +155,41 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
   }, [reading, navigation])
 
   useLayoutEffect(() => {
+    const active = () => content.current.opened && content.current.input.liveListVisible !== false
     const disconnectViewport = viewport.connect({
+      navigationLanding: (landing) => { if (active()) reading.acceptNavigation(landing) },
       scroll: (event) => {
-        if (!content.current.opened) return
+        if (!active()) return
         if (!event.movedByReader && viewport.motion.foldActive()) return
+        if (event.movedByReader) navigation.cancelRestoration()
+        else if (navigation.restoring) return
         reading.onScroll(event)
       },
+      beforeDetach: () => { if (active()) reading.savePendingPosition() },
+      innerScroll: (capture) => {
+        if (!active()) return
+        navigation.cancelRestoration()
+        reading.onInnerScroll(capture)
+      },
       scrollEnd: (outer) => {
+        if (!active()) return
         reading.onScrollEnd(outer)
         navigation.requestHistoryCheck()
       },
       interact: () => { navigation.readerInteracted() },
+      shortWheel: () => { if (content.current.opened) navigation.onShortWheel() },
       history: () => {
         setHistoryInputHeld(viewport.historyInputHeld)
         if (content.current.opened) navigation.requestHistoryCheck()
       },
-      intent: () => { cancelPendingFollow(); reading.interruptFollow() },
+      intent: () => {
+        navigation.cancelRestoration()
+        reading.interruptReconciliation()
+        cancelPendingFollow()
+        reading.interruptFollow()
+      },
       resize: () => {
-        if (!content.current.opened) return
+        if (!active()) return
         navigation.requestHistoryCheck()
         if (navigation.contentCommitted()) {
           navigation.reconcile()
@@ -153,7 +216,7 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
     const previous = content.current.input
     content.current.input = {
       order, lastKey, lastIsUser, steeringId, submissionId, submissionSteers, running, loadedTurns,
-      chatScroll, deferCompletedTurns, transcriptView, ...navigationInput,
+      chatScroll, deferCompletedTurns, transcriptView, historyVisible, historyWindow, historyEpoch, ...navigationInput,
     }
     if (!deferCompletedTurns) {
       cancelPendingFollow()
@@ -170,12 +233,12 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
     if (layoutChanged) viewport.invalidate()
     viewport.reclaimBelow()
     processContent()
-    if (layoutChanged && content.current.opened) reading.refreshActiveTurn()
+    if (liveListVisible && layoutChanged && content.current.opened) reading.refreshActiveTurn()
     if (content.current.opened) navigation.requestHistoryCheck()
   }, [
     viewport, reading, processContent, navigationInput, isOpen, order, lastKey, lastIsUser,
     steeringId, submissionId, submissionSteers, running, loadedTurns, chatScroll, deferCompletedTurns, transcriptView,
-    cancelPendingFollow,
+    cancelPendingFollow, historyVisible, historyWindow, historyEpoch,
   ])
 
   const previousView = useRef(transcriptView)
@@ -190,6 +253,14 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
     })
   }, [transcriptView, viewport, reading, cancelPendingFollow])
 
+  const pauseForReveal = useCallback(() => {
+    cancelPendingFollow()
+    navigation.cancel()
+    reading.interruptFollow()
+    reading.interruptReconciliation()
+    reading.pauseFollowing()
+  }, [navigation, reading, cancelPendingFollow])
+
   const returnToBottom = useCallback(() => {
     cancelPendingFollow()
     navigation.cancel()
@@ -199,11 +270,14 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
   return {
     listRef, columnRef, ...state, busyTurn, motion: viewport.motion,
     navigateToTurn: navigation.navigateToTurn,
+    navigateToTurnLegacy: (item) => { navigation.navigateToTurnLegacy(item) },
     loadEarlier: navigation.loadEarlier,
+    restoring,
     historyPending,
     historyProcessing,
     historyInputHeld,
     historyEdgeRef: viewport.setHistoryEdge,
-    returnToBottom,
+    restorePosition: (position) => { navigation.restorePosition(position) },
+    returnToBottom, pauseForReveal,
   }
 }

@@ -22,7 +22,7 @@ export class DesktopBrowserGuests {
 
   /**
    * Reserve one guest in a workspace's process-lifetime partition.
-   * @param owner - authenticated primary application WebContents.
+   * @param owner - authenticated application WebContents.
    * @param workspace - workspace identity received over IPC.
    * @returns opaque lease and the partition approved for it.
    */
@@ -64,7 +64,7 @@ export class DesktopBrowserGuests {
 
   /**
    * Install attachment checks before the application document can create a webview.
-   * @param window - primary application window.
+   * @param window - application window.
    * @param attachInput - attaches native input after guest ownership is verified and returns its disposer.
    */
   bind(window: BrowserWindow, attachInput: (guest: WebContents, name: DesktopBrowserLeaseId) => () => void): void {
@@ -131,8 +131,8 @@ export class DesktopBrowserGuests {
         if (lease.owner === owner) void this.release(owner, id).catch((error: unknown) => { console.error(error) })
       }
     }
-    owner.on('did-start-navigation', (_event, _url, inPlace, mainFrame) => {
-      if (mainFrame && !inPlace) releaseAll()
+    owner.on('did-start-navigation', (event) => {
+      if (event.isMainFrame && !event.isSameDocument) releaseAll()
     })
     owner.on('render-process-gone', releaseAll)
     owner.once('destroyed', releaseAll)

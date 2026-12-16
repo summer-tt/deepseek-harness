@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-Mount `dsh-subprocess-local` in any composition that runs child processes on the host. It resolves local executables, gives ordinary Linux and Windows commands plus supported Linux terminal sessions an OS-owned managed range, and provides real terminal sessions through `node-pty`; unsupported hosts use an explicit weaker fallback. It has no configuration, so every disposition, limit, terminal size, and grace arrives on the spawn request from the calling capability seam. Output collection keeps a bounded in-memory tail with optional spill files for full-stream recovery, children start from a scrubbed environment, and disposal terminates and joins every selected range or session.
+Mount `dsh-subprocess-local` in any composition that runs child processes on the host. It resolves local executables, gives ordinary Linux and Windows commands plus supported Linux terminal sessions an OS-owned managed range, and provides real terminal sessions through `node-pty`; unsupported hosts use an explicit weaker fallback. The spawn request supplies per-process options; provider configuration controls the shared Linux scope query budgets. Output collection keeps a bounded in-memory tail with optional spill files for full-stream recovery, children start from a scrubbed environment, and disposal terminates and joins every selected range or session.
 
 ## Table of Contents
 
@@ -29,12 +29,26 @@ Mount the provider beside its consumers and start processes exactly as the subpr
 
 ### Mounting the provider
 
-Load the provider in the same composition as its consumers. It has no config fields: every choice arrives on the spawn request, so deployment-varying decisions stay with the caller's configuration. `terminalEnvironment()` reads a nonempty `SHELL` on POSIX, falling back to the account login shell, or a nonempty `ComSpec` on Windows. Empty values are omitted so the consumer can choose its platform fallback.
+Load the provider in the same composition as its consumers. `terminalEnvironment()` reads a nonempty `SHELL` on POSIX, falling back to the account login shell, or a nonempty `ComSpec` on Windows. Empty values are omitted so the consumer can choose its platform fallback.
 
 ```yaml
 - name: '@deepseek-ai/dsh-subprocess-local'
 - name: '@deepseek-ai/dsh-bash-local'
 ```
+
+### Linux scope query budgets
+
+Each provider instance shares the budgets for asynchronous `systemctl show` exit observations across ordinary and PTY scopes. Each lane is FIFO; neither can use the other's reserved concurrency or launch allowance. Per-process `done` does not wait for this queue, but a managed-range `waitForExit()` can. Synchronous signals, cleanup, capability probes, and PTY task counts do not use these budgets.
+
+| Config field | Default | Limit |
+|---|---:|---|
+| `ordinaryConcurrency` | 8 | Ordinary queries in flight |
+| `priorityConcurrency` | 2 | Termination confirmations in flight |
+| `ordinaryStartsPerSecond` | 20 | Ordinary query launches per rolling second |
+| `priorityStartsPerSecond` | 10 | Termination confirmation launches per rolling second |
+| `startsPerTurn` | 4 | Total query launches before yielding to the event loop |
+
+Each field takes a positive integer no higher than its default. `startsPerTurn` cannot exceed the combined concurrency or combined starts-per-second limit. A signal invalidates queued and in-flight observations for that scope. A superseded queued query does not start; an in-flight query must finish before the owner can run its priority confirmation. Regular polls resume in the ordinary lane after confirmation. These limits do not change the scope exit criteria or reclaim legacy units that remain active after natural exit.
 
 ### Resolving executables
 
@@ -63,7 +77,7 @@ Opted-in root exit does not terminate surviving descendants. A confirmed empty L
 
 ### Shutdown behavior
 
-Normal disposal terminates every running managed range and terminal session and awaits quiescence. During a JavaScript-observable host exit — direct `process.exit()`, default uncaught exceptions, default unhandled rejections — synchronous finalization asks a Linux scope to kill its members, kills each Windows runner so its sole Job handle closes, and uses the existing PGID, `taskkill`, or captured-identity operation for fallbacks. It creates no promises or timers and does not claim quiescence. The same exit removes the private per-process spill directory when it holds no completed spill file; completed spill files remain as full-output recovery artifacts until an external cleanup. Unhandled `SIGTERM`/`SIGINT`/`SIGHUP`, `SIGKILL`, fatal OOM, native crashes, and power loss need an external supervisor.
+Normal disposal rejects new launches, waits for accepted launches to register, and terminates and joins the owned ranges and terminal sessions. During disposal, Linux scope queries share the combined concurrency limit and still yield between bounded batches. Rolling start limits apply during normal operation. During a JavaScript-observable host exit — direct `process.exit()`, default uncaught exceptions, default unhandled rejections — synchronous finalization asks a Linux scope to kill its members, kills each Windows runner so its sole Job handle closes, and uses the existing PGID, `taskkill`, or captured-identity operation for fallbacks. It creates no promises or timers and does not claim quiescence. The same exit removes the private per-process spill directory when it holds no completed spill file; completed spill files remain as full-output recovery artifacts until an external cleanup. Unhandled `SIGTERM`/`SIGINT`/`SIGHUP`, `SIGKILL`, fatal OOM, native crashes, and power loss need an external supervisor.
 
 Linux ordinary and terminal cancellation preserves the observed termination signal even before the bootstrap consumes its launch request. An unconsumed request still reports startup failure when no matching termination was requested; a recorded pre-exec error always takes precedence. `waitForExit()` independently proves the scope empty, including a scope the manager leaves active with no processes after a payload dies before it enters that scope's cgroup. State queries interrupted by a termination signal are repeated before deciding whether cleanup succeeded. After termination, a consumed launch request and zero scope processes prove quiescence even before the direct-process exit notification. If the final scope signal fails, an accepted direct `SIGKILL` or verified direct-process absence permits one wait for the pending direct-process settlement before rechecking an active range not yet proven empty. This wait is independent of output draining and whole-range settlement. The fresh scope observation must prove the range empty; surviving processes or an unknown process count retain the signal failure.
 

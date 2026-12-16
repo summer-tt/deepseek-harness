@@ -1,6 +1,10 @@
 /** Composer submission vocabulary shared by the input and settings domains. */
 
+import type { TextBlock } from '@deepseek-ai/dsh-llm/types'
 import type { BusyEnterBehavior } from '../../submission-settings.ts'
+
+/** Model text and the UTF-16 ranges of the explicit Markdown quotes it contains. */
+export type SerializedPrompt = Readonly<Pick<TextBlock, 'text' | 'quoteRanges'>>
 
 export type { BusyEnterBehavior } from '../../submission-settings.ts'
 

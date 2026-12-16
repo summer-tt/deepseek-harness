@@ -34,8 +34,15 @@ export interface TurnOutlineEntry {
 export interface TurnOutlineState {
   /** Started turns in ascending turn order. */
   readonly turns: readonly TurnOutlineEntry[]
-  /** Newest text-bearing assistant preview of the open turn; `''` outside one. */
+  /** First human event and settled assistant preview source for each turn. */
+  readonly sources: Readonly<Record<number, {
+    readonly prompt?: SessionSeq | undefined
+    readonly response?: SessionSeq | undefined
+  }>>
+  /** Newest text-bearing assistant preview of the open turn. */
   readonly draft: string
+  /** Event identity of the buffered preview, when present. */
+  readonly draftSeq?: SessionSeq | undefined
 }
 
 declare module '@deepseek-ai/dsh-session-projection/types' {

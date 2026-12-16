@@ -32,13 +32,13 @@ import {
   type SessionPersistenceSnapshot, type SessionPersistenceStatOptions,
   type SessionPersistenceRevision as PersistenceRevision,
 } from '@deepseek-ai/dsh-session-persistence'
-import { JsonlBackendTracker, JsonlSessionHandle, type StorageHandleState } from './storage.ts'
+import { JsonlBackendTracker, JsonlSessionHandle, type PersistedEventRecords, type StorageHandleState } from './storage.ts'
 import { SessionWriteLease } from './lease.ts'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { SESSION_FORMAT_VERSION, SessionLogOffset } from '@deepseek-ai/dsh-session'
-import type { SessionEvent, SessionId, SessionHeader, SessionOrigin, SessionLogOffset as SessionLogOffsetType } from '@deepseek-ai/dsh-session'
+import type { Session, SessionEvent, SessionId, SessionHeader, SessionOrigin, SessionLogOffset as SessionLogOffsetType } from '@deepseek-ai/dsh-session'
 import {
-  assertNoRetiredHeaderFields, encodeSegment, eventLines, generationLogFilename, generationLogPath, logPath, logSuffix,
+  assertNoRetiredHeaderFields, encodeEventBatch, encodeSegment, generationLogFilename, generationLogPath, logPath, logSuffix,
   parseGenerationLogFilename, projectDir, scanLog, sessionDir, SessionLogScanner, toHeaderLine,
   type JsonlCompression,
 } from './format.ts'
@@ -345,6 +345,17 @@ function waitWithAbort<T>(operation: Promise<T>, signal?: AbortSignal): Promise<
  * flush, and never existed if the process crashes before that.
  */
 export class JsonlSessionPersistence extends SessionPersistence {
+  /**
+   * Append one live event under the caller's maintenance lock and check its writer receipt.
+   * @param session - the active Session whose writer must persist the event.
+   * @param append - synchronous append returning the committed event.
+   * @returns true only for the same writer and exact event. A false result does not imply rollback.
+   * @throws if the append or the writer flush fails.
+   */
+  appendWithReceipt(session: Session, append: () => SessionEvent): Promise<boolean> {
+    return this.tracker.appendWithReceipt(session, append)
+  }
+
   private root: string
   private compression: JsonlCompression
   /**
@@ -1012,21 +1023,25 @@ export class JsonlSessionPersistence extends SessionPersistence {
    * @param events - the validated contiguous batch, in seq order.
    * @param isMaterialized - whether the session already has a durable artifact.
    * @param inheritedEventCount - the exact fork-inherited prefix length written into a materializing header line.
+   * @param digestSeqs - seqs whose encoded records this call should digest; no
+   *   other event is hashed, so an ordinary append pays nothing for receipts.
+   * @returns records for those seqs, encoding the bytes this call persisted.
    */
   async persistBatch(
     header: SessionHeader,
     events: readonly SessionEvent[],
     isMaterialized: boolean,
     inheritedEventCount: SessionLogOffsetType,
-  ): Promise<void> {
+    digestSeqs: ReadonlySet<number>,
+  ): Promise<PersistedEventRecords> {
     this.coldLogMemo.delete(header.id)
     await this.ensureRootEncoding()
     if (isMaterialized) {
-      await this.appendLines(header, events)
-    } else {
-      await this.materialize(header, inheritedEventCount, events)
-      this.tracker.materialized(header.id)
+      return this.appendLines(header, events, digestSeqs)
     }
+    const records = await this.materialize(header, inheritedEventCount, events, digestSeqs)
+    this.tracker.materialized(header.id)
+    return records
   }
 
   /**
@@ -1037,7 +1052,7 @@ export class JsonlSessionPersistence extends SessionPersistence {
   async persistHeader(header: SessionHeader, inheritedEventCount: SessionLogOffsetType): Promise<void> {
     this.coldLogMemo.delete(header.id)
     await this.ensureRootEncoding()
-    await this.materialize(header, inheritedEventCount, [])
+    await this.materialize(header, inheritedEventCount, [], new Set())
     this.tracker.materialized(header.id)
   }
 
@@ -1402,18 +1417,20 @@ export class JsonlSessionPersistence extends SessionPersistence {
     meta: SessionHeader,
     inheritedEventCount: SessionLogOffsetType,
     events: readonly SessionEvent[],
-  ): Promise<void> {
+    digestSeqs: ReadonlySet<number>,
+  ): Promise<PersistedEventRecords> {
     const project = projectDir(this.root, meta.cwd)
     const dir = sessionDir(this.root, meta.cwd, meta.id)
     const finalPath = logPath(this.root, meta.cwd, meta.id, this.compression)
     await this.rejectOppositeArtifact(meta.cwd, meta.id)
-    const content = await this.encodeMaterialization(meta, inheritedEventCount, events)
+    const encoded = await this.encodeMaterialization(meta, inheritedEventCount, events, digestSeqs)
     /* v8 ignore next -- native Windows coverage exercises this platform dispatch; Linux covers the POSIX peer */
     if (process.platform === 'win32') {
-      await this.materializeWin32(project, dir, finalPath, meta.id, content)
+      await this.materializeWin32(project, dir, finalPath, meta.id, encoded.content)
     } else {
-      await this.materializePosix(project, dir, finalPath, meta.id, content)
+      await this.materializePosix(project, dir, finalPath, meta.id, encoded.content)
     }
+    return encoded.records
   }
 
   /* v8 ignore start -- Windows uses the Win32 durable-publish path; POSIX coverage exercises this peer. */
@@ -1511,22 +1528,34 @@ export class JsonlSessionPersistence extends SessionPersistence {
     meta: SessionHeader,
     inheritedEventCount: SessionLogOffsetType,
     events: readonly SessionEvent[],
-  ): Promise<Buffer | string> {
+    digestSeqs: ReadonlySet<number>,
+  ): Promise<{ readonly content: Buffer | string; readonly records: PersistedEventRecords }> {
     const header = JSON.stringify(toHeaderLine(meta, meta.isSeeded ? inheritedEventCount : undefined)) + '\n'
     if (events.length === 0) {
-      return this.compression === 'none' ? header : compressZstdFrame(header)
+      const content = this.compression === 'none' ? header : await compressZstdFrame(header)
+      return { content, records: [] }
     }
-    const body = eventLines(events) + '\n'
-    if (this.compression === 'none') return header + body
-    const headerFrame = await compressZstdFrame(header)
-    const eventFrame = await compressZstdFrame(body)
-    return Buffer.concat([headerFrame, eventFrame])
+    // One encoding pass produces both the persisted text and the digests a
+    // receipt is allowed to name, for either physical encoding.
+    const encoded = encodeEventBatch(events, digestSeqs)
+    const body = encoded.text + '\n'
+    const content = this.compression === 'none'
+      ? header + body
+      : Buffer.concat([await compressZstdFrame(header), await compressZstdFrame(body)])
+    return { content, records: encoded.records }
   }
 
   /** Encode one durable append batch in the configured physical representation. */
-  private async encodeEventBatch(events: readonly SessionEvent[]): Promise<Buffer | string> {
-    const body = eventLines(events) + '\n'
-    return this.compression === 'zstd' ? compressZstdFrame(body) : body
+  private async encodeAppendBatch(
+    events: readonly SessionEvent[],
+    digestSeqs: ReadonlySet<number>,
+  ): Promise<{ readonly content: Buffer | string; readonly records: PersistedEventRecords }> {
+    const encoded = encodeEventBatch(events, digestSeqs)
+    const body = encoded.text + '\n'
+    return {
+      content: this.compression === 'zstd' ? await compressZstdFrame(body) : body,
+      records: encoded.records,
+    }
   }
 
   /** fsync a POSIX directory so a just-created/renamed entry is crash-durable. */
@@ -1546,8 +1575,13 @@ export class JsonlSessionPersistence extends SessionPersistence {
    * previous size before rethrowing because the unchanged cursor will retry the
    * batch; leaving partial bytes would create duplicate sequence numbers.
    */
-  private async appendLines(meta: SessionHeader, events: readonly SessionEvent[]): Promise<void> {
-    const content = await this.encodeEventBatch(events)
+  private async appendLines(
+    meta: SessionHeader,
+    events: readonly SessionEvent[],
+    digestSeqs: ReadonlySet<number>,
+  ): Promise<PersistedEventRecords> {
+    const encoded = await this.encodeAppendBatch(events, digestSeqs)
+    const content = encoded.content
     const path = logPath(this.root, meta.cwd, meta.id, this.compression)
     const handle = await open(path, 'a')
     let closed = false
@@ -1574,6 +1608,7 @@ export class JsonlSessionPersistence extends SessionPersistence {
     } finally {
       await closeAppendHandle()
     }
+    return encoded.records
   }
 
   private async rollbackAppend(path: string, size: number): Promise<void> {

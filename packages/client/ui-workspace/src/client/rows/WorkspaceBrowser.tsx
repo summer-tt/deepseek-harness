@@ -260,6 +260,7 @@ type SessionTreeProps = Pick<
   | 'insertWorkspaceBefore' | 't' | 'usePanelInfo'
   | 'useSessionAccess' | 'useWorkspaceAccess'
 > & PropsRenderSlots<
+  | 'sidebar.workspace.row.identity'
   | 'sidebar.workspaces.session.row.action'
   | 'sidebar.session.row.trailing'
   | 'sidebar.session.row.leading'
@@ -292,10 +293,10 @@ type SessionTreeProps = Pick<
   onLeaveArchivedOnly: () => void
   /** Open the rename dialog from a row title double-click. */
   onSessionRenameRequest: (sessionId: SessionNode['id'], currentTitle: string) => void
-  /** One Session chosen from search that must be exposed and scrolled into view. */
+  /** One Session chosen by navigation that must be exposed and scrolled into view. */
   revealSessionId?: SessionId | undefined
-  /** Acknowledge that the chosen Session row has been revealed. */
-  onSessionRevealed: (sessionId: SessionId) => void
+  /** Handle the chosen Session once its row is rendered. */
+  onSessionRevealed: (sessionId: SessionId, row: HTMLElement) => void
 }
 
 /** The list-empty placeholder — a glyph over the text; the archived-only view names its filter and offers the way back. */
@@ -348,6 +349,11 @@ Omit<ComponentProps<typeof ProjectRowItem>, 'group' | 'onToggle' | 'onCreate'> &
   return <ProjectRowItem {...rest} group={group} onToggle={toggle} onCreate={create} />
 }
 
+/** Zen projects each Host’s directory tree under a distinct route, even for identical paths. */
+function workspaceRoute(id: WorkspaceId): string | undefined {
+  return /^zr~([a-f0-9]{8})~/u.exec(id)?.[1]
+}
+
 /** The scrolling session tree; unmounting drops the sessions subscription and the session watermarks. */
 function SessionTree({
   list, useSessionStatus, startSession, open, workspaces, ungroupedSessionIds,
@@ -368,7 +374,6 @@ function SessionTree({
   const revealGroup = revealSessionId === undefined || !workspaceReady
     ? undefined
     : owningGroupKey(workspaces, revealSessionId)
-  const revealSession = useCallback((node: SessionNode): void => { onSessionRevealed(node.id) }, [onSessionRevealed])
   // Per-group raised watermarks; an absent key means the base watermark.
   const [storedWatermarks, setStoredWatermarks] = useState<Readonly<Record<string, number>>>({})
   // Advances on user-driven watermark changes so AnimatedRows settles them; automatic raises animate.
@@ -388,13 +393,23 @@ function SessionTree({
     setGroupExpanded(currentGroup, true)
   }, [current, currentGroup, setGroupExpanded, groupExpansion])
   const parents = useMemo(() => {
-    if (!nestWorkspaces) return new Map<string, WorkspaceId | undefined>()
-    const keysByPath = new Map(workspaces.map(workspace => [workspace.path, workspace.workspaceId]))
-    const paths = [...keysByPath.keys()]
-    return new Map<string, WorkspaceId | undefined>(workspaces.map((workspace) => {
-      const path = owningParentFolder(workspace.path, paths)
-      return [workspace.workspaceId, path === undefined ? undefined : keysByPath.get(path)]
-    }))
+    const result = new Map<string, WorkspaceId | undefined>()
+    if (!nestWorkspaces) return result
+    const byHost = new Map<string | undefined, Map<string, WorkspaceId>>()
+    for (const workspace of workspaces) {
+      const host = workspaceRoute(workspace.workspaceId)
+      const group = byHost.get(host) ?? new Map<string, WorkspaceId>()
+      group.set(workspace.path, workspace.workspaceId)
+      byHost.set(host, group)
+    }
+    for (const group of byHost.values()) {
+      const paths = [...group.keys()]
+      for (const [path, id] of group) {
+        const parent = owningParentFolder(path, paths)
+        result.set(id, parent === undefined ? undefined : group.get(parent))
+      }
+    }
+    return result
   }, [nestWorkspaces, workspaces])
   const currentAncestors = useMemo(() => {
     const keys = new Set<string>()
@@ -460,6 +475,8 @@ function SessionTree({
     const nextOrder = sessionDragOrder(accountSessionIds, renderedSessions, activeDrag, over)
     if (nextOrder !== undefined) setSessionOrder(activeDrag.accountKey, nextOrder)
   }
+  const areSiblings = (left: WorkspaceId, right: WorkspaceId): boolean =>
+    workspaceRoute(left) === workspaceRoute(right) && parents.get(left) === parents.get(right)
   const commitWorkspaceDrag = (
     activeDrag: WorkspaceDragState,
     over: NonNullable<WorkspaceDragState['over']>,
@@ -467,8 +484,7 @@ function SessionTree({
     if (workspaceDropCommitted.current) return
     workspaceDropCommitted.current = true
     setWorkspaceDrag(null)
-    const owner = parents.get(activeDrag.workspaceId)
-    const siblings = workspaces.filter(workspace => parents.get(workspace.workspaceId) === owner)
+    const siblings = workspaces.filter(workspace => areSiblings(activeDrag.workspaceId, workspace.workspaceId))
     const rowIndex = siblings.findIndex(workspace => workspace.workspaceId === over.id)
     if (rowIndex === -1) return
     const anchor = over.half === 'before' ? over.id : siblings[rowIndex + 1]?.workspaceId
@@ -504,8 +520,9 @@ function SessionTree({
   const rowKeys: string[] = groups.length === 0 ? ['empty'] : []
   const renderGroup = (group: GroupNode, depth: number): ReactNode => {
     const workspaceId = group.workspaceId
+    const workspaceGroupId = nestWorkspaces ? undefined : workspaceId
     const children = childrenByParent.get(group.key) ?? []
-    const compatibleDrag = workspaceDrag !== null && parents.get(workspaceDrag.workspaceId) === parents.get(group.key)
+    const compatibleDrag = workspaceDrag !== null && workspaceId !== undefined && areSiblings(workspaceDrag.workspaceId, workspaceId)
     const watermark = sessionWatermarks[group.key] ?? SESSION_WATERMARK_BASE
     const collapsed = watermarkRows(group.sessions, baselines.get(group.key) ?? SESSION_WATERMARK_BASE)
     const visible = watermarkRows(group.sessions, watermark)
@@ -587,6 +604,7 @@ function SessionTree({
         <GroupProjectRow
           newShortcut={shortcuts.find(row => row.id === 'session.new')}
           group={group}
+          renderIdentity={workspaceGroupId === undefined ? undefined : renderSlot}
           renderFactorySlot={renderFactorySlot} useContextMenu={useContextMenu} useContextMenuOpener={useContextMenuOpener}
           useWorkspaceAccess={useWorkspaceAccess}
           containsCurrentDescendant={currentAncestors.has(group.key)}
@@ -638,6 +656,7 @@ function SessionTree({
             <SessionNodeItem
               key={node.id}
               node={node}
+              workspaceGroupId={workspaceGroupId}
               currentId={current}
               now={now}
               onOpen={open}
@@ -645,7 +664,7 @@ function SessionTree({
               renderSlot={renderSlot}
               renderFactorySlot={renderFactorySlot} useContextMenu={useContextMenu}
               useContextMenuOpener={useContextMenuOpener}
-              onReveal={node.id === revealSessionId && group.key === revealGroup ? revealSession : undefined}
+              onReveal={node.id === revealSessionId && group.key === revealGroup ? onSessionRevealed : undefined}
               drag={dragProps}
               home={home}
               useSessionAccess={useSessionAccess}
@@ -728,7 +747,6 @@ function FlatList({
   list: SessionListState
   sessionIds: readonly SessionId[]
 }) {
-  const revealSession = useCallback((node: SessionNode): void => { onSessionRevealed(node.id) }, [onSessionRevealed])
   const panelActive = usePanelInfo(info => info.activePanelId !== null)
   const statuses = useSessionStatus(s => s)
   const rows = useMemo(
@@ -777,7 +795,7 @@ function FlatList({
               renderSlot={renderSlot}
               renderFactorySlot={renderFactorySlot} useContextMenu={useContextMenu}
               useContextMenuOpener={useContextMenuOpener}
-              onReveal={node.id === revealSessionId ? revealSession : undefined}
+              onReveal={node.id === revealSessionId ? onSessionRevealed : undefined}
               useSessionAccess={useSessionAccess}
               drag={{
                 start: () => {
@@ -931,6 +949,7 @@ function SearchResults({
  */
 export function WorkspaceBrowser({
   wide,
+  sidebarOpen = wide,
   usePanelInfo,
   expandSidebar,
   useSectionScroller,
@@ -956,6 +975,8 @@ export function WorkspaceBrowser({
   useHostInfo,
   useShortcuts,
   useWorkspaceShortcuts,
+  useSidebarReveal,
+  consumeSidebarReveal,
   requestSearch,
   requestAddWorkspace,
   closeAddWorkspace,
@@ -978,6 +999,9 @@ export function WorkspaceBrowser({
     () => storedWorkspaces.map(workspace => ({
       ...workspace,
       title: workspaceDisplayTitle(workspace.title, defaultWorkspaceName),
+      ...(workspace.originalTitle === undefined ? {} : {
+        originalTitle: workspaceDisplayTitle(workspace.originalTitle, defaultWorkspaceName),
+      }),
     })),
     [storedWorkspaces, defaultWorkspaceName],
   )
@@ -1126,8 +1150,22 @@ export function WorkspaceBrowser({
     setSearchSpacingMotionEnabled(wide)
     setSearchExpanded(expanded)
   }, [wide])
-  const [revealSessionId, setRevealSessionId] = useState<SessionId | undefined>(undefined)
+  const [searchRevealId, setSearchRevealId] = useState<SessionId | undefined>(undefined)
   const normalizedQuery = sanitizeSearchQuery(query).trim()
+  const sidebarReveal = useSidebarReveal(request => request)
+  const panelActive = usePanelInfo(info => info.activePanelId !== null)
+  const showSessionList = wide && normalizedQuery === ''
+  const pendingSidebarReveal = sidebarReveal !== undefined && showSessionList && sidebarOpen
+    && archivedFilter !== 'only' && !archivedSessionIds.includes(sidebarReveal.sessionId) && !panelActive
+    && sidebarReveal.sessionId === currentRowId
+    ? sidebarReveal
+    : undefined
+  const revealSessionId = pendingSidebarReveal?.sessionId ?? searchRevealId
+  // Settle row movement before measuring the selected row's actual position.
+  const animationResetKey = JSON.stringify([groupBy, orderBy, archivedFilter, pendingSidebarReveal?.sessionId])
+  useEffect(() => {
+    if (sidebarReveal !== undefined && pendingSidebarReveal === undefined) consumeSidebarReveal(sidebarReveal)
+  }, [sidebarReveal, pendingSidebarReveal, consumeSidebarReveal])
   const [remoteSearch, setRemoteSearch] = useState<RemoteSearchState>({
     query: '',
     status: 'idle',
@@ -1138,7 +1176,7 @@ export function WorkspaceBrowser({
   const searchInput = useRef<HTMLInputElement | null>(null)
   // The list area is this section's own vertical scroller; the sidebar hands wheel
   // scrolling over its viewport to it once the navigation has moved away.
-  const { bindScrollerRef } = useSectionScroller()
+  const { bindScrollerRef, revealRow } = useSectionScroller()
   const focusSearch = useCallback(() => {
     searchInput.current?.focus({ preventScroll: true })
   }, [])
@@ -1153,17 +1191,22 @@ export function WorkspaceBrowser({
       notifyArchivedNotOpenable()
       return
     }
-    setRevealSessionId(sessionId)
+    setSearchRevealId(sessionId)
     setQuery('')
     changeSearchExpanded(false)
     open(sessionId)
   }, [archivedSessionIds, changeSearchExpanded, notifyArchivedNotOpenable, open])
-  const acknowledgeSessionReveal = useCallback((sessionId: SessionId): void => {
-    setRevealSessionId(current => current === sessionId ? undefined : current)
-  }, [])
+  const handleSessionReveal = useCallback((sessionId: SessionId, row: HTMLElement): void => {
+    if (pendingSidebarReveal !== undefined) {
+      if (consumeSidebarReveal(pendingSidebarReveal)) revealRow?.(row)
+      return
+    }
+    row.scrollIntoView({ block: 'nearest' })
+    setSearchRevealId(current => current === sessionId ? undefined : current)
+  }, [pendingSidebarReveal, consumeSidebarReveal, revealRow])
   useEffect(() => {
-    if (normalizedQuery !== '') setRevealSessionId(undefined)
-  }, [normalizedQuery])
+    if (normalizedQuery !== '' || pendingSidebarReveal !== undefined) setSearchRevealId(undefined)
+  }, [normalizedQuery, pendingSidebarReveal])
 
   // Rail search = expand + land in the search box: the flag arms before the
   // expand request; once the shell flips wide the input mounts and takes focus.
@@ -1397,79 +1440,77 @@ export function WorkspaceBrowser({
       {/* Always-mounted seat keeps the region's flex slot while the list
           itself is wide-only. */}
       <div ref={wide ? bindScrollerRef : undefined} className={css.listArea} data-sidebar-list-area="">
-        {wide && (normalizedQuery !== ''
-          ? (
-            <SearchResults
-              usePanelInfo={usePanelInfo}
-              useSessionAccess={useSessionAccess}
-              useSessions={useSessions}
-              useSessionStatus={useSessionStatus}
-              open={openSearchResult}
-              onUnarchive={onSessionUnarchive}
-              workspaces={workspaces}
-              archivedSessionIds={archivedSessionIds}
-              archivedFilter={archivedFilter}
-              query={normalizedQuery}
-              remote={remoteSearch}
-              resultLimit={searchResultLimit}
-              t={t}
-            />
-          )
-          : groupBy === 'flat'
-            ? (
-              <FlatList
-                useSessionAccess={useSessionAccess}
-                usePanelInfo={usePanelInfo}
-                list={list}
-                sessionIds={orderedFlatSessionIds}
-                rowState={rowState}
-                onLeaveArchivedOnly={leaveArchivedOnly}
-                workspaceReady={workspaceReady}
-                animationResetKey={`${groupBy}/${orderBy}/${archivedFilter}`}
-                useSessionStatus={useSessionStatus}
-                open={guardedOpen}
-                onSessionRenameRequest={requestSessionRename}
-                renderSlot={renderSlot}
-                renderFactorySlot={renderFactorySlot} useContextMenu={useContextMenu}
-                useContextMenuOpener={useContextMenuOpener}
-                setSessionOrder={saveSessionOrder}
-                revealSessionId={revealSessionId}
-                onSessionRevealed={acknowledgeSessionReveal}
-                home={home}
-                t={t}
-              />
-            )
-            : (
-              <SessionTree
-                useSessionAccess={useSessionAccess}
-                useWorkspaceAccess={useWorkspaceAccess}
-                usePanelInfo={usePanelInfo}
-                list={list}
-                shortcuts={shortcuts}
-                useSessionStatus={useSessionStatus}
-                onSessionRenameRequest={requestSessionRename}
-                renderSlot={renderSlot}
-                renderFactorySlot={renderFactorySlot} useContextMenu={useContextMenu}
-                useContextMenuOpener={useContextMenuOpener}
-                workspaces={orderedWorkspaces}
-                ungroupedSessionIds={orderedUngroupedSessionIds}
-                workspaceReady={workspaceReady}
-                nestWorkspaces={groupBy === 'workspace-tree'}
-                animationResetKey={`${groupBy}/${orderBy}/${archivedFilter}`}
-                groupExpansion={groupExpansion}
-                setGroupExpanded={actions.setGroupExpanded}
-                setSessionOrder={saveSessionOrder}
-                rowState={rowState}
-                onLeaveArchivedOnly={leaveArchivedOnly}
-                startSession={startSession}
-                open={guardedOpen}
-                insertWorkspaceBefore={insertWorkspaceBefore}
-                revealSessionId={revealSessionId}
-                onSessionRevealed={acknowledgeSessionReveal}
-                home={home}
-                t={t}
-              />
-            ))}
+        {wide && normalizedQuery !== '' && (
+          <SearchResults
+            usePanelInfo={usePanelInfo}
+            useSessionAccess={useSessionAccess}
+            useSessions={useSessions}
+            useSessionStatus={useSessionStatus}
+            open={openSearchResult}
+            onUnarchive={onSessionUnarchive}
+            workspaces={workspaces}
+            archivedSessionIds={archivedSessionIds}
+            archivedFilter={archivedFilter}
+            query={normalizedQuery}
+            remote={remoteSearch}
+            resultLimit={searchResultLimit}
+            t={t}
+          />
+        )}
+        {showSessionList && groupBy === 'flat' && (
+          <FlatList
+            useSessionAccess={useSessionAccess}
+            usePanelInfo={usePanelInfo}
+            list={list}
+            sessionIds={orderedFlatSessionIds}
+            rowState={rowState}
+            onLeaveArchivedOnly={leaveArchivedOnly}
+            workspaceReady={workspaceReady}
+            animationResetKey={animationResetKey}
+            useSessionStatus={useSessionStatus}
+            open={guardedOpen}
+            onSessionRenameRequest={requestSessionRename}
+            renderSlot={renderSlot}
+            renderFactorySlot={renderFactorySlot} useContextMenu={useContextMenu}
+            useContextMenuOpener={useContextMenuOpener}
+            setSessionOrder={saveSessionOrder}
+            revealSessionId={revealSessionId}
+            onSessionRevealed={handleSessionReveal}
+            home={home}
+            t={t}
+          />
+        )}
+        {showSessionList && groupBy !== 'flat' && (
+          <SessionTree
+            useSessionAccess={useSessionAccess}
+            useWorkspaceAccess={useWorkspaceAccess}
+            usePanelInfo={usePanelInfo}
+            list={list}
+            shortcuts={shortcuts}
+            useSessionStatus={useSessionStatus}
+            onSessionRenameRequest={requestSessionRename}
+            renderSlot={renderSlot}
+            renderFactorySlot={renderFactorySlot} useContextMenu={useContextMenu}
+            useContextMenuOpener={useContextMenuOpener}
+            workspaces={orderedWorkspaces}
+            ungroupedSessionIds={orderedUngroupedSessionIds}
+            workspaceReady={workspaceReady}
+            nestWorkspaces={groupBy === 'workspace-tree'}
+            animationResetKey={animationResetKey}
+            groupExpansion={groupExpansion}
+            setGroupExpanded={actions.setGroupExpanded}
+            setSessionOrder={saveSessionOrder}
+            rowState={rowState}
+            onLeaveArchivedOnly={leaveArchivedOnly}
+            startSession={startSession}
+            open={guardedOpen}
+            insertWorkspaceBefore={insertWorkspaceBefore}
+            revealSessionId={revealSessionId}
+            onSessionRevealed={handleSessionReveal}
+            home={home}
+            t={t}
+          />
+        )}
       </div>
 
       {workspaceActionRequest !== null && <WorkspaceDialogs key={`${workspaceActionRequest.action}/${workspaceActionRequest.workspaceId}`}

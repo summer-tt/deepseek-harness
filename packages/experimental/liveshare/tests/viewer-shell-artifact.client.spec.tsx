@@ -77,6 +77,7 @@ describe('Assembled liveshare viewer page', () => {
     expect(brand?.textContent).toContain('LiveShare')
     // The shared Session opens by itself: the viewer carries the normal navigation but presents
     // only the one authorized Session.
+    await inputFixture.showHistory()
     await waitFor(() => {
       expect(document.querySelector('[data-sample="bash"]')).not.toBeNull()
     }, { timeout: 15_000 })
@@ -163,6 +164,7 @@ describe('Assembled liveshare viewer page', () => {
     // the Host over the same allowlisted read the rest of the transcript uses.
     expect(document.body.textContent).not.toContain('问题 50')
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Load earlier' })) })
+    await inputFixture.showHistory('earlier')
     await waitFor(() => {
       expect(document.body.textContent).toContain('问题 50')
     }, { timeout: 15_000 })

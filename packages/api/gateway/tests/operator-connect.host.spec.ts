@@ -176,6 +176,26 @@ describe('operator connect through Loader composition', () => {
     await close(await mux(host, await exchange(host, 'none')))
   })
 
+  it.each(['none', 'answer'] as const)('keeps %s Operator sockets connected on browser restart', async (mode) => {
+    const host = await boot()
+    host.ctx.provide('sessionController', { supportsHistoryWindowStart: true })
+    const client = await mux(host, await exchange(host, mode))
+    if (mode === 'answer') await events(client)
+    const page = await mux(host, await exchange(host, 'html'))
+    await events(page)
+    await vi.waitFor(() => {
+      expect(page.frames.filter(frame => frame.streamId === 'events')[1]).toMatchObject({
+        type: 'item', value: { event: 'api-session/history-owner' },
+      })
+    })
+    host.ctx.typertGateway.reconnectBrowserStreams()
+    await page.closed
+    open(client, 'follow', 'fixture/follow', { label: 'operator' })
+    await frame(client, 'follow', 'item')
+    expect(call(host, 'operator').signal.aborted).toBe(false)
+    expect(client.frames.filter(frame => frame.streamId === 'events')).toHaveLength(mode === 'answer' ? 1 : 0)
+  })
+
   it('reports failed Operator release without retaining its credential or blocking shutdown', async () => {
     const host = await boot()
     const cookie = await exchange(host, 'none')

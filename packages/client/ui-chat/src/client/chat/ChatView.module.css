@@ -137,8 +137,16 @@
   --dsh-chat-flow-gap: 4px;
 }
 
-/* Settled-flow identity boundary. It is neutral until it becomes the natural
-   measurement/mount unit for a virtualizer without changing the column gap. */
+/* The virtual flow compensates height changes above the reading line. */
+.column[data-chat-windowed] {
+  overflow-anchor: none;
+}
+
+.column [data-chat-virtual-spacer] {
+  flex: none;
+  pointer-events: none;
+}
+
 .flowItem {
   min-width: 0;
 }

@@ -1,6 +1,7 @@
 // Sessions remain resident after creation so their open Remote sources keep running off-screen.
 
 import type { Context } from '@deepseek-ai/cordis'
+import { notifySubscribers } from '@deepseek-ai/dsh-client-store'
 import type { InboxState, InboxTarget } from '@deepseek-ai/dsh-agent/types'
 import { base64ToBytes, randomUUID } from '@deepseek-ai/dsh-util-crypto'
 import type { FileAttachmentRef, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
@@ -17,21 +18,33 @@ import type {
   SessionAddress,
   SessionAssistantStreamBaseline,
   SessionProjectionBaseline,
+  SessionPromptRequest,
   SessionRequestId,
+  SessionUpdateQueueValue,
+  SessionWireHeader,
 } from '../../types.ts'
 import type {
-  BeginSubmissionInput, PendingSubmissionRetirement, SessionFace, SubmissionHandle,
+  BeginSubmissionInput, PendingSubmissionRetirement, SessionFace, SessionReadingPosition, SubmissionHandle,
 } from '../contract/session.ts'
 import type {
-  OpenState, PendingSubmission, PromptError, SessionSnapshot,
+  HistoryAvailability, OpenState, PendingSubmission, PromptError, SessionSnapshot,
 } from '../contract/snapshot.ts'
 import { MutableSessionEventSource } from '../contract/events.ts'
 import type {
-  SessionEventLike, SessionEventLikeEntry, SessionLiveEventEntry,
+  SessionEventLike, SessionLiveEventEntry,
 } from '../contract/events.ts'
 import { Notifier } from './notifier.ts'
 import { isRemoteFailure } from '@deepseek-ai/dsh-api-gateway/client'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
+import { historyEntries, sameHistoryValue } from './history-records.ts'
+import {
+  DESKTOP_HISTORY_PAGE_SIZE, type DesktopHistoryOpening, type DesktopHistoryStagedOpening,
+} from '../../desktop-history-cache.ts'
+import {
+  desktopHistoryScope, desktopHistorySeed,
+  type DesktopHistoryBinding, type DesktopHistoryClient, type SeekHistoryAuthority, type SeekHistoryWindow,
+} from './desktop-history.ts'
+import { historyServer, type DurableHistoryWindow, type HistoryAuthorization, type SessionHistoryCache } from './history-cache.ts'
 import type { RemoteFailure, RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
 import type { SessionRemotes } from './remotes.ts'
 import { ProjectionValueStore } from './projection-store.ts'
@@ -52,6 +65,10 @@ function projectionsBaseline(value: SessionProjectionBaseline): ProjectionsBasel
 /** Minimum message count for ordinary history windows. */
 export const PAGE_MESSAGES = 50
 
+// A re-established event stream may need to relay a fresh Zen route notice before compatibility follow resumes.
+const RELAY_HISTORY_AUTHORIZATION_GRACE_MS = 500
+const DESKTOP_HISTORY_REMOVAL_WAIT_MS = 2_000
+
 const HISTORY_PAGE_OPTIONS = { maxMessages: 500, turnWindow: { minMessages: PAGE_MESSAGES, minTurns: 2 } }
 
 /** Minimum messages per page while a turn jump loops backwards. */
@@ -65,15 +82,13 @@ const JUMP_PAGE_OPTIONS = {
 interface PendingHistory {
   beforeSeq: SessionLogOffset
   hasMore: boolean
-  readonly pages: (readonly SessionEventLikeEntry[])[]
+  readonly pages: (readonly SessionLiveEventEntry[])[]
 }
 
 interface OlderHistoryRequest {
   readonly generation: number
   readonly beforeSeq: SessionLogOffset
-  page: { readonly entries: readonly SessionEventLikeEntry[]; readonly hasMore: boolean } | null
-  invalidated: boolean
-  recovering: boolean
+  page: { readonly entries: readonly SessionLiveEventEntry[]; readonly hasMore: boolean } | null
   consuming: boolean
   promise?: Promise<void>
 }
@@ -94,6 +109,21 @@ export interface SessionOptions {
    * private store (bare object-layer construction).
    */
   projections?: ProjectionValueStore
+  /** Capability scoped to the Manager's current authorization and this exact resident binding. */
+  history?: {
+    readonly desktop?: DesktopHistoryClient
+    seekCache?(): Pick<SessionHistoryCache, 'canSeek' | 'watchSeekAccess' | 'readSeek' | 'retainSeek'> | undefined
+    authorization(address: SessionAddress): HistoryAuthorization | undefined
+    presentation(address: SessionAddress): HistoryAuthorization | undefined
+    read(address: SessionAddress, grant: HistoryAuthorization): DurableHistoryWindow | undefined
+    displayedStart?(address: SessionAddress): number | undefined
+    rewind?(retain: boolean): void
+    rewindCandidate?(address: SessionAddress, retire?: boolean): DurableHistoryWindow | undefined
+    readPosition(address: SessionAddress, key: string): unknown
+    writePosition(address: SessionAddress, key: string, value: unknown): void
+    invalidate(address: SessionAddress, grant: HistoryAuthorization | undefined, error: RemoteFailure): void
+    resetProjections(): void
+  }
 }
 
 /**
@@ -105,9 +135,36 @@ export interface SessionOptions {
 export class Session implements SessionFace {
   // ---- Window and derived state (all private; the snapshot is the only read API) ----
   private baseSeq = SessionLogOffset(0)
+  private displayedStart: number | undefined
   private hasMore = false
   private historyWasPartial = false
   private openState: OpenState = 'cold'
+  private historyAvailability: HistoryAvailability = 'unavailable'
+  private durableEntries: SessionLiveEventEntry[] = []
+  private consumedPages: (readonly SessionLiveEventEntry[])[] = []
+  private historyHeader: SessionWireHeader | undefined
+  private historyEpoch = 0
+  private historyGrant: HistoryAuthorization | undefined
+  private historyConfirmed = false
+  private desktopHistoryBinding: DesktopHistoryBinding | undefined
+  private previewTicket: number | undefined
+  private historyViewKey: object | undefined
+  private cachedTailComplete = false
+  private desktopJournalReplaced = false
+  private desktopHistoryVersion: string | undefined
+  private remoteSeekVersion: string | undefined
+  private desktopHistoryCompatibility = false
+  private openingAuthorization: HistoryAuthorization | undefined
+  /**
+   * Exclusive cut the Host accepted for the current version, or undefined.
+   *
+   * Recorded once per installed window from the opening the Host itself delivered, so a read
+   * can name a bound without materialising the window or trusting rows appended afterwards.
+   */
+  private acceptedCut: { readonly historyVersion: string; readonly endSeq: number } | undefined
+  private suspendedOpening: PromiseWithResolvers<void> | undefined
+  private historyFollowPaused: 'local' | 'relay' | 'continuous-relay' | undefined
+  private historyFallbackTimer: ReturnType<typeof setTimeout> | undefined
   private openError: RemoteFailure | null = null
   private openPromise: Promise<void> | null = null
   /** Bumped by stream replacement to invalidate an in-flight doOpen. Stale
@@ -210,6 +267,7 @@ export class Session implements SessionFace {
     this.snapshotCache = this.buildSnapshot()
     this.stopObservingInbox = this.projections.faceOf('inbox').subscribe(() => {
       this.observeSubmissionInbox()
+      if ((this.snapshotCache.queueActionsAvailable === true) !== this.canUpdateQueue()) this.notifier.markDirty()
     })
   }
 
@@ -239,22 +297,30 @@ export class Session implements SessionFace {
    * snapshot only once the prompt receipt or an Inbox row carrying its
    * request id shows that the Host accepted it.
    * @param input - echo content and the optional settlement callback.
-   * @returns the minted identity for {@link prompt} plus the pre-prompt abandon path.
+   * @returns the request identity for {@link prompt} plus the pre-prompt abandon path.
    */
   beginSubmission(input: BeginSubmissionInput): SubmissionHandle {
-    const requestId = randomUUID() as SessionRequestId
-    const placement = this.running ? input.mode === 'steer' ? 'steering' : 'queued' : 'transcript'
+    const requestId = input.requestId ?? randomUUID() as SessionRequestId
+    if (this.submissionSettlements.has(requestId)) {
+      throw /* plain-error: A request ID can own only one pending echo. */ new Error('Session submission already registered')
+    }
+    const placement: PendingSubmission['placement'] = this.running ? input.mode === 'steer' ? 'steering' : 'queued' : 'transcript'
     this.pendingSubmissions = [...this.pendingSubmissions, {
       requestId,
       placement,
       time: Date.now(),
       text: input.text,
+      ...input.quoteRanges === undefined ? {} : { quoteRanges: input.quoteRanges },
       attachments: input.attachments,
     }]
-    this.submissionSettlements.set(requestId, {
-      placement, accepted: false, onAccept: input.onAccept, onRetire: input.onRetire, retiring: false,
-    })
-    return { requestId, abandon: () => { this.retireFailedSubmission(requestId) } }
+    const settlement = { placement, accepted: false, onAccept: input.onAccept, onRetire: input.onRetire, retiring: false }
+    this.submissionSettlements.set(requestId, settlement)
+    return {
+      requestId,
+      abandon: () => {
+        if (this.submissionSettlements.get(requestId) === settlement) this.retireFailedSubmission(requestId)
+      },
+    }
   }
 
   /**
@@ -266,6 +332,9 @@ export class Session implements SessionFace {
    * @param mode - queue appends after the current turn; steer interrupts it.
    * @param signal - optional caller cancellation for the complete admission round-trip.
    * @param requestId - identity from {@link beginSubmission}; a failed identified prompt retires its echo.
+   * @param expectedTurn - require this exact Turn to remain active for a conditional steer.
+   * @param expectedRouteEpoch - fence this remote dispatch to a current, verified relay transport.
+   * @param queueEditDelivery - durable send or receipt-only check for a transferred queue draft.
    * @returns the prompt result (also mirrored into promptError on failure).
    */
   async prompt(
@@ -273,12 +342,33 @@ export class Session implements SessionFace {
     mode: 'queue' | 'steer',
     signal?: AbortSignal,
     requestId?: SessionRequestId,
+    expectedTurn?: SessionPromptRequest['expectedTurn'],
+    expectedRouteEpoch?: string,
+    queueEditDelivery?: SessionPromptRequest['queueEditDelivery'],
   ): Promise<RemoteResult<{ accepted: true }>> {
+    if (queueEditDelivery !== undefined && (requestId === undefined || !this.canUpdateQueue())) {
+      if (requestId !== undefined && queueEditDelivery === 'send') this.retireFailedSubmission(requestId)
+      return { ok: false, error: new RemoteError('session/queue-unsupported', 'The current Session route cannot deliver this queue draft.', {}) }
+    }
+    const currentRoute = queueEditDelivery === undefined ? this.promptAuthority().promptRouteEpoch : this.queueRouteEpoch()
+    if (expectedRouteEpoch !== undefined && currentRoute !== expectedRouteEpoch) {
+      if (requestId !== undefined && queueEditDelivery !== 'check') this.retireFailedSubmission(requestId)
+      return { ok: false, error: new RemoteError('prompt-route-mismatch', 'verified prompt route changed before dispatch', { sessionId: this.sessionId }) }
+    }
+    if (queueEditDelivery !== undefined) expectedRouteEpoch ??= currentRoute
+    if (queueEditDelivery === 'check' && requestId !== undefined) {
+      return this.remote.session.prompt({
+        // A Core that ignores the new flag rejects this content instead of continuing a failed turn.
+        sessionId: this.sessionId, requestId, mode: 'queue', content: [{ type: 'text', text: '' }], queueEditDelivery,
+        ...(expectedRouteEpoch === undefined ? {} : { expectedRouteEpoch }),
+      }, signal)
+    }
     this.promptError = null
     this.lastAgentError = null
     // Before the first await, so a turn observed ahead of the receipt clears it.
     const firstPrompt = this.blankBit && !this.firstPromptPendingTurn
     if (firstPrompt) this.firstPromptPendingTurn = true
+    const submission = requestId === undefined ? undefined : this.submissionSettlements.get(requestId)
     let result: RemoteResult<{ accepted: true }>
     if (this.address === undefined) {
       const clientTimeZone = resolvedClientTimeZone()
@@ -288,7 +378,12 @@ export class Session implements SessionFace {
         mode,
         content,
         clientTimeZone,
+        ...(expectedTurn === undefined ? {} : { expectedTurn }),
+        ...(expectedRouteEpoch === undefined ? {} : { expectedRouteEpoch }),
+        ...(queueEditDelivery === undefined ? {} : { queueEditDelivery }),
       }, signal)
+    } else if (expectedTurn !== undefined) {
+      result = { ok: false, error: new RemoteError('gateway/bad-request', 'conditional steering requires an ordinary Session', {}) }
     } else if (content.some(part => part.type === 'file')) {
       result = {
         ok: false,
@@ -312,10 +407,11 @@ export class Session implements SessionFace {
       result = routed.ok ? { ok: true, value: { accepted: true } } : routed
     }
     if (!result.ok) {
+      if (submission?.accepted === true && queueEditDelivery === undefined) return { ok: true, value: { accepted: true } }
       // Rejection must leave a first prompt blank and eligible for workspace reuse.
       if (firstPrompt) this.firstPromptPendingTurn = false
       if (requestId !== undefined) this.retireFailedSubmission(requestId)
-      this.promptError = { op: 'send', error: result.error }
+      if (result.error.code !== 'prompt-route-mismatch') this.promptError = { op: 'send', error: result.error }
       this.notifier.markDirty()
       return result
     }
@@ -361,9 +457,35 @@ export class Session implements SessionFace {
     return { ok: true, value: { attachment: result.value.attachment, data: base64ToBytes(result.value.data) } }
   }
 
+  /** Whether the live session can apply advanced queue actions. */
+  canUpdateQueue(): boolean {
+    const inbox = this.projections.values().inbox
+    if (this.removed || this.address !== undefined || this.openState !== 'open'
+      || this.historyAvailability !== 'confirmed' || inbox?.queueActionsVersion !== 2 || inbox.queueRevision === undefined) return false
+    return historyServer(this.sessionAddress()) === undefined || this.queueRouteEpoch() !== undefined
+  }
+
   /** Apply one operation to a still-pending queue occurrence. */
-  async updateQueue(itemId: MessageId, action: QueueAction): Promise<RemoteResult<{ accepted: true }>> {
-    return this.remote.session.updateQueue({ sessionId: this.sessionId, itemId, action })
+  async updateQueue(itemId: MessageId, action: QueueAction): Promise<RemoteResult<SessionUpdateQueueValue>> {
+    if (action.kind === 'edit' || action.kind === 'remove' || action.kind === 'steer') {
+      return this.remote.session.updateQueue({ sessionId: this.sessionId, itemId, action })
+    }
+    if (!this.canUpdateQueue()) {
+      return { ok: false, error: new RemoteError('session/queue-unsupported', 'The current Session route cannot update this queue.', {}) }
+    }
+    const queueRouteEpoch = this.queueRouteEpoch()
+    return this.remote.session.updateQueueAdvanced({
+      sessionId: this.sessionId, itemId, action,
+      ...(queueRouteEpoch === undefined ? {} : { queueRouteEpoch }),
+    })
+  }
+
+  private queueRouteEpoch(): string | undefined {
+    const opening = this.openingAuthorization
+    const route = opening?.route
+    if (route?.queueActionsVersion !== 2 || !route.available) return undefined
+    if (this.options.history?.authorization(this.sessionAddress()) !== opening) return undefined
+    return route.routeEpoch
   }
 
   /**
@@ -395,10 +517,11 @@ export class Session implements SessionFace {
    * @returns the rename result (normalized accepted title + title event seq).
    */
   async rename(title: string): Promise<RemoteResult<{ title: string; seq: SessionSeq }>> {
+    const epoch = this.projections.epoch
     const result = await this.remote.session.rename({ sessionId: this.sessionId, title })
     if (!result.ok) return result
     const seq = SessionSeq(result.value.seq)
-    this.projections.apply('title', result.value.title, seq)
+    if (this.projections.epoch === epoch) this.projections.apply('title', result.value.title, seq)
     return { ok: true, value: { title: result.value.title, seq } }
   }
 
@@ -417,8 +540,21 @@ export class Session implements SessionFace {
 
   /** First open: pull the tail page (idempotent — in-flight/already-open returns the existing promise). */
   open(): Promise<void> {
-    if (this.openState === 'open') return Promise.resolve()
+    if (this.openState === 'open' || this.historyFollowPaused === 'relay') return Promise.resolve()
     if (this.openPromise !== null) return this.openPromise
+    const address = this.sessionAddress()
+    const presentation = this.options.history?.presentation(address)
+    if (this.openState === 'cold' && presentation !== undefined) {
+      const seed = this.options.history?.read(address, presentation)
+      if (seed !== undefined) this.installHistorySeed(seed, presentation)
+    }
+    if (this.historyFollowPaused !== undefined || (presentation !== undefined
+      && this.options.history?.authorization(address) === undefined)) {
+      this.historyFollowPaused ??= presentation?.route === undefined ? 'local' : 'continuous-relay'
+      this.openState = 'loading'
+      this.notifier.markDirty()
+      return (this.suspendedOpening ??= Promise.withResolvers<void>()).promise
+    }
     const promise = this.doOpen(this.openGeneration).finally(() => {
       // Identity-guarded: a superseded open must not null out the promise resync just started.
       if (this.openPromise === promise) this.openPromise = null
@@ -438,13 +574,11 @@ export class Session implements SessionFace {
   private prepareOlder(): OlderHistoryRequest | null {
     if (this.olderRequest !== null) return this.olderRequest
     const events = this.events
-    if (this.openState !== 'open' || !this.hasMore || this.loadingOlder || events === undefined) return null
+    if (this.openState !== 'open' || this.historyAvailability !== 'confirmed' || !this.hasMore || this.loadingOlder || events === undefined) return null
     const request: OlderHistoryRequest = {
       generation: this.openGeneration,
       beforeSeq: this.baseSeq,
       page: null,
-      invalidated: false,
-      recovering: false,
       consuming: false,
     }
     this.olderRequest = request
@@ -454,7 +588,7 @@ export class Session implements SessionFace {
       try {
         await events.prepend({ beforeSeq: request.beforeSeq, ...HISTORY_PAGE_OPTIONS })
         if (this.olderRequest !== request) return
-        if (request.invalidated || request.generation !== this.openGeneration || request.beforeSeq !== this.baseSeq) return
+        if (request.generation !== this.openGeneration || request.beforeSeq !== this.baseSeq) return
         const page = request.page
         const first = page?.entries[0]
         this.historyLoadStatus = page === null || (first === undefined ? page.hasMore : first.event.seq >= request.beforeSeq)
@@ -462,16 +596,13 @@ export class Session implements SessionFace {
       } catch (error) {
         if (this.olderRequest !== request) return
         request.page = null
+        void this.handleHistoryFailure(error)
+        if (this.olderRequest !== request) return
         this.historyLoadStatus = 'error'
         if (!isRemoteFailure(error)) console.error('[session-controller] loadOlder failed:', error)
       } finally {
         if (this.olderRequest === request) {
-          if (request.invalidated && this.events === events) {
-            // A replacement restores the transport cursor before another page uses the visible window.
-            request.recovering = true
-            this.historyLoadStatus = 'loading'
-            events.restart()
-          } else if (this.historyLoadStatus === 'error') this.olderRequest = null
+          if (this.historyLoadStatus === 'error') this.olderRequest = null
           this.notifier.markDirty()
         }
       }
@@ -483,7 +614,7 @@ export class Session implements SessionFace {
   consumeOlder(): boolean {
     const request = this.olderRequest
     if (request === null || request.consuming || this.historyLoadStatus !== 'pendingConsumption' || request.page === null) return false
-    if (this.openState !== 'open' || request.invalidated || request.generation !== this.openGeneration
+    if (this.openState !== 'open' || request.generation !== this.openGeneration
       || request.beforeSeq !== this.baseSeq) {
       this.clearOlderHistory()
       return false
@@ -508,7 +639,10 @@ export class Session implements SessionFace {
 
   private clearOlderHistory(): void {
     this.olderRequest = null
-    this.historyLoadStatus = this.pendingHistory === null ? 'idle' : 'loading'
+    this.pendingHistory = null
+    this.jumpTargetSeq = null
+    this.jumpPromise = null
+    this.historyLoadStatus = 'idle'
     this.notifier.markDirty()
   }
 
@@ -516,7 +650,7 @@ export class Session implements SessionFace {
   loadThrough(seq: SessionSeq): Promise<void> {
     this.consumeOlder()
     if (this.olderRequest !== null) return Promise.resolve()
-    if (this.openState !== 'open' || !this.hasMore || this.baseSeq <= seq) return Promise.resolve()
+    if (this.openState !== 'open' || this.historyAvailability !== 'confirmed' || !this.hasMore || this.baseSeq <= seq) return Promise.resolve()
     if (this.jumpPromise !== null) {
       // Retarget the running loop to the lowest requested seq.
       this.jumpTargetSeq = SessionSeq(Math.min(this.jumpTargetSeq ?? seq, seq))
@@ -558,7 +692,10 @@ export class Session implements SessionFace {
           if (!pending.hasMore) return
         }
       } catch (error) {
-        if (generation === this.openGeneration && this.pendingHistory === pending) this.historyLoadStatus = 'error'
+        if (generation === this.openGeneration && this.pendingHistory === pending) {
+          void this.handleHistoryFailure(error)
+          if (this.pendingHistory === pending) this.historyLoadStatus = 'error'
+        }
         if (!isRemoteFailure(error)) {
           console.error('[session-controller] loadThrough failed:', error)
         }
@@ -578,24 +715,41 @@ export class Session implements SessionFace {
     return this.jumpPromise
   }
 
-  /** Rebuild an opened history source after address replacement.
+  /**
+   * Rebuild an opened history source after address replacement.
    *  Invalidates any in-flight open first; projection state belongs to the independently
-   *  reconnecting control stream and remains untouched. */
-  async resync(): Promise<void> {
+   *  reconnecting control stream and remains untouched.
+   * @param beforeOpen Optional bounded wait for the renderer to commit removal.
+   */
+  async resync(beforeOpen?: Promise<void>): Promise<void> {
     if (this.openState === 'cold') return // never opened: no window to rebuild (doOpen flips to 'loading' synchronously, so cold implies no in-flight open)
     const generation = ++this.openGeneration
     this.clearOlderHistory()
     const events = this.events
     this.events = undefined
-    await events?.dispose()
-    // A disconnect during teardown ends this rebuild; the Session stays cold.
-    if (generation !== this.openGeneration) return
-    this.openPromise = null
-    this.openState = 'cold'
+    const closing = events?.dispose()
+    this.openState = 'loading'
     this.openError = null
-    this.baseSeq = SessionLogOffset(0)
     this.notifier.markDirty()
-    await this.open()
+    let removal: Promise<void> | undefined
+    if (beforeOpen !== undefined) {
+      const release = Promise.withResolvers<void>()
+      const deadline = setTimeout(release.resolve, DESKTOP_HISTORY_REMOVAL_WAIT_MS)
+      const endWait = (): void => {
+        clearTimeout(deadline)
+        release.resolve()
+      }
+      void beforeOpen.then(endWait, endWait)
+      removal = release.promise
+    }
+    const reopening = Promise.all([closing, removal]).then(() => {
+      if (this.openPromise !== reopening || generation !== this.openGeneration) return
+      this.openPromise = null
+      return this.open()
+    })
+    this.openPromise = reopening
+    try { await reopening }
+    finally { if (this.openPromise === reopening) this.openPromise = null }
   }
 
   // ---- Subscription API (useSyncExternalStore direct wiring) ----
@@ -646,8 +800,11 @@ export class Session implements SessionFace {
       && this.address?.childSessionId === address?.childSessionId
       && this.address?.mode === address?.mode
     this.address = address
-    if (!same && this.openState !== 'cold') void this.resync()
-    else this.notifier.markDirty()
+    if (!same) {
+      if (this.options.history !== undefined) this.discardHistory()
+      if (this.openState !== 'cold') void this.resync()
+    }
+    this.notifier.markDirty()
   }
 
   /**
@@ -664,6 +821,18 @@ export class Session implements SessionFace {
     if (blank && (this.promptAttempted || this.running)) return
     this.blankBit = blank
     this.notifier.markDirty()
+  }
+
+  /**
+   * Reconcile a resident Session with its current Host roster entry. A returning
+   * Host can list the same identity again without sending a separate status event.
+   * @param blank - effective display blank from the Manager.
+   * @param running - current running state from the roster.
+   */
+  handleListed(blank: boolean, running: boolean): void {
+    this.handleRemoved(false)
+    this.handleRunning(running)
+    this.handleBlank(blank)
   }
 
   /**
@@ -700,10 +869,14 @@ export class Session implements SessionFace {
     const older = entries.slice(0, start)
     if (first === undefined || older.length === 0 || !older.every(isDurableEntry)) return
     events.bufferOlder(older, first.event.seq, this.hasMore)
+    // Move the prefix to the journal buffer. Returning it later must not duplicate it in the retained window.
+    this.durableEntries = this.durableWindow().slice(start)
+    this.consumedPages = []
     this.baseSeq = SessionLogOffset(first.event.seq)
+    this.displayedStart = this.baseSeq
     this.hasMore = true
     this.historyWasPartial = true
-    this.eventSource.replace(entries.slice(start), true)
+    this.eventSource.replace(entries.slice(start), true, this.historyEpoch)
     this.notifier.markDirty()
   }
 
@@ -721,9 +894,10 @@ export class Session implements SessionFace {
     this.openPromise = null
     this.openState = 'cold'
     this.openError = null
-    this.baseSeq = SessionLogOffset(0)
-    this.hasMore = false
-    this.eventSource.replace([], false)
+    this.cancelHistoryFallback()
+    this.finishSuspendedOpening()
+    this.historyFollowPaused = undefined
+    this.discardHistory()
     this.notifier.markDirty()
     await events?.dispose()
   }
@@ -733,7 +907,12 @@ export class Session implements SessionFace {
    * @returns when the Remote iterator has completed teardown.
    */
   async dispose(): Promise<void> {
+    this.releaseDesktopHistory(false)
+    this.readingPositionFlushers.clear()
+    this.finishSuspendedOpening()
+    this.cancelHistoryFallback()
     this.stopObservingInbox()
+    this.stopObservingSeekAccess?.()
     // Unsettled echoes retire as failed so their owners can restore or
     // release browser resources; admitted echoes keep their observed outcome.
     for (const [requestId, settlement] of [...this.submissionSettlements]) {
@@ -741,10 +920,540 @@ export class Session implements SessionFace {
       else this.retireFailedSubmission(requestId)
     }
     this.openGeneration++
+    this.openPromise = null
     this.clearOlderHistory()
     const events = this.events
     this.events = undefined
     await events?.dispose()
+  }
+
+  private readonly readingPositionFlushers = new Set<() => void>()
+
+  /** @inheritdoc */
+  registerReadingPositionFlush(flush: () => void): () => void {
+    this.readingPositionFlushers.add(flush)
+    return () => { this.readingPositionFlushers.delete(flush) }
+  }
+
+  /** Finish pending reading samples before the Manager withdraws this binding. */
+  flushReadingPositions(): void {
+    notifySubscribers(this.readingPositionFlushers, '[session-controller] reading position')
+    this.readingPositionFlushers.clear()
+  }
+
+  private reopenAtTail = false
+
+  /** @inheritdoc */
+  readingPosition(key: string): SessionReadingPosition | undefined {
+    const history = this.options.history
+    const grant = this.historyGrant
+    if (history === undefined || grant === undefined) return undefined
+    const address = this.sessionAddress()
+    const epoch = this.historyEpoch
+    const current = (): boolean => this.historyEpoch === epoch && history.presentation(address) === grant
+    return {
+      read: () => current() ? history.readPosition(address, key) : undefined,
+      write: (value, options) => {
+        if (!current()) return
+        if (options) this.reopenAtTail = options.atTail
+        history.writePosition(address, key, value)
+      },
+    }
+  }
+
+  /**
+   * Expose confirmed history for retention when this view closes.
+   * @returns Confirmed durable blocks for synchronous admission under the receiving cache's budget.
+   */
+  releasedHistory(): {
+    grant: HistoryAuthorization
+    window: DurableHistoryWindow
+    older: readonly DurableHistoryWindow['entries'][]
+    displayedStart: number | undefined
+    atTail: boolean
+  } | undefined {
+    if (!this.historyConfirmed || this.historyGrant === undefined || this.historyHeader === undefined) return undefined
+    const atTail = this.reopenAtTail && this.desktopHistoryVersion !== undefined && this.address === undefined
+    const window: DurableHistoryWindow = {
+      header: this.historyHeader, entries: this.durableEntries, hasMore: this.hasMore || (atTail && this.consumedPages.length > 0),
+      ...(this.desktopHistoryVersion === undefined ? {} : { historyVersion: this.desktopHistoryVersion }),
+    }
+    const complete = this.running && window.historyVersion !== undefined && this.historyAvailability === 'confirmed'
+      && this.options.history?.desktop === undefined && this.matchesHistoryView(window)
+    return {
+      grant: this.historyGrant, older: this.consumedPages, atTail,
+      displayedStart: atTail ? this.durableEntries[0]?.event.seq : this.displayedStart,
+      window: complete ? { ...window, cachedTailComplete: true } : window,
+    }
+  }
+
+  /**
+   * Check Desktop retention authority when releasing a main view.
+   * @returns Whether this live versioned checkout can supply a Renderer preview.
+   */
+  canRetainRendererHistory(): boolean {
+    return !this.removed && this.address === undefined && this.historyAvailability === 'confirmed' && !!this.desktopHistoryVersion
+      && this.desktopHistoryBinding?.paged === true && this.options.history?.desktop?.available(this.desktopHistoryBinding) === true
+      && this.options.history.authorization(this.sessionAddress()) !== undefined
+  }
+
+  /**
+   * Identify a whole settled feed after the byte limit has selected the retainable records.
+   * @param retained Accepted history suffix from the departing Session.
+   * @returns An identity for an intact feed, or undefined for cropped or transient content.
+   */
+  retainHistoryView(retained: DurableHistoryWindow): object | undefined {
+    if (!this.matchesHistoryView(retained)) return undefined
+    this.historyViewKey = {}
+    return this.historyViewKey
+  }
+
+  private matchesHistoryView(retained: DurableHistoryWindow): boolean {
+    const visible = this.eventSource.getSnapshot()
+    return this.acceptedSubmissions.length === 0 && visible.historyEpoch === this.historyEpoch && visible.hasMore === retained.hasMore
+      && retained.entries[0]?.event.seq === Number(this.baseSeq) && visible.entries.length === retained.entries.length
+      && visible.entries.every((entry, i) => entry === retained.entries[i])
+  }
+
+  /**
+   * Transfer the current view identity once when a Conversation binding enters or leaves.
+   * @returns An opaque Renderer-local key or undefined when a fresh assembly is required.
+   */
+  takeHistoryViewKey(): object | undefined {
+    const key = this.historyViewKey
+    this.historyViewKey = undefined
+    return key
+  }
+
+  /**
+   * Finish the main-process checkout for this Session.
+   * @param retain Whether the inactive pool may retain the latest confirmed durable suffix.
+   */
+  releaseDesktopHistory(retain: boolean): void {
+    const binding = this.desktopHistoryBinding
+    if (binding === undefined) return
+    this.desktopHistoryBinding = undefined
+    this.previewTicket = undefined
+    const window = retain && binding.paged !== true ? this.releasedHistory()?.window : undefined
+    this.options.history?.desktop?.release(binding, window, this.desktopJournalReplaced, this.consumedPages)
+    this.desktopJournalReplaced = false
+  }
+
+  /**
+   * Read the one warm opening this binding may offer to its next follow.
+   * @param binding Checkout the opening belongs to.
+   * @param generation Open pass that asked for it.
+   * @param events Stream that will carry the hint.
+   * @returns A staged body only while this exact binding, pass, and stream are still current.
+   */
+  private async desktopHistoryCandidate(
+    binding: DesktopHistoryBinding, generation: number, events: SessionEventStream,
+  ): Promise<DesktopHistoryStagedOpening | undefined> {
+    const desktop = this.options.history?.desktop
+    if (desktop === undefined || this.desktopHistoryBinding !== binding
+      || generation !== this.openGeneration || this.events !== events) return undefined
+    if (binding.preview || (this.historyAvailability === 'cached' && this.desktopHistoryVersion)) return undefined
+    const staged = await desktop.candidate(binding)
+    return staged === undefined || this.desktopHistoryBinding !== binding
+      || generation !== this.openGeneration || this.events !== events ? undefined : staged
+  }
+
+  private async checkoutDesktopHistory(generation: number): Promise<void> {
+    const history = this.options.history
+    if (history?.desktop === undefined || this.desktopHistoryBinding !== undefined) return
+    const desktop = history.desktop
+    const address = this.sessionAddress()
+    const live = history.authorization(address)
+    const grant = history.presentation(address)
+    if (live === undefined || grant === undefined) return
+    const result = await desktop.open(address, live)
+    if (result === undefined) return
+    const binding: DesktopHistoryBinding = {
+      ticket: result.ticket, address, scope: desktopHistoryScope(live.route), ...(result.paged === true ? { paged: true } : {}),
+      ...(result.paged && result.preview ? { preview: true } : {}),
+    }
+    if (generation !== this.openGeneration || history.authorization(address) !== live || history.presentation(address) !== grant) {
+      desktop.release(binding)
+      return
+    }
+    this.desktopHistoryBinding = binding
+    const seed = desktopHistorySeed(result)
+    if (seed !== undefined && this.historyAvailability === 'unavailable' && history.rewindCandidate?.(address) === undefined) {
+      this.installHistorySeed(seed, grant)
+    } else if (result.paged && result.preview && this.historyAvailability === 'unavailable'
+      && history.rewindCandidate?.(address) === undefined) {
+      void desktop.preview(binding).then((window) => {
+        if (window && generation === this.openGeneration && this.desktopHistoryBinding === binding
+          && this.historyAvailability === 'unavailable' && this.openState === 'loading' && desktop.available(binding)
+          && history.authorization(address) === live && history.presentation(address) === grant
+          && history.rewindCandidate?.(address) === undefined) {
+          this.previewTicket = binding.ticket
+          this.installHistorySeed(window, grant)
+        }
+      })
+    }
+  }
+
+  private historyRetirementObserver: Parameters<NonNullable<SessionFace['observeDesktopHistoryRetirement']>>[0] | undefined
+
+  observeDesktopHistoryRetirement(observer: Parameters<NonNullable<SessionFace['observeDesktopHistoryRetirement']>>[0]): () => void {
+    this.historyRetirementObserver = observer
+    return () => {
+      if (this.historyRetirementObserver === observer) this.historyRetirementObserver = undefined
+    }
+  }
+
+  /**
+   * Apply an acknowledged notice on this binding. The observer must register before applying.
+   * @param revision Main-process retirement revision.
+   * @param acknowledge Confirm removal after the renderer commits.
+   */
+  retireDesktopHistory(revision: number, acknowledge: () => void): void {
+    const completion = Promise.withResolvers<undefined>()
+    const notice = { applied: false, accepting: true, epoch: undefined as number | undefined }
+    const apply = (): number | undefined => {
+      if (!notice.accepting) return undefined
+      if (!notice.applied) {
+        notice.applied = true
+        notice.epoch = this.clearDesktopHistory(false, completion.promise)
+      }
+      return notice.epoch
+    }
+    try {
+      this.historyRetirementObserver?.(revision, apply, () => {
+        if (notice.epoch === undefined) return
+        notice.epoch = undefined
+        completion.resolve(undefined)
+        acknowledge()
+      })
+    } finally {
+      notice.accepting = false
+      if (!notice.applied) {
+        this.clearDesktopHistory(false)
+        completion.resolve(undefined)
+      }
+    }
+  }
+
+  /** Clear visible and parked history while preserving the authenticated route. */
+  invalidateRewoundHistory(): Promise<void> {
+    this.options.history?.rewind?.(true)
+    this.discardHistory()
+    return this.resync()
+  }
+
+  /**
+   * Drop version-bound presentation and retry under the current local Host grant.
+   * @param compatibility Whether the Host omitted a version on an exact older response.
+   * @param beforeOpen Optional bounded wait for the renderer to commit removal.
+   * @returns The epoch that cleared the old history, or undefined if the session did not apply the notice.
+   */
+  invalidateDesktopHistoryVersion(compatibility = false, beforeOpen?: Promise<void>): number | undefined {
+    if (this.desktopHistoryBinding?.paged !== true
+      && !(this.options.history?.desktop !== undefined && this.historyAvailability === 'cached' && this.desktopHistoryVersion)) return
+    return this.clearDesktopHistory(compatibility, beforeOpen)
+  }
+
+  private clearDesktopHistory(compatibility: boolean, beforeOpen?: Promise<void>): number {
+    if (!compatibility) this.options.history?.rewind?.(true)
+    this.desktopHistoryCompatibility ||= compatibility
+    this.options.history?.resetProjections()
+    this.discardHistory()
+    const clearedEpoch = this.historyEpoch
+    void this.resync(beforeOpen).catch((error: unknown) => { console.error('[session-controller] history version resync failed:', error) })
+    return clearedEpoch
+  }
+
+  /** Recheck the exact binding and address captured before dispatch, including on a relay retry. */
+  private ownsSeek(read: Omit<SeekHistoryAuthority, 'historyVersion'>): boolean {
+    const preview = this.openState === 'loading' && this.historyAvailability === 'cached' && !!this.desktopHistoryVersion
+      && this.desktopHistoryBinding?.paged === true && this.historyGrant !== undefined
+      && this.options.history?.presentation(read.address) === this.historyGrant
+      && this.options.history.authorization(read.address) !== undefined
+    return (preview || (this.openState === 'open' && this.historyAvailability === 'confirmed')) && !this.desktopHistoryCompatibility
+      && this.openGeneration === read.generation && this.desktopHistoryBinding === read.binding
+      && (read.remoteHistoryEpoch === undefined || read.remoteHistoryEpoch === this.historyEpoch)
+      && sameHistoryValue(this.sessionAddress(), read.address) && this.options.history?.desktop?.available(read.binding) === true
+  }
+
+  private seekRevision = 0
+  private browserHistoryBinding = { browser: true } as const
+  private stopObservingSeekAccess: (() => void) | undefined
+
+  holdsSeekAuthority(authority: SeekHistoryAuthority): boolean {
+    if (authority.binding === this.browserHistoryBinding) {
+      const history = this.options.history
+      const address = authority.address
+      const live = history?.authorization(address)
+      return !this.removed && address.kind === 'session' && this.address === undefined && address.sessionId === this.sessionId
+        && this.openGeneration === authority.generation && this.historyEpoch === authority.remoteHistoryEpoch
+        && this.desktopHistoryVersion === authority.historyVersion && this.historyGrant !== undefined
+        && live !== undefined && history?.presentation(address) === this.historyGrant && history.seekCache?.()?.canSeek(address) === true
+        && (this.historyAvailability === 'confirmed' ? this.openingAuthorization === live : this.historyAvailability === 'cached')
+    }
+    const version = authority.remoteHistoryEpoch === undefined ? this.desktopHistoryVersion : this.remoteSeekVersion
+    return version === authority.historyVersion && this.ownsSeek(authority)
+  }
+
+  private browserSeekAuthority(startSeq: number, endSeq: number): SeekHistoryAuthority | undefined {
+    const historyVersion = this.desktopHistoryVersion
+    if (!historyVersion || !Number.isSafeInteger(startSeq) || !Number.isSafeInteger(endSeq)
+      || startSeq < 0 || endSeq <= startSeq || endSeq - startSeq > DESKTOP_HISTORY_PAGE_SIZE) return undefined
+    const authority = {
+      generation: this.openGeneration, binding: this.browserHistoryBinding, address: this.sessionAddress(),
+      remoteHistoryEpoch: this.historyEpoch, historyVersion,
+    }
+    if (!this.holdsSeekAuthority(authority)) return undefined
+    this.stopObservingSeekAccess ??= this.options.history?.seekCache?.()?.watchSeekAccess(this.sessionId, () => {
+      this.retireBrowserSeek()
+    })
+    return authority
+  }
+
+  private retireBrowserSeek(): void {
+    this.browserHistoryBinding = { browser: true }
+    this.seekRevision++
+    this.notifier.markDirty()
+  }
+
+  /** @inheritdoc */
+  peekHistory(startSeq: number, endSeq: number): SeekHistoryWindow | undefined {
+    const authority = this.browserSeekAuthority(startSeq, endSeq)
+    if (!authority) return undefined
+    const { address, historyVersion } = authority
+    const entries = this.options.history?.seekCache?.()?.readSeek(address, historyVersion, startSeq, endSeq)
+    return entries && { authority, entries, startSeq, endSeq, historyVersion }
+  }
+
+  private async seekBrowserHistory(startSeq: number, endSeq: number): Promise<SeekHistoryWindow | undefined> {
+    const events = this.events
+    const cut = this.acceptedCut
+    const confirmed = (): boolean => this.openState === 'open' && this.historyAvailability === 'confirmed'
+    if (!events || !cut || !confirmed()) return undefined
+    const authority = this.browserSeekAuthority(startSeq, endSeq)
+    if (!authority || cut.historyVersion !== authority.historyVersion || startSeq >= cut.endSeq) return undefined
+    const { address, historyVersion } = authority
+    endSeq = Math.min(endSeq, cut.endSeq)
+    const cache = this.options.history?.seekCache?.()
+    const cached = cache?.readSeek(address, historyVersion, startSeq, endSeq)
+    if (cached) return { authority, entries: cached, startSeq, endSeq, historyVersion }
+    let entries: readonly SessionLiveEventEntry[] | undefined
+    try {
+      entries = await events.seek(startSeq, endSeq, cut.endSeq - 1, historyVersion)
+    } catch (error) {
+      if (this.holdsSeekAuthority(authority)) await this.handleHistoryFailure(error)
+      return undefined
+    }
+    if (!entries || !this.holdsSeekAuthority(authority) || !confirmed()) return undefined
+    cache?.retainSeek(address, historyVersion, entries)
+    return { authority, entries, startSeq, endSeq, historyVersion }
+  }
+
+  private acceptRelayVersion(version: string): boolean {
+    if (this.remoteSeekVersion !== undefined && this.remoteSeekVersion !== version) {
+      void this.invalidateRewoundHistory()
+      return false
+    }
+    this.remoteSeekVersion = version
+    return true
+  }
+
+  async seekHistory(startSeq: number, endSeq: number): Promise<SeekHistoryWindow | undefined> {
+    const binding = this.desktopHistoryBinding
+    const desktop = this.options.history?.desktop
+    if (desktop === undefined) return this.seekBrowserHistory(startSeq, endSeq)
+    if (binding === undefined) return undefined
+    const read = {
+      generation: this.openGeneration, binding, address: this.sessionAddress(),
+      ...(binding.scope === undefined ? {} : { remoteHistoryEpoch: this.historyEpoch }),
+    }
+    if (!this.ownsSeek(read)) return undefined
+    const version = this.desktopHistoryVersion
+    const window = binding.scope === undefined
+      ? await desktop.localWindow(binding, startSeq, endSeq, version, this.acceptedCut)
+      : await desktop.relayWindow(binding, startSeq, endSeq, this.durableEntries.at(-1)?.event.seq, () => this.ownsSeek(read))
+    if (window === undefined || !this.ownsSeek(read)) return undefined
+    const { historyVersion } = window
+    if (this.historyAvailability === 'cached' && this.desktopHistoryVersion !== historyVersion) return undefined
+    const valid = binding.scope === undefined ? this.desktopHistoryVersion === historyVersion : this.acceptRelayVersion(historyVersion)
+    if (!valid) return undefined
+    return {
+      entries: historyEntries(window.entries), startSeq: window.startSeq, endSeq: window.endSeq, historyVersion,
+      authority: { ...read, historyVersion },
+    }
+  }
+
+  /**
+   * Read the binding identity used for history ownership.
+   * @returns the exact ordinary or direct subagent address of this binding.
+   */
+  historyAddress(): SessionAddress { return this.sessionAddress() }
+
+  /**
+   * Reopen under a replacement grant or ordinary compatibility route. An old verified generation cannot publish again.
+   * @param previous - grant known before the change.
+   * @param connected - whether a new physical follow may start.
+   */
+  historyAuthorizationChanged(previous: HistoryAuthorization | undefined, connected: boolean): void {
+    this.cancelHistoryFallback()
+    const address = this.sessionAddress()
+    const grant = this.options.history?.presentation(address)
+    const current = this.options.history?.authorization(address)
+    const interruptedPreview = current === undefined && this.options.history?.desktop !== undefined
+      && this.historyAvailability === 'cached' && !this.historyConfirmed && this.desktopHistoryVersion !== undefined
+    if (this.historyGrant !== undefined && (this.historyGrant !== grant || interruptedPreview)) this.discardHistory()
+    if (this.historyGrant === undefined || current === undefined) this.releaseDesktopHistory(false)
+    if (this.openState === 'cold') return
+    if (grant !== undefined && this.historyAvailability === 'unavailable') {
+      const seed = this.options.history?.read(address, grant)
+      if (seed !== undefined) this.installHistorySeed(seed, grant)
+    }
+    if (connected && (current !== undefined || grant === undefined)) {
+      this.resumeHistoryOpening()
+      return
+    }
+    if (grant !== undefined && this.historyAvailability !== 'unavailable') {
+      this.pauseHistoryPagination()
+      const durable = this.durableWindow()
+      const visible = this.eventSource.getSnapshot().entries
+      if (visible.length !== durable.length || visible.some((entry, index) => entry !== durable[index])) {
+        this.eventSource.replace(this.assistantStream.replace(durable), this.hasMore, this.historyEpoch)
+      }
+    }
+    if (previous?.route === undefined) this.historyFollowPaused = 'local'
+    else this.historyFollowPaused = grant === undefined ? 'relay' : 'continuous-relay'
+    this.openGeneration++
+    const events = this.events
+    this.events = undefined
+    this.openPromise = null
+    this.openState = 'loading'
+    void events?.dispose()
+    this.notifier.markDirty()
+  }
+
+  /** Discard local presentation when a replacement Host cannot confirm its owner. */
+  resumeWithoutLocalAuthority(): void {
+    if (this.historyFollowPaused !== 'local') return
+    this.discardHistory()
+    this.resumeHistoryOpening()
+  }
+
+  private resumeHistoryOpening(): void {
+    const waiting = this.suspendedOpening
+    this.suspendedOpening = undefined
+    this.historyFollowPaused = undefined
+    const opening = this.resync()
+    if (waiting !== undefined) void opening.then(waiting.resolve, waiting.reject)
+  }
+
+  /** Give a replacement relay event carrier time to announce its route before compatibility follow. */
+  resumeHistoryFollow(): void {
+    if (this.historyFollowPaused === 'relay' && this.historyFallbackTimer === undefined) {
+      this.historyFallbackTimer = setTimeout(() => {
+        this.historyFallbackTimer = undefined
+        this.historyFollowPaused = undefined
+        void this.open()
+      }, RELAY_HISTORY_AUTHORIZATION_GRACE_MS)
+    }
+  }
+
+  /** Cancel compatibility recovery when its authenticated event carrier ends. */
+  cancelHistoryFallback(): void {
+    clearTimeout(this.historyFallbackTimer)
+    this.historyFallbackTimer = undefined
+  }
+
+  private finishSuspendedOpening(): void {
+    this.suspendedOpening?.resolve(undefined)
+    this.suspendedOpening = undefined
+  }
+
+  /**
+   * Remove visible history and stop the current follow after an access refusal.
+   * @param failure - definitive access failure of this address or route.
+   */
+  revokeHistory(failure: RemoteFailure): void {
+    this.cancelHistoryFallback()
+    this.finishSuspendedOpening()
+    this.historyFollowPaused = undefined
+    this.discardHistory()
+    if (this.openState === 'cold') return
+    this.openGeneration++
+    const events = this.events
+    this.events = undefined
+    this.openPromise = null
+    this.openError = failure
+    this.openState = 'error'
+    void events?.dispose()
+    this.notifier.markDirty()
+  }
+
+  private installHistorySeed(seed: DurableHistoryWindow, grant: HistoryAuthorization): void {
+    this.historyGrant = grant
+    this.historyViewKey = seed.viewKey
+    this.cachedTailComplete = seed.viewKey !== undefined || seed.cachedTailComplete === true
+    this.historyHeader = seed.header
+    this.desktopHistoryVersion = seed.historyVersion
+    this.historyConfirmed = false
+    this.durableEntries = [...seed.entries]
+    this.consumedPages = []
+    this.baseSeq = SessionLogOffset(seed.entries[0]?.event.seq ?? 0)
+    this.hasMore = seed.hasMore
+    this.historyWasPartial ||= seed.hasMore
+    this.historyAvailability = 'cached'
+    this.eventSource.replace(seed.entries, seed.hasMore, this.historyEpoch)
+    this.notifier.markDirty()
+  }
+
+  private discardHistory(): void {
+    this.releaseDesktopHistory(false)
+    this.historyEpoch++
+    this.openingAuthorization = undefined
+    this.historyGrant = undefined
+    this.historyHeader = undefined
+    this.historyViewKey = undefined
+    this.reopenAtTail = false
+    this.displayedStart = undefined
+    this.acceptedCut = undefined
+    this.desktopHistoryVersion = undefined
+    this.remoteSeekVersion = undefined
+    this.historyConfirmed = false
+    this.historyAvailability = 'unavailable'
+    this.assistantStream.replace([])
+    this.durableEntries = []
+    this.consumedPages = []
+    this.hasMore = false
+    this.baseSeq = SessionLogOffset(0)
+    this.clearOlderHistory()
+    const visible = this.eventSource.getSnapshot()
+    if (visible.entries.length > 0 || visible.hasMore) this.eventSource.replace([], false)
+  }
+
+  private durableWindow(): readonly SessionLiveEventEntry[] {
+    if (this.consumedPages.length === 0) return this.durableEntries
+    return [...this.consumedPages].reverse().flat().concat(this.durableEntries)
+  }
+
+  private handleHistoryFailure(error: unknown): Promise<void> | undefined {
+    if (!isRemoteFailure(error)) return
+    const code: string = error.code
+    const grant = this.events?.requestAuthority
+    if (code === 'history-version-changed' && this.openState === 'open') return this.invalidateRewoundHistory()
+    if (code === 'history-route-changed' && grant?.route !== undefined && grant.route.continuityEpoch === undefined && this.options.history !== undefined) {
+      const address = this.sessionAddress()
+      // A terminal iterator cannot restart. Replace its logical owner before the Manager handles the old route.
+      const events = this.events
+      this.events = undefined
+      this.openGeneration++
+      this.openPromise = null
+      this.openState = 'loading'
+      this.discardHistory()
+      void events?.dispose()
+      this.options.history.invalidate(address, grant, error)
+      return this.open()
+    }
+    this.options.history?.invalidate(this.sessionAddress(), grant, error)
+    return undefined
   }
 
   // ---- Private ----
@@ -754,7 +1463,91 @@ export class Session implements SessionFace {
     this.openState = 'loading'
     this.openError = null
     this.notifier.markDirty()
-    const events = new SessionEventStream(this.remote, this.sessionAddress(), {
+    if (this.options.history?.desktop !== undefined) {
+      await this.checkoutDesktopHistory(generation)
+      if (generation !== this.openGeneration) return
+    }
+    const desktop = this.options.history?.desktop
+    const binding = this.desktopHistoryBinding
+    // The opening callback closes over this stream, so its type is fixed before it is built.
+    const events: SessionEventStream = new SessionEventStream(this.remote, this.sessionAddress(), {
+      ...(desktop === undefined || binding?.scope === undefined || binding.paged !== true ? {} : {
+        readRelayPage: async (throughSeq, endSeq) => {
+          const startSeq = Math.floor((endSeq - 1) / DESKTOP_HISTORY_PAGE_SIZE) * DESKTOP_HISTORY_PAGE_SIZE
+          const epoch = this.historyEpoch
+          const page = await desktop.relaySeek(binding, { startSeq, endSeq, throughSeq })
+          if (page === undefined || this.desktopHistoryBinding !== binding || generation !== this.openGeneration
+            || this.historyEpoch !== epoch || this.events !== events) return undefined
+          if (!this.acceptRelayVersion(page.historyVersion)) return undefined
+          return { records: page.entries, hasMore: startSeq > 0 }
+        },
+      }),
+      ...(desktop === undefined || binding?.paged !== true || (binding.scope === undefined && this.desktopHistoryCompatibility)
+        ? {} : { desktopHistory: {
+          versionLost: (compatibility) => {
+            if (generation === this.openGeneration && this.events === events) this.invalidateDesktopHistoryVersion(compatibility)
+          },
+          read: async (request, throughSeq, version) => {
+            if (this.desktopHistoryBinding !== binding) return undefined
+            const page = await desktop.page(binding, request, throughSeq, version)
+            return page === undefined || this.desktopHistoryBinding !== binding
+              ? undefined : { records: page.entries, hasMore: page.hasMore }
+          },
+          opening: async (): Promise<DesktopHistoryStagedOpening | undefined> =>
+            this.desktopHistoryCandidate(binding, generation, events),
+          // Re-read permission at publication time: a revocation can arrive after the hint.
+          available: (): boolean => this.desktopHistoryBinding === binding
+          && generation === this.openGeneration && this.events === events && desktop.available(binding),
+          revalidate: (opening: DesktopHistoryOpening): Promise<boolean> =>
+            this.desktopHistoryBinding === binding && generation === this.openGeneration && this.events === events
+              ? desktop.verify(binding, opening) : Promise.resolve(false),
+        } }),
+      history: () => {
+        const authorization = this.options.history?.authorization(this.sessionAddress())
+        if (authorization === undefined) return undefined
+        const address = this.sessionAddress()
+        const held = this.historyGrant !== undefined && this.historyGrant === this.options.history?.presentation(address)
+        const candidate = this.options.history?.rewindCandidate?.(address)
+        if (candidate?.historyVersion !== undefined) return { authorization, version: candidate.historyVersion, rewound: true }
+        const start = this.displayedStart ?? this.options.history?.displayedStart?.(address)
+          ?? (held && this.durableEntries.length > 0 ? this.baseSeq : undefined)
+        return {
+          authorization, ...(start === undefined ? {} : { start }),
+          ...(held && this.desktopHistoryVersion !== undefined ? { version: this.desktopHistoryVersion } : {}),
+        }
+      },
+      priorWindow: (version, rewound) => {
+        if (rewound) {
+          const candidate = this.options.history?.rewindCandidate?.(this.sessionAddress())
+          return candidate?.historyVersion === version ? candidate : undefined
+        }
+        if (this.desktopHistoryVersion !== version || this.historyHeader === undefined || this.historyGrant === undefined
+          || this.historyGrant !== this.options.history?.presentation(this.sessionAddress())) return undefined
+        return { header: this.historyHeader, entries: this.durableWindow() }
+      },
+      forgetVersion: () => {
+        if (generation !== this.openGeneration || this.events !== events) return
+        this.desktopHistoryVersion = undefined
+        this.retireBrowserSeek()
+      },
+      rewound: () => {
+        if (generation !== this.openGeneration || this.events !== events) return
+        void this.invalidateRewoundHistory().catch((error: unknown) => {
+          console.error('[session-controller] rewind history resync failed:', error)
+        })
+      },
+      carrierFailed: () => { this.pauseHistoryPagination() },
+      // Runs before the stream accepts the generation and moves its cursor. A staged window
+      // that lost its permission here must not commit, or the rejected cursor would become
+      // the baseline the ordinary fallback is measured against.
+      admitOpening: (page) => {
+        if (generation !== this.openGeneration || this.events !== events) return false
+        if (page.staged !== true || this.stagedStillAllowed()) return true
+        // The opening is refused before it can commit, so the stream is still uncommitted and
+        // can wait for an admitted one. Withdrawing the hint makes the next answer the Host's.
+        events.retireWarmOpening()
+        return false
+      },
       publish: (change) => {
         if (generation !== this.openGeneration || this.events !== events) return
         this.acceptEventChange(change)
@@ -766,11 +1559,19 @@ export class Session implements SessionFace {
     this.events = events
     try {
       await events.open(HISTORY_PAGE_OPTIONS)
-      if (generation !== this.openGeneration || this.events !== events) return
+      if (generation !== this.openGeneration || this.events !== events) {
+        await this.openPromise
+        return
+      }
       this.openState = 'open'
     } catch (error) {
-      if (generation !== this.openGeneration || this.events !== events) return
+      if (generation !== this.openGeneration || this.events !== events) {
+        await this.openPromise
+        return
+      }
       if (!isRemoteFailure(error)) throw error
+      await this.handleHistoryFailure(error)
+      if (generation !== this.openGeneration || this.events !== events) return
       this.events = undefined
       this.openState = 'error'
       this.openError = error
@@ -788,14 +1589,17 @@ export class Session implements SessionFace {
           change.hasMore,
           change.page.projections === undefined ? undefined : projectionsBaseline(change.page.projections),
           change.page.assistantStream,
+          change.page,
         )
         return
       case 'prepend':
+        this.retainDesktopHistory(change.entries, change.page.historyVersion)
         if (this.olderRequest !== null) {
           this.olderRequest.page = { entries: change.entries, hasMore: change.hasMore }
         } else this.prependWindow(change.entries, change.hasMore)
         return
       case 'append':
+        this.durableEntries.push(change.entry)
         this.publishAssistantEntry(this.assistantStream.acceptDurable(change.entry))
         return
       case 'assistant-stream':
@@ -803,32 +1607,105 @@ export class Session implements SessionFace {
     }
   }
 
+  /**
+   * Re-read, synchronously, everything a staged window depends on.
+   * The stream validated its own awaits, but this callback runs later and is the last point
+   * before the held records become visible.
+   * @returns Whether this Session still holds the binding and permission the body came from.
+   */
+  private stagedStillAllowed(): boolean {
+    const binding = this.desktopHistoryBinding
+    const desktop = this.options.history?.desktop
+    return binding !== undefined && desktop !== undefined && desktop.available(binding)
+  }
+
   /** Replace the complete contiguous window and apply page-owned projection metadata. */
   private installWindow(
-    entries: readonly SessionEventLikeEntry[],
+    entries: readonly SessionLiveEventEntry[],
     hasMore: boolean,
-    projections?: ProjectionsBaseline,
-    assistantStream?: SessionAssistantStreamBaseline,
+    projections: ProjectionsBaseline | undefined,
+    assistantStream: SessionAssistantStreamBaseline | undefined,
+    page: Extract<SessionJournalChange, { type: 'replace' | 'prepend' }>['page'],
   ): void {
-    // A durable gap-repair page has no assistant baseline. Clearing transient
-    // attempts makes a held notification reopen follow once for an atomic
-    // page/baseline pair instead of applying it to an unrelated repair cut.
-    const visible = this.assistantStream.replace(entries, assistantStream)
-    if (this.olderRequest !== null && this.loadingOlder && !this.olderRequest.recovering) {
-      this.olderRequest.invalidated = true
-      this.olderRequest.page = null
-    } else this.clearOlderHistory()
+    const versionChanged = this.desktopHistoryVersion !== undefined && page.historyVersion !== undefined
+      && this.desktopHistoryVersion !== page.historyVersion
+    const prior = page.authority && (this.desktopHistoryVersion === undefined || this.desktopHistoryVersion === page.historyVersion)
+      ? this.durableWindow() : []
+    const before = this.eventSource.getSnapshot()
+    const reconciled = page.authority && this.historyHeader !== undefined && page.header !== undefined
+      ? reconcileHistory(prior, this.historyHeader, entries, page.header)
+      : { entries, continuity: 'shared', sharedPrefix: 0 }
+    if (versionChanged) {
+      this.displayedStart = undefined
+      this.options.history?.rewind?.(false)
+    }
+    if (versionChanged || reconciled.continuity !== 'shared') {
+      if (reconciled.continuity === 'branched' && page.authorization !== undefined) this.desktopJournalReplaced = true
+      if (this.options.history !== undefined) this.options.history.resetProjections()
+      else this.projections.clear()
+    }
+    // A page used for gap repair shares the physical grant, but only a follow opening establishes it.
+    const grant = page.authorization === undefined ? undefined : this.options.history?.presentation(this.sessionAddress())
+    // A v4 follow and its private pages attest the same journal. Even on the same
+    // route, a replacement must fence pending reads unless it proves continuity.
+    const relay = this.desktopHistoryBinding?.scope !== undefined
+    if (versionChanged || grant !== this.historyGrant
+      || (relay && (page.historyVersion === undefined || page.historyVersion !== this.remoteSeekVersion))) {
+      this.historyEpoch++
+    }
+    if (relay) this.remoteSeekVersion = page.historyVersion
+    this.historyGrant = grant
+    this.openingAuthorization = page.authorization
+    this.historyViewKey = undefined
+    this.historyHeader = page.header ?? (page.authorization === undefined ? undefined : this.historyHeader)
+    this.desktopHistoryVersion = page.historyVersion
+    this.retainDesktopHistory(entries, page.historyVersion)
+    // Only an opening the Host itself delivered teaches Main a range a later open may replace.
+    const accepted = page.acceptedOpening
+    const binding = this.desktopHistoryBinding
+    const tail = entries.at(-1)?.event.seq
+    if (page.authority && page.staged !== true && binding?.scope !== undefined && tail !== undefined) {
+      const startSeq = entries[0]?.event.seq ?? tail
+      const held = binding.ticket === this.previewTicket && page.historyVersion !== undefined && !versionChanged
+        && reconciled.continuity === 'shared' && prior[0]?.event.seq === startSeq && prior.at(-1)?.event.seq === tail
+      if (!held) this.options.history?.desktop?.relayWarm(binding, {
+        startSeq, endSeq: tail + 1, throughSeq: tail,
+        ...(page.historyVersion === undefined ? {} : { historyVersion: page.historyVersion }),
+      })
+    }
+    this.previewTicket = undefined
+    // A window installed without an accepted opening - a gap repair, or a follow that carried
+    // no version - says nothing new about the cut. Keeping the previous one is what lets a read
+    // stay bounded after such a window lands; a changed version still drops it.
+    if (accepted !== undefined && accepted.historyVersion === page.historyVersion) {
+      this.acceptedCut = { historyVersion: page.historyVersion, endSeq: accepted.endSeq }
+    } else if (this.acceptedCut?.historyVersion !== page.historyVersion) {
+      this.acceptedCut = undefined
+    }
+    if (page.authority && accepted !== undefined && binding?.paged === true && binding.scope === undefined
+      && accepted.historyVersion === page.historyVersion) {
+      this.options.history?.desktop?.adopt(binding, accepted)
+    }
+    this.options.history?.rewindCandidate?.(this.sessionAddress(), true)
+    this.historyConfirmed = page.authorization !== undefined
+    this.cachedTailComplete = false
+    this.historyAvailability = 'confirmed'
+    this.durableEntries = [...reconciled.entries]
+    this.consumedPages = []
+    const visible = this.assistantStream.replace(reconciled.entries, assistantStream)
+    this.clearOlderHistory()
     this.baseSeq = SessionLogOffset(entries[0]?.event.seq ?? 0)
     this.hasMore = hasMore
+    if (entries.length > 0) this.rememberDisplayedStart()
     this.historyWasPartial ||= hasMore
-    if (this.pendingHistory !== null) {
-      this.pendingHistory.beforeSeq = this.baseSeq
-      this.pendingHistory.hasMore = hasMore
-      this.pendingHistory.pages.length = 0
-    }
     if (visible.some(entry => entry.event.type === 'turn/start')) this.firstPromptPendingTurn = false
     if (projections !== undefined) this.projections.seed(projections)
-    this.eventSource.replace(visible, hasMore)
+    const priorVisibleIsDurable = before.entries.length === prior.length
+      && before.entries.every((entry, index) => entry === prior[index])
+    if (page.authority && before.historyEpoch === this.historyEpoch && reconciled.continuity === 'shared' && priorVisibleIsDurable
+      && visible.length === entries.length && before.hasMore === hasMore && reconciled.sharedPrefix === prior.length) {
+      if (entries.length > prior.length) this.eventSource.appendHistory(reconciled.entries.slice(prior.length))
+    } else this.eventSource.replace(visible, hasMore, this.historyEpoch)
     // A new follow baseline replaces confirmed optimistic inputs with Host-owned rows.
     // Receipt-backed inputs are accepted, not failed, even if their history is outside this window.
     if (projections !== undefined) {
@@ -848,12 +1725,28 @@ export class Session implements SessionFace {
     this.notifier.markDirty()
   }
 
+  private retainDesktopHistory(entries: readonly SessionLiveEventEntry[], historyVersion: string | undefined): void {
+    const binding = this.desktopHistoryBinding
+    const start = entries[0]?.event.seq
+    const tail = entries.at(-1)?.event.seq
+    if (binding?.paged === true && binding.scope === undefined && start !== undefined && tail !== undefined && historyVersion !== undefined
+      && historyVersion === this.desktopHistoryVersion) {
+      this.options.history?.desktop?.retain(binding, historyVersion, start, tail + 1)
+    }
+  }
+
+  private pauseHistoryPagination(): void {
+    if (this.historyAvailability === 'confirmed') this.historyAvailability = 'cached'
+    this.clearOlderHistory()
+  }
+
   private publishAssistantEntry(result: ClientAssistantStreamResult): void {
     if (result?.type === 'rebaseline') {
       const events = this.events
-      queueMicrotask(() => {
-        if (events !== undefined && this.events === events) events.restart()
-      })
+      if (events !== undefined) {
+        this.pauseHistoryPagination()
+        events.restart()
+      }
       return
     }
     if (result?.type === 'settlement') {
@@ -877,8 +1770,14 @@ export class Session implements SessionFace {
     }
   }
 
+  private rememberDisplayedStart(): void {
+    if (this.historyGrant === undefined) return
+    const previous = this.displayedStart ?? this.options.history?.displayedStart?.(this.sessionAddress())
+    this.displayedStart = Math.min(this.baseSeq, previous ?? this.baseSeq)
+  }
+
   /** Prepend one stream-validated history page. */
-  private prependWindow(entries: readonly SessionEventLikeEntry[], hasMore: boolean): void {
+  private prependWindow(entries: readonly SessionLiveEventEntry[], hasMore: boolean): void {
     if (this.pendingHistory !== null) {
       const pending = this.pendingHistory
       pending.beforeSeq = entries[0] === undefined ? pending.beforeSeq : SessionLogOffset(entries[0].event.seq)
@@ -888,7 +1787,9 @@ export class Session implements SessionFace {
     }
     this.baseSeq = entries[0] === undefined ? this.baseSeq : SessionLogOffset(entries[0].event.seq)
     this.hasMore = hasMore
+    if (entries.length > 0) this.rememberDisplayedStart()
     this.historyWasPartial ||= hasMore
+    if (entries.length > 0) this.consumedPages.push(entries)
     this.eventSource.prepend(entries, hasMore)
   }
 
@@ -1035,6 +1936,8 @@ export class Session implements SessionFace {
   private failEventStream(events: SessionEventStream, generation: number, error: unknown): void {
     if (generation !== this.openGeneration || this.events !== events) return
     if (!isRemoteFailure(error)) throw error
+    void this.handleHistoryFailure(error)
+    if (generation !== this.openGeneration || this.events !== events) return
     this.openGeneration++
     this.clearOlderHistory()
     this.events = undefined
@@ -1061,6 +1964,12 @@ export class Session implements SessionFace {
       removed: this.removed,
       openState: this.openState,
       openError: this.openError,
+      historyAvailability: this.historyAvailability,
+      ...(this.historyAvailability === 'cached' && this.cachedTailComplete ? { cachedTailComplete: true as const } : {}),
+      historyEpoch: this.historyEpoch,
+      ...(this.seekRevision === 0 ? {} : { seekRevision: this.seekRevision }),
+      ...this.promptAuthority(),
+      ...this.queueAuthority(),
       hasMore: this.hasMore,
       historyWasPartial: this.historyWasPartial,
       loadingOlder: this.loadingOlder,
@@ -1072,6 +1981,45 @@ export class Session implements SessionFace {
       // The flag is set before the receipt; the Session leaves blank only once the Host accepted the prompt.
       awaitingFirstTurn: this.firstPromptPendingTurn && !this.blankBit,
     }
+  }
+
+  private queueAuthority(): Pick<SessionSnapshot, 'queueActionsAvailable' | 'queueRouteIdentity'> {
+    const available = this.canUpdateQueue() ? { queueActionsAvailable: true as const } : {}
+    const grant = this.historyGrant
+    if (this.removed || this.address !== undefined || grant === undefined || this.historyAvailability === 'unavailable'
+      || this.options.history?.presentation(this.sessionAddress()) !== grant) return available
+    const route = grant.route
+    if (route !== undefined && !route.continuityEpoch) return available
+    // The transport authority changes on reconnect and restart. A persisted
+    // draft locates its original Session here and revalidates its receipt via
+    // the current authorized route before sending.
+    return { ...available, queueRouteIdentity: JSON.stringify([route?.serverId ?? null, this.sessionId]) }
+  }
+
+  private promptAuthority(): Pick<SessionSnapshot,
+    'mutationAuthority' | 'parkedHistoryOwner' | 'promptHistoryOwner' | 'promptRouteIdentity' | 'promptRouteEpoch'> {
+    const grant = this.historyGrant
+    if (this.removed || this.address !== undefined || grant === undefined || this.historyAvailability === 'unavailable') return {}
+    const address = this.sessionAddress()
+    if (this.options.history?.presentation(address) !== grant) return {}
+    const route = grant.route
+    const opening = this.openingAuthorization
+    const live = opening !== undefined && this.openState === 'open' && this.historyAvailability === 'confirmed'
+      && this.options.history.authorization(address) === opening
+    const retained = {
+      promptHistoryOwner: grant.ownerEpoch,
+      ...(this.historyAvailability === 'cached' ? { parkedHistoryOwner: grant.ownerEpoch } : {}),
+    }
+    if (route === undefined) {
+      if (grant.supportsExpectedPromptTurn !== true) return {}
+      return live && opening.supportsExpectedPromptTurn === true ? { ...retained, mutationAuthority: grant.ownerEpoch } : retained
+    }
+    if (route.supportsExpectedPromptTurn !== true || !route.continuityEpoch) return {}
+    const promptRouteIdentity = JSON.stringify([grant.ownerEpoch, route.serverId, route.continuityEpoch, this.sessionId])
+    if (live && opening.route?.supportsExpectedPromptTurn === true) {
+      return { ...retained, mutationAuthority: grant.ownerEpoch, promptRouteIdentity, promptRouteEpoch: opening.route.routeEpoch }
+    }
+    return { ...retained, promptRouteIdentity }
   }
 
   private sessionAddress(): SessionAddress {
@@ -1100,4 +2048,40 @@ function attachmentRefsIn(content: unknown): readonly (ImageAttachmentRef | File
     }
   }
   return refs
+}
+
+function reconcileHistory(
+  prior: readonly SessionLiveEventEntry[],
+  priorHeader: SessionWireHeader,
+  next: readonly SessionLiveEventEntry[],
+  header: SessionWireHeader,
+): { entries: readonly SessionLiveEventEntry[]; continuity: 'shared' | 'branched' | 'unknown'; sharedPrefix: number } {
+  if (!sameHistoryValue(priorHeader, header)) return { entries: next, continuity: 'branched', sharedPrefix: 0 }
+  const priorStart = prior[0]?.event.seq ?? 0
+  const nextStart = next[0]?.event.seq ?? 0
+  const commonStart = Math.max(priorStart, nextStart)
+  const priorEnd = prior.at(-1)?.event.seq ?? -1
+  const nextEnd = next.at(-1)?.event.seq ?? -1
+  const commonEnd = Math.min(priorEnd, nextEnd)
+  if (prior.length > 0 && next.length > 0 && commonStart > commonEnd) {
+    return { entries: next, continuity: 'unknown', sharedPrefix: 0 }
+  }
+  let shared = 0
+  for (let seq = commonStart; seq <= commonEnd; seq += 1) {
+    if (!sameHistoryValue(prior[seq - priorStart], next[seq - nextStart])) {
+      return { entries: withSharedPrefix(), continuity: 'branched', sharedPrefix: 0 }
+    }
+    shared += 1
+  }
+  return {
+    entries: withSharedPrefix(), continuity: priorEnd > nextEnd ? 'branched' : 'shared',
+    sharedPrefix: priorStart === nextStart ? shared : 0,
+  }
+
+  function withSharedPrefix(): readonly SessionLiveEventEntry[] {
+    if (shared === 0) return next
+    const sharedOffset = commonStart - nextStart
+    return next.map((entry, index) => index >= sharedOffset && index < sharedOffset + shared
+      ? prior[nextStart + index - priorStart] ?? entry : entry)
+  }
 }

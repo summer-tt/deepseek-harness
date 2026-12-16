@@ -33,6 +33,8 @@ A contribution is a client-owned command; a host-name collision fails loudly. It
 
 A popupSelect spec may supply `searchLabels()` to resolve its placeholder, empty-catalog text, and no-match text for each opening. Omitted labels retain the shell's generic copy; labels from one popup never carry into the next.
 
+A popupSelect command can delegate bare Enter and menu picks to its initiating composer through [`openInComposer`](src/client/contract.ts). If that composer opens its picker, the runtime consumes the command token. A menu pick preserves draft attachments. With no composer identity or a declined request, the command opens its own popup.
+
 Options may carry `group: { name, label }`: `name` identifies the group and `label` supplies its localized sticky heading. Equal names share one group; groups retain first-occurrence order in the loaded options, including when a query hides earlier rows. Ungrouped options form one headingless block at their first occurrence. Groups without matching rows are hidden.
 
 Popup search uses the shared [text search](../../util/text-search/README.md): labels match fuzzily, details match as substrings, and rows rank by match within each group. A blank query keeps every row in group order. Rendering, keyboard navigation, and selection use the same filtered order.

@@ -13,6 +13,8 @@ interface InboxSplice {
   readonly removedCount?: number
   readonly inserted: readonly InboxIdentity[]
   readonly outcome?: 'canceled'
+  readonly queueEditTransferred?: true
+  readonly editReceipt?: unknown
 }
 
 interface PendingSnapshot {
@@ -89,14 +91,18 @@ function applySplice(
   const priorPending = previous?.state.pending ?? EMPTY_PENDING
   const inserted = splice.inserted
   const removedCount = splice.removedCount ?? 0
-  if (removedCount > 0 && splice.outcome !== 'canceled') {
+  // Moving an interval keeps every removed ID present. Transferring to the
+  // Composer removes a row without admitting it to any turn.
+  if (removedCount > 0 && splice.outcome !== 'canceled' && splice.queueEditTransferred !== true && splice.editReceipt === undefined) {
     const pending = materializePending(priorPending)
     const removed = pending.splice(splice.start, removedCount, ...inserted)
-    return {
+    const insertedIds = new Set(inserted.map(message => message.id))
+    const claimed = removed.filter(message => !insertedIds.has(message.id))
+    if (claimed.length > 0) return {
       pending: { kind: 'snapshot', ids: pending },
-      currentClaimed: new Set(removed.map(message => message.id)),
+      currentClaimed: new Set(claimed.map(message => message.id)),
       claimSeq: seq,
-      firstClaimedHuman: removed.find(message => message.source.kind === 'user')?.id,
+      firstClaimedHuman: claimed.find(message => message.source.kind === 'user')?.id,
     }
   }
   const currentClaimed = withoutInserted(

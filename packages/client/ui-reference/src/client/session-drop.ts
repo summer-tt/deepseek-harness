@@ -7,6 +7,7 @@ import type { SessionDragType } from '@deepseek-ai/dsh-client-ui-workspace/clien
 import { formatSessionReferenceMention } from '@deepseek-ai/dsh-session-reference/grammar'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { NS, type ReferenceKey } from './locales.ts'
+import { crossHostReference, sessionRoute } from './session-target.ts'
 import {
   ComposerDrop, SessionDropZone,
   type ComposerDropInjected, type SessionDrag, type SessionDropTarget, type SessionDropZoneInjected,
@@ -113,14 +114,20 @@ function sessionReference(summary: SessionSummary): ReferenceInsert {
  * @param ctx - reference plugin's Session, Conversation, and Slot dependencies.
  * @param t - localized failure feedback.
  */
-export function registerSessionDrop(ctx: Context, t: (key: ReferenceKey) => string): void {
+export function registerSessionDrop(ctx: Context, t: (key: ReferenceKey, params?: Record<string, unknown>) => string): void {
   const inputOf = (sessionId: SessionId) => {
     const binding = ctx.sessions.binding(sessionId)
     return binding === undefined ? undefined : ctx.conversation.input.for(binding.ctx)
   }
-  const listed = (sessionId: SessionId) => ctx.sessions.list.getSnapshot().byId[sessionId]
+  const listed = (composer: SessionId, dragged: SessionId): SessionSummary | undefined => {
+    const workspace = ctx.workspaces.list.getSnapshot()
+    if (workspace.phase === 'pending' || workspace.archivedSessionIds.includes(dragged) || dragged === composer) return undefined
+    const row = ctx.sessions.list.getSnapshot().byId[dragged]
+    if (row?.blank || (row?.origin === 'subagent' && (row.parentId !== composer || sessionRoute(dragged) !== sessionRoute(composer)))) return undefined
+    return row
+  }
   const drops = trackSessionDrops((composer, dragged) =>
-    listed(dragged) !== undefined && inputOf(composer)?.canInsertReferences() === true)
+    listed(composer, dragged) !== undefined && inputOf(composer)?.canInsertReferences() === true)
   ctx.effect(() => drops.dispose, 'ui-reference: Session drop tracking')
   const composer: ComposerDropInjected = { registerComposer: drops.register }
   const zone: SessionDropZoneInjected = {
@@ -129,7 +136,7 @@ export function registerSessionDrop(ctx: Context, t: (key: ReferenceKey) => stri
       const input = inputOf(composerId)
       // A Session released during the drag has no draft left to report into.
       if (input === undefined) return
-      const summary = listed(dragged)
+      const summary = listed(composerId, dragged)
       // The draft can become uneditable, and the Session can leave the list, between dragstart and drop.
       if (summary === undefined || !drops.editable(composerId) || !input.canInsertReferences()) {
         input.notify('error', t('drop.referenceFailed'))
@@ -137,7 +144,15 @@ export function registerSessionDrop(ctx: Context, t: (key: ReferenceKey) => stri
       }
       // Focus first: it restores the draft's caret, which an edit made inside a drop event otherwise reads from the page selection.
       input.focus()
-      if (!input.addReferences([sessionReference(summary)])) input.notify('error', t('drop.referenceFailed'))
+      let reference: ReferenceInsert
+      if (sessionRoute(composerId) === sessionRoute(dragged)) {
+        reference = sessionReference(summary)
+      } else {
+        const label = summary.title ?? summary.id
+        const address = ctx.get('zenSessionTargets')?.locate(composerId, dragged)
+        reference = crossHostReference(label, address, t('sessionTarget.unavailable', { label }))
+      }
+      if (!input.addReferences([reference])) input.notify('error', t('drop.referenceFailed'))
     },
   }
   ctx.slots.inject('conversation.input.overlay', () => ctx.slots.register({

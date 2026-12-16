@@ -1178,6 +1178,73 @@ Host service backing the generated `ctx.remote.session` namespace.
 
 ```ts cordis-catalog
 /**
+ * Enable process-local history receipts on the private Desktop Host.
+ * @param peer Authenticated browser peer of this Desktop Host.
+ * @param revoked Sends a Session revocation to Desktop Main.
+ * @returns The current receipt lookup for Desktop Main's private control channel.
+ */
+registerDesktopHistory(peer: PeerScope, revoked: (id: SessionId) => void): (id: SessionId, range?: DesktopHistoryVersionRange, knownHistoryVersion?: string) => Promise<DesktopHistoryVersionReceipt | undefined>
+
+/**
+ * Register the Desktop callback for invalidated remote history.
+ * @param revoked - discard the named Session in the affected relay scope.
+ */
+registerDesktopRelayHistory(revoked: (id: SessionId, scope: DesktopHistoryScope) => void): void
+
+/**
+ * Register the reader for older Desktop history pages.
+ * @param reader - fetch a page under the specified relay grant.
+ * @returns A disposer that removes only this reader.
+ */
+registerDesktopRelayPageReader(reader: NonNullable<SessionController['desktopRelayPageReader']>): () => void
+
+/**
+ * Request a page from the registered Desktop relay reader.
+ * @param id - Session to read.
+ * @param scope - relay server and cache authorization.
+ * @param throughSeq - inclusive journal cut.
+ * @param beforeSeq - exclusive upper bound of the page.
+ * @param signal - cancels the read.
+ * @param ifVersion - expected history version, when known.
+ * @param historyChunk - optional byte position within a versioned physical page.
+ * @returns The reader response, or undefined when no reader is registered.
+ */
+readDesktopRelayPage( id: SessionId, scope: DesktopHistoryScope, throughSeq: number, beforeSeq: number, signal: AbortSignal, ifVersion?: string, historyChunk?: HistoryChunkRequest, ): Promise<unknown>
+
+/**
+ * Notify Desktop that a relay invalidated cached history.
+ * @param id - affected Session.
+ * @param scope - affected relay server and cache authorization.
+ */
+invalidateDesktopRelayHistory(id: SessionId, scope: DesktopHistoryScope): void
+
+/**
+ * Read a page after any required Session promotion.
+ * @param request - addressed history page and version conditions.
+ * @param signal - cancels promotion waiting and the page read.
+ * @param authorized - rechecks access on the serving relay.
+ * @returns The attested page or undefined when the request cannot be served.
+ */
+readRelayHistoryPage( request: SessionPageRequest, signal: AbortSignal, authorized: () => boolean, ): ReturnType<HistoryController['relayEvents']>
+
+/**
+ * Open a follow stream for the serving relay.
+ * @param request - addressed Session and opening options.
+ * @param signal - cancels the stream.
+ * @param authorized - rechecks access on the serving relay.
+ * @returns The opening and subsequent history frames.
+ */
+followRelayHistory(request: SessionFollowRequest, signal: AbortSignal, authorized: () => boolean): AsyncIterable<SessionFollowFrame>
+
+/**
+ * Check a relay page immediately before publication.
+ * @param id - Session whose journal supplied the page.
+ * @param version - version attested by the page.
+ * @returns Whether the version is still current.
+ */
+isCurrentRelayHistoryVersion(id: SessionId, version: string): boolean
+
+/**
  * Resolve or resume one ordinary Session for another Host API domain.
  * @param sessionId - Session identity whose Agent owns the operation.
  * @returns the live Agent or the stable Session-domain failure.
@@ -1204,10 +1271,27 @@ resolveAgent(sessionId: SessionId): Promise<ApiSessionAgentResult>
 
 /**
  * Create one ordinary Session for a new conversation, reusing the named blank Session while it is reusable.
- * @param request - optional blank Session to reuse, location, and Agent preset.
+ * @param request - optional blank Session to reuse, location, Agent preset, and initial model.
  * @returns the created or reused Session identity and its preset when configured.
  */
 @Remote('create') create(request: SessionCreateRequest): Promise<SessionCreateValue>
+
+/**
+ * Create under the exact identity and record the initial model before publishing a new Session.
+ * @param request - exact Session identity, location, preset, and initial model.
+ * @returns the created or reused Session identity and its preset when configured.
+ * @throws RemoteError if the model is unavailable or the identity cannot be reused for this request.
+ */
+createWithInitialModel(request: SessionCreateWithInitialModelRequest): Promise<SessionCreateValue>
+
+/**
+ * Check the initial model against the current Host before reserving a Session identity.
+ * Creation validates again against the Host state at execution time.
+ * @param selection - requested model and optional explicit reasoning effort.
+ * @returns the validated detached selection.
+ * @throws RemoteError if the model or effort is unavailable.
+ */
+validateInitialModelSelection(selection: ModelSelection): Promise<ModelSelection>
 
 /**
  * Select one Session-local model after explicitly resuming the Session; save the default in the background.
@@ -1215,6 +1299,13 @@ resolveAgent(sessionId: SessionId): Promise<ApiSessionAgentResult>
  * @returns the normalized selection installed for the Session, without waiting for default persistence.
  */
 @Remote('selectModel') selectModel(request: SessionSelectModelRequest): Promise<SessionSelectModelValue>
+
+/**
+ * Select a model for one Session, resuming the Session when needed.
+ * @param request - Session identity and requested model selection.
+ * @returns the normalized selection recorded for the Session.
+ */
+@Remote('selectSessionModel') selectSessionModel(request: SessionSelectModelRequest): Promise<SessionSelectModelValue>
 
 /**
  * Rename one Session after explicitly resuming it.
@@ -1233,10 +1324,11 @@ resolveAgent(sessionId: SessionId): Promise<ApiSessionAgentResult>
 @Remote('fork') fork(request: SessionForkRequest): Promise<SessionForkValue>
 
 /**
- * Admit one prompt after explicitly resuming its Session.
- * @param request - Session identity, prompt content, source metadata, and delivery mode.
+ * Admit one prompt after resolving its Session.
+ * An opted-in steer whose turn is unavailable rejects with `session/prompt-turn-unavailable`.
+ * @param request - Session identity, prompt content, source metadata, delivery mode, and optional exact turn.
  * @param signal - caller cancellation before prompt admission begins.
- * @returns acknowledgement that the Agent accepted the prompt.
+ * @returns acknowledgement that the Agent accepted the prompt on this call or an earlier call with the same request identity.
  */
 @Remote('prompt') async prompt(request: SessionPromptRequest, signal: AbortSignal): Promise<SessionPromptValue>
 
@@ -1255,6 +1347,13 @@ resolveAgent(sessionId: SessionId): Promise<ApiSessionAgentResult>
 @Remote('updateQueue') updateQueue(request: SessionUpdateQueueRequest): Promise<SessionUpdateQueueValue>
 
 /**
+ * Atomically move a next-turn prompt or transfer it to an editor.
+ * @param request - scope, item, and queue action; a relay route must already be verified and stripped.
+ * @returns the current revision and, for a transfer, the original ordered content.
+ */
+@Remote('updateQueueAdvanced') updateQueueAdvanced(request: SessionUpdateQueueAdvancedRequest): Promise<SessionUpdateQueueValue>
+
+/**
  * Cancel one active Agent turn without dropping its pending inbox.
  * @param request - Session whose active Agent turn is cancelled.
  * @returns acknowledgement that cancellation was requested.
@@ -1262,7 +1361,7 @@ resolveAgent(sessionId: SessionId): Promise<ApiSessionAgentResult>
 @Remote('cancel') cancel(request: SessionCancelRequest): SessionCancelValue
 
 /**
- * Read one cold-safe, message-aligned Session history page.
+ * Read a cold-safe Session history page with message alignment or a verified event limit.
  * @param request - durable address, optional fixed cut, backward cursor, and page budget.
  * @param signal - cancellation for persistence reads.
  * @returns one chronological page with its inclusive cursor.
@@ -1310,8 +1409,8 @@ resolveAgent(sessionId: SessionId): Promise<ApiSessionAgentResult>
 @Remote wait(request: SessionWaitRequest, signal: AbortSignal): Promise<SessionWaitValue>
 
 /**
- * Follow one Session log from its opening or resume cursor.
- * @param request - durable address and last committed sequence already held by the caller.
+ * Follow one Session log from its current opening cut.
+ * @param request - durable address, history window, and optional live presentation and activation.
  * @param signal - cancellation owned by the Remote stream carrier.
  * @returns a complete opening snapshot followed by gap-free durable event
  *   frames and optional cursorless assistant-stream frames.
@@ -1334,7 +1433,7 @@ resolveAgent(sessionId: SessionId): Promise<ApiSessionAgentResult>
 @Remote({ mode: 'stream' }) async *control(signal: AbortSignal): AsyncIterable<SessionControlFrame>
 ```
 
-Types: [SessionId](core.md) · [SessionSearchRequest](session-query.md)
+Types: [ModelSelection](core.md) · [SessionId](core.md) · [SessionSearchRequest](session-query.md)
 
 Source: [`packages/api/session-controller/src/index.ts`](../../packages/api/session-controller/src/index.ts)
 
@@ -1589,14 +1688,14 @@ Source: [`packages/experimental/client-ui-sidechat/src/index.ts`](../../packages
 
 #### `api-session/activity` — emit
 
-One user-authored durable message advanced Session list activity.
+A committed turn start or human-authored message advanced Session list activity.
 
 ```ts cordis-catalog
 /**
- * One user-authored durable message advanced Session list activity.
+ * A committed turn start or human-authored message advanced Session list activity.
  * @mode emit
  * @param sessionId - addressed Session identity.
- * @param updatedAt - durable message time used for list ordering.
+ * @param updatedAt - committed activity time used for list ordering.
  */
 'api-session/activity'(sessionId: SessionId, updatedAt: number): void
 ```
@@ -1654,8 +1753,9 @@ A Session left the live Host registry.
  * A Session left the live Host registry.
  * @mode emit
  * @param sessionId - removed Session identity.
+ * @param source - present for a removal already covered by a relay snapshot.
  */
-'api-session/removed'(sessionId: SessionId): void
+'api-session/removed'(sessionId: SessionId, source?: { readonly relayRevision: number }): void
 ```
 
 Types: [SessionId](core.md)
@@ -1674,8 +1774,9 @@ One Agent changed running state.
  * @mode emit
  * @param sessionId - Agent and Session identity.
  * @param running - whether the Agent is running.
+ * @param source - present for a transition already covered by a relay snapshot.
  */
-'api-session/status'(sessionId: SessionId, running: boolean): void
+'api-session/status'(sessionId: SessionId, running: boolean, source?: { readonly relayRevision: number }): void
 ```
 
 Types: [SessionId](core.md)

@@ -91,6 +91,19 @@ export interface EncodedImageAttachment {
   name?: string
 }
 
+/** Half-open UTF-16 offsets of an explicitly quoted passage, including its Markdown prefixes. */
+export interface PromptQuoteRange {
+  readonly start: number
+  readonly end: number
+}
+
+/** Text as sent to the model, with optional ordered, disjoint quotations selected by the author. */
+export interface PromptTextPart {
+  readonly type: 'text'
+  readonly text: string
+  readonly quoteRanges?: PromptQuoteRange[]
+}
+
 /**
  * Browser-submitted prompt content accepted by Host prompt endpoints; the
  * accepting Host promotes image parts to durable references through
@@ -98,7 +111,7 @@ export interface EncodedImageAttachment {
  * never cite an attachment it did not upload.
  */
 export type PromptContentPart =
-  | { readonly type: 'text'; readonly text: string }
+  | PromptTextPart
   | {
     readonly type: 'image'
     readonly mediaType: ImageMediaType
@@ -119,7 +132,7 @@ export type AttachmentAdmissionPart =
 
 /** Host-admitted prompt content with every attachment represented by its durable reference. */
 export type AdmittedPromptContentPart =
-  | { readonly type: 'text'; readonly text: string }
+  | PromptTextPart
   | { readonly type: 'image'; readonly attachment: ImageAttachmentRef }
   | { readonly type: 'file'; readonly attachment: FileAttachmentRef }
 

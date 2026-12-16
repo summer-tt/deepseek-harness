@@ -2,14 +2,14 @@
 
 import type {} from '@deepseek-ai/dsh-agent/types'
 import type {
-  ImageAttachmentLimits, ImageAttachmentRef, ImageMediaType,
+  ImageAttachmentLimits, ImageAttachmentRef, ImageMediaType, PromptTextPart,
 } from '@deepseek-ai/dsh-attachment'
 import type { Branded } from '@deepseek-ai/dsh-brand'
 import type { LlmAttemptId, MessageId } from '@deepseek-ai/dsh-llm/types'
-import type { TextBlock } from '@deepseek-ai/dsh-llm'
+import type { TextBlock, UserMessage } from '@deepseek-ai/dsh-llm'
 import type { SessionId, SessionOrigin, SessionSeq, SessionSeqCursor } from '@deepseek-ai/dsh-session/types'
 import type { SessionProjectionMap, SessionProjectionSummaryExcluded, SessionProjectionSummaryValues } from '@deepseek-ai/dsh-session-projection/types'
-import type { Principal } from '@deepseek-ai/dsh-typert-protocol'
+import type { PeerId, Principal } from '@deepseek-ai/dsh-typert-protocol'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 
@@ -19,6 +19,8 @@ declare module '@deepseek-ai/dsh-session-projection/types' {
   interface SessionProjectionMap {
     /** Eligible latest failed turn/end for an empty prompt, or null. */
     conversationContinuation: SessionSeq | null
+    /** Latest committed turn start time, including turns requested by another session. */
+    sessionLastTurnAt: number | null
     /**
      * Image-intake limits enforced by the Session prompt endpoint. Boot
      * constant, excluded from Session summary payloads: every Session shares
@@ -69,7 +71,7 @@ export type SessionProjectionValues = Partial<SessionProjectionMap>
  * message as that image.
  */
 export type PromptContentPart =
-  | { readonly type: 'text'; readonly text: string }
+  | PromptTextPart
   | {
     readonly type: 'image'
     readonly mediaType: ImageMediaType
@@ -86,7 +88,10 @@ export interface ModelSelection {
 }
 
 /** One client-requested mutation of a still-pending queue item. */
-export type QueueAction =
+export type QueueAction = LegacyQueueAction | AdvancedQueueAction
+
+/** Queue actions available on older Hosts and relays. */
+export type LegacyQueueAction =
   | {
     readonly kind: 'edit'
     /** Non-empty text-only replacement content. */
@@ -94,6 +99,23 @@ export type QueueAction =
   }
   | { readonly kind: 'remove' }
   | { readonly kind: 'steer' }
+
+/** Atomic moves and recoverable transfers of ordinary queued prompts. */
+export type AdvancedQueueAction =
+  | {
+    readonly kind: 'move'
+    readonly anchorItemId: MessageId
+    readonly position: 'before' | 'after'
+    readonly expectedQueueRevision: number
+  }
+  | {
+    readonly kind: 'transferEdit'
+    /** Client-minted UUID. The Host persists only its digest. */
+    readonly transferId: string
+    readonly expectedQueueRevision: number
+    /** Query for a previously persisted receipt without transferring a pending row. */
+    readonly receiptOnly?: true
+  }
 
 /** One Session list entry. */
 export interface SessionSummary {
@@ -109,6 +131,8 @@ export interface SessionSummary {
   readonly origin?: SessionOrigin
   readonly cwd?: string
   readonly projections?: SessionProjectionHints
+  /** Title verified at an exact cursor in the current stored Session log. */
+  readonly titleSnapshot?: { readonly title: string | null; readonly asOfSeq: SessionSeqCursor }
 }
 
 /** One session-content search result. */
@@ -130,6 +154,8 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
     /** No state arrived before the deadline; a timeout after a state returns its value instead. */
     'session/wait-timeout': Record<string, never>
     'session/model-unavailable': { readonly provider: string; readonly model: string }
+    /** The requested identity cannot be reused for this creation. */
+    'session/reuse-conflict': { readonly sessionId: SessionId }
     'session/conflict': {
       readonly sessionId: SessionId
       readonly requestedCwd: string
@@ -146,7 +172,19 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
     }
     'session/attachment-invalid': { readonly reason: string }
     'session/queue-item-not-found': { readonly itemId: MessageId }
+    'session/queue-edit-receipt-not-found': { readonly itemId: MessageId }
+    'session/queue-unsupported': Record<string, never>
+    'session/queue-persistence-uncertain': { readonly itemId: MessageId }
+    'session/queue-conflict': {
+      readonly itemId: MessageId
+      readonly reason: 'stale' | 'invalid-anchor' | 'ineligible'
+    }
     'session/steer-unavailable': { readonly itemId: MessageId }
+    /** The original turn could not accept a new steering input. */
+    'session/prompt-turn-unavailable': { readonly sessionId: SessionId; readonly startSeq: SessionSeq }
+    'session/prompt-receipt-not-found': { readonly sessionId: SessionId }
+    'session/prompt-persistence-uncertain': { readonly sessionId: SessionId }
+    'prompt-route-mismatch': { readonly sessionId?: SessionId | undefined }
     'session/title-invalid': { readonly sessionId: SessionId }
     'session/fork-unavailable': { readonly sessionId: SessionId }
     'session/migration-required': { readonly sessionId: SessionId }
@@ -189,11 +227,33 @@ export interface SkillListValue {
 /** Session list request. */
 export interface SessionListRequest {
   readonly cursor?: string
+  /** The caller consumes relay additions and removals through the Session event stream. */
+  readonly incrementalRelay?: boolean
+  /** Confirm snapshot delivery only after this connection advertises support. Omit for incremental events alone. */
+  readonly relaySnapshotVersion?: 1
+  /** Identifies the subscribing event stream. Omit when the stream has no client identity. */
+  readonly relayEventClientId?: string
 }
 
 /** Session list response value. */
 export interface SessionListValue {
+  /** Only these relay Hosts reconcile their rows independently of this local baseline. */
+  readonly deferredRelayServers?: readonly SessionHistoryRoute['serverId'][]
+  /** An incremental list without this advertisement continues to use individual events. */
+  readonly relaySnapshotVersion?: 1
   readonly items: readonly SessionSummary[]
+}
+
+/** Authorized primary Session rows from a single relay Host on the current connection. */
+export interface RelaySessionSnapshot {
+  readonly serverId: SessionHistoryRoute['serverId']
+  /** Positive monotonic delivery order. The client compares revisions per Host and connection. */
+  readonly revision: number
+  /** Only a complete read can withdraw omitted rows. */
+  readonly complete: boolean
+  readonly items: readonly SessionSummary[]
+  /** Virtual identities with intervening events that override this read, including removals. */
+  readonly changedSessionIds: readonly SessionId[]
 }
 
 /** Session search request. */
@@ -217,6 +277,14 @@ export interface SessionCreateRequest {
   readonly sessionId?: SessionId
   /** Preset the Session runs, replacing a reused Session's recorded preset; the configured default when omitted. */
   readonly agentPreset?: string
+  /** A validated model choice to record for the created or reused Session. */
+  readonly initialModelSelection?: ModelSelection
+}
+
+/** Host request to create or reuse a blank Session under exactly the supplied identity. */
+export interface SessionCreateWithInitialModelRequest extends SessionCreateRequest {
+  readonly sessionId: SessionId
+  readonly initialModelSelection: ModelSelection
 }
 
 /** Session creation response value. */
@@ -271,9 +339,18 @@ export interface SessionPromptRequest {
   readonly requestId: SessionRequestId
   readonly sessionId: SessionId
   readonly mode: 'queue' | 'steer'
+  /**
+   * Require the exact active, non-aborted Session turn for a nonempty `steer` prompt.
+   * Omit for ordinary delivery. A committed request receipt takes precedence over this condition.
+   */
+  readonly expectedTurn?: { readonly startSeq: SessionSeq }
+  /** Route epoch required by one staged relay prompt and removed before forwarding to the Host. */
+  readonly expectedRouteEpoch?: string
   /** Non-whitespace text or attachments; an empty array continues an eligible failed idle Session. */
   readonly content: readonly PromptContentPart[]
   readonly clientTimeZone?: string
+  /** Send a recovered draft with durable acknowledgement, or check its prior acknowledgement. */
+  readonly queueEditDelivery?: 'send' | 'check'
 }
 
 /** Receipt after one prompt enters the target Agent inbox. */
@@ -299,12 +376,25 @@ export interface SessionAttachmentValue {
 export interface SessionUpdateQueueRequest {
   readonly sessionId: SessionId
   readonly itemId: MessageId
-  readonly action: QueueAction
+  readonly action: LegacyQueueAction
+}
+
+/** Advanced queue mutation routed to a Host that implements this protocol. */
+export interface SessionUpdateQueueAdvancedRequest {
+  readonly sessionId: SessionId
+  readonly itemId: MessageId
+  readonly action: AdvancedQueueAction
+  /** Current relay route, verified and removed by the relay before calling the Host. */
+  readonly queueRouteEpoch?: string
 }
 
 /** Receipt after one pending queue mutation commits. */
 export interface SessionUpdateQueueValue {
   readonly accepted: true
+  /** Current next-turn revision, present for advanced actions. */
+  readonly queueRevision?: number
+  /** Original ordered content after a successful transfer or receipt lookup. */
+  readonly editContent?: UserMessage['content']
 }
 
 /** Active-turn cancellation request. */
@@ -399,7 +489,26 @@ export interface SessionWireEvent {
   readonly surfaceOp?: JsonValue
 }
 
-/** One message-aligned backwards-history request. */
+/** Opt in to a bounded history transfer. Every continuation pins the first reply's version. */
+export interface HistoryChunkRequest {
+  /** Byte offset into the UTF-8 JSON records array, starting at zero. */
+  readonly offset: number
+  /** Required on continuations only. */
+  readonly version?: string
+}
+
+/** A physical slice of one versioned records array. */
+export interface HistoryChunk {
+  /** Offset and complete size before base64 encoding. */
+  readonly offset: number
+  readonly totalBytes: number
+  /** Canonical base64 of this slice, which can split a UTF-8 code point. */
+  readonly data: string
+  /** Lowercase hex digest of the complete UTF-8 records array. */
+  readonly sha256: string
+}
+
+/** A backward history page, aligned to messages unless a browser requests an exact event count. */
 export interface SessionPageRequest {
   readonly address: SessionAddress
   /**
@@ -409,6 +518,28 @@ export interface SessionPageRequest {
   readonly throughSeq?: number
   readonly beforeSeq?: number
   readonly maxMessages?: number
+  /**
+   * Read up to 256 events immediately before `beforeSeq` at an explicit `throughSeq` cut.
+   * Verified browser pages only. Replaces message alignment and excludes `turnWindow`.
+   * Send `maxMessages` as well for Hosts that only support message alignment.
+   */
+  readonly maxEvents?: number
+  /** Request a process-local history version after the private Desktop Host advertises support. */
+  readonly localHistoryVersion?: true
+  /** Opt in to history continuity checks on the authenticated local browser connection. */
+  readonly browserHistoryVersion?: true
+  /** Ask the Host to identify a common prefix with this earlier version. */
+  readonly knownHistoryVersion?: string
+  /** Request one aligned relay page carrying the serving Host's current history version. */
+  readonly remoteHistoryPageVersion?: 4
+  /** Private relay page reads may opt in to bounded transfers of larger records. */
+  readonly historyChunk?: HistoryChunkRequest
+  /** Check whether a previously read relay page still belongs to the current version. */
+  readonly ifRemoteHistoryVersion?: string
+  /** Relay request for an authoritative Host read. Omit for the relay's ordinary pagination policy. */
+  readonly verifiedHistoryWindow?: true
+  /** Expected relay route epoch for a verified read. The relay checks and removes it before forwarding. */
+  readonly historyRouteEpoch?: string
   /** Stop at a Turn start after both minima, unless maxMessages or history exhaustion wins. */
   readonly turnWindow?: {
     /** Minimum append-origin user/assistant messages; must not exceed maxMessages. */
@@ -418,13 +549,39 @@ export interface SessionPageRequest {
   }
 }
 
+/**
+ * Half-open event range of one local Desktop opening the caller already holds,
+ * keyed by the history version that authorized those bytes.
+ */
+export interface DesktopHistoryOpening {
+  /** Process-local history version that authorized the held bytes. */
+  readonly historyVersion: string
+  /** Inclusive first seq held by the caller. */
+  readonly startSeq: number
+  /** Exclusive last seq held by the caller; an acknowledged opening ends at the opening cursor plus one. */
+  readonly endSeq: number
+}
+
 /** One live event request for a durable Session address. */
-export interface SessionFollowRequest extends Pick<SessionPageRequest, 'maxMessages' | 'turnWindow'> {
+export interface SessionFollowRequest extends Pick<SessionPageRequest,
+  'maxMessages' | 'turnWindow' | 'localHistoryVersion' | 'browserHistoryVersion' | 'knownHistoryVersion'
+  | 'verifiedHistoryWindow' | 'historyRouteEpoch' | 'remoteHistoryPageVersion'> {
   readonly address: SessionAddress
+  /** Extend the opening page to this non-negative safe integer seq if the whole expanded window fits. */
+  readonly historyWindowStart?: number
+  /** Exclusive end of a contiguous browser window held from historyWindowStart under knownHistoryVersion. */
+  readonly knownHistoryEndSeq?: number
   /** Request background activation; omission leaves the read passive. */
   readonly activate?: boolean
   /** Include process-local assistant presentation frames for the Web client. */
   readonly assistantStream?: true
+  /**
+   * Local Desktop caller's description of the opening bytes it already holds.
+   * The Host acknowledges it only when this exact request recomputes the same
+   * version and the same half-open range; every other outcome is the ordinary
+   * opening, unchanged byte for byte.
+   */
+  readonly desktopHistoryOpening?: DesktopHistoryOpening
 }
 
 /** One active assistant attempt in a reconnect opening snapshot. */
@@ -493,6 +650,20 @@ export type SessionFollowFrame =
     readonly cursor: number
     readonly records: readonly SessionHistoryRecord[]
     readonly hasMore: boolean
+    /** Process-local Desktop history version for this exact cut, when available. */
+    readonly historyVersion?: string
+    /** Exact prior version and exclusive prefix end confirmed by the serving Host. */
+    readonly previousHistoryVersion?: string
+    readonly unchangedBeforeSeq?: number
+    /**
+     * Acknowledgement of the caller's `desktopHistoryOpening`. Present only when
+     * this opening reproduced that exact version and range; `records` is then
+     * empty because the caller already holds them. Every other opening omits it
+     * and carries its records as usual.
+     */
+    readonly desktopHistoryOpening?: DesktopHistoryOpening
+    /** Acknowledged browser window. Records start at its last held event for overlap verification. */
+    readonly knownHistoryEndSeq?: number
     readonly projections: SessionProjectionBaseline
     readonly assistantStream?: SessionAssistantStreamBaseline
   }
@@ -585,8 +756,40 @@ export interface SessionWaitValue {
  * One `session.events` page (or its deprecated `page` alias) with its inclusive cut:
  * the supplied `throughSeq`, otherwise the log end it was read at.
  */
-export interface SessionEventsPage extends SessionPage {
+export interface SessionEventsPage extends SessionPage, HistoryPrefix {
   readonly cursor: number
+  /** Process-local Desktop history version for this exact cut, when available. */
+  readonly historyVersion?: string
+}
+
+/** A bounded half-open event range requested by Desktop Main. */
+export interface DesktopHistoryVersionRange {
+  /** A partial transfer of the same half-open interval. */
+  readonly historyChunk?: HistoryChunkRequest
+  readonly startSeq: number
+  readonly endSeq: number
+}
+
+/** A Host-confirmed common prefix. Both fields are omitted when continuity is unknown. */
+export interface HistoryPrefix {
+  /** Earlier version of the same live Session. */
+  readonly previousHistoryVersion?: string
+  /** First sequence not covered by this confirmation. */
+  readonly unchangedBeforeSeq?: number
+}
+
+/** Private Desktop Host receipt for the current exact history generation. */
+export interface DesktopHistoryVersionReceipt extends HistoryPrefix {
+  /** Present instead of records during a partial transfer. */
+  readonly historyChunk?: HistoryChunk
+  readonly version: string
+  /** Highest cut from an attested exact response. */
+  readonly cursor: number
+  /** Current live journal cut, which can advance before another exact response. */
+  readonly liveCursor: number
+  /** Canonical header and records are returned together for a requested range. */
+  readonly header?: SessionWireHeader
+  readonly records?: readonly SessionHistoryRecord[]
 }
 
 /** Address for a passive event subscription. */
@@ -607,6 +810,78 @@ export type SessionProjectionFrame =
   | { readonly type: 'ready' }
   | SessionProjectionChange
 
+/** Current authenticated Web browser Peer and capabilities of its local Host. */
+export interface SessionHistoryOwner {
+  readonly ownerEpoch: PeerId
+  readonly supportsHistoryWindowStart: true
+  /** Present when the local Host enforces `expectedTurn` on `session/prompt`. */
+  readonly supportsExpectedPromptTurn?: true
+}
+
+/** A relay route's current history authorization. */
+export interface SessionHistoryRoute {
+  readonly serverId: string
+  readonly routeEpoch: string
+  readonly available: boolean
+  /** Stable only across transient losses of the same backing authorization. */
+  readonly continuityEpoch?: string
+  /** Desktop cache authorization shared by all event streams for the same verified pairing. */
+  readonly cacheEpoch?: string
+  /** Host-process order of Desktop cache authorizations for this paired Host. */
+  readonly cacheRevision?: number
+  /** Definitively revoked Desktop cache authorization, independent of this stream's route. */
+  readonly revokedCacheEpoch?: string
+  /** Present when the relay and paired Host can enforce conditional prompt delivery. */
+  readonly supportsExpectedPromptTurn?: true
+  /** Present when the relay and paired Host support advanced queue actions on this route. */
+  readonly queueActionsVersion?: 2
+  /** The current verified event leg supports attested aligned pages. */
+  readonly historyPageVersion?: 4
+  /** An unavailable transport whose previously verified authorization can still resume. */
+  readonly suspended?: true
+}
+
+/** Identifies a Session affected by a history change on the given relay route. */
+export interface SessionHistoryInvalidation extends Pick<SessionHistoryRoute, 'serverId' | 'routeEpoch'> {
+  readonly sessionId: SessionId
+}
+
+declare module '@deepseek-ai/dsh-typert-protocol' {
+  interface TypertPeerEvents {
+    /**
+     * Announces local Session capabilities to the authenticated Web browser Peer on each event stream opening.
+     * @param owner - the current browser Peer's anonymous epoch and local Host capabilities.
+     */
+    'api-session/history-owner'(owner: SessionHistoryOwner): void
+    /**
+     * Reports the availability of history authorization for a paired Host route.
+     * @param route - virtual Host identity, authorization epoch, and availability.
+     */
+    'api-session/history-route'(route: SessionHistoryRoute): void
+    /**
+     * Revokes history access to a Session and its dependent addresses on one paired Host route.
+     * @param invalidation - virtual Host identity, authorization epoch, and virtual Session identity.
+     */
+    'api-session/history-unshared'(invalidation: SessionHistoryInvalidation): void
+    /**
+     * Reports a rewind on a still-authorized relay route.
+     * @param invalidation - virtual Host identity, authorization epoch, and rewound Session identity.
+     */
+    'api-session/history-rewound'(invalidation: SessionHistoryInvalidation): void
+    /**
+     * Reconcile the visible primary Sessions of a paired Host after the client opts in.
+     * @param snapshot - relay-scoped list and identities protected by newer events.
+     */
+    'api-session/relay-snapshot'(snapshot: RelaySessionSnapshot): void
+    /**
+     * A relay refreshed the title projection for a visible Session.
+     * @param sessionId - addressed Session identity.
+     * @param hints - a title-only block from the owning Host's list response.
+     */
+    'api-session/title-refreshed'(sessionId: SessionId, hints: SessionProjectionHints): void
+  }
+}
+
 declare module '@deepseek-ai/cordis' {
   interface Events {
     /**
@@ -620,20 +895,22 @@ declare module '@deepseek-ai/cordis' {
      * A Session left the live Host registry.
      * @mode emit
      * @param sessionId - removed Session identity.
+     * @param source - present for a removal already covered by a relay snapshot.
      */
-    'api-session/removed'(sessionId: SessionId): void
+    'api-session/removed'(sessionId: SessionId, source?: { readonly relayRevision: number }): void
     /**
      * One Agent changed running state.
      * @mode emit
      * @param sessionId - Agent and Session identity.
      * @param running - whether the Agent is running.
+     * @param source - present for a transition already covered by a relay snapshot.
      */
-    'api-session/status'(sessionId: SessionId, running: boolean): void
+    'api-session/status'(sessionId: SessionId, running: boolean, source?: { readonly relayRevision: number }): void
     /**
-     * One user-authored durable message advanced Session list activity.
+     * A committed turn start or human-authored message advanced Session list activity.
      * @mode emit
      * @param sessionId - addressed Session identity.
-     * @param updatedAt - durable message time used for list ordering.
+     * @param updatedAt - committed activity time used for list ordering.
      */
     'api-session/activity'(sessionId: SessionId, updatedAt: number): void
     /**

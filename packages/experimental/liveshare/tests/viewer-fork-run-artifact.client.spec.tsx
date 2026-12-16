@@ -70,6 +70,7 @@ describe('Assembled liveshare viewer page stopping its own branch', () => {
     })
 
     // The shared Session is running, and this page offers nothing that could end the owner's run.
+    await inputFixture.showHistory()
     await waitFor(() => {
       expect(document.querySelector('[data-sample="bash"]')).not.toBeNull()
     }, { timeout: 30_000 })

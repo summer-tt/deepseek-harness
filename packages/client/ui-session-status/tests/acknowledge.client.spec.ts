@@ -7,6 +7,7 @@ import { SessionId, SessionSeq } from '@deepseek-ai/dsh-session/types'
 import { afterEach, expect, it, vi } from 'vitest'
 import { installReadingAcknowledgements } from '../src/client/acknowledge.ts'
 import type { SessionReadSnapshot } from '../src/client/model.ts'
+import { ReadingView } from '../src/client/view.ts'
 import type { SessionReadState } from '../src/types.ts'
 
 const roots: Context[] = []
@@ -54,12 +55,23 @@ function harness({ manual = false, completedTurn = 1, selected = true, ready = t
   const bind = (): SessionBinding => ({ sessionId: id, session, eventSource: session.eventSource, ctx: ctx as AgentContext })
   let binding = bind()
   const mark = vi.fn(async (_id: typeof id, _throughTurn: number, _clearManual: boolean) => {})
+  const allowed = createSnapshotStore(true)
+  ctx.provide('remoteAccess', { source: () => allowed } as never)
+  const signals: AbortSignal[] = []
   let frame: FrameRequestCallback | undefined
   vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => { frame = callback; return 1 })
   vi.stubGlobal('cancelAnimationFrame', () => { frame = undefined })
   const focus = vi.spyOn(document, 'hasFocus').mockReturnValue(true)
   const visible = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible')
-  installReadingAcknowledgements(ctx, { list, binding: () => binding }, { state, acknowledge: mark })
+  const view = new ReadingView()
+  const register = (epoch?: number, active = true) => view.set(binding, epoch, active)
+  const release = register()
+  installReadingAcknowledgements(ctx, { list, binding: () => binding }, { state, view,
+    acknowledge: (sessionId, turn, clear, signal) => {
+      if (signal) signals.push(signal)
+      return mark(sessionId, turn, clear)
+    },
+  })
   const paint = async () => {
     const callback = frame
     frame = undefined
@@ -79,9 +91,65 @@ function harness({ manual = false, completedTurn = 1, selected = true, ready = t
   const rebind = () => {
     binding = bind()
     list.set({ ...list.getSnapshot() })
+    register()
   }
-  return { ctx, id, state, body, lifecycle, list, mark, paint, focus, visible, session, record, select, rebind }
+  return { ctx, id, state, body, lifecycle, list, mark, paint, focus, visible, session, record, select, rebind, register, release,
+    allowed, signals }
 }
+
+it('aborts an acknowledgement on Session access revocation and waits for a new grant', async () => {
+  const b = harness()
+  const response = Promise.withResolvers<undefined>()
+  b.mark.mockImplementationOnce(() => response.promise)
+  await b.paint()
+  b.allowed.set(false)
+  response.resolve(undefined)
+  expect(b.signals[0]?.aborted).toBe(true)
+  await b.paint()
+  await b.paint()
+  expect(b.mark).toHaveBeenCalledTimes(1)
+  b.allowed.set(true)
+  await b.paint()
+  expect(b.mark).toHaveBeenCalledTimes(2)
+})
+
+it('requires an active rendered conversation matching the confirmed epoch and event window', async () => {
+  const b = harness()
+  b.release()
+  await b.paint()
+  const inactive = b.register(1, false)
+  b.lifecycle.update((draft) => { draft.historyEpoch = 1; draft.historyAvailability = 'cached' })
+  const entries = b.session.eventSource.getSnapshot().entries
+  b.session.eventSource.replace(entries, false, 1)
+  await b.paint()
+  b.register(1)
+  inactive()
+  await b.paint()
+  b.lifecycle.update((draft) => { draft.historyAvailability = 'confirmed'; draft.historyEpoch = 2 })
+  await b.paint()
+  b.register(2)
+  await b.paint()
+  expect(b.mark).not.toHaveBeenCalled()
+  b.session.eventSource.replace(entries, false, 2)
+  await b.paint()
+  expect(b.mark).toHaveBeenCalledExactlyOnceWith(b.id, 1, false)
+})
+
+it('requires the actual turn/end for a token and acknowledges a redo of the same turn separately', async () => {
+  const b = harness()
+  b.record({ completion: { token: 'first', seq: 1, time: 0 } })
+  await b.paint()
+  expect(b.mark).toHaveBeenCalledTimes(1)
+  b.record({ completion: { token: 'redo', seq: 3, time: 10 } })
+  b.body(2)
+  await b.paint()
+  expect(b.mark).toHaveBeenCalledTimes(1)
+  b.session.eventSource.append({ type: 'event', event: {
+    type: 'turn/end', seq: SessionSeq(3), time: 10, data: { turn: 1, reason: { kind: 'completed' } },
+  } })
+  await b.paint()
+  expect(b.mark).toHaveBeenCalledTimes(2)
+})
 
 it('waits for a focused visible main view and an open Session before acknowledging', async () => {
   const b = harness()

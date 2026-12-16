@@ -7,8 +7,8 @@
  * pushed through the control stream.
  */
 
-import { afterEach, describe, expect, it, vi } from 'vitest'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -17,10 +17,11 @@ import AgentRegistry from '@deepseek-ai/dsh-agent'
 import { AttachmentStore } from '@deepseek-ai/dsh-attachment'
 import { agentPresetProjectionDefinition } from '@deepseek-ai/dsh-agent-preset-registry'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { buildForkSeed, SESSION_FORMAT_VERSION, type SessionId, SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
+import { buildForkSeed, SESSION_FORMAT_VERSION, SessionId, SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
 import SessionStore from '@deepseek-ai/dsh-session-store'
 import type { Session, SessionEvent, SessionHeader, UserMessage } from '@deepseek-ai/dsh-session'
 import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
+import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import type { ProjectionDefinition } from '@deepseek-ai/dsh-session-projection'
 import type { SessionProjectionSummaryExcluded } from '@deepseek-ai/dsh-session-projection/types'
@@ -267,6 +268,8 @@ describe('session.history projections block', () => {
     expect(snapshot.projections.values.inbox).toEqual({
       'next-turn': [message],
       'next-step': [],
+      queueRevision: 1,
+      queueActionsVersion: 2,
     })
     expect(ctx.agents.get(coldId)).toBeUndefined()
     expect(ctx.sessions.get(coldId)).toBeUndefined()
@@ -288,6 +291,8 @@ describe('session.history projections block', () => {
     expect(during.projections.values.inbox).toEqual({
       'next-turn': [],
       'next-step': [],
+      queueRevision: 0,
+      queueActionsVersion: 2,
     })
 
     session.append('user/message', message, { surfaceOp: 'append' })
@@ -295,6 +300,8 @@ describe('session.history projections block', () => {
     expect(settled.projections.values.inbox).toEqual({
       'next-turn': [],
       'next-step': [],
+      queueRevision: 0,
+      queueActionsVersion: 2,
     })
 
     const rejected = createUserMessage({
@@ -309,6 +316,8 @@ describe('session.history projections block', () => {
     expect(closed.projections.values.inbox).toEqual({
       'next-turn': [],
       'next-step': [],
+      queueRevision: 0,
+      queueActionsVersion: 2,
     })
   })
 
@@ -483,6 +492,50 @@ describe('session.history projections block', () => {
 })
 
 describe('session.list projections column', () => {
+  it('ranks a started execution without mistaking injected messages for human prompts', async () => {
+    const { ctx, session } = await harness(true)
+    const gateway = await remote(ctx)
+    const activity = vi.fn()
+    ctx.on('api-session/activity', activity)
+    const peerMessage = () => session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'Execution requested by another session' }],
+      source: { kind: 'agent-message', form: 'relay', senderSessionId: SessionId('session-execution-sender') },
+    }), { surfaceOp: 'append' })
+    const readRow = async () => {
+      const result = await gateway.list(request({}))
+      if (!result.ok) throw new Error('listing failed')
+      return result.value.items.find(item => item.sessionId === session.id)
+    }
+
+    vi.useFakeTimers({ toFake: ['Date'] })
+    onTestFinished(() => { vi.useRealTimers() })
+    vi.setSystemTime(session.header.createdAt + 1)
+    peerMessage()
+    expect((await readRow())?.updatedAt).toBe(session.header.createdAt)
+    expect(activity).not.toHaveBeenCalled()
+
+    vi.setSystemTime(session.header.createdAt + 2)
+    seedMessages(session, 1)
+    expect((await readRow())?.updatedAt).toBe(session.header.createdAt + 2)
+    expect(activity).toHaveBeenLastCalledWith(session.id, session.header.createdAt + 2)
+    const newer = await createLiveSession(ctx, { id: SessionId('newer'), meta: { cwd: '/workspace' } })
+    vi.setSystemTime(session.header.createdAt + 3)
+    seedMessages(newer, 1)
+    vi.setSystemTime(session.header.createdAt + 4)
+    const start = session.append('turn/start', { turn: 1 })
+    vi.setSystemTime(session.header.createdAt + 5)
+    peerMessage()
+    expect(await readRow()).toMatchObject({
+      updatedAt: start.time,
+      blank: false,
+      projections: { values: { sessionLastTurnAt: start.time, sessionListMetadata: { lastPromptAt: start.time - 2 } } },
+    })
+    expect(activity).toHaveBeenLastCalledWith(session.id, start.time)
+    const list = await gateway.list(request({}))
+    if (!list.ok) throw new Error('listing failed')
+    expect(list.value.items.slice(0, 2).map(row => row.sessionId)).toEqual([session.id, newer.id])
+  })
+
   it('serves every summary wire value from the live registry', async () => {
     const { ctx, session } = await harness(true)
     await ctx.sessionProjections.register(lastUserUnit())
@@ -549,7 +602,7 @@ describe('session.list projections column', () => {
     const row = response.value.items.find(item => item.sessionId === session.id)
     expect(row?.projections?.kind).toBe('sequenced')
     expect(Object.keys(row?.projections?.values ?? {})).toEqual([...ctx.sessionProjections.summaryKeys()])
-    expect(Object.keys(row?.projections?.values ?? {})).toEqual(['sessionListMetadata', 'conversationContinuation'])
+    expect(Object.keys(row?.projections?.values ?? {})).toEqual(['sessionListMetadata', 'conversationContinuation', 'sessionLastTurnAt'])
     expect(row?.projections?.values.conversationContinuation).toBeNull()
   })
 
@@ -618,10 +671,10 @@ describe('session.list projections column', () => {
         session = await createLiveSession(sessionCtx, { id, meta: { createdAt: 5, cwd: '/workspace' } })
       }, { inject: ['sessions'] }))
       if (session === undefined) throw new Error('session was not created')
-      session.append('turn/start', { turn: 1 })
+      const turn = session.append('turn/start', { turn: 1 })
       session.append('user/message', createUserMessage({
         content: [{ type: 'text', text: secret }],
-        source: { kind: 'user' },
+        source: { kind: 'agent-message', form: 'relay', senderSessionId: SessionId('session-execution-sender') },
       }), { surfaceOp: 'append' })
       await ctx.sessionProjectionCache.write(session)
       const stored = await readFile(
@@ -640,7 +693,8 @@ describe('session.list projections column', () => {
       const response = await gateway.list(request({}))
       if (!response.ok) throw new Error('unreachable')
       const row = response.value.items.find(item => item.sessionId === id)
-      expect(row?.projections?.values.sessionListMetadata).toMatchObject({ blank: false })
+      expect(row).toMatchObject({ updatedAt: turn.time, projections: { values: { sessionLastTurnAt: turn.time } } })
+      expect(row?.projections?.values.sessionListMetadata).toMatchObject({ blank: false, lastPromptAt: null })
       expect('test/private-prompt' in (row?.projections?.values ?? {})).toBe(false)
       expect(JSON.stringify(row)).not.toContain(secret)
     } finally {
@@ -737,6 +791,66 @@ describe('session.list projections column', () => {
       })
     } finally {
       await second.fiber.dispose()
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('repairs the old cold title before returning the list and reuses the verified checkpoint', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-stale-title-'))
+    const ctx = new Context()
+    try {
+      const header: SessionHeader = {
+        version: SESSION_FORMAT_VERSION, id: SessionId('stale-title'), createdAt: 5, cwd: '/workspace', isSeeded: false,
+      }
+      const storageRoot = join(root, 'storage')
+      const cacheDir = join(storageRoot, projectionCacheDomainSpec.name, 'sessions')
+      await mkdir(cacheDir, { recursive: true })
+      await writeFile(join(cacheDir, `${header.id}.json`), JSON.stringify({
+        version: projectionCacheDomainSpec.version,
+        record: {
+          identity: {
+            formatVersion: header.version, createdAt: header.createdAt, cwd: header.cwd, isSeeded: false, inheritedEventCount: 0,
+          },
+          rows: { title: { ver: 1, seq: 1350, val: 'Old title' } },
+        },
+      }))
+      await ctx.plugin(SessionStore)
+      await ctx.plugin(PersistedSessionDataService)
+      await ctx.plugin(SessionProjectionRegistry)
+      await ctx.plugin(AgentRegistry)
+      await ctx.plugin(JsonlSessionPersistence, { root: join(root, 'logs'), compression: 'none' })
+      await ctx.plugin(Storage)
+      await ctx.plugin(StorageJson, { root: storageRoot })
+      await ctx.plugin(StorageDomain, { backend: 'json' })
+      await ctx.sessionProjections.register(titleProjectionDefinition)
+      await ctx.plugin(SessionProjectionCache, { writeEveryEvents: 100, writeIntervalMs: 60_000 })
+      const title = (seq: number, title: string): SessionEvent => ({
+        type: 'session/title', seq: SessionSeq(seq), time: seq, data: { title, messageSeqs: [], source: { kind: 'user' } },
+      })
+      const events: SessionEvent[] = Array.from({ length: 1357 }, (_, seq) => title(seq, 'Old title'))
+      events[1350] = { type: 'turn/start', seq: SessionSeq(1350), time: 1350, data: { turn: 1 } }
+      events[1351] = title(1351, 'BdF')
+      events[1354] = { type: 'turn/end', seq: SessionSeq(1354), time: 1354, data: { turn: 1, reason: { kind: 'completed' } } }
+      events[1355] = title(1355, 'BDF')
+      events[1356] = { type: 'session/end-seed', seq: SessionSeq(1356), time: 1356, data: {} }
+      {
+        await using handle = await ctx.sessionPersistence.create(header)
+        await handle.append(events)
+      }
+      const open = vi.spyOn(ctx.sessionPersistence, 'open')
+      const gateway = await remote(ctx)
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const response = await gateway.list(request({}))
+        if (!response.ok) throw new Error('unexpected list failure')
+        expect(response.value.items.find(row => row.sessionId === header.id)).toMatchObject({
+          projections: { kind: 'cached', values: { title: 'BDF' } },
+          titleSnapshot: { title: 'BDF', asOfSeq: 1356 },
+        })
+      }
+      expect(open).toHaveBeenCalledTimes(1)
+      expect(ctx.sessions.get(header.id)).toBeUndefined()
+    } finally {
+      await ctx.fiber.dispose()
       await rm(root, { recursive: true, force: true })
     }
   })
@@ -866,16 +980,18 @@ describe('Session control projection frames', () => {
         // The first drive publishes every unit it sees for the first time, the constant imageLimits included.
         type: 'projection', sessionId: session.id, seq: 0, changes: [
           { key: 'modelSelection', val: { lastUsed: null, next: null } },
-          { key: 'inbox', val: { 'next-turn': [], 'next-step': [] } },
+          { key: 'inbox', val: { 'next-turn': [], 'next-step': [], queueRevision: 0, queueActionsVersion: 2 } },
           { key: 'test/last-user', val: { text: 'm0' } },
           { key: 'sessionListMetadata', val: { blank: true, lastPromptAt: 100 } },
           { key: 'conversationContinuation', val: null },
+          { key: 'sessionLastTurnAt', val: null },
           { key: 'imageLimits', val: ctx.attachments.imageLimits },
         ],
       },
       {
         type: 'projection', sessionId: session.id, seq: 1, changes: [
           { key: 'sessionListMetadata', val: { blank: false, lastPromptAt: 100 } },
+          { key: 'sessionLastTurnAt', val: 200 },
         ],
       },
       {
@@ -910,10 +1026,11 @@ describe('Session control projection frames', () => {
       value: {
         type: 'projection', seq: 0, changes: [
           { key: 'modelSelection', val: { lastUsed: null, next: null } },
-          { key: 'inbox', val: { 'next-turn': [], 'next-step': [] } },
+          { key: 'inbox', val: { 'next-turn': [], 'next-step': [], queueRevision: 0, queueActionsVersion: 2 } },
           { key: 'test/last-user', val: { text: 'm0' } },
           { key: 'sessionListMetadata', val: { blank: true, lastPromptAt: 100 } },
           { key: 'conversationContinuation', val: null },
+          { key: 'sessionLastTurnAt', val: null },
           { key: 'imageLimits', val: ctx.attachments.imageLimits },
         ],
       },

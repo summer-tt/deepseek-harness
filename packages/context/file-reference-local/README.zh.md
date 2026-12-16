@@ -65,6 +65,8 @@ agent（智能体）及宿主 UI 可以用各 agent 本地工作区中经过排�
 
 ### 设计理念
 
+尚未创建 Agent 的草稿可以使用 `LocalFileReferenceService.createWorkspaceSearch(root)` 按默认上限检索文件。服务类的 `defaultExcludedDirectories` 列出了对应的排除目录。调用方选择已获授权的工作区根目录，文件变化时使索引失效，访问结束时释放索引。
+
 提供方为每个 agent 维护一个可复用的 `WorkspaceFileSearch`，以该会话的 `cwd` 为根。目录范围查询（`a/b/...`）列出实时目录状态，裸模糊查询共享一次有界递归遍历。每个工作区仅首次裸查询会等待该遍历；`tool/result` 事件把已完成的条目标记为陈旧，下一次裸查询在替代品构建期间继续由它作答。模型指引是按 agent 的提示词段，提供方为它服务的每个 agent 贡献该段，无论是否注册了 `read` 工具；创建会等待提示词安装，安装失败会回滚 agent；agent dispose（资源释放）时会同时释放索引与提示词 fiber。
 
 ### 源码地图

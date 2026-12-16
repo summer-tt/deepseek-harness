@@ -317,6 +317,22 @@ describe('archived version recovery', () => {
     expect(lowerOrCurrentTitle('newer')).toBeUndefined()
     expect(lowerOrCurrentTitle('stale-title')).toBeUndefined()
     expect(lowerOrCurrentTitle('missing')).toBeUndefined()
+
+    const cache = ctx.sessionProjectionCache
+    const read = vi.fn(async () => ({ title: 'verified title', asOfSeq: -1 as const }))
+    expect(cache.cachedVerifiedTitle(listed('current'))).toBeUndefined()
+    expect(cache.repairCachedTitle(listed('newer'), read)).toBeUndefined()
+    expect(cache.repairCachedTitle(listed('stale-title'), read)).toBeUndefined()
+    expect(cache.repairCachedTitle(listed('missing'), read)).toBeUndefined()
+    expect(read).not.toHaveBeenCalled()
+    await cache.repairCachedTitle(listed('older'), read)
+    expect(lowerOrCurrentTitle('older')?.values.title).toBe('verified title')
+    expect(cache.cachedVerifiedTitle(listed('older'))).toBeUndefined()
+    await cache.repairCachedTitle(listed('current'), read)
+    expect(cache.cachedVerifiedTitle(listed('current'))).toEqual({ title: 'verified title', asOfSeq: -1 })
+    expect(cache.cachedVerifiedTitle({ ...listed('current'), createdAt: 11 })).toBeUndefined()
+    expect(cache.repairCachedTitle(listed('current'), read)).toBeUndefined()
+    expect(read).toHaveBeenCalledTimes(2)
   })
 
   it('refuses a lineage-less archive for a seeded caller (lifecycle mismatch, cold rebuild)', async () => {

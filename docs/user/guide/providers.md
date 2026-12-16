@@ -40,7 +40,7 @@ Discovery reads the listing formats common gateways publish, but not every endpo
 
 ## Select a model
 
-Configured providers appear in the model picker. Selecting a model also makes it the default for new sessions. A session that has already sent a request retains the model recorded in its own log.
+Use the model picker or `/model` to change the current session. Other sessions keep their own selections. To set the default for new sessions, connect to the local Host with permission to write settings. Open **Settings → Models → Change the default model**, choose a local model and select **Set as default for new sessions**.
 
 To change a provider’s model order, edit it in **Settings → Models** and drag a folded model row; fold an unfolded model before dragging it. Reordering needs a mouse. **Apply** keeps the order; **Cancel** discards it. The model picker follows the saved order within that provider.
 

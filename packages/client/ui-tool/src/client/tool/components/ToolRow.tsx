@@ -32,6 +32,8 @@ import css from './ToolRow.module.css'
 export interface ToolRowProps {
   /** Subscribe here, where the row owns its expanded body. */
   useDisclosure: UseDisclosure
+  /** Stable call ID for restoration after remount. Omit for local state. */
+  disclosureId?: string
   t: TranslateNS<'conversation'>
   variant: ToolRowVariant
   /** Wire tool name for tool-owned styling layered over the generic variant. */
@@ -196,9 +198,9 @@ export const ToolRow = memo(function ToolRow({
   fileContextMenuProps, urlContextMenuProps, fileTargets, fileTargetContextMenuProps,
   href,
   inspect,
-  useDisclosure,
+  useDisclosure, disclosureId,
 }: ToolRowProps) {
-  const { expanded, toggle: toggleExpand } = useDisclosure()
+  const { expanded, toggle: toggleExpand } = useDisclosure(disclosureId)
   const terminalLabels = useMemo(() => terminalBlockLabels(t), [t])
   const diffLabels = useMemo(() => diffBlockLabels(t), [t])
   const readLabels = useMemo(() => readBlockLabels(t), [t])

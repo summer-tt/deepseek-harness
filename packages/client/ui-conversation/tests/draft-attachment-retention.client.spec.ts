@@ -57,6 +57,7 @@ async function bench(prepare?: () => void) {
   let reference = runtime.sessions.retain(sessionId())
   await reference.ready
   const hub = new InputHub(runtime.ctx, makeTranslate(zh, {}))
+  hub.authorizeDraftOwner('local-owner')
   await runtime.ctx.plugin(ConversationController, {
     input: hub,
     blocks: new ComposerBlockRegistry(),
@@ -107,6 +108,28 @@ describe('draft attachments across a Session switch', () => {
       expect(b.upload).toHaveBeenCalledOnce()
       expect(revoked).not.toHaveBeenCalled()
       expect(back.notices.getSnapshot()).toBeNull()
+    } finally {
+      await b.runtime.dispose()
+    }
+  })
+
+  it('restores suspended images among the surviving files in selection order without reviving removed files', async () => {
+    const b = await bench()
+    try {
+      b.behavior().uploadFile = vi.fn(() => Promise.resolve({ ok: true, value: uploadValue('notes.txt') }))
+      const image = (name: string) => new File([Uint8Array.of(9)], name, { type: 'image/png' })
+      const drafts = b.root.createDrafts(sessionId(), [image('first.png'), draftFile(), image('last.png'), draftFile('discard.txt')], true)
+      const ids = drafts.map(draft => draft.id)
+      expect(b.shell.addAttachments(ids)).toBe(true)
+      b.hub.suspendDraftAuthorization()
+      expect(b.shell.snapshot.attachmentIds).toEqual([ids[1], ids[3]])
+      b.shell.removeAttachment(ids[3]!)
+      b.root.releaseDraftAttachment(ids[3]!)
+      await b.switchAway()
+      b.hub.authorizeDraftOwner('local-owner')
+      const back = await b.switchBack()
+      expect(back.snapshot.attachmentIds).toEqual(ids.slice(0, 3))
+      expect(b.root.resolveDraftAttachments(back.snapshot.attachmentIds)).toEqual(drafts.slice(0, 3))
     } finally {
       await b.runtime.dispose()
     }

@@ -96,6 +96,27 @@ function userContent(
   return content
 }
 
+/**
+ * Read projected versions for retained image occurrences, once per attachment.
+ * @param messages - request inputs containing those occurrences.
+ * @param attachments - attachment store that owns the request versions.
+ * @param budget - route's per-image projection target.
+ * @param signal - cancellation for attachment reads.
+ * @returns exact projected versions keyed by attachment id.
+ */
+export async function prepareRequestImages(
+  messages: readonly RequestMessage[],
+  attachments: AttachmentStore,
+  budget: PiImageRequestBudget,
+  signal?: AbortSignal,
+): Promise<Map<AttachmentId, RequestImageAttachment>> {
+  const refs = uniqueRequestImageRefs(messages)
+  return new Map(await Promise.all(refs.map(async (ref) => {
+    const version = await attachments.readImageRequest(ref, requestImageTarget(ref, budget), signal)
+    return [ref.attachmentId, version] as const
+  })))
+}
+
 /** Convert a projected declaration without its harness-owned activation marker. */
 function piTool(tool: NonNullable<GenerateOptions['tools']>[number]): PiTool {
   return { name: tool.name, description: tool.description, parameters: tool.parameters }
@@ -347,11 +368,7 @@ async function toPiContextWithImages(
   }
   assertSupportedHistory(options.messages)
   const split = splitSystemPrompt(options)
-  const refs = uniqueRequestImageRefs(split.messages)
-  const requestImages = new Map(await Promise.all(refs.map(async (ref) => {
-    const version = await attachments.readImageRequest(ref, requestImageTarget(ref, requestImagePolicy), options.signal)
-    return [ref.attachmentId, version] as const
-  })))
+  const requestImages = await prepareRequestImages(split.messages, attachments, requestImagePolicy, options.signal)
   const failure = requestImageBudgetFailure(split.messages, requestImages, {
     representation: 'base64',
     ...maxRequestImageBytes === undefined ? {} : { maxBytes: maxRequestImageBytes },

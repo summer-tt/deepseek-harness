@@ -4,6 +4,7 @@ import type {
   ToolResultNode,
 } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {} from '@deepseek-ai/dsh-tool-registry-ptc/client'
+import { trajectoryResultEvent } from './trajectory-record.ts'
 import { PartialArguments } from '@deepseek-ai/dsh-util-values'
 import { trajectoryNode } from './trajectory-definition-common.ts'
 
@@ -11,6 +12,7 @@ import { trajectoryNode } from './trajectory-definition-common.ts'
  * state machines independent. See ../../../../../docs/subsystems/conversation.md. */
 const MAX_DEPTH = 256
 
+type DurableToolResult = ToolResultNode & { readonly [trajectoryResultEvent]: object }
 type ToolCallBlock = StartedToolCall | ToolResultNode
 
 /**
@@ -71,11 +73,12 @@ function rootCall(match: ConversationMatch): StartedToolCall {
 function rootResult(
   match: ConversationMatch,
   previous?: StartedToolCall,
-): ToolResultNode | undefined {
+): DurableToolResult | undefined {
   if (match.event.type !== 'tool/result') return undefined
   const message = match.event.data.message
   return {
     kind: 'tool-result',
+    [trajectoryResultEvent]: match.event,
     seq: match.event.seq,
     time: match.event.time,
     callId: String(message.source.callId),
@@ -120,9 +123,10 @@ function childResult(
   match: ConversationMatch,
   data: DispatchData,
   previous?: ToolCallBlock,
-): ToolResultNode {
+): DurableToolResult {
   return {
     kind: 'tool-result',
+    [trajectoryResultEvent]: match.event,
     seq: match.event.seq,
     time: match.event.time,
     callId: data.subCallId,

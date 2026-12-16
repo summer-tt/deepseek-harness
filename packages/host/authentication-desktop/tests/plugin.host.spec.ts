@@ -17,6 +17,7 @@ it('owns the provider and shared Peer while retaining only an in-memory credenti
   const first = ctx.connection.authentication.authenticate(request)
   if ('rejection' in first) throw new Error('Desktop provider did not activate')
   expect(first.peer).not.toBe(ctx.connection.browserPeer)
+  expect(ctx.connection.isBrowserPeer(first.peer)).toBe(true)
   expect(ctx.connection.authentication.authenticate(request)).toEqual({ peer: first.peer })
   expect(ctx.connection.authentication.authenticate({ headers: new Headers(request.headers) })).toEqual({ peer: first.peer })
   expect(ctx.connection.authentication.authenticate({ headers: new Headers() })).toEqual({ rejection: 401 })

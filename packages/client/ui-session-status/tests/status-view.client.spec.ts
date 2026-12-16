@@ -35,6 +35,7 @@ function bench() {
   })
   const opened = (id: SessionId) => ({
     sessionId: id, session: createSnapshotStore<{ readonly openState: string; readonly running?: boolean }>({ openState: 'open' }),
+    eventSource: createSnapshotStore({ historyEpoch: undefined }),
   })
   const bindings = new Map([viewed, other].map(id => [id, opened(id)]))
   const focus = vi.spyOn(document, 'hasFocus').mockReturnValue(true)
@@ -44,16 +45,19 @@ function bench() {
   const reading: { set(value: SessionReadSnapshot): void } = service.reading.state
   reading.set({ ready: true, items: { [viewed]: record(viewed, {}), [other]: record(other, {}) } })
   const status = (id: SessionId) => service.getSnapshot().get(id)
+  const register = (id: SessionId, active = true) => service.setReadingView(bindings.get(id) as never, undefined, active)
+  register(viewed)
   const view = (id: SessionId) => {
     list.update((draft) => {
       for (const key of [viewed, other]) draft.byId[key] = row(key, key === id)
     })
+    register(id)
   }
   const openState = (id: SessionId, state: string) => { bindings.get(id)!.session.set({ openState: state }) }
   const snapshot = (id: SessionId, value: { readonly openState: string; readonly running?: boolean }) => {
     bindings.get(id)!.session.set(value)
   }
-  return { ctx, reading, record, focus, visibility, status, view, openState, service, snapshot }
+  return { ctx, reading, record, focus, visibility, status, view, openState, service, snapshot, register }
 }
 
 it('hides the natural reminder of the viewed Session until the window loses focus or visibility', () => {
@@ -70,6 +74,17 @@ it('hides the natural reminder of the viewed Session until the window loses focu
 
   b.visibility.mockReturnValue('hidden')
   document.dispatchEvent(new Event('visibilitychange'))
+  expect(b.status(viewed)?.completionUnread).toBe(true)
+})
+
+it('shows an unread reminder while the retained Session is not displayed in the current conversation', () => {
+  const b = bench()
+  const inactive = b.register(viewed, false)
+  expect(b.status(viewed)?.completionUnread).toBe(true)
+  const active = b.register(viewed)
+  inactive()
+  expect(b.status(viewed)?.completionUnread).toBe(false)
+  active()
   expect(b.status(viewed)?.completionUnread).toBe(true)
 })
 

@@ -1,8 +1,5 @@
-// Web e2e scenario: switching models in the composer is how this deployment's
-// default is chosen. The gesture writes the shared `agent-default-model` settings section, a
-// session created afterwards starts from it, and a session that already logged
-// a route keeps deriving from its own log — the tier order the gateway
-// resolves on every read.
+// Web e2e scenario: the composer chooses a Session model, while Settings
+// sets the route for Sessions without a recorded choice or request.
 // Zero model calls: the switch is settings/llm-domain traffic only, so there
 // is no fixture and a stray stream would fail loud because the adapter registry is empty. Both
 // routes are declared host-side (not through the UI, which has its own
@@ -18,7 +15,7 @@ import { chromium } from 'playwright'
 import { afterAll, beforeAll, describe, expect, it, onTestFailed } from 'vitest'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { launchWebScaffold, watchConsole, captureStableAria, compareOrRefreshGolden, webSnapshotMode, type WebScaffold } from './scaffold.ts'
-import { ZH_BROWSER_LOCALE, connectFreshWorkspaceZh, saveFailureShot } from './support.ts'
+import { ZH_BROWSER_LOCALE, connectFreshWorkspaceZh, openSettings, saveFailureShot } from './support.ts'
 import { brandString } from '@deepseek-ai/dsh-brand'
 
 /** Points the shipped shared Agent default at this scenario's own route. */
@@ -27,11 +24,11 @@ const OVERLAY = fileURLToPath(new URL('./default-model.overlay.yml', import.meta
 /** The route this scenario starts on, patched over the shipped default. */
 const START_ROUTE = 'origin-gateway'
 const START_MODEL = 'origin-large'
-/** The route the switch lands on, which then becomes the saved default. */
+/** The route chosen in the composer, then saved explicitly in Settings. */
 const ROUTE = 'acme-gateway'
 const MODEL = 'acme-large'
 
-describe('web e2e: the composer model switch is the default for later sessions', () => {
+describe('web e2e: composer model selection and profile defaults', () => {
   let scaffold: WebScaffold
   let browser: Browser
   let page: Page
@@ -476,8 +473,10 @@ describe('web e2e: the composer model switch is the default for later sessions',
     }
   })
 
-  it('writes the switched model as the default and leaves a logged session alone', async () => {
+  it('keeps the picker choice in the Session and changes the default through Settings', async () => {
     onTestFailed(() => saveFailureShot(page, 'web-e2e-default-model'))
+    const patchPath = join(scaffold.harnessHome, 'profiles', 'scaffold', 'cordis.patch.yml')
+    const originalSettings = await readFile(patchPath, 'utf8')
     // A session that has already run a turn, spelled as the fact a turn
     // leaves behind: its own logged route.
     const loggedId = await createSession('default-model-logged')
@@ -605,7 +604,12 @@ describe('web e2e: the composer model switch is the default for later sessions',
       await expect.poll(() => search.evaluate(input => input === input.ownerDocument.activeElement)).toBe(true)
       expect(await search.getAttribute('aria-activedescendant'))
         .toBe(await page.getByRole('menuitemradio', { name: 'Acme Large' }).getAttribute('id'))
-      await page.keyboard.press('Enter')
+      const [switchResponse] = await Promise.all([
+        page.waitForResponse('**/api/session/selectSessionModel'),
+        page.keyboard.press('Enter'),
+      ])
+      const { payload } = switchResponse.request().postDataJSON() as { payload: { args: { request: { sessionId: string } } } }
+      expect(await currentOf(payload.args.request.sessionId)).toEqual({ provider: ROUTE, model: MODEL })
       await expect.poll(() => trigger.getAttribute('aria-busy')).toBe('false')
       await expect.poll(() => trigger.textContent()).toContain('Acme Large')
       await expect.poll(() => trigger.evaluate(element => element === element.ownerDocument.activeElement)).toBe(true)
@@ -618,23 +622,34 @@ describe('web e2e: the composer model switch is the default for later sessions',
       await blocked
     }
 
-    // The switch is what sets the default: the shared Agent-route settings section
-    // now names it, beside the provider profiles the Models page writes.
-    await expect.poll(
-      async () => readFile(join(scaffold.harnessHome, 'profiles', 'scaffold', 'cordis.patch.yml'), 'utf8'),
-      { timeout: 10_000 },
-    ).toContain('id: agent-default-model')
-    const document = await readFile(join(scaffold.harnessHome, 'profiles', 'scaffold', 'cordis.patch.yml'), 'utf8')
-    expect(document).toContain(`provider: ${ROUTE}`)
-    expect(document).toContain(`model: ${MODEL}`)
+    expect(await readFile(patchPath, 'utf8')).toBe(originalSettings)
+    expect(await currentOf(await createSession('default-model-after-picker')))
+      .toEqual({ provider: START_ROUTE, model: START_MODEL })
 
-    await expect.poll(() => scaffold.ctx.agentDefaultModel.currentSelection())
-      .toEqual({ provider: ROUTE, model: MODEL })
-    // A session created after the switch starts from it...
-    expect(await currentOf(await createSession('default-model-after')))
-      .toEqual({ provider: ROUTE, model: MODEL })
-    // ...while the one holding a logged route keeps deriving from its log.
+    await openSettings(page, 'zh')
+    const settings = page.getByRole('dialog', { name: '设置' })
+    await settings.getByRole('button', { name: '模型', exact: true }).click()
+    const [catalog] = await Promise.all([
+      page.waitForResponse('**/api/models/localCatalog'),
+      settings.getByRole('button', { name: '更改默认模型' }).click(),
+    ])
+    expect(await catalog.json()).toMatchObject({ result: { ok: true } })
+    await settings.getByRole('combobox', { name: '新会话默认模型' }).selectOption({ label: 'Acme Large' })
+    expect(await readFile(patchPath, 'utf8')).toBe(originalSettings)
+    await settings.getByRole('button', { name: '设为新会话默认' }).click()
+    await settings.getByText('已保存默认模型', { exact: true }).waitFor()
+    expect(await readFile(patchPath, 'utf8')).toContain('id: agent-default-model')
+    const selection = { provider: ROUTE, model: MODEL }
+    expect(scaffold.ctx.agentDefaultModel.currentSelection()).toEqual(selection)
+    expect(await currentOf(await createSession('default-model-after-settings'))).toEqual(selection)
     expect(await currentOf(loggedId)).toEqual({ provider: START_ROUTE, model: START_MODEL })
+    await compareOrRefreshGolden(
+      fileURLToPath(new URL('./expected/default-model/settings-action.expected.md', import.meta.url)),
+      await captureStableAria(page, '[data-default-session-model]', scaffold.workspaceCwd),
+      webSnapshotMode(),
+    )
+    await page.keyboard.press('Escape')
+    await settings.waitFor({ state: 'detached' })
     await trigger.press('Tab')
     await trigger.focus()
     expect(await trigger.evaluate(element => element.matches(':focus-visible'))).toBe(true)

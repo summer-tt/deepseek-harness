@@ -71,7 +71,7 @@ export function DetailsRow({ toolName, block, cwd, home, openFile, inspect, useD
   const isWait = toolName === 'wait_agent'
   return (
     <ToolRow
-      useDisclosure={useDisclosure}
+      useDisclosure={useDisclosure} disclosureId={block.callId}
       t={t}
       variant={model.variant}
       toolName={toolName}

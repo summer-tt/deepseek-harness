@@ -101,7 +101,8 @@ function MessageItem({
     case 'steering':
       return <UserMessageNodeView {...props as ChatNodeViewProps<'steering'>} renderSlotChain={() => null} renderSlot={() => null} />
     case 'context':
-      return <ContextMessageNodeView {...props as ChatNodeViewProps<'context'>} />
+      return <ContextMessageNodeView {...props as ChatNodeViewProps<'context'>}
+        renderSlotChain={(_slot, _owner, options) => options?.fallback ?? null} />
     case 'compaction':
       return <CompactionNodeView {...props as ChatNodeViewProps<'compaction'>}
         openCompaction={openCompaction ?? vi.fn()} useCompactionPreview={select => select(openCompaction !== undefined)} />

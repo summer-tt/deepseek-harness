@@ -50,7 +50,7 @@ export function readFamilyRow(
         kind: 'file', value: { sessionId, path: resolveFilePath(path),
           ...(card.filePathLine === undefined ? {} : { line: card.filePathLine }) },
       }))}
-      useDisclosure={useDisclosure}
+      useDisclosure={useDisclosure} disclosureId={block.callId}
       t={t}
       variant={model.variant}
       toolName={toolName}

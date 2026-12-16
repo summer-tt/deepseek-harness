@@ -4,12 +4,12 @@ import type {} from '@deepseek-ai/dsh-fs'
 import { randomUUID } from 'node:crypto'
 import { mkdir } from 'node:fs/promises'
 import type { Context } from '@deepseek-ai/cordis'
-import type { Agent, AgentOptions, AgentSetup } from '@deepseek-ai/dsh-agent'
+import type { Agent, AgentOptions, AgentSetup, ModelSelection } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent-default-model'
 import { installModelSelection } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent-preset-registry'
 import { brandString } from '@deepseek-ai/dsh-brand'
-import type { Session, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionSeq, type Session, type SessionId } from '@deepseek-ai/dsh-session'
 import { SessionQueryError, type SessionObservation } from '@deepseek-ai/dsh-session-query'
 import { RemoteError, remoteErrorOf } from '@deepseek-ai/dsh-typert-protocol'
 import type {} from '@deepseek-ai/dsh-typert-registry'
@@ -61,6 +61,10 @@ export interface ApiSessionCreateRequest {
   readonly cwd: string
   /** Preset the Session runs; the configured default when omitted. */
   readonly agentPreset?: string
+  /** Validate the optional initial model in the named Session's creation order. */
+  readonly validateInitialModel?: () => Promise<ModelSelection>
+  /** Report a reuse conflict instead of minting a substitute identity. */
+  readonly requireExactId?: boolean
   /**
    * Placement rule the caller owns, such as Workspace membership and archive state.
    * @param sessionId - existing Session named by the request.
@@ -230,8 +234,11 @@ export class ApiSessionAgentController {
    */
   async createSession(request: ApiSessionCreateRequest): Promise<ApiSessionCreated> {
     const named = request.sessionId
-    if (named === undefined) return this.created(await this.createMinted(request.cwd, await this.composeAgent(request.agentPreset)))
-    return this.inOrder(named, async () => this.created(await this.claim(named, request)))
+    if (named === undefined) {
+      const selection = await request.validateInitialModel?.()
+      return this.created(await this.createMinted(request.cwd, await this.composeAgent(request.agentPreset), selection))
+    }
+    return this.inOrder(named, async () => this.created(await this.claim(named, request, await request.validateInitialModel?.())))
   }
 
   /**
@@ -331,7 +338,11 @@ export class ApiSessionAgentController {
   }
 
   /** @returns the reused Session, a new Session under `sessionId` when none is stored, or a new Session under a minted identity. */
-  private async claim(sessionId: SessionId, request: ApiSessionCreateRequest): Promise<Agent> {
+  private async claim(
+    sessionId: SessionId,
+    request: ApiSessionCreateRequest,
+    selection: ModelSelection | undefined,
+  ): Promise<Agent> {
     const attached = this.ctx.sessions.get(sessionId)
     const live = this.ctx.agents.get(sessionId)
     if (attached !== undefined && hasApiSessionSubagentOwner(attached)) {
@@ -342,14 +353,25 @@ export class ApiSessionAgentController {
         throw new ApiSessionCwdConflict(live.id, request.cwd, live.session.header.cwd)
       }
       const composition = await this.composeAgent(request.agentPreset)
-      return await this.reuseLive(live, request, composition) ?? this.createMinted(request.cwd, composition)
+      const reused = selection === undefined
+        ? await this.reuseLive(live, request, composition)
+        : await this.serializeImageAdmission(live, async () => {
+          if (!request.reusable(live.id) || !this.isBlank(live.session)) return undefined
+          if (request.requireExactId) this.assertInitialModelCompatible(live.session, selection)
+          const reused = await this.reuseLive(live, request, composition)
+          if (reused === undefined || !request.reusable(live.id) || !this.isBlank(live.session)) return undefined
+          if (request.requireExactId) this.assertInitialModelCompatible(live.session, selection)
+          live.model.select(selection)
+          return live
+        })
+      return reused ?? this.substitute(sessionId, request, composition, selection)
     }
     let observation: SessionObservation
     try {
       observation = await this.ctx.sessionQuery.observeSession(sessionId)
     } catch (error: unknown) {
       if (!(error instanceof SessionQueryError) || error.code !== 'SESSION_QUERY_SESSION_NOT_FOUND') throw error
-      return this.createAgent(sessionId, request.cwd, await this.composeAgent(request.agentPreset))
+      return this.createAgent(sessionId, request.cwd, await this.composeAgent(request.agentPreset), selection)
     }
     let reusable: boolean
     {
@@ -364,21 +386,21 @@ export class ApiSessionAgentController {
       reusable = request.reusable(sessionId) && !observed.events.some(event => event.type === 'turn/start')
     }
     const composition = await this.composeAgent(request.agentPreset)
-    if (!reusable) return this.createMinted(request.cwd, composition)
+    if (!reusable) return this.substitute(sessionId, request, composition, selection)
     this.assertPresetApplicable(sessionId, request.agentPreset)
     try {
       return (await this.ctx.agents.resume({
         resumeSessionId: sessionId,
         agentOptions: this.agentOptions(),
-        setup: this.reuseSetup(composition),
+        setup: this.reuseSetup(composition, request, selection),
       })).agent
     } catch (error: unknown) {
-      if (error instanceof ApiSessionStartedSinceObserved) return this.createMinted(request.cwd, composition)
+      if (error instanceof ApiSessionStartedSinceObserved) return this.substitute(sessionId, request, composition, selection)
       if (!(error instanceof Error) || error.name !== 'SessionAlreadyOwnedError') throw error
       // Another resume in this process may hold the writer for the Agent it published.
       return this.ctx.agents.get(sessionId) === undefined
-        ? this.createMinted(request.cwd, composition)
-        : this.claim(sessionId, request)
+        ? this.substitute(sessionId, request, composition, selection)
+        : this.claim(sessionId, request, selection)
     }
   }
 
@@ -403,17 +425,52 @@ export class ApiSessionAgentController {
     return live
   }
 
-  /** Setup that re-checks blankness under the acquired writer, then records a preset change before publication. */
-  private reuseSetup(composition: ApiSessionComposition): AgentSetup {
+  /** Recheck reuse under the acquired writer and record choices before Agent publication. */
+  private reuseSetup(
+    composition: ApiSessionComposition,
+    request: ApiSessionCreateRequest,
+    selection: ModelSelection | undefined,
+  ): AgentSetup {
     return async (agentCtx, agent) => {
       if (!this.isBlank(agent.session)) throw new ApiSessionStartedSinceObserved()
       const commit = await composition.setup(agentCtx, agent)
-      const target = composition.agentPreset
-      if (target !== undefined && this.presetForSession(agent.session) !== target) {
-        agent.session.append('agent-preset/selected', { agentPreset: target })
-      }
-      return commit
+      return { commit: () => {
+        if (selection !== undefined) {
+          if (!request.reusable(agent.id)) throw new ApiSessionStartedSinceObserved()
+          if (request.requireExactId) this.assertInitialModelCompatible(agent.session, selection)
+        }
+        commit?.commit()
+        const target = composition.agentPreset
+        if (target !== undefined && this.presetForSession(agent.session) !== target) {
+          agent.session.append('agent-preset/selected', { agentPreset: target })
+        }
+        if (selection !== undefined) agent.model.select(selection)
+      } }
     }
+  }
+
+  private assertInitialModelCompatible(session: Session, requested: ModelSelection): void {
+    const snapshot = this.ctx.sessionProjections.getProjections(session, ['modelSelection'])
+    if ('error' in snapshot) throw snapshot.error
+    const recorded = snapshot.values.modelSelection?.next
+    if (recorded != null && (recorded.provider !== requested.provider || recorded.model !== requested.model
+      || recorded.reasoningEffort !== requested.reasoningEffort)) {
+      throw new RemoteError('session/reuse-conflict', `session "${session.id}" already records a different model selection`, {
+        sessionId: session.id,
+      })
+    }
+  }
+
+  private substitute(
+    sessionId: SessionId,
+    request: ApiSessionCreateRequest,
+    composition: ApiSessionComposition,
+    selection: ModelSelection | undefined,
+  ): Promise<Agent> {
+    if (request.requireExactId) {
+      throw new RemoteError('session/reuse-conflict', `session "${sessionId}" is unavailable for reuse`, { sessionId })
+    }
+    return this.createMinted(request.cwd, composition, selection)
   }
 
   /** Whether no turn has started or is running. */
@@ -432,11 +489,15 @@ export class ApiSessionAgentController {
     return { agent, agentPreset: this.presetForSession(agent.session) }
   }
 
-  private createMinted(cwd: string, composition: ApiSessionComposition): Promise<Agent> {
-    return this.createAgent(brandString<SessionId>(`session-${randomUUID()}`), cwd, composition)
+  private createMinted(
+    cwd: string, composition: ApiSessionComposition, selection: ModelSelection | undefined,
+  ): Promise<Agent> {
+    return this.createAgent(brandString<SessionId>(`session-${randomUUID()}`), cwd, composition, selection)
   }
 
-  private async createAgent(sessionId: SessionId, cwd: string, composition: ApiSessionComposition): Promise<Agent> {
+  private async createAgent(
+    sessionId: SessionId, cwd: string, composition: ApiSessionComposition, selection: ModelSelection | undefined,
+  ): Promise<Agent> {
     try {
       await mkdir(cwd, { recursive: true })
     } catch (error: unknown) {
@@ -445,6 +506,10 @@ export class ApiSessionAgentController {
     return (await this.ctx.agents.create({
       sessionId,
       agentOptions: this.agentOptions(),
+      // Seed events are stored before Session entry and visible to Session-created observers.
+      ...selection === undefined ? {} : {
+        seed: [{ type: 'model/selection', seq: SessionSeq(0), time: Date.now(), data: selection }],
+      },
       meta: {
         cwd: await this.canonical(cwd),
         ...(composition.agentPreset === undefined ? {} : { agentPreset: composition.agentPreset }),

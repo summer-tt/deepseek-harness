@@ -1,9 +1,16 @@
 /** Electron Node-mode child lifecycle for the shared Web application. */
 
+import { HarnessError } from '@deepseek-ai/dsh-error'
 import { spawn, type ChildProcess, type Serializable } from 'node:child_process'
 import { DesktopParentAuthentication } from './parent-authentication.ts'
 import { join } from 'node:path'
 import { z } from 'zod'
+import type { HistoryChunkRequest, SessionHistoryInvalidation } from '@deepseek-ai/dsh-api-session-controller/types'
+import { DESKTOP_HISTORY_PAGE_SIZE, type DesktopHistoryRetentionRequest, type DesktopHistoryScope } from '@deepseek-ai/dsh-api-session-controller/desktop-history-cache'
+import { HostHistoryChunks } from './host-history-chunks.ts'
+import type { DesktopHistoryVersion } from './history-cache.ts'
+import { historyFields, readHistoryPrefix, readPrivateHistoryWindow } from './history-cache-validation.ts'
+
 import type { PlatformSession } from '@deepseek-ai/dsh-deepseek-account'
 import { desktopNodeEnvironment } from './node-environment.ts'
 import { parsePluginOperationRecord, type PluginOperationRecord, type PluginOperationRunId } from '@deepseek-ai/dsh-plugin-manager/diagnostic'
@@ -29,10 +36,14 @@ export interface DesktopHostChannel {
   attach(child: DesktopHostChild, host: { fail(error: Error): void; stopping(): boolean }): (message: unknown) => boolean
 }
 
+type HistoryRange = Pick<DesktopHistoryRetentionRequest, 'startSeq' | 'endSeq'>
+
 interface ReadyEvent {
   readonly type: 'ready'
   readonly url: string
   readonly injections?: readonly unknown[] | undefined
+  readonly historyOwner?: string | undefined
+  readonly supportsHistoryVersion?: true | undefined
 }
 
 interface FatalEvent {
@@ -51,6 +62,25 @@ type DesktopHostEvent = ReadyEvent | FatalEvent | PlatformSessionEvent | {
   readonly type: 'starting'
   readonly runId: PluginOperationRunId
 } | { readonly type: 'shutdown-complete' } | {
+  readonly type: 'history-version-revoked'
+  readonly sessionId: SessionHistoryInvalidation['sessionId']
+  readonly scope?: DesktopHistoryScope
+} | {
+  readonly type: 'history-version'
+  readonly requestId: number
+  readonly version: string | null
+  readonly cursor?: number
+  readonly liveCursor?: number
+  readonly header?: unknown
+  readonly records?: unknown
+  readonly historyChunk?: unknown
+  readonly error?: never
+} | {
+  readonly type: 'relay-history-page'
+  readonly requestId: number
+  readonly page?: unknown
+  readonly error?: 'history-version-changed'
+} | {
   readonly type: 'file-drag-resource'
   readonly requestId: number
   readonly resource: { readonly path: string; readonly sha256: string; readonly size: number } | null
@@ -105,6 +135,17 @@ function isDesktopHostEvent(message: unknown): message is DesktopHostEvent {
       return true
     case 'ready':
       return isOwnedHostUrl(candidate.url)
+        && (candidate.historyOwner === undefined || historyFields.epoch.safeParse(candidate.historyOwner).success)
+        && (candidate.supportsHistoryVersion === undefined || candidate.supportsHistoryVersion === true)
+    case 'history-version-revoked':
+      return historyFields.id.safeParse(candidate.sessionId).success
+        && (candidate.scope === undefined || historyFields.scope.safeParse(candidate.scope).success)
+    case 'relay-history-page':
+      return Number.isSafeInteger(candidate.requestId) && (candidate.error === undefined || candidate.error === 'history-version-changed')
+    case 'history-version':
+      return Number.isSafeInteger(candidate.requestId) && (candidate.version === null ? candidate.cursor === undefined
+        : historyFields.epoch.safeParse(candidate.version).success
+          && typeof candidate.cursor === 'number' && Number.isSafeInteger(candidate.cursor) && candidate.cursor >= -1)
     case 'platform-session': {
       const session = candidate.session
       if (session === null) return true
@@ -163,6 +204,8 @@ export interface DesktopHostReady {
   readonly injections?: readonly unknown[] | undefined
   /** Cookie header for the owned Host; synthesized locally and never received from the renderer. */
   readonly authenticationCookie: string
+  readonly historyOwner?: string | undefined
+  readonly supportsHistoryVersion?: true | undefined
 }
 
 /** The child has exited, but task teardown did not finish successfully. */
@@ -208,6 +251,8 @@ export interface DesktopHostProcessOptions {
   readonly onPlatformSession?: (session: PlatformSession | null) => void
   /** Diagnostic sink; malformed records are ignored without failing the Host. */
   readonly onPluginOperation?: (record: PluginOperationRecord) => void
+  /** Revoke cached records and checkouts when the Host withdraws a local or relay grant. */
+  readonly onHistoryVersionRevoked?: (id: SessionHistoryInvalidation['sessionId'], scope?: DesktopHistoryScope) => void
   /** Feature exchanges attached before the spawned Host sends its first message. */
   readonly channels?: readonly DesktopHostChannel[]
 }
@@ -228,6 +273,7 @@ export class DesktopHostProcess {
   private failureReported = false
   private stopping = false
   private shutdownCompleted = false
+  private readonly historyChunks = new HostHistoryChunks()
   private nextControlId = 1
   private readonly controlRequests = new Map<number, {
     resolve: (response: DesktopHostControlResponse) => void
@@ -308,13 +354,18 @@ export class DesktopHostProcess {
       else if (message.type === 'ready') {
         void this.#authentication.readyCookie().then((authenticationCookie) => {
           if (this.failureReported || this.stopping) return
-          this.readyResolve({ url: message.url, injections: message.injections, authenticationCookie })
+          this.readyResolve({ url: message.url, injections: message.injections, authenticationCookie,
+            historyOwner: message.historyOwner, supportsHistoryVersion: message.supportsHistoryVersion })
         }, (error: unknown) => {
           this.fail(error instanceof Error ? error : new Error(String(error)))
           child.kill('SIGTERM')
         })
       }
       else if (message.type === 'platform-session') this.options.onPlatformSession?.(message.session)
+      else if (message.type === 'history-version-revoked') {
+        this.historyChunks.revoke(message.sessionId, message.scope)
+        this.options.onHistoryVersionRevoked?.(message.sessionId, message.scope)
+      }
       else if (message.type === 'shutdown-complete') {
         if (this.stopping) this.shutdownCompleted = true
         else this.fail(new Error('dsh desktop host acknowledged an unrequested shutdown'))
@@ -322,9 +373,15 @@ export class DesktopHostProcess {
       else if (message.type === 'fatal') this.fail(new DesktopHostFatalError(message.message, message.diagnostic))
       else {
         const request = this.controlRequests.get(message.requestId)
-        if (message.error === undefined) request?.resolve(message)
+        if (message.error === undefined || message.type === 'relay-history-page') request?.resolve(message)
         else request?.reject(new Error(message.error))
       }
+    })
+    child.once('disconnect', () => {
+      // A child can still own open pipes after losing IPC. Keep its exit diagnostics for the close handler.
+      const error = new HarnessError('Desktop Host IPC disconnected', 'DESKTOP_HOST_DISCONNECTED')
+      for (const request of this.controlRequests.values()) request.reject(error)
+      this.controlRequests.clear()
     })
     child.once('error', (error) => { this.fail(error) })
     this.exitPromise = new Promise<void>((resolve) => {
@@ -374,9 +431,81 @@ export class DesktopHostProcess {
     return response.resource
   }
 
+  /**
+   * @param sessionId Ordinary local Session checked by the Desktop Host.
+   * @param range Optional bounded sequence range; records cross only the private channel.
+   * @param knownHistoryVersion Previous version for which the Host may confirm unchanged offsets.
+   * @returns The exact currently authorized cut, or a cache miss if private control is unavailable.
+   */
+  async historyVersion(sessionId: SessionHistoryInvalidation['sessionId'], range?: HistoryRange,
+    knownHistoryVersion?: string): Promise<DesktopHistoryVersion | undefined> {
+    try {
+      const request = (historyChunk?: HistoryChunkRequest) => this.control({ type: 'history-version', sessionId, ...range,
+        ...(historyChunk === undefined ? {} : { historyChunk }),
+        ...(knownHistoryVersion === undefined ? {} : { knownHistoryVersion }) }, 250, 'desktop history version timed out', 'desktop history')
+      const response = await request(range === undefined ? undefined : { offset: 0 })
+      if (response.type === 'history-version' && response.version !== null && response.cursor !== undefined) {
+        const receipt = { version: response.version, cursor: response.cursor, ...readHistoryPrefix(response, response.cursor),
+          ...(response.liveCursor === undefined ? {} : { liveCursor: response.liveCursor }) }
+        if (range === undefined) return response.historyChunk === undefined ? receipt : undefined
+        const window = response.historyChunk === undefined
+          ? readPrivateHistoryWindow({ header: response.header, entries: response.records, hasMore: range.startSeq > 0 }, range.startSeq)
+          : await this.historyChunks.receive(response, { sessionId, ...range, next: request })
+        if (window !== undefined) return { ...receipt, window }
+      }
+      return undefined
+    } catch (_error) { return undefined /* An unavailable cache leaves exact history reads to the Host. */ }
+  }
+
+  /**
+   * @param sessionId - Remote Session addressed through this Host.
+   * @param scope - Exact pairing grant for the read and any continuations.
+   * @param throughSeq - Inclusive cursor for the requested snapshot.
+   * @param beforeSeq - Exclusive end of this page.
+   * @param signal - Cancels the current chunk and discards earlier ones.
+   * @param ifVersion - Previously confirmed history version to compare with the current one.
+   * @returns A complete page for validation, or a miss. A confirmed version change rejects the request.
+   */
+  async relayHistoryPage(
+    sessionId: SessionHistoryInvalidation['sessionId'], scope: DesktopHistoryScope,
+    throughSeq: number, beforeSeq: number, signal?: AbortSignal, ifVersion?: string,
+  ): Promise<unknown> {
+    const next = async (historyChunk: HistoryChunkRequest): Promise<unknown> => {
+      const response = await this.control({ type: 'relay-history-page', sessionId, scope, throughSeq, beforeSeq, historyChunk,
+        ...(ifVersion === undefined ? {} : { ifVersion }) },
+      2_000, 'desktop relay history page timed out', 'desktop relay history', signal).catch(() => undefined)
+      if (response?.type !== 'relay-history-page' || signal?.aborted) return undefined
+      if (response.error !== undefined) throw new HarnessError('The remote Session history version changed', response.error)
+      return response.page
+    }
+    const page = await next({ offset: 0 })
+    if (!page || typeof page !== 'object' || !('historyChunk' in page)) return page
+    const startSeq = Math.floor((beforeSeq - 1) / DESKTOP_HISTORY_PAGE_SIZE) * DESKTOP_HISTORY_PAGE_SIZE
+    const window = await this.historyChunks.receive(page, { sessionId, scope, startSeq, endSeq: beforeSeq, throughSeq, next,
+      ...(signal === undefined ? {} : { signal }) })
+    if (!window || !('historyVersion' in page)) return undefined
+    return { historyVersion: page.historyVersion, header: window.header, records: window.entries, cursor: throughSeq,
+      hasMore: window.hasMore, ...readHistoryPrefix(page, throughSeq) }
+  }
+
   private async control(
     request: { readonly type: 'update-tasks'; readonly action: 'inspect' | 'lock' | 'unlock' } | { readonly type: 'quit-inspection' }
-      | { readonly type: 'file-drag-resource'; readonly address: string },
+      | { readonly type: 'file-drag-resource'; readonly address: string }
+      | ({
+        readonly type: 'history-version'
+        readonly sessionId: SessionHistoryInvalidation['sessionId']
+        readonly knownHistoryVersion?: string
+        readonly historyChunk?: HistoryChunkRequest
+      } & Partial<HistoryRange>)
+      | {
+        readonly type: 'relay-history-page'
+        readonly sessionId: SessionHistoryInvalidation['sessionId']
+        readonly scope: DesktopHistoryScope
+        readonly throughSeq: number
+        readonly beforeSeq: number
+        readonly ifVersion?: string
+        readonly historyChunk: HistoryChunkRequest
+      },
     deadlineMs: number, deadlineMessage: string, operation: string, signal?: AbortSignal,
   ): Promise<DesktopHostControlResponse> {
     const child = this.child
@@ -387,7 +516,10 @@ export class DesktopHostProcess {
     const requestId = this.nextControlId++
     let timer: ReturnType<typeof setTimeout> | undefined
     const abort = (): void => {
-      if (request.type === 'file-drag-resource' && child.connected) child.send({ type: 'file-drag-cancel', requestId }, (_error) => {
+      let cancel: string | undefined
+      if (request.type === 'file-drag-resource') cancel = 'file-drag-cancel'
+      if (request.type === 'relay-history-page') cancel = 'relay-history-page-cancel'
+      if (cancel !== undefined && child.connected) child.send({ type: cancel, requestId }, (_error) => {
         // The request still rejects locally if the Host has disconnected.
       })
       const reason: unknown = signal?.reason

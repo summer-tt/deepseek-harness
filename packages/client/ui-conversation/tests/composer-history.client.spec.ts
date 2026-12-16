@@ -14,7 +14,8 @@ import {
 } from 'lexical'
 import { registerPlainText } from '@lexical/plain-text'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
-import type { CommandClaim, InputTriggerController, SubmitOutcome } from '../src/client/contract/input.ts'
+import type { CommandClaim, InputTriggerController, InputTriggerLauncher, SubmitOutcome } from '../src/client/contract/input.ts'
+import type { ComposerOccurrenceId } from '../src/client/contract/draft-editor.ts'
 import { registerComposerKeymap } from '../src/client/input/editor/keymap.ts'
 import { installDraftKeymap } from '../src/client/input/editor/view-binding.ts'
 import { SessionInputShell, type SessionInputDeps } from '../src/client/input/facade.ts'
@@ -55,7 +56,7 @@ function withPrompts(...prompts: readonly string[]) {
 function triggers(claim: CommandClaim): InputTriggerController {
   return {
     lexicon: createSnapshotStore(new Map()),
-    launcher: createSnapshotStore<string | null>(null),
+    launcher: createSnapshotStore<InputTriggerLauncher | null>(null),
     track: () => {},
     arbitrate: () => 'pass',
     onSpace: () => false,
@@ -402,9 +403,11 @@ describe('history arrow routing', () => {
   it.each([
     { locked: true, machineBusy: false, recalls: false },
     { locked: false, machineBusy: true, recalls: false },
+    { locked: false, machineBusy: false, queueEditing: true, recalls: false },
+    { locked: false, machineBusy: false, ownsRoot: false, recalls: false },
     { locked: false, machineBusy: false, recalls: true },
   ])(
-    'the view gate passes recall through only when open: %j', ({ recalls, ...gate }) => {
+    'the view gate passes recall through only when open: %j', ({ recalls, ownsRoot = true, queueEditing = false, ...gate }) => {
       const editor = createEditor({ namespace: 'gated', onError: (error) => { throw error } })
       const root = document.createElement('div')
       root.contentEditable = 'true'
@@ -416,10 +419,10 @@ describe('history arrow routing', () => {
       const recallHistory = vi.spyOn(shell, 'recallHistory')
       onTestFinished(installDraftKeymap(editor, shell, {
         current: {
-          ...gate, canSteerQueue: false, running: false, steeringAvailable: false, busyEnter: 'queue',
+          ...gate, queueEditing, staging: false, queueCanSteer: false, canSteerQueue: false, running: false, steeringAvailable: false, busyEnter: 'queue',
           intakeFiles: () => {}, uploadsPending: false, uploadsHeldText: '', showToast: () => {}, canAcceptDrop: false,
         },
-      }))
+      }, 'test' as ComposerOccurrenceId, { current: ownsRoot ? root : document.createElement('div') }))
       window.getSelection()?.collapse(root.firstElementChild ?? root, 0)
       expect(fireEvent.keyDown(root, { key: 'ArrowUp' })).toBe(true)
       expect(recallHistory).toHaveBeenCalledTimes(recalls ? 1 : 0)

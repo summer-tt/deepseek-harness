@@ -68,6 +68,18 @@ it('sends explicit marks and body acknowledgements with their observed positions
   expect(model.state.getSnapshot().items).toEqual({})
 })
 
+it('submits the exact observed token and the active view lifetime to the Host', async () => {
+  const mark = vi.fn<TypertClientRemote['sessionStatus']['mark']>(async () => ({ ok: true, value: undefined }))
+  const model = new SessionReadModel({ mark })
+  const completion = { token: 'issued', seq: 5, time: 42 }
+  model.replace([{ ...record(2), completion }])
+  const signal = new AbortController().signal
+  await model.acknowledge(id, 1, false, signal)
+  expect(mark).not.toHaveBeenCalled()
+  await model.acknowledge(id, 2, false, signal)
+  expect(mark).toHaveBeenCalledExactlyOnceWith(id, { type: 'acknowledge', throughTurn: 2, completionToken: 'issued' }, signal)
+})
+
 it('reports business rejection and disables writes without losing reminders', async () => {
   const error = new RemoteError('session-status/unavailable', 'Storage unavailable', {})
   const mark = vi.fn<TypertClientRemote['sessionStatus']['mark']>(async () => ({ ok: false, error }))

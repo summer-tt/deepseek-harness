@@ -30,6 +30,7 @@ const ROSTER_READY: AgentPresetSettingsState = {
   status: 'ready',
   error: null,
   options: [{ id: 'standard' }, { id: 'mine' }],
+  sessionOptions: [{ id: 'standard' }, { id: 'mine' }],
 }
 
 const SEAT_READY: AgentPresetSeatState = {
@@ -59,6 +60,7 @@ function renderSeat(
   session?: { id: string; retainInfo: SessionRetainInfo | undefined },
   enabled = true,
   responsive: ResponsiveHookOptions = {},
+  draftPreset?: AgentPresetSeatProps['draftPreset'],
 ) {
   const store = createSnapshotStore<AgentPresetSeatState>({ ...SEAT_READY, ...state })
   const developerTools = createSnapshotStore(enabled)
@@ -72,6 +74,7 @@ function renderSeat(
   }
   const props = {
     ...actions,
+    draftPreset,
     ...responsiveHooks(responsive),
     sessionId: session === undefined ? undefined : brandString<SessionId>(session.id),
     useDeveloperTools: bindSnapshotSelector(developerTools),
@@ -160,7 +163,7 @@ function renderLabel(
 ) {
   // The chip and the label read the same roster, metadata included.
   const store = createSnapshotStore<AgentPresetSettingsState>({
-    ...ROSTER_READY, options: SEAT_READY.options, ...roster,
+    ...ROSTER_READY, ...roster,
   })
   const sessions = createSnapshotStore({ byId: summary === undefined ? {} : { s1: summary } })
   const load = vi.fn(() => Promise.resolve())
@@ -171,10 +174,26 @@ function renderLabel(
     useAgentPresets: bindSnapshotSelector(store),
     t: (key: keyof typeof en) => en[key],
   } as unknown as AgentPresetLabelProps)} />)
-  return { load, view }
+  return { load, view, sessions }
 }
 
 describe('the new-session chip', () => {
+  it('renders the draft roster with native descriptions and stages the draft selection only', () => {
+    const onSelect = vi.fn()
+    const actions = renderSeat({}, undefined, undefined, false, {}, {
+      options: [{ id: 'standard' }, { id: 'ptc' }, { id: 'custom', name: 'Custom mode', description: 'For this Host' }],
+      selectedId: 'standard', onSelect,
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Standard mode' }))
+    expect(screen.getByText(en.presetStandardDescription)).toBeTruthy()
+    expect(screen.queryByRole('menuitem', { name: /^PTC mode/ })).toBeNull()
+    expect(screen.getByText('For this Host')).toBeTruthy()
+    fireEvent.click(screen.getByRole('menuitem', { name: /^Custom mode/ }))
+    expect(onSelect).toHaveBeenCalledWith('custom')
+    expect(actions.select).not.toHaveBeenCalled()
+    expect(actions.load).not.toHaveBeenCalled()
+  })
+
   it.each([false, true])('offers Standard, Chat, Creator and custom presets with Developer tools %s', (enabled) => {
     const actions = renderSeat({ options: [
       { id: 'standard' }, { id: 'chat' }, { id: 'ptc' }, { id: 'minimal' }, { id: 'cordis' }, { id: 'mine' },
@@ -674,6 +693,29 @@ describe('the session-header label', () => {
     expect(screen.getByTitle(en.presetStandardDescription).textContent).toBe(en.presetStandardName)
   })
 
+  it('resolves the current mode by id through local, remote and preset switches', () => {
+    const first = 'zr~host-a~standard'
+    const second = 'zr~host-b~standard'
+    const custom = 'zr~host-b~custom'
+    const session = (agentPreset: string) => ({ blank: false, projectionValues: { agentPreset } })
+    const { sessions } = renderLabel(session('local'), { sessionOptions: [
+      { id: 'local', name: '[Local] mode' },
+      { id: first, name: '[Host A] Standard mode', currentSessionName: 'Standard mode', description: 'First preset' },
+      { id: second, name: '[Host B] Standard mode', currentSessionName: 'Standard mode', description: 'Second preset' },
+      { id: custom, name: '[Host B] [Audit] mode', currentSessionName: '[Audit] mode' },
+    ] })
+
+    expect(screen.getByTitle(en.headerHint).textContent).toBe('[Local] mode')
+    act(() => { sessions.set({ byId: { s1: session(first) } }) })
+    expect(screen.getByTitle('First preset').textContent).toBe('Standard mode')
+    act(() => { sessions.set({ byId: { s1: session(second) } }) })
+    expect(screen.getByTitle('Second preset').textContent).toBe('Standard mode')
+    act(() => { sessions.set({ byId: { s1: session(custom) } }) })
+    expect(screen.getByTitle(en.headerHint).textContent).toBe('[Audit] mode')
+    act(() => { sessions.set({ byId: { s1: session('local') } }) })
+    expect(screen.getByTitle(en.headerHint).textContent).toBe('[Local] mode')
+  })
+
   it('falls back to the id, and to the generic hint, when metadata is absent', () => {
     renderLabel({ blank: true, projectionValues: { agentPreset: 'mine' } })
 
@@ -684,7 +726,7 @@ describe('the session-header label', () => {
     renderLabel({
       blank: false,
       projectionValues: { agentPreset: 'standard' },
-    }, { options: [] })
+    }, { sessionOptions: [] })
 
     // The session's own summary is the authority on which preset it runs; the
     // roster only supplies the display name, and its arrival is a later frame.

@@ -106,6 +106,7 @@ describe('Assembled liveshare viewer page branching a share', () => {
     })
 
     // The shared Session opens by itself and streams the fixture history, read-only.
+    await inputFixture.showHistory()
     await waitFor(() => {
       expect(document.querySelector('[data-sample="bash"]')).not.toBeNull()
     }, { timeout: 30_000 })
