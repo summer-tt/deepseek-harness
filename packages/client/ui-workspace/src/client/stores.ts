@@ -82,6 +82,12 @@ function copySessionOrders(
   return Object.fromEntries(Object.entries(orders).map(([key, order]) => [key, [...order]]))
 }
 
+/** Preserve the snapshot and skip persistence when all saved accounts still exist. */
+function retainAccounts<T>(records: Record<string, T>, retained: ReadonlySet<string>): Record<string, T> {
+  if (Object.keys(records).every(key => retained.has(key))) return records
+  return Object.fromEntries(Object.entries(records).filter(([key]) => retained.has(key)))
+}
+
 /**
  * Create the workspace browser viewing store handle.
  * @returns the store handle (spec + type + identity + factory in one).
@@ -106,12 +112,8 @@ export function createWorkspaceViewStore(): EngineStoreHandle<WorkspaceViewState
       setGroupExpanded: (d, key: string, expanded: boolean) => { d.groupExpansion[key] = expanded },
       retainAccountKeys: (d, workspaceKeys: readonly string[]) => {
         const retained = new Set(workspaceKeys)
-        d.groupExpansion = Object.fromEntries(
-          Object.entries(d.groupExpansion).filter(([key]) => retained.has(key)),
-        )
-        d.sessionOrderByAccount = Object.fromEntries(
-          Object.entries(d.sessionOrderByAccount).filter(([key]) => retained.has(key)),
-        )
+        d.groupExpansion = retainAccounts(d.groupExpansion, retained)
+        d.sessionOrderByAccount = retainAccounts(d.sessionOrderByAccount, retained)
         delete (d as WorkspaceViewState & { sessionUpdatedAtByAccount?: unknown }).sessionUpdatedAtByAccount
       },
       syncSessionOrders: (d, orders) => {

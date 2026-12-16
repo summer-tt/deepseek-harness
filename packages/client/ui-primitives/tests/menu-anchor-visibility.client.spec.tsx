@@ -1,11 +1,31 @@
 // @vitest-environment jsdom
 /** A portalled menu follows its anchor's interactive lifetime. */
 import { useRef, useState } from 'react'
+import { flushSync } from 'react-dom'
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { Menu } from '../src/client/Menu.tsx'
 
 afterEach(() => { cleanup(); vi.restoreAllMocks() })
+
+it.each([false, true])('keeps the latest items through synchronous updates with open=%s', (open) => {
+  function Fixture({ label }: { label: string }) {
+    const [visible, setVisible] = useState(open)
+    const anchor = useRef<HTMLButtonElement>(null)
+    return <>
+      <button ref={anchor} onClick={() => { setVisible(true) }}>Open</button>
+      <Menu open={visible} portal anchor={null} anchorRef={anchor}
+        onClose={() => { setVisible(false) }} items={[{ id: 'item', label }]} />
+    </>
+  }
+  const view = render(<Fixture label="Initial" />)
+  // Commit each incoming update separately, as a synchronous store subscription does.
+  act(() => {
+    for (let i = 1; i <= 60; i++) flushSync(() => { view.rerender(<Fixture label={`Item ${i}`} />) })
+  })
+  if (!open) fireEvent.click(screen.getByRole('button', { name: 'Open' }))
+  expect(screen.getByRole('menuitem', { name: 'Item 60' })).toBeTruthy()
+})
 
 it.each(['inert', 'hidden'].flatMap(attribute => [false, true].map(contextual => ({ attribute, contextual }))))(
   'closes when the retained anchor becomes $attribute with contextual=$contextual', async ({ attribute, contextual }) => {
