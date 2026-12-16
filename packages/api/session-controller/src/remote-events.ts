@@ -7,6 +7,7 @@ type SessionControllerRemoteEvent =
   | 'api-session/history-rewound'
   | 'api-session/history-owner'
   | 'api-session/history-route'
+  | 'api-session/relay-snapshot'
   | 'api-session/removed'
   | 'api-session/status'
   | 'api-session/title-refreshed'

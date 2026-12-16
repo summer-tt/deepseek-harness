@@ -6,6 +6,7 @@ import { SessionSeq, type SessionId, type SessionSeqCursor } from '@deepseek-ai/
 import type { SessionProjectionMap, SessionProjectionViewValues } from '@deepseek-ai/dsh-session-projection/types'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import type {
+  RelaySessionSnapshot,
   SessionAddress,
   SessionControlBaseline,
   SessionControlFrame,
@@ -17,6 +18,7 @@ import type {
   SessionSummary,
 } from '../../types.ts'
 import { mergeOrderedBaseline } from '../ordered-baseline.ts'
+import { sameHistoryValue } from './history-records.ts'
 import { isRemoteFailure } from '@deepseek-ai/dsh-api-gateway/client'
 import { assertNever } from '@deepseek-ai/dsh-util-values'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
@@ -89,7 +91,16 @@ interface ProjectionInflight {
 
 type ProjectionLoad = Omit<SessionProjectionSnapshot, 'values'>
 
+interface RelaySubscription {
+  readonly clientId: string
+  readonly revisions: Map<string, number>
+  readonly revoked: Set<string>
+  enabled: boolean
+  confirmation?: AbortController
+}
+
 type SessionListMutation =
+  | { kind: 'relay'; rows: ReadonlyMap<SessionId, SessionSummary>; removed: ReadonlySet<SessionId> }
   | { kind: 'upsert' | 'placeholder'; summary: SessionSummary }
   | { kind: 'remove'; sessionId: SessionId }
   | { kind: 'status'; sessionId: SessionId; running: boolean; agentAvailable: boolean }
@@ -124,6 +135,7 @@ export class SessionManager {
     },
     subscribe: listener => this.historyUsageNotifier.subscribe(listener),
   }
+  private relaySubscription: RelaySubscription | undefined
   private generation: number | undefined
   private lastGeneration: number | undefined
   private retiredCatalogEpoch = 0
@@ -322,6 +334,8 @@ export class SessionManager {
    */
   async dispose(): Promise<void> {
     this.disposed = true
+    this.relaySubscription?.confirmation?.abort()
+    this.relaySubscription = undefined
     this.desktopHistory?.dispose()
     clearTimeout(this.ownerNoticeTimer)
     this.history.invalidate(() => true)
@@ -473,7 +487,7 @@ export class SessionManager {
   }
 
   /** Resident per-session projection store (create-on-demand; outlives instantiation). */
-  private projectionStore(sessionId: SessionId): ProjectionValueStore {
+  private projectionStore(sessionId: SessionId, primary = false): ProjectionValueStore {
     let store = this.projectionStores.get(sessionId)
     if (store === undefined) {
       store = this.sessions.get(sessionId)?.projections
@@ -493,7 +507,7 @@ export class SessionManager {
         })
       }
       this.projectionStores.set(sessionId, store)
-      this.projectionAddresses.set(sessionId, this.subagentAddress(sessionId))
+      this.projectionAddresses.set(sessionId, primary ? undefined : this.subagentAddress(sessionId))
     }
     return store
   }
@@ -558,6 +572,30 @@ export class SessionManager {
 
   // ---- List API ----
 
+  private requestList(subscription?: RelaySubscription) {
+    if (!subscription?.enabled) return this.remote.session.list({ incrementalRelay: true })
+    return this.remote.session.list({ incrementalRelay: true, relaySnapshotVersion: 1, relayEventClientId: subscription.clientId })
+  }
+
+  // The first list remains usable while the relay binds snapshots to this window's event stream.
+  private async confirmRelay(subscription: RelaySubscription): Promise<void> {
+    const controller = new AbortController()
+    subscription.confirmation = controller
+    subscription.enabled = true
+    try {
+      const result = await this.remote.session.list({
+        incrementalRelay: true, relaySnapshotVersion: 1, relayEventClientId: subscription.clientId,
+      }, controller.signal)
+      if (!controller.signal.aborted && (!result.ok || result.value.relaySnapshotVersion !== 1)) subscription.enabled = false
+    } catch (error) {
+      if (controller.signal.aborted) return
+      subscription.enabled = false
+      if (!isRemoteFailure(error)) console.error('[session-controller] relay snapshot confirmation failed:', error)
+    } finally {
+      if (subscription.confirmation === controller) delete subscription.confirmation
+    }
+  }
+
   /** Full refresh via session.list (single-flight within one Host generation). */
   refreshList(): Promise<void> {
     if (this.catalogBlocked || this.history.awaitingOwner) return Promise.resolve()
@@ -570,8 +608,19 @@ export class SessionManager {
     this.notifier.markDirty()
     this.listInflight = (async () => {
       try {
-        const result = await this.remote.session.list({ incrementalRelay: true })
+        const subscription = this.relaySubscription
+        const optedIn = subscription?.enabled === true
+        let result = await this.requestList(subscription)
         if (this.listMutations !== mutations) return
+        if (subscription && optedIn && result.ok) {
+          subscription.confirmation?.abort()
+          subscription.enabled = result.value.relaySnapshotVersion === 1
+          if (!subscription.enabled) {
+            // An older relay can interpret extra request fields as a blocking, partial list.
+            result = await this.requestList()
+            if (this.listMutations !== mutations) return
+          }
+        }
         if (result.ok) {
           // A cold checkpoint can trail a live activity notification already displayed.
           const currentById = new Map(established.map(summary => [summary.sessionId, summary]))
@@ -596,6 +645,7 @@ export class SessionManager {
           const removedSincePull = new Set<SessionId>()
           for (const mutation of mutations) {
             if (mutation.kind === 'remove') removedSincePull.add(mutation.sessionId)
+            if (mutation.kind === 'relay') for (const id of mutation.removed) removedSincePull.add(id)
           }
           for (const s of baseline) {
             if (s.running && !removedSincePull.has(s.sessionId)) this.engagedSessions.add(s.sessionId)
@@ -631,7 +681,10 @@ export class SessionManager {
           // partial — only the keys its source holds — so an absent key never
           // clears; how the present keys merge depends on the block's kind.
           for (const s of result.value.items) {
-            this.applySummaryProjections(s)
+            if (!removedSincePull.has(s.sessionId)) this.applySummaryProjections(s)
+          }
+          if (subscription && !subscription.enabled && result.value.relaySnapshotVersion === 1) {
+            void this.confirmRelay(subscription)
           }
         } else {
           this.listState = 'error'
@@ -848,6 +901,67 @@ export class SessionManager {
   }
 
   /**
+   * Apply one relay's authorized primary rows without disturbing other Hosts or newer live events.
+   * @param snapshot - virtual rows from the current window's negotiated event stream.
+   */
+  handleRelaySnapshot(snapshot: RelaySessionSnapshot): void {
+    const subscription = this.relaySubscription
+    if (!subscription?.enabled || this.catalogBlocked || this.history.awaitingOwner) return
+    const validated = indexRelaySnapshot(snapshot)
+    if (!validated) {
+      console.warn('[session-controller] ignored malformed relay snapshot, retaining current Sessions')
+      return
+    }
+    const { serverId, revision, complete, items } = snapshot
+    if (revision <= (subscription.revisions.get(serverId) ?? 0)
+      || subscription.revoked.has(serverId) || this.history.currentRoute(serverId)?.suspended) return
+    const { belongs, protectedIds, incoming } = validated
+    subscription.revisions.set(serverId, revision)
+    const removed = new Set<SessionId>()
+    const rows = new Map<SessionId, SessionSummary>()
+    for (const current of this.summaries) {
+      const id = current.sessionId
+      if (!belongs(id)) continue
+      if (current.origin === 'subagent') protectedIds.add(id)
+      if (protectedIds.has(id)) continue
+      const row = incoming.get(id)
+      if (!row) {
+        if (complete) removed.add(id)
+        continue
+      }
+      incoming.delete(id)
+      const merged = mergeListedSummary(current, row, true)
+      if (merged !== current) rows.set(id, merged)
+    }
+    for (const [id, row] of incoming) {
+      if (!protectedIds.has(id) && !this.addresses.has(id)) rows.set(id, row)
+    }
+    // Queue projection notifications before the list's microtask so subscribers see one coherent batch.
+    for (const row of items) {
+      if (!protectedIds.has(row.sessionId) && !this.addresses.has(row.sessionId)) this.applySummaryProjections(row, true)
+    }
+    if (removed.size) {
+      this.revokeHistory(address => removed.has(address.kind === 'session' ? address.sessionId : address.parentSessionId),
+        historyUnavailable(), false)
+    }
+    if (rows.size || removed.size) this.recordMutation({ kind: 'relay', rows, removed })
+    if (removed.size) {
+      const retained = this.retainedIds(this.summaries)
+      for (const id of removed) {
+        this.desktopHistory?.revoke(id)
+        this.sessions.get(id)?.handleRemoved()
+        this.pruneEngagement(id, retained)
+        this.projectionStores.delete(id)
+        this.projectionAddresses.delete(id)
+      }
+    }
+    for (const [id, row] of rows) {
+      if (row.running) this.engagedSessions.add(id)
+      this.sessions.get(id)?.handleListed(this.effectiveBlank(row), row.running)
+    }
+  }
+
+  /**
    * Apply one Session-list addition forwarded through `ctx.remote.$on`.
    * @param summary - current Host summary for the added Session.
    */
@@ -859,12 +973,12 @@ export class SessionManager {
     this.applySummaryProjections(summary)
   }
 
-  private applySummaryProjections({ sessionId, projections, titleSnapshot }: SessionSummary): void {
-    if (projections !== undefined) this.applyListBlock(sessionId, projections)
+  private applySummaryProjections({ sessionId, projections, titleSnapshot }: SessionSummary, primary = false): void {
+    if (projections !== undefined) this.applyListBlock(sessionId, projections, primary)
     if (titleSnapshot !== undefined) {
       this.applyListBlock(sessionId, {
         kind: 'sequenced', asOfSeq: titleSnapshot.asOfSeq, values: { title: titleSnapshot.title },
-      })
+      }, primary)
     }
   }
 
@@ -890,9 +1004,9 @@ export class SessionManager {
    * checkpoint by a header-only listing: its watermark is not comparable with
    * this connection's seqs, so it only fills keys no sequenced row holds.
    */
-  private applyListBlock(sessionId: SessionId, block: SessionProjectionHints): void {
+  private applyListBlock(sessionId: SessionId, block: SessionProjectionHints, primary = false): void {
     if (this.relayHistorySuspended(sessionId)) return
-    const store = this.projectionStore(sessionId)
+    const store = this.projectionStore(sessionId, primary)
     switch (block.kind) {
       case 'sequenced': {
         const seq = sessionSeqCursor(block.asOfSeq)
@@ -900,6 +1014,8 @@ export class SessionManager {
         return
       }
       case 'cached':
+        if (primary && Object.entries(block.values).every(([key, value]) => store.seqOf(key) !== undefined
+          || sameHistoryValue(store.get(key), value))) return
         store.applyCached(block.values)
         return
       default:
@@ -922,7 +1038,7 @@ export class SessionManager {
       this.history.invalidate(address => historyDependsOn(address, sessionId))
       this.sessions.get(sessionId)?.handleRunning(false)
     } else {
-      this.revokeHistory(address => historyDependsOn(address, sessionId), historyUnavailable())
+      this.revokeHistory(address => historyDependsOn(address, sessionId), historyUnavailable(), 'control')
       this.sessions.get(sessionId)?.handleRemoved()
     }
     const catalog = this.projectionStores.get(sessionId)?.values().subagentCatalog
@@ -978,9 +1094,14 @@ export class SessionManager {
   /**
    * Fence history reads when the Connection changes generations.
    * @param generation - current Connection generation, or undefined on loss.
+   * @param eventClientId - stream identifier from ready. Without it the client uses individual relay events.
    */
-  connectHistory(generation: number | undefined): void {
+  connectHistory(generation: number | undefined, eventClientId?: string): void {
     if (this.generation === generation) return
+    this.relaySubscription?.confirmation?.abort()
+    this.relaySubscription = generation !== undefined && eventClientId
+      ? { clientId: eventClientId, enabled: false, revisions: new Map(), revoked: new Set() }
+      : undefined
     clearTimeout(this.ownerNoticeTimer)
     this.pendingRelayRoutes.length = 0
     for (const session of this.sessions.values()) session.cancelHistoryFallback()
@@ -1052,6 +1173,7 @@ export class SessionManager {
       return
     }
     this.updateHistoryAuthorization(() => { this.history.updateRoute(route) })
+    if (route.available && this.history.isCurrentRoute(route)) this.relaySubscription?.revoked.delete(route.serverId)
   }
 
   /**
@@ -1064,7 +1186,7 @@ export class SessionManager {
     this.desktopHistory?.revoke(invalidation.sessionId, grant?.route)
     this.recordMutation({ kind: 'remove', sessionId: invalidation.sessionId })
     this.revokeHistory(address => historyServer(address) === invalidation.serverId
-      && historyDependsOn(address, invalidation.sessionId), historyUnavailable())
+      && historyDependsOn(address, invalidation.sessionId), historyUnavailable(), 'control')
   }
 
   /** Reload history without withdrawing the Session's sharing grant. */
@@ -1089,6 +1211,8 @@ export class SessionManager {
     if (generation !== this.generation && !(rejected && this.generation === undefined && generation === this.lastGeneration)) return
     clearTimeout(this.ownerNoticeTimer)
     this.pendingRelayRoutes.length = 0
+    this.relaySubscription?.confirmation?.abort()
+    this.relaySubscription = undefined
     if (rejected) {
       this.desktopHistory?.withdraw()
       this.history.end(generation, true)
@@ -1162,6 +1286,7 @@ export class SessionManager {
   }
 
   private revokeRelayRoute(serverId: string): void {
+    this.relaySubscription?.revoked.add(serverId)
     this.history.endRoute(serverId)
     this.fenceCatalogReads()
     this.summaries = this.summaries.filter(({ sessionId }) => historyServer({ kind: 'session', sessionId }) !== serverId)
@@ -1240,7 +1365,7 @@ export class SessionManager {
     return child === undefined ? { kind: 'session', sessionId: id } : { kind: 'subagent', ...child }
   }
 
-  private revokeHistory(matches: (address: SessionAddress) => boolean, error: RemoteFailure, restart = true): void {
+  private revokeHistory(matches: (address: SessionAddress) => boolean, error: RemoteFailure, restart: boolean | 'control' = true): void {
     this.history.invalidate(matches)
     const affected = new Set<SessionId>()
     for (const [id, session] of this.sessions) {
@@ -1248,12 +1373,29 @@ export class SessionManager {
       affected.add(id)
       session.revokeHistory(error)
     }
+    // Resolve all child identities once. Per-row subagentAddress lookups would scan the full catalog each time.
+    const children = new Map(this.addresses)
+    for (const [parentSessionId, store] of this.projectionStores) {
+      for (const entry of store.values().subagentCatalog ?? []) {
+        if (entry.mode !== 'external' && !children.has(entry.id)) {
+          children.set(entry.id, { parentSessionId, childSessionId: entry.id, mode: entry.mode })
+        }
+      }
+    }
+    for (const { sessionId, parentSessionId, origin } of this.summaries) {
+      if (origin === 'subagent' && parentSessionId !== undefined && !children.has(sessionId)) {
+        children.set(sessionId, { parentSessionId, childSessionId: sessionId, mode: 'unknown' })
+      }
+    }
     for (const id of this.projectionStores.keys()) {
-      if (matches(this.addressFor(id))) affected.add(id)
+      const child = children.get(id)
+      if (matches(child ? { kind: 'subagent', ...child } : { kind: 'session', sessionId: id })) affected.add(id)
     }
     if (affected.size === 0) return
-    if (restart) this.resetProjectionEpoch(id => affected.has(id), false)
+    if (restart === true) this.resetProjectionEpoch(id => affected.has(id), false)
     else {
+      // A removal already entered the active list's mutation log. Preserve that read and replay it.
+      if (restart === 'control') this.restartControl?.()
       for (const id of affected) {
         this.projectionInflight.get(id)?.controller.abort()
         this.projectionInflight.delete(id)
@@ -1356,36 +1498,83 @@ export class SessionManager {
   }
 }
 
+/** The event carrier validates JSON. Check the complete relay batch before any omission can remove a row. */
+function indexRelaySnapshot(snapshot: RelaySessionSnapshot) {
+  if (!relayRecord(snapshot) || typeof snapshot.serverId !== 'string' || !/^[0-9a-f]{8}$/u.test(snapshot.serverId)
+    || !Number.isSafeInteger(snapshot.revision) || snapshot.revision <= 0 || typeof snapshot.complete !== 'boolean'
+    || !Array.isArray(snapshot.items) || !Array.isArray(snapshot.changedSessionIds)) return
+  const prefix = `zr~${snapshot.serverId}~`
+  const belongs = (id: SessionId) => typeof id === 'string' && id.startsWith(prefix) && id.length > prefix.length
+  const changed: readonly SessionId[] = snapshot.changedSessionIds
+  const protectedIds = new Set(changed)
+  if (protectedIds.size !== changed.length || !changed.every(belongs)) return
+  const incoming = new Map<SessionId, SessionSummary>()
+  const items: readonly SessionSummary[] = snapshot.items
+  for (const row of items) {
+    if (!validRelayRow(row) || !belongs(row.sessionId) || incoming.has(row.sessionId)
+      || (row.parentSessionId !== undefined && !belongs(row.parentSessionId))) return
+    incoming.set(row.sessionId, row)
+    if (row.origin === 'subagent') protectedIds.add(row.sessionId)
+  }
+  return { belongs, protectedIds, incoming }
+}
+
+function relayRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function validRelayRow(row: unknown): boolean {
+  if (!relayRecord(row) || !Number.isFinite(row.updatedAt) || typeof row.blank !== 'boolean' || typeof row.running !== 'boolean'
+    || typeof row.agentAvailable !== 'boolean' || (row.origin !== undefined && row.origin !== 'subagent')
+    || (row.cwd !== undefined && typeof row.cwd !== 'string')
+    || (row.formatStatus !== undefined && row.formatStatus !== 'current' && row.formatStatus !== 'migration-required')) return false
+  const validCursor = (seq: unknown) => typeof seq === 'number' && Number.isSafeInteger(seq) && seq >= -1 && !Object.is(seq, -0)
+  const { projections, titleSnapshot } = row
+  return (projections === undefined || (relayRecord(projections) && validCursor(projections.asOfSeq)
+      && (projections.kind === 'cached' || projections.kind === 'sequenced') && relayRecord(projections.values)))
+    && (titleSnapshot === undefined || (relayRecord(titleSnapshot) && validCursor(titleSnapshot.asOfSeq)
+      && (titleSnapshot.title === null || typeof titleSnapshot.title === 'string')))
+}
+
+/** A stale blank flag cannot hide an engaged Session. Placeholders only fill missing metadata. */
+function mergeListedSummary(existing: SessionSummary, row: SessionSummary, live: boolean): SessionSummary {
+  const filled: SessionSummary = {
+    ...existing,
+    blank: existing.blank && row.blank,
+    ...(live ? {
+      agentAvailable: row.agentAvailable,
+      running: row.running,
+      updatedAt: Math.max(existing.updatedAt, row.updatedAt),
+      ...(row.formatStatus === undefined ? {} : { formatStatus: row.formatStatus }),
+    } : {}),
+    ...(existing.cwd === undefined && row.cwd !== undefined ? { cwd: row.cwd } : {}),
+    ...(existing.parentSessionId === undefined && row.parentSessionId !== undefined ? { parentSessionId: row.parentSessionId } : {}),
+    ...(existing.origin === undefined && row.origin !== undefined ? { origin: row.origin } : {}),
+  }
+  return filled.cwd === existing.cwd && filled.parentSessionId === existing.parentSessionId
+    && filled.origin === existing.origin && filled.blank === existing.blank
+    && filled.agentAvailable === existing.agentAvailable && filled.running === existing.running
+    && filled.updatedAt === existing.updatedAt && filled.formatStatus === existing.formatStatus ? existing : filled
+}
+
 /** Apply one list mutation without deriving display order. */
 function applyMutation(summaries: readonly SessionSummary[], mutation: SessionListMutation): SessionSummary[] {
   switch (mutation.kind) {
+    case 'relay': {
+      const additions = new Map(mutation.rows)
+      const retained: SessionSummary[] = []
+      for (const row of summaries) {
+        if (mutation.removed.has(row.sessionId)) continue
+        retained.push(additions.get(row.sessionId) ?? row)
+        additions.delete(row.sessionId)
+      }
+      return [...additions.values(), ...retained]
+    }
     case 'upsert':
     case 'placeholder': {
       const existing = summaries.find(summary => summary.sessionId === mutation.summary.sessionId)
       if (existing === undefined) return [mutation.summary, ...summaries]
-      const filled: SessionSummary = {
-        ...existing,
-        // Blank only lowers: a stale true (session-added racing the local
-        // first send) never re-hides an already-surfaced session.
-        blank: existing.blank && mutation.summary.blank,
-        ...(mutation.kind === 'upsert' ? {
-          agentAvailable: mutation.summary.agentAvailable,
-          running: mutation.summary.running,
-          updatedAt: Math.max(existing.updatedAt, mutation.summary.updatedAt),
-          ...(mutation.summary.formatStatus === undefined ? {} : { formatStatus: mutation.summary.formatStatus }),
-        } : {}),
-        ...(existing.cwd === undefined && mutation.summary.cwd !== undefined ? { cwd: mutation.summary.cwd } : {}),
-        ...(existing.parentSessionId === undefined && mutation.summary.parentSessionId !== undefined
-          ? { parentSessionId: mutation.summary.parentSessionId } : {}),
-        ...(existing.origin === undefined && mutation.summary.origin !== undefined
-          ? { origin: mutation.summary.origin } : {}),
-      }
-      if (filled.cwd === existing.cwd && filled.parentSessionId === existing.parentSessionId
-        && filled.origin === existing.origin && filled.blank === existing.blank
-        && filled.agentAvailable === existing.agentAvailable && filled.running === existing.running
-        && filled.updatedAt === existing.updatedAt
-        && filled.formatStatus === existing.formatStatus
-      ) return [...summaries]
+      const filled = mergeListedSummary(existing, mutation.summary, mutation.kind === 'upsert')
       return summaries.map(summary => summary.sessionId === mutation.summary.sessionId ? filled : summary)
     }
     case 'remove':

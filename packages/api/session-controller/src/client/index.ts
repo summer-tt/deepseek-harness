@@ -141,11 +141,15 @@ export function apply(ctx: Context): void {
   const desktopHistory = desktopHistoryBridge()
   const sessions = new ClientSessions(ctx, remotes, () => { control.restart() },
     (sessionId, action) => ctx.remoteAccess.source('session', sessionId, action ?? 'session/follow'), desktopHistory, () => { connection.reconnect() })
+  ctx.remote.$on('api-session/relay-snapshot', (snapshot) => { sessions.handleRelaySnapshot(snapshot) })
   ctx.remote.$on('api-session/added', (summary) => { sessions.handleSessionAdded(summary) })
-  ctx.remote.$on('api-session/removed', (sessionId) => { sessions.handleSessionRemoved(sessionId) })
+  // Relay snapshots own the roster update. Their companion events serve other subscribers even if this window missed a snapshot.
+  ctx.remote.$on('api-session/removed', (sessionId, source) => {
+    if (source === undefined) sessions.handleSessionRemoved(sessionId)
+  })
   ctx.remote.$on('api-session/title-refreshed', (sessionId, hints) => { sessions.handleTitleRefresh(sessionId, hints) })
-  ctx.remote.$on('api-session/status', (sessionId, running) => {
-    sessions.handleSessionStatus(sessionId, running)
+  ctx.remote.$on('api-session/status', (sessionId, running, source) => {
+    if (source === undefined) sessions.handleSessionStatus(sessionId, running)
   })
   ctx.remote.$on('api-session/activity', (sessionId, updatedAt) => {
     sessions.handleSessionActivity(sessionId, updatedAt)
@@ -163,7 +167,7 @@ export function apply(ctx: Context): void {
 
   const connected = (): void => {
     const generation = connection.generation.getSnapshot()
-    sessions.connectHistory(generation?.id)
+    sessions.connectHistory(generation?.id, generation?.host.eventClientId)
     if (generation === undefined) return
     // A ready control baseline may arrive before Cordis delivers connection/reset.
     sessions.handleConnected()

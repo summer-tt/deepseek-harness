@@ -286,13 +286,31 @@ export interface SessionListRequest {
   readonly cursor?: string
   /** The caller consumes relay additions and removals through the Session event stream. */
   readonly incrementalRelay?: boolean
+  /** Confirm snapshot delivery only after this connection advertises support. Omit for incremental events alone. */
+  readonly relaySnapshotVersion?: 1
+  /** Identifies the subscribing event stream. Omit when the stream has no client identity. */
+  readonly relayEventClientId?: string
 }
 
 /** Session list response value. */
 export interface SessionListValue {
   /** Only these relay Hosts reconcile their rows independently of this local baseline. */
   readonly deferredRelayServers?: readonly SessionHistoryRoute['serverId'][]
+  /** An incremental list without this advertisement continues to use individual events. */
+  readonly relaySnapshotVersion?: 1
   readonly items: readonly SessionSummary[]
+}
+
+/** Authorized primary Session rows from a single relay Host on the current connection. */
+export interface RelaySessionSnapshot {
+  readonly serverId: SessionHistoryRoute['serverId']
+  /** Positive monotonic delivery order. The client compares revisions per Host and connection. */
+  readonly revision: number
+  /** Only a complete read can withdraw omitted rows. */
+  readonly complete: boolean
+  readonly items: readonly SessionSummary[]
+  /** Virtual identities with intervening events that override this read, including removals. */
+  readonly changedSessionIds: readonly SessionId[]
 }
 
 /** Session search request. */
@@ -941,6 +959,12 @@ declare module '@deepseek-ai/cordis' {
      */
     'api-session/history-rewound'(invalidation: SessionHistoryInvalidation): void
     /**
+     * Reconcile the visible primary Sessions of a paired Host after the client opts in.
+     * @mode emit
+     * @param snapshot - relay-scoped list and identities protected by newer events.
+     */
+    'api-session/relay-snapshot'(snapshot: RelaySessionSnapshot): void
+    /**
      * A Session became visible or its Agent was created or disposed.
      * Consumers upsert the summary and replace its current running and availability state.
      * @mode emit
@@ -958,15 +982,17 @@ declare module '@deepseek-ai/cordis' {
      * A Session left the live Host registry.
      * @mode emit
      * @param sessionId - removed Session identity.
+     * @param source - present for a removal already covered by a relay snapshot.
      */
-    'api-session/removed'(sessionId: SessionId): void
+    'api-session/removed'(sessionId: SessionId, source?: { readonly relayRevision: number }): void
     /**
      * One Agent changed running state.
      * @mode emit
      * @param sessionId - Agent and Session identity.
      * @param running - whether the Agent is running.
+     * @param source - present for a transition already covered by a relay snapshot.
      */
-    'api-session/status'(sessionId: SessionId, running: boolean): void
+    'api-session/status'(sessionId: SessionId, running: boolean, source?: { readonly relayRevision: number }): void
     /**
      * A committed turn start or human-authored message advanced Session list activity.
      * @mode emit

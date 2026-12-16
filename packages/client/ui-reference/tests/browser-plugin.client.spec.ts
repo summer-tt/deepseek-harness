@@ -568,6 +568,19 @@ describe('candidates', () => {
     for (const [items] of publish.mock.calls) expect(sessionIds(items)).toEqual(wanted)
   })
 
+  it('discovers remote sessions once while narrowing a token and refreshes on a new mention', async () => {
+    const lookup = () => Promise.resolve({ ok: true as const, value: [] })
+    const { ctx, source, sessions } = await bench(lookup, lookup)
+    const refresh = vi.fn(() => Promise.resolve())
+    ctx.provide('zenSessionTargets', { locate: () => undefined, hostLabel: () => 'Peer', refresh })
+    const listing = vi.spyOn(sessions, 'refresh').mockResolvedValue(undefined)
+    for (const query of ['', 'a', 'ab', 'abc']) await source.candidates(session, request(query))
+    expect(listing).toHaveBeenCalledOnce()
+    expect(refresh).toHaveBeenCalledOnce()
+    await source.candidates(session, request(''))
+    expect(listing).toHaveBeenCalledTimes(2)
+  })
+
   it('publishes refreshed remote rows while file and native lookups are pending, retaining cached native rows on failure', async () => {
     const files = Promise.withResolvers<RemoteEnvelope<FileReferenceCandidate[]>>()
     const native = Promise.withResolvers<RemoteEnvelope<SessionReferenceMentionCandidate[]>>()

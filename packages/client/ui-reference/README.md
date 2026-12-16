@@ -55,7 +55,7 @@ The source keeps candidate encoding internal to the registration effect: the `/c
 
 ### Candidate flow
 
-For an unquoted token, the browser publishes catalog candidates and runs `fileReferences/list` and `sessionReferenceResolver/candidates` in parallel. The menu groups files, direct subagents, then other sessions. A successful Host reply replaces the initial same-Host candidates even when empty. Both lists show subagents by task and name, distinguish equal names by full session ID, and exclude archived sessions. Ordinary sessions match by title, ID or working directory, and cross-Host rows also match by Host name. Session age uses the Host list’s `updatedAt` or the creation time for an unlisted candidate. A drilled query offers breadcrumbs back to each parent directory.
+For an unquoted token, the browser publishes catalog candidates and runs `fileReferences/list` and `sessionReferenceResolver/candidates` in parallel. Extending the same search token reuses the catalog refresh and filters the live list. The menu groups files, direct subagents, then other sessions. A successful Host reply replaces the initial same-Host candidates even when empty. Both lists show subagents by task and name, distinguish equal names by full session ID, and exclude archived sessions. Ordinary sessions match by title, ID or working directory, and cross-Host rows also match by Host name. Session age uses the Host list’s `updatedAt` or the creation time for an unlisted candidate. A drilled query offers breadcrumbs back to each parent directory.
 
 The optional `ctx.zenSessionTargets` service supplies Host labels with `hostLabel`, refreshes the target list with `refresh`, and resolves a selected Session relative to the composer with `locate`.
 

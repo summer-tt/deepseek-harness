@@ -409,6 +409,14 @@ export class ClientSessions implements ISessions {
   }
 
   /**
+   * Reconcile the visible Sessions of one relay Host.
+   * @param snapshot - authorized rows and changes observed during the relay read.
+   */
+  handleRelaySnapshot(snapshot: Parameters<SessionManager['handleRelaySnapshot']>[0]): void {
+    this.manager.handleRelaySnapshot(snapshot)
+  }
+
+  /**
    * Apply one remotely forwarded Session-list addition.
    * @param summary - current Host summary for the added Session.
    */
@@ -471,9 +479,10 @@ export class ClientSessions implements ISessions {
   /**
    * Forward the Connection generation to the history owner.
    * @param generation - current Connection generation, or undefined after loss.
+   * @param eventClientId - event stream identity when the carrier supports targeted snapshots.
    */
-  connectHistory(generation: number | undefined): void {
-    this.manager.connectHistory(generation)
+  connectHistory(generation: number | undefined, eventClientId?: string): void {
+    this.manager.connectHistory(generation, eventClientId)
   }
 
   /**

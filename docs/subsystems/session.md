@@ -1487,6 +1487,23 @@ Revokes history access to a Session and its dependent addresses on one paired Ho
 
 Source: [`packages/api/session-controller/src/types.ts`](../../packages/api/session-controller/src/types.ts)
 
+<a id="api-sessionrelay-snapshot--emit"></a>
+
+#### `api-session/relay-snapshot` — emit
+
+Reconcile the visible primary Sessions of a paired Host after the client opts in.
+
+```ts cordis-catalog
+/**
+ * Reconcile the visible primary Sessions of a paired Host after the client opts in.
+ * @mode emit
+ * @param snapshot - relay-scoped list and identities protected by newer events.
+ */
+'api-session/relay-snapshot'(snapshot: RelaySessionSnapshot): void
+```
+
+Source: [`packages/api/session-controller/src/types.ts`](../../packages/api/session-controller/src/types.ts)
+
 <a id="api-sessionremoved--emit"></a>
 
 #### `api-session/removed` — emit
@@ -1498,8 +1515,9 @@ A Session left the live Host registry.
  * A Session left the live Host registry.
  * @mode emit
  * @param sessionId - removed Session identity.
+ * @param source - present for a removal already covered by a relay snapshot.
  */
-'api-session/removed'(sessionId: SessionId): void
+'api-session/removed'(sessionId: SessionId, source?: { readonly relayRevision: number }): void
 ```
 
 Types: [SessionId](core.md)
@@ -1518,8 +1536,9 @@ One Agent changed running state.
  * @mode emit
  * @param sessionId - Agent and Session identity.
  * @param running - whether the Agent is running.
+ * @param source - present for a transition already covered by a relay snapshot.
  */
-'api-session/status'(sessionId: SessionId, running: boolean): void
+'api-session/status'(sessionId: SessionId, running: boolean, source?: { readonly relayRevision: number }): void
 ```
 
 Types: [SessionId](core.md)

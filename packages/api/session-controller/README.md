@@ -51,6 +51,10 @@ Client list rows and resident Sessions use the current `sessionListMetadata` pro
 
 A client subscribed to Session events can request `incrementalRelay: true` on `session.list`. For Hosts named in `deferredRelayServers`, the client keeps previously listed rows and applies additions and removals from the event stream. All other Hosts retain the usual full-list semantics.
 
+When the response advertises `relaySnapshotVersion: 1`, the client displays the first list immediately and confirms that version with the current window's `relayEventClientId`. Each new connection negotiates independently. Without either value, the client continues to use individual events.
+
+Each `api-session/relay-snapshot` reconciles one Host's primary Sessions against the rows the client actually holds. Only a complete snapshot can remove missing rows. Subagents and IDs changed during the read remain untouched. The client ignores older or duplicate revisions, snapshots for suspended or revoked routes, and batches containing duplicate or foreign IDs.
+
 Client list refreshes retain unchanged row objects and reuse the items array when order and values match. Each row's `retainedBy` contains positive local reference-source counts; Host metadata refreshes cannot overwrite them. Cache membership checks use a per-refresh ID set, so reconciliation grows linearly with the current list and retained cache sizes. Host summary updates replace running and Agent availability; local create/fork responses only fill missing metadata on existing rows. Removed ordinary Sessions retain projection stores only when their catalogs contain children.
 
 Background-job rows and observation streams belong to [`dsh-api-job-controller`](../job-controller/README.md); the control stream carries projections only.

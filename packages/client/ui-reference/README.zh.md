@@ -55,7 +55,7 @@ Zen 提供可信的 peer 地址时，跨 Host 引用在发送和复制时使用 
 
 ### 候选流程
 
-浏览器先从会话目录提供候选，并行调用 `fileReferences/list` 和 `sessionReferenceResolver/candidates`，按文件、当前会话的直接子智能体、其他会话分组。Host 成功返回的列表替换同 Host 的初始候选，即使列表为空。两次展示均使用子智能体的任务描述和名称，按完整会话 ID 区分同名项，排除归档会话。普通会话可按标题、ID 或工作目录查找，跨 Host 时还可按 Host 名称查找。会话的相对时间使用 Host 列表的 `updatedAt`，缺少该行时使用候选创建时间。下钻目录时，用户可通过面包屑回到任意上级目录。
+浏览器先从会话目录提供候选，并行调用 `fileReferences/list` 和 `sessionReferenceResolver/candidates`，按文件、当前会话的直接子智能体、其他会话分组。在同一查询末尾继续输入时，浏览器复用目录刷新请求，并从当前列表筛选候选项。Host 成功返回的列表替换同 Host 的初始候选，即使列表为空。两次展示均使用子智能体的任务描述和名称，按完整会话 ID 区分同名项，排除归档会话。普通会话可按标题、ID 或工作目录查找，跨 Host 时还可按 Host 名称查找。会话的相对时间使用 Host 列表的 `updatedAt`，缺少该行时使用候选创建时间。下钻目录时，用户可通过面包屑回到任意上级目录。
 
 可选服务 `ctx.zenSessionTargets` 通过 `hostLabel` 提供 Host 名称，通过 `refresh` 刷新目标列表，并通过 `locate` 根据当前输入框所属的会话解析选中会话的地址。
 

@@ -545,6 +545,7 @@ export const LINK_MAP: Readonly<Record<string, string>> = {
   SessionHistoryInvalidation: 'session.md',
   SessionHistoryOwner: 'session.md',
   SessionHistoryRoute: 'session.md',
+  RelaySessionSnapshot: 'session.md',
   SessionId: 'core.md',
   SessionLogOffset: 'session.md',
   SessionSeq: 'session.md',

@@ -83,6 +83,9 @@ export function apply(ctx: ClientContext): void {
     }, FileReference)
     yield ctx.slots.register({ name: 'conversation.user.text.node', key: 'folder', priority: 100 }, FolderReference)
   })
+  // A changing search token filters the current catalog. Share discovery across
+  // successive keystrokes, but always republish from the live session store.
+  let discovery: { sessionId: string; started: number; sessions: Promise<void>; hosts: Promise<void> | undefined } | undefined
   const source: InputTriggerSource = {
     trigger: '@',
     name: 'reference',
@@ -176,10 +179,17 @@ export function apply(ctx: ClientContext): void {
         if (!signal.aborted) publish?.(currentRows())
       }
       if (catalogQuery) publishCurrent()
-      const refreshingCatalog = catalogQuery && (peerTargets !== undefined || route !== undefined
+      const needsCatalog = catalogQuery && (peerTargets !== undefined || route !== undefined
         || sessions.list.getSnapshot().ids.some(id => sessionRoute(id) !== undefined))
-        ? Promise.allSettled([sessions.refresh().then(publishCurrent), peerTargets?.refresh().then(publishCurrent)])
-        : undefined
+      const now = Date.now()
+      if (!needsCatalog) discovery = undefined
+      else if (!discovery || discovery.sessionId !== session.sessionId || !query
+        || now < discovery.started || now - discovery.started >= 30_000) {
+        discovery = { sessionId: session.sessionId, started: now, sessions: sessions.refresh(), hosts: peerTargets?.refresh() }
+      }
+      const refreshingCatalog = discovery && Promise.allSettled([
+        discovery.sessions.then(publishCurrent), discovery.hosts?.then(publishCurrent),
+      ])
       await sessions.using(
         session.sessionId,
         { source: 'referenceCandidates', signal },

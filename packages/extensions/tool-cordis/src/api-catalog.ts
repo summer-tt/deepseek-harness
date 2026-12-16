@@ -5277,20 +5277,28 @@ export const EVENT_API: readonly EventApiEntry[] = [
     parameters: [{ name: 'invalidation', description: 'virtual Host identity, authorization epoch, and virtual Session identity.' }],
   },
   {
+    name: 'api-session/relay-snapshot',
+    mode: 'emit',
+    signature: '\'api-session/relay-snapshot\'(snapshot: RelaySessionSnapshot): void',
+    summary: 'Reconcile the visible primary Sessions of a paired Host after the client opts in.',
+    description: 'Reconcile the visible primary Sessions of a paired Host after the client opts in.',
+    parameters: [{ name: 'snapshot', description: 'relay-scoped list and identities protected by newer events.' }],
+  },
+  {
     name: 'api-session/removed',
     mode: 'emit',
-    signature: '\'api-session/removed\'(sessionId: SessionId): void',
+    signature: '\'api-session/removed\'(sessionId: SessionId, source?: { readonly relayRevision: number }): void',
     summary: 'A Session left the live Host registry.',
     description: 'A Session left the live Host registry.',
-    parameters: [{ name: 'sessionId', description: 'removed Session identity.' }],
+    parameters: [{ name: 'sessionId', description: 'removed Session identity.' }, { name: 'source', description: 'present for a removal already covered by a relay snapshot.' }],
   },
   {
     name: 'api-session/status',
     mode: 'emit',
-    signature: '\'api-session/status\'(sessionId: SessionId, running: boolean): void',
+    signature: '\'api-session/status\'(sessionId: SessionId, running: boolean, source?: { readonly relayRevision: number }): void',
     summary: 'One Agent changed running state.',
     description: 'One Agent changed running state.',
-    parameters: [{ name: 'sessionId', description: 'Agent and Session identity.' }, { name: 'running', description: 'whether the Agent is running.' }],
+    parameters: [{ name: 'sessionId', description: 'Agent and Session identity.' }, { name: 'running', description: 'whether the Agent is running.' }, { name: 'source', description: 'present for a transition already covered by a relay snapshot.' }],
   },
   {
     name: 'api-session/title-refreshed',
@@ -8609,6 +8617,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface RelayPublishView {\n    readonly ok: boolean;\n    readonly blocking: boolean;\n    readonly error?: string;\n}',
   },
   {
+    name: 'RelaySessionSnapshot',
+    declaration: 'export interface RelaySessionSnapshot {\n    readonly serverId: SessionHistoryRoute[\'serverId\'];\n    readonly revision: number;\n    readonly complete: boolean;\n    readonly items: readonly SessionSummary[];\n    readonly changedSessionIds: readonly SessionId[];\n}',
+  },
+  {
     name: 'Reload',
     declaration: 'export interface Reload {\n    filename: string;\n    modules: ReloadModules;\n    runtime?: Plugin.Runtime | undefined;\n}',
   },
@@ -9274,11 +9286,11 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SessionListRequest',
-    declaration: 'export interface SessionListRequest {\n    readonly cursor?: string;\n    readonly incrementalRelay?: boolean;\n}',
+    declaration: 'export interface SessionListRequest {\n    readonly cursor?: string;\n    readonly incrementalRelay?: boolean;\n    readonly relaySnapshotVersion?: 1;\n    readonly relayEventClientId?: string;\n}',
   },
   {
     name: 'SessionListValue',
-    declaration: 'export interface SessionListValue {\n    readonly deferredRelayServers?: readonly SessionHistoryRoute[\'serverId\'][];\n    readonly items: readonly SessionSummary[];\n}',
+    declaration: 'export interface SessionListValue {\n    readonly deferredRelayServers?: readonly SessionHistoryRoute[\'serverId\'][];\n    readonly relaySnapshotVersion?: 1;\n    readonly items: readonly SessionSummary[];\n}',
   },
   {
     name: 'SessionLocation',

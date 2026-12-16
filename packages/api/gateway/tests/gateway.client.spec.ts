@@ -758,7 +758,7 @@ describe('Client Remote transport readiness', () => {
         })
         await vi.advanceTimersByTimeAsync(0)
         expect(connection.state.getSnapshot()).toBe('connected')
-        expect(connection.generation.getSnapshot()?.host.home).toBe('/recovered')
+        expect(connection.generation.getSnapshot()?.host).toEqual({ home: '/recovered', eventClientId: 'recovered-client' })
         expect(reset).toHaveBeenCalledOnce()
         expect(vi.getTimerCount()).toBe(0)
       } finally {

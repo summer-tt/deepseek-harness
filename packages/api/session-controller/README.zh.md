@@ -51,6 +51,10 @@ Client 列表行和驻留 Session 使用当前 `sessionListMetadata` 投影纠�
 
 已订阅会话事件的客户端可以在 `session.list` 请求中指定 `incrementalRelay: true`。对于响应中 `deferredRelayServers` 列出的 Host，客户端保留已有会话，并通过事件流接收新增和删除。其他 Host 仍按完整列表刷新。
 
+当响应声明支持 `relaySnapshotVersion: 1` 时，客户端立即展示首次返回的列表，并携带当前窗口的 `relayEventClientId` 确认该版本。每次建立新连接时独立协商。缺少任一字段时，客户端继续使用单条会话事件。
+
+客户端收到 `api-session/relay-snapshot` 后，将单个 Host 的主会话与实际持有的列表逐项核对。只有完整快照才能移除未列出的会话。子智能体会话及读取期间发生变化的会话保持不变。客户端忽略过期或重复的版本、路由已挂起或已撤权的快照，以及包含重复 ID 或其他 Host 的 ID 的整批数据。
+
 Client 列表刷新保留未变化的行对象，并在顺序和值均相同时复用条目数组。每行的 `retainedBy` 包含正数的本地引用来源计数，Host 元数据刷新不能覆盖它们。缓存成员检查使用每次刷新构建的 ID 集合，因此对账成本随当前列表和保留缓存的规模线性增长。 Host 摘要更新会替换运行状态与 Agent 可用性；本地 create/fork 响应只补充已有行缺失的元数据。普通 Session 被移除后，仅在目录仍有子项时保留其投影 store。
 
 后台 job 的名册行与观测流属于 [`dsh-api-job-controller`](../job-controller/README.zh.md)；控制流只承载投影。

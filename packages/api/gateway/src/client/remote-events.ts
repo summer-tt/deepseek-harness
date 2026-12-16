@@ -64,6 +64,7 @@ const HISTORY_AUTHORIZATION_EVENTS = new Set([
   'api-session/history-route',
   'api-session/history-unshared',
   'api-session/history-rewound',
+  'api-session/relay-snapshot',
 ])
 
 /** Own Cordis registrations, generation pumping, waterfall dispatch, and HTTP replies. */
@@ -151,7 +152,7 @@ export class ClientRemoteEvents {
         if (clientId === undefined) {
           const opening = parseRemoteEventReady(value)
           clientId = opening.clientId
-          ready(opening.host)
+          ready({ ...opening.host, eventClientId: clientId })
           continue
         }
         const frame = parseRemoteEventFrame(value)
