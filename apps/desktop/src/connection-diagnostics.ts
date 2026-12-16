@@ -4,6 +4,7 @@ import { constants } from 'node:fs'
 import { lstat, mkdir, open, rename, unlink } from 'node:fs/promises'
 import { join } from 'node:path'
 import { writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
+import { HarnessError } from '@deepseek-ai/dsh-error'
 import { connectionRecord } from './connection-record.ts'
 
 const ranks = { off: 0, error: 1, warn: 2, info: 3, debug: 4 }
@@ -36,7 +37,7 @@ interface MainEvent {
 async function inspect(path: string) {
   try {
     const stat = await lstat(path)
-    if (!stat.isFile() || stat.nlink !== 1) throw new Error('Unsafe connection log')
+    if (!stat.isFile() || stat.nlink !== 1) throw new HarnessError('Unsafe connection log', 'DESKTOP_CONNECTION_LOG_UNSAFE')
     return stat
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
@@ -70,20 +71,29 @@ export class ConnectionDiagnostics {
 
   /** The child process ID is supplied by the spawn owner. */
   host(input: unknown, pid: number | undefined): void {
+    if (typeof input === 'object' && input !== null && 'component' in input && input.component === 'renderer') {
+      this.renderer(input)
+      return
+    }
     const record = connectionRecord(input, 'host')
     if (record !== undefined) this.enqueue({ ...record, pid })
   }
 
   /** Bound renderer traffic separately so it cannot starve Host records. */
-  renderer(input: unknown, windowId: number): void {
+  renderer(input: unknown, windowId?: number): void {
     const now = Date.now()
+    const record = connectionRecord(input, 'renderer')
+    if (record === undefined) return
     if (now >= this.rendererLimitUntil) {
       this.rendererLimitUntil = now + 1000
       this.rendererCount = 0
     }
     if (++this.rendererCount > 64 || this.pending.length >= maxPending / 2) return
-    const record = connectionRecord(input, 'renderer')
-    if (record !== undefined) this.enqueue({ ...record, windowId })
+    if (windowId !== undefined) this.enqueue({ ...record, windowId })
+    else {
+      const receivedAt = typeof input === 'object' && input !== null && 'receivedAt' in input ? input.receivedAt : undefined
+      this.enqueue({ ...record, receivedAt: typeof receivedAt === 'number' && Number.isSafeInteger(receivedAt) && receivedAt >= 0 ? receivedAt : now })
+    }
   }
 
   private enqueue(record: { level: keyof typeof ranks } & Record<string, unknown>): void {
@@ -100,7 +110,7 @@ export class ConnectionDiagnostics {
   private async flush(): Promise<void> {
     try {
       await mkdir(this.directory, { recursive: true, mode: 0o700 })
-      if (!(await lstat(this.directory)).isDirectory()) throw new Error('Unsafe connection log directory')
+      if (!(await lstat(this.directory)).isDirectory()) throw new HarnessError('Unsafe connection log directory', 'DESKTOP_CONNECTION_LOG_UNSAFE')
       while (this.pending.length !== 0) {
         let batch = ''
         while (this.pending.length !== 0 && batch.length < maxBatchBytes) batch += this.pending.shift() ?? ''
@@ -128,7 +138,7 @@ export class ConnectionDiagnostics {
     let content: string
     try {
       const opened = await file.stat()
-      if (!opened.isFile() || opened.nlink !== 1 || opened.size > maxFileBytes) throw new Error('Unsafe connection log handle')
+      if (!opened.isFile() || opened.nlink !== 1 || opened.size > maxFileBytes) throw new HarnessError('Unsafe connection log handle', 'DESKTOP_CONNECTION_LOG_UNSAFE')
       const buffer = Buffer.alloc(2048)
       const { bytesRead } = await file.read(buffer, 0, buffer.length, 0)
       const first = buffer.toString('utf8', 0, bytesRead).split('\n', 1)[0] ?? ''
@@ -169,7 +179,7 @@ export class ConnectionDiagnostics {
     const file = await open(current, logFlags, 0o600)
     try {
       const opened = await file.stat()
-      if (!opened.isFile() || opened.nlink !== 1) throw new Error('Unsafe connection log handle')
+      if (!opened.isFile() || opened.nlink !== 1) throw new HarnessError('Unsafe connection log handle', 'DESKTOP_CONNECTION_LOG_UNSAFE')
       if (process.platform !== 'win32' && (opened.mode & 0o077) !== 0) await file.chmod(0o600)
       await file.writeFile(batch)
     } finally { await file.close() }

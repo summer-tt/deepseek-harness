@@ -87,7 +87,7 @@ it.skipIf(webSnapshotMode() === 'record')('shows a visited Desktop Session and r
       await installBridge(page)
       const checks: boolean[] = []
       let releaseFollow: (() => void) | undefined
-      await page.routeWebSocket('**/api/remote.mux', (socket) => {
+      await page.routeWebSocket(url => url.pathname.endsWith('/api/remote.mux'), (socket) => {
         const server = socket.connectToServer()
         const sessions = new Set<string>()
         socket.onMessage((message) => {

@@ -28,7 +28,7 @@ it.each([false, true])('retains the mounted application across WebSocket recover
   const sockets: { client: WebSocketRoute; server: WebSocketRoute }[] = []
   let readyFrames = 0
   let sessionBaselines = 0
-  await page.routeWebSocket('**/api/remote.mux', (client) => {
+  await page.routeWebSocket(url => url.pathname.endsWith('/api/remote.mux'), (client) => {
     const server = client.connectToServer()
     sockets.push({ client, server })
     const endpoints = new Map<string, string>()

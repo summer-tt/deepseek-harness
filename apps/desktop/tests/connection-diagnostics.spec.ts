@@ -42,6 +42,24 @@ it.each([['off', 0], ['error', 1], ['warn', 2], ['info', 3], ['debug', 4], ['inv
   expect(existsSync(file) ? read().trim().split('\n').length : 0).toBe(count)
 })
 
+it('accepts browser reports forwarded by the Host under the renderer budget without inventing a window', async () => {
+  const { log, read } = fixture()
+  const connectionId = randomUUID()
+  const instanceId = randomUUID()
+  const receivedAt = Date.now()
+  const report = { event: 'ws.closed', component: 'renderer', level: 'warn', connectionId, instanceId, receivedAt }
+  log.host({ ...report, windowId: 23, reason: 'peer-left', event: 'ws.terminate' }, 42)
+  for (let i = 0; i < 100; i++) log.host({ ...report, windowId: 23, reason: 'peer-left', token: 'private' }, 42)
+  log.renderer(report, 23)
+  log.host({ event: 'gateway.started', component: 'host', level: 'info' }, 42)
+  await log.drain()
+  const events = read().trim().split('\n').map(line => JSON.parse(line) as Record<string, unknown>)
+  expect(events).toHaveLength(65)
+  expect(events[0]).toMatchObject(report)
+  expect(events.at(-1)).toMatchObject({ event: 'gateway.started', pid: 42 })
+  expect(read()).not.toMatch(/private|windowId|peer-left|ws\.terminate/u)
+})
+
 it('rotates at 10 MiB, removes stale files and bounds renderer traffic', async () => {
   const { file, dir, log, read } = fixture()
   writeFileSync(file, JSON.stringify({ ts: new Date().toISOString() }) + '\n')

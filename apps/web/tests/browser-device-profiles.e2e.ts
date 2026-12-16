@@ -373,7 +373,7 @@ it.each(['QR', 'Token'])('keeps one device row while a browser reconnects with i
   const returning = await browser.newPage({ ...devices['Pixel 7'], storageState })
   const release = Promise.withResolvers<undefined>()
   let waitingForPresence = false
-  await returning.routeWebSocket('**/api/remote.mux', (client) => {
+  await returning.routeWebSocket(url => url.pathname.endsWith('/api/remote.mux'), (client) => {
     const server = client.connectToServer()
     client.onMessage(async (message) => {
       const frame = JSON.parse(String(message)) as { type: string; endpoint?: string }

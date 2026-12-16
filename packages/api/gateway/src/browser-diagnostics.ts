@@ -3,13 +3,17 @@ import type { WebRoute } from '@deepseek-ai/dsh-host-webserver'
 import type { PeerScope } from '@deepseek-ai/dsh-typert-protocol'
 import { clientEvents, uuid } from './diagnostic.ts'
 
+/** Best-effort receiver of projected connection events. */
 export type DiagnosticSink = (record: Record<string, unknown>) => void
 
 const MAX_BYTES = 16 * 1024
 const MAX_RECORDS = 10
 const LEVELS = new Set(['info', 'debug', 'warn', 'error'])
 
-/** Accept only opaque UUIDs; never log an arbitrary query or client string. */
+/** Accept only opaque UUIDs.
+ * @param value - Untrusted correlation field.
+ * @returns The UUIDv4 string or undefined for an invalid field.
+ */
 export function diagnosticId(value: unknown): string | undefined {
   return typeof value === 'string' && uuid.test(value) ? value : undefined
 }
@@ -42,7 +46,11 @@ function parseRecords(body: unknown): Record<string, unknown>[] | undefined {
   return records
 }
 
-/** One per-Host budget bounds work even when callers cycle credentials or report malformed batches. */
+/** One per-Host budget bounds work even when callers cycle credentials or report malformed batches.
+ * @param admit - Checks current browser admission.
+ * @param emit - Receives each validated record.
+ * @returns The authenticated browser diagnostics endpoint.
+ */
 export function browserDiagnosticsRoute(admit: (peer: PeerScope) => boolean, emit: DiagnosticSink): WebRoute {
   let tokens = 40
   let last = performance.now()

@@ -76,7 +76,11 @@ function webReporter(): (record: Diagnostic) => void {
   }
 }
 
-/** Select the independent Desktop IPC or served page transport. */
+/** Select the independent Desktop IPC or served page transport.
+ * @param generation - Reads the published connection generation.
+ * @param web - Whether the page can use the same-origin reporting route.
+ * @returns A single reporter when an appropriate transport exists.
+ */
 export function rendererDiagnostics(generation: () => number, web: boolean): ConnectionDiagnostics | undefined {
   const bridge = (globalThis as { window?: { dshConnectionDiagnostics?: DesktopBridge } }).window?.dshConnectionDiagnostics
   if (bridge !== undefined) return new ConnectionDiagnostics(generation, (record) => { bridge.report(record) })
@@ -93,12 +97,16 @@ export class ConnectionDiagnostics {
 
   constructor(private readonly generation: () => number, private readonly report: (record: Diagnostic) => void) {}
 
-  /** Emit a projected event without affecting the connection state machine. */
+  /** Emit a projected event without affecting the connection state machine.
+   * @param event - Recognized lifecycle event.
+   * @param level - Severity used for filtering.
+   * @param fields - Correlation and timing data.
+   */
   emit(event: EventName, level: Diagnostic['level'], fields: Fields = {}): void {
     try {
       this.report({ event, level, component: 'renderer', ts: Date.now(),
         ...fields.connectionId === undefined ? this.current : {}, ...fields })
-    } catch { /* Diagnostics are best effort even when the preload bridge disappears. */ }
+    } catch (_reportFailed) { /* Diagnostics are best effort even when the preload bridge disappears. */ }
   }
 
   /** Preserve the earliest loss through repeated failures and offline waits. */
@@ -106,13 +114,18 @@ export class ConnectionDiagnostics {
     this.lostAt ??= Date.now()
   }
 
-  /** Count actual retries separately from the controller's resettable backoff. */
+  /** Count actual retries separately from the controller's resettable backoff.
+   * @param attempt - Current backoff attempt.
+   * @param delayMs - Delay preceding this attempt in milliseconds.
+   */
   retry(attempt: number, delayMs: number): void {
     this.attempts++
     this.emit('connection.retry', 'info', { attempt, delayMs: Math.round(delayMs) })
   }
 
-  /** The caller has published the new generation. */
+  /** The caller has published the new generation.
+   * @param started - Generation start time in milliseconds since the epoch.
+   */
   ready(started: number): void {
     if (this.current !== undefined) this.current.generation = this.generation()
     const recovered = this.lostAt !== undefined
@@ -134,7 +147,11 @@ export class ConnectionDiagnostics {
     this.attempts = 0
   }
 
-  /** Bind each physical socket's events to its own ID even after a subsequent reconnect. */
+  /** Bind each physical socket's events to its own ID even after a subsequent reconnect.
+   * @param path - Mux path without a query.
+   * @param factory - Opens the authenticated socket.
+   * @returns The socket owned by this connection generation.
+   */
   open(path: string, factory: (path: string) => ConnectionWebSocket): ConnectionWebSocket {
     let connectionId: string
     try { connectionId = randomUuid() } catch {

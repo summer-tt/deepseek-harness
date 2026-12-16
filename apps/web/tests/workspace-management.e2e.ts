@@ -143,7 +143,7 @@ describe('web e2e: workspace management (create / rename / grouping / hover affo
     await seedSession(scaffold, await readFile(SEED, 'utf8'), SEED_ID)
     browser = await chromium.launch()
     page = await newEnglishPage(browser)
-    await page.routeWebSocket('**/api/remote.mux', (route) => {
+    await page.routeWebSocket(url => url.pathname.endsWith('/api/remote.mux'), (route) => {
       const server = route.connectToServer()
       server.onMessage((message) => {
         const frame = JSON.parse(String(message)) as {
