@@ -9,6 +9,7 @@ import {
   type ConnectionState,
 } from './connection.ts'
 import { createWebConnectionRpc, type RpcFetch, type RpcStreamOpen } from './rpc.ts'
+import { rendererDiagnostics, type ConnectionDiagnostics } from './diagnostics.ts'
 import { isLoopbackHostname } from '../loopback-hostname.ts'
 import type { ClientConnectionRpc } from '../rpc.ts'
 import { resolveConnectionConfig } from '../recovery-config.ts'
@@ -222,13 +223,17 @@ interface BrowserNetworkTarget {
   removeEventListener(type: 'online' | 'offline', listener: () => void): void
 }
 
-function watchBrowserNetwork(controller: ConnectionController): () => void {
+function watchBrowserNetwork(controller: ConnectionController, diagnostics?: ConnectionDiagnostics): () => void {
   const browser = (globalThis as { readonly window?: BrowserNetworkTarget }).window
   const initiallyAvailable = browser?.navigator?.onLine
   if (browser === undefined || initiallyAvailable === undefined) return () => {}
-  const online = (): void => { controller.setNetworkAvailable(true) }
-  const offline = (): void => { controller.setNetworkAvailable(false) }
-  controller.setNetworkAvailable(initiallyAvailable)
+  const update = (available: boolean): void => {
+    diagnostics?.emit(available ? 'network.online' : 'network.offline', available ? 'info' : 'warn')
+    if (controller.followsBrowserNetwork) controller.setNetworkAvailable(available)
+  }
+  const online = (): void => { update(true) }
+  const offline = (): void => { update(false) }
+  if (!initiallyAvailable) offline()
   browser.addEventListener('online', online)
   browser.addEventListener('offline', offline)
   return () => {
@@ -250,6 +255,10 @@ export function installConnection(ctx: Context, options: ConnectionInstallOption
   let generationSource: ConnectionGenerationSource | undefined
   let owner: ConnectionOwner | undefined
   let generationId = 0
+  const diagnostics = pageLocation === undefined || transport?.rpc !== undefined || transport?.openStream !== undefined
+    ? undefined : rendererDiagnostics(() => generationId, transport === undefined)
+  const openSocket = (path: string): ConnectionWebSocket =>
+    openConnectionWebSocket(path, transport?.createWebSocket, transport?.streamBaseUrl)
   let generation: ConnectionGeneration | undefined
   const rpc = transport?.rpc ?? createWebConnectionRpc(transport?.fetch, transport?.openStream, () => {
     const requestGeneration = generation?.id
@@ -293,7 +302,8 @@ export function installConnection(ctx: Context, options: ConnectionInstallOption
   }
   const handle: ConnectionHandle = {
     interactions,
-    openWebSocket: path => openConnectionWebSocket(path, transport?.createWebSocket, transport?.streamBaseUrl),
+    openWebSocket: path => diagnostics !== undefined && path === '/api/remote.mux'
+      ? diagnostics.open(path, openSocket) : openSocket(path),
     isLoopback: transport?.ownsHost === true || pageLocation === undefined || isLoopbackHostname(pageLocation.hostname),
     generation: {
       getSnapshot: () => generation,
@@ -347,10 +357,11 @@ export function installConnection(ctx: Context, options: ConnectionInstallOption
           publishState(state)
           sinks.onStateChange?.(state)
         },
-      }, { ...recovery, ...config })
+      }, { ...recovery, ...config }, diagnostics)
       const current = {
         token, source, controller,
-        stopNetworkWatch: controller.followsBrowserNetwork ? watchBrowserNetwork(controller) : () => {},
+        stopNetworkWatch: controller.followsBrowserNetwork || diagnostics !== undefined
+          ? watchBrowserNetwork(controller, diagnostics) : () => {},
       }
       owner = current
       controller.start()

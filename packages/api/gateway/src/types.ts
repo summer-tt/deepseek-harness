@@ -150,13 +150,20 @@ export interface PendingRemoteEventInfo {
   readonly agentId: RemoteEventAgentId
 }
 
+/** Optional diagnostic attribution supplied by the caller, never used for authorization. */
+export interface BrowserReconnectContext {
+  readonly source?: string
+  readonly reason?: string
+  readonly operationId?: string
+}
+
 /** Host dispatcher consumed by Connection adapters. */
 export interface TypertGateway {
   /** Carrier adapter shared by WebSocket and in-process transports. */
   readonly wireStream: TypertGatewayWireStream
 
   /** End existing browser carriers so Clients reopen subscriptions against current Host routing. */
-  reconnectBrowserStreams(): void
+  reconnectBrowserStreams(context?: BrowserReconnectContext): void
 
   /**
    * Check for an active owner Client event stream, the only kind that can answer forwarded waterfalls.

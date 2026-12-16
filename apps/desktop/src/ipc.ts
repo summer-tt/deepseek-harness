@@ -10,6 +10,7 @@ import type { SharedTextureClientExport } from '@deepseek-ai/dsh-shared-texture/
 
 /** IPC channel names kept private to the desktop application bundle. */
 export const DESKTOP_IPC = {
+  connectionDiagnostic: 'dsh-desktop:connection-diagnostic',
   historyRequest: 'dsh-desktop:history-request',
   historyNotice: 'dsh-desktop:history-notice',
   historyDocumentPort: 'dsh-desktop:history-document-port',

@@ -13,6 +13,8 @@ import type {
 } from '@deepseek-ai/dsh-client-connection'
 import type { RemoteAccessDecision } from '@deepseek-ai/dsh-api-remote-access'
 import { callResources, eventResources } from './access.ts'
+import { installDiagnostics } from './diagnostic.ts'
+import { browserDiagnosticsRoute } from './browser-diagnostics.ts'
 import { Deque } from '@deepseek-ai/dsh-deque'
 import type { WebUpgradeRoute } from '@deepseek-ai/dsh-host-webserver'
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
@@ -35,6 +37,7 @@ import {
   type TypertGatewayBinding,
 } from '@deepseek-ai/dsh-typert-protocol'
 import type {
+  BrowserReconnectContext,
   InvokeRemoteRequest,
   PendingRemoteEventInfo,
   TypertGateway,
@@ -69,6 +72,7 @@ import {
 } from './stream-protocol.ts'
 
 export type {
+  BrowserReconnectContext,
   InvokeRemoteRequest,
   PendingRemoteEventInfo,
   TypertGateway,
@@ -236,7 +240,7 @@ export class TypertGatewayService extends Service implements TypertGateway {
 
   private srcClaims: ReadonlySet<string> | undefined
   private remoteEvents: RegisteredRemoteEventSource | undefined
-  private disconnectBrowserStreams: (() => void) | undefined
+  private disconnectBrowserStreams: ((context?: BrowserReconnectContext) => void) | undefined
   // Authenticate the carrier without changing the dynamic stream entry used by relays.
   private readonly browserEventStreams = new WeakSet<AbortController>()
   private readonly remoteEventClients = new Map<RemoteEventClientId, RemoteEventClient>()
@@ -263,6 +267,7 @@ export class TypertGatewayService extends Service implements TypertGateway {
       )
     })
     ctx.inject(['connection', 'webServer'], (webCtx) => {
+      const emitDiagnostic = installDiagnostics(webCtx)
       const listen = (): void => {
         const mux = new RemoteStreamMuxServer(
           (endpoint, payload, uplink, peer, control, window) => {
@@ -277,9 +282,12 @@ export class TypertGatewayService extends Service implements TypertGateway {
             streamInboxBytes: resolved.streamInboxBytes,
             streamOutboxBytes: resolved.streamOutboxBytes,
             compression: resolved.websocketCompression === 'deflate',
+            emitDiagnostic,
           },
         )
-        const disconnect = (): void => { mux.disconnectPeers(peer => webCtx.connection.isBrowserPeer(peer)) }
+        const disconnect = (context?: BrowserReconnectContext): void => {
+          mux.disconnectPeers(peer => webCtx.connection.isBrowserPeer(peer), context)
+        }
         webCtx.effect(() => {
           this.disconnectBrowserStreams = disconnect
           return () => {
@@ -298,6 +306,7 @@ export class TypertGatewayService extends Service implements TypertGateway {
             },
           }
           yield webCtx.webServer.registerUpgrade(route)
+          yield webCtx.webServer.register(browserDiagnosticsRoute(peer => webCtx.connection.isBrowserPeer(peer), emitDiagnostic))
         }, `api-gateway: ${REMOTE_STREAM_MUX_PATH} WebSocket`)
       }
       // Existing pages reconnect before the new Host prints its URL. No stream
@@ -315,9 +324,11 @@ export class TypertGatewayService extends Service implements TypertGateway {
     })
   }
 
-  /** Restart the browser carrier so open subscriptions use the current Host routing. */
-  reconnectBrowserStreams(): void {
-    this.disconnectBrowserStreams?.()
+  /** Restart browser streams against current Host routing.
+   * @param context - optional caller attribution for connection diagnostics.
+   */
+  reconnectBrowserStreams(context?: BrowserReconnectContext): void {
+    this.disconnectBrowserStreams?.(context)
   }
 
   /**

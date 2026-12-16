@@ -31,6 +31,18 @@ it.each([false, true])('exposes the immutable window role to the application doc
   expect(electron.contextBridge.exposeInMainWorld).toHaveBeenCalledWith('dshDesktop', expect.objectContaining({ isSecondaryWindow: secondary }))
 })
 
+it('projects connection events before IPC and tolerates a closed channel', async () => {
+  vi.stubGlobal('location', new URL('dsh-app://app/'))
+  await import('../src/preload-app.ts')
+  const api = electron.contextBridge.exposeInMainWorld.mock.calls.find(([name]) => name === 'dshConnectionDiagnostics')?.[1] as { report(input: unknown): void }
+  const record = { component: 'renderer', event: 'ws.closed', level: 'warn', code: 1006 }
+  api.report({ ...record, reason: 'private', token: 'private' })
+  api.report({ ...record, component: 'host' })
+  expect(electron.ipcRenderer.send.mock.calls).toEqual([[DESKTOP_IPC.connectionDiagnostic, record]])
+  electron.ipcRenderer.send.mockImplementationOnce(() => { throw new Error('disconnected') })
+  expect(() => { api.report(record) }).not.toThrow()
+})
+
 it('reads only native login API-key presence through the onboarding bridge', async () => {
   vi.stubGlobal('location', new URL('dsh-app://app/'))
   electron.ipcRenderer.invoke.mockResolvedValueOnce(true)

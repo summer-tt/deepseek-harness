@@ -1,0 +1,171 @@
+import { Context } from '@deepseek-ai/cordis'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { installConnection, type ConnectionHandle } from '../src/client/index.ts'
+import { rendererDiagnostics } from '../src/client/diagnostics.ts'
+
+beforeEach(() => {
+  vi.useFakeTimers()
+  vi.stubGlobal('document', { baseURI: 'https://example.test/app/' })
+  vi.stubGlobal('window', Object.assign(new EventTarget(), { navigator: { onLine: true } }))
+})
+
+afterEach(() => {
+  vi.restoreAllMocks()
+  vi.unstubAllGlobals()
+  vi.useRealTimers()
+})
+
+function desktop(followBrowserNetwork = true) {
+  const report = vi.fn()
+  Object.assign(window, { dshConnectionDiagnostics: { report } })
+  const sockets: WebSocket[] = []
+  const ctx = new Context()
+  installConnection(ctx, {
+    location: { hostname: 'localhost' }, recovery: { followBrowserNetwork, backoffBaseMs: 10 },
+    transport: { streamBaseUrl: 'http://localhost:3000/', createWebSocket: (url) => {
+      const socket = Object.assign(new EventTarget(), { url }) as WebSocket
+      sockets.push(socket)
+      return socket
+    } },
+  })
+  const handle = ctx.get('connection') as ConnectionHandle
+  return { handle, report, sockets }
+}
+
+describe('connection diagnostics', () => {
+  it('correlates sockets, retries and recovery without forwarding raw close or error data', async () => {
+    const { handle, report, sockets } = desktop()
+    const fetch = vi.fn()
+    vi.stubGlobal('fetch', fetch)
+    const lost = Promise.withResolvers<undefined>()
+    vi.spyOn(Math, 'random').mockReturnValue(0)
+    handle.registerGenerationSource(async (signal, ready) => {
+      handle.openWebSocket('/api/remote.mux')
+      if (sockets.length === 2) throw new Error('secret')
+      ready({ home: 'secret' })
+      if (sockets.length === 1) await lost.promise
+      else await new Promise<void>((resolve) => { signal.addEventListener('abort', () => { resolve() }) })
+    })
+    const loop = handle.start({})
+    await vi.advanceTimersByTimeAsync(1)
+    const id = (i: number) => new URL(sockets[i]!.url).searchParams.get('connectionId')
+    expect(id(0)).toMatch(/^[a-f0-9-]{36}$/u)
+    expect(report).toHaveBeenCalledWith(expect.objectContaining({ event: 'connection.ready', connectionId: id(0), generation: 1 }))
+    sockets[0]!.dispatchEvent(Object.assign(new Event('error'), { message: 'secret' }))
+    lost.resolve(undefined)
+    await vi.advanceTimersByTimeAsync(50)
+    expect(id(2)).not.toBe(id(0))
+    sockets[0]!.dispatchEvent(Object.assign(new Event('close'), { code: 1006, wasClean: false, reason: 'secret' }))
+    expect(report).toHaveBeenCalledWith(expect.objectContaining({ event: 'ws.error', connectionId: id(0) }))
+    expect(report).toHaveBeenCalledWith(expect.objectContaining({ event: 'ws.closed', code: 1006, wasClean: false,
+      connectionId: id(0), generation: 1 }))
+    expect(report).toHaveBeenCalledWith(expect.objectContaining({ event: 'connection.lost', connectionId: id(0) }))
+    expect(report).toHaveBeenCalledWith(expect.objectContaining({ event: 'connection.retry_failed', connectionId: id(1), attempt: 1 }))
+    expect(report).toHaveBeenCalledWith(expect.objectContaining({ event: 'connection.recovered', connectionId: id(2),
+      previousConnectionId: id(0), generation: 2, attempts: 2, durationMs: 15 }))
+    expect(JSON.stringify(report.mock.calls)).not.toContain('secret')
+    expect(fetch).not.toHaveBeenCalled()
+    loop.stop()
+  })
+
+  it('observes offline status without forcing a reconnect when recovery ignores it', async () => {
+    const { handle, report } = desktop(false)
+    handle.registerGenerationSource((signal, ready) => new Promise<void>((resolve) => {
+      ready({ home: '' })
+      signal.addEventListener('abort', () => { resolve() })
+    }))
+    const loop = handle.start({})
+    await vi.advanceTimersByTimeAsync(0)
+    window.dispatchEvent(new Event('offline'))
+    expect(report).toHaveBeenCalledWith(expect.objectContaining({ event: 'network.offline' }))
+    expect(handle.state.getSnapshot()).toBe('connected')
+    report.mockImplementationOnce(() => { throw new Error('IPC unavailable') })
+    handle.reconnect()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(handle.generation.getSnapshot()?.id).toBe(2)
+    expect(report).toHaveBeenCalledWith(expect.objectContaining({ event: 'connection.retry', delayMs: 0 }))
+    loop.stop()
+    report.mockClear()
+    window.dispatchEvent(new Event('online'))
+    expect(report).not.toHaveBeenCalled()
+  })
+
+  it('records readiness deadlines and offline waits without misclassifying disposal as loss', async () => {
+    const { handle, report } = desktop()
+    handle.registerGenerationSource(signal => new Promise<void>((resolve) => { signal.addEventListener('abort', () => { resolve() }) }))
+    const loop = handle.start({}, { generationReadyTimeoutMs: 30 })
+    await vi.advanceTimersByTimeAsync(30)
+    expect(report).toHaveBeenCalledWith(expect.objectContaining({ event: 'connection.ready_timeout', timeoutMs: 30 }))
+    window.dispatchEvent(new Event('offline'))
+    await vi.advanceTimersByTimeAsync(100)
+    window.dispatchEvent(new Event('online'))
+    await vi.advanceTimersByTimeAsync(15)
+    loop.stop()
+    expect(report).toHaveBeenCalledWith(expect.objectContaining({ event: 'network.online' }))
+    expect(report).toHaveBeenCalledWith(expect.objectContaining({ event: 'connection.disposed' }))
+    expect(report).not.toHaveBeenCalledWith(expect.objectContaining({ event: 'connection.lost' }))
+  })
+
+  it('retains only the newest 200 records, retries failed batches and preserves the occurrence time', async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>().mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValue(new Response(null, { status: 204 }))
+    vi.stubGlobal('fetch', fetch)
+    const reporter = rendererDiagnostics(() => 1, true)!
+    const ts = Date.now()
+    for (let i = 0; i < 205; i++) reporter.emit('connection.retry', 'info', { attempt: i })
+    await vi.advanceTimersByTimeAsync(4000)
+    expect(fetch).toHaveBeenCalledTimes(21)
+    expect(fetch.mock.calls[0]).toEqual(['api/connection/diagnostics', expect.objectContaining({ mode: 'same-origin', redirect: 'error' })])
+    expect(fetch.mock.calls[0]?.[1]?.body).toEqual(fetch.mock.calls[1]?.[1]?.body)
+    const first = JSON.parse(fetch.mock.calls[1]?.[1]?.body as string) as { records: unknown[] }
+    expect(first.records).toHaveLength(10)
+    expect(first.records[0]).toMatchObject({ attempt: 5, ts, component: 'renderer' })
+  })
+
+  it('does not forward buffered records after an authentication rejection', async () => {
+    const fetch = vi.fn().mockResolvedValue(new Response(null, { status: 403 }))
+    vi.stubGlobal('fetch', fetch)
+    const reporter = rendererDiagnostics(() => 1, true)!
+    for (let i = 0; i < 15; i++) reporter.emit('connection.retry', 'info', { attempt: i })
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(fetch).toHaveBeenCalledTimes(1)
+  })
+
+  it('resumes limited retries on network restoration and keeps the initial event timestamp', async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(new Response(null, { status: 503 }))
+    vi.stubGlobal('fetch', fetch)
+    const reporter = rendererDiagnostics(() => 1, true)!
+    const ts = Date.now()
+    reporter.emit('network.offline', 'warn')
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(fetch).toHaveBeenCalledTimes(4)
+    fetch.mockResolvedValue(new Response(null, { status: 204 }))
+    reporter.emit('network.online', 'info')
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(fetch).toHaveBeenCalledTimes(5)
+    expect(JSON.parse(fetch.mock.calls[4]?.[1]?.body as string)).toMatchObject({ records: [
+      { event: 'network.offline', ts }, { event: 'network.online', ts: ts + 60_000 },
+    ] })
+  })
+
+  it('correlates the browser mux without changing other channels or forwarding request data', async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(new Response(null, { status: 204 }))
+    vi.stubGlobal('fetch', fetch)
+    vi.stubGlobal('WebSocket', class extends EventTarget { constructor(readonly url: string) { super() } })
+    const ctx = new Context()
+    installConnection(ctx, { location: { hostname: 'example.test' } })
+    const handle = ctx.get('connection') as ConnectionHandle
+    const socket = handle.openWebSocket('/api/remote.mux') as WebSocket
+    expect(socket.url).toMatch(/^wss:\/\/example\.test\/app\/api\/remote\.mux\?connectionId=[a-f0-9-]{36}$/u)
+    const other = handle.openWebSocket('/other') as WebSocket
+    expect(other.url).toBe('wss://example.test/app/other')
+    other.dispatchEvent(new Event('error'))
+    socket.dispatchEvent(Object.assign(new Event('close'), { code: 1000, wasClean: true, reason: 'secret' }))
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(fetch).toHaveBeenCalledTimes(1)
+    expect(JSON.parse(fetch.mock.calls[0]?.[1]?.body as string)).toEqual({ records: [{
+      event: 'ws.closed', component: 'renderer', level: 'info', code: 1000, wasClean: true,
+      connectionId: new URL(socket.url).searchParams.get('connectionId'), ts: Date.now() - 1000, durationMs: 0,
+    }] })
+  })
+})

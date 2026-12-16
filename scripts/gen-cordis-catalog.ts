@@ -705,6 +705,7 @@ export const LINK_MAP: Readonly<Record<string, string>> = {
   SessionStateRequest: 'session.md',
   SessionWaitRequest: 'session.md',
   SessionWaitValue: 'session.md',
+  BrowserReconnectContext: 'typert.md',
   PendingRemoteEventInfo: 'typert.md',
   SessionPromptRequest: 'session.md',
   SessionPromptValue: 'session.md',

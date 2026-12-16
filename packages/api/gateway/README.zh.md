@@ -26,6 +26,12 @@ kind: "package-reference"
 
 Host 插件改变流式请求的路由后，可以调用 `ctx.typertGateway.reconnectBrowserStreams()`，关闭浏览器和桌面窗口共用的这类已认证 mux 连接。客户端会按正常的重连策略重新打开订阅，并使用当前路由。Host 进程、HTTP 认证和独立认证的 Operator 连接继续运行。
 
+使用默认 `info` 级别时，可在启动 Host 前将 `DSH_CONNECTION_DEBUG_FILE` 设为私有目录中一个标记文件的绝对路径。创建该普通文件或用 `touch` 更新修改时间，就会从该时间起开启 30 分钟 `debug`。Host 每五秒检查一次，不读取文件内容。移除标记可提前结束。Desktop 在首次写入时清理超过七天的记录，持续写入期间每小时检查一次。
+
+可选的 `BrowserReconnectContext` 参数提供 `source`、`reason` 和 `operationId`，仅供诊断使用。Gateway 接受预定义的标签和 UUIDv4 关联标识。用 `connectionId` 匹配浏览器和 Host 记录，通过 `previousConnectionId` 追溯恢复前的连接。单凭关闭码 `1006` 无法判断谁断开了连接，请对照 Host 的 `ws.terminate` 和 `ws.heartbeat_timeout` 记录。
+
+启动前可将 `DSH_CONNECTION_LOG_LEVEL` 设为 `off`、`error`、`warn`、`info`（默认）或 `debug`。Web 将 JSON 写入 stderr，同时使用 Cordis 的 `connection` 日志分类。服务端负责配置日志保留策略。浏览器通过需要认证的 `POST /api/connection/diagnostics` 上报，每次最多 10 条、16 KiB。断网期间页面最多在内存中暂存 200 条，关闭页面可能丢失尚未上报的记录。Desktop 通过本地 IPC 收集事件，在 Electron 日志目录写入 `connection.jsonl`，含当前文件在内最多保留 5 份，每份上限 10 MiB。诊断字段排除消息正文、凭据及未经筛选的关闭原因文本。
+
 每次调用时，`ctx.typertGateway.invoke()` 都会解析当前的描述符和 Cordis 服务，校验具名参数是否完全匹配，解析已注册的对象或 Context 身份标识，并调用公开的业务方法。业务服务继承 [`dsh-typert-protocol`](../../typert/protocol/README.zh.md) 的 `TypertRemoteService`，并用 `@Remote` 或 `@RemoteScope` 标记方法；已有其他基类时仍可改用 `bindTypertRemote()`。
 
 严格模式从 `ctx.typert.local` 读取生成的调用描述符。查找参数使用 `ctx.typert.lookups` 中当前有效的解析器：业务包注册稳定声明与默认策略，Host 组合可用 effect-scoped `configure()` 覆盖解析行为；`@RemoteScope` 则通过已注册的 Host Context 适配器解析其接收者。SRC 模式是开发阶段的回退路径，适用于从未具备严格定义的端点；它解析简单参数名，并且只允许非查找参数使用可安全表示为 JSON 的值。已观测到的严格定义一旦撤回，系统会直接报错，而不会降低校验强度。对于一元结果，Gateway 在生成 codec 提供 `encode()` 时执行它，否则保持 strict JSON 值不变；SRC 则递归识别运行时字节值。两条路径都向 Connection 返回 JSON 兼容元数据及相对于结果的字节附件，由 Connection 完成传输帧封装。

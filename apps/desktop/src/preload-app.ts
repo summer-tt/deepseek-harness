@@ -4,6 +4,7 @@ import type { FileSaveResult } from '@deepseek-ai/dsh-client-ui-file-actions/typ
 import type { DesktopChannelState, DesktopChannelChangeResult } from '@deepseek-ai/dsh-client-ui-settings-general/types'
 import type { DesktopShortcutInput, ShortcutConfigSnapshot, ShortcutSaveResult } from '@deepseek-ai/dsh-client-shortcuts/protocol'
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
+import { connectionRecord } from './connection-record.ts'
 import { DESKTOP_IPC, isDesktopDocument, SECONDARY_WINDOW_ARGUMENT, type DshDesktopProductApi, type DesktopUpdatePresentation } from './ipc.ts'
 import { PLATFORM_IPC } from './platform-ipc.ts'
 import { markDocumentPlatform, syncWindowFullscreen } from './preload-platform.ts'
@@ -110,6 +111,16 @@ function createProductApi(): DshDesktopProductApi {
 }
 
 const productDocument = isDesktopDocument(location.href, 'app')
+if (productDocument && process.isMainFrame) {
+  contextBridge.exposeInMainWorld('dshConnectionDiagnostics', {
+    report: (input: unknown) => {
+      const record = connectionRecord(input, 'renderer')
+      if (record === undefined) return
+      try { ipcRenderer.send(DESKTOP_IPC.connectionDiagnostic, record) }
+      catch { /* The window can lose its IPC channel during shutdown. */ }
+    },
+  })
+}
 if (productDocument) {
   // Chromium commits about:blank without Electron's cancellable navigation events.
   navigation.addEventListener('navigate', (event) => {

@@ -14,6 +14,7 @@ import { historyFields, readHistoryPrefix, readPrivateHistoryWindow } from './hi
 import type { PlatformSession } from '@deepseek-ai/dsh-deepseek-account'
 import { desktopNodeEnvironment } from './node-environment.ts'
 import { parsePluginOperationRecord, type PluginOperationRecord, type PluginOperationRunId } from '@deepseek-ai/dsh-plugin-manager/diagnostic'
+import type { ConnectionDiagnostics } from './connection-diagnostics.ts'
 
 /** The parts of a spawned Host process a {@link DesktopHostChannel} uses; a `ChildProcess` satisfies it. */
 export interface DesktopHostChild {
@@ -251,6 +252,8 @@ export interface DesktopHostProcessOptions {
   readonly onPlatformSession?: (session: PlatformSession | null) => void
   /** Diagnostic sink; malformed records are ignored without failing the Host. */
   readonly onPluginOperation?: (record: PluginOperationRecord) => void
+  /** Main-owned connection journal. */
+  readonly diagnostics?: Pick<ConnectionDiagnostics, 'host' | 'main'>
   /** Revoke cached records and checkouts when the Host withdraws a local or relay grant. */
   readonly onHistoryVersionRevoked?: (id: SessionHistoryInvalidation['sessionId'], scope?: DesktopHistoryScope) => void
   /** Feature exchanges attached before the spawned Host sends its first message. */
@@ -313,10 +316,11 @@ export class DesktopHostProcess {
       ...(frameReceiverPath === undefined ? [] : ['--frame-receiver-path', frameReceiverPath]),
     ], {
       cwd: this.projectDir,
-      env: desktopNodeEnvironment(this.node, undefined, environment),
+      env: desktopNodeEnvironment(this.node, undefined, { ...environment, DSH_DESKTOP_DIAGNOSTICS: '1' }),
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     })
     this.child = child
+    child.once('spawn', () => { this.options.diagnostics?.main({ event: 'host.started', level: 'info', pid: child.pid }) })
     child.stderr?.setEncoding('utf8')
     child.stderr?.on('data', (chunk: string) => { this.stderr = (this.stderr + chunk).slice(-MAX_HOST_DIAGNOSTIC_CHARS) })
     child.stdout?.pipe(process.stdout)
@@ -325,6 +329,10 @@ export class DesktopHostProcess {
       stopping: () => this.stopping,
     }))
     child.on('message', (message: unknown) => {
+      if (typeof message === 'object' && message !== null && 'type' in message && message.type === 'connection-diagnostic') {
+        if ('record' in message) this.options.diagnostics?.host(message.record, child.pid)
+        return
+      }
       if (typeof message === 'object' && message !== null && 'type' in message && message.type === 'plugin-operation') {
         const record = 'record' in message ? parsePluginOperationRecord(message.record) : undefined
         if (record !== undefined && record.runId === this.runId) {
@@ -385,7 +393,9 @@ export class DesktopHostProcess {
     })
     child.once('error', (error) => { this.fail(error) })
     this.exitPromise = new Promise<void>((resolve) => {
-      child.once('close', (code) => {
+      child.once('close', (code, signal) => {
+        const expected = this.stopping && code === 0
+        this.options.diagnostics?.main({ event: 'host.exited', level: expected ? 'info' : 'error', pid: child.pid, code, signal, expected })
         const suffix = this.stderr.trim() === '' ? '' : `: ${this.stderr.trim()}`
         if (code !== 0 && code !== null) this.fail(new Error(`dsh desktop host exited with ${String(code)}${suffix}`))
         else this.fail(new Error(`dsh desktop host stopped${suffix}`))

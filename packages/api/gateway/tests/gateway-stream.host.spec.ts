@@ -1404,10 +1404,10 @@ describe('Typert Remote streams', () => {
     randomUuid.mockReturnValueOnce(firstId).mockReturnValueOnce(firstId).mockReturnValueOnce(secondId)
 
     try {
-      const first = await openEventClient(ctx, 'events-client-id-a')
+      const first = await openEventClient(ctx, 'events-client-id-a', '00000000-0000-4000-8000-000000000021')
       expect(first.clientId).toBe(firstId)
       expect(randomUuid).toHaveBeenCalledTimes(1)
-      const second = await openEventClient(ctx, 'events-client-id-b')
+      const second = await openEventClient(ctx, 'events-client-id-b', '00000000-0000-4000-8000-000000000022')
       expect(second.clientId).toBe(secondId)
       expect(randomUuid).toHaveBeenCalledTimes(3)
 
@@ -1702,6 +1702,27 @@ describe('Typert Remote streams', () => {
     socket.close()
   })
 
+  it('only accepts bounded authenticated browser diagnostics with renderer event names', async () => {
+    const { ctx } = await setup(true)
+    const url = `http://127.0.0.1:${String(ctx.webServer.port)}/api/connection/diagnostics`
+    const cookie = await browserCookie(ctx)
+    const send = async (records: unknown[], headers: Record<string, string> = {}) => (await fetch(url, {
+      method: 'POST', headers: { cookie, 'content-type': 'application/json', ...headers }, body: JSON.stringify({ records }),
+    })).status
+    const record = { event: 'connection.lost', level: 'warn', connectionId: randomUUID() }
+    expect(await send([record])).toBe(204)
+    expect(await send([record], { cookie: '' })).toBe(401)
+    expect(await send([record], { origin: 'https://untrusted.example' })).toBe(403)
+    expect(await send([record], { 'content-type': 'text/plain' })).toBe(415)
+    expect(await send([{ ...record, event: 'gateway.reconnect_requested' }])).toBe(400)
+    expect(await send([{ ...record, connectionId: 'arbitrary' }])).toBe(400)
+    expect(await send(Array.from({ length: 11 }, () => record))).toBe(400)
+    expect(await send([{ ...record, message: 'x'.repeat(16_384) }])).toBe(413)
+    const burst = await Promise.all(Array.from({ length: 45 }, () => send([])))
+    expect(burst).toContain(429)
+    expect(burst.every(status => status === 400 || status === 429)).toBe(true)
+  })
+
   it('reconnects existing browser streams after the Host changes stream routing', async () => {
     const { ctx, service } = await setup(true)
     const follow = async (label: string): Promise<WebSocket> => {
@@ -1870,10 +1891,10 @@ interface RemoteEventTestClient {
   readonly cookie: string
 }
 
-async function openEventClient(ctx: Context, streamId: string): Promise<RemoteEventTestClient> {
+async function openEventClient(ctx: Context, streamId: string, connectionId = randomUUID()): Promise<RemoteEventTestClient> {
   const origin = `http://127.0.0.1:${String(ctx.webServer.port)}`
   const cookie = await browserCookie(ctx)
-  const socket = new WebSocket(`${origin.replace('http:', 'ws:')}/api/remote.mux`, {
+  const socket = new WebSocket(`${origin.replace('http:', 'ws:')}/api/remote.mux?connectionId=${connectionId}`, {
     headers: { cookie },
   })
   await once(socket, 'open')

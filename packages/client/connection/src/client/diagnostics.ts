@@ -1,0 +1,164 @@
+/** Renderer-only connection telemetry. Never forward server text, URLs or error objects. */
+import { randomUuid } from './random-uuid.ts'
+import type { ConnectionWebSocket } from './socket.ts'
+
+type EventName = 'network.online' | 'network.offline' | 'ws.closed' | 'ws.error'
+  | 'connection.ready' | 'connection.recovered' | 'connection.lost' | 'connection.retry'
+  | 'connection.retry_failed' | 'connection.ready_timeout' | 'connection.disposed' | 'connection.reconnect_requested'
+
+interface Fields {
+  readonly connectionId?: string
+  readonly previousConnectionId?: string
+  readonly code?: number
+  readonly wasClean?: boolean
+  readonly durationMs?: number
+  readonly attempt?: number
+  readonly attempts?: number
+  readonly delayMs?: number
+  readonly timeoutMs?: number
+}
+
+interface Diagnostic extends Fields {
+  readonly event: EventName
+  readonly component: 'renderer'
+  readonly level: 'info' | 'warn'
+  readonly ts: number
+  readonly generation?: number
+}
+
+interface DesktopBridge { report(record: Diagnostic): void }
+
+/** Keep at most 200 events in page memory, including the current upload. */
+function webReporter(): (record: Diagnostic) => void {
+  let pending: Diagnostic[] = []
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let sending = false
+  let failures = 0
+  const schedule = (): void => {
+    if (sending || timer !== undefined || pending.length === 0 || failures > 3) return
+    timer = setTimeout(() => { void flush() }, failures === 0 ? 100 : 1000 * 2 ** (failures - 1))
+  }
+  const flush = async (): Promise<void> => {
+    timer = undefined
+    sending = true
+    const records = pending.slice(0, 10)
+    try {
+      const response = await fetch('api/connection/diagnostics', {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ records }),
+        mode: 'same-origin', credentials: 'same-origin', redirect: 'error', referrerPolicy: 'no-referrer',
+        signal: AbortSignal.timeout(5000), keepalive: true,
+      })
+      if (response.status === 401 || response.status === 403) pending = []
+      else if (response.status === 429 || response.status >= 500) {
+        failures++
+        return
+      } else {
+        // New records may have evicted some of the batch during a slow upload.
+        pending = pending.filter(record => !records.includes(record))
+      }
+      failures = 0
+    } catch {
+      failures++
+    } finally {
+      sending = false
+      schedule()
+    }
+  }
+  return (record) => {
+    if (pending.length === 200) pending.shift()
+    pending.push(record)
+    if (record.event === 'network.online' || record.event === 'connection.recovered' || record.event === 'connection.ready') {
+      failures = 0
+      clearTimeout(timer)
+      timer = undefined
+    }
+    schedule()
+  }
+}
+
+/** Select the independent Desktop IPC or served page transport. */
+export function rendererDiagnostics(generation: () => number, web: boolean): ConnectionDiagnostics | undefined {
+  const bridge = (globalThis as { window?: { dshConnectionDiagnostics?: DesktopBridge } }).window?.dshConnectionDiagnostics
+  if (bridge !== undefined) return new ConnectionDiagnostics(generation, (record) => { bridge.report(record) })
+  if (!web || typeof document === 'undefined' || typeof window === 'undefined') return undefined
+  return new ConnectionDiagnostics(generation, webReporter())
+}
+
+/** One per installed renderer Connection service, including across loop replacements. */
+export class ConnectionDiagnostics {
+  private current: { connectionId: string; generation?: number } | undefined
+  private established: string | undefined
+  private lostAt: number | undefined
+  private attempts = 0
+
+  constructor(private readonly generation: () => number, private readonly report: (record: Diagnostic) => void) {}
+
+  /** Emit a projected event without affecting the connection state machine. */
+  emit(event: EventName, level: Diagnostic['level'], fields: Fields = {}): void {
+    try {
+      this.report({ event, level, component: 'renderer', ts: Date.now(),
+        ...fields.connectionId === undefined ? this.current : {}, ...fields })
+    } catch { /* Diagnostics are best effort even when the preload bridge disappears. */ }
+  }
+
+  /** Preserve the earliest loss through repeated failures and offline waits. */
+  interrupt(): void {
+    this.lostAt ??= Date.now()
+  }
+
+  /** Count actual retries separately from the controller's resettable backoff. */
+  retry(attempt: number, delayMs: number): void {
+    this.attempts++
+    this.emit('connection.retry', 'info', { attempt, delayMs: Math.round(delayMs) })
+  }
+
+  /** The caller has published the new generation. */
+  ready(started: number): void {
+    if (this.current !== undefined) this.current.generation = this.generation()
+    const recovered = this.lostAt !== undefined
+    this.emit(recovered ? 'connection.recovered' : 'connection.ready', 'info', {
+      durationMs: Math.max(0, Date.now() - (this.lostAt ?? started)), attempts: this.attempts,
+      ...this.established === undefined ? {} : { previousConnectionId: this.established },
+    })
+    this.established = this.current?.connectionId
+    this.lostAt = undefined
+    this.attempts = 0
+  }
+
+  /** Reset the outage window on deliberate shutdown. */
+  dispose(): void {
+    this.emit('connection.disposed', 'info')
+    this.current = undefined
+    this.established = undefined
+    this.lostAt = undefined
+    this.attempts = 0
+  }
+
+  /** Bind each physical socket's events to its own ID even after a subsequent reconnect. */
+  open(path: string, factory: (path: string) => ConnectionWebSocket): ConnectionWebSocket {
+    let connectionId: string
+    try { connectionId = randomUuid() } catch {
+      this.current = undefined
+      return factory(path)
+    }
+    // Retain this socket's published generation even if its close arrives after a replacement.
+    const physical = { connectionId }
+    this.current = physical
+    const started = Date.now()
+    let socket: ConnectionWebSocket
+    try { socket = factory(`${path}?connectionId=${connectionId}`) } catch (error) {
+      this.emit('ws.error', 'warn', { connectionId })
+      throw error
+    }
+    socket.addEventListener('error', () => { this.emit('ws.error', 'warn', physical) }, { once: true })
+    socket.addEventListener('close', (event) => {
+      const code = 'code' in event && typeof event.code === 'number' ? event.code : undefined
+      const wasClean = 'wasClean' in event && typeof event.wasClean === 'boolean' ? event.wasClean : undefined
+      this.emit('ws.closed', wasClean && (code === 1000 || code === 4000) ? 'info' : 'warn', {
+        ...physical, durationMs: Math.max(0, Date.now() - started),
+        ...code === undefined ? {} : { code }, ...wasClean === undefined ? {} : { wasClean },
+      })
+    }, { once: true })
+    return socket
+  }
+}
