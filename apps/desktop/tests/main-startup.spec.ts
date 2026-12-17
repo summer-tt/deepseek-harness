@@ -1342,6 +1342,7 @@ describe('desktop main startup', () => {
       })
       host.ready.resolve()
       await Promise.resolve(invoke(DESKTOP_IPC.boot))
+      if (platform === 'darwin') paintMacWindow(window)
       await vi.waitFor(() => { expect(window.show).toHaveBeenCalledOnce() })
       expect(host.fetch).toHaveBeenCalledOnce()
     })
@@ -1632,6 +1633,10 @@ describe('desktop main startup', () => {
     expect(mainWindow.show).not.toHaveBeenCalled()
     expect(mainWindow.webContents.send).not.toHaveBeenCalled()
 
+    if (platform === 'darwin') {
+      paintMacWindow(mainWindow)
+      expect(mainWindow.isVisible()).toBe(false)
+    }
     await harness.handlers.get(WELCOME_IPC.skip)!({ sender: welcomeWindow.webContents, senderFrame: welcomeWindow.webContents.mainFrame })
     expect(settingsItem()).toMatchObject({ label: en.settingsMenu, enabled: true, accelerator: expectedAccelerator })
 
@@ -1857,6 +1862,7 @@ describe('desktop main startup', () => {
     harness.prepared.resolve()
     await harness.hostStarted.promise
     harness.hosts[0]!.ready.resolve()
+    if (platform === 'darwin') paintMacWindow(window)
     await window.shown.promise
     expect(window.show).toHaveBeenCalledOnce()
     expect(window.moveTop).toHaveBeenCalledTimes(raises ? 1 : 0)
@@ -1868,6 +1874,10 @@ describe('desktop main startup', () => {
     window.destroy()
     harness.app.emit('second-instance')
     const replacement = harness.windows[1]!
+    if (platform === 'darwin') {
+      await vi.advanceTimersByTimeAsync(0)
+      paintMacWindow(replacement)
+    }
     await replacement.shown.promise
     expect(replacement.show).toHaveBeenCalledOnce()
     expect(replacement.moveTop).not.toHaveBeenCalled()
@@ -1879,7 +1889,7 @@ describe('desktop main startup', () => {
   ] as const)('records the restart confirmation on %s in %s', async (platform, language) => {
     vi.stubGlobal('process', { ...process, platform })
     vi.spyOn(harness.app, 'getPreferredSystemLanguages').mockReturnValue([language])
-    await readyForUpdate()
+    await readyWorkspace()
     harness.updateState = { phase: 'ready', version: '0.1.7-alpha.2' }
     harness.dialog.showMessageBox.mockResolvedValueOnce({ response: 1 })
     await expect(harness.prepareUpdate()).resolves.toBe(false)
@@ -1892,6 +1902,11 @@ describe('desktop main startup', () => {
   async function readyWorkspace() {
     const host = await readyForUpdate()
     await Promise.resolve(invoke(DESKTOP_IPC.boot))
+    if (process.platform === 'darwin') {
+      const window = harness.windows[0]!
+      paintMacWindow(window)
+      await window.shown.promise
+    }
     return host
   }
 
@@ -1926,11 +1941,76 @@ describe('desktop main startup', () => {
     }
   })
 
+  function paintMacWindow(window: typeof harness.windows[number]) {
+    window.emit('ready-to-show')
+    signalIntroduction(window)
+  }
+
   function signalIntroduction(window: typeof harness.windows[number]) {
     const sender = window.webContents
     const ready = harness.ipcOn.mock.calls.find(([channel]) => channel === DESKTOP_IPC.onboardingReady)![1]
     ready({ sender, senderFrame: sender.mainFrame })
   }
+
+  it.each([true, false])('boots the hidden Mac workspace before its first reveal (native paint first=%s)', async (paintFirst) => {
+    vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin')
+    await import('../src/main.ts')
+    await harness.preparing.promise
+    const window = harness.windows[0]!
+    const boot = Promise.resolve(invoke(DESKTOP_IPC.boot))
+    const received = vi.fn()
+    void boot.then(received)
+    if (paintFirst) window.emit('ready-to-show')
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(received).not.toHaveBeenCalled()
+    harness.prepared.resolve()
+    await harness.hostStarted.promise
+    harness.hosts[0]!.ready.resolve()
+    await expect(boot).resolves.toEqual({ injections: [], streamBaseUrl: 'http://127.0.0.1:3080' })
+    if (!paintFirst) signalIntroduction(window)
+    harness.app.emit('activate', {}, false)
+    harness.app.emit('second-instance')
+    await vi.advanceTimersByTimeAsync(100)
+    expect(window.isVisible()).toBe(false)
+    if (paintFirst) signalIntroduction(window)
+    else window.emit('ready-to-show')
+    await window.shown.promise
+    signalIntroduction(window)
+    await vi.advanceTimersByTimeAsync(2500)
+    expect(window.show).toHaveBeenCalledTimes(1)
+    expect(window.listenerCount('ready-to-show')).toBe(0)
+    window.hide()
+    harness.app.emit('activate', {}, false)
+    expect(window.isVisible()).toBe(true)
+  })
+
+  it('keeps a new login prompt in front when the Mac account signs out before first paint', async () => {
+    vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin')
+    const host = await readyForUpdate()
+    await Promise.resolve(invoke(DESKTOP_IPC.boot))
+    const window = harness.windows[0]!
+    host.fetch.mockResolvedValueOnce(Response.json({ loggedIn: false, hasApiKey: false }))
+    harness.publishAccount({ status: 'credential-stored', attempt: null, links: { usageUrl: '', topUpUrl: '' } })
+    harness.publishAccount({ status: 'signed-out', attempt: null, links: { usageUrl: '', topUpUrl: '' } })
+    await vi.waitFor(() => { expect(harness.windows[1]?.isVisible()).toBe(true) })
+    paintMacWindow(window)
+    await vi.advanceTimersByTimeAsync(2500)
+    expect(window.show).not.toHaveBeenCalled()
+    expect(harness.windows[1]!.isVisible()).toBe(true)
+  })
+
+  it.each([true, false])('bounds the initial Mac wait and never resurrects a destroyed window (destroy=%s)', async (destroy) => {
+    vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin')
+    await readyForUpdate()
+    await Promise.resolve(invoke(DESKTOP_IPC.boot))
+    const window = harness.windows[0]!
+    await vi.advanceTimersByTimeAsync(1999)
+    expect(window.isVisible()).toBe(false)
+    if (destroy) window.destroy()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(window.show).toHaveBeenCalledTimes(destroy ? 0 : 1)
+    expect(window.listenerCount('ready-to-show')).toBe(0)
+  })
 
   it.each([true, false])('waits for both Mac paint and the owning renderer (paint first=%s)', async (paintFirst) => {
     vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin')
@@ -2860,7 +2940,7 @@ describe('desktop main startup', () => {
         show_content: { title: 'Update required', detail: 'Please update' }, desktop_app_link: 'https://downloads.example.com/',
       } })))
     }
-    const host = await readyForUpdate()
+    const host = await readyWorkspace()
     if (mandatory) await harness.policyBlocked.promise
     const window = harness.windows[0]!
     const dialogOwner = mandatory ? harness.views.find(item => item.urls.includes('dsh-app://shell/mandatory-update.html'))! : window
@@ -2886,7 +2966,7 @@ describe('desktop main startup', () => {
 
   it('keeps the Host running after a fullscreen timeout and accepts a later retry', async () => {
     vi.stubGlobal('process', { ...process, platform: 'darwin' })
-    const host = await readyForUpdate()
+    const host = await readyWorkspace()
     const window = harness.windows[0]!
     window.fullscreen = true
     window.setFullScreen.mockImplementation(() => {})
@@ -2915,7 +2995,7 @@ describe('desktop main startup', () => {
         show_content: { title: 'Update required', detail: 'Please update' }, desktop_app_link: 'https://downloads.example.com/',
       } })))
     }
-    const host = await readyForUpdate()
+    const host = await readyWorkspace()
     if (mandatory) await harness.policyBlocked.promise
     const window = harness.windows[0]!
     const baseline = { leave: window.listenerCount('leave-full-screen'), closed: window.listenerCount('closed') }

@@ -127,7 +127,7 @@ if (productDocument) {
     if (new URL(event.destination.url).protocol === 'about:') event.preventDefault()
   })
   contextBridge.exposeInMainWorld('dshOnboarding', {
-    ...process.platform === 'darwin' && process.argv.includes(SECONDARY_WINDOW_ARGUMENT)
+    ...process.platform === 'darwin'
       ? { ready: () => { ipcRenderer.send(DESKTOP_IPC.onboardingReady) } } : {},
     hasApiKey: () => ipcRenderer.invoke(DESKTOP_IPC.onboardingApiKey) as Promise<boolean>,
     setActive: (active: boolean) => { ipcRenderer.send(DESKTOP_IPC.onboardingActive, active) },
