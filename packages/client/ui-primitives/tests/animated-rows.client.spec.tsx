@@ -12,6 +12,7 @@ interface RecordedAnimation {
 }
 
 const originalAnimate = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'animate')
+const originalHitTest = Object.getOwnPropertyDescriptor(document, 'elementsFromPoint')
 let animations: RecordedAnimation[]
 let reducedMotion: boolean
 let measure: MockInstance<() => DOMRect>
@@ -44,10 +45,12 @@ afterEach(() => {
   vi.unstubAllGlobals()
   if (originalAnimate === undefined) Reflect.deleteProperty(HTMLElement.prototype, 'animate')
   else Object.defineProperty(HTMLElement.prototype, 'animate', originalAnimate)
+  if (originalHitTest === undefined) Reflect.deleteProperty(document, 'elementsFromPoint')
+  else Object.defineProperty(document, 'elementsFromPoint', originalHitTest)
 })
 
-function rows(keys: readonly string[], options: { ready?: boolean; resetKey?: string; suffix?: string } = {}) {
-  return <div style={{ position: 'relative' }}>
+function rows(keys: readonly string[], options: { ready?: boolean; resetKey?: string; restoreKey?: string; suffix?: string } = {}) {
+  return <div data-rows-scrollport="" style={{ position: 'relative' }}>
     <AnimatedRows
       className="rows"
       role="tree"
@@ -55,6 +58,7 @@ function rows(keys: readonly string[], options: { ready?: boolean; resetKey?: st
       rowKeys={keys}
       ready={options.ready ?? true}
       resetKey={options.resetKey ?? 'manual'}
+      restoreKey={options.restoreKey}
     >
       {keys.map(key => <div key={key} data-row-key={key} role="treeitem" style={{ opacity: 1 }}>
         {key}{options.suffix}
@@ -83,6 +87,68 @@ function naturalHeightRows(tree: HTMLElement, top = 0): void {
 }
 
 describe('AnimatedRows', () => {
+  it('settles repeated restores at the top, cancels old motion and animates a later user reorder', () => {
+    const view = render(rows(['a', 'b'], { restoreKey: '1' }))
+    arm()
+    view.rerender(rows(['b', 'a'], { restoreKey: '1' }))
+    expect(animations).toHaveLength(2)
+    measure.mockClear()
+    view.rerender(rows(['c', 'b', 'a'], { restoreKey: '2' }))
+    view.rerender(rows(['d', 'c', 'b', 'a'], { restoreKey: '3' }))
+    expect(measure).not.toHaveBeenCalled()
+    expect(animations).toHaveLength(2)
+    for (const call of animations) expect(call.cancel).toHaveBeenCalledOnce()
+    view.rerender(rows(['c', 'd', 'b', 'a'], { restoreKey: '3' }))
+    expect(animations).toHaveLength(4)
+  })
+
+  it.each([0, 17, 34])('preserves the first visible row after the browser anchors %i pixels', (nativeDelta) => {
+    const keys = Array.from({ length: 300 }, (_, index) => String(index))
+    const view = render(rows(keys, { restoreKey: '1' }))
+    const tree = arm()
+    const port = tree.parentElement!
+    port.scrollTop = 3409
+    const anchor = screen.getByText('100')
+    const read = vi.fn(() => {
+      const inserted = tree.firstElementChild?.textContent === 'new'
+      if (inserted && port.scrollTop === 3409) port.scrollTop += nativeDelta
+      return new DOMRect(0, 50 + (inserted ? 3434 : 3400) - port.scrollTop, 200, 32)
+    })
+    port.getBoundingClientRect = () => new DOMRect(0, 50, 200, 102)
+    anchor.getBoundingClientRect = read
+    Object.defineProperty(document, 'elementsFromPoint', { configurable: true, value: () => [anchor, tree] })
+    measure.mockClear()
+    view.rerender(rows(['new', ...keys], { restoreKey: '2' }))
+    expect(port.scrollTop).toBe(3443)
+    expect(read).toHaveBeenCalledTimes(2)
+    expect(measure).not.toHaveBeenCalled()
+    expect(animations).toEqual([])
+  })
+
+  it('anchors the next visible survivor across a gap even without motion and yields to explicit navigation', () => {
+    const view = render(rows(['a', 'b', 'c', 'd', 'e', 'f'], { restoreKey: '1' }))
+    const tree = screen.getByRole('tree')
+    const port = tree.parentElement!
+    port.scrollTop = 44
+    const removed = screen.getByText('b')
+    const survivor = screen.getByText('c')
+    port.getBoundingClientRect = () => new DOMRect(0, 20, 200, 102)
+    removed.getBoundingClientRect = () => new DOMRect(0, 10, 200, 32)
+    survivor.getBoundingClientRect = () => new DOMRect(0, removed.isConnected ? 44 : 10, 200, 32)
+    const hit = vi.fn((_x: number, y: number) => {
+      if (y < 42) return [removed, tree]
+      if (y < 44) return [tree]
+      return [survivor, tree]
+    })
+    Object.defineProperty(document, 'elementsFromPoint', { configurable: true, value: hit })
+    view.rerender(rows(['a', 'c', 'd', 'e', 'f'], { restoreKey: '2' }))
+    expect(port.scrollTop).toBe(10)
+    hit.mockClear()
+    view.rerender(rows(['f', 'a', 'c', 'd', 'e'], { restoreKey: '3', resetKey: 'reveal' }))
+    expect(hit).not.toHaveBeenCalled()
+    expect(port.scrollTop).toBe(10)
+  })
+
   it('settles initial arrivals and glides a subsequent pin reorder', () => {
     const view = render(rows(['a']))
     view.rerender(rows(['a', 'b']))

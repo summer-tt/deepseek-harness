@@ -24,6 +24,9 @@ import type {
   WorkspaceView,
 } from '../types.ts'
 
+// Bound only how long the sidebar defers new rows. The stream keeps accepting later updates.
+const RESTORE_DISPLAY_LIMIT_MS = 5_000
+
 /** Complete generated `ctx.remote.workspace` namespace. */
 export type WorkspaceRemote = TypertClientRemote['workspace']
 
@@ -33,6 +36,12 @@ export type WorkspaceListPhase = 'pending' | 'ready'
 /** Immutable Client Workspace state. */
 export interface WorkspaceSnapshot {
   readonly items: readonly WorkspaceView[]
+  /** Changes when a baseline or a deferred set of archive and pin metadata settles. */
+  readonly restoreRevision?: number
+  /** True while waiting for the first Workspace baseline on this connection. */
+  readonly awaitingBaseline?: boolean
+  /** Relay Hosts whose initial archive and pin metadata is incomplete. Absent on older sources. */
+  readonly deferredRelayServers?: readonly string[]
   /** Complete registry-global archive set in Host order. */
   readonly archivedSessionIds: WorkspaceArchiveValue['archivedSessionIds']
   /** Complete registry-global pin set, most recently pinned first. */
@@ -54,14 +63,19 @@ export interface WorkspaceFollowSink {
   replaceOrder(workspaceIds: readonly WorkspaceId[]): void
   /** Replace the complete archived Session set. */
   replaceArchived(sessionIds: WorkspaceArchiveValue['archivedSessionIds']): void
-  /** Replace the complete pinned Session set. */
-  replacePinned(pinnedSessionIds: WorkspacePinValue['pinnedSessionIds']): void
+  /** Replace the complete pinned Session set and optionally report remaining relay Hosts. */
+  replacePinned(pinnedSessionIds: WorkspacePinValue['pinnedSessionIds'], deferredRelayServers?: readonly string[]): void
 }
 
 /**
  * Owns the Client Workspace projection, mutation echoes, and stream/unary race resolution.
  */
 export class ClientWorkspaceModel implements WorkspaceFollowSink {
+  private restoreRevision = 0
+  private awaitingBaseline = false
+  private baselineTimedOut = false
+  private deferredRelayServers: readonly string[] = []
+  private restoreTimer: ReturnType<typeof setTimeout> | undefined
   private items: readonly WorkspaceView[] = []
   private archivedSessionIds: WorkspaceArchiveValue['archivedSessionIds'] = []
   private pinnedSessionIds: WorkspacePinValue['pinnedSessionIds'] = []
@@ -280,6 +294,39 @@ export class ClientWorkspaceModel implements WorkspaceFollowSink {
     return result
   }
 
+  /** Start one bounded presentation wait, including retries before the first baseline. */
+  beginRestore(): void {
+    if (this.awaitingBaseline || this.baselineTimedOut) return
+    this.awaitingBaseline = true
+    this.deferredRelayServers = []
+    this.trackRestore()
+  }
+
+  /** Cancel any outstanding presentation deadline on plugin disposal. */
+  dispose(): void {
+    this.cancelRestoreTimer()
+  }
+
+  private cancelRestoreTimer(): void {
+    clearTimeout(this.restoreTimer)
+    this.restoreTimer = undefined
+  }
+
+  private trackRestore(): void {
+    this.restoreRevision++
+    this.invalidate()
+    if (!this.awaitingBaseline && !this.deferredRelayServers.length) {
+      this.cancelRestoreTimer()
+      return
+    }
+    this.restoreTimer ??= setTimeout(() => {
+      this.baselineTimedOut = this.awaitingBaseline
+      this.awaitingBaseline = false
+      this.deferredRelayServers = []
+      this.trackRestore()
+    }, RESTORE_DISPLAY_LIMIT_MS)
+  }
+
   /**
    * Replace the projection from one complete stream-generation baseline.
    * @param baseline - complete Workspace and archive projection.
@@ -294,7 +341,10 @@ export class ClientWorkspaceModel implements WorkspaceFollowSink {
     this.state = 'idle'
     this.phase = 'ready'
     this.error = null
-    this.invalidate()
+    this.awaitingBaseline = false
+    this.deferredRelayServers = this.baselineTimedOut ? [] : baseline.deferredRelayServers ?? []
+    this.baselineTimedOut = false
+    this.trackRestore()
   }
 
   /** Merge one decoded Workspace upsert from the current follow generation. */
@@ -325,16 +375,24 @@ export class ClientWorkspaceModel implements WorkspaceFollowSink {
   /**
    * Replace the pinned Session set from the current follow generation.
    * @param pinnedSessionIds - complete Host-confirmed pin set, most recently pinned first.
+   * @param deferredRelayServers - remaining Hosts after applying both sets, absent on ordinary pin changes.
    */
-  replacePinned(pinnedSessionIds: WorkspacePinValue['pinnedSessionIds']): void {
+  replacePinned(pinnedSessionIds: WorkspacePinValue['pinnedSessionIds'], deferredRelayServers?: readonly string[]): void {
     this.pinRequestSeq++
     this.installPinned(pinnedSessionIds)
+    if (!deferredRelayServers || !this.deferredRelayServers.length) return
+    const pending = new Set(deferredRelayServers)
+    const remaining = this.deferredRelayServers.filter(server => pending.has(server))
+    if (remaining.length === this.deferredRelayServers.length) return
+    this.deferredRelayServers = remaining
+    this.trackRestore()
   }
 
   /** Keep the last complete projection visible while a lost carrier reconnects. */
   handleCarrierFailure(): void {
     this.state = 'loading'
     this.error = null
+    this.beginRestore()
     this.invalidate()
   }
 
@@ -346,7 +404,9 @@ export class ClientWorkspaceModel implements WorkspaceFollowSink {
     if (!isRemoteFailure(error)) throw error
     this.state = 'error'
     this.error = error
-    this.invalidate()
+    this.awaitingBaseline = false
+    this.deferredRelayServers = []
+    this.trackRestore()
   }
 
   /**
@@ -371,6 +431,9 @@ export class ClientWorkspaceModel implements WorkspaceFollowSink {
   private buildSnapshot(): WorkspaceSnapshot {
     return {
       items: this.items,
+      restoreRevision: this.restoreRevision,
+      awaitingBaseline: this.awaitingBaseline,
+      deferredRelayServers: this.deferredRelayServers,
       archivedSessionIds: this.archivedSessionIds,
       pinnedSessionIds: this.pinnedSessionIds,
       state: this.state,

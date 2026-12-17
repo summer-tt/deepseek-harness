@@ -16,6 +16,8 @@ export interface AnimatedRowsProps {
   ready: boolean
   /** Changes that replace the view or reveal hidden rows settle immediately. */
   resetKey: string
+  /** Changes settle restored rows and preserve the first visible survivor in the nearest data-rows-scrollport. */
+  restoreKey?: string | undefined
 }
 
 interface RowPosition {
@@ -26,10 +28,52 @@ interface RowPosition {
 
 type Viewport = Pick<DOMRect, 'top' | 'bottom' | 'left' | 'right'>
 
-interface RowSnapshot {
+interface MovementSnapshot {
   viewport: Viewport
   positions: Map<string, RowPosition>
   removed: Map<string, RowPosition>
+}
+
+interface ScrollAnchor {
+  scrollport: HTMLElement
+  row: HTMLElement
+  key: string
+  offset: number
+}
+
+type RowSnapshot = MovementSnapshot | ScrollAnchor
+
+/** Hit-test inside the scrollport only. Rows can be nested, hidden or separated by small gaps. */
+function visibleAnchor(list: HTMLElement, nextKeys: readonly string[]): ScrollAnchor | null {
+  const scrollport = list.closest<HTMLElement>('[data-rows-scrollport]')
+  if (!scrollport || scrollport.scrollTop <= 0 || typeof list.ownerDocument.elementsFromPoint !== 'function') return null
+  const bounds = scrollport.getBoundingClientRect()
+  const x = (bounds.left + bounds.right) / 2
+  const bottom = Math.min(bounds.bottom, window.innerHeight)
+  for (let y = Math.max(0, bounds.top); y < bottom;) {
+    const hit = list.ownerDocument.elementsFromPoint(x, y).find(element => list.contains(element))
+    if (!hit) return null
+    const row = hit.closest<HTMLElement>('[data-row-key]')
+    const key = row?.dataset.rowKey
+    if (!row || key === undefined) {
+      y += 4
+      continue
+    }
+    const rect = row.getBoundingClientRect()
+    if (nextKeys.includes(key)) return { scrollport, row, key, offset: rect.top - bounds.top }
+    y = Math.max(y + 1, rect.bottom)
+  }
+  return null
+}
+
+/** The browser may already have anchored part or all of the displacement. Only correct the remainder. */
+function restoreAnchor(list: HTMLElement, { scrollport, row, key, offset }: ScrollAnchor): void {
+  const current = list.contains(row) ? row : list.querySelector<HTMLElement>(`[data-row-key="${CSS.escape(key)}"]`)
+  if (!current) return
+  const rect = current.getBoundingClientRect()
+  if (!rect.height) return
+  const delta = rect.top - scrollport.getBoundingClientRect().top - offset
+  if (delta) scrollport.scrollTop += delta
 }
 
 function sameRows(previous: AnimatedRowsProps, next: AnimatedRowsProps): boolean {
@@ -65,8 +109,12 @@ export class AnimatedRows extends Component<AnimatedRowsProps> {
 
   override getSnapshotBeforeUpdate(previous: AnimatedRowsProps): RowSnapshot | null {
     const list = this.list.current
-    if (!this.armed || sameRows(previous, this.props) || previous.resetKey !== this.props.resetKey
-      || !previous.ready || !this.props.ready || list === null
+    if (list === null || previous.resetKey !== this.props.resetKey) return null
+    if (previous.restoreKey !== this.props.restoreKey) {
+      if (previous.restoreKey === undefined || this.props.restoreKey === undefined || sameRows(previous, this.props)) return null
+      return visibleAnchor(list, this.props.rowKeys)
+    }
+    if (!this.armed || !previous.ready || !this.props.ready || sameRows(previous, this.props)
       || typeof list.animate !== 'function'
       || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return null
 
@@ -88,12 +136,17 @@ export class AnimatedRows extends Component<AnimatedRowsProps> {
   override componentDidUpdate(previous: AnimatedRowsProps, _state: unknown, snapshot: RowSnapshot | null): void {
     if (snapshot === null) {
       if (!sameRows(previous, this.props) || previous.resetKey !== this.props.resetKey
-        || previous.ready !== this.props.ready) this.clear()
+        || previous.restoreKey !== this.props.restoreKey || previous.ready !== this.props.ready) this.clear()
       return
     }
 
-    this.cancelMovements()
     const list = this.list.current as HTMLDivElement
+    if ('scrollport' in snapshot) {
+      this.clear()
+      restoreAnchor(list, snapshot)
+      return
+    }
+    this.cancelMovements()
     const overlay = this.overlay.current as HTMLDivElement
     const viewport = visibleViewport(list)
     const origin = overlay.getBoundingClientRect()

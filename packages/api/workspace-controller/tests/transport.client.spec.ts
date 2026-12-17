@@ -70,6 +70,25 @@ function streamStates(mock: RemoteMock): string[] {
 }
 
 describe('Workspace Controller Client apply', () => {
+  pluginTest('publishes relay readiness with the pin set following the archive set', async ({ mock, start }) => {
+    const opening = baseline('one')
+    const client = await pluginClient(mock, start, openStream([{
+      ...opening, value: { ...opening.value, deferredRelayServers: ['11223344'] },
+    }]))
+    const list = client.ctx.workspaces.list
+    await vi.waitFor(() => { expect(list.getSnapshot().deferredRelayServers).toEqual(['11223344']) })
+    const revision = list.getSnapshot().restoreRevision
+    mock.streams.push(FOLLOW, { type: 'archived', archivedSessionIds: ['zr~11223344~a'] })
+    mock.streams.push(FOLLOW, { type: 'pinned', pinnedSessionIds: ['zr~11223344~p'], deferredRelayServers: [] })
+    await vi.waitFor(() => { expect(list.getSnapshot().deferredRelayServers).toEqual([]) })
+    expect(list.getSnapshot().restoreRevision).not.toBe(revision)
+    expect(list.getSnapshot().archivedSessionIds).toEqual(['zr~11223344~a'])
+    expect(list.getSnapshot().pinnedSessionIds).toEqual(['zr~11223344~p'])
+    mock.streams.push(FOLLOW, { type: 'pinned', pinnedSessionIds: [], deferredRelayServers: [false] })
+    await vi.waitFor(() => { expect(list.getSnapshot().state).toBe('error') })
+    expect(list.getSnapshot().pinnedSessionIds).toEqual(['zr~11223344~p'])
+  }, COLD_BOOT_TIMEOUT_MS)
+
   pluginTest('retains projected title and status across baseline, upsert, and replacement', async ({ mock, start }) => {
     const initial = { ...workspace('one'), originalTitle: 'Original', statusLabel: 'Starting' }
     const updated = { ...initial, title: 'Display', statusLabel: 'Ready' }

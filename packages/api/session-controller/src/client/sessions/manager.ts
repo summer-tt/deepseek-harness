@@ -67,6 +67,8 @@ export interface SessionSearchResultItem {
 /** Immutable session-list snapshot for useSessionList. */
 export interface SessionListSnapshot {
   items: readonly SessionListEntry[]
+  /** Monotone within this manager. Changes with restored rows and coalesced catalog bursts. */
+  restoreRevision: number
   state: 'idle' | 'loading' | 'error'
   /** Arrival lifecycle (see {@link SessionListPhase}); `state` stays the pull-activity axis. */
   phase: SessionListPhase
@@ -154,8 +156,9 @@ export class SessionManager {
    *  is instantiated (list rows read the 'title' key), and an instantiated Session adopts the
    *  same store so history-baseline seeding and frames converge on one row set. */
   private readonly projectionStores = new Map<SessionId, ProjectionValueStore>()
-  /** Control writes already invalidated the list. A later write to the same store has a new values reference. */
-  private readonly controlValues = new WeakSet<Readonly<Partial<SessionProjectionMap>>>()
+  /** Paced writes already invalidated the list. A later write has a new values reference. */
+  private readonly pacedValues = new WeakSet<Readonly<Partial<SessionProjectionMap>>>()
+  private restoreRevision = 0
   private summaries: SessionSummary[] = []
   private listState: 'idle' | 'loading' | 'error' = 'idle'
   /** Arrival phase; the pending → ready edge fires on the first successful pull (see SessionListPhase). */
@@ -509,7 +512,7 @@ export class SessionManager {
           if (values.sessionListMetadata?.blank === false) {
             this.sessions.get(sessionId)?.handleBlank(false)
           }
-          if (!this.controlValues.delete(values) && this.listSnapshotCache.projectionsBySession[sessionId]?.values !== values) {
+          if (!this.pacedValues.delete(values) && this.listSnapshotCache.projectionsBySession[sessionId]?.values !== values) {
             this.notifier.markDirty()
           }
           if (this.history.hasAllocationFor(sessionId)
@@ -704,6 +707,7 @@ export class SessionManager {
               : missing.has(address.parentSessionId), historyUnavailable(), false)
           }
           this.summaries = summaries
+          this.restoreRevision++
           // A full list can remove identities without a removal frame.
           const retained = this.retainedIds(summaries)
           for (const sessionId of this.engagedSessions) this.pruneEngagement(sessionId, retained)
@@ -872,14 +876,20 @@ export class SessionManager {
    * Local create/fork placeholders only fill metadata on an existing row.
    */
   private mergeSummary(summary: SessionSummary): void {
-    this.recordMutation({ kind: 'upsert', summary: catalogRow(summary) })
+    this.recordMutation({ kind: 'upsert', summary: catalogRow(summary) }, 'paced')
   }
 
   /** Apply immediately and retain for replay when a list response is in flight. */
-  private recordMutation(mutation: SessionListMutation): void {
+  private recordMutation(mutation: SessionListMutation, publication: 'immediate' | 'paced' = 'immediate'): void {
     if (this.disposed || this.catalogBlocked) return
     this.listMutations?.push(mutation)
     this.summaries = applyMutation(this.summaries, mutation)
+    if (publication === 'paced') {
+      const burst = this.notifier.markPacedDirty('catalog')
+      if (burst || this.listMutations !== null) this.restoreRevision++
+      return
+    }
+    if (mutation.kind === 'relay' || mutation.kind === 'remove') this.restoreRevision++
     this.notifier.markDirty()
   }
 
@@ -932,7 +942,7 @@ export class SessionManager {
     for (const change of frame.changes) store.apply(change.key, change.val, seq)
     const values = store.values()
     if (values === before) return
-    this.controlValues.add(values)
+    this.pacedValues.add(values)
     this.notifier.markPacedDirty()
   }
 
@@ -948,10 +958,13 @@ export class SessionManager {
       store.seed({ ...block, asOfSeq })
       const values = store.values()
       if (values === before) continue
-      this.controlValues.add(values)
+      this.pacedValues.add(values)
       changed = true
     }
-    if (changed) this.notifier.markDirty()
+    if (changed) {
+      this.restoreRevision++
+      this.notifier.markDirty()
+    }
   }
 
   /**
@@ -1068,6 +1081,7 @@ export class SessionManager {
         historyUnavailable(), false)
     }
     if (rows.size || removed.size) this.recordMutation({ kind: 'relay', rows, removed })
+    else if (changed) this.restoreRevision++
     if (removed.size) {
       const retained = this.retainedIds(this.summaries)
       for (const id of removed) {
@@ -1101,7 +1115,10 @@ export class SessionManager {
     this.mergeSummary(summary)
     if (!this.disposed && summary.running) this.engagedSessions.add(summary.sessionId)
     this.sessions.get(summary.sessionId)?.handleListed(this.effectiveBlank(summary), summary.running)
+    const before = this.projectionStores.get(summary.sessionId)?.values()
     this.applySummaryProjections(summary)
+    const after = this.projectionStores.get(summary.sessionId)?.values()
+    if (after && after !== before) this.pacedValues.add(after)
   }
 
   private applySummaryProjections({ sessionId, projections, titleSnapshot }: SessionSummary, primary = false): void {
@@ -1164,7 +1181,7 @@ export class SessionManager {
       || this.summaries.some(summary => summary.sessionId === sessionId && summary.origin === 'subagent')
     this.recordMutation(durableSubagent
       ? { kind: 'status', sessionId, running: false, agentAvailable: false }
-      : { kind: 'remove', sessionId })
+      : { kind: 'remove', sessionId }, 'paced')
     if (durableSubagent) {
       this.history.invalidate(address => historyDependsOn(address, sessionId))
       this.sessions.get(sessionId)?.handleRunning(false)
@@ -1401,6 +1418,7 @@ export class SessionManager {
     for (const serverId of this.relayHosts.keys()) this.relaySubscription?.cancel(serverId)
     this.relayHosts.clear()
     this.summaries = []
+    this.restoreRevision++
     this.engagedSessions.clear()
     this.projectionLoads.clear()
     this.restartControl?.()
@@ -1589,7 +1607,8 @@ export class SessionManager {
         this.projectionLoads.delete(id)
         this.projectionStores.get(id)?.clear()
       }
-      this.notifier.markDirty()
+      // A control restart follows a recorded removal. Preserve its publication priority.
+      if (restart !== 'control') this.notifier.markDirty()
     }
   }
 
@@ -1625,6 +1644,7 @@ export class SessionManager {
    */
   handleConnected(): void {
     if (this.catalogBlocked || this.history.awaitingOwner) return
+    this.restoreRevision++
     for (const row of this.summaries) {
       const serverId = relayServer(row.sessionId)
       if (serverId && !this.relayRowRevoked(row.sessionId)) this.relayHost(serverId).state = 'pending'
@@ -1698,6 +1718,7 @@ export class SessionManager {
     if (!sameOrder) this.itemsCache = items
     return {
       items: this.itemsCache,
+      restoreRevision: this.restoreRevision,
       state: this.listState,
       phase: this.listPhase,
       error: this.listError,

@@ -623,6 +623,32 @@ describe('relay Session snapshots', () => {
     expect(ids(manager)).toEqual([])
   })
 
+  it('withdraws access before a paced catalog burst publishes and fences the queued notification', async ({ mock, remote }) => {
+    const manager = await subscribeSync(mock, remote)
+    manager.handleHistoryRoute(route)
+    manager.handleRelaySnapshot(delivery)
+    await Promise.resolve()
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] })
+    onTestFinished(() => { vi.useRealTimers() })
+    const changed = vi.fn(() => ids(manager))
+    onTestFinished(manager.subscribe(changed))
+    const revision = manager.getListSnapshot().restoreRevision
+    manager.handleSessionAdded(summary(S2))
+    await Promise.resolve()
+    manager.handleSessionAdded(summary(second))
+    expect(vi.getTimerCount()).toBe(1)
+    manager.handleHistoryUnshared({ ...route, sessionId: first })
+    expect(ids(manager)).not.toContain(first)
+    expect(manager.getListSnapshot().restoreRevision).toBeGreaterThan(revision)
+    await Promise.resolve()
+    expect(changed).toHaveLastReturnedWith([S1, S2, second])
+    expect(vi.getTimerCount()).toBe(0)
+    manager.handleHistoryRoute({ ...route, available: false })
+    expect(ids(manager)).toEqual([S1, S2])
+    await vi.advanceTimersByTimeAsync(100)
+    expect(changed).toHaveLastReturnedWith([S1, S2])
+  })
+
   it('restores and clears a thousand rows with one list notification per batch', async ({ mock, remote }) => {
     const manager = await subscribe(mock, remote)
     const items = Array.from({ length: 1_000 }, (_, index) => ({

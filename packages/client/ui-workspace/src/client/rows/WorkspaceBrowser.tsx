@@ -279,6 +279,8 @@ type SessionTreeProps = Pick<
   workspaceReady: boolean
   /** Grouping, ordering, and filter changes replace the view without row motion. */
   animationResetKey: string
+  /** Catalog and Workspace restorations preserve the reader's visible row. */
+  restoreKey: string
   /** Nest Workspaces under their nearest registered ancestors. */
   nestWorkspaces: boolean
   /** Explicit persisted group expansion, including descendants in tree mode. */
@@ -349,16 +351,68 @@ Omit<ComponentProps<typeof ProjectRowItem>, 'group' | 'onToggle' | 'onCreate'> &
   return <ProjectRowItem {...rest} group={group} onToggle={toggle} onCreate={create} />
 }
 
-/** Zen projects each Host’s directory tree under a distinct route, even for identical paths. */
-function workspaceRoute(id: WorkspaceId): string | undefined {
+/** Remote Sessions and Workspaces share the same Host prefix. */
+function relayRoute(id: WorkspaceId | SessionId): string | undefined {
   return /^zr~([a-f0-9]{8})~/u.exec(id)?.[1]
+}
+
+function sameIds(left: readonly SessionId[], right: readonly SessionId[]): boolean {
+  return left === right || (left.length === right.length && left.every((id, index) => id === right[index]))
+}
+
+/** New remote rows wait for both Workspace sets. Only surviving catalog IDs retain their previous flags. */
+function useListedSessions(
+  source: SessionListState, archived: readonly SessionId[], pinned: readonly SessionId[],
+  waiting: boolean, deferred: readonly string[] | undefined,
+) {
+  const [previous, setPrevious] = useState<{
+    ids: readonly SessionId[]
+    archived: readonly SessionId[]
+    pinned: readonly SessionId[]
+  }>({ ids: [], archived: [], pinned: [] })
+  const view = useMemo(() => {
+    if (!waiting && !deferred?.length) return { list: source, archivedSessionIds: archived, pinnedSessionIds: pinned }
+    const pending = new Set(deferred)
+    const waits = (id: SessionId) => {
+      const host = relayRoute(id)
+      return host !== undefined && (waiting || pending.has(host))
+    }
+    const admitted = new Set(previous.ids)
+    const retained = new Set<SessionId>()
+    const withheld = new Set<SessionId>()
+    const ids = source.ids.filter((id) => {
+      if (!waits(id)) return true
+      if (admitted.has(id)) {
+        retained.add(id)
+        return true
+      }
+      withheld.add(id)
+      return false
+    })
+    const merge = (current: readonly SessionId[], prior: readonly SessionId[]) => [
+      ...current.filter(id => !waits(id)), ...prior.filter(id => retained.has(id)),
+    ]
+    const list: SessionListState = withheld.size === 0 ? source : {
+      ...source, ids,
+      byId: Object.fromEntries(Object.entries(source.byId).filter(([, summary]) => !withheld.has(summary.id))),
+    }
+    return {
+      list,
+      archivedSessionIds: merge(archived, previous.archived), pinnedSessionIds: merge(pinned, previous.pinned),
+    }
+  }, [source, archived, pinned, waiting, deferred, previous])
+  if (!sameIds(previous.ids, view.list.ids) || !sameIds(previous.archived, view.archivedSessionIds)
+    || !sameIds(previous.pinned, view.pinnedSessionIds)) {
+    setPrevious({ ids: view.list.ids, archived: view.archivedSessionIds, pinned: view.pinnedSessionIds })
+  }
+  return view
 }
 
 /** The scrolling session tree; unmounting drops the sessions subscription and the session watermarks. */
 function SessionTree({
   list, useSessionStatus, startSession, open, workspaces, ungroupedSessionIds,
   rowState, onLeaveArchivedOnly,
-  workspaceReady, animationResetKey, usePanelInfo, useSessionAccess, useWorkspaceAccess,
+  workspaceReady, animationResetKey, restoreKey, usePanelInfo, useSessionAccess, useWorkspaceAccess,
   onSessionRenameRequest, retryTitleSync,
   renderSlot, renderFactorySlot, useContextMenuOpener, useContextMenu,
   insertWorkspaceBefore,
@@ -371,7 +425,7 @@ function SessionTree({
   const current = panelActive
     ? undefined
     : currentRowSessionId(list)
-  const revealGroup = revealSessionId === undefined || !workspaceReady
+  const revealGroup = revealSessionId === undefined || !workspaceReady || !list.byId[revealSessionId]
     ? undefined
     : owningGroupKey(workspaces, revealSessionId)
   // Per-group raised watermarks; an absent key means the base watermark.
@@ -397,7 +451,7 @@ function SessionTree({
     if (!nestWorkspaces) return result
     const byHost = new Map<string | undefined, Map<string, WorkspaceId>>()
     for (const workspace of workspaces) {
-      const host = workspaceRoute(workspace.workspaceId)
+      const host = relayRoute(workspace.workspaceId)
       const group = byHost.get(host) ?? new Map<string, WorkspaceId>()
       group.set(workspace.path, workspace.workspaceId)
       byHost.set(host, group)
@@ -476,7 +530,7 @@ function SessionTree({
     if (nextOrder !== undefined) setSessionOrder(activeDrag.accountKey, nextOrder)
   }
   const areSiblings = (left: WorkspaceId, right: WorkspaceId): boolean =>
-    workspaceRoute(left) === workspaceRoute(right) && parents.get(left) === parents.get(right)
+    relayRoute(left) === relayRoute(right) && parents.get(left) === parents.get(right)
   const commitWorkspaceDrag = (
     activeDrag: WorkspaceDragState,
     over: NonNullable<WorkspaceDragState['over']>,
@@ -711,6 +765,7 @@ function SessionTree({
         rowKeys={rowKeys}
         ready={list.phase === 'ready' && workspaceReady && !nativeDragActive}
         resetKey={JSON.stringify([animationResetKey, watermarkMotionKey])}
+        restoreKey={nativeDragActive || revealSessionId !== undefined ? undefined : restoreKey}
       >
         {groups.length === 0 && (
           <EmptySessions rowState={rowState} onLeaveArchivedOnly={onLeaveArchivedOnly} t={t} />
@@ -724,7 +779,7 @@ function SessionTree({
 /** The flat "In one list" body: every session is one draggable top-level row. */
 function FlatList({
   list, sessionIds, rowState, onLeaveArchivedOnly, useSessionStatus, useSessionAccess, open, onSessionRenameRequest,
-  usePanelInfo, setSessionOrder, workspaceReady, animationResetKey, retryTitleSync,
+  usePanelInfo, setSessionOrder, workspaceReady, animationResetKey, restoreKey, retryTitleSync,
   revealSessionId, onSessionRevealed, renderSlot, renderFactorySlot, useContextMenuOpener, useContextMenu, home, t,
 }: Pick<
   SessionTreeProps,
@@ -739,6 +794,7 @@ function FlatList({
   | 'setSessionOrder'
   | 'workspaceReady'
   | 'animationResetKey'
+  | 'restoreKey'
   | 'revealSessionId'
   | 'onSessionRevealed'
   | 'rowState'
@@ -778,6 +834,7 @@ function FlatList({
         rowKeys={rows.length === 0 ? ['empty'] : rows.map(row => `session:${row.id}`)}
         ready={list.phase === 'ready' && workspaceReady && drag === null}
         resetKey={animationResetKey}
+        restoreKey={drag !== null || revealSessionId !== undefined ? undefined : restoreKey}
       >
         {rows.length === 0 && (
           <EmptySessions rowState={rowState} onLeaveArchivedOnly={onLeaveArchivedOnly} t={t} />
@@ -840,7 +897,7 @@ interface RemoteSearchState {
 
 /** Flat search body: local metadata matches plus the current Host result page. */
 function SearchResults({
-  useSessions,
+  list,
   useSessionStatus,
   open,
   retryTitleSync,
@@ -854,7 +911,8 @@ function SearchResults({
   usePanelInfo,
   useSessionAccess,
   t,
-}: Pick<WorkspaceBrowserProps, 'useSessions' | 'useSessionStatus' | 'open' | 'retryTitleSync' | 't' | 'usePanelInfo' | 'useSessionAccess'> & {
+}: Pick<WorkspaceBrowserProps, 'useSessionStatus' | 'open' | 'retryTitleSync' | 't' | 'usePanelInfo' | 'useSessionAccess'> & {
+  list: SessionListState
   workspaces: readonly WorkspaceView[]
   archivedSessionIds: readonly SessionNode['id'][]
   /** Search matches follow the archived filter selected for the list. */
@@ -866,7 +924,6 @@ function SearchResults({
   resultLimit: number
 }) {
   const panelActive = usePanelInfo(info => info.activePanelId !== null)
-  const list = useSessions(s => s)
   const statuses = useSessionStatus(s => s)
   const currentRemote = remote.query === query
     ? remote
@@ -996,7 +1053,7 @@ export function WorkspaceBrowser({
   const addShortcut = shortcuts.find(row => row.id === 'workspace.add')
   const shortcutState = useWorkspaceShortcuts(state => state)
   // Ordering remains live while the rail or search replaces the list body.
-  const list = useSessions(state => state)
+  const source = useSessions(state => state)
   const storedWorkspaces = useWorkspaces(state => state.items)
   // The resolved name, not `t`, is the memo dependency: the bound seat keeps
   // its identity across a language switch.
@@ -1013,8 +1070,15 @@ export function WorkspaceBrowser({
   )
   const workspacePhase = useWorkspaces(state => state.phase)
   const workspaceStreamState = useWorkspaces(state => state.state)
-  const archivedSessionIds = useWorkspaces(state => state.archivedSessionIds)
-  const pinnedSessionIds = useWorkspaces(state => state.pinnedSessionIds)
+  const workspaceRestore = useWorkspaces(state => state.restoreRevision)
+  const deferred = useWorkspaces(state => state.deferredRelayServers)
+  const waiting = useWorkspaces(state => state.awaitingBaseline === true)
+  const archived = useWorkspaces(state => state.archivedSessionIds)
+  const pinned = useWorkspaces(state => state.pinnedSessionIds)
+  const { list, archivedSessionIds, pinnedSessionIds } = useListedSessions(
+    source, archived, pinned, waiting, deferred,
+  )
+  const restoreKey = JSON.stringify([list.restoreRevision, workspaceRestore])
   // Live occupancy of this surface's directory-flow hole (the same source the
   // flow reads): a composition without a picking affordance can add nothing.
   const directoryFlowAvailable = useDirectoryFlow(occupied => occupied)
@@ -1036,6 +1100,12 @@ export function WorkspaceBrowser({
   }, [archivedSessionIds, notifyArchivedNotOpenable, open])
   const leaveArchivedOnly = useCallback((): void => { actions.setArchivedFilter('default') }, [actions])
   const workspaceReady = workspacePhase === 'ready' && workspaceStreamState !== 'loading'
+  const orderReady = workspaceReady && !waiting && !deferred?.length
+  // Remote Workspace headers can arrive and reorder before their archive and pin sets complete.
+  const groupRestoreKey = useMemo(() => {
+    if (orderReady || groupBy === 'flat') return restoreKey
+    return JSON.stringify([restoreKey, workspaces.map(workspace => workspace.workspaceId)])
+  }, [orderReady, groupBy, restoreKey, workspaces])
   const currentRowId = currentRowSessionId(list)
   const currentBlank = currentRowId !== undefined && list.byId[currentRowId]?.blank === true ? currentRowId : undefined
   const ungroupedMemberIds = useMemo(() => {
@@ -1088,15 +1158,15 @@ export function WorkspaceBrowser({
     [FLAT_SESSION_ORDER_KEY, orderedFlatSessionIds] as const,
   ]), [orderedFlatSessionIds, orderedUngroupedSessionIds, orderedWorkspaces])
   useEffect(() => {
-    if (workspacePhase !== 'ready') return
+    if (!orderReady) return
     actions.retainAccountKeys([
       UNGROUPED_KEY,
       FLAT_SESSION_ORDER_KEY,
       ...workspaces.map(workspace => workspace.workspaceId),
     ])
-  }, [actions.retainAccountKeys, workspacePhase, workspaces])
+  }, [actions.retainAccountKeys, orderReady, workspaces])
   useEffect(() => {
-    if (list.phase !== 'ready' || workspaceReady || orderBy !== 'manual' || currentBlank === undefined) return
+    if (list.phase !== 'ready' || orderReady || orderBy !== 'manual' || currentBlank === undefined) return
     // A first prompt can end blank pinning before the Workspace baseline arrives.
     // Preserve saved members until that baseline can establish departures.
     const changed: Record<string, readonly string[]> = {}
@@ -1113,12 +1183,12 @@ export function WorkspaceBrowser({
     currentBlank,
     list.phase,
     orderBy,
+    orderReady,
     sessionOrderByAccount,
     workspacePhase,
-    workspaceReady,
   ])
   useEffect(() => {
-    if (list.phase !== 'ready' || !workspaceReady || orderBy !== 'manual' || currentBlank === undefined) return
+    if (list.phase !== 'ready' || !orderReady || orderBy !== 'manual' || currentBlank === undefined) return
     const moved = Object.entries(activeSessionOrders).some(([key, ids]) =>
       ids[0] === currentBlank && sessionOrderByAccount[key]?.[0] !== currentBlank)
     if (moved) actions.syncSessionOrders(activeSessionOrders)
@@ -1128,8 +1198,8 @@ export function WorkspaceBrowser({
     currentBlank,
     list.phase,
     orderBy,
+    orderReady,
     sessionOrderByAccount,
-    workspaceReady,
   ])
   const saveSessionOrder = useCallback((accountKey: string, order: readonly string[]): void => {
     actions.setSessionOrder(accountKey, order, activeSessionOrders)
@@ -1163,7 +1233,7 @@ export function WorkspaceBrowser({
   const showSessionList = wide && normalizedQuery === ''
   const pendingSidebarReveal = sidebarReveal !== undefined && showSessionList && sidebarOpen
     && archivedFilter !== 'only' && !archivedSessionIds.includes(sidebarReveal.sessionId) && !panelActive
-    && sidebarReveal.sessionId === currentRowId
+    && sidebarReveal.sessionId === currentRowSessionId(source)
     ? sidebarReveal
     : undefined
   const revealSessionId = pendingSidebarReveal?.sessionId ?? searchRevealId
@@ -1445,12 +1515,12 @@ export function WorkspaceBrowser({
 
       {/* Always-mounted seat keeps the region's flex slot while the list
           itself is wide-only. */}
-      <div ref={wide ? bindScrollerRef : undefined} className={css.listArea} data-sidebar-list-area="">
+      <div ref={wide ? bindScrollerRef : undefined} className={css.listArea} data-sidebar-list-area="" data-rows-scrollport="">
         {wide && normalizedQuery !== '' && (
           <SearchResults
             usePanelInfo={usePanelInfo}
             useSessionAccess={useSessionAccess}
-            useSessions={useSessions}
+            list={list}
             useSessionStatus={useSessionStatus}
             open={openSearchResult}
             retryTitleSync={retryTitleSync}
@@ -1474,6 +1544,7 @@ export function WorkspaceBrowser({
             onLeaveArchivedOnly={leaveArchivedOnly}
             workspaceReady={workspaceReady}
             animationResetKey={animationResetKey}
+            restoreKey={restoreKey}
             useSessionStatus={useSessionStatus}
             open={guardedOpen}
             retryTitleSync={retryTitleSync}
@@ -1506,6 +1577,7 @@ export function WorkspaceBrowser({
             workspaceReady={workspaceReady}
             nestWorkspaces={groupBy === 'workspace-tree'}
             animationResetKey={animationResetKey}
+            restoreKey={groupRestoreKey}
             groupExpansion={groupExpansion}
             setGroupExpanded={actions.setGroupExpanded}
             setSessionOrder={saveSessionOrder}

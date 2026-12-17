@@ -30,6 +30,8 @@ The Client entry provides `ClientWorkspaceModel` and `createWorkspaceStateStream
 
 Workspace stream projections may include `originalTitle` and `statusLabel` as optional strings. The Client preserves them in opening snapshots, replacements and upserts. An invalid presentation field stops that stream with a protocol error and leaves the last accepted snapshot visible.
 
+`awaitingBaseline` marks the initial wait for workspace metadata. A relay baseline can list `deferredRelayServers` whose archive and pin sets are still in transit. A `pinned` increment reports which Hosts remain after the preceding archive update. The Client advances `restoreRevision` when recovery starts and as Hosts settle. The display wait expires after five seconds without blocking later updates or access changes. A baseline without the extension is complete.
+
 <a id="first-use-workspace"></a>
 ### First-use Workspace
 

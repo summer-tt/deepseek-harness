@@ -116,6 +116,43 @@ describe('Session notifier', () => {
     expect(notifications).toBe(1)
   })
 
+  it('publishes isolated catalog edits during control bursts without prolonging them on unrelated updates', async () => {
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] })
+    const notifier = new Notifier(() => {})
+    const publish = vi.fn()
+    notifier.subscribe(publish)
+    notifier.markPacedDirty()
+    await microtask()
+    notifier.markPacedDirty()
+    expect(notifier.markPacedDirty('catalog')).toBe(false)
+    await microtask()
+    expect(publish).toHaveBeenCalledTimes(2)
+    expect(vi.getTimerCount()).toBe(0)
+    await vi.advanceTimersByTimeAsync(199)
+    notifier.markDirty()
+    await microtask()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(notifier.markPacedDirty('catalog')).toBe(false)
+    await microtask()
+    expect(publish).toHaveBeenCalledTimes(4)
+  })
+
+  it('combines catalog arrivals after expensive rendering outside subscriber callbacks', async () => {
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] })
+    const notifier = new Notifier(() => {})
+    const publish = vi.fn()
+    notifier.subscribe(publish)
+    expect(notifier.markPacedDirty('catalog')).toBe(false)
+    await microtask()
+    await vi.advanceTimersByTimeAsync(55)
+    expect(notifier.markPacedDirty('catalog')).toBe(true)
+    await vi.advanceTimersByTimeAsync(12)
+    expect(notifier.markPacedDirty('catalog')).toBe(true)
+    expect(publish).toHaveBeenCalledOnce()
+    await vi.advanceTimersByTimeAsync(4)
+    expect(publish).toHaveBeenCalledTimes(2)
+  })
+
   it('leaves time to consume more messages after a slow list subscriber returns', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     let time = 0
