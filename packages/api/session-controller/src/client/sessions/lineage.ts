@@ -6,9 +6,13 @@ import type { SessionId, SessionOrigin } from '@deepseek-ai/dsh-session/types'
 import type { SessionProjectionSummaryValues } from '@deepseek-ai/dsh-session-projection/types'
 import type { SessionSummary } from '../../types.ts'
 
+/** An explicit null title is ready. Missing remote data is pending until verified. */
+export type TitleState = 'syncing' | 'offline' | 'failed' | 'ready'
+
 /** Host list summary enriched with the latest Session Controller title projection. */
 export interface TitledSessionSummary extends SessionSummary {
   title?: string
+  titleState?: TitleState
   /**
    * The row's summary projection values, never the full projection set. A
    * connected Session's client store may hold more values from its
@@ -22,6 +26,7 @@ export interface TitledSessionSummary extends SessionSummary {
 export interface SessionListEntry {
   sessionId: SessionId
   title?: string
+  titleState?: TitleState
   updatedAt: number
   running: boolean
   /**

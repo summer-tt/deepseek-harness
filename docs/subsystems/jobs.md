@@ -320,7 +320,7 @@ interface JobView {
 }
 ```
 
-`JobRegistry.list`, `get`, `read`, `readAt`, `kill`, and `wait` each accept the caller’s `SessionId`; omitting it permits only unowned jobs, while a session may also access its own jobs.
+`JobRegistry.list`, `get`, `read`, `readAt`, `kill`, and `wait` each accept the caller’s `SessionId`. Omitting it permits only unowned jobs, while a session may also access its own jobs. `JobRegistry.listMany` takes a set of authorized session ids. The `job.listMany` Remote stream carries the complete metadata for that set and checks every requested resource.
 
 ```ts type-equiv
 /** Output and post-read state returned by the consuming {@link JobRegistry.read}. */
@@ -422,6 +422,16 @@ Host service backing the generated `ctx.remote.job` namespace.
 @Remote({ mode: 'stream' }) list(request: JobListRequest, signal: AbortSignal): AsyncIterable<JobListFrame>
 
 /**
+ * Stream a single whole-set roster across sessions on this Host. The Gateway
+ * checks all requested resources before dispatch. A non-owner loses the
+ * stream on a later denial and never receives unowned jobs.
+ * @param request - one to 4096 distinct session ids, deduplicated before scanning.
+ * @param signal - cancellation owned by the Remote stream carrier.
+ * @returns one metadata snapshot, then replacements after lifecycle commits.
+ */
+@Remote({ mode: 'stream', resources: { session: request => request.sessionIds } }) async *listMany(request: JobListManyRequest, signal: AbortSignal): AsyncIterable<JobListFrame>
+
+/**
  * Stream one job's retained output from an absolute byte offset, then its
  * terminal projection once settled and drained. Non-consuming: the
  * model-facing cursor and notice state never observe these reads. The
@@ -482,6 +492,14 @@ abstract start(spec: JobSpec): JobId
  * @returns fresh projections.
  */
 abstract list(caller?: SessionId): JobView[]
+
+/**
+ * List the union of authorized session rosters, including unowned jobs once.
+ * Providers with a shared store can project the set in a single scan.
+ * @param callers - sessions the caller has permission to read.
+ * @returns fresh metadata projections without advancing output cursors.
+ */
+listMany(callers: ReadonlySet<SessionId>): JobView[]
 
 /**
  * Project one job without changing its cursor. Throws for an unknown or

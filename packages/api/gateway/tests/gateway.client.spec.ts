@@ -593,22 +593,24 @@ function approvalFrame(eventId: string, agentId: string, prompt: string): object
 }
 
 describe('Client Remote transport readiness', () => {
-  it('delivers history authority after publishing the matching real Connection generation', async () => {
+  it.each([
+    { event: 'api-session/history-owner', notice: { ownerEpoch: 'owner', supportsHistoryWindowStart: true } },
+    { event: 'api-session/relay-sync-state', notice: {
+      relayEventClientId: 'fixture-client', serverId: '11223344', state: 'revoked', requiresRoute: true,
+    } },
+  ] as const)('delivers $event after publishing the matching real Connection generation', async ({ event, notice }) => {
     const ctx = new Context()
     installConnection(ctx)
     const connection = ctx.get('connection') as ConnectionHandle
     const seen: (number | undefined)[] = []
-    const ownerFrame = { type: 'emit', event: 'api-session/history-owner', args: [
-      { ownerEpoch: 'owner', supportsHistoryWindowStart: true },
-    ] }
     const events = new ClientRemoteEvents(ctx, connection, async function* (_endpoint, _payload, signal) {
       yield { type: 'ready', clientId: 'fixture-client', host: { home: '/home/fixture' } }
-      yield ownerFrame
+      yield { type: 'emit', event, args: [notice] }
       if (!signal.aborted) await new Promise<void>((resolve) => {
         signal.addEventListener('abort', () => { resolve() }, { once: true })
       })
     })
-    const off = events.subscribe(ctx, 'api-session/history-owner', () => { seen.push(connection.generation.getSnapshot()?.id) })
+    const off = events.subscribe(ctx, event, () => { seen.push(connection.generation.getSnapshot()?.id) })
     const loop = connection.start({})
     try {
       await vi.waitFor(() => { expect(seen).toEqual([1]) })

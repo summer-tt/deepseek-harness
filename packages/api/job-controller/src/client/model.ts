@@ -1,6 +1,6 @@
 /**
  * React-free client job state: the roster each watched session can see, fed
- * by `job.list` frames, and per-job accumulated output views fed by
+ * by `job.list` or `job.listMany` frames, and per-job accumulated output views fed by
  * `job.follow` frames. Pure data plus subscriptions — transport wiring stays
  * in the client service, UI stays in slot components.
  * @module @deepseek-ai/dsh-api-job-controller/client/model
@@ -28,6 +28,9 @@ export interface ObservedJob {
   readonly error?: string
 }
 
+/** Only a missing batch method permits a viewer to use a bounded legacy flow. */
+export type JobRowsState = 'loading' | 'ready' | 'error' | 'unsupported'
+
 /** Immutable client job state. */
 export interface JobsSnapshot {
   /**
@@ -36,6 +39,8 @@ export interface JobsSnapshot {
    * absence rather than a sentinel.
    */
   readonly rows: Readonly<Record<string, readonly JobView[]>>
+  /** Absent when no session is watched. A ready session without rows has no visible jobs. */
+  readonly rowStates?: Readonly<Record<string, JobRowsState>>
   /** Live observation state keyed by job id. */
   readonly observed: Readonly<Record<string, ObservedJob>>
 }
@@ -62,6 +67,7 @@ interface ObservedState {
 /** Owns the per-session rosters and per-job observation state. */
 export class ClientJobsModel implements JobsSource {
   private readonly rowsBySession = new Map<string, readonly JobView[]>()
+  private readonly rowStates = new Map<string, JobRowsState>()
   private readonly observedStates = new Map<string, ObservedState>()
   private readonly listeners = new Set<() => void>()
   private snapshotCache: JobsSnapshot = { rows: {}, observed: {} }
@@ -69,11 +75,10 @@ export class ClientJobsModel implements JobsSource {
 
   getSnapshot(): JobsSnapshot {
     if (this.snapshotDirty) {
-      const rows: Record<string, readonly JobView[]> = {}
-      for (const [id, jobs] of this.rowsBySession) rows[id] = jobs
+      const rows = Object.fromEntries(this.rowsBySession)
       const observed: Record<string, ObservedJob> = {}
       for (const [id, state] of this.observedStates) observed[id] = state.view
-      this.snapshotCache = { rows, observed }
+      this.snapshotCache = { rows, observed, ...this.rowStates.size > 0 ? { rowStates: Object.fromEntries(this.rowStates) } : {} }
       this.snapshotDirty = false
     }
     return this.snapshotCache
@@ -85,28 +90,51 @@ export class ClientJobsModel implements JobsSource {
   }
 
   /**
-   * Replace one session's roster with a `rows` frame's whole set. An empty
-   * set is stored as an absent key.
-   * @param sessionId - the watched session.
+   * Publish a complete frame atomically. Sessions without owned jobs share
+   * the unowned list. Mixed rosters retain the registry's registration order.
+   * @param sessions - watched session or batch.
    * @param jobs - the complete visible set.
    */
-  rowsReplaced(sessionId: SessionId, jobs: readonly JobView[]): void {
-    const key = String(sessionId)
-    if (jobs.length === 0) {
-      if (!this.rowsBySession.delete(key)) return
-    } else {
-      this.rowsBySession.set(key, jobs)
+  rowsReplaced(sessions: SessionId | readonly SessionId[], jobs: readonly JobView[]): void {
+    const ids = typeof sessions === 'string' ? [sessions] : sessions
+    const byOwner = new Map<SessionId, JobView[]>()
+    const shared: JobView[] = []
+    for (const job of jobs) {
+      if (job.owner === undefined) {
+        shared.push(job)
+        for (const rows of byOwner.values()) rows.push(job)
+      } else {
+        const rows = byOwner.get(job.owner) ?? [...shared]
+        rows.push(job)
+        byOwner.set(job.owner, rows)
+      }
     }
-    this.changed()
+    let changed = false
+    for (const id of ids) {
+      const rows = byOwner.get(id) ?? shared
+      if (this.rowStates.get(id) !== 'ready') changed = true
+      this.rowStates.set(id, 'ready')
+      if (rows.length) {
+        this.rowsBySession.set(id, rows)
+        changed = true
+      } else if (this.rowsBySession.delete(id)) changed = true
+    }
+    if (changed) this.changed()
   }
 
   /**
-   * Drop one session's roster after its last watcher stops or its stream fails.
-   * @param sessionId - the no-longer-watched session.
+   * Invalidate prior rows on cancellation, reconnect or a terminal failure.
+   * @param sessions - affected session or batch.
+   * @param state - current status, omitted when the last watcher releases.
    */
-  rowsDropped(sessionId: SessionId): void {
-    if (!this.rowsBySession.delete(String(sessionId))) return
-    this.changed()
+  rowsDropped(sessions: SessionId | readonly SessionId[], state?: Exclude<JobRowsState, 'ready'>): void {
+    let changed = false
+    for (const id of typeof sessions === 'string' ? [sessions] : sessions) {
+      if (this.rowsBySession.delete(id) || this.rowStates.get(id) !== state) changed = true
+      if (state === undefined) this.rowStates.delete(id)
+      else this.rowStates.set(id, state)
+    }
+    if (changed) this.changed()
   }
 
   /**

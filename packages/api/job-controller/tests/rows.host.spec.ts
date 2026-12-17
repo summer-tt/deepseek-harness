@@ -1,8 +1,135 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import TypertGatewayService from '@deepseek-ai/dsh-api-gateway'
+import RemoteAccessService from '@deepseek-ai/dsh-api-remote-access'
+import { Peer } from '@deepseek-ai/dsh-client-connection'
+import type { SessionId } from '@deepseek-ai/dsh-session'
+import TypertRegistry from '@deepseek-ai/dsh-typert-registry'
+import { JobController } from '../src/index.ts'
 import { streamJobRows } from '../src/rows.ts'
 import { harness, next, registerAgent, startJob, wait } from './host-harness.ts'
 
 const ROWS = { flushMs: 5 }
+
+declare module '@deepseek-ai/dsh-typert-protocol' {
+  interface PrincipalMap {
+    'job-reader': { readonly kind: 'job-reader' }
+  }
+}
+
+describe('JobController.listMany', () => {
+  async function mount() {
+    const ctx = await harness()
+    await ctx.plugin(TypertRegistry)
+    await ctx.plugin(JobController, { observeFlushMs: ROWS.flushMs })
+    return ctx
+  }
+
+  it('opens one metadata stream for a thousand sessions, including idle owners and unowned jobs once', async () => {
+    const ctx = await mount()
+    const root = await registerAgent(ctx, 'root')
+    const child = await registerAgent(ctx, 'child')
+    const other = await registerAgent(ctx, 'other')
+    const first = startJob(ctx, { label: 'first', owner: root.id })
+    first.append('do not stream this output')
+    startJob(ctx, { label: 'shared' })
+    const nested = startJob(ctx, { label: 'nested', owner: child.id, slowStop: true })
+    startJob(ctx, { label: 'outside', owner: other.id })
+    const sessionIds = [root.id, ...Array.from({ length: 999 }, (_, i) => `idle-${i}` as SessionId), child.id, root.id]
+    const single = vi.spyOn(ctx.jobs, 'list')
+    const scan = ctx.jobs.listMany.bind(ctx.jobs)
+    const batch = vi.spyOn(ctx.jobs, 'listMany').mockImplementationOnce((ids) => {
+      const baseline = scan(ids)
+      // A commit between the first scan and yield must wake the next read.
+      first.progress('1/3')
+      return baseline
+    })
+    const abort = new AbortController()
+    const iterator = ctx.jobController.listMany({ sessionIds }, abort.signal)[Symbol.asyncIterator]()
+    expect(ctx.jobController.supportsJobListMany).toBe(true)
+    const frame = await next(iterator)
+    expect(frame?.jobs.map(job => job.label)).toEqual(['first', 'shared', 'nested'])
+    expect(JSON.stringify(frame)).not.toContain('do not stream this output')
+    expect(batch).toHaveBeenCalledExactlyOnceWith(new Set(sessionIds))
+    expect(single).not.toHaveBeenCalled()
+    expect((await next(iterator))?.jobs[0]?.progress).toBe('1/3')
+
+    // The consumer pauses while the next lifecycle commits arrive.
+    first.progress('2/3')
+    ctx.jobs.kill(nested.id, child.id, 'stop')
+    const update = await next(iterator)
+    expect(update?.jobs[0]?.progress).toBe('2/3')
+    expect(update?.jobs[2]?.status).toBe('stopping')
+    await nested.settle({ status: 'killed' })
+    expect((await next(iterator))?.jobs[2]?.status).toBe('killed')
+    ctx.jobs.remove(nested.id, child.id)
+    expect((await next(iterator))?.jobs).toHaveLength(2)
+    startJob(ctx, { owner: child.id, label: 'next round' })
+    expect((await next(iterator))?.jobs.at(-1)?.label).toBe('next round')
+    const pending = next(iterator)
+    abort.abort()
+    expect(await pending).toBeUndefined()
+    expect(batch).toHaveBeenCalledTimes(6)
+    await ctx.fiber.dispose()
+  })
+
+  it('accepts the exact size limit and rejects malformed or oversized batches', async () => {
+    const ctx = await mount()
+    const ids = Array.from({ length: 4096 }, (_, i) => `s${i}` as SessionId)
+    const abort = new AbortController()
+    const open = (sessionIds: SessionId[]) => ctx.jobController.listMany({ sessionIds }, abort.signal)[Symbol.asyncIterator]()
+    for (const invalid of [[], [' ' as SessionId], [...ids, 'additional' as SessionId]]) {
+      await expect(next(open(invalid))).rejects.toMatchObject({ code: 'gateway/bad-request' })
+    }
+    const iterator = open([...ids, 's0' as SessionId])
+    expect(await next(iterator)).toEqual({ type: 'rows', jobs: [] })
+    abort.abort()
+    expect(await next(iterator)).toBeUndefined()
+    await ctx.fiber.dispose()
+  })
+
+  it('ignores extra batch arguments on the single-session endpoint', async () => {
+    const ctx = await mount()
+    const alice = await registerAgent(ctx, 'alice')
+    const bob = await registerAgent(ctx, 'bob')
+    startJob(ctx, { owner: bob.id, label: 'private' })
+    const request = { sessionId: alice.id, sessionIds: [bob.id] }
+    const abort = new AbortController()
+    const iterator = ctx.jobController.list(request, abort.signal)[Symbol.asyncIterator]()
+    expect(await next(iterator)).toEqual({ type: 'rows', jobs: [] })
+    abort.abort()
+    expect(await next(iterator)).toBeUndefined()
+    await ctx.fiber.dispose()
+  })
+
+  it('checks all requested sessions through the Gateway and stops on revocation without leaking unowned jobs', async () => {
+    const ctx = await mount()
+    await ctx.plugin(RemoteAccessService)
+    await ctx.plugin(TypertGatewayService)
+    const alice = await registerAgent(ctx, 'alice')
+    const bob = await registerAgent(ctx, 'bob')
+    const task = startJob(ctx, { owner: alice.id })
+    startJob(ctx, { label: 'unowned' })
+    const peer = new Peer(ctx, { principal: { kind: 'job-reader' } })
+    const allowed = new Set([alice.id])
+    ctx.remoteAccess.registerPolicy('job-reader', {
+      bindings: () => [...allowed].map(id => ({
+        role: { name: 'job-reader', resource: 'session', actions: ['job/listMany'] },
+        resource: { kind: 'session', id },
+      })),
+    })
+    const open = () => ctx.typertGateway.stream({
+      peer, namespace: 'job', method: 'listMany', args: { request: { sessionIds: [alice.id, bob.id] } },
+    })
+    await expect(open()).rejects.toMatchObject({ code: 'remote-access/denied' })
+    allowed.add(bob.id)
+    const iterator = (await open())[Symbol.asyncIterator]()
+    expect(await next(iterator)).toEqual({ type: 'rows', jobs: [ctx.jobs.get(task.id, alice.id)] })
+    allowed.delete(bob.id)
+    task.progress('must not arrive')
+    await expect(next(iterator)).rejects.toMatchObject({ code: 'remote-access/denied' })
+    await ctx.fiber.dispose()
+  })
+})
 
 describe('streamJobRows', () => {
   it('opens with the visible set and re-sends it after each coalesced lifecycle burst', async () => {

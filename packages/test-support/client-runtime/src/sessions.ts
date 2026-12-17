@@ -334,7 +334,7 @@ export class TestSessions implements ISessions {
 
   /** Calls observed on the service-level face, newest last. */
   readonly calls: {
-    method: 'create' | 'refreshProjections' | 'refresh' | 'search' | 'fork'
+    method: 'create' | 'refreshProjections' | 'refresh' | 'retryTitleSync' | 'search' | 'fork'
     args: unknown[]
   }[] = []
 
@@ -672,6 +672,14 @@ export class TestSessions implements ISessions {
   refresh(): Promise<void> {
     this.calls.push({ method: 'refresh', args: [] })
     return Promise.resolve()
+  }
+
+  /**
+   * Record a retry request. Fixtures publish the resulting title state explicitly.
+   * @param sessionId - Session whose title failed to synchronize.
+   */
+  retryTitleSync(sessionId: SessionId): void {
+    this.calls.push({ method: 'retryTitleSync', args: [sessionId] })
   }
 
   /**

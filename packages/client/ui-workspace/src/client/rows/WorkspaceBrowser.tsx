@@ -258,7 +258,7 @@ type SessionTreeProps = Pick<
   WorkspaceBrowserProps,
   'useSessionStatus' | 'startSession' | 'open' | 'renderFactorySlot' | 'useContextMenuOpener' | 'useContextMenu'
   | 'insertWorkspaceBefore' | 't' | 'usePanelInfo'
-  | 'useSessionAccess' | 'useWorkspaceAccess'
+  | 'useSessionAccess' | 'useWorkspaceAccess' | 'retryTitleSync'
 > & PropsRenderSlots<
   | 'sidebar.workspace.row.identity'
   | 'sidebar.workspaces.session.row.action'
@@ -359,7 +359,7 @@ function SessionTree({
   list, useSessionStatus, startSession, open, workspaces, ungroupedSessionIds,
   rowState, onLeaveArchivedOnly,
   workspaceReady, animationResetKey, usePanelInfo, useSessionAccess, useWorkspaceAccess,
-  onSessionRenameRequest,
+  onSessionRenameRequest, retryTitleSync,
   renderSlot, renderFactorySlot, useContextMenuOpener, useContextMenu,
   insertWorkspaceBefore,
   nestWorkspaces, groupExpansion, setGroupExpanded,
@@ -660,6 +660,7 @@ function SessionTree({
               currentId={current}
               now={now}
               onOpen={open}
+              retryTitleSync={retryTitleSync}
               onRenameRequest={onSessionRenameRequest}
               renderSlot={renderSlot}
               renderFactorySlot={renderFactorySlot} useContextMenu={useContextMenu}
@@ -723,13 +724,14 @@ function SessionTree({
 /** The flat "In one list" body: every session is one draggable top-level row. */
 function FlatList({
   list, sessionIds, rowState, onLeaveArchivedOnly, useSessionStatus, useSessionAccess, open, onSessionRenameRequest,
-  usePanelInfo, setSessionOrder, workspaceReady, animationResetKey,
+  usePanelInfo, setSessionOrder, workspaceReady, animationResetKey, retryTitleSync,
   revealSessionId, onSessionRevealed, renderSlot, renderFactorySlot, useContextMenuOpener, useContextMenu, home, t,
 }: Pick<
   SessionTreeProps,
   | 'useSessionStatus'
   | 'useSessionAccess'
   | 'open'
+  | 'retryTitleSync'
   | 'onSessionRenameRequest'
   | 'renderSlot'
   | 'renderFactorySlot' | 'useContextMenuOpener' | 'useContextMenu'
@@ -791,6 +793,7 @@ function FlatList({
               currentId={currentId}
               now={now}
               onOpen={open}
+              retryTitleSync={retryTitleSync}
               onRenameRequest={onSessionRenameRequest}
               renderSlot={renderSlot}
               renderFactorySlot={renderFactorySlot} useContextMenu={useContextMenu}
@@ -840,6 +843,7 @@ function SearchResults({
   useSessions,
   useSessionStatus,
   open,
+  retryTitleSync,
   onUnarchive,
   workspaces,
   archivedSessionIds,
@@ -850,7 +854,7 @@ function SearchResults({
   usePanelInfo,
   useSessionAccess,
   t,
-}: Pick<WorkspaceBrowserProps, 'useSessions' | 'useSessionStatus' | 'open' | 't' | 'usePanelInfo' | 'useSessionAccess'> & {
+}: Pick<WorkspaceBrowserProps, 'useSessions' | 'useSessionStatus' | 'open' | 'retryTitleSync' | 't' | 'usePanelInfo' | 'useSessionAccess'> & {
   workspaces: readonly WorkspaceView[]
   archivedSessionIds: readonly SessionNode['id'][]
   /** Search matches follow the archived filter selected for the list. */
@@ -908,6 +912,7 @@ function SearchResults({
               result={result}
               currentId={currentId}
               onOpen={open}
+              retryTitleSync={retryTitleSync}
               onUnarchive={onUnarchive}
               useSessionAccess={useSessionAccess}
               t={t}
@@ -962,6 +967,7 @@ export function WorkspaceBrowser({
   actions,
   startSession,
   open,
+  retryTitleSync,
   requestSessionRename,
   notifyArchivedNotOpenable,
   renameWorkspace, useWorkspaceActionRequest, settleWorkspaceAction,
@@ -1447,6 +1453,7 @@ export function WorkspaceBrowser({
             useSessions={useSessions}
             useSessionStatus={useSessionStatus}
             open={openSearchResult}
+            retryTitleSync={retryTitleSync}
             onUnarchive={onSessionUnarchive}
             workspaces={workspaces}
             archivedSessionIds={archivedSessionIds}
@@ -1469,6 +1476,7 @@ export function WorkspaceBrowser({
             animationResetKey={animationResetKey}
             useSessionStatus={useSessionStatus}
             open={guardedOpen}
+            retryTitleSync={retryTitleSync}
             onSessionRenameRequest={requestSessionRename}
             renderSlot={renderSlot}
             renderFactorySlot={renderFactorySlot} useContextMenu={useContextMenu}
@@ -1488,6 +1496,7 @@ export function WorkspaceBrowser({
             list={list}
             shortcuts={shortcuts}
             useSessionStatus={useSessionStatus}
+            retryTitleSync={retryTitleSync}
             onSessionRenameRequest={requestSessionRename}
             renderSlot={renderSlot}
             renderFactorySlot={renderFactorySlot} useContextMenu={useContextMenu}

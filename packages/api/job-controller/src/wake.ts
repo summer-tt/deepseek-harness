@@ -16,6 +16,11 @@ export class OutputWaiter {
     this.resolve?.()
   }
 
+  /** A synchronous whole-set scan includes commits made since the last wait. */
+  consumeWake(): void {
+    this.dirty = false
+  }
+
   /**
    * Resolve on the next wake, immediately when one already arrived, or on abort.
    * @param signal - generation cancellation.

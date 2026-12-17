@@ -61,6 +61,10 @@ Client list refreshes retain unchanged row objects and reuse the items array whe
 
 A Client subscribed to events can request `incrementalRelay` on `session.list`. It keeps rows for `deferredRelayServers` and negotiates `relaySnapshotVersion: 1` with its `relayEventClientId` per connection. Only a complete `api-session/relay-snapshot` can remove missing primary Sessions. A revoked route, duplicate or foreign IDs, or a stale revision invalidates the batch.
 
+When the relay also offers `relaySyncVersion: 1`, the Client echoes it on the same window's subscription. Each Host in `relaySyncServers` needs an authorized `routeEpoch`. The window rejects deliveries for other streams and requests a fresh snapshot after authorization resumes. `api-session/relay-sync-state` reports pending work, failure or revocation. The window sends `relaySyncAck` on `session.list` only for its own deliveries and reports `applied` only after reconciling a complete roster and its titles. A successful list RPC alone leaves that work pending.
+
+Remote list rows expose `titleState`. A projected title or explicit null is `ready`. A title awaiting verification is `syncing`. A suspended route with continuous authorization can retain an `offline` title. Revocation clears it. For a `failed` row, `ctx.sessions.retryTitleSync(sessionId)` requests the Host's list again. A relay without the additional offer uses the ordinary list refresh and receives no receipts.
+
 Background-job rows and observation streams belong to [`dsh-api-job-controller`](../job-controller/README.md); the control stream carries projections only.
 
 Projection reads retain loading and failure state independently of their values. Reconnect cancels reads from the previous connection and reloads previously requested projections; live membership updates arrive through the control stream. Parent availability comes from Host summaries and remains unknown until a summary or a successful list baseline establishes it. Address lookup resolves projected children without selecting them or creating scopes.

@@ -58,8 +58,9 @@ export function currentRowSessionId(list: SessionListState): SessionId | undefin
 /** One top-level session row in a group or the flat list. */
 export interface SessionNode {
   id: SessionId
-  /** Stored title, or empty; the renderer localizes blank and unnamed row labels. */
+  /** Available title, or empty. Placeholders never enter rename drafts or search. */
   title: string
+  titleState?: SessionSummary['titleState']
   /** The provisional blank session (renderer shows the localized New Session title). */
   blank: boolean
   /** A Session-scoped UI consumer is awaiting this user. */
@@ -108,6 +109,7 @@ export interface GroupNode {
 export interface SearchResultNode {
   id: SessionId
   title: string
+  titleState?: SessionSummary['titleState']
   workspace: string
   /** A Session-scoped UI consumer is awaiting this user. */
   pendingInteraction?: SessionPendingInteractionStatus
@@ -295,13 +297,13 @@ function sectionMembers(
 }
 
 /**
- * A blank session is the selected Workspace's provisional New Session row;
- * its canonical title never enters search (blank rows are query-excluded)
- * and the renderer localizes its display label. Unnamed history also yields an
- * empty title for localization and does not match a directory-name title search.
+ * Only current titles and authorized offline copies enter rows and search.
+ * Keep provisional names, synchronization labels and directory fallbacks out
+ * of the stored title used by copy and rename.
  */
 function sessionTitle(session: SessionSummary): string {
-  return session.blank ? '' : (session.title?.trim() ?? '')
+  if (session.blank || session.titleState === 'syncing' || session.titleState === 'failed') return ''
+  return session.title?.trim() ?? ''
 }
 
 /** Apply a stored Ungrouped order and append newly loose Sessions by recency. */
@@ -410,6 +412,7 @@ function sessionNode(
   return {
     id: s.id,
     title: sessionTitle(s),
+    titleState: s.titleState,
     blank: s.blank,
     running: status?.running ?? s.running,
     runningSubagentCount: runningChildCount(list, s.id, statuses),
@@ -627,6 +630,7 @@ export function deriveSearchResults(
       return {
         id: summary.id,
         title: sessionTitle(summary),
+        titleState: summary.titleState,
         workspace: labelOf(summary),
         running: status?.running ?? summary.running,
         runningSubagentCount: runningChildCount(list, summary.id, statuses),

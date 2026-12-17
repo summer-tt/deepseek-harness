@@ -50,7 +50,7 @@ export const DEFAULT_BUSY_HEARTBEATS = 8
 /** Inbound activity starts a new heartbeat window. Outbound work can only extend the current one. */
 class SocketMonitor {
   private readonly started = performance.now()
-  private readonly connectionId: string
+  readonly connectionId: string
   private lastBackpressure = -Infinity
   private lastAlive = this.started
   private pingAt: number | undefined
@@ -388,7 +388,8 @@ class RemoteStreamMuxConnection {
     if (this.streams.has(message.streamId)) {
       throw new Error(`api gateway: duplicate Remote stream id ${JSON.stringify(message.streamId)}`)
     }
-    const abort = new AbortController()
+    // Several windows can share a Peer. This socket's UUID is diagnostic only.
+    const abort = Object.assign(new AbortController(), { diagnosticConnectionId: this.diagnostic.connectionId })
     // Created before the opener resolves so items the Client sends right
     // after `open` wait in the inbox instead of being lost.
     const inbox = new UplinkInbox(this.streamInboxBytes, message.endpoint, (error) => { abort.abort(error) })

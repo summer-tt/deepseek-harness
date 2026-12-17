@@ -86,7 +86,32 @@ async function seedWorkspace(runtime: SlotTestRuntime): Promise<void> {
   })
 }
 
-describe('session rename through the assembled browser', () => {
+describe('session titles through the assembled browser', () => {
+  it('retries a failed title via the Session Controller and shows only the confirmed title', async () => {
+    const runtime = await createRuntime()
+    try {
+      await runtime.sessions.add({ id: SID, summary: { titleState: 'failed', cwd: '/w/alpha' } })
+      runtime.sessions.stubCreate(async () => SID)
+      await runtime.sessions.retainFor(runtime.ctx, SID, { source: 'mainView', facets: { conversation: true } }).ready
+      await seedWorkspace(runtime)
+      await declareFrame(runtime)
+      await runtime.mount({ inject: [...inject], apply }, syncedConfig({ recentViewLimit: 10 }))
+      const view = runtime.renderRoot()
+      fireEvent.click(await view.findByRole('button', { name: '重试同步会话标题' }))
+      expect(runtime.sessions.calls.filter(call => call.method === 'retryTitleSync')).toEqual([
+        { method: 'retryTitleSync', args: [SID] },
+      ])
+      await runtime.sessions.updateSummary(SID, { titleState: 'syncing' })
+      await view.findByText('正在同步…')
+      expect(view.queryByText('未命名')).toBeNull()
+      await runtime.sessions.updateSummary(SID, { titleState: 'ready', title: '远端标题' })
+      await view.findByText('远端标题')
+      expect(view.queryByText('正在同步…')).toBeNull()
+    } finally {
+      await runtime.dispose()
+    }
+  })
+
   it('renders independently registered Session actions in declared order', async () => {
     const runtime = await createRuntime()
     const selected = vi.fn()

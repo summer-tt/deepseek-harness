@@ -245,6 +245,7 @@ interface StreamOptions {
   name: string
   open: (signal: AbortSignal) => unknown
   ended: (accepted: boolean) => Error
+  carrierFailed: () => void
 }
 
 function bench() {
@@ -269,6 +270,10 @@ function bench() {
         rowsCalls.push(request)
         return { [Symbol.asyncIterator]: async function* () { /* never yields */ } }
       },
+      listMany: (request: unknown) => {
+        rowsCalls.push(request)
+        return { [Symbol.asyncIterator]: async function* () { /* never yields */ } }
+      },
       kill: async (request: unknown) => {
         killCalls.push(request)
         return { ok: false as const, error: { code: 'job/not-found', message: 'gone' } }
@@ -281,6 +286,177 @@ function bench() {
 
 const tick = () => new Promise<void>(resolve => setTimeout(resolve, 0))
 const anchor = (): JobFollowFrame => ({ type: 'opened', job: view(), from: 0 })
+
+describe('ClientJobs batch roster streams', () => {
+  const ids = [S1, S2]
+  const jobsByOwner = [view({ owner: S1 }), view({ id: 'bash-2' as JobId, owner: S2 })]
+
+  it.each([74, 500, 1000])('shares one stream across duplicate views of a tree with %i descendants', async (count) => {
+    const { ctx, jobs, model, streams, rowsCalls } = bench()
+    const tree = [S1, ...Array.from({ length: count }, (_, i) => `child-${i}` as SessionId)]
+    const first = jobs.watchRowsMany([...tree, S1])
+    const second = jobs.watchRowsMany(tree.toReversed())
+    expect(streams).toHaveLength(1)
+    const { options, stream } = streams[0]!
+    options.open(new AbortController().signal)
+    expect(rowsCalls).toEqual([{ sessionIds: tree }])
+    expect(model.getSnapshot().rowStates?.[S1]).toBe('loading')
+    const changed = vi.fn()
+    model.subscribe(changed)
+    stream.push({ type: 'rows', jobs: tree.map((owner, i) => view({ id: `bash-${i}` as JobId, owner })) })
+    await tick()
+    expect(changed).toHaveBeenCalledTimes(1)
+    expect(Object.keys(model.getSnapshot().rows)).toHaveLength(count + 1)
+    expect(model.getSnapshot().rows[`child-${count - 1}`]?.[0]?.id).toBe(`bash-${count}`)
+    first()
+    first()
+    expect(stream.disposed).toBe(false)
+    second()
+    expect(stream.disposed).toBe(true)
+    expect(model.getSnapshot()).toEqual({ rows: {}, observed: {} })
+    jobs.watchRowsMany([])()
+    expect(streams).toHaveLength(1)
+    await ctx.fiber.dispose()
+  })
+
+  it('takes over existing singles, suppresses new ones, and only resumes held watches after the batch closes', async () => {
+    const { ctx, jobs, streams, model, rowsCalls } = bench()
+    const stopSingle = jobs.watchRows(S1)
+    const stopBatch = jobs.watchRowsMany(ids)
+    expect(streams[0]!.stream.disposed).toBe(true)
+    const releaseBob = jobs.watchRows(S2)
+    const again = jobs.watchRows(S1)
+    releaseBob()
+    stopSingle()
+    expect(streams).toHaveLength(2)
+    const shared = view({ id: 'bash-unowned' as JobId })
+    streams[1]!.stream.push({ type: 'rows', jobs: [shared, ...jobsByOwner] })
+    await tick()
+    expect(model.getSnapshot().rows).toEqual({ alice: [shared, jobsByOwner[0]], bob: [shared, jobsByOwner[1]] })
+    stopBatch()
+    await tick()
+    expect(model.getSnapshot().rowStates).toEqual({ alice: 'loading' })
+    expect(streams).toHaveLength(3)
+    streams[2]!.options.open(new AbortController().signal)
+    expect(rowsCalls).toEqual([{ sessionId: S1 }])
+    streams[2]!.stream.push({ type: 'rows', jobs: [] })
+    await tick()
+    expect(model.getSnapshot()).toEqual({ rows: {}, rowStates: { alice: 'ready' }, observed: {} })
+    again()
+    await ctx.fiber.dispose()
+  })
+
+  it('does not reopen singles during tree replacement or allow a late release to clear the next tree', async () => {
+    const { ctx, jobs, streams, model } = bench()
+    jobs.watchRows(S1)
+    const release = jobs.watchRowsMany(ids)
+    const old = streams[1]!.stream
+    old.deferDispose = true
+    old.push({ type: 'rows', jobs: jobsByOwner })
+    release()
+    jobs.watchRowsMany([S1, 'child' as SessionId])
+    expect(streams).toHaveLength(3)
+    const successor = streams[2]!.stream
+    successor.push({ type: 'rows', jobs: [view({ owner: S1, label: 'new' })] })
+    await tick()
+    old.releaseDispose()
+    await tick()
+    expect(streams).toHaveLength(3)
+    expect(model.getSnapshot().rows[S1]?.[0]?.label).toBe('new')
+    expect(model.getSnapshot().rowStates).toEqual({ alice: 'ready', child: 'ready' })
+    await ctx.fiber.dispose()
+  })
+
+  it('uses the reopened generation as the whole roster and clears old jobs on carrier loss', async () => {
+    const { ctx, jobs, streams, model } = bench()
+    jobs.watchRowsMany(ids)
+    const { stream, options } = streams[0]!
+    stream.push({ type: 'rows', jobs: jobsByOwner })
+    await tick()
+    expect(model.getSnapshot().rowStates).toEqual({ alice: 'ready', bob: 'ready' })
+    options.carrierFailed()
+    expect(model.getSnapshot().rowStates).toEqual({ alice: 'loading', bob: 'loading' })
+    expect(model.getSnapshot().rows).toEqual({})
+    stream.push({ type: 'rows', jobs: [] })
+    await tick()
+    expect(model.getSnapshot().rowStates).toEqual({ alice: 'ready', bob: 'ready' })
+    expect(stream.accepts).toHaveLength(2)
+    await ctx.fiber.dispose()
+  })
+
+  it('keeps one owner for a session shared by two different batches', async () => {
+    const { ctx, jobs, streams, model, rowsCalls } = bench()
+    const third = 'third' as SessionId
+    const root = jobs.watchRowsMany(ids)
+    const subtree = jobs.watchRowsMany([S2, third])
+    for (const { options, stream } of streams) {
+      if (stream.disposed) continue
+      options.open(new AbortController().signal)
+      stream.push({ type: 'rows', jobs: jobsByOwner })
+    }
+    expect(rowsCalls).toEqual([{ sessionIds: [S2, third] }, { sessionIds: [S1] }])
+    await tick()
+    expect(model.getSnapshot().rows).toEqual({ alice: [jobsByOwner[0]], bob: [jobsByOwner[1]] })
+    subtree()
+    const live = streams.filter(entry => !entry.stream.disposed)
+    expect(live).toHaveLength(1)
+    live[0]!.options.open(new AbortController().signal)
+    expect(rowsCalls.at(-1)).toEqual({ sessionIds: ids })
+    root()
+    await ctx.fiber.dispose()
+  })
+
+  const terminalCodes = ['gateway/method-not-found', 'remote-unsupported', 'remote-access/denied', 'unshared', 'gateway/invocation-unavailable']
+  it.each(terminalCodes)('drops all rows on %s and signals unsupported only for explicit method absence', async (code) => {
+    const { ctx, jobs, streams, model } = bench()
+    const stop = jobs.watchRowsMany(ids)
+    jobs.watchRowsMany(ids)
+    const { stream } = streams[0]!
+    stream.push({ type: 'rows', jobs: jobsByOwner })
+    await tick()
+    stream.poison(Object.assign(new Error('remote error'), { code }))
+    await tick()
+    const state = code === 'gateway/method-not-found' || code === 'remote-unsupported' ? 'unsupported' : 'error'
+    expect(model.getSnapshot().rowStates).toEqual({ alice: state, bob: state })
+    expect(model.getSnapshot().rows).toEqual({})
+    expect(streams).toHaveLength(1)
+    stop()
+    jobs.watchRowsMany(ids)
+    expect(streams).toHaveLength(2)
+    expect(model.getSnapshot().rowStates).toEqual({ alice: 'loading', bob: 'loading' })
+    await ctx.fiber.dispose()
+  })
+
+  const retryCodes = ['too-many-streams', 'remote-offline', 'server-restart']
+  it.each(retryCodes)('backs off and retries the same batch after %s and cancels delayed retries', async (code) => {
+    const { ctx, jobs, streams, model, rowsCalls } = bench()
+    vi.useFakeTimers()
+    try {
+      const release = jobs.watchRowsMany(ids)
+      const error = Object.assign(new Error('retry later'), { code })
+      streams[0]!.stream.poison(error)
+      await vi.advanceTimersByTimeAsync(500)
+      expect(model.getSnapshot().rowStates).toEqual({ alice: 'error', bob: 'error' })
+      expect(streams).toHaveLength(1)
+      await vi.advanceTimersByTimeAsync(500)
+      expect(streams).toHaveLength(2)
+      for (const { options } of streams) options.open(new AbortController().signal)
+      expect(rowsCalls).toEqual([{ sessionIds: ids }, { sessionIds: ids }])
+      streams[1]!.stream.push({ type: 'rows', jobs: jobsByOwner })
+      await vi.advanceTimersByTimeAsync(0)
+      expect(model.getSnapshot().rowStates).toEqual({ alice: 'ready', bob: 'ready' })
+      streams[1]!.stream.poison(error)
+      await vi.advanceTimersByTimeAsync(0)
+      release()
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(streams).toHaveLength(2)
+      expect(model.getSnapshot().rowStates).toBeUndefined()
+    } finally {
+      vi.useRealTimers()
+      await ctx.fiber.dispose()
+    }
+  })
+})
 
 describe('ClientJobs roster streams', () => {
   it('forwards a kill to the job namespace and returns the Remote verdict', async () => {

@@ -160,6 +160,14 @@ describe('JobController Remote Session resources', () => {
     }
   })
 
+  it('names every batch member without relying on the single-session resolver', async () => {
+    const { ctx, session, controller } = await harness()
+    const sessionIds = [session.id, SessionId('another')]
+    expect(resourcesOf(controller, ctx.typert, 'listMany', ['request'], { request: { sessionIds } }))
+      .toEqual(sessionIds.map(id => ({ kind: 'session', id })))
+    expect(resourcesOf(controller, ctx.typert, 'listMany', ['request'], { request: { sessionIds: [] } })).toBeUndefined()
+  })
+
   it('falls back to the global resource for a follow of an unowned job', async () => {
     // An unowned job is observer-visible to any caller, so its request names
     // no Session and the resolver has nothing to answer.

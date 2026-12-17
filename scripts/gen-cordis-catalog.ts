@@ -1036,6 +1036,7 @@ export const LINK_MAP: Readonly<Record<string, string>> = {
   JobFollowFrame: 'jobs.md',
   JobFollowRequest: 'jobs.md',
   JobListFrame: 'jobs.md',
+  JobListManyRequest: 'jobs.md',
   JobListRequest: 'jobs.md',
   JobRead: 'jobs.md',
   JobView: 'jobs.md',

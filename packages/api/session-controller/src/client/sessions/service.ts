@@ -20,7 +20,7 @@ import { SessionManager } from './manager.ts'
 import type { SessionRemotes } from './remotes.ts'
 import type { SessionListPhase, SessionListSnapshot, SessionSearchResultItem, SessionProjectionSnapshot } from './manager.ts'
 import type { Session } from './session.ts'
-import type { SessionListEntry } from './lineage.ts'
+import type { SessionListEntry, TitleState } from './lineage.ts'
 import type { SessionHistoryCacheBudget } from '../../history-cache-budget.ts'
 import type { DesktopHistoryBridge } from '../../desktop-history-cache.ts'
 
@@ -29,6 +29,8 @@ export interface SessionSummary {
   id: SessionId
   /** Latest durable log-backed title, absent until the host projects one. */
   title?: string
+  /** For relay Sessions, distinguish an explicitly absent title from an outstanding read. */
+  titleState?: TitleState
   /** Human-facing label: durable title, project basename, then session id. */
   displayTitle: string
   cwd?: string
@@ -402,6 +404,14 @@ export class ClientSessions implements ISessions {
   }
 
   /**
+   * Retry the title snapshot for one relay Host in this window.
+   * @param sessionId - visible Session on the affected Host.
+   */
+  retryTitleSync(sessionId: SessionId): void {
+    this.manager.retryTitleSync(sessionId)
+  }
+
+  /**
    * Search the Host's visible message-content index. Results stay
    * request-local; the list snapshot remains the metadata authority.
    * @param query - non-blank literal phrase.
@@ -429,6 +439,14 @@ export class ClientSessions implements ISessions {
    */
   handleRelaySnapshot(snapshot: Parameters<SessionManager['handleRelaySnapshot']>[0]): void {
     this.manager.handleRelaySnapshot(snapshot)
+  }
+
+  /**
+   * Apply a relay's pending, failed or revoked catalog notice.
+   * @param notice - window-scoped synchronization state.
+   */
+  handleRelaySyncState(notice: Parameters<SessionManager['handleRelaySyncState']>[0]): void {
+    this.manager.handleRelaySyncState(notice)
   }
 
   /**
@@ -792,6 +810,7 @@ export class ClientSessions implements ISessions {
           ? {}
           : { projectionValues: entry.projectionValues }),
         ...(entry.title !== undefined ? { title: entry.title } : {}),
+        ...(entry.titleState !== undefined ? { titleState: entry.titleState } : {}),
         ...(entry.cwd !== undefined ? { cwd: entry.cwd } : {}),
         ...(entry.parentSessionId !== undefined ? { parentId: entry.parentSessionId } : {}),
         ...(entry.origin !== undefined ? { origin: entry.origin } : {}),

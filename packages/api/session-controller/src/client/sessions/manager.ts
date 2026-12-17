@@ -7,6 +7,8 @@ import type { SessionProjectionMap, SessionProjectionViewValues } from '@deepsee
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import type {
   RelaySessionSnapshot,
+  RelaySyncAck,
+  RelaySyncState,
   SessionAddress,
   SessionControlBaseline,
   SessionControlFrame,
@@ -23,8 +25,9 @@ import { isRemoteFailure } from '@deepseek-ai/dsh-api-gateway/client'
 import { assertNever } from '@deepseek-ai/dsh-util-values'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
 import type { RemoteFailure, RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
-import type { SessionListEntry, TitledSessionSummary } from './lineage.ts'
+import type { SessionListEntry, TitledSessionSummary, TitleState } from './lineage.ts'
 import { flattenLineage } from './lineage.ts'
+import { RelaySubscription, type RelayHostSync } from './relay-subscription.ts'
 // Type-only merge edge: the title domain's client-namespace outlet declares
 // the 'title' projection key this manager projects into list rows (and any
 // useProjection('title') consumer reads). Zero value imports by construction.
@@ -91,14 +94,6 @@ interface ProjectionInflight {
 
 type ProjectionLoad = Omit<SessionProjectionSnapshot, 'values'>
 
-interface RelaySubscription {
-  readonly clientId: string
-  readonly revisions: Map<string, number>
-  readonly revoked: Set<string>
-  enabled: boolean
-  confirmation?: AbortController
-}
-
 type SessionListMutation =
   | { kind: 'relay'; rows: ReadonlyMap<SessionId, SessionSummary>; removed: ReadonlySet<SessionId> }
   | { kind: 'upsert' | 'placeholder'; summary: SessionSummary }
@@ -136,6 +131,7 @@ export class SessionManager {
     subscribe: listener => this.historyUsageNotifier.subscribe(listener),
   }
   private relaySubscription: RelaySubscription | undefined
+  private readonly relayHosts = new Map<string, RelayHostSync>()
   private generation: number | undefined
   private lastGeneration: number | undefined
   private retiredCatalogEpoch = 0
@@ -346,7 +342,7 @@ export class SessionManager {
   async dispose(): Promise<void> {
     this.disposed = true
     this.notifier.dispose()
-    this.relaySubscription?.confirmation?.abort()
+    this.relaySubscription?.dispose()
     this.relaySubscription = undefined
     this.desktopHistory?.dispose()
     clearTimeout(this.ownerNoticeTimer)
@@ -534,7 +530,7 @@ export class SessionManager {
    * @returns completion of the current or newly started read.
    */
   refreshProjections(sessionId: SessionId): Promise<void> {
-    if (this.catalogBlocked || this.history.awaitingOwner || this.relayHistorySuspended(sessionId)) return Promise.resolve()
+    if (this.catalogBlocked || this.history.awaitingOwner || this.relayWriteBlocked(sessionId)) return Promise.resolve()
     const existing = this.projectionInflight.get(sessionId)
     if (existing !== undefined) return existing.promise
     if (this.projectionLoads.get(sessionId)?.state === 'ready') return Promise.resolve()
@@ -590,33 +586,46 @@ export class SessionManager {
 
   private requestList(subscription?: RelaySubscription) {
     if (!subscription?.enabled) return this.remote.session.list({ incrementalRelay: true })
-    return this.remote.session.list({ incrementalRelay: true, relaySnapshotVersion: 1, relayEventClientId: subscription.clientId })
+    return this.remote.session.list(subscription.headers)
   }
 
-  // The first list remains usable while the relay binds snapshots to this window's event stream.
-  private async confirmRelay(subscription: RelaySubscription, retryMs = 1000): Promise<void> {
-    const controller = new AbortController()
-    subscription.confirmation = controller
-    subscription.enabled = true
-    try {
-      const result = await this.remote.session.list({
-        incrementalRelay: true, relaySnapshotVersion: 1, relayEventClientId: subscription.clientId,
-      }, controller.signal)
-      if (!controller.signal.aborted && result.ok) {
-        subscription.enabled = result.value.relaySnapshotVersion === 1
-        delete subscription.confirmation
-        return
-      }
-    } catch (error) {
-      if (!controller.signal.aborted && !isRemoteFailure(error)) console.error('[session-controller] relay snapshot confirmation failed:', error)
+  private relayHost(serverId: string): RelayHostSync {
+    let host = this.relayHosts.get(serverId)
+    if (!host) {
+      host = { state: 'pending', requiresRoute: false, withdrawn: new Set() }
+      this.relayHosts.set(serverId, host)
     }
-    // The relay may have switched this stream before its reply was lost.
-    // Accept its snapshots and retry the same binding until either proves it.
-    if (controller.signal.aborted) return
-    const timer = setTimeout(() => {
-      void this.confirmRelay(subscription, Math.min(retryMs * 2, 60_000))
-    }, retryMs)
-    controller.signal.addEventListener('abort', () => { clearTimeout(timer) }, { once: true })
+    return host
+  }
+
+  /**
+   * Retry the remote list in the window that lost the title.
+   * @param sessionId - one visible row on the requested Host.
+   */
+  retryTitleSync(sessionId: SessionId): void {
+    const serverId = relayServer(sessionId)
+    if (serverId && this.summaries.some(row => row.sessionId === sessionId)) this.requestRelaySync(serverId)
+  }
+
+  private requestRelaySync(serverId: string): void {
+    if (this.disposed || this.catalogBlocked || this.history.awaitingOwner || this.generation === undefined) return
+    const host = this.relayHost(serverId)
+    if (host.state === 'revoked') return
+    host.state = 'pending'
+    this.notifier.markDirty()
+    const subscription = this.relaySubscription
+    if (!subscription?.sync) {
+      // A previous relay has no Host-scoped refresh. The ordinary pull confirms its own stream.
+      void this.refreshList()
+      return
+    }
+    // An early route is insufficient. The owner announcement will initiate the authorized read.
+    if (host.requiresRoute && !this.history.localPresentation) return
+    void subscription.refresh(serverId).then((result) => {
+      if (result !== 'failed' || this.relaySubscription !== subscription || host.state !== 'pending') return
+      host.state = 'failed'
+      this.notifier.markDirty()
+    })
   }
 
   /** Full refresh via session.list (single-flight within one Host generation). */
@@ -633,21 +642,27 @@ export class SessionManager {
       try {
         const subscription = this.relaySubscription
         const optedIn = subscription?.enabled === true
+        const negotiated = subscription?.sync === true
         let result = await this.requestList(subscription)
         if (this.listMutations !== mutations) return
-        if (subscription && optedIn && result.ok) {
-          subscription.confirmation?.abort()
-          subscription.enabled = result.value.relaySnapshotVersion === 1
-          if (!subscription.enabled) {
-            // An older relay can interpret extra request fields as a blocking, partial list.
-            result = await this.requestList()
-            if (this.listMutations !== mutations) return
-          }
+        if (subscription && optedIn && result.ok && (result.value.relaySnapshotVersion !== 1
+          || (negotiated && result.value.relaySyncVersion !== 1))) {
+          // An older relay can interpret extra request fields as a blocking, partial list.
+          subscription.renegotiate()
+          result = await this.requestList()
+          if (this.listMutations !== mutations) return
         }
         if (result.ok) {
+          const confirm = subscription && result.value.relaySnapshotVersion === 1
+            && (!subscription.enabled || (!negotiated && result.value.relaySyncVersion === 1))
+          subscription?.offered(result.value)
+          if (subscription?.sync) {
+            for (const serverId of result.value.relaySyncServers ?? []) this.requireRelayRoute(serverId)
+          }
           // A cold checkpoint can trail a live activity notification already displayed.
           const currentById = new Map(established.map(summary => [summary.sessionId, summary]))
-          const incoming = result.value.items.map((summary) => {
+          const incoming = result.value.items.filter(row => !this.relayRowRevoked(row.sessionId)).map((row) => {
+            const summary = catalogRow(row)
             const previous = currentById.get(summary.sessionId)?.updatedAt ?? 0
             return previous > summary.updatedAt ? { ...summary, updatedAt: previous } : summary
           })
@@ -676,7 +691,9 @@ export class SessionManager {
           const summaries = mutations.reduce(applyMutation, baseline)
           const available = new Set(summaries.map(summary => summary.sessionId))
           for (const summary of this.summaries) {
-            if (available.has(summary.sessionId) || !this.relayHistorySuspended(summary.sessionId)) continue
+            if (available.has(summary.sessionId)) continue
+            const serverId = relayServer(summary.sessionId)
+            if (!serverId || !this.history.isRelaySuspended(serverId)) continue
             summaries.push(summary)
             available.add(summary.sessionId)
           }
@@ -706,9 +723,7 @@ export class SessionManager {
           for (const s of result.value.items) {
             if (!removedSincePull.has(s.sessionId)) this.applySummaryProjections(s)
           }
-          if (subscription && !subscription.enabled && result.value.relaySnapshotVersion === 1) {
-            void this.confirmRelay(subscription)
-          }
+          if (confirm) void subscription.confirm()
         } else {
           this.listState = 'error'
           this.listError = result.error
@@ -720,6 +735,9 @@ export class SessionManager {
         this.listError = error
       } finally {
         if (this.listMutations === mutations) {
+          if (this.listState === 'error' && !this.relaySubscription?.sync) {
+            for (const host of this.relayHosts.values()) if (host.state === 'pending') host.state = 'failed'
+          }
           this.listMutations = null
           this.listInflight = null
           this.notifier.markDirty()
@@ -854,7 +872,7 @@ export class SessionManager {
    * Local create/fork placeholders only fill metadata on an existing row.
    */
   private mergeSummary(summary: SessionSummary): void {
-    this.recordMutation({ kind: 'upsert', summary })
+    this.recordMutation({ kind: 'upsert', summary: catalogRow(summary) })
   }
 
   /** Apply immediately and retain for replay when a list response is in flight. */
@@ -907,7 +925,7 @@ export class SessionManager {
       this.replaceControlBaseline(frame.value)
       return
     }
-    if (!frame.changes.length || this.relayHistorySuspended(frame.sessionId)) return
+    if (!frame.changes.length || this.relayWriteBlocked(frame.sessionId)) return
     const store = this.projectionStore(frame.sessionId)
     const seq = SessionSeq(frame.seq)
     const before = store.values()
@@ -922,7 +940,7 @@ export class SessionManager {
     let changed = false
     for (const [sessionId, block] of Object.entries(baseline.projections)) {
       const id = sessionId as SessionId
-      if (this.relayHistorySuspended(id)) continue
+      if (this.relayWriteBlocked(id)) continue
       if (!this.projectionStores.has(id) && !Object.keys(block.values).length) continue
       const store = this.projectionStore(id)
       const asOfSeq = sessionSeqCursor(block.asOfSeq)
@@ -937,24 +955,87 @@ export class SessionManager {
   }
 
   /**
+   * Record outstanding deliveries independently of the local list RPC and the transport state.
+   * @param notice - the negotiated window and relay Host concerned.
+   */
+  handleRelaySyncState(notice: RelaySyncState): void {
+    const subscription = this.relaySubscription
+    if (!subscription?.sync || this.catalogBlocked || !relayRecord(notice) || notice.relayEventClientId !== subscription.clientId
+      || typeof notice.serverId !== 'string' || !/^[0-9a-f]{8}$/u.test(notice.serverId) || typeof notice.requiresRoute !== 'boolean'
+      || !['pending', 'failed', 'revoked'].includes(notice.state)) return
+    const { serverId, state } = notice
+    const previous = this.relayHosts.get(serverId)
+    if (previous?.state === state && (state === 'revoked' || previous.requiresRoute === notice.requiresRoute)) return
+    if (state === 'revoked') {
+      this.revokeRelayRoute(serverId)
+      return
+    }
+    const host = this.relayHost(serverId)
+    if (host.state === 'revoked' && state !== 'pending') return
+    if (notice.requiresRoute) this.requireRelayRoute(serverId)
+    else if (host.state === 'revoked') host.requiresRoute = false
+    host.state = state
+    this.notifier.markDirty()
+  }
+
+  private requireRelayRoute(serverId: string): void {
+    const host = this.relayHost(serverId)
+    if (host.requiresRoute) return
+    host.requiresRoute = true
+    // Older per-row events may have preceded the offer. They carry no authorization proof.
+    if ((!this.history.currentRoute(serverId)?.available || !this.history.localPresentation) && !this.history.isRelaySuspended(serverId)) {
+      this.revokeHistory(address => historyServer(address) === serverId, historyUnavailable(), false)
+    }
+  }
+
+  private snapshotDenial(snapshot: RelaySessionSnapshot, host: RelayHostSync): RelaySyncAck['result'] | undefined {
+    const { serverId, routeEpoch } = snapshot
+    const route = this.history.currentRoute(serverId)
+    if (host.state === 'revoked') return 'unauthorized'
+    if (route?.suspended || this.history.awaitingOwner) return 'suspended'
+    if (snapshot.relaySyncVersion === 1 && (host.requiresRoute || route !== undefined || routeEpoch !== undefined)) {
+      if (!route?.available || this.history.localPresentation === undefined) return 'unauthorized'
+      if (routeEpoch === undefined) return 'invalid'
+    }
+    if (host.requiresRoute && !route?.available) return 'unauthorized'
+    if (routeEpoch !== undefined && routeEpoch !== route?.routeEpoch) return 'stale'
+    if (host.withdrawn.size && snapshot.items.some(row => host.withdrawn.has(row.sessionId))) return 'unauthorized'
+  }
+
+  /**
    * Apply one relay's authorized primary rows without disturbing other Hosts or newer live events.
    * @param snapshot - virtual rows from the current window's negotiated event stream.
    */
   handleRelaySnapshot(snapshot: RelaySessionSnapshot): void {
     const subscription = this.relaySubscription
-    if (!subscription?.enabled || this.catalogBlocked || this.history.awaitingOwner) return
+    if (!subscription?.enabled || this.catalogBlocked || !relayRecord(snapshot)) return
+    if (subscription.sync && (snapshot.relaySyncVersion !== 1 || snapshot.relayEventClientId !== subscription.clientId)) return
+    if (!subscription.sync && snapshot.relaySyncVersion !== undefined) return
     const validated = indexRelaySnapshot(snapshot)
     if (!validated) {
       console.warn('[session-controller] ignored malformed relay snapshot, retaining current Sessions')
+      void subscription.acknowledge(snapshot, 'invalid')
       return
     }
     const { serverId, revision, complete, items } = snapshot
-    if (revision <= (subscription.revisions.get(serverId) ?? 0)
-      || subscription.revoked.has(serverId) || this.history.currentRoute(serverId)?.suspended) return
-    const { belongs, protectedIds, incoming } = validated
-    subscription.confirmation?.abort()
-    delete subscription.confirmation
+    if (revision <= (subscription.revisions.get(serverId) ?? 0)) {
+      void subscription.acknowledge(snapshot, 'stale')
+      return
+    }
+    const host = this.relayHost(serverId)
+    const denial = this.snapshotDenial(snapshot, host)
+    // Remember delivery order even for suspended snapshots. They must never become valid on resume.
     subscription.revisions.set(serverId, revision)
+    if (denial) {
+      if (denial === 'suspended' || (denial === 'unauthorized' && !host.withdrawn.size && host.state !== 'revoked')) {
+        host.state = 'pending'
+        this.notifier.markDirty()
+      }
+      void subscription.acknowledge(snapshot, denial)
+      return
+    }
+    const { belongs, protectedIds, incoming } = validated
+    subscription.confirmed()
     const removed = new Set<SessionId>()
     const rows = new Map<SessionId, SessionSummary>()
     for (const current of this.summaries) {
@@ -972,11 +1053,15 @@ export class SessionManager {
       if (merged !== current) rows.set(id, merged)
     }
     for (const [id, row] of incoming) {
-      if (!protectedIds.has(id) && !this.addresses.has(id)) rows.set(id, row)
+      if (!protectedIds.has(id) && !this.addresses.has(id)) rows.set(id, catalogRow(row))
     }
     // Queue projection notifications before the list's microtask so subscribers see one coherent batch.
+    let changed = false
     for (const row of items) {
-      if (!protectedIds.has(row.sessionId) && !this.addresses.has(row.sessionId)) this.applySummaryProjections(row, true)
+      if (protectedIds.has(row.sessionId) || this.addresses.has(row.sessionId)) continue
+      const before = this.projectionStores.get(row.sessionId)?.values()
+      this.applySummaryProjections(row, true)
+      if (before !== this.projectionStores.get(row.sessionId)?.values()) changed = true
     }
     if (removed.size) {
       this.revokeHistory(address => removed.has(address.kind === 'session' ? address.sessionId : address.parentSessionId),
@@ -997,6 +1082,14 @@ export class SessionManager {
       if (row.running) this.engagedSessions.add(id)
       this.sessions.get(id)?.handleListed(this.effectiveBlank(row), row.running)
     }
+    // A missing projection is not evidence of an untitled Session. An explicit null is.
+    const applied = complete && this.summaries.every(row => !belongs(row.sessionId) || row.origin === 'subagent'
+      || this.projectionStores.get(row.sessionId)?.get('title') !== undefined)
+    const state = applied ? 'applied' : 'failed'
+    if (changed || host.state !== state) this.notifier.markDirty()
+    host.state = state
+    subscription.cancel(serverId)
+    void subscription.acknowledge(snapshot, applied ? 'applied' : 'incomplete')
   }
 
   /**
@@ -1004,7 +1097,7 @@ export class SessionManager {
    * @param summary - current Host summary for the added Session.
    */
   handleSessionAdded(summary: SessionSummary): void {
-    if (this.catalogBlocked) return
+    if (this.catalogBlocked || this.relayRowRevoked(summary.sessionId)) return
     this.mergeSummary(summary)
     if (!this.disposed && summary.running) this.engagedSessions.add(summary.sessionId)
     this.sessions.get(summary.sessionId)?.handleListed(this.effectiveBlank(summary), summary.running)
@@ -1043,7 +1136,7 @@ export class SessionManager {
    * this connection's seqs, so it only fills keys no sequenced row holds.
    */
   private applyListBlock(sessionId: SessionId, block: SessionProjectionHints, primary = false): void {
-    if (this.relayHistorySuspended(sessionId)) return
+    if (this.relayWriteBlocked(sessionId)) return
     const store = this.projectionStore(sessionId, primary)
     switch (block.kind) {
       case 'sequenced': {
@@ -1136,18 +1229,19 @@ export class SessionManager {
    */
   connectHistory(generation: number | undefined, eventClientId?: string): void {
     if (this.generation === generation) return
-    this.relaySubscription?.confirmation?.abort()
+    this.relaySubscription?.dispose()
     this.relaySubscription = generation !== undefined && eventClientId
-      ? { clientId: eventClientId, enabled: false, revisions: new Map(), revoked: new Set() }
+      ? new RelaySubscription(eventClientId, this.remote)
       : undefined
     clearTimeout(this.ownerNoticeTimer)
     this.pendingRelayRoutes.length = 0
     for (const session of this.sessions.values()) session.cancelHistoryFallback()
+    if (this.generation !== undefined) this.fenceCatalogReads()
     this.generation = generation
     if (generation !== undefined) {
       this.lastGeneration = generation
       this.catalogBlocked = false
-    } else this.fenceCatalogReads()
+    }
     this.updateHistoryAuthorization(() => { this.history.connect(generation) })
     if (generation !== undefined && this.history.localPresentation !== undefined && !this.history.hasSuspendedRelay) {
       // An older Host can reconnect without advertising verified history. If a relay is parked,
@@ -1187,6 +1281,11 @@ export class SessionManager {
     if (replaced() || wasWaiting) {
       this.restartControl?.()
       this.handleConnected()
+    } else if (!previous && this.relaySubscription?.sync) {
+      // Some event transports deliver the remote route before the local owner.
+      for (const [serverId, host] of this.relayHosts) {
+        if (host.state !== 'applied' && this.history.currentRoute(serverId)?.available) this.requestRelaySync(serverId)
+      }
     }
     for (const route of pending) this.handleHistoryRoute(route)
   }
@@ -1206,12 +1305,33 @@ export class SessionManager {
       if (this.desktopHistory !== undefined) this.revokeDesktopRoute(route.serverId, route.revokedCacheEpoch)
       return
     }
-    if (!route.available && route.suspended !== true && route.continuityEpoch !== undefined && this.history.isCurrentRoute(route)) {
+    if (!route.available && route.suspended !== true && this.history.isCurrentRoute(route)) {
       this.revokeRelayRoute(route.serverId)
       return
     }
+    const { serverId } = route
+    const previous = this.history.currentRoute(serverId)
+    if (!previous && !route.available && route.suspended) {
+      // A newly attached window can receive a suspension before it has ever held a verified grant.
+      this.requireRelayRoute(serverId)
+      this.relaySubscription?.cancel(serverId)
+      this.notifier.markDirty()
+      return
+    }
+    const known = this.relayHosts.has(serverId)
     this.updateHistoryAuthorization(() => { this.history.updateRoute(route) })
-    if (route.available && this.history.isCurrentRoute(route)) this.relaySubscription?.revoked.delete(route.serverId)
+    const current = this.history.currentRoute(serverId)
+    if (!current || current === previous) return
+    const host = this.relayHost(serverId)
+    host.requiresRoute = true
+    host.state = 'pending'
+    this.relaySubscription?.cancel(serverId)
+    if (current.available) {
+      if (current.routeEpoch !== previous?.routeEpoch) host.withdrawn.clear()
+      // This edge must also work after the previous refresh cleared every projection store.
+      if (known || previous || this.relaySubscription?.sync) this.requestRelaySync(serverId)
+    }
+    this.notifier.markDirty()
   }
 
   /**
@@ -1219,7 +1339,8 @@ export class SessionManager {
    * @param invalidation - revoked Session in the current relay route.
    */
   handleHistoryUnshared(invalidation: SessionHistoryInvalidation): void {
-    if (!this.history.isCurrentRoute(invalidation)) return
+    if (!this.history.isCurrentRoute(invalidation) || relayServer(invalidation.sessionId) !== invalidation.serverId) return
+    this.relayHost(invalidation.serverId).withdrawn.add(invalidation.sessionId)
     const grant = this.history.authorization({ kind: 'session', sessionId: invalidation.sessionId })
     this.desktopHistory?.revoke(invalidation.sessionId, grant?.route)
     this.recordMutation({ kind: 'remove', sessionId: invalidation.sessionId })
@@ -1252,7 +1373,7 @@ export class SessionManager {
     if (generation !== this.generation && !(rejected && this.generation === undefined && generation === this.lastGeneration)) return
     clearTimeout(this.ownerNoticeTimer)
     this.pendingRelayRoutes.length = 0
-    this.relaySubscription?.confirmation?.abort()
+    this.relaySubscription?.dispose()
     this.relaySubscription = undefined
     if (rejected) {
       this.desktopHistory?.withdraw()
@@ -1277,6 +1398,8 @@ export class SessionManager {
 
   private clearCatalog(): void {
     this.fenceCatalogReads()
+    for (const serverId of this.relayHosts.keys()) this.relaySubscription?.cancel(serverId)
+    this.relayHosts.clear()
     this.summaries = []
     this.engagedSessions.clear()
     this.projectionLoads.clear()
@@ -1289,25 +1412,33 @@ export class SessionManager {
     const previousScopes = new Map([...this.projectionStores.keys()].map(id => [id, this.historyProof({ kind: 'session', sessionId: id })]))
     const prior = [...this.sessions.values()].map(session => ({ session, ...this.historyProof(session.historyAddress()) }))
     update()
-    const refresh = new Set<SessionId>()
+    let refresh = false
     for (const [id, previous] of previousScopes) {
       const address = { kind: 'session', sessionId: id } as const
       const next = this.historyProof(address)
-      if (next.live === previous.live && next.display === previous.display) continue
-      const local = historyServer(address) === undefined
+      const serverId = historyServer(address)
+      if (next.live === previous.live && next.display === previous.display && (connected || !serverId)) continue
       if (previous.display !== undefined && next.display === previous.display) {
         this.projectionStores.get(id)?.resetForReconnect()
-        if (!local) refresh.add(id)
-      } else if (!local) {
-        this.projectionStores.get(id)?.clear()
-        refresh.add(id)
+      } else if (serverId) this.projectionStores.get(id)?.clear()
+      if (serverId) {
+        this.projectionInflight.get(id)?.controller.abort()
+        this.projectionInflight.delete(id)
+        this.projectionLoads.delete(id)
+        const host = this.relayHost(serverId)
+        if (host.state !== 'revoked') host.state = 'pending'
+        this.relaySubscription?.cancel(serverId)
+        refresh = true
       }
     }
-    if (refresh.size > 0) {
-      this.fenceCatalogReads()
+    if (refresh) {
       if (connected) {
         this.restartControl?.()
-        void this.refreshList()
+        // Older relays can still include remote rows in the baseline itself.
+        if (!this.relaySubscription?.sync && !this.history.awaitingOwner) {
+          this.fenceCatalogReads()
+          void this.refreshList()
+        }
       }
       this.notifier.markDirty()
     }
@@ -1321,18 +1452,33 @@ export class SessionManager {
     return { live: this.history.authorization(address), display: this.history.presentation(address) }
   }
 
-  private relayHistorySuspended(id: SessionId): boolean {
-    const serverId = historyServer({ kind: 'session', sessionId: id })
-    return serverId !== undefined && this.history.isRelaySuspended(serverId)
+  private relayWriteBlocked(id: SessionId): boolean {
+    const serverId = relayServer(id)
+    if (!serverId) return false
+    const route = this.history.currentRoute(serverId)
+    const host = this.relayHosts.get(serverId)
+    if (route?.suspended || this.history.awaitingOwner || this.relayRowRevoked(id)) return true
+    if (this.generation === undefined && this.lastGeneration !== undefined) return true
+    // Compatibility additions can race the first list. They cannot establish a verified route.
+    if (this.relaySubscription?.opening) return !route?.available || !this.history.localPresentation
+    return !!host?.requiresRoute && (!route?.available || (!!this.relaySubscription?.sync && !this.history.localPresentation))
+  }
+
+  private relayRowRevoked(id: SessionId): boolean {
+    const serverId = relayServer(id)
+    const host = serverId && this.relayHosts.get(serverId)
+    return !!host && (host.state === 'revoked' || host.withdrawn.has(id))
   }
 
   private revokeRelayRoute(serverId: string): void {
-    this.relaySubscription?.revoked.add(serverId)
+    this.relaySubscription?.cancel(serverId)
+    const host = this.relayHost(serverId)
+    host.state = 'revoked'
     this.history.endRoute(serverId)
-    this.fenceCatalogReads()
-    this.summaries = this.summaries.filter(({ sessionId }) => historyServer({ kind: 'session', sessionId }) !== serverId)
-    this.revokeHistory(address => historyServer(address) === serverId, historyUnavailable())
-    this.notifier.markDirty()
+    const removed = new Set(this.summaries.filter(row => relayServer(row.sessionId) === serverId).map(row => row.sessionId))
+    this.recordMutation({ kind: 'relay', rows: new Map(), removed })
+    this.revokeHistory(address => historyServer(address) === serverId, historyUnavailable(), 'control')
+    for (const id of removed) this.engagedSessions.delete(id)
   }
 
   private handleHistoryFailure(address: SessionAddress, grant: HistoryAuthorization | undefined, error: RemoteFailure): void {
@@ -1449,17 +1595,26 @@ export class SessionManager {
 
   private resetProjectionEpoch(matches: (id: SessionId) => boolean, refresh = true): void {
     this.restartControl?.()
-    this.listMutations = null
-    this.listInflight = null
+    const remote = new Set<string>()
+    let local = false
     for (const [id, store] of this.projectionStores) {
       if (!matches(id)) continue
+      const serverId = relayServer(id)
+      if (serverId) remote.add(serverId)
+      else local = true
       this.projectionInflight.get(id)?.controller.abort()
       this.projectionInflight.delete(id)
       this.projectionLoads.delete(id)
       store.clear()
     }
-    if (refresh) void this.refreshList()
-    else this.notifier.markDirty()
+    if (refresh && !local && remote.size && this.relaySubscription?.sync) {
+      for (const serverId of remote) this.requestRelaySync(serverId)
+    } else {
+      this.listMutations = null
+      this.listInflight = null
+      if (refresh) void this.refreshList()
+    }
+    this.notifier.markDirty()
   }
 
   /**
@@ -1470,6 +1625,10 @@ export class SessionManager {
    */
   handleConnected(): void {
     if (this.catalogBlocked || this.history.awaitingOwner) return
+    for (const row of this.summaries) {
+      const serverId = relayServer(row.sessionId)
+      if (serverId && !this.relayRowRevoked(row.sessionId)) this.relayHost(serverId).state = 'pending'
+    }
     for (const [id, store] of this.projectionStores) {
       if (this.history.presentation({ kind: 'session', sessionId: id }) !== undefined) store.resetForReconnect()
       else store.clear()
@@ -1489,12 +1648,22 @@ export class SessionManager {
     for (const session of this.sessions.values()) session.resumeHistoryFollow()
   }
 
+  private titleState(id: SessionId, title: unknown): TitleState | undefined {
+    const serverId = relayServer(id)
+    if (!serverId) return
+    if (this.history.isRelaySuspended(serverId)) return 'offline'
+    if (!this.relayWriteBlocked(id) && (typeof title === 'string' || title === null)) return 'ready'
+    const host = this.relayHosts.get(serverId)
+    return host?.state === 'failed' ? 'failed' : 'syncing'
+  }
+
   private buildListSnapshot(): SessionListSnapshot {
     const merged: TitledSessionSummary[] = this.summaries.map((summary) => {
       // List rows read the generic 'title' projection key (host-computed unit
       // value; there is no dedicated title frame).
       const projectionStore = this.projectionStores.get(summary.sessionId)
       const title = projectionStore?.get('title')
+      const titleState = this.titleState(summary.sessionId, title)
       const projectionValues = projectionStore?.values()
       const metadata = projectionValues?.sessionListMetadata
       return {
@@ -1502,7 +1671,8 @@ export class SessionManager {
         // Cached list hints can precede a history opening or control update.
         blank: this.effectiveBlank(summary) && metadata?.blank !== false,
         updatedAt: Math.max(summary.updatedAt, metadata?.lastPromptAt ?? 0, projectionValues?.sessionLastTurnAt ?? 0),
-        ...(typeof title === 'string' && title !== '' ? { title } : {}),
+        ...(titleState === undefined ? {} : { titleState }),
+        ...(typeof title === 'string' && title !== '' && titleState !== 'syncing' && titleState !== 'failed' ? { title } : {}),
         ...(projectionValues === undefined ? {} : { projectionValues }),
       }
     })
@@ -1513,7 +1683,7 @@ export class SessionManager {
         prev !== undefined && prev.updatedAt === entry.updatedAt && prev.running === entry.running
         && prev.blank === entry.blank
         && prev.parentSessionId === entry.parentSessionId && prev.cwd === entry.cwd
-        && prev.origin === entry.origin && prev.title === entry.title && prev.depth === entry.depth
+        && prev.origin === entry.origin && prev.title === entry.title && prev.titleState === entry.titleState && prev.depth === entry.depth
         && prev.formatStatus === entry.formatStatus
         && prev.projectionValues === entry.projectionValues
       ) return prev
@@ -1539,9 +1709,21 @@ export class SessionManager {
   }
 }
 
+function relayServer(sessionId: SessionId): string | undefined {
+  return historyServer({ kind: 'session', sessionId })
+}
+
+/** The projection store owns all relay title data, including the authority to erase it. */
+function catalogRow(row: SessionSummary): SessionSummary {
+  if (!relayServer(row.sessionId)) return row
+  const { titleSnapshot: _titleSnapshot, projections: _projections, ...summary } = row
+  return summary
+}
+
 /** The event carrier validates JSON. Check the complete relay batch before any omission can remove a row. */
 function indexRelaySnapshot(snapshot: RelaySessionSnapshot) {
   if (!relayRecord(snapshot) || typeof snapshot.serverId !== 'string' || !/^[0-9a-f]{8}$/u.test(snapshot.serverId)
+    || (snapshot.routeEpoch !== undefined && (typeof snapshot.routeEpoch !== 'string' || snapshot.routeEpoch.length === 0))
     || !Number.isSafeInteger(snapshot.revision) || snapshot.revision <= 0 || typeof snapshot.complete !== 'boolean'
     || !Array.isArray(snapshot.items) || !Array.isArray(snapshot.changedSessionIds)) return
   const prefix = `zr~${snapshot.serverId}~`
@@ -1573,7 +1755,8 @@ function validRelayRow(row: unknown): boolean {
   const validCursor = (seq: unknown) => typeof seq === 'number' && Number.isSafeInteger(seq) && seq >= -1 && !Object.is(seq, -0)
   const { projections, titleSnapshot } = row
   return (projections === undefined || (relayRecord(projections) && validCursor(projections.asOfSeq)
-      && (projections.kind === 'cached' || projections.kind === 'sequenced') && relayRecord(projections.values)))
+      && (projections.kind === 'cached' || projections.kind === 'sequenced') && relayRecord(projections.values)
+      && (projections.values.title === undefined || projections.values.title === null || typeof projections.values.title === 'string')))
     && (titleSnapshot === undefined || (relayRecord(titleSnapshot) && validCursor(titleSnapshot.asOfSeq)
       && (titleSnapshot.title === null || typeof titleSnapshot.title === 'string')))
 }

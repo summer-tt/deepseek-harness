@@ -66,6 +66,7 @@ const HISTORY_AUTHORIZATION_EVENTS = new Set([
   'api-session/history-unshared',
   'api-session/history-rewound',
   'api-session/relay-snapshot',
+  'api-session/relay-sync-state',
 ])
 
 /** Own Cordis registrations, generation pumping, waterfall dispatch, and HTTP replies. */

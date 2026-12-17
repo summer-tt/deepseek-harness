@@ -61,6 +61,10 @@ Client 列表刷新保留未变化的行对象，并在顺序和值均相同时�
 
 订阅事件的 Client 可以在 `session.list` 请求中指定 `incrementalRelay`，保留 `deferredRelayServers` 的已有列表行，并按连接用 `relayEventClientId` 协商 `relaySnapshotVersion: 1`。只有完整的 `api-session/relay-snapshot` 才能移除缺失的主会话。路由已撤销、ID 重复或属于其他 Host、修订号过期时，Client 会忽略整批数据。
 
+当中继还支持 `relaySyncVersion: 1` 时，Client 会在同一窗口的订阅请求中带上该字段。`relaySyncServers` 中的每台 Host 都需要有效的授权路由 `routeEpoch`。窗口会拒绝来自其他事件流的快照，并在恢复授权后请求新快照。`api-session/relay-sync-state` 通知窗口还有待同步的数据、同步失败或授权已撤销。窗口只为自己的快照通过 `session.list` 发送 `relaySyncAck` 回执，应用完整列表和标题后才回报 `applied`。仅完成列表 RPC 时，同步仍未完成。
+
+远端列表行通过 `titleState` 表示标题状态。投影提供了标题或明确返回 null 时为 `ready`，等待核验时为 `syncing`。路由暂停且授权连续时，窗口可以保留标题并标记为 `offline`。撤权后，窗口会清除标题。对于状态为 `failed` 的行，调用 `ctx.sessions.retryTitleSync(sessionId)` 可以重新请求所属 Host 的会话列表。旧版中继沿用原有的列表刷新方式，Client 不发送回执。
+
 后台 job 的名册行与观测流属于 [`dsh-api-job-controller`](../job-controller/README.zh.md)；控制流只承载投影。
 
 投影读取独立于其值保留加载与失败状态。重连会取消上一连接的读取，并重新加载已请求的投影；实时成员更新通过 control stream 到达。父 Agent 可用性来自 Host 摘要，在收到对应摘要或成功的列表 baseline 前保持未知。地址查找直接解析投影中的子项，不会选择它们或创建 scope。

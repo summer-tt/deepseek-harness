@@ -15,7 +15,7 @@ import type { PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots/client'
 import {
   HoverCard, IconArchiveOutlineRegular, MarqueeText,
   IconFolderCloseRegular, IconFolderOpenRegular,
-  IconNewChatOutlineRegular, IconPinFillRegular,
+  IconNewChatOutlineRegular, IconPinFillRegular, IconRefreshOutlineRegular,
   IconTriangleRightFillRegular, IconUnarchiveOutlineRegular, relativeTime, StateDot, Tooltip, useHoverMarquee, useRowDragPreview,
 } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { ShortcutCatalogEntry } from '@deepseek-ai/dsh-client-shortcuts/client'
@@ -53,9 +53,42 @@ type RowRenderSlots = PropsRenderSlots<
   | 'sidebar.session.row.hover'
 >['renderSlot']
 
-/** Row display title: blank rows show the localized New Session label. */
-function displayTitle(node: SessionNode, t: RowTranslate): string {
-  return node.blank ? t('session.new') : (node.title || t('session.untitled'))
+/** A missing title is unnamed only after synchronization, or for local history. */
+function displayTitle(node: SessionNode | SearchResultNode, t: RowTranslate): string {
+  if ('blank' in node && node.blank) return t('session.new')
+  switch (node.titleState) {
+    case 'syncing': return t('session.titleSyncing')
+    case 'failed': return t('session.titleSyncFailed')
+    case 'offline':
+      if (!node.title) return t('session.offline')
+      return t('session.offlineTitle', { title: node.title })
+    case 'ready':
+    case undefined: return node.title || t('session.untitled')
+    default: return assertNever(node.titleState)
+  }
+}
+
+function RetryTitleSync({ sessionId, retryTitleSync, t }: Pick<WorkspaceBrowserProps, 'retryTitleSync' | 't'> & {
+  sessionId: SessionNode['id']
+}) {
+  const label = t('session.retryTitleSync')
+  return (
+    <Tooltip label={label} side="bottom" align="end" delayMs={500} portal>
+      <button
+        type="button"
+        className={clsx(css.iconButton, css.retryTitle)}
+        aria-label={label}
+        onClick={(event) => {
+          event.stopPropagation()
+          // Retry removes this button. Keep keyboard focus on the same row.
+          event.currentTarget.closest<HTMLElement>('[role="treeitem"]')?.focus({ preventScroll: true })
+          retryTitleSync(sessionId)
+        }}
+      >
+        <IconRefreshOutlineRegular size={14} />
+      </button>
+    </Tooltip>
+  )
 }
 
 /** Localized compact relative time ("刚刚"/"5分钟" in zh, "now"/"5min" in en). */
@@ -308,7 +341,7 @@ function ProjectRow({
 
 /* v8 ignore next 3 -- closed-union backstop; only reached if the status is forged */
 function assertNever(value: never): never {
-  throw new Error(`unknown pending interaction: ${String(value)}`)
+  throw new Error(`unknown session row state: ${String(value)}`)
 }
 
 interface SessionStatus {
@@ -448,6 +481,7 @@ function SessionHoverContent({ node, cwd, now, renderSlot, t }: {
  * @param props.result - merged local/content search row.
  * @param props.currentId - selected session id.
  * @param props.onOpen - open the selected session.
+ * @param props.retryTitleSync - retry a failed title without leaving search.
  * @param props.onUnarchive - unarchive an archived result row.
  * @param props.useSessionAccess - the browser root's Session access Hook; the restore control
  * appears only while the snapshot allows `workspace/unarchiveSession` for that Session.
@@ -455,14 +489,14 @@ function SessionHoverContent({ node, cwd, now, renderSlot, t }: {
  * @returns the result row.
  */
 export function SearchResultItem({
-  result, currentId, onOpen, onUnarchive, useSessionAccess, t,
+  result, currentId, onOpen, onUnarchive, useSessionAccess, retryTitleSync, t,
 }: {
   result: SearchResultNode
   currentId: string | undefined
   onOpen: (id: SearchResultNode['id']) => void
   onUnarchive: (id: SearchResultNode['id']) => void
   t: RowTranslate
-} & Pick<WorkspaceBrowserProps, 'useSessionAccess'>) {
+} & Pick<WorkspaceBrowserProps, 'useSessionAccess' | 'retryTitleSync'>) {
   const selected = result.id === currentId
   const canUnarchive = useSessionAccess(result.id, 'workspace/unarchiveSession')
   const statuses = sessionStatuses(result, t)
@@ -471,6 +505,7 @@ export function SearchResultItem({
     <div
       className={clsx(css.searchResultRow, selected && css.selected, result.archived && css.archived)}
       role="treeitem"
+      tabIndex={result.titleState === undefined ? undefined : -1}
       aria-selected={selected}
       aria-description={result.archived ? t('toast.archivedNotOpenable') : undefined}
       onClick={() => { onOpen(result.id) }}
@@ -484,7 +519,10 @@ export function SearchResultItem({
             <SessionStatusDots statuses={statuses} />
           )}
         </span>
-        <span className={css.searchResultTitle}>{result.title || t('session.untitled')}</span>
+        <span className={css.searchResultTitle} aria-busy={result.titleState === 'syncing' || undefined}>
+          {displayTitle(result, t)}
+        </span>
+        {result.titleState === 'failed' && <RetryTitleSync sessionId={result.id} retryTitleSync={retryTitleSync} t={t} />}
         {result.archived && canUnarchive && (
           <span className={css.rowActions}>
             <Tooltip label={t('actions.unarchive')} side="bottom" align="end" delayMs={500} portal>
@@ -524,6 +562,7 @@ export function SearchResultItem({
  * @param props.currentId - selected session id (row highlight).
  * @param props.now - epoch ms for relative-time formatting.
  * @param props.onOpen - open a session by id.
+ * @param props.retryTitleSync - retry title synchronization without opening the Session.
  * @param props.onRenameRequest - open the rename dialog from a title double-click (id + current title);
  * called only after a single press on the title since the window last lost focus.
  * @param props.renderSlot - child-seat renderer for the row's action lists
@@ -540,7 +579,7 @@ export function SearchResultItem({
  */
 export function SessionNodeItem({
   node, workspaceGroupId, currentId, now, onOpen, onRenameRequest, renderSlot, renderFactorySlot, useContextMenuOpener,
-  useContextMenu, onReveal, drag, home, useSessionAccess, t,
+  useContextMenu, onReveal, drag, home, useSessionAccess, retryTitleSync, t,
 }: {
   useContextMenu: WorkspaceBrowserProps['useContextMenu']
   renderFactorySlot: WorkspaceBrowserProps['renderFactorySlot']
@@ -559,7 +598,7 @@ export function SessionNodeItem({
   /** Host account home; POSIX home-rooted hover paths display as `~`. */
   home?: string | undefined
   t: RowTranslate
-} & Pick<WorkspaceBrowserProps, 'useSessionAccess'> & PropsRenderSlots<
+} & Pick<WorkspaceBrowserProps, 'useSessionAccess' | 'retryTitleSync'> & PropsRenderSlots<
   | 'sidebar.workspaces.session.row.action'
   | 'sidebar.session.row.trailing'
   | 'sidebar.session.row.leading'
@@ -672,11 +711,13 @@ export function SessionNodeItem({
       <MarqueeText
         ref={titleRef}
         className={css.title}
+        aria-busy={node.titleState === 'syncing' || undefined}
         onMouseDown={armRename}
         onDoubleClick={row.blank || !renamable ? undefined : requestRename}
       >
         {title}
       </MarqueeText>
+      {!row.blank && row.titleState === 'failed' && <RetryTitleSync sessionId={row.id} retryTitleSync={retryTitleSync} t={t} />}
       {/* Blank rows have no first prompt, so neither trailing details nor
           actions for existing content are available. */}
       {!row.blank && (
