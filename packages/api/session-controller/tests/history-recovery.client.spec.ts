@@ -92,6 +92,40 @@ it('admits every cold view immediately, then budgets physical retries per openin
   })
 })
 
+for (const target of ['cold', 'restored']) {
+  it(`returns the old main view to the queue when switching to a ${target} session`, async ({ mock, start }) => {
+    const { ids, openings, publishInitial } = fixture(mock)
+    const { ctx } = await start()
+    await ctx.sessions.refresh()
+    using visible = ctx.sessions.retain(ids[0]!, main)
+    using first = ctx.sessions.retain(ids[1]!, recent)
+    using second = ctx.sessions.retain(ids[2]!, recent)
+    using third = ctx.sessions.retain(ids[3]!, recent)
+    await publishInitial(4)
+    await Promise.all([visible, first, second, third].map(ref => ref.ready))
+    expect(mock.streams.fail(FOLLOW, new RemoteStreamCarrierError('carrier lost'))).toBe(4)
+    await vi.waitFor(() => { expect(openings.map(item => item.id)).toEqual(ids.slice(0, 3)) })
+    if (target === 'restored') {
+      openings[1]!.publish()
+      await vi.waitFor(() => { expect(openings[3]?.id).toBe(ids[3]) })
+    }
+    using selected = ctx.sessions.retain(ids[target === 'cold' ? 4 : 1]!, main)
+    using parked = ctx.sessions.retain(ids[0]!, recent)
+    visible.release()
+    await vi.waitFor(() => { expect(openings[0]!.stream.signal.aborted).toBe(true) })
+    if (target === 'cold') {
+      await vi.waitFor(() => { expect(openings[3]?.id).toBe(ids[4]) })
+      openings[3]!.publish()
+    }
+    await selected.ready
+    expect(openings.slice(1).every(item => !item.stream.signal.aborted)).toBe(true)
+    expect(openings).toHaveLength(4)
+    second.release()
+    third.release()
+    await vi.waitFor(() => { expect(openings.at(-1)?.id).toBe(parked.sessionId) })
+  })
+}
+
 it('reuses the queued side tab for a command lookup, cancels the last connected owner and frees a failed slot', async ({ mock, start }) => {
   const { ids, openings, emit, publishInitial } = fixture(mock)
   const { ctx } = await start()

@@ -98,7 +98,8 @@ export class HistoryRecovery {
   private dispatch(): void {
     const counts: HistoryRecoveryCounts = { active: 0, queued: 0, mainView: 0, sidechat: 0, recentViews: 0, other: 0 }
     const waiting: { opening: Opening; source: Source }[] = []
-    const background: Opening[] = []
+    let background = 0
+    let demoted: Opening | undefined
     let main: Opening | undefined
     for (const opening of this.openings.values()) {
       const source = this.source(opening.id)
@@ -106,7 +107,11 @@ export class HistoryRecovery {
       if (opening.slot !== 'waiting') {
         counts.active++
         if (source === 'mainView') opening.slot = 'main'
-        else background.push(opening)
+        else {
+          if (opening.slot === 'main') demoted = opening
+          opening.slot = 'background'
+          background++
+        }
       } else if (source === 'mainView') main ??= opening
       else waiting.push({ opening, source })
     }
@@ -115,17 +120,13 @@ export class HistoryRecovery {
       counts.active++
       opening.ready.resolve()
     }
-    if (this.connected && main) {
-      // The old main view can become a recent view while both background slots are busy.
-      // Restart that opening through the Gateway, where it rejoins the queue at its new priority.
-      const demoted = background.find(opening => opening.slot === 'main')
-      if (counts.active > BACKGROUND_LIMIT && demoted) {
-        demoted.restart()
-        return
-      }
-      if (counts.active <= BACKGROUND_LIMIT) admit(main, 'main')
+    // A cold or already restored main view has no queued opening to trigger preemption.
+    if (this.connected && background > BACKGROUND_LIMIT && demoted) {
+      demoted.restart()
+      return
     }
-    let available = Math.min(BACKGROUND_LIMIT - background.length, BACKGROUND_LIMIT + 1 - counts.active)
+    if (this.connected && main && counts.active <= BACKGROUND_LIMIT) admit(main, 'main')
+    let available = Math.min(BACKGROUND_LIMIT - background, BACKGROUND_LIMIT + 1 - counts.active)
     while (this.connected && available-- > 0 && waiting.length > 0) {
       // Alternate priority with FIFO so a steady stream of side tabs cannot starve recent views.
       const next = waiting.reduce((best, candidate) => {

@@ -486,16 +486,24 @@ describe('Remote stream mux server downlink order', () => {
   }
 
   /** All first reads are pending before the burst, as when several history snapshots become ready together. */
-  async function firstFrames(values: (string | bigint)[], limit: number) {
+  async function firstFrames(values: (string | bigint)[], limit: number, cancelOnSecond?: number) {
     const encoded: string[] = []
+    const cancel: (() => void)[] = []
     const ready = Promise.withResolvers<undefined>()
     let pending = 0
     const entry = await startMux(async (_endpoint, _payload, _uplink, _peer, control) => (async function *() {
       const index = pending++
+      cancel.push(() => { control.abort() })
       if (pending === values.length) ready.resolve(undefined)
       await ready.promise
       const value = values[index]
-      yield { toJSON() { encoded.push(String(index)); return value } }
+      yield {
+        toJSON() {
+          encoded.push(String(index))
+          if (index === 1 && cancelOnSecond !== undefined) cancel[cancelOnSecond]?.()
+          return value
+        },
+      }
       yield * waitForAbort(control.signal)
     })(), 2_000, 262_144, false, undefined, limit)
     const client = await connect(entry.url)
@@ -545,6 +553,24 @@ describe('Remote stream mux server downlink order', () => {
     expect(held.written).toEqual(['a'])
     held.release()
     await vi.waitFor(() => { expect(frames.map(frame => frame.value)).toEqual(['a', 'c']) })
+    client.close()
+    await once(client, 'close')
+  })
+
+  it('keeps FIFO order when encoding a waiting head synchronously cancels a later stream', async () => {
+    const { client, frames, held, encoded } = await firstFrames(['x'.repeat(256), 'b', 'c', 'd'], 128, 2)
+    held.release()
+    await vi.waitFor(() => { expect(frames.map(frame => frame.streamId)).toEqual(['0', '1', '3']) })
+    expect(encoded).toEqual(['0', '1', '3'])
+    client.close()
+    await once(client, 'close')
+  })
+
+  it('skips a frame cancelled by its own encoder before waiting for capacity', async () => {
+    const { client, frames, held, encoded } = await firstFrames(['a', 'x'.repeat(256), 'c'], 128, 1)
+    expect(encoded).toEqual(['0', '1', '2'])
+    held.release()
+    await vi.waitFor(() => { expect(frames.map(frame => frame.streamId)).toEqual(['0', '2']) })
     client.close()
     await once(client, 'close')
   })
