@@ -31,16 +31,17 @@ it.each([false, true])('exposes the immutable window role to the application doc
   expect(electron.contextBridge.exposeInMainWorld).toHaveBeenCalledWith('dshDesktop', expect.objectContaining({ isSecondaryWindow: secondary }))
 })
 
-it.each(['darwin', 'win32'])('limits the first paint notification to additional Mac windows (%s)', async (platform) => {
-  vi.stubGlobal('location', new URL('dsh-app://app/'))
-  vi.stubGlobal('process', { ...process, platform, argv: [...process.argv, SECONDARY_WINDOW_ARGUMENT] })
-  await import('../src/preload-app.ts')
-  const api = electron.contextBridge.exposeInMainWorld.mock.calls.find(([name]) => name === 'dshOnboarding')?.[1] as { ready?: () => void }
-  if (platform === 'darwin') {
-    api.ready!()
-    expect(electron.ipcRenderer.send).toHaveBeenCalledExactlyOnceWith(DESKTOP_IPC.onboardingReady)
-  } else expect(api.ready).toBeUndefined()
-})
+it.each(['darwin', 'win32', 'linux'].flatMap(platform => [false, true].map(secondary => ({ platform, secondary }))))(
+  'exposes the first paint notification on Mac only ($platform, secondary=$secondary)', async ({ platform, secondary }) => {
+    vi.stubGlobal('location', new URL('dsh-app://app/'))
+    vi.stubGlobal('process', { ...process, platform, argv: secondary ? [SECONDARY_WINDOW_ARGUMENT] : [] })
+    await import('../src/preload-app.ts')
+    const api = electron.contextBridge.exposeInMainWorld.mock.calls.find(([name]) => name === 'dshOnboarding')?.[1] as { ready?: () => void }
+    if (platform === 'darwin') {
+      api.ready!()
+      expect(electron.ipcRenderer.send).toHaveBeenCalledExactlyOnceWith(DESKTOP_IPC.onboardingReady)
+    } else expect(api.ready).toBeUndefined()
+  })
 
 it('projects connection events before IPC and tolerates a closed channel', async () => {
   vi.stubGlobal('location', new URL('dsh-app://app/'))

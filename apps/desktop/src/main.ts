@@ -931,8 +931,11 @@ async function main(): Promise<void> {
     if (window !== undefined) diagnostics.renderer(input, window.id)
   })
   ipcMain.handle(DESKTOP_IPC.boot, async (event) => {
-    assertProductSender(event)
-    await startup
+    const owner = assertProductSender(event)
+    // Cold startup includes showing the window. Its renderer needs boot data to paint while still hidden.
+    const pending = pendingIntroductions.get(owner)
+    if (pending && startup) await Promise.race([startup, pending.boot])
+    else await startup
     assertProductSender(event)
     if (backend.host === undefined || hostUrl === undefined) throw new Error('Desktop Host is unavailable')
     return { injections, streamBaseUrl: new URL(hostUrl).origin }
@@ -1076,10 +1079,10 @@ async function main(): Promise<void> {
     assertProductSender(event)
     return (await readWelcomeState()).hasApiKey
   })
-  const pendingIntroductions = new Map<BrowserWindow, () => void>()
+  const pendingIntroductions = new Map<BrowserWindow, ReturnType<typeof watchFirstPaint>>()
   ipcMain.on(DESKTOP_IPC.onboardingReady, (event) => {
     const window = productWindows.sender(event)
-    if (window !== undefined) pendingIntroductions.get(window)?.()
+    if (window !== undefined) pendingIntroductions.get(window)?.rendered()
   })
   ipcMain.on(DESKTOP_IPC.onboardingActive, (event, active: unknown) => {
     const window = productWindows.sender(event)
@@ -1479,8 +1482,36 @@ async function main(): Promise<void> {
       window.hide()
     }
   }
+  // Record both signals before navigation. The native paint may precede Host startup by several seconds.
+  function watchFirstPaint(window: BrowserWindow) {
+    const boot = Promise.withResolvers<void>()
+    const native = Promise.withResolvers<void>()
+    const introduction = Promise.withResolvers<void>()
+    const fallback = Promise.withResolvers<void>()
+    window.once('ready-to-show', native.resolve)
+    const dispose = (): void => {
+      window.off('ready-to-show', native.resolve)
+      window.off('closed', dispose)
+      pendingIntroductions.delete(window)
+      fallback.resolve()
+    }
+    window.once('closed', dispose)
+    const wait = async (): Promise<void> => {
+      // Only start the fallback once the Host and welcome checks allow the workspace to render.
+      boot.resolve()
+      const timeout = setTimeout(fallback.resolve, 2000)
+      try {
+        await Promise.race([Promise.all([native.promise, introduction.promise]), fallback.promise])
+      } finally {
+        clearTimeout(timeout)
+        dispose()
+      }
+    }
+    return { boot: boot.promise, rendered: introduction.resolve, wait }
+  }
   const createApplicationWindow = (secondary = false): BrowserWindow => {
     const window = createWindow(appPreload, secondary)
+    if (process.platform === 'darwin') pendingIntroductions.set(window, watchFirstPaint(window))
     productWindows.add(window)
     browserGuests.bind(window, (guest, name) => shortcuts.attachGuest(window, guest, name))
     shortcuts.attach(window)
@@ -1555,7 +1586,14 @@ async function main(): Promise<void> {
   const enterWorkspace = async ({ activate = true }: { activate?: boolean } = {}): Promise<void> => {
     if (quitting) return
     const window = policyWindow ?? productWindows.preferred() ?? createApplicationWindow()
+    const welcome = welcomeWindow
     await loadApplication(window)
+    const pending = pendingIntroductions.get(window)
+    if (pending && !isQuitting() && !recovery.active) {
+      await pending.wait()
+      // A session expiry can replace the target workspace with the login window during the paint wait.
+      if (welcome !== welcomeWindow || openingWelcome !== undefined) return
+    }
     if (isQuitting() || recovery.active || window.isDestroyed()) return
     if (process.platform === 'win32') window.setBackgroundColor(chromeFallbackFill())
     const wasInWorkspace = enteredWorkspace
@@ -1583,34 +1621,13 @@ async function main(): Promise<void> {
       window.webContents.openDevTools({ mode: 'detach' })
     }
   }
-  const loadAdditionalWindow = async (window: BrowserWindow): Promise<void> => {
-    if (process.platform !== 'darwin') return loadApplication(window)
-    // Both signals can precede loadURL completion. The first native paint alone can still contain the loading overlay.
-    const native = Promise.withResolvers<void>()
-    const introduction = Promise.withResolvers<void>()
-    const fallback = Promise.withResolvers<void>()
-    pendingIntroductions.set(window, introduction.resolve)
-    window.once('ready-to-show', native.resolve)
-    window.once('closed', fallback.resolve)
-    let timeout: ReturnType<typeof setTimeout> | undefined
-    try {
-      await Promise.race([loadApplication(window), fallback.promise])
-      if (window.isDestroyed()) return
-      // A disabled or failed account plugin must not strand a navigated window.
-      timeout = setTimeout(fallback.resolve, 2000)
-      await Promise.race([Promise.all([native.promise, introduction.promise]), fallback.promise])
-    } finally {
-      clearTimeout(timeout)
-      window.off('ready-to-show', native.resolve)
-      window.off('closed', fallback.resolve)
-      pendingIntroductions.delete(window)
-    }
-  }
   const openAdditionalWindow = (owner: BrowserWindow | undefined): void => {
     if (owner !== undefined && (owner.isDestroyed() || !owner.isEnabled() || updateOverlays.input(owner).blocked)) return
     try {
       const window = createApplicationWindow(true)
-      void loadAdditionalWindow(window).then(() => {
+      void loadApplication(window).then(async () => {
+        const pending = pendingIntroductions.get(window)
+        if (pending) await pending.wait()
         if (quitting || shuttingDown || window.isDestroyed()) return
         if (!enteredWorkspace || isMandatory()) {
           if (!enteredWorkspace) welcomeSuspended.add(window)
