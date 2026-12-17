@@ -1926,6 +1926,57 @@ describe('desktop main startup', () => {
     }
   })
 
+  function signalIntroduction(window: typeof harness.windows[number]) {
+    const sender = window.webContents
+    const ready = harness.ipcOn.mock.calls.find(([channel]) => channel === DESKTOP_IPC.onboardingReady)![1]
+    ready({ sender, senderFrame: sender.mainFrame })
+  }
+
+  it.each([true, false])('waits for both Mac paint and the owning renderer (paint first=%s)', async (paintFirst) => {
+    vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin')
+    await readyWorkspace()
+    const first = harness.windows[0]!
+    expect(first.isVisible()).toBe(true)
+    ;(newWindowMenu('darwin').click as () => void)()
+    const second = harness.windows[1]!
+    if (paintFirst) second.emit('ready-to-show')
+    else signalIntroduction(second)
+    signalIntroduction(first)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(second.show).not.toHaveBeenCalled()
+    if (paintFirst) signalIntroduction(second)
+    else second.emit('ready-to-show')
+    await second.shown.promise
+    signalIntroduction(second)
+    await vi.advanceTimersByTimeAsync(2500)
+    expect(second.show).toHaveBeenCalledTimes(1)
+    expect(second.listenerCount('ready-to-show')).toBe(0)
+  })
+
+  it('bounds the Mac wait and releases closed windows independently', async () => {
+    vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin')
+    await readyWorkspace()
+    const open = newWindowMenu('darwin').click as () => void
+    open()
+    open()
+    const closed = harness.windows[1]!
+    const pending = harness.windows[2]!
+    pending.emit('ready-to-show')
+    signalIntroduction(closed)
+    await vi.advanceTimersByTimeAsync(1)
+    closed.destroy()
+    signalIntroduction(closed)
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(closed.listenerCount('ready-to-show')).toBe(0)
+    expect(pending.show).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(pending.isVisible()).toBe(true)
+    signalIntroduction(pending)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(pending.show).toHaveBeenCalledTimes(1)
+    expect(closed.show).not.toHaveBeenCalled()
+  })
+
   it.each(['darwin', 'win32'] as const)('opens a full application document from the %s menu and keeps the final window in the background', async (platform) => {
     vi.spyOn(process, 'platform', 'get').mockReturnValue(platform)
     const host = await readyWorkspace()
@@ -1934,6 +1985,10 @@ describe('desktop main startup', () => {
     expect(item).toMatchObject({ enabled: true, accelerator: 'CommandOrControl+Shift+N' })
     ;(item.click as () => void)()
     const second = harness.windows[1]!
+    if (platform === 'darwin') {
+      second.emit('ready-to-show')
+      signalIntroduction(second)
+    }
     await second.shown.promise
     expect(second.urls).toEqual(first.urls)
     expect(second.options.webPreferences?.preload).toContain('preload-app.cjs')
@@ -2045,6 +2100,10 @@ describe('desktop main startup', () => {
     const click = newWindowMenu(platform).click as () => void
     click()
     const second = harness.windows[1]!
+    if (platform === 'darwin') {
+      second.emit('ready-to-show')
+      signalIntroduction(second)
+    }
     await second.shown.promise
     const pending = vi.fn()
     if (platform === 'darwin') {

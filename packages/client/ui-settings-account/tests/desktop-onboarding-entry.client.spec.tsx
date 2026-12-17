@@ -11,6 +11,32 @@ import { createDocumentPortal } from '@deepseek-ai/dsh-client-ui-renderer/src/cl
 
 let appRoot: HTMLDivElement
 
+it.each([false, true])('signals after the resolved introduction or workspace paints (completed=%s)', (done) => {
+  const ready = vi.fn()
+  vi.stubGlobal('dshOnboarding', { ready, setActive: vi.fn() })
+  const view = mount(done, true)
+  vi.advanceTimersByTime(64)
+  expect(ready).not.toHaveBeenCalled()
+  view.resolve()
+  vi.advanceTimersToNextFrame()
+  expect(ready).not.toHaveBeenCalled()
+  vi.advanceTimersToNextFrame()
+  expect(ready).toHaveBeenCalledTimes(1)
+  expect(appRoot.inert).toBe(!done)
+  expect(screen.queryByRole('status')).toBeNull()
+})
+
+it('cancels the native reveal when unmounted between frames', () => {
+  const ready = vi.fn()
+  vi.stubGlobal('dshOnboarding', { ready, setActive: vi.fn() })
+  const view = mount(true, true)
+  view.resolve()
+  vi.advanceTimersToNextFrame()
+  view.unmount()
+  vi.advanceTimersToNextFrame()
+  expect(ready).not.toHaveBeenCalled()
+})
+
 it.each([false, true])('resizes only after eligibility resolves (completed=%s)', (done) => {
   const setActive = vi.fn()
   vi.stubGlobal('dshOnboarding', { setActive })
