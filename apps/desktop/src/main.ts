@@ -1722,6 +1722,8 @@ async function main(): Promise<void> {
     }
     // Startup and sign-out select the visible window before activation may reveal the workspace.
     if (window !== welcomeWindow && !enteredWorkspace) return
+    // Dock activation can select the last hidden window while its renderer is still loading.
+    if (pendingIntroductions.has(window)) return
     if (window.isMinimized()) window.restore()
     window.show()
     window.focus()
