@@ -317,6 +317,7 @@ interface ActiveStream {
 class DownlinkBudget {
   private readonly waiting = new Set<() => boolean>()
   private closed = false
+  private draining = false
   queuedBytes = 0
 
   constructor(private readonly limit: number) {}
@@ -331,6 +332,7 @@ class DownlinkBudget {
 
   /** An oversized frame can progress only after every earlier write has settled. */
   reserve(bytes: number): boolean {
+    if (this.closed) return false
     if (this.queuedBytes > 0 && this.queuedBytes + bytes > this.limit) return false
     this.queuedBytes += bytes
     return true
@@ -346,15 +348,19 @@ class DownlinkBudget {
     this.drain()
   }
 
+  private cancelled(signal: AbortSignal | undefined): boolean {
+    return this.closed || signal?.aborted === true
+  }
+
   /**
    * Run the attempt in arrival order. It returns undefined when the first frame needs more room.
    * Cancellation and socket close release the caller without granting a reservation.
    */
   admit<T>(signal: AbortSignal | undefined, attempt: () => T | undefined): T | Promise<T | undefined> | undefined {
-    if (this.closed || signal?.aborted) return
+    if (this.cancelled(signal)) return
     if (!this.blocked) {
       const result = attempt()
-      if (result !== undefined) return result
+      if (result !== undefined || this.cancelled(signal)) return result
     }
     const pending = Promise.withResolvers<T | undefined>()
     const resume = (): boolean => {
@@ -362,7 +368,7 @@ class DownlinkBudget {
         if (this.closed) pending.resolve(undefined)
         else {
           const result = attempt()
-          if (result === undefined) return false
+          if (result === undefined && !this.cancelled(signal)) return false
           pending.resolve(result)
         }
       } catch (error) {
@@ -382,10 +388,18 @@ class DownlinkBudget {
   }
 
   private drain(): void {
-    for (const resume of this.waiting) {
-      if (!this.closed && this.queuedBytes >= this.limit) break
-      if (!resume()) break
-      this.waiting.delete(resume)
+    // Encoding a value can synchronously cancel this or another stream via toJSON.
+    // Keep the current head in place until its attempt returns, and never run it twice.
+    if (this.draining) return
+    this.draining = true
+    try {
+      for (const resume of this.waiting) {
+        if (!this.closed && this.queuedBytes >= this.limit) break
+        if (!resume()) break
+        this.waiting.delete(resume)
+      }
+    } finally {
+      this.draining = false
     }
   }
 }
@@ -612,7 +626,7 @@ class RemoteStreamMuxConnection {
           throw new Error('api gateway: Remote stream item is not JSON serializable', { cause })
         }
       }
-      if (!this.budget.reserve(frame.bytes)) return
+      if (signal?.aborted || !this.budget.reserve(frame.bytes)) return
       const metrics = message.type === 'item' ? active.metrics : undefined
       return { written: this.write(frame.text, frame.bytes, signal, metrics) }
     })
