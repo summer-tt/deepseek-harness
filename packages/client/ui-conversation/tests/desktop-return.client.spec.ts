@@ -169,7 +169,16 @@ for (const reason of ['rewind', 'owner', 'replacement', 'unshare', 'suspended', 
     const notice = { ...route, sessionId: REMOTE }
     switch (reason) {
       case 'rewind': await emit(mock, 'api-session/history-rewound', notice); break
-      case 'unshare': await emit(mock, 'api-session/history-unshared', notice); break
+      case 'unshare':
+        await emit(mock, 'api-session/history-unshared', notice)
+        // An old list may still contain the withdrawn ID. Only a fresh route can admit it again.
+        await sessions.refresh()
+        expect(() => sessions.retain(REMOTE, main)).toThrow(`sessions.retain: unknown session ${REMOTE}`)
+        await emit(mock, 'api-session/history-route', { ...route, available: false })
+        await emit(mock, 'api-session/history-route', {
+          ...route, routeEpoch: 'reshared', continuityEpoch: 'reshared', cacheEpoch: 'reshared', cacheRevision: 2,
+        })
+        break
       case 'removed': await emit(mock, 'api-session/removed', REMOTE); break
       case 'owner':
         await emit(mock, 'api-session/history-owner', { ...owner, ownerEpoch: 'replacement' })
@@ -192,6 +201,10 @@ for (const reason of ['rewind', 'owner', 'replacement', 'unshare', 'suspended', 
       f.resume()
       if (reason === 'suspended') await emit(mock, 'api-session/history-route', { ...route, routeEpoch: 'restored' })
       await back.ready
+    }
+    if (reason === 'unshare') {
+      expect(f.requests.at(-1)?.historyRouteEpoch).toBe('reshared')
+      expect(f.chat(back)).toHaveLength(2)
     }
   })
 }
