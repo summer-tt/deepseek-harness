@@ -33,6 +33,14 @@ export function DesktopOnboardingEntry({ useOnboarding, useAccount, useMediaQuer
   const reducedMotion = useMediaQuery('(prefers-reduced-motion: reduce)')
   const state = useOnboarding(value => value)
   const account = useAccount(value => value)
+  const loading = state.status === 'loading'
+  useEffect(() => {
+    const ready = (globalThis as typeof globalThis & { dshOnboarding?: { ready?: () => void } }).dshOnboarding?.ready
+    if (loading || !ready) return
+    // Leave a paint between committing the workspace or introduction and revealing the native window.
+    let frame = window.requestAnimationFrame(() => { frame = window.requestAnimationFrame(ready) })
+    return () => { window.cancelAnimationFrame(frame) }
+  }, [loading])
   useLayoutEffect(() => {
     if (!state.visible) return
     const bridge = (globalThis as typeof globalThis & {

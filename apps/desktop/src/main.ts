@@ -1076,6 +1076,11 @@ async function main(): Promise<void> {
     assertProductSender(event)
     return (await readWelcomeState()).hasApiKey
   })
+  const pendingIntroductions = new Map<BrowserWindow, () => void>()
+  ipcMain.on(DESKTOP_IPC.onboardingReady, (event) => {
+    const window = productWindows.sender(event)
+    if (window !== undefined) pendingIntroductions.get(window)?.()
+  })
   ipcMain.on(DESKTOP_IPC.onboardingActive, (event, active: unknown) => {
     const window = productWindows.sender(event)
     if (window === undefined || typeof active !== 'boolean') return
@@ -1578,11 +1583,34 @@ async function main(): Promise<void> {
       window.webContents.openDevTools({ mode: 'detach' })
     }
   }
+  const loadAdditionalWindow = async (window: BrowserWindow): Promise<void> => {
+    if (process.platform !== 'darwin') return loadApplication(window)
+    // Both signals can precede loadURL completion. The first native paint alone can still contain the loading overlay.
+    const native = Promise.withResolvers<void>()
+    const introduction = Promise.withResolvers<void>()
+    const fallback = Promise.withResolvers<void>()
+    pendingIntroductions.set(window, introduction.resolve)
+    window.once('ready-to-show', native.resolve)
+    window.once('closed', fallback.resolve)
+    let timeout: ReturnType<typeof setTimeout> | undefined
+    try {
+      await Promise.race([loadApplication(window), fallback.promise])
+      if (window.isDestroyed()) return
+      // A disabled or failed account plugin must not strand a navigated window.
+      timeout = setTimeout(fallback.resolve, 2000)
+      await Promise.race([Promise.all([native.promise, introduction.promise]), fallback.promise])
+    } finally {
+      clearTimeout(timeout)
+      window.off('ready-to-show', native.resolve)
+      window.off('closed', fallback.resolve)
+      pendingIntroductions.delete(window)
+    }
+  }
   const openAdditionalWindow = (owner: BrowserWindow | undefined): void => {
     if (owner !== undefined && (owner.isDestroyed() || !owner.isEnabled() || updateOverlays.input(owner).blocked)) return
     try {
       const window = createApplicationWindow(true)
-      void loadApplication(window).then(() => {
+      void loadAdditionalWindow(window).then(() => {
         if (quitting || shuttingDown || window.isDestroyed()) return
         if (!enteredWorkspace || isMandatory()) {
           if (!enteredWorkspace) welcomeSuspended.add(window)
