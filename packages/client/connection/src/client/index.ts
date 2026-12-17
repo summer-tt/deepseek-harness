@@ -9,7 +9,7 @@ import {
   type ConnectionState,
 } from './connection.ts'
 import { createWebConnectionRpc, type RpcFetch, type RpcStreamOpen } from './rpc.ts'
-import { rendererDiagnostics, type ConnectionDiagnostics } from './diagnostics.ts'
+import { rendererDiagnostics, type ConnectionDiagnostics, type RecoveryReport } from './diagnostics.ts'
 import { isLoopbackHostname } from '../loopback-hostname.ts'
 import type { ClientConnectionRpc } from '../rpc.ts'
 import { resolveConnectionConfig } from '../recovery-config.ts'
@@ -179,6 +179,8 @@ export interface ConnectionHandle {
   readonly state: ConnectionStateSource
   /** Generic logical RPC channels over the same Connection transport. */
   readonly rpc: ClientConnectionRpc
+  /** Report a bounded recovery observation when this carrier has a diagnostics channel. */
+  reportDiagnostic?(observation: RecoveryReport): void
   /**
    * Create a socket on the selected carrier; the channel owns framing and closing.
    * @param path - absolute logical channel path, resolved beneath the Host mount.
@@ -320,6 +322,9 @@ export function installConnection(ctx: Context, options: ConnectionInstallOption
       },
     },
     rpc,
+    reportDiagnostic(observation) {
+      diagnostics?.recovery(observation)
+    },
     reconnect() {
       owner?.controller.reconnect()
     },

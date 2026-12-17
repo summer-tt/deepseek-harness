@@ -118,6 +118,8 @@ export interface SessionControlStreamOptions {
 
 /** Domain sinks used by one addressed Session event journal. */
 export interface SessionEventStreamOptions {
+  /** Wait for admission before reading a physical follow's grant. Abort withdraws the request. */
+  readonly beforeFollow?: (signal: AbortSignal) => Promise<void> | undefined
   /** Resolve the current verified grant and the start of the visible durable window. */
   readonly history?: () => {
     readonly authorization: HistoryAuthorization
@@ -289,6 +291,11 @@ export class SessionEventStream extends RemoteJournalStream<
   ): AsyncIterable<RemoteJournalFrame<
     SessionHistoryRecord, number, SessionJournalPage, SessionAssistantStreamFrame
   >> {
+    const admission = this.sessionOptions.beforeFollow?.(signal)
+    if (admission !== undefined) {
+      await admission
+      signal.throwIfAborted()
+    }
     let assistantRevision: number | undefined
     const history = this.sessionOptions.history?.()
     const authorization = history?.authorization

@@ -59,6 +59,28 @@ it('preserves Host stream counters and rejects untrusted endpoint names and rend
   expect(events[2]).not.toHaveProperty('stream')
 })
 
+it('keeps recovery observations separate from Host pressure and relay decisions', async () => {
+  const { log, read } = fixture()
+  const connectionId = randomUUID()
+  const backlog = { queuedBytes: 1050, bufferedBytes: 540, waitingStreams: 12 }
+  const input = { connectionId, level: 'info', component: 'renderer', ...backlog, reason: 'private' }
+  log.host({ ...input, component: 'host', event: 'ws.heartbeat_grace' }, 42)
+  log.host({ ...input, component: 'zen-remote', event: 'relay.history_handshake', reason: 'history-service-pending' }, 42)
+  log.host({ ...input, component: 'zen-remote', event: 'relay.events_ended', reason: 'history-downgrade' }, 42)
+  log.renderer({ ...input, event: 'connection.history_recovery', active: 3, queued: 11, recentViews: 10, other: -1 }, 7)
+  log.renderer({ ...input, event: 'connection.events_ended', outcome: 'ended' }, 7)
+  log.renderer({ ...input, event: 'connection.events_ended', outcome: 'private' }, 7)
+  await log.drain()
+  const events = read().trim().split('\n').map(line => JSON.parse(line) as Record<string, unknown>)
+  expect(events[0]).toMatchObject(backlog)
+  expect(events[1]).toMatchObject({ reason: 'history-service-pending' })
+  expect(events[2]).toMatchObject({ reason: 'history-downgrade', connectionId })
+  expect(events[3]).toMatchObject({ active: 3, queued: 11, recentViews: 10 })
+  expect(events[3]).not.toHaveProperty('other')
+  expect(events[4]).toMatchObject({ outcome: 'ended', connectionId })
+  expect(JSON.stringify(events.slice(1))).not.toMatch(/private|queuedBytes|bufferedBytes|waitingStreams/u)
+})
+
 it('accepts browser reports forwarded by the Host under the renderer budget without inventing a window', async () => {
   const { log, read } = fixture()
   const connectionId = randomUUID()

@@ -46,6 +46,11 @@ function makeManager(
   remote: ClientTestFixtures['remote'],
 ): SessionManager {
   mock.load(sessionWorld)
+  return createWindowManager(remote)
+}
+
+/** A second window shares the same mock Host without resetting its Session responses. */
+function createWindowManager(remote: ClientTestFixtures['remote']): SessionManager {
   // Cases using this helper never open a Session, so they do not need the broader Client Remote's $stream member.
   return new SessionManager(remote as unknown as SessionRemotes)
 }
@@ -357,7 +362,7 @@ describe('relay Session snapshots', () => {
 
   it('uses distinct receipts and failure state in two windows on the same Host', async ({ mock, remote }) => {
     const a = await subscribeSync(mock, remote)
-    const b = new SessionManager(remote as unknown as SessionRemotes)
+    const b = createWindowManager(remote)
     onTestFinished(() => b.dispose())
     const relayEventClientId = 'faa260d7-3a79-4f36-b927-6c12c9640195'
     b.connectHistory(1, relayEventClientId)

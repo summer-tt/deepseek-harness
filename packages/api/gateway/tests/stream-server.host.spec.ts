@@ -144,6 +144,26 @@ describe('Remote stream mux server carrier lifecycle', () => {
     expect(entry.records).toContainEqual(expect.objectContaining({ event: 'ws.heartbeat_timeout', missedHeartbeats: 2, timeoutMs: 80 }))
   })
 
+  it('checks ws buffering independently of the application queue on a Pong', async () => {
+    const entry = await startMux(async () => (async function *(): AsyncIterable<never> {})(), 40)
+    const client = await connect(entry.url, false)
+    const server = acceptedSocket(entry.mux)
+    Object.defineProperty(server, 'bufferedAmount', { configurable: true, value: 24 })
+    try {
+      const confirmed = once(server, 'pong')
+      client.pong()
+      await confirmed
+      await pings(client, 3)
+      expect(entry.records).toContainEqual(expect.objectContaining({
+        event: 'ws.heartbeat_grace', queuedBytes: 0, bufferedBytes: 24, waitingStreams: 0, timeoutMs: 320,
+      }))
+    } finally {
+      Reflect.deleteProperty(server, 'bufferedAmount')
+      client.close()
+      await once(client, 'close')
+    }
+  })
+
   it('summarizes streams by connection-local number without caller identifiers or payloads', async () => {
     const connectionIds: unknown[] = []
     const entry = await startMux(async (_endpoint, _payload, _uplink, _peer, control) => {
@@ -444,7 +464,7 @@ describe('Remote stream mux server carrier lifecycle', () => {
 
 describe('Remote stream mux server downlink order', () => {
   /** Hold every server write until released, recording the frames in write order. */
-  function holdWrites(serverSocket: WebSocket): { written: string[]; release: () => void } {
+  function holdWrites(serverSocket: WebSocket): { written: string[]; releaseNext: () => void; release: () => void } {
     const mutable = serverSocket as {
       send(data: string, options: unknown, callback: (error?: Error) => void): void
     }
@@ -458,8 +478,178 @@ describe('Remote stream mux server downlink order', () => {
       if (holding) held.push(write)
       else write()
     }
-    return { written, release: () => { holding = false; for (const write of held.splice(0)) write() } }
+    return {
+      written,
+      releaseNext: () => { held.shift()?.() },
+      release: () => { holding = false; for (const write of held.splice(0)) write() },
+    }
   }
+
+  /** All first reads are pending before the burst, as when several history snapshots become ready together. */
+  async function firstFrames(values: (string | bigint)[], limit: number) {
+    const encoded: string[] = []
+    const ready = Promise.withResolvers<undefined>()
+    let pending = 0
+    const entry = await startMux(async (_endpoint, _payload, _uplink, _peer, control) => (async function *() {
+      const index = pending++
+      if (pending === values.length) ready.resolve(undefined)
+      await ready.promise
+      const value = values[index]
+      yield { toJSON() { encoded.push(String(index)); return value } }
+      yield * waitForAbort(control.signal)
+    })(), 2_000, 262_144, false, undefined, limit)
+    const client = await connect(entry.url)
+    const frames = collectFrames(client)
+    const held = holdWrites(acceptedSocket(entry.mux))
+    values.forEach((_, index) => { client.send(openFrame(String(index), 'session/follow')) })
+    await vi.waitFor(() => { expect(held.written).toEqual([values[0]]) })
+    return { ...entry, client, frames, held, encoded }
+  }
+
+  it('charges full UTF-8 frames through the exact byte limit before encoding a later frame', async () => {
+    const values = ['界'.repeat(32), '雪', 'later']
+    const limit = Buffer.byteLength(itemFrame('0', values[0])) + Buffer.byteLength(itemFrame('1', values[1]))
+    const { client, frames, held, encoded, records } = await firstFrames(values, limit)
+    expect(encoded).toEqual(['0', '1'])
+    expect(records).toContainEqual(expect.objectContaining({
+      event: 'ws.backpressure', bytes: limit, queuedBytes: limit, peakQueuedBytes: limit, bufferedBytes: 0, waitingStreams: 1,
+    }))
+    held.release()
+    await vi.waitFor(() => { expect(frames.map(frame => frame.value)).toEqual(values) })
+    client.close()
+    await once(client, 'close')
+  })
+
+  it('admits an oversized frame alone without encoding every concurrent first item or letting smaller frames pass it', async () => {
+    const values = ['first', 'x'.repeat(256), ...Array.from({ length: 12 }, (_, i) => `small-${String(i)}`)]
+    const { client, frames, held, encoded, records } = await firstFrames(values, 128)
+    const firstBytes = Buffer.byteLength(itemFrame('0', values[0]))
+    expect(records).toContainEqual(expect.objectContaining({ event: 'ws.backpressure', queuedBytes: firstBytes, waitingStreams: 1 }))
+    expect(encoded).toEqual(['0', '1'])
+    held.releaseNext()
+    await vi.waitFor(() => { expect(held.written).toEqual(values.slice(0, 2)) })
+    expect(encoded).toEqual(['0', '1'])
+    held.release()
+    await vi.waitFor(() => { expect(frames.map(frame => frame.value)).toEqual(values) })
+    expect(encoded).toEqual(values.map((_, index) => String(index)))
+    client.close()
+    await once(client, 'close')
+  })
+
+  it('releases a cancelled FIFO head and admits the next fitting item before the previous write completes', async () => {
+    const { client, frames, held, encoded, records } = await firstFrames(['a', 'x'.repeat(256), 'c'], 128)
+    expect(encoded).toEqual(['0', '1'])
+    client.send(JSON.stringify({ type: 'cancel', streamId: '1' }))
+    await vi.waitFor(() => { expect(encoded).toEqual(['0', '1', '2']) })
+    expect(records).toContainEqual(expect.objectContaining({ event: 'ws.stream', streamNumber: 2, frames: 0, bytes: 0 }))
+    expect(held.written).toEqual(['a'])
+    held.release()
+    await vi.waitFor(() => { expect(frames.map(frame => frame.value)).toEqual(['a', 'c']) })
+    client.close()
+    await once(client, 'close')
+  })
+
+  it('reports a deferred encoding failure without blocking the next stream or charging the invalid frame', async () => {
+    const { client, frames, held, encoded, records } = await firstFrames(['a', 1n, 'c'], 1)
+    expect(encoded).toEqual(['0'])
+    held.release()
+    await vi.waitFor(() => { expect(frames).toHaveLength(3) })
+    expect(frames).toMatchObject([
+      { type: 'item', streamId: '0', value: 'a' },
+      { type: 'item', streamId: '2', value: 'c' },
+      { type: 'error', streamId: '1', error: { message: 'api gateway: Remote stream item is not JSON serializable' } },
+    ])
+    expect(records).toContainEqual(expect.objectContaining({ event: 'ws.stream', streamNumber: 2, frames: 0, bytes: 0 }))
+    client.close()
+    await once(client, 'close')
+  })
+
+  it('holds new openers under pressure while preserving buffered uplink, cancellation, and protocol errors', async () => {
+    const opened: string[] = []
+    const entry = await startMux(async (endpoint, _payload, uplink) => {
+      opened.push(endpoint)
+      return echoUplink(uplink)
+    }, 2_000, 262_144, false, undefined, 1)
+    const client = await connect(entry.url)
+    const server = acceptedSocket(entry.mux)
+    const held = holdWrites(server)
+    const frames = collectFrames(client)
+    client.send(openFrame('a', 'fixture/first'))
+    client.send(itemFrame('a', 'first'))
+    await vi.waitFor(() => { expect(held.written).toEqual(['first']) })
+    const received = countMessages(server)
+    client.send(openFrame('b', 'fixture/cancelled'))
+    client.send(JSON.stringify({ type: 'cancel', streamId: 'b' }))
+    client.send(openFrame('c', 'fixture/rejected'))
+    client.send(endFrame('c'))
+    client.send(itemFrame('c', 'late'))
+    client.send(openFrame('d', 'session/control'))
+    client.send(itemFrame('d', 'control'))
+    client.send(endFrame('d'))
+    await vi.waitFor(() => { expect(received.count).toBe(8) })
+    expect(opened).toEqual(['fixture/first'])
+    held.release()
+    await vi.waitFor(() => { expect(frames).toHaveLength(4) })
+    expect(frames).toMatchObject([
+      { type: 'item', streamId: 'a', value: 'first' },
+      { type: 'error', streamId: 'c', error: { code: 'gateway/protocol' } },
+      { type: 'item', streamId: 'd', value: 'control' },
+      { type: 'end', streamId: 'd' },
+    ])
+    expect(opened).toEqual(['fixture/first', 'session/control'])
+    client.close()
+    await once(client, 'close')
+  })
+
+  it('settles queued and waiting streams on disconnect even when the active write never calls back', async () => {
+    const { client, mux, records, encoded } = await firstFrames(['a', 'b', 'x'.repeat(256), 'd'], 128)
+    expect(encoded).toEqual(['0', '1', '2'])
+    const closed = once(client, 'close')
+    client.terminate()
+    await closed
+    await mux.close()
+    expect(records.filter(row => row.event === 'ws.stream')).toHaveLength(4)
+    expect(encoded).toEqual(['0', '1', '2'])
+  })
+
+  it('drops an admitted item and retires its cancelled stream before a stalled earlier write completes', async () => {
+    const entry = await startMux(async endpoint => (async function *() { yield endpoint })())
+    const client = await connect(entry.url)
+    const held = holdWrites(acceptedSocket(entry.mux))
+    const frames = collectFrames(client)
+    client.send(openFrame('first', 'fixture/first'))
+    client.send(openFrame('next', 'fixture/next'))
+    await vi.waitFor(() => { expect(held.written).toEqual(['fixture/first']) })
+    client.send(JSON.stringify({ type: 'cancel', streamId: 'next' }))
+    await vi.waitFor(() => {
+      expect(entry.records).toContainEqual(expect.objectContaining({ event: 'ws.stream', streamNumber: 2, frames: 1 }))
+    })
+    held.release()
+    await vi.waitFor(() => { expect(frames).toEqual([
+      { type: 'item', streamId: 'first', value: 'fixture/first' }, { type: 'end', streamId: 'first' },
+    ]) })
+    client.close()
+    await once(client, 'close')
+  })
+
+  it('keeps a bounded busy deadline after uplink activity during an outstanding write', async () => {
+    const entry = await startMux(async () => (async function *() { yield 'pending' })(), 40, 262_144, false, undefined, 1)
+    const client = await connect(entry.url, false)
+    const server = acceptedSocket(entry.mux)
+    holdWrites(server)
+    client.send(openFrame('busy'))
+    await pings(client, 3)
+    const input = once(server, 'message')
+    client.send(JSON.stringify({ type: 'cancel', streamId: 'other' }))
+    await input
+    await once(client, 'close')
+    const bytes = Buffer.byteLength(itemFrame('busy', 'pending'))
+    expect(entry.records.filter(row => row.event === 'ws.heartbeat_grace')).toHaveLength(2)
+    expect(entry.records).toContainEqual(expect.objectContaining({
+      event: 'ws.heartbeat_timeout', missedHeartbeats: 8, timeoutMs: 320,
+      queuedBytes: bytes, peakQueuedBytes: bytes, bufferedBytes: 0, waitingStreams: 1,
+    }))
+  })
 
   /** A source that yields each pushed value until its stream is cancelled; pushes made while it waits wake it in push order. */
   function pushSource(): { source: (signal: AbortSignal) => AsyncIterable<string>; push: (value: string) => void } {
@@ -557,7 +747,7 @@ describe('Remote stream mux server downlink order', () => {
     sources.b.push('b1')
     await vi.waitFor(() => { expect(held.written).toEqual(['a1']) })
     await new Promise<void>((resolve) => { setImmediate(resolve) })
-    // a1 is still held and b1 queued behind it, so the backlog stays over its bound while stream b is cancelled.
+    // b1 is waiting for the oversized a1 to leave the queue.
     client.send(JSON.stringify({ type: 'cancel', streamId: 'b' }))
     await ended.promise
     held.release()

@@ -59,7 +59,12 @@ class SocketMonitor {
   private peakQueuedBytes = 0
   timedOut = false
 
-  constructor(req: IncomingMessage, socket: WebSocket, private readonly emit: DiagnosticSink) {
+  constructor(
+    req: IncomingMessage,
+    private readonly socket: WebSocket,
+    private readonly emit: DiagnosticSink,
+    private readonly budget: DownlinkBudget,
+  ) {
     const query = new URLSearchParams(req.url?.split('?', 2)[1])
     this.connectionId = diagnosticId(query.get('connectionId')) ?? randomUUID()
     this.log('ws.accepted', 'info')
@@ -79,57 +84,71 @@ class SocketMonitor {
   received(): void {
     this.lastAlive = performance.now()
     this.missed = 0
-    this.buffered = false
-    this.peakQueuedBytes = 0
+    // An uplink or a Pong can arrive while the opposite direction is still blocked.
+    this.buffered = this.budget.queuedBytes > 0 || this.socket.bufferedAmount > 0
+    this.peakQueuedBytes = this.budget.queuedBytes
   }
 
-  queued(bytes: number): void {
-    this.peakQueuedBytes = Math.max(bytes, this.peakQueuedBytes)
+  queued(): void {
+    this.peakQueuedBytes = Math.max(this.budget.queuedBytes, this.peakQueuedBytes)
+  }
+
+  private backlog(): Record<string, number> {
+    return {
+      queuedBytes: this.budget.queuedBytes, bufferedBytes: this.socket.bufferedAmount,
+      waitingStreams: this.budget.waitingStreams, peakQueuedBytes: this.peakQueuedBytes,
+    }
   }
 
   markBuffered(): void {
     this.buffered = true
   }
 
-  heartbeat(socket: WebSocket, intervalMs: number, busyLimit: number): void {
-    const limit = this.buffered ? busyLimit : IDLE_HEARTBEATS
+  private limit(busyLimit: number): number {
+    if (this.budget.queuedBytes > 0 || this.socket.bufferedAmount > 0) this.markBuffered()
+    return this.buffered ? busyLimit : IDLE_HEARTBEATS
+  }
+
+  heartbeat(intervalMs: number, busyLimit: number): void {
+    const limit = this.limit(busyLimit)
     if (this.missed >= limit) {
       // A Pong can already be waiting in the poll queue when the timer runs.
       setImmediate(() => {
-        const current = this.buffered ? busyLimit : IDLE_HEARTBEATS
-        if (socket.readyState !== WebSocket.OPEN || this.missed < current) return
+        const current = this.limit(busyLimit)
+        if (this.socket.readyState !== WebSocket.OPEN || this.missed < current) return
         this.timedOut = true
         this.log('ws.heartbeat_timeout', 'warn', {
           missedHeartbeats: this.missed, lastAliveAgoMs: Math.round(performance.now() - this.lastAlive),
-          timeoutMs: intervalMs * current, peakQueuedBytes: this.peakQueuedBytes,
+          timeoutMs: intervalMs * current, ...this.backlog(),
         })
         this.log('ws.terminate', 'warn', { reason: 'heartbeat-timeout' })
-        socket.terminate()
+        this.socket.terminate()
       })
       return
     }
     if (this.missed === IDLE_HEARTBEATS) {
       this.log('ws.heartbeat_grace', 'info', {
-        missedHeartbeats: this.missed, timeoutMs: intervalMs * limit, peakQueuedBytes: this.peakQueuedBytes,
+        missedHeartbeats: this.missed, timeoutMs: intervalMs * limit, ...this.backlog(),
       })
     }
     this.pingAt = performance.now()
     this.log('ws.ping', 'debug', { missedHeartbeats: this.missed })
     this.missed++
-    socket.ping()
+    this.socket.ping()
   }
 
   log(event: string, level: string, fields: Record<string, unknown> = {}): void {
     this.emit({ event, level, connectionId: this.connectionId, ...fields })
   }
 
-  backpressure(bytes: number, stream: StreamMetrics): void {
+  backpressure(stream: StreamMetrics): void {
     this.markBuffered()
     const now = performance.now()
     if (now - this.lastBackpressure < 10_000) return
     this.lastBackpressure = now
     this.log('ws.backpressure', 'warn', {
-      reason: 'backpressure', bytes, stream: stream.label, streamNumber: stream.ordinal, frames: stream.frames,
+      reason: 'backpressure', bytes: this.budget.queuedBytes, stream: stream.label, streamNumber: stream.ordinal,
+      frames: stream.frames, ...this.backlog(),
     })
   }
 }
@@ -157,7 +176,7 @@ export interface RemoteStreamMuxServerOptions {
   readonly busyHeartbeatLimit?: number
   /** Buffered uplink frame bytes one logical stream may hold before it fails. */
   readonly streamInboxBytes: number
-  /** Queued, unwritten downlink bytes one connection may hold before its streams pause reading their sources. */
+  /** Connection-wide byte budget for unwritten frames. One larger frame may enter an empty queue. */
   readonly streamOutboxBytes: number
   /** Whether accepted connections negotiate the `permessage-deflate` extension. */
   readonly compression: boolean
@@ -212,7 +231,8 @@ export class RemoteStreamMuxServer {
    */
   handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer, peer: PeerScope): void {
     this.server.handleUpgrade(req, socket, head, (websocket) => {
-      const diagnostic = new SocketMonitor(req, websocket, this.emit)
+      const budget = new DownlinkBudget(this.streamOutboxBytes)
+      const diagnostic = new SocketMonitor(req, websocket, this.emit, budget)
       this.diagnostics.set(websocket, diagnostic)
       const release = bindPeer(websocket, peer, diagnostic)
       if (release === undefined) return
@@ -221,7 +241,7 @@ export class RemoteStreamMuxServer {
       const bound: BoundStreamOpener = (endpoint, payload, uplink, control, window) =>
         this.open(endpoint, payload, uplink, peer, control, window)
       const connection = new RemoteStreamMuxConnection(
-        websocket, bound, this.failure, this.streamInboxBytes, this.streamOutboxBytes, this.compression, diagnostic,
+        websocket, bound, this.failure, this.streamInboxBytes, budget, this.compression, diagnostic,
       )
       const done = connection.run().catch((error: unknown) => {
         console.error('[api-gateway] Remote stream connection failed:', error)
@@ -277,7 +297,7 @@ export class RemoteStreamMuxServer {
     this.heartbeatTimer = setInterval(() => {
       for (const socket of this.server.clients) {
         if (socket.readyState !== WebSocket.OPEN) continue
-        this.diagnostics.get(socket)?.heartbeat(socket, this.heartbeatIntervalMs, this.busyHeartbeatLimit)
+        this.diagnostics.get(socket)?.heartbeat(this.heartbeatIntervalMs, this.busyHeartbeatLimit)
       }
     }, this.heartbeatIntervalMs)
     this.heartbeatTimer.unref()
@@ -293,25 +313,100 @@ interface ActiveStream {
   done: Promise<void>
 }
 
-/**
- * One WebSocket's logical streams. Every downlink frame enters one connection-wide write queue at the moment its
- * stream's source produces it, so frames leave in production order across streams; a stream does not wait for its
- * own previous frame to be written. Only the connection backlog pauses sources.
- */
+/** FIFO admission for one socket. Only the head may encode a frame to measure its full wire size. */
+class DownlinkBudget {
+  private readonly waiting = new Set<() => boolean>()
+  private closed = false
+  queuedBytes = 0
+
+  constructor(private readonly limit: number) {}
+
+  get waitingStreams(): number {
+    return this.waiting.size
+  }
+
+  get blocked(): boolean {
+    return this.queuedBytes >= this.limit || this.waiting.size > 0
+  }
+
+  /** An oversized frame can progress only after every earlier write has settled. */
+  reserve(bytes: number): boolean {
+    if (this.queuedBytes > 0 && this.queuedBytes + bytes > this.limit) return false
+    this.queuedBytes += bytes
+    return true
+  }
+
+  release(bytes: number): void {
+    this.queuedBytes -= bytes
+    this.drain()
+  }
+
+  close(): void {
+    this.closed = true
+    this.drain()
+  }
+
+  /**
+   * Run the attempt in arrival order. It returns undefined when the first frame needs more room.
+   * Cancellation and socket close release the caller without granting a reservation.
+   */
+  admit<T>(signal: AbortSignal | undefined, attempt: () => T | undefined): T | Promise<T | undefined> | undefined {
+    if (this.closed || signal?.aborted) return
+    if (!this.blocked) {
+      const result = attempt()
+      if (result !== undefined) return result
+    }
+    const pending = Promise.withResolvers<T | undefined>()
+    const resume = (): boolean => {
+      try {
+        if (this.closed) pending.resolve(undefined)
+        else {
+          const result = attempt()
+          if (result === undefined) return false
+          pending.resolve(result)
+        }
+      } catch (error) {
+        pending.reject(error)
+      }
+      signal?.removeEventListener('abort', cancel)
+      return true
+    }
+    const cancel = (): void => {
+      this.waiting.delete(resume)
+      pending.resolve(undefined)
+      this.drain()
+    }
+    this.waiting.add(resume)
+    signal?.addEventListener('abort', cancel, { once: true })
+    return pending.promise
+  }
+
+  private drain(): void {
+    for (const resume of this.waiting) {
+      if (!this.closed && this.queuedBytes >= this.limit) break
+      if (!resume()) break
+      this.waiting.delete(resume)
+    }
+  }
+}
+
+interface QueuedWrite {
+  readonly written: Promise<void>
+}
+
+/** One WebSocket's logical streams share a FIFO byte budget and a single writer. */
 class RemoteStreamMuxConnection {
   private readonly streams = new Map<string, ActiveStream>()
   private streamNumber = 0
   private writes = Promise.resolve()
-  /** Encoded bytes queued and not yet written. */
-  private queuedBytes = 0
-  private drained: PromiseWithResolvers<void> | undefined
+  private interruptWrite: ((error: Error) => void) | undefined
 
   constructor(
     private readonly socket: WebSocket,
     private readonly open: BoundStreamOpener,
     private readonly failure: RemoteStreamFailureMapper,
     private readonly streamInboxBytes: number,
-    private readonly streamOutboxBytes: number,
+    private readonly budget: DownlinkBudget,
     private readonly compression: boolean,
     private readonly diagnostic: SocketMonitor,
   ) {}
@@ -343,12 +438,11 @@ class RemoteStreamMuxConnection {
       })
     })
     await closed
-    // Sources paused on the backlog resume and observe their stop.
-    this.drained?.resolve()
-    this.drained = undefined
+    this.budget.close()
+    this.interruptWrite?.(new Error('api gateway: Remote stream socket is closed'))
     const active = [...this.streams.values()]
     for (const stream of active) stream.stop(new Error('Remote stream socket closed'))
-    await Promise.all(active.map(stream => stream.done))
+    await Promise.all([this.writes, ...active.map(stream => stream.done)])
   }
 
   /**
@@ -424,21 +518,36 @@ class RemoteStreamMuxConnection {
   ): Promise<void> {
     let outcome: { readonly failed: false } | { readonly failed: true; readonly error: unknown }
     try {
+      // The uplink inbox is already registered, even if the first downlink pull has to wait.
+      if (this.budget.blocked) await this.waitToRead(active)
+      active.abort.signal.throwIfAborted()
       const source = await this.open(endpoint, payload, active.inbox, active.abort, {
         maxBytes: this.streamInboxBytes,
         frameOverheadBytes: Buffer.byteLength(JSON.stringify({ type: 'item', streamId, value: null }), 'utf8') - 'null'.length,
       })
-      let written: Promise<void> = Promise.resolve()
+      if (this.budget.blocked) await this.waitToRead(active)
+      let written: Promise<void> | undefined
       let writeFailure: { readonly error: unknown } | undefined
       for await (const value of source) {
         if (writeFailure !== undefined) throw writeFailure.error
-        written = this.send({ type: 'item', streamId, value }, active.metrics)
+        const queued = await this.send({ type: 'item', streamId, value }, active)
+        if (queued === undefined) break
+        written = queued.written
         written.catch((error: unknown) => { writeFailure ??= { error } })
-        await this.backlogDrained(active.abort.signal, active.metrics)
-        // A cancelled stream stops at once; it does not wait for other streams to drain the connection backlog.
+        if (this.budget.blocked) await this.waitToRead(active)
         if (active.abort.signal.aborted) break
       }
-      if (!active.abort.signal.aborted) await written
+      if (written !== undefined && !active.abort.signal.aborted) {
+        const cancelled = Promise.withResolvers<void>()
+        const onCancel = (): void => { cancelled.resolve() }
+        active.abort.signal.addEventListener('abort', onCancel, { once: true })
+        try {
+          await Promise.race([written, cancelled.promise])
+        } finally {
+          active.abort.signal.removeEventListener('abort', onCancel)
+        }
+      }
+      if (writeFailure !== undefined) throw writeFailure.error
       outcome = { failed: false }
     } catch (error) {
       outcome = { failed: true, error }
@@ -451,24 +560,26 @@ class RemoteStreamMuxConnection {
       // end); the Client is still waiting for that terminal frame. Any other
       // abort is a cancellation.
       const reason: unknown = active.abort.signal.reason
-      if (remoteErrorOf(reason) !== undefined) await this.sendFailure(streamId, reason)
+      if (remoteErrorOf(reason) !== undefined) await this.sendFailure(streamId, reason, active)
       return
     }
     if (outcome.failed) {
-      await this.sendFailure(streamId, outcome.error)
+      await this.sendFailure(streamId, outcome.error, active)
       return
     }
     try {
-      await this.send({ type: 'end', streamId })
+      const queued = await this.send({ type: 'end', streamId }, active)
+      await queued?.written
     } catch (error) {
-      await this.sendFailure(streamId, error)
+      await this.sendFailure(streamId, error, active)
     }
   }
 
-  private async sendFailure(streamId: string, error: unknown): Promise<void> {
+  private async sendFailure(streamId: string, error: unknown, active: ActiveStream): Promise<void> {
     if (this.socket.readyState !== WebSocket.OPEN) return
     try {
-      await this.send({ type: 'error', streamId, error: this.failure(error) })
+      const queued = await this.send({ type: 'error', streamId, error: this.failure(error) }, active)
+      await queued?.written
     } catch {
       // A terminal frame that cannot be encoded or written leaves the
       // logical stream ambiguous, so fail the physical generation.
@@ -477,59 +588,58 @@ class RemoteStreamMuxConnection {
     }
   }
 
-  /**
-   * Resolve once the connection backlog is within its bound, the socket has closed, or the stream is cancelled.
-   * @param signal - the waiting stream's cancellation.
-   * @param stream - counters for the stream that observed the backlog.
-   */
-  private async backlogDrained(signal: AbortSignal, stream: StreamMetrics): Promise<void> {
-    while (this.queuedBytes > this.streamOutboxBytes && this.socket.readyState === WebSocket.OPEN && !signal.aborted) {
-      if (this.drained === undefined) this.diagnostic.backpressure(this.queuedBytes, stream)
-      this.drained ??= Promise.withResolvers<void>()
-      const cancelled = Promise.withResolvers<void>()
-      const onAbort = (): void => { cancelled.resolve() }
-      signal.addEventListener('abort', onAbort, { once: true })
-      await Promise.race([this.drained.promise, cancelled.promise])
-      signal.removeEventListener('abort', onAbort)
-    }
+  private async waitToRead(active: ActiveStream): Promise<void> {
+    // Readers never reserve capacity while waiting for a potentially idle source.
+    do {
+      const ready = this.budget.admit(active.abort.signal, () => true)
+      this.diagnostic.backpressure(active.metrics)
+      if (!await ready) return
+      // A previously produced frame can occupy the available space before this reader resumes.
+    } while (this.budget.blocked)
   }
 
-  /**
-   * Queue one frame behind every frame queued before it on this connection.
-   * @throws Error synchronously when the frame is not JSON serializable; nothing is queued.
-   */
-  private send(message: RemoteStreamServerMessage, metrics?: StreamMetrics): Promise<void> {
-    let text: string
-    try {
-      text = JSON.stringify(message)
-    } catch (cause) {
-      throw new Error('api gateway: Remote stream item is not JSON serializable', { cause })
-    }
-    const bytes = Buffer.byteLength(text, 'utf8')
-    this.queuedBytes += bytes
-    this.diagnostic.queued(this.queuedBytes)
+  private send(message: RemoteStreamServerMessage, active: ActiveStream): QueuedWrite | Promise<QueuedWrite | undefined> | undefined {
+    // A protocol error aborts its source but still owes the Client a terminal frame.
+    let signal: AbortSignal | undefined = active.abort.signal
+    if (message.type === 'error' && remoteErrorOf(signal.reason) !== undefined) signal = undefined
+    let frame: { text: string; bytes: number } | undefined
+    const admitted = this.budget.admit(signal, () => {
+      if (frame === undefined) {
+        try {
+          const text = JSON.stringify(message)
+          frame = { text, bytes: Buffer.byteLength(text, 'utf8') }
+        } catch (cause) {
+          throw new Error('api gateway: Remote stream item is not JSON serializable', { cause })
+        }
+      }
+      if (!this.budget.reserve(frame.bytes)) return
+      const metrics = message.type === 'item' ? active.metrics : undefined
+      return { written: this.write(frame.text, frame.bytes, signal, metrics) }
+    })
+    if (admitted instanceof Promise) this.diagnostic.backpressure(active.metrics)
+    return admitted
+  }
+
+  private write(text: string, bytes: number, signal: AbortSignal | undefined, metrics?: StreamMetrics): Promise<void> {
+    this.diagnostic.queued()
     const queuedAt = performance.now()
     if (metrics !== undefined) {
       metrics.firstItemMs ??= Math.round(queuedAt - metrics.started)
       metrics.frames++
       metrics.bytes += bytes
     }
-    const settled = (): void => {
-      this.queuedBytes -= bytes
-      if (this.queuedBytes > this.streamOutboxBytes) return
-      this.drained?.resolve()
-      this.drained = undefined
-    }
     const delivery = this.writes.then(() => new Promise<void>((resolve, reject) => {
+      if (signal?.aborted) {
+        resolve()
+        return
+      }
       if (this.socket.readyState !== WebSocket.OPEN) {
-        settled()
         reject(new Error('api gateway: Remote stream socket is closed'))
         return
       }
-      this.socket.send(text, {
-        compress: this.compression && text.length >= 1024,
-      }, (error) => {
-        settled()
+      this.interruptWrite = reject
+      this.socket.send(text, { compress: this.compression && text.length >= 1024 }, (error) => {
+        if (this.interruptWrite !== reject) return
         if (error) {
           reject(error)
           return
@@ -539,7 +649,10 @@ class RemoteStreamMuxConnection {
       })
       // ws includes asynchronous deflate in bufferedAmount. Local write completion cannot confirm peer activity.
       if (this.socket.bufferedAmount > 0) this.diagnostic.markBuffered()
-    }))
+    })).finally(() => {
+      this.interruptWrite = undefined
+      this.budget.release(bytes)
+    })
     this.writes = delivery.catch(() => undefined)
     return delivery
   }

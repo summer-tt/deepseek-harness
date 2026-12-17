@@ -2,6 +2,7 @@
 const rendererEvents = new Set([
   'connection.ready', 'connection.lost', 'connection.reconnect_requested', 'connection.retry',
   'connection.retry_failed', 'connection.recovered', 'connection.ready_timeout', 'connection.disposed',
+  'connection.events_ended', 'connection.history_recovery',
   'network.offline', 'network.online', 'ws.closed', 'ws.error',
 ])
 const uuid = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/iu
@@ -16,6 +17,7 @@ const zenEvents = new Set([
   'gateway.recovered', 'gateway.authorized', 'gateway.pending', 'gateway.paused', 'gateway.mismatch',
   'path.direct', 'path.relay', 'path.none', 'edge.send_ready', 'edge.receive_ready', 'edge.closed', 'edge.error', 'edge.timeout',
   'gateway.heartbeat_timeout', 'gateway.handshake_timeout', 'edge.heartbeat_timeout', 'edge.handshake_timeout',
+  'relay.history_handshake', 'relay.events_ended',
 ])
 const labels = {
   source: ['dsh-zen-remote', 'unknown', 'gateway'],
@@ -25,7 +27,8 @@ const labels = {
 }
 const numeric = ['code', 'attempt', 'attempts', 'generation', 'durationMs', 'delayMs', 'missedHeartbeats',
   'lastAliveAgoMs', 'timeoutMs', 'affected', 'bytes', 'rttMs', 'lagMs', 'ts']
-const hostNumeric = [...numeric, 'streamNumber', 'frames', 'firstItemMs', 'maxWriteMs', 'peakQueuedBytes']
+const hostNumeric = [...numeric, 'streamNumber', 'frames', 'firstItemMs', 'maxWriteMs', 'peakQueuedBytes',
+  'queuedBytes', 'bufferedBytes', 'waitingStreams']
 const streams = new Set(['session/control', 'session/follow', 'workspace/follow', '$events', 'other'])
 
 /** Project only diagnostic fields. Renderer input cannot name another component or supply free text. */
@@ -45,6 +48,17 @@ export function connectionRecord(input: unknown, origin: 'renderer' | 'host') {
     if (typeof value === 'number' && value >= 0 && value <= Number.MAX_SAFE_INTEGER) fields[key] = value
   }
   if (typeof data.wasClean === 'boolean') fields.wasClean = data.wasClean
+  if (event === 'connection.history_recovery') {
+    for (const key of ['active', 'queued', 'mainView', 'sidechat', 'recentViews', 'other']) {
+      const value = data[key]
+      if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) fields[key] = value
+    }
+  } else if (event === 'connection.events_ended') {
+    const outcome = data.outcome
+    if (outcome === 'ended' || outcome === 'error' || outcome === 'delivery-failed' || outcome === 'cancelled') {
+      fields.outcome = outcome
+    }
+  }
   for (const key of ['connectionId', 'previousConnectionId', 'operationId', 'instanceId', 'peerId']) {
     const value = data[key]
     if (typeof value === 'string' && value.length === 36 && uuid.test(value)) fields[key] = value
@@ -54,6 +68,11 @@ export function connectionRecord(input: unknown, origin: 'renderer' | 'host') {
       const value = data[key]
       if (typeof value === 'string' && allowed.includes(value)) fields[key] = value
     }
+    const reason = data.reason
+    if (event === 'relay.history_handshake' && (reason === 'history-service-pending'
+      || reason === 'history-service-ready' || reason === 'history-unsupported')) fields.reason = reason
+    if (event === 'relay.events_ended' && (reason === 'history-downgrade'
+      || reason === 'local-events-ended' || reason === 'local-events-error')) fields.reason = reason
   }
   return { component, event, level, ...fields } as const
 }

@@ -34,6 +34,25 @@ function desktop(followBrowserNetwork = true) {
 }
 
 describe('connection diagnostics', () => {
+  it('samples aggregate history recovery per socket without suppressing event stream outcomes', () => {
+    const { handle, report } = desktop()
+    const sample = { event: 'connection.history_recovery', active: 3, queued: 11,
+      mainView: 1, recentViews: 10, sidechat: 2, other: 1, private: 'secret' } as const
+    handle.openWebSocket('/api/remote.mux')
+    handle.reportDiagnostic?.(sample)
+    handle.reportDiagnostic?.(sample)
+    handle.reportDiagnostic?.({ event: 'connection.events_ended', outcome: 'error' })
+    expect(report).toHaveBeenCalledTimes(2)
+    expect(report).toHaveBeenLastCalledWith(expect.objectContaining({ outcome: 'error', level: 'warn' }))
+    handle.openWebSocket('/api/remote.mux')
+    handle.reportDiagnostic?.(sample)
+    expect(report).toHaveBeenCalledTimes(3)
+    expect(report).toHaveBeenLastCalledWith(expect.objectContaining({ queued: 11, sidechat: 2, active: 3 }))
+    expect(JSON.stringify(report.mock.calls)).not.toContain('secret')
+    report.mockImplementationOnce(() => { throw new Error('preload gone') })
+    expect(() => { handle.reportDiagnostic?.({ event: 'connection.events_ended', outcome: 'cancelled' }) }).not.toThrow()
+  })
+
   it('correlates sockets, retries and recovery without forwarding raw close or error data', async () => {
     const { handle, report, sockets } = desktop()
     const fetch = vi.fn()

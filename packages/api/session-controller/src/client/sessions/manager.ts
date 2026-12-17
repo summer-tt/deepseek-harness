@@ -38,6 +38,7 @@ import { Session } from './session.ts'
 import { DesktopHistoryClient, desktopHistoryScope } from './desktop-history.ts'
 import type { DesktopHistoryBridge, DesktopHistoryNotice } from '../../desktop-history-cache.ts'
 import { historyDependsOn, historyServer, SessionHistoryCache, type HistoryAuthorization } from './history-cache.ts'
+import { HistoryRecovery } from './history-recovery.ts'
 import type { SessionRemotes } from './remotes.ts'
 import type { SessionTarget } from '../contract/sessions.ts'
 import type { SessionHistoryCacheBudget } from '../../history-cache-budget.ts'
@@ -189,6 +190,7 @@ export class SessionManager {
    * @param historyAccess - current Remote follow or page permission for the Session resource.
    * @param desktopHistory - Desktop main-process history bridge, when available.
    * @param reconnectHistory - reopen the authenticated event carrier after an app-wide authority reset.
+   * @param recovery - shared opening budget for this Client window.
    */
   constructor(
     private readonly remote: SessionRemotes,
@@ -196,6 +198,7 @@ export class SessionManager {
     historyAccess?: (sessionId: SessionId, action?: 'session/page') => ObservableSnapshot<boolean>,
     desktopHistory?: DesktopHistoryBridge,
     private readonly reconnectHistory?: () => void,
+    readonly recovery = new HistoryRecovery(),
   ) {
     let pendingReport = false
     let reported: ReturnType<SessionHistoryCache['rendererAllocation']>
@@ -344,6 +347,7 @@ export class SessionManager {
    */
   async dispose(): Promise<void> {
     this.disposed = true
+    this.recovery.setConnected(false)
     this.notifier.dispose()
     this.relaySubscription?.dispose()
     this.relaySubscription = undefined
@@ -433,6 +437,13 @@ export class SessionManager {
       },
       projections: this.projectionStore(sessionId),
       history: {
+        recovery: this.recovery,
+        assertFollow: () => {
+          // A temporary command reference can revisit a retained tab after its route was withdrawn.
+          const address = session.historyAddress()
+          if (this.catalogBlocked || this.relayRowRevoked(sessionId)
+            || (address.kind === 'subagent' && this.relayRowRevoked(address.parentSessionId))) throw historyUnavailable()
+        },
         authorization: candidate => this.history.authorization(candidate),
         presentation: candidate => this.history.presentation(candidate),
         read: (candidate, grant) => this.history.read(candidate, grant),
@@ -1246,6 +1257,7 @@ export class SessionManager {
    */
   connectHistory(generation: number | undefined, eventClientId?: string): void {
     if (this.generation === generation) return
+    if (this.generation !== undefined) this.recovery.setConnected(false)
     this.relaySubscription?.dispose()
     this.relaySubscription = generation !== undefined && eventClientId
       ? new RelaySubscription(eventClientId, this.remote)
@@ -1260,6 +1272,7 @@ export class SessionManager {
       this.catalogBlocked = false
     }
     this.updateHistoryAuthorization(() => { this.history.connect(generation) })
+    if (generation !== undefined) this.recovery.setConnected(true)
     if (generation !== undefined && this.history.localPresentation !== undefined && !this.history.hasSuspendedRelay) {
       // An older Host can reconnect without advertising verified history. If a relay is parked,
       // wait for an explicit owner announcement so this fallback cannot discard remote presentation.
@@ -1388,6 +1401,7 @@ export class SessionManager {
    */
   endHistoryAuthorization(generation: number | undefined, rejected: boolean): void {
     if (generation !== this.generation && !(rejected && this.generation === undefined && generation === this.lastGeneration)) return
+    this.recovery.setConnected(false)
     clearTimeout(this.ownerNoticeTimer)
     this.pendingRelayRoutes.length = 0
     this.relaySubscription?.dispose()

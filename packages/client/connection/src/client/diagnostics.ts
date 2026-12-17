@@ -2,6 +2,19 @@
 import { randomUuid } from './random-uuid.ts'
 import type { ConnectionWebSocket } from './socket.ts'
 
+/** Only aggregate recovery counts and fixed outcomes may cross the diagnostic bridge. */
+export type RecoveryReport =
+  | { readonly event: 'connection.events_ended'; readonly outcome: 'ended' | 'error' | 'delivery-failed' | 'cancelled' }
+  | {
+    readonly event: 'connection.history_recovery'
+    readonly active: number
+    readonly queued: number
+    readonly mainView: number
+    readonly sidechat: number
+    readonly recentViews: number
+    readonly other: number
+  }
+
 type EventName = 'network.online' | 'network.offline' | 'ws.closed' | 'ws.error'
   | 'connection.ready' | 'connection.recovered' | 'connection.lost' | 'connection.retry'
   | 'connection.retry_failed' | 'connection.ready_timeout' | 'connection.disposed' | 'connection.reconnect_requested'
@@ -18,8 +31,7 @@ interface Fields {
   readonly timeoutMs?: number
 }
 
-interface Diagnostic extends Fields {
-  readonly event: EventName
+type Diagnostic = Fields & ({ readonly event: EventName } | RecoveryReport) & {
   readonly component: 'renderer'
   readonly level: 'info' | 'warn'
   readonly ts: number
@@ -94,8 +106,28 @@ export class ConnectionDiagnostics {
   private established: string | undefined
   private lostAt: number | undefined
   private attempts = 0
+  private nextRecoveryReport = 0
 
   constructor(private readonly generation: () => number, private readonly report: (record: Diagnostic) => void) {}
+
+  /** Sample recovery work once per second per socket. Always record how its event stream ended. */
+  recovery(input: RecoveryReport): void {
+    try {
+      const { event } = input
+      if (event === 'connection.events_ended') {
+        const { outcome } = input
+        this.report({ ...this.current, component: 'renderer', ts: Date.now(), event, outcome,
+          level: outcome === 'cancelled' ? 'info' : 'warn' })
+        return
+      }
+      const now = performance.now()
+      if (now < this.nextRecoveryReport) return
+      this.nextRecoveryReport = now + 1000
+      const { active, queued, mainView, sidechat, recentViews, other } = input
+      this.report({ ...this.current, component: 'renderer', ts: Date.now(), level: 'info', event,
+        active, queued, mainView, sidechat, recentViews, other })
+    } catch (_reportFailed) { /* A missing bridge must not affect authorization or stream cleanup. */ }
+  }
 
   /** Emit a projected event without affecting the connection state machine.
    * @param event - Recognized lifecycle event.
@@ -162,6 +194,7 @@ export class ConnectionDiagnostics {
     // Retain this socket's published generation even if its close arrives after a replacement.
     const physical = { connectionId }
     this.current = physical
+    this.nextRecoveryReport = 0
     const started = performance.now()
     let socket: ConnectionWebSocket
     try { socket = factory(`${path}?connectionId=${connectionId}`) } catch (error) {

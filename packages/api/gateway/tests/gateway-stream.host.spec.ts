@@ -1717,6 +1717,8 @@ describe('Typert Remote streams', () => {
     })).status
     const record = { event: 'connection.lost', level: 'warn', connectionId: randomUUID() }
     expect(await send([record])).toBe(204)
+    expect(await send([{ ...record, event: 'connection.history_recovery', queued: 8 },
+      { ...record, event: 'connection.events_ended', outcome: 'ended' }])).toBe(204)
     expect(await send([record], { cookie: '' })).toBe(401)
     expect(await send([record], { origin: 'https://untrusted.example' })).toBe(403)
     expect(await send([record], { 'content-type': 'text/plain' })).toBe(415)
