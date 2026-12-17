@@ -30,6 +30,8 @@ Client 入口提供 `ClientWorkspaceModel` 和 `createWorkspaceStateStream()`。
 
 Workspace 流的投影可以包含可选字符串 `originalTitle` 和 `statusLabel`。Client 在开场快照、替换增量和单行更新中保留这两个字段。字段值无效时，Client 会以协议错误结束该流，并继续显示最近一次接收的有效快照。
 
+`awaitingBaseline` 表示 Client 正在等待工作区的初始元数据。中继可以在初始快照的 `deferredRelayServers` 中列出尚未发完归档和置顶集合的 Host。归档更新之后的 `pinned` 增量会报告仍需等待的 Host。开始恢复和各 Host 完成恢复时，Client 会递增 `restoreRevision`。界面最多等待 5 秒，后续更新和权限变化仍然生效。没有扩展字段的初始快照视为完整快照。
+
 <a id="first-use-workspace"></a>
 ### 首次使用工作区
 

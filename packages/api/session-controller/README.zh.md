@@ -57,7 +57,7 @@ Client 列表行和驻留 Session 使用当前 `sessionListMetadata` 投影纠�
 
 Client 列表刷新保留未变化的行对象，并在顺序和值均相同时复用条目数组。每行的 `retainedBy` 包含正数的本地引用来源计数，Host 元数据刷新不能覆盖它们。缓存成员检查使用每次刷新构建的 ID 集合，因此对账成本随当前列表和保留缓存的规模线性增长。 Host 摘要更新会替换运行状态与 Agent 可用性；本地 create/fork 响应只补充已有行缺失的元数据。普通 Session 被移除后，仅在目录仍有子项时保留其投影 store。
 
-`ctx.sessions.list.getSnapshot()` 能立即读到控制流中已接受的更新。读取快照不会取消待发送的通知。更新零星到达时，Client 在微任务中通知列表订阅方，密集到达时则合并通知。列表成员、运行状态或访问权限发生变化时，Client 可以提前发布最新快照。控制帧未写入或移除任何投影时，Client 不发送列表通知。
+`ctx.sessions.list.getSnapshot()` 能立即读到已接受的控制流更新和列表成员变化。读取快照不会取消待发送的通知。Client 在微任务中发布零星变化，合并密集到达的新增、移除和控制帧通知。撤销访问权限或运行状态变化时，Client 可以提前发布最新快照。控制帧未写入或移除任何投影时，Client 不发送列表通知。列表刷新、重连、中继目录同步以及合并成员变化时，`restoreRevision` 会递增，供订阅方区分恢复过程和日常活动。
 
 订阅事件的 Client 可以在 `session.list` 请求中指定 `incrementalRelay`，保留 `deferredRelayServers` 的已有列表行，并按连接用 `relayEventClientId` 协商 `relaySnapshotVersion: 1`。只有完整的 `api-session/relay-snapshot` 才能移除缺失的主会话。路由已撤销、ID 重复或属于其他 Host、修订号过期时，Client 会忽略整批数据。
 

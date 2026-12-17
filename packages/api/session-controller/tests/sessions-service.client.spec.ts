@@ -80,6 +80,47 @@ async function feedList(b: Bench, rows: FeedRow[]): Promise<void> {
 }
 
 describe('list store projection', () => {
+  it('paces 437 additions and removals with titles and exposes every accepted row synchronously', async ({ bench }) => {
+    const b = bench()
+    await feedList(b, [{ id: 'local' }])
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] })
+    onTestFinished(() => { vi.useRealTimers() })
+    const { list } = b.svc
+    const notify = vi.fn(() => list.getSnapshot())
+    onTestFinished(list.subscribe(notify))
+    const before = list.getSnapshot().restoreRevision
+    const rows = Array.from({ length: 437 }, (_, index) => sid(`zr~11223344~${String(index)}`))
+    for (const sessionId of rows) {
+      b.svc.handleSessionAdded({
+        sessionId, updatedAt: 5, running: false, blank: false, agentAvailable: true,
+        titleSnapshot: { title: 'remote', asOfSeq: SessionSeq(1) },
+      })
+      await Promise.resolve()
+    }
+    expect(notify).toHaveBeenCalledOnce()
+    expect(notify).toHaveLastReturnedWith(expect.objectContaining({ restoreRevision: before }))
+    const added = list.getSnapshot()
+    expect(added.ids).toHaveLength(438)
+    expect(added.byId[rows[436]!]!.title).toBe('remote')
+    expect(added.restoreRevision).not.toBe(before)
+    await vi.advanceTimersByTimeAsync(16)
+    expect(notify).toHaveBeenCalledTimes(2)
+    expect(notify.mock.results[1]?.value).toBe(added)
+    for (const sessionId of rows) {
+      b.svc.handleSessionRemoved(sessionId)
+      await Promise.resolve()
+    }
+    expect(notify).toHaveBeenCalledTimes(2)
+    const removed = list.getSnapshot()
+    expect(removed.ids).toEqual([sid('local')])
+    expect(removed.restoreRevision).not.toBe(added.restoreRevision)
+    await vi.advanceTimersByTimeAsync(100)
+    expect(notify).toHaveBeenCalledTimes(3)
+    expect(notify.mock.results[2]?.value).toBe(removed)
+    b.svc.handleSessionActivity(sid('local'), 50)
+    expect(list.getSnapshot().restoreRevision).toBe(removed.restoreRevision)
+  })
+
   it('coalesces control events across tasks without losing synchronous reads or the last notification', async ({ bench }) => {
     const b = bench()
     await feedList(b, [{ id: 's1' }, { id: 's2' }])

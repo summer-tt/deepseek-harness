@@ -54,9 +54,12 @@ export function apply(ctx: Context): void {
     carrierFailed: () => { model.handleCarrierFailure() },
     failed: (error) => { model.handleStreamFailure(error) },
   })
+  model.beginRestore()
   control.start()
   ctx.effect(
-    () => async () => { await control.dispose() },
+    () => async () => {
+      try { await control.dispose() } finally { model.dispose() }
+    },
     'workspace-controller.client.control',
   )
 }
@@ -106,8 +109,16 @@ function validatePresentation({ originalTitle, statusLabel }: { originalTitle?: 
 }
 
 function acceptBaseline(accept: WorkspaceFollowSink, value: WorkspaceBaseline): void {
+  validateDeferred(value.deferredRelayServers)
   for (const workspace of value.items) validatePresentation(workspace)
   accept.replaceBaseline(value)
+}
+
+function validateDeferred(servers: readonly string[] | undefined): void {
+  if (servers !== undefined && (!Array.isArray(servers)
+    || servers.some(id => typeof id !== 'string' || !/^[0-9a-f]{8}$/u.test(id)))) {
+    throw new RemoteError('gateway/internal', 'Invalid deferred Workspace relay identities', {})
+  }
 }
 
 function acceptIncrement(accept: WorkspaceFollowSink, frame: WorkspaceFollowIncrement): void {
@@ -129,7 +140,9 @@ function acceptIncrement(accept: WorkspaceFollowSink, frame: WorkspaceFollowIncr
       accept.replaceArchived(frame.archivedSessionIds)
       return
     case 'pinned':
-      accept.replacePinned(frame.pinnedSessionIds)
+      validateDeferred(frame.deferredRelayServers)
+      if (frame.deferredRelayServers === undefined) accept.replacePinned(frame.pinnedSessionIds)
+      else accept.replacePinned(frame.pinnedSessionIds, frame.deferredRelayServers)
       return
     /* v8 ignore next -- the generated Remote codec validates this closed union */
     default:

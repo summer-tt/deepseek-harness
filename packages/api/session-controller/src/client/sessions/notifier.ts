@@ -2,6 +2,9 @@ import { notifySubscribers } from '@deepseek-ai/dsh-client-store'
 
 // Pace bursts at roughly one publication per 60 Hz display interval, including in hidden tabs.
 const PUBLICATION_INTERVAL_MS = 16
+// Rendering can occupy several frames after a listener returns. Do not start a new row glide during that motion.
+const CATALOG_BURST_GAP_MS = 200
+type PacedSource = 'control' | 'catalog'
 
 /**
  * Batches structural updates in microtasks and stream updates by animation
@@ -15,7 +18,8 @@ export class Notifier {
   private scheduled: 'none' | 'microtask' | 'frame' | 'timer' = 'none'
   private scheduleGeneration = 0
   private timer: ReturnType<typeof setTimeout> | undefined
-  private nextPublication: number | undefined
+  private readonly intervalStart: Partial<Record<PacedSource, number>> = {}
+  private readonly pendingSources = new Set<PacedSource>()
 
   /** @param rebuild - snapshot rebuild function injected by the owner (writes the owner's snapshotCache). */
   constructor(private readonly rebuild: () => void) {}
@@ -40,18 +44,29 @@ export class Notifier {
     this.schedule('microtask')
   }
 
-  /** Publish isolated changes in a microtask. Bursts share a fixed deadline independent of animation frames. */
-  markPacedDirty(): void {
+  /**
+   * Publish isolated changes in a microtask. Bursts share a fixed deadline independent of animation frames.
+   * @param source - An isolated catalog edit should still publish promptly during a control burst and vice versa.
+   * @returns Whether the update joined an existing publication interval.
+   */
+  markPacedDirty(source: PacedSource = 'control'): boolean {
     const now = performance.now()
-    // A busy event loop or a hidden document can defer the timer past its deadline.
-    if (this.nextPublication === undefined || now >= this.nextPublication) {
-      this.nextPublication = now + PUBLICATION_INTERVAL_MS
+    const start = this.intervalStart[source]
+    const pending = this.pendingSources.has(source)
+    this.pendingSources.add(source)
+    const elapsed = start === undefined ? Infinity : now - start
+    // Start the next catalog interval after layout. Once pending, later events cannot postpone its deadline.
+    const continuing = source === 'catalog' && !pending && elapsed < CATALOG_BURST_GAP_MS
+    if (continuing) this.intervalStart.catalog = now
+    else if (elapsed >= PUBLICATION_INTERVAL_MS) {
+      this.intervalStart[source] = now
       this.markDirty()
-      return
+      return pending
     }
     this.dirty = true
     this.notifyPending = true
-    if (this.scheduled === 'none') this.schedule('timer', this.nextPublication - now)
+    if (this.scheduled === 'none') this.schedule('timer', continuing ? PUBLICATION_INTERVAL_MS : PUBLICATION_INTERVAL_MS - elapsed)
+    return true
   }
 
   /** Mark the snapshot dirty and publish cumulative state at most once per frame. */
@@ -99,8 +114,6 @@ export class Notifier {
       this.scheduled = 'none'
       if (kind === 'timer') this.timer = undefined
       this.flush()
-      // A slow list subscriber can take longer than a frame. Leave room for incoming messages after it returns.
-      if (this.nextPublication !== undefined) this.nextPublication = performance.now() + PUBLICATION_INTERVAL_MS
     }
     if (kind === 'frame') {
       globalThis.requestAnimationFrame(publish)
@@ -125,6 +138,8 @@ export class Notifier {
 
   private flush(): void {
     if (!this.notifyPending) return
+    const paced = this.pendingSources.size ? [...this.pendingSources] : undefined
+    this.pendingSources.clear()
     if (this.listeners.size === 0) return // lazy: dirty (if still set) rebuilds on next getSnapshot
     this.notifyPending = false
     if (this.dirty) {
@@ -132,5 +147,10 @@ export class Notifier {
       this.rebuild()
     }
     notifySubscribers(this.listeners, '[session-controller]')
+    // Leave room for more events after a slow subscriber returns. Unrelated writes do not extend a burst.
+    if (paced) {
+      const now = performance.now()
+      for (const source of paced) this.intervalStart[source] = now
+    }
   }
 }

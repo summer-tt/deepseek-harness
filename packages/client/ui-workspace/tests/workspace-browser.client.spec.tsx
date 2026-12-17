@@ -350,6 +350,100 @@ describe('WorkspaceBrowser', () => {
     expect(bindScrollerRef.mock.lastCall?.[0]).toBeNull()
   })
 
+  it.each(['flat', 'workspace', 'workspace-tree'] as const)('waits for each remote archive and pin set in %s', (mode) => {
+    localStorage.clear()
+    const prefs = createWorkspaceViewStore().create()
+    prefs.actions.setGroupBy(mode)
+    prefs.actions.setGroupExpanded('project', true)
+    const local = summary('local', 30)
+    const hidden = summary('zr~0123abcd~archived', 40)
+    const pinned = summary('zr~0123abcd~pinned', 10)
+    const other = summary('zr~0123abce~other', 20)
+    const items = [local, hidden, pinned, other]
+    const project = workspace('project', items.map(row => row.id))
+    const b = mount({
+      useSessions: hook(sessionState(items)),
+      useWorkspaces: hook({ ...workspaceState([project]), phase: 'pending', state: 'loading', awaitingBaseline: true }),
+    })
+    const names = () => screen.getAllByRole('treeitem').filter(row => !row.hasAttribute('aria-expanded'))
+      .map(row => row.dataset.rowKey?.slice('session:'.length))
+    expect(names()).toEqual([local.id])
+    const deferred = { ...workspaceState([project]), deferredRelayServers: ['0123abcd'], restoreRevision: 1 }
+    rerender(b, { useWorkspaces: hook(deferred) })
+    expect(names()).toEqual([local.id, other.id])
+    const restored = { ...workspaceState([project], [hidden.id], [pinned.id]), restoreRevision: 2 }
+    rerender(b, { useWorkspaces: hook(restored) })
+    expect(names()).toEqual([pinned.id, local.id, other.id])
+
+    // The new generation's local baseline omits all remote flags. Previously shown rows keep theirs.
+    const fresh = summary('zr~0123abcd~fresh', 60)
+    const next = { ...deferred, items: [workspace('project', [...project.sessionIds, fresh.id])], restoreRevision: 3 }
+    rerender(b, { useWorkspaces: hook(next), useSessions: hook(sessionState([...items, fresh])) })
+    expect(names()).toEqual([pinned.id, local.id, other.id])
+    act(() => { b.store.actions.setArchivedFilter('only') })
+    expect(names()).toEqual([hidden.id])
+    act(() => { b.store.actions.setArchivedFilter('default') })
+    // Removal is immediate. A re-added identity waits for its new grant's membership like any other arrival.
+    rerender(b, { useSessions: hook(sessionState([local, other, fresh])) })
+    expect(names()).toEqual([local.id, other.id])
+    rerender(b, { useSessions: hook(sessionState([...items, fresh])) })
+    expect(names()).toEqual([local.id, other.id])
+    rerender(b, { useWorkspaces: hook({ ...workspaceState(next.items, [pinned.id]), restoreRevision: 4 }) })
+    expect(names()).toEqual([fresh.id, hidden.id, local.id, other.id])
+  })
+
+  it('shows remote rows when the Workspace provider times out or has no restoration protocol', () => {
+    createWorkspaceViewStore().create().actions.setGroupBy('flat')
+    const row = summary('zr~0123abcd~late', 50)
+    const pending = { ...workspaceState([]), phase: 'pending' as const, state: 'loading' as const }
+    const b = mount({ useSessions: hook(sessionState([row])), useWorkspaces: hook({ ...pending, awaitingBaseline: true }) })
+    expect(screen.queryByText(row.id)).toBeNull()
+    rerender(b, { useWorkspaces: hook({ ...pending, awaitingBaseline: false, restoreRevision: 1 }) })
+    expect(screen.getByText(row.id)).toBeTruthy()
+    const other = summary('zr~0123abce~other', 10)
+    rerender(b, { useWorkspaces: hook(pending), useSessions: hook(sessionState([other])) })
+    expect(screen.getByText(other.id)).toBeTruthy()
+  })
+
+  it.each(['flat', 'workspace'] as const)('keeps the same visible Session through both %s restore revisions', (mode) => {
+    localStorage.clear()
+    const prefs = createWorkspaceViewStore().create()
+    prefs.actions.setGroupBy(mode)
+    prefs.actions.setGroupExpanded('project', true)
+    const project = workspace('project', ['a', 'b', 'c', 'new'])
+    const initial = [summary('a', 3), summary('b', 2), summary('c', 1)]
+    const b = mount({ useWorkspaces: hook(workspaceState([project])), useSessions: hook(sessionState(initial)) })
+    const port = b.view.container.querySelector<HTMLElement>('[data-sidebar-list-area]')!
+    const row = screen.getByText('b').closest<HTMLElement>('[data-row-key]')!
+    port.scrollTop = mode === 'flat' ? 38 : 72
+    const start = port.scrollTop
+    port.getBoundingClientRect = () => new DOMRect(0, 20, 200, 64)
+    row.getBoundingClientRect = () => {
+      const index = Array.from(port.querySelectorAll('[data-row-key]')).indexOf(row)
+      return new DOMRect(0, 20 + 34 * index - port.scrollTop, 200, 32)
+    }
+    const original = Object.getOwnPropertyDescriptor(document, 'elementsFromPoint')
+    Object.defineProperty(document, 'elementsFromPoint', { configurable: true, value: () => [row] })
+    try {
+      fireEvent.pointerDown(row)
+      const next = sessionState([...initial, summary('new', 4)], { restoreRevision: 1 })
+      rerender(b, { useSessions: hook(next) })
+      expect(port.scrollTop).toBe(start + 34)
+      rerender(b, { useWorkspaces: hook({ ...workspaceState([project], [sid('a')]), restoreRevision: 1 }) })
+      expect(port.scrollTop).toBe(start)
+      expect(row.getBoundingClientRect().top).toBe(16)
+      expect(scrollIntoView).not.toHaveBeenCalled()
+      const pending = { ...workspaceState([project], [sid('a')]), deferredRelayServers: ['0123abcd'], restoreRevision: 2 }
+      rerender(b, { useWorkspaces: hook(pending) })
+      rerender(b, { useWorkspaces: hook({ ...pending, items: [workspace('zr~0123abcd~remote', []), project] }) })
+      expect(port.scrollTop).toBe(mode === 'flat' ? start : start + 34)
+      expect(row.getBoundingClientRect().top).toBe(16)
+    } finally {
+      if (original) Object.defineProperty(document, 'elementsFromPoint', original)
+      else Reflect.deleteProperty(document, 'elementsFromPoint')
+    }
+  })
+
   it.each(['workspace', 'flat', 'ungrouped'] as const)('keeps %s recency independent of arrival order and saved manual positions', (mode) => {
     localStorage.clear()
     const preferences = createWorkspaceViewStore().create()
@@ -1908,6 +2002,30 @@ describe('WorkspaceBrowser', () => {
     const row = screen.getByText('session-58').closest('[role="treeitem"]')
     expect(revealRow).toHaveBeenCalledExactlyOnceWith(row)
     expect(screen.queryByText('session-59')).toBeNull()
+    expect(b.sidebarReveal.getSnapshot()).toBeUndefined()
+    expect(scrollIntoView).not.toHaveBeenCalled()
+  })
+
+  it.each(['flat', 'workspace'] as const)('preserves a pending %s reveal and saved order until the Host is ready', (mode) => {
+    const target = sid('zr~1234abcd~current')
+    const group = 'zr~1234abcd~alpha'
+    const prefs = createWorkspaceViewStore().create()
+    prefs.actions.setGroupBy(mode)
+    prefs.actions.setGroupExpanded(group, true)
+    prefs.actions.setSessionOrder(group, ['older', target], {})
+    const revealRow = vi.fn()
+    const b = mount({
+      useSessions: hook(sessionState([summary(target, 1)], { main: target })),
+      useWorkspaces: hook({ ...workspaceState([]), deferredRelayServers: ['1234abcd'] }),
+      useSectionScroller: () => ({ bindScrollerRef: () => {}, revealRow }),
+    })
+    act(() => { b.sidebarReveal.set({ sessionId: target }) })
+    expect(revealRow).not.toHaveBeenCalled()
+    expect(b.sidebarReveal.getSnapshot()?.sessionId).toBe(target)
+    expect(b.store.getSnapshot().sessionOrderByAccount[group]).toEqual(['older', target])
+    expect(b.store.getSnapshot().groupExpansion).toEqual({ [group]: true })
+    rerender(b, { useWorkspaces: hook({ ...workspaceState([workspace(group, [target])]), restoreRevision: 1 }) })
+    expect(revealRow).toHaveBeenCalledExactlyOnceWith(screen.getByText(target).closest('[role="treeitem"]'))
     expect(b.sidebarReveal.getSnapshot()).toBeUndefined()
     expect(scrollIntoView).not.toHaveBeenCalled()
   })

@@ -184,6 +184,47 @@ function baseline(
 }
 
 describe('ClientWorkspaceModel', () => {
+  it('bounds the initial wait and releases only completed peers without extending the deadline', () => {
+    vi.useFakeTimers()
+    const model = modelFor()
+    try {
+      model.beginRestore()
+      expect(model.getSnapshot().awaitingBaseline).toBe(true)
+      vi.advanceTimersByTime(2_000)
+      model.replaceBaseline({ items: [], archivedSessionIds: [], pinnedSessionIds: [], deferredRelayServers: ['11111111', '22222222'] })
+      const waiting = model.getSnapshot()
+      expect(waiting.awaitingBaseline).toBe(false)
+      model.replaceArchived([sid('zr~11111111~archived')])
+      expect(model.getSnapshot().deferredRelayServers).toEqual(['11111111', '22222222'])
+      model.replacePinned([sid('zr~11111111~pinned')], ['22222222'])
+      expect(model.getSnapshot().deferredRelayServers).toEqual(['22222222'])
+      expect(model.getSnapshot().restoreRevision).not.toBe(waiting.restoreRevision)
+      vi.advanceTimersByTime(3_000)
+      expect(model.getSnapshot().deferredRelayServers).toEqual([])
+      model.replacePinned([], ['22222222'])
+      expect(model.getSnapshot().deferredRelayServers).toEqual([])
+      model.handleCarrierFailure()
+      expect(model.getSnapshot().awaitingBaseline).toBe(true)
+      vi.advanceTimersByTime(5_000)
+      expect(model.getSnapshot().awaitingBaseline).toBe(false)
+      model.handleCarrierFailure()
+      expect(model.getSnapshot().awaitingBaseline).toBe(false)
+      model.replaceBaseline({ items: [], archivedSessionIds: [], pinnedSessionIds: [], deferredRelayServers: ['22222222'] })
+      expect(model.getSnapshot().deferredRelayServers).toEqual([])
+      expect(vi.getTimerCount()).toBe(0)
+      model.handleCarrierFailure()
+      expect(model.getSnapshot().awaitingBaseline).toBe(true)
+      baseline(model)
+      expect(vi.getTimerCount()).toBe(0)
+      model.handleCarrierFailure()
+      model.dispose()
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      model.dispose()
+      vi.useRealTimers()
+    }
+  })
+
   it('publishes the prepared Workspace and leaves the list unchanged on refusal', async () => {
     const remote = new FakeWorkspaceRemote()
     const model = modelFor(remote)

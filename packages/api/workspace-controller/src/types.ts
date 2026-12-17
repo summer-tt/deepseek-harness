@@ -179,6 +179,8 @@ export interface WorkspacePinValue {
 /** Complete reconnect baseline for Workspace browser state. */
 export interface WorkspaceBaseline {
   readonly items: readonly WorkspaceView[]
+  /** Relay Hosts awaiting their first archive and pin sets. Omission means no deferred Hosts. */
+  readonly deferredRelayServers?: readonly string[]
   readonly archivedSessionIds: readonly SessionId[]
   /** Registry-global pin set, most recently pinned first. */
   readonly pinnedSessionIds: readonly SessionId[]
@@ -195,7 +197,12 @@ export type WorkspaceFollowIncrement =
   | { readonly type: 'remove'; readonly workspaceId: WorkspaceId }
   | { readonly type: 'order'; readonly workspaceIds: readonly WorkspaceId[] }
   | { readonly type: 'archived'; readonly archivedSessionIds: readonly SessionId[] }
-  | { readonly type: 'pinned'; readonly pinnedSessionIds: readonly SessionId[] }
+  | {
+    readonly type: 'pinned'
+    readonly pinnedSessionIds: readonly SessionId[]
+    /** Hosts still pending after the preceding archive set and these pins. Omission leaves progress unchanged. */
+    readonly deferredRelayServers?: readonly string[]
+  }
 
 /** Workspace state stream; every generation starts with exactly one baseline. */
 export type WorkspaceFollowFrame =

@@ -62,6 +62,8 @@ export interface SessionSummary {
 
 /** Catalog metadata and local source counts; catalog membership owns no Client generation. */
 export interface SessionListState {
+  /** Changes when catalog recovery or a burst replaces rows. Absent on older sources. */
+  readonly restoreRevision?: number
   /** Host list order; every id has a matching byId row in the same snapshot. */
   ids: SessionId[]
   /** Host/catalog rows plus retained subagent fallbacks; only `ids` expresses Host-list membership. */
@@ -272,7 +274,7 @@ export class ClientSessions implements ISessions {
    */
   readonly searchResultLimit = SESSION_SEARCH_RESULT_LIMIT
   private readonly publishedList = createSnapshotStore<SessionListState>({
-    ids: [], byId: {}, phase: 'pending', projectionsBySession: {},
+    ids: [], byId: {}, phase: 'pending', projectionsBySession: {}, restoreRevision: 0,
   })
   private listProjection: { source: SessionListSnapshot; state: SessionListState }
   /** Reads can precede publication. A read never notifies subscribers or consumes the pending update. */
@@ -793,7 +795,7 @@ export class ClientSessions implements ISessions {
     this.publishedList.set(this.listProjection.state)
   }
 
-  private buildList({ items, phase, projectionsBySession }: SessionListSnapshot): SessionListState {
+  private buildList({ items, phase, projectionsBySession, restoreRevision }: SessionListSnapshot): SessionListState {
     const ids: SessionId[] = []
     const byId: Record<SessionId, SessionSummary> = {}
     for (const entry of items) {
@@ -861,7 +863,7 @@ export class ClientSessions implements ISessions {
         ...(title === undefined ? {} : { title, displayTitle: title }),
       }
     }
-    return { ids, byId, phase, projectionsBySession }
+    return { ids, byId, phase, projectionsBySession, restoreRevision }
   }
 
   private startScopeDrop(
