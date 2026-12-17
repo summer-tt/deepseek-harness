@@ -1953,6 +1953,21 @@ describe('desktop main startup', () => {
     expect(second.listenerCount('ready-to-show')).toBe(0)
   })
 
+  it('keeps a pending Mac window hidden when the Dock activates after the first window closes', async () => {
+    vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin')
+    await readyWorkspace()
+    ;(newWindowMenu('darwin').click as () => void)()
+    const second = harness.windows[1]!
+    await vi.advanceTimersByTimeAsync(100)
+    harness.windows[0]!.close()
+    harness.app.emit('activate', {}, false)
+    expect(second.show).not.toHaveBeenCalled()
+    second.emit('ready-to-show')
+    signalIntroduction(second)
+    await second.shown.promise
+    expect(second.show).toHaveBeenCalledTimes(1)
+  })
+
   it('bounds the Mac wait and releases closed windows independently', async () => {
     vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin')
     await readyWorkspace()
