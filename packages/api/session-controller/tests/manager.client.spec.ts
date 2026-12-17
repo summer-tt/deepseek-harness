@@ -311,6 +311,50 @@ describe('relay Session snapshots', () => {
     expect(rowFor(manager, S1)?.titleState).toBeUndefined()
   })
 
+  it('restores the other 408 titles on a fresh route before the withdrawn ID is shared again', async ({ mock, remote }) => {
+    const manager = await subscribeSync(mock, remote)
+    const lastReceipt = () => remote.session.list.mock.calls.at(-1)?.[0].relaySyncAck?.result
+    const remaining = Array.from({ length: 408 }, (_, i) => ({
+      ...summary(`zr~${serverId}~other-${i}` as SessionId), titleSnapshot: { title: `other ${i}`, asOfSeq: SessionSeq(2) },
+    }))
+    const items = [...delivery.items, ...remaining]
+    manager.handleHistoryRoute(route)
+    for (const row of items) manager.handleSessionAdded(summary(row.sessionId))
+    manager.handleHistoryUnshared({ ...route, sessionId: first })
+    manager.handleRelaySnapshot({ ...delivery, items })
+    expect(lastReceipt()).toBe('unauthorized')
+    expect(rowFor(manager)).toBeUndefined()
+    manager.handleHistoryRoute({ ...route, available: false })
+    const replacement = { ...route, routeEpoch: 'leg-2', continuityEpoch: 'new grant' }
+    manager.handleHistoryRoute(replacement)
+    manager.handleRelaySnapshot({ ...delivery, items, revision: 2 })
+    expect(lastReceipt()).toBe('stale')
+    expect(rowFor(manager)).toBeUndefined()
+    manager.handleRelaySnapshot({ ...delivery, routeEpoch: replacement.routeEpoch, items: remaining, revision: 3 })
+    expect(lastReceipt()).toBe('applied')
+    expect(rowFor(manager)).toBeUndefined()
+    for (const row of remaining) expect(rowFor(manager, row.sessionId)?.title).toBe(row.titleSnapshot.title)
+    manager.handleRelaySnapshot({ ...delivery, routeEpoch: replacement.routeEpoch, items, revision: 4 })
+    expect(lastReceipt()).toBe('applied')
+    expect(rowFor(manager)?.title).toBe('verified')
+    expect(ids(manager)).toHaveLength(410) // 409 remote Sessions and one local Session.
+  })
+
+  it('admits an unversioned legacy snapshot only after the withdrawn route is replaced', async ({ mock, remote }) => {
+    const manager = await subscribe(mock, remote)
+    manager.handleHistoryOwner(owner)
+    manager.handleHistoryRoute(route)
+    manager.handleRelaySnapshot({ ...snapshot, items: delivery.items })
+    expect(rowFor(manager)?.title).toBe('verified')
+    manager.handleHistoryUnshared({ ...route, sessionId: first })
+    manager.handleRelaySnapshot({ ...snapshot, items: delivery.items, revision: 2 })
+    expect(rowFor(manager)).toBeUndefined()
+    manager.handleHistoryRoute({ ...route, available: false })
+    manager.handleHistoryRoute({ ...route, routeEpoch: 'leg-2', continuityEpoch: 'new grant' })
+    manager.handleRelaySnapshot({ ...snapshot, items: delivery.items, revision: 3 })
+    expect(rowFor(manager)?.title).toBe('verified')
+  })
+
   it('uses distinct receipts and failure state in two windows on the same Host', async ({ mock, remote }) => {
     const a = await subscribeSync(mock, remote)
     const b = new SessionManager(remote as unknown as SessionRemotes)
