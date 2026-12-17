@@ -45,6 +45,7 @@ import {
   type DesktopHistoryBinding, type DesktopHistoryClient, type SeekHistoryAuthority, type SeekHistoryWindow,
 } from './desktop-history.ts'
 import { historyServer, type DurableHistoryWindow, type HistoryAuthorization, type SessionHistoryCache } from './history-cache.ts'
+import type { HistoryRecovery } from './history-recovery.ts'
 import type { RemoteFailure, RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
 import type { SessionRemotes } from './remotes.ts'
 import { ProjectionValueStore } from './projection-store.ts'
@@ -111,6 +112,8 @@ export interface SessionOptions {
   projections?: ProjectionValueStore
   /** Capability scoped to the Manager's current authorization and this exact resident binding. */
   history?: {
+    readonly recovery?: HistoryRecovery
+    assertFollow?(): void
     readonly desktop?: DesktopHistoryClient
     seekCache?(): Pick<SessionHistoryCache, 'canSeek' | 'watchSeekAccess' | 'readSeek' | 'retainSeek'> | undefined
     authorization(address: SessionAddress): HistoryAuthorization | undefined
@@ -1460,6 +1463,7 @@ export class Session implements SessionFace {
 
   /** @param generation - openGeneration at launch; stale passes cannot publish after replacement. */
   private async doOpen(generation: number): Promise<void> {
+    let cold = this.openState === 'cold'
     this.openState = 'loading'
     this.openError = null
     this.notifier.markDirty()
@@ -1469,8 +1473,20 @@ export class Session implements SessionFace {
     }
     const desktop = this.options.history?.desktop
     const binding = this.desktopHistoryBinding
+    const recovery = this.options.history?.recovery
+    let opening: AbortSignal | undefined
     // The opening callback closes over this stream, so its type is fixed before it is built.
     const events: SessionEventStream = new SessionEventStream(this.remote, this.sessionAddress(), {
+      beforeFollow: (signal) => {
+        this.options.history?.assertFollow?.()
+        // The Gateway can retry a physical follow without going through Session.open again.
+        if (cold) {
+          cold = false
+          return undefined
+        }
+        opening = signal
+        return recovery?.acquire(this.sessionId, signal, () => { events.restart() })
+      },
       ...(desktop === undefined || binding?.scope === undefined || binding.paged !== true ? {} : {
         readRelayPage: async (throughSeq, endSeq) => {
           const startSeq = Math.floor((endSeq - 1) / DESKTOP_HISTORY_PAGE_SIZE) * DESKTOP_HISTORY_PAGE_SIZE
@@ -1551,6 +1567,10 @@ export class Session implements SessionFace {
       publish: (change) => {
         if (generation !== this.openGeneration || this.events !== events) return
         this.acceptEventChange(change)
+        if (change.type === 'replace' && opening !== undefined) {
+          recovery?.release(opening)
+          opening = undefined
+        }
       },
       failed: (error) => {
         this.failEventStream(events, generation, error)

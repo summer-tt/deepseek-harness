@@ -142,14 +142,10 @@ export class ClientRemoteEvents {
     const generationSignal = AbortSignal.any([signal, failed.signal])
     const active = new Map<string, AbortController>()
     const tasks = new Set<Promise<void>>()
-    const source = this.openStream(
-      REMOTE_EVENT_STREAM_ENDPOINT,
-      REMOTE_EVENT_STREAM_PAYLOAD,
-      generationSignal,
-    )
     let streamFailed = false
     let streamError: unknown
     try {
+      const source = this.openStream(REMOTE_EVENT_STREAM_ENDPOINT, REMOTE_EVENT_STREAM_PAYLOAD, generationSignal)
       for await (const value of source) {
         if (clientId === undefined) {
           const opening = parseRemoteEventReady(value)
@@ -191,6 +187,12 @@ export class ClientRemoteEvents {
         void this.ownerCtx.parallel('connection/history-authorization-ended', { generation: authorizationGeneration.id })
           .catch((error: unknown) => { this.reportError('connection/history-authorization-ended', error) })
       }
+      // Record the cause before listener cleanup can delay or mask it with a later cancellation.
+      let outcome: 'ended' | 'error' | 'delivery-failed' | 'cancelled' = 'ended'
+      if (failed.signal.aborted) outcome = 'delivery-failed'
+      else if (signal.aborted) outcome = 'cancelled'
+      else if (streamFailed) outcome = 'error'
+      this.connection.reportDiagnostic?.({ event: 'connection.events_ended', outcome })
       for (const controller of active.values()) {
         controller.abort(new Error('client api: Remote event generation ended'))
       }

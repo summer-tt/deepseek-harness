@@ -1,7 +1,7 @@
 /** Authenticated, bounded browser reporting independent of the WebSocket being diagnosed. */
 import type { WebRoute } from '@deepseek-ai/dsh-host-webserver'
 import type { PeerScope } from '@deepseek-ai/dsh-typert-protocol'
-import { clientEvents, uuid } from './diagnostic.ts'
+import { clientEvents, projectRecovery, uuid } from './diagnostic.ts'
 
 /** Best-effort receiver of projected connection events. */
 export type DiagnosticSink = (record: Record<string, unknown>) => void
@@ -41,6 +41,7 @@ function parseRecords(body: unknown): Record<string, unknown>[] | undefined {
       if (typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= Number.MAX_SAFE_INTEGER) record[key] = value
     }
     if (typeof entry.wasClean === 'boolean') record.wasClean = entry.wasClean
+    projectRecovery(entry, record)
     records.push(record)
   }
   return records

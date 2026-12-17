@@ -59,6 +59,8 @@ Client 列表刷新保留未变化的行对象，并在顺序和值均相同时�
 
 `ctx.sessions.list.getSnapshot()` 能立即读到已接受的控制流更新和列表成员变化。读取快照不会取消待发送的通知。Client 在微任务中发布零星变化，合并密集到达的新增、移除和控制帧通知。撤销访问权限或运行状态变化时，Client 可以提前发布最新快照。控制帧未写入或移除任何投影时，Client 不发送列表通知。列表刷新、重连、中继目录同步以及合并成员变化时，`restoreRevision` 会递增，供订阅方区分恢复过程和日常活动。
 
+每个 Client 窗口最多同时恢复 3 个 `follow` 订阅，其中后台会话最多同时恢复 2 个，为主视图预留容量。排队中的会话切到主视图后可以优先恢复。Client 在开始恢复时读取最新授权，发布首帧快照或放弃本次尝试后释放名额。首次打开未加载的会话无需排队。并发限制不改变保留的会话数量。
+
 订阅事件的 Client 可以在 `session.list` 请求中指定 `incrementalRelay`，保留 `deferredRelayServers` 的已有列表行，并按连接用 `relayEventClientId` 协商 `relaySnapshotVersion: 1`。只有完整的 `api-session/relay-snapshot` 才能移除缺失的主会话。路由已撤销、ID 重复或属于其他 Host、修订号过期时，Client 会忽略整批数据。
 
 当中继还支持 `relaySyncVersion: 1` 时，Client 会在同一窗口的订阅请求中带上该字段。`relaySyncServers` 中的每台 Host 都需要有效的授权路由 `routeEpoch`。窗口会拒绝来自其他事件流的快照，并在恢复授权后请求新快照。`api-session/relay-sync-state` 通知窗口还有待同步的数据、同步失败或授权已撤销。窗口只为自己的快照通过 `session.list` 发送 `relaySyncAck` 回执，应用完整列表和标题后才回报 `applied`。仅完成列表 RPC 时，同步仍未完成。

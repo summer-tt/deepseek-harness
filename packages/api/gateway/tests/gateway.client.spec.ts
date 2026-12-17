@@ -351,6 +351,7 @@ async function benchFiber(
   readonly client: Fiber
   readonly generation: GenerationHarness
   readonly start: ReturnType<typeof vi.fn<ConnectionHandle['start']>>
+  readonly report: ReturnType<typeof vi.fn<NonNullable<ConnectionHandle['reportDiagnostic']>>>
 }> {
   const ctx = new Context()
   await ctx.plugin(TypertRegistry)
@@ -359,7 +360,9 @@ async function benchFiber(
     : { call, open }
   const generation = new GenerationHarness()
   const start = vi.fn<ConnectionHandle['start']>(() => ({ stop: () => {} }))
+  const report = vi.fn<NonNullable<ConnectionHandle['reportDiagnostic']>>()
   ctx.provide('connection', {
+    reportDiagnostic: report,
     interactions: 'answer',
     openWebSocket: openConnectionWebSocket,
     isLoopback: true,
@@ -372,7 +375,7 @@ async function benchFiber(
   } satisfies ConnectionHandle)
   const client = ctx.plugin({ inject, apply })
   await client
-  return { ctx, client, generation, start }
+  return { ctx, client, generation, start, report }
 }
 
 async function *unexpectedInProcessStream(): AsyncGenerator<never> {
@@ -570,16 +573,17 @@ async function eventBench(
   readonly generation: GenerationHarness
   readonly run: GenerationRun
   readonly call: ConnectionHandle['rpc']['call']
+  readonly report: ReturnType<typeof vi.fn<NonNullable<ConnectionHandle['reportDiagnostic']>>>
 }> {
   const carrier = new RemoteEventCarrier()
-  const { ctx, client, generation } = await benchFiber(
+  const { ctx, client, generation, report } = await benchFiber(
     call,
     'in-process',
     carrier.open,
   )
   const run = generation.start()
   await run.ready
-  return { ctx, client, carrier, generation, run, call }
+  return { ctx, client, carrier, generation, run, call, report }
 }
 
 function approvalFrame(eventId: string, agentId: string, prompt: string): object {
@@ -2109,20 +2113,21 @@ describe('Client Typert API', () => {
   it('contains a result transport failure after the generation is cancelled', async () => {
     const response = Promise.withResolvers<never>()
     const call = vi.fn<ConnectionHandle['rpc']['call']>(() => response.promise)
-    const { client, carrier, run } = await eventBench(call)
+    const { report, client, carrier, run } = await eventBench(call)
     carrier.emit(approvalFrame('event-late-result', 'agent-missing', 'respond'))
     await vi.waitFor(() => { expect(call).toHaveBeenCalledOnce() })
 
     run.abort(new Error('fixture generation cancelled'))
     response.reject(new Error('fixture late result failure'))
     await expect(run.done).resolves.toBeUndefined()
+    expect(report).toHaveBeenCalledWith({ event: 'connection.events_ended', outcome: 'cancelled' })
 
     await client.dispose()
   })
 
   it('normalizes a non-Error result transport failure', async () => {
     const call = vi.fn<ConnectionHandle['rpc']['call']>().mockRejectedValue('fixture transport failure')
-    const { client, carrier, run } = await eventBench(call)
+    const { report, client, carrier, run } = await eventBench(call)
 
     carrier.emit(approvalFrame('event-result-throw', 'agent-missing', 'respond'))
 
@@ -2130,6 +2135,7 @@ describe('Client Typert API', () => {
       message: 'client api: Remote event result delivery failed',
       cause: 'fixture transport failure',
     })
+    expect(report).toHaveBeenCalledWith({ event: 'connection.events_ended', outcome: 'delivery-failed' })
     await client.dispose()
   })
 
@@ -2300,18 +2306,21 @@ describe('Client Typert API', () => {
         carrier.fail(new RemoteError('gateway/internal', 'fixture Host failed', {}))
       },
       message: 'fixture Host failed',
+      outcome: 'error',
     },
     {
       name: 'normal end',
       stop: (carrier: RemoteEventCarrier) => { carrier.end() },
       message: 'forwarded Remote event stream ended unexpectedly',
+      outcome: 'ended',
     },
-  ])('fails the active generation after $name', async ({ stop, message }) => {
-    const { ctx, client, carrier, run } = await eventBench()
+  ])('fails the active generation after $name', async ({ stop, message, outcome }) => {
+    const { ctx, client, carrier, run, report } = await eventBench()
     const seen: string[] = []
     ctx.remote.$on('fixture/changed', (namespace) => { seen.push(namespace) })
     stop(carrier)
     await expect(run.done).rejects.toThrow(message)
+    expect(report).toHaveBeenCalledWith({ event: 'connection.events_ended', outcome })
     carrier.emit({ type: 'emit', event: 'fixture/changed', args: ['too late'] })
     await Promise.resolve()
     expect(carrier.calls).toHaveLength(1)

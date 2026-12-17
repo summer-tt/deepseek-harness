@@ -63,6 +63,8 @@ Token 插件拥有供 API 调用方使用的 `GET /connect?token=...&interaction
 
 控制器收到 `ready` 后立即发布 `connected`。同一代连接持续就绪满 `recovery.backoffResetAfterMs`（默认 30 秒）后，自动重试才会从第一档延迟重新开始。握手失败或提前断开都会让下一次重试沿用当前退避序列，握手耗时不计入这段时间。恢复诊断中的 `attempt` 表示建立这一代连接的重试序号，`attempts` 记录本次中断期间实际重试的次数。
 
+`connection.events_ended` 在清理监听器前记录 `$events` 流结束的原因。`outcome` 区分流正常结束（`ended`）、流或解码错误（`error`）、结果回传失败（`delivery-failed`）和当前连接取消（`cancelled`）。`connection.history_recovery` 统计正在恢复和排队等候的历史订阅数，每条连接每秒最多采样一次。每个订阅只计入 `mainView`、`sidechat`、`recentViews` 或 `other` 中的一类。两种记录都不包含会话标识、事件内容或错误原文。
+
 `ctx.connection.reconnect()` 会中断当前操作、重置序列，并立即发起第 1 次重试。下一次自动重试从第一档延迟开始。浏览器报告 `offline` 时，控制器中断当前操作、发布 `disconnected` 并暂停自动重试。下一次切换到 `online` 时，控制器重置序列并从 500ms 档开始重试。`recovery.followBrowserNetwork` 设为 `false` 时，循环忽略这些报告以及浏览器初始的离线状态，适用于不经网络就能应答的载体。Gateway mux 不单独调度重试。
 
 HTTP RPC 调用收到载体返回的 401 或 403 时，通过 `connection/authentication-rejected` 通告。通知携带发出请求时的 generation ID，当时尚无就绪 generation 则为 `undefined`。授权状态的消费者清除保留状态前，先将其与当前 generation 比较。转发过历史授权通知的 Gateway 事件流结束时，Gateway 会在等待进行中的事件处理器结束前，发出该 generation 的 `connection/history-authorization-ended`。

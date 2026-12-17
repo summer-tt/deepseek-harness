@@ -11,6 +11,7 @@ export const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-
 export const clientEvents: ReadonlySet<string> = new Set([
   'connection.ready', 'connection.lost', 'connection.reconnect_requested', 'connection.retry',
   'connection.retry_failed', 'connection.recovered', 'connection.ready_timeout', 'connection.disposed',
+  'connection.events_ended', 'connection.history_recovery',
   'network.offline', 'network.online', 'ws.closed', 'ws.error',
 ])
 const reasons = new Set([
@@ -21,7 +22,8 @@ const counters = [
   'code', 'attempt', 'attempts', 'generation', 'durationMs', 'delayMs', 'missedHeartbeats',
   'lastAliveAgoMs', 'timeoutMs', 'affected', 'bytes', 'rttMs', 'lagMs',
 ]
-const hostCounters = [...counters, 'streamNumber', 'frames', 'firstItemMs', 'maxWriteMs', 'peakQueuedBytes']
+const hostCounters = [...counters, 'streamNumber', 'frames', 'firstItemMs', 'maxWriteMs', 'peakQueuedBytes',
+  'queuedBytes', 'bufferedBytes', 'waitingStreams']
 const streams = new Set(['session/control', 'session/follow', 'workspace/follow', '$events'])
 
 /**
@@ -35,6 +37,21 @@ export function diagnosticStream(endpoint: string): string {
 
 type RecordFields = Record<string, unknown>
 type DiagnosticSink = (record: RecordFields) => void
+
+/** Project the same closed set of recovery fields at HTTP ingress and at the final log sink. */
+export function projectRecovery(input: RecordFields, record: RecordFields): void {
+  if (input.event === 'connection.events_ended') {
+    const outcome = input.outcome
+    if (outcome === 'ended' || outcome === 'error' || outcome === 'delivery-failed' || outcome === 'cancelled') {
+      record.outcome = outcome
+    }
+  } else if (input.event === 'connection.history_recovery') {
+    for (const key of ['active', 'queued', 'mainView', 'sidechat', 'recentViews', 'other']) {
+      const value = input[key]
+      if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) record[key] = value
+    }
+  }
+}
 
 function enabled(level: unknown, debugUntil: number): level is 'error' | 'warn' | 'info' | 'debug' {
   const configured = levels.indexOf(process.env.DSH_CONNECTION_LOG_LEVEL?.trim().toLowerCase() ?? 'info')
@@ -64,6 +81,7 @@ function project(input: RecordFields, now: number): RecordFields | undefined {
     if (typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= Number.MAX_SAFE_INTEGER) record[key] = value
   }
   if (typeof input.wasClean === 'boolean') record.wasClean = input.wasClean
+  if (client) projectRecovery(input, record)
   if (!client) {
     record.pid = process.pid
     if (typeof input.stream === 'string') record.stream = diagnosticStream(input.stream)

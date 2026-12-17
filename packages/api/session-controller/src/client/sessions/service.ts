@@ -16,6 +16,7 @@ import type {
 import type { SessionReferenceSource, SessionRetainFacet } from '../index.ts'
 import { createScope, scopeIdentityOf, scopeOf as scopeTagOf } from '../scope.ts'
 import { EMPTY_RETAIN_INFO, heldFacets, shiftRetention } from './facets.ts'
+import { HistoryRecovery, type HistoryRecoveryCounts } from './history-recovery.ts'
 import { SessionManager } from './manager.ts'
 import type { SessionRemotes } from './remotes.ts'
 import type { SessionListPhase, SessionListSnapshot, SessionSearchResultItem, SessionProjectionSnapshot } from './manager.ts'
@@ -297,6 +298,7 @@ export class ClientSessions implements ISessions {
    * @param historyAccess - current Remote follow or page permission for the Session resource.
    * @param desktopHistory - Desktop main-process history bridge, when available.
    * @param reconnectHistory - reopen the authenticated event carrier after an app-wide authority reset.
+   * @param reportRecovery - optional window-wide history opening counts.
    */
   constructor(
     private readonly rootCtx: Context,
@@ -305,8 +307,10 @@ export class ClientSessions implements ISessions {
     historyAccess?: (sessionId: SessionId, action?: 'session/page') => ObservableSnapshot<boolean>,
     desktopHistory?: DesktopHistoryBridge,
     reconnectHistory?: () => void,
+    reportRecovery?: (counts: HistoryRecoveryCounts) => void,
   ) {
-    this.manager = new SessionManager(remote, restartControl, historyAccess, desktopHistory, reconnectHistory)
+    const recovery = new HistoryRecovery(id => this.retentionSnapshot(id).retainedBy, reportRecovery)
+    this.manager = new SessionManager(remote, restartControl, historyAccess, desktopHistory, reconnectHistory, recovery)
     this.listProjection = { source: this.manager.getListSnapshot(), state: this.publishedList.getSnapshot() }
     const disposeManagerProjection = this.manager.subscribe(() => { this.publishedList.set(this.list.getSnapshot()) })
     rootCtx.effect(() => async () => {
@@ -729,6 +733,7 @@ export class ClientSessions implements ISessions {
   }
 
   private publishRetention(id: SessionId): void {
+    this.manager.recovery.reconsider()
     const projection = this.readList()
     const { state } = projection
     const row = state.byId[id]

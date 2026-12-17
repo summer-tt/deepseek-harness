@@ -168,8 +168,8 @@ export interface Config {
   /** Buffered uplink frame bytes one logical stream may hold before it fails with `gateway/uplink-overflow`. @default 262144 */
   readonly streamInboxBytes?: number
   /**
-   * Encoded downlink bytes one WebSocket connection may have queued and unwritten before every logical stream on it
-   * pauses reading its source. Items leave in the order their streams produced them. @default 1048576
+   * Budget for queued, unwritten UTF-8 frame bytes across one WebSocket connection. Frames enter in production
+   * order. A frame larger than the budget must occupy the queue alone. @default 1048576
    */
   readonly streamOutboxBytes?: number
   /** Per-message compression for the Remote stream WebSocket; `'none'` disables the extension. @default 'deflate' */
