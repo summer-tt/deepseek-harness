@@ -328,6 +328,15 @@ export class LocalJobRegistry extends JobRegistry {
       .map(job => this.view(job))
   }
 
+  override listMany(callers: ReadonlySet<SessionId>): JobView[] {
+    const jobs: JobView[] = []
+    if (callers.size === 0) return jobs
+    for (const job of this.store.values()) {
+      if (job.owner === undefined || callers.has(job.owner.id)) jobs.push(this.view(job))
+    }
+    return jobs
+  }
+
   get(id: JobId, caller?: SessionId): JobView {
     return this.view(this.expect(id, caller))
   }

@@ -1068,3 +1068,16 @@ it('leaves unnamed history titles empty for locale-owned row labels', () => {
   const sessions = list(item)
   expect(deriveFlat(sessions, [item.id], noRows, noAttention)[0]?.title).toBe('')
 })
+
+it.each(['syncing', 'failed'] as const)('drops stale %s titles from rows, incremental search and content hits', (titleState) => {
+  const cached: SessionSummary = { ...summary('remote', 1), title: 'Sensitive', titleState: 'offline' }
+  const initial = sessionSearchIndex(list(cached), [], [], 'default')
+  expect(initial.search('sensitive')).toEqual([cached])
+  const sessions = list({ ...cached, titleState })
+  const index = sessionSearchIndex(sessions, [], [], 'default', initial)
+  expect(index.search('sensitive')).toEqual([])
+  expect(deriveFlat(sessions, [cached.id], noRows, noAttention)[0]).toMatchObject({ title: '', titleState })
+  const content = { items: [{ sessionId: cached.id, snippet: 'match' }], hasMore: false }
+  const result = deriveSearchResults(sessions, [], 'match', [], 'default', noAttention, content, 20, index)
+  expect(result.items[0]).toMatchObject({ title: '', titleState, snippet: 'match' })
+})

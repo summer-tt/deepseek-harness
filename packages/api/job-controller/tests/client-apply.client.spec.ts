@@ -2,9 +2,9 @@ import { Context } from '@deepseek-ai/cordis'
 import type { ConnectionHandle } from '@deepseek-ai/dsh-client-connection/client'
 import { RemoteStream, type RemoteStreamOptions } from '@deepseek-ai/dsh-api-gateway/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import * as JobClient from '../src/client/index.ts'
-import type { JobFollowFrame, JobListFrame } from '../src/types.ts'
+import type { JobFollowFrame, JobListFrame, JobListManyRequest, JobView } from '../src/types.ts'
 
 const contexts = new Set<Context>()
 
@@ -14,7 +14,9 @@ afterEach(async () => {
 })
 
 /** Mount the client half over a captured `remote.job` namespace and a real Gateway stream carrier. */
-async function mount(): Promise<{ ctx: Context; observeCalls: unknown[]; rowsCalls: unknown[]; killCalls: unknown[] }> {
+async function mount(
+  listMany?: (request: JobListManyRequest, signal: AbortSignal) => AsyncIterable<JobListFrame>,
+): Promise<{ ctx: Context; observeCalls: unknown[]; rowsCalls: unknown[]; killCalls: unknown[] }> {
   const ctx = new Context()
   contexts.add(ctx)
   const observeCalls: unknown[] = []
@@ -32,7 +34,7 @@ async function mount(): Promise<{ ctx: Context; observeCalls: unknown[]; rowsCal
     start: () => ({ stop: () => {} }),
   }
   const job = {
-    // The fake streams never yield; opening and releasing must leave no state behind.
+    listMany,
     list: (request: unknown) => {
       rowsCalls.push(request)
       return (async function* (): AsyncGenerator<JobListFrame> {})()
@@ -62,6 +64,42 @@ async function flush(): Promise<void> {
 describe('Job Controller Client apply', () => {
   it('declares the Remote services it binds', () => {
     expect(JobClient.inject).toEqual(['remote', 'remote.job'])
+  })
+
+  it('reopens a lost batch generation and accepts the replacement baseline without reopening single streams', async () => {
+    const sessionIds = ['root', 'child'] as SessionId[]
+    const job: JobView = {
+      id: 'bash-1' as JobView['id'], owner: 'child' as SessionId, kind: 'bash', label: 'background',
+      startedAt: 1, status: 'running', output: { total: 0, earliest: 0 },
+    }
+    const opens: JobListManyRequest[] = []
+    let interrupt!: () => void
+    const lost = new Promise<void>((resolve) => { interrupt = resolve })
+    const { ctx, rowsCalls } = await mount(async function* (request, signal) {
+      opens.push(request)
+      if (opens.length === 1) {
+        yield { type: 'rows', jobs: [job] }
+        await lost
+        return
+      }
+      yield { type: 'rows', jobs: [] }
+      if (!signal.aborted) await new Promise<void>((resolve) => {
+        signal.addEventListener('abort', () => { resolve() }, { once: true })
+      })
+    })
+    const release = ctx.jobs.watchRowsMany(sessionIds)
+    try {
+      await vi.waitFor(() => { expect(ctx.jobs.state.getSnapshot().rows.child).toEqual([job]) })
+    } finally {
+      interrupt()
+    }
+    await vi.waitFor(() => {
+      expect(ctx.jobs.state.getSnapshot()).toEqual({ rows: {}, observed: {}, rowStates: { root: 'ready', child: 'ready' } })
+    })
+    expect(opens).toEqual([{ sessionIds }, { sessionIds }])
+    expect(rowsCalls).toEqual([])
+    release()
+    expect(ctx.jobs.state.getSnapshot()).toEqual({ rows: {}, observed: {} })
   })
 
   it('installs ctx.jobs over the captured job namespace', async () => {

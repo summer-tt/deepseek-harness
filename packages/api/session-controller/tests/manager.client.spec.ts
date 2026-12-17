@@ -8,7 +8,7 @@ import { Context } from '@deepseek-ai/cordis'
 import type { SessionId } from '@deepseek-ai/dsh-api-remotes/client'
 import type { SubagentAddress } from '@deepseek-ai/dsh-subagent/client'
 import { SessionSeq, type SessionOrigin } from '@deepseek-ai/dsh-session/types'
-import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
+import { RemoteError, type PeerId } from '@deepseek-ai/dsh-typert-protocol'
 import { ok, type RemoteMock } from '@deepseek-ai/dsh-remote-mock'
 import {
   createClientTest, type ClientTestFixtures, webApp,
@@ -61,6 +61,14 @@ describe('relay Session snapshots', () => {
   const offer = ok({ ...local, relaySnapshotVersion: 1 as const })
   const snapshot: RelaySessionSnapshot = { serverId, revision: 1, complete: true, items: [summary(first)], changedSessionIds: [] }
   const ids = (manager: SessionManager) => manager.getListSnapshot().items.map(row => row.sessionId).sort()
+  const owner = { ownerEpoch: 'owner' as PeerId, supportsHistoryWindowStart: true as const }
+  const route = { serverId, routeEpoch: 'leg-1', continuityEpoch: 'pair', available: true }
+  const modern = ok({ ...local, relaySnapshotVersion: 1 as const, relaySyncVersion: 1 as const, relaySyncServers: [serverId] })
+  const delivery = {
+    ...snapshot, relaySyncVersion: 1 as const, relayEventClientId: clientId, routeEpoch: route.routeEpoch,
+    items: [{ ...summary(first), titleSnapshot: { asOfSeq: SessionSeq(5), title: 'verified' } }],
+  }
+  const rowFor = (manager: SessionManager, id = first) => manager.getListSnapshot().items.find(row => row.sessionId === id)
 
   async function subscribe(mock: RemoteMock, remote: ClientTestFixtures['remote']) {
     const manager = makeManager(mock, remote)
@@ -70,6 +78,284 @@ describe('relay Session snapshots', () => {
     await manager.refreshList()
     return manager
   }
+
+  async function subscribeSync(mock: RemoteMock, remote: ClientTestFixtures['remote']) {
+    const manager = makeManager(mock, remote)
+    onTestFinished(() => manager.dispose())
+    manager.connectHistory(1, clientId)
+    manager.handleHistoryOwner(owner)
+    remote.session.list.mockResolvedValue(modern)
+    await manager.refreshList()
+    return manager
+  }
+
+  it('guards early additions and requires both the local owner and the offered remote route', async ({ mock, remote }) => {
+    const manager = makeManager(mock, remote)
+    onTestFinished(() => manager.dispose())
+    manager.connectHistory(1, clientId)
+    const list = remote.session.list
+    list.mockResolvedValue(modern)
+    const inProgress = manager.refreshList()
+    manager.handleSessionAdded(delivery.items[0]!)
+    expect(rowFor(manager)?.titleState).toBe('syncing')
+    expect(rowFor(manager)?.title).toBeUndefined()
+    expect(manager.projectionValues(first)?.title).toBeUndefined()
+    await inProgress
+    manager.handleHistoryRoute(route)
+    manager.handleRelaySnapshot(delivery)
+    expect(list.mock.calls.at(-1)?.[0].relaySyncAck?.result).toBe('unauthorized')
+    expect(rowFor(manager)?.title).toBeUndefined()
+    manager.handleHistoryOwner(owner)
+    expect(list.mock.calls.at(-1)?.[0].relaySyncServerId).toBe(serverId)
+    const { routeEpoch: _routeEpoch, ...unbound } = delivery
+    manager.handleRelaySnapshot({ ...unbound, revision: 2 })
+    expect(list.mock.calls.at(-1)?.[0].relaySyncAck?.result).toBe('invalid')
+    manager.handleRelaySnapshot({ ...delivery, revision: 3 })
+    expect(rowFor(manager)?.title).toBe('verified')
+    manager.handleRelaySyncState({ serverId, relayEventClientId: clientId, state: 'revoked', requiresRoute: true })
+    expect(rowFor(manager)).toBeUndefined()
+    manager.handleRelaySyncState({ serverId, relayEventClientId: clientId, state: 'pending', requiresRoute: false })
+    manager.handleRelaySnapshot({ ...delivery, revision: 4 })
+    expect(rowFor(manager)).toBeUndefined()
+    manager.handleRelaySnapshot({ ...unbound, revision: 5 })
+    expect(rowFor(manager)?.title).toBe('verified')
+  })
+
+  it('does not reuse a delivery rejected before authorization even when the same route resumes', async ({ mock, remote }) => {
+    const manager = await subscribeSync(mock, remote)
+    const list = remote.session.list
+    const lastReceipt = () => list.mock.calls.at(-1)?.[0].relaySyncAck?.result
+    manager.handleSessionAdded(summary(first))
+    manager.handleRelaySnapshot(delivery)
+    expect(lastReceipt()).toBe('unauthorized')
+    expect(rowFor(manager)?.titleState).toBe('syncing')
+    manager.handleHistoryRoute(route)
+    expect(list.mock.calls.at(-1)?.[0]).toMatchObject({ relaySyncServerId: serverId })
+    manager.handleRelaySnapshot(delivery)
+    expect(lastReceipt()).toBe('stale')
+    expect(rowFor(manager)?.title).toBeUndefined()
+    manager.handleHistoryRoute({ ...route, available: false, suspended: true })
+    manager.handleRelaySnapshot({ ...delivery, revision: 2 })
+    expect(lastReceipt()).toBe('suspended')
+    manager.handleHistoryRoute(route)
+    expect(list.mock.calls.filter(([request]) => request.relaySyncServerId === serverId)).toHaveLength(2)
+    manager.handleRelaySnapshot({ ...delivery, revision: 2 })
+    expect(lastReceipt()).toBe('stale')
+    expect(rowFor(manager)?.title).toBeUndefined()
+    manager.handleRelaySnapshot({ ...delivery, revision: 3 })
+    expect(lastReceipt()).toBe('applied')
+    expect(rowFor(manager)).toMatchObject({ title: 'verified', titleState: 'ready' })
+  })
+
+  it('rebuilds only the affected Host after a failed event stream and repeated outages during refresh', async ({ mock, remote }) => {
+    const manager = await subscribeSync(mock, remote)
+    const list = remote.session.list
+    const legacy = { ...delivery, serverId: '55667788', items: [{ ...summary(other), titleSnapshot: { asOfSeq: -1 as const, title: 'other' } }] }
+    const { routeEpoch: _routeEpoch, ...withoutRoute } = legacy
+    manager.handleRelaySnapshot(withoutRoute)
+    manager.handleHistoryRoute(route)
+    manager.handleRelaySnapshot(delivery)
+    manager.handleHistoryRoute({ ...route, available: false, suspended: true })
+    expect(rowFor(manager)).toMatchObject({ titleState: 'offline', title: 'verified' })
+    expect(rowFor(manager, other)).toMatchObject({ titleState: 'ready', title: 'other' })
+    expect(rowFor(manager, S1)?.titleState).toBeUndefined()
+    manager.handleRelaySnapshot({ ...delivery, revision: 2, items: [] })
+    await manager.refreshList()
+    expect(rowFor(manager)).toMatchObject({ titleState: 'offline', title: 'verified' })
+    const replacement = { ...route, routeEpoch: 'leg-2', continuityEpoch: 'new pairing' }
+    const delayed = Promise.withResolvers<typeof modern>()
+    list.mockReturnValueOnce(delayed.promise)
+    manager.handleHistoryRoute(replacement)
+    const signal = list.mock.calls.at(-1)?.[1]
+    expect(signal?.aborted).toBe(false)
+    expect(rowFor(manager)?.titleState).toBe('syncing')
+    expect(rowFor(manager)?.title).toBeUndefined()
+    expect(manager.projectionValues(first)?.title).toBeUndefined()
+    manager.handleHistoryRoute({ ...replacement, available: false, suspended: true })
+    expect(signal?.aborted).toBe(true)
+    delayed.resolve(modern)
+    manager.handleRelaySnapshot({ ...delivery, routeEpoch: replacement.routeEpoch, revision: 3 })
+    manager.handleHistoryRoute({ ...replacement, routeEpoch: 'leg-3' })
+    expect(list.mock.calls.at(-1)?.[0]).toMatchObject({ relaySyncServerId: serverId })
+    manager.handleRelaySnapshot({ ...delivery, revision: 4 })
+    expect(list.mock.calls.at(-1)?.[0].relaySyncAck?.result).toBe('stale')
+    expect(rowFor(manager)?.title).toBeUndefined()
+    manager.handleRelaySnapshot({ ...delivery, routeEpoch: 'leg-3', revision: 5 })
+    expect(rowFor(manager)).toMatchObject({ title: 'verified', titleState: 'ready' })
+    expect(rowFor(manager, other)?.title).toBe('other')
+  })
+
+  it('accepts only title evidence and retains changes when the list RPC returns after early event delivery', async ({ mock, remote }) => {
+    const manager = await subscribeSync(mock, remote)
+    manager.handleHistoryRoute(route)
+    const list = remote.session.list
+    const refresh = manager.refreshList()
+    manager.handleRelaySnapshot({ ...delivery, items: [summary(second), ...delivery.items] })
+    expect(list.mock.calls.at(-1)?.[0].relaySyncAck?.result).toBe('incomplete')
+    await refresh
+    expect(rowFor(manager)).toMatchObject({ titleState: 'ready', title: 'verified' })
+    expect(rowFor(manager, second)?.titleState).toBe('failed')
+    list.mockResolvedValueOnce(err(new RemoteError('gateway/internal', 'unavailable', {})))
+    manager.retryTitleSync(second)
+    manager.retryTitleSync(second)
+    expect(rowFor(manager, second)?.titleState).toBe('syncing')
+    await vi.waitFor(() => { expect(rowFor(manager, second)?.titleState).toBe('failed') })
+    manager.retryTitleSync(second)
+    manager.handleRelaySnapshot({ ...delivery, revision: 2, items: [summary(first), {
+      ...summary(second), titleSnapshot: { asOfSeq: -1, title: null },
+    }] })
+    expect(list.mock.calls.at(-1)?.[0].relaySyncAck?.result).toBe('applied')
+    expect(rowFor(manager, second)?.titleState).toBe('ready')
+    expect(rowFor(manager, second)?.title).toBeUndefined()
+    expect(rowFor(manager)?.title).toBe('verified')
+    manager.handleHistoryUnshared({ ...route, sessionId: first })
+    manager.handleRelaySnapshot({ ...delivery, revision: 3 })
+    manager.handleSessionAdded(delivery.items[0]!)
+    manager.handleControlFrame({ type: 'baseline', value: { projections: { [first]: { asOfSeq: 8, values: { title: 'late' } } } } })
+    expect(rowFor(manager)).toBeUndefined()
+    expect(manager.projectionValues(first)?.title).toBeUndefined()
+    expect(rowFor(manager, second)?.titleState).toBe('ready')
+  })
+
+  it('backs off on an unbound window or lost transport and cancels retries with the affected route', async ({ mock, remote }) => {
+    const manager = await subscribeSync(mock, remote)
+    const list = remote.session.list
+    manager.handleSessionAdded(summary(first))
+    list.mockResolvedValueOnce(err(new RemoteError('gateway/service-unavailable', 'unbound window', { endpoint: 'session/list' })))
+      .mockRejectedValue(new Error('lost transport'))
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      manager.handleHistoryRoute(route)
+      const before = list.mock.calls.length
+      await vi.advanceTimersByTimeAsync(999)
+      expect(list).toHaveBeenCalledTimes(before)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(list).toHaveBeenCalledTimes(before + 1)
+      manager.handleHistoryRoute({ ...route, available: false, suspended: true })
+      await vi.advanceTimersByTimeAsync(10_000)
+      expect(list).toHaveBeenCalledTimes(before + 1)
+      manager.handleHistoryRoute({ ...route, routeEpoch: 'next' })
+      await vi.advanceTimersByTimeAsync(10_000)
+      expect(list).toHaveBeenCalledTimes(before + 5)
+      expect(list.mock.calls.slice(before - 1).every(([request]) => request.relaySyncServerId === serverId
+        && request.relaySyncVersion === 1 && request.relayEventClientId === clientId)).toBe(true)
+      expect(rowFor(manager)?.titleState).toBe('failed')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('fences negotiation and delivery across distinct Client generations', async ({ mock, remote }) => {
+    const manager = await subscribeSync(mock, remote)
+    manager.handleHistoryRoute(route)
+    manager.handleRelaySnapshot(delivery)
+    manager.connectHistory(undefined)
+    expect(rowFor(manager)?.titleState).toBe('offline')
+    const nextId = 'c2d35847-d6f9-4631-a999-4f602d97b624'
+    manager.connectHistory(2, nextId)
+    manager.handleHistoryRoute({ ...route, routeEpoch: 'leg-2' })
+    manager.handleHistoryOwner(owner)
+    await manager.refreshList()
+    const before = remote.session.list.mock.calls.length
+    manager.handleRelaySnapshot({ ...delivery, revision: 55, items: [] })
+    manager.handleRelaySnapshot({ ...snapshot, revision: 56, items: [] })
+    expect(remote.session.list).toHaveBeenCalledTimes(before)
+    expect(rowFor(manager)?.title).toBe('verified')
+    manager.handleRelaySnapshot({ ...delivery, relayEventClientId: nextId, routeEpoch: 'leg-2', items: [] })
+    expect(rowFor(manager)).toBeUndefined()
+    expect(remote.session.list.mock.calls.at(-1)?.[0]).toMatchObject({ relayEventClientId: nextId,
+      relaySyncAck: { serverId, routeEpoch: 'leg-2', revision: 1, result: 'applied' } })
+  })
+
+  it('refreshes a legacy relay on resume without sending new negotiation or receipt fields', async ({ mock, remote }) => {
+    const manager = await subscribe(mock, remote)
+    manager.handleHistoryOwner(owner)
+    manager.handleHistoryRoute(route)
+    manager.handleRelaySnapshot({ ...snapshot, items: delivery.items })
+    manager.handleHistoryRoute({ ...route, available: false, suspended: true })
+    manager.handleRelaySnapshot({ ...snapshot, revision: 2, items: [] })
+    const before = remote.session.list.mock.calls.length
+    manager.handleHistoryRoute({ ...route, routeEpoch: 'resumed' })
+    expect(remote.session.list.mock.calls.length).toBeGreaterThan(before)
+    expect(remote.session.list.mock.calls.slice(1).every(([request]) => request.relaySyncVersion === undefined
+      && request.relaySyncAck === undefined && request.relaySyncServerId === undefined)).toBe(true)
+    manager.handleRelaySnapshot({ ...snapshot, revision: 2, items: [] })
+    expect(rowFor(manager)?.title).toBe('verified')
+    manager.handleRelaySnapshot({ ...snapshot, revision: 3, items: [] })
+    expect(rowFor(manager)).toBeUndefined()
+  })
+
+  it('rebuilds a 409-row legacy list after the first route invalidates its titles and the refresh is interrupted', async ({ mock, remote }) => {
+    const manager = await subscribe(mock, remote)
+    manager.handleHistoryOwner(owner)
+    const items = Array.from({ length: 409 }, (_, index) => ({
+      ...summary(`zr~${serverId}~${String(index)}` as SessionId),
+      titleSnapshot: { title: `title ${String(index)}`, asOfSeq: -1 as const },
+    }))
+    const rows = () => manager.getListSnapshot().items.filter(row => row.sessionId !== S1)
+    manager.handleRelaySnapshot({ ...snapshot, items })
+    expect(rows().filter(row => row.titleState === 'ready')).toHaveLength(409)
+    const interrupted = Promise.withResolvers<typeof offer>()
+    remote.session.list.mockReturnValueOnce(interrupted.promise)
+    manager.handleHistoryRoute(route)
+    expect(rows().filter(row => row.titleState === 'syncing' && row.title === undefined)).toHaveLength(409)
+    manager.handleHistoryRoute({ ...route, available: false, suspended: true })
+    interrupted.resolve(offer)
+    manager.handleRelaySnapshot({ ...snapshot, revision: 2, items })
+    expect(rows().filter(row => row.title !== undefined)).toHaveLength(0)
+    const reads = remote.session.list.mock.calls.length
+    manager.handleHistoryRoute({ ...route, routeEpoch: 'recovered' })
+    expect(remote.session.list).toHaveBeenCalledTimes(reads + 1)
+    manager.handleRelaySnapshot({ ...snapshot, revision: 3, items })
+    expect(rows().map(row => row.title)).toEqual(items.map(row => row.titleSnapshot.title))
+    expect(rowFor(manager, S1)?.titleState).toBeUndefined()
+  })
+
+  it('uses distinct receipts and failure state in two windows on the same Host', async ({ mock, remote }) => {
+    const a = await subscribeSync(mock, remote)
+    const b = new SessionManager(remote as unknown as SessionRemotes)
+    onTestFinished(() => b.dispose())
+    const relayEventClientId = 'faa260d7-3a79-4f36-b927-6c12c9640195'
+    b.connectHistory(1, relayEventClientId)
+    b.handleHistoryOwner(owner)
+    await b.refreshList()
+    a.handleHistoryRoute(route)
+    b.handleSessionAdded(summary(first))
+    a.handleRelaySnapshot(delivery)
+    b.handleRelaySnapshot(delivery)
+    const failure = { state: 'failed' as const, serverId, relayEventClientId, requiresRoute: true }
+    b.handleRelaySyncState(failure)
+    const failed = b.getListSnapshot()
+    b.handleRelaySyncState(failure)
+    expect(b.getListSnapshot()).toBe(failed)
+    expect(rowFor(b)?.titleState).toBe('failed')
+    expect(rowFor(a)?.titleState).toBe('ready')
+    const receipts = () => remote.session.list.mock.calls.filter(([request]) => request.relaySyncAck?.result === 'applied')
+      .map(([request]) => request.relayEventClientId)
+    expect(receipts()).toEqual([clientId])
+    b.handleHistoryRoute(route)
+    b.handleRelaySnapshot({ ...delivery, relayEventClientId })
+    expect(receipts()).toEqual([clientId, relayEventClientId])
+    expect(rowFor(b)?.titleState).toBe('ready')
+    b.handleRelaySnapshot({ ...delivery, relayEventClientId, revision: 2, items: [
+      { ...summary(first), titleSnapshot: { title: 'changed', asOfSeq: SessionSeq(6) } },
+    ] })
+    expect(rowFor(b)?.title).toBe('changed')
+    expect(rowFor(a)?.title).toBe('verified')
+  })
+
+  it('does not expose an unverified legacy title on an initially suspended route', async ({ mock, remote }) => {
+    const manager = await subscribe(mock, remote)
+    manager.handleHistoryOwner(owner)
+    manager.handleHistoryRoute({ ...route, available: false, suspended: true })
+    manager.handleSessionAdded(delivery.items[0]!)
+    manager.handleRelaySnapshot({ ...snapshot, items: delivery.items })
+    expect(rowFor(manager)?.title).toBeUndefined()
+    expect(manager.projectionValues(first)?.title).toBeUndefined()
+    manager.handleHistoryRoute(route)
+    manager.handleRelaySnapshot({ ...snapshot, items: delivery.items, revision: 2 })
+    expect(rowFor(manager)?.title).toBe('verified')
+  })
 
   it('requires both a stream identity and an offer, and retries a legacy list after a downgrade', async ({ mock, remote }) => {
     const manager = makeManager(mock, remote)

@@ -486,6 +486,11 @@
   height: 14px;
 }
 
+.iconButton.retryTitle {
+  margin-inline-end: 8px;
+  color: var(--dsw-alias-label-secondary);
+}
+
 /* Keep the focus ring on its original compact outline. */
 .iconButton:focus-visible {
   outline-offset: -2px;

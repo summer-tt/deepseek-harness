@@ -3040,10 +3040,21 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
     description: 'Host service backing the generated `ctx.remote.job` namespace.',
     methods: [
       {
+        signature: 'readonly supportsJobListMany: true = true',
+        description: 'Advertise batch roster support to relays negotiating with older Hosts.',
+        parameters: [],
+      },
+      {
         signature: '@Remote({ mode: \'stream\' }) list(request: JobListRequest, signal: AbortSignal): AsyncIterable<JobListFrame>',
         description: 'Stream the jobs one session can see — its own plus every unowned job — as whole-set frames: one on open, then one after each coalesced burst of lifecycle commits. The stream has no natural end; the carrier closes it.\n\nThe Gateway names this call\'s Session resource from `request.sessionId` through the session controller\'s resolver; no explicit reader is needed.',
         parameters: [{ name: 'request', description: 'the session whose visible set to mirror.' }, { name: 'signal', description: 'cancellation owned by the Remote stream carrier.' }],
         returns: 'the roster frames.',
+      },
+      {
+        signature: '@Remote({ mode: \'stream\', resources: { session: request => request.sessionIds } }) async *listMany(request: JobListManyRequest, signal: AbortSignal): AsyncIterable<JobListFrame>',
+        description: 'Stream a single whole-set roster across sessions on this Host. The Gateway checks all requested resources before dispatch. A non-owner loses the stream on a later denial and never receives unowned jobs.',
+        parameters: [{ name: 'request', description: 'one to 4096 distinct session ids, deduplicated before scanning.' }, { name: 'signal', description: 'cancellation owned by the Remote stream carrier.' }],
+        returns: 'one metadata snapshot, then replacements after lifecycle commits.',
       },
       {
         signature: '@Remote({ mode: \'stream\' }) follow(request: JobFollowRequest, signal: AbortSignal): AsyncIterable<JobFollowFrame>',
@@ -3080,6 +3091,12 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         description: 'List caller-owned and unowned jobs in registration order.',
         parameters: [{ name: 'caller', description: 'reading session; omission sees only unowned jobs.' }],
         returns: 'fresh projections.',
+      },
+      {
+        signature: 'listMany(callers: ReadonlySet<SessionId>): JobView[]',
+        description: 'List the union of authorized session rosters, including unowned jobs once. Providers with a shared store can project the set in a single scan.',
+        parameters: [{ name: 'callers', description: 'sessions the caller has permission to read.' }],
+        returns: 'fresh metadata projections without advancing output cursors.',
       },
       {
         signature: 'abstract get(id: JobId, caller?: SessionId): JobView',
@@ -10389,6 +10406,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface JobListFrame {\n    readonly type: \'rows\';\n    readonly jobs: readonly JobView[];\n}',
   },
   {
+    name: 'JobListManyRequest',
+    declaration: 'export interface JobListManyRequest {\n    readonly sessionIds: readonly SessionId[];\n}',
+  },
+  {
     name: 'JobListRequest',
     declaration: 'export interface JobListRequest {\n    readonly sessionId: SessionId;\n}',
   },
@@ -11669,6 +11690,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface RelayPublishView {\n    readonly ok: boolean;\n    readonly blocking: boolean;\n    readonly error?: string;\n}',
   },
   {
+    name: 'RelaySyncAck',
+    declaration: 'export interface RelaySyncAck {\n    readonly serverId: SessionHistoryRoute[\'serverId\'];\n    readonly revision: number;\n    readonly routeEpoch?: string;\n    readonly result: \'applied\' | \'suspended\' | \'stale\' | \'invalid\' | \'incomplete\' | \'unauthorized\';\n}',
+  },
+  {
     name: 'Reload',
     declaration: 'export interface Reload {\n    filename: string;\n    modules: ReloadModules;\n    runtime?: Plugin.Runtime | undefined;\n}',
   },
@@ -12430,11 +12455,11 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SessionListRequest',
-    declaration: 'export interface SessionListRequest {\n    readonly cursor?: string;\n    readonly incrementalRelay?: boolean;\n    readonly relaySnapshotVersion?: 1;\n    readonly relayEventClientId?: string;\n}',
+    declaration: 'export interface SessionListRequest {\n    readonly cursor?: string;\n    readonly incrementalRelay?: boolean;\n    readonly relaySnapshotVersion?: 1;\n    readonly relayEventClientId?: string;\n    readonly relaySyncVersion?: 1;\n    readonly relaySyncServerId?: SessionHistoryRoute[\'serverId\'];\n    readonly relaySyncAck?: RelaySyncAck;\n}',
   },
   {
     name: 'SessionListValue',
-    declaration: 'export interface SessionListValue {\n    readonly deferredRelayServers?: readonly SessionHistoryRoute[\'serverId\'][];\n    readonly relaySnapshotVersion?: 1;\n    readonly items: readonly SessionSummary[];\n}',
+    declaration: 'export interface SessionListValue {\n    readonly deferredRelayServers?: readonly SessionHistoryRoute[\'serverId\'][];\n    readonly relaySnapshotVersion?: 1;\n    readonly relaySyncVersion?: 1;\n    readonly relaySyncServers?: readonly SessionHistoryRoute[\'serverId\'][];\n    readonly items: readonly SessionSummary[];\n}',
   },
   {
     name: 'SessionLocation',

@@ -391,6 +391,13 @@ describe('share reader access policy', () => {
       .toEqual(deny('fork-not-permitted'))
   })
 
+  it('keeps batch job rosters private even when the viewer may read each session separately', async () => {
+    const { access, decide } = await fixture()
+    const resources = [session('source'), session('own-child')]
+    for (const resource of resources) expect(decide('job/list', resource)).toEqual(ALLOW)
+    expect(access.decide({ principal: READER, action: 'job/listMany', resources })).toEqual(deny('liveshare/read-only'))
+  })
+
   it('refuses a call unless every resource it touches is allowed', async () => {
     const { access } = await fixture()
     expect(access.decide({ principal: READER, action: 'workspace/follow', resources: [workspace('shared-ws'), session('private')] }))

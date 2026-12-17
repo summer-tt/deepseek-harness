@@ -110,6 +110,52 @@ describe('Session Controller Client apply', () => {
     expect(sessions.list.getSnapshot().ids).not.toContain(id)
   })
 
+  it('keeps a failed relay list retryable until this window applies a route-bound snapshot', async ({ mock, start }) => {
+    const serverId = '11223344'
+    const relayEventClientId = '97101d2a-491e-45ab-bbe1-30796704816d'
+    const id = sid(`zr~${serverId}~first`)
+    mock.stream(EVENTS, (_args, stream) => {
+      stream.push({ type: 'ready', clientId: relayEventClientId, host: { home: '/home/mock' } })
+    })
+    const list = mock.remote.session.list
+    const headers = { incrementalRelay: true, relayEventClientId, relaySnapshotVersion: 1, relaySyncVersion: 1 }
+    list.mockResolvedValue(ok({
+      items: [], deferredRelayServers: [serverId], relaySnapshotVersion: 1, relaySyncVersion: 1, relaySyncServers: [serverId],
+    }))
+    const { client } = await bench(start)
+    const sessions = client.ctx.sessions
+    await vi.waitFor(() => { expect(list.mock.calls.map(([request]) => request)).toEqual([{ incrementalRelay: true }, headers]) })
+    const row = { sessionId: id, updatedAt: 8, blank: false, agentAvailable: false, running: false }
+    const state = { serverId, relayEventClientId, requiresRoute: true }
+    const current = () => sessions.list.getSnapshot().byId[id]
+    await emit(mock, 'api-session/history-owner', { ownerEpoch: 'local-owner', supportsHistoryWindowStart: true })
+    await emit(mock, 'api-session/added', { ...row, titleSnapshot: { asOfSeq: 1, title: 'early' } })
+    expect(current()?.title).toBeUndefined()
+    expect(current()?.titleState).toBe('syncing')
+    await emit(mock, 'api-session/relay-sync-state', { ...state, state: 'failed' })
+    expect(current()?.titleState).toBe('failed')
+    sessions.retryTitleSync(id)
+    expect(list.mock.calls.at(-1)?.[0]).toEqual({ ...headers, relaySyncServerId: serverId })
+    await emit(mock, 'api-session/relay-sync-state', { ...state, state: 'pending' })
+    expect(current()?.titleState).toBe('syncing')
+    const routeEpoch = 'route-1'
+    await emit(mock, 'api-session/history-route', { serverId, routeEpoch, available: true, continuityEpoch: 'same' })
+    expect(list.mock.calls.filter(([request]) => request.relaySyncServerId === serverId)).toHaveLength(2)
+    expect(current()?.titleState).toBe('syncing')
+    const snapshot = { serverId, relayEventClientId, relaySyncVersion: 1, routeEpoch, revision: 1,
+      complete: true, items: [{ ...row, titleSnapshot: { asOfSeq: 1, title: 'confirmed' } }], changedSessionIds: [] }
+    await emit(mock, 'api-session/relay-snapshot', snapshot)
+    expect(current()).toMatchObject({ title: 'confirmed', titleState: 'ready' })
+    expect(list.mock.calls.at(-1)?.[0]).toEqual({ ...headers, relaySyncAck: { serverId, revision: 1, routeEpoch, result: 'applied' } })
+    await emit(mock, 'api-session/relay-sync-state', { ...state, state: 'revoked', relayEventClientId: 'other-window' })
+    expect(current()?.title).toBe('confirmed')
+    await emit(mock, 'api-session/relay-sync-state', { ...state, state: 'revoked' })
+    expect(current()).toBeUndefined()
+    await emit(mock, 'api-session/relay-snapshot', { ...snapshot, revision: 2 })
+    expect(list.mock.calls.at(-1)?.[0].relaySyncAck?.result).toBe('unauthorized')
+    expect(current()).toBeUndefined()
+  })
+
   it('leaves snapshot companion events to other consumers even without the matching snapshot', async ({ mock, start }) => {
     const { client, sessions } = await bench(start)
     await vi.waitFor(() => { expect(sessions.list.getSnapshot().phase).toBe('ready') })

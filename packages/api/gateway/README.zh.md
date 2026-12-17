@@ -30,6 +30,8 @@ Host 插件改变流式请求的路由后，可以调用 `ctx.typertGateway.reco
 
 可选的 `BrowserReconnectContext` 参数提供 `source`、`reason` 和 `operationId`，仅供诊断使用。Gateway 接受预定义的标签和 UUIDv4 关联标识。用 `connectionId` 匹配浏览器和 Host 记录，通过 `previousConnectionId` 追溯恢复前的连接。单凭关闭码 `1006` 无法判断谁断开了连接，请对照 Host 的 `ws.terminate` 和 `ws.heartbeat_timeout` 记录。
 
+Host 端 WebSocket 流的控制器通过 `diagnosticConnectionId` 提供同一个 UUIDv4。即使多个窗口共用一个 Peer，中继也可以用它关联同一条浏览器连接上的流。这个标识可以由客户端提供，禁止用于鉴权。
+
 默认情况下，`ws.heartbeat_grace` 表示 Host 延长了等待时间。心跳超时后，每条逻辑流结束时都会生成一条 `ws.stream` 记录。`debug` 级别记录所有结束的流。记录包含进入队列的数据帧数、编码后压缩前的字节数、从打开流到首帧入队的耗时（`firstItemMs`）及从入队到写入完成的最长耗时（`maxWriteMs`）。在同一连接内可用 `streamNumber` 关联 `ws.backpressure`。仅 `$events`、`session/control`、`session/follow` 和 `workspace/follow` 显示名称，其他端点统一标为 `other`。
 
 启动前可将 `DSH_CONNECTION_LOG_LEVEL` 设为 `off`、`error`、`warn`、`info`（默认）或 `debug`。Web 将 JSON 写入 stderr，同时使用 Cordis 的 `connection` 日志分类。服务端负责配置日志保留策略。浏览器通过需要认证的 `POST /api/connection/diagnostics` 上报，每次最多 10 条、16 KiB。断网期间页面最多在内存中暂存 200 条，关闭页面可能丢失尚未上报的记录。Desktop 通过本地 IPC 收集事件，在 Electron 日志目录写入 `connection.jsonl`，含当前文件在内最多保留 5 份，每份上限 10 MiB。诊断字段排除消息正文、凭据及未经筛选的关闭原因文本。

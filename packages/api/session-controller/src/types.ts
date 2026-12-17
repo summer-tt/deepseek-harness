@@ -233,6 +233,12 @@ export interface SessionListRequest {
   readonly relaySnapshotVersion?: 1
   /** Identifies the subscribing event stream. Omit when the stream has no client identity. */
   readonly relayEventClientId?: string
+  /** Echo the relay's application-receipt offer on this window's subscription. */
+  readonly relaySyncVersion?: 1
+  /** Request a fresh snapshot for only this Host. */
+  readonly relaySyncServerId?: SessionHistoryRoute['serverId']
+  /** A receipt is a separate call and never initiates a list refresh. */
+  readonly relaySyncAck?: RelaySyncAck
 }
 
 /** Session list response value. */
@@ -241,12 +247,38 @@ export interface SessionListValue {
   readonly deferredRelayServers?: readonly SessionHistoryRoute['serverId'][]
   /** An incremental list without this advertisement continues to use individual events. */
   readonly relaySnapshotVersion?: 1
+  /** Advertise route-bound snapshots and application receipts for this window. */
+  readonly relaySyncVersion?: 1
+  /** Hosts requiring an active history route before accepting their titles. */
+  readonly relaySyncServers?: readonly SessionHistoryRoute['serverId'][]
   readonly items: readonly SessionSummary[]
+}
+
+/** A window's outcome for one delivered snapshot. Carries no Session data. */
+export interface RelaySyncAck {
+  readonly serverId: SessionHistoryRoute['serverId']
+  readonly revision: number
+  readonly routeEpoch?: string
+  readonly result: 'applied' | 'suspended' | 'stale' | 'invalid' | 'incomplete' | 'unauthorized'
+}
+
+/** Availability of an individual Host's list on a negotiated window stream. */
+export interface RelaySyncState {
+  readonly serverId: SessionHistoryRoute['serverId']
+  readonly relayEventClientId: string
+  readonly requiresRoute: boolean
+  readonly state: 'pending' | 'failed' | 'revoked'
 }
 
 /** Authorized primary Session rows from a single relay Host on the current connection. */
 export interface RelaySessionSnapshot {
   readonly serverId: SessionHistoryRoute['serverId']
+  /** Present only after this client and relay have agreed to delivery receipts. */
+  readonly relaySyncVersion?: 1
+  /** Identity of the receiving window's current event stream. */
+  readonly relayEventClientId?: string
+  /** Required when the paired Host provides verified history routes. */
+  readonly routeEpoch?: string
   /** Positive monotonic delivery order. The client compares revisions per Host and connection. */
   readonly revision: number
   /** Only a complete read can withdraw omitted rows. */
@@ -873,6 +905,11 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
      * @param snapshot - relay-scoped list and identities protected by newer events.
      */
     'api-session/relay-snapshot'(snapshot: RelaySessionSnapshot): void
+    /**
+     * Report a pending, failed or revoked remote catalog on a negotiated event stream.
+     * @param notice - the receiving window and the affected Host's route requirement.
+     */
+    'api-session/relay-sync-state'(notice: RelaySyncState): void
     /**
      * A relay refreshed the title projection for a visible Session.
      * @param sessionId - addressed Session identity.

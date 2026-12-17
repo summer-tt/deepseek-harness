@@ -7,6 +7,7 @@ import { Context } from '@deepseek-ai/cordis'
 import Include from '@deepseek-ai/cordis-plugin-include'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import LocalJobRegistry from '@deepseek-ai/dsh-jobs-local'
+import type { SessionId } from '@deepseek-ai/dsh-session'
 
 let root: string | undefined
 let context: Context | undefined
@@ -57,6 +58,7 @@ describe('jobs-local through a real Loader composition', () => {
         done: new Promise((resolve) => { settle = resolve }),
       }),
     })
+    expect(context.jobs.listMany(new Set(['one', 'two'] as SessionId[]))).toMatchObject([{ label: 'hold loader slot' }])
     expect(() => context!.jobs.start({
       kind: 'bash',
       label: 'blocked loader job',

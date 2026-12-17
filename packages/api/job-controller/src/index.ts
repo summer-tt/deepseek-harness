@@ -1,5 +1,5 @@
 /**
- * Host job Remote owner: streams the background-job roster one session can
+ * Host job Remote owner: streams the background-job roster sessions can
  * see and one job's retained output to browsers over the generated `job`
  * namespace, and stops a job on a human's behalf. The streams are
  * projections of `ctx.jobs`; the model's consuming cursor and notice state
@@ -10,11 +10,12 @@
 
 import { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
+import type {} from '@deepseek-ai/dsh-api-remote-access'
 import type {} from '@deepseek-ai/dsh-jobs'
-import { Remote, RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
+import { Remote, RemoteError, TypertRemoteService, principalOf } from '@deepseek-ai/dsh-typert-protocol'
 import { observeJobOutput } from './observe.ts'
 import { streamJobRows } from './rows.ts'
-import type { JobKillRequest, JobKillValue, JobFollowFrame, JobFollowRequest, JobListFrame, JobListRequest } from './types.ts'
+import type { JobKillRequest, JobKillValue, JobFollowFrame, JobFollowRequest, JobListFrame, JobListManyRequest, JobListRequest } from './types.ts'
 
 export type * from './types.ts'
 
@@ -42,6 +43,9 @@ export interface Config {
 /** Host service backing the generated `ctx.remote.job` namespace. */
 export class JobController extends TypertRemoteService {
   static inject = ['jobs', 'typert']
+
+  /** Advertise batch roster support to relays negotiating with older Hosts. */
+  readonly supportsJobListMany: true = true
 
   static Config: z<Config> = z.object({
     observeFlushMs: z.natural().min(1).default(DEFAULT_OBSERVE_FLUSH_MS),
@@ -77,7 +81,36 @@ export class JobController extends TypertRemoteService {
    */
   @Remote({ mode: 'stream' })
   list(request: JobListRequest, signal: AbortSignal): AsyncIterable<JobListFrame> {
-    return streamJobRows(this.ctx.jobs, request, { flushMs: this.observeFlushMs }, signal)
+    return streamJobRows(this.ctx.jobs, { sessionId: request.sessionId }, { flushMs: this.observeFlushMs }, signal)
+  }
+
+  /**
+   * Stream a single whole-set roster across sessions on this Host. The Gateway
+   * checks all requested resources before dispatch. A non-owner loses the
+   * stream on a later denial and never receives unowned jobs.
+   * @param request - one to 4096 distinct session ids, deduplicated before scanning.
+   * @param signal - cancellation owned by the Remote stream carrier.
+   * @returns one metadata snapshot, then replacements after lifecycle commits.
+   */
+  @Remote({ mode: 'stream', resources: { session: request => request.sessionIds } })
+  async *listMany(request: JobListManyRequest, signal: AbortSignal): AsyncIterable<JobListFrame> {
+    const sessionIds = new Set(request.sessionIds)
+    if (!sessionIds.size || sessionIds.size > 4096 || [...sessionIds].some(id => !id.trim())) {
+      throw new RemoteError('gateway/bad-request', 'Expected 1 to 4096 distinct nonempty session ids', {})
+    }
+    const owner = principalOf(this.ctx.invocation) === undefined
+    for await (const frame of streamJobRows(this.ctx.jobs, sessionIds, { flushMs: this.observeFlushMs }, signal)) {
+      if (signal.aborted) return
+      if (owner) {
+        yield frame
+        continue
+      }
+      const access = this.ctx.get('remoteAccess')
+      if (!access || [...sessionIds].some(id => !access.allows({ kind: 'session', id }))) {
+        throw new RemoteError('remote-access/denied', 'Job roster access denied', { action: 'job/listMany', reason: 'no-allow' })
+      }
+      yield { type: 'rows', jobs: frame.jobs.filter(job => job.owner !== undefined && sessionIds.has(job.owner)) }
+    }
   }
 
   /**

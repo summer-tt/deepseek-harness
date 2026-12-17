@@ -68,6 +68,11 @@ export interface ISessions {
   /** Host catalog and local reference-source counts; navigation belongs to view owners. */
   readonly list: ObservableSnapshot<SessionListState>
   /**
+   * Request a fresh list for the Session's relay Host on this window.
+   * @param sessionId - visible Session whose remote title needs synchronization.
+   */
+  retryTitleSync(sessionId: SessionId): void
+  /**
    * Retain an exact Client generation and start its shared initial history opening.
    * @param target - known identity or durable direct-parent address.
    * @param options - required consumer source and optional independent waiter cancellation.

@@ -151,6 +151,7 @@ export function apply(ctx: Context): void {
   const sessions = new ClientSessions(ctx, remotes, () => { control.restart() },
     (sessionId, action) => ctx.remoteAccess.source('session', sessionId, action ?? 'session/follow'), desktopHistory, () => { connection.reconnect() })
   ctx.remote.$on('api-session/relay-snapshot', (snapshot) => { sessions.handleRelaySnapshot(snapshot) })
+  ctx.remote.$on('api-session/relay-sync-state', (notice) => { sessions.handleRelaySyncState(notice) })
   ctx.remote.$on('api-session/added', (summary) => { sessions.handleSessionAdded(summary) })
   // Relay snapshots own the roster update. Their companion events serve other subscribers even if this window missed a snapshot.
   ctx.remote.$on('api-session/removed', (sessionId, source) => {

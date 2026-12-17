@@ -16,9 +16,14 @@ export interface JobListRequest {
   readonly sessionId: SessionId
 }
 
+/** Session rosters on one Host, with at most 4096 distinct entries per request. */
+export interface JobListManyRequest {
+  readonly sessionIds: readonly SessionId[]
+}
+
 /**
- * One `job.list` frame: the complete set the session can see — its own jobs
- * plus every unowned job — after a lifecycle change. Whole-set replacement,
+ * One `job.list` or `job.listMany` frame: the union of visible jobs, with
+ * each unowned job included once. Whole-set replacement,
  * so a reconnect's first frame is already the truth.
  */
 export interface JobListFrame {

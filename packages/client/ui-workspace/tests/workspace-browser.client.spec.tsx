@@ -154,6 +154,7 @@ function mount(overrides: Partial<WorkspaceBrowserProps> = {}) {
     actions: store.actions,
     startSession: vi.fn(),
     open: vi.fn(),
+    retryTitleSync: vi.fn(),
     searchSessions: vi.fn(async () => ({ items: [], hasMore: false })),
     searchResultLimit: 20,
     useSectionScroller: () => SECTION_SCROLLER,
@@ -184,6 +185,66 @@ function rerender(b: ReturnType<typeof mount>, overrides: Partial<WorkspaceBrows
 }
 
 describe('WorkspaceBrowser', () => {
+  it.each(['workspace', 'workspace-tree', 'flat'] as const)('keeps local rows intact while retrying remote titles in %s mode', (mode) => {
+    const remote = 'zr~abc12345~history'
+    const preferences = createWorkspaceViewStore().create()
+    preferences.actions.setGroupExpanded('project', true)
+    preferences.actions.setGroupBy(mode)
+    const sessions = (titleState: NonNullable<SessionSummary['titleState']>, title: string) => hook(sessionState([
+      summary('local', 2, { title: '本地记录' }),
+      summary(remote, 1, { titleState, title }),
+    ]))
+    const b = mount({
+      useWorkspaces: hook(workspaceState([workspace('project', ['local', remote])])),
+      useSessions: sessions('failed', '过期标题'),
+    })
+    expect(screen.getByText('本地记录')).toBeTruthy()
+    expect(screen.queryByText('过期标题')).toBeNull()
+    expect(screen.queryByText('未命名')).toBeNull()
+    const row = screen.getByRole('treeitem', { name: /标题同步失败/ })
+    const retry = within(row).getByRole('button', { name: '重试同步会话标题' })
+    retry.focus()
+    fireEvent.keyDown(retry, { key: 'Enter' })
+    fireEvent.click(retry)
+    expect(b.props.retryTitleSync).toHaveBeenCalledExactlyOnceWith(sid(remote))
+    expect(b.props.open).not.toHaveBeenCalled()
+    rerender(b, { useSessions: sessions('syncing', '') })
+    expect(document.activeElement).toBe(row)
+    expect(within(row).getByText('正在同步…').closest('[aria-busy="true"]')).toBeTruthy()
+    expect(screen.queryByRole('button', { name: '重试同步会话标题' })).toBeNull()
+    rerender(b, { useSessions: sessions('ready', '恢复的标题') })
+    expect(within(row).getByText('恢复的标题')).toBeTruthy()
+    expect(screen.queryByText('正在同步…')).toBeNull()
+    rerender(b, { useSessions: sessions('ready', '') })
+    expect(within(row).getByText('未命名')).toBeTruthy()
+    expect(screen.getByText('本地记录')).toBeTruthy()
+  })
+
+  it('updates search results through offline, retry and recovery without leaving search', () => {
+    const remote = 'zr~abc12345~history'
+    const sessions = (titleState: NonNullable<SessionSummary['titleState']>, title: string) => hook(sessionState([
+      summary(remote, 1, { titleState, title }),
+    ]))
+    const b = mount({ useSessions: sessions('offline', '缓存标题') })
+    const input = screen.getByPlaceholderText<HTMLInputElement>('搜索会话名称')
+    fireEvent.change(input, { target: { value: remote } })
+    expect(screen.getByText('离线 · 缓存标题')).toBeTruthy()
+    rerender(b, { useSessions: sessions('offline', '') })
+    expect(screen.getByText('离线')).toBeTruthy()
+    expect(screen.queryByText('未命名')).toBeNull()
+    rerender(b, { useSessions: sessions('failed', '') })
+    const row = screen.getByRole('treeitem', { name: /标题同步失败/ })
+    fireEvent.click(within(row).getByRole('button', { name: '重试同步会话标题' }))
+    expect(b.props.retryTitleSync).toHaveBeenCalledExactlyOnceWith(sid(remote))
+    expect(b.props.open).not.toHaveBeenCalled()
+    expect(input.value).toBe(remote)
+    rerender(b, { useSessions: sessions('syncing', '') })
+    expect(within(row).getByText('正在同步…')).toBeTruthy()
+    rerender(b, { useSessions: sessions('ready', '新标题') })
+    expect(within(row).getByText('新标题')).toBeTruthy()
+    expect(input.value).toBe(remote)
+  })
+
   it('dispatches Workspace title and Session group context only in real By Workspace groups', () => {
     const preferences = createWorkspaceViewStore().create()
     preferences.actions.setGroupExpanded('alpha', true)

@@ -274,7 +274,7 @@ export class SessionHistoryCache {
     if (current?.continuityEpoch !== continuityEpoch || current.supportsExpectedPromptTurn !== route.supportsExpectedPromptTurn) {
       this.invalidateRoute(serverId)
     } else {
-      if (current.routeEpoch === route.routeEpoch && current.queueActionsVersion === route.queueActionsVersion) return
+      if (current.available && current.routeEpoch === route.routeEpoch && current.queueActionsVersion === route.queueActionsVersion) return
       this.routeGrants.delete(serverId)
     }
     this.routes.set(serverId, route)

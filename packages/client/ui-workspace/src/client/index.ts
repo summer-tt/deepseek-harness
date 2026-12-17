@@ -392,6 +392,7 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
     // the current Session Workspace before the recent-Workspace fallback.
     startSession: (workspaceId, options) => { uiWorkspace.startSession(workspaceId, options) },
     open: openSession,
+    retryTitleSync: (sessionId) => { sessions.retryTitleSync(sessionId) },
     searchSessions,
     searchResultLimit: sessions.searchResultLimit,
     requestSessionRename,

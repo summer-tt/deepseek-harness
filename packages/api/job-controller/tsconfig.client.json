@@ -8,8 +8,10 @@
   "files": [
     "src/client/index.ts",
     "src/client/model.ts",
+    "src/client/rosters.ts",
     "src/client/service.ts",
-    "src/types.ts"
+    "src/types.ts",
+    "src/wake.ts"
   ],
   "references": [
     { "path": "../../../vendor/cordis" },

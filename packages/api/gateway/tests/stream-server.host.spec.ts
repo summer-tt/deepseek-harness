@@ -145,12 +145,18 @@ describe('Remote stream mux server carrier lifecycle', () => {
   })
 
   it('summarizes streams by connection-local number without caller identifiers or payloads', async () => {
-    const entry = await startMux(async () => (async function *() { yield 'private-value'; yield 2 })())
+    const connectionIds: unknown[] = []
+    const entry = await startMux(async (_endpoint, _payload, _uplink, _peer, control) => {
+      connectionIds.push(Reflect.get(control, 'diagnosticConnectionId'))
+      return (async function *() { yield 'private-value'; yield 2 })()
+    })
     const client = await connect(entry.url)
     client.send(openFrame('private-id', 'session/control'))
     client.send(openFrame('other-private-id', 'private/endpoint'))
     await vi.waitFor(() => { expect(entry.records.filter(row => row.event === 'ws.stream')).toHaveLength(2) })
     const first = entry.records.find(row => row.event === 'ws.stream' && row.streamNumber === 1)
+    expect(first?.connectionId).toEqual(expect.any(String))
+    expect(connectionIds).toEqual([first?.connectionId, first?.connectionId])
     expect(first).toMatchObject({ stream: 'session/control', frames: 2, level: 'debug', connectionId: entry.records[0]?.connectionId,
       bytes: Buffer.byteLength(itemFrame('private-id', 'private-value')) + Buffer.byteLength(itemFrame('private-id', 2)) })
     expect(first?.firstItemMs).toBeGreaterThanOrEqual(0)

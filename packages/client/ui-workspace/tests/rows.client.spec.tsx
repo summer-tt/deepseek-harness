@@ -12,7 +12,7 @@ import type { PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { zh as commonZh } from '@deepseek-ai/dsh-client-locale/src/locales/zh.ts'
 import type { RowDragProps } from '../src/client/rows/Rows.tsx'
 import {
-  ProjectRowItem as ProjectRowItemComponent, SearchResultItem, SessionNodeItem as SessionNodeItemComponent,
+  ProjectRowItem as ProjectRowItemComponent, SearchResultItem as SearchResultItemComponent, SessionNodeItem as SessionNodeItemComponent,
 } from '../src/client/rows/Rows.tsx'
 import type { GroupNode, SearchResultNode, SessionNode } from '../src/client/tree.ts'
 import { en, zh } from '../src/client/locales.ts'
@@ -53,11 +53,17 @@ function realDoubleClick(el: Element): void {
   fireEvent.doubleClick(el)
 }
 
+function SearchResultItem(props: Omit<ComponentProps<typeof SearchResultItemComponent>, 'retryTitleSync'>) {
+  return <SearchResultItemComponent {...props} retryTitleSync={vi.fn()} />
+}
+
+type DefaultRowProps = 'renderSlot' | 'onRenameRequest' | 'renderFactorySlot' | 'useContextMenuOpener'
+  | 'useSessionAccess' | 'useContextMenu' | 'retryTitleSync'
+
 function SessionNodeItem({ renderSlot = renderNoRowEntries, onRenameRequest = () => {}, renderFactorySlot = renderMenuButton,
-  useContextMenuOpener = select => select(null), useSessionAccess = allowAllAccess.useSessionAccess, ...props }: Omit<
-    SessionNodeItemProps, 'renderSlot' | 'onRenameRequest' | 'renderFactorySlot' | 'useContextMenuOpener' | 'useSessionAccess' | 'useContextMenu'
-  > & Partial<Pick<SessionNodeItemProps, 'renderSlot' | 'onRenameRequest' | 'renderFactorySlot' | 'useContextMenuOpener' | 'useSessionAccess' | 'useContextMenu'>>) {
-  return <SessionNodeItemComponent {...props} renderSlot={renderSlot} onRenameRequest={onRenameRequest}
+  useContextMenuOpener = select => select(null), useSessionAccess = allowAllAccess.useSessionAccess, retryTitleSync = vi.fn(), ...props
+}: Omit<SessionNodeItemProps, DefaultRowProps> & Partial<Pick<SessionNodeItemProps, DefaultRowProps>>) {
+  return <SessionNodeItemComponent {...props} renderSlot={renderSlot} onRenameRequest={onRenameRequest} retryTitleSync={retryTitleSync}
     useContextMenu={props.useContextMenu ?? contextMenuHook()} renderFactorySlot={renderFactorySlot}
     useContextMenuOpener={useContextMenuOpener} useSessionAccess={useSessionAccess} />
 }
@@ -1515,6 +1521,21 @@ describe('session row decoration seats', () => {
       vi.useRealTimers()
     }
   })
+})
+
+it('marks an offline title in the row and hover card but keeps the rename draft clean', () => {
+  vi.useFakeTimers()
+  try {
+    const node: SessionNode = { id: sid('remote'), title: 'Notes', titleState: 'offline', blank: false,
+      running: false, runningSubagentCount: 0, completed: false, failed: false, updatedAt: 0, pinned: false, archived: false }
+    const onRenameRequest = vi.fn()
+    render(<SessionNodeItem node={node} currentId={undefined} now={0} onOpen={vi.fn()} t={tEn} onRenameRequest={onRenameRequest} />)
+    realDoubleClick(screen.getByText('Offline · Notes'))
+    expect(onRenameRequest).toHaveBeenCalledWith(node.id, 'Notes')
+    fireEvent.pointerEnter(screen.getByRole('treeitem').parentElement as HTMLElement)
+    act(() => { vi.advanceTimersByTime(800) })
+    expect(screen.getAllByText('Offline · Notes')).toHaveLength(2)
+  } finally { vi.useRealTimers() }
 })
 
 it.each([['未命名', t], ['Untitled', tEn]])('labels unnamed history as %s', (label, translate) => {

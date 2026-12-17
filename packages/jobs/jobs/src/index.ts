@@ -121,6 +121,20 @@ export abstract class JobRegistry extends Service {
   abstract list(caller?: SessionId): JobView[]
 
   /**
+   * List the union of authorized session rosters, including unowned jobs once.
+   * Providers with a shared store can project the set in a single scan.
+   * @param callers - sessions the caller has permission to read.
+   * @returns fresh metadata projections without advancing output cursors.
+   */
+  listMany(callers: ReadonlySet<SessionId>): JobView[] {
+    const jobs = new Map<JobId, JobView>()
+    for (const caller of callers) {
+      for (const job of this.list(caller)) jobs.set(job.id, job)
+    }
+    return [...jobs.values()]
+  }
+
+  /**
    * Project one job without changing its cursor. Throws for an unknown or
    * foreign job.
    * @param id - job to look up.
