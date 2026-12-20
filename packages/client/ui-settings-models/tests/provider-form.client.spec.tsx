@@ -1144,7 +1144,7 @@ describe('endpoint interrogation', () => {
     const dialog = await screen.findByRole('dialog')
     const search = screen.getByLabelText<HTMLInputElement>(en.fetchSearch)
     expect(dialog.textContent).toContain('opaque-id')
-    expect(dialog.textContent).not.toContain('Beta Display')
+    expect(dialog.textContent).toContain('Beta Display')
     expect([...dialog.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')]
       .map(box => box.checked)).toEqual([true, true, true])
 
@@ -1183,6 +1183,28 @@ describe('endpoint interrogation', () => {
     fireEvent.change(search, { target: { value: 'missing' } })
     expect(screen.getByText(en.fetchNoMatches)).toBeTruthy()
     expect((within_(dialog, en.fetchSelectAll) as HTMLButtonElement).disabled).toBe(true)
+  })
+
+  it('shows the qualified model id and copies it without toggling the candidate', async () => {
+    const discover = vi.fn(() => Promise.resolve(ok([
+      { id: 'opaque-id', name: 'Beta Display', inputModalities: ['text', 'image'] as const, contextWindow: 256000 },
+    ])))
+    const writeText = vi.fn(() => Promise.resolve())
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
+    await mountSection({ discover })
+    openEditor('openai')
+
+    fireEvent.click(screen.getByText(en.fetchModels))
+    const dialog = await screen.findByRole('dialog')
+    expect(dialog.textContent).toContain('openai/opaque-id')
+    expect(dialog.textContent).toContain('Beta Display')
+    expect(dialog.textContent).toContain('Image')
+    expect(dialog.textContent).toContain('256K Context window')
+
+    const copy = screen.getByRole('button', { name: `${en.fetchCopyModelId}: openai/opaque-id` })
+    fireEvent.click(copy)
+    await waitFor(() => { expect(writeText).toHaveBeenCalledWith('openai/opaque-id') })
+    expect(screen.getByRole<HTMLInputElement>('checkbox', { name: 'opaque-id' }).checked).toBe(true)
   })
 })
 

@@ -22,7 +22,10 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import type { ReactNode } from 'react'
 import type { LlmDiscoveredModel } from '@deepseek-ai/dsh-api-remotes/client'
-import { AnimatedRows, Button, IconPlusOutlineRegular, Modal } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import {
+  AnimatedRows, Button, IconCheckOutlineRegular, IconCopyOutlineRegular, IconPlusOutlineRegular, Modal,
+  useClipboardCopy,
+} from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { TextSearchIndex } from '@deepseek-ai/dsh-util-text-search'
 import { formatCapacity, modelRowFailures, parseCapacity } from './DeepSeekModelsEditor.tsx'
 import type { ModelsOperations } from './operations.ts'
@@ -144,6 +147,61 @@ const CAPACITY_HINT: Readonly<Record<CapacityField, string>> = {
  */
 function capacitySpelling(value: number | undefined): string {
   return value === undefined ? '' : formatCapacity(value)
+}
+
+/** Add the provider route to a provider-owned model id for display and copying. */
+function qualifiedModelId(provider: string | undefined, modelId: string): string {
+  return provider === undefined || provider.length === 0 ? modelId : `${provider}/${modelId}`
+}
+
+interface CandidateRowProps {
+  readonly candidate: LlmDiscoveredModel
+  readonly provider: string | undefined
+  readonly checked: boolean
+  readonly onToggle: (id: string) => void
+  readonly t: (key: keyof typeof en) => string
+}
+
+/** One compact discovered-model row with an inline copy action. */
+function CandidateRow(props: CandidateRowProps): ReactNode {
+  const { candidate, provider, checked, onToggle, t } = props
+  const qualifiedId = qualifiedModelId(provider, candidate.id)
+  const handleToggle = useCallback(() => { onToggle(candidate.id) }, [candidate.id, onToggle])
+  const { copied, onCopy } = useClipboardCopy(qualifiedId)
+  const capabilities = [
+    candidate.inputModalities?.includes('image') ? t('modelInputImage') : undefined,
+    candidate.contextWindow === undefined ? undefined : `${formatCapacity(candidate.contextWindow)} ${t('contextWindow')}`,
+  ].filter((value): value is string => value !== undefined)
+  return (
+    <li className={styles['candidate']}>
+      <div className={styles['candidateLabel']}>
+        <input
+          type="checkbox"
+          checked={checked}
+          aria-label={candidate.id}
+          onChange={handleToggle}
+        />
+        <span className={styles['candidateBody']}>
+          <span className={styles['candidateId']} title={qualifiedId}>{qualifiedId}</span>
+          <button
+            type="button"
+            className={styles['candidateCopy']}
+            aria-label={`${t(copied ? 'fetchCopiedModelId' : 'fetchCopyModelId')}: ${qualifiedId}`}
+            title={qualifiedId}
+            onClick={(event) => { event.preventDefault(); event.stopPropagation(); onCopy() }}
+          >
+            {copied ? <IconCheckOutlineRegular size={14} /> : <IconCopyOutlineRegular size={14} />}
+          </button>
+          <span className={styles['candidateName']} title={candidate.name ?? candidate.id}>
+            {candidate.name ?? candidate.id}
+          </span>
+          {capabilities.length > 0
+            ? <span className={styles['candidateDetails']}>{capabilities.join(' · ')}</span>
+            : null}
+        </span>
+      </div>
+    </li>
+  )
 }
 
 /** Adopt a candidate, preserving disclosed capacities and input types. */
@@ -362,13 +420,13 @@ export function ModelListEditor(props: ModelListEditorProps): ReactNode {
     closePicker()
   }, [addedRows, closePicker, keptRows, onChange, removedRows, rowState])
 
-  const toggle = (id: string): void => {
+  const toggle = useCallback((id: string): void => {
     setFlipped((current) => {
       const next = new Set(current)
       if (!next.delete(id)) next.add(id)
       return next
     })
-  }
+  }, [])
 
   const visibleCandidates = candidateIndex.search(candidateQuery)
   const allVisibleCandidatesPicked = visibleCandidates.length > 0
@@ -514,18 +572,14 @@ export function ModelListEditor(props: ModelListEditorProps): ReactNode {
           : (
             <ul className={styles['candidateList']}>
               {visibleCandidates.map(candidate => (
-                <li key={candidate.id} className={styles['candidate']}>
-                  <label className={styles['candidateLabel']}>
-                    <input
-                      type="checkbox"
-                      checked={isPicked(candidate.id)}
-                      onChange={() => { toggle(candidate.id) }}
-                    />
-                    <span className={styles['candidateId']} title={candidate.name ?? candidate.id}>
-                      {candidate.id}
-                    </span>
-                  </label>
-                </li>
+                <CandidateRow
+                  key={candidate.id}
+                  candidate={candidate}
+                  provider={probe.provider}
+                  checked={isPicked(candidate.id)}
+                  onToggle={toggle}
+                  t={t}
+                />
               ))}
             </ul>
           )}

@@ -1244,7 +1244,8 @@ select.input {
 }
 
 .fetchDialog {
-  max-width: 520px;
+  width: min(760px, 100%);
+  max-width: 760px;
 
   /* The candidate list scrolls inside this dialog, an elevated surface, so the
      scrollbar indirection is rebound here rather than on the scrolling child:
@@ -1278,25 +1279,103 @@ select.input {
 }
 
 .candidate {
+  display: flex;
+  min-width: 0;
   border-radius: var(--dsw-radius-md);
 }
 
 .candidateLabel {
   display: flex;
   align-items: center;
+  min-width: 0;
+  width: 100%;
   gap: 8px;
   padding: 6px 8px;
   cursor: pointer;
 }
 
-.candidateId {
+.candidateBody {
+  display: flex;
   flex: 1 1 auto;
+  flex-wrap: wrap;
+  align-items: baseline;
+  min-width: 0;
+  column-gap: 8px;
+  row-gap: 2px;
+}
+
+.candidateId {
+  flex: 0 1 auto;
   min-width: 0;
   font-family: var(--ds-font-family-code);
   font-size: 13px;
+  font-weight: 600;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.candidateName {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 13px;
+  line-height: 20px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.candidateDetails {
+  flex-basis: 100%;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 11px;
+  line-height: 16px;
+}
+
+.candidateCopy {
+  box-sizing: border-box;
+  display: inline-flex;
+  flex: 0 0 0;
+  align-items: center;
+  justify-content: center;
+  width: 0;
+  height: 20px;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  border: 0;
+  border-radius: var(--dsw-radius-xs);
+  background: transparent;
+  color: var(--dsw-alias-label-tertiary);
+  opacity: 0;
+  pointer-events: none;
+  transition: width 120ms ease, opacity 120ms ease, background 120ms ease;
+}
+
+@media (hover: hover) {
+  .candidate:hover .candidateCopy,
+  .candidateCopy:focus-visible {
+    flex-basis: 20px;
+    width: 20px;
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  .candidateCopy:hover,
+  .candidateCopy:focus-visible {
+    background: var(--dsw-alias-interactive-bg-hover);
+    color: var(--dsw-alias-label-primary);
+  }
+}
+
+@media (hover: none) {
+  .candidateCopy {
+    flex-basis: 20px;
+    width: 20px;
+    opacity: 1;
+    pointer-events: auto;
+  }
 }
 
 .candidateEmpty {
