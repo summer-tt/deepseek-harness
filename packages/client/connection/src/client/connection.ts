@@ -72,6 +72,9 @@ export type ConnectionGenerationSource = (
   ready: (host: ConnectionHostInfo) => void,
 ) => Promise<void>
 
+/** Authenticated carrier probe used before suspending retries for a browser offline hint. */
+export type ConnectionNetworkProbe = (signal: AbortSignal) => Promise<boolean>
+
 /**
  * Opens the registered generation source, reconnecting with exponential backoff on loss.
  * State (generation/attempt) is instance-private, never in the store.
@@ -82,6 +85,7 @@ export class ConnectionController {
   private attempt = 0
   private current: AbortController | null = null
   private retryDelay: AbortController | null = null
+  private networkProbeAbort: AbortController | null = null
   private running = false
   private immediateRetry = false
   private networkAvailable = true
@@ -93,6 +97,7 @@ export class ConnectionController {
     private readonly sinks: ConnectionSinks = {},
     config: ConnectionRecoveryConfig = {},
     private readonly diagnostics?: ConnectionDiagnostics,
+    private readonly networkProbe?: ConnectionNetworkProbe,
   ) {
     this.config = resolveConnectionConfig(config)
   }
@@ -117,6 +122,8 @@ export class ConnectionController {
     this.current = null
     this.retryDelay?.abort()
     this.retryDelay = null
+    this.networkProbeAbort?.abort()
+    this.networkProbeAbort = null
   }
 
   /** Reset the retry sequence and replace the current generation or retry delay immediately. */
@@ -130,6 +137,7 @@ export class ConnectionController {
     if (!this.isRunning()) return
     this.current?.abort(MANUAL_RECONNECT)
     this.retryDelay?.abort(MANUAL_RECONNECT)
+    this.networkProbeAbort?.abort(MANUAL_RECONNECT)
   }
 
   /**
@@ -147,6 +155,7 @@ export class ConnectionController {
     if (!this.isRunning()) return
     this.current?.abort(NETWORK_STATE_CHANGED)
     this.retryDelay?.abort(NETWORK_STATE_CHANGED)
+    this.networkProbeAbort?.abort(NETWORK_STATE_CHANGED)
   }
 
   private backoffCap(attempt: number): number {
@@ -178,10 +187,29 @@ export class ConnectionController {
     let retry = false
     while (this.running) {
       if (!this.networkAvailable && !this.immediateRetry) {
+        if (this.networkProbe !== undefined) {
+          const probe = new AbortController()
+          this.networkProbeAbort = probe
+          const available = await this.networkProbe(probe.signal).catch(() => false)
+          if (this.networkProbeAbort === probe) this.networkProbeAbort = null
+          if (!this.isRunning()) return
+          if (this.networkAvailable || this.immediateRetry) {
+            retry = true
+            continue
+          }
+          if (available) {
+            this.networkAvailable = true
+            this.attempt = 0
+            this.emitState('connecting')
+            retry = true
+            continue
+          }
+        }
         const retryDelay = new AbortController()
         this.retryDelay = retryDelay
         this.emitState('disconnected')
-        await waitForAbort(retryDelay.signal)
+        if (this.networkProbe === undefined) await waitForAbort(retryDelay.signal)
+        else await sleep(this.config.backoffBaseMs, retryDelay.signal)
         if (this.retryDelay === retryDelay) this.retryDelay = null
         if (!this.isRunning()) return
         retry = true

@@ -264,6 +264,31 @@ describe('connection lifecycle', () => {
     }
   })
 
+  it('uses an authenticated network probe before suspending an offline retry', async () => {
+    vi.useFakeTimers()
+    const randomSpy = vi.spyOn(Math, 'random').mockReturnValue(0)
+    const probe = vi.fn(async () => true)
+    const source = vi.fn<ConnectionGenerationSource>((_signal, ready) => {
+      ready({ home: '/h' })
+      return new Promise<void>(() => {})
+    })
+    const states: ConnectionState[] = []
+    const controller = new ConnectionController(source, { onStateChange: state => states.push(state) }, undefined, undefined, probe)
+    controller.setNetworkAvailable(false)
+    controller.start()
+    try {
+      await vi.advanceTimersByTimeAsync(0)
+      expect(probe).toHaveBeenCalledOnce()
+      await vi.advanceTimersByTimeAsync(500)
+      expect(source).toHaveBeenCalledOnce()
+      expect(states).toEqual(['connecting', 'connected'])
+    } finally {
+      controller.stop()
+      randomSpy.mockRestore()
+      vi.useRealTimers()
+    }
+  })
+
   it('does not delay a reconnect requested synchronously from the connecting state sink', async () => {
     vi.useFakeTimers()
     const randomSpy = vi.spyOn(Math, 'random').mockReturnValue(0)

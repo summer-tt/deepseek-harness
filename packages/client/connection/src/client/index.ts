@@ -7,6 +7,7 @@ import {
   type ConnectionGenerationSource,
   type ConnectionSinks,
   type ConnectionState,
+  type ConnectionNetworkProbe,
 } from './connection.ts'
 import { createWebConnectionRpc, type RpcFetch, type RpcStreamOpen } from './rpc.ts'
 import { rendererDiagnostics, type ConnectionDiagnostics, type RecoveryReport } from './diagnostics.ts'
@@ -69,6 +70,7 @@ export type {
   ConnectionHostInfo,
   ConnectionSinks,
   ConnectionState,
+  ConnectionNetworkProbe,
 } from './connection.ts'
 export type {
   ClientConnectionRpc, ConnectionRpcFailure, ConnectionRpcResult,
@@ -158,6 +160,8 @@ export interface ConnectionInstallOptions {
   readonly recovery?: ConnectionRecoveryConfig
   /** Page location; omit for a non-browser composition. */
   readonly location?: ConnectionLocation
+  /** Authenticated probe used before suspending retries after a browser offline hint. */
+  readonly networkProbe?: ConnectionNetworkProbe
 }
 
 /**
@@ -245,6 +249,24 @@ function watchBrowserNetwork(controller: ConnectionController, diagnostics?: Con
 }
 
 /**
+ * Probe the same authenticated route used for renderer diagnostics. GET is
+ * intentionally unsupported by that route, so HTTP 405 still proves that the
+ * carrier and browser admission are available.
+ */
+function createBrowserNetworkProbe(fetchImpl: RpcFetch): ConnectionNetworkProbe {
+  return async (signal) => {
+    try {
+      const response = await fetchImpl('api/connection/diagnostics', {
+        method: 'GET', cache: 'no-store', signal,
+      })
+      return response.ok || response.status === 405
+    } catch {
+      return false
+    }
+  }
+}
+
+/**
  * Install one Context-owned Connection service from explicit composition inputs.
  * @param ctx - client Cordis context.
  * @param options - interaction participation, physical carrier, reconnect timing, and page location.
@@ -254,6 +276,10 @@ export function installConnection(ctx: Context, options: ConnectionInstallOption
   const transport = options.transport
   const recovery = options.recovery ?? {}
   const interactions = options.interactions ?? (pageLocation === undefined ? 'none' : 'answer')
+  const networkProbe = options.networkProbe
+    ?? (pageLocation !== undefined && transport?.rpc === undefined
+      ? createBrowserNetworkProbe(transport?.fetch ?? ((input, init) => globalThis.fetch(input, init)))
+      : undefined)
   let generationSource: ConnectionGenerationSource | undefined
   let owner: ConnectionOwner | undefined
   let generationId = 0
@@ -362,7 +388,7 @@ export function installConnection(ctx: Context, options: ConnectionInstallOption
           publishState(state)
           sinks.onStateChange?.(state)
         },
-      }, { ...recovery, ...config }, diagnostics)
+      }, { ...recovery, ...config }, diagnostics, networkProbe)
       const current = {
         token, source, controller,
         stopNetworkWatch: controller.followsBrowserNetwork || diagnostics !== undefined

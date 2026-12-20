@@ -51,6 +51,7 @@ import type {
 } from './types.ts'
 import {
   DEFAULT_BUSY_HEARTBEATS,
+  DEFAULT_STREAM_OUTBOX_BYTES_PER_STREAM,
   RemoteStreamMuxServer,
 } from './stream-server.ts'
 import {
@@ -172,6 +173,8 @@ export interface Config {
    * order. A frame larger than the budget must occupy the queue alone. @default 1048576
    */
   readonly streamOutboxBytes?: number
+  /** Per-stream budget for queued, unwritten UTF-8 item frame bytes. It cannot exceed `streamOutboxBytes`. @default 262144 */
+  readonly streamOutboxBytesPerStream?: number
   /** Per-message compression for the Remote stream WebSocket; `'none'` disables the extension. @default 'deflate' */
   readonly websocketCompression?: 'none' | 'deflate'
 }
@@ -181,6 +184,7 @@ interface ResolvedConfig extends Config {
   readonly websocketBusyHeartbeatLimit: number
   readonly streamInboxBytes: number
   readonly streamOutboxBytes: number
+  readonly streamOutboxBytesPerStream: number
   readonly websocketCompression: 'none' | 'deflate'
 }
 
@@ -233,6 +237,7 @@ export class TypertGatewayService extends Service implements TypertGateway {
     websocketBusyHeartbeatLimit: z.number().step(1).min(2).max(120).default(DEFAULT_BUSY_HEARTBEATS),
     streamInboxBytes: z.number().step(1).min(1).default(DEFAULT_STREAM_INBOX_BYTES),
     streamOutboxBytes: z.number().step(1).min(1).default(DEFAULT_STREAM_OUTBOX_BYTES),
+    streamOutboxBytesPerStream: z.number().step(1).min(1).default(DEFAULT_STREAM_OUTBOX_BYTES_PER_STREAM),
     websocketCompression: z.union([z.const('none'), z.const('deflate')]).default('deflate'),
   })
 
@@ -261,6 +266,9 @@ export class TypertGatewayService extends Service implements TypertGateway {
   constructor(ctx: Context, config: Config) {
     super(ctx, 'typertGateway')
     const resolved = config as ResolvedConfig
+    if (resolved.streamOutboxBytesPerStream > resolved.streamOutboxBytes) {
+      throw new Error('typert gateway: streamOutboxBytesPerStream cannot exceed streamOutboxBytes')
+    }
     ctx.on('internal/service', () => {
       this.srcClaims = undefined
     })
@@ -287,6 +295,7 @@ export class TypertGatewayService extends Service implements TypertGateway {
             busyHeartbeatLimit: resolved.websocketBusyHeartbeatLimit,
             streamInboxBytes: resolved.streamInboxBytes,
             streamOutboxBytes: resolved.streamOutboxBytes,
+            streamOutboxBytesPerStream: resolved.streamOutboxBytesPerStream,
             compression: resolved.websocketCompression === 'deflate',
             emitDiagnostic,
           },

@@ -721,6 +721,63 @@ describe('Remote stream mux server downlink order', () => {
     await once(client, 'close')
   })
 
+  it('lets a control stream write ahead of queued data frames', async () => {
+    const sources = { data: pushSource(), control: pushSource() }
+    let opened = 0
+    const allOpen = Promise.withResolvers<undefined>()
+    const entry = await startMux(async (endpoint, _payload, _uplink, _peer, control) => {
+      if (++opened === 2) allOpen.resolve(undefined)
+      return (endpoint === '$events' ? sources.control : sources.data).source(control.signal)
+    })
+    const client = await connect(entry.url)
+    const frames = collectFrames(client)
+    const held = holdWrites(acceptedSocket(entry.mux))
+    client.send(openFrame('data', 'fixture/data'))
+    client.send(openFrame('control', '$events'))
+    await allOpen.promise
+    sources.data.push('data-1')
+    await vi.waitFor(() => { expect(held.written).toEqual(['data-1']) })
+    sources.data.push('data-2')
+    sources.control.push('control-1')
+    await new Promise<void>((resolve) => { setImmediate(resolve) })
+    expect(held.written).toEqual(['data-1'])
+    held.releaseNext()
+    await vi.waitFor(() => { expect(held.written).toEqual(['data-1', 'control-1']) })
+    held.release()
+    await vi.waitFor(() => { expect(frames.map(frame => frame.value)).toEqual(['data-1', 'control-1', 'data-2']) })
+    client.close()
+    await once(client, 'close')
+  })
+
+  it('pauses one stream at its per-stream byte bound while another stream continues', async () => {
+    const sources = { a: pushSource(), b: pushSource() }
+    let opened = 0
+    const allOpen = Promise.withResolvers<undefined>()
+    const value = 'a'.repeat(96)
+    const entry = await startMux(async (endpoint, _payload, _uplink, _peer, control) => {
+      if (++opened === 2) allOpen.resolve(undefined)
+      return (endpoint === 'fixture/a' ? sources.a : sources.b).source(control.signal)
+    }, 2_000, 262_144, false, undefined, 2_000, 160)
+    const client = await connect(entry.url)
+    const frames = collectFrames(client)
+    const held = holdWrites(acceptedSocket(entry.mux))
+    client.send(openFrame('a', 'fixture/a'))
+    client.send(openFrame('b', 'fixture/b'))
+    await allOpen.promise
+    sources.a.push(value)
+    await vi.waitFor(() => { expect(held.written).toEqual([value]) })
+    sources.a.push(value)
+    sources.b.push('b1')
+    await new Promise<void>((resolve) => { setImmediate(resolve) })
+    expect(held.written).toEqual([value])
+    held.releaseNext()
+    await vi.waitFor(() => { expect(held.written).toEqual([value, 'b1']) })
+    held.release()
+    await vi.waitFor(() => { expect(frames.map(frame => frame.value)).toEqual([value, 'b1', value]) })
+    client.close()
+    await once(client, 'close')
+  })
+
   it('keeps every stream paused until the whole connection backlog drains', async () => {
     const sources = { a: pushSource(), b: pushSource() }
     let opened = 0
@@ -1140,6 +1197,7 @@ async function startMux(
   compression = true,
   peer?: PeerScope,
   streamOutboxBytes = 1_048_576,
+  streamOutboxBytesPerStream = Math.min(streamOutboxBytes, 262_144),
 ): Promise<RunningMux> {
   const admitted = peer ?? await fixturePeer()
   const records: Record<string, unknown>[] = []
@@ -1148,6 +1206,7 @@ async function startMux(
     heartbeatIntervalMs,
     streamInboxBytes,
     streamOutboxBytes,
+    streamOutboxBytesPerStream,
     compression,
   })
   const http = createServer()
