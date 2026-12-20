@@ -173,6 +173,11 @@ export class ConnectionController {
     return this.immediateRetry || (!this.networkAvailable && !immediate)
   }
 
+  /** Re-read the mutable network guards after an awaited probe. */
+  private isNetworkReady(): boolean {
+    return this.networkAvailable || this.immediateRetry
+  }
+
   /** Read through a method: stop() flips the flag across awaits, so narrowing from the loop condition must not stick. */
   private isRunning(): boolean {
     return this.running
@@ -193,7 +198,7 @@ export class ConnectionController {
           const available = await this.networkProbe(probe.signal).catch(() => false)
           if (this.networkProbeAbort === probe) this.networkProbeAbort = null
           if (!this.isRunning()) return
-          if (this.networkAvailable || this.immediateRetry) {
+          if (this.isNetworkReady()) {
             retry = true
             continue
           }
