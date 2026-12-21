@@ -1244,8 +1244,8 @@ select.input {
 }
 
 .fetchDialog {
-  width: min(760px, 100%);
-  max-width: 760px;
+  width: min(720px, calc(100vw - 48px));
+  max-width: 720px;
 
   /* The candidate list scrolls inside this dialog, an elevated surface, so the
      scrollbar indirection is rebound here rather than on the scrolling child:
@@ -1270,19 +1270,15 @@ select.input {
 .candidateList {
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  max-height: 320px;
+  gap: 0;
+  max-height: min(520px, calc(100vh - 360px));
   margin: 0;
   overflow-y: auto;
   padding: 0;
   list-style: none;
 }
 
-.candidate {
-  display: flex;
-  min-width: 0;
-  border-radius: var(--dsw-radius-md);
-}
+.candidate { border-bottom: 1px solid var(--dsw-alias-border-l2); }
 
 .candidateLabel {
   display: flex;
@@ -1290,93 +1286,24 @@ select.input {
   min-width: 0;
   width: 100%;
   gap: 8px;
-  padding: 6px 8px;
+  padding: 12px 10px;
   cursor: pointer;
 }
 
-.candidateBody {
-  display: flex;
-  flex: 1 1 auto;
-  flex-wrap: wrap;
-  align-items: baseline;
-  min-width: 0;
-  column-gap: 8px;
-  row-gap: 2px;
-}
-
-.candidateId {
-  flex: 0 1 auto;
-  min-width: 0;
-  font-family: var(--ds-font-family-code);
-  font-size: 13px;
-  font-weight: 600;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.candidateName {
-  flex: 0 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  color: var(--dsw-alias-label-secondary);
-  font-size: 13px;
-  line-height: 20px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.candidateDetails {
-  flex-basis: 100%;
-  color: var(--dsw-alias-label-tertiary);
-  font-size: 11px;
-  line-height: 16px;
-}
-
-.candidateCopy {
-  box-sizing: border-box;
-  display: inline-flex;
-  flex: 0 0 0;
-  align-items: center;
-  justify-content: center;
-  width: 0;
-  height: 20px;
-  margin: 0;
-  padding: 0;
-  overflow: hidden;
-  border: 0;
-  border-radius: var(--dsw-radius-xs);
-  background: transparent;
-  color: var(--dsw-alias-label-tertiary);
-  opacity: 0;
-  pointer-events: none;
-  transition: width 120ms ease, opacity 120ms ease, background 120ms ease;
-}
-
-@media (hover: hover) {
-  .candidate:hover .candidateCopy,
-  .candidateCopy:focus-visible {
-    flex-basis: 20px;
-    width: 20px;
-    opacity: 1;
-    pointer-events: auto;
-  }
-
-  .candidateCopy:hover,
-  .candidateCopy:focus-visible {
-    background: var(--dsw-alias-interactive-bg-hover);
-    color: var(--dsw-alias-label-primary);
-  }
-}
-
-@media (hover: none) {
-  .candidateCopy {
-    flex-basis: 20px;
-    width: 20px;
-    opacity: 1;
-    pointer-events: auto;
-  }
-}
+.candidateBody { display: flex; flex: 1 1 auto; flex-direction: column; gap: 3px; min-width: 0; }
+.candidateIdRow { display: flex; align-items: center; min-width: 0; gap: 6px; }
+.candidateId { min-width: 0; overflow: hidden; font-family: var(--ds-font-family-code); font-size: 13px; font-weight: 600; line-height: 20px; text-overflow: ellipsis; white-space: nowrap; }
+.candidateName { min-width: 0; overflow: hidden; color: var(--dsw-alias-label-secondary); font-size: 13px; line-height: 20px; text-overflow: ellipsis; white-space: nowrap; }
+.candidateChips { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.candidateChip { padding: 1px 7px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 999px; color: var(--dsw-alias-label-secondary); font-size: 11px; line-height: 18px; white-space: nowrap; }
+.candidateCopy { display: inline-grid; flex: 0 0 0; place-items: center; width: 0; height: 20px; padding: 0; overflow: hidden; border: 0; background: transparent; color: var(--dsw-alias-label-tertiary); opacity: 0; pointer-events: none; }
+.candidate:hover .candidateCopy, .candidateCopy:focus-visible { flex-basis: 20px; width: 20px; opacity: 1; pointer-events: auto; }
+.copyGlyph { position: relative; display: inline-block; width: 14px; height: 14px; }
+.copyGlyphBack, .copyGlyphFront { position: absolute; width: 8px; height: 8px; border: 1.5px solid currentColor; border-radius: 2px; }
+.copyGlyphBack { top: 0; left: 4px; }
+.copyGlyphFront { top: 4px; left: 0; background: var(--dsw-alias-bg-layer-1); }
+@media (hover: none) { .candidateCopy { flex-basis: 20px; width: 20px; opacity: 1; pointer-events: auto; } }
+@media (max-width: 700px) { .fetchDialog { width: calc(100vw - 24px); } }
 
 .candidateEmpty {
   margin: 24px 0;

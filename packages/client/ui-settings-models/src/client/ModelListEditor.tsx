@@ -22,10 +22,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import type { ReactNode } from 'react'
 import type { LlmDiscoveredModel } from '@deepseek-ai/dsh-api-remotes/client'
-import {
-  AnimatedRows, Button, IconCheckOutlineRegular, IconCopyOutlineRegular, IconPlusOutlineRegular, Modal,
-  useClipboardCopy,
-} from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { AnimatedRows, Button, IconPlusOutlineRegular, Modal, useClipboardCopy } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { TextSearchIndex } from '@deepseek-ai/dsh-util-text-search'
 import { formatCapacity, modelRowFailures, parseCapacity } from './DeepSeekModelsEditor.tsx'
 import type { ModelsOperations } from './operations.ts'
@@ -149,59 +146,39 @@ function capacitySpelling(value: number | undefined): string {
   return value === undefined ? '' : formatCapacity(value)
 }
 
-/** Add the provider route to a provider-owned model id for display and copying. */
-function qualifiedModelId(provider: string | undefined, modelId: string): string {
-  return provider === undefined || provider.length === 0 ? modelId : `${provider}/${modelId}`
+function qualifiedModelId(provider: string | undefined, id: string): string {
+  return provider === undefined || provider.length === 0 ? id : `${provider}/${id}`
 }
 
-interface CandidateRowProps {
-  readonly candidate: LlmDiscoveredModel
-  readonly provider: string | undefined
-  readonly checked: boolean
-  readonly onToggle: (id: string) => void
-  readonly t: (key: keyof typeof en) => string
-}
-
-/** One compact discovered-model row with an inline copy action. */
-function CandidateRow(props: CandidateRowProps): ReactNode {
-  const { candidate, provider, checked, onToggle, t } = props
-  const qualifiedId = qualifiedModelId(provider, candidate.id)
-  const handleToggle = useCallback(() => { onToggle(candidate.id) }, [candidate.id, onToggle])
-  const { copied, onCopy } = useClipboardCopy(qualifiedId)
+function CandidateRow({ candidate, provider, checked, onToggle, t }: {
+  candidate: LlmDiscoveredModel
+  provider?: string | undefined
+  checked: boolean
+  onToggle: (id: string) => void
+  t: (key: keyof typeof en) => string
+}): ReactNode {
+  const modelId = qualifiedModelId(provider, candidate.id)
+  const { copied, onCopy } = useClipboardCopy(modelId)
   const capabilities = [
-    candidate.inputModalities?.includes('image') ? t('modelInputImage') : undefined,
-    candidate.contextWindow === undefined ? undefined : `${formatCapacity(candidate.contextWindow)} ${t('contextWindow')}`,
-  ].filter((value): value is string => value !== undefined)
-  return (
-    <li className={styles['candidate']}>
-      <div className={styles['candidateLabel']}>
-        <input
-          type="checkbox"
-          checked={checked}
-          aria-label={candidate.id}
-          onChange={handleToggle}
-        />
-        <span className={styles['candidateBody']}>
-          <span className={styles['candidateId']} title={qualifiedId}>{qualifiedId}</span>
-          <button
-            type="button"
-            className={styles['candidateCopy']}
-            aria-label={`${t(copied ? 'fetchCopiedModelId' : 'fetchCopyModelId')}: ${qualifiedId}`}
-            title={qualifiedId}
-            onClick={(event) => { event.preventDefault(); event.stopPropagation(); onCopy() }}
-          >
-            {copied ? <IconCheckOutlineRegular size={14} /> : <IconCopyOutlineRegular size={14} />}
+    ...(candidate.inputModalities?.includes('image') === true ? [t('modelInputImage')] : []),
+    ...(candidate.contextWindow === undefined ? [] : [`${formatCapacity(candidate.contextWindow)} ${t('contextWindow')}`]),
+    ...(candidate.maxTokens === undefined ? [] : [`max ${formatCapacity(candidate.maxTokens)}`]),
+  ]
+  return <li className={styles['candidate']}>
+    <label className={styles['candidateLabel']}>
+      <input type="checkbox" checked={checked} aria-label={candidate.id} onChange={() => { onToggle(candidate.id) }} />
+      <span className={styles['candidateBody']}>
+        <span className={styles['candidateIdRow']}>
+          <span className={styles['candidateId']} title={modelId}>{modelId}</span>
+          <button type="button" className={styles['candidateCopy']} aria-label={`${t(copied ? 'fetchCopiedModelId' : 'fetchCopyModelId')}: ${modelId}`} title={modelId} onClick={(event) => { event.preventDefault(); event.stopPropagation(); onCopy() }}>
+            <span className={styles['copyGlyph']} aria-hidden="true"><span className={styles['copyGlyphBack']} /><span className={styles['copyGlyphFront']} /></span>
           </button>
-          <span className={styles['candidateName']} title={candidate.name ?? candidate.id}>
-            {candidate.name ?? candidate.id}
-          </span>
-          {capabilities.length > 0
-            ? <span className={styles['candidateDetails']}>{capabilities.join(' · ')}</span>
-            : null}
         </span>
-      </div>
-    </li>
-  )
+        <span className={styles['candidateName']} title={candidate.name ?? candidate.id}>{candidate.name ?? candidate.id}</span>
+        {capabilities.length > 0 ? <span className={styles['candidateChips']}>{capabilities.map(value => <span key={value} className={styles['candidateChip']}>{value}</span>)}</span> : null}
+      </span>
+    </label>
+  </li>
 }
 
 /** Adopt a candidate, preserving disclosed capacities and input types. */
