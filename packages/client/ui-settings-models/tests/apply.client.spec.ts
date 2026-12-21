@@ -15,6 +15,7 @@ import {
   WELCOME_NOTICE_ACK_FIELD, WELCOME_NOTICE_SETTINGS_NAMESPACE, WELCOME_NOTICE_VERSION,
 } from '../src/onboarding-copy.ts'
 import { ModelsSection } from '../src/client/ModelsSection.tsx'
+import type { DefaultSessionModelProps } from '../src/client/DefaultSessionModel.tsx'
 import { DeepSeekOnboardingDialog } from '../src/client/DeepSeekOnboardingDialog.tsx'
 import { WelcomeNotice } from '../src/client/WelcomeNotice.tsx'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
@@ -73,6 +74,29 @@ function automaticSource(slots: SlotRegistry): ObservableSnapshot<boolean> {
 }
 
 describe('ui-settings-models apply', () => {
+  it.each([true, false])('registers default-model Settings for a permitted loopback Host (%s)', async (isLoopback) => {
+    const { ctx, remote, slots } = await bench()
+    onTestFinished(() => ctx.fiber.dispose())
+    remote.$host.isLoopback = isLoopback
+    declare(slots)
+    let revoke = () => {}
+    const whenAccess = vi.fn((_action: string, register: () => () => void) => { revoke = register() })
+    ctx.provide('remoteAccess', { whenAccess } as never)
+    await ctx.plugin({ inject: [...inject], apply }, syncedConfig({})).await()
+
+    const entries = () => slots.entries('settings.models.footer').map(entry => entry.options.id)
+    if (isLoopback) {
+      expect(whenAccess).toHaveBeenCalledExactlyOnceWith('settings/replace', expect.any(Function))
+      expect(entries()).toEqual(['default-session-model'])
+      const save = slots.entries('settings.models.footer')[0]?.inject?.()['save'] as DefaultSessionModelProps['save']
+      revoke()
+      await expect(save({ provider: 'unused', model: 'unused' }, 0)).resolves.toBeUndefined()
+    } else {
+      expect(whenAccess).not.toHaveBeenCalled()
+    }
+    expect(entries()).toEqual([])
+  })
+
   it('declares a live credential-onboarding switch without Host behavior', () => {
     expect(hostPlugin.Config({}).credentialOnboarding.get()).toBe(true)
     expect(hostPlugin.Config({ credentialOnboarding: false }).credentialOnboarding.get()).toBe(false)

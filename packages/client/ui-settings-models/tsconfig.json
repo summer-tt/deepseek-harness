@@ -42,6 +42,12 @@
       "path": "../../api/remotes/tsconfig.client.json"
     },
     {
+      "path": "../../api/settings-controller"
+    },
+    {
+      "path": "../../api/remote-access/tsconfig.client.json"
+    },
+    {
       "path": "../product-analytics/tsconfig.client.json"
     }
   ]

@@ -2,7 +2,7 @@
  * Per-session model directory: the ONE state both selection entries share.
  * The /model popup and composer seat combine one shared Host catalog with the
  * Session's durable selection projection, then submit through the same
- * selectModel call. A switch made in either entry updates this shared state.
+ * selectSessionModel call. A switch made in either entry updates this shared state.
  */
 import type { ModelSelectionProjection } from '@deepseek-ai/dsh-agent/types'
 import type { TrackProductEvent } from '@deepseek-ai/dsh-client-product-analytics/client'

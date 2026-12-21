@@ -32,6 +32,7 @@ import { orderModelProviders } from './provider-order.ts'
 export { ModelDirectory } from './directory.ts'
 export type { ModelDirectoryState } from './directory.ts'
 export { ModelDirectoryResolver } from './service.ts'
+export type { SessionModelPickerTarget } from './service.ts'
 export type { ModelLabelOwner, ModelSelectInjected } from './slots.ts'
 export type { ModelKey } from './locales.ts'
 
@@ -137,6 +138,7 @@ export function apply(ctx: ClientContext): void {
       available: session => available(session.sessionId),
       ui: {
         kind: 'popupSelect',
+        openInComposer: ({ sessionId }, composerId) => models.openPicker({ sessionId, composerId }),
         searchLabels: () => ({
           placeholder: t('search.placeholder'),
           empty: t('empty.models'),
@@ -184,6 +186,7 @@ export function apply(ctx: ClientContext): void {
         const available = modelSelectable(sessions.subagentAddress(sessionId))
         return {
           available,
+          openPicker: composerId => models.openPicker({ sessionId, composerId }),
           directory: directory.store,
           load: () => {
             if (available) directory.load().catch(() => { /* surfaced on the store */ })
