@@ -127,6 +127,8 @@ export class SessionProjectionCache extends Service {
 
   private table?: KvTable<SessionId, CheckpointRecord>
   private readonly dirty = new Map<Session, DirtyState>()
+  private readonly writes = new Map<SessionId, Promise<void>>()
+  private readonly titleRepairs = new Map<SessionId, Promise<void>>()
 
   constructor(ctx: Context, public config: Config) {
     super(ctx, 'sessionProjectionCache')
@@ -135,7 +137,15 @@ export class SessionProjectionCache extends Service {
   /** Open the domain and install the write-behind listeners. */
   protected async [Service.init](): Promise<void> {
     const domain = await this.ctx.storageDomain.open(projectionCacheDomainSpec)
-    this.ctx.effect(() => () => domain.close(), 'sessionProjectionCache.domainClose')
+    this.ctx.effect(() => async () => {
+      for (const state of this.dirty.values()) {
+        if (state.timer !== undefined) clearTimeout(state.timer)
+      }
+      this.dirty.clear()
+      await Promise.allSettled(this.titleRepairs.values())
+      await Promise.allSettled(this.writes.values())
+      await domain.close()
+    }, 'sessionProjectionCache.close')
     this.table = domain.table('sessions')
     this.installWritePath()
   }
@@ -197,6 +207,50 @@ export class SessionProjectionCache extends Service {
   }
 
   /**
+   * Read the current-format title at its own verified watermark without opening the log.
+   * @param header - listed Session identity.
+   * @returns the title and its cursor, or `undefined` if the row is absent, incompatible or unverified.
+   */
+  cachedVerifiedTitle(header: SessionHeader): { title: string | null; asOfSeq: SessionSeqCursor } | undefined {
+    if (this.requireTable().get(header.id)?.titleVerified !== true) return undefined
+    const snapshot = this.ctx.sessionData.getStatesFromCache(header, ['title'])
+    const title = snapshot?.states.title
+    if (snapshot === undefined || (typeof title !== 'string' && title !== null)) return undefined
+    return { title, asOfSeq: snapshot.asOfSeq }
+  }
+
+  /**
+   * Verify a legacy cached title against the stored log, preserving the other rows.
+   * @param header - listed Session identity.
+   * @param read - load the title and durable cursor once for concurrent callers. Return
+   *   `undefined` when the log changed or could not be identified. Read failures reject the repair.
+   * @returns the pending repair, or `undefined` if no compatible title needs verification.
+   */
+  repairCachedTitle(
+    header: SessionHeader,
+    read: () => Promise<{ title: string | null; asOfSeq: SessionSeqCursor } | undefined>,
+  ): Promise<void> | undefined {
+    const previous = this.requireTable().get(header.id)
+    if (previous === undefined || previous.titleVerified === true) return undefined
+    const row = previous.rows.title
+    if (row === undefined || !this.ctx.sessionData.getStatesFromCache(header, ['title'], { acceptLowerFormatVersion: true })) return undefined
+    const pending = this.titleRepairs.get(header.id)
+    if (pending !== undefined) return pending
+    const repair = Promise.resolve().then(read).then(async (verified) => {
+      if (verified === undefined) return
+      await this.enqueueWrite(header.id, async () => {
+        // Opening a live Session or replacing its checkpoint supersedes the cold read.
+        if (this.requireTable().get(header.id) !== previous || this.ctx.sessions.get(header.id) !== undefined) return
+        await this.replaceTitle(header.id, previous.identity, previous, {
+          ver: row.ver, seq: verified.asOfSeq, val: verified.title,
+        })
+      })
+    }).finally(() => { this.titleRepairs.delete(header.id) })
+    this.titleRepairs.set(header.id, repair)
+    return repair
+  }
+
+  /**
    * Durably checkpoint one live session NOW (all mandatory points call
    * this; tests and carriers may too). The state cut is read from
    * `sessionData` at this boundary: one row per key with a `stateVersion`,
@@ -219,20 +273,10 @@ export class SessionProjectionCache extends Service {
       if (meta.stateVersion === undefined) continue
       rows[key] = { ver: meta.stateVersion, seq: meta.seq, val: structuredClone(snapshot.states[key]) }
     }
+    const identity = identityOf(session.header, session.inheritedEventCount)
+    const titleVerified = rows.title?.seq === session.seq - 1
     this.markClean(session)
-    // Durability barrier: the checkpoint cut was taken above, so flushing
-    // AFTER it guarantees every event inside the cut is durably logged
-    // before the cache row lands — a crash can leave the cache behind the
-    // log (longer tail replay) but never ahead of it (phantom values folded
-    // from events no stored log contains). At detach the store entry is
-    // already gone; persistence's own retirement drain covers that path and
-    // any residual overreach is caught by the cold read's anchored floor.
-    if (this.ctx.sessions.get(session.id) === session) await this.ctx.sessions.flush(session)
-    await this.put(
-      session.id,
-      identityOf(session.header, session.inheritedEventCount),
-      rows,
-    )
+    await this.enqueueLiveWrite(session, () => this.put(session.id, identity, rows, titleVerified))
   }
 
   // --- write-behind (throttle + mandatory points) ---
@@ -242,6 +286,8 @@ export class SessionProjectionCache extends Service {
     // mandatory point (the durable value most reads want is the turn-final
     // one), count/interval throttle the in-turn stream.
     this.ctx.on('session/event', (session: Session, event: SessionEvent) => {
+      const type: string = event.type
+      if (type === 'session/title') void this.writeTitleSoft(session)
       if (event.type === 'turn/end') {
         void this.flushSoft(session, 'turn/end')
         return
@@ -276,18 +322,21 @@ export class SessionProjectionCache extends Service {
       this.markClean(session)
       this.dirty.delete(session)
     })
+  }
 
-    // With the plugin (their sessions outlive the cache): clear pending
-    // timers and stop accepting new work. The domain-close effect registered
-    // in init runs after this disposer and drains already-queued writes, so
-    // a late flush can never land after disposal (it rejects `closed` into
-    // flushSoft's warning instead).
-    this.ctx.effect(() => () => {
-      for (const state of this.dirty.values()) {
-        if (state.timer !== undefined) clearTimeout(state.timer)
-      }
-      this.dirty.clear()
-    }, 'sessionProjectionCache.timers')
+  /** A title-only checkpoint can succeed even if an unrelated state cannot be serialized. */
+  private async writeTitleSoft(session: Session): Promise<void> {
+    try {
+      const title = session.readonlyView().getState('title')
+      if (title === undefined || title.meta.stateVersion === undefined || title.meta.seq !== session.seq - 1) return
+      if (typeof title.value !== 'string' && title.value !== null) return
+      const row = { ver: title.meta.stateVersion, seq: title.meta.seq, val: title.value }
+      const identity = identityOf(session.header, session.inheritedEventCount)
+      await this.enqueueLiveWrite(session, () =>
+        this.replaceTitle(session.id, identity, this.recordFor(session.id, identity), row))
+    } catch (error: unknown) {
+      this.ctx.logger.warn(`session projection cache: session/title write for "${session.id}" failed (cache stays stale): ${String(error)}`)
+    }
   }
 
   /**
@@ -314,13 +363,46 @@ export class SessionProjectionCache extends Service {
     }
   }
 
+  /** Serialize the durability check and the cache replacement in request order for this id. */
+  private enqueueWrite(id: SessionId, run: () => Promise<void>): Promise<void> {
+    const next = (this.writes.get(id) ?? Promise.resolve()).then(run, run)
+    this.writes.set(id, next)
+    const settled = (): void => {
+      if (this.writes.get(id) === next) this.writes.delete(id)
+    }
+    void next.then(settled, settled)
+    return next
+  }
+
+  /** Flush after the complete synchronous batch reached every persistence listener. */
+  private enqueueLiveWrite(session: Session, put: () => Promise<void>): Promise<void> {
+    return this.enqueueWrite(session.id, async () => {
+      // Agent teardown drains the writer before removing the Session from the store.
+      if (this.ctx.sessions.get(session.id) === session) await this.ctx.sessions.flush(session)
+      await put()
+    })
+  }
+
+  private replaceTitle(
+    id: SessionId,
+    identity: CheckpointIdentity,
+    previous: CheckpointRecord | undefined,
+    title: CheckpointRecord['rows'][string],
+  ): Promise<void> {
+    return this.requireTable().put(id, { identity, rows: { ...previous?.rows, title }, titleVerified: true })
+  }
+
   /** Replace one session's stored record with its log identity and a detached snapshot of `rows`. */
-  private async put(id: SessionId, identity: CheckpointIdentity, rows: CheckpointRows): Promise<void> {
+  private async put(id: SessionId, identity: CheckpointIdentity, rows: CheckpointRows, titleVerified: boolean): Promise<void> {
     const detached = snapshotJsonValue(rows)
     if (detached === undefined) {
       throw new TypeError('projection checkpoint is not losslessly JSON-serializable (a unit state violates the plain-JSON contract)')
     }
-    await this.requireTable().put(id, { identity, rows: detached as CheckpointRecord['rows'] })
+    await this.requireTable().put(id, {
+      identity,
+      rows: detached as CheckpointRecord['rows'],
+      ...(titleVerified ? { titleVerified: true } : {}),
+    })
   }
 
   private requireTable(): KvTable<SessionId, CheckpointRecord> {

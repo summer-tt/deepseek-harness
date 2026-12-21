@@ -276,6 +276,98 @@ describe('SessionProjectionCache write policy', () => {
       .toEqual({ ver: 1, seq: end.seq, val: { marks: ['a'] } })
   })
 
+  it('routes a title to the log before the cache flush and isolates it from an invalid unit', async () => {
+    const { ctx, root } = await harness()
+    await ctx.sessionProjections.register(titleUnit)
+    const id = brandString<SessionId>('title-durability')
+    const created = whenWritten(ctx, id)
+    const session = await createLiveSession(ctx, { id })
+    await created
+    await ctx.sessionProjections.register({
+      key: 'cache-test/unserializable', stateVersion: 1, stateSchema: z.map(z.string(), z.string()),
+      init: () => new Map<string, string>(), apply: state => state,
+    })
+    const buffered: SessionEvent[] = []
+    const durable: SessionEvent[] = []
+    // Register the storage observers after the cache to cover reverse listener order.
+    ctx.on('session/event', (_session, event) => { buffered.push(event) })
+    ctx.on('session/flush', () => { durable.push(...buffered.splice(0)) })
+    const written = whenWritten(ctx, id)
+    const title = session.append('session/title', { title: 'BDF', messageSeqs: [], source: { kind: 'user' } })
+    await written
+    expect(durable).toContain(title)
+    expect(await storedRows(root, id)).toMatchObject({ title: { ver: 1, seq: title.seq, val: 'BDF' } })
+    await expect(ctx.sessionProjectionCache.write(session)).rejects.toThrow('not losslessly JSON-serializable')
+  })
+
+  it('shares title verification and preserves the other checkpoint rows at their own cursors', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-projcache-repair-'))
+    const id = brandString<SessionId>('repair-title')
+    const header = headerOf(id)
+    const marks = { ver: 1, seq: SessionSeq(1), val: { marks: ['older'] } }
+    await seedRecord(root, id, { title: { ver: 1, seq: SessionSeq(2), val: 'old' }, 'cache-test/marks': marks })
+    const { ctx, cache } = await harness({ root })
+    await ctx.sessionProjections.register(titleUnit)
+    const verified = { title: 'new', asOfSeq: SessionSeq(5) }
+    const read = vi.fn(async () => verified)
+    const first = cache.repairCachedTitle(header, read)
+    expect(cache.repairCachedTitle(header, read)).toBe(first)
+    await first
+    expect(read).toHaveBeenCalledOnce()
+    expect(cache.cachedVerifiedTitle(header)).toEqual(verified)
+    expect(await storedRows(root, id)).toEqual({
+      title: { ver: 1, seq: verified.asOfSeq, val: verified.title }, 'cache-test/marks': marks,
+    })
+  })
+
+  it('skips a pending title repair after a live Session replaces the checkpoint', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-projcache-replaced-'))
+    const id = brandString<SessionId>('replaced-title')
+    await seedRecord(root, id, { title: { ver: 1, seq: SessionSeq(0), val: 'old' } })
+    const { ctx, cache } = await harness({ root })
+    await ctx.sessionProjections.register(titleUnit)
+    const deferred = Promise.withResolvers<{ title: string; asOfSeq: SessionSeqCursor }>()
+    const pending = cache.repairCachedTitle(headerOf(id), () => deferred.promise)
+    expect(pending).toBeDefined()
+    try {
+      const session = await createLiveSession(ctx, { id, meta: { createdAt: 0 } })
+      session.append('session/title', { title: 'live', messageSeqs: [], source: { kind: 'user' } })
+      await cache.write(session)
+    } finally {
+      deferred.resolve({ title: 'expired', asOfSeq: SessionSeq(5) })
+    }
+    await pending
+    expect(cache.cachedVerifiedTitle(headerOf(id))).toEqual({ title: 'live', asOfSeq: 0 })
+  })
+
+  it('does not let a blocked old checkpoint replace the title written at detach', async () => {
+    const { ctx, root, cache, fiber } = await harness()
+    await ctx.sessionProjections.register(titleUnit)
+    const id = brandString<SessionId>('ordered-title')
+    const created = whenWritten(ctx, id)
+    const { session, owner } = await ownedSession(ctx, id)
+    await created
+    const entered = Promise.withResolvers<undefined>()
+    const release = Promise.withResolvers<undefined>()
+    ctx.on('session/flush', () => {
+      entered.resolve(undefined)
+      return release.promise
+    })
+    const older = cache.write(session)
+    await entered.promise
+    try {
+      session.append('session/title', { title: 'BdF', messageSeqs: [], source: { kind: 'user' } })
+      endTurn(session)
+      session.append('session/title', { title: 'BDF', messageSeqs: [], source: { kind: 'user' } })
+      await owner.dispose()
+    } finally {
+      release.resolve(undefined)
+    }
+    await older
+    await fiber.dispose()
+    expect(await storedRows(root, id)).toMatchObject({ title: { val: 'BDF' } })
+  })
+
   it('writes a checkpoint at session creation, capturing the seed-derived cut', async () => {
     const { ctx, root } = await harness()
     // A forked child seeded with its ancestor's title-like event: no

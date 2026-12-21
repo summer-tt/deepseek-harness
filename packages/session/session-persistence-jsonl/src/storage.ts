@@ -32,19 +32,38 @@ import type {
   SessionHandleReadResult,
 } from '@deepseek-ai/dsh-session-persistence'
 import type { SessionWriteLease } from './lease.ts'
+import { WriterReceiptBook, type ReceiptClaim, type WriterReceiptBinding } from './writer-receipt.ts'
+import { encodeEventRecord, type EncodedEventRecord } from './format.ts'
 
+/** Records a completed storage write proves for the seqs its caller asked about. */
+export type PersistedEventRecords = readonly EncodedEventRecord[]
+
+/**
+ * Shared request for "no digests", so a write with no receipt claim allocates
+ * no per-call set. Never mutated.
+ */
+const EMPTY_DIGESTS: ReadonlySet<number> = new Set()
 /** Maximum intentional wait before a routed live session batch starts writing. */
 export const LIVE_WRITE_BATCH_MAX_DELAY_MS = 200
 
 /** The file-storage primitives the handle drives on its owning service. */
 export interface JsonlHandleStorage {
-  /** Append encoded lines; `isMaterialized` selects create-vs-extend publication. */
+  /**
+   * Append encoded lines; `isMaterialized` selects create-vs-extend publication.
+   * @param header - the session's stored header.
+   * @param events - the validated contiguous batch, in seq order.
+   * @param isMaterialized - whether the session already has a durable artifact.
+   * @param inheritedEventCount - the exact fork-inherited prefix length written into a materializing header line.
+   * @param digestSeqs - seqs to digest; every other event is persisted without one.
+   * @returns records whose digests cover the bytes this write persisted, for `digestSeqs` only.
+   */
   persistBatch(
     header: SessionHeader,
     events: readonly SessionEvent[],
     isMaterialized: boolean,
     inheritedEventCount: SessionLogOffset,
-  ): Promise<void>
+    digestSeqs: ReadonlySet<number>,
+  ): Promise<PersistedEventRecords>
   /** Materialize the header-only artifact for an explicitly flushed empty session. */
   persistHeader(header: SessionHeader, inheritedEventCount: SessionLogOffset): Promise<void>
   /** Truncate a torn physical tail before the first new append lands. */
@@ -87,12 +106,19 @@ export class JsonlSessionHandle implements SessionHandle {
   private chain: Promise<unknown> = Promise.resolve()
   private closing: Promise<void> | undefined
   private observedLength = 0
-  /** Routed live events awaiting their batching deadline (persistence-owned copies). */
-  private buffered: SessionEvent[] = []
+  /**
+   * Routed live events awaiting their batching deadline (persistence-owned
+   * copies), each carrying the receipt claim taken when it was routed. Carrying
+   * the claim here is what stops a later registration from claiming an event
+   * that was already buffered.
+   */
+  private buffered: { event: SessionEvent; claim: ReceiptClaim | undefined }[] = []
   private batchTimer: ReturnType<typeof setTimeout> | undefined
   /** Set when a drain failed; the automatic timer stays quiet until the next drain. */
   private drainPaused = false
   private draining: Promise<void> | undefined
+  /** This writer's append receipts; sealed on close so no late write publishes one. */
+  private readonly receipts = new WriterReceiptBook()
 
   constructor(
     private readonly storage: JsonlHandleStorage,
@@ -193,10 +219,50 @@ export class JsonlSessionHandle implements SessionHandle {
     // Validate and deep-snapshot the batch HERE, before queueing behind the
     // chain, so the checked value is exactly the value persisted.
     const batch = materializeAppendBatch(events)
+    // Take each event's claim HERE, in the same synchronous step that admits
+    // the batch: the append has not queued, no lease is awaited, nothing is on
+    // disk. A registration made after this point cannot claim these events.
+    const claims = this.claimsFor(batch)
     return this.run('append', async () => {
       options?.signal?.throwIfAborted()
-      await this.persistContiguous(batch)
+      await this.persistContiguous(batch, claims)
     })
+  }
+
+  /**
+   * Bind one event's intended position and content to this writer before its
+   * write starts. Only a later successful write of that exact event in this
+   * writer's lifetime publishes the corresponding receipt.
+   * @param binding - the intended seq and the digest {@link encodeEventRecord}
+   *   derived for the event the caller is about to append.
+   * @returns a token for {@link revokeWriterReceipt}; `undefined` when this
+   *   writer is closed or read-only and can never publish a receipt.
+   */
+  expectWriterReceipt(binding: WriterReceiptBinding): symbol | undefined {
+    if (this.access !== 'write') return undefined
+    // The book refuses too once close sealed it, so a writer past its close
+    // start admits nothing even while its last write is still in flight.
+    return this.receipts.expect(Object.freeze({ seq: binding.seq, digest: binding.digest }))
+  }
+
+  /**
+   * Drop one outstanding receipt binding, so its write publishes nothing.
+   * @param token - the token {@link expectWriterReceipt} returned.
+   */
+  revokeWriterReceipt(token: symbol): void {
+    this.receipts.revoke(token)
+  }
+
+  /**
+   * Whether this writer published a receipt for exactly this event and still
+   * retains it. A miss is permanent for that write: the answer is read from
+   * retained receipts only, never derived from a cursor, live history, or a
+   * flush result.
+   * @param binding - the seq and digest to test.
+   * @returns true while the proven receipt is retained by this writer.
+   */
+  hasWriterReceipt(binding: WriterReceiptBinding): boolean {
+    return this.receipts.has(binding)
   }
 
   /**
@@ -226,6 +292,9 @@ export class JsonlSessionHandle implements SessionHandle {
    */
   close(): Promise<void> {
     return this.closing ??= (async () => {
+      // Seal first: a write still in flight during close must not publish a
+      // receipt for a writer that no longer exists when its caller looks.
+      this.receipts.seal()
       let drainFailure: unknown
       // Producers on other fibers may still publish while close waits for
       // in-flight mutations (root disposal is concurrent), so drain again
@@ -276,7 +345,9 @@ export class JsonlSessionHandle implements SessionHandle {
    *   (the events stay buffered; the next {@link drainLive} retries loudly).
    */
   enqueueLive(event: SessionEvent, reportBackgroundFailure: (error: unknown) => void): void {
-    this.buffered.push(structuredClone(event))
+    // The claim is read as the event enters the buffer, so a registration made
+    // while it waits there cannot attach itself to these bytes.
+    this.buffered.push({ event: structuredClone(event), claim: this.claimFor(event.seq) })
     if (this.batchTimer !== undefined || this.drainPaused) return
     this.batchTimer = setTimeout(() => {
       this.batchTimer = undefined
@@ -307,11 +378,17 @@ export class JsonlSessionHandle implements SessionHandle {
       await this.enqueueChain(async () => {
         // Only this single-flight drain splices the buffer, so the batch the
         // while-guard saw is still here when the chained turn runs.
-        const batch = this.buffered.splice(0)
+        const spliced = this.buffered.splice(0)
         try {
-          await this.persistContiguous(materializeAppendBatch(batch))
+          // Snapshot inside the try: a validation refusal must restore the
+          // spliced events, exactly like a failed write does, so a malformed
+          // event cannot silently vanish from the route.
+          const batch = materializeAppendBatch(spliced.map(entry => entry.event))
+          await this.persistContiguous(batch, spliced.map(entry => entry.claim))
         } catch (error: unknown) {
-          this.buffered = batch.concat(this.buffered)
+          // The retained events keep the claims they were admitted with, so a
+          // retry proves them only if those registrations are still current.
+          this.buffered = spliced.concat(this.buffered)
           this.drainPaused = true
           throw error
         }
@@ -319,8 +396,18 @@ export class JsonlSessionHandle implements SessionHandle {
     }
   }
 
-  /** The shared durable-append body: contiguity, ownership, torn-tail repair, storage write, state advance. */
-  private async persistContiguous(batch: readonly SessionEvent[]): Promise<void> {
+  /**
+   * The shared durable-append body: contiguity, ownership, torn-tail repair,
+   * storage write, state advance.
+   * @param batch - the validated contiguous batch, in seq order.
+   * @param claims - one entry per batch event: the receipt claim that event
+   *   carried when its write was admitted, or `undefined` when nothing was
+   *   bound for it then.
+   */
+  private async persistContiguous(
+    batch: readonly SessionEvent[],
+    claims: readonly (ReceiptClaim | undefined)[],
+  ): Promise<void> {
     if (this.access !== 'write') throw new SessionReadOnlyError(this.id, 'append')
     if (batch.length === 0) return
     await this.ensureLease()
@@ -335,11 +422,27 @@ export class JsonlSessionHandle implements SessionHandle {
     }
     if (this.state.recoveredTail !== undefined) {
       if (this.state.recoveredTail.length > 0) {
-        await this.storage.persistBatch(this.header, this.state.recoveredTail, this.state.materialized, this.state.inheritedEventCount)
+        // Recovered bytes carry no receipt: they were written by an earlier,
+        // possibly different writer, so this write cannot vouch for them.
+        await this.storage.persistBatch(
+          this.header, this.state.recoveredTail, this.state.materialized, this.state.inheritedEventCount, EMPTY_DIGESTS,
+        )
       }
       this.state.recoveredTail = undefined
     }
-    await this.storage.persistBatch(this.header, batch, this.state.materialized, this.state.inheritedEventCount)
+    // Digest only claims still current at write time; an unbound batch hashes
+    // nothing. Claims were taken at admission, so a late registration is absent
+    // by construction, and dropping a rebound or revoked one here keeps it from
+    // costing a digest it could never earn.
+    const carried = this.receipts.current(claims.filter((claim): claim is ReceiptClaim => claim !== undefined))
+    const digestSeqs = carried.length === 0 ? EMPTY_DIGESTS : new Set(carried.map(claim => claim.seq))
+    const records = await this.storage.persistBatch(
+      this.header, batch, this.state.materialized, this.state.inheritedEventCount, digestSeqs,
+    )
+    // Publish only after the storage write resolved: the digests cover the
+    // exact text that write persisted, so a failed, rolled-back, or superseded
+    // write never produces a receipt.
+    this.receipts.settle(records, carried)
     this.state.materialized = true
     this.state.cursor += batch.length
     this.state.primed = undefined
@@ -355,6 +458,17 @@ export class JsonlSessionHandle implements SessionHandle {
    */
   private async ensureLease(): Promise<void> {
     this.lease ??= await this.storage.acquireWriteLease(this.header)
+  }
+
+  /** Read each event's current claim, one entry per event in batch order. */
+  private claimsFor(batch: readonly SessionEvent[]): (ReceiptClaim | undefined)[] {
+    return batch.map(event => this.claimFor(event.seq))
+  }
+
+  /** Pair one seq with the registration it holds now, or `undefined` when unbound. */
+  private claimFor(seq: SessionEvent['seq']): ReceiptClaim | undefined {
+    const identity = this.receipts.claim(seq)
+    return identity === undefined ? undefined : { seq, identity }
   }
 
   /** Serialize one operation onto the chain without the closed-handle refusal (drain-from-close). */
@@ -399,6 +513,37 @@ export class JsonlBackendTracker {
   private readonly writers = new Map<SessionId, JsonlSessionHandle | null>()
   private readonly pending = new Map<SessionId, PendingSession>()
   private counter = 0
+  private readonly liveReceiptRequests = new WeakMap<Session, { seq: number; accept(binding: WriterReceiptBinding): void }>()
+
+  /**
+   * Append synchronously through the live Session, then verify the same writer persisted the returned event.
+   * @param session - live Session held exclusively for maintenance by the caller.
+   * @param append - commit one event synchronously and return it.
+   * @returns true only if the active writer confirms this event's record.
+   */
+  async appendWithReceipt(session: Session, append: () => SessionEvent): Promise<boolean> {
+    const writer = this.writers.get(session.id)
+    if (writer == null || writer.closeCompletion !== undefined || this.liveReceiptRequests.has(session)) return false
+    let token: symbol | undefined
+    let binding: WriterReceiptBinding | undefined
+    const seq = Number(session.seq)
+    try {
+      this.liveReceiptRequests.set(session, { seq, accept: (received) => {
+        if (token !== undefined || this.writers.get(session.id) !== writer) return
+        token = writer.expectWriterReceipt(received)
+        if (token !== undefined) binding = received
+      } })
+      let event: SessionEvent
+      try { event = append() }
+      finally { this.liveReceiptRequests.delete(session) }
+      if (binding === undefined || binding.seq !== event.seq
+        || binding.digest !== encodeEventRecord(structuredClone(event)).digest) return false
+      await writer.drainLive()
+      return this.writers.get(session.id) === writer && writer.hasWriterReceipt(binding)
+    } finally {
+      if (token !== undefined) writer.revokeWriterReceipt(token)
+    }
+  }
 
   /** @param name - backend label used in in-memory revision tokens and teardown errors. */
   constructor(private readonly name: string) {}
@@ -546,7 +691,7 @@ export class JsonlBackendTracker {
    * @returns the disposer to run after persistence consumers finish unloading.
    */
   install(ctx: Context): () => Promise<void> {
-    const { writers, openHandles, name } = this
+    const { writers, openHandles, name, liveReceiptRequests } = this
     return ctx.effect(function* () {
       yield async () => {
         const errors: unknown[] = []
@@ -560,7 +705,14 @@ export class JsonlBackendTracker {
         if (errors.length > 0) throw new AggregateError(errors, `${name} dispose failed`)
       }
       yield ctx.on('session/event', (session: Session, event) => {
-        writers.get(session.id)?.enqueueLive(event, (error) => {
+        const writer = writers.get(session.id)
+        if (writer == null) return
+        const request = liveReceiptRequests.get(session)
+        if (request?.seq === event.seq) {
+          try { request.accept(encodeEventRecord(structuredClone(event))) }
+          catch (error: unknown) { ctx.logger.warn(`session-persistence: could not bind a live write receipt: ${String(error)}`) }
+        }
+        writer.enqueueLive(event, (error) => {
           ctx.logger.warn(`session-persistence: background write for session "${session.id}" failed (buffered events retained): ${String(error)}`)
         })
       })
