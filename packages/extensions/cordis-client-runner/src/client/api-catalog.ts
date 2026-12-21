@@ -553,7 +553,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'ConnectionHandle',
-    declaration: 'export interface ConnectionHandle {\n    readonly interactions: ConnectionInteractions;\n    readonly isLoopback: boolean;\n    readonly generation: ConnectionGenerationState;\n    readonly state: ConnectionStateSource;\n    readonly rpc: ClientConnectionRpc;\n    openWebSocket(path: string): ConnectionWebSocket;\n    reconnect(): void;\n    registerGenerationSource(source: ConnectionGenerationSource): () => void;\n    start(sinks: ConnectionSinks, config?: ConnectionRecoveryConfig): ConnectionLoop;\n}',
+    declaration: 'export interface ConnectionHandle {\n    readonly interactions: ConnectionInteractions;\n    readonly isLoopback: boolean;\n    readonly generation: ConnectionGenerationState;\n    readonly state: ConnectionStateSource;\n    readonly rpc: ClientConnectionRpc;\n    reportDiagnostic?(observation: RecoveryReport): void;\n    openWebSocket(path: string): ConnectionWebSocket;\n    reconnect(): void;\n    registerGenerationSource(source: ConnectionGenerationSource): () => void;\n    start(sinks: ConnectionSinks, config?: ConnectionRecoveryConfig): ConnectionLoop;\n}',
   },
   {
     name: 'ConnectionHostInfo',
@@ -734,6 +734,14 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'HistoryChunkRequest',
     declaration: 'export interface HistoryChunkRequest {\n    readonly offset: number;\n    readonly version?: string;\n}',
+  },
+  {
+    name: 'HistoryRecovery',
+    declaration: 'export class HistoryRecovery {\n    constructor(private readonly retainedBy?: (id: SessionId) => Readonly<Record<string, number | undefined>>, private readonly report?: (counts: HistoryRecoveryCounts) => void);\n    setConnected(connected: boolean): void;\n    acquire(id: SessionId, signal: AbortSignal, restart: () => void): Promise<void>;\n    release(signal: AbortSignal): void;\n    reconsider(): void;\n}',
+  },
+  {
+    name: 'HistoryRecoveryCounts',
+    declaration: 'export type HistoryRecoveryCounts = Record<Source | \'active\' | \'queued\', number>;',
   },
   {
     name: 'HocShare',
@@ -956,6 +964,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type QueueAction = LegacyQueueAction | AdvancedQueueAction;',
   },
   {
+    name: 'RecoveryReport',
+    declaration: 'export type RecoveryReport = {\n    readonly event: \'connection.events_ended\';\n    readonly outcome: \'ended\' | \'error\' | \'delivery-failed\' | \'cancelled\';\n} | {\n    readonly event: \'connection.history_recovery\';\n    readonly active: number;\n    readonly queued: number;\n    readonly mainView: number;\n    readonly sidechat: number;\n    readonly recentViews: number;\n    readonly other: number;\n};',
+  },
+  {
     name: 'RegisterFactory',
     declaration: 'export interface RegisterFactory {\n    <F extends keyof SlotFactoryMap & string>(options: RegisterFactoryOptions<F>, component: SlotComponent<FactoryComponentPropsOf<F>>): () => void;\n}',
   },
@@ -1097,7 +1109,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SessionOptions',
-    declaration: 'export interface SessionOptions {\n    address?: SubagentAddress;\n    onEngaged?(session: Session): void;\n    projections?: ProjectionValueStore;\n    history?: {\n        readonly desktop?: DesktopHistoryClient;\n        seekCache?(): Pick<SessionHistoryCache, \'canSeek\' | \'watchSeekAccess\' | \'readSeek\' | \'retainSeek\'> | undefined;\n        authorization(address: SessionAddress): HistoryAuthorization | undefined;\n        presentation(address: SessionAddress): HistoryAuthorization | undefined;\n        read(address: SessionAddress, grant: HistoryAuthorization): DurableHistoryWindow | undefined;\n        displayedStart?(address: SessionAddress): number | undefined;\n        rewind?(retain: boolean): void;\n        rewindCandidate?(address: SessionAddress, retire?: boolean): DurableHistoryWindow | undefined;\n        readPosition(address: SessionAddress, key: string): unknown;\n        writePosition(address: SessionAddress, key: string, value: unknown): void;\n        invalidate(address: SessionAddress, grant: HistoryAuthorization | undefined, error: RemoteFailure): void;\n        resetProjections(): void;\n    };\n}',
+    declaration: 'export interface SessionOptions {\n    address?: SubagentAddress;\n    onEngaged?(session: Session): void;\n    projections?: ProjectionValueStore;\n    history?: {\n        readonly recovery?: HistoryRecovery;\n        assertFollow?(): void;\n        readonly desktop?: DesktopHistoryClient;\n        seekCache?(): Pick<SessionHistoryCache, \'canSeek\' | \'watchSeekAccess\' | \'readSeek\' | \'retainSeek\'> | undefined;\n        authorization(address: SessionAddress): HistoryAuthorization | undefined;\n        presentation(address: SessionAddress): HistoryAuthorization | undefined;\n        read(address: SessionAddress, grant: HistoryAuthorization): DurableHistoryWindow | undefined;\n        displayedStart?(address: SessionAddress): number | undefined;\n        rewind?(retain: boolean): void;\n        rewindCandidate?(address: SessionAddress, retire?: boolean): DurableHistoryWindow | undefined;\n        readPosition(address: SessionAddress, key: string): unknown;\n        writePosition(address: SessionAddress, key: string, value: unknown): void;\n        invalidate(address: SessionAddress, grant: HistoryAuthorization | undefined, error: RemoteFailure): void;\n        resetProjections(): void;\n    };\n}',
   },
   {
     name: 'SessionPageRequest',
