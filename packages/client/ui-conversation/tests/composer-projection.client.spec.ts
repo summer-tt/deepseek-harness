@@ -2,6 +2,7 @@
 /** Composer layout keeps projection text and offsets stable across every segment kind. */
 import {
   $createLineBreakNode, $createParagraphNode, $createTextNode, $getRoot, createEditor,
+  type Point,
 } from 'lexical'
 import { describe, expect, it } from 'vitest'
 import { ReferenceChipNode } from '../src/client/input/editor/chip-node.tsx'
@@ -49,10 +50,10 @@ describe('composer layout projection', () => {
         { kind: 'gap', detectStart: 5, detectLength: 1, clipboardStart: 8, clipboardLength: 1 },
         { kind: 'text', detectStart: 6, detectLength: 2, clipboardStart: 9, clipboardLength: 2 },
       ])
-      expect($detectOffsetOfPoint(layout, { type: 'text', key: textBefore.getKey(), offset: 1 })).toBe(1)
-      expect($detectOffsetOfPoint(layout, { type: 'text', key: chip.getKey(), offset: 0 })).toBe(2)
-      expect($detectOffsetOfPoint(layout, { type: 'text', key: textAfter.getKey(), offset: 1 })).toBe(5)
-      expect($detectOffsetOfPoint(layout, { type: 'element', key: secondBlockText.getParentOrThrow().getKey(), offset: 0 })).toBe(6)
+      expect($detectOffsetOfPoint(layout, { type: 'text', key: textBefore.getKey(), offset: 1 } as Point)).toBe(1)
+      expect($detectOffsetOfPoint(layout, { type: 'text', key: chip.getKey(), offset: 0 } as Point)).toBe(2)
+      expect($detectOffsetOfPoint(layout, { type: 'text', key: textAfter.getKey(), offset: 1 } as Point)).toBe(5)
+      expect($detectOffsetOfPoint(layout, { type: 'element', key: secondBlockText.getParentOrThrow().getKey(), offset: 0 } as Point)).toBe(6)
     })
   })
 })
