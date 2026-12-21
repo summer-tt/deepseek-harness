@@ -85,16 +85,17 @@ interface LabelledCandidate {
   readonly record: SessionRecord
   readonly label: string
   readonly displayTitle: string
+  readonly child: boolean
 }
 
 /**
  * Candidate search text. A Session without a title is labelled by its id,
  * which matches only as a substring.
  */
-function candidateKeys({ record, label, displayTitle }: LabelledCandidate): SearchKeys {
+function candidateKeys({ record, displayTitle, child }: LabelledCandidate): SearchKeys {
   return {
-    fuzzy: [label, displayTitle].filter(name => name !== record.header.id),
-    substring: [record.header.id, record.header.cwd],
+    fuzzy: displayTitle === record.header.id ? [] : [displayTitle],
+    substring: child ? [record.header.id] : [record.header.id, record.header.cwd],
   }
 }
 
@@ -171,9 +172,9 @@ export class SessionReferenceResolver extends TypertRemoteService {
       const references: SessionReferenceInput[] = []
       const content = message.content.map((block): ContentBlock => {
         if (block.type !== 'text') return block
-        const parsed = parseSessionReferenceText(block.text)
-        references.push(...parsed.references)
-        return { type: 'text', text: parsed.text }
+        const { references: found, ...parsed } = parseSessionReferenceText(block.text, block.quoteRanges)
+        references.push(...found)
+        return { type: 'text', ...parsed }
       })
       if (references.length === 0) return [message]
       const resolved = await this.prepare(agent, content, references, route, signal)
@@ -193,16 +194,13 @@ export class SessionReferenceResolver extends TypertRemoteService {
    * Discovery runs at keystroke rate, so titles and subagent labels only ever
    * come from projection reads; sessions without either fall back to their id.
    *
-   * The list names every Session the session index holds, whatever identity the
-   * caller acts for; it is not narrowed to Sessions that caller else can read.
-   * A share viewer therefore learns the id, title, and working-directory path of
-   * each Session on the owner Host, and {@link prepare} reads the snapshot of a
-   * cited Session without asking who cited it. That exposure is a recorded
-   * LiveShare limitation, not a grant: narrowing the list is deferred.
+   * Discovery excludes subagents of other parents. This filter does not grant
+   * access. A share viewer can still see ordinary Session ids, titles and paths
+   * on the owner Host, and {@link prepare} does not check who cited a Session.
    * @param agent - target agent; self is excluded and its cwd drives ranking.
-   * @param query - optional search text: label and display title match
-   * fuzzily, session id and working directory as substrings. Matches keep the
-   * working-directory affinity order; relevance breaks ties within it.
+   * @param query - optional fuzzy search for ordinary titles or child tasks and names.
+   *   Session ids and ordinary working directories match as substrings. Directory
+   *   affinity ranks first, followed by search relevance.
    * @param limit - optional positive result cap.
    * @param signal - optional cancellation boundary for host autocomplete teardown.
    * @returns candidates with canonical mention labels and presentation titles.
@@ -219,9 +217,8 @@ export class SessionReferenceResolver extends TypertRemoteService {
     const targetCwd = agent.session.header.cwd
     assertNotCancelled(signal)
     const records = (await settleWithCancellation(this.ctx.sessionQuery.listSessions(signal), signal))
-      .filter(record => record.header.id !== agent.id)
-      .map(record => ({ record }))
-    const labelled = this.projectedLabels(records)
+      .filter(({ header }) => header.id !== agent.id && (header.origin !== 'subagent' || header.parentSession === agent.id))
+    const labelled = this.projectedLabels(agent, records)
     // Discovery runs at keystroke rate: each call updates the previous call's
     // index so unchanged titles, ids, and paths keep their preparation.
     const index = this.candidateIndex?.update(labelled, candidateKeys) ?? new TextSearchIndex(labelled, candidateKeys)
@@ -258,30 +255,34 @@ export class SessionReferenceResolver extends TypertRemoteService {
    * session that no projection can answer for — one persisted before the
    * cache was composed — is labeled by its id and cannot be found by its
    * title until it is opened once, which checkpoints it.
-   * @param items - the listed sessions, live or cold.
-   * @returns each item with its title-backed mention label and subagent-label-first display title.
+   * @param agent - the parent whose catalog owns its direct children's names.
+   * @param records - the listed sessions, live or cold.
+   * @returns each record with its projected title and the display text used for discovery.
    */
-  private projectedLabels<T extends { readonly record: SessionRecord }>(
-    items: readonly T[],
-  ): Array<T & { label: string; displayTitle: string }> {
+  private projectedLabels(agent: Agent, records: readonly SessionRecord[]): LabelledCandidate[] {
     const projections = this.ctx.sessionProjections
+    const catalog = projections.getProjections(agent.session, ['subagentCatalog'])
+    if ('error' in catalog) throw catalog.error
+    const children = new Map(catalog.values.subagentCatalog?.filter(child => child.mode !== 'external').map(child => [child.id, child]))
     const attached = new Map(this.ctx.sessions.list().map(session => [session.id, session]))
-    return items.map((item) => {
-      const session = attached.get(item.record.header.id)
+    return records.map((record) => {
+      const { id, origin, createdAt } = record.header
+      const session = attached.get(id)
       const snapshot = session !== undefined
         ? projections.getProjections(session, LABEL_KEYS)
-        : projections.getProjectionsFromCache(item.record.header, LABEL_KEYS)
+        : projections.getProjectionsFromCache(record.header, LABEL_KEYS)
       // A stopped label unit fails the listing as its own fold did.
       if (snapshot !== undefined && 'error' in snapshot) throw snapshot.error
-      const label = titleOf(snapshot) ?? item.record.header.id
-      const subagent = snapshot?.values.subagent
-      return {
-        ...item,
-        label,
-        displayTitle: subagent === undefined || subagent === null
-          ? label
-          : subagent.label ?? label,
-      }
+      const label = titleOf(snapshot) ?? id
+      const descriptor = snapshot?.values.subagent
+      const row = children.get(id)
+      const entry = row?.createdAt === createdAt ? row : undefined
+      const child = origin === 'subagent' || entry !== undefined || descriptor != null
+      if (!child) return { record, label, displayTitle: label, child }
+      const task = entry?.label?.trim() || descriptor?.label?.trim()
+      const name = entry?.mode === 'continuable' ? entry.name?.trim() : undefined
+      const displayTitle = [task, name].filter(Boolean).join(' · ') || id
+      return { record, label, displayTitle, child }
     })
   }
 

@@ -95,6 +95,7 @@ export type {
   TypertRemoteParameterSpec,
   TypertRemoteMethodSpec,
   TypertRemoteSpec,
+  TypertPeerEvents,
   TypertRemoteEvent,
   TypertRemoteEventSelection,
   TypertRemoteMap,

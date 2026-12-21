@@ -72,6 +72,7 @@ describe('Assembled liveshare viewer page on a share that stopped allowing write
     })
 
     // The mode this page read lets it write the shared Session, so the composer is its own.
+    await inputFixture.showHistory()
     await waitFor(() => {
       expect(document.querySelector('[data-sample="bash"]')).not.toBeNull()
     }, { timeout: 30_000 })

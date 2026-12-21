@@ -846,6 +846,33 @@ describe('the session-persistence Agent Note: AgentLoop factory create/resume', 
     await ctx.fiber.dispose()
   })
 
+  it('recovers a transferred prompt from JSONL with its client token', async () => {
+    const sessionId = brandString<SessionId>('durable-inbox-transfer')
+    const { ctx, root } = await persistentHarness(new MockAdapter([]))
+    const prompt = createUserMessage({ content: [{ type: 'text', text: 'original' }], source: { kind: 'user' } })
+    const handle = await ctx.agents.create({ sessionId })
+    handle.agent.inbox.append('next-turn', prompt)
+    const revision = handle.agent.session.seq
+    expect(handle.agent.inbox.transferQueueEdit?.(prompt.id, 'transfer-token', revision)).toMatchObject({ kind: 'applied' })
+    await handle.dispose()
+    await ctx.fiber.dispose()
+
+    const restarted = await mountPersistentHarness(root, new MockAdapter([]))
+    try {
+      const reopened = await restarted.agents.resume({ resumeSessionId: sessionId })
+      const { agent } = reopened
+      expect(agent.inbox.nextTurn).toEqual([])
+      const before = agent.session.seq
+      expect(agent.inbox.transferQueueEdit?.(prompt.id, 'transfer-token', revision, true))
+        .toMatchObject({ kind: 'replayed', editContent: prompt.content })
+      expect(agent.inbox.transferQueueEdit?.(prompt.id, 'different-token', revision, true)).toMatchObject({ kind: 'receipt-missing' })
+      expect(agent.session.seq).toBe(before)
+      await reopened.dispose()
+    } finally {
+      await restarted.fiber.dispose()
+    }
+  })
+
   it.each(['reject', 'abort'] as const)('preserves restored inbox messages when setup fails: %s', async (failure) => {
     const sessionId = brandString<SessionId>('resume-inbox-' + failure)
     const { ctx } = await persistentHarness(new MockAdapter([]))

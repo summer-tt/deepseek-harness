@@ -41,6 +41,22 @@ export class LocalFileReferenceService extends FileReferenceService {
     excludedDirectories: z.array(z.string()).default([...DEFAULT_FILE_SEARCH_EXCLUDED_DIRECTORIES]),
   })
 
+  /** Directories excluded by the default workspace index, including during pre-Session discovery. */
+  static readonly defaultExcludedDirectories = Object.freeze([...DEFAULT_FILE_SEARCH_EXCLUDED_DIRECTORIES])
+
+  /**
+   * Open a bounded index for a draft that has no Agent yet.
+   * @param root - canonical workspace directory authorized by the caller.
+   * @returns An index owned by the caller, which must dispose it when access ends.
+   */
+  static createWorkspaceSearch(root: string): WorkspaceFileSearch {
+    return new WorkspaceFileSearch(root, {
+      maxResults: DEFAULT_FILE_SEARCH_MAX_RESULTS,
+      maxEntries: DEFAULT_FILE_SEARCH_MAX_ENTRIES,
+      excludedDirectories: LocalFileReferenceService.defaultExcludedDirectories,
+    })
+  }
+
   private readonly config: FileSearchConfig
   private readonly searches = new Map<Agent, { cwd: string; search: WorkspaceFileSearch }>()
   private readonly promptFibers = new Map<Agent, ReturnType<Context['inject']>>()

@@ -241,6 +241,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     if (injections.length === 0) return decision
     return { ...decision, messages: [...decision.messages, ...injections] }
   })
+  ctx.skills.registerUserInvocation()
 
   // Register after the tool so reverse teardown removes guidance first. The listener shares the
   // tool's registration scope: every Agent under it receives the catalog, including one whose

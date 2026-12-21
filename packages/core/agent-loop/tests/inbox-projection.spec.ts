@@ -28,11 +28,13 @@ const edited = { ...a, content: [{ type: 'text' as const, text: 'a edited' }] }
 function state(parts: {
   nextTurn?: typeof a[]
   nextStep?: typeof a[]
+  revision?: number
   pending?: typeof a[]
   interrupted?: typeof a[]
 } = {}): InboxProjectionState {
   return {
-    queues: { 'next-turn': parts.nextTurn ?? [], 'next-step': parts.nextStep ?? [] },
+    queues: { 'next-turn': parts.nextTurn ?? [], 'next-step': parts.nextStep ?? [], queueRevision: parts.revision ?? 0, queueActionsVersion: 2 },
+    receipts: [],
     claim: { pending: parts.pending ?? [], interrupted: parts.interrupted ?? [] },
   }
 }
@@ -80,7 +82,7 @@ const transitionRows: TransitionRow[] = [
     name: 'insert into next-turn extends the queue and leaves the claim alone',
     from: state({ nextTurn: [a], pending: [c] }),
     event: await splice(rowsCtx, { target: 'next-turn', start: 1, inserted: [b] }),
-    to: state({ nextTurn: [a, b], pending: [c] }),
+    to: state({ revision: 1, nextTurn: [a, b], pending: [c] }),
   },
   {
     name: 'insert into next-step extends that queue only',
@@ -92,25 +94,25 @@ const transitionRows: TransitionRow[] = [
     name: 'removal without an outcome is a claim: removed messages append to pending in queue order',
     from: state({ nextTurn: [a, b], pending: [c] }),
     event: await splice(rowsCtx, { target: 'next-turn', removedCount: 2 }),
-    to: state({ pending: [c, a, b] }),
+    to: state({ revision: 1, pending: [c, a, b] }),
   },
   {
     name: 'canceled removal discards the message from the queue and from both claim lists',
     from: state({ nextTurn: [a, b], pending: [a], interrupted: [b] }),
     event: await splice(rowsCtx, { target: 'next-turn', removedCount: 2, outcome: 'canceled' }),
-    to: state(),
+    to: state({ revision: 1 }),
   },
   {
     name: 'canceled replacement under the same identity keeps the claim lists',
     from: state({ nextTurn: [a], interrupted: [a] }),
     event: await splice(rowsCtx, { target: 'next-turn', removedCount: 1, inserted: [edited], outcome: 'canceled' }),
-    to: state({ nextTurn: [edited], interrupted: [a] }),
+    to: state({ revision: 1, nextTurn: [edited], interrupted: [a] }),
   },
   {
     name: 'canceled replacement under a new identity discards the claim',
     from: state({ nextTurn: [a], interrupted: [a] }),
     event: await splice(rowsCtx, { target: 'next-turn', removedCount: 1, inserted: [b], outcome: 'canceled' }),
-    to: state({ nextTurn: [b] }),
+    to: state({ revision: 1, nextTurn: [b] }),
   },
   {
     name: 'step/start settles the pending claim and keeps the interrupted one',
@@ -147,6 +149,14 @@ const unchangedRows: EventRow[] = [
 ]
 
 const rejectionRows: EventRow[] = [
+  {
+    name: 'a transfer receipt with mismatched content',
+    from: state({ nextTurn: [a] }),
+    event: await splice(rowsCtx, {
+      target: 'next-turn', removedCount: 1,
+      editReceipt: { itemId: a.id, transferKey: 'a'.repeat(64), content: b.content },
+    }),
+  },
   { name: 'start past the queue end', from: state({ nextTurn: [a] }), event: await splice(rowsCtx, { target: 'next-turn', start: 2 }) },
   { name: 'removal past the queue end', from: state({ nextTurn: [a] }), event: await splice(rowsCtx, { target: 'next-turn', removedCount: 2 }) },
   { name: 'a negative start', from: state(), event: await splice(rowsCtx, { target: 'next-turn', start: -1 }) },
@@ -210,7 +220,7 @@ describe('inbox settlement replay', () => {
     expect(projection.wire.view(state)).toBe(projection.wire.view(checkpoint))
   })
 
-  it.each([1, 2])('rebuilds queues and claims from inbox checkpoint version %s', async (version) => {
+  it.each([1, 2, 3])('rebuilds queues and claims from inbox checkpoint version %s', async (version) => {
     const ctx = new Context()
     onTestFinished(() => ctx.fiber.dispose())
     await ctx.plugin(SessionStore)
@@ -222,19 +232,18 @@ describe('inbox settlement replay', () => {
     const returned = session.append('agent/inbox/spliced', { target: 'next-turn', start: 0, inserted: [message] })
     const events = session.snapshotEvents()
     const queues = { 'next-turn': [message], 'next-step': [] }
-    const oldRows = {
-      inbox: {
-        ver: version,
-        seq: events[0]!.seq,
-        val: version === 1 ? queues : { queues, settlement: { pending: [], dropped: null } },
-      },
-    }
+    const legacyStates = [
+      queues,
+      { queues, settlement: { pending: [], dropped: null } },
+      { queues, claim: { pending: [], interrupted: [] } },
+    ]
+    const oldRows = { inbox: { ver: version, seq: events[0]!.seq, val: legacyStates[version - 1] } }
 
     // An older row version is unusable, so the key refolds from init over the whole log.
     const restored = restoreCheckpoint(ctx, oldRows, {
       header: session.header, events, inheritedEventCount: SessionLogOffset(0), eventState: 'shared-frozen',
     })
-    expect(restored.checkpoint).toEqual({ inbox: { ver: 3, seq: returned.seq, val: fold(events) } })
-    expect(restored.snapshot.values).toEqual({ inbox: queues })
+    expect(restored.checkpoint).toEqual({ inbox: { ver: 4, seq: returned.seq, val: fold(events) } })
+    expect(restored.snapshot.values).toEqual({ inbox: { ...queues, queueRevision: returned.seq + 1, queueActionsVersion: 2 } })
   })
 })

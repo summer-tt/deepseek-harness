@@ -73,6 +73,7 @@ describe('Assembled liveshare viewer page stopping a run the Host cannot confine
 
     // The shared Session is running and this page may write it, so the run it shows is the one its
     // Stop is for.
+    await inputFixture.showHistory()
     await waitFor(() => {
       expect(document.querySelector('[data-sample="bash"]')).not.toBeNull()
     }, { timeout: 30_000 })

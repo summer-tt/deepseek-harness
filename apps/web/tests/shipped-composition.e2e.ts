@@ -524,6 +524,25 @@ afterEach(async () => {
   }
 })
 
+it('attests live Session pages for the authenticated Web browser only when requested', async () => {
+  scaffold = await launchWebScaffold({ deepSeekMissingCredential: true })
+  const host = scaffold
+  const { sessionId } = await remote<{ sessionId: string }>(host, 'session/create', { request: { cwd: host.workspaceCwd } })
+  const live = host.ctx.sessions.get(brandString<SessionId>(sessionId))
+  if (!live) throw new Error('Session creation did not retain a live Session')
+  const page = (options: object) => remote<{ historyVersion?: string; cursor: number }>(host, 'session/page', {
+    request: { address: { kind: 'session', sessionId }, ...options },
+  })
+  const verified = { browserHistoryVersion: true, verifiedHistoryWindow: true }
+  const opening = await page(verified)
+  expect(opening.cursor).toBe(live.seq - 1)
+  expect(opening.historyVersion).toEqual(expect.any(String))
+  expect((await page(verified)).historyVersion).toBe(opening.historyVersion)
+  expect((await page({ verifiedHistoryWindow: true })).historyVersion).toBeUndefined()
+  expect((await page({ browserHistoryVersion: true })).historyVersion).toBeUndefined()
+  expect((await page({ localHistoryVersion: true, verifiedHistoryWindow: true })).historyVersion).toBeUndefined()
+})
+
 it('assembles the shipped Web transport, catalog, guidance, and defaults', async () => {
   scaffold = await launchWebScaffold({ deepSeekMissingCredential: true })
   const ctx = scaffold.ctx
@@ -758,7 +777,7 @@ it('routes one browser-authored Auto request through the same model and asks the
     request: { cwd: scaffold.workspaceCwd },
   })
   const sessionId = brandString<SessionId>(created.sessionId)
-  await remote(scaffold, 'session/selectModel', {
+  await remote(scaffold, 'session/selectSessionModel', {
     request: { sessionId, provider: AUTO_PROVIDER, model: AUTO_MODEL },
   })
   const switched = await remote<{ result: { kind: string; text?: string } }>(
@@ -857,7 +876,7 @@ it('reviews initially authorized, restricted, and cold-resumed child calls indep
   })
   const parentId = brandString<SessionId>(created.sessionId)
   adapter.setParent(parentId)
-  await remote(scaffold, 'session/selectModel', {
+  await remote(scaffold, 'session/selectSessionModel', {
     request: { sessionId: parentId, provider: AUTO_PROVIDER, model: AUTO_MODEL },
   })
   await remote(scaffold, 'commands/execute', {

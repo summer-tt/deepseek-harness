@@ -54,6 +54,8 @@ function fixture(running = false) {
     loadOlder: vi.fn(),
     consumeOlder: vi.fn(),
     loadThrough: vi.fn(),
+    seekHistory: vi.fn(),
+    holdsSeekAuthority: vi.fn(),
     command: vi.fn(),
   }
   const binding = { session }

@@ -1,5 +1,4 @@
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { spawnSync } from 'node:child_process'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -38,7 +37,7 @@ let ctx: Context | undefined
 
 afterEach(async () => {
   // Dispose the harness even on failure/retry: agent-loop teardown stops the
-  // loop and LocalBashExecutor teardown kills anything the model left running.
+  // loop and shell teardown kills anything the model left running.
   await ctx?.fiber.dispose()
   ctx = undefined
   if (workdir !== undefined) await rm(workdir, { recursive: true, force: true })
@@ -51,11 +50,19 @@ describe.skipIf(!process.env.DEEPSEEK_API_KEY)('coding task: fix a failing test 
     await writeFile(join(workdir, 'add.js'), BUGGY_ADD)
     await writeFile(join(workdir, 'add.test.js'), TEST_FILE)
 
-    // Confirm the fixture actually fails before the agent touches it.
-    const before = spawnSync('node', ['add.test.js'], { cwd: workdir })
-    expect(before.status).not.toBe(0)
+    ctx = await codingHarness(workdir, { tool: 'bash', personaPrefix: SYSTEM_PROMPT })
+    // Verification executes model-edited code. Keep it under the same policy and credential scrub.
+    const shell = ctx.shell
+    const verify = async () => {
+      const execution = await shell.execute(shell.resolve({ command: 'node add.test.js' }))
+      const result = await execution.result()
+      expect(result).toMatchObject({ timedOut: false, aborted: false, signal: null, sandbox: { mode: 'workspace-write', denied: false } })
+      return result
+    }
+    const before = await verify()
+    expect(before.stderr.text).toContain('ERR_ASSERTION')
+    expect(before.exitCode).toBe(1)
 
-    ctx = await codingHarness(workdir, { personaPrefix: SYSTEM_PROMPT })
     const agent = await ctx.agentLoop.create(brandString<SessionId>('e2e-task'), { provider: 'deepseek-official', model: 'deepseek-v4-flash' }, { cwd: workdir })
 
     agent.followup(createUserMessage({
@@ -77,9 +84,9 @@ describe.skipIf(!process.env.DEEPSEEK_API_KEY)('coding task: fix a failing test 
     const untouchedTest = await readFile(join(workdir, 'add.test.js'), 'utf8')
     expect(untouchedTest).toBe(TEST_FILE)
 
-    const after = spawnSync('node', ['add.test.js'], { cwd: workdir, encoding: 'utf8' })
-    expect(after.stdout).toContain('PASS')
-    expect(after.status).toBe(0)
+    const after = await verify()
+    expect(after.stdout.text).toContain('PASS')
+    expect(after.exitCode).toBe(0)
 
     const fixed = await readFile(join(workdir, 'add.js'), 'utf8')
     expect(fixed).not.toMatch(/a\s*-\s*b/)

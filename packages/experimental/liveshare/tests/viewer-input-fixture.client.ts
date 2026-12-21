@@ -13,6 +13,8 @@ export interface ViewerInputFixture {
    * @param target - Share the carrier names.
    */
   mount(container: HTMLElement, target: ViewerPageTarget): Promise<void>
+  /** Scroll through the fixture's loaded page and open the sampled tool rows. */
+  showHistory(edge?: 'earlier' | 'reply'): Promise<void>
   /** A booted client Context, available after the page's plugins activated. */
   context(): Context
   /** Enter text through the real Session input API and click its mounted Send control. */
@@ -55,6 +57,38 @@ export function installViewerInputFixture(): ViewerInputFixture {
       page = await mountViewerPage(container, target)
     },
     context,
+    async showHistory(edge) {
+      const head = await waitFor(() => {
+        const marker = document.querySelector<HTMLElement>('[data-chat-windowed] [data-chat-virtual-spacer="before"]')
+        if (!marker) throw new Error('viewer history has not mounted')
+        if (edge === 'earlier' && marker.hidden) throw new Error('waiting for the preceding page')
+        if (edge === 'reply' && !marker.parentElement?.querySelector('[data-chat-virtual-spacer="after"]')) {
+          if (!marker.parentElement?.textContent?.includes('回声：')) throw new Error('waiting for the new reply')
+        }
+        return marker
+      }, { timeout: 30_000 })
+      const port = head.closest<HTMLElement>('[data-conversation-scroll]')
+      if (!port) throw new Error('viewer conversation scrollport is missing')
+      // jsdom has no layout. Give this scroll event a viewport spanning the estimated page so
+      // fixtures can inspect its early prompts, middle tool calls and latest actions together.
+      const saved = Object.getOwnPropertyDescriptor(port, 'clientHeight')
+      const tail = head.parentElement?.querySelector<HTMLElement>('[data-chat-virtual-spacer="after"]')
+      const height = Math.max(window.innerHeight, Math.ceil(Number.parseFloat(head.style.height) + Number.parseFloat(tail?.style.height ?? '0')))
+      Object.defineProperty(port, 'clientHeight', { configurable: true, value: height })
+      try {
+        await act(async () => { fireEvent.scroll(port, { target: { scrollTop: 0 } }) })
+      } finally {
+        restore(port, 'clientHeight', saved)
+      }
+      if (edge !== undefined) return
+      for (const turn of [52, 60, 61, 69]) {
+        const header = port.querySelector(`[data-turn-process="${turn}"][aria-expanded="false"]`)
+        if (header) await act(async () => { fireEvent.click(header) })
+        for (const group of port.querySelectorAll(`[data-chat-turn="${turn}"] [data-process-activity][aria-expanded="false"]`)) {
+          await act(async () => { fireEvent.click(group) })
+        }
+      }
+    },
     async send(sessionId, text, sendLabel) {
       const scope = context().get('sessions')?.scope(sessionId as SessionId)
       if (scope === undefined) throw new Error(`viewer input probe: no retained scope for ${sessionId}`)

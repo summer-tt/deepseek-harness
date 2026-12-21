@@ -1066,6 +1066,32 @@ describe('agent loop', () => {
     expect(flat).toContain('change of plans')
   })
 
+  it('accepts steering only for the specified live turn and refuses it once cancelled or idle', async () => {
+    const adapter = new MockAdapter([textResponse('first'), textResponse('second')])
+    const ctx = await harness(adapter)
+    try {
+      const agent = await ctx.agentLoop.create(brandString<SessionId>('steer-turn'), { provider: 'mock', model: 'mock' })
+      const steering = createUserMessage({ content: [{ type: 'text', text: 'new focus' }], source: { kind: 'user' } })
+      send(agent, 'start')
+      const first = ctx.agents.turnBoundaryOf(agent.session).openTurnStartSeq!
+      expect(agent.steerIfTurn?.(steering, first)).toBe(true)
+      await agent.whenIdle()
+      expect(JSON.stringify(adapter.requests[1]?.messages)).toContain('new focus')
+      expect(agent.steerIfTurn?.(steering, first)).toBe(false)
+      send(agent, 'another turn')
+      const second = ctx.agents.turnBoundaryOf(agent.session).openTurnStartSeq!
+      expect(second).not.toBe(first)
+      expect(agent.steerIfTurn?.(steering, first)).toBe(false)
+      agent.cancel({ kind: 'user' })
+      expect(agent.steerIfTurn?.(steering, second)).toBe(false)
+      await agent.whenIdle()
+      expect(agent.inbox.nextStep).toEqual([])
+      expect(agent.inbox.nextTurn).toEqual([])
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('starts idle steering synchronously and enters later steering at the next step', async () => {
     const adapter = new MockAdapter([textResponse('first'), textResponse('second')])
     const ctx = await harness(adapter)

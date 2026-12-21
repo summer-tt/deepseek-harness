@@ -184,6 +184,25 @@ export class FixtureSession implements SessionFace {
   }
 
   /**
+   * A fixture has no exact local reader, so this is a miss rather than a throw: the caller's
+   * ordinary paging path is what a Session without that capability does. Supply `seekHistory`
+   * on the fixture's session face to exercise a hit.
+   * @returns undefined — no exact window.
+   */
+  seekHistory(): ReturnType<SessionFace['seekHistory']> {
+    return Promise.resolve(undefined)
+  }
+
+  /**
+   * A fixture attests no history generation, so no authority is ever current for it.
+   * Supply `holdsSeekAuthority` on the fixture's session face to exercise a grant.
+   * @returns false — nothing is authorized.
+   */
+  holdsSeekAuthority(): boolean {
+    return false
+  }
+
+  /**
    * Fail-loud stub; supply `rename` on the fixture's session face to exercise it.
    * @returns never — always throws.
    */

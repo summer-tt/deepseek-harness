@@ -77,12 +77,13 @@ function mount(options: { account?: 'unloaded' | 'signed-out' | 'credential-stor
   // Page changes re-render through the channel's subscription, the way the
   // renderer's framework hook does; release it so no callback reaches an
   // unmounted instance.
-  if (pages !== undefined) mountedSubscriptions.push(pages.subscribe(rerender))
+  const unsubscribe = pages?.subscribe(rerender)
+  if (unsubscribe !== undefined) mountedSubscriptions.push(unsubscribe)
   return {
+    unmount: () => { unsubscribe?.(); rendered.unmount() },
     dismiss,
     keepOpen,
     releaseHold,
-    rendered,
     setStatus: (status: 'signed-out' | 'credential-stored') => { account = snapshot(status); rerender() },
     failStream: () => { account = { ...account, failed: true }; rerender() },
   }
@@ -212,9 +213,9 @@ it('releases the shared page and its hold when the account signs out mid-page', 
 
 it('releases the hold when a higher-priority entry unmounts this one', async () => {
   const spies = pageSpies()
-  const { releaseHold, rendered } = mount({ pages: spies.pages })
+  const { releaseHold, unmount } = mount({ pages: spies.pages })
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: en.quotaTopUp })) })
-  rendered.unmount()
+  unmount()
   // An unmount the notice never asked for must not strand the hold, or later
   // failures would publish nothing.
   expect(releaseHold).toHaveBeenCalledOnce()

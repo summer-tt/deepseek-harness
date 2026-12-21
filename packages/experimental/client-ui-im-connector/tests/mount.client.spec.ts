@@ -50,6 +50,7 @@ async function fixture(options: { failChoices?: boolean } = {}) {
       ok: true, value: { default: { provider: 'p', model: 'm' }, routableProviders: ['p'], failures: [],
         groups: [{ id: 'p', name: 'Provider', models: [{ id: 'm', name: 'Model', description: 'x' }] }] },
     },
+    localCatalog: async () => failure,
     initializeDefaultModel: async () => ({ ok: true, value: undefined }),
   } satisfies Context['remote']['models'])
   ctx.provide('locale', new LocaleRuntime(ctx))

@@ -9,7 +9,7 @@ import {
   captureStableAria, compareOrRefreshGolden, launchWebScaffold, seedSession, readPersistedEvents, parseSeedFixture, realizeSeedFixture,
   watchConsole, webSnapshotMode, type WebScaffold,
 } from './scaffold.ts'
-import { expandOwningTurnProcess, newEnglishPage } from './support.ts'
+import { expandTurnProcess, newEnglishPage } from './support.ts'
 import { brandString } from '@deepseek-ai/dsh-brand'
 
 const FIXTURE = fileURLToPath(new URL('../../../snapshots/web/cordis-tool-round/session.v3.jsonl', import.meta.url))
@@ -47,13 +47,17 @@ describe.skipIf(MODE === 'record')('web e2e: historical Cordis cards', () => {
     expect(tools(persisted)).toEqual(tools(expected))
     const names = scaffold.ctx.tools.getAll().map(tool => tool.name)
     expect(names).not.toEqual(expect.arrayContaining(['cordis_define']))
-    const define = page.locator('[data-tool="cordis_define"]').first()
-    await expandOwningTurnProcess(page, define)
+    const openTool = async (name: string) => {
+      const call = expected.find(event => event.type === 'tool/call' && event.data.name === name)
+      if (call?.type !== 'tool/call') throw new Error(`Missing recorded call to ${name}`)
+      await expandTurnProcess(page, call.data.turn)
+      return page.locator(`[data-chat-call-id="${call.data.callId}"] [data-tool="${name}"]`)
+    }
+    const define = await openTool('cordis_define')
     await define.locator('[aria-expanded]').first().click()
     await define.getByRole('tab', { name: 'Host' }).click()
     await expect.poll(() => define.textContent()).toContain('snapshot-noop')
-    const stop = page.locator('[data-tool="cordis_stop"]').first()
-    await expandOwningTurnProcess(page, stop)
+    const stop = await openTool('cordis_stop')
     await expect.poll(() => stop.getAttribute('data-state')).toBe('ok')
     // The golden shows a reader above the tail; tool expansion can leave scroll sampling pending.
     const scrollport = page.locator('[data-conversation-scroll]')

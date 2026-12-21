@@ -33,7 +33,7 @@ import type { Volatile } from '@deepseek-ai/cordis'
 import { Context, Service } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import type {} from '@deepseek-ai/dsh-working-directory'
-import type {} from '@deepseek-ai/dsh-attachment'
+import { admitPromptText } from '@deepseek-ai/dsh-attachment'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { scopeTarget } from '@deepseek-ai/dsh-scope'
 import type { Scoped } from '@deepseek-ai/dsh-scope'
@@ -510,8 +510,8 @@ export class SubagentRuntime extends TypertRemoteService {
       // Admission precedes delivery: image parts become durable references
       // here, so the child inbox only ever accepts Host-persisted attachments.
       let content: ContentBlock[]
-      if (request.content.every((part): part is { readonly type: 'text'; readonly text: string } => part.type === 'text')) {
-        content = request.content.map(part => ({ type: 'text', text: part.text }))
+      if (request.content.every(part => part.type === 'text')) {
+        content = request.content.map(admitPromptText)
       } else {
         const attachments = this.ctx.get('attachments')
         if (attachments === undefined) throw new Error('subagent image prompt requires an attachment store')

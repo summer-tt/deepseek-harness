@@ -640,6 +640,79 @@ describe('web e2e: macOS window drag coverage', () => {
     } finally { if (host !== scaffold) await host.close() }
   })
 
+  it('drags from the unused space in an expanded conversation header actions group', async () => {
+    const { page, tripwire } = await desktopPage()
+    try {
+      await page.setViewportSize({ width: 1369, height: 820 })
+      await connectTranscriptWorkspace(page, 'expanded-actions-drag')
+      const actions = page.locator('[data-slot="conversation.session.header.actions"]').locator('..')
+      // Better Session Topbar grows the slot's parent to align its own controls.
+      await actions.evaluate((element) => { element.style.flexGrow = '1' })
+      await settled(page)
+      const point = await actions.evaluate((element) => {
+        const box = element.getBoundingClientRect()
+        const x = box.right - 2
+        const y = box.top + box.height / 2
+        if (document.elementFromPoint(x, y) !== element) {
+          throw new Error('Expected blank space inside the expanded header actions group')
+        }
+        return { x, y }
+      })
+      const surface = await collectedSurface(page, INTERACTIVE_SELECTOR)
+      expect(isDraggableAt(surface.regions, point.x, point.y)).toBe(true)
+      expect(swallowedBoxes(surface)).toEqual([])
+      expect(tripwire.pageErrors).toEqual([])
+    } finally { await page.close() }
+  })
+
+  it('drags from the gap between conversation header utilities without capturing the controls', async () => {
+    const { page, tripwire } = await desktopPage()
+    try {
+      await connectTranscriptWorkspace(page, 'utility-gap-drag')
+      const more = page.locator('[data-slot="conversation.header"] > header')
+        .getByRole('button', { name: 'More actions', exact: true })
+      await more.evaluate((element) => {
+        const utility = document.createElement('button')
+        utility.textContent = 'Fixture utility'
+        utility.setAttribute('data-utility-drag-fixture', '')
+        element.before(utility)
+      })
+      for (const width of [1280, 520, 1280]) {
+        await page.setViewportSize({ width, height: 680 })
+        await settled(page)
+        const point = await more.evaluate((element) => {
+          const utility = element.previousElementSibling
+          if (!utility?.hasAttribute('data-utility-drag-fixture')) throw new Error('Missing adjacent utility')
+          const left = utility.getBoundingClientRect()
+          const right = element.getBoundingClientRect()
+          const x = (left.right + right.left) / 2
+          const y = (Math.max(left.top, right.top) + Math.min(left.bottom, right.bottom)) / 2
+          if (right.left <= left.right || document.elementFromPoint(x, y) !== element.parentElement) {
+            throw new Error('The utility gap is not visible inside its container')
+          }
+          const owners = [...document.querySelectorAll('*')].flatMap((owner) => {
+            const rect = owner.getBoundingClientRect()
+            const style = getComputedStyle(owner)
+            const region = style.getPropertyValue('-webkit-app-region')
+            return style.visibility !== 'hidden' && (region === 'drag' || region === 'no-drag')
+              && x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom
+              ? [`${owner.tagName}.${owner.className}: ${region}`] : []
+          })
+          return { x, y, owners }
+        })
+        const surface = await collectedSurface(page, INTERACTIVE_SELECTOR)
+        expect(isDraggableAt(surface.regions, point.x, point.y), point.owners.join(' → ')).toBe(true)
+        expect(swallowedBoxes(surface)).toEqual([])
+        await more.click()
+        const menu = page.getByRole('menu')
+        await menu.waitFor({ state: 'visible' })
+        await page.keyboard.press('Escape')
+        await menu.waitFor({ state: 'hidden' })
+      }
+      expect(tripwire.pageErrors).toEqual([])
+    } finally { await page.close() }
+  })
+
   it('leaves no interactive box inside the drag surface, and keeps the panel strip row draggable', async () => {
     const { page, tripwire } = await desktopPage()
     try {

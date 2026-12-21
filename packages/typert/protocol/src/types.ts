@@ -247,8 +247,18 @@ export type TypertForwardableEventEntry = {
 /** Merge-extensible forwarding selection declared once by the Host assembly. */
 export interface TypertRemoteEventSelection {}
 
-/** Legal `$on` keys selected from the carrier-compatible Cordis event declarations. */
-export type TypertRemoteEvent = Extract<TypertForwardableEvent, keyof TypertRemoteEventSelection>
+/** One-way notifications written directly to an authorized Peer stream by the Gateway or a relay. */
+export interface TypertPeerEvents {}
+
+type NotificationName<Key, Result> = [Result] extends [void] ? Key : never
+
+type PeerNotification<Key extends keyof TypertPeerEvents> =
+  TypertPeerEvents[Key] extends (...args: never[]) => infer Result ? NotificationName<Key, Result> : never
+
+type SelectedEvent<Key> = Key extends keyof TypertPeerEvents ? PeerNotification<Key> : Extract<Key, TypertForwardableEvent>
+
+/** Legal `$on` keys selected by the assembly for forwarded Cordis events and direct Peer frames. */
+export type TypertRemoteEvent = SelectedEvent<keyof TypertRemoteEventSelection>
 
 type TypertClientAgent<Value> =
   Exclude<Value, undefined> extends TypertProjectedContextSubject
@@ -259,7 +269,7 @@ type TypertClientEventRequest<Request> = Request extends object
   ? { [Key in keyof Request]: Key extends 'agent' ? TypertClientAgent<Request[Key]> : Request[Key] }
   : never
 
-type TypertScopedClientEventListener<Event extends TypertRemoteEvent> =
+type TypertScopedClientEventListener<Event extends keyof Events> =
   Events[Event] extends (request: infer Request, next: infer Next) => infer Result
     ? (
       this: Context,
@@ -269,12 +279,15 @@ type TypertScopedClientEventListener<Event extends TypertRemoteEvent> =
     : never
 
 /**
- * Listener derived from one selected Cordis event declaration. Scoped Host
+ * Listener derived from a selected Cordis event or direct Peer notification. Scoped Host
  * subjects become the resolved Client `Context`; one-way notifications retain
  * their declaration unchanged.
  * @template Event - selected Remote Event name.
  */
 export type TypertClientEventListener<Event extends TypertRemoteEvent> =
+  Event extends keyof TypertPeerEvents ? TypertPeerEvents[Event] : ForwardedListener<Extract<Event, keyof Events>>
+
+type ForwardedListener<Event extends keyof Events> =
   unknown extends ThisParameterType<Events[Event]>
     ? Events[Event]
     : TypertScopedClientEventListener<Event>

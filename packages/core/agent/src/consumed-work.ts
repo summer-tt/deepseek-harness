@@ -103,12 +103,10 @@ export function foldConsumedWorkForEvent(state: ConsumedWorkFoldState | undefine
       stepped.add(event.data.turn)
       break
     case 'agent/inbox/spliced': {
-      const { removedCount, outcome, inserted } = event.data
-      if (removedCount === undefined) break
-      // A replacement keeps the work pending under a new identity, so only a
-      // cancellation that leaves nothing behind drops it.
-      if (outcome === 'canceled') droppedUnrun ||= inserted.length === 0
-      // Claims are the loop's own step-boundary reads, always inside a turn.
+      const { removedCount, outcome, inserted, editReceipt } = event.data
+      // Moves and replacements keep work queued. An edit transfers it to the caller.
+      if (!removedCount || inserted.length > 0 || editReceipt !== undefined) break
+      if (outcome === 'canceled') droppedUnrun = true
       else if (open !== undefined) claimed.add(open)
       break
     }

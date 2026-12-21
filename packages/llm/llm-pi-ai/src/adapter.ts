@@ -65,7 +65,7 @@ import type { AttachmentStore, ImageAttachmentRef } from '@deepseek-ai/dsh-attac
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { idleWatchdog, timeoutOf } from '@deepseek-ai/dsh-timeout'
 import type { ResolvedPiAiProviderProfile } from './config.ts'
-import { requestImageTarget, toPiContext } from './context.ts'
+import { prepareRequestImages, requestImageTarget, toPiContext } from './context.ts'
 import { resolveImageRequestBudget } from './image-policy.ts'
 import { conversationUpdates, createModels, getSupportedThinkingLevels } from './models.ts'
 import { toStreamChunks } from './stream.ts'
@@ -333,6 +333,32 @@ export class PiAiAdapter extends LlmAdapter {
     const selected = this.modelOf(snapshot, provider, model)
     const profile = this.profileOf(snapshot, provider)
     return requestImageTarget(image, resolveImageRequestBudget(selected, profile))
+  }
+
+  override async assertImageBatch(
+    provider: string, model: string, refs: readonly ImageAttachmentRef[], signal: AbortSignal,
+  ): Promise<void> {
+    signal.throwIfAborted()
+    if (refs.length === 0) return
+    const snapshot = this.current()
+    const selected = this.modelOf(snapshot, provider, model)
+    this.assertImageBatchModality(selected.input)
+    const profile = this.profileOf(snapshot, provider)
+    this.assertImageBatchLimit(refs.length, profile.maxRequestImages, 'images', 'maxRequestImages')
+    const attachments = this.config.resolveAttachments?.()
+    if (attachments === undefined) {
+      throw new LlmError('pi-ai image input requires the durable attachment service', 'UNSUPPORTED_CONTENT')
+    }
+    const versions = await prepareRequestImages([
+      { role: 'user', content: refs.map(attachment => ({ type: 'image', attachment })) },
+    ], attachments, resolveImageRequestBudget(selected, profile), signal)
+    let bytes = 0
+    for (const ref of refs) {
+      const version = versions.get(ref.attachmentId)
+      if (version === undefined) throw new LlmError('Missing prepared image version', 'INVALID_PREPARED_CALL')
+      bytes += this.imagePayloadBytes(version.bytes, 'base64')
+    }
+    this.assertImageBatchLimit(bytes, profile.maxRequestImageBytes, 'base64 bytes', 'maxRequestImageBytes')
   }
 
   /**

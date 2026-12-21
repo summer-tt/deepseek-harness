@@ -82,10 +82,13 @@ describe('session-reference real Loader composition', () => {
 
     const target = await createLiveSession(ctx, { id: brandString<SessionId>('reference-target') })
     const agent = { id: target.id, ctx, session: target } as Agent
+    const mention = referencePlugin.formatSessionReferenceMention({
+      sessionId: brandString<SessionId>('reference-source'), label: 'Research',
+    })
+    const prefix = `Use ${mention}\n\n`
+    const text = `${prefix}> ${mention}`
     const direct = createUserMessage({
-      content: [{ type: 'text', text: 'Use ' + referencePlugin.formatSessionReferenceMention({
-        sessionId: brandString<SessionId>('reference-source'), label: 'Research',
-      }) }],
+      content: [{ type: 'text', text, quoteRanges: [{ start: prefix.length, end: text.length }] }],
       source: { kind: 'user' },
     })
     const decision = await agentEvents(ctx, agent).waterfall('agent/pre-step', {
@@ -95,6 +98,9 @@ describe('session-reference real Loader composition', () => {
     expect(decision.kind).toBe('enter')
     if (decision.kind !== 'enter') throw new Error('Expected admitted reference')
     expect(decision.messages).toHaveLength(2)
+    expect(decision.messages[0]?.content).toEqual([{
+      type: 'text', text: 'Use @Research\n\n> @Research', quoteRanges: [{ start: 15, end: 26 }],
+    }])
     for (const message of decision.messages) target.append('user/message', message, { surfaceOp: 'append' })
     const contextMessage = decision.messages[1]
     const block = contextMessage?.content[0]

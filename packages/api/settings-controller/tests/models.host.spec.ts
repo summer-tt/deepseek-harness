@@ -145,6 +145,7 @@ describe('models catalog', () => {
     }('String Failure', []))
     try {
       const catalog = await models.catalog()
+      expect(await models.localCatalog()).toEqual(catalog)
       expect(catalog.groups).toEqual([
         { id: 'plain', name: 'Plain', models: [
           { id: 'plain-model', name: 'Plain Model' },

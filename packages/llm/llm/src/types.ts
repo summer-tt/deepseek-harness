@@ -5,7 +5,7 @@
  */
 
 import type { Branded } from '@deepseek-ai/dsh-brand'
-import type { FileAttachmentRef, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
+import type { FileAttachmentRef, ImageAttachmentRef, PromptQuoteRange } from '@deepseek-ai/dsh-attachment'
 import type { LocalizedText } from '@deepseek-ai/dsh-package-manifest'
 import type { MessageId, ToolCallId, ProviderRequestId, ReasoningEffortId } from './brand.ts'
 import type { Message, UserMessage } from './message.ts'
@@ -69,6 +69,8 @@ export interface LlmFailure {
 export interface TextBlock {
   type: 'text'
   text: string
+  /** Ordered, disjoint passages explicitly quoted by the user. Adapters send only the text. */
+  readonly quoteRanges?: PromptQuoteRange[]
 }
 
 /** Reasoning / thinking content, distinct from visible text. */

@@ -197,7 +197,7 @@ describe('share reader access policy', () => {
   it('allows the global reads and refuses every other action on the global resource as read-only', async () => {
     const { decide } = await fixture()
     for (const action of GLOBAL_ACTIONS) expect(decide(action, GLOBAL)).toEqual(ALLOW)
-    for (const action of ['settings/describe', 'goals/get', 'session/page', 'session/follow', 'session/create',
+    for (const action of ['settings/describe', 'models/localCatalog', 'goals/get', 'session/page', 'session/follow', 'session/create',
       'session/search', 'event:api-session/status'] as const) {
       expect(decide(action, GLOBAL)).toEqual(deny('liveshare/read-only'))
     }
@@ -212,6 +212,8 @@ describe('share reader access policy', () => {
       for (const action of SESSION_READS) expect(decide(action, session(id))).toEqual(deny('liveshare/read-only'))
     }
     expect(decide('session/rename', session('source'))).toEqual(deny('liveshare/read-only'))
+    expect(decide('session/selectSessionModel', session('source'))).toEqual(deny('liveshare/read-only'))
+    expect(decide('session/selectSessionModel', session('own-child'))).toEqual(deny('liveshare/read-only'))
     // Only the reader's own fork may be renamed; the shared Session keeps fork as its one Session verb.
     expect(decide('session/rename', session('own-child'))).toEqual(ALLOW)
     expect(decide('session/rename', session('other-child'))).toEqual(deny('liveshare/read-only'))

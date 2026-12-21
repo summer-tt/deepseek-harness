@@ -173,6 +173,7 @@ export function createAssembledRemote(options: AssembledRemoteOptions = {}): Ass
       }),
       'credentials/describe': structuredClone(fixture.credentialsDescribe),
       'models/catalog': structuredClone(fixture.modelCatalog),
+      'models/localCatalog': structuredClone(fixture.modelCatalog),
       'agentPresets/list': structuredClone(fixture.agentPresets),
       'commands/list': structuredClone(fixture.commands),
       'settings/openSettingsDocument': ok({ opened: true }),

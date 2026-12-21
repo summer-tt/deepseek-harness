@@ -35,6 +35,7 @@ afterEach(() => {
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
   localStorage.clear()
+  sessionStorage.clear()
 })
 
 it('recovers the task a tab page last showed after a new window loads', () => {
@@ -42,6 +43,20 @@ it('recovers the task a tab page last showed after a new window loads', () => {
   expect(bindings.read(session, page('tab1'))).toBeUndefined()
   bindings.write(session, page('tab1'), target('task-1'))
   expect(new TaskTabBindings().read(session, page('tab1'))).toEqual(target('task-1'))
+})
+
+it('restores a secondary window’s binding independently for the same Session and tab id', () => {
+  const tab = page('tab1')
+  new TaskTabBindings().write(session, tab, target('primary-task'))
+  vi.stubGlobal('dshDesktop', { isSecondaryWindow: true })
+  const bindings = new TaskTabBindings()
+  expect(bindings.read(session, tab)).toBeUndefined()
+  bindings.write(session, tab, target('secondary-task'))
+  expect(new TaskTabBindings().read(session, tab)).toEqual(target('secondary-task'))
+  bindings.forget(session, tab)
+  expect(new TaskTabBindings().read(session, tab)).toBeUndefined()
+  vi.unstubAllGlobals()
+  expect(new TaskTabBindings().read(session, tab)).toEqual(target('primary-task'))
 })
 
 it('keeps one entry per tab page and one document per Session', () => {

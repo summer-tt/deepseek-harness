@@ -79,9 +79,8 @@ export function toolSessionEvents(nodes: readonly ToolResultNode[]): readonly Se
     },
   ]
   for (const [index, node] of nodes.entries()) {
-    if (node.call === null) throw new Error(`tool fixture "${node.callId}" requires its call event`)
     const callSeq = 3 + index * 2
-    const callEntry: SessionLiveEventEntry = {
+    if (node.call !== null) entries.push({
       type: 'event',
       event: {
         seq: SessionSeq(callSeq),
@@ -95,8 +94,7 @@ export function toolSessionEvents(nodes: readonly ToolResultNode[]): readonly Se
           arguments: node.call.argsRaw,
         },
       } as unknown as SessionLiveEventEntry['event'],
-    }
-    entries.push(callEntry)
+    })
     const resultEntry: SessionLiveEventEntry = {
       type: 'event',
       event: {

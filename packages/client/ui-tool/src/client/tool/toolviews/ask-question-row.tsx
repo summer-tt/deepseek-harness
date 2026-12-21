@@ -344,14 +344,14 @@ export function AskQuestionRow({
     }
   }
   if (rowAction !== undefined) return (
-    <QuestionToolRow useDisclosure={useDisclosure} t={t} summary={summary}
+    <QuestionToolRow callId={callId} useDisclosure={useDisclosure} t={t} summary={summary}
       bodyRaw={transcript === null ? model.bodyRaw : null} output={transcript === null ? model.output : null}
       askQuestion={transcript} state={state} inspect={inspect}
       openPanel={rowAction} panelLabel={rowActionLabel} />
   )
   return (
     <ToolRow
-      useDisclosure={useDisclosure}
+      useDisclosure={useDisclosure} disclosureId={callId}
       t={t}
       variant={model.variant}
       toolName={toolName}

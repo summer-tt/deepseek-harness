@@ -14,6 +14,7 @@ import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import type { ProjectionSnapshot } from '@deepseek-ai/dsh-session-projection'
 import SessionQueryEngine from '@deepseek-ai/dsh-session-query'
 import SessionTitleService from '@deepseek-ai/dsh-session-title'
+import SubagentRuntime from '@deepseek-ai/dsh-subagent'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import SessionReferenceResolver, {
   decodeSessionReferenceUri,
@@ -262,6 +263,31 @@ function promptData(text: string): unknown {
 }
 
 describe('session reference URI and inline mentions', () => {
+  it.each([
+    ['non-array', '{}'],
+    ['null entry', '[null]'],
+    ['out of order', '[{"start":7,"end":12},{"start":0,"end":5}]'],
+    ['out of bounds', '[{"start":0,"end":999}]'],
+    ['fractional offset', '[{"start":0,"end":4.5}]'],
+    ['empty range', '[{"start":0,"end":0}]'],
+  ])('ignores malformed restored quote ranges (%s) without losing text or mentions', (_kind, json) => {
+    const ranges = JSON.parse(json) as Parameters<typeof parseSessionReferenceText>[1]
+    const text = '> one\n\n> two'
+    expect(parseSessionReferenceText(text, ranges)).toStrictEqual({ text, references: [] })
+    const reference = { sessionId: brandString<SessionId>('target'), label: 'Research' }
+    const mention = formatSessionReferenceMention(reference)
+    expect(parseSessionReferenceText(`${text}\n${mention}`, ranges)).toStrictEqual({
+      text: `${text}\n@Research`, references: [reference],
+    })
+  })
+
+  it('drops offsets that split a mention while preserving the resolved text', () => {
+    const mention = formatSessionReferenceMention({ sessionId: brandString<SessionId>('target'), label: 'a\n> b' })
+    const parsed = parseSessionReferenceText(mention, [{ start: mention.indexOf('>'), end: mention.length }])
+    expect(parsed.text).toBe('@a\n> b')
+    expect(parsed.quoteRanges).toBeUndefined()
+  })
+
   it('round-trips arbitrary session ids and replaces mentions with readable labels', () => {
     const sessionId = brandString<SessionId>('unicode/引号"/slash\\/line\n')
     const uri = encodeSessionReferenceUri(sessionId)
@@ -767,6 +793,59 @@ describe('session reference discovery and preparation', () => {
     vi.restoreAllMocks()
   })
 
+  it('identifies twenty live children by their tasks and catalog names despite identical inherited titles', async () => {
+    const ctx = await harness()
+    try {
+      ctx.provide('workingDirectory', {} as never)
+      await ctx.plugin(SubagentRuntime)
+      const cwd = '/work/common-project'
+      const parent = await createLiveSession(ctx, { id: brandString<SessionId>('target'), meta: { cwd } })
+      const title = 'DSH 修改协调者'
+      parent.append('session/title', { title, messageSeqs: [], source: { kind: 'user' } })
+      const expected = (await Promise.all(Array.from({ length: 20 }, async (_, index) => {
+        const child = await createLiveSession(ctx, {
+          id: brandString<SessionId>(`child-${index}`),
+          meta: { parentSession: parent.id, origin: 'subagent', createdAt: 100 + index, cwd },
+        })
+        const label = `验证历史窗口恢复 ${index}`
+        const name = `reviewer-${index}`
+        child.append('session/title', { title, messageSeqs: [], source: { kind: 'user' } })
+        child.append('subagent/descriptor', { version: 3, mode: 'continuable', label, provider: 'fork' })
+        parent.append('subagent/catalog', {
+          version: 3, mode: 'continuable', childId: child.id, childCreatedAt: child.header.createdAt, label, name,
+        })
+        const displayTitle = `${label} · ${name}`
+        return { sessionId: child.id, displayTitle, mention: formatSessionReferenceMention({ sessionId: child.id, label: displayTitle }) }
+      }))).reverse()
+      const candidates = (query: string) => ctx.sessionReferenceResolver.remoteExportCandidates(
+        fakeAgent(parent), query, new AbortController().signal,
+      )
+      expect(ctx.sessionProjections.getProjections(parent).values.subagentCatalog).toHaveLength(20)
+      expect.soft(await candidates('历史窗口恢复')).toMatchObject(expected)
+      expect.soft(await candidates('REVIEWER-19')).toMatchObject([expected[0]])
+      expect.soft(await candidates('child-19')).toMatchObject([expected[0]])
+      expect.soft(await candidates(title)).toEqual([])
+      expect.soft(await candidates('common-project')).toEqual([])
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('excludes another parent’s child from Host suggestions even for an exact id query', async () => {
+    const ctx = await harness()
+    try {
+      const parent = await createLiveSession(ctx, { id: brandString<SessionId>('mine') })
+      const other = await createLiveSession(ctx, { id: brandString<SessionId>('theirs') })
+      const own = await createLiveSession(ctx, { id: brandString<SessionId>('child-one'), meta: { origin: 'subagent', parentSession: parent.id } })
+      const foreign = await createLiveSession(ctx, { id: brandString<SessionId>('child-two'), meta: { origin: 'subagent', parentSession: other.id } })
+      const agent = fakeAgent(parent)
+      expect(await ctx.sessionReferenceResolver.listCandidates(agent, 'child')).toMatchObject([{ sessionId: own.id }])
+      expect(await ctx.sessionReferenceResolver.remoteExportCandidates(agent, foreign.id, new AbortController().signal)).toEqual([])
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('keeps the projected title as the mention label and prefers the subagent label for display', async () => {
     const ctx = await harness()
     const target = await createLiveSession(ctx, { id: brandString<SessionId>('target'), meta: { cwd: '/same' } })
@@ -790,8 +869,8 @@ describe('session reference discovery and preparation', () => {
         sameWorkspace: true,
         createdAt: 10,
       }])
-    await expect(ctx.sessionReferenceResolver.listCandidates(fakeAgent(target), 'investigate'))
-      .resolves.toHaveLength(1)
+    await expect(ctx.sessionReferenceResolver.listCandidates(fakeAgent(target), 'investigate')).resolves.toEqual([])
+    await expect(ctx.sessionReferenceResolver.listCandidates(fakeAgent(target), 'same')).resolves.toEqual([])
     await expect(ctx.sessionReferenceResolver.remoteExportCandidates(
       fakeAgent(target), 'researcher', new AbortController().signal,
     )).resolves.toEqual([expect.objectContaining({
@@ -799,14 +878,14 @@ describe('session reference discovery and preparation', () => {
     })])
   })
 
-  it('falls back to the projected title when a subagent projection has no label', async () => {
+  it('uses the child id when the subagent projection has no task or catalog name', async () => {
     const ctx = await harness()
     const target = await createLiveSession(ctx, { id: brandString<SessionId>('target'), meta: { cwd: '/same' } })
     const child = { id: brandString<SessionId>('child'), createdAt: 10, cwd: '/same' }
     withProjectionCache(ctx, {
       child: {
         title: 'Projected title',
-        subagent: { mode: 'continuable', seq: SessionSeq(2) },
+        subagent: { mode: 'one-shot', seq: SessionSeq(2) },
       },
     })
     vi.spyOn(ctx.sessionQuery, 'listSessions').mockResolvedValue([
@@ -817,8 +896,9 @@ describe('session reference discovery and preparation', () => {
       .resolves.toEqual([expect.objectContaining({
         sessionId: child.id,
         label: 'Projected title',
-        displayTitle: 'Projected title',
+        displayTitle: 'child',
       })])
+    await expect(ctx.sessionReferenceResolver.listCandidates(fakeAgent(target), 'Projected title')).resolves.toEqual([])
   })
 
   it('labels a cold seeded session from its cached title and an uncached one by id, without a log read', async () => {

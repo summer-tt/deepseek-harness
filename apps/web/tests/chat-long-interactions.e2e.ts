@@ -19,7 +19,7 @@ import {
   webSnapshotMode,
   type WebScaffold,
 } from './scaffold.ts'
-import { conversationContextKey, expandOwningTurnProcess, loadEarlierChatPage, newEnglishPage, saveFailureShot } from './support.ts'
+import { conversationContextKey, expandOwningTurnProcess, expandTurnProcess, loadEarlierChatPage, newEnglishPage, saveFailureShot } from './support.ts'
 import { brandString } from '@deepseek-ai/dsh-brand'
 
 const MODE = webSnapshotMode()
@@ -220,10 +220,15 @@ describe('web e2e: long Chat interaction contract', () => {
     ))
     expect(await markPitch()).toBe(10)
 
-    const loadedRows = page.locator('[data-chat-flow-key]')
-    const loadedBefore = await loadedRows.count()
+    // The transcript recycles rows. Verify that the adjacent older Turn becomes a local jump target.
+    await page.mouse.wheel(0, FIXTURE_TURNS * 10)
+    const adjacent = turnNavigation.getByRole('button', { name: /^Load and jump to turn / }).last()
+    await expect.poll(() => marks.last().getAttribute('aria-current')).toBe('true')
+    const label = await adjacent.getAttribute('aria-label')
+    if (!label) throw new Error('No unloaded Turn before the current window')
     await loadEarlierChatPage(page)
-    await expect.poll(() => loadedRows.count(), { timeout: 15_000 }).toBeGreaterThan(loadedBefore)
+    const loaded = turnNavigation.getByRole('button', { name: label.replace('Load and jump', 'Jump'), exact: true })
+    await loaded.waitFor({ timeout: 15_000 })
     await railScroller.hover()
     await page.mouse.wheel(0, -FIXTURE_TURNS * 10)
     await expect.poll(() => railScroller.evaluate(element => element.scrollTop)).toBe(0)
@@ -247,7 +252,10 @@ describe('web e2e: long Chat interaction contract', () => {
     await page.setViewportSize({ width: 1_680, height: 900 })
     await turnNavigation.waitFor({ state: 'visible', timeout: 5_000 })
 
-    await wheelUntilMounted(page, `[data-chat-call-id="${TARGET_CALL_2}"]`, -1_100)
+    await page.getByLabel('Back to bottom', { exact: true }).click()
+    await wheelUntilMounted(page, `[data-turn-process="${TOOL_TURN}"]`, -600)
+    await expandTurnProcess(page, TOOL_TURN)
+    await wheelUntilMounted(page, `[data-chat-call-id="${TARGET_CALL_2}"]`, -600)
     const toolUserKey = messageKey(toolUserEvent)
     const toolAssistantKey = assistantKey(toolAssistantEvent)
     const toolUserRow = page.locator(`[data-chat-anchor-key="${toolUserKey}"]`)

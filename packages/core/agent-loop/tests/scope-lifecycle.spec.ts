@@ -292,7 +292,10 @@ describe('agent scope lifecycle', () => {
     const { ctx, loopFiber } = await harnessWithLoop()
     onTestFinished(() => ctx.fiber.dispose())
     const cold = await createLiveSession(ctx, { id: brandString<SessionId>('projection-before-any-agent') })
-    expect(ctx.sessionProjections.getProjections(cold).values.inbox).toEqual({ 'next-turn': [], 'next-step': [] })
+    expect(ctx.sessionProjections.getProjections(cold).values.inbox).toEqual({
+      'next-turn': [], 'next-step': [], queueRevision: 0, queueActionsVersion: 2,
+    })
+    expect(cold.readonlyView().getState('inbox')?.value).toMatchObject({ receipts: [] })
     let first!: Awaited<ReturnType<typeof ctx.agents.create>>
     let second!: Awaited<ReturnType<typeof ctx.agents.create>>
     const firstOwner = await ctx.plugin(Object.assign(async (inner: Context) => {

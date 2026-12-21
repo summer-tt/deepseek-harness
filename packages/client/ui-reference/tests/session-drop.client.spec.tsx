@@ -242,7 +242,7 @@ describe('Session drop registration', () => {
     const resolveInput = vi.fn(() => shell)
     runtime.ctx.provide('conversation', { input: { for: resolveInput } })
     const fiber = runtime.ctx.plugin({
-      inject: ['slots', 'sessions', 'conversation', 'locale'],
+      inject: ['slots', 'sessions', 'workspaces', 'conversation', 'locale'],
       apply: (ctx) => { registerSessionDrop(ctx, locale.bind('reference')) },
     })
     await fiber.await()
@@ -287,6 +287,35 @@ describe('Session drop registration', () => {
     expect(b.focus).toHaveBeenCalledOnce()
     expect(b.focus.mock.invocationCallOrder[0]).toBeLessThan(addReferences.mock.invocationCallOrder[0]!)
     expect(b.shell.notices.getSnapshot()).toBeNull()
+  })
+
+  it('uses the peer address relative to the composer for a cross-Host drop', async () => {
+    const b = await bench()
+    const remote = 'zr~01234567~other' as SessionId
+    await b.runtime.sessions.add({ id: remote, summary: { title: 'Peer' } })
+    const locate = vi.fn(() => 'zr~89abcdef~other')
+    b.runtime.ctx.provide('zenSessionTargets', { locate, hostLabel: () => 'Peer', refresh: async () => {} })
+    offerMain(b)
+    dispatchDrag('dragstart', { 'application/x-dsh-session': remote })
+    expect(b.offered()?.targets.map(target => target.sessionId)).toEqual([MAIN])
+    b.zone.reference(MAIN, remote)
+    expect(locate).toHaveBeenCalledWith(MAIN, remote)
+    const text = '@Peer [DSH session target: zr~89abcdef~other]'
+    expect(b.shell.snapshot.occurrences).toMatchObject([{ label: 'Peer', ref: text, clipboardText: text }])
+  })
+
+  it('withdraws a Session archived during a drag and keeps it out of the next drag', async () => {
+    const b = await bench()
+    offerMain(b)
+    dragOther()
+    expect(b.offered()).toBeDefined()
+    await b.runtime.workspaces.update((draft) => { draft.archivedSessionIds = [OTHER] })
+    b.zone.reference(MAIN, OTHER)
+    expect(b.shell.snapshot.draft).toBe('')
+    expect(b.focus).not.toHaveBeenCalled()
+    expect(b.shell.notices.getSnapshot()).toMatchObject({ level: 'error', text: en['drop.referenceFailed'] })
+    dragOther()
+    expect(b.offered()).toBeUndefined()
   })
 
   it('labels a Session without a title with its id', async () => {

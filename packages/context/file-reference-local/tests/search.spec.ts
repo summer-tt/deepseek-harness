@@ -2,12 +2,20 @@ import { chmod, mkdir, mkdtemp, readdir, rename, rm, symlink, writeFile } from '
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import {
-  activeAtToken,
-  DEFAULT_FILE_SEARCH_EXCLUDED_DIRECTORIES,
-  formatFileMention,
-  WorkspaceFileSearch,
-} from '../src/search.ts'
+import LocalFileReferenceService from '../src/index.ts'
+import { activeAtToken, DEFAULT_FILE_SEARCH_EXCLUDED_DIRECTORIES, formatFileMention, WorkspaceFileSearch } from '../src/search.ts'
+
+it('can list an authorized draft workspace through the package entry without an Agent', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'draft-files-'))
+  try {
+    await writeFile(join(root, 'example.txt'), 'example')
+    expect(LocalFileReferenceService.defaultExcludedDirectories).toEqual(DEFAULT_FILE_SEARCH_EXCLUDED_DIRECTORIES)
+    const index = LocalFileReferenceService.createWorkspaceSearch(root)
+    try {
+      expect(await index.list('example', new AbortController().signal)).toMatchObject([{ path: 'example.txt' }])
+    } finally { index.dispose() }
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
 
 const fsControl = vi.hoisted(() => ({
   /** Absolute path whose `readdir` rejects; the injectable stand-in for chmod 0. */

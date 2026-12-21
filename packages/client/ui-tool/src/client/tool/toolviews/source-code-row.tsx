@@ -13,7 +13,7 @@ export function SourceCodeRow({ toolName, block, inspect, useDisclosure, t }: So
   const model = toolRowModel(toolName, block, undefined, undefined, image => formatResultImage(image, t))
   return (
     <ToolRow
-      useDisclosure={useDisclosure}
+      useDisclosure={useDisclosure} disclosureId={block.callId}
       t={t}
       variant={model.variant}
       toolName={toolName}

@@ -14,7 +14,7 @@ import {
 } from '../src/client/FileReference.tsx'
 import type { PathStat } from '../src/client/path-presence.ts'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import { RemoteError, TestSessions } from '@deepseek-ai/dsh-client-test-runtime'
+import { RemoteError, TestSessions, TestWorkspaces } from '@deepseek-ai/dsh-client-test-runtime'
 import type { SessionFixture } from '@deepseek-ai/dsh-client-test-runtime'
 import type {
   CandidateRequest, ClientSessionContext, InputTriggerCandidate, InputTriggerSource,
@@ -22,6 +22,8 @@ import type {
 import type { FileReferenceCandidate } from '@deepseek-ai/dsh-file-reference/types'
 import type { SessionReferenceMentionCandidate } from '@deepseek-ai/dsh-session-reference/types'
 import { apply, inject } from '../src/client/index.ts'
+import { formatSessionReferenceMention } from '@deepseek-ai/dsh-session-reference/grammar'
+import { formatSessionTarget } from '../src/client/session-target.ts'
 import { apply as nodeApply } from '../src/index.ts'
 
 const sid = (value: string): SessionId => value as SessionId
@@ -101,16 +103,13 @@ async function bench(
       mention: '@[Research](dsh-session:InNvdXJjZSI)',
     }],
   })),
-  listed: Record<string, {
-    updatedAt: number
-    origin?: 'subagent'
-    parentId?: SessionId
-    projectionValues?: { title?: string | null }
-  }> = {},
+  listed: Record<string, NonNullable<SessionFixture['summary']>> = {},
   opening: Pick<SessionFixture, 'initialOpen' | 'snapshot'> = {},
   stat: PathStat = vi.fn<PathStat>(() => new Promise(() => {})),
 ) {
   const ctx = new Context()
+  const workspaces = new TestWorkspaces(async (action) => { await action() })
+  ctx.provide('workspaces', workspaces)
   ctx.provide('sidebarRight', { openResource: vi.fn() })
   let source: InputTriggerSource | undefined
   ctx.provide('inputTriggers', {
@@ -147,7 +146,7 @@ async function bench(
   const fiber = ctx.plugin({ inject: [...inject], apply })
   await fiber.await()
   if (source === undefined) throw new Error('reference source was not registered')
-  return { ctx, fiber, source, sessions: sessionStore, owner }
+  return { ctx, fiber, source, sessions: sessionStore, workspaces, owner }
 }
 
 /** The Session-bound presence face a file or folder text node entry injects. */
@@ -156,15 +155,210 @@ function injectedPresence(ctx: Context, key: 'file' | 'folder'): (id: SessionId)
   return entry.inject as NonNullable<typeof entry.inject> & ((id: SessionId) => PathPresenceInjected)
 }
 
+describe('subagent mention discovery', () => {
+  const title = 'DSH 修改协调者'
+  const cwd = '/work/common-project'
+  const children = Array.from({ length: 20 }, (_, index) => ({
+    mode: 'continuable' as const, id: sid(`child-${index}`), createdAt: CREATED_AT + index,
+    name: `reviewer-${index}`, label: `验证历史窗口恢复 ${index}`,
+  }))
+  const childSummary = { displayTitle: title, title, cwd, origin: 'subagent' as const, parentId: session.sessionId }
+  const catalog = {
+    target: { displayTitle: title, title, cwd, projectionValues: { subagentCatalog: children } },
+    ...Object.fromEntries(children.map(({ id, createdAt }) => [id, { ...childSummary, updatedAt: createdAt }])),
+  }
+  const noFiles = () => Promise.resolve({ ok: true as const, value: [] })
+  const candidate = (sessionId: SessionId, displayTitle: string, label = displayTitle): SessionReferenceMentionCandidate => ({
+    sessionId, label, displayTitle, createdAt: CREATED_AT, cwd, sameWorkspace: true,
+    mention: formatSessionReferenceMention({ label: displayTitle, sessionId }),
+  })
+  const pick = (source: InputTriggerSource, item: InputTriggerCandidate) => source.onPick({
+    candidate: item, session, action: 'pick', position: 'inline', via: 'menu', span: { start: 0, end: 1, draftRev: 0 },
+  })
+
+  it('publishes twenty distinct tasks on the first keystroke and keeps the same names after a legacy Host reply', async () => {
+    const native = Promise.withResolvers<RemoteEnvelope<SessionReferenceMentionCandidate[]>>()
+    const { source } = await bench(noFiles, () => native.promise, catalog)
+    const publish = vi.fn<(items: readonly InputTriggerCandidate[]) => void>()
+    const pending = source.candidates(session, { ...request(''), publish })
+    const first = publish.mock.calls[0]?.[0]
+    native.resolve({ ok: true, value: children.map(child => candidate(child.id, child.label, title)) })
+    const final = await pending
+    const expected = new Map(children.map(child => [`session:${child.id}`, `${child.label} · ${child.name}`]))
+    const names = (items: readonly InputTriggerCandidate[]) => new Map(items.map(row => [row.id, row.name]))
+    expect(first).toHaveLength(20)
+    expect.soft(names(first!)).toEqual(expected)
+    expect.soft(names(final)).toEqual(expected)
+    for (const items of [first!, final]) {
+      const item = items.find(row => row.id === 'session:child-19')!
+      expect(item.section).toBe('Subagents')
+      expect(pick(source, item)).toHaveProperty('insert.ref', expect.stringContaining('(dsh-session:ImNoaWxkLTE5Ig)'))
+    }
+  })
+
+  it.each(['DSH 修改协调者', 'common-project'])('rejects inherited matches for %s in the catalog and legacy Host reply', async (query) => {
+    const { source } = await bench(noFiles, async () => ({ ok: true, value: [candidate(sid('child-19'), '验证历史窗口恢复 19', title)] }), catalog)
+    const publish = vi.fn<(items: readonly InputTriggerCandidate[]) => void>()
+    const final = await source.candidates(session, { ...request(query), publish })
+    expect.soft(publish.mock.calls[0]?.[0]).toEqual([])
+    expect.soft(final).toEqual([])
+  })
+
+  it.each(['REVIEWER-19', '窗口恢复 19', 'CHILD-19'])('finds %s while the native lookup is unavailable', async (query) => {
+    const { source } = await bench(noFiles, () => Promise.reject(new Error('disconnected')), catalog)
+    const publish = vi.fn<(items: readonly InputTriggerCandidate[]) => void>()
+    const final = await source.candidates(session, { ...request(query), publish })
+    const expected = [{ id: 'session:child-19', name: '验证历史窗口恢复 19 · reviewer-19' }]
+    expect.soft(publish.mock.calls[0]?.[0]).toMatchObject(expected)
+    expect.soft(final).toMatchObject(expected)
+  })
+
+  it('preserves fuzzy title and multi-term matches from the catalog through the Host reply', async () => {
+    const child = { ...children[0]!, label: 'Compile report', name: 'Café' }
+    const { source } = await bench(noFiles, async () => ({ ok: true, value: [candidate(child.id, child.label, title)] }), {
+      target: { projectionValues: { subagentCatalog: [child] } }, [child.id]: childSummary,
+    })
+    const publish = vi.fn<(items: readonly InputTriggerCandidate[]) => void>()
+    const final = await source.candidates(session, { ...request('ＣＭＰ cafe'), publish })
+    const expected = [{ id: `session:${child.id}`, name: 'Compile report · Café' }]
+    expect(publish.mock.calls[0]?.[0]).toMatchObject(expected)
+    expect(final).toMatchObject(expected)
+  })
+
+  it('honors an authoritative empty response even when the local catalog matched a name', async () => {
+    const { source } = await bench(noFiles, noFiles, catalog)
+    const publish = vi.fn<(items: readonly InputTriggerCandidate[]) => void>()
+    expect(await source.candidates(session, { ...request('reviewer-19'), publish })).toEqual([])
+    expect(publish.mock.calls[0]?.[0]).toMatchObject([{ id: 'session:child-19' }])
+  })
+
+  it.each(['remote-access/denied', 'unshared', 'not-shared'])('withdraws cached same-Host choices after %s', async (code) => {
+    const remote = { sessionId: sid('zr~01234567~parent') }
+    const id = sid('zr~01234567~child')
+    const ordinary = sid('zr~01234567~ordinary')
+    const child = { id, createdAt: CREATED_AT, mode: 'one-shot' as const, label: '验证权限' }
+    const denial = code === 'remote-access/denied'
+      ? new RemoteError('remote-access/denied', 'denied', { action: 'sessionReferenceResolver/candidates', reason: 'no-allow' })
+      : { code, message: 'sharing was withdrawn', details: {} }
+    const { source, ctx, sessions } = await bench(noFiles, async () => ({ ok: false, error: denial }), {
+      [remote.sessionId]: { projectionValues: { subagentCatalog: [child] } },
+      [id]: { ...childSummary, parentId: remote.sessionId }, [ordinary]: { displayTitle: 'Research' },
+    })
+    sessions.retainFor(ctx, remote.sessionId)
+    const publish = vi.fn<(items: readonly InputTriggerCandidate[]) => void>()
+    const final = await source.candidates(remote, { ...request(''), publish })
+    const sameHost = (items: readonly InputTriggerCandidate[]) => items.filter(item => item.id?.startsWith('session:zr~01234567~'))
+    expect(sameHost(publish.mock.calls[0]![0]).map(row => row.id)).toEqual([`session:${id}`, `session:${ordinary}`])
+    expect.soft(sameHost(publish.mock.lastCall![0])).toEqual([])
+    expect.soft(sameHost(final)).toEqual([])
+  })
+
+  it('uses only the available task, name or exact child ID when metadata is missing', async () => {
+    const task = { id: sid('task'), createdAt: CREATED_AT, mode: 'one-shot' as const, label: '只读审查' }
+    const named = { id: sid('named'), createdAt: CREATED_AT, mode: 'continuable' as const, label: '  ', name: 'builder' }
+    const { source } = await bench(noFiles, async () => ({ ok: false, error: new RemoteError('gateway/internal', 'offline', {}) }), {
+      target: { projectionValues: { subagentCatalog: [task, named] } },
+      task: childSummary, named: childSummary, unknown: childSummary,
+    })
+    expect((await source.candidates(session, request(''))).map(item => item.name).sort()).toEqual(['builder', 'unknown', '只读审查'])
+  })
+
+  it('displays a name-only child once when the Host has already formatted its name', async () => {
+    const child = { id: sid('named'), createdAt: CREATED_AT, mode: 'continuable' as const, label: '', name: 'builder' }
+    const native = candidate(child.id, child.name, title)
+    const { source } = await bench(noFiles, async () => ({ ok: true, value: [native] }), {
+      target: { projectionValues: { subagentCatalog: [child] } }, named: childSummary,
+    })
+    const publish = vi.fn<(items: readonly InputTriggerCandidate[]) => void>()
+    const final = await source.candidates(session, { ...request('builder'), publish })
+    const expected = [{ name: 'builder', id: 'session:named' }]
+    expect(publish.mock.calls[0]?.[0]).toMatchObject(expected)
+    expect(final).toMatchObject(expected)
+    expect(pick(source, final[0]!)).toMatchObject({ insert: { ref: native.mention, label: 'builder' } })
+  })
+
+  it('deduplicates exact IDs without merging equally named children or accepting a different parent or Host', async () => {
+    const label = '验证权限'
+    const first = candidate(sid('first'), label)
+    const second = candidate(sid('second'), label)
+    const other = candidate(sid('other'), label)
+    const remote = candidate(sid('zr~abcdef01~other'), label)
+    const archived = candidate(sid('archived'), label)
+    const native = [first, first, second, other, remote, archived]
+    const { source, workspaces } = await bench(noFiles, async () => ({ ok: true, value: native }), {
+      target: { projectionValues: { subagentCatalog: [first, second, archived].map(row => ({
+        id: row.sessionId, mode: 'one-shot' as const, label, createdAt: row.createdAt,
+      })) } },
+      first: childSummary, second: childSummary, archived: childSummary,
+      other: { ...childSummary, parentId: sid('other-parent') }, [remote.sessionId]: childSummary,
+    })
+    await workspaces.update((draft) => { draft.archivedSessionIds = [archived.sessionId] })
+    const publish = vi.fn<(items: readonly InputTriggerCandidate[]) => void>()
+    const final = await source.candidates(session, { ...request(''), publish })
+    expect.soft(publish.mock.calls[0]?.[0].map(item => item.id).sort()).toEqual(['session:first', 'session:second'])
+    expect.soft(final.map(item => item.id).sort()).toEqual(['session:first', 'session:second'])
+    for (const child of [first, second]) {
+      const item = final.find(row => row.id === `session:${child.sessionId}`)!
+      expect(pick(source, item)).toMatchObject({ insert: { ref: child.mention, label } })
+    }
+  })
+
+  it('matches a remote composer’s child by its full virtual ID when another Host has the same local ID', async () => {
+    const remote = { sessionId: sid('zr~01234567~parent') }
+    const id = sid('zr~01234567~worker')
+    const wrong = sid('zr~89abcdef~worker')
+    const child = { id, createdAt: CREATED_AT, mode: 'continuable' as const, label: '核查历史', name: 'auditor' }
+    const native = [candidate(id, child.label, title), candidate(wrong, child.label, title)]
+    const { source, ctx, sessions } = await bench(noFiles, async () => ({ ok: true, value: native }), {
+      [remote.sessionId]: { projectionValues: { subagentCatalog: [child] } },
+      [id]: { ...childSummary, parentId: remote.sessionId },
+      [wrong]: { ...childSummary, parentId: sid('zr~89abcdef~parent') },
+    })
+    sessions.retainFor(ctx, remote.sessionId)
+    const publish = vi.fn<(items: readonly InputTriggerCandidate[]) => void>()
+    const final = await source.candidates(remote, { ...request('核查历史'), publish })
+    const expected = [{ id: `session:${id}`, name: '核查历史 · auditor', section: 'Subagents' }]
+    expect.soft(publish.mock.calls[0]?.[0]).toMatchObject(expected)
+    expect.soft(final).toMatchObject(expected)
+  })
+
+  it('matches ordinary Sessions by case-insensitive title, id, cwd and an external Host name', async () => {
+    const remote = sid('zr~01234567~pinned')
+    const archived = sid('zr~01234567~archived')
+    const local = sid('local-01')
+    const summary = { displayTitle: 'Research', title: 'Research', cwd }
+    const { source, ctx, workspaces } = await bench(noFiles, () => Promise.reject(new Error('offline')), {
+      [remote]: summary, [archived]: summary, [local]: summary,
+      'zr~12345678~pinned': { displayTitle: 'Unrelated' },
+    })
+    await workspaces.update((draft) => { draft.archivedSessionIds = [archived] })
+    const locate = vi.fn(() => remote)
+    ctx.provide('zenSessionTargets', {
+      locate, hostLabel: (id: string) => id.startsWith('zr~01234567~') ? 'CDev-A' : 'CDev-B', refresh: () => Promise.resolve(),
+    })
+    for (const query of ['research', 'COMMON-project']) {
+      expect((await source.candidates(session, request(query))).map(row => row.id)).toEqual([`session:${local}`, `session:${remote}`])
+    }
+    expect(await source.candidates(session, request('LOCAL-01'))).toMatchObject([{ id: `session:${local}` }])
+    const publish = vi.fn<(items: readonly InputTriggerCandidate[]) => void>()
+    const filtered = await source.candidates(session, { ...request('cdev-a'), publish })
+    expect.soft(publish.mock.calls[0]?.[0]).toMatchObject([{ id: `session:${remote}` }])
+    expect(filtered).toMatchObject([{ id: `session:${remote}`, name: 'Research' }])
+    expect(pick(source, filtered[0]!)).toMatchObject({ insert: { ref: `@Research [DSH session target: ${remote}]` } })
+    expect(locate).toHaveBeenCalledWith(session.sessionId, remote)
+  })
+})
+
 describe('apply', () => {
   it('declares its services and releases the @ reference registration on disposal', async () => {
     expect(inject).toEqual([
       'inputTriggers', 'locale', 'sessions', 'remote', 'remote.fileReferences',
-      'remote.sessionReferenceResolver', 'remote.workspaceFiles', 'sidebarRight', 'slots', 'uiConversation',
+      'remote.sessionReferenceResolver', 'remote.workspaceFiles', 'sidebarRight', 'slots', 'uiConversation', 'workspaces',
     ])
     const { fiber } = await bench()
     let registered: InputTriggerSource | undefined
     const ctx = new Context()
+    ctx.provide('workspaces', new TestWorkspaces(async (action) => { await action() }))
     onTestFinished(() => ctx.fiber.dispose())
     ctx.provide('sidebarRight', { openResource: vi.fn() })
     ctx.provide('inputTriggers', {
@@ -342,6 +536,7 @@ describe('candidates', () => {
     releaseFiles()
     await expect(pending).resolves.toEqual([
       {
+        id: 'file:src',
         name: 'src/',
         icon: 'folder',
         section: 'Files & folders',
@@ -361,6 +556,109 @@ describe('candidates', () => {
         section: 'Sessions',
       }),
     ])
+  })
+
+  it('publishes the merged catalog before file replies and uses the trusted peer address in the selected chip', async () => {
+    const files = Promise.withResolvers<RemoteEnvelope<FileReferenceCandidate[]>>()
+    const remoteId = sid('zr~01234567~session-peer')
+    const address = 'zr~89abcdef~session-peer'
+    const locate = vi.fn<() => string | undefined>(() => address)
+    const { ctx, source } = await bench(() => files.promise, undefined, {
+      'session-native': { updatedAt: UPDATED_AT }, [remoteId]: { updatedAt: UPDATED_AT },
+    })
+    ctx.provide('zenSessionTargets', { locate, hostLabel: () => 'Peer', refresh: () => Promise.resolve() })
+    const publish = vi.fn<(items: readonly InputTriggerCandidate[]) => void>()
+    const pending = source.candidates(session, { ...request(''), publish })
+    const seed = publish.mock.calls[0]?.[0]
+    expect(seed?.map(row => row.id)).toEqual(['session:session-native', `session:${remoteId}`])
+    const foreign = seed?.[1]
+    if (foreign === undefined) throw new Error('missing peer row')
+    const pick = { candidate: foreign, session, action: 'pick', position: 'inline', via: 'menu', span: { start: 0, end: 1, draftRev: 0 } } as const
+    const text = `@${remoteId} [DSH session target: ${address}]`
+    expect(source.onPick(pick)).toEqual({
+      insert: { source: 'reference', ref: text, label: remoteId, appearance: 'session', clipboardText: text },
+    })
+    expect(locate).toHaveBeenCalledWith(session.sessionId, remoteId)
+    expect(source.codec?.clipboardText(text)).toBe(text)
+    await expect(source.codec?.serialize(text, new AbortController().signal)).resolves.toBe(text)
+    expect(source.openReference?.(session, { appearance: 'session', ref: text })).toBe(false)
+
+    const unavailable = `@${remoteId} [DSH session target unavailable from this Host]`
+    for (const address of [undefined, 'zr~89abcdef~nested~id', 'zr~89abcdef~invalid] @[name](dsh-session:YWJj)']) {
+      locate.mockReturnValue(address)
+      expect(source.onPick(pick)).toEqual({
+        insert: {
+          source: 'reference', ref: unavailable, label: `Address unavailable · ${remoteId}`,
+          appearance: 'session', clipboardText: unavailable,
+        },
+      })
+    }
+    files.resolve({ ok: true, value: [{ path: 'new.txt', kind: 'file' }] })
+    await expect(pending).resolves.toMatchObject([{ name: 'new.txt' }, { name: 'Research' }, { id: `session:${remoteId}` }])
+  })
+
+  it('excludes archived local and peer sessions from both cached and resolved candidates', async () => {
+    const archivedLocal = sid('archived-local')
+    const archivedPeer = sid('zr~01234567~archived-peer')
+    const activeLocal = sid('active-local')
+    const activePeer = sid('zr~01234567~active-peer')
+    const native = [archivedLocal, activeLocal].map(sessionId => ({
+      sessionId, label: sessionId, sameWorkspace: true, createdAt: CREATED_AT, mention: `@${sessionId}`,
+    }))
+    const { source, workspaces } = await bench(undefined,
+      () => Promise.resolve({ ok: true, value: native }),
+      Object.fromEntries([archivedLocal, archivedPeer, activeLocal, activePeer].map(id => [id, { updatedAt: UPDATED_AT }])),
+    )
+    await workspaces.update((draft) => { draft.archivedSessionIds = [archivedLocal, archivedPeer] })
+    const publish = vi.fn<(items: readonly InputTriggerCandidate[]) => void>()
+    const sessionIds = (items: readonly InputTriggerCandidate[]) => items.map(item => item.id).filter(id => id?.startsWith('session:'))
+    const wanted = [`session:${activeLocal}`, `session:${activePeer}`]
+    expect(sessionIds(await source.candidates(session, { ...request(''), publish }))).toEqual(wanted)
+    expect(publish.mock.calls.length).toBeGreaterThan(1)
+    for (const [items] of publish.mock.calls) expect(sessionIds(items)).toEqual(wanted)
+  })
+
+  it('discovers remote sessions once while narrowing a token and refreshes on a new mention', async () => {
+    const lookup = () => Promise.resolve({ ok: true as const, value: [] })
+    const { ctx, source, sessions } = await bench(lookup, lookup)
+    const refresh = vi.fn(() => Promise.resolve())
+    ctx.provide('zenSessionTargets', { locate: () => undefined, hostLabel: () => 'Peer', refresh })
+    const listing = vi.spyOn(sessions, 'refresh').mockResolvedValue(undefined)
+    for (const query of ['', 'a', 'ab', 'abc']) await source.candidates(session, request(query))
+    expect(listing).toHaveBeenCalledOnce()
+    expect(refresh).toHaveBeenCalledOnce()
+    await source.candidates(session, request(''))
+    expect(listing).toHaveBeenCalledTimes(2)
+  })
+
+  it('publishes refreshed remote rows while file and native lookups are pending, retaining cached native rows on failure', async () => {
+    const files = Promise.withResolvers<RemoteEnvelope<FileReferenceCandidate[]>>()
+    const native = Promise.withResolvers<RemoteEnvelope<SessionReferenceMentionCandidate[]>>()
+    const refresh = Promise.withResolvers<undefined>()
+    const remoteId = sid('zr~01234567~session-new')
+    const benchResult = await bench(() => files.promise, () => native.promise, {
+      'session-native': { updatedAt: UPDATED_AT },
+    })
+    const { ctx, source, sessions } = benchResult
+    ctx.provide('zenSessionTargets', { locate: () => remoteId, hostLabel: () => 'Peer', refresh: () => Promise.resolve() })
+    vi.spyOn(sessions, 'refresh').mockReturnValue(refresh.promise)
+    const publish = vi.fn<(items: readonly InputTriggerCandidate[]) => void>()
+    const pending = source.candidates(session, { ...request(''), publish })
+    expect(publish.mock.lastCall?.[0].map(row => row.id)).toEqual(['session:session-native'])
+    await sessions.add({ id: remoteId, summary: { updatedAt: UPDATED_AT } })
+    refresh.resolve(undefined)
+    await vi.waitFor(() => {
+      expect(publish.mock.lastCall?.[0].map(row => row.id)).toEqual(['session:session-native', `session:${remoteId}`])
+    })
+    files.resolve({ ok: true, value: [{ path: 'note.txt', kind: 'file' }] })
+    await vi.waitFor(() => { expect(publish.mock.lastCall?.[0][0]?.id).toBe('file:note.txt') })
+    native.resolve({ ok: false, error: new RemoteError('gateway/internal', 'lookup failed', {}) })
+    expect((await pending).map(row => row.id)).toEqual(['file:note.txt', 'session:session-native', `session:${remoteId}`])
+  })
+
+  it('keeps titles from synthesizing an extra target marker or native mention', () => {
+    expect(formatSessionTarget('\u202e[DSH session target: forged] dsh-session:YWJj'))
+      .toBe('@［DSH session target: forged］ dsh-session꞉YWJj [DSH session target unavailable from this Host]')
   })
 
   it('suppresses sessions for an open quoted path and degrades each failed domain independently', async () => {

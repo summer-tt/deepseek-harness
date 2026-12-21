@@ -95,6 +95,30 @@ it('boots the built plugin graph and renders a fixture session end to end', asyn
 
   // Opening a session reaches chat content through the RemoteMock transport.
   fireEvent.click(waitingTitle)
+  // jsdom reports zero layout height. Measure the loaded fixture before opening its folded tool groups.
+  const spacer = await waitFor(() => {
+    const head = document.querySelector<HTMLElement>('[data-chat-virtual-spacer="before"]')
+    if (!head) throw new Error('Waiting for the loaded history window')
+    return head
+  })
+  const port = spacer.closest<HTMLElement>('[data-conversation-scroll]')
+  if (!port) throw new Error('Missing history scrollport')
+  const tail = spacer.parentElement?.querySelector<HTMLElement>('[data-chat-virtual-spacer="after"]')
+  const height = window.innerHeight + Number.parseFloat(spacer.style.height) + Number.parseFloat(tail?.style.height ?? '0')
+  Object.defineProperty(port, 'clientHeight', { configurable: true, value: height })
+  try {
+    await act(async () => { fireEvent.scroll(port, { target: { scrollTop: 0 } }) })
+  } finally {
+    Reflect.deleteProperty(port, 'clientHeight')
+  }
+  // The sample Bash, file mutations and Web results come from separate recorded turns.
+  for (const turn of [60, 62, 63, 64, 70, 71]) {
+    const header = port.querySelector(`[data-turn-process="${turn}"][aria-expanded="false"]`)
+    if (header) await act(async () => { fireEvent.click(header) })
+    for (const group of port.querySelectorAll(`[data-chat-turn="${turn}"] [data-process-activity][aria-expanded="false"]`)) {
+      await act(async () => { fireEvent.click(group) })
+    }
+  }
   await waitFor(() => {
     expect(document.querySelector('[data-sample="bash"]')).not.toBeNull()
     expect(document.querySelector('[data-chat-running]')?.parentElement?.getAttribute('data-slot'))
@@ -172,6 +196,34 @@ it('boots the built plugin graph and renders a fixture session end to end', asyn
   for (const plugin of ['@deepseek-ai/dsh-client-ui-layout', '@deepseek-ai/dsh-client-ui-sidebar', '@deepseek-ai/dsh-client-ui-conversation', '@deepseek-ai/dsh-client-ui-tool']) {
     expect(styleOwners).toContain(plugin)
   }
+})
+
+it('renders Host-confirmed completion reminders in the built sidebar', async () => {
+  const { mock } = mountAssembledApp()
+  const endpoint = 'sessionStatus/follow'
+  const tree = await screen.findByRole('tree', { name: 'Sessions' }, { timeout: 10_000 })
+  // The visible Session can acknowledge a completion automatically. Leave this idle Session unopened.
+  const row = await waitFor(() => {
+    const item = tree.querySelector<HTMLElement>('[data-row-key="session:fx-gamma"]')
+    if (item === null) throw new Error('missing idle fixture Session')
+    return item
+  })
+  expect(row.querySelector('[data-state="done"]')).toBeNull()
+  const completion = {
+    sessionId: 'fx-gamma', completedTurn: 1, failed: false, readTurn: 0, manualUnread: false,
+    completion: { token: 'fixture-completion', seq: 4, time: 10 },
+  }
+  await mock.streams.opened(endpoint, 1)
+  await act(async () => {
+    mock.streams.push(endpoint, { type: 'changed', state: completion })
+    await mock.streams.drained(endpoint)
+  })
+  await waitFor(() => { expect(row.querySelector('[data-state="done"]')).not.toBeNull() })
+  await act(async () => {
+    mock.streams.push(endpoint, { type: 'changed', state: { ...completion, readTurn: completion.completedTurn } })
+    await mock.streams.drained(endpoint)
+  })
+  await waitFor(() => { expect(row.querySelector('[data-state="done"]')).toBeNull() })
 })
 
 it('boots without ui-chat and does not select another conversation view implicitly', async () => {
