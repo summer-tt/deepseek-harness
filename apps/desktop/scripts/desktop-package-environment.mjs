@@ -27,8 +27,14 @@ const AMBIENT_RELEASE_SETTING = /^(?:DSH_DESKTOP_(?:APP_ID|AUTO_UPDATE_ENV|MANDA
  * @returns {NodeJS.ProcessEnv} Unsigned build environment with the standard application identifier and no update policy.
  */
 export function localUnsignedPackageEnvironment(environment = process.env) {
+  const inherited = Object.fromEntries(Object.entries(environment).filter(([name]) => !AMBIENT_RELEASE_SETTING.test(name)))
+  // An unsigned Mac build still needs an explicitly selected Electron download proxy.
+  // Keep signing, update, and other release settings isolated from this local-only path.
+  if (environment.DSH_DESKTOP_MACOS_DOWNLOAD_PROXY !== undefined) {
+    inherited.DSH_DESKTOP_MACOS_DOWNLOAD_PROXY = environment.DSH_DESKTOP_MACOS_DOWNLOAD_PROXY
+  }
   return {
-    ...Object.fromEntries(Object.entries(environment).filter(([name]) => !AMBIENT_RELEASE_SETTING.test(name))),
+    ...inherited,
     DSH_DESKTOP_APP_ID: 'com.deepseek.harness',
     DSH_DESKTOP_UNSIGNED: '1',
   }
