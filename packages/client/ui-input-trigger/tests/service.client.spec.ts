@@ -351,12 +351,10 @@ describe('track', () => {
       expect(cmd.pending[0]!.query).toBe('')
 
       controller.track('@g', 2, { tier: 'plain' }, 2)
-      console.log('DEBUG @g state', controller.menu.getSnapshot())
       expect(cmd.pending[0]!.signal.aborted).toBe(true)
       const firstNonEmpty = cmd.pending[1]
 
       controller.track('@go', 3, { tier: 'plain' }, 3)
-      console.log('DEBUG @ pending', cmd.pending.map(item => ({ query: item.query, aborted: item.signal.aborted })))
       // Implementations may launch the first non-empty query immediately, or
       // include it in the same short trailing window as later refinements.
       if (firstNonEmpty === undefined) expect(cmd.pending).toHaveLength(1)
