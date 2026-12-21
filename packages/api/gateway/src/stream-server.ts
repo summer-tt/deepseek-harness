@@ -59,6 +59,7 @@ class SocketMonitor {
   private missed = 0
   private buffered = false
   private peakQueuedBytes = 0
+  private cumulativeBytes = 0
   timedOut = false
 
   constructor(
@@ -66,13 +67,14 @@ class SocketMonitor {
     private readonly socket: WebSocket,
     private readonly emit: DiagnosticSink,
     private readonly budget: DownlinkBudget,
+    private readonly peerId: string,
   ) {
     const query = new URLSearchParams(req.url?.split('?', 2)[1])
     this.connectionId = diagnosticId(query.get('connectionId')) ?? randomUUID()
     this.log('ws.accepted', 'info')
     socket.once('close', (code) => {
       this.log('ws.closed', code === 1000 || code === 1001 ? 'info' : 'warn', {
-        code, durationMs: Math.round(performance.now() - this.started),
+        code, durationMs: Math.round(performance.now() - this.started), ...this.backlog(),
       })
     })
     socket.on('pong', () => {
@@ -98,7 +100,7 @@ class SocketMonitor {
   private backlog(): Record<string, number> {
     return {
       queuedBytes: this.budget.queuedBytes, bufferedBytes: this.socket.bufferedAmount,
-      waitingStreams: this.budget.waitingStreams, peakQueuedBytes: this.peakQueuedBytes,
+      waitingStreams: this.budget.waitingStreams, peakQueuedBytes: this.peakQueuedBytes, cumulativeBytes: this.cumulativeBytes,
     }
   }
 
@@ -140,8 +142,12 @@ class SocketMonitor {
   }
 
   log(event: string, level: string, fields: Record<string, unknown> = {}): void {
-    this.emit({ event, level, connectionId: this.connectionId, ...fields })
+    this.emit({ event, level, connectionId: this.connectionId, peerId: this.peerId, ...fields })
   }
+
+  written(bytes: number): void { this.cumulativeBytes += bytes }
+
+  get cumulativeBytesWritten(): number { return this.cumulativeBytes }
 
   backpressure(stream: StreamMetrics): void {
     this.markBuffered()
@@ -245,7 +251,7 @@ export class RemoteStreamMuxServer {
   handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer, peer: PeerScope): void {
     this.server.handleUpgrade(req, socket, head, (websocket) => {
       const budget = new DownlinkBudget(this.streamOutboxBytes)
-      const diagnostic = new SocketMonitor(req, websocket, this.emit, budget)
+      const diagnostic = new SocketMonitor(req, websocket, this.emit, budget, String(peer.id))
       this.diagnostics.set(websocket, diagnostic)
       const release = bindPeer(websocket, peer, diagnostic)
       if (release === undefined) return
@@ -627,7 +633,8 @@ class RemoteStreamMuxConnection {
       active.outbox.close()
       const { label, ordinal, started, frames, bytes, firstItemMs, maxWriteMs } = active.metrics
       this.diagnostic.log('ws.stream', this.diagnostic.timedOut ? 'info' : 'debug', {
-        stream: label, streamNumber: ordinal, frames, bytes, firstItemMs, maxWriteMs, durationMs: Math.round(performance.now() - started),
+        stream: label, streamNumber: ordinal, frames, bytes, cumulativeBytes: this.diagnostic.cumulativeBytesWritten,
+        firstItemMs, maxWriteMs, durationMs: Math.round(performance.now() - started),
       })
     }
     void done.then(remove, remove)
@@ -863,6 +870,7 @@ class RemoteStreamMuxConnection {
               Math.round(performance.now() - write.queuedAt),
             )
           }
+          this.diagnostic.written(write.bytes)
           write.resolve()
         }
         finish()

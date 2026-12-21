@@ -65,15 +65,15 @@ it('keeps only bounded recovery counts, event outcomes and Host queue measuremen
   vi.stubEnv('DSH_DESKTOP_DIAGNOSTICS', undefined)
   vi.stubEnv('DSH_CONNECTION_LOG_LEVEL', 'info')
   const write = vi.spyOn(console, 'error').mockImplementation(() => {})
-  const backlog = { queuedBytes: 20, bufferedBytes: 18, waitingStreams: 3 }
+  const backlog = { queuedBytes: 20, bufferedBytes: 18, waitingStreams: 3, cumulativeBytes: 1024 }
   emitDiagnostic({ event: 'ws.heartbeat_timeout', level: 'warn', ...backlog })
   const data = { ...backlog, component: 'renderer', level: 'info', private: 'secret' }
-  emitDiagnostic({ ...data, event: 'connection.history_recovery', active: 2, queued: 9, mainView: 1, recentViews: 10, other: -1 })
+  emitDiagnostic({ ...data, event: 'connection.history_recovery', active: 2, queued: 9, batch: 4, sessions: 3, mainView: 1, recentViews: 10, other: -1 })
   emitDiagnostic({ ...data, event: 'connection.events_ended', outcome: 'delivery-failed' })
   emitDiagnostic({ ...data, event: 'connection.events_ended', outcome: 'secret' })
   const records = write.mock.calls.map(([line]) => JSON.parse(String(line)) as Record<string, unknown>)
   expect(records[0]).toMatchObject(backlog)
-  expect(records[1]).toMatchObject({ active: 2, queued: 9, mainView: 1, recentViews: 10 })
+  expect(records[1]).toMatchObject({ active: 2, queued: 9, batch: 4, sessions: 3, mainView: 1, recentViews: 10 })
   expect(records[1]).not.toHaveProperty('other')
   expect(records[2]).toMatchObject({ outcome: 'delivery-failed' })
   expect(JSON.stringify(records.slice(1))).not.toMatch(/secret|queuedBytes|waitingStreams|bufferedBytes/u)

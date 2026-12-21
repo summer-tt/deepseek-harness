@@ -28,7 +28,7 @@ const labels = {
 const numeric = ['code', 'attempt', 'attempts', 'generation', 'durationMs', 'delayMs', 'missedHeartbeats',
   'lastAliveAgoMs', 'timeoutMs', 'affected', 'bytes', 'rttMs', 'lagMs', 'ts']
 const hostNumeric = [...numeric, 'streamNumber', 'frames', 'firstItemMs', 'maxWriteMs', 'peakQueuedBytes',
-  'queuedBytes', 'bufferedBytes', 'waitingStreams']
+  'queuedBytes', 'bufferedBytes', 'waitingStreams', 'cumulativeBytes']
 const streams = new Set(['session/control', 'session/follow', 'workspace/follow', '$events', 'other'])
 
 /** Project only diagnostic fields. Renderer input cannot name another component or supply free text. */
@@ -49,7 +49,7 @@ export function connectionRecord(input: unknown, origin: 'renderer' | 'host') {
   }
   if (typeof data.wasClean === 'boolean') fields.wasClean = data.wasClean
   if (event === 'connection.history_recovery') {
-    for (const key of ['active', 'queued', 'mainView', 'sidechat', 'recentViews', 'other']) {
+    for (const key of ['active', 'queued', 'mainView', 'sidechat', 'recentViews', 'other', 'batch', 'sessions']) {
       const value = data[key]
       if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) fields[key] = value
     }

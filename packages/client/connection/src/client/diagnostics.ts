@@ -13,6 +13,8 @@ export type RecoveryReport =
     readonly sidechat: number
     readonly recentViews: number
     readonly other: number
+    readonly batch?: number
+    readonly sessions?: number
   }
 
 type EventName = 'network.online' | 'network.offline' | 'ws.closed' | 'ws.error'
@@ -123,9 +125,12 @@ export class ConnectionDiagnostics {
       const now = performance.now()
       if (now < this.nextRecoveryReport) return
       this.nextRecoveryReport = now + 1000
-      const { active, queued, mainView, sidechat, recentViews, other } = input
+      const { active, queued, mainView, sidechat, recentViews, other, batch, sessions } = input
       this.report({ ...this.current, component: 'renderer', ts: Date.now(), level: 'info', event,
-        active, queued, mainView, sidechat, recentViews, other })
+        active, queued, mainView, sidechat, recentViews, other,
+        ...batch === undefined ? {} : { batch },
+        ...sessions === undefined ? {} : { sessions },
+      })
     } catch (_reportFailed) { /* A missing bridge must not affect authorization or stream cleanup. */ }
   }
 

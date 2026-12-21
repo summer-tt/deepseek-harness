@@ -6,7 +6,7 @@ const PRIORITY = { mainView: 0, sidechat: 1, other: 2, recentViews: 3 }
 type Source = keyof typeof PRIORITY
 
 /** Current physical openings, grouped by each Session's highest-priority reference. */
-export type HistoryRecoveryCounts = Record<Source | 'active' | 'queued', number>
+export type HistoryRecoveryCounts = Record<Source | 'active' | 'queued' | 'batch' | 'sessions', number>
 
 interface Opening {
   readonly id: SessionId
@@ -96,13 +96,16 @@ export class HistoryRecovery {
   }
 
   private dispatch(): void {
-    const counts: HistoryRecoveryCounts = { active: 0, queued: 0, mainView: 0, sidechat: 0, recentViews: 0, other: 0 }
+    const counts: HistoryRecoveryCounts = { active: 0, queued: 0, mainView: 0, sidechat: 0, recentViews: 0, other: 0,
+      batch: this.openings.size, sessions: 0 }
+    const sessionIds = new Set<SessionId>()
     const waiting: { opening: Opening; source: Source }[] = []
     let background = 0
     let demoted: Opening | undefined
     let main: Opening | undefined
     for (const opening of this.openings.values()) {
       const source = this.source(opening.id)
+      sessionIds.add(opening.id)
       counts[source]++
       if (opening.slot !== 'waiting') {
         counts.active++
@@ -138,6 +141,7 @@ export class HistoryRecovery {
       admit(next.opening, 'background')
     }
     counts.queued = this.openings.size - counts.active
+    counts.sessions = sessionIds.size
     if (this.openings.size === 0) this.preferOldest = false
     this.report?.(counts)
   }

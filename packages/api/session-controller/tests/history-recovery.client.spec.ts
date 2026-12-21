@@ -63,7 +63,7 @@ it('admits every cold view immediately, then budgets physical retries per openin
   expect(mock.streams.fail(FOLLOW, new RemoteStreamCarrierError('carrier lost'))).toBe(12)
   await vi.waitFor(() => { expect(openings.map(item => item.id)).toEqual([ids[11], ids[10], ids[0]]) })
   expect(report).toHaveBeenCalledWith({
-    event: 'connection.history_recovery', active: 3, queued: 9, mainView: 1, sidechat: 1, recentViews: 10, other: 0,
+    event: 'connection.history_recovery', active: 3, queued: 9, mainView: 1, sidechat: 1, recentViews: 10, other: 0, batch: 12, sessions: 12,
   })
   // A healthy replacement stays subscribed after publishing. The next recent view still gets a slot.
   openings[2]!.publish()
@@ -88,7 +88,7 @@ it('admits every cold view immediately, then budgets physical retries per openin
   await vi.waitFor(() => { expect(promoted.binding.session.getSnapshot().historyAvailability).toBe('confirmed') })
   expect(openings).toHaveLength(6)
   expect(report).toHaveBeenLastCalledWith({
-    event: 'connection.history_recovery', active: 0, queued: 0, mainView: 0, sidechat: 0, recentViews: 0, other: 0,
+    event: 'connection.history_recovery', active: 0, queued: 0, mainView: 0, sidechat: 0, recentViews: 0, other: 0, batch: 0, sessions: 0,
   })
 })
 

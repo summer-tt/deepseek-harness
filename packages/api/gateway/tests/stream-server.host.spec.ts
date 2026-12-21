@@ -177,8 +177,9 @@ describe('Remote stream mux server carrier lifecycle', () => {
     const first = entry.records.find(row => row.event === 'ws.stream' && row.streamNumber === 1)
     expect(first?.connectionId).toEqual(expect.any(String))
     expect(connectionIds).toEqual([first?.connectionId, first?.connectionId])
-    expect(first).toMatchObject({ stream: 'session/control', frames: 2, level: 'debug', connectionId: entry.records[0]?.connectionId,
+    expect(first).toMatchObject({ stream: 'session/control', frames: 2, level: 'debug', peerId: 'fixture-peer', connectionId: entry.records[0]?.connectionId,
       bytes: Buffer.byteLength(itemFrame('private-id', 'private-value')) + Buffer.byteLength(itemFrame('private-id', 2)) })
+    expect(first?.cumulativeBytes).toBeGreaterThanOrEqual(first?.bytes as number)
     expect(first?.firstItemMs).toBeGreaterThanOrEqual(0)
     expect(first?.maxWriteMs).toBeGreaterThanOrEqual(0)
     expect(entry.records).toContainEqual(expect.objectContaining({ event: 'ws.stream', streamNumber: 2, stream: 'other' }))

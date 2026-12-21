@@ -741,7 +741,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'HistoryRecoveryCounts',
-    declaration: 'export type HistoryRecoveryCounts = Record<Source | \'active\' | \'queued\', number>;',
+    declaration: 'export type HistoryRecoveryCounts = Record<Source | \'active\' | \'queued\' | \'batch\' | \'sessions\', number>;',
   },
   {
     name: 'HocShare',
@@ -965,7 +965,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'RecoveryReport',
-    declaration: 'export type RecoveryReport = {\n    readonly event: \'connection.events_ended\';\n    readonly outcome: \'ended\' | \'error\' | \'delivery-failed\' | \'cancelled\';\n} | {\n    readonly event: \'connection.history_recovery\';\n    readonly active: number;\n    readonly queued: number;\n    readonly mainView: number;\n    readonly sidechat: number;\n    readonly recentViews: number;\n    readonly other: number;\n};',
+    declaration: 'export type RecoveryReport = {\n    readonly event: \'connection.events_ended\';\n    readonly outcome: \'ended\' | \'error\' | \'delivery-failed\' | \'cancelled\';\n} | {\n    readonly event: \'connection.history_recovery\';\n    readonly active: number;\n    readonly queued: number;\n    readonly mainView: number;\n    readonly sidechat: number;\n    readonly recentViews: number;\n    readonly other: number;\n    readonly batch?: number;\n    readonly sessions?: number;\n};',
   },
   {
     name: 'RegisterFactory',

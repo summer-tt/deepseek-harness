@@ -23,7 +23,7 @@ const counters = [
   'lastAliveAgoMs', 'timeoutMs', 'affected', 'bytes', 'rttMs', 'lagMs',
 ]
 const hostCounters = [...counters, 'streamNumber', 'frames', 'firstItemMs', 'maxWriteMs', 'peakQueuedBytes',
-  'queuedBytes', 'bufferedBytes', 'waitingStreams']
+  'queuedBytes', 'bufferedBytes', 'waitingStreams', 'cumulativeBytes']
 const streams = new Set(['session/control', 'session/follow', 'workspace/follow', '$events'])
 
 /**
@@ -46,7 +46,7 @@ export function projectRecovery(input: RecordFields, record: RecordFields): void
       record.outcome = outcome
     }
   } else if (input.event === 'connection.history_recovery') {
-    for (const key of ['active', 'queued', 'mainView', 'sidechat', 'recentViews', 'other']) {
+    for (const key of ['active', 'queued', 'mainView', 'sidechat', 'recentViews', 'other', 'batch', 'sessions']) {
       const value = input[key]
       if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) record[key] = value
     }
@@ -72,7 +72,7 @@ function project(input: RecordFields, now: number): RecordFields | undefined {
     record.ts = ts
     record.receivedAt = now
   }
-  for (const key of ['connectionId', 'previousConnectionId', 'operationId']) {
+  for (const key of ['connectionId', 'previousConnectionId', 'operationId', 'peerId']) {
     const value = input[key]
     if (typeof value === 'string' && uuid.test(value)) record[key] = value
   }
