@@ -148,6 +148,15 @@ it('rejects same-URL child frames and removes quit from renderer privileges', ()
   expect(() => f.action('quit')).toThrow(/invalid action/)
 })
 
+it.each([
+  ['win32', 'dsh-app://app:8800/'],
+  ['darwin', 'dsh-app://shell/other.html'],
+] as const)('rejects an unexpected document even on the owned %s main frame', (platform, url) => {
+  const f = setup(platform)
+  window.webContents.mainFrame.url = url
+  expect(f.view).toThrow(expect.objectContaining({ code: 'DESKTOP_POLICY_UNOWNED_RENDERER' }))
+})
+
 it('fades on clearance, reuses a reblocked window, and cancels teardown on disposal', () => {
   vi.useFakeTimers()
   const f = setup()

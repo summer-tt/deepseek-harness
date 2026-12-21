@@ -13,7 +13,7 @@ import type {
 } from '@deepseek-ai/dsh-api-session-controller/client'
 // Type-only: pulls the `agentPreset` Session projection value into this program.
 import type {} from '@deepseek-ai/dsh-agent-preset-registry/types'
-import { createSnapshotStore, type ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
+import { createSnapshotStore, windowViewStorage, type ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 import type {} from '@deepseek-ai/dsh-client-ui-session-status/client'
 import type { SubagentAddress } from '@deepseek-ai/dsh-subagent/client'
 import type {
@@ -38,13 +38,25 @@ export interface StartSessionOptions extends DraftInitializationOptions {
   readonly agentPreset?: string
 }
 
+/** Options for opening a Session in the main Conversation. */
+export interface OpenSessionOptions {
+  /** Reveal a clipped row in the open sidebar when true. Omission or false preserves its scroll position. */
+  readonly revealInSidebar?: boolean
+}
+
+/** A single navigation's request to scroll the open sidebar to its selected Session. */
+export interface SidebarRevealRequest {
+  readonly sessionId: SessionId
+}
+
 /** Workspace archive and directory operations consumed by Client UI domains. */
 export interface UiWorkspace {
   /**
    * Select a Session and show its Conversation as one UI navigation action.
    * @param target - known Session identity or durable direct-parent subagent address to display.
+   * @param options - optional behavior for the visible sidebar in the current window.
    */
-  openSession(target: SessionTarget): void
+  openSession(target: SessionTarget, options?: OpenSessionOptions): void
   /**
    * Connect a Workspace and open its Session unless a later navigation supersedes it.
    * @param workspaceId - target Workspace.
@@ -91,6 +103,17 @@ export interface UiWorkspace {
    * whether existing text or attachments are kept, replaced, or followed by the prompt.
    */
   startSession(workspaceId?: WorkspaceId, options?: StartSessionOptions): void
+  /**
+   * Register the optional draft opener used by interactive New Session actions.
+   * @param open - return true to handle the action in the requested workspace.
+   * @returns A disposer that removes this opener if it is still registered.
+   */
+  registerNewSessionDraft(open: (workspaceId?: WorkspaceId) => boolean): () => void
+  /**
+   * Show the native empty Conversation.
+   * @returns A signal that aborts when another navigation supersedes the draft.
+   */
+  openSessionDraft(): AbortSignal
   /**
    * Archive a Session and clear it when it is the current selection.
    * @param sessionId - Session to archive.
@@ -179,11 +202,31 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     readonly attempt: Promise<SessionId>
   }>()
   private readonly lifetime = new AbortController()
+  private readonly sidebarReveal = createSnapshotStore<SidebarRevealRequest | undefined>(undefined)
+  /** The latest unconsumed reveal request for this window's sidebar. */
+  readonly sidebarRevealSource = {
+    getSnapshot: () => this.sidebarReveal.getSnapshot(),
+    subscribe: (listener: () => void) => this.sidebarReveal.subscribe(listener),
+  }
+
+  /**
+   * Clear a pending reveal without dismissing a newer navigation's request.
+   * @param request - Pending request observed by the sidebar.
+   * @returns Whether this request was still current and has been consumed.
+   */
+  consumeSidebarReveal(request: SidebarRevealRequest): boolean {
+    if (this.sidebarReveal.getSnapshot() !== request) return false
+    this.sidebarReveal.set(undefined)
+    return true
+  }
+
   private readonly selection = createSnapshotStore<MainSelection>(
-    {}, { persist: { name: 'dsh.sessions.current' } },
+    {}, { persist: { name: 'dsh.sessions.current', storage: windowViewStorage } },
   )
   private mainReference: SessionReference | undefined
   private readonly recentViews: RecentSessionViews
+  private newSessionDraft: ((workspaceId?: WorkspaceId) => boolean) | undefined
+  private sessionDraftNavigation: AbortSignal | undefined
   private restorationNavigation: AbortSignal | undefined
 
   /**
@@ -306,8 +349,8 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     }
   }
 
-  openSession(target: SessionTarget): void {
-    this.replaceMain(target, this.lifetime.signal, 'reveal')
+  openSession(target: SessionTarget, options?: OpenSessionOptions): void {
+    this.replaceMain(target, this.lifetime.signal, 'reveal', undefined, options?.revealInSidebar)
   }
 
   openWorkspace(
@@ -370,7 +413,20 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     )
   }
 
+  registerNewSessionDraft(open: (workspaceId?: WorkspaceId) => boolean): () => void {
+    this.newSessionDraft = open
+    return () => { if (this.newSessionDraft === open) this.newSessionDraft = undefined }
+  }
+
+  openSessionDraft(): AbortSignal {
+    this.clearMain()
+    const navigation = this.ctx.layout.beginNavigation()
+    this.sessionDraftNavigation = navigation
+    return navigation
+  }
+
   startSession(workspaceId?: WorkspaceId, options?: StartSessionOptions): void {
+    if (options === undefined && this.newSessionDraft?.(workspaceId) === true) return
     const { agentPreset, ...draft } = options ?? {}
     const draftOptions = options === undefined ? undefined : draft
     const initializeDraft = draftOptions !== undefined && (draftOptions.prompt !== undefined
@@ -476,7 +532,8 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     const reconcile = (): void => {
       if (this.lifetime.signal.aborted) return
       if (this.clearArchivedCurrent()) return
-      if (initial !== 'waiting' || this.restorationNavigation?.aborted === true) return
+      if (initial !== 'waiting' || this.restorationNavigation?.aborted === true
+        || this.sessionDraftNavigation?.aborted === false) return
       const workspace = this.workspaces.list.getSnapshot()
       const sessions = this.sessions.list.getSnapshot()
       if (workspace.phase !== 'ready' || sessions.phase !== 'ready') return
@@ -558,6 +615,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
   private clearMain(): void {
     const previous = this.mainReference
     this.mainReference = undefined
+    this.sidebarReveal.set(undefined)
     this.selection.set({})
     this.recentViews.show(undefined)
     previous?.release()
@@ -569,6 +627,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     signal: AbortSignal,
     panel: 'reveal' | 'preserve',
     beforeOpen?: (sessionId: SessionId) => void,
+    revealInSidebar = false,
   ): void {
     signal.throwIfAborted()
     const reference = this.sessions.retain(target, { source: 'mainView', facets: { conversation: true } })
@@ -596,6 +655,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     this.recentViews.show(reference.sessionId)
     previous?.release()
     if (panel === 'reveal') this.ctx.layout.selectPanel(null)
+    this.sidebarReveal.set(revealInSidebar ? { sessionId: reference.sessionId } : undefined)
   }
 
 }

@@ -23,9 +23,12 @@ export interface SharedTextureHostLink { readonly pid: number }
 export interface SharedTextureResetOptions {
   /** The cleanup follows a GPU process exit, so the next adapter query probes again. */
   gpuProcessGone?: boolean
+  /** Only invalidate frames sent to this window. GPU loss always affects all windows. */
+  window?: PresentationWindow
 }
 
-type PresentationWindow = {
+/** Product window and renderer that can receive and acknowledge a presentation. */
+export type PresentationWindow = {
   isDestroyed(): boolean
   webContents: Pick<BrowserWindow['webContents'], 'isDestroyed' | 'mainFrame'>
 }
@@ -54,6 +57,7 @@ const MAX_PRESENTATIONS = 128
 
 /** One frame in flight to the renderer and the import it transfers. */
 interface Presentation {
+  readonly window: PresentationWindow
   readonly sent: SentSharedTexture
   readonly lease: SharedTextureImportLease
 }
@@ -74,7 +78,7 @@ function parseRendererImport(value: unknown): SharedTextureRendererImport {
 }
 
 /**
- * One window's shared-texture entry points for one Desktop Host at a time. The ingress opened for the Host lives as
+ * Shared textures for one Desktop Host at a time. The ingress opened for the Host lives as
  * long as that Host process: window-level events {@link reset} sent textures only, and a new Host process or
  * {@link dispose} replaces or closes it.
  */
@@ -318,18 +322,19 @@ export class DesktopSharedTexturePresenter {
       settle(settlement)
     })
     // A failed send settles synchronously.
-    if (!state.settled) this.sent.set(receipt, { sent, lease })
+    if (!state.settled) this.sent.set(receipt, { window, sent, lease })
     return sent.delivered
   }
 
   /**
    * The product renderer's import result for a texture Main sent.
+   * @param window - Registered main-frame sender, which must own this receipt even after a focus change.
    * @param id - Presentation identifier the renderer received with the texture.
    * @param result - The renderer's report; anything but a sync token or an error message counts as a failed import.
    */
-  rendererImported(id: number, result: unknown): void {
+  rendererImported(window: PresentationWindow, id: number, result: unknown): void {
     const presentation = this.sent.get(id)
-    if (presentation === undefined) return
+    if (presentation?.window !== window) return
     const parsed = parseRendererImport(result)
     if ('syncToken' in parsed) presentation.lease.delivered(parsed)
     presentation.sent.imported(parsed)
@@ -337,22 +342,27 @@ export class DesktopSharedTexturePresenter {
 
   /**
    * The product renderer released a texture Main sent, after the GPU work that used it completed.
+   * @param window - Registered main-frame sender, which must own this receipt even after a focus change.
    * @param id - Presentation identifier the renderer received with the texture.
    */
-  rendererReleased(id: number): void {
-    this.sent.get(id)?.sent.released()
+  rendererReleased(window: PresentationWindow, id: number): void {
+    const presentation = this.sent.get(id)
+    if (presentation?.window === window) presentation.sent.released()
   }
 
   /**
-   * Window-level cleanup after a committed cross-document navigation, renderer or GPU loss, or window closure: start a
-   * new document generation, cancel a pending adapter probe, settle textures sent to the previous document as
-   * `invalidated`, since their renderer references are no longer observable, and drop every import, since a GPU
-   * process may have gone with them. Frames that arrive meanwhile are refused. The ingress lives with the Host process
-   * and stays open, so the Host keeps its connection.
+   * A document replacement, renderer loss or window closure invalidates the affected window's frames. A global
+   * reset also cancels pending probes and refuses frames until pending operations settle. The Host keeps its ingress.
    * @param options - What the cleanup follows; after a GPU process exit the compositor adapter is read again.
    * @returns Completion after pending operations settle.
    */
   reset(options: SharedTextureResetOptions = {}): Promise<void> {
+    if (options.window !== undefined && !options.gpuProcessGone) {
+      // Other windows may still be importing frames from this ingress. Their receipts remain valid.
+      for (const { window, sent } of [...this.sent.values()]) if (window === options.window) sent.abandon()
+      this.ingress?.imports.clear()
+      return Promise.resolve()
+    }
     return this.settle(false, options.gpuProcessGone === true)
   }
 

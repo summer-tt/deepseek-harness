@@ -153,12 +153,28 @@
 }
 
 
-/* Project leading slot: folder by default, expand arrow on row hover. */
-.projectRow .chevron { display: none; }
+/* The native folder swaps with the expander; a custom title keeps both visible. */
+.projectRow:has([data-workspace-row-custom-identity]) {
+  --workspace-native-title: none;
+  --workspace-expander-order: 1;
+  --workspace-active-folder: inline-flex;
+}
+
+.nativeProjectTitle { display: var(--workspace-native-title, block); }
+.projectRow .rowActions { order: 2; }
+.projectRow .chevron {
+  order: var(--workspace-expander-order, 0);
+  display: var(--workspace-expander-display, none);
+}
+
+.projectRow[data-workspace-row-identity]:focus-visible { outline-offset: -2px; }
+.projectRow:focus-within:has([data-workspace-row-custom-identity]) { --workspace-expander-display: inline-flex; }
+.projectRow[data-workspace-row-identity]:focus-visible .chevron { display: inline-flex; }
+.projectRow[data-workspace-row-identity]:focus-visible .folder { display: var(--workspace-active-folder, none); }
+
 @media (hover: hover) {
   .projectRow:hover .chevron { display: inline-flex; }
-
-  .projectRow:hover .folder { display: none; }
+  .projectRow:hover .folder { display: var(--workspace-active-folder, none); }
 }
 
 /* Expand arrow (filled triangle): points right closed, rotates to point down open. */
@@ -177,6 +193,8 @@
   flex-direction: column;
   gap: 2px;
 }
+
+[data-workspace-row-identity-content] { position: relative; }
 
 .title {
   min-width: 0;
@@ -271,6 +289,10 @@
 }
 
 .projectRow.menuOpen .rowActions {
+  display: inline-flex;
+}
+
+:global(html[data-input-modality='keyboard']) .projectRow[data-workspace-row-identity]:focus-within .rowActions {
   display: inline-flex;
 }
 

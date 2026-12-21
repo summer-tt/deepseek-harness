@@ -1,8 +1,9 @@
 /** Shell-owned modal policy UI; only explicit actions authorize downloads or browser navigation. */
 
 import { app, type BrowserWindow, clipboard, dialog, ipcMain, shell, type IpcMainInvokeEvent } from 'electron'
+import { HarnessError } from '@deepseek-ai/dsh-error'
 import type { DesktopLocale } from './locale.ts'
-import { assertDesktopSender, type DesktopUpdateState } from './ipc.ts'
+import { isDesktopDocument, type DesktopUpdateState } from './ipc.ts'
 import { desktopPolicyPage, type DesktopPolicyState } from './mandatory-update-policy.ts'
 import { MANDATORY_IPC } from './mandatory-update-ipc.ts'
 import type { DesktopUpdateOverlay, DesktopUpdateOverlays } from './update-overlay.ts'
@@ -396,16 +397,12 @@ export class DesktopMandatoryUpdateWindow {
   }
 
   private assertSender(event: IpcMainInvokeEvent): void {
-    if (this.embedded) {
-      const parent = this.options.parent()
-      if (parent === undefined || parent.isDestroyed() || event.sender !== parent.webContents
-        || event.senderFrame !== parent.webContents.mainFrame) {
-        throw new Error('desktop policy: rejected unowned renderer')
-      }
-      assertDesktopSender(event, ['app'])
-      return
+    const owner = this.embedded ? this.options.parent() : this.window
+    if (owner !== undefined && !owner.isDestroyed() && event.sender === owner.webContents
+      && event.senderFrame === owner.webContents.mainFrame) {
+      const { url } = event.senderFrame
+      if (this.embedded ? isDesktopDocument(url, 'app') : url === page) return
     }
-    if (event.sender !== this.window?.webContents || event.senderFrame !== this.window.webContents.mainFrame
-      || event.senderFrame.url !== page) throw new Error('desktop policy: rejected unowned renderer')
+    throw new HarnessError('desktop policy: rejected unowned renderer', 'DESKTOP_POLICY_UNOWNED_RENDERER')
   }
 }

@@ -89,6 +89,9 @@ function mount(
   items: readonly WorkspaceView[] = [workspace('alpha', 'Alpha')],
   createWorkspace = vi.fn(),
   occupancy = occupancySource(),
+  filterWorkspace?: (id: WorkspaceId) => boolean,
+  onAddWorkspace?: () => void,
+  workspaceTitle?: WorkspacePickerProps['workspaceTitle'],
 ) {
   const onPick = vi.fn()
   const onClose = vi.fn()
@@ -107,6 +110,10 @@ function mount(
       useSessionRetainInfo={() => undefined}
       usePanelInfo={usePanelInfo} useContextMenu={contextMenuHook()} useResource={useResource}
       useWorkspaces={hook(workspaceState(currentItems))}
+      filterWorkspace={filterWorkspace}
+      workspaceTitle={workspaceTitle}
+      allowAddWorkspace={onAddWorkspace === undefined}
+      onAddWorkspace={onAddWorkspace}
       {...allowAllAccess}
       {...responsiveHooks()} {...themeHooks()}
       onPick={onPick}
@@ -304,6 +311,42 @@ describe('WorkspacePicker', () => {
     expect(screen.getByRole('menuitem', { name: 'Alone' }).querySelector('[title]')).toBeNull()
     fireEvent.click(screen.getByRole('menuitem', { name: 'Shared two/a/Shared' }))
     expect(b.onPick).toHaveBeenCalledWith(wid('beta'))
+  })
+
+  it('searches only the selected Host’s workspaces by projected title and path', () => {
+    const b = mount([
+      workspace('local', 'Café'), workspace('peer-a', 'A'), workspace('peer-b', 'B'),
+    ], undefined, undefined, id => id.startsWith('peer-'), vi.fn(), (_id, title) => `Café ${title}`)
+    const search = screen.getByRole('searchbox', { name: '搜索工作区' })
+    fireEvent.change(search, { target: { value: 'ＣＡＦＥ peer-b' } })
+    expect(screen.getAllByRole('menuitem').map(entry => entry.textContent)).toEqual(['Café B', '添加工作区…'])
+    fireEvent.keyDown(search, { key: 'Enter' })
+    expect(b.onPick).toHaveBeenCalledExactlyOnceWith(wid('peer-b'))
+  })
+
+  it('offers local workspaces and opens the directory flow when only filtered rows remain', () => {
+    const local = workspace('local', 'Local project')
+    const remote = workspace('remote', 'Remote project')
+    const b = mount([local, remote], undefined, undefined, id => id === local.workspaceId)
+    expect(screen.getAllByRole('menuitem').map(entry => entry.textContent))
+      .toEqual(['Local project', '添加工作区…'])
+    b.rerenderItems([remote])
+    expect(screen.queryByRole('menu')).toBeNull()
+    expect(screen.getByTestId('directory-flow')).toBeTruthy()
+  })
+
+  it('pins delegated Add Workspace after the filtered rows and never opens the local flow', () => {
+    const add = vi.fn()
+    const b = mount([workspace('local', 'Local'), workspace('remote', 'Remote')], undefined, undefined, id => id === wid('remote'), add)
+    expect(screen.getAllByRole('menuitem').map(entry => entry.textContent)).toEqual(['Remote', '添加工作区…'])
+    chooseAdd()
+    expect(b.onClose).toHaveBeenCalled()
+    expect(add).toHaveBeenCalledOnce()
+    expect(screen.queryByTestId('directory-flow')).toBeNull()
+    expect(b.createWorkspace).not.toHaveBeenCalled()
+    b.rerenderItems([])
+    expect(screen.getAllByRole('menuitem').map(entry => entry.textContent)).toEqual(['添加工作区…'])
+    expect(add).toHaveBeenCalledOnce()
   })
 
   it('opens the composed directory flow, adopts its picked path, and selects the returned Workspace', async () => {

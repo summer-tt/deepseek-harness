@@ -3,7 +3,7 @@ import type { BrowserWindow } from 'electron'
 import type { DesktopHostChannel } from '../host-process.ts'
 import { createSharedTextureChannel } from './channel.ts'
 import { loadSharedTextureIngressBindings, sharedTextureHopAddonPath, sharedTextureIngressAddonPath } from './ingress.ts'
-import { DesktopSharedTexturePresenter, type SharedTextureResetOptions } from './presenter.ts'
+import { DesktopSharedTexturePresenter, type PresentationWindow, type SharedTextureResetOptions } from './presenter.ts'
 
 /** Shared textures for the product window, as Electron Main wires them. */
 export interface DesktopSharedTextures {
@@ -24,15 +24,17 @@ export interface DesktopSharedTextures {
   dispose(): Promise<void>
   /**
    * Apply the product renderer's import result for a sent texture; call only for messages from the product main frame.
+   * @param window - Registered sender of the receipt.
    * @param id - Presentation identifier the renderer received with the texture.
    * @param result - The renderer's unvalidated report.
    */
-  rendererImported(id: number, result: unknown): void
+  rendererImported(window: PresentationWindow, id: number, result: unknown): void
   /**
    * Record that the product renderer released a sent texture; call only for messages from the product main frame.
+   * @param window - Registered sender of the receipt.
    * @param id - Presentation identifier the renderer received with the texture.
    */
-  rendererReleased(id: number): void
+  rendererReleased(window: PresentationWindow, id: number): void
 }
 
 /**
@@ -48,7 +50,7 @@ export function createDesktopSharedTextures(appPath: string, window: () => Brows
     channel: createSharedTextureChannel(presenter.request.bind(presenter)),
     reset: options => presenter.reset(options),
     dispose: () => presenter.dispose(),
-    rendererImported: (id, result) => { presenter.rendererImported(id, result) },
-    rendererReleased: (id) => { presenter.rendererReleased(id) },
+    rendererImported: (sender, id, result) => { presenter.rendererImported(sender, id, result) },
+    rendererReleased: (sender, id) => { presenter.rendererReleased(sender, id) },
   }
 }

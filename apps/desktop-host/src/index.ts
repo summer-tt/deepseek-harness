@@ -7,6 +7,8 @@ import type { PluginOperationRunId } from '@deepseek-ai/dsh-plugin-manager/diagn
 import { formatFatalDiagnostic } from './fatal-diagnostic.ts'
 import { loadLayeredEnv, loadProfileDirectory, reportSkippedBundles } from '@deepseek-ai/dsh-app-boot'
 import { runProfile } from '@deepseek-ai/dsh/profile-boot'
+import type { SessionController } from '@deepseek-ai/dsh-api-session-controller'
+import { DesktopHistoryControl } from './history-control.ts'
 import type {} from '@deepseek-ai/dsh-client-connection'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type {} from '@deepseek-ai/dsh-deepseek-account'
@@ -78,10 +80,11 @@ async function main(): Promise<void> {
   const control: {
     updateTasks?: ReturnType<typeof installDesktopUpdateTaskControl>
     quitInspection?: ReturnType<typeof installDesktopQuitInspection>
+    history?: DesktopHistoryControl
   } = {}
   const stop = (): Promise<void> => stopping ??= (async () => {
     for (const abort of dragReads.values()) abort.abort()
-    await Promise.allSettled(dragTasks)
+    await Promise.all([control.history?.stop(), Promise.allSettled(dragTasks)])
     // Startup failure is reported by main; shutdown only owns a tree that booted.
     const running = await application.catch(() => undefined)
     await running?.shutdown.shutdown(0)
@@ -119,6 +122,7 @@ async function main(): Promise<void> {
       void task.finally(() => { dragTasks.delete(task) })
       return
     }
+    if (control.history?.receive(message) !== undefined) return
     if (message.type === 'quit-inspection') {
       if (!('requestId' in message) || !Number.isSafeInteger(message.requestId)) return
       const requestId = message.requestId
@@ -173,10 +177,23 @@ async function main(): Promise<void> {
     headers: { cookie: `dsh-desktop-session=${secret}` },
   })
   if ('rejection' in admission) throw new Error('Desktop authentication provider did not accept its startup credential')
+  const peer = admission.peer
+  const history: Partial<SessionController> | undefined = ctx.get('sessionController')
+  const local = history?.registerDesktopHistory?.(peer, (sessionId) => {
+    control.history?.revoke(sessionId)
+    void send({ type: 'history-version-revoked', sessionId }).catch((error: unknown) => { console.error(error) })
+  })
+  history?.registerDesktopRelayHistory?.((sessionId, scope) => {
+    control.history?.revoke(sessionId, scope)
+    void send({ type: 'history-version-revoked', sessionId, scope }).catch((error: unknown) => { console.error(error) })
+  })
+  control.history = new DesktopHistoryControl(local, history?.readDesktopRelayPage?.bind(history), send)
   const url = `${ctx.webServer.protocol}//127.0.0.1:${String(ctx.webServer.port)}/`
-  const injections = ctx.webServer.collectIndexInjections(admission.peer)
+  const injections = ctx.webServer.collectIndexInjections(peer)
   if (!canPublish()) return
-  process.send?.({ type: 'ready', url, injections }, (error) => { if (error !== null) console.error(error) })
+  process.send?.({ type: 'ready', url, injections, historyOwner: peer.id,
+    ...(local === undefined ? {} : { supportsHistoryVersion: true }),
+  }, (error) => { if (error !== null) console.error(error) })
 }
 
 if (import.meta.main) {

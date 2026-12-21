@@ -434,6 +434,40 @@ describe('UiWorkspaceService', () => {
     expect(b.selectPanel).toHaveBeenCalledWith(null)
     expect(b.sessions.retain).toHaveBeenCalledWith(sid('target'), { source: 'mainView', facets: { conversation: true } })
     expect(b.sessions.refreshProjections).not.toHaveBeenCalled()
+    expect(b.uiWorkspace.sidebarRevealSource.getSnapshot()).toBeUndefined()
+  })
+
+  it('publishes only the latest successful opt-in reveal in this window', () => {
+    const { uiWorkspace, sessions, selectPanel } = bench()
+    const otherWindow = bench().uiWorkspace
+    const read = uiWorkspace.sidebarRevealSource.getSnapshot
+    const published = vi.fn(() => {
+      expect(selectPanel).toHaveBeenLastCalledWith(null)
+    })
+    const stop = uiWorkspace.sidebarRevealSource.subscribe(published)
+
+    uiWorkspace.openSession(sid('previous'), { revealInSidebar: true })
+    const previous = read()!
+    uiWorkspace.openSession(sid('target'), { revealInSidebar: true })
+    const current = read()!
+    expect(current.sessionId).toBe('target')
+    expect(published).toHaveBeenCalledTimes(2)
+    expect(otherWindow.sidebarRevealSource.getSnapshot()).toBeUndefined()
+
+    sessions.retain.mockImplementationOnce(() => { throw new Error('open failed') })
+    expect(() => { uiWorkspace.openSession(sid('failed'), { revealInSidebar: true }) }).toThrow('open failed')
+    expect(read()).toBe(current)
+    expect(uiWorkspace.consumeSidebarReveal(previous)).toBe(false)
+    expect(uiWorkspace.consumeSidebarReveal(current)).toBe(true)
+    expect(read()).toBeUndefined()
+
+    uiWorkspace.openSession(sid('pending'), { revealInSidebar: true })
+    uiWorkspace.openSession(sid('manual'))
+    expect(read()).toBeUndefined()
+    uiWorkspace.openSession(sid('pending'), { revealInSidebar: true })
+    uiWorkspace.openSessionDraft()
+    expect(read()).toBeUndefined()
+    stop()
   })
 
   it('keeps a left Session as a recent view until navigation returns to it or disposes', async () => {
@@ -1036,6 +1070,36 @@ describe('UiWorkspaceService', () => {
     expect(b.selectPanel).toHaveBeenCalledWith(null)
   })
 
+  it('opens an interactive draft without creating a Session and releases it on later navigation', async () => {
+    const b = bench({ workspaces: workspaceState([workspace('a')]) })
+    b.uiWorkspace.openSession(sid('previous'))
+    const previous = b.sessions.retained[0]!
+    let draft: AbortSignal | undefined
+    const open = vi.fn(() => {
+      draft = b.uiWorkspace.openSessionDraft()
+      return true
+    })
+    const unregister = b.uiWorkspace.registerNewSessionDraft(open)
+
+    b.uiWorkspace.startSession()
+
+    expect(open).toHaveBeenCalledExactlyOnceWith(undefined)
+    expect(previous.release).toHaveBeenCalledOnce()
+    expect(b.sessions.create).not.toHaveBeenCalled()
+    expect(draft?.aborted).toBe(false)
+
+    const opening = vi.spyOn(b.uiWorkspace, 'openWorkspace')
+    b.uiWorkspace.startSession(wid('a'), { prompt: 'prefilled' })
+    await lastOpening(opening)
+    expect(draft?.aborted).toBe(true)
+    expect(open).toHaveBeenCalledOnce()
+
+    unregister()
+    b.uiWorkspace.startSession(wid('a'))
+    await lastOpening(opening)
+    expect(open).toHaveBeenCalledOnce()
+  })
+
   describe('startSession draft initialization', () => {
     it.each<{ name: string; options: DraftInitializationOptions }>([
       { name: 'plain text', options: { prompt: '草稿 🧭\nsecond line', clearPreviousDraft: true } },
@@ -1284,6 +1348,26 @@ describe('UiWorkspaceService', () => {
       expect(b.sessions.retain).toHaveBeenCalledExactlyOnceWith(sid('created-a'), { source: 'mainView', facets: { conversation: true } })
     })
     expect(b.sessions.create).toHaveBeenCalledExactlyOnceWith({ workspaceId: wid('a') })
+  })
+
+  it('restores a secondary window’s navigation without reading or overwriting the primary selection', () => {
+    const primary = persistSelection({ sessionId: sid('primary') })
+    const secondary = new Map<string, string>()
+    vi.stubGlobal('dshDesktop', { isSecondaryWindow: true })
+    vi.stubGlobal('sessionStorage', {
+      getItem: (key: string) => secondary.get(key) ?? null,
+      setItem: (key: string, value: string) => { secondary.set(key, value) },
+    })
+    const options = {
+      sessions: sessionState([summary('primary'), summary('secondary')]),
+      workspaces: workspaceState(),
+    }
+    const first = bench(options)
+    expect(first.sessions.retain).not.toHaveBeenCalled()
+    first.uiWorkspace.openSession(sid('secondary'))
+    const reloaded = bench(options)
+    expect(reloaded.sessions.retain).toHaveBeenCalledExactlyOnceWith(sid('secondary'), { source: 'mainView', facets: { conversation: true } })
+    expect(JSON.parse(primary.get('dsh.sessions.current')!)).toEqual({ sessionId: sid('primary') })
   })
 
   it('restores a saved ungrouped blank directly', () => {
