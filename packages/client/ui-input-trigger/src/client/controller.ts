@@ -60,7 +60,7 @@ export interface InputTriggerControllerDeps {
  */
 export class InputTriggerController {
   /** Coalesce rapid non-empty `@` refinements into one candidate round. */
-  private static readonly REFERENCE_QUERY_DEBOUNCE_MS = 50
+  private static readonly REFERENCE_QUERY_DEBOUNCE_MS = 150
   /** Menu state store (per-session; survives session switches, dies with the scope). */
   readonly menu: SnapshotStore<MenuState> = createSnapshotStore<MenuState>(MENU_CLOSED)
   /**
