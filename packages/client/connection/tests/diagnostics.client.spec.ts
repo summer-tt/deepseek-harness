@@ -53,6 +53,15 @@ describe('connection diagnostics', () => {
     expect(() => { handle.reportDiagnostic?.({ event: 'connection.events_ended', outcome: 'cancelled' }) }).not.toThrow()
   })
 
+  it('forwards sanitized history route diagnostics with connection generation', () => {
+    const { handle, report } = desktop()
+    handle.openWebSocket('/api/remote.mux')
+    handle.reportDiagnostic?.({ event: 'connection.history_route', source: 'history-route', generation: 4,
+      serverId: '11223344', routeEpoch: 'leg-2', available: false, suspended: true })
+    expect(report).toHaveBeenCalledWith(expect.objectContaining({ event: 'connection.history_route', source: 'history-route',
+      generation: 4, serverId: '11223344', routeEpoch: 'leg-2', available: false, suspended: true }))
+  })
+
   it('correlates sockets, retries and recovery without forwarding raw close or error data', async () => {
     const { handle, report, sockets } = desktop()
     const fetch = vi.fn()

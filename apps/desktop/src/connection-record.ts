@@ -2,7 +2,7 @@
 const rendererEvents = new Set([
   'connection.ready', 'connection.lost', 'connection.reconnect_requested', 'connection.retry',
   'connection.retry_failed', 'connection.recovered', 'connection.ready_timeout', 'connection.disposed',
-  'connection.events_ended', 'connection.history_recovery',
+  'connection.events_ended', 'connection.history_recovery', 'connection.history_route',
   'network.offline', 'network.online', 'ws.closed', 'ws.error',
 ])
 const uuid = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/iu
@@ -53,6 +53,16 @@ export function connectionRecord(input: unknown, origin: 'renderer' | 'host') {
       const value = data[key]
       if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) fields[key] = value
     }
+  } else if (event === 'connection.history_route') {
+    const generation = data.generation
+    if (typeof generation === 'number' && Number.isSafeInteger(generation) && generation >= 0) fields.generation = generation
+    const serverId = data.serverId
+    if (typeof serverId === 'string' && /^[0-9a-f]{8}$/iu.test(serverId)) fields.serverId = serverId
+    const routeEpoch = data.routeEpoch
+    if (typeof routeEpoch === 'string' && routeEpoch.length <= 80 && /^[a-zA-Z0-9_-]+$/u.test(routeEpoch)) fields.routeEpoch = routeEpoch
+    if (typeof data.available === 'boolean') fields.available = data.available
+    if (typeof data.suspended === 'boolean') fields.suspended = data.suspended
+    if (data.source === 'history-route' || data.source === 'connect-history') fields.source = data.source
   } else if (event === 'connection.events_ended') {
     const outcome = data.outcome
     if (outcome === 'ended' || outcome === 'error' || outcome === 'delivery-failed' || outcome === 'cancelled') {

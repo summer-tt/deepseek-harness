@@ -81,6 +81,23 @@ it('keeps recovery observations separate from Host pressure and relay decisions'
   expect(JSON.stringify(events.slice(1))).not.toMatch(/private|queuedBytes|bufferedBytes|waitingStreams/u)
 })
 
+it('projects history route diagnostics without accepting arbitrary route text', async () => {
+  const { log, read } = fixture()
+  log.renderer({ component: 'renderer', event: 'connection.history_route', level: 'info', source: 'history-route',
+    generation: 4, serverId: '11223344', routeEpoch: 'leg-2', available: false, suspended: true, private: 'secret' }, 7)
+  log.renderer({ component: 'renderer', event: 'connection.history_route', level: 'info', source: 'private',
+    generation: 5, serverId: 'private', routeEpoch: 'private text' }, 7)
+  await log.drain()
+  const events = read().trim().split('\n').map(line => JSON.parse(line) as Record<string, unknown>)
+  expect(events).toHaveLength(2)
+  expect(events[0]).toMatchObject({ event: 'connection.history_route', source: 'history-route', generation: 4,
+    serverId: '11223344', routeEpoch: 'leg-2', available: false, suspended: true })
+  expect(events[0]).not.toHaveProperty('private')
+  expect(events[1]).toMatchObject({ event: 'connection.history_route', generation: 5 })
+  expect(events[1]).not.toHaveProperty('serverId')
+  expect(events[1]).not.toHaveProperty('routeEpoch')
+})
+
 it('accepts browser reports forwarded by the Host under the renderer budget without inventing a window', async () => {
   const { log, read } = fixture()
   const connectionId = randomUUID()

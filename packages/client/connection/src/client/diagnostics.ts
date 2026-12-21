@@ -6,6 +6,15 @@ import type { ConnectionWebSocket } from './socket.ts'
 export type RecoveryReport =
   | { readonly event: 'connection.events_ended'; readonly outcome: 'ended' | 'error' | 'delivery-failed' | 'cancelled' }
   | {
+    readonly event: 'connection.history_route'
+    readonly serverId?: string
+    readonly routeEpoch?: string
+    readonly available?: boolean
+    readonly suspended?: boolean
+    readonly source: 'history-route' | 'connect-history'
+    readonly generation?: number
+  }
+  | {
     readonly event: 'connection.history_recovery'
     readonly active: number
     readonly queued: number
@@ -120,6 +129,14 @@ export class ConnectionDiagnostics {
         const { outcome } = input
         this.report({ ...this.current, component: 'renderer', ts: Date.now(), event, outcome,
           level: outcome === 'cancelled' ? 'info' : 'warn' })
+        return
+      }
+      if (event === 'connection.history_route') {
+        const { serverId, routeEpoch, available, suspended, source, generation } = input
+        this.report({ ...this.current, component: 'renderer', ts: Date.now(), level: 'info', event, source,
+          ...serverId === undefined ? {} : { serverId }, ...routeEpoch === undefined ? {} : { routeEpoch },
+          ...available === undefined ? {} : { available }, ...suspended === undefined ? {} : { suspended },
+          ...generation === undefined ? {} : { generation } })
         return
       }
       const now = performance.now()

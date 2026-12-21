@@ -42,6 +42,7 @@ import { HistoryRecovery } from './history-recovery.ts'
 import type { SessionRemotes } from './remotes.ts'
 import type { SessionTarget } from '../contract/sessions.ts'
 import type { SessionHistoryCacheBudget } from '../../history-cache-budget.ts'
+import type { RecoveryReport } from '@deepseek-ai/dsh-client-connection/client'
 
 const OWNER_NOTICE_GRACE_MS = 1_000
 
@@ -203,6 +204,7 @@ export class SessionManager {
     desktopHistory?: DesktopHistoryBridge,
     private readonly reconnectHistory?: () => void,
     readonly recovery = new HistoryRecovery(),
+    private readonly reportHistoryRoute?: (report: Extract<RecoveryReport, { event: 'connection.history_route' }>) => void,
   ) {
     let pendingReport = false
     let reported: ReturnType<SessionHistoryCache['rendererAllocation']>
@@ -1277,6 +1279,8 @@ export class SessionManager {
    */
   connectHistory(generation: number | undefined, eventClientId?: string): void {
     if (this.generation === generation) return
+    this.reportHistoryRoute?.({ event: 'connection.history_route', source: 'connect-history',
+      ...(generation === undefined ? {} : { generation }) })
     if (this.generation !== undefined) this.recovery.setConnected(false)
     this.relaySubscription?.dispose()
     this.relaySubscription = generation !== undefined && eventClientId
@@ -1345,6 +1349,10 @@ export class SessionManager {
    * @param route - verified relay route announcement.
    */
   handleHistoryRoute(route: SessionHistoryRoute): void {
+    this.reportHistoryRoute?.({ event: 'connection.history_route', source: 'history-route',
+      ...(this.generation === undefined ? {} : { generation: this.generation }),
+      serverId: route.serverId, routeEpoch: route.routeEpoch, available: route.available,
+      ...(route.suspended === undefined ? {} : { suspended: route.suspended }) })
     if (this.catalogBlocked) return
     if (this.history.awaitingOwner) {
       if (this.generation !== undefined) this.pendingRelayRoutes.push(route)
