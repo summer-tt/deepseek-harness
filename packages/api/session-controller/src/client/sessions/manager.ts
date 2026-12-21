@@ -151,6 +151,10 @@ export class SessionManager {
    * holder, because it can arrive from a replaced or already-dropped Session.
    */
   private readonly engagedSessions = new Set<SessionId>()
+  /** Host running facts received during the current connection generation. */
+  private readonly liveRunning = new Map<SessionId, boolean>()
+  /** Identities removed from the current roster must not retain a pre-removal live fact. */
+  private readonly removedSessions = new Set<SessionId>()
   private disposed = false
   /** Per-session projection value stores, retained independently of instance arrival (the
    *  title-snapshot precedent, generalized): push frames land here whether or not the Session
@@ -676,7 +680,7 @@ export class SessionManager {
           // A cold checkpoint can trail a live activity notification already displayed.
           const currentById = new Map(established.map(summary => [summary.sessionId, summary]))
           const incoming = result.value.items.filter(row => !this.relayRowRevoked(row.sessionId)).map((row) => {
-            const summary = catalogRow(row)
+            const summary = this.withLiveRunning(catalogRow(row))
             const previous = currentById.get(summary.sessionId)?.updatedAt ?? 0
             return previous > summary.updatedAt ? { ...summary, updatedAt: previous } : summary
           })
@@ -887,7 +891,18 @@ export class SessionManager {
    * Local create/fork placeholders only fill metadata on an existing row.
    */
   private mergeSummary(summary: SessionSummary): void {
-    this.recordMutation({ kind: 'upsert', summary: catalogRow(summary) }, 'paced')
+    this.recordMutation({ kind: 'upsert', summary: this.withLiveRunning(catalogRow(summary)) }, 'paced')
+  }
+
+  /** Prefer the current Host event over a list snapshot that may have been read earlier. */
+  private withLiveRunning(summary: SessionSummary): SessionSummary {
+    const running = this.liveRunning.get(summary.sessionId)
+    return running === undefined || running === summary.running ? summary : { ...summary, running }
+  }
+
+  /** Latest Host running fact, including one received before a catalog row existed. */
+  runningState(sessionId: SessionId): boolean | undefined {
+    return this.liveRunning.get(sessionId)
   }
 
   /** Apply immediately and retain for replay when a list response is in flight. */
@@ -1123,12 +1138,14 @@ export class SessionManager {
    */
   handleSessionAdded(summary: SessionSummary): void {
     if (this.catalogBlocked || this.relayRowRevoked(summary.sessionId)) return
-    this.mergeSummary(summary)
-    if (!this.disposed && summary.running) this.engagedSessions.add(summary.sessionId)
-    this.sessions.get(summary.sessionId)?.handleListed(this.effectiveBlank(summary), summary.running)
-    const before = this.projectionStores.get(summary.sessionId)?.values()
-    this.applySummaryProjections(summary)
-    const after = this.projectionStores.get(summary.sessionId)?.values()
+    this.removedSessions.delete(summary.sessionId)
+    const current = this.withLiveRunning(summary)
+    this.mergeSummary(current)
+    if (!this.disposed && current.running) this.engagedSessions.add(current.sessionId)
+    this.sessions.get(current.sessionId)?.handleListed(this.effectiveBlank(current), current.running)
+    const before = this.projectionStores.get(current.sessionId)?.values()
+    this.applySummaryProjections(current)
+    const after = this.projectionStores.get(current.sessionId)?.values()
     if (after && after !== before) this.pacedValues.add(after)
   }
 
@@ -1187,6 +1204,8 @@ export class SessionManager {
    * @param sessionId - removed Session identity.
    */
   handleSessionRemoved(sessionId: SessionId): void {
+    this.liveRunning.delete(sessionId)
+    this.removedSessions.add(sessionId)
     this.desktopHistory?.revoke(sessionId)
     const durableSubagent = this.subagentAddress(sessionId) !== undefined
       || this.summaries.some(summary => summary.sessionId === sessionId && summary.origin === 'subagent')
@@ -1217,6 +1236,7 @@ export class SessionManager {
    * @param running - current Agent running state.
    */
   handleSessionStatus(sessionId: SessionId, running: boolean): void {
+    if (!this.removedSessions.has(sessionId)) this.liveRunning.set(sessionId, running)
     if (!this.disposed && running) this.engagedSessions.add(sessionId)
     this.recordMutation({ kind: 'status', sessionId, running, agentAvailable: true })
     this.sessions.get(sessionId)?.handleRunning(running)
@@ -1658,6 +1678,8 @@ export class SessionManager {
    */
   handleConnected(): void {
     if (this.catalogBlocked || this.history.awaitingOwner) return
+    this.liveRunning.clear()
+    this.removedSessions.clear()
     this.restoreRevision++
     for (const row of this.summaries) {
       const serverId = relayServer(row.sessionId)

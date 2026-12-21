@@ -1943,6 +1943,13 @@ describe('subagent catalogs', () => {
     expect(remote.session.projections.mock.calls.map(([request]) => request)).toHaveLength(1)
   })
 
+  it('retains a live running event until a later Session summary arrives', ({ mock, remote }) => {
+    const manager = makeManager(mock, remote)
+    manager.handleSessionStatus(S2, true)
+    manager.handleSessionAdded(summary(S2, { origin: 'subagent', parentSessionId: S1, running: false }))
+    expect(manager.getListSnapshot().items.find(item => item.sessionId === S2)?.running).toBe(true)
+  })
+
   it('keeps completed unselected child metadata with its durable catalog row', ({ mock, remote }) => {
     const manager = makeManager(mock, remote)
     manager.handleSessionAdded(summary(S2, { origin: 'subagent', parentSessionId: S1, running: true }))

@@ -80,6 +80,20 @@ async function feedList(b: Bench, rows: FeedRow[]): Promise<void> {
 }
 
 describe('list store projection', () => {
+  it('uses a live child running event when the catalog row is synthesized later', async ({ bench }) => {
+    const b = bench()
+    await feedList(b, [{ id: 'parent' }])
+    const parent = sid('parent')
+    const child = sid('child')
+    b.svc.handleSessionStatus(child, true)
+    b.svc.handleControlFrame({
+      type: 'projection', sessionId: parent, seq: 1,
+      changes: [{ key: 'subagentCatalog', val: [{ id: child, createdAt: 1, mode: 'continuable', label: 'child' }] }],
+    })
+    await Promise.resolve()
+    expect(b.svc.list.getSnapshot().byId[child]?.running).toBe(true)
+  })
+
   it('paces 437 additions and removals with titles and exposes every accepted row synchronously', async ({ bench }) => {
     const b = bench()
     await feedList(b, [{ id: 'local' }])
