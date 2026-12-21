@@ -59,6 +59,8 @@ export interface InputTriggerControllerDeps {
  * pointer picks back through {@link InputTriggerController.pick}.
  */
 export class InputTriggerController {
+  /** Coalesce rapid non-empty `@` refinements into one candidate round. */
+  private static readonly REFERENCE_QUERY_DEBOUNCE_MS = 50
   /** Menu state store (per-session; survives session switches, dies with the scope). */
   readonly menu: SnapshotStore<MenuState> = createSnapshotStore<MenuState>(MENU_CLOSED)
   /**
@@ -100,6 +102,7 @@ export class InputTriggerController {
   /** Whether the open menu was reached by a drill pick; cleared with the menu. */
   private drilled = false
   private fetch: AbortController | null = null
+  private fetchTimer: ReturnType<typeof setTimeout> | null = null
   private disposed = false
   /** Per-source lexicon unsubscribers (sources without the hook never enter). */
   private readonly lexiconOffs = new Map<InputTriggerSource, () => void>()
@@ -179,7 +182,8 @@ export class InputTriggerController {
     }
     this.reduce({ type: 'hit', hit, ...composerId === undefined ? {} : { composerId } })
     this.refreshHeaders(hit, roster)
-    this.fetchCandidates(hit, roster)
+    const refinement = prev.open && prev.hit !== null && prev.hit.trigger === hit.trigger
+    this.fetchCandidates(hit, roster, refinement && hit.trigger === '@' && hit.query !== '')
   }
 
   /**
@@ -552,8 +556,25 @@ export class InputTriggerController {
   }
 
   /** Launch the candidate fetch for one hit generation, superseding the previous one. */
-  private fetchCandidates(hit: TriggerHit, roster: readonly InputTriggerSource[]): void {
+  private fetchCandidates(
+    hit: TriggerHit,
+    roster: readonly InputTriggerSource[],
+    debounceReference = false,
+  ): void {
     this.stopFetch()
+    if (debounceReference) {
+      this.fetchTimer = setTimeout(() => {
+        this.fetchTimer = null
+        if (this.disposed || this.hit !== hit) return
+        this.startCandidateFetch(hit, roster)
+      }, InputTriggerController.REFERENCE_QUERY_DEBOUNCE_MS)
+      return
+    }
+    this.startCandidateFetch(hit, roster)
+  }
+
+  /** Start one candidate round after any optional refinement debounce. */
+  private startCandidateFetch(hit: TriggerHit, roster: readonly InputTriggerSource[]): void {
     const controller = new AbortController()
     this.fetch = controller
     const generation = this.menu.getSnapshot().generation
@@ -592,6 +613,10 @@ export class InputTriggerController {
   private stopFetch(): void {
     this.fetch?.abort()
     this.fetch = null
+    if (this.fetchTimer !== null) {
+      clearTimeout(this.fetchTimer)
+      this.fetchTimer = null
+    }
   }
 
   /**

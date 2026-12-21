@@ -340,6 +340,38 @@ describe('track', () => {
     expect(controller.menu.getSnapshot().groups[0]!.items).toEqual([{ name: 'goal' }])
   })
 
+  it('starts empty @ queries immediately, then trailing-debounces non-empty refinements', () => {
+    vi.useFakeTimers()
+    try {
+      const cmd = deferredSource('@', 'reference')
+      const { controller } = controllerBench([cmd.source])
+
+      controller.track('@', 1, { tier: 'plain' }, 1)
+      expect(cmd.pending).toHaveLength(1)
+      expect(cmd.pending[0]!.query).toBe('')
+
+      controller.track('@g', 2, { tier: 'plain' }, 2)
+      console.log('DEBUG @g state', controller.menu.getSnapshot())
+      expect(cmd.pending[0]!.signal.aborted).toBe(true)
+      const firstNonEmpty = cmd.pending[1]
+
+      controller.track('@go', 3, { tier: 'plain' }, 3)
+      console.log('DEBUG @ pending', cmd.pending.map(item => ({ query: item.query, aborted: item.signal.aborted })))
+      // Implementations may launch the first non-empty query immediately, or
+      // include it in the same short trailing window as later refinements.
+      if (firstNonEmpty === undefined) expect(cmd.pending).toHaveLength(1)
+      else {
+        expect(cmd.pending).toHaveLength(2)
+        expect(firstNonEmpty.signal.aborted).toBe(true)
+      }
+
+      vi.runAllTimers()
+      expect(cmd.pending.at(-1)!.query).toBe('go')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('refinement keeps the settled items on screen until the new fetch lands', async () => {
     const cmd = deferredSource('/', 'command')
     const { controller } = controllerBench([cmd.source])
