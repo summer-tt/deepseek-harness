@@ -6,9 +6,9 @@
 
 ## 层级
 
-- **单元测试**（`pnpm run test`）：vitest 运行包和示例各自的 `tests/**` 目录下的测试，以及匹配 `scripts/**/*.spec.ts` 的仓库脚本测试；测试文件与其所覆盖的代码区域放在一起。每个注册表都有一个 HMR（热模块替换）安全测试（对向该注册表贡献内容的 fiber 执行 dispose（资源释放），并断言清理完成）。优先覆盖边界情况、错误路径、事件顺序、并发竞态，以及针对约定回归的永久测试（见 `packages/core/agent-loop/tests/contract-regressions.spec.ts`）。
-- **覆盖率门禁**（`pnpm run test:coverage`）：门禁级运行，对 `packages/*/*/src` 按文件 100% 覆盖。未覆盖的行往往是门禁正确标记出的死代码（应删除），而非需要补写的测试。行覆盖率是必要条件，但永远不是充分条件：它证明行被执行过，不证明功能按交付预期工作。`packages/shell/pwsh-local/src` 的按文件 100% 覆盖需要真实的 `pwsh`：缺少它时其执行器套件会自动跳过，`vitest.config.ts` 会豁免该文件以使无 pwsh 的主机保持绿色，而 CI runner 自带 pwsh，仍按完整标准执行门禁。
-- **真实 API e2e**（`pnpm run test:e2e`）：带密钥测试调用真实提供方 API，包括 DeepSeek 模型以及各提供方特有的冒烟测试；这些测试各自由自己的密钥控制，缺少密钥时套件会自动跳过，使 keyless CI 保持绿色（[e2e 工作流](../.github/workflows/e2e.yml)）。
+- **单元测试**（`pnpm run test`）通过 Vitest 运行包和示例的 `tests/**` 以及仓库的 `scripts/**/*.spec.ts`。测试与被测代码放在一起，覆盖边界、错误、事件顺序、并发与回归。每个注册表都要释放贡献方 fiber，验证 HMR 清理。
+- **覆盖率**（`pnpm run test:coverage`）要求 `packages/*/*/src` 下每个文件达到 100%。检查未覆盖的行是否为死代码。执行过代码仍需验证行为。缺少 `pwsh` 时，执行器测试会跳过，`vitest.config.ts` 会豁免 `packages/shell/pwsh-local/src`。CI 提供 `pwsh` 并要求完整覆盖。
+- **真实 API e2e**（`pnpm run test:e2e`）在缺少密钥时跳过相应提供方的真实调用测试（[工作流](../.github/workflows/e2e.yml)）。
 - **所属位置的预期输出**（`pnpm run test:expected`）：无录制会话往返的无密钥组装 CLI/进程预期。驱动使用 `*.expected.e2e.ts`，并与 `tests/expected/` 同属一处；CI 针对构建产物运行。包/脚本预期使用 `test`，浏览器预期使用 `test:web`。
 - **性能基准**（`pnpm run test:bench`；必需的 Linux PR gate `node 24 / benchmarks 1/2` 与 `2/2`）：`benchmarks/` 按用户路径组织门禁。它先构建 library 和 worker；被计时代码在纯 Node 下运行，不使用 TSX。合成输入执行耗时、堆和缩放预算；包内 `.perf.ts` 保留为诊断（[基准规则](../benchmarks/AGENTS.md)）。
 - **快照**（`pnpm run test:snapshot`）：顶层场景数值最高的已录制 parent generation 同时提供用户输入和模型回放，并作为持久化结果的预期值。parent 文件名是 `session[.vN].jsonl`；child 角色使用 `session.<ordinal>[.vN].jsonl`；v0 省略 `.v0`，正版本必须使用小写 `.vN`，且每个文件名必须与其 header 一致。进程级场景都通过 `dsh` 启动：headless 负责一次性行为，SDK 负责持久控制，ACP 负责自动化协议行为，Web 在同一 Session 旁保留浏览器与 ARIA 证据。`snapshot.yml` 声明 profile、组合与请求头类别、录制策略、例外回放或输入元数据以及 workspace 事实。带类型的 token 保留父子身份关系；只有请求头 pin 拥有 prompt/schema sidecar。变更 workspace 的场景会独立比较完整的 `workspace.expected/` 目录，record 与 refresh 绝不改写该目录。当模型 transcript（文本记录）变化时使用 `test:snapshot:record`，回放输入仍有效时使用 `test:snapshot:refresh`；请审查所有结果差异。
@@ -18,7 +18,11 @@ Session fixture 保留 header 与 payload，但省略正文 seq/time envelope；
 
 ## spec 如何被执行
 
-fork 出的 worker 会同时运行多个 spec 文件，coverage gate 会拆成[并发的 partition](../scripts/coverage-partitions.ts)，与同一个 job 中的其它 gate 并排运行，而自托管 runner 共用同一台宿主机和同一个卷。被隔离的只有进程：端口、可预测路径、外部命名空间和继承而来的子进程都不隔离。为每个占用的资源负责到 teardown。只在单独运行时通过的 spec 存在测试缺陷，而非 runner 不稳定。[dsh-ci-test-reliability](../.agents/skills/dsh-ci-test-reliability/SKILL.md) 负责资源分配、状态恢复、同步、[运行日期无关性](../.agents/skills/dsh-ci-test-reliability/SKILL.md#keep-expectations-independent-of-the-run-date)、超时预算、平台差异与 teardown 规则；它的 [flake 诊断流程](../.agents/skills/dsh-ci-test-reliability/references/ci-flake-diagnosis.md)用于归类已经存在的概率性失败。 [fork 意外退出](../scripts/coverage-fork-diagnostics.ts)时会报告 PID、文件、退出码和信号。
+[Node e2e](../vitest.e2e.config.ts) 默认在无密钥的 `local` 项目中运行。仅 `provider` 和 `mixed` 接收所需密钥，优先读取 shell，再读取 `.env`。仅 `provider` 对瞬时错误最多重试两次。SSH 使用 `DSH_SSH_TEST_CONFIG`。
+
+`test:web:built` 默认回放，最多使用四个 worker（`DSH_WEB_SNAPSHOT_WORKERS`）。只有 `DSH_SNAPSHOT=record` 读取 DeepSeek 密钥。
+
+并发文件、[覆盖率分区](../scripts/coverage-partitions.ts)和任务可能共用宿主机。单元测试、Web 及非 SSH 的 e2e 测试在导入前为每个文件分配独立的用户主目录和临时目录，worker 退出后由父进程清理。测试须管理端口、其他路径、外部命名空间和子进程，直至清理完成。遵循[隔离规则](../.agents/skills/dsh-ci-test-reliability/SKILL.md)、[运行日期规则](../.agents/skills/dsh-ci-test-reliability/SKILL.md#keep-expectations-independent-of-the-run-date)和[不稳定测试诊断流程](../.agents/skills/dsh-ci-test-reliability/references/ci-flake-diagnosis.md)。[worker 诊断](../scripts/coverage-fork-diagnostics.ts)报告 PID、文件、退出码和信号。
 
 ## 带密钥策略：推理（inference）在这里很便宜
 

@@ -152,10 +152,18 @@ admit(request: ConnectionTrustRequest): PeerAdmission
 
 /**
  * Create an independent in-process Peer, disposed with the Context that read `ctx.connection`.
- * @param options - fixed principal and interaction participation (default answer).
+ * @param options - fixed principal and interaction participation (default answer). Web and Desktop login providers
+ *   set `browser` for pages. Omission leaves the Peer outside the browser lifecycle.
  * @returns a new Peer distinct from every other Peer.
  */
-createPeer(options: { readonly principal: Principal; readonly interactions?: 'answer' | 'none' }): PeerScope
+createPeer(options: { readonly principal: Principal; readonly interactions?: 'answer' | 'none'; readonly browser?: boolean }): PeerScope
+
+/**
+ * Identify a live owner page explicitly designated by a Web or Desktop authentication provider.
+ * @param peer - the Peer admitted by the carrier.
+ * @returns false for Operators, unmarked in-process Peers and Peers of another Connection.
+ */
+isBrowserPeer(peer: PeerScope): boolean
 ```
 
 Types: [Principal](typert.md)

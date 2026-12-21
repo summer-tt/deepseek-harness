@@ -45,6 +45,13 @@ Global model selection API over the LLM registry and the configured Agent defaul
  * @returns provider-grouped models, the deployment default, and isolated provider failures.
  */
 @Remote catalog(): Promise<ModelCatalog>
+
+/**
+ * List only this Host's routes for settings saved in this profile. A relay can
+ * extend the Session picker without offering another Host's routes as defaults.
+ * @returns This Host's provider groups, default selection, and provider failures.
+ */
+@Remote localCatalog(): Promise<ModelCatalog>
 ```
 
 Source: [`packages/api/settings-controller/src/models.ts`](../../packages/api/settings-controller/src/models.ts)

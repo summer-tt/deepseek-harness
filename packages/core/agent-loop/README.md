@@ -45,7 +45,9 @@ const handle = await ctx.agents.create({
 
 Resume preserves the Session's recorded model choice unless its `setup` explicitly records another route; initial `agentOptions` alone do not override saved history.
 
-Every inbox mutation commits one normalized `agent/inbox/spliced` event. The projection registry folds that event synchronously, so the live projection reflects the splice when `Session.append()` returns. Insertions, edits, removals, claiming, and cancellation replay through the same standard splice coordinates. Ordinary removals carry `outcome: 'canceled'` and emit `agent/inbox/discarded { message }`; claiming uses pure deletions with no outcome and emits `agent/inbox/claimed`. Every insertion emits `agent/inbox/inserted { message }`. `MessageId` stays unique across both pending lists. Consumers that need a removed message use the claimed or discarded notification instead of depending on a pre-splice `session/event` view.
+Inbox mutations commit normalized `agent/inbox/spliced` events. The projection reflects each splice when `Session.append()` returns. Ordinary removals log `outcome: 'canceled'` and emit `agent/inbox/discarded`. Claims log pure deletions without an outcome or receipt and emit `agent/inbox/claimed`. New messages emit `agent/inbox/inserted`. Each `MessageId` stays unique across both pending lists.
+
+`queueActionsVersion: 2` supports moving or transferring ordinary next-turn prompts at an observed `queueRevision`. A move records one splice with the same messages in their new order. An edit transfers the prompt’s ordered text and images to the caller and records `editReceipt` with a digest of the transfer token. Neither command wakes the driver or emits per-message notifications. Retrying the transfer with the same message ID and token returns the recorded content without removing anything else.
 
 ### What a step does
 
@@ -112,7 +114,7 @@ Final adapter selection, dispatch, and iteration failures arrive as terminal fin
 
 <a id="returned-input"></a>
 
-The `inbox` projection derives queues and claims from the same splices. The Host checkpoint stores the queues and claims for unopened steps. Those claims come from the current turn or from the most recent closed turn if it ended as interrupted. The client view exposes the queues.
+The `inbox` projection reconstructs queues, claims for unopened steps and edit receipts from the same splices. The Host checkpoint retains the current or interrupted claim and the content of each transfer for recovery. Forks inherit only the queues. The client view exposes the queues, their revision and the supported action version.
 
 If a turn ends before `step/start` because of a failure or a Stop that keeps the queue, the inbox returns the entire claimed batch to the head of next-turn in claim order before the loop records `turn/end`; the inbox decides from its own `clear()` and `claim()` calls, and the loop keeps no return state. Returned input waits for a normal wake. Starting the step, finishing or blocking the turn, or clearing the queue settles the claims. When a Session resumes after an interrupted turn, the inbox restores claims for an unopened step before `agent/created`; a fork keeps its parent's queue but never restores a claim the parent's turn left unopened. A message that fails before step start on every wake stays at the queue head until its cause is fixed or its owner removes it.
 

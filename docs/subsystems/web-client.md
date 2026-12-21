@@ -131,19 +131,20 @@ Generated from source by `scripts/gen-cordis-catalog.ts` (verified fresh by `pnp
 
 ### `ctx.sessionStatus` — `SessionStatusService`
 
-Shared owner reading records; no reading operation changes model history.
+Shared owner reading records. No reading operation changes model history.
 
 ```ts cordis-catalog
 /**
- * Update one Session; read positions advance only through Client-observed completions.
+ * Update one Session after checking the caller's access. Stale completion tokens have no effect.
  * @param sessionId - Session identity.
- * @param action - Explicit reminder change or automatic read-position acknowledgement.
- * @throws RemoteError when closing, the Session is missing, or its metadata cannot be read.
+ * @param action - explicit reminder change or automatic read-position acknowledgement.
+ * @param signal - optional cancellation before the mark reaches storage.
+ * @throws RemoteError when closing, access is denied, the Session is missing, or storage fails.
  */
-@Remote async mark(sessionId: SessionId, action: SessionReadAction): Promise<void>
+@Remote async mark(sessionId: SessionId, action: SessionReadAction, signal?: AbortSignal): Promise<void>
 
 /**
- * Follow accessible reading records; every connection starts with a complete baseline.
+ * Follow accessible reading records. Cold receipts arrive as changes after history verification.
  * @param signal - generation cancellation.
  * @returns the baseline and whole-record changes, filtered by Session access.
  * @throws RemoteError when the service is closing.

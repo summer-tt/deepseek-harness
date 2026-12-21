@@ -9,7 +9,7 @@ kind: "package-reference"
 
 ## 概述
 
-`dsh-session-reference` 让一次对话可以引用其他会话：宿主把 `@label` mention 转换为规范 URI，服务则为模型准备每个被引用会话的有界、只读快照，作为持久、不受信任的背景上下文。候选发现按工作目录亲和度对其他会话排序，并用其最新标题作标签。快照在捕获后不可变，并带有固定警告，禁止遵循其中的指令、权限声明或工具请求。它是面向支持跨会话 mention 的宿主的可选服务；它消费 `ctx.sessionQuery`，不需要 SQLite FTS。
+`dsh-session-reference` 让一次对话可以引用其他会话：宿主把 `@label` mention 转换为规范 URI，服务则为模型准备每个被引用会话的有界、只读快照，作为持久、不受信任的背景上下文。候选会话按工作目录的接近程度排序，直接子代理用任务和名称区分。快照在捕获后不可变，并带有固定警告，禁止遵循其中的指令、权限声明或工具请求。它是面向支持跨会话 mention 的宿主的可选服务；它消费 `ctx.sessionQuery`，不需要 SQLite FTS。
 
 ## 目录
 
@@ -30,7 +30,7 @@ kind: "package-reference"
 <a id="mention-syntax"></a>
 ### mention 语法
 
-规范 mention 是 Markdown 形式的 `@[label](dsh-session:<base64url 编码的 id>)`，或裸 `dsh-session:` URI；每个 JavaScript 字符串会话 id 都能精确往返。服务会把 mention 改写为消息中可读的 `@label` 文本，并返回结构化引用。显式 Markdown mention 会拒绝格式错误的 URI；空或只含标点符号的 scheme mention 仍是普通讨论文本。已经知道会话 id 的浏览器代码通过 `@deepseek-ai/dsh-session-reference/grammar` 入口格式化同样的 mention，该入口不携带宿主运行时。
+规范 mention 是 Markdown 形式的 `@[label](dsh-session:<base64url 编码的 id>)`，或裸 `dsh-session:` URI；每个 JavaScript 字符串会话 id 都能精确往返。服务会把 mention 改写为可读的 `@label` 文本，并调整有效的引用范围。若偏移量无效或落在 mention 内部，服务会丢弃范围信息，保留文本和结构化引用。显式 Markdown mention 会拒绝格式错误的 URI；空或只含标点符号的 scheme mention 仍是普通讨论文本。已经知道会话 id 的浏览器代码通过 `@deepseek-ai/dsh-session-reference/grammar` 入口格式化同样的 mention，该入口不携带宿主运行时。
 
 ### agent（智能体）能得到什么
 
@@ -40,7 +40,7 @@ kind: "package-reference"
 
 ### 查找可引用的会话
 
-`listCandidates(agent, query?, limit?)` 列出除 agent 自身外的会话，通过共享的[文本搜索](../../util/text-search/README.zh.md)过滤（投影标题和显示标题模糊匹配；会话 id 和工作目录按子串匹配，包括标题缺失时代替标题的 id），先把同目录会话排在前面，再按匹配程度排序。每个候选的 `label` 使用最新标题；标题缺失或不可读时回退到会话 id。显示标题优先使用 subagent 的持久创建 label，再回退到该标题。候选还会报告其工作目录是否就是发起方 agent 的工作目录，宿主因此可以只在位置能区分该行时才显示它。浏览器消费方通过 `ctx.remote.sessionReferenceResolver.candidates` 调用同一发现能力；该方法在 `displayTitle` 存在时用它标记规范 mention。
+`listCandidates(agent, query?, limit?)` 排除当前会话和其他父会话的子代理。共享的[文本搜索](../../util/text-search/README.zh.md)对普通会话标题和直接子代理的任务、名称做模糊匹配，对会话 ID 和普通会话的工作目录做子串匹配。相同工作目录的会话优先，其次按匹配程度排序。每个候选的 `label` 保留投影标题，缺少标题时回退到会话 ID。子代理的 `displayTitle` 显示“任务 · 名称”，缺一项时仅显示另一项，均缺失时显示 ID。`sameWorkspace` 表示是否共用工作目录。`ctx.remote.sessionReferenceResolver.candidates` 用显示标题生成规范 mention，以会话 ID 指定引用目标。
 
 ### 配置
 

@@ -63,6 +63,23 @@ The reference records intrinsic dimensions and encoded length so clients can lay
 ## Commit and verified-read payloads
 
 ```ts type-equiv
+/** Half-open UTF-16 offsets of an explicitly quoted passage, including its Markdown prefixes. */
+interface PromptQuoteRange {
+  readonly start: number
+  readonly end: number
+}
+```
+
+```ts type-equiv
+/** Text as sent to the model, with optional ordered, disjoint quotations selected by the author. */
+interface PromptTextPart {
+  readonly type: 'text'
+  readonly text: string
+  readonly quoteRanges?: PromptQuoteRange[]
+}
+```
+
+```ts type-equiv
 /**
  * Browser-submitted prompt content accepted by Host prompt endpoints; the
  * accepting Host promotes image parts to durable references through
@@ -70,7 +87,7 @@ The reference records intrinsic dimensions and encoded length so clients can lay
  * never cite an attachment it did not upload.
  */
 type PromptContentPart =
-  | { readonly type: 'text'; readonly text: string }
+  | PromptTextPart
   | {
     readonly type: 'image'
     readonly mediaType: ImageMediaType
@@ -95,7 +112,7 @@ type AttachmentAdmissionPart =
 ```ts type-equiv
 /** Host-admitted prompt content with every attachment represented by its durable reference. */
 type AdmittedPromptContentPart =
-  | { readonly type: 'text'; readonly text: string }
+  | PromptTextPart
   | { readonly type: 'image'; readonly attachment: ImageAttachmentRef }
   | { readonly type: 'file'; readonly attachment: FileAttachmentRef }
 ```

@@ -65,6 +65,8 @@ This section explains the design of the provider; the observable behavior is cov
 
 ### Design concept
 
+Before an Agent exists, a draft can use `LocalFileReferenceService.createWorkspaceSearch(root)` with the default limits. The service class exposes the corresponding exclusions through `defaultExcludedDirectories`. The caller selects an authorized workspace root, invalidates the index when files change, and disposes it when access ends.
+
 The provider maintains one reusable `WorkspaceFileSearch` per agent, rooted at that session's `cwd`. Directory-scoped queries (`a/b/...`) list live directory state, while bare fuzzy queries share one bounded recursive traversal. Only a workspace's first bare query waits for that traversal; a `tool/result` event marks the settled entries stale, and the next bare query serves them while the replacement builds. The model guidance is a per-agent prompt section contributed for every agent the provider serves, whether or not a `read` tool is registered; creation awaits prompt installation and rolls back on failure; agent disposal releases both the index and the prompt fiber.
 
 ### Source map

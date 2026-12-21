@@ -331,6 +331,22 @@ checkpointRowsFor(data: ReadonlySessionData): CheckpointRows | undefined
 checkpointRowsForHeader(header: SessionHeader, options?: CachedSnapshotOptions): CheckpointRows | undefined
 
 /**
+ * Read the current-format title at its own verified watermark without opening the log.
+ * @param header - listed Session identity.
+ * @returns the title and its cursor, or `undefined` if the row is absent, incompatible or unverified.
+ */
+cachedVerifiedTitle(header: SessionHeader): { title: string | null; asOfSeq: SessionSeqCursor } | undefined
+
+/**
+ * Verify a legacy cached title against the stored log, preserving the other rows.
+ * @param header - listed Session identity.
+ * @param read - load the title and durable cursor once for concurrent callers. Return
+ *   `undefined` when the log changed or could not be identified. Read failures reject the repair.
+ * @returns the pending repair, or `undefined` if no compatible title needs verification.
+ */
+repairCachedTitle( header: SessionHeader, read: () => Promise<{ title: string | null; asOfSeq: SessionSeqCursor } | undefined>, ): Promise<void> | undefined
+
+/**
  * Durably checkpoint one live session NOW (all mandatory points call
  * this; tests and carriers may too). The state cut is read from
  * `sessionData` at this boundary: one row per key with a `stateVersion`,
@@ -348,7 +364,7 @@ checkpointRowsForHeader(header: SessionHeader, options?: CachedSnapshotOptions):
 async write(session: Session): Promise<void>
 ```
 
-Types: [ReadonlySessionData](session.zh.md) · [Session](session.zh.md) · [SessionHeader](persistence.zh.md)
+Types: [ReadonlySessionData](session.zh.md) · [Session](session.zh.md) · [SessionHeader](persistence.zh.md) · [SessionSeqCursor](session.zh.md)
 
 Source: [`packages/session/session-projection-cache/src/index.ts`](../../packages/session/session-projection-cache/src/index.ts)
 

@@ -33,6 +33,8 @@ kind: "package-reference"
 
 popupSelect 规格可提供 `searchLabels()`，在每次打开时解析占位文字、空目录提示和无匹配提示。未提供时保留外壳的通用文案；一个弹窗的文案不会沿用到下一个弹窗。
 
+popupSelect 命令可通过 [`openInComposer`](src/client/contract.ts)，把裸 Enter 和菜单选择交给发起操作的 composer。若该 composer 打开了 picker，运行时会消费命令 token。菜单选择会保留草稿中的附件。若缺少 composer 实例 ID 或 opener 拒绝打开，命令打开自己的弹窗。
+
 选项可携带 `group: { name, label }`：`name` 标识分组，`label` 提供本地化吸顶标题。同名选项归入同一组；分组保持在已加载选项中首次出现的顺序，即使查询隐藏了较早的行也不变。未分组选项在首次出现的位置组成一个无标题区块。没有匹配行的分组会隐藏。
 
 弹窗搜索使用共享的[文本搜索](../../util/text-search/README.zh.md)：标签模糊匹配，详情按子串匹配，各行在组内按匹配程度排序。空查询按分组顺序保留所有行。渲染、键盘导航与选择使用相同的筛选顺序。

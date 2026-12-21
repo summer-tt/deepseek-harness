@@ -4,16 +4,8 @@ import WebSnapshotSequencer from './scripts/web-snapshot-sequencer.ts'
 import { webSnapshotProjects } from './scripts/web-snapshot-projects.ts'
 import { standardDecoratorPlugin, vitestExecArgv } from './vitest.shared.ts'
 
-// Web browser lane: real host entry points, built-client interaction snapshots,
-// and replayed keyless e2e scenarios outside the unit/e2e includes. Linux PR CI
-// pins DSH_SNAPSHOT=replay and compares committed goldens; record/refresh remain
-// explicit local workflows. Real-model cases self-skip without DEEPSEEK_API_KEY.
-try {
-  // Node >= 21.7 native; throws when the file does not exist.
-  process.loadEnvFile(new URL('.env', import.meta.url).pathname)
-} catch (_missingEnvFile) {
-  // Without a root .env, tests read credentials from the process environment.
-}
+// Replay and refresh must stay keyless even when the developer has provider credentials.
+const record = process.env.DSH_SNAPSHOT === 'record'
 
 export default defineConfig({
   // Same resolution note as vitest.config.ts: the tsconfig.base.json paths
@@ -25,6 +17,9 @@ export default defineConfig({
   ],
   test: {
     execArgv: vitestExecArgv,
+    globalSetup: ['./scripts/test-home-root.ts'],
+    provide: { liveProvider: record },
+    setupFiles: ['./scripts/test-home.ts', './scripts/test-proxy-environment.ts', ...(record ? ['./scripts/test-provider-env.ts'] : [])],
     // Serial, main, and sliced long-file projects; see scripts/web-snapshot-projects.ts.
     projects: webSnapshotProjects([
       'apps/web/tests/**/*.e2e.ts',
@@ -32,12 +27,11 @@ export default defineConfig({
       'packages/experimental/inspector/tests/client-browser.e2e.ts',
       'packages/client/ui-device-info/tests/built-lib.e2e.ts',
     ], configDefaults.exclude),
-    // Local and record runs stay serial. CI runs workspace-mutating HMR and
-    // dynamic Cordis lifecycle coverage before parallelizing the remaining files.
+    // The replay runner enables parallelism after the exclusive browser tests.
     testTimeout: 180_000,
     hookTimeout: 120_000,
     fileParallelism: false,
     // `--shard` splits CI's two web snapshot machines by file weight, not file count.
-    sequence: { sequencer: WebSnapshotSequencer },
+    sequence: { setupFiles: 'list', sequencer: WebSnapshotSequencer },
   },
 })

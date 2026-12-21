@@ -1078,6 +1078,16 @@
     },
     {
       "doc": "docs/subsystems/attachment.md",
+      "symbol": "PromptQuoteRange",
+      "source": "packages/attachment/attachment/src/types.ts"
+    },
+    {
+      "doc": "docs/subsystems/attachment.md",
+      "symbol": "PromptTextPart",
+      "source": "packages/attachment/attachment/src/types.ts"
+    },
+    {
+      "doc": "docs/subsystems/attachment.md",
       "symbol": "PromptContentPart",
       "source": "packages/attachment/attachment/src/types.ts"
     },
