@@ -4,18 +4,25 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types'
 /** Host-confirmed reading state for one Session; turn numbers survive log-format migrations. */
 export interface SessionReadState {
   readonly sessionId: SessionId
-  /** Latest turn that ended while this Host served the Session; 0 when none did. */
+  /** Latest observed or verified completion, or 0 when none is known. */
   readonly completedTurn: number
-  /** Whether {@link SessionReadState.completedTurn} ended with an execution error; older history reads as success. */
+  /** Whether {@link SessionReadState.completedTurn} ended with an execution error. */
   readonly failed: boolean
   readonly readTurn: number
   readonly manualUnread: boolean
+  /** Exact turn/end identity. Older Hosts and records with only manual reminders omit it. */
+  readonly completion?: { readonly seq: number; readonly time: number; readonly token: string }
 }
 
 /** Explicit marks replace the manual reminder; automatic acknowledgements only advance the read position. */
 export type SessionReadAction =
   | { readonly type: 'unread' }
-  | { readonly type: 'read' | 'acknowledge'; readonly throughTurn: number }
+  | {
+    readonly type: 'read' | 'acknowledge'
+    readonly throughTurn: number
+    /** Echo the observed completion token. A turn alone cannot identify a replayed turn. */
+    readonly completionToken?: string
+  }
 
 /** Reconnect baseline followed by complete replacement records. */
 export type SessionReadFrame =

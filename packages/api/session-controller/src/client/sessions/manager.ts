@@ -1,19 +1,27 @@
 /** Host catalog, durable projection caches, and explicitly retained Client instances. */
 
+import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 import type { SubagentAddress } from '@deepseek-ai/dsh-subagent/client'
 import { SessionSeq, type SessionId, type SessionSeqCursor } from '@deepseek-ai/dsh-session/types'
 import type { SessionProjectionMap, SessionProjectionViewValues } from '@deepseek-ai/dsh-session-projection/types'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import type {
+  RelaySessionSnapshot,
+  SessionAddress,
   SessionControlBaseline,
   SessionControlFrame,
+  SessionHistoryInvalidation,
+  SessionHistoryOwner,
+  SessionHistoryRoute,
   SessionProjectionHints,
   SessionRenameValue,
   SessionSummary,
 } from '../../types.ts'
 import { mergeOrderedBaseline } from '../ordered-baseline.ts'
+import { sameHistoryValue } from './history-records.ts'
 import { isRemoteFailure } from '@deepseek-ai/dsh-api-gateway/client'
 import { assertNever } from '@deepseek-ai/dsh-util-values'
+import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
 import type { RemoteFailure, RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
 import type { SessionListEntry, TitledSessionSummary } from './lineage.ts'
 import { flattenLineage } from './lineage.ts'
@@ -24,8 +32,14 @@ import type {} from '@deepseek-ai/dsh-session-title/client'
 import { Notifier } from './notifier.ts'
 import { ProjectionValueStore } from './projection-store.ts'
 import { Session } from './session.ts'
+import { DesktopHistoryClient, desktopHistoryScope } from './desktop-history.ts'
+import type { DesktopHistoryBridge, DesktopHistoryNotice } from '../../desktop-history-cache.ts'
+import { historyDependsOn, historyServer, SessionHistoryCache, type HistoryAuthorization } from './history-cache.ts'
 import type { SessionRemotes } from './remotes.ts'
 import type { SessionTarget } from '../contract/sessions.ts'
+import type { SessionHistoryCacheBudget } from '../../history-cache-budget.ts'
+
+const OWNER_NOTICE_GRACE_MS = 1_000
 
 function sessionSeqCursor(value: number): SessionSeqCursor {
   return value === -1 ? -1 : SessionSeq(value)
@@ -77,7 +91,16 @@ interface ProjectionInflight {
 
 type ProjectionLoad = Omit<SessionProjectionSnapshot, 'values'>
 
+interface RelaySubscription {
+  readonly clientId: string
+  readonly revisions: Map<string, number>
+  readonly revoked: Set<string>
+  enabled: boolean
+  confirmation?: AbortController
+}
+
 type SessionListMutation =
+  | { kind: 'relay'; rows: ReadonlyMap<SessionId, SessionSummary>; removed: ReadonlySet<SessionId> }
   | { kind: 'upsert' | 'placeholder'; summary: SessionSummary }
   | { kind: 'remove'; sessionId: SessionId }
   | { kind: 'status'; sessionId: SessionId; running: boolean; agentAvailable: boolean }
@@ -85,9 +108,40 @@ type SessionListMutation =
   /** Local first-send flip: the sender clears blank without waiting for a host frame. */
   | { kind: 'engaged'; sessionId: SessionId }
 
+/** Page-local occupancy of authorized retained history and reading positions. */
+export interface SessionHistoryCacheUsage {
+  readonly budgetBytes: number
+  readonly usedBytes: number
+  readonly entries: readonly {
+    readonly address: SessionAddress
+    readonly serverId: SessionHistoryRoute['serverId'] | undefined
+    readonly title: string | undefined
+    readonly estimatedBytes: number
+  }[]
+}
+
 /** Instance cluster + frame entry + the session list. */
 export class SessionManager {
   private readonly sessions = new Map<SessionId, Session>()
+  private readonly history: SessionHistoryCache
+  private readonly desktopHistory: DesktopHistoryClient | undefined
+  private historyUsageSnapshot: SessionHistoryCacheUsage
+  private readonly historyUsageNotifier = new Notifier(() => { this.historyUsageSnapshot = this.buildHistoryUsage() })
+  /** Observable estimate of the currently authorized allocations. */
+  readonly historyUsage: ObservableSnapshot<SessionHistoryCacheUsage> = {
+    getSnapshot: () => {
+      this.historyUsageNotifier.ensureFresh()
+      return this.historyUsageSnapshot
+    },
+    subscribe: listener => this.historyUsageNotifier.subscribe(listener),
+  }
+  private relaySubscription: RelaySubscription | undefined
+  private generation: number | undefined
+  private lastGeneration: number | undefined
+  private retiredCatalogEpoch = 0
+  private catalogBlocked = false
+  private ownerNoticeTimer: ReturnType<typeof setTimeout> | undefined
+  private readonly pendingRelayRoutes: SessionHistoryRoute[] = []
   /** In-flight Session disposals remain here after instances leave `sessions`, so manager disposal can await quiescence. */
   private readonly sessionDisposals = new Set<Promise<void>>()
   /**
@@ -113,6 +167,7 @@ export class SessionManager {
   /** Active list request's mutation log; its identity also fences completion after reconnect. */
   private listMutations: SessionListMutation[] | null = null
   private readonly addresses = new Map<SessionId, SubagentAddress>()
+  private readonly projectionAddresses = new Map<SessionId, SubagentAddress | undefined>()
   private readonly projectionLoads = new Map<SessionId, ProjectionLoad>()
   private readonly projectionInflight = new Map<SessionId, ProjectionInflight>()
 
@@ -127,9 +182,64 @@ export class SessionManager {
     this.listSnapshotCache = this.buildListSnapshot()
   })
 
-  /** @param remote - generated Remote namespaces used by catalog and history readers. */
-  constructor(private readonly remote: SessionRemotes) {
+  /**
+   * @param remote - generated Remote namespaces used by catalog and history readers.
+   * @param restartControl - synchronously abort the previous control generation before accepting new projection cuts.
+   * @param historyAccess - current Remote follow or page permission for the Session resource.
+   * @param desktopHistory - Desktop main-process history bridge, when available.
+   * @param reconnectHistory - reopen the authenticated event carrier after an app-wide authority reset.
+   */
+  constructor(
+    private readonly remote: SessionRemotes,
+    private readonly restartControl?: () => void,
+    historyAccess?: (sessionId: SessionId, action?: 'session/page') => ObservableSnapshot<boolean>,
+    desktopHistory?: DesktopHistoryBridge,
+    private readonly reconnectHistory?: () => void,
+  ) {
+    let pendingReport = false
+    let reported: ReturnType<SessionHistoryCache['rendererAllocation']>
+    const report = (): void => {
+      pendingReport = false
+      if (!desktopHistory) return
+      const held = this.history.rendererAllocation()
+      if (held === reported) return
+      reported = held
+      const scope = held && desktopHistoryScope(this.history.presentation(held.address)?.route)
+      const allocation = held && { address: held.address, estimatedBytes: held.estimatedBytes, ...(scope ? { scope } : {}) }
+      // An earlier refusal cannot clear the next view, even for another visit to the same Session.
+      const refuse = (): void => {
+        if (held && this.history.rendererAllocation() === held) this.history.clearRendererAllocation()
+      }
+      void desktopHistory.request('renderer', allocation).then((accepted: unknown) => { if (accepted !== true) refuse() }, refuse)
+    }
+    this.history = new SessionHistoryCache(() => {
+      this.historyUsageNotifier.markDirty()
+      if (desktopHistory && !pendingReport) {
+        pendingReport = true
+        queueMicrotask(report)
+      }
+    }, historyAccess)
+    this.desktopHistory = desktopHistory === undefined ? undefined : new DesktopHistoryClient(desktopHistory, historyAccess,
+      () => { this.historyUsageNotifier.markDirty() }, (notice) => { this.handleDesktopHistoryNotice(notice) })
+    this.historyUsageSnapshot = this.buildHistoryUsage()
     this.listSnapshotCache = this.buildListSnapshot()
+  }
+
+  private buildHistoryUsage(): SessionHistoryCacheUsage {
+    let usedBytes = 0
+    const allocations = this.desktopHistory?.entries.map(({ address, scope, estimatedBytes }) => ({
+      address, serverId: scope?.serverId, estimatedBytes,
+    })) ?? this.history.allocation()
+    const entries = allocations.map((entry) => {
+      usedBytes += entry.estimatedBytes
+      const { address } = entry
+      const id = address.kind === 'session' ? address.sessionId : address.childSessionId
+      const projections = this.projectionStores.get(id)
+      const title = projections?.get('title')
+      const childLabel = address.kind === 'subagent' ? projections?.values().subagent?.label : undefined
+      return { ...entry, title: typeof title === 'string' && title !== '' ? title : childLabel }
+    })
+    return { budgetBytes: this.desktopHistory?.budgetBytes ?? this.history.budgetBytes, usedBytes, entries }
   }
 
   /**
@@ -146,7 +256,18 @@ export class SessionManager {
       && address === undefined) {
       throw new Error(`sessions.retain: unknown session ${id}`)
     }
+    this.history.invalidate(candidate => candidate.kind === 'subagent'
+      ? candidate.childSessionId === id && (address === undefined || candidate.parentSessionId !== address.parentSessionId
+        || candidate.mode !== address.mode)
+      : candidate.sessionId === id && address !== undefined)
     if (address !== undefined) this.addresses.set(id, address)
+    if (this.projectionStores.has(id)) {
+      const previous = this.projectionAddresses.get(id)
+      if (!sameSubagentAddress(previous, address)) {
+        this.projectionAddresses.set(id, address)
+        this.resetProjectionEpoch(candidate => candidate === id)
+      }
+    }
     this.sessions.get(id)?.configureSubagent(address)
     return id
   }
@@ -186,15 +307,34 @@ export class SessionManager {
    * Withdraw an exact Client instance before running its teardown callbacks.
    * @param sessionId - identity to withdraw.
    * @param expected - instance being released; a replacement is left untouched.
+   * @param visited - true for a main-view binding leaving this Renderer.
    * @returns completion of the detached instance's stream teardown.
    */
-  drop(sessionId: SessionId, expected: Session): Promise<void> {
+  drop(sessionId: SessionId, expected: Session, visited = false): Promise<void> {
     const session = this.sessions.get(sessionId)
     if (session !== expected) return Promise.resolve()
+    this.releaseHistory(session, visited)
     this.sessions.delete(sessionId)
     this.addresses.delete(sessionId)
     this.pruneEngagement(sessionId, this.retainedIds(this.summaries))
     return this.startSessionDisposal(session)
+  }
+
+  /**
+   * Return the confirmed window to the bounded cache when its last connection owner leaves.
+   * @param session - resident Session losing its event connection.
+   * @param visited - whether a departing main-view binding may also transfer its assembled views.
+   */
+  releaseHistory(session: Session, visited: boolean): void {
+    session.flushReadingPositions()
+    const released = session.releasedHistory()
+    if (released !== undefined) {
+      const renderer = visited && session.canRetainRendererHistory()
+      this.history.retain(session.historyAddress(), released.grant,
+        this.desktopHistory === undefined || renderer ? released.window : undefined, released.older, released.displayedStart,
+        renderer, retained => session.retainHistoryView(retained), released.atTail)
+    }
+    if (this.desktopHistory !== undefined) session.releaseDesktopHistory(true)
   }
 
   /**
@@ -203,6 +343,11 @@ export class SessionManager {
    */
   async dispose(): Promise<void> {
     this.disposed = true
+    this.relaySubscription?.confirmation?.abort()
+    this.relaySubscription = undefined
+    this.desktopHistory?.dispose()
+    clearTimeout(this.ownerNoticeTimer)
+    this.history.invalidate(() => true)
     this.listMutations = null
     this.listInflight = null
     this.engagedSessions.clear()
@@ -213,6 +358,7 @@ export class SessionManager {
     const sessions = [...this.sessions.values()]
     this.sessions.clear()
     this.addresses.clear()
+    this.projectionAddresses.clear()
     for (const session of sessions) void this.startSessionDisposal(session)
     await this.drainSessionDisposals()
   }
@@ -249,8 +395,7 @@ export class SessionManager {
       // instance (consistency when the list precedes open).
       const summary = this.summaries.find(s => s.sessionId === sessionId)
       if (summary !== undefined) {
-        session.handleBlank(this.effectiveBlank(summary))
-        session.handleRunning(summary.running)
+        session.handleListed(this.effectiveBlank(summary), summary.running)
       } else {
         const address = this.addresses.get(sessionId)
         const child = address === undefined ? undefined : this.projectionStores.get(address.parentSessionId)?.values().subagentCatalog
@@ -271,12 +416,12 @@ export class SessionManager {
 
   private createSession(sessionId: SessionId): Session {
     const address = this.addresses.get(sessionId)
-    return new Session(sessionId, this.remote, {
+    const session: Session = new Session(sessionId, this.remote, {
       ...(address === undefined ? {} : { address }),
       // The sender's local first-send flip mirrors into the list row so the
       // session surfaces (lists filter on blank) before any host frame lands.
       onEngaged: (engaged) => {
-        if (this.disposed || !this.retainedIds(this.summaries).has(engaged.sessionId)) return
+        if (this.disposed || this.catalogBlocked || !this.retainedIds(this.summaries).has(engaged.sessionId)) return
         // An identity already on the ledger needs no second row mutation.
         if (!this.engagedSessions.has(engaged.sessionId)) {
           this.engagedSessions.add(engaged.sessionId)
@@ -285,7 +430,43 @@ export class SessionManager {
         this.sessions.get(engaged.sessionId)?.handleBlank(false)
       },
       projections: this.projectionStore(sessionId),
+      history: {
+        authorization: candidate => this.history.authorization(candidate),
+        presentation: candidate => this.history.presentation(candidate),
+        read: (candidate, grant) => this.history.read(candidate, grant),
+        seekCache: () => this.desktopHistory === undefined && this.sessions.get(sessionId) === session ? this.history : undefined,
+        displayedStart: candidate => this.history.displayedStart(candidate),
+        rewind: (retain) => {
+          if (this.sessions.get(sessionId) !== session) return
+          if (!retain) {
+            this.history.invalidate(candidate => historyDependsOn(candidate, sessionId))
+            return
+          }
+          const held = session.releasedHistory()
+          if (held !== undefined) this.history.retain(session.historyAddress(), held.grant, held.window, held.older)
+          this.history.rewind(candidate => historyDependsOn(candidate, sessionId))
+        },
+        rewindCandidate: (candidate, retire) => this.sessions.get(sessionId) === session
+          ? this.history.rewindCandidate(candidate, retire) : undefined,
+        ...(this.desktopHistory === undefined ? {} : { desktop: this.desktopHistory }),
+        readPosition: (candidate, key) => this.sessions.get(sessionId) === session
+          ? this.history.readPosition(candidate, key) : undefined,
+        writePosition: (candidate, key, value) => {
+          if (this.sessions.get(sessionId) === session) this.history.writePosition(candidate, key, value)
+        },
+        invalidate: (candidate, grant, error) => {
+          if (this.sessions.get(sessionId) === session) this.handleHistoryFailure(candidate, grant, error)
+        },
+        resetProjections: () => {
+          // The replacement opening proved that this Session's old log no longer applies.
+          this.summaries = this.summaries.map(summary => summary.sessionId === sessionId
+            ? { ...summary, updatedAt: 0 }
+            : summary)
+          this.resetProjectionEpoch(id => id === sessionId)
+        },
+      },
     })
+    return session
   }
 
   private effectiveBlank(summary: SessionSummary): boolean {
@@ -315,19 +496,27 @@ export class SessionManager {
   }
 
   /** Resident per-session projection store (create-on-demand; outlives instantiation). */
-  private projectionStore(sessionId: SessionId): ProjectionValueStore {
+  private projectionStore(sessionId: SessionId, primary = false): ProjectionValueStore {
     let store = this.projectionStores.get(sessionId)
     if (store === undefined) {
-      store = new ProjectionValueStore()
-      const projections = store
-      store.subscribeAny(() => {
-        // Newer history or control metadata corrects a resident Session's stale list hint.
-        if (projections.values().sessionListMetadata?.blank === false) {
-          this.sessions.get(sessionId)?.handleBlank(false)
-        }
-        this.notifier.markDirty()
-      })
+      store = this.sessions.get(sessionId)?.projections
+      if (store === undefined) {
+        store = new ProjectionValueStore()
+        const projections = store
+        store.subscribeAny(() => {
+          // Newer history or control metadata corrects a resident Session's stale list hint.
+          if (projections.values().sessionListMetadata?.blank === false) {
+            this.sessions.get(sessionId)?.handleBlank(false)
+          }
+          this.notifier.markDirty()
+          if (this.history.hasAllocationFor(sessionId)
+            || this.desktopHistory?.entries.some(row => historyDependsOn(row.address, sessionId))) {
+            this.historyUsageNotifier.markDirty()
+          }
+        })
+      }
       this.projectionStores.set(sessionId, store)
+      this.projectionAddresses.set(sessionId, primary ? undefined : this.subagentAddress(sessionId))
     }
     return store
   }
@@ -338,6 +527,7 @@ export class SessionManager {
    * @returns completion of the current or newly started read.
    */
   refreshProjections(sessionId: SessionId): Promise<void> {
+    if (this.catalogBlocked || this.history.awaitingOwner || this.relayHistorySuspended(sessionId)) return Promise.resolve()
     const existing = this.projectionInflight.get(sessionId)
     if (existing !== undefined) return existing.promise
     if (this.projectionLoads.get(sessionId)?.state === 'ready') return Promise.resolve()
@@ -391,8 +581,40 @@ export class SessionManager {
 
   // ---- List API ----
 
+  private requestList(subscription?: RelaySubscription) {
+    if (!subscription?.enabled) return this.remote.session.list({ incrementalRelay: true })
+    return this.remote.session.list({ incrementalRelay: true, relaySnapshotVersion: 1, relayEventClientId: subscription.clientId })
+  }
+
+  // The first list remains usable while the relay binds snapshots to this window's event stream.
+  private async confirmRelay(subscription: RelaySubscription, retryMs = 1000): Promise<void> {
+    const controller = new AbortController()
+    subscription.confirmation = controller
+    subscription.enabled = true
+    try {
+      const result = await this.remote.session.list({
+        incrementalRelay: true, relaySnapshotVersion: 1, relayEventClientId: subscription.clientId,
+      }, controller.signal)
+      if (!controller.signal.aborted && result.ok) {
+        subscription.enabled = result.value.relaySnapshotVersion === 1
+        delete subscription.confirmation
+        return
+      }
+    } catch (error) {
+      if (!controller.signal.aborted && !isRemoteFailure(error)) console.error('[session-controller] relay snapshot confirmation failed:', error)
+    }
+    // The relay may have switched this stream before its reply was lost.
+    // Accept its snapshots and retry the same binding until either proves it.
+    if (controller.signal.aborted) return
+    const timer = setTimeout(() => {
+      void this.confirmRelay(subscription, Math.min(retryMs * 2, 60_000))
+    }, retryMs)
+    controller.signal.addEventListener('abort', () => { clearTimeout(timer) }, { once: true })
+  }
+
   /** Full refresh via session.list (single-flight within one Host generation). */
   refreshList(): Promise<void> {
+    if (this.catalogBlocked || this.history.awaitingOwner) return Promise.resolve()
     if (this.listInflight !== null) return this.listInflight
     this.listState = 'loading'
     this.listError = null
@@ -402,21 +624,61 @@ export class SessionManager {
     this.notifier.markDirty()
     this.listInflight = (async () => {
       try {
-        const result = await this.remote.session.list({})
+        const subscription = this.relaySubscription
+        const optedIn = subscription?.enabled === true
+        let result = await this.requestList(subscription)
         if (this.listMutations !== mutations) return
+        if (subscription && optedIn && result.ok) {
+          subscription.confirmation?.abort()
+          subscription.enabled = result.value.relaySnapshotVersion === 1
+          if (!subscription.enabled) {
+            // An older relay can interpret extra request fields as a blocking, partial list.
+            result = await this.requestList()
+            if (this.listMutations !== mutations) return
+          }
+        }
         if (result.ok) {
-          const baseline: SessionSummary[] = this.listPhase === 'pending'
-            ? [...result.value.items]
-            : mergeOrderedBaseline(established, result.value.items, summary => summary.sessionId)
+          // A cold checkpoint can trail a live activity notification already displayed.
+          const currentById = new Map(established.map(summary => [summary.sessionId, summary]))
+          const incoming = result.value.items.map((summary) => {
+            const previous = currentById.get(summary.sessionId)?.updatedAt ?? 0
+            return previous > summary.updatedAt ? { ...summary, updatedAt: previous } : summary
+          })
+          // Keep rows already delivered by an independent relay stream. Replay
+          // mutations afterwards so a concurrent removal always wins.
+          if (result.value.deferredRelayServers?.length) {
+            const deferred = new Set(result.value.deferredRelayServers)
+            const listed = new Set(incoming.map(row => row.sessionId))
+            for (const row of established) {
+              const server = historyServer({ kind: 'session', sessionId: row.sessionId })
+              if (server && deferred.has(server) && !listed.has(row.sessionId)) incoming.push(row)
+            }
+          }
+          const baseline = this.listPhase === 'pending'
+            ? incoming
+            : mergeOrderedBaseline(established, incoming, summary => summary.sessionId)
           // A removal supersedes running observed in the pull, including after re-addition.
           const removedSincePull = new Set<SessionId>()
           for (const mutation of mutations) {
             if (mutation.kind === 'remove') removedSincePull.add(mutation.sessionId)
+            if (mutation.kind === 'relay') for (const id of mutation.removed) removedSincePull.add(id)
           }
           for (const s of baseline) {
             if (s.running && !removedSincePull.has(s.sessionId)) this.engagedSessions.add(s.sessionId)
           }
           const summaries = mutations.reduce(applyMutation, baseline)
+          const available = new Set(summaries.map(summary => summary.sessionId))
+          for (const summary of this.summaries) {
+            if (available.has(summary.sessionId) || !this.relayHistorySuspended(summary.sessionId)) continue
+            summaries.push(summary)
+            available.add(summary.sessionId)
+          }
+          const missing = new Set(established.filter(summary => summary.origin !== 'subagent' && !available.has(summary.sessionId))
+            .map(summary => summary.sessionId))
+          if (missing.size > 0) {
+            this.revokeHistory(address => address.kind === 'session' ? missing.has(address.sessionId)
+              : missing.has(address.parentSessionId), historyUnavailable(), false)
+          }
           this.summaries = summaries
           // A full list can remove identities without a removal frame.
           const retained = this.retainedIds(summaries)
@@ -428,16 +690,17 @@ export class SessionManager {
           for (const s of this.summaries) {
             const session = this.sessions.get(s.sessionId)
             if (session === undefined) continue
-            session.handleRemoved(false)
-            session.handleBlank(this.effectiveBlank(s))
-            session.handleRunning(s.running)
+            session.handleListed(this.effectiveBlank(s), s.running)
           }
           // Land each row's projection block in the per-session value store
           // (cold titles surface without opening the session). A list block is
           // partial — only the keys its source holds — so an absent key never
           // clears; how the present keys merge depends on the block's kind.
           for (const s of result.value.items) {
-            if (s.projections !== undefined) this.applyListBlock(s.sessionId, s.projections)
+            if (!removedSincePull.has(s.sessionId)) this.applySummaryProjections(s)
+          }
+          if (subscription && !subscription.enabled && result.value.relaySnapshotVersion === 1) {
+            void this.confirmRelay(subscription)
           }
         } else {
           this.listState = 'error'
@@ -503,7 +766,9 @@ export class SessionManager {
     const payload = opts.workspaceId !== undefined
       ? { workspaceId: opts.workspaceId, ...shared }
       : { ...(opts.cwd === undefined ? {} : { cwd: opts.cwd }), ...shared }
+    const epoch = this.retiredCatalogEpoch
     const result = await this.remote.session.create(payload)
+    if (epoch !== this.retiredCatalogEpoch) return result
     if (result.ok) {
       this.recordMutation({ kind: 'placeholder', summary: { agentAvailable: true,
         sessionId: result.value.sessionId, updatedAt: Date.now(), running: false, blank: true,
@@ -540,12 +805,14 @@ export class SessionManager {
     opts: { sessionId: SessionId; atSeq?: SessionSeq; allowMigration?: boolean; origin?: 'side' },
   ): Promise<RemoteResult<{ sessionId: SessionId }>> {
     const source = this.summaries.find(s => s.sessionId === opts.sessionId)
+    const epoch = this.retiredCatalogEpoch
     const result = await this.remote.session.fork({
       sessionId: opts.sessionId,
       ...opts.atSeq === undefined ? {} : { atSeq: opts.atSeq },
       ...opts.allowMigration === undefined ? {} : { allowMigration: opts.allowMigration },
       ...opts.origin === undefined ? {} : { origin: opts.origin },
     })
+    if (epoch !== this.retiredCatalogEpoch) return result
     const childId = result.ok
       ? result.value.sessionId
       : workspaceAttachSessionId(result.error)
@@ -566,9 +833,11 @@ export class SessionManager {
    * @returns the accepted title and event position, or the Remote failure.
    */
   async rename(sessionId: SessionId, title: string): Promise<RemoteResult<SessionRenameValue>> {
+    const store = this.projectionStore(sessionId)
+    const epoch = store.epoch
     const result = await this.remote.session.rename({ sessionId, title })
-    if (result.ok) {
-      this.projectionStore(sessionId).apply('title', result.value.title, SessionSeq(result.value.seq))
+    if (result.ok && store.epoch === epoch) {
+      store.apply('title', result.value.title, SessionSeq(result.value.seq))
     }
     return result
   }
@@ -583,7 +852,7 @@ export class SessionManager {
 
   /** Apply immediately and retain for replay when a list response is in flight. */
   private recordMutation(mutation: SessionListMutation): void {
-    if (this.disposed) return
+    if (this.disposed || this.catalogBlocked) return
     this.listMutations?.push(mutation)
     this.summaries = applyMutation(this.summaries, mutation)
     this.notifier.markDirty()
@@ -625,10 +894,12 @@ export class SessionManager {
    * @param frame - baseline or live per-event projection change from Session Controller.
    */
   handleControlFrame(frame: SessionControlFrame): void {
+    if (this.catalogBlocked || this.history.awaitingOwner || (this.generation === undefined && this.lastGeneration !== undefined)) return
     if (frame.type === 'baseline') {
       this.replaceControlBaseline(frame.value)
       return
     }
+    if (this.relayHistorySuspended(frame.sessionId)) return
     const store = this.projectionStore(frame.sessionId)
     const seq = SessionSeq(frame.seq)
     for (const change of frame.changes) store.apply(change.key, change.val, seq)
@@ -638,7 +909,9 @@ export class SessionManager {
   private replaceControlBaseline(baseline: SessionControlBaseline): void {
 
     for (const [sessionId, block] of Object.entries(baseline.projections)) {
-      const store = this.projectionStore(sessionId as SessionId)
+      const id = sessionId as SessionId
+      if (this.relayHistorySuspended(id)) continue
+      const store = this.projectionStore(id)
       const asOfSeq = sessionSeqCursor(block.asOfSeq)
       store.seed({ ...block, asOfSeq })
     }
@@ -646,16 +919,101 @@ export class SessionManager {
   }
 
   /**
+   * Apply one relay's authorized primary rows without disturbing other Hosts or newer live events.
+   * @param snapshot - virtual rows from the current window's negotiated event stream.
+   */
+  handleRelaySnapshot(snapshot: RelaySessionSnapshot): void {
+    const subscription = this.relaySubscription
+    if (!subscription?.enabled || this.catalogBlocked || this.history.awaitingOwner) return
+    const validated = indexRelaySnapshot(snapshot)
+    if (!validated) {
+      console.warn('[session-controller] ignored malformed relay snapshot, retaining current Sessions')
+      return
+    }
+    const { serverId, revision, complete, items } = snapshot
+    if (revision <= (subscription.revisions.get(serverId) ?? 0)
+      || subscription.revoked.has(serverId) || this.history.currentRoute(serverId)?.suspended) return
+    const { belongs, protectedIds, incoming } = validated
+    subscription.confirmation?.abort()
+    delete subscription.confirmation
+    subscription.revisions.set(serverId, revision)
+    const removed = new Set<SessionId>()
+    const rows = new Map<SessionId, SessionSummary>()
+    for (const current of this.summaries) {
+      const id = current.sessionId
+      if (!belongs(id)) continue
+      if (current.origin === 'subagent') protectedIds.add(id)
+      if (protectedIds.has(id)) continue
+      const row = incoming.get(id)
+      if (!row) {
+        if (complete) removed.add(id)
+        continue
+      }
+      incoming.delete(id)
+      const merged = mergeListedSummary(current, row, true)
+      if (merged !== current) rows.set(id, merged)
+    }
+    for (const [id, row] of incoming) {
+      if (!protectedIds.has(id) && !this.addresses.has(id)) rows.set(id, row)
+    }
+    // Queue projection notifications before the list's microtask so subscribers see one coherent batch.
+    for (const row of items) {
+      if (!protectedIds.has(row.sessionId) && !this.addresses.has(row.sessionId)) this.applySummaryProjections(row, true)
+    }
+    if (removed.size) {
+      this.revokeHistory(address => removed.has(address.kind === 'session' ? address.sessionId : address.parentSessionId),
+        historyUnavailable(), false)
+    }
+    if (rows.size || removed.size) this.recordMutation({ kind: 'relay', rows, removed })
+    if (removed.size) {
+      const retained = this.retainedIds(this.summaries)
+      for (const id of removed) {
+        this.desktopHistory?.revoke(id)
+        this.sessions.get(id)?.handleRemoved(true)
+        this.pruneEngagement(id, retained)
+        this.projectionStores.delete(id)
+        this.projectionAddresses.delete(id)
+      }
+    }
+    for (const [id, row] of rows) {
+      if (row.running) this.engagedSessions.add(id)
+      this.sessions.get(id)?.handleListed(this.effectiveBlank(row), row.running)
+    }
+  }
+
+  /**
    * Apply one Session-list addition forwarded through `ctx.remote.$on`.
    * @param summary - current Host summary for the added Session.
    */
   handleSessionAdded(summary: SessionSummary): void {
+    if (this.catalogBlocked) return
     this.mergeSummary(summary)
     if (!this.disposed && summary.running) this.engagedSessions.add(summary.sessionId)
-    const session = this.sessions.get(summary.sessionId)
-    session?.handleRemoved(false)
-    session?.handleBlank(this.effectiveBlank(summary))
-    if (summary.projections !== undefined) this.applyListBlock(summary.sessionId, summary.projections)
+    this.sessions.get(summary.sessionId)?.handleListed(this.effectiveBlank(summary), summary.running)
+    this.applySummaryProjections(summary)
+  }
+
+  private applySummaryProjections({ sessionId, projections, titleSnapshot }: SessionSummary, primary = false): void {
+    if (projections !== undefined) this.applyListBlock(sessionId, projections, primary)
+    if (titleSnapshot !== undefined) {
+      this.applyListBlock(sessionId, {
+        kind: 'sequenced', asOfSeq: titleSnapshot.asOfSeq, values: { title: titleSnapshot.title },
+      }, primary)
+    }
+  }
+
+  /**
+   * Refresh the title of a known Session without replaying its roster or running state.
+   * @param sessionId - identity carried by the owning Host's summary.
+   * @param hints - projection block carrying the refreshed title and its original sequence information.
+   */
+  handleTitleRefresh(sessionId: SessionId, hints: Partial<SessionProjectionHints> | null | undefined): void {
+    if (this.catalogBlocked || this.history.awaitingOwner || !this.summaries.some(row => row.sessionId === sessionId)) return
+    if (hints?.kind !== 'cached' && hints?.kind !== 'sequenced') return
+    const title = hints.values?.title
+    if (title !== null && (typeof title !== 'string' || title.length === 0)) return
+    if (typeof hints.asOfSeq !== 'number' || !Number.isSafeInteger(hints.asOfSeq) || hints.asOfSeq < -1) return
+    this.applyListBlock(sessionId, { kind: hints.kind, asOfSeq: hints.asOfSeq, values: { title } })
   }
 
   /**
@@ -666,8 +1024,9 @@ export class SessionManager {
    * checkpoint by a header-only listing: its watermark is not comparable with
    * this connection's seqs, so it only fills keys no sequenced row holds.
    */
-  private applyListBlock(sessionId: SessionId, block: SessionProjectionHints): void {
-    const store = this.projectionStore(sessionId)
+  private applyListBlock(sessionId: SessionId, block: SessionProjectionHints, primary = false): void {
+    if (this.relayHistorySuspended(sessionId)) return
+    const store = this.projectionStore(sessionId, primary)
     switch (block.kind) {
       case 'sequenced': {
         const seq = sessionSeqCursor(block.asOfSeq)
@@ -675,6 +1034,8 @@ export class SessionManager {
         return
       }
       case 'cached':
+        if (primary && Object.entries(block.values).every(([key, value]) => store.seqOf(key) !== undefined
+          || sameHistoryValue(store.get(key), value))) return
         store.applyCached(block.values)
         return
       default:
@@ -687,16 +1048,23 @@ export class SessionManager {
    * @param sessionId - removed Session identity.
    */
   handleSessionRemoved(sessionId: SessionId): void {
+    this.desktopHistory?.revoke(sessionId)
     const durableSubagent = this.subagentAddress(sessionId) !== undefined
       || this.summaries.some(summary => summary.sessionId === sessionId && summary.origin === 'subagent')
     this.recordMutation(durableSubagent
       ? { kind: 'status', sessionId, running: false, agentAvailable: false }
       : { kind: 'remove', sessionId })
-    if (durableSubagent) this.sessions.get(sessionId)?.handleRunning(false)
-    else this.sessions.get(sessionId)?.handleRemoved(true)
+    if (durableSubagent) {
+      this.history.invalidate(address => historyDependsOn(address, sessionId))
+      this.sessions.get(sessionId)?.handleRunning(false)
+    } else {
+      this.revokeHistory(address => historyDependsOn(address, sessionId), historyUnavailable(), 'control')
+      this.sessions.get(sessionId)?.handleRemoved(true)
+    }
     const catalog = this.projectionStores.get(sessionId)?.values().subagentCatalog
     if (!durableSubagent && (catalog === undefined || catalog.length === 0)) {
       this.projectionStores.delete(sessionId)
+      this.projectionAddresses.delete(sessionId)
     }
     this.pruneEngagement(sessionId, this.retainedIds(this.summaries))
     this.projectionInflight.get(sessionId)?.controller.abort()
@@ -716,9 +1084,9 @@ export class SessionManager {
   }
 
   /**
-   * Advance Session-list activity from one user-authored durable message.
+   * Advance Session-list activity from the Host's committed activity timestamp.
    * @param sessionId - Session whose activity changed.
-   * @param updatedAt - durable message timestamp.
+   * @param updatedAt - time of the qualifying event.
    */
   handleSessionActivity(sessionId: SessionId, updatedAt: number): void {
     this.recordMutation({ kind: 'activity', sessionId, updatedAt })
@@ -734,13 +1102,360 @@ export class SessionManager {
   }
 
   /**
+   * Apply the page's estimated-weight limits to the inactive cache.
+   * @param budget - per-Session and total limits in MiB.
+   * @param revision - accepted Desktop Settings revision.
+   */
+  setHistoryCacheBudget(budget: SessionHistoryCacheBudget, revision?: number): void {
+    this.history.setBudget(budget)
+    if (revision !== undefined) this.desktopHistory?.setBudget(budget, revision)
+  }
+
+  /**
+   * Fence history reads when the Connection changes generations.
+   * @param generation - current Connection generation, or undefined on loss.
+   * @param eventClientId - stream identifier from ready. Without it the client uses individual relay events.
+   */
+  connectHistory(generation: number | undefined, eventClientId?: string): void {
+    if (this.generation === generation) return
+    this.relaySubscription?.confirmation?.abort()
+    this.relaySubscription = generation !== undefined && eventClientId
+      ? { clientId: eventClientId, enabled: false, revisions: new Map(), revoked: new Set() }
+      : undefined
+    clearTimeout(this.ownerNoticeTimer)
+    this.pendingRelayRoutes.length = 0
+    for (const session of this.sessions.values()) session.cancelHistoryFallback()
+    this.generation = generation
+    if (generation !== undefined) {
+      this.lastGeneration = generation
+      this.catalogBlocked = false
+    } else this.fenceCatalogReads()
+    this.updateHistoryAuthorization(() => { this.history.connect(generation) })
+    if (generation !== undefined && this.history.localPresentation !== undefined && !this.history.hasSuspendedRelay) {
+      // An older Host can reconnect without advertising verified history. If a relay is parked,
+      // wait for an explicit owner announcement so this fallback cannot discard remote presentation.
+      this.ownerNoticeTimer = setTimeout(() => {
+        if (this.generation !== generation || this.catalogBlocked) return
+        this.pendingRelayRoutes.length = 0
+        this.desktopHistory?.clear()
+        this.history.forgetPresentation()
+        this.clearCatalog()
+        for (const session of this.sessions.values()) session.resumeWithoutLocalAuthority()
+        this.handleConnected()
+      }, OWNER_NOTICE_GRACE_MS)
+    }
+  }
+
+  /**
+   * Accept a browser owner announcement and resume eligible bindings.
+   * @param owner - authenticated owner and local capability announcement.
+   */
+  handleHistoryOwner(owner: SessionHistoryOwner): void {
+    clearTimeout(this.ownerNoticeTimer)
+    const previous = this.history.localPresentation
+    const wasWaiting = this.history.awaitingOwner
+    const replaced = (): boolean => previous !== undefined && this.history.localPresentation !== previous
+    this.updateHistoryAuthorization(() => {
+      this.history.authorize(owner)
+      if (!this.history.awaitingOwner && this.history.localPresentation?.ownerEpoch === owner.ownerEpoch) {
+        this.desktopHistory?.authorize(owner.ownerEpoch)
+      }
+      if (replaced()) {
+        this.clearCatalog()
+        this.revokeHistory(() => true, historyUnavailable(), false)
+      }
+    })
+    const pending = this.pendingRelayRoutes.splice(0)
+    if (replaced() || wasWaiting) {
+      this.restartControl?.()
+      this.handleConnected()
+    }
+    for (const route of pending) this.handleHistoryRoute(route)
+  }
+
+  /**
+   * Apply a relay authorization change to caches and current bindings.
+   * @param route - verified relay route announcement.
+   */
+  handleHistoryRoute(route: SessionHistoryRoute): void {
+    if (this.catalogBlocked) return
+    if (this.history.awaitingOwner) {
+      if (this.generation !== undefined) this.pendingRelayRoutes.push(route)
+      return
+    }
+    this.desktopHistory?.route(route)
+    if (route.revokedCacheEpoch !== undefined) {
+      if (this.desktopHistory !== undefined) this.revokeDesktopRoute(route.serverId, route.revokedCacheEpoch)
+      return
+    }
+    if (!route.available && route.suspended !== true && route.continuityEpoch !== undefined && this.history.isCurrentRoute(route)) {
+      this.revokeRelayRoute(route.serverId)
+      return
+    }
+    this.updateHistoryAuthorization(() => { this.history.updateRoute(route) })
+    if (route.available && this.history.isCurrentRoute(route)) this.relaySubscription?.revoked.delete(route.serverId)
+  }
+
+  /**
+   * Revoke the named Session and its dependent child addresses.
+   * @param invalidation - revoked Session in the current relay route.
+   */
+  handleHistoryUnshared(invalidation: SessionHistoryInvalidation): void {
+    if (!this.history.isCurrentRoute(invalidation)) return
+    const grant = this.history.authorization({ kind: 'session', sessionId: invalidation.sessionId })
+    this.desktopHistory?.revoke(invalidation.sessionId, grant?.route)
+    this.recordMutation({ kind: 'remove', sessionId: invalidation.sessionId })
+    this.revokeHistory(address => historyServer(address) === invalidation.serverId
+      && historyDependsOn(address, invalidation.sessionId), historyUnavailable(), 'control')
+  }
+
+  /**
+   * Reload history without withdrawing the Session's sharing grant.
+   * @param invalidation - rewound Session, relay Host and route epoch. Stale routes are ignored.
+   */
+  handleHistoryRewound(invalidation: SessionHistoryInvalidation): void {
+    if (!this.history.isCurrentRoute(invalidation)) return
+    const affected = (address: SessionAddress): boolean => historyServer(address) === invalidation.serverId
+      && historyDependsOn(address, invalidation.sessionId)
+    this.history.rewind(affected)
+    for (const session of this.sessions.values()) {
+      if (affected(session.historyAddress())) void session.invalidateRewoundHistory().catch((error: unknown) => {
+        console.error('[session-controller] rewind history resync failed:', error)
+      })
+    }
+  }
+
+  /**
+   * Invalidate live grants when their event stream ends or HTTP rejects credentials.
+   * @param generation - generation of the event stream or rejected HTTP request.
+   * @param rejected - whether the carrier definitively rejected credentials.
+   */
+  endHistoryAuthorization(generation: number | undefined, rejected: boolean): void {
+    if (generation !== this.generation && !(rejected && this.generation === undefined && generation === this.lastGeneration)) return
+    clearTimeout(this.ownerNoticeTimer)
+    this.pendingRelayRoutes.length = 0
+    this.relaySubscription?.confirmation?.abort()
+    this.relaySubscription = undefined
+    if (rejected) {
+      this.desktopHistory?.withdraw()
+      this.history.end(generation, true)
+      this.catalogBlocked = true
+      this.clearCatalog()
+      this.revokeHistory(() => true, historyUnavailable(), false)
+    } else {
+      for (const session of this.sessions.values()) session.cancelHistoryFallback()
+      this.fenceCatalogReads()
+      this.updateHistoryAuthorization(() => { this.history.end(generation, false) }, false)
+    }
+  }
+
+  private fenceCatalogReads(): void {
+    this.retiredCatalogEpoch++
+    this.listMutations = null
+    this.listInflight = null
+    for (const { controller } of this.projectionInflight.values()) controller.abort()
+    this.projectionInflight.clear()
+  }
+
+  private clearCatalog(): void {
+    this.fenceCatalogReads()
+    this.summaries = []
+    this.engagedSessions.clear()
+    this.projectionLoads.clear()
+    this.restartControl?.()
+    for (const store of this.projectionStores.values()) store.clear()
+    this.notifier.markDirty()
+  }
+
+  private updateHistoryAuthorization(update: () => void, connected = this.generation !== undefined): void {
+    const previousScopes = new Map([...this.projectionStores.keys()].map(id => [id, this.historyProof({ kind: 'session', sessionId: id })]))
+    const prior = [...this.sessions.values()].map(session => ({ session, ...this.historyProof(session.historyAddress()) }))
+    update()
+    const refresh = new Set<SessionId>()
+    for (const [id, previous] of previousScopes) {
+      const address = { kind: 'session', sessionId: id } as const
+      const next = this.historyProof(address)
+      if (next.live === previous.live && next.display === previous.display) continue
+      const local = historyServer(address) === undefined
+      if (previous.display !== undefined && next.display === previous.display) {
+        this.projectionStores.get(id)?.resetForReconnect()
+        if (!local) refresh.add(id)
+      } else if (!local) {
+        this.projectionStores.get(id)?.clear()
+        refresh.add(id)
+      }
+    }
+    if (refresh.size > 0) {
+      this.fenceCatalogReads()
+      if (connected) {
+        this.restartControl?.()
+        void this.refreshList()
+      }
+      this.notifier.markDirty()
+    }
+    for (const { session, live, display } of prior) {
+      const next = this.historyProof(session.historyAddress())
+      if (next.live !== live || next.display !== display) session.historyAuthorizationChanged(live ?? display, connected)
+    }
+  }
+
+  private historyProof(address: SessionAddress): { live: HistoryAuthorization | undefined; display: HistoryAuthorization | undefined } {
+    return { live: this.history.authorization(address), display: this.history.presentation(address) }
+  }
+
+  private relayHistorySuspended(id: SessionId): boolean {
+    const serverId = historyServer({ kind: 'session', sessionId: id })
+    return serverId !== undefined && this.history.isRelaySuspended(serverId)
+  }
+
+  private revokeRelayRoute(serverId: string): void {
+    this.relaySubscription?.revoked.add(serverId)
+    this.history.endRoute(serverId)
+    this.fenceCatalogReads()
+    this.summaries = this.summaries.filter(({ sessionId }) => historyServer({ kind: 'session', sessionId }) !== serverId)
+    this.revokeHistory(address => historyServer(address) === serverId, historyUnavailable())
+    this.notifier.markDirty()
+  }
+
+  private handleHistoryFailure(address: SessionAddress, grant: HistoryAuthorization | undefined, error: RemoteFailure): void {
+    const code: string = error.code
+    const current = this.history.authorization(address)
+    if (grant !== current) return
+    const route = grant?.route
+    if (route !== undefined && this.history.isCurrentRoute(route)) {
+      if (code === 'revoked' || code === 'unpaired') {
+        this.revokeRelayRoute(route.serverId)
+        return
+      }
+      if (code === 'history-route-changed' || code === 'offline' || code === 'server-restart') {
+        if (this.history.presentation(address)?.route?.continuityEpoch) {
+          this.updateHistoryAuthorization(() => { this.history.suspendRoute(route.serverId) })
+        } else if (code === 'history-route-changed') this.updateHistoryAuthorization(() => { this.history.endRoute(route.serverId) })
+        return
+      }
+    }
+    if (!['remote-access/denied', 'session/not-found', 'subagent/not-found', 'subagent/unauthorized',
+      'unshared', 'not-shared'].includes(code)) return
+    const id = address.kind === 'session' ? address.sessionId : address.childSessionId
+    this.desktopHistory?.revoke(id, route)
+    this.revokeHistory(candidate => historyDependsOn(candidate, id), error)
+  }
+
+  private revokeDesktopRoute(serverId: string, epoch: string): void {
+    const route = this.history.currentRoute(serverId)
+    if (route?.cacheEpoch === epoch) this.revokeRelayRoute(serverId)
+  }
+
+  private handleDesktopHistoryNotice(notice: Exclude<DesktopHistoryNotice, { type: 'usage' }>): void {
+    if (notice.type === 'trim-renderer') {
+      this.history.clearRendererAllocation()
+      return
+    }
+    if (notice.type === 'reset') {
+      // Hold every existing opening until the replacement carrier announces its owner and routes.
+      // The normal authorization updates resume the same referenced Sessions.
+      this.updateHistoryAuthorization(() => { this.history.forgetPresentation() }, false)
+      this.clearCatalog()
+      this.reconnectHistory?.()
+      return
+    }
+    if (notice.type === 'retire-document' || notice.type === 'version-invalidated') {
+      const address = this.addressFor(notice.sessionId)
+      const scope = desktopHistoryScope(this.history.presentation(address)?.route)
+      if (scope?.serverId !== notice.scope?.serverId || scope?.cacheEpoch !== notice.scope?.cacheEpoch
+        || scope?.cacheRevision !== notice.scope?.cacheRevision) return
+      this.history.invalidate(candidate => historyDependsOn(candidate, notice.sessionId))
+      const session = this.sessions.get(notice.sessionId)
+      if (notice.type === 'retire-document') session?.retireDesktopHistory(notice.revision, notice.acknowledge)
+      else session?.invalidateDesktopHistoryVersion()
+      return
+    }
+    if (notice.sessionId === undefined && notice.scope !== undefined) {
+      this.revokeDesktopRoute(notice.scope.serverId, notice.scope.cacheEpoch)
+      return
+    }
+    this.revokeHistory((address) => {
+      if (notice.sessionId !== undefined && !historyDependsOn(address, notice.sessionId)) return false
+      const server = historyServer(address)
+      if (server === undefined) return notice.scope === undefined
+      const scope = desktopHistoryScope(this.history.presentation(address)?.route)
+      return scope !== undefined && scope.serverId === notice.scope?.serverId && scope.cacheEpoch === notice.scope.cacheEpoch
+    }, historyUnavailable(), false)
+  }
+
+  private addressFor(id: SessionId): SessionAddress {
+    const child = this.subagentAddress(id)
+    return child === undefined ? { kind: 'session', sessionId: id } : { kind: 'subagent', ...child }
+  }
+
+  private revokeHistory(matches: (address: SessionAddress) => boolean, error: RemoteFailure, restart: boolean | 'control' = true): void {
+    this.history.invalidate(matches)
+    const affected = new Set<SessionId>()
+    for (const [id, session] of this.sessions) {
+      if (!matches(session.historyAddress())) continue
+      affected.add(id)
+      session.revokeHistory(error)
+    }
+    // Resolve all child identities once. Per-row subagentAddress lookups would scan the full catalog each time.
+    const children = new Map(this.addresses)
+    for (const [parentSessionId, store] of this.projectionStores) {
+      for (const entry of store.values().subagentCatalog ?? []) {
+        if (entry.mode !== 'external' && !children.has(entry.id)) {
+          children.set(entry.id, { parentSessionId, childSessionId: entry.id, mode: entry.mode })
+        }
+      }
+    }
+    for (const { sessionId, parentSessionId, origin } of this.summaries) {
+      if (origin === 'subagent' && parentSessionId !== undefined && !children.has(sessionId)) {
+        children.set(sessionId, { parentSessionId, childSessionId: sessionId, mode: 'unknown' })
+      }
+    }
+    for (const id of this.projectionStores.keys()) {
+      const child = children.get(id)
+      if (matches(child ? { kind: 'subagent', ...child } : { kind: 'session', sessionId: id })) affected.add(id)
+    }
+    if (affected.size === 0) return
+    if (restart === true) this.resetProjectionEpoch(id => affected.has(id), false)
+    else {
+      // A removal already entered the active list's mutation log. Preserve that read and replay it.
+      if (restart === 'control') this.restartControl?.()
+      for (const id of affected) {
+        this.projectionInflight.get(id)?.controller.abort()
+        this.projectionInflight.delete(id)
+        this.projectionLoads.delete(id)
+        this.projectionStores.get(id)?.clear()
+      }
+      this.notifier.markDirty()
+    }
+  }
+
+  private resetProjectionEpoch(matches: (id: SessionId) => boolean, refresh = true): void {
+    this.restartControl?.()
+    this.listMutations = null
+    this.listInflight = null
+    for (const [id, store] of this.projectionStores) {
+      if (!matches(id)) continue
+      this.projectionInflight.get(id)?.controller.abort()
+      this.projectionInflight.delete(id)
+      this.projectionLoads.delete(id)
+      store.clear()
+    }
+    if (refresh) void this.refreshList()
+    else this.notifier.markDirty()
+  }
+
+  /**
    * Repair one re-established Host-event generation with queryable baselines.
    * Discard old projection cuts before new queries, including cold Sessions
    * absent from the process-local control baseline.
    * Opened Session follow streams resume independently through API Gateway.
    */
   handleConnected(): void {
-    for (const store of this.projectionStores.values()) store.clear()
+    if (this.catalogBlocked || this.history.awaitingOwner) return
+    for (const [id, store] of this.projectionStores) {
+      if (this.history.presentation({ kind: 'session', sessionId: id }) !== undefined) store.resetForReconnect()
+      else store.clear()
+    }
     this.listMutations = null
     this.listInflight = null
     void this.refreshList()
@@ -753,6 +1468,7 @@ export class SessionManager {
     this.projectionInflight.clear()
     this.projectionLoads.clear()
     for (const parentSessionId of parents) void this.refreshProjections(parentSessionId)
+    for (const session of this.sessions.values()) session.resumeHistoryFollow()
   }
 
   private buildListSnapshot(): SessionListSnapshot {
@@ -767,7 +1483,7 @@ export class SessionManager {
         ...summary,
         // Cached list hints can precede a history opening or control update.
         blank: this.effectiveBlank(summary) && metadata?.blank !== false,
-        updatedAt: Math.max(summary.updatedAt, metadata?.lastPromptAt ?? 0),
+        updatedAt: Math.max(summary.updatedAt, metadata?.lastPromptAt ?? 0, projectionValues?.sessionLastTurnAt ?? 0),
         ...(typeof title === 'string' && title !== '' ? { title } : {}),
         ...(projectionValues === undefined ? {} : { projectionValues }),
       }
@@ -805,34 +1521,84 @@ export class SessionManager {
   }
 }
 
+/** The event carrier validates JSON. Check the complete relay batch before any omission can remove a row. */
+function indexRelaySnapshot(snapshot: RelaySessionSnapshot) {
+  if (!relayRecord(snapshot) || typeof snapshot.serverId !== 'string' || !/^[0-9a-f]{8}$/u.test(snapshot.serverId)
+    || !Number.isSafeInteger(snapshot.revision) || snapshot.revision <= 0 || typeof snapshot.complete !== 'boolean'
+    || !Array.isArray(snapshot.items) || !Array.isArray(snapshot.changedSessionIds)) return
+  const prefix = `zr~${snapshot.serverId}~`
+  const belongs = (id: SessionId) => typeof id === 'string' && id.startsWith(prefix) && id.length > prefix.length
+  const changed: readonly SessionId[] = snapshot.changedSessionIds
+  const protectedIds = new Set(changed)
+  if (protectedIds.size !== changed.length || !changed.every(belongs)) return
+  const incoming = new Map<SessionId, SessionSummary>()
+  const items: readonly SessionSummary[] = snapshot.items
+  for (const row of items) {
+    if (!validRelayRow(row) || !belongs(row.sessionId) || incoming.has(row.sessionId)
+      || (row.parentSessionId !== undefined && !belongs(row.parentSessionId))) return
+    incoming.set(row.sessionId, row)
+    if (row.origin === 'subagent') protectedIds.add(row.sessionId)
+  }
+  return { belongs, protectedIds, incoming }
+}
+
+function relayRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function validRelayRow(row: unknown): boolean {
+  if (!relayRecord(row) || !Number.isFinite(row.updatedAt) || typeof row.blank !== 'boolean' || typeof row.running !== 'boolean'
+    || typeof row.agentAvailable !== 'boolean'
+    || (row.origin !== undefined && row.origin !== 'subagent' && row.origin !== 'side' && row.origin !== 'rewind')
+    || (row.cwd !== undefined && typeof row.cwd !== 'string')
+    || (row.formatStatus !== undefined && row.formatStatus !== 'current' && row.formatStatus !== 'migration-required')) return false
+  const validCursor = (seq: unknown) => typeof seq === 'number' && Number.isSafeInteger(seq) && seq >= -1 && !Object.is(seq, -0)
+  const { projections, titleSnapshot } = row
+  return (projections === undefined || (relayRecord(projections) && validCursor(projections.asOfSeq)
+      && (projections.kind === 'cached' || projections.kind === 'sequenced') && relayRecord(projections.values)))
+    && (titleSnapshot === undefined || (relayRecord(titleSnapshot) && validCursor(titleSnapshot.asOfSeq)
+      && (titleSnapshot.title === null || typeof titleSnapshot.title === 'string')))
+}
+
+/** A stale blank flag cannot hide an engaged Session. Placeholders only fill missing metadata. */
+function mergeListedSummary(existing: SessionSummary, row: SessionSummary, live: boolean): SessionSummary {
+  const filled: SessionSummary = {
+    ...existing,
+    blank: existing.blank && row.blank,
+    ...(live ? {
+      agentAvailable: row.agentAvailable,
+      running: row.running,
+      updatedAt: Math.max(existing.updatedAt, row.updatedAt),
+    } : {}),
+    ...(live && row.formatStatus !== undefined ? { formatStatus: row.formatStatus } : {}),
+    ...(existing.cwd === undefined && row.cwd !== undefined ? { cwd: row.cwd } : {}),
+    ...(existing.parentSessionId === undefined && row.parentSessionId !== undefined ? { parentSessionId: row.parentSessionId } : {}),
+    ...(existing.origin === undefined && row.origin !== undefined ? { origin: row.origin } : {}),
+  }
+  return filled.cwd === existing.cwd && filled.parentSessionId === existing.parentSessionId
+    && filled.origin === existing.origin && filled.blank === existing.blank
+    && filled.agentAvailable === existing.agentAvailable && filled.running === existing.running
+    && filled.updatedAt === existing.updatedAt && filled.formatStatus === existing.formatStatus ? existing : filled
+}
+
 /** Apply one list mutation without deriving display order. */
 function applyMutation(summaries: readonly SessionSummary[], mutation: SessionListMutation): SessionSummary[] {
   switch (mutation.kind) {
+    case 'relay': {
+      const additions = new Map(mutation.rows)
+      const retained: SessionSummary[] = []
+      for (const row of summaries) {
+        if (mutation.removed.has(row.sessionId)) continue
+        retained.push(additions.get(row.sessionId) ?? row)
+        additions.delete(row.sessionId)
+      }
+      return [...additions.values(), ...retained]
+    }
     case 'upsert':
     case 'placeholder': {
       const existing = summaries.find(summary => summary.sessionId === mutation.summary.sessionId)
       if (existing === undefined) return [mutation.summary, ...summaries]
-      const filled: SessionSummary = {
-        ...existing,
-        // Blank only lowers: a stale true (session-added racing the local
-        // first send) never re-hides an already-surfaced session.
-        blank: existing.blank && mutation.summary.blank,
-        ...(mutation.kind === 'upsert' ? {
-          agentAvailable: mutation.summary.agentAvailable,
-          running: mutation.summary.running,
-          ...(mutation.summary.formatStatus === undefined ? {} : { formatStatus: mutation.summary.formatStatus }),
-        } : {}),
-        ...(existing.cwd === undefined && mutation.summary.cwd !== undefined ? { cwd: mutation.summary.cwd } : {}),
-        ...(existing.parentSessionId === undefined && mutation.summary.parentSessionId !== undefined
-          ? { parentSessionId: mutation.summary.parentSessionId } : {}),
-        ...(existing.origin === undefined && mutation.summary.origin !== undefined
-          ? { origin: mutation.summary.origin } : {}),
-      }
-      if (filled.cwd === existing.cwd && filled.parentSessionId === existing.parentSessionId
-        && filled.origin === existing.origin && filled.blank === existing.blank
-        && filled.agentAvailable === existing.agentAvailable && filled.running === existing.running
-        && filled.formatStatus === existing.formatStatus
-      ) return [...summaries]
+      const filled = mergeListedSummary(existing, mutation.summary, mutation.kind === 'upsert')
       return summaries.map(summary => summary.sessionId === mutation.summary.sessionId ? filled : summary)
     }
     case 'remove':
@@ -859,4 +1625,12 @@ function applyMutation(summaries: readonly SessionSummary[], mutation: SessionLi
 /** Temporary source-plane bridge while the Host contract and client project build independently. */
 function workspaceAttachSessionId(error: RemoteFailure): SessionId | undefined {
   return error.code === 'session/workspace-attach-failed' ? error.details.sessionId : undefined
+}
+
+function historyUnavailable(): RemoteError<'gateway/cancelled'> {
+  return new RemoteError('gateway/cancelled', 'session history authorization ended', {})
+}
+
+function sameSubagentAddress(left: SubagentAddress | undefined, right: SubagentAddress | undefined): boolean {
+  return left?.childSessionId === right?.childSessionId && left?.parentSessionId === right?.parentSessionId && left?.mode === right?.mode
 }

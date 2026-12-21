@@ -1,8 +1,13 @@
 /** Editor-facing ranges, reference projections, and the composer keyboard interface. */
+import type { HTMLAttributes, RefObject } from 'react'
 import type { LexicalEditor } from 'lexical'
+import type { Branded } from '@deepseek-ai/dsh-brand'
 import type { QuoteSummary } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { InputState } from './input.ts'
 import type { InputSubmitMode } from './composer-submission.ts'
+
+/** Browser-local identity of one mounted composer, independent of its Session. */
+export type ComposerOccurrenceId = Branded<'ComposerOccurrenceId'>
 
 /** Pick-time draft span guarded by the input revision. */
 export interface TokenSpan {
@@ -78,8 +83,10 @@ export interface ComposerKeyboard {
   readonly snapshot: InputState
   /** The shell-owned Lexical editor the composer binds its contenteditable to. */
   readonly editor: LexicalEditor
+  /** Set the occurrence that currently owns the shared editor root, or clear it when detached. */
+  setEditorComposer?(composerId: ComposerOccurrenceId | undefined): void
   /** Submit with an explicit delivery mode resolved by the submission policy (Enter gestures and the primary Send button). */
-  submit(mode: InputSubmitMode, source?: 'click' | 'enter'): void
+  submit(mode: InputSubmitMode, source?: 'click' | 'enter', composerId?: ComposerOccurrenceId): void
   /**
    * Steer every still-pending queued message into the running turn (the
    * empty-draft accelerated-Enter gesture; the queue dock's per-row steer
@@ -95,7 +102,7 @@ export interface ComposerKeyboard {
    */
   caretSpan(): EditSelection
   /** Keyboard arbitration while the menu is open ('pass' when no pipeline). */
-  arbitrate(key: ArbitrateKey, composing: boolean): ArbitrateOutcome
+  arbitrate(key: ArbitrateKey, composing: boolean, composerId?: ComposerOccurrenceId): ArbitrateOutcome
   /** Space adjudication; true = the input applied a claim — caller preventDefaults. */
   space(): boolean
   /** Dismiss the popupSelect shell (any interaction outside the box). */
@@ -153,4 +160,30 @@ export interface Occurrence {
   readonly clipboardText: string
   /** Owner-resolution failure flag: the chip renders the failure treatment. */
   readonly invalid?: boolean
+}
+
+/** Serialized text and selection offsets for a draft owned by a Hero layer. */
+export interface SessionlessDraftEditorHandle {
+  read(): { readonly text: string; readonly focused: boolean; readonly start: number | null; readonly end: number | null }
+  focus(): void
+  select(offset: number): void
+}
+
+/** File or directory references settled in a Hero draft, in clipboard-text coordinates. */
+export type SessionlessDraftFileReference = Pick<DraftReference, 'offset' | 'length' | 'label' | 'clipboardText'> & {
+  readonly appearance: 'file' | 'folder'
+}
+
+/** The Hero layer owns routing, completion and submission; Core owns editing and reference nodes. */
+export interface SessionlessDraftEditorProps extends HTMLAttributes<HTMLDivElement> {
+  readonly text: string
+  readonly references: readonly Pick<DraftReference, 'offset' | 'length' | 'label' | 'clipboardText'>[]
+  readonly fileReferences?: readonly SessionlessDraftFileReference[]
+  /** Names recognized as editable inline references in this draft. */
+  readonly referenceLexicon?: ReadonlyMap<'/' | '@', readonly string[]>
+  readonly handle: RefObject<SessionlessDraftEditorHandle | null>
+  readonly editable: boolean
+  readonly placeholder: string
+  readonly onTextChange: (text: string, fileReferences: readonly SessionlessDraftFileReference[]) => void
+  readonly onSelectionChange: () => void
 }

@@ -15,19 +15,28 @@ import type { SessionReadModel } from './model.ts'
  * @param sessions - Session catalog and binding owner.
  * @param reading - shared Host-confirmed reading state.
  */
-export function installReadingAcknowledgements(ctx: Context, sessions: Pick<ISessions, 'list' | 'binding'>, reading: Pick<SessionReadModel, 'state' | 'acknowledge'>): void {
+export function installReadingAcknowledgements(ctx: Context, sessions: Pick<ISessions, 'list' | 'binding'>, reading: Pick<SessionReadModel, 'state' | 'acknowledge' | 'view'>): void {
   if (typeof document === 'undefined') return
   let selected: SessionId | undefined
   let binding: SessionBinding | undefined
   let releaseBinding = (): void => {}
   // The entered Session whose manual reminder the next acknowledgement clears; settled against a ready baseline.
   let entered: SessionId | undefined
-  let attemptedTurn: number | undefined
+  let attempted: number | string | undefined
   let frame: number | undefined
   let active = true
   let pending: Promise<void> | undefined
+  let request: AbortController | undefined
+  let access: ReturnType<Context['remoteAccess']['source']> | undefined
   const visible = (): boolean => document.visibilityState === 'visible' && document.hasFocus()
+  const showing = (): boolean => binding !== undefined && access?.getSnapshot() === true && visible()
+    && sessions.binding(binding.sessionId) === binding && reading.view.matches(binding)
+    && (sessions.list.getSnapshot().byId[binding.sessionId]?.retainedBy.mainView ?? 0) > 0
   const schedule = (): void => {
+    if (request && (!showing() || !reading.state.getSnapshot().ready)) {
+      request.abort()
+      attempted = undefined
+    }
     if (!active || frame !== undefined || !visible()) return
     frame = requestAnimationFrame(() => {
       frame = undefined
@@ -37,19 +46,29 @@ export function installReadingAcknowledgements(ctx: Context, sessions: Pick<ISes
   const acknowledge = (): void => {
     const snapshot = reading.state.getSnapshot()
     const record = selected === undefined ? undefined : snapshot.items[selected]
-    if (!visible() || !snapshot.ready || binding?.session.getSnapshot().openState !== 'open') return
-    if (record === undefined || pending !== undefined || attemptedTurn === record.completedTurn) return
+    if (!snapshot.ready || !binding || !record || pending !== undefined || !showing()) return
+    const { completion } = record
+    const identity = completion?.token ?? record.completedTurn
+    if (attempted === identity) return
     const clearing = entered === record.sessionId
     if (!clearing && record.completedTurn <= record.readTurn) return
-    const received = record.completedTurn === 0 || binding.eventSource.getSnapshot().entries.some(({ event }) =>
-      (event.type === 'turn/end' && event.data.turn >= record.completedTurn)
-      || (event.type === 'turn/start' && event.data.turn > record.completedTurn))
+    const received = record.completedTurn === 0 || binding.eventSource.getSnapshot().entries.some(({ event }) => {
+      if (completion !== undefined) {
+        return event.type === 'turn/end' && event.seq === completion.seq && event.time === completion.time
+          && event.data.turn === record.completedTurn
+      }
+      return (event.type === 'turn/end' && event.data.turn >= record.completedTurn)
+        || (event.type === 'turn/start' && event.data.turn > record.completedTurn)
+    })
     if (!received) return
-    attemptedTurn = record.completedTurn
+    attempted = identity
     entered = undefined
-    pending = reading.acknowledge(record.sessionId, record.completedTurn, clearing).catch((error: unknown) => {
+    request = new AbortController()
+    const { signal } = request
+    pending = reading.acknowledge(record.sessionId, record.completedTurn, clearing, signal).catch((error: unknown) => {
+      if (signal.aborted) return
       console.error('[session-status] Reading acknowledgement could not be confirmed. Reopen the Session to refresh its state:', error)
-    }).finally(() => { pending = undefined; schedule() })
+    }).finally(() => { request = undefined; pending = undefined; schedule() })
   }
   const settleEntry = (): void => {
     const snapshot = reading.state.getSnapshot()
@@ -67,20 +86,25 @@ export function installReadingAcknowledgements(ctx: Context, sessions: Pick<ISes
       }
       selected = id
       binding = next
-      attemptedTurn = undefined
+      attempted = undefined
+      request?.abort()
+      access = id === undefined ? undefined : ctx.remoteAccess.source('session', id, 'sessionStatus/mark')
+      const releaseAccess = access?.subscribe(schedule)
       const releaseSession = next?.session.subscribe(schedule)
       const releaseEvents = next?.eventSource.subscribe(schedule)
-      releaseBinding = () => { releaseSession?.(); releaseEvents?.() }
+      releaseBinding = () => { releaseSession?.(); releaseEvents?.(); releaseAccess?.() }
     }
     schedule()
   }
   const focus = (): void => {
-    attemptedTurn = undefined
+    attempted = undefined
     schedule()
   }
   ctx.effect(() => {
     const releaseList = sessions.list.subscribe(update)
+    const releaseView = reading.view.subscribe(schedule)
     const releaseReading = reading.state.subscribe(() => {
+      if (!reading.state.getSnapshot().ready) attempted = undefined
       settleEntry()
       schedule()
     })
@@ -90,8 +114,10 @@ export function installReadingAcknowledgements(ctx: Context, sessions: Pick<ISes
     update()
     return async () => {
       active = false
+      request?.abort()
       releaseList()
       releaseReading()
+      releaseView()
       releaseBinding()
       document.removeEventListener('visibilitychange', focus)
       window.removeEventListener('focus', focus)

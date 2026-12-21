@@ -142,6 +142,7 @@ describe('ConversationController', () => {
 
   it('keeps draft previews registered when their session scope is disposed and re-adopts them on return', async () => {
     const b = await bench()
+    b.hub.authorizeDraftOwner('local-owner')
     const created = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:draft-1')
     const revoked = vi.spyOn(URL, 'revokeObjectURL').mockReturnValue(undefined)
     try {
@@ -150,12 +151,14 @@ describe('ConversationController', () => {
       ], INLINE_IMAGES)
       if (attachment === undefined) throw new Error('draft attachment missing')
       b.root.input.for(b.runtime.sessions.scope('s1')!).addAttachments([attachment.id])
+      b.hub.suspendDraftAuthorization()
       b.reference.release()
       await b.runtime.flush()
       expect(b.root.resolveDraftAttachments([attachment.id])).toEqual([attachment])
       expect(revoked).not.toHaveBeenCalled()
       const again = b.runtime.sessions.retain('s1' as SessionId)
       await again.ready
+      b.hub.authorizeDraftOwner('local-owner')
       expect(b.hub.shellFor(b.runtime.sessions.binding('s1')!).snapshot.attachmentIds).toEqual([attachment.id])
     } finally {
       created.mockRestore()
@@ -655,6 +658,39 @@ describe('sendSession submission echo', () => {
     return { ...b, beginSubmission, begun: begun.promise, abandon, retire, revoked, restore }
   }
 
+  it('sends pasted Bash continuation lines without quote metadata', async () => {
+    const b = await echoBench()
+    try {
+      const text = 'bash\n> continuation\n> next'
+      b.shell.paste(text)
+      b.shell.submit('queue')
+      expect(await b.begun).not.toHaveProperty('quoteRanges')
+      await vi.waitFor(() => { expect(b.prompt).toHaveBeenCalledOnce() })
+      expect(b.prompt.mock.calls[0]?.[0]).toStrictEqual([{ type: 'text', text }])
+    } finally {
+      b.restore()
+      await b.runtime.dispose()
+    }
+  })
+
+  it.each(['steer', 'queue'] as const)('marks only inserted quotes in the %s echo and prompt', async (mode) => {
+    const b = await echoBench()
+    try {
+      const shellText = '🙂 bash\n> continuation'
+      b.shell.setDraft(`  ${shellText} `)
+      b.shell.insertQuote('first\r\nsecond')
+      b.shell.submit(mode)
+      const text = `${shellText}\n\n> first\n> second`
+      const quoteRanges = [{ start: shellText.length + 2, end: text.length }]
+      expect(await b.begun).toMatchObject({ mode, text, quoteRanges })
+      await vi.waitFor(() => { expect(b.prompt).toHaveBeenCalledOnce() })
+      expect(b.prompt.mock.calls[0]?.[0]).toStrictEqual([{ type: 'text', text, quoteRanges }])
+    } finally {
+      b.restore()
+      await b.runtime.dispose()
+    }
+  })
+
   it('registers the echo before serialization and prompts with its identity', async () => {
     const b = await echoBench()
     try {
@@ -898,6 +934,25 @@ describe('sendSession submission echo', () => {
       b.restore()
     }
     await b.runtime.dispose()
+  })
+
+  it('abandons the echo when an attachment disappears before the prompt', async () => {
+    const b = await echoBench()
+    try {
+      const session = b.runtime.sessions.binding('s1')!.session
+      const [attachment] = b.root.createDrafts(session.sessionId, [
+        new File([Uint8Array.of(1)], 'detached.png', { type: 'image/png' }),
+      ], INLINE_IMAGES)
+      const sending = b.root.sendSession(session, 'caption', [attachment!.id], 'queue')
+      await b.begun
+      b.root.releaseDraftAttachment(attachment!.id)
+      await expect(sending).rejects.toMatchObject({ name: 'ConversationError', code: 'CONVERSATION_STALE_ATTACHMENTS' })
+      expect(b.abandon).toHaveBeenCalledOnce()
+      expect(b.prompt).not.toHaveBeenCalled()
+    } finally {
+      b.restore()
+      await b.runtime.dispose()
+    }
   })
 
   it('abandons the echo when encoding fails before the prompt', async () => {

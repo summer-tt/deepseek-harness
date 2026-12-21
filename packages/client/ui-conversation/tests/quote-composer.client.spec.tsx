@@ -118,7 +118,9 @@ describe('QuoteNode composer lifecycle', () => {
       .read(() => $nodesOfType(QuoteNode).map(node => node.getQuoteSummary()))).toEqual([undefined])
 
     shell.submit('queue')
-    expect(sink).toHaveBeenCalledWith('> selected source text', [], 'queue', expect.any(AbortSignal), expect.any(Function))
+    expect(sink).toHaveBeenCalledWith(
+      '> selected source text', [], 'queue', expect.any(AbortSignal), expect.any(Function), [{ start: 0, end: 22 }],
+    )
     await vi.waitFor(() => { expect(shell.snapshot.draft).toBe('') })
   })
 
@@ -207,7 +209,7 @@ describe('QuoteNode composer lifecycle', () => {
     shell.paste('answer')
     shell.submit('queue')
     expect(sink).toHaveBeenCalledWith(
-      '> selected source text\n\nanswer', [], 'queue', expect.any(AbortSignal), expect.any(Function),
+      '> selected source text\n\nanswer', [], 'queue', expect.any(AbortSignal), expect.any(Function), [{ start: 0, end: 22 }],
     )
     await vi.waitFor(() => { expect(shell.snapshot.draft).toBe('') })
     shell.editor.getEditorState().read(() => { expect($getRoot().getTextContent()).toBe('') })
@@ -218,7 +220,10 @@ describe('QuoteNode composer lifecycle', () => {
     shell.insertQuote('first')
     shell.insertQuote('second')
     shell.submit('queue')
-    expect(sink).toHaveBeenCalledWith('> first\n\n> second', [], 'queue', expect.any(AbortSignal), expect.any(Function))
+    expect(sink).toHaveBeenCalledWith(
+      '> first\n\n> second', [], 'queue', expect.any(AbortSignal), expect.any(Function),
+      [{ start: 0, end: 7 }, { start: 9, end: 17 }],
+    )
   })
 
   it('keeps line breaks typed beside quotes after their Markdown separators', () => {
@@ -235,6 +240,7 @@ describe('QuoteNode composer lifecycle', () => {
     expect(sink).toHaveBeenCalledWith(
       '> first\n\nanswer\n\n\n> second\n\n\n> third\n\n\n\n> fourth\n\n\nnext\ncontinue',
       [], 'queue', expect.any(AbortSignal), expect.any(Function),
+      [{ start: 0, end: 7 }, { start: 18, end: 26 }, { start: 29, end: 36 }, { start: 40, end: 48 }],
     )
   })
 

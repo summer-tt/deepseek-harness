@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { contextMenuHook, responsiveHooks, themeHooks } from '@deepseek-ai/dsh-client-test-runtime'
+import type { InputTriggerLauncher } from '../src/client/contract/input.ts'
 /**
  * Impact-matrix projection tests (row by row): what each
  * phase projects onto the InputBar — enter routing, visuals (command chip /
@@ -88,12 +89,15 @@ function mountBar(shell: SessionInputShell, over?: { running?: boolean; disabled
       previewUrl: `blob:${id}`,
     })),
     toggleCommandMenu: vi.fn(),
+    useOfflineStaging: bindSnapshotSelector(createSnapshotStore(false)),
+    useOnlineOutboxSend: select => select(undefined),
+    useQueueEdit: select => select({ active: false, busy: false, canSend: false, canSteer: false, lostImages: false }),
     useBusyEnter: bindSnapshotSelector(createSnapshotStore<'queue' | 'steer'>('queue')),
     retry: undefined,
     useStopShortcut: bindSnapshotSelector(createSnapshotStore<readonly string[]>([])),
     useNotices: bindSnapshotSelector(shell.notices),
     useLexicon: bindSnapshotSelector(shell.lexicon),
-    useMenuLauncher: bindSnapshotSelector(createSnapshotStore<string | null>(null)),
+    useMenuLauncher: bindSnapshotSelector(createSnapshotStore<InputTriggerLauncher | null>(null)),
     renderSlot: (() => null) as InputBarProps['renderSlot'],
     renderSlotChain: (_key, _owner, options) => options?.fallback,
     stop: vi.fn(),

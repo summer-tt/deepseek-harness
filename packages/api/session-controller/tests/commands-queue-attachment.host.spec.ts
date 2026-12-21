@@ -139,6 +139,10 @@ describe('Session queue commands', () => {
       const message = createUserMessage({ content: [{ type: 'text', text: '> selected' }],
         source: { kind: 'user', rpcId: 'quote-edit' as import('../src/types.ts').SessionRequestId } })
       inbox.append('next-turn', message)
+      const quoted = { type: 'text' as const, text: '> selected\n\n> literal', quoteRanges: [{ start: 0, end: 10 }] }
+      await controller.updateQueue({ sessionId: agent.id, itemId: message.id,
+        action: { kind: 'edit', content: [quoted] } })
+      expect(inbox.nextTurn[0]?.content).toStrictEqual([quoted])
       await controller.updateQueue({ sessionId: agent.id, itemId: message.id,
         action: { kind: 'edit', content: [{ type: 'text', text: 'plain replacement' }] } })
       expect(inbox.nextTurn[0]?.content).toEqual([{ type: 'text', text: 'plain replacement' }])

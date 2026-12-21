@@ -1,14 +1,16 @@
 /** Session status across the real Controller catalog, ui-session pending interactions, and the status service. */
 import { expect, onTestFinished, vi } from 'vitest'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
-import { ok } from '@deepseek-ai/dsh-remote-mock'
-import { createClientTest, webApp } from '@deepseek-ai/dsh-client-test-runtime/src/assembly/index.ts'
+import { ok, RemoteMock } from '@deepseek-ai/dsh-remote-mock'
+import { createClientTest, remoteDefaultResponses, TestClient, webApp } from '@deepseek-ai/dsh-client-test-runtime/src/assembly/index.ts'
+import type { SessionReadFrame, SessionReadState } from '../src/types.ts'
 import { SESSION_FORMAT_VERSION, type SessionId } from '@deepseek-ai/dsh-session/types'
 import type { SessionFollowFrame } from '@deepseek-ai/dsh-api-session-controller/types'
 import type { SessionPendingInteractionBase } from '@deepseek-ai/dsh-client-ui-session/client'
 import type {} from '../src/client/index.ts'
 
-const it = createClientTest({ roster: webApp.closure(['@deepseek-ai/dsh-client-ui-session-status']) })
+const plan = { roster: webApp.closure(['@deepseek-ai/dsh-client-ui-session-status']) }
+const it = createClientTest(plan)
 const parentId = 'status-parent' as SessionId
 const childId = 'status-child' as SessionId
 
@@ -107,6 +109,77 @@ it('preserves unlisted child status through metadata updates and main view ackno
   reference.release()
   await client.flush()
   expect(status.getSnapshot().get(childId)?.completionUnread).toBe(false)
+})
+
+it('converges two renderers on authoritative marks despite a delayed read of the same turn before rewind', async ({}) => {
+  const mock = RemoteMock.create().load(remoteDefaultResponses)
+  const endpoint = 'sessionStatus/follow'
+  mock.stream(endpoint, (_request, stream) => { stream.push({ type: 'baseline', items: [] }) })
+  mock.remote.session.list.mockResolvedValue(ok({ items: [parentId, childId].map(sessionId => ({
+    sessionId, updatedAt: 1, running: false, blank: false, agentAvailable: true,
+  })) }))
+  mock.stream('session/follow', (_request, stream) => {
+    stream.push({
+      type: 'snapshot',
+      header: { version: SESSION_FORMAT_VERSION, id: parentId, createdAt: 1, isSeeded: false },
+      cursor: -1, records: [], hasMore: false,
+      projections: { asOfSeq: -1, values: {} }, assistantStream: { revision: 0 },
+    } satisfies SessionFollowFrame)
+  })
+  const receipt = (seq: number, sessionId = parentId): SessionReadState => ({
+    sessionId, completedTurn: 1, failed: false, readTurn: 0, manualUnread: false,
+    completion: { seq, token: `receipt-${String(seq)}`, time: seq + 10 },
+  })
+  const first = receipt(2)
+  const redo = receipt(4)
+  const child = receipt(1, childId)
+  const response = Promise.withResolvers<ReturnType<typeof ok<undefined>>>()
+  mock.remote.sessionStatus.mark.mockImplementationOnce(() => response.promise)
+  mock.remote.sessionStatus.mark.mockResolvedValue(ok(undefined))
+  const left = await TestClient.start(plan, mock)
+  onTestFinished(() => left.dispose())
+  const right = await TestClient.start(plan, mock)
+  onTestFinished(() => right.dispose())
+  const clients = [left, right]
+  await mock.streams.opened(endpoint, 2)
+  await Promise.all(clients.map(client => client.ctx.sessions.refresh()))
+  using reference = left.ctx.sessions.retain(parentId, { source: 'mainView' })
+  const binding = await reference.ready
+  expect(binding.session.getSnapshot()).toMatchObject({ openState: 'open', historyAvailability: 'confirmed' })
+  expect(left.ctx.remoteAccess.source('session', parentId, 'sessionStatus/mark').getSnapshot()).toBe(true)
+  const unread = (id = parentId) => clients.map(client => client.ctx.uiSession.sessionStatus.getSnapshot().get(id)?.completionUnread)
+  const publish = async (frame: SessionReadFrame) => {
+    expect(mock.streams.push(endpoint, frame)).toBe(2)
+    await mock.streams.drained(endpoint)
+    await Promise.all(clients.map(client => client.flush()))
+  }
+  await publish({ type: 'changed', state: child })
+  await publish({ type: 'changed', state: first })
+  expect(unread()).toEqual([true, true])
+  expect(unread(childId)).toEqual([true, true])
+  const pending = left.ctx.uiSession.sessionStatus.mark(parentId, false)
+  try {
+    await vi.waitFor(() => { expect(mock.remote.sessionStatus.mark).toHaveBeenCalledWith(parentId,
+      { type: 'read', throughTurn: 1, completionToken: first.completion!.token }) })
+    await publish({ type: 'changed', state: redo })
+  } finally {
+    response.resolve(ok(undefined))
+    await pending
+  }
+  expect(unread()).toEqual([true, true])
+  await right.ctx.uiSession.sessionStatus.mark(parentId, false)
+  expect(mock.remote.sessionStatus.mark).toHaveBeenLastCalledWith(parentId,
+    { type: 'read', throughTurn: 1, completionToken: redo.completion!.token })
+  expect(unread()).toEqual([true, true])
+  await publish({ type: 'baseline', items: [child, { ...redo, readTurn: 1 }] })
+  expect(unread()).toEqual([false, false])
+  expect(unread(childId)).toEqual([true, true])
+  await publish({ type: 'changed', state: { sessionId: parentId, completedTurn: 0, failed: false, readTurn: 0, manualUnread: false } })
+  expect(unread()).toEqual([false, false])
+  await publish({ type: 'baseline', items: [] })
+  expect(unread(childId)).toEqual([false, false])
+  expect(clients.every(client => client.ctx.uiSession.sessionStatus.readingReady.getSnapshot())).toBe(true)
+  mock.assertNoUnmatched()
 })
 
 it('reports the effective ui-session pending interaction as the same request object', async ({ start }) => {

@@ -531,12 +531,13 @@ function useFlowTransition(motion: FlowMotionRows | undefined, grow: boolean): H
  * @param hidden - desired visibility.
  * @param reveal - browser-find and focus-protection callback.
  * @param motion - owning viewport's row callbacks; undefined applies visibility synchronously.
+ * @param onHidden - optional release callback after hiding commits.
  * @returns the stable subtree ref.
  */
 export function useFlowHidden(
-  hidden: boolean, reveal: () => void, motion: FlowMotionRows | undefined,
+  hidden: boolean, reveal: () => void, motion: FlowMotionRows | undefined, onHidden?: () => void,
 ): RefObject<HTMLDivElement | null> {
-  return useSearchableHidden(hidden, reveal, useFlowTransition(motion, false))
+  return useSearchableHidden(hidden, reveal, onHidden, useFlowTransition(motion, false))
 }
 
 /**

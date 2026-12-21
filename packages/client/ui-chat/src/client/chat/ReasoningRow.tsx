@@ -38,6 +38,7 @@ function latestCompletedParagraphFirstLine(text: string): string {
  * the complete Markdown with secondary typography. A streaming preview advances
  * when a paragraph's first line completes. Mode changes toggle CSS display without unmounting
  * collapsed summaries. The Body Slot receives both original and display-ready text.
+ * @param props.disclosureId - original block key for restoration, omitted for standalone local state.
  * @param props.text - complete or streaming reasoning text.
  * @param props.running - whether this block is the streaming tail.
  * @param props.usePresentation - live display-policy selector for this reasoning row.
@@ -47,8 +48,9 @@ function latestCompletedParagraphFirstLine(text: string): string {
  * @returns the reasoning disclosure.
  */
 export const ReasoningRow = memo(function ReasoningRow({
-  text: rawText, running, textInteractionSource = false, usePresentation, useDisclosure, renderSlot, t,
+  disclosureId, text: rawText, running, textInteractionSource = false, usePresentation, useDisclosure, renderSlot, t,
 }: {
+  disclosureId?: string
   text: string
   running: boolean
   textInteractionSource?: boolean
@@ -56,7 +58,7 @@ export const ReasoningRow = memo(function ReasoningRow({
   usePresentation: UsePresentation
   t: ChatViewSlotProps['t']
 } & Pick<PropsRenderSlots<'conversation.chat.reasoning.body'>, 'renderSlot'>) {
-  const { expanded, toggle } = useDisclosure()
+  const { expanded, toggle } = useDisclosure(disclosureId)
   const { text, hidden } = useMemo(() => {
     const text = reasoningText(rawText)
     return { text, hidden: text !== rawText && text.trim() === '' }

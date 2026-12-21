@@ -94,6 +94,9 @@
       "path": "../ui-session"
     },
     {
+      "path": "../ui-session-status/tsconfig.client.json"
+    },
+    {
       "path": "../ui-sidebar-browser/tsconfig.client.json"
     },
     {

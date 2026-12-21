@@ -22,13 +22,8 @@
 }
 
 .frame {
-  /* The band a reader actually sees: the scrollport minus the sticky composer
-     stack covering its floor. ConversationRoot publishes both measurements on
-     the scrollport; the fallbacks carry the first paint before its observer
-     fires. */
-  --turn-rail-band: calc(
-    var(--dsh-conversation-viewport-height, 100dvh) - var(--dsh-composer-height, 152px)
-  );
+  /* Both measurements come from the nearest conversation scrollport. */
+  --turn-rail-band: calc(var(--dsh-conversation-viewport-height, 100dvh) - var(--dsh-composer-height, 152px));
   --turn-preview-height: 100px;
 
   position: absolute;

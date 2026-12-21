@@ -26,6 +26,26 @@ describe('SessionController facade', () => {
     expect(SessionController.inject).not.toContain('tools')
   })
 
+  it('forwards the byte offset and version to the registered Desktop relay reader', async () => {
+    const ctx = new Context()
+    onTestFinished(() => ctx.fiber.dispose())
+    await mountAgentLoopTestDependencies(ctx)
+    await mountAgentLoopTestHarness(ctx)
+    const gateway: Partial<TypertGatewayService> = { getPendingRemoteEvents: () => [] }
+    ctx.provide('typertGateway', gateway as TypertGatewayService)
+    const controller = await createSessionTestController(ctx, defaults)
+    const reader = vi.fn(async () => undefined)
+    const unregister = controller.registerDesktopRelayPageReader(reader)
+    const id = brandString<SessionId>('zr~12345678~history')
+    const scope = { serverId: '12345678', cacheEpoch: 'pairing', cacheRevision: 1 }
+    const signal = new AbortController().signal
+    const chunk = { offset: 16_384, version: 'history-v1' }
+    try {
+      await controller.readDesktopRelayPage(id, scope, 302, 287, signal, 'prior', chunk)
+      expect(reader).toHaveBeenCalledExactlyOnceWith(id, scope, 302, 287, signal, 'prior', chunk)
+    } finally { unregister() }
+  })
+
   it('keeps assistant stream observation live while list initialization awaits', async () => {
     const ctx = new Context()
     onTestFinished(() => ctx.fiber.dispose())
@@ -290,6 +310,11 @@ describe('SessionController facade', () => {
     await expect(iterator.next()).resolves.toMatchObject({ value: { type: 'snapshot' } })
     const waiting = iterator.next()
     await started.promise
+    const signal = new AbortController()
+    const pendingPage = controller.readRelayHistoryPage({ address: { kind: 'session', sessionId }, remoteHistoryPageVersion: 4 },
+      signal.signal, () => true)
+    signal.abort()
+    await expect(pendingPage).rejects.toMatchObject({ name: 'AbortError' })
     let disposed = false
     const disposal = ctx.fiber.dispose().then(() => { disposed = true })
     await Promise.resolve()

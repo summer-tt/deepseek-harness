@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { contextMenuHook, responsiveHooks, themeHooks } from '@deepseek-ai/dsh-client-test-runtime'
 import type { GlobalStandardProps, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
+import type { InputTriggerLauncher } from '../src/client/contract/input.ts'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createContext, useContext, type ReactNode } from 'react'
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
@@ -34,7 +35,7 @@ import type {
   ComposerBarOwnerProps, ConversationContentInputProps, ConversationContentProps,
   WorkspaceSelectedHandler, WorkspaceSessionAdopter,
   ConversationHeaderLineageOwnerProps, ConversationSessionHeaderSlotProps, ConversationSessionSlotProps, ConversationSlotProps,
-  ConversationViewActionsOwnerProps, ConversationViewsProps, HeroFrameOwnerProps,
+  ConversationViewActionsOwnerProps, ConversationViewsProps, EmptyWorkspaceOwnerProps, HeroDraftTargetOwnerProps, HeroFrameOwnerProps,
 } from '../src/client/contract/slots.ts'
 import type { ViewTab } from '../src/client/contract/views.ts'
 import { createComposerFileIntake } from '../src/client/input/file-intake.ts'
@@ -83,7 +84,7 @@ function fireResize(el: Element, inlineSize = 0): void {
   const size = [{ inlineSize, blockSize: 0 }]
   const change: ResizeObserverEntry = {
     target: el, contentRect: new DOMRectReadOnly(0, 0, inlineSize, 0),
-    borderBoxSize: size, contentBoxSize: size, devicePixelContentBoxSize: size,
+    borderBoxSize: inlineSize ? size : [], contentBoxSize: size, devicePixelContentBoxSize: size,
   }
   for (const entry of resizeObservers) {
     if (entry.targets.includes(el)) entry.callback([change], undefined as never)
@@ -145,13 +146,15 @@ function mount(
     /** Insert a first-level subagent between the root and selected child. */
     nestedSubagent?: boolean
     /** A composer block another plugin raised for this session. */
-    composerBlock?: { reason: string }
+    composerBlock?: ComposerBarOwnerProps['blocked']
     /** Mutable view ledger used by registration-order regressions. */
     viewTabs?: ViewTab[]
     /** Persisted ids of unpinned View tabs. */
     unpinnedViews?: readonly string[]
     /** Whether the View actions list has registrations. */
     entryActions?: boolean
+    /** Render the target controls through a draft target layer. */
+    renderDraftTarget?: (owner: HeroDraftTargetOwnerProps) => ReactNode
     /** Isolate header capability checks from the composer's required layout observers. */
     headerOnly?: boolean
   } = {},
@@ -198,7 +201,7 @@ function mount(
   const stop = vi.fn()
   const open = vi.fn()
   const slotCalls: string[] = []
-  const headerFactory = vi.fn<ConversationSessionHeaderSlotProps['renderFactorySlot']>(() => null)
+  const headerFactory = vi.fn(() => null)
   const lineageOwners: ConversationHeaderLineageOwnerProps[] = []
   const viewTabs = options.viewTabs ?? [
     { id: 'chat', label: 'Chat' },
@@ -217,6 +220,10 @@ function mount(
       seatOwners.push({ key, owner })
     }
     if (key === 'conversation.hero.workspace') { pickerOwner = owner; return null }
+    if (key === 'conversation.hero.draftTarget' && options.renderDraftTarget !== undefined) {
+      return options.renderDraftTarget(owner as HeroDraftTargetOwnerProps)
+    }
+    if (key === 'conversation.hero.draftTarget' || key === 'conversation.hero.draftComposer') return opts?.children
     if (key === 'conversation.hero.frame') {
       // A hoc slot with no layers renders its content unchanged.
       frameOwners.push(owner as HeroFrameOwnerProps)
@@ -325,12 +332,15 @@ function mount(
           removeAttachment={() => {}}
           resolveDraftAttachments={() => []}
           toggleCommandMenu={vi.fn()}
+          useOfflineStaging={bindSnapshotSelector(createSnapshotStore(false))}
+          useOnlineOutboxSend={select => select(undefined)}
+          useQueueEdit={select => select({ active: false, busy: false, canSend: false, canSteer: false, lostImages: false })}
           useBusyEnter={bindSnapshotSelector(createSnapshotStore<'queue' | 'steer'>('queue'))}
           retry={undefined}
           useStopShortcut={bindSnapshotSelector(createSnapshotStore<readonly string[]>([]))}
           useNotices={bindSnapshotSelector(wiring.notices)}
           useLexicon={bindSnapshotSelector(wiring.lexicon)}
-          useMenuLauncher={bindSnapshotSelector(createSnapshotStore<string | null>(null))}
+          useMenuLauncher={bindSnapshotSelector(createSnapshotStore<InputTriggerLauncher | null>(null))}
           stop={stop}
           t={t}
           renderSlotChain={(_key, _owner, options) => options?.fallback}
@@ -388,6 +398,7 @@ function mount(
       renderSlotChain,
       renderFactorySlot,
       moveDraft,
+      renderDraftEditor: () => null,
       t,
     }
     const useFactorySlot = ((name: string, fallback: (props: never) => ReactNode) => (
@@ -500,8 +511,24 @@ describe('ConversationRoot resident composer', () => {
     // asking for the one thing it prevents — every block this contract has is
     // cleared by choosing a model.
     const seat = (key: string) => b.seatOwners.filter(call => call.key === key).at(-1)?.owner
-    expect(seat('conversation.input.model')).toEqual({ locked: false })
+    expect(seat('conversation.input.model')).toHaveProperty('locked', false)
     expect(seat('conversation.input.plan')).toEqual({ locked: true })
+  })
+
+  it.each([false, true])('renders an opted-in block inside the resident card (blank: %s)', (blank) => {
+    const reason = 'Remote Host is offline'
+    const b = mount(sessionSnapshotOf({ blank }), blank ? [] : undefined, undefined, {
+      summaryBlank: blank,
+      composerBlock: { reason, presentation: 'banner' },
+    })
+    const box = b.view.getByRole('textbox')
+    const banner = b.view.getByText(reason)
+    const card = box.closest('[data-composer-card]')
+    expect(card?.firstElementChild).toBe(banner)
+    expect(banner.getAttribute('role')).toBe('status')
+    expect(box.getAttribute('data-placeholder')).not.toBe(reason)
+    expect(box.getAttribute('contenteditable')).not.toBe('true')
+    expect(box.getAttribute('aria-haspopup')).toBe(blank ? 'menu' : null)
   })
 
   it('lets the no-workspace posture win over a block', () => {
@@ -517,7 +544,7 @@ describe('ConversationRoot resident composer', () => {
     expect(box.getAttribute('aria-haspopup')).toBe('menu')
     expect(box.getAttribute('data-placeholder')).not.toBe('select a model first')
     const modelSeat = b.seatOwners.filter(call => call.key === 'conversation.input.model').at(-1)?.owner
-    expect(modelSeat).toEqual({ locked: true })
+    expect(modelSeat).toHaveProperty('locked', true)
   })
 
   it('keeps composer text in the machine, mirrors to the Conversation store, and submits through the sink', () => {
@@ -637,6 +664,24 @@ describe('ConversationRoot resident composer', () => {
     act(() => { owner.onPick(wid('second')) })
     expect(b.retargetWorkspace).toHaveBeenCalledWith(wid('second'), b.moveDraft)
     expect(b.view.getByText('Selected Folder')).toBeTruthy()
+  })
+
+  it.each([true, false])('supports a filtered native Workspace picker with a selected Session: %s', (withSession) => {
+    const local = { ...workspace('local'), sessionIds: [SID] }
+    const remote = workspace('remote')
+    const b = mount(sessionSnapshotOf({ blank: true }), [local, remote], undefined, {
+      sessionId: withSession ? SID : undefined,
+      renderDraftTarget: owner => owner.renderNativeTarget?.((_, label) => label, id => id === local.workspaceId),
+    })
+    fireEvent.click(b.view.getByRole('button', { name: '选择工作区' }))
+    const owner = b.pickerOwner() as EmptyWorkspaceOwnerProps
+    expect(owner.open).toBe(true)
+    expect(owner.selectedId).toBe(withSession ? local.workspaceId : undefined)
+    expect([local, remote].filter(row => owner.filterWorkspace?.(row.workspaceId))).toEqual([local])
+    expect(owner.allowAddWorkspace).toBeUndefined()
+    act(() => { owner.onPick(local.workspaceId) })
+    expect(b.retargetWorkspace).toHaveBeenCalledWith(local.workspaceId, b.moveDraft)
+    expect((b.pickerOwner() as EmptyWorkspaceOwnerProps).open).toBe(false)
   })
 
   it('keeps a rejected first prompt engaging instead of returning to the Hero', () => {
@@ -960,6 +1005,27 @@ describe('ConversationRoot resident composer', () => {
     expect(b.view.queryByRole('button', { name: 'Retry' })).toBeNull()
   })
 
+  it('shares composer growth without reading or publishing the viewport height on the transcript', () => {
+    const { view } = mount(sessionSnapshotOf())
+    const seat = view.container.querySelector<HTMLElement>('[data-composer-seat]')!
+    const scroller = view.container.querySelector<HTMLElement>('[data-conversation-scroll]')!
+    const seatHeight = vi.spyOn(seat, 'offsetHeight', 'get').mockReturnValue(96)
+    const viewportHeight = vi.spyOn(scroller, 'clientHeight', 'get')
+    act(() => { fireResize(seat) })
+    expect(scroller.style.getPropertyValue('--dsh-composer-height')).toBe('96px')
+    seatHeight.mockClear()
+    expect(viewportHeight).not.toHaveBeenCalled()
+    expect(scroller.style.getPropertyValue('--dsh-conversation-viewport-height')).toBe('')
+    act(() => { fireResize(scroller) })
+    expect(seatHeight).not.toHaveBeenCalled()
+    const observer = resizeObservers.find(entry => entry.targets.includes(seat))!
+    const size = [{ inlineSize: 640, blockSize: 127.75 }]
+    observer.callback([{ target: seat, borderBoxSize: size, contentBoxSize: size, devicePixelContentBoxSize: size,
+      contentRect: new DOMRectReadOnly(0, 0, 640, 120) }], undefined as never)
+    expect(scroller.style.getPropertyValue('--dsh-composer-height')).toBe('128px')
+    expect(seatHeight).not.toHaveBeenCalled()
+  })
+
   it('marks the body with its occurrence variant for stylesheets scoped to the main Conversation', () => {
     const b = mount(sessionSnapshotOf())
     const content = b.view.container.querySelector('[data-conversation-content]') as HTMLElement
@@ -1077,6 +1143,7 @@ describe('ConversationRoot resident composer', () => {
     Object.defineProperty(scrollport, 'clientHeight', { value: 480, configurable: true })
     Object.defineProperty(scrollport, 'clientWidth', { value: 1153, configurable: true })
     fireResize(seat)
+    fireResize(scrollport)
     expect(scrollport.style.getPropertyValue('--dsh-composer-height')).toBe('152px')
     expect(scrollport.style.getPropertyValue('--dsh-conversation-viewport-height')).toBe('480px')
     expect(body.style.getPropertyValue('--dsh-conversation-viewport-width')).toBe('1153px')
@@ -1086,6 +1153,7 @@ describe('ConversationRoot resident composer', () => {
     const publish = vi.spyOn(scrollport.style, 'setProperty')
     const write = vi.spyOn(body.style, 'setProperty')
     fireResize(seat)
+    fireResize(scrollport)
     expect(publish).not.toHaveBeenCalled()
     expect(write).not.toHaveBeenCalled()
     // Each measurement is republished on its own change only; a report at the same width, as when only the
@@ -1096,7 +1164,7 @@ describe('ConversationRoot resident composer', () => {
     expect(write).not.toHaveBeenCalled()
     Object.defineProperty(scrollport, 'clientHeight', { value: 452, configurable: true })
     Object.defineProperty(scrollport, 'clientWidth', { value: 993, configurable: true })
-    fireResize(seat)
+    fireResize(scrollport)
     expect(publish.mock.calls).toEqual([
       ['--dsh-composer-height', '180px'], ['--dsh-conversation-viewport-height', '452px'],
     ])

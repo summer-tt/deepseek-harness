@@ -39,6 +39,21 @@ export function resolveSubmitMode(
 }
 
 /**
+ * Queue edits follow up on Enter, or steer on Cmd/Ctrl+Enter while their target can still accept it.
+ * @param accelerated - Whether Cmd or Ctrl was held.
+ * @param steeringAvailable - Whether this session transport supports steering.
+ * @param canSteer - Whether the transferred row's target turn is still open.
+ * @returns Queue or Steer for this gesture.
+ */
+export function resolveQueueEditMode(
+  accelerated: boolean,
+  steeringAvailable: boolean,
+  canSteer: boolean,
+): InputSubmitMode {
+  return accelerated && steeringAvailable && canSteer ? 'steer' : 'queue'
+}
+
+/**
  * Busy-Enter preference shared by the composer bar inject face and its
  * Settings row: one live store the bar's submission gestures and Send label
  * read, backed by the Host user-settings document when one is composed.

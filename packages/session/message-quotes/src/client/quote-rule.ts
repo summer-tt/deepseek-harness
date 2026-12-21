@@ -1,5 +1,5 @@
-/** Markdown blockquotes produce atomic quote nodes and inline separator replacements. */
-import { messageQuoteRanges, quoteTextOf } from './quote-text.ts'
+/** Only explicit quote ranges produce atomic nodes and inline separator replacements. */
+import { quoteTextOf } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { UserTextNode, UserTextRule } from '@deepseek-ai/dsh-client-ui-conversation/client'
 
 declare module '@deepseek-ai/dsh-client-ui-conversation/client' {
@@ -14,12 +14,12 @@ function separator(text: string, start: number, end: number): UserTextNode<'text
   return { id: 'text', start, end, data: { text: text.slice(start, end), display: '\n'.repeat(end - start - 2) || ' ' } }
 }
 
-/** Recognize blockquote lines and display each run of two or more newlines beside them as one separator. */
+/** Recognize explicitly selected quotes and display each run of two or more newlines beside them as one separator. */
 export const quoteRule: UserTextRule<'quote'> = {
   id: 'quote',
   order: -10,
-  match(text, from) {
-    for (const range of messageQuoteRanges(text)) {
+  match(text, from, context) {
+    for (const range of context.read('quoteRanges') ?? []) {
       if (range.end < from) continue
       let before = range.start
       while (text[before - 1] === '\n') before--

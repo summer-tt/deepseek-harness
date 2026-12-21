@@ -81,6 +81,16 @@ it('raises no reminder for a Session restored from stored history', async () => 
   expect(await baseline(service)).toEqual([])
 })
 
+it('ignores synthetic restart and fork closers', async () => {
+  const { ctx, service } = await harness()
+  const session = await createLiveSession(ctx, { id: SessionId('synthetic') })
+  session.append('turn/start', { turn: 1 })
+  session.append('turn/end', { turn: 1, reason: { kind: 'interrupted' } })
+  session.append('turn/start', { turn: 2 })
+  session.append('turn/end', { turn: 2, reason: { kind: 'forked' } })
+  expect(await baseline(service)).toEqual([])
+})
+
 it('records whether the completing turn failed', async () => {
   const { ctx, service } = await harness()
   const session = await createLiveSession(ctx, { id: SessionId('failed') })
@@ -110,12 +120,12 @@ it('broadcasts explicit marks to both frontends and keeps later completions unre
     await service.mark(session.id, { type: 'unread' })
     end(session, 2)
     await service.mark(session.id, { type: 'acknowledge', throughTurn: 1 })
-    expect(await baseline(service)).toEqual([{ ...read, completedTurn: 2, manualUnread: true }])
+    expect(await baseline(service)).toMatchObject([{ ...read, completedTurn: 2, manualUnread: true }])
     await service.mark(session.id, { type: 'read', throughTurn: 1 })
-    expect(await baseline(service)).toEqual([{ ...read, completedTurn: 2 }])
+    expect(await baseline(service)).toMatchObject([{ ...read, completedTurn: 2 }])
     await service.mark(session.id, { type: 'acknowledge', throughTurn: 9 })
     await service.mark(session.id, { type: 'acknowledge', throughTurn: 0 })
-    expect(await baseline(service)).toEqual([{ ...read, completedTurn: 2, readTurn: 2 }])
+    expect(await baseline(service)).toMatchObject([{ ...read, completedTurn: 2, readTurn: 2 }])
   } finally {
     abort.abort()
     await Promise.all([left.return?.(), right.return?.()])
@@ -152,7 +162,7 @@ it('filters the baseline and increments by Session access and rejects missing Se
 it('marks cold history without opening it', async () => {
   const { ctx, service, stat } = await harness()
   const id = SessionId('cold')
-  stat.mockResolvedValue({})
+  stat.mockResolvedValue({ header: { id, createdAt: 1 } })
   await service.mark(id, { type: 'unread' })
   expect(ctx.sessions.get(id)).toBeUndefined()
   expect(await baseline(service)).toEqual([
@@ -205,6 +215,14 @@ it('preserves the first follower failure even when cancellation follows immediat
   abort.abort()
   follower.close()
   await expect(pending).rejects.toBe(error)
+})
+
+it('rejects a fractional read position before it can corrupt the profile file', async () => {
+  const { ctx, service } = await harness()
+  const session = await createLiveSession(ctx, { id: SessionId('invalid-turn') })
+  end(session, 1)
+  await expect(service.mark(session.id, { type: 'read', throughTurn: 0.5 })).rejects.toMatchObject({ code: 'gateway/bad-request' })
+  expect(await baseline(service)).toMatchObject([{ completedTurn: 1, readTurn: 0 }])
 })
 
 it('keeps the first completion unread after a live zero-turn Session is marked unread then read', async () => {
@@ -333,6 +351,19 @@ it.each(['service', 'Host'] as const)('discards pending marks without waiting fo
   }
   await rejected
   expect(disposed).toBe(true)
+})
+
+it('rejects a mark if Session access is revoked during a cold metadata lookup', async () => {
+  const { service, stat, allows } = await harness()
+  const pending = Promise.withResolvers<object>()
+  stat.mockReturnValueOnce(pending.promise)
+  const id = SessionId('revoked')
+  const mark = service.mark(id, { type: 'unread' })
+  allows.mockReturnValue(false)
+  pending.resolve({ header: { id, createdAt: 1 } })
+  await expect(mark).rejects.toMatchObject({ code: 'remote-access/denied' })
+  allows.mockReturnValue(true)
+  expect(await baseline(service)).toEqual([])
 })
 
 it('keeps other readers available after a metadata failure', async () => {

@@ -2,14 +2,16 @@
 import { contextMenuHook, responsiveHooks, themeHooks } from '@deepseek-ai/dsh-client-test-runtime'
 
 import { ChatViewport } from '../src/client/chat/use-chat-viewport.ts'
+import { HistoryViewRetirement } from '../src/client/chat/history-view-retirement.ts'
 import type { ProcessGroupData } from '../src/client/contract/process-groups.ts'
 import type { InboxState } from '@deepseek-ai/dsh-agent/types'
 import { brandString } from '@deepseek-ai/dsh-brand'
+import type { CommandId } from '@deepseek-ai/dsh-commands/types'
 import type { MessageId } from '@deepseek-ai/dsh-llm/types'
 import type { GlobalStandardProps, PropsRenderFactories, PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots/client'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import { useEffect, useMemo } from 'react'
+import { Profiler, useEffect, useMemo } from 'react'
 import { useMarkdownDelegate, type MarkdownDelegateFenceInfo, type MarkdownMenuTarget } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type {
   AssistantMessageNode, ChatFlowHookContext, ChatFlowOwnerProps, ChatFlowSlotProps,
@@ -20,7 +22,7 @@ import type {
   TranscriptViewMode, UserContentInput, UserMessageNode,
 } from '@deepseek-ai/dsh-client-ui-chat/client'
 import type {
-  SessionListState, SessionSnapshot,
+  SessionListState, SessionLiveEventEntry, SessionSnapshot,
 } from '@deepseek-ai/dsh-api-session-controller/client'
 import type {
   ConversationFocus, ConversationGroupedView,
@@ -143,7 +145,15 @@ function makeSessionSource(init: Partial<TestSessionSnapshot> = {}) {
 type ChatSlice = Partial<LegacyConversationSlice> & {
   readonly turnUsages?: NonNullable<Parameters<typeof chatSnapshotFixture>[0]>['turnUsages']
 }
-type HarnessUpdate = ChatSlice & Partial<TestSessionSnapshot> & { readonly chat?: ChatSnapshot }
+type HarnessUpdate = ChatSlice & Partial<TestSessionSnapshot> & {
+  readonly chat?: ChatSnapshot
+  /** Present only in cases that exercise the exact window reader. */
+  readonly readWindow?: NonNullable<ChatViewSlotProps['readWindow']>
+  /** Present only in cases that mount a historical region. */
+  readonly createHistoryAssembler?: NonNullable<ChatViewSlotProps['createHistoryAssembler']>
+  /** Present only in cases that mount a historical region. */
+  readonly holdsHistoryAuthority?: NonNullable<ChatViewSlotProps['holdsHistoryAuthority']>
+}
 
 /** Scripted Chat target source, independent from Session lifecycle state. */
 function makeChatSource(init: ChatSlice = {}, snapshot?: ChatSnapshot) {
@@ -296,6 +306,7 @@ function HarnessChatFlow({ standard, owner, hookContext, renderSlot, useConnecti
   readonly useConnectionState: ChatFlowSlotProps['useConnectionState']
 }) {
   const hooks = useMemo(() => ({
+    useHistoryScope: CHAT_FLOW_INJECT.hooks.historyScope(standard, hookContext),
     useGroupAction: CHAT_FLOW_INJECT.hooks.groupAction(standard, hookContext),
     useGroupHeaderAction: CHAT_FLOW_INJECT.hooks.groupHeaderAction(standard, hookContext),
   }), [standard, hookContext])
@@ -341,7 +352,8 @@ function HarnessChatNode({
     case 'steering':
       return <UserMessageNodeView {...nodeProps} node={owner.node} renderSlotChain={() => null} renderSlot={() => null} />
     case 'context':
-      return <ContextMessageNodeView {...nodeProps} node={owner.node} />
+      return <ContextMessageNodeView {...nodeProps} node={owner.node}
+        renderSlotChain={(_slot, _owner, options) => options?.fallback ?? null} />
     case 'assistant-step':
       return <AssistantNodeView {...nodeProps} node={owner.node} renderSlot={renderAssistantSlot} />
     case 'command':
@@ -369,7 +381,7 @@ function HarnessChatNode({
       return <UnknownNodeView {...nodeProps} node={owner.node} />
     case 'tool-call': {
       const block = owner.node.data.root
-      const toolName = 'kind' in block ? block.call?.name ?? '' : block.name
+      const toolName = block.name
       const tool = { callId: block.callId, toolName, block, openFile: owner.openFile, inspectCall: owner.inspectCall }
       toolOwners.push(tool)
       return (
@@ -395,6 +407,9 @@ function makeHarness(
 ) {
   const {
     chat: initialChat, nodes, partial, runningCalls, turnTimings, turnEnds, turnUsages,
+    readWindow: readWindowInit,
+    createHistoryAssembler: createHistoryAssemblerInit,
+    holdsHistoryAuthority: holdsHistoryAuthorityInit,
     ...sessionInit
   } = init
   const chatSlice: ChatSlice = {
@@ -446,16 +461,19 @@ function makeHarness(
     session.set({ loadingOlder: false, historyLoadStatus: 'pendingConsumption' })
   }
   const loadThrough = vi.fn<(seq: number) => Promise<void>>().mockResolvedValue(undefined)
+  // The exact reader is offered only by cases that exercise it, so every other case keeps
+  // the ordinary paging path it was written against.
+
   // Mutable outline holder: tests swap the value and drive a re-render via set().
   let outlineValue: unknown
   const openView = vi.fn<(view: string, focus: ConversationFocus) => void>()
-  // In-memory scroll memory matching the apply.ts per-session map contract.
+  // Standalone position access for the currently mounted test Session.
   let savedScroll: ReturnType<ChatViewSlotProps['chatScroll']['read']> = null
   const chatScroll: ChatViewSlotProps['chatScroll'] = {
     save: (position) => { savedScroll = position },
     read: () => savedScroll,
   }
-  const forkAt = vi.fn()
+  const forkAt = vi.fn<NonNullable<ChatViewSlotProps['forkAt']>>()
   const openCompaction = vi.fn<(seq: number, signal: AbortSignal) => Promise<string | null>>(async () => null)
   const compactionPreview = createSnapshotStore(true)
   const compaction = { openCompaction, useCompactionPreview: bindSnapshotSelector(compactionPreview) }
@@ -552,6 +570,7 @@ function makeHarness(
     useChatNodeBottom: bindKeyedSnapshotSelector(key => chatSource.source.getSnapshot().nodes.bottomSource(key)),
     useChatNodeProcess,
     useChatGroup,
+    setReadingView: vi.fn(() => () => {}),
     useConversation: bindSnapshotSelector(conversation),
     useTrajectory: (() => { throw new Error('unused') }),
     useSessions: listedSessions(listed),
@@ -598,6 +617,9 @@ function makeHarness(
     loadOlder,
     consumeOlder,
     loadThrough,
+    ...(readWindowInit === undefined ? {} : { readWindow: readWindowInit }),
+    ...(createHistoryAssemblerInit === undefined ? {} : { createHistoryAssembler: createHistoryAssemblerInit }),
+    ...(holdsHistoryAuthorityInit === undefined ? {} : { holdsHistoryAuthority: holdsHistoryAuthorityInit }),
     loadImage: vi.fn(() => Promise.reject(new Error('not used'))),
     chatScroll,
     forkAt,
@@ -630,6 +652,9 @@ function makeHarness(
     setOutline: (value: unknown) => { outlineValue = value },
     chatScroll, forkAt, openCompaction, toolOwners, fenceCalls, asideRenders, userActionOwners,
     setCompactionPreview: (available: boolean) => { compactionPreview.set(available) },
+    setHistory: (value: NonNullable<ConversationSnapshot['history']>) => {
+      conversation.set({ ...conversation.getSnapshot(), history: value })
+    },
     setPerformanceUsage: (mode: 'compact' | 'detailed') => { performanceUsage.set(mode) },
     setGrouped: (value: ConversationGroupedView<ProcessGroupData> | undefined) => {
       grouped = value
@@ -646,6 +671,31 @@ function makeHarness(
     setOriginRenderer: (renderer: UserChainRenderer | undefined) => { originRenderer.set({ renderer }) },
   }
 }
+
+it('offers only a confirmed main Chat to Session status and retires it on an epoch or view change', () => {
+  const h = makeHarness({
+    nodes: [userInTurn(1, 'question', 1), assistant(2, 'answer', 1, 1)], turnEnds: new Map([[1, 3]]),
+  }, { historyAvailability: 'cached', historyEpoch: 1 })
+  h.setHistory({ historyEpoch: 1, firstSeq: 1, reconciliation: 1 })
+  const activeViews = new Map<number | undefined, boolean>()
+  const setReadingView = vi.fn((epoch: number | undefined, active: boolean) => {
+    activeViews.set(epoch, active)
+    return () => { activeViews.delete(epoch) }
+  })
+  const props = { ...h.props, setReadingView }
+  const view = render(<h.ChatView {...props} occurrence="embedded" />)
+  expect(setReadingView).not.toHaveBeenCalled()
+  view.rerender(<h.ChatView {...props} occurrence="main" />)
+  expect(activeViews).toEqual(new Map([[1, false]]))
+  act(() => { h.setSession({ historyAvailability: 'confirmed' }) })
+  expect(activeViews).toEqual(new Map([[1, true]]))
+  act(() => { h.setSession({ historyEpoch: 2 }) })
+  expect(activeViews).toEqual(new Map([[2, false]]))
+  act(() => { h.setHistory({ historyEpoch: 2, firstSeq: 1, reconciliation: 2 }) })
+  expect(activeViews).toEqual(new Map([[2, true]]))
+  view.unmount()
+  expect(activeViews.size).toBe(0)
+})
 
 function makeCompletionHarness(mode: TranscriptViewMode, timing: CollapseTiming = 'completion') {
   const nodes = [
@@ -1187,6 +1237,214 @@ describe('ChatView', () => {
     expect(uncapped(body)).toBe(false)
   })
 
+  it.each([true, false])('shows a cached running tail before follow only with a complete preview (%s)', (complete) => {
+    const preview = {
+      running: true, openState: 'loading', historyAvailability: 'cached', historyEpoch: 1,
+      ...(complete ? { cachedTailComplete: true as const } : {}),
+    } as const
+    const h = makeHarness({ nodes: [userInTurn(1, 'active prompt', 1), assistant(2, 'last settled step', 1, 1)] }, preview)
+    h.setHistory({ firstSeq: 1, reconciliation: 1 })
+    const view = render(<h.ChatView {...h.props} />)
+    const initial = view.queryByText('last settled step')
+    expect(initial !== null).toBe(complete)
+    expect(view.queryByText(zh['chat.loadingHistory']) === null).toBe(complete)
+    act(() => {
+      if (!complete) h.setChat({ partial: { turn: 1, step: 2, blocks: [{ kind: 'text', text: 'streaming answer' }] } })
+      h.setSession({ openState: 'open', historyAvailability: 'confirmed' })
+    })
+    expect(view.queryByText(zh['chat.loadingHistory'])).toBeNull()
+    if (complete) expect(view.getByText('last settled step')).toBe(initial)
+    else expect(view.getByText('streaming answer')).toBeTruthy()
+  })
+
+  async function runningTools(mode: 'standard' | 'detailed', sizes: readonly number[], withDisclosure = false) {
+    vi.useFakeTimers()
+    const observers = new Set<Observer>()
+    class Observer implements ResizeObserver {
+      constructor(readonly callback: ResizeObserverCallback) { observers.add(this) }
+      observe(): void {}
+      unobserve(): void {}
+      disconnect(): void { observers.delete(this) }
+    }
+    vi.stubGlobal('ResizeObserver', Observer)
+    const turn = 52
+    const count = sizes.reduce<number>((sum, n) => sum + n, 0)
+    const groups = new ConversationGroupStore<ProcessGroupData>()
+    const nodes = [userInTurn(1, 'question', turn)]
+    let index = 0
+    for (const size of sizes) {
+      if (index > 0) nodes.push(steering(nodes.length + 1, `direction ${index}`, turn))
+      for (let i = 0; i < size && index < count - 1; i++, index++) {
+        const tool = { ...toolResult(nodes.length + 1, `work-${index}`), turn }
+        nodes.push(tool)
+      }
+    }
+    const builder = new ChatSnapshotBuilder()
+    const state = new ProcessState()
+    const project = (last: number) => installGroupedSnapshot(builder, state, groups, chatSnapshotFixture({
+      nodes: [...nodes], runningCalls: [{ ...runningCall(`work-${last}`), turn }],
+      turnTimings: new Map([[turn, { startTime: 0 }]]),
+    }))
+    const h = makeHarness({ chat: project(count - 1) }, { running: true, historyEpoch: 1 })
+    const append = () => {
+      const tool = { ...toolResult(nodes.length + 1, `work-${count - 1}`), turn }
+      nodes.push(tool)
+      act(() => {
+        h.set({ chat: project(count) })
+        h.setGrouped(groups)
+      })
+    }
+    if (withDisclosure) {
+      function Disclosure({ context }: { context: ChatNodeHookContext }) {
+        const useDisclosure = CHAT_NODE_INJECT.hooks.disclosure(h.props, context)
+        const { expanded, toggle } = useDisclosure('tool-detail')
+        return <button type="button" aria-expanded={expanded} onClick={toggle}>Details</button>
+      }
+      h.setNodeRenderer((_key, owner, opts) => owner.node.kind === 'tool-call'
+        ? <Disclosure context={opts.hookContext} /> : opts.fallback)
+    }
+    const bindingId = 'running-tools' as NonNullable<NonNullable<ConversationSnapshot['history']>['bindingId']>
+    h.setHistory({ bindingId, historyEpoch: 1, firstSeq: 1, reconciliation: 1 })
+    h.setGrouped(groups)
+    h.setTranscriptView(mode)
+    const host = document.createElement('div')
+    host.setAttribute('data-conversation-scroll', '')
+    document.body.append(host)
+    const capped = mode === 'standard'
+    const contents = () => [...host.querySelectorAll<HTMLElement>('[data-step-process-content]')]
+    const size = (child: Element) => {
+      if (child.hasAttribute('data-chat-node-key')) return 60
+      return child instanceof HTMLElement ? Number.parseFloat(child.style.height) || 0 : 0
+    }
+    const fullHeight = (content: HTMLElement) => Array.from(content.children).reduce((sum, child) => sum + size(child), 0)
+    const total = () => contents().reduce((sum, content, i) => sum + fullHeight(content) + (i ? 60 : 0), 0)
+    const metrics = (port: HTMLElement, height: number, full: () => number) => {
+      let top = 0
+      Object.defineProperties(port, {
+        scrollHeight: { get: full }, clientHeight: { value: height },
+        scrollTop: { get: () => top, set: (value: number) => { top = Math.max(0, Math.min(value, full() - height)) } },
+      })
+    }
+    metrics(host, 360, () => 120 + (capped ? 240 : total()) + 60)
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this === host) return new DOMRect(0, 0, 640, 360)
+      const parent = this.closest('[data-chat-group-key]')?.querySelector<HTMLElement>('[data-step-process-content]')
+      if (!parent) return new DOMRect(0, -host.scrollTop, 640, host.scrollHeight)
+      let y = 120 - host.scrollTop
+      for (const previous of contents()) {
+        if (previous === parent) break
+        y += fullHeight(previous) + 60
+      }
+      if (this.matches('[data-step-process-body], [data-chat-group-key]')) return new DOMRect(0, y, 640, capped ? 240 : fullHeight(parent))
+      y -= parent.parentElement!.scrollTop
+      if (this === parent) return new DOMRect(0, y, 640, fullHeight(parent))
+      for (let sibling = this.previousElementSibling; sibling; sibling = sibling.previousElementSibling) y += size(sibling)
+      return new DOMRect(0, y, 640, size(this))
+    })
+    render(<h.ChatView {...h.props} />, { container: host })
+    expect(host.querySelectorAll('[data-chat-group-key]')).toHaveLength(sizes.length)
+    const body = host.querySelector<HTMLElement>('[data-step-process-body]')!
+    if (capped) {
+      metrics(body, 240, total)
+      fireEvent.click(host.querySelector('[data-process-activity]')!)
+    }
+    const settle = async () => {
+      for (let i = 0; i < 3; i++) {
+        act(() => { for (const observer of [...observers]) observer.callback([], observer) })
+        await act(async () => { await vi.advanceTimersByTimeAsync(32) })
+      }
+    }
+    await settle()
+    const port = capped ? body : host
+    const member = (i: number) => host.querySelector<HTMLElement>(`[data-chat-node-key="fixture:tool:work-${i}"]`)
+    const mounted = () => host.querySelectorAll('[data-step-process-content] [data-chat-node-key]').length
+    const limit = sizes.length === 1 ? 60 : 160
+    const visible = (i: number) => {
+      const row = member(i)!
+      expect(row, `Expected tool work-${i} to be mounted`).not.toBeNull()
+      expect(row.closest('[hidden]')).toBeNull()
+      expect(row.getBoundingClientRect().bottom).toBeGreaterThan(port.getBoundingClientRect().top)
+      expect(row.getBoundingClientRect().top).toBeLessThan(port.getBoundingClientRect().bottom)
+    }
+    const reveal = async (target: number) => {
+      const detail = { sessionId: SID, bindingId, historyEpoch: 1, key: `fixture:tool:work-${target}` }
+      fireEvent(host.querySelector('[data-chat-history-session]')!, new CustomEvent('dsh:chat-reveal', { detail }))
+      await settle()
+    }
+    return { h, count, port, member, mounted, visible, limit, settle, reveal, append, host }
+  }
+
+  it.each([
+    { mode: 'standard', sizes: [300] }, { mode: 'detailed', sizes: [300] },
+    { mode: 'detailed', sizes: [96, 94, 38, 25, 15, 8, 3] },
+  ] as const)('windows a running tool group and reveals unmounted members in $mode mode ($sizes)', async ({ mode, sizes }) => {
+    const { h, count, port, member, mounted, visible, limit, settle, reveal } = await runningTools(mode, sizes)
+    expect(port.scrollHeight).toBeGreaterThan(port.clientHeight)
+    visible(count - 1)
+    expect.soft(new Set(h.toolOwners.map(tool => tool.callId)).size).toBeLessThan(limit)
+    expect.soft(mounted()).toBeLessThan(limit)
+    expect.soft(member(0) === null).toBe(true)
+    readerScroll(port, 0)
+    await settle()
+    visible(0)
+    expect.soft(mounted()).toBeLessThan(limit)
+    if (sizes.length === 1) expect.soft(member(count - 1) === null).toBe(true)
+    const target = 150
+    expect.soft(member(target) === null).toBe(true)
+    await reveal(target)
+    visible(target)
+    expect(mounted()).toBeLessThan(limit)
+  })
+
+  it('reopens a collapsed running tool group and reveals the same search hit again after scrolling away', async () => {
+    const { host, port, member, visible, settle, reveal } = await runningTools('standard', [300])
+    fireEvent.click(host.querySelector('[data-process-activity]')!)
+    await settle()
+    expect(port.hidden).toBe(true)
+    await reveal(150)
+    visible(150)
+    readerScroll(port, 0)
+    await settle()
+    visible(0)
+    expect(member(150) === null).toBe(true)
+    await reveal(150)
+    visible(150)
+  })
+
+  it('restores an expanded detail after its running tool group member leaves the window', async () => {
+    const { port, member, visible, settle } = await runningTools('standard', [300], true)
+    readerScroll(port, 0)
+    await settle()
+    visible(0)
+    const details = () => member(0)!.querySelector('button')!
+    fireEvent.click(details())
+    expect(details().getAttribute('aria-expanded')).toBe('true')
+    readerScroll(port, port.scrollHeight)
+    await settle()
+    visible(299)
+    expect.soft(member(0) === null).toBe(true)
+    readerScroll(port, 0)
+    await settle()
+    visible(0)
+    expect(details().getAttribute('aria-expanded')).toBe('true')
+  })
+
+  it('preserves the reading position when a running tool group gains a new tail', async () => {
+    const { port, member, settle, append, visible } = await runningTools('standard', [300])
+    readerScroll(port, 0)
+    await settle()
+    visible(0)
+    const top = member(0)!.getBoundingClientRect().top
+    append()
+    await settle()
+    visible(0)
+    expect(member(0)!.getBoundingClientRect().top).toBe(top)
+    expect.soft(member(300) === null).toBe(true)
+    readerScroll(port, port.scrollHeight)
+    await settle()
+    visible(300)
+  })
+
   it.each([
     { initialHeight: 200, closed: true },
     { initialHeight: 600, closed: true },
@@ -1450,6 +1708,8 @@ describe('ChatView', () => {
       return <span>{owner.groupPart}</span>
     })
     const view = render(<h.ChatView {...h.props} />)
+    expect(view.queryByText('reasoning')).toBeNull()
+    fireEvent.click(view.container.querySelector('[data-process-activity]')!)
     expect(view.getByText('reasoning').closest('[data-chat-group-key]')).not.toBeNull()
     expect(view.getByText('response').closest('[data-chat-group-key]')).toBeNull()
     const anchors = [...view.container.querySelectorAll('[data-chat-group-part]')]
@@ -1472,6 +1732,8 @@ describe('ChatView', () => {
     groups.publish()
     h.setGrouped(groups)
     const view = render(<h.ChatView {...h.props} />)
+    expect(view.queryByText('before rebuild')).toBeNull()
+    fireEvent.click(view.container.querySelector('[data-process-activity]')!)
     const original = view.getByText('before rebuild').closest('[data-chat-anchor-key]')
     const builder = new ChatSnapshotBuilder()
     const replacement = builder.replace({ nodes: snapshot.nodes.values(), timeline: snapshot.timeline })
@@ -1622,6 +1884,43 @@ describe('ChatView', () => {
     await waitFor(() => { expect(first.getAttribute('aria-busy')).toBeNull() })
     expect(h.loadThrough.mock.calls).toEqual([[0], [0]])
     expect(view.getByRole('button', { name: '跳转到第 3 轮' }).getAttribute('aria-current')).toBe('true')
+  })
+
+
+  it('reaches an unloaded Turn through the exact window reader without paging', async () => {
+    const later = [userInTurn(8, 'third prompt', 3), assistant(9, 'third response', 3)]
+    const readWindow = vi.fn<NonNullable<ChatViewSlotProps['readWindow']>>(async seq => ({
+      entries: [{ type: 'event', event: { type: 'turn/start', seq: SessionSeq(seq), time: 1, data: { turn: 1 } } }],
+      startSeq: seq, endSeq: seq + 1, historyVersion: 'v1', authority: {
+        generation: 1, historyVersion: 'v1', address: { kind: 'session', sessionId: SID }, binding: { browser: true },
+      },
+    }))
+    const h = makeHarness({ nodes: later, readWindow }, { hasMore: true })
+    h.setOutline([
+      { turn: 1, seq: 0, prompt: 'first prompt', response: 'first answer' },
+      { turn: 3, seq: 8, prompt: 'third prompt', response: 'third response' },
+    ])
+    const view = render(<h.ChatView {...h.props} />)
+    const first = await view.findByRole('button', { name: '加载并跳转到第 1 轮' })
+    fireEvent.click(first)
+    // The exact reader is asked for the Turn's own anchor, and history is never paged.
+    expect(readWindow).toHaveBeenCalledWith(0)
+    expect(h.loadThrough).not.toHaveBeenCalled()
+  })
+
+  it('falls back to paging when the exact reader misses', async () => {
+    const later = [userInTurn(8, 'third prompt', 3), assistant(9, 'third response', 3)]
+    const readWindow = vi.fn(async () => undefined)
+    const h = makeHarness({ nodes: later, readWindow }, { hasMore: true })
+    h.setOutline([
+      { turn: 1, seq: 0, prompt: 'first prompt', response: 'first answer' },
+      { turn: 3, seq: 8, prompt: 'third prompt', response: 'third response' },
+    ])
+    const view = render(<h.ChatView {...h.props} />)
+    const first = await view.findByRole('button', { name: '加载并跳转到第 1 轮' })
+    fireEvent.click(first)
+    expect(readWindow).toHaveBeenCalledWith(0)
+    await vi.waitFor(() => { expect(h.loadThrough).toHaveBeenCalledWith(0) })
   })
 
   it('uses a known turn landing without hit testing or consuming rail scroll as transcript input', async () => {
@@ -1797,7 +2096,7 @@ describe('ChatView', () => {
 
   it('hands a windowless tool result to the Tool seat with an empty tool name', () => {
     const h = makeHarness({
-      nodes: [{ ...toolResult(3, 'w1'), call: null }],
+      nodes: [{ ...toolResult(3, 'w1', ''), call: null, args: PartialArguments.EMPTY }],
     })
     const view = render(<h.ChatView {...h.props} />)
     expect(view.getByTestId('tool-seat-w1')).toBeTruthy()
@@ -1905,12 +2204,16 @@ describe('ChatView', () => {
       expect(pinned.getBoundingClientRect().top).toBe(expectedTop)
       expect(scroller.scrollTop).toBe(expectedScroll)
       expect(view.container.querySelector('[data-chat-node-key="fixture:tool:retained"]')).toBe(old)
-      expect(old.closest('[data-chat-group-key]')).toBe(group)
+      if (anchor === 'node') expect(old.closest('[data-chat-group-key]')).toBe(group)
+      else expect(old).toBeNull()
       expect(control.disabled).toBe(true)
       expect(group.hasAttribute('hidden')).toBe(false)
       expect(header.getAttribute('aria-expanded')).toBe(String(anchor === 'node'))
       expect(view.container.querySelector('[data-chat-flow-kind="steering"]')?.closest('[data-chat-group-key]')).toBeNull()
       expect(h.chatScroll.read()?.anchorKey).toBe(pinned.dataset.chatAnchorKey)
+      if (anchor === 'group') fireEvent.click(header)
+      expect([...group.querySelectorAll('[data-chat-node-key]')].map(row => row.getAttribute('data-chat-node-key')))
+        .toEqual(['fixture:tool:before-retained', 'fixture:tool:retained'])
     },
   )
 
@@ -2239,7 +2542,9 @@ describe('ChatView', () => {
     fireEvent.click(branchButtons[0]!)
     // The branch action sends the real turn/end seq (the exact inclusive
     // Host boundary), not the assistant node seq.
-    expect(h.forkAt).toHaveBeenCalledWith(3)
+    expect(h.forkAt).toHaveBeenCalledOnce()
+    const [seq, turn] = h.forkAt.mock.calls[0]!
+    expect([seq, turn?.end?.seq]).toEqual([3, 3])
   }))
 
   it('keeps pending file mentions non-interactive until admission enables the reference injector', () => {
@@ -2287,6 +2592,49 @@ describe('ChatView', () => {
 
     expect(view.getAllByText('same steering')).toHaveLength(2)
     expect(view.container.querySelectorAll('[data-pending-steering]')).toHaveLength(1)
+  })
+
+  it('keeps explicit quotes distinct from pasted continuations across local, steering and admitted rows', () => {
+    const prefix = '📝 bash \\\n> first\n\n'
+    const quoted = '>   second\n> \n>   third'
+    const text = prefix + quoted
+    const requestId = 'quote-echo' as SessionSnapshot['pendingSubmissions'][number]['requestId']
+    const h = makeHarness({}, { running: true, pendingSubmissions: [{
+      requestId, placement: 'steering', time: 1_000, text, attachments: [],
+      quoteRanges: [{ start: prefix.length, end: text.length }],
+    }] })
+    const view = render(<h.ChatView {...h.props} />)
+    const checkBubble = (row: string) => {
+      const bubble = view.container.querySelector(`${row} [data-message-bubble]`)!
+      expect(bubble.querySelectorAll('[data-quote-preview]')).toHaveLength(1)
+      expect(bubble.querySelector('[data-quote-preview-text]')?.textContent).toBe('  second\n\n  third')
+      expect(bubble.textContent).toBe(prefix.slice(0, -2) + '   second\n\n  third')
+    }
+    checkBubble('[data-submission-echo]')
+    const content: UserMessageNode['content'] = [
+      { type: 'text', text: prefix },
+      { type: 'text', text: quoted, quoteRanges: [{ start: 0, end: quoted.length }] },
+    ]
+    const id = brandString<MessageId>('steer-quote')
+    const source = { kind: 'user' as const, rpcId: requestId }
+    act(() => { h.setSession({ pendingSubmissions: [], testInbox: {
+      'next-turn': [], 'next-step': [{ id, role: 'user', source, content }],
+    } }) })
+    checkBubble('[data-pending-steering]')
+    act(() => { h.setChat({ nodes: [{ kind: 'steering', seq: 2, time: 2_000, messageId: id, content, source }] }) })
+    checkBubble('[data-chat-flow-kind="steering"]')
+  })
+
+  it('keeps the whole message visible when quote metadata extends beyond its own text block', () => {
+    const h = makeHarness({ nodes: [{
+      ...user(1, ''), content: [
+        { type: 'text', text: '> old', quoteRanges: [{ start: 0, end: 10 }] },
+        { type: 'text', text: ' text' },
+      ],
+    }] })
+    const view = render(<h.ChatView {...h.props} />)
+    expect(view.container.querySelector('[data-quote-preview]')).toBeNull()
+    expect(view.container.querySelector('[data-message-bubble]')?.textContent).toBe('> old text')
   })
 
   it('renders local submission echoes at the flow tail and swaps atomically with the durable node', () => {
@@ -2909,7 +3257,7 @@ describe('ChatView', () => {
     expect(visible('reply before the last step')).toBe(true)
     expect(visible('first notice reply')).toBe(true)
     expect(visible('inspect the repository')).toBe(false)
-    expect(visible('closing thought')).toBe(false)
+    expect(view.queryByText('closing thought')).toBeNull()
     const members = [...view.container.querySelectorAll<HTMLElement>('[data-turn-process-member]')]
     expect(members.map(member => member.dataset.chatFlowKind)).toEqual(['tool-call', 'tool-call', 'assistant-step'])
     expect(members.every(member => member.getAttribute('hidden') === 'until-found')).toBe(true)
@@ -2921,6 +3269,9 @@ describe('ChatView', () => {
 
     fireEvent.click(first!)
     expect(visible('inspect the repository')).toBe(true)
+    fireEvent.click(second!)
+    expect(visible('closing thought')).toBe(true)
+    expect(view.getByText('closing thought').closest('[data-turn-process-member]')).toBe(members[2])
   })
 
   it('switches between keeping every reply and only the final answer without remounting rows', () => {
@@ -2957,7 +3308,7 @@ describe('ChatView', () => {
     expect(notice.getAttribute('hidden')).toBeNull()
   })
 
-  it('folds Think and Tool rows around visible replies without unmounting them', () => {
+  it('retains folded Tool anchors and mounts their details on expansion around visible replies', () => {
     const first = {
       ...assistant(2, 'earlier reply', 1, 1),
       blocks: [
@@ -2987,8 +3338,12 @@ describe('ChatView', () => {
     const members = [...view.container.querySelectorAll<HTMLElement>('[data-turn-process-member]')]
     expect(members).toHaveLength(2)
     expect(members.map(member => member.getAttribute('hidden'))).toEqual(['until-found', 'until-found'])
-    expect(members[0]?.textContent).toContain('bash:a')
-    expect(members[1]?.textContent).toContain('subagent:b')
+    expect(members.map(member => member.textContent)).toEqual(['', ''])
+    const expectTools = () => {
+      expect(members[0]?.textContent).toContain('bash:a')
+      expect(members[1]?.textContent).toContain('subagent:b')
+      expect([...view.container.querySelectorAll('[data-turn-process-member]')]).toEqual(members)
+    }
     expect(view.getByText('earlier reply').closest('[hidden]')).toBeNull()
     expect(view.getByText('final answer').closest('[hidden]')).toBeNull()
     expect(reasoning()).not.toBeNull()
@@ -2996,13 +3351,16 @@ describe('ChatView', () => {
     fireEvent.click(toggle)
     expect(toggle.getAttribute('aria-expanded')).toBe('true')
     expect(members.map(member => member.getAttribute('hidden'))).toEqual([null, null])
+    expectTools()
     expect(reasoning()).toBeNull()
 
     fireEvent.click(toggle)
     expect(members.map(member => member.getAttribute('hidden'))).toEqual(['until-found', 'until-found'])
+    expect(members.map(member => member.textContent)).toEqual(['', ''])
     fireEvent(members[0]!, new Event('beforematch'))
     expect(toggle.getAttribute('aria-expanded')).toBe('true')
     expect(members.map(member => member.getAttribute('hidden'))).toEqual([null, null])
+    expectTools()
 
     act(() => { h.set({ nodes: [user(1, 'question'), first] }) })
     expect(view.getByRole('button', { name: '已完成，用时 4秒' }).getAttribute('aria-expanded')).toBe('false')
@@ -3219,6 +3577,39 @@ describe('ChatView', () => {
     expect(processRow.getAttribute('hidden')).toBeNull()
   }))
 
+  it('keeps a relay between its work groups when changing modes and folding a Turn', () => {
+    const base = chatSnapshotFixture({
+      nodes: [user(1, 'question'), reasoningAssistant(2, 'before work', 1, 1),
+        reasoningAssistant(4, 'after work', 1, 2), assistant(5, 'answer', 1, 3)],
+      turnEnds: new Map([[1, 6]]),
+    })
+    const relay: ChatNode<'tool-call'> = {
+      key: 'tool-call:relay', id: 'relay', kind: 'tool-call', target: 'chat', anchorSeq: 3,
+      location: { kind: 'turn', turn: base.timeline.turns.get(1)! }, visibility: 'visible', groupTree: 'turn',
+      data: { root: toolResult(3, 'relay', 'send_agent_message') },
+    }
+    const source = new ChatSnapshotBuilder().replace({ nodes: [...base.nodes.values(), relay], timeline: base.timeline })
+    const groups = new ConversationGroupStore<ProcessGroupData>()
+    const chat = installGroupedSnapshot(new ChatSnapshotBuilder(), new ProcessState(), groups, source)
+    const h = makeHarness({ chat })
+    h.setGrouped(groups)
+    const view = render(<h.ChatView {...h.props} />)
+    const row = view.getByTestId('tool-seat-relay')
+    const [before, after] = view.container.querySelectorAll('[data-chat-group-key]')
+    expect(before!.compareDocumentPosition(row) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(row.compareDocumentPosition(after!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    for (const mode of ['standard', 'detailed', 'compact'] as const) {
+      act(() => { h.setTranscriptView(mode) })
+      expect(view.getByTestId('tool-seat-relay')).toBe(row)
+      expect(row.closest('[data-chat-group-key], [data-turn-process-member], [hidden]')).toBeNull()
+      expect(turnProcessControl(view.container)?.getAttribute('aria-expanded')).toBe('false')
+      expect(before!.closest('[hidden]') ?? before!.querySelector('[data-turn-process-member][hidden]')).not.toBeNull()
+    }
+    fireEvent.click(turnProcessControl(view.container)!)
+    expect(row.closest('[hidden]')).toBeNull()
+    expect(turnProcessControl(view.container)?.getAttribute('aria-expanded')).toBe('true')
+  })
+
   it('preserves whole-Turn folding and manual expansion across work-details modes', () => {
     const process = reasoningAssistant(2, 'inspect', 1, 1)
     const h = makeHarness({
@@ -3227,7 +3618,8 @@ describe('ChatView', () => {
       turnTimings: new Map([[1, { startTime: 0, endTime: 5_000 }]]),
     })
     const view = render(<h.ChatView {...h.props} />)
-    const processRow = view.getByText('inspect').closest('[data-chat-flow-kind="assistant-step"]') as HTMLElement
+    const processRow = view.container.querySelector<HTMLElement>('[data-chat-node-key="fixture:assistant:2"]')!
+    expect(view.queryByText('inspect')).toBeNull()
 
     expect(turnProcessControl(view.container)?.getAttribute('aria-expanded')).toBe('false')
     expect(processRow.getAttribute('hidden')).toBe('until-found')
@@ -3245,6 +3637,7 @@ describe('ChatView', () => {
       expect(turnProcessControl(view.container)).toBe(toggle)
       expect(toggle.getAttribute('aria-expanded')).toBe('true')
       expect(processRow.getAttribute('hidden')).toBeNull()
+      expect(view.getByText('inspect').closest('[data-chat-flow-kind="assistant-step"]')).toBe(processRow)
     }
   })
 
@@ -3450,20 +3843,23 @@ describe('ChatView', () => {
     if (grouped) h.setGrouped(groups)
     const view = render(<h.ChatView {...h.props} />)
     const toggle = view.getByRole('button', { name: h.props.t('message.turnProcess.worked') })
-    let row = view.container.querySelector<HTMLElement>('[data-chat-node-key="fixture:tool:partial"]')!
+    const toolRow = () => view.container.querySelector<HTMLElement>('[data-chat-node-key="fixture:tool:partial"]')
     let group = view.container.querySelector<HTMLElement>('[data-chat-group-key]')
     for (const mode of ['compact', 'standard', 'detailed'] as const) {
       act(() => { h.setTranscriptView(mode) })
       expect(toggle.getAttribute('aria-expanded')).toBe('false')
-      expect(row.getAttribute('hidden')).toBe('until-found')
-      if (grouped) expect(group?.getAttribute('hidden')).toBe('until-found')
+      if (grouped) {
+        expect(group?.getAttribute('hidden')).toBe('until-found')
+        expect(toolRow()).toBeNull()
+      } else expect(toolRow()?.getAttribute('hidden')).toBe('until-found')
       expect(view.getByText('loaded final answer')).toBeTruthy()
     }
     if (manualOpen) fireEvent.click(toggle)
     expect(toggle.getAttribute('aria-expanded')).toBe(String(manualOpen))
-    expect(row.hasAttribute('hidden')).toBe(!manualOpen)
-    if (grouped) expect(group?.hasAttribute('hidden')).toBe(!manualOpen)
-    const beforePageRow = row
+    if (grouped) {
+      expect(group?.hasAttribute('hidden')).toBe(!manualOpen)
+      expect(toolRow()).toBeNull()
+    }
     const beforePageGroup = group
     const groupToggle = group?.querySelector<HTMLButtonElement>('[data-process-activity]')
     if (grouped && manualOpen) {
@@ -3472,6 +3868,9 @@ describe('ChatView', () => {
       expect(groupToggle?.getAttribute('aria-expanded')).toBe('true')
     }
 
+    const beforePageRow = toolRow()
+    const expectedHidden = grouped && !manualOpen ? undefined : !manualOpen
+    expect(beforePageRow?.hasAttribute('hidden')).toBe(expectedHidden)
     let older = source
     let paged = ended
     act(() => {
@@ -3490,7 +3889,7 @@ describe('ChatView', () => {
       groups.publish()
       h.set({ chat: next, hasMore: true })
     })
-    row = view.container.querySelector<HTMLElement>('[data-chat-node-key="fixture:tool:partial"]')!
+    const row = toolRow()
     group = view.container.querySelector<HTMLElement>('[data-chat-group-key]')
     expect(row).toBe(beforePageRow)
     expect(group).toBe(beforePageGroup)
@@ -3500,9 +3899,9 @@ describe('ChatView', () => {
     }
     expect(turnProcessControl(view.container)).toBe(toggle)
     expect(toggle.getAttribute('aria-expanded')).toBe(String(manualOpen))
-    expect(row.hasAttribute('hidden')).toBe(!manualOpen)
+    expect(row?.hasAttribute('hidden')).toBe(expectedHidden)
     if (grouped) expect(group?.hasAttribute('hidden')).toBe(!manualOpen)
-    expect(view.container.querySelector('[data-chat-node-key="fixture:assistant:1"]')?.hasAttribute('hidden')).toBe(!manualOpen)
+    expect(view.container.querySelector('[data-chat-node-key="fixture:assistant:1"]')?.hasAttribute('hidden')).toBe(expectedHidden)
     expect(view.getByText('loaded final answer')).toBeTruthy()
 
     const complete: TurnLocation = {
@@ -3520,7 +3919,7 @@ describe('ChatView', () => {
     expect(turnProcessControl(view.container)).toBe(toggle)
     expect(toggle.getAttribute('aria-expanded')).toBe(String(manualOpen))
     expect(view.container.querySelector('[data-chat-node-key="fixture:tool:partial"]')).toBe(row)
-    expect(row.hasAttribute('hidden')).toBe(!manualOpen)
+    expect(row?.hasAttribute('hidden')).toBe(expectedHidden)
     if (grouped) {
       expect(view.container.querySelector('[data-chat-group-key]')).toBe(group)
       expect(group?.hasAttribute('hidden')).toBe(!manualOpen)
@@ -3528,6 +3927,12 @@ describe('ChatView', () => {
     expect(toggle.textContent).toBe(h.props.t('message.turnProcess.took') + formatRunDuration(4_000, h.props.t))
     act(() => { h.set({ hasMore: false }) })
     expect(toggle.getAttribute('aria-expanded')).toBe(String(manualOpen))
+    if (!manualOpen) fireEvent.click(toggle)
+    if (grouped && !manualOpen) fireEvent.click(groupToggle!)
+    expect(view.getByText('earlier loaded reasoning').closest('[hidden]')).toBeNull()
+    expect(view.getByText('loaded reasoning').closest('[hidden]')).toBeNull()
+    expect(toolRow()?.textContent).toContain('bash:partial')
+    expect(toolRow()?.closest('[data-chat-group-key]')).toBe(group)
   })
 
   it('withholds process controls without a loaded Turn boundary and folds completed groups', () => {
@@ -3846,7 +4251,20 @@ describe('ChatView', () => {
     expect(buttons).toHaveLength(1)
     expect(buttons[0]!.getAttribute('aria-disabled')).toBeNull()
     fireEvent.click(buttons[0]!)
-    expect(h.forkAt.mock.calls).toEqual([[3]])
+    expect(h.forkAt).toHaveBeenCalledOnce()
+    const [seq, turn] = h.forkAt.mock.calls[0]!
+    expect([seq, turn?.end?.seq]).toEqual([3, 3])
+  })
+
+  it('supplies the rendered Turn to a keyed renderer calling forkAt with only a sequence', () => {
+    const h = makeHarness({ nodes: [user(1, 'prompt'), assistant(2, 'answer')], turnEnds: new Map([[1, 3]]) })
+    h.setNodeRenderer((_name, owner) => owner.node.kind === 'turn-tail'
+      ? <button type="button" onClick={() => { owner.forkAt?.(3) }}>Legacy fork</button> : null)
+    render(<h.ChatView {...h.props} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Legacy fork' }))
+    expect(h.forkAt).toHaveBeenCalledOnce()
+    const [seq, turn] = h.forkAt.mock.calls[0]!
+    expect([seq, turn?.end?.seq]).toEqual([3, 3])
   })
 
   it('separates inherited history from the forked Session\'s own messages', () => {
@@ -4380,6 +4798,330 @@ describe('ChatView', () => {
     expect(scroller.scrollTop).toBe(1200)
   })
 
+  it('restores seeded history before opening and preserves the reader offset across a catch-up suffix', () => {
+    const host = document.createElement('div')
+    host.dataset.conversationScroll = ''
+    document.body.append(host)
+    let anchorOffset = 160
+    Object.defineProperties(host, { clientHeight: { value: 200 }, scrollHeight: { value: 2000 } })
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this === host) return new DOMRect(0, 0, 500, 200)
+      if (this.dataset.chatAnchorKey === 'fixture:user:5') return new DOMRect(0, anchorOffset - host.scrollTop, 500, 40)
+      return new DOMRect()
+    })
+    try {
+      const h = makeHarness({ nodes: [user(5, 'previous prompt'), assistant(6, 'previous answer')] }, {
+        historyAvailability: 'cached', historyEpoch: 1, openState: 'loading', hasMore: true,
+      })
+      h.setHistory({ firstSeq: 1, reconciliation: 1 })
+      h.chatScroll.save({ anchorKey: 'fixture:user:5', seq: 5, anchorTop: 24, scrollTop: 5 })
+      const commits = vi.fn()
+      const view = render(<Profiler id="seeded-chat" onRender={commits}><h.ChatView {...h.props} /></Profiler>, { container: host })
+      expect(view.getByText('previous prompt')).toBeTruthy()
+      expect(host.scrollTop).toBe(136)
+      const older = view.getByRole('button', { name: '加载更早' })
+      expect(older.hasAttribute('disabled')).toBe(true)
+      expect(h.loadThrough).not.toHaveBeenCalled()
+      const previousPrompt = view.getByText('previous prompt')
+      commits.mockClear()
+      act(() => { h.setSession({ openState: 'open', historyAvailability: 'confirmed' }) })
+      expect(commits).toHaveBeenCalledOnce()
+      expect(view.getByText('previous prompt')).toBe(previousPrompt)
+      expect(host.scrollTop).toBe(136)
+      commits.mockClear()
+      act(() => {
+        h.setHistory({ firstSeq: 1, reconciliation: 2 })
+        anchorOffset = 240
+        h.setChat({ nodes: [user(5, 'previous prompt'), assistant(6, 'previous answer'), user(10, 'offline prompt')] })
+      })
+      expect(older.hasAttribute('disabled')).toBe(false)
+      expect(view.getByText('offline prompt')).toBeTruthy()
+      expect(commits).toHaveBeenCalledTimes(2)
+      expect(host.scrollTop).toBe(216)
+    } finally {
+      host.remove()
+    }
+  })
+
+  it('keeps the saved offset when cached Chat cannot scroll far enough', () => {
+    const host = document.createElement('div')
+    host.dataset.conversationScroll = ''
+    document.body.append(host)
+    let height = 240
+    Object.defineProperties(host, { clientHeight: { value: 200 }, scrollHeight: { get: () => height } })
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this === host) return new DOMRect(0, 0, 500, 200)
+      return new DOMRect(0, 100 - host.scrollTop, 500, 40)
+    })
+    try {
+      const h = makeHarness({ nodes: [user(5, 'question'), assistant(6, 'answer')], turnEnds: new Map([[1, 7]]) }, {
+        historyAvailability: 'cached', openState: 'loading',
+      })
+      h.setHistory({ firstSeq: 1, reconciliation: 1 })
+      const saved = { anchorKey: 'fixture:user:5', seq: 5, anchorTop: 20, scrollTop: 20 }
+      h.chatScroll.save(saved)
+      const view = render(<h.ChatView {...h.props} />, { container: host })
+      expect(host.scrollTop).toBe(40)
+      fireEvent.scroll(host)
+      expect(h.chatScroll.read()).toEqual(saved)
+      expect(view.queryByRole('button', { name: '在新对话中分支' })).toBeNull()
+      act(() => {
+        height = 500
+        h.setHistory({ firstSeq: 0, reconciliation: 2 })
+        h.setSession({ openState: 'open', historyAvailability: 'confirmed' })
+      })
+      expect(host.scrollTop).toBe(80)
+      expect(h.chatScroll.read()).toMatchObject({ anchorKey: saved.anchorKey, anchorTop: 20 })
+      expect(view.getByRole('button', { name: '在新对话中分支' })).toBeTruthy()
+    } finally {
+      host.remove()
+    }
+  })
+
+  it.each([false, true])('retries the saved Chat anchor after paging fails (partial=%s)', (partial) => {
+    const host = document.createElement('div')
+    host.dataset.conversationScroll = ''
+    document.body.append(host)
+    Object.defineProperties(host, { clientHeight: { value: 200 }, scrollHeight: { value: 2000 } })
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this === host) return new DOMRect(0, 0, 500, 200)
+      return new DOMRect(0, 180 - host.scrollTop, 500, 40)
+    })
+    try {
+      const h = makeHarness({ nodes: [user(25, 'present')] }, {
+        historyAvailability: 'cached', openState: 'loading', hasMore: true,
+      })
+      const saved = { anchorKey: 'fixture:user:5', seq: 5, anchorTop: 30, scrollTop: 100 }
+      h.chatScroll.save(saved)
+      h.setHistory({ firstSeq: 10, reconciliation: 1 })
+      const view = render(<h.ChatView {...h.props} />, { container: host })
+      expect(h.loadThrough).not.toHaveBeenCalled()
+      act(() => {
+        h.setHistory({ firstSeq: 20, reconciliation: 2 })
+        h.setSession({ openState: 'open', historyAvailability: 'confirmed' })
+      })
+      expect(h.loadThrough).toHaveBeenCalledExactlyOnceWith(5)
+      expect(h.props.setReadingView).toHaveBeenLastCalledWith(undefined, false)
+      act(() => {
+        if (partial) {
+          h.setHistory({ firstSeq: 12, reconciliation: 2 })
+          h.setChat({ nodes: [user(15, 'partial page'), user(25, 'present')] })
+        }
+        h.setSession({ historyLoadStatus: 'error' })
+      })
+      expect(h.chatScroll.read()).toEqual(saved)
+      const retry = view.getByRole('button', { name: '重新加载' })
+      if (partial) fireEvent.keyDown(retry, { key: ' ' })
+      else fireEvent.pointerDown(retry)
+      fireEvent.click(retry)
+      expect(h.loadThrough.mock.calls).toEqual([[5], [5]])
+      expect(h.loadOlder).not.toHaveBeenCalled()
+      act(() => {
+        h.setHistory({ firstSeq: 2, reconciliation: 2 })
+        h.setChat({ nodes: [user(5, 'saved target'), user(25, 'present')] })
+        h.setSession({ historyLoadStatus: 'idle', hasMore: false })
+      })
+      expect(host.scrollTop).toBe(150)
+      expect(h.props.setReadingView).toHaveBeenLastCalledWith(undefined, true)
+      expect(h.chatScroll.read()).toMatchObject({ anchorKey: saved.anchorKey, anchorTop: 30 })
+    } finally {
+      host.remove()
+    }
+  })
+
+  it('flushes the latest delivered reader scroll before the authorized binding is released', () => {
+    const host = document.createElement('div')
+    host.dataset.conversationScroll = ''
+    document.body.append(host)
+    Object.defineProperties(host, { clientHeight: { value: 200 }, scrollHeight: { value: 2000 } })
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this === host) return new DOMRect(0, 0, 500, 200)
+      const offset = this.dataset.chatAnchorKey === 'fixture:user:5' ? 150 : 250
+      return new DOMRect(0, offset - host.scrollTop, 500, 80)
+    })
+    try {
+      const h = makeHarness({ nodes: [user(5, 'earlier'), user(8, 'later')] })
+      let flush: (() => void) | undefined
+      const memory = {
+        ...h.chatScroll,
+        registerFlush: (callback: () => void) => {
+          flush = callback
+          return () => { flush = undefined }
+        },
+      }
+      const view = render(<h.ChatView {...h.props} chatScroll={memory} />, { container: host })
+      fireEvent.wheel(host, { deltaY: -20 })
+      host.scrollTop = 100
+      fireEvent.scroll(host)
+      host.scrollTop = 240
+      fireEvent.scroll(host)
+      expect(memory.read()).toBeNull()
+      flush?.()
+      expect(memory.read()).toMatchObject({ anchorKey: 'fixture:user:8', seq: 8, anchorTop: 10 })
+      view.unmount()
+      expect(flush).toBeUndefined()
+    } finally {
+      host.remove()
+    }
+  })
+
+  it.each([false, true])('waits for authoritative coverage before replacing an absent anchor (interrupt=%s)', async (interrupt) => {
+    const host = document.createElement('div')
+    host.dataset.conversationScroll = ''
+    document.body.append(host)
+    Object.defineProperties(host, { clientHeight: { value: 200 }, scrollHeight: { value: 2000 } })
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this === host) return new DOMRect(0, 0, 500, 200)
+      const offset = this.dataset.chatAnchorKey === 'fixture:user:8' ? 180 : 380
+      return new DOMRect(0, offset - host.scrollTop, 500, 40)
+    })
+    try {
+      const h = makeHarness({ nodes: [user(12, 'later visible prompt')] }, {
+        openState: 'loading', historyAvailability: 'cached', hasMore: true,
+      })
+      h.setHistory({ firstSeq: 11, reconciliation: 1 })
+      const saved = { anchorKey: 'deleted', seq: 10, anchorTop: 30, scrollTop: 100 }
+      h.chatScroll.save(saved)
+      render(<h.ChatView {...h.props} />, { container: host })
+      expect(h.chatScroll.read()).toEqual(saved)
+      expect(h.loadThrough).not.toHaveBeenCalled()
+      act(() => { h.setSession({ openState: 'open', historyAvailability: 'confirmed' }) })
+      expect(h.loadThrough).toHaveBeenCalledExactlyOnceWith(10)
+      if (interrupt) fireEvent.wheel(host, { deltaY: 20 })
+      act(() => {
+        h.setHistory({ firstSeq: 2, reconciliation: 1 })
+        h.setChat({ nodes: [user(8, 'earlier neighbor'), user(12, 'later visible prompt')] })
+        h.setSession({ hasMore: false })
+      })
+      if (interrupt) expect(host.scrollTop).toBe(0)
+      else {
+        expect(host.scrollTop).toBe(150)
+        expect(h.chatScroll.read()).toMatchObject({ anchorKey: 'fixture:user:8', seq: 8, anchorTop: 30 })
+      }
+      await historyFrame()
+    } finally {
+      host.remove()
+    }
+  })
+
+  it('marks the committed Chat only when its assembled history belongs to the active Session epoch', () => {
+    const h = makeHarness({ nodes: [] }, { historyAvailability: 'unavailable', historyEpoch: 1, openState: 'loading' })
+    const view = render(<h.ChatView {...h.props} />)
+    const flow = view.container.querySelector<HTMLElement>('[data-chat-flow]')!
+    expect(flow.dataset.chatHistoryEpoch).toBeUndefined()
+    type History = NonNullable<ConversationSnapshot['history']>
+    const bindingId = 'committed-binding' as NonNullable<History['bindingId']>
+    const commit = (historyEpoch: number, text: string) => {
+      const history = { firstSeq: 5, reconciliation: historyEpoch, historyEpoch, bindingId }
+      act(() => {
+        h.setHistory(history)
+        h.setChat({ nodes: [user(5, text)] })
+      })
+      expect(view.getByText(text).closest('[data-chat-flow]')).toBe(flow)
+      expect(flow.dataset.chatHistorySession).toBe(SID)
+      expect(flow.dataset.chatHistoryBinding).toBe(history.bindingId)
+      expect(flow.dataset.chatHistoryEpoch).toBe(String(historyEpoch))
+    }
+    act(() => { h.setSession({ openState: 'open', historyAvailability: 'confirmed' }) })
+    commit(1, 'old message')
+    act(() => { h.setSession({ historyEpoch: 2 }) })
+    expect(flow.dataset.chatHistoryEpoch).not.toBe('2')
+    commit(2, 'replacement message')
+    expect(view.queryByText('old message')).toBeNull()
+    act(() => { h.setSession({ historyAvailability: 'unavailable' }) })
+    expect(flow.dataset.chatHistoryEpoch).toBeUndefined()
+  })
+
+  describe('wheel input on a short Chat', () => {
+    function mountShortChat() {
+      const host = document.createElement('div')
+      host.dataset.conversationScroll = ''
+      document.body.append(host)
+      Object.defineProperties(host, { scrollHeight: { value: 400 }, clientHeight: { value: 400 } })
+      const observer = ResizeObserver
+      let measure: () => void = () => { throw new Error('Chat did not observe the outer scroller') }
+      vi.stubGlobal('ResizeObserver', class extends observer {
+        constructor(private readonly notify: ResizeObserverCallback) { super(notify) }
+        override observe(target: Element): void {
+          super.observe(target)
+          if (target === host) measure = () => {
+            const size = [{ inlineSize: 500, blockSize: 400 }]
+            this.notify([{ target, borderBoxSize: size, contentBoxSize: size, devicePixelContentBoxSize: size,
+              contentRect: new DOMRectReadOnly(0, 0, 500, 400) }], this)
+          }
+        }
+      })
+      const h = makeHarness({ nodes: [user(5, 'short prompt')] }, { hasMore: true })
+      const view = render(<h.ChatView {...h.props} />, { container: host })
+      act(() => { measure() })
+      const prompt = view.getByText('short prompt')
+      expect(prompt.closest('[data-chat-following-tail]')).not.toBeNull()
+      return { h, host, prompt, view, measure }
+    }
+
+    it('waits for fresh wheel input when the first page still fits in the viewport', async () => {
+      const { h, host, prompt, view, measure } = mountShortChat()
+      fireEvent.wheel(prompt, { deltaY: -80 })
+      await historyFrame()
+      expect(h.loadOlder).toHaveBeenCalledOnce()
+      act(() => { h.prepareOlder(() => {
+        h.setChat({ nodes: [user(3, 'one more message'), user(5, 'short prompt')] })
+      }) })
+      await historyFrame()
+      const earlier = view.getByText('one more message')
+      expect(h.consumeOlder).toHaveBeenCalledOnce()
+      expect(host.scrollHeight).toBe(host.clientHeight)
+      act(() => { measure() })
+      await historyFrame()
+      expect(h.loadOlder).toHaveBeenCalledOnce()
+      fireEvent.wheel(earlier, { deltaY: -80 })
+      await historyFrame()
+      expect(h.loadOlder).toHaveBeenCalledTimes(2)
+    })
+
+    it('requests and consumes one earlier page on upward wheel input without a scroll event', async () => {
+      const { h, host, prompt, view } = mountShortChat()
+      await historyFrame()
+      expect(h.loadOlder).not.toHaveBeenCalled()
+      fireEvent.wheel(prompt, { deltaY: -60 })
+      fireEvent.wheel(prompt, { deltaY: -20 })
+      await historyFrame()
+      expect(host.scrollTop).toBe(0)
+      expect(h.loadOlder).toHaveBeenCalledOnce()
+      fireEvent.wheel(prompt, { deltaY: -10 })
+      await historyFrame()
+      expect(h.loadOlder).toHaveBeenCalledOnce()
+      act(() => { h.prepareOlder(() => {
+        h.setSession({ hasMore: false })
+        h.setChat({ nodes: [user(1, 'earlier message'), user(5, 'short prompt')] })
+      }) })
+      await historyFrame()
+      expect(h.consumeOlder).toHaveBeenCalledOnce()
+      expect(view.getByText('earlier message')).toBeTruthy()
+    })
+
+    it.each([
+      { name: 'downward', deltaY: 50 },
+      { name: 'horizontal', deltaY: -2, deltaX: 70 },
+      { name: 'zoom', deltaY: -40, ctrlKey: true },
+      { name: 'nested', deltaY: -40 },
+    ])('keeps following the tail for $name wheel input', async ({ name, ...wheel }) => {
+      const { h, prompt } = mountShortChat()
+      const target = document.createElement('div')
+      if (name === 'nested') {
+        target.dataset.stepProcessBody = ''
+        target.style.overflowY = 'auto'
+        Object.defineProperties(target, { scrollHeight: { value: 300 }, clientHeight: { value: 100 } })
+        target.scrollTop = 80
+      }
+      prompt.append(target)
+      fireEvent.wheel(target, wheel)
+      await historyFrame()
+      expect(h.loadOlder).not.toHaveBeenCalled()
+      expect(prompt.closest('[data-chat-following-tail]')).not.toBeNull()
+    })
+  })
+
   it('restores a one-shot prepend landing after immediate remount before scroll delivery', async () => {
     const host = document.createElement('div')
     host.dataset.conversationScroll = ''
@@ -4477,7 +5219,7 @@ describe('ChatView', () => {
     Object.defineProperty(scroller, 'clientHeight', { value: 300, writable: true })
     readerScroll(scroller, 100) // far from bottom
     const backButton = view.getByLabelText('回到底部')
-    expect(backButton).toBeTruthy()
+    expect(backButton.title).toBe('回到底部')
     expect(view.container.querySelector('[data-chat-following-tail]')).toBeNull()
     // A host scrollport keeps its scroll anchoring while the reader is away from the tail.
     expect(view.container.querySelector('[data-conversation-scroll-anchor]')).toBeNull()
@@ -5168,4 +5910,670 @@ it('does not infer menu targets from links or data attributes inside a plugin fl
   fireEvent.contextMenu(view.getByRole('button', { name: 'Custom target' }))
   expect(custom).toHaveBeenCalledOnce()
   expect(h.props.resolveFilePath).not.toHaveBeenCalled()
+})
+
+/** A detached assembler over the Chat view definition, for a historical region. */
+async function historyAssemblerFactory(): Promise<NonNullable<ChatViewSlotProps['createHistoryAssembler']>> {
+  const { ConversationNodeAssembler } = await import('@deepseek-ai/dsh-client-ui-conversation/client')
+  const { commandDefinition } = await import('../src/client/conversation-nodes/command.ts')
+  const { messageDefinition } = await import('../src/client/conversation-nodes/message.ts')
+  const { chatViewDefinition } = await import('../src/client/conversation-nodes/chat-snapshot-builder.ts')
+  return () => new ConversationNodeAssembler(
+    { entries: () => [messageDefinition, commandDefinition], fallbackEntry: () => undefined },
+    { entries: () => [chatViewDefinition] },
+  )
+}
+
+describe('historical region mount', () => {
+  beforeEach(() => {
+    const previous = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollIntoView')
+    Object.defineProperty(Element.prototype, 'scrollIntoView', { configurable: true, writable: true, value: vi.fn() })
+    onTestFinished(() => {
+      if (previous === undefined) Reflect.deleteProperty(Element.prototype, 'scrollIntoView')
+      else Object.defineProperty(Element.prototype, 'scrollIntoView', previous)
+    })
+  })
+  const address = { kind: 'session', sessionId: SID } as const
+  const authority = { generation: 1, historyVersion: 'v1', address, binding: { ticket: 1, address, scope: undefined } }
+
+  describe('turn navigation during a cached preview', () => {
+    async function preview(cacheHit = false) {
+      const page = (startSeq: number) => {
+        const turn = startSeq === 0 ? 1 : 2
+        const entries: SessionLiveEventEntry[] = [
+          { type: 'event', event: { type: 'turn/start', seq: SessionSeq(startSeq), time: 1, data: { turn } } },
+          { type: 'event', event: { type: 'user/message', seq: SessionSeq(startSeq + 1), time: 2, surfaceOp: 'append',
+            data: { id: brandString<MessageId>(`old-${turn}`), role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: `historical row ${turn}` }] } } },
+        ]
+        return { entries, startSeq, endSeq: startSeq + entries.length, historyVersion: 'v1', authority }
+      }
+      const readWindow = vi.fn(async (seq: number) => page(seq))
+      const readRange: ChatViewSlotProps['readRange'] = seq => cacheHit && seq === 0 ? page(seq) : undefined
+      const h = makeHarness({
+        nodes: [userInTurn(8, 'latest row', 3)], readWindow,
+        createHistoryAssembler: await historyAssemblerFactory(), holdsHistoryAuthority: token => token === authority,
+      }, { hasMore: true, historyEpoch: 1, openState: 'loading', historyAvailability: 'cached' })
+      h.setHistory({ firstSeq: 8, reconciliation: 1, historyEpoch: 1 })
+      h.setOutline([
+        { turn: 1, seq: 0, prompt: 'first prompt', response: '' },
+        { turn: 2, seq: 3, prompt: 'second prompt', response: '' },
+        { turn: 3, seq: 8, prompt: 'latest row', response: '' },
+      ])
+      const view = render(<h.ChatView {...h.props} readRange={readRange} />)
+      fireEvent.click(await view.findByRole('button', { name: '加载并跳转到第 1 轮' }))
+      expect(readWindow).not.toHaveBeenCalled()
+      expect(h.loadThrough).not.toHaveBeenCalled()
+      const confirm = async (historyEpoch = 1) => {
+        await act(async () => {
+          h.setHistory({ firstSeq: 8, reconciliation: 2, historyEpoch })
+          h.setSession({ historyEpoch, openState: 'open', historyAvailability: 'confirmed' })
+        })
+        expect(h.loadThrough).not.toHaveBeenCalled()
+      }
+      return { view, readWindow, confirm }
+    }
+
+    it('shows an authorized cached turn immediately and keeps it after confirmation', async () => {
+      const { view, readWindow, confirm } = await preview(true)
+      expect(view.queryByText('historical row 1')).toBeTruthy()
+      await confirm()
+      expect(view.getByText('historical row 1').closest('[data-chat-history-region]')).toBeTruthy()
+      expect(readWindow).not.toHaveBeenCalled()
+    })
+
+    it.each([1, 2])('opens only the last requested turn (%i) once after a cache miss', async (turn) => {
+      const { view, readWindow, confirm } = await preview()
+      if (turn === 2) fireEvent.click(view.getByRole('button', { name: '加载并跳转到第 2 轮' }))
+      expect(view.queryByText(/historical row/)).toBeNull()
+      expect(readWindow).not.toHaveBeenCalled()
+      await confirm()
+      expect(readWindow).toHaveBeenCalledOnce()
+      expect(view.getByText(`historical row ${turn}`).closest('[data-chat-history-region]')).toBeTruthy()
+    })
+
+    it.each(['loaded turn', 'new epoch'])('discards a pending jump after selecting a %s', async (change) => {
+      const { view, readWindow, confirm } = await preview()
+      if (change === 'loaded turn') fireEvent.click(view.getByRole('button', { name: '跳转到第 3 轮' }))
+      await confirm(change === 'new epoch' ? 2 : 1)
+      expect(readWindow).not.toHaveBeenCalled()
+      expect(view.queryByText(/historical row/)).toBeNull()
+      expect(view.getByRole('button', { name: '跳转到第 3 轮' }).getAttribute('aria-current')).toBe('true')
+    })
+  })
+
+  it('mounts historical rows preserving legacy text and explicit quotes and returns to the newest rows', async () => {
+    const legacy = 'earlier prompt\n\n> pasted command'
+    const later = [userInTurn(8, 'third prompt', 3), assistant(9, 'third response', 3)]
+    const entries: SessionLiveEventEntry[] = [
+      // The window opens before the target, so the clicked Turn is not its first row.
+      { type: 'event', event: { type: 'turn/start', seq: SessionSeq(0), time: 1, data: { turn: 1 } } },
+      { type: 'event', event: { type: 'user/message', seq: SessionSeq(1), time: 2, surfaceOp: 'append',
+        data: { id: brandString<MessageId>('filler'), role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: legacy }] } } },
+      { type: 'event', event: { type: 'turn/end', seq: SessionSeq(2), time: 3, data: { turn: 1, reason: { kind: 'completed' } } } },
+      { type: 'event', event: { type: 'turn/start', seq: SessionSeq(3), time: 4, data: { turn: 2 } } },
+      { type: 'event', event: { type: 'user/message', seq: SessionSeq(4), time: 5, surfaceOp: 'append',
+        data: { id: brandString<MessageId>('old'), role: 'user', source: { kind: 'user' }, content: [
+          { type: 'text', text: '> deep prompt', quoteRanges: [{ start: 0, end: 13 }] },
+        ] } } },
+    ]
+    const readWindow = vi.fn(async (seq: number) => ({
+      entries, startSeq: seq, endSeq: seq + entries.length, historyVersion: 'v1',
+      authority,
+    }))
+    const holdsHistoryAuthority = vi.fn(() => true)
+    const createHistoryAssembler = await historyAssemblerFactory()
+    const h = makeHarness({ nodes: later, readWindow, createHistoryAssembler, holdsHistoryAuthority }, { hasMore: true })
+    h.setOutline([
+      { turn: 2, seq: 3, prompt: 'deep prompt', response: '' },
+      { turn: 3, seq: 8, prompt: 'third prompt', response: 'third response' },
+      { turn: 4, seq: 12, prompt: 'fourth prompt', response: 'fourth response' },
+    ])
+    const view = render(<h.ChatView {...h.props} />)
+    const first = await view.findByRole('button', { name: '加载并跳转到第 2 轮' })
+    // jsdom has no layout, so the alignment call is observed through a spy on the element.
+    const scrolled: string[] = []
+    Element.prototype.scrollIntoView = function scrollIntoView(this: Element) {
+      scrolled.push((this as HTMLElement).dataset.chatTurn ?? '')
+    }
+    fireEvent.click(first)
+    // The region becomes the visible conversation list and carries assembled rows.
+    await vi.waitFor(() => { expect(view.container.querySelector('[data-chat-history-region]')).not.toBeNull() })
+    const region = view.container.querySelector('[data-chat-history-region]')!
+    expect(region.querySelector('[data-message-bubble]')?.textContent).toBe(legacy)
+    expect(region.querySelectorAll('[data-quote-preview]')).toHaveLength(1)
+    expect(region.querySelector('[data-quote-preview-text]')?.textContent).toBe('deep prompt')
+    // A published region answers the jump: history is never paged for a Turn already on screen.
+    expect(h.loadThrough).not.toHaveBeenCalled()
+    // The click targeted Turn 2, which is not the window's first row, and that row was aligned.
+    expect(scrolled.at(-1)).toBe('2')
+    // Returning to the newest rows drops the region.
+    const back = view.getByRole('button', { name: '回到底部' })
+    expect(back.getAttribute('aria-label')).toBe('回到底部')
+    expect(back.title).toBe('回到底部')
+    expect(back.closest('[data-chat-history-region]')).toBeNull()
+    fireEvent.click(back)
+    await vi.waitFor(() => { expect(view.container.querySelector('[data-chat-history-region]')).toBeNull() })
+  })
+
+  it('restores the last historical row from its Turn start after remount and forgets it on return', async () => {
+    const entries: SessionLiveEventEntry[] = [
+      { type: 'event', event: { type: 'turn/start', seq: SessionSeq(3), time: 4, data: { turn: 2 } } },
+      { type: 'event', event: { type: 'user/message', seq: SessionSeq(4), time: 5, surfaceOp: 'append',
+        data: { id: brandString<MessageId>('old'), role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'saved historical row' }] } } },
+    ]
+    const readWindow = vi.fn(async (seq: number) => ({
+      entries, startSeq: seq, endSeq: seq + entries.length, historyVersion: 'v1', authority,
+    }))
+    const h = makeHarness({
+      nodes: [userInTurn(8, 'live row', 3)], readWindow,
+      createHistoryAssembler: await historyAssemblerFactory(), holdsHistoryAuthority: () => true,
+    }, { hasMore: true })
+    h.setOutline([{ turn: 2, seq: 3, prompt: 'older turn', response: '' }, { turn: 3, seq: 8, prompt: 'latest turn', response: '' }])
+    const first = render(<h.ChatView {...h.props} />)
+    fireEvent.click(await first.findByRole('button', { name: '加载并跳转到第 2 轮' }))
+    const row = (await first.findByText('saved historical row')).closest<HTMLElement>('[data-chat-anchor-key]')!
+    expect(row.dataset.chatReadingSeq).toBe('4')
+    const anchorKey = row.dataset.chatAnchorKey
+    expect(anchorKey).toBeTruthy()
+    expect(h.chatScroll.read()).toMatchObject({ seq: 4, anchorKey })
+    first.unmount()
+    expect(h.chatScroll.read()).toMatchObject({ seq: 4, anchorKey })
+
+    const second = render(<h.ChatView {...h.props} />)
+    const restored = await second.findByText('saved historical row')
+    expect(readWindow.mock.calls).toEqual([[3], [3]])
+    expect(h.loadThrough).not.toHaveBeenCalled()
+    expect(restored.closest<HTMLElement>('[data-chat-anchor-key]')?.dataset.chatAnchorKey).toBe(anchorKey)
+    const region = restored.closest<HTMLElement>('[data-chat-history-region]')!
+    fireEvent.click(second.getByRole('button', { name: '回到底部' }))
+    expect(region.isConnected).toBe(false)
+    expect(h.chatScroll.read()).toBeNull()
+  })
+
+  it.each(['wheel', 'PageDown'])('extends a short historical region at its lower edge with %s without replacing the reading anchor', async (gesture) => {
+    const entries: SessionLiveEventEntry[] = [
+      { type: 'event', event: { type: 'turn/start', seq: SessionSeq(3), time: 4, data: { turn: 2 } } },
+      { type: 'event', event: { type: 'user/message', seq: SessionSeq(4), time: 5, surfaceOp: 'append',
+        data: { id: brandString<MessageId>('old'), role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'historical anchor' }] } } },
+    ]
+    const readWindow = vi.fn(async () => ({ entries, startSeq: 3, endSeq: 5, historyVersion: 'v1', authority }))
+    const readRange = vi.fn<NonNullable<ChatViewSlotProps['readRange']>>(() => ({
+      entries: [
+        { type: 'event', event: { type: 'turn/end', seq: SessionSeq(5), time: 6, data: { turn: 2, reason: { kind: 'completed' } } } },
+        { type: 'event', event: { type: 'turn/start', seq: SessionSeq(6), time: 7, data: { turn: 3 } } },
+        { type: 'event', event: { type: 'user/message', seq: SessionSeq(7), time: 8, surfaceOp: 'append',
+          data: { id: brandString<MessageId>('next'), role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'adjacent prompt' }] } } },
+      ],
+      startSeq: 5, endSeq: 8, historyVersion: 'v1', authority,
+    }))
+    const holdsHistoryAuthority = vi.fn(() => true)
+    const h = makeHarness({
+      nodes: [userInTurn(12, 'live row', 4)], readWindow,
+      createHistoryAssembler: await historyAssemblerFactory(), holdsHistoryAuthority,
+    }, { hasMore: true })
+    h.setOutline([{ turn: 2, seq: 3, prompt: 'older turn', response: '' }, { turn: 4, seq: 12, prompt: 'latest turn', response: '' }])
+    const view = render(<h.ChatView {...h.props} readRange={readRange} />)
+    fireEvent.click(await view.findByRole('button', { name: '加载并跳转到第 2 轮' }))
+    const original = await view.findByText('historical anchor')
+    const region = original.closest<HTMLElement>('[data-chat-history-region]')!
+    const anchorKey = original.closest<HTMLElement>('[data-chat-anchor-key]')!.dataset.chatAnchorKey
+    expect(h.chatScroll.read()).toMatchObject({ seq: 4, anchorKey })
+    if (gesture === 'wheel') fireEvent.wheel(region, { deltaY: 100 })
+    else fireEvent.keyDown(region, { key: 'PageDown' })
+    expect(readRange).toHaveBeenCalledWith(5, 261, false)
+    expect(await within(region).findByText('adjacent prompt')).toBeTruthy()
+    expect(within(region).getByText('historical anchor').closest('[data-chat-anchor-key]')?.getAttribute('data-chat-anchor-key')).toBe(anchorKey)
+    expect(h.chatScroll.read()).toMatchObject({ seq: 4, anchorKey })
+    expect(readWindow).toHaveBeenCalledTimes(1)
+    expect(h.loadThrough).not.toHaveBeenCalled()
+    holdsHistoryAuthority.mockReturnValue(false)
+    fireEvent.keyDown(region, { key: 'PageDown' })
+    expect(readRange).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps the visible fourth Turn at the same offset when the history page overlaps live Turns 3 and 4', async () => {
+    const { createHistoryRegion } = await import('../src/client/chat/history-region.ts')
+    const createHistoryAssembler = await historyAssemblerFactory()
+    const events = [2, 3, 4, 5].flatMap((turn) => {
+      const seq = (turn - 1) * 3
+      return [
+        { type: 'event', event: { type: 'turn/start', seq: SessionSeq(seq), time: seq + 1, data: { turn } } },
+        { type: 'event', event: { type: 'user/message', seq: SessionSeq(seq + 1), time: seq + 2, surfaceOp: 'append',
+          data: { id: brandString<MessageId>(`prompt-${turn}`), role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: `prompt ${turn}` }] } } },
+        { type: 'event', event: { type: 'turn/end', seq: SessionSeq(seq + 2), time: seq + 3, data: { turn, reason: { kind: 'completed' } } } },
+      ] satisfies SessionLiveEventEntry[]
+    })
+    const live = createHistoryRegion(createHistoryAssembler())
+    live.replace(events.slice(3), 6)
+    const readWindow = vi.fn(async () => ({ entries: events.slice(0, 9), startSeq: 3, endSeq: 12, historyVersion: 'v1', authority }))
+    const readRange = vi.fn(() => undefined)
+    const h = makeHarness({
+      chat: live.getSnapshot()!, readWindow, createHistoryAssembler, holdsHistoryAuthority: () => true,
+    }, { hasMore: true })
+    h.setOutline([2, 3, 4, 5].map(turn => ({ turn, seq: (turn - 1) * 3, prompt: `turn ${turn}`, response: '' })))
+    const view = render(<h.ChatView {...h.props} readRange={readRange} />)
+    const list = view.container.querySelector<HTMLElement>('[data-chat-flow]')!.parentElement!
+    installScrollMetrics(list, 900, 200)
+    fireEvent.click(await view.findByRole('button', { name: '加载并跳转到第 2 轮' }))
+    const region = (await view.findByText('prompt 2')).closest<HTMLElement>('[data-chat-history-region]')!
+    installScrollMetrics(region, 825, 200)
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this === region || this === list) return new DOMRect(0, 0, 600, 200)
+      const turn = Number(this.dataset.chatTurn)
+      if (!turn || this.dataset.chatFlowKind !== 'user') return new DOMRect()
+      const historical = region.contains(this)
+      const port = historical ? region : list
+      return new DOMRect(0, (turn - (historical ? 2 : 3)) * 300 - port.scrollTop, 600, 225)
+    })
+    region.scrollTop = 625
+    const row = within(region).getByText('prompt 4').closest<HTMLElement>('[data-chat-anchor-key]')!
+    expect(row.getBoundingClientRect().top).toBe(-25)
+    fireEvent.wheel(region, { deltaY: 100 })
+    await vi.waitFor(() => { expect(region.isConnected).toBe(false) })
+    const landed = within(list).getByText('prompt 4').closest<HTMLElement>('[data-chat-anchor-key]')!
+    expect(landed.dataset.chatAnchorKey).toBe(row.dataset.chatAnchorKey)
+    expect(landed.getBoundingClientRect().top).toBeCloseTo(-25)
+    expect(readRange).not.toHaveBeenCalled()
+    expect(h.loadThrough).not.toHaveBeenCalled()
+  })
+
+  async function mountAuthorizedRegion() {
+    const entries: SessionLiveEventEntry[] = [
+      { type: 'event', event: { type: 'turn/start', seq: SessionSeq(3), time: 4, data: { turn: 2 } } },
+      { type: 'event', event: { type: 'user/message', seq: SessionSeq(4), time: 5, surfaceOp: 'append',
+        data: { id: brandString<MessageId>('old'), role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'authorized prompt' }] } } },
+    ]
+    const readWindow = vi.fn(async () => ({ entries, startSeq: 3, endSeq: 5, historyVersion: 'v1', authority }))
+    const holdsHistoryAuthority = vi.fn(() => true)
+    const h = makeHarness({
+      nodes: [userInTurn(8, 'live prompt', 3)], readWindow,
+      createHistoryAssembler: await historyAssemblerFactory(), holdsHistoryAuthority,
+    }, { hasMore: true, historyEpoch: 1 })
+    const bindingId = 'region-binding' as NonNullable<NonNullable<ConversationSnapshot['history']>['bindingId']>
+    h.setHistory({ firstSeq: 8, reconciliation: 1, historyEpoch: 1, bindingId })
+    h.setOutline([{ turn: 2, seq: 3, prompt: 'older turn', response: '' }, { turn: 3, seq: 8, prompt: 'latest turn', response: '' }])
+    const view = render(<h.ChatView {...h.props} />)
+    fireEvent.click(await view.findByRole('button', { name: '加载并跳转到第 2 轮' }))
+    const prompt = await view.findByText('authorized prompt')
+    const region = prompt.closest<HTMLElement & {
+      getChatHistoryRegion?: () => { sessionId: string; bindingId: string; historyEpoch: number; chat: ChatSnapshot } | undefined
+    }>('[data-chat-history-region]')!
+    return { h, view, region, prompt, holdsHistoryAuthority, bindingId }
+  }
+
+  it('withholds reading acknowledgement while a detached history page covers the live transcript', async () => {
+    const { h, view } = await mountAuthorizedRegion()
+    expect(h.props.setReadingView).toHaveBeenLastCalledWith(1, false)
+    fireEvent.click(view.getByRole('button', { name: '回到底部' }))
+    expect(h.props.setReadingView).toHaveBeenLastCalledWith(1, true)
+  })
+
+  it('keeps the historical anchor during live streaming, queued submissions and other clients’ updates', async () => {
+    const { h, region, prompt } = await mountAuthorizedRegion()
+    const position = h.chatScroll.read()
+    expect(position).toMatchObject({ seq: 4 })
+    const stillReading = () => {
+      expect(region.isConnected).toBe(true)
+      expect(within(region).getByText('authorized prompt')).toBe(prompt)
+      expect(h.chatScroll.read()).toEqual(position)
+    }
+    act(() => {
+      h.setSession({ running: true })
+      h.setChat({ partial: { turn: 3, step: 1, blocks: [{ kind: 'text', text: 'streaming answer' }] } })
+    })
+    stillReading()
+    act(() => { h.setSession({ pendingSubmissions: [{
+      requestId: brandString<SessionSnapshot['pendingSubmissions'][number]['requestId']>('queue'), placement: 'queued', time: 5_000, text: 'queued input', attachments: [],
+    }] }) })
+    stillReading()
+    act(() => { h.setSession({ testInbox: { 'next-turn': [], 'next-step': [{
+      id: brandString<MessageId>('other-steer'), role: 'user', source: { kind: 'user', rpcId: brandString<SessionSnapshot['pendingSubmissions'][number]['requestId']>('remote') },
+      content: [{ type: 'text', text: 'remote direction' }],
+    }] } }) })
+    stillReading()
+    act(() => {
+      h.setSession({ running: false })
+      h.setChat({ nodes: [userInTurn(8, 'live prompt', 3), assistant(9, 'answer', 3), userInTurn(11, 'remote question', 4)] })
+    })
+    stillReading()
+  })
+
+  it.each(['transcript', 'steering'] as const)('leaves history and follows the tail on a new local %s submission', async (placement) => {
+    const { h, view, region } = await mountAuthorizedRegion()
+    const list = view.container.querySelector<HTMLElement>('[data-chat-flow]')!.parentElement!
+    installScrollMetrics(list, 1_000, 300)
+    if (placement === 'steering') act(() => { h.setSession({ running: true }) })
+    expect(list.hidden).toBe(true)
+    expect(region.isConnected).toBe(true)
+    act(() => { h.setSession({ pendingSubmissions: [{
+      requestId: brandString<SessionSnapshot['pendingSubmissions'][number]['requestId']>('local'), placement, time: 5_000, text: 'local input', attachments: [],
+    }] }) })
+    expect(region.isConnected).toBe(false)
+    expect(list.hidden).toBe(false)
+    expect(within(list).getByText('local input').closest('[data-submission-echo]')).not.toBeNull()
+    expect(list.scrollTop).toBe(700)
+    expect(h.chatScroll.read()).toBeNull()
+    expect(view.queryByLabelText('回到底部')).toBeNull()
+  })
+
+  it('removes a region on seek revision alone when page authority expires', async () => {
+    const { h, view, region, holdsHistoryAuthority } = await mountAuthorizedRegion()
+    holdsHistoryAuthority.mockReturnValue(false)
+    act(() => { h.setSession({ seekRevision: 2 }) })
+    expect(region.isConnected).toBe(false)
+    expect(view.container.querySelector('[data-chat-history-region]')).toBeNull()
+    expect(h.loadThrough).not.toHaveBeenCalled()
+  })
+
+  it('exposes only the currently authorized region snapshot to a retained getter', async () => {
+    const { view, region, bindingId, holdsHistoryAuthority, prompt } = await mountAuthorizedRegion()
+    const read = region.getChatHistoryRegion
+    expect(read).toBeTypeOf('function')
+    const current = read!()
+    expect(current).toMatchObject({ sessionId: SID, bindingId, historyEpoch: 1 })
+    const key = prompt.closest<HTMLElement>('[data-chat-node-key]')!.dataset.chatNodeKey!
+    expect(current?.chat.nodes.get(key)?.anchorSeq).toBe(4)
+    holdsHistoryAuthority.mockReturnValue(false)
+    expect(read!()).toBeUndefined()
+    holdsHistoryAuthority.mockReturnValue(true)
+    fireEvent.click(view.getByRole('button', { name: '回到底部' }))
+    expect(region.isConnected).toBe(false)
+    expect(read!()).toBeUndefined()
+  })
+
+  it('removes a displayed exact history region when its authorization expires', async () => {
+    const live = [userInTurn(8, 'latest visible prompt', 3)]
+    const entries: SessionLiveEventEntry[] = [
+      { type: 'event', event: { type: 'turn/start', seq: SessionSeq(3), time: 4, data: { turn: 2 } } },
+      { type: 'event', event: { type: 'user/message', seq: SessionSeq(4), time: 5, surfaceOp: 'append',
+        data: { id: brandString<MessageId>('old'), role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'retired historical prompt' }] } } },
+    ]
+    const readWindow = vi.fn(async (seq: number) => ({
+      entries, startSeq: seq, endSeq: seq + entries.length, historyVersion: 'v1',
+      authority,
+    }))
+    const holdsHistoryAuthority = vi.fn(() => true)
+    const createHistoryAssembler = await historyAssemblerFactory()
+    const h = makeHarness({ nodes: live, readWindow, createHistoryAssembler, holdsHistoryAuthority }, { hasMore: true })
+    h.setOutline([{ turn: 2, seq: 3, prompt: 'older turn', response: '' }, { turn: 3, seq: 8, prompt: 'latest turn', response: '' }])
+    const view = render(<h.ChatView {...h.props} />)
+    fireEvent.click(await view.findByRole('button', { name: '加载并跳转到第 2 轮' }))
+    const stale = await view.findByText('retired historical prompt')
+    expect(stale.closest('[data-chat-history-region]')).not.toBeNull()
+
+    act(() => {
+      holdsHistoryAuthority.mockReturnValue(false)
+      h.setSession({ historyEpoch: 2, historyAvailability: 'unavailable' })
+    })
+
+    expect(stale.isConnected).toBe(false)
+    expect(view.container.querySelector('[data-chat-history-region]')).toBeNull()
+    expect(h.loadThrough).not.toHaveBeenCalled()
+  })
+
+  it('can confirm a history invalidation at DOM commit after both history surfaces clear', async () => {
+    const nodes = [userInTurn(8, 'retired live message', 3)]
+    const entries: SessionLiveEventEntry[] = [
+      { type: 'event', event: { type: 'turn/start', seq: SessionSeq(3), time: 4, data: { turn: 2 } } },
+      { type: 'event', event: { type: 'user/message', seq: SessionSeq(4), time: 5, surfaceOp: 'append',
+        data: { id: brandString<MessageId>('old'), role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'retired exact message' }] } } },
+    ]
+    const readWindow = vi.fn(async (seq: number) => ({
+      entries, startSeq: seq, endSeq: seq + entries.length, historyVersion: 'v1',
+      authority,
+    }))
+    const holdsHistoryAuthority = vi.fn(() => true)
+    const createHistoryAssembler = await historyAssemblerFactory()
+    const h = makeHarness({ nodes, readWindow, createHistoryAssembler, holdsHistoryAuthority }, { hasMore: true, historyEpoch: 1 })
+    h.setOutline([{ turn: 2, seq: 3, prompt: 'older turn', response: '' }, { turn: 3, seq: 8, prompt: 'latest turn', response: '' }])
+    const split = makeHarness({ nodes: [userInTurn(8, 'retired split message', 3)] }, { historyEpoch: 1 })
+    const retirement = new HistoryViewRetirement()
+    const acknowledge = vi.fn()
+    const registerHistoryView = () => retirement.mount('same-session')
+    const view = render(<><h.ChatView {...h.props} registerHistoryView={registerHistoryView} />
+      <split.ChatView {...split.props} registerHistoryView={registerHistoryView} /></>)
+    const live = await view.findByText('retired live message')
+    const splitMessage = await view.findByText('retired split message')
+    fireEvent.click(await view.findByRole('button', { name: '加载并跳转到第 2 轮' }))
+    const exact = await view.findByText('retired exact message')
+    const request = { scope: 'same-session', revision: 14 }
+    expect(retirement.begin(request, acknowledge)).toBe(true)
+    expect(retirement.bindEpoch(request, 2)).toBe(true)
+    act(() => {
+      holdsHistoryAuthority.mockReturnValue(false)
+      h.setSession({ historyEpoch: 2, historyAvailability: 'unavailable' })
+      split.setSession({ historyEpoch: 2, historyAvailability: 'unavailable' })
+    })
+    expect(exact.isConnected).toBe(false)
+    expect(live.isConnected).toBe(true)
+    expect(acknowledge).not.toHaveBeenCalled()
+    act(() => { h.setChat({ nodes: [] }) })
+    expect(live.isConnected).toBe(false)
+    expect(splitMessage.isConnected).toBe(true)
+    expect(acknowledge).not.toHaveBeenCalled()
+    act(() => { split.setChat({ nodes: [] }) })
+    expect(splitMessage.isConnected).toBe(false)
+    expect(acknowledge).toHaveBeenCalledOnce()
+    retirement.close()
+  })
+
+  it('releases a captured ChatView after unmount removes its DOM', async () => {
+    const h = makeHarness({ nodes: [userInTurn(8, 'message removed at unmount', 3)] })
+    const retirement = new HistoryViewRetirement()
+    const register = () => retirement.mount('session')
+    const view = render(<h.ChatView {...h.props} registerHistoryView={register} />)
+    const message = await view.findByText('message removed at unmount')
+    const acknowledge = vi.fn(() => { expect(message.isConnected).toBe(false) })
+    const request = { scope: 'session', revision: 1 }
+    expect(retirement.begin(request, acknowledge)).toBe(true)
+    expect(retirement.bindEpoch(request, 2)).toBe(true)
+    view.unmount()
+    expect(acknowledge).not.toHaveBeenCalled()
+    await Promise.resolve()
+    expect(acknowledge).toHaveBeenCalledOnce()
+    retirement.close()
+  })
+
+  it('never renders rows whose authority a version-only change has invalidated', async () => {
+    const later = [userInTurn(8, 'third prompt', 3), assistant(9, 'third response', 3)]
+    const entries: SessionLiveEventEntry[] = [
+      // The window opens before the target, so the clicked Turn is not its first row.
+      { type: 'event', event: { type: 'turn/start', seq: SessionSeq(0), time: 1, data: { turn: 1 } } },
+      { type: 'event', event: { type: 'user/message', seq: SessionSeq(1), time: 2, surfaceOp: 'append',
+        data: { id: brandString<MessageId>('filler'), role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'earlier prompt' }] } } },
+      { type: 'event', event: { type: 'turn/end', seq: SessionSeq(2), time: 3, data: { turn: 1, reason: { kind: 'completed' } } } },
+      { type: 'event', event: { type: 'turn/start', seq: SessionSeq(3), time: 4, data: { turn: 2 } } },
+      { type: 'event', event: { type: 'user/message', seq: SessionSeq(4), time: 5, surfaceOp: 'append',
+        data: { id: brandString<MessageId>('old'), role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'deep prompt' }] } } },
+    ]
+    const readWindow = vi.fn(async (seq: number) => ({
+      entries, startSeq: seq, endSeq: seq + entries.length, historyVersion: 'v1',
+      authority,
+    }))
+    const createHistoryAssembler = await historyAssemblerFactory()
+    // The epoch never moves; only the attested version changes, as a rewind does.
+    const holdsHistoryAuthority = vi.fn(() => false)
+    const h = makeHarness({ nodes: later, readWindow, createHistoryAssembler, holdsHistoryAuthority }, { hasMore: true })
+    h.setOutline([
+      { turn: 1, seq: 0, prompt: 'deep prompt', response: '' },
+      { turn: 3, seq: 8, prompt: 'third prompt', response: 'third response' },
+    ])
+    const view = render(<h.ChatView {...h.props} />)
+    fireEvent.click(await view.findByRole('button', { name: '加载并跳转到第 1 轮' }))
+    // The authority is refused, so no region is published and the jump falls back to paging.
+    await vi.waitFor(() => { expect(h.loadThrough).toHaveBeenCalled() })
+    expect(view.container.querySelector('[data-chat-history-region]')).toBeNull()
+    expect(holdsHistoryAuthority).toHaveBeenCalled()
+  })
+
+
+  it('runs the queued return only after the live list is visible again', async () => {
+    const later = [userInTurn(8, 'third prompt', 3), assistant(9, 'third response', 3)]
+    const entries: SessionLiveEventEntry[] = [
+      { type: 'event', event: { type: 'turn/start', seq: SessionSeq(3), time: 4, data: { turn: 2 } } },
+      { type: 'event', event: { type: 'user/message', seq: SessionSeq(4), time: 5, surfaceOp: 'append',
+        data: { id: brandString<MessageId>('old'), role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'deep prompt' }] } } },
+    ]
+    const readWindow = vi.fn(async (seq: number) => ({
+      entries, startSeq: seq, endSeq: seq + entries.length, historyVersion: 'v1',
+      authority,
+    }))
+    const createHistoryAssembler = await historyAssemblerFactory()
+    const h = makeHarness({
+      nodes: later, readWindow, createHistoryAssembler, holdsHistoryAuthority: () => true,
+    }, { hasMore: true })
+    h.setOutline([
+      { turn: 2, seq: 3, prompt: 'deep prompt', response: '' },
+      { turn: 3, seq: 8, prompt: 'third prompt', response: 'third response' },
+      { turn: 4, seq: 12, prompt: 'fourth prompt', response: 'fourth response' },
+    ])
+    const view = render(<h.ChatView {...h.props} />)
+    fireEvent.click(await view.findByRole('button', { name: '加载并跳转到第 2 轮' }))
+    await vi.waitFor(() => { expect(view.container.querySelector('[data-chat-history-region]')).not.toBeNull() })
+    // While the region is up, the live list is hidden and must not be driven.
+    const liveList = view.container.querySelector('[data-chat-flow]')?.parentElement ?? null
+    expect(liveList?.getAttribute('aria-hidden')).toBe('true')
+
+    fireEvent.click(view.getByRole('button', { name: '回到底部' }))
+    // The region unmounts and the live list becomes the visible one again. The order of the
+    // follow itself is not observable here: jsdom has no layout, so a scroll against a hidden
+    // box measures nothing and would pass either way. That ordering is asserted in the
+    // browser check, not in this suite.
+    await vi.waitFor(() => { expect(view.container.querySelector('[data-chat-history-region]')).toBeNull() })
+    expect(liveList?.getAttribute('aria-hidden')).toBeNull()
+  })
+
+
+  it('falls back once when the window assembles rows but not the clicked Turn', async () => {
+    const later = [userInTurn(8, 'third prompt', 3), assistant(9, 'third response', 3)]
+    // The window holds Turn 1 only; the click targets Turn 2, so no row can satisfy it.
+    const entries: SessionLiveEventEntry[] = [
+      { type: 'event', event: { type: 'turn/start', seq: SessionSeq(0), time: 1, data: { turn: 1 } } },
+      { type: 'event', event: { type: 'user/message', seq: SessionSeq(1), time: 2, surfaceOp: 'append',
+        data: { id: brandString<MessageId>('unrelated'), role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'unrelated prompt' }] } } },
+    ]
+    const readWindow = vi.fn(async (seq: number) => ({
+      entries, startSeq: seq, endSeq: seq + entries.length, historyVersion: 'v1',
+      authority,
+    }))
+    const createHistoryAssembler = await historyAssemblerFactory()
+    const h = makeHarness({
+      nodes: later, readWindow, createHistoryAssembler, holdsHistoryAuthority: () => true,
+    }, { hasMore: true })
+    h.setOutline([
+      { turn: 2, seq: 3, prompt: 'deep prompt', response: '' },
+      { turn: 3, seq: 8, prompt: 'third prompt', response: 'third response' },
+      { turn: 4, seq: 12, prompt: 'fourth prompt', response: 'fourth response' },
+    ])
+    const view = render(<h.ChatView {...h.props} />)
+    fireEvent.click(await view.findByRole('button', { name: '加载并跳转到第 2 轮' }))
+    // No unrelated rows are shown: the exact path is refused and history pages instead.
+    await vi.waitFor(() => { expect(h.loadThrough).toHaveBeenCalled() })
+    // The refusal hands the jump to the ordinary path exactly once: one page, plus the single
+    // repage the existing `repageHead` guard permits when the head did not move. No third call
+    // means the refusal never re-entered the jump.
+    await vi.waitFor(() => { expect(h.loadThrough.mock.calls.length).toBeGreaterThan(0) })
+    expect(h.loadThrough.mock.calls.length).toBeLessThanOrEqual(2)
+    expect(view.container.querySelector('[data-chat-history-region]')).toBeNull()
+    expect(view.container.textContent).not.toContain('unrelated prompt')
+  })
+
+  it('falls back once when the window assembles nothing at all', async () => {
+    const later = [userInTurn(8, 'third prompt', 3), assistant(9, 'third response', 3)]
+    const readWindow = vi.fn(async (seq: number) => ({
+      entries: [], startSeq: seq, endSeq: seq, historyVersion: 'v1',
+      authority,
+    }))
+    const createHistoryAssembler = await historyAssemblerFactory()
+    const h = makeHarness({
+      nodes: later, readWindow, createHistoryAssembler, holdsHistoryAuthority: () => true,
+    }, { hasMore: true })
+    h.setOutline([
+      { turn: 2, seq: 3, prompt: 'deep prompt', response: '' },
+      { turn: 3, seq: 8, prompt: 'third prompt', response: 'third response' },
+      { turn: 4, seq: 12, prompt: 'fourth prompt', response: 'fourth response' },
+    ])
+    const view = render(<h.ChatView {...h.props} />)
+    fireEvent.click(await view.findByRole('button', { name: '加载并跳转到第 2 轮' }))
+    await vi.waitFor(() => { expect(h.loadThrough).toHaveBeenCalled() })
+    expect(view.container.querySelector('[data-chat-history-region]')).toBeNull()
+  })
+
+
+  it('recovers through paging when the published model has no row the flow can draw', async () => {
+    const later = [userInTurn(8, 'third prompt', 3), assistant(9, 'third response', 3)]
+    // A permission command carries the target Turn, so the window passes any model-level
+    // presence check, while the flow refuses to draw it.
+    const entries: SessionLiveEventEntry[] = [
+      { type: 'event', event: { type: 'turn/start', seq: SessionSeq(3), time: 4, data: { turn: 2 } } },
+      { type: 'event', event: { type: 'command/run', seq: SessionSeq(4), time: 5,
+        data: { commandId: brandString<CommandId>('permission-1'), name: 'permission', args: 'approve', source: { kind: 'user' } } } },
+    ]
+    const readWindow = vi.fn(async (seq: number) => ({
+      entries, startSeq: seq, endSeq: seq + entries.length, historyVersion: 'v1',
+      authority,
+    }))
+    const createHistoryAssembler = await historyAssemblerFactory()
+    const h = makeHarness({
+      nodes: later, readWindow, createHistoryAssembler, holdsHistoryAuthority: () => true,
+    }, { hasMore: true })
+    h.setOutline([
+      { turn: 2, seq: 3, prompt: 'deep prompt', response: '' },
+      { turn: 3, seq: 8, prompt: 'third prompt', response: 'third response' },
+      { turn: 4, seq: 12, prompt: 'fourth prompt', response: 'fourth response' },
+    ])
+    const view = render(<h.ChatView {...h.props} />)
+    fireEvent.click(await view.findByRole('button', { name: '加载并跳转到第 2 轮' }))
+    await vi.waitFor(() => { expect(h.loadThrough).toHaveBeenCalled() })
+    // The exact reader runs once for the click and is never retried, and no region is shown.
+    expect(readWindow).toHaveBeenCalledTimes(1)
+    expect(view.container.querySelector('[data-chat-history-region]')).toBeNull()
+    // The live window is restored as the visible list.
+    expect(view.container.querySelector('[data-chat-flow]')?.parentElement?.getAttribute('aria-hidden')).toBeNull()
+  })
+
+
+  it('reaches a loaded live Turn by rail click while a region is active', async () => {
+    // The live window holds Turns 3 and 4, so a click on Turn 3 targets a loaded row that is
+    // not the latest; Turn 2 stays unloaded and is reached through the exact reader.
+    const later = [
+      userInTurn(8, 'third prompt', 3), assistant(9, 'third response', 3),
+      userInTurn(12, 'fourth prompt', 4), assistant(13, 'fourth response', 4),
+    ]
+    const entries: SessionLiveEventEntry[] = [
+      { type: 'event', event: { type: 'turn/start', seq: SessionSeq(3), time: 4, data: { turn: 2 } } },
+      { type: 'event', event: { type: 'user/message', seq: SessionSeq(4), time: 5, surfaceOp: 'append',
+        data: { id: brandString<MessageId>('old'), role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'deep prompt' }] } } },
+    ]
+    const readWindow = vi.fn(async (seq: number) => ({
+      entries, startSeq: seq, endSeq: seq + entries.length, historyVersion: 'v1',
+      authority,
+    }))
+    const createHistoryAssembler = await historyAssemblerFactory()
+    const h = makeHarness({
+      nodes: later, readWindow, createHistoryAssembler, holdsHistoryAuthority: () => true,
+    }, { hasMore: true })
+    h.setOutline([
+      { turn: 2, seq: 3, prompt: 'deep prompt', response: '' },
+      { turn: 3, seq: 8, prompt: 'third prompt', response: 'third response' },
+      { turn: 4, seq: 12, prompt: 'fourth prompt', response: 'fourth response' },
+    ])
+    const view = render(<h.ChatView {...h.props} />)
+    fireEvent.click(await view.findByRole('button', { name: '加载并跳转到第 2 轮' }))
+    await vi.waitFor(() => { expect(view.container.querySelector('[data-chat-history-region]')).not.toBeNull() })
+
+    expect(view.getByRole('button', { name: '跳转到第 2 轮' }).getAttribute('aria-current')).toBe('true')
+    expect(view.getByRole('button', { name: '跳转到第 4 轮' }).getAttribute('aria-current')).not.toBe('true')
+    fireEvent.click(view.getByRole('button', { name: '跳转到第 3 轮' }))
+
+    await vi.waitFor(() => { expect(view.container.querySelector('[data-chat-history-region]')).toBeNull() })
+    const liveList = view.container.querySelector('[data-chat-flow]')?.parentElement ?? null
+    expect(liveList?.getAttribute('aria-hidden')).toBeNull()
+    await vi.waitFor(() => {
+      expect(view.getByRole('button', { name: '跳转到第 3 轮' }).getAttribute('aria-current')).toBe('true')
+    })
+    // The exact reader ran once, for the unloaded click; the loaded click never read.
+    expect(readWindow).toHaveBeenCalledTimes(1)
+  })
+
 })

@@ -1,5 +1,5 @@
 ---
-description: "Quotation controls and Markdown blockquote presentation."
+description: "Selection controls and previews for explicitly quoted text."
 kind: "package-reference"
 ---
 
@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-`dsh-message-quotes` registers quotation controls and transcript rendering on the Client. Messages retain ordinary Markdown text without quote metadata or content indexes.
+`dsh-message-quotes` registers selection controls and quote previews on the Client. The composer saves the selected Markdown blockquotes with block-local `quoteRanges`. Pasted text beginning with `>` remains ordinary text.
 
 ## Table of Contents
 
@@ -35,7 +35,7 @@ The Web bundle mounts this plugin. Its Client entry registers the selection acti
 <details>
 <summary>Implementation internals — click to expand</summary>
 
-The shared [Markdown formatter](../../client/ui-primitives/README.md#rendering-agent-output) encodes quoted text for the composer. The plugin owns [quote recognition and decoding](src/client/quote-text.ts). Quote previews render their contents as plain text, including recognized Session labels, with uniform typography and no reference-chip decoration. The transcript displays the blank line beside a quote as a space and each further newline there as a line break, so a sent message keeps the line layout of its draft. Selection eligibility, local positioning, and dismissal belong to the conversation interaction service; [`QuoteSelectionAction`](src/client/QuoteSelection.tsx) extracts its text from the DOM and renders secondary `conversation.chat.selection-actions` entries inside the same clipped pill with `{ readText, clearSelection, dismiss }`. The composer owns QuoteNode editing and serialization.
+The shared [Markdown helpers](../../client/ui-primitives/README.md#rendering-agent-output) encode and decode excerpts and validate offsets when joining text blocks. The [quote rule](src/client/quote-rule.ts) reads only the marked ranges. Quote previews render their contents as plain text, including recognized Session labels, with uniform typography and no reference-chip decoration. The transcript displays the blank line beside a quote as a space and each further newline there as a line break, so a sent message keeps the line layout of its draft. Selection eligibility, local positioning, and dismissal belong to the conversation interaction service; [`QuoteSelectionAction`](src/client/QuoteSelection.tsx) extracts its text from the DOM and renders secondary `conversation.chat.selection-actions` entries inside the same clipped pill with `{ readText, clearSelection, dismiss }`. The composer owns QuoteNode editing and serialization.
 
 </details>
 
@@ -70,7 +70,7 @@ The plugin rewrites no history. Consumers append the encoded text as user conten
 
 <a id="known-limitations-and-deferred-work"></a>
 
-- Recognition covers explicitly marked lines with up to three leading spaces; it does not implement Markdown lazy continuation or fenced-code parsing.
+- Messages with missing or invalid quote offsets retain their original text. The Client cannot infer whether an unmarked command or blockquote came from a selection.
 
 <a id="dev-note"></a>
 ### Dev Note

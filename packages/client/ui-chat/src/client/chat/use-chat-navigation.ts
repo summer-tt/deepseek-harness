@@ -1,20 +1,52 @@
 /** Turn jumps and history-prepend anchoring, independent of DOM measurement. */
 import { useLayoutEffect, useState } from 'react'
 import type { SessionSnapshot } from '@deepseek-ai/dsh-api-session-controller/client'
-import type { SessionSeq } from '@deepseek-ai/dsh-session/types'
+import { SessionSeq } from '@deepseek-ai/dsh-session/types'
 import type { ChatNode } from '../contract/chat-nodes.ts'
-import type { ChatViewSlotProps } from '../contract/slots.ts'
+import type { ChatHistoryPage, ChatScrollPosition, ChatViewSlotProps } from '../contract/slots.ts'
 import type { TurnRailItem } from './turn-rail-items.ts'
 import type { ChatReading, ReadingSample } from './use-chat-reading.ts'
 import type { ChatViewport } from './use-chat-viewport.ts'
+import { PAGE_LENGTH } from './history-position.ts'
 
 /** History availability and loading operations for the committed Chat window. */
 export interface ChatNavigationInput extends Pick<ChatViewSlotProps, 'loadOlder' | 'loadThrough' | 'consumeOlder'> {
+  /**
+   * Read one exact bounded window around an unloaded Turn, beside the committed window.
+   * Omitted when the view has no local exact reader, in which case the jump pages history
+   * exactly as it always did.
+   */
+  readonly readWindow?: ((seq: number) => Promise<ChatReadingWindow | undefined>) | undefined
+  /**
+   * Receives one exact window when a jump reaches a Turn beyond the committed rows.
+   * @param window - the assembled window to publish.
+   * @returns whether the window was actually published; false falls back to paging.
+   */
+  readonly onExactWindow?: ((window: ChatReadingWindow) => boolean) | undefined
+  /** Return a cached page before opening, or read the missing range once confirmed. */
+  readonly restoreWindow?: ((position: ChatScrollPosition, cacheOnly: boolean) =>
+    ChatReadingWindow | Promise<ChatReadingWindow | undefined> | undefined) | undefined
   readonly firstSeq: ChatNode['anchorSeq'] | null
   readonly hasMore: boolean
   readonly loadingOlder: boolean
   readonly historyLoadStatus: SessionSnapshot['historyLoadStatus']
   readonly isOpen: boolean
+  /** A cached preview can serve a jump before the Host confirms the live window. */
+  readonly previewing?: boolean | undefined
+  readonly readRange?: ChatViewSlotProps['readRange']
+  readonly railItems?: readonly TurnRailItem[] | undefined
+  /** Whether the live list can start or consume automatic history paging. */
+  readonly liveListVisible?: boolean
+  readonly durableFirstSeq?: number | null | undefined
+}
+
+/** A detached Session page with its own navigation target and reading position. */
+export interface ChatReadingWindow extends ChatHistoryPage {
+  /** The Turn the reader clicked, so the region can align that row rather than its first. */
+  readonly anchorTurn?: number
+  /** The exact rail mark that started this jump, kept so a failed region can recover once. */
+  readonly anchorItem?: TurnRailItem
+  readonly position?: ChatScrollPosition
 }
 
 interface TurnJump {
@@ -30,10 +62,13 @@ type HistoryIntent = 'none' | 'auto' | 'manual'
 /** Owns one replaceable turn jump and the anchor retained while history loads. */
 export class ChatNavigation {
   private jump: TurnJump | null = null
+  private previewJump: { turn: number; seq: SessionSeq } | null = null
+  private restoration: { readonly position: ChatScrollPosition; readonly seq: number; requestedHead?: number | null; exact?: 'pending' | 'miss' } | null = null
   private settleFrame: number | null = null
   private historyFrame: number | null = null
   private historyIntent: HistoryIntent = 'none'
   private historyRequested = false
+  private waitingForRestore = false
 
   constructor(
     private readonly viewport: ChatViewport,
@@ -41,6 +76,7 @@ export class ChatNavigation {
     private input: ChatNavigationInput,
     private readonly onBusyTurn: (turn: number | null) => void,
     private readonly onHistoryIntent: (intent: HistoryIntent) => void = () => {},
+    private readonly onRestoring: (active: boolean) => void = () => {},
   ) {}
 
   /**
@@ -50,6 +86,7 @@ export class ChatNavigation {
   setInput(input: ChatNavigationInput): void {
     this.input = input
     this.historyRequested = false
+    if (!input.isOpen && this.restoration !== null) delete this.restoration.requestedHead
     if (!input.isOpen || input.historyLoadStatus === 'error' || !input.hasMore) this.setHistoryIntent('none')
   }
 
@@ -72,6 +109,18 @@ export class ChatNavigation {
     this.onBusyTurn(null)
   }
 
+  private finishRestoration(): void {
+    if (this.restoration === null) return
+    this.restoration = null
+    if (this.waitingForRestore) {
+      this.waitingForRestore = false
+      this.onRestoring(false)
+    }
+  }
+
+  /** Whether a saved reading anchor is awaiting authoritative coverage or geometry. */
+  get restoring(): boolean { return this.restoration !== null }
+
   /** Release a jump after reader input without cancelling an accepted history click. */
   readerInteracted(): void {
     this.clearTask()
@@ -81,23 +130,23 @@ export class ChatNavigation {
   private clearTask(): void {
     this.cancelFrame()
     this.jump = null
+    this.previewJump = null
+    this.finishRestoration()
     this.viewport.stopPreserving()
     this.viewport.cancelHistoryPrepend()
   }
 
   /**
-   * Replace the current jump with an explicit turn selection.
-   * @param item - loaded anchor or unloaded turn to fetch before landing.
+   * Reach an unloaded Turn through the ordinary paging path, skipping the exact reader.
+   *
+   * This is the recovery a view uses after a region it published failed to place the Turn: the
+   * exact path already ran and produced that window, so asking it again would spin on the same
+   * answer. The jump itself is the ordinary one, so exhaustion and the single repage still
+   * apply.
+   * @param item - the rail mark to reach.
    */
-  readonly navigateToTurn = (item: TurnRailItem): void => {
-    if (item.anchor.kind === 'loaded') {
-      this.cancel()
-      const landing = this.viewport.scrollToTurn(item.turn)
-      if (landing === null) return
-      this.reading.acceptNavigation(landing)
-      if (this.input.loadingOlder) this.viewport.beginPreserving(landing.position)
-      return
-    }
+  readonly navigateToTurnLegacy = (item: TurnRailItem): void => {
+    if (item.anchor.kind !== 'unloaded' || !this.input.isOpen) return
     this.cancel()
     this.viewport.beginPreserving()
     this.reading.pauseFollowing()
@@ -113,8 +162,100 @@ export class ChatNavigation {
     this.request(jump)
   }
 
+  /**
+   * Consume the last preview click once the view has checked its binding and epoch.
+   * @returns Whether navigation resumed on the confirmed view.
+   */
+  resumePreviewJump(): boolean {
+    const pending = this.previewJump
+    if (pending === null || this.input.previewing) return false
+    const item = this.input.railItems?.find(mark => mark.turn === pending.turn)
+    if (!this.input.isOpen || item === undefined || (item.anchor.kind === 'unloaded' && item.anchor.seq !== pending.seq)) {
+      this.cancel()
+      return false
+    }
+    this.navigateToTurn(item)
+    return true
+  }
+
+  /**
+   * Replace the current jump with an explicit turn selection.
+   * @param item - loaded anchor or unloaded turn to fetch before landing.
+   */
+  readonly navigateToTurn = (item: TurnRailItem): void => {
+    if (item.anchor.kind === 'loaded') {
+      this.cancel()
+      const landing = this.viewport.scrollToTurn(item.turn)
+      if (landing === null) return
+      this.reading.acceptNavigation(landing)
+      if (this.input.loadingOlder) this.viewport.beginPreserving(landing.position)
+      return
+    }
+    if (this.input.previewing) {
+      this.cancel()
+      const pending = { turn: item.turn, seq: item.anchor.seq }
+      this.previewJump = pending
+      this.onBusyTurn(item.turn)
+      const publish = (page?: ChatReadingWindow) => {
+        if (this.previewJump !== pending || !this.input.previewing || page === undefined
+          || !page.entries.some(entry => entry.event.seq === pending.seq)) return
+        if (this.input.onExactWindow?.({ ...page, anchorTurn: item.turn, anchorItem: item })) this.cancel()
+      }
+      const page = this.input.readRange?.(pending.seq, pending.seq + PAGE_LENGTH, true)
+      if (page instanceof Promise) void page.then(publish, () => undefined)
+      else publish(page)
+      return
+    }
+    if (!this.input.isOpen) return
+    this.cancel()
+    this.viewport.beginPreserving()
+    this.reading.pauseFollowing()
+    const jump: TurnJump = {
+      turn: item.turn,
+      seq: item.anchor.seq,
+      phase: 'loading',
+      landing: 'pending',
+      repageHead: null,
+    }
+    this.jump = jump
+    this.onBusyTurn(jump.turn)
+    // An exact window is tried first: it reaches the target without pulling every
+    // offset between the tail and it. Every other outcome pages as before, so an older Host,
+    // a cold journal, a missing Turn or a failed read still lands the ordinary way.
+    const readWindow = this.input.readWindow
+    const target = item.anchor.seq
+    if (readWindow === undefined) { this.request(jump); return }
+    void readWindow(target).then((window) => {
+      if (this.jump !== jump) return
+      // A window that does not contain the requested Turn cannot serve this jump.
+      if (window === undefined || !window.entries.some(entry => entry.event.seq === target)) {
+        this.request(jump)
+        return
+      }
+      // A published region answers the jump. Reconciling would compare the anchor against the
+      // live window and page history for a Turn that is already on screen, so the jump ends
+      // here and the view owns the landing from its own region.
+      // The clicked Turn travels with the window so the region can align that row; the window
+      // itself may begin before or after it.
+      const published = this.input.onExactWindow?.({ ...window, anchorTurn: jump.turn, anchorItem: item }) === true
+      if (!published) { this.request(jump); return }
+      this.cancel()
+    }, () => {
+      if (this.jump === jump) this.request(jump)
+    })
+  }
+
   /** Request and consume one page, retaining the click until success, exhaustion, or failure. */
   readonly loadEarlier = (): void => {
+    if (!this.input.isOpen) return
+    if (this.input.historyLoadStatus === 'error' && this.restoration !== null) {
+      if (!this.input.loadingOlder) {
+        const { durableFirstSeq, firstSeq } = this.input
+        this.requestRestoration(this.restoration, durableFirstSeq === undefined ? firstSeq : durableFirstSeq)
+      }
+      return
+    }
+    if (this.restoration !== null) return
     this.cancel()
     this.setHistoryIntent('manual')
     this.reading.pauseFollowing()
@@ -122,6 +263,14 @@ export class ChatNavigation {
       this.historyRequested = true
       this.input.loadOlder()
     } else this.requestHistoryCheck()
+  }
+
+  /** Treat upward wheel input without scroll displacement as a single explicit page request. */
+  onShortWheel(): void {
+    const input = this.input
+    if (!input.isOpen || input.liveListVisible === false || !input.hasMore || input.loadingOlder
+      || input.historyLoadStatus === 'error' || this.historyIntent !== 'none' || this.historyRequested) return
+    this.loadEarlier()
   }
 
   private setHistoryIntent(intent: HistoryIntent): void {
@@ -133,6 +282,7 @@ export class ChatNavigation {
   /** Coalesce event-driven checks; waiting never schedules its own next frame. */
   requestHistoryCheck(): void {
     if (!this.input.isOpen || this.input.historyLoadStatus === 'error') return
+    if (this.input.liveListVisible === false && this.historyIntent !== 'manual') return
     if (this.historyIntent === 'none' && (this.input.historyLoadStatus !== 'idle'
       || !this.input.hasMore || this.reading.followingTail)) return
     if (this.historyFrame !== null || typeof requestAnimationFrame !== 'function') return
@@ -144,8 +294,8 @@ export class ChatNavigation {
 
   private checkHistory(): void {
     const input = this.input
-    if (!input.isOpen || this.jump !== null || this.historyRequested || input.loadingOlder) return
-    if (input.historyLoadStatus === 'error') return
+    if (!input.isOpen || this.jump !== null || this.restoration !== null || this.historyRequested || input.loadingOlder) return
+    if (input.historyLoadStatus === 'error' || input.liveListVisible === false && this.historyIntent !== 'manual') return
     if (input.historyLoadStatus === 'pendingConsumption') {
       if (this.historyIntent === 'none') return
       if (this.reading.followingTail && this.historyIntent === 'auto') {
@@ -229,8 +379,107 @@ export class ChatNavigation {
     return true
   }
 
+  /**
+   * Start restoration without replacing the saved position if an older page is required.
+   * @param position - last known position of the reader.
+   */
+  restorePosition(position: ChatScrollPosition): void {
+    if (position.seq === undefined) return
+    this.cancel()
+    this.restoration = { position, seq: position.seq }
+    this.reading.waitForPosition()
+    this.reconcileRestoration()
+  }
+
+  /** Relinquish a pending automatic landing on new reader input. */
+  cancelRestoration(): void {
+    if (this.restoration === null) return
+    this.finishRestoration()
+    this.cancelFrame()
+  }
+
+  private reconcileRestoration(): void {
+    const restoration = this.restoration
+    if (restoration === null || this.reading.pending) return
+    this.tryRestore(restoration)
+    // A cached position already visible in the live list needs no extra render on confirmation.
+    if (!this.waitingForRestore && this.restoration === restoration
+      && (this.input.isOpen || restoration.position.historyPage !== undefined)) {
+      this.waitingForRestore = true
+      this.onRestoring(true)
+    }
+  }
+
+  private tryRestore(restoration: NonNullable<ChatNavigation['restoration']>): void {
+    const { position, seq } = restoration
+    const { isOpen, hasMore, loadingOlder, historyLoadStatus, firstSeq, durableFirstSeq } = this.input
+    const head = durableFirstSeq === undefined ? firstSeq : durableFirstSeq
+    const missingPrefix = hasMore && (head === null || head > seq)
+    if (missingPrefix && this.input.restoreWindow !== undefined) {
+      if (restoration.exact === 'pending') return
+      if (restoration.exact === undefined) {
+        const page = this.input.restoreWindow(position, !isOpen)
+        if (page instanceof Promise) {
+          restoration.exact = 'pending'
+          const finish = (window?: ChatReadingWindow) => {
+            if (this.restoration !== restoration) return
+            if (window !== undefined && this.input.onExactWindow?.(window)) this.finishRestoration()
+            else {
+              if (isOpen) restoration.exact = 'miss'
+              else delete restoration.exact
+              if (this.input.isOpen) this.reconcileRestoration()
+            }
+          }
+          void page.then(finish, () => { finish() })
+          return
+        }
+        if (page !== undefined && this.input.onExactWindow?.(page)) {
+          this.finishRestoration()
+          return
+        }
+        if (!isOpen) return
+        restoration.exact = 'miss'
+      }
+    }
+    const landing = missingPrefix ? null : this.viewport.restoreDurable(position, isOpen)
+    if (landing === 'revealing') {
+      if (this.settleFrame === null && typeof requestAnimationFrame === 'function') {
+        this.settleFrame = requestAnimationFrame(() => {
+          this.settleFrame = null
+          if (this.restoration === restoration) this.reconcileRestoration()
+        })
+      }
+      return
+    }
+    if (landing !== null) {
+      if (isOpen) {
+        this.finishRestoration()
+        this.reading.preservePosition(landing, true)
+      }
+      this.reading.refreshActiveTurn()
+      return
+    }
+    if (!isOpen) return
+    if (!missingPrefix) {
+      this.finishRestoration()
+      this.reading.followTail()
+      return
+    }
+    if (loadingOlder || historyLoadStatus === 'error' || restoration.requestedHead === head) return
+    this.requestRestoration(restoration, head)
+  }
+
+  private requestRestoration(restoration: NonNullable<ChatNavigation['restoration']>, head: number | null): void {
+    restoration.requestedHead = head
+    // loadThrough may consume a prepared page synchronously. The next committed window owns the landing.
+    void this.input.loadThrough(SessionSeq(restoration.seq)).catch(() => {
+      // Session paging owns the error state; keep the original anchor available for retry.
+    })
+  }
+
   /** Land, retry, or complete the current jump against the committed window. */
   reconcile(): void {
+    this.reconcileRestoration()
     const jump = this.jump
     if (jump === null || this.reading.pending) return
     if (jump.phase === 'loading') {
@@ -299,11 +548,12 @@ export class ChatNavigation {
  */
 export function useChatNavigation(
   viewport: ChatViewport, reading: ChatReading, input: ChatNavigationInput,
-): { navigation: ChatNavigation; busyTurn: number | null; historyPending: boolean; historyProcessing: boolean } {
+): { navigation: ChatNavigation; busyTurn: number | null; restoring: boolean; historyPending: boolean; historyProcessing: boolean } {
   const [busyTurn, setBusyTurn] = useState<number | null>(null)
   const [historyIntent, setHistoryIntent] = useState<HistoryIntent>('none')
-  const [navigation] = useState(() => new ChatNavigation(viewport, reading, input, setBusyTurn, setHistoryIntent))
+  const [restoring, setRestoring] = useState(false)
+  const [navigation] = useState(() => new ChatNavigation(viewport, reading, input, setBusyTurn, setHistoryIntent, setRestoring))
   useLayoutEffect(() => { navigation.setInput(input) }, [navigation, input])
   useLayoutEffect(() => () => { navigation.dispose() }, [navigation])
-  return { navigation, busyTurn, historyPending: historyIntent === 'manual', historyProcessing: historyIntent !== 'none' }
+  return { navigation, busyTurn, restoring, historyPending: historyIntent === 'manual', historyProcessing: historyIntent !== 'none' }
 }

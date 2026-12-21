@@ -5,8 +5,9 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { SyncedConfig } from '@deepseek-ai/dsh-client-config/types'
 import type { ConversationConfig } from '../types.ts'
 import type { ISessions, SessionBinding } from '@deepseek-ai/dsh-api-session-controller/client'
+import type {} from '@deepseek-ai/dsh-api-session-controller/remote-events'
 import { IconPaperclipOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives/client'
-import { createSnapshotStore, type BoundActions } from '@deepseek-ai/dsh-client-store'
+import { createSnapshotStore, type BoundActions, type ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 import { resolveSlotLabel } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 // Type-only service and declaration merges used by this assembly.
@@ -38,11 +39,19 @@ import type { ComposerBlock } from './contract/composer-blocks.ts'
 import { InputHub } from './input/hub.ts'
 import { createComposerFileIntake } from './input/file-intake.ts'
 import { ComposerSubmissionPolicy } from './input/submission-policy.ts'
+import { SessionOutbox, showOutboxRow, type OfflinePrompt } from './outbox/session-outbox.ts'
+import type { OutboxEntry } from './outbox/store.ts'
+import { OfflineRows, outboxLabels } from './outbox/OfflineRows.tsx'
+import { createElement } from 'react'
+import type { InjectFace } from '@deepseek-ai/dsh-client-ui-slots/client'
+import { ConversationError } from './error.ts'
 import { queueDockEntry } from './queue/QueueDock.tsx'
+import { QueueEditor, noQueueEdit } from './queue/editor.ts'
 import { EnterBehaviorRow } from './settings/EnterBehaviorRow.tsx'
 import type { EnterBehaviorRowInjected } from './settings/EnterBehaviorRow.tsx'
 import { ConversationRoot } from './skeleton/ConversationRoot.tsx'
 import { ConversationContent } from './skeleton/ConversationContent.tsx'
+import { SessionlessDraftEditor } from './input/editor/SessionlessDraftEditor.tsx'
 import { ConversationPanel } from './skeleton/ConversationPanel.tsx'
 import { ConversationHeader } from './skeleton/ConversationHeader.tsx'
 import { ConversationSession, ConversationSessionHeader } from './skeleton/ConversationSession.tsx'
@@ -88,7 +97,7 @@ const ABSENT_LEXICON = {
   subscribe: () => () => {},
 }
 const ABSENT_MENU_LAUNCHER = {
-  getSnapshot: (): string | null => null,
+  getSnapshot: (): null => null,
   subscribe: () => () => {},
 }
 const EMPTY_FILE_UPLOADS: DraftFileUploads = {}
@@ -299,7 +308,160 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
     }, 'ui-conversation: fixed stop reference')
   })
 
-  const inputHub = new InputHub(ctx, t)
+  const outbox = new SessionOutbox(sessions)
+  const noOfflineStaging = createSnapshotStore(false)
+  const noOnlineOutboxSend = createSnapshotStore(undefined)
+  const queueEditors = new Map<SessionBinding, QueueEditor>()
+  ctx.effect(() => () => {
+    for (const editor of queueEditors.values()) editor.dispose()
+    queueEditors.clear()
+  }, 'conversation: release queue editors')
+  const inputHub = new InputHub(ctx, t, (id, text, attachments, mode, quoteRanges) => {
+    const staged = outbox.available(id)
+    const state = sessions.binding(id)?.session.getSnapshot()
+    if (staged && attachments.length > 0) {
+      throw new ConversationError(t('offline.attachmentsUnsupported'), 'CONVERSATION_ATTACHMENTS_BLOCKED')
+    }
+    if (!staged && state?.historyAvailability === 'cached' && state.mutationAuthority === undefined) {
+      return Promise.resolve({ kind: 'error', text: t('offline.reasonUnknown') })
+    }
+    if (attachments.length > 0 || text.trim() === '' || (!staged && !outbox.canTrack(id))) return undefined
+    return Promise.resolve(outbox.stage(id, text, mode, quoteRanges)
+      ? { kind: 'success' } : { kind: 'error', text: t('offline.stageUnavailable') })
+  }, id => sessions.binding(id)?.session.getSnapshot().historyAvailability === 'cached',
+  binding => queueEditors.get(binding)?.ownsComposer === true,
+  (binding, mode) => { queueEditors.get(binding)?.actions.send(mode) })
+  const queueEditorFor = (id: SessionId): QueueEditor => {
+    const binding = sessions.binding(id)
+    if (binding === undefined) {
+      throw new ConversationError(`queue editor: session "${id}" resolved no binding`, 'CONVERSATION_SESSION_UNAVAILABLE')
+    }
+    const existing = queueEditors.get(binding)
+    if (existing !== undefined) return existing
+    const shell = inputHub.shellFor(binding)
+    const conversation = concreteConversation(ctx)
+    let transferAllowed = false
+    let promptAllowed = false
+    const turnSource = uiConversation.binding(binding).openTurn
+    const editor = new QueueEditor({
+      session: binding.session,
+      canBegin: () => {
+        const phase = shell.snapshot.phase
+        return (phase === 'plain' || phase === 'claimed') && composerBlocks.storeFor(id).getSnapshot() === undefined
+      },
+      canTransfer: () => transferAllowed,
+      canPrompt: () => promptAllowed && !inputHub.draftSuspended(id),
+      activeTurn: () => {
+        if (turnSource.getSnapshot() === undefined) return undefined
+        const events = binding.eventSource.getSnapshot().entries
+        const event = events.findLast(({ event }) => event.type === 'turn/start' || event.type === 'turn/end')?.event
+        return event?.type === 'turn/start' ? event.seq : undefined
+      },
+      onStart: () => { shell.dismissPopup() },
+      adopt: (draft) => {
+        const seated = conversation.createDrafts(id, [...draft.images.map(image => image.file), ...draft.picked], false)
+        const displaced = shell.adoptDraft({ ...draft, references: [] }, seated.map(entry => entry.id))
+        // A refused adoption keeps the draft that was there and releases only the new images.
+        if (displaced === undefined) {
+          conversation.releaseDraftAttachments(seated)
+          return undefined
+        }
+        // The row's own images keep their adopted bytes; restored picks are
+        // draft entries that still serialize on delivery. Both belong to this
+        // edit for cleanup.
+        const ids = seated.map(entry => entry.id)
+        return { adopted: ids.slice(0, draft.images.length), restored: ids.slice(draft.images.length), displaced }
+      },
+      release: (ids) => { conversation.releaseDraftAttachments(conversation.resolveDraftAttachments(ids)) },
+      vacate: (ids) => {
+        if (inputHub.queueImagesHidden(id)) inputHub.releaseDraftSession(id, shell)
+        shell.adoptDraft('', [])
+        conversation.releaseDraftAttachments(conversation.resolveDraftAttachments(ids))
+      },
+      composer: () => {
+        const state = shell.snapshot
+        const present = conversation.resolveDraftAttachments(state.attachmentIds)
+        return {
+          ...shell.draftSnapshot,
+          attachmentIds: state.attachmentIds,
+          imagesHidden: inputHub.queueImagesHidden(id),
+          images: present.flatMap(attachment => attachment.kind === 'image'
+            ? [{ id: attachment.id, file: attachment.file }]
+            : []),
+        }
+      },
+      observe: (listener) => {
+        const offInput = shell.state.subscribe(listener)
+        const offUploads = conversation.fileUploads.subscribe(listener)
+        return () => { offInput(); offUploads() }
+      },
+      // The ordinary draft-attachment serialization: generic files cite their
+      // staged receipt and an upload that has not settled rejects the send.
+      serializeAttachments: async ids => [...await conversation.serializeDraftAttachments(ids).then(result => result.attachments)],
+    })
+    const allowTransfer = ctx.uiSession.whenAccess(id, 'session/updateQueueAdvanced', () => {
+      transferAllowed = true
+      editor.refresh()
+      return () => { transferAllowed = false; editor.refresh() }
+    })
+    const allowPrompt = ctx.uiSession.whenAccess(id, 'session/prompt', () => {
+      promptAllowed = true
+      editor.refresh()
+      return () => { promptAllowed = false; editor.refresh() }
+    })
+    const stopTurn = turnSource.subscribe(() => { editor.refresh() })
+    queueEditors.set(binding, editor)
+    binding.ctx.effect(() => () => {
+      editor.dispose()
+      if (editor.ownsComposer) inputHub.releaseDraftSession(id, shell)
+      stopTurn()
+      allowPrompt()
+      allowTransfer()
+      queueEditors.delete(binding)
+    }, 'conversation: queue editor')
+    return editor
+  }
+  ctx.inject(['remote', 'connection'], (scope) => {
+    const { generation: generations } = scope.get('connection') as { generation: ObservableSnapshot<{ readonly id: number } | undefined> }
+    const currentGeneration = () => generations.getSnapshot()?.id
+    let generation = currentGeneration()
+    let lastGeneration = generation
+    let rejected = false
+    const trackGeneration = (): void => {
+      const next = currentGeneration()
+      if (next === generation) return
+      generation = next
+      if (next !== undefined) lastGeneration = next
+      outbox.suspend()
+      rejected = false
+      inputHub.suspendDraftAuthorization()
+    }
+    scope.effect(() => generations.subscribe(trackGeneration), 'conversation: draft authorization generation')
+    scope.remote.$on('api-session/history-owner', ({ ownerEpoch, supportsExpectedPromptTurn }) => {
+      if (rejected || generation === undefined) return
+      inputHub.authorizeDraftOwner(ownerEpoch)
+      if (supportsExpectedPromptTurn === true) outbox.authorize(ownerEpoch)
+      else outbox.clear()
+    })
+    scope.remote.$on('api-session/history-route', (route) => {
+      if (!rejected && generation !== undefined) inputHub.authorizeDraftRoute(route)
+    })
+    scope.remote.$on('api-session/history-unshared', (invalidation) => { inputHub.invalidateDraftRouteSession(invalidation) })
+    scope.remote.$on('api-session/removed', (id) => { inputHub.releaseDraftSession(id); outbox.clear(id) })
+    scope.on('connection/authentication-rejected', ({ generation: ended }) => {
+      if (ended !== generation && !(generation === undefined && ended === lastGeneration)) return
+      rejected = true
+      outbox.clear()
+      inputHub.resetDraftAuthorization()
+    })
+    scope.on('connection/history-authorization-ended', ({ generation: ended }) => {
+      if (ended !== generation || rejected) return
+      rejected = true
+      outbox.suspend()
+      inputHub.suspendDraftAuthorization()
+    })
+    scope.effect(() => () => { inputHub.resetDraftAuthorization(); outbox.clear() }, 'conversation: draft authorization')
+  })
   const composerBlocks = new ComposerBlockRegistry()
 
   ctx.inject(['commandUi'], (scope) => {
@@ -344,6 +506,7 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
     },
   }, ConversationRoot)
 
+  const renderDraftEditor: ConversationInjected['renderDraftEditor'] = props => createElement(SessionlessDraftEditor, props)
   const registerConversationContent = () => slots.registerFactory({
     name: 'conversation.content',
     scope: 'session-maybe',
@@ -356,6 +519,8 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
       'conversation.hero.frame': { kind: 'hoc', scope: 'root' },
       'conversation.hero.brand.mark': { kind: 'single', scope: 'root' },
       'conversation.hero.workspace': { kind: 'single', scope: 'root' },
+      'conversation.hero.draftTarget': { kind: 'hoc', scope: 'root' },
+      'conversation.hero.draftComposer': { kind: 'hoc', scope: 'root' },
       'conversation.hero.agentPreset': { kind: 'single', scope: 'session-maybe' },
       'conversation.hero.options': { kind: 'list', scope: 'session' },
     },
@@ -364,11 +529,12 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
       widthControls: { scope: 'root' },
     },
     inject: (sessionId: SessionId | undefined): ConversationInjected => ({
+      renderDraftEditor,
       hooks: {
         composerBlock: sessionId === undefined ? ABSENT_BLOCK : composerBlocks.storeFor(sessionId),
       },
       moveDraft: (nextId) => {
-        if (sessionId !== undefined && nextId !== sessionId) {
+        if (sessionId !== undefined && nextId !== sessionId && !inputHub.draftSuspended(sessionId) && !inputHub.draftSuspended(nextId)) {
           const from = inputHub.shell(sessionId)
           // A draft with a submission in flight stays with the Session that is admitting it.
           if (from.snapshot.phase !== 'plain' && from.snapshot.phase !== 'claimed') return
@@ -491,6 +657,9 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
           stop: undefined,
           retry: undefined,
           hooks: {
+            offlineStaging: noOfflineStaging,
+            onlineOutboxSend: noOnlineOutboxSend,
+            queueEdit: noQueueEdit,
             stopShortcut,
             busyEnter: submissionPolicy.busyEnter,
             fileUploads: ABSENT_FILE_UPLOADS,
@@ -504,11 +673,12 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
       const shell = inputHub.shell(sessionId)
       const inputTriggers = inputHub.inputTriggers(sessionId)
       const bridge = hostPathBridge()
+      const queueEditor = queueEditorFor(sessionId)
       return {
         registerFileIntake: fileIntake,
         keyboard: shell,
         addFiles: (files, directories = new Set()) => {
-          if (sessions.binding(sessionId) === undefined) return t('file.sessionUnavailable')
+          if (sessions.binding(sessionId) === undefined || inputHub.draftSuspended(sessionId)) return t('file.sessionUnavailable')
           const { phase } = shell.snapshot
           if (phase === 'adjudicating' || phase === 'submitting' || phase === 'sending') {
             return t('attachment.dropBlocked')
@@ -553,11 +723,12 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
         },
         resolveDraftAttachments: ids => conversation.resolveDraftAttachments(ids),
         retryFileUpload: (id) => {
-          if (sessions.binding(sessionId) !== undefined) conversation.retryFileUpload(sessionId, id)
+          if (sessions.binding(sessionId) === undefined || !shell.snapshot.attachmentIds.includes(id)) return
+          conversation.retryFileUpload(sessionId, id)
         },
         toggleCommandMenu: inputTriggers === undefined
           ? undefined
-          : (selection) => {
+          : (selection, composerId) => {
             shell.dismissPopup()
             const snapshot = shell.snapshot
             inputTriggers.toggleSource('command', {
@@ -566,11 +737,15 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
               quoted: false,
               position: snapshot.draft.slice(0, selection.start).trim() === '' ? 'leading' : 'inline',
               span: { ...selection, draftRev: snapshot.draftRev },
-            })
+            }, composerId)
           },
         stop: () => { stop(sessionId) },
         retry: (failureSeq) => { inputHub.retry(sessionId, failureSeq) },
+        queueEditor: queueEditor.actions,
         hooks: {
+          queueEdit: queueEditor.view,
+          offlineStaging: outbox.availability(sessionId),
+          onlineOutboxSend: outbox.onlineSend(sessionId),
           stopShortcut,
           busyEnter: submissionPolicy.busyEnter,
           fileUploads: conversation.fileUploads,
@@ -600,7 +775,25 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
     input: inputHub,
     blocks: composerBlocks,
     maxConcurrentFileUploads: fileUploadLimit,
+    draftBlock: (id: SessionId) => inputHub.draftSuspended(id) ? t('offline.attachmentsUnsupported') : undefined,
   })
   ctx.plugin(todoDockEntry)
-  ctx.plugin(queueDockEntry)
+  type OfflineDockInjected = Omit<Parameters<typeof OfflineRows>[0], 'entries'> & {
+    hooks: { offlineEntries: ObservableSnapshot<readonly OutboxEntry<OfflinePrompt>[]> }
+  }
+  function OfflineDock({ useOfflineEntries, ...props }: InjectFace<OfflineDockInjected>) {
+    const entries = useOfflineEntries(value => value).filter(showOutboxRow)
+    return entries.length === 0 ? null : createElement(OfflineRows, { ...props, entries })
+  }
+  ctx.plugin(queueDockEntry(queueEditorFor))
+  slots.inject('conversation.input.dock', () => slots.register({
+    name: 'conversation.input.dock', id: 'offline-prompts', order: 19,
+    inject: (sessionId: SessionId): OfflineDockInjected => ({
+      hooks: { offlineEntries: outbox.queue.snapshotFor(sessionId) },
+      labels: outboxLabels(t),
+      edit: (id, text, mode, ranges) => outbox.edit(sessionId, id, text, mode, ranges),
+      remove: id => outbox.queue.remove(sessionId, id),
+      retry: id => outbox.retry(sessionId, id),
+    }),
+  }, OfflineDock))
 }

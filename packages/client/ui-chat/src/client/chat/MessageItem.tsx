@@ -5,7 +5,7 @@ import type { InjectFace, PropsRenderFactories, PropsRenderSlots } from '@deepse
 import type { UserTextFacts } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import {
   DisclosureRow, IconBranchOutlineRegular, IconWarningOutlineRegular, IconWifiOffOutlineRegular, IconWifiOutlineRegular,
-  InspectButton, JsonBlock, StateDot,
+  InspectButton, joinUserTextBlocks, JsonBlock, StateDot,
 } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type {
   ChatNodeOwnerProps, ChatNodeViewProps, ChatViewSlotProps, UserContentAttachment, UserContentData, UserContentInput,
@@ -18,30 +18,21 @@ import { MessageIconActions } from './MessageIconActions.tsx'
 import a11yCss from './accessibility.module.css'
 import css from './MessageItem.module.css'
 
-const EMPTY_TEXT_FACTS: Readonly<Partial<UserTextFacts>> = {}
-
-type UserImage = Extract<UserMessageNode['content'][number], { type: 'image' }>
-type UserFile = Extract<UserMessageNode['content'][number], { type: 'file' }>
-function contentParts(content: readonly unknown[]): {
-  text: string
-  attachments: UserContentAttachment[]
-  rest: unknown[]
-} {
-  const texts: string[] = []
+function contentParts(content: readonly Partial<UserMessageNode['content'][number]>[]) {
+  const texts = []
   const attachments: UserContentAttachment[] = []
   const rest: unknown[] = []
   for (const block of content) {
-    const b = block as { type?: string; text?: string; attachment?: unknown }
-    if (b.type === 'text' && typeof b.text === 'string') texts.push(b.text)
-    else if (b.type === 'image' && b.attachment !== undefined) {
-      attachments.push({ type: 'image', image: { attachment: (b as UserImage).attachment } })
+    if (block.type === 'text' && typeof block.text === 'string') texts.push({ ...block, text: block.text })
+    else if (block.type === 'image' && block.attachment !== undefined) {
+      attachments.push({ type: 'image', image: { attachment: block.attachment } })
     }
-    else if (b.type === 'file' && b.attachment !== undefined) {
-      attachments.push({ type: 'file', file: (b as UserFile).attachment })
+    else if (block.type === 'file' && block.attachment !== undefined) {
+      attachments.push({ type: 'file', file: block.attachment })
     }
     else rest.push(block)
   }
-  return { text: texts.join(''), attachments, rest }
+  return { ...joinUserTextBlocks(texts), attachments, rest }
 }
 
 function retrySeconds(milliseconds: number): number {
@@ -209,9 +200,9 @@ const NO_MESSAGE_SOURCE: PropsRenderSlots<'conversation.chat.user.before'>['rend
 function UserStyleBubble({
   node, renderSlotChain, content, loadImage, renderFactorySlot, actions,
   pending = false, echo = false, batchStart = false,
-  referenceLabels, skillNames, previewAttachments, facts: inputFacts = EMPTY_TEXT_FACTS, interactive = false,
+  referenceLabels, skillNames, previewAttachments, interactive = false,
 }: {
-  content: readonly unknown[]
+  content: UserMessageNode['content']
   renderFactorySlot: PropsRenderFactories['renderFactorySlot']
   /** Optional IconActions (or similar) below the bubble; receives the joined text. */
   actions?: (text: string) => ReactNode
@@ -231,8 +222,6 @@ function UserStyleBubble({
   skillNames?: readonly string[]
   /** Local submission-echo attachments replacing the content-derived attachment sequence. */
   previewAttachments?: readonly UserContentAttachment[]
-  /** Inputs used by text transforms, separate from row and rendering props. */
-  facts?: Readonly<Partial<UserTextFacts>>
 } & Pick<ChatNodeOwnerProps, 'loadImage'> & Pick<UserContentInput, 'interactive'>): ReactNode {
   const parts = useMemo(() => contentParts(content), [content])
   const prepared = useMemo<UserContentData>(() => ({
@@ -242,10 +231,10 @@ function UserStyleBubble({
     ...(referenceLabels === undefined ? {} : { referenceLabels }),
   }), [parts, previewAttachments, referenceLabels])
   const facts = useMemo<Readonly<Partial<UserTextFacts>>>(() => ({
-    ...inputFacts,
+    ...(parts.quoteRanges === undefined ? {} : { quoteRanges: parts.quoteRanges }),
     ...(referenceLabels === undefined ? {} : { sessionLabels: referenceLabels }),
     ...(skillNames === undefined ? {} : { skillNames }),
-  }), [inputFacts, referenceLabels, skillNames])
+  }), [parts.quoteRanges, referenceLabels, skillNames])
   return (
     <div
       className={css.userRow}
@@ -272,7 +261,7 @@ function UserStyleBubble({
  * @returns the pending steering bubble.
  */
 export function PendingSteeringBubble({ content, loadImage, renderFactorySlot, t }: {
-  content: readonly unknown[]
+  content: UserMessageNode['content']
   renderFactorySlot: PropsRenderFactories['renderFactorySlot']
   t: ChatViewSlotProps['t']
 } & Pick<ChatNodeOwnerProps, 'loadImage'>): ReactNode {
@@ -310,10 +299,11 @@ export function PendingSubmissionBubble({ submission, loadImage, renderFactorySl
   renderFactorySlot: PropsRenderFactories['renderFactorySlot']
   t: ChatViewSlotProps['t']
 } & Pick<ChatNodeOwnerProps, 'loadImage'>): ReactNode {
-  const content = useMemo(
-    () => (submission.text === '' ? [] : [{ type: 'text', text: submission.text }]),
-    [submission.text],
-  )
+  const { text, quoteRanges } = submission
+  const content = useMemo<UserMessageNode['content']>(() => {
+    if (text === '') return []
+    return [{ type: 'text', text, ...(quoteRanges === undefined ? {} : { quoteRanges }) }]
+  }, [text, quoteRanges])
   const previewAttachments = useMemo<readonly UserContentAttachment[]>(
     () => submission.attachments.map(attachment => attachment.type === 'image'
       ? {
@@ -401,17 +391,19 @@ export const UserMessageNodeView = memo(function UserMessageNodeView({
 })
 
 /** Injected-context keyed Chat renderer. */
-export const ContextMessageNodeView = memo(function ContextMessageNodeView({ node, t }: ChatNodeViewProps<'context'>) {
+export const ContextMessageNodeView = memo(function ContextMessageNodeView({
+  node, t, renderSlotChain,
+}: ChatNodeViewProps<'context'> & Pick<PropsRenderSlots<'conversation.chat.context.relay'>, 'renderSlotChain'>) {
   const data = node.data
-  return (
-    <ContextInjectionRow
+  return renderSlotChain('conversation.chat.context.relay', { message: data, waking: false }, {
+    fallback: <ContextInjectionRow
       content={data.content}
       source={data.source}
       producer={data.producer}
       form={data.form}
       t={t}
-    />
-  )
+    />,
+  })
 })
 
 /** Automatic compaction keyed Chat renderer. */

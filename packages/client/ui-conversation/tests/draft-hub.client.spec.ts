@@ -42,14 +42,14 @@ async function storedSession(draft: unknown) {
     await sessions.disposeScopes()
     await ctx.fiber.dispose()
   })
-  ctx.provide('sessions', sessions)
+  const withdrawSessions = ctx.provide('sessions', sessions)
   await sessions.add({ id })
   const reference = sessions.retain(id)
   onTestFinished(() => { reference.release() })
   await reference.ready
   const binding = reference.binding
   const hub = new InputHub(ctx, makeTranslate(zh, {}))
-  return { ctx, sessions, id, key, raw, reference, binding, hub }
+  return { ctx, sessions, id, key, raw, reference, binding, hub, withdrawSessions }
 }
 
 async function fixture(draft: unknown) {
@@ -91,7 +91,7 @@ function catalog(initial: readonly string[]) {
 function controller(lexicon: () => InputTriggerController['lexicon']): InputTriggerController {
   return {
     get lexicon() { return lexicon() },
-    launcher: createSnapshotStore<string | null>(null),
+    launcher: createSnapshotStore<ReturnType<InputTriggerController['launcher']['getSnapshot']>>(null),
     track: () => {},
     arbitrate: () => 'pass',
     onSpace: () => false,
@@ -288,6 +288,23 @@ it('reconnects a replacement lexicon source on an explicit subscription refresh'
   await vi.waitFor(() => { expect(textReferences(b.shell)).toEqual(['/saved']) })
   expect(b.shell.draftSnapshot).toBe(draft)
   expect(draft.references).toEqual(saved.references)
+})
+
+it('detaches the editor after Session withdrawal without asking the retired trigger provider to track', async () => {
+  const b = await fixture(saved)
+  const source = catalog(['saved'])
+  const triggers = controller(() => source.source)
+  const track = vi.spyOn(triggers, 'track')
+  await b.ctx.plugin(TriggerProvider, { controller: triggers }).await()
+  b.shell.editor.setRootElement(document.createElement('div'))
+  b.shell.setDraft('/saved')
+  expect(track).toHaveBeenCalled()
+  track.mockClear()
+  b.withdrawSessions()
+  expect(b.ctx.get('sessions')).toBeUndefined()
+  b.shell.editor.setRootElement(null)
+  b.shell.dismissPopup()
+  expect(track).not.toHaveBeenCalled()
 })
 
 it('unsubscribes the lexicon and refuses the old binding after Session disposal', async () => {

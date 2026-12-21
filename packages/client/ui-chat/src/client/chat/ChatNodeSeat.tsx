@@ -11,6 +11,7 @@ import { turnProcessAlwaysOpen } from '../contract/turn-process.ts'
 import { turnProcessOpen } from '../stores.ts'
 import { hiddenOrCollapsing } from './flow-motion.ts'
 import { stepRunsGrouped } from './step-process.ts'
+import { useGroupContent } from './use-group-content.ts'
 import css from './ChatView.module.css'
 
 interface ChatNodeSeatProps extends ChatNodeOwnerProps {
@@ -38,11 +39,6 @@ function turnDataOf(node: ChatNode | undefined): ConversationLocationDataStore<C
   return location?.kind === 'turn' || location?.kind === 'step' ? location.turn.data : undefined
 }
 
-function turnOf(node: ChatNode | undefined): number | undefined {
-  const location = node?.location
-  return location?.kind === 'turn' || location?.kind === 'step' ? location.turn.turn : undefined
-}
-
 /**
  * Subscribe, apply Turn-process visibility, and dispatch one stable Context key.
  * Policy reads select this seat's own conclusion, so a mode change re-renders
@@ -56,7 +52,13 @@ export const ChatNodeSeat = memo(function ChatNodeSeat({
   const bottom = useChatNodeBottom(nodeKey)
   const node = useChatNode(nodeKey)
   const routedNode = node as ChatNode | undefined
-  const turn = turnOf(routedNode)
+  const location = node?.location
+  const renderedTurn = location?.kind === 'turn' || location?.kind === 'step' ? location.turn : undefined
+  const turn = renderedTurn?.turn
+  // A region that hides forking supplies no handler, so this seat offers no branch action.
+  const forkFromNode = useCallback<NonNullable<ChatNodeOwnerProps['forkAt']>>((seq, boundary = renderedTurn) => {
+    if (forkAt !== undefined && boundary?.end?.seq === seq) forkAt(seq, boundary)
+  }, [forkAt, renderedTurn])
   const processPresentation = useChatNodeProcess(nodeKey)
   const processSpec = processPresentation?.spec
   const storedOpen = useStore(state => processSpec !== undefined
@@ -79,14 +81,13 @@ export const ChatNodeSeat = memo(function ChatNodeSeat({
     && processPresentation.turn === processSpec.turn
     && (processPresentation.turnStarted || processPresentation.turnClosed)
   // With every reply kept, an Assistant reply stays outside whole-Turn folding; its reasoning remains process content.
-  const replyRow = keepReplies
-    && routedNode?.kind === 'assistant-step'
-    && groupPart !== 'reasoning'
+  const hasReply = routedNode?.kind === 'assistant-step' && groupPart !== 'reasoning'
     && hasAssistantReplyContent(routedNode.data.blocks)
-  const processMember = routedNode !== undefined
+  const replyRow = keepReplies && hasReply
+  const inProcess = routedNode !== undefined && !isAtOrOutside(routedNode, 'turn')
+  const processMember = inProcess
     && processWindowReady
     && !replyRow
-    && !isAtOrOutside(routedNode, 'turn')
     && routedNode.anchorSeq >= processSpec.processStartSeq
     && (liveProcess || processSpec.answerAnchorSeq === null || routedNode.anchorSeq < processSpec.answerAnchorSeq
       || (groupPart === 'reasoning' && routedNode.kind === 'assistant-step' && routedNode.data.step === processSpec.answerStep))
@@ -120,37 +121,43 @@ export const ChatNodeSeat = memo(function ChatNodeSeat({
     if (processMember) setOpen(true)
   }, [processMember, setOpen])
   const truncatedLabel = useCallback((total: number) => t('json.truncated', { total }), [t])
-  const wrapperRef = useGroupAction(processHidden, revealProcess)
+  const { mounted, onHidden } = useGroupContent(processHidden && processMember, hasReply)
+  const wrapperRef = useGroupAction(processHidden, revealProcess, processMember ? onHidden : undefined)
   const [disclosureReset] = useState(() => createSnapshotStore(0))
   const turnData = turnDataOf(routedNode)
-  const hookContext = useMemo<ChatNodeHookContext>(
-    () => ({ turnData, disclosureReset, useGroupAction, usePresentation }),
-    [turnData, disclosureReset, useGroupAction, usePresentation],
-  )
+  const hookContext = useMemo<ChatNodeHookContext>(() => ({
+    turnData, disclosureReset, useGroupAction, usePresentation,
+    disclosureScope: { owner: inProcess && turn !== undefined ? turn : 'standalone', nodeKey, useStore, actions },
+  }), [turnData, disclosureReset, useGroupAction, usePresentation, inProcess, turn, nodeKey, useStore, actions])
+  // Automatic folds bypass setTurnProcessOpen. Focus protection can still veto the hide.
+  const reset = useStore(state => processMember && processHidden && turn !== undefined
+    && state.expandedDisclosures[turn] !== undefined)
   useEffect(() => {
     if (processMember && processHidden && wrapperRef.current !== null && hiddenOrCollapsing(wrapperRef.current)) {
       disclosureReset.set(disclosureReset.getSnapshot() + 1)
+      if (reset && turn !== undefined) actions.resetDisclosures(turn)
     }
-  }, [processMember, processHidden, wrapperRef, disclosureReset])
+  }, [processMember, processHidden, wrapperRef, disclosureReset, actions, reset, turn])
   const turnOpen = routedNode?.location.kind === 'turn' || routedNode?.location.kind === 'step'
     ? routedNode.location.turn.status === 'open'
     : false
   const stepRunsGroupedHere = usePresentation(policy =>
     stepRunsGrouped(policy.stepGrouping, turnOpen, bottom === true && deferCollapse))
-  const owner = useMemo<ChatNodeOwnerProps | null>(() => node === undefined
-    ? null
-    : {
+  const owner = useMemo<ChatNodeOwnerProps | null>(() => {
+    if (node === undefined) return null
+    return {
       ...groupPart === undefined ? {} : { groupPart },
       cwd,
       openFile,
       inspectCall,
       inspectRequest,
-      forkAt,
+      ...(forkAt === undefined ? {} : { forkAt: forkFromNode }),
       loadImage,
       turnProcess,
       stepRunsGrouped: stepRunsGroupedHere,
-    }, [
-    node, groupPart, cwd, openFile, inspectCall, inspectRequest, forkAt,
+    }
+  }, [
+    node, groupPart, cwd, openFile, inspectCall, inspectRequest, forkAt, forkFromNode,
     loadImage, turnProcess, stepRunsGroupedHere,
   ])
   if (routedNode === undefined || owner === null) return null
@@ -167,13 +174,15 @@ export const ChatNodeSeat = memo(function ChatNodeSeat({
       data-chat-flow-key={flowKey}
       data-chat-paging-anchor={routedNode.kind !== 'turn-process' || undefined}
       data-chat-node-key={routedNode.key}
+      data-chat-reading-seq={routedNode.readingSeq === undefined && Number.isSafeInteger(routedNode.anchorSeq)
+        ? routedNode.anchorSeq : routedNode.readingSeq ?? undefined}
       data-chat-group-part={groupPart}
       data-chat-flow-kind={routedNode.kind}
       data-chat-turn={turn}
       data-turn-process-member={processMember || undefined}
       data-turn-process-hidden={processHidden || undefined}
     >
-      {renderSlot('conversation.chat.node', routedOwner, {
+      {mounted && renderSlot('conversation.chat.node', routedOwner, {
         entryKey: routedNode.kind,
         hookContext,
         fallback: (

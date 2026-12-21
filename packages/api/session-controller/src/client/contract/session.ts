@@ -7,12 +7,13 @@
  * must stub); implementation-internal wire-frame dispatch stays on the class,
  * invisible out here.
  */
-import type { FileAttachmentRef, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
+import type { FileAttachmentRef, ImageAttachmentRef, PromptQuoteRange } from '@deepseek-ai/dsh-attachment'
 import type { MessageId } from '@deepseek-ai/dsh-llm/types'
 import type { SessionId, SessionSeq } from '@deepseek-ai/dsh-session/types'
 import type { RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
 import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
-import type { PromptContentPart, QueueAction, SessionRequestId } from '../../types.ts'
+import type { SeekHistoryAuthority, SeekHistoryWindow } from '../sessions/desktop-history.ts'
+import type { PromptContentPart, QueueAction, SessionPromptRequest, SessionRequestId, SessionUpdateQueueValue } from '../../types.ts'
 import type { PendingSubmissionAttachment, SessionSnapshot } from './snapshot.ts'
 
 /**
@@ -30,10 +31,14 @@ export type PendingSubmissionRetirement =
 
 /** Input registering one local submission echo ahead of its prompt call. */
 export interface BeginSubmissionInput {
+  /** A previously allocated identity, for a submission staged before dispatch. */
+  readonly requestId?: SessionRequestId
   /** Delivery mode used with the upcoming prompt. */
   readonly mode: 'queue' | 'steer'
   /** Prompt text exactly as the upcoming prompt will send it. */
   readonly text: string
+  /** Explicit quotations in the submitted text, including Markdown prefixes. */
+  readonly quoteRanges?: PromptQuoteRange[]
   /** Ordered image previews and durable file metadata matching the upcoming prompt attachments. */
   readonly attachments: readonly PendingSubmissionAttachment[]
   /**
@@ -64,12 +69,36 @@ export interface ProjectionsFace {
   faceOf(key: string): ObservableSnapshot<unknown>
 }
 
+/** Reading position owned by one authorized, retained Session history generation. */
+export interface SessionReadingPosition {
+  /** Read a detached value, or undefined after eviction, revocation, or release. */
+  read(): unknown
+  /**
+   * Save a small JSON position while this handle remains valid.
+   * @param value - a small JSON value, or undefined to remove it.
+   * @param options - the main view may request a tail opening without replaying its consumed pages.
+   */
+  write(value: unknown, options?: { atTail: boolean }): void
+}
+
 /** Identity plus the behavior verbs features may invoke on a session. */
 export interface ISession {
+  /**
+   * Register a synchronous reading-position sample before this binding is released.
+   * @param flush - saves pending reading state while the view still owns its position handle.
+   * @returns unregisters this callback.
+   */
+  registerReadingPositionFlush?(flush: () => void): () => void
   /** The session's host identity (agent id — same axis). */
   readonly sessionId: SessionId
   /** Host-computed projection values by key (the useProjection seat). */
   readonly projections: ProjectionsFace
+  /**
+   * Borrow a reading position for the currently displayed history generation, when supported.
+   * @param key - the reader's stable key.
+   * @returns a handle valid until that generation or the retained binding ends.
+   */
+  readingPosition?(key: string): SessionReadingPosition | undefined
   /**
    * Register one local submission echo before the caller serializes and sends
    * the prompt. The echo reconciles against Host events from then on, and
@@ -81,7 +110,8 @@ export interface ISession {
    * queue acceptance. Identified failures retire submissions that have not
    * already reached durable admission.
    * @param input - echo content and the optional settlement callback.
-   * @returns the minted identity for {@link prompt} plus the pre-prompt abandon path.
+   * @returns the request identity for {@link prompt} plus the pre-prompt abandon path.
+   * @throws if the request ID already owns a pending echo. The existing echo stays registered.
    */
   beginSubmission(input: BeginSubmissionInput): SubmissionHandle
   /**
@@ -93,6 +123,9 @@ export interface ISession {
    * @param mode - 'queue' appends a turn; 'steer' interrupts the running one.
    * @param signal - optional caller cancellation for the complete admission round-trip.
    * @param requestId - identity from {@link beginSubmission}; a failed identified prompt retires its echo.
+   * @param expectedTurn - optional exact active Turn required for conditional steering.
+   * @param expectedRouteEpoch - optional exact verified relay route required for a staged prompt.
+   * @param queueEditDelivery - durable send or receipt-only check for a transferred queue draft.
    * @returns acceptance, or the business error (also mirrored into snapshot.promptError).
    */
   prompt(
@@ -100,6 +133,9 @@ export interface ISession {
     mode: 'queue' | 'steer',
     signal?: AbortSignal,
     requestId?: SessionRequestId,
+    expectedTurn?: SessionPromptRequest['expectedTurn'],
+    expectedRouteEpoch?: string,
+    queueEditDelivery?: SessionPromptRequest['queueEditDelivery'],
   ): Promise<RemoteResult<{ accepted: true }>>
   /**
    * Resolve one stored image using this Session's gateway permission scope.
@@ -109,13 +145,15 @@ export interface ISession {
   readAttachment(
     attachment: ImageAttachmentRef,
   ): Promise<RemoteResult<{ attachment: ImageAttachmentRef; data: Uint8Array<ArrayBuffer> }>>
+  /** Whether the current live route and Inbox support advanced queue actions. */
+  canUpdateQueue?(): boolean
   /**
-   * Apply one edit, remove, or Steer action to a still-pending queue occurrence.
+   * Apply a queue action through the live Session route.
    * @param itemId - agent-owned inbox occurrence identity.
    * @param action - requested queue operation.
    * @returns acceptance, or a business/transport error.
    */
-  updateQueue(itemId: MessageId, action: QueueAction): Promise<RemoteResult<{ accepted: true }>>
+  updateQueue(itemId: MessageId, action: QueueAction): Promise<RemoteResult<SessionUpdateQueueValue>>
   /**
    * Cancel the running turn. Pending queued work remains and resumes in FIFO
    * order after the Host reaches cancellation quiescence.
@@ -157,6 +195,35 @@ export interface ISession {
    * @returns completion once covered, exhausted, superseded, or failed soft.
    */
   loadThrough(seq: SessionSeq): Promise<void>
+  /**
+   * Read one exact bounded window by its own offsets, beside the committed window.
+   *
+   * The answer is never prepended: it covers only the offsets it names, so a caller renders
+   * it in its own region and the rows around it stay absent rather than implied. The
+   * committed window, live follow, projections and assistant frames do not wait for it.
+   * @param startSeq - Inclusive first wanted offset.
+   * @param endSeq - Exclusive last wanted offset, at most one logical page wide.
+   * @returns the requested entries with the generation that authorized them, or a miss the
+   *   caller resolves through its ordinary paging path.
+   */
+  seekHistory(startSeq: number, endSeq: number): Promise<SeekHistoryWindow | undefined>
+  /**
+   * Read a retained target synchronously, including while a cached opening awaits follow.
+   * @param startSeq Inclusive first offset.
+   * @param endSeq Exclusive last offset, at most one logical page wide.
+   * @returns A fully covered range under current authority, or a miss without starting a read.
+   */
+  peekHistory?(startSeq: number, endSeq: number): SeekHistoryWindow | undefined
+  /**
+   * Whether a captured read authority still describes this Session.
+   * @param authority - the authority recorded when the read was dispatched.
+   * @returns whether bytes produced under it may still be published.
+   */
+  holdsSeekAuthority(authority: SeekHistoryAuthority): boolean
+  /** Register the document's session-local history removal observer. */
+  observeDesktopHistoryRetirement?(
+    observer: (revision: number, apply: () => number | undefined, acknowledge: () => void) => void,
+  ): () => void
   /**
    * Execute one slash-command line against this session's agent — pure
    * admission semantics (the host executor durably logs the lifecycle).

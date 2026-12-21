@@ -8,6 +8,7 @@ import { ChatGroupSeat } from './ChatGroupSeat.tsx'
 import { PendingSteeringBubble, PendingSubmissionBubble } from './MessageItem.tsx'
 import { chatRenderKey } from './render-entry.ts'
 import { RunningStatus } from './RunningStatus.tsx'
+import { useVirtualFlow } from './virtual-flow.ts'
 
 /** A local submission echo, or a Host-pending steering item without a local submission. */
 type PendingInput = ChatFlowSlotProps['pendingInputs'][number]
@@ -23,16 +24,22 @@ function isTranscriptEcho(item: PendingInput): boolean {
 }
 
 /** Render the flow without adding a DOM parent or changing keyed row positions. */
-export const ChatFlow = memo(function ChatFlow({
-  entries, pendingInputs, lastInputTurn, deferCollapse,
-  useSession, useChat, useChatNode, useChatNodeBottom, useChatNodeProcess, useChatGroup, usePresentation, useConnectionState,
-  useStore, actions, renderSlot, renderFactorySlot, t, useGroupAction, useGroupHeaderAction,
-  cwd, openFile, inspectCall, inspectRequest, forkAt, loadImage,
-}: ChatFlowSlotProps) {
+export const ChatFlow = memo(function ChatFlow(props: ChatFlowSlotProps) {
+  const scope = props.useHistoryScope()
+  const {
+    entries, pendingInputs, lastInputTurn, deferCollapse,
+    useSession, usePresentation, useConnectionState, useStore, actions,
+    renderSlot, renderFactorySlot, t, useGroupAction, useGroupHeaderAction,
+    cwd, openFile, inspectCall, inspectRequest, forkAt, loadImage,
+  } = props
+  const live = scope === undefined
+  const { useChat, useChatNode, useChatNodeBottom, useChatNodeProcess, useChatGroup } = scope ?? props
   const nodeStore = useChat(snapshot => snapshot.nodes)
   const running = useSession(snapshot => snapshot.running)
   const disconnected = useConnectionState(state => state === 'disconnected' || state === 'connecting')
-  const latestTurnAnchor = useChat(snapshot => snapshot.navigation.items().at(-1)?.anchorKey)
+  // Old rows never carry live activity: the running Turn and its start time belong to the
+  // live window, so a historical region reads neither and renders no status row.
+  const latestTurnAnchor = useChat(snapshot => live ? snapshot.navigation.items().at(-1)?.anchorKey : undefined)
   const runningStartTime = useChatNode(latestTurnAnchor ?? '', (node) => {
     const location = node?.location
     return location?.kind === 'turn' || location?.kind === 'step'
@@ -43,19 +50,28 @@ export const ChatFlow = memo(function ChatFlow({
     const location = node?.location
     return (location?.kind === 'turn' || location?.kind === 'step') && location.turn.status === 'open'
   })
-  const holding = !running && latestTurnOpen
+  const holding = live && !running && latestTurnOpen
+  // A historical region must not offer live-only verbs: `forkAt` is validated against the
+  // live Session, so a fork from an old row could name a Turn the live window no longer
+  // shows. Omitting it removes the action from the row rather than failing a visible click.
   const seatProps = {
     nodeStore, useChatNode, useChatNodeBottom, useChatNodeProcess, usePresentation,
     useStore, actions, renderSlot, t, useGroupAction, deferCollapse,
-    cwd, openFile, inspectCall, inspectRequest, forkAt, loadImage,
+    cwd, openFile, inspectCall, inspectRequest, loadImage,
+    ...(live && forkAt !== undefined ? { forkAt } : {}),
   }
-  const rows = entries.map((entry) => {
+  const liveGroups = props.useConversation(snapshot => live ? snapshot.views.grouped('chat') : undefined)
+  const groups = scope === undefined ? liveGroups : scope.grouped
+  const { marker, start, end, before, after, memberTarget } = useVirtualFlow(
+    entries, nodeStore, groups, props.targetTurn, props.targetKey,
+  )
+  const rows = entries.slice(start, end).map((entry) => {
     switch (entry.kind) {
       case 'node':
         return <ChatNodeSeat {...seatProps} key={chatRenderKey(entry)} nodeKey={entry.key}
           {...entry.groupPart === undefined ? {} : { groupPart: entry.groupPart }} />
       case 'group':
-        return <ChatGroupSeat {...seatProps} key={chatRenderKey(entry)} groupKey={entry.key}
+        return <ChatGroupSeat {...seatProps} key={chatRenderKey(entry)} groupKey={entry.key} memberTarget={memberTarget}
           useChatGroup={useChatGroup} useGroupHeaderAction={useGroupHeaderAction} />
       default:
         return assertNever(entry)
@@ -80,7 +96,7 @@ export const ChatFlow = memo(function ChatFlow({
     else if (isTranscriptEcho(item)) openingRows.push(row)
     else pendingRows.push(row)
   }
-  const tail = entries.at(-1)
+  const tail = end === entries.length ? entries.at(-1) : undefined
   const node = tail?.kind === 'node' ? nodeStore.get(tail.key) : undefined
   // An empty opening control follows the echoes that lead its Turn.
   // All rows share this keyed list so inserting the control keeps the echoes mounted.
@@ -92,8 +108,12 @@ export const ChatFlow = memo(function ChatFlow({
   // running bit and the Turn's end arrive separately: after the bit clears, an open latest Turn keeps
   // the status slot (hidden) until its actions row takes the slot in the same commit.
   return [
-    ...rows, ...leadingRows, ...openingRows,
-    ...running || holding ? [<RunningStatus key="running" startTime={runningStartTime} paused={disconnected}
+    <div key="virtual-head" ref={marker} data-chat-virtual-spacer="before" aria-hidden="true"
+      hidden={!before} style={{ height: before, marginTop: 0 }} />,
+    ...rows,
+    ...after ? [<div key="virtual-tail" data-chat-virtual-spacer="after" aria-hidden="true" style={{ height: after, marginTop: 0 }} />] : [],
+    ...leadingRows, ...openingRows,
+    ...live && (running || holding) ? [<RunningStatus key="running" startTime={runningStartTime} paused={disconnected}
       holding={holding} t={t} />] : [],
     ...pendingRows,
   ]

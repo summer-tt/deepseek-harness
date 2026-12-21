@@ -59,8 +59,9 @@ describe('Session Controller Client apply', () => {
     await emit(mock, 'api-session/status', sid('session-1'), true)
     await emit(mock, 'api-session/activity', sid('session-1'), 9)
     await emit(mock, 'api-session/error', sid('session-1'), 'agent failed')
+    await emit(mock, 'api-session/title-refreshed', sid('session-1'), { kind: 'sequenced', asOfSeq: 12, values: { title: 'BDF' } })
     await vi.waitFor(() => {
-      expect(sessions.list.getSnapshot().byId[sid('session-1')]).toMatchObject({ running: true, updatedAt: 9 })
+      expect(sessions.list.getSnapshot().byId[sid('session-1')]).toMatchObject({ running: true, updatedAt: 9, title: 'BDF' })
     })
     expect(error).toHaveBeenCalledWith(sid('session-1'), 'agent failed')
 
@@ -72,12 +73,82 @@ describe('Session Controller Client apply', () => {
     await vi.waitFor(() => { expect(connected).toHaveBeenCalledTimes(2) })
   }, COLD_BOOT_TIMEOUT_MS)
 
+  it('negotiates snapshots per event stream and restores a missing Session before confirmation finishes', async ({ mock, start }) => {
+    const id = sid('zr~11223344~first')
+    const clientIds = ['97101d2a-491e-45ab-bbe1-30796704816d', '379bf572-ab1b-4795-b6a6-20b2e3af3922']
+    let opens = 0
+    mock.stream(EVENTS, (_args, stream) => {
+      stream.push({ type: 'ready', clientId: clientIds[opens++], host: { home: '/home/mock' } })
+    })
+    const list = mock.remote.session.list
+    const offer = ok({ items: [], deferredRelayServers: ['11223344'], relaySnapshotVersion: 1 as const })
+    const confirmation = Promise.withResolvers<RemoteResult<SessionListValue>>()
+    list.mockResolvedValue(offer).mockResolvedValueOnce(offer).mockReturnValueOnce(confirmation.promise)
+    const { client, sessions } = await bench(start)
+    const initial = { incrementalRelay: true }
+    const confirm = (index: number) => ({ ...initial, relaySnapshotVersion: 1, relayEventClientId: clientIds[index] })
+    await vi.waitFor(() => { expect(list).toHaveBeenCalledTimes(2) })
+    expect(list.mock.calls.map(([request]) => request)).toEqual([initial, confirm(0)])
+    expect(sessions.list.getSnapshot().phase).toBe('ready')
+    const snapshot = { serverId: '11223344', revision: 8, complete: true, changedSessionIds: [], items: [
+      { sessionId: id, updatedAt: 8, blank: false, agentAvailable: false, running: false },
+    ] }
+    await emit(mock, 'api-session/relay-snapshot', snapshot)
+    expect(sessions.list.getSnapshot().ids).toContain(id)
+    confirmation.resolve(offer)
+    await sessions.refresh()
+    expect(list.mock.calls.at(-1)?.[0]).toEqual(confirm(0))
+    await emit(mock, 'api-session/removed', id)
+    await emit(mock, 'api-session/relay-snapshot', snapshot)
+    expect(sessions.list.getSnapshot().ids).not.toContain(id)
+    await emit(mock, 'api-session/relay-snapshot', { ...snapshot, revision: 9 })
+    expect(sessions.list.getSnapshot().ids).toContain(id)
+    client.connection.reconnect()
+    await mock.streams.opened(EVENTS, 2)
+    await vi.waitFor(() => { expect(list.mock.calls.slice(-2).map(([request]) => request)).toEqual([initial, confirm(1)]) })
+    await emit(mock, 'api-session/relay-snapshot', { ...snapshot, revision: 1, items: [] })
+    expect(sessions.list.getSnapshot().ids).not.toContain(id)
+  })
+
+  it('leaves snapshot companion events to other consumers even without the matching snapshot', async ({ mock, start }) => {
+    const { client, sessions } = await bench(start)
+    await vi.waitFor(() => { expect(sessions.list.getSnapshot().phase).toBe('ready') })
+    const id = sid('zr~11223344~first')
+    await emit(mock, 'api-session/added', { sessionId: id, updatedAt: 3, running: false, blank: false, agentAvailable: true })
+    const removed = vi.spyOn(sessions, 'handleSessionRemoved')
+    const status = vi.spyOn(sessions, 'handleSessionStatus')
+    const companion = { relayRevision: 7 }
+    const observed = vi.fn()
+    const off = client.ctx.remote.$on('api-session/removed', observed)
+    try {
+      await emit(mock, 'api-session/status', id, true, companion)
+      await emit(mock, 'api-session/removed', id, companion)
+      expect(observed).toHaveBeenCalledWith(id, companion)
+      expect(removed).not.toHaveBeenCalled()
+      expect(status).not.toHaveBeenCalled()
+      expect(sessions.list.getSnapshot().byId[id]?.running).toBe(false)
+      await emit(mock, 'api-session/status', id, true)
+      await emit(mock, 'api-session/removed', id)
+      expect(status).toHaveBeenCalledExactlyOnceWith(id, true)
+      expect(removed).toHaveBeenCalledExactlyOnceWith(id)
+    } finally {
+      off()
+    }
+  })
+
   it('runs handleConnected at apply when the Host is already connected, as a reload of the row does', async ({ start }) => {
     const connected = vi.spyOn(ClientSessions.prototype, 'handleConnected')
     const { client } = await bench(start)
     await vi.waitFor(() => { expect(connected).toHaveBeenCalledOnce() })
+    const initialCacheService = client.ctx.get('sessionHistoryCache')
+    expect(typeof initialCacheService?.setBudget).toBe('function')
     await client.reload(SELF)
+    expect(typeof client.ctx.get('sessionHistoryCache')?.setBudget).toBe('function')
+    expect(client.ctx.get('sessionHistoryCache')).not.toBe(initialCacheService)
     expect(connected).toHaveBeenCalledTimes(2)
+    await client.unload(SELF)
+    expect(client.ctx.get('sessionHistoryCache')).toBeUndefined()
+    initialCacheService?.setBudget({ historyCacheSessionMiB: 1, historyCachePageMiB: 1 })
   })
 
   it('keeps immediate control projections when the ready notification follows their baseline', async ({ mock, start }) => {

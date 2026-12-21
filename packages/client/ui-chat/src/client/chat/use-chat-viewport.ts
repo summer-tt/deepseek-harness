@@ -3,6 +3,7 @@ import { useLayoutEffect, useRef, useState, type RefObject } from 'react'
 import type { ChatScrollPosition } from '../contract/slots.ts'
 import type { ChatSnapshot } from '../contract/snapshot.ts'
 import { createFlowMotion, type InputFoldBox, type InputFoldDriver } from './flow-motion.ts'
+import { revealHidden, VIRTUAL_FLOW, VIRTUAL_SCROLL, type VirtualColumn } from './virtual-flow.ts'
 import { scrollMetrics, ScrollFollow, type ViewportMetrics } from './use-scroll-follow.ts'
 export type { ViewportMetrics } from './use-scroll-follow.ts'
 
@@ -22,17 +23,22 @@ export interface ViewportLanding {
 interface ViewportEvents {
   scroll: (event: ViewportScroll) => void
   scrollEnd: (outer: boolean) => void
+  innerScroll?: (capture: () => ChatScrollPosition | null) => void
+  beforeDetach?: () => void
+  /** Report a measured alignment after the requested virtual row mounts. */
+  navigationLanding?: (landing: ViewportLanding) => void
   resize: () => void
   interact: () => void
   /** Any reading gesture, before paging ownership is consulted. */
   intent?: () => void
+  shortWheel?: () => void
   /** Recheck a prepared history page after an input or transition settles. */
   history?: () => void
 }
 
 interface ViewportElements {
   readonly list: HTMLElement
-  readonly column: HTMLElement
+  readonly column: VirtualColumn
   readonly scroller: HTMLElement
   readonly composer: HTMLElement | null
   /** Room below closing rows, retained until scrolling or content growth makes it unnecessary. */
@@ -70,6 +76,13 @@ interface PagingPosition {
   readonly group: { readonly body: HTMLElement; readonly content: HTMLElement; readonly top: number } | null
 }
 
+const VISIBLE_DURABLE_ROWS = '[data-chat-anchor-key][data-chat-reading-seq]:not(:empty):not([hidden]):not([hidden] *)'
+
+function readingSeq(row: HTMLElement): number | undefined {
+  const seq = row.dataset.chatReadingSeq
+  return seq === undefined ? undefined : Number(seq)
+}
+
 const READING_INTENTS = ['wheel', 'touchstart', 'pointerdown', 'keydown', 'beforematch'] as const
 const SCROLL_KEYS = new Set(['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '])
 
@@ -86,6 +99,7 @@ export class ChatViewport {
   private historyEdge: HTMLElement | null = null
   private historyHeight = 0
   private historyScrolling = new Set<EventTarget>()
+  private innerIntent: HTMLElement | null = null
   private historyPointer = false
   private historyTouch = false
   /** Rows measured before an instant close; see {@link ChatViewport.keepAboveClosing}. */
@@ -98,6 +112,7 @@ export class ChatViewport {
   private tailRequested = false
   /** The tail request came from the reader's own input rather than from a content change. */
   private tailInput = false
+  private composerClamp: { top: number; frame: number } | undefined
   /** Switches the running batch to a tail landing; null while no batch runs. */
   private retarget: (() => void) | null = null
   /** Transition state and row callbacks owned by this viewport's attachment. */
@@ -119,8 +134,33 @@ export class ChatViewport {
     const scroller = list.closest<HTMLElement>('[data-conversation-scroll]') ?? list
     const composer = scroller.querySelector<HTMLElement>('[data-composer-seat]')
     const spacer = list.querySelector<HTMLElement>('[data-chat-turn-spacer]')
-    const elements = { list, column, scroller, composer, spacer }
+    const elements: ViewportElements = { list, column, scroller, composer, spacer }
     this.elements = elements
+    elements.column[VIRTUAL_SCROLL] = {
+      adjust: (delta) => {
+        if (this.paging || this.historyPrepend || this.motion.inputActive() || this.reader?.follow.animating) return
+        const top = scroller.scrollTop
+        // A shorter mounted range can already have clamped scrollTop to its new floor.
+        // Keep an owned tail there and never compensate that shrink a second time.
+        const floor = Math.max(0, scroller.scrollHeight - scroller.clientHeight)
+        const observed = Math.min(this.observation.top, floor)
+        if (this.observation.landing?.position === null && Math.abs(top - observed) < 1) {
+          scroller.scrollTop = floor
+          this.observation.top = scroller.scrollTop
+          return
+        }
+        scroller.scrollTop = top + delta + this.observation.top - observed
+        this.observation.top = observed
+        // Preserve any reader displacement which has not yet been sampled.
+        this.observation.top += scroller.scrollTop - top
+      },
+      found: (row) => {
+        // A search is reader input. Sample it before the newly mounted rows resize.
+        scroller.scrollTop += row.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 24
+        const scroll = this.readScroll()
+        if (scroll !== null) this.events?.scroll(scroll)
+      },
+    }
     if (spacer !== null) spacer.style.height = ''
     scroller.addEventListener('scroll', this.onHistoryScroll, { passive: true, capture: true })
     scroller.addEventListener('pointerdown', this.onHistoryPointerDown, { passive: true, capture: true })
@@ -129,6 +169,7 @@ export class ChatViewport {
       scroller.ownerDocument.addEventListener(type, this.onHistoryRelease, true)
     }
     scroller.addEventListener('scroll', this.onScroll, { passive: true })
+    scroller.addEventListener('wheel', this.onWheel, { passive: true })
     scroller.addEventListener('scrollend', this.onScrollEnd, { passive: true, capture: true })
     for (const type of READING_INTENTS) scroller.addEventListener(type, this.onIntent, { passive: true, capture: true })
     if (typeof ResizeObserver !== 'undefined') {
@@ -137,12 +178,23 @@ export class ChatViewport {
         // Read while layout is still clean, before this callback writes room or scroll positions. Those writes
         // leave the content height unchanged, so it is also the content this frame paints.
         if (entries.some(entry => entry.target === elements.scroller)) this.historyHeight = elements.scroller.clientHeight
-        this.settledContent = elements.scroller.scrollHeight - this.spacerHeight()
+        const content = scroller.scrollHeight - this.spacerHeight()
+        // Clearing the composer can deliver a clamped scroll event before this
+        // resize and the input echo. Retain the previous floor for one frame.
+        if (composer && entries.some(entry => entry.target === composer) && this.settledContent > content
+          && this.observation.landing?.position === null && this.observation.top >= scroller.scrollTop
+          && !this.composerClamp && typeof requestAnimationFrame === 'function') {
+          this.composerClamp = {
+            top: scroller.scrollTop + this.settledContent - content,
+            frame: requestAnimationFrame(() => { this.composerClamp = undefined }),
+          }
+        }
+        this.settledContent = content
         this.keepAboveClosing()
         this.reclaimBelow()
         this.invalidate()
         this.pruneHistoryScrolling()
-        this.events?.resize()
+        if (!elements.column[VIRTUAL_FLOW]?.revealing) this.events?.resize()
       })
       this.observer.observe(column)
       this.observer.observe(scroller)
@@ -152,6 +204,12 @@ export class ChatViewport {
 
   /** Disconnect DOM resources and clear observations for the detached view. */
   detach(): void {
+    if (this.elements !== null) {
+      this.events?.beforeDetach?.()
+      this.elements.column[VIRTUAL_SCROLL] = undefined
+    }
+    if (this.composerClamp) cancelAnimationFrame(this.composerClamp.frame)
+    this.composerClamp = undefined
     this.historyPrepend = null
     this.stopPreserving()
     this.motion.clear()
@@ -159,6 +217,7 @@ export class ChatViewport {
     this.dropClosing()
     const scroller = this.elements?.scroller
     scroller?.removeEventListener('scroll', this.onHistoryScroll, true)
+    scroller?.removeEventListener('wheel', this.onWheel)
     scroller?.removeEventListener('pointerdown', this.onHistoryPointerDown, true)
     scroller?.removeEventListener('touchstart', this.onHistoryTouch, true)
     for (const type of ['pointerup', 'pointercancel', 'touchend', 'touchcancel', 'transitionend', 'transitioncancel']) {
@@ -166,6 +225,7 @@ export class ChatViewport {
     }
     this.historyHeight = 0
     this.historyScrolling.clear()
+    this.innerIntent = null
     this.historyPointer = false
     this.historyTouch = false
     this.elements?.scroller.removeEventListener('scroll', this.onScroll)
@@ -311,7 +371,15 @@ export class ChatViewport {
         this.tailRequested = false
         this.tailInput = false
         viewportTop = elements.scroller.getBoundingClientRect().top
+        const priorTop = this.composerClamp?.top
+        if (priorTop !== undefined && input && follow.active && !reader.pending() && !follow.animating
+          && this.observation.landing?.position === null && priorTop > elements.scroller.scrollTop) {
+          elements.scroller.scrollTop = priorTop
+        }
         start = elements.scroller.scrollTop
+        // Clearing the composer can clamp the scrollport before this input adds its rows.
+        // A delayed scroll from that clamp belongs to the fold, even before its first frame.
+        if (tail && input) this.observation = { top: start, landing: null }
         const originalRoom = this.spacerHeight()
         initialHeight = Math.max(elements.column.offsetHeight, elements.scroller.scrollHeight - originalRoom)
         if (tail && !input) {
@@ -718,10 +786,19 @@ export class ChatViewport {
       anchor = row !== undefined && row.getBoundingClientRect().top < bottom ? row : rows[0] ?? null
     }
     const key = anchor?.dataset.chatAnchorKey
-    return anchor === null || key === undefined ? null : {
-      anchorKey: key,
-      anchorTop: anchor.getBoundingClientRect().top - viewport.top,
-      scrollTop: scroller.scrollTop,
+    return anchor === null || key === undefined ? null : this.position(anchor, key,
+      anchor.getBoundingClientRect().top - viewport.top, scroller.scrollTop)
+  }
+
+  private position(row: HTMLElement, key: string, top: number, scrollTop: number, measuredGroupTop?: number): ChatScrollPosition {
+    const seq = readingSeq(row)
+    const body = row.closest<HTMLElement>('[data-step-process-body]')
+    return {
+      anchorKey: key, anchorTop: top, scrollTop,
+      ...(seq === undefined ? {} : { seq }),
+      ...(body === null || seq === undefined ? {} : {
+        groupTop: measuredGroupTop ?? row.getBoundingClientRect().top - body.getBoundingClientRect().top,
+      }),
     }
   }
 
@@ -768,7 +845,24 @@ export class ChatViewport {
     const item = this.turns.find(candidate => candidate.turn === turn)
     if (item === undefined) return null
     const row = this.anchor(item.anchorKey, 'node')
-    return row === null ? null : this.align(row, 24, turn)
+    if (row !== null) return this.align(row, 24, turn)
+    return this.reveal(item.anchorKey, 24, turn) ?? this.reveal(JSON.stringify([item.anchorKey, 'reasoning']), 24, turn)
+  }
+
+  private reveal(key: string, offset: number, turn: number | null, saved?: ChatScrollPosition): ViewportLanding | null {
+    const elements = this.elements
+    if (elements === null) return null
+    const top = elements.column[VIRTUAL_FLOW]?.reveal(key, () => {
+      if (this.elements !== elements) return
+      const row = this.anchor(key, turn === null ? 'position' : 'node')
+      if (row === null) return
+      if (saved?.seq !== undefined && (readingSeq(row) !== saved.seq || row.dataset.chatAnchorKey !== key)) return
+      const paging = saved?.groupTop === undefined ? null : this.measurePaging(row, saved)
+      const landing = paging === null ? this.align(row, offset, turn) : this.applyPaging(paging)
+      // Durable restoration commits the final position on its own reconciliation frame.
+      if (landing !== null && saved?.seq === undefined) this.events?.navigationLanding?.(landing)
+    })
+    return top === undefined ? null : this.write(top - offset, scrollMetrics(elements.scroller), turn)
   }
 
   /**
@@ -778,6 +872,11 @@ export class ChatViewport {
    */
   scrollToTurnAtOrAfter(turn: number): ViewportLanding | null {
     if (this.elements === null) return null
+    const loaded = this.turns.find(item => item.turn >= turn)
+    if (loaded !== undefined) {
+      const landing = this.scrollToTurn(loaded.turn)
+      if (landing !== null) return landing
+    }
     for (const row of this.elements.list.querySelectorAll<HTMLElement>('[data-chat-turn]:not([hidden]):not([hidden] *)')) {
       const candidate = Number(row.dataset.chatTurn)
       if (Number.isSafeInteger(candidate) && candidate >= turn) return this.align(row, 24, candidate)
@@ -792,9 +891,51 @@ export class ChatViewport {
    */
   restore(position: ChatScrollPosition): ViewportLanding | null {
     const row = this.anchor(position.anchorKey)
-    if (row !== null) return this.align(row, position.anchorTop, null)
+    if (row !== null) {
+      const paging = position.groupTop === undefined ? null : this.measurePaging(row, position)
+      return paging === null ? this.align(row, position.anchorTop, null) : this.applyPaging(paging)
+    }
+    const estimated = this.reveal(position.anchorKey, position.anchorTop, null, position)
+    if (estimated !== null) return estimated
     const metrics = this.metrics()
     return metrics === null ? null : this.write(position.scrollTop, metrics, null)
+  }
+
+  /**
+   * Restore a durable row or, after coverage is confirmed, the nearest surviving row.
+   * @param position - last semantic reader position.
+   * @param allowFallback - whether older history can no longer contain the missing row.
+   * @returns landing, a pending disclosure, or null when no eligible row is available.
+   */
+  restoreDurable(position: ChatScrollPosition, allowFallback: boolean): ViewportLanding | 'revealing' | null {
+    const list = this.elements?.list
+    const seq = position.seq
+    if (list === undefined || seq === undefined) return null
+    const saved = [...list.querySelectorAll<HTMLElement>('[data-chat-anchor-key]')]
+      .find(row => row.dataset.chatAnchorKey === position.anchorKey)
+    if (saved !== undefined && readingSeq(saved) === seq) {
+      if (saved.closest('[hidden]') === null && !saved.matches(':empty')) {
+        const paging = position.groupTop === undefined ? null : this.measurePaging(saved, position)
+        return paging === null ? this.align(saved, position.anchorTop, null) : this.applyPaging(paging)
+      }
+      if (revealHidden(saved, list)) return 'revealing'
+    } else if (saved === undefined && this.reveal(position.anchorKey, position.anchorTop, null, position) !== null) {
+      return 'revealing'
+    }
+    if (!allowFallback) return null
+    let nearest: HTMLElement | undefined
+    let nearestSeq = Number.POSITIVE_INFINITY
+    for (const row of list.querySelectorAll<HTMLElement>(VISIBLE_DURABLE_ROWS)) {
+      if (row.dataset.chatFlowKind === 'turn-process'
+        || (row.dataset.chatGroupKey !== undefined && row.dataset.chatPagingAnchor === undefined)) continue
+      const candidate = Number(row.dataset.chatReadingSeq)
+      const distance = Math.abs(candidate - seq)
+      const previousDistance = Math.abs(nearestSeq - seq)
+      if (distance > previousDistance || (distance === previousDistance && candidate >= nearestSeq)) continue
+      nearest = row
+      nearestSeq = candidate
+    }
+    return nearest === undefined ? null : this.align(nearest, position.anchorTop, null)
   }
 
   /** Capture a manual paging anchor without consulting automatic-consumption blockers. */
@@ -840,14 +981,11 @@ export class ChatViewport {
     const body = row.closest<HTMLElement>('[data-step-process-body]')
     const content = body?.querySelector<HTMLElement>('[data-step-process-content]')
     const group = body === null || content == null ? null
-      : { body, content, top: previousGroup?.top ?? top - body.getBoundingClientRect().top }
+      : { body, content, top: previousGroup?.top ?? position?.groupTop ?? top - body.getBoundingClientRect().top }
     return {
       row, group,
-      position: position ?? {
-        anchorKey: key,
-        anchorTop: top - elements.scroller.getBoundingClientRect().top,
-        scrollTop: elements.scroller.scrollTop,
-      },
+      position: position ?? this.position(row, key,
+        top - elements.scroller.getBoundingClientRect().top, elements.scroller.scrollTop, group?.top),
     }
   }
 
@@ -927,7 +1065,7 @@ export class ChatViewport {
     if (metrics === null) return null
     const top = row.getBoundingClientRect().top - elements.scroller.getBoundingClientRect().top
     const target = metrics.top + top - position.anchorTop
-    return this.write(target, metrics, null, { key: position.anchorKey, top })
+    return this.write(target, metrics, null, { row, top })
   }
 
   /**
@@ -948,6 +1086,9 @@ export class ChatViewport {
       turn: this.latestTurn,
     }
     this.observation = { top: landing.metrics.top, landing }
+    const flow = this.elements.column[VIRTUAL_FLOW]
+    flow?.cancel()
+    flow?.update()
     return landing
   }
 
@@ -955,25 +1096,23 @@ export class ChatViewport {
     const metrics = this.metrics()
     if (metrics === null || this.elements === null) return null
     const top = row.getBoundingClientRect().top - this.elements.scroller.getBoundingClientRect().top
-    return this.write(metrics.top + top - offset, metrics, turn, { key: row.dataset.chatAnchorKey, top })
+    return this.write(metrics.top + top - offset, metrics, turn, { row, top })
   }
 
   private write(
     target: number, metrics: ViewportMetrics, turn: number | null,
-    anchor?: { key: string | undefined; top: number },
+    anchor?: { row: HTMLElement; top: number },
   ): ViewportLanding | null {
     if (this.elements === null) return null
     const top = Math.max(0, Math.min(metrics.floor, target))
     if (top !== metrics.top) this.elements.scroller.scrollTop = top
     const actual = this.elements.scroller.scrollTop
+    const key = anchor?.row.dataset.chatAnchorKey
     const landing: ViewportLanding = {
       metrics: { ...metrics, top: actual },
       turn,
-      position: anchor?.key === undefined ? null : {
-        anchorKey: anchor.key,
-        anchorTop: anchor.top - (actual - metrics.top),
-        scrollTop: actual,
-      },
+      position: anchor === undefined || key === undefined ? null
+        : this.position(anchor.row, key, anchor.top - (actual - metrics.top), actual),
     }
     this.observation = { top: actual, landing }
     return landing
@@ -1002,6 +1141,8 @@ export class ChatViewport {
   confirmHistoryStart(): boolean {
     const scroller = this.elements?.scroller
     if (scroller === undefined || this.historyEdge === null || this.historyHeight <= 0) return false
+    // A page that still fits needs a fresh gesture before fetching another.
+    if (scroller.scrollHeight === this.historyHeight) return false
     const distance = scroller.getBoundingClientRect().top - this.historyEdge.getBoundingClientRect().bottom
     return distance <= this.historyHeight * 2
   }
@@ -1025,6 +1166,7 @@ export class ChatViewport {
     if (this.motion.active() || this.reader?.follow.animating) return 'motion'
     if (this.historyPointer) return 'pointer'
     if (this.historyScrolling.size === 0) return elements.scroller.scrollTop <= 0.5 ? 'prepend' : 'preserve'
+    if (elements.column[VIRTUAL_FLOW]?.large && !this.preserving) return 'prepend'
     if (this.preserving || typeof CSS === 'undefined' || !CSS.supports('overflow-anchor', 'auto')) return 'unavailable'
     return elements.scroller.scrollTop <= 0.5 ? 'prepend' : 'native'
   }
@@ -1054,11 +1196,25 @@ export class ChatViewport {
   }
 
   private readonly onHistoryScroll = (event: Event): void => {
-    // A scroll event captured on the scroller targets the scroller or a scrolled descendant element.
-    const target = event.target as Element
-    if (target === this.elements?.scroller || target.hasAttribute('data-step-process-body')) {
-      this.historyScrolling.add(target)
+    const target = event.target
+    const elements = this.elements
+    if (elements === null || !(target instanceof HTMLElement)) return
+    if (target === elements.scroller || target.hasAttribute('data-step-process-body')) this.historyScrolling.add(target)
+    if (target === this.innerIntent) this.events?.innerScroll?.(() => this.captureInnerPosition(target, elements))
+  }
+
+  private captureInnerPosition(target: HTMLElement, elements: ViewportElements): ChatScrollPosition | null {
+    const { top, bottom } = target.getBoundingClientRect()
+    const screen = elements.scroller.getBoundingClientRect()
+    const line = Math.max(top, screen.top)
+    for (const row of target.querySelectorAll<HTMLElement>(VISIBLE_DURABLE_ROWS)) {
+      const rect = row.getBoundingClientRect()
+      const key = row.dataset.chatAnchorKey
+      if (key !== undefined && rect.bottom > line && rect.top < Math.min(bottom, screen.bottom)) {
+        return this.position(row, key, rect.top - screen.top, elements.scroller.scrollTop, rect.top - top)
+      }
     }
+    return null
   }
 
   private readonly onHistoryPointerDown = (): void => {
@@ -1091,6 +1247,7 @@ export class ChatViewport {
 
   private readonly onScrollEnd = (event: Event): void => {
     if (event.target !== null) this.historyScrolling.delete(event.target)
+    if (event.target === this.innerIntent) this.innerIntent = null
     this.events?.history?.()
     if (event.target === this.elements?.scroller) {
       this.events?.scrollEnd(true)
@@ -1098,11 +1255,30 @@ export class ChatViewport {
     } else if ((event.target as Element).hasAttribute('data-step-process-body')) this.events?.scrollEnd(false)
   }
 
+  private readonly onWheel = (event: WheelEvent): void => {
+    const elements = this.elements
+    if (!elements || !this.historyEdge || event.defaultPrevented || event.ctrlKey || event.metaKey || event.shiftKey
+      || -event.deltaY <= Math.abs(event.deltaX) || !(event.target instanceof Element)) return
+    const { scroller, list } = elements
+    if (scroller.clientHeight <= 0 || scroller.scrollHeight > scroller.clientHeight
+      || (event.target !== scroller && !list.contains(event.target))) return
+    for (let node: Element | null = event.target; node && node !== scroller; node = node.parentElement) {
+      if (node.scrollHeight > node.clientHeight && /^(auto|scroll|overlay)$/.test(getComputedStyle(node).overflowY)) return
+    }
+    this.events?.shortWheel?.()
+  }
+
   private readonly onIntent = (event: Event): void => {
+    if ((event.type === 'pointerdown' || event.type === 'touchstart'
+      || (event.type === 'keydown' && event instanceof KeyboardEvent && event.key === ' '))
+      && event.target instanceof Element && this.historyEdge?.contains(event.target)) return
     if (event.type === 'keydown' || event.type === 'pointerdown') {
       if ((event.target as Partial<Element>).closest?.('[data-composer-seat]') != null) return
       if (event.type === 'keydown' && !SCROLL_KEYS.has((event as KeyboardEvent).key)) return
     }
+    this.elements?.column[VIRTUAL_FLOW]?.cancel()
+    this.innerIntent = event.target instanceof Element
+      ? event.target.closest<HTMLElement>('[data-step-process-body]') : null
     this.events?.intent?.()
     if (this.paging === null) return
     this.stopPreserving()

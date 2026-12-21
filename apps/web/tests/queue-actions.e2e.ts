@@ -8,7 +8,8 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
-import type { Browser, Page } from 'playwright'
+import type { Browser, Page, Route } from 'playwright'
+import { emulateLegacySessionHost } from './legacy-session-host.ts'
 import { chromium } from 'playwright'
 import { afterEach, describe, expect, it, onTestFailed, vi } from 'vitest'
 import { deriveReplayScript, parseSessionLog, type ReplayEntry } from '@deepseek-ai/dsh-llm-replay'
@@ -36,8 +37,7 @@ const MODE = webSnapshotMode()
 const ACTIVE_PROMPT = 'Reply with a one-sentence description of event sourcing, then stop.'
 const REMOVE = 'Queue item to remove'
 const EDIT = 'Queue item to edit'
-// The edited value is deliberately multi-line: the inline editor must keep the
-// line breaks through the queue mutation and into the model-bound user message.
+// The edited value is deliberately multi-line so the composer must preserve it through queue submission.
 const EDITED_CONTENT = 'Edited\nqueue item'
 // The dock preview flattens the queued text, so row locators match this form.
 const EDITED = 'Edited queue item'
@@ -73,9 +73,9 @@ describe('web e2e: queue row actions', () => {
     if (failures.length > 1) throw new AggregateError(failures, 'queue-actions teardown failed')
   })
 
-  /** Wait for the exact queue mutation response before observing its unlocked actions. */
-  async function settleQueueAction(action: () => Promise<void>, remainingText: string): Promise<void> {
-    const response = page.waitForResponse('**/api/session/updateQueue')
+  /** Wait for the exact action response before observing the remaining queue row. */
+  async function settleQueueAction(action: () => Promise<void>, remainingText: string, endpoint = 'updateQueue'): Promise<void> {
+    const response = page.waitForResponse(`**/api/session/${endpoint}`)
     await action()
     expect((await response).ok()).toBe(true)
     const row = page.locator('[data-queue-dock] li', { hasText: remainingText })
@@ -110,11 +110,13 @@ describe('web e2e: queue row actions', () => {
 
     const input = page.locator('[data-composer-input]').first()
     const firstSettled = scaffold.whenTurnSettled()
+    void firstSettled.catch(() => undefined)
     await input.fill(ACTIVE_PROMPT)
     await input.press('Enter')
     await expect.poll(() => existsSync(readyFile), { timeout: 15_000 }).toBe(true)
 
     const admitted = page.waitForResponse('**/api/session/prompt')
+    void admitted.catch(() => undefined)
     const received = Promise.withResolvers<undefined>()
     const release = Promise.withResolvers<undefined>()
     await page.route('**/api/session/prompt', async (route) => {
@@ -126,12 +128,11 @@ describe('web e2e: queue row actions', () => {
       await input.fill(REMOVE)
       await input.press('Enter')
       await received.promise
-      // The composer keeps the message, read-only, until the Host accepts it; the queue shows nothing yet.
+      // While the prompt is in flight, sending feedback is visible and no queue echo has appeared.
       const sendingButton = page.getByRole('button', { name: 'Sending message', exact: true })
       await sendingButton.waitFor()
       expect(await sendingButton.getAttribute('aria-busy')).toBe('true')
-      expect(await input.textContent()).toBe(REMOVE)
-      expect(await input.getAttribute('contenteditable')).toBe('false')
+      expect(await input.getAttribute('contenteditable')).toBe('true')
       expect(await page.locator('[data-queue-dock] [data-submission-echo]').count()).toBe(0)
       const sending = await captureStableAria(page, '[class*="centerCol"]', scaffold.workspaceCwd)
       await compareOrRefreshGolden(SENDING_EXPECTED, sending, MODE)
@@ -188,12 +189,24 @@ describe('web e2e: queue row actions', () => {
     await page.setViewportSize({ width: 1680, height: 1000 })
 
     const editRow = page.locator('[data-queue-dock] li', { hasText: EDIT })
+    await input.fill('Unsubmitted draft to discard')
+    const originalEditor = await input.elementHandle()
+    expect(originalEditor).not.toBeNull()
     await editRow.getByRole('button', { name: 'Edit queued message' }).click()
-    const editor = page.getByRole('textbox', { name: 'Edit queued message' })
-    await editor.fill(EDITED_CONTENT)
-    const save = page.getByRole('button', { name: 'Save queued message' })
-    await save.hover()
-    const saveTooltip = page.getByRole('tooltip', { name: 'Save queued message', exact: true })
+    const composer = page.locator('[data-composer-card][data-queue-edit]')
+    await composer.waitFor()
+    await expect.poll(() => input.textContent()).toBe(EDIT)
+    expect(await composer.locator('[data-composer-primary-action]').isEnabled()).toBe(true)
+    expect(await input.evaluate((element, original) => element === original, originalEditor)).toBe(true)
+    await originalEditor?.dispose()
+    expect(await page.getByRole('dialog').count()).toBe(0)
+    await input.press(process.platform === 'darwin' ? 'Meta+z' : 'Control+z')
+    expect(await input.textContent()).toBe(EDIT)
+    await input.fill(EDITED_CONTENT)
+    await editRow.waitFor({ state: 'hidden' })
+    const removeQueued = page.getByRole('button', { name: 'Remove queued message' })
+    await removeQueued.first().hover()
+    const saveTooltip = page.getByRole('tooltip', { name: 'Remove queued message', exact: true })
     await saveTooltip.waitFor()
     // The dock tucks under the input card, which paints later; the bubble must
     // escape the panel's stacking context instead of landing behind it.
@@ -214,8 +227,9 @@ describe('web e2e: queue row actions', () => {
     expect(Math.abs(tooltipGeometry!.tooltipTop - tooltipGeometry!.declaredTop)).toBeLessThan(2)
     const editingSnapshot = await captureStableAria(page, '[class*="centerCol"]', scaffold.workspaceCwd)
     await compareOrRefreshGolden(EDITING_EXPECTED, editingSnapshot, MODE)
-    await settleQueueAction(() => save.click(), EDITED)
+    await settleQueueAction(() => input.press('Enter'), EDITED, 'prompt')
     await page.getByText(EDITED, { exact: true }).waitFor()
+    await expect.poll(() => input.textContent()).toBe('')
 
     const removeRow = page.locator('[data-queue-dock] li', { hasText: REMOVE })
     await settleQueueAction(() => removeRow.getByRole('button', { name: 'Remove queued message' }).click(), EDITED)
@@ -249,13 +263,15 @@ describe('web e2e: queue row actions', () => {
     await input.press('Enter')
     const failure = page.getByRole('alert').filter({ hasText: 'Queue submission failed' })
     await failure.waitFor()
-    await expect.poll(() => input.textContent()).toBe(FAILED)
+    const unsent = page.locator('[data-offline-outbox] li[data-state="blocked"]', { hasText: FAILED })
+    await unsent.waitFor({ timeout: 10_000 })
     expect(await page.locator('[data-queue-dock] [data-submission-echo]').count()).toBe(0)
     const failed = [
       await failure.ariaSnapshot(),
       await captureStableAria(page, '[data-composer-card]', scaffold.workspaceCwd),
     ].join('\n')
     await compareOrRefreshGolden(FAILED_EXPECTED, failed, MODE)
+    await unsent.getByRole('button', { name: 'Remove pending prompt' }).click()
 
     await page.route('**/api/session/prompt', async (route) => {
       const envelope = route.request().postDataJSON() as { rpcId: string }
@@ -271,14 +287,17 @@ describe('web e2e: queue row actions', () => {
         },
       })
     }, { times: 1 })
+    await input.fill(FAILED)
     await input.press('Enter')
     const writerHeld = page.getByRole('alert').filter({ hasText: 'This session is already in use' })
     await writerHeld.waitFor()
-    await expect.poll(() => input.textContent()).toBe(FAILED)
+    const uncertain = page.locator('[data-offline-outbox] li[data-state="ambiguous"]', { hasText: FAILED })
+    await uncertain.waitFor({ timeout: 10_000 })
     await compareOrRefreshGolden(WRITER_HELD_EXPECTED, [
       await writerHeld.ariaSnapshot(),
       await captureStableAria(page, '[data-composer-card]', scaffold.workspaceCwd),
     ].join('\n'), MODE)
+    await uncertain.getByRole('button', { name: 'Dismiss' }).click()
 
     await input.fill(TAIL)
     await input.press('Enter')
@@ -491,7 +510,7 @@ describe('web e2e: queue row actions', () => {
     expect(tripwire.warnings).toEqual([])
   }, 120_000)
 
-  it.skipIf(MODE === 'record')('appends an unsaved edit to the composer draft when the agent takes its row first', async () => {
+  it.skipIf(MODE === 'record').each(['inline', 'transfer'] as const)('preserves the composer draft when the agent takes a row during %s editing', async (editMode) => {
     overrideDir = await mkdtemp(join(tmpdir(), 'dsh-web-queue-edit-race-'))
     const overridePath = join(overrideDir, 'replay.override.json')
     const recorded = deriveReplayScript(parseSessionLog(await readFile(FIXTURE, 'utf8')))
@@ -516,10 +535,13 @@ describe('web e2e: queue row actions', () => {
     browser = await chromium.launch()
     page = await newEnglishPage(browser)
     const tripwire = watchConsole(page)
+    const transfer = Promise.withResolvers<Route>()
+    if (editMode === 'inline') await emulateLegacySessionHost(page)
+    else await page.route('**/api/session/updateQueueAdvanced', (route) => { transfer.resolve(route) }, { times: 1 })
     await page.goto(scaffold.authenticatedUrl, { waitUntil: 'load' })
     await page.waitForSelector('[class*="frame"]', { timeout: 30_000 })
     await connectFreshWorkspace(page, scaffold.workspaceCwd)
-    onTestFailed(() => saveFailureShot(page, 'web-e2e-queue-edit-race'))
+    onTestFailed(() => saveFailureShot(page, `web-e2e-queue-edit-race-${editMode}`))
 
     const input = page.locator('[data-composer-input]').first()
     const editor = page.getByRole('textbox', { name: 'Edit queued message' })
@@ -534,21 +556,32 @@ describe('web e2e: queue row actions', () => {
       await input.fill(DRAFT)
       const row = page.locator('[data-queue-dock] li', { hasText: EDIT })
       await row.getByRole('button', { name: 'Edit queued message', disabled: false }).click()
-      await editor.fill(EDITED)
+      if (editMode === 'inline') await editor.fill(EDITED)
+      else await transfer.promise
       settled = scaffold.whenTurnSettled()
     } finally {
       // A failed step must not leave the held reply blocking teardown.
       release.resolve(undefined)
     }
-    await editor.waitFor({ state: 'detached', timeout: 15_000 })
-    // The edit follows the draft the user was writing as a new paragraph.
-    await expect.poll(() => input.locator('p').allInnerTexts(), { timeout: 10_000 }).toEqual([DRAFT, EDITED])
+    const expectedDraft = editMode === 'inline' ? [DRAFT, EDITED] : [DRAFT]
+    if (editMode === 'inline') {
+      await editor.waitFor({ state: 'detached', timeout: 15_000 })
+    } else {
+      // Deliver the transfer only after the Host has consumed the original row.
+      await page.locator('[data-queue-dock]').waitFor({ state: 'detached', timeout: 15_000 })
+      const route = await transfer.promise
+      expect(route.request().postDataJSON()).toMatchObject({ payload: { args: { request: { action: { kind: 'transferEdit' } } } } })
+      await route.continue()
+      await page.getByRole('alert').filter({ hasText: 'Edit failed' }).waitFor()
+      expect(await page.locator('[data-queue-edit]').count()).toBe(0)
+    }
+    await expect.poll(() => input.locator('p').allInnerTexts(), { timeout: 10_000 }).toEqual(expectedDraft)
     await settled
     await expect.poll(() => turnEndReasons(sessionEvents), { timeout: 15_000 }).toEqual(['completed', 'completed'])
     expect(sessionEvents.flatMap(event => event.type === 'user/message' && event.data.source.kind === 'user'
       ? event.data.content.flatMap(block => block.type === 'text' ? [block.text] : [])
       : [])).toEqual([ACTIVE_PROMPT, EDIT])
-    expect(await input.locator('p').allInnerTexts()).toEqual([DRAFT, EDITED])
+    expect(await input.locator('p').allInnerTexts()).toEqual(expectedDraft)
     expect(tripwire.pageErrors).toEqual([])
     expect(tripwire.warnings).toEqual([])
   }, 120_000)

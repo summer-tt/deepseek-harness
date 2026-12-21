@@ -280,7 +280,16 @@ const visibleFoldCases = [
   { name: 'small viewport', earlier: 200, steps: 900, body: 100, viewport: 300, top: 900, input: 30, target: 200, room: 170 },
 ] as const
 
-function mountVisibleFold(test: typeof visibleFoldCases[number], reduced: boolean, finalSiblingGrowth = 0) {
+function mountVisibleFold(test: {
+  earlier: number
+  steps: number
+  body: number
+  viewport: number
+  top: number
+  input: number
+  composer?: number
+}, reduced: boolean, finalSiblingGrowth = 0) {
+  let composerHeight = test.composer ?? 0
   let inputHeight = 0
   let submission = 0
   let top: number = test.top
@@ -306,13 +315,14 @@ function mountVisibleFold(test: typeof visibleFoldCases[number], reduced: boolea
     ? test.steps : Number.parseFloat(row.style.height)
   const room = () => Number.parseFloat(spacer.style.height) || 0
   const contentHeight = () => test.earlier + rowHeight() + test.body + inputHeight + (row.hidden ? finalSiblingGrowth : 0)
-  const floor = () => Math.max(0, contentHeight() + room() - test.viewport)
+  const scrollHeight = () => Math.max(test.viewport, contentHeight() + composerHeight + room())
+  const floor = () => scrollHeight() - test.viewport
   const scrollTo = vi.fn((options: ScrollToOptions) => {
     scroller.scrollTop = options.top ?? scroller.scrollTop
   })
   Object.defineProperties(scroller, {
     clientHeight: { get: () => test.viewport },
-    scrollHeight: { get: () => Math.max(test.viewport, contentHeight() + room()) },
+    scrollHeight: { get: scrollHeight },
     scrollTop: {
       get: () => { top = Math.max(0, Math.min(top, floor())); return top },
       set: (value: number) => { top = Math.max(0, Math.min(value, floor())) },
@@ -334,6 +344,10 @@ function mountVisibleFold(test: typeof visibleFoldCases[number], reduced: boolea
   scrollTo.mockClear()
   return {
     scroller, row, room, scrollTo,
+    resizeComposer(height: number) {
+      composerHeight = height
+      top = Math.min(top, floor())
+    },
     reopenAll(verbose = false) {
       act(() => { motion?.cancelMotion(row) })
       row.hidden = false
@@ -407,6 +421,38 @@ describe.each([false, true])('visible input-fold matrix (reduced=%s)', (reduced)
     act(() => { vi.advanceTimersByTime(500) })
     expect(h.bodyTop()).toBe(end)
   })
+})
+
+it('preserves the input fold path when a composer clamp delivers scroll before frame one and scrollend mid-fold', async () => {
+  const layout = { earlier: 3218, steps: 2980, body: 132, viewport: 644, top: 6134, input: 454, composer: 448 }
+  const control = mountVisibleFold(layout, false)
+  const delayed = mountVisibleFold(layout, false)
+  for (const h of [control, delayed]) {
+    expect(h.scroller.scrollTop).toBe(6134)
+    h.resizeComposer(148)
+    expect(h.scroller.scrollTop).toBe(5834)
+    h.submit()
+  }
+  await act(async () => { await Promise.resolve() })
+  expect(delayed.scroller.querySelector('[data-input-fold]')).not.toBeNull()
+  expect(delayed.scroller.scrollTop).toBe(5834)
+  fireEvent.scroll(delayed.scroller)
+  const expected = [control.scroller.scrollTop]
+  const actual = [delayed.scroller.scrollTop]
+  for (let frame = 1; frame <= 24; frame++) {
+    act(() => { vi.advanceTimersByTime(16) })
+    if (frame === 5) {
+      expect(control.scroller.scrollTop).toBeLessThan(5834)
+      expect(control.scroller.scrollTop).toBeGreaterThan(3308)
+      expect(delayed.scroller.scrollTop).toBe(control.scroller.scrollTop)
+      fireEvent(delayed.scroller, new Event('scrollend'))
+    }
+    expected.push(control.scroller.scrollTop)
+    actual.push(delayed.scroller.scrollTop)
+  }
+  expect(control.scroller.scrollTop).toBe(3308)
+  expect(delayed.scroller.scrollTop).toBe(3308)
+  expect(actual).toEqual(expected)
 })
 
 it('consumes a prior legal fold deficit instead of accumulating whole steps on the next input', async () => {

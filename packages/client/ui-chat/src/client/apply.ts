@@ -5,7 +5,7 @@ import type {} from '@deepseek-ai/dsh-client-product-analytics/client'
 import type { Context } from '@deepseek-ai/cordis'
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type {} from '@deepseek-ai/dsh-api-remotes/client'
-import type { SessionBinding } from '@deepseek-ai/dsh-api-session-controller/client'
+import type { SessionBinding, SessionFace } from '@deepseek-ai/dsh-api-session-controller/client'
 import { sessionDirectory } from '@deepseek-ai/dsh-api-session-controller/client/directories'
 import type { GroupKey } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import { createSnapshotStore, type ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
@@ -22,19 +22,23 @@ import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-session/client'
+import type {} from '@deepseek-ai/dsh-client-ui-session-status/client'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import type {} from '@deepseek-ai/dsh-client-ui-workspace/client'
 import type { ConnectionHandle } from '@deepseek-ai/dsh-client-connection/client'
 import type {
-  ChatFlowDataInjected, ChatFlowInjected, ChatNodeInjected, ChatScrollPosition, ChatViewInjected,
+  ChatFlowDataInjected, ChatFlowInjected, ChatNodeInjected, ChatViewInjected, ChatViewSlotProps,
   QuotaNoticeInjected, QuotaNoticeState,
 } from './contract/slots.ts'
 import type { ChatSnapshot } from './contract/snapshot.ts'
 import { EMPTY_CHAT_SNAPSHOT } from './contract/snapshot.ts'
 import { ApprovalCommand } from './chat/ApprovalCommand.tsx'
 import { sessionFilePath } from './file-path.ts'
+import { PAGE_LENGTH } from './chat/history-position.ts'
+import { HistoryViewRetirement } from './chat/history-view-retirement.ts'
 import { ChatView } from './chat/ChatView.tsx'
 import { ChatFlow } from './chat/ChatFlow.tsx'
+import { chatReadingPosition, EMPTY_CHAT_SCROLL } from './chat/reading-position.ts'
 import { registerChatNodeRenderers } from './chat/register-node-renderers.ts'
 import { UserContent } from './chat/UserContent.tsx'
 import { ActivityPill, UsagePill } from './chat/StatsPills.tsx'
@@ -57,8 +61,9 @@ import { useFlowHidden, useMotionHidden } from './chat/flow-motion.ts'
 /** Bind group and header visibility to the viewport of one flow render. */
 export const CHAT_FLOW_INJECT: ChatFlowInjected = {
   hooks: {
-    groupAction: (_standard, { motion }) => function useGroupAction(hidden, reveal) {
-      return useFlowHidden(hidden, reveal, motion)
+    historyScope: (_standard, { history }) => () => history,
+    groupAction: (_standard, { motion }) => function useGroupAction(hidden, reveal, onHidden) {
+      return useFlowHidden(hidden, reveal, motion, onHidden)
     },
     groupHeaderAction: (_standard, { motion }) => function useGroupHeaderAction(ref, hidden) {
       useMotionHidden(ref, hidden, motion)
@@ -72,7 +77,7 @@ export const CHAT_NODE_INJECT: ChatNodeInjected = {
     turnData: (_standard, { turnData }) => function useTurnData(key) {
       return useTurnDataValue(turnData, key)
     },
-    disclosure: (_standard, { disclosureReset }) => bindDisclosure(disclosureReset),
+    disclosure: (_standard, { disclosureReset, disclosureScope }) => bindDisclosure(disclosureReset, disclosureScope),
     groupAction: (_standard, { useGroupAction }) => useGroupAction,
     presentation: (_standard, { usePresentation }) => usePresentation,
   },
@@ -80,9 +85,30 @@ export const CHAT_NODE_INJECT: ChatNodeInjected = {
 
 /** Services required by the Chat target and its presentation registrations. */
 export const inject = [
-  'slots', 'sessions', 'uiWorkspace', 'uiSession', 'uiConversation', 'locale',
+  'slots', 'sessions', 'uiWorkspace', 'uiSession', 'uiSession.sessionStatus', 'uiConversation', 'locale',
   'configForms', 'connection', 'remote', 'remote.session', 'sidebarRight', 'fileDrag',
 ]
+
+/**
+ * Read a bounded page containing input or output of the requested Turn.
+ * @param session - Session whose exact reader answers.
+ * @param anchorSeq - The Turn's `turn/start` offset.
+ * @returns The window when it can actually render the requested Turn.
+ */
+export async function readExactTurn(
+  session: Pick<SessionFace, 'seekHistory'>, anchorSeq: number,
+): ReturnType<SessionFace['seekHistory']> {
+  const window = await session.seekHistory(anchorSeq, anchorSeq + PAGE_LENGTH)
+  if (window === undefined) return undefined
+  const start = window.entries.findIndex(({ event }) => event.seq === anchorSeq && event.type === 'turn/start')
+  if (start < 0) return undefined
+  // User messages carry no Turn coordinate, so restrict the search to the anchored Turn.
+  for (const { event } of window.entries.slice(start + 1)) {
+    if (event.type === 'turn/end' || event.type === 'turn/start') break
+    if ((event.type === 'user/message' || event.type === 'assistant/message') && event.surfaceOp === 'append') return window
+  }
+  return undefined
+}
 
 /**
  * Mount all Chat-owned contributions.
@@ -96,6 +122,30 @@ export function apply(ctx: Context): void {
   // that newer hold alone.
   const quotaNoticeHolds = new Set<symbol>()
   const chatSources = new WeakMap<SessionBinding, ObservableSnapshot<ChatSnapshot>>()
+  const retirementViews = new WeakMap<SessionBinding, NonNullable<ChatViewSlotProps['registerHistoryView']>>()
+  const registerHistoryViewFor = (binding: SessionBinding) => {
+    const existing = retirementViews.get(binding)
+    if (existing !== undefined) return existing
+    if (binding.session.observeDesktopHistoryRetirement === undefined) return undefined
+    const retirement = new HistoryViewRetirement()
+    const scope = binding.sessionId
+    const register = () => retirement.mount(scope)
+    retirementViews.set(binding, register)
+    binding.ctx.effect(() => {
+      const unsubscribe = binding.session.observeDesktopHistoryRetirement?.((revision, apply, acknowledge) => {
+        const request = { scope, revision }
+        if (!retirement.begin(request, acknowledge)) return
+        const epoch = apply()
+        if (epoch === undefined || !retirement.bindEpoch(request, epoch)) retirement.cancel(revision)
+      })
+      return () => {
+        unsubscribe?.()
+        retirement.close()
+        retirementViews.delete(binding)
+      }
+    }, 'ui-chat: observe Desktop history retirement')
+    return register
+  }
   const quotaSubscriptions = new Set<() => Promise<void>>()
   ctx.effect(() => async () => {
     await Promise.all([...quotaSubscriptions].map(dispose => dispose()))
@@ -159,7 +209,6 @@ export function apply(ctx: Context): void {
   ctx.effect(() => ctx.locale.register(NS, { zh, en, ja, es, fr, de, ru, pt }), 'ui-chat: dictionaries')
   const t = ctx.locale.bind(NS)
   const chatStore = createChatStore()
-  const chatScrollPositions = new Map<SessionId, ChatScrollPosition>()
   const chatSettings = ctx.configForms.get<ChatSettings>(CHAT_SETTINGS_NAMESPACE)
   const linkOpening = createSnapshotStore(chatSettings.getSnapshot().value?.linkOpening ?? DEFAULT_LINK_OPENING)
   ctx.effect(() => chatSettings.subscribe(() => {
@@ -272,8 +321,10 @@ export function apply(ctx: Context): void {
         if (binding === undefined) throw new Error(`ui-chat: unknown session "${sessionId}"`)
         const session = binding.session
         const chat = chatSource(binding)
+        const positions = new Map<'main' | 'embedded', { epoch: number | undefined; memory: ReturnType<typeof chatReadingPosition> }>()
         return {
           ...nodeSources(binding),
+          setReadingView: (epoch, active) => ctx.uiSession.sessionStatus.setReadingView(binding, epoch, active),
           fileDrag: ctx.fileDrag.actions,
           hooks: { presentation, interactionIds: ctx.uiConversation.interactions },
           dispatchInteraction: gesture => ctx.uiConversation.interactions.dispatch(sessionId, gesture),
@@ -308,20 +359,55 @@ export function apply(ctx: Context): void {
           loadOlder: () => { void session.loadOlder({ deferConsumption: true }) },
           consumeOlder: () => session.consumeOlder(),
           loadThrough: seq => session.loadThrough(seq),
+          // The exact reader is offered only beside the binding it was opened on, so a jump
+          // that sees a replaced Session falls back to ordinary paging.
+          readWindow: seq => ctx.sessions.binding(sessionId) === binding
+            ? readExactTurn(session, seq)
+            : Promise.resolve(undefined),
+          readRange: (start, end, cacheOnly) => {
+            if (ctx.sessions.binding(sessionId) !== binding) return undefined
+            const cached = session.peekHistory?.(start, end)
+            if (cached !== undefined || cacheOnly) return cached
+            return session.seekHistory(start, end)
+          },
+          // A historical region assembles through the registries this conversation already
+          // registered, so its rows use the same definitions as the live window.
+          createHistoryAssembler: () => ctx.uiConversation.createAssembler(),
+          // The view re-checks the captured authority itself before publishing, so a stale
+          // answer is refused even when no notification has arrived yet.
+          registerHistoryView: registerHistoryViewFor(binding),
+          holdsHistoryAuthority: (authority) => {
+            if (ctx.sessions.binding(sessionId) !== binding) return false
+            const current = ctx.sessions.binding(sessionId)
+            return current !== undefined && current.session.holdsSeekAuthority(authority)
+          },
           loadImage: Object.assign(
             (attachment: ImageAttachmentRef) => ctx.uiConversation.imageUrl(sessionId, attachment),
             { peek: (attachment: ImageAttachmentRef) => ctx.uiConversation.peekImageUrl(sessionId, attachment) },
           ),
-          chatScroll: {
-            save: (position) => {
-              if (position === null) chatScrollPositions.delete(sessionId)
-              else chatScrollPositions.set(sessionId, position)
-            },
-            read: () => chatScrollPositions.get(sessionId) ?? null,
+          chatScroll: EMPTY_CHAT_SCROLL,
+          chatReadingPosition: (epoch, occurrence) => {
+            if (session.getSnapshot().historyEpoch !== epoch) return EMPTY_CHAT_SCROLL
+            const existing = positions.get(occurrence)
+            if (existing !== undefined && existing.epoch === epoch) return existing.memory
+            const memory = chatReadingPosition(session, epoch, occurrence)
+            positions.set(occurrence, { epoch, memory })
+            return memory
           },
-          forkAt: (seq) => {
-            const turn = [...chat.getSnapshot().timeline.turns.values()].find(turn => turn.end?.seq === seq)
-            const messageId = turn?.data.get('turn-tail')?.closing?.finalNode.messageId
+          forkAt: (seq, renderedTurn) => {
+            const snapshot = session.getSnapshot()
+            if (ctx.sessions.binding(sessionId) !== binding || snapshot.openState !== 'open'
+              || (snapshot.historyAvailability ?? 'confirmed') !== 'confirmed') return
+            const turns = chat.getSnapshot().timeline.turns
+            let turn
+            if (renderedTurn === undefined) {
+              turn = [...turns.values()].find(candidate => candidate.end?.seq === seq)
+            } else {
+              turn = turns.get(renderedTurn.turn)
+              if (renderedTurn.end?.seq !== seq || turn?.end !== renderedTurn.end) return
+            }
+            if (turn === undefined) return
+            const messageId = turn.data.get('turn-tail')?.closing?.finalNode.messageId
             ctx.uiWorkspace.forkSession(sessionId, (childId) => {
               ctx.get('productAnalytics')?.track('branch_session_click', { session_id: childId, parent_session_id: sessionId, ...messageId === undefined ? {} : { parent_message_id: messageId }, click_position: 'footer' })
             }, { atSeq: seq })

@@ -20,7 +20,7 @@ export interface SessionStatus {
   readonly pendingInteraction: SessionPendingInteraction | undefined
   /**
    * Host-confirmed unread completion or explicit unread mark; an unacknowledged completion of the open Session the
-   * visible, focused main view retains is not shown until the view leaves it.
+   * visible, focused main conversation displays stays hidden while the rendered history remains current.
    */
   readonly completionUnread: boolean
   /** Latest unread completion ended with an execution error this Host observed. */
@@ -54,7 +54,7 @@ export class UiSessionStatus extends Service implements HostObservable<SessionSt
   private readonly running = new Map<SessionId, boolean>()
   private statusSnapshot: SessionStatusSnapshot = new Map()
   private viewedBinding: SessionBinding | undefined
-  private viewedOpenState: string | undefined
+  private displaying = false
   private releaseViewed = (): void => {}
   private readonly statusListeners = new Set<() => void>()
   /**
@@ -128,6 +128,17 @@ export class UiSessionStatus extends Service implements HostObservable<SessionSt
     await this.reading.mark(sessionId, unread)
   }
 
+  /**
+   * Register the committed main conversation for reading acknowledgements and reminder visibility.
+   * @param binding - Session binding that rendered the conversation.
+   * @param epoch - displayed history generation, omitted for unversioned feeds.
+   * @param active - true only while displaying the live conversation outside navigation or restoration.
+   * @returns releases this registration without affecting a replacement view.
+   */
+  setReadingView(binding: SessionBinding, epoch: number | undefined, active: boolean): () => void {
+    return this.reading.view.set(binding, epoch, active)
+  }
+
   private observeRunning(sessionId: SessionId, running: boolean): void {
     this.running.set(sessionId, running)
     this.publishStatus()
@@ -153,21 +164,28 @@ export class UiSessionStatus extends Service implements HostObservable<SessionSt
     this.publishStatus()
   }
 
-  /** Follow the main-view Session's binding, whose open state decides whether its natural reminder is hidden. */
+  /** Hide natural reminders only for the current history generation displayed by the main conversation. */
   private followMainView(list: SessionListState): void {
     const id = Object.values(list.byId).find(row => (row.retainedBy.mainView ?? 0) > 0)?.id
     const binding = id === undefined ? undefined : this.sessions.binding(id)
     if (binding === this.viewedBinding) return
     this.releaseViewed()
     this.viewedBinding = binding
-    this.viewedOpenState = binding?.session.getSnapshot().openState
-    // Only the open state affects the table.
-    this.releaseViewed = binding?.session.subscribe(() => {
-      const openState = binding.session.getSnapshot().openState
-      if (openState === this.viewedOpenState) return
-      this.viewedOpenState = openState
+    this.displaying = binding !== undefined && this.reading.view.matches(binding)
+    if (binding === undefined) {
+      this.releaseViewed = () => {}
+      return
+    }
+    const update = (): void => {
+      const displaying = this.reading.view.matches(binding)
+      if (displaying === this.displaying) return
+      this.displaying = displaying
       this.publishStatus()
-    }) ?? (() => {})
+    }
+    const releaseSession = binding.session.subscribe(update)
+    const releaseWindow = binding.eventSource.subscribe(update)
+    const releaseView = this.reading.view.subscribe(update)
+    this.releaseViewed = () => { releaseSession(); releaseWindow(); releaseView() }
   }
 
   private publishStatus(): void {
@@ -175,7 +193,7 @@ export class UiSessionStatus extends Service implements HostObservable<SessionSt
     const reading = this.reading.state.getSnapshot().items
     const list = this.sessions.list.getSnapshot()
     // The visible, focused main view acknowledges its open Session's completions; hiding them meanwhile avoids a flash.
-    const viewing = viewVisible() && this.viewedOpenState === 'open' ? this.viewedBinding?.sessionId : undefined
+    const viewing = viewVisible() && this.displaying ? this.viewedBinding?.sessionId : undefined
     const ids = new Set<SessionId>([
       ...(Object.keys(list.byId) as SessionId[]),
       ...this.running.keys(),

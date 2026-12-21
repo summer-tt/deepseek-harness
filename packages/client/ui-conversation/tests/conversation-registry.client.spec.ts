@@ -65,6 +65,8 @@ function fakeSession(): SessionFace {
     loadOlder: () => Promise.reject(new Error('unused fake Session operation')),
     consumeOlder: () => { throw new Error('unused fake Session operation') },
     loadThrough: () => Promise.reject(new Error('unused fake Session operation')),
+    seekHistory: () => Promise.reject(new Error('unused fake Session operation')),
+    holdsSeekAuthority: () => false,
     command: () => Promise.reject(new Error('unused fake Session operation')),
   }
 }
@@ -212,6 +214,34 @@ describe('Conversation registries', () => {
     unsubscribeAgain()
   })
 
+  it('publishes the history epoch of the consumed event window even when the Session snapshot is ahead', async () => {
+    const { uiConversation, binding } = await bootRegistries()
+    const source = binding.eventSource as MutableSessionEventSource
+    const snapshot = vi.spyOn(binding.session, 'getSnapshot').mockReturnValue({ ...sessionSnapshot(), historyEpoch: 8 })
+    onTestFinished(() => { snapshot.mockRestore() })
+    const row = (seq: number) => ({
+      type: 'event' as const, event: { type: 'turn/start' as const, seq: SessionSeq(seq), time: seq, data: { turn: seq } },
+    })
+    source.replace([row(5)], true, 7)
+    const conversation = uiConversation.binding(binding)
+    const history = () => conversation.snapshot.getSnapshot().history!
+    expect(history().historyEpoch).toBe(7)
+    const bindingId = history().bindingId
+    expect(bindingId).toBeTruthy()
+    source.prepend([row(4)], true)
+    expect(history()).toMatchObject({ firstSeq: 4, historyEpoch: 7, bindingId })
+    source.appendHistory([row(6)])
+    expect(history().historyEpoch).toBe(7)
+    source.append(row(7))
+    expect(source.getSnapshot().historyEpoch).toBe(7)
+    source.replace([row(9)], true, 8)
+    expect(history()).toMatchObject({ firstSeq: 9, historyEpoch: 8, bindingId })
+    const other = await bootRegistries()
+    const next = other.uiConversation.binding(other.binding).snapshot.getSnapshot().history?.bindingId
+    expect(next).toBeTruthy()
+    expect(next).not.toBe(bindingId)
+  })
+
   it('requires a loaded turn start and follows prepended history and replacement windows', async () => {
     const { uiConversation, binding } = await bootRegistries()
     const source = binding.eventSource as MutableSessionEventSource
@@ -232,6 +262,39 @@ describe('Conversation registries', () => {
       type: 'turn/start', seq: SessionSeq(4), time: 4, data: { turn: 8 },
     } }], false)
     expect(openTurn.getSnapshot()).toBe(8)
+  })
+
+  it('publishes cached coverage and applies a historical suffix without replaying the seed', async () => {
+    const { uiConversation, binding, events, views } = await bootRegistries()
+    const match = vi.fn((event: Parameters<ConversationNodeDefinition<null>['match']>[0]) => event.type === 'turn/start'
+      ? { id: String(event.data.turn), role: 'start' as const } : null)
+    events.register({ ...eventDefinition('history-probe'), match,
+      buildViewNode: context => ({ key: context.key, id: context.id, kind: 'history-probe', target: 'chat', data: null }),
+    })
+    const replace = vi.fn(({ nodes }: { nodes: readonly ConversationViewNode[] }) => nodes.map(node => node.id))
+    let keys: readonly string[] = []
+    views.register({ target: 'chat', create: () => ({
+      empty: keys,
+      replace: input => (keys = replace(input)),
+      apply: ({ upserts }) => (keys = [...keys, ...upserts.map(node => node.id)]),
+    }) } satisfies ConversationViewDefinition<ConversationViewNode, readonly string[]>)
+    await Promise.resolve()
+    const source = binding.eventSource as MutableSessionEventSource
+    source.replace([{ type: 'event', event: { type: 'turn/start', seq: SessionSeq(5), time: 5, data: { turn: 1 } } }], true)
+    const conversation = uiConversation.binding(binding)
+    conversation.activate('chat')
+    const before = conversation.snapshot.getSnapshot().history
+    expect(before?.firstSeq).toBe(5)
+    expect(conversation.target('chat').getSnapshot()).toEqual(['1'])
+    match.mockClear()
+    replace.mockClear()
+    source.appendHistory([{ type: 'event', event: { type: 'turn/start', seq: SessionSeq(6), time: 6, data: { turn: 2 } } }])
+    expect(conversation.target('chat').getSnapshot()).toEqual(['1', '2'])
+    expect(conversation.snapshot.getSnapshot().history).toEqual({
+      ...before, firstSeq: 5, reconciliation: (before?.reconciliation ?? 0) + 1,
+    })
+    expect(match).toHaveBeenCalledOnce()
+    expect(replace).not.toHaveBeenCalled()
   })
 
   it('publishes the rebuilt window after an incremental update throws and keeps applying later events', async () => {

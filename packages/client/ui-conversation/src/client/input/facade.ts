@@ -23,9 +23,9 @@ import type {
   SessionInput, SubmitAttempt, SubmitAttachment, SubmitOutcome,
 } from '../contract/input.ts'
 import type {
-  ArbitrateKey, ArbitrateOutcome, ComposerKeyboard, DraftInput, DraftSnapshot, ReferenceInsert, TokenSpan,
+  ArbitrateKey, ArbitrateOutcome, ComposerKeyboard, ComposerOccurrenceId, DraftInput, DraftSnapshot, ReferenceInsert, TokenSpan,
 } from '../contract/draft-editor.ts'
-import type { InputSubmitMode, MessageSubmission, MessageSubmissionState } from '../contract/composer-submission.ts'
+import type { InputSubmitMode, MessageSubmission, MessageSubmissionState, SerializedPrompt } from '../contract/composer-submission.ts'
 import type { ComposerBlock } from '../contract/composer-blocks.ts'
 import { serializeDraftPrompt } from './prompt.ts'
 import { SubmitMachine } from './machine.ts'
@@ -46,6 +46,10 @@ export interface PopupDismissFace {
 export interface SessionInputDeps {
   /** Session-scope ctx handed to claim.submit transactions. */
   actx: Context
+  /** Explain why a suspended image draft must not submit its text alone. */
+  draftGuard?: () => string | undefined
+  /** Keep the Session binding alive while an authorized image send settles. */
+  retainImageSubmission?: (ids: readonly DraftAttachmentId[]) => { release(): void } | undefined
   /** Snapshot the Session facts before asynchronous command arbitration. */
   submissionState?: () => MessageSubmissionState
   /** Notify one ordinary message attempt before reference serialization. */
@@ -54,6 +58,14 @@ export interface SessionInputDeps {
   inputTriggers?: (() => InputTriggerController | undefined) | undefined
   /** PopupSelect shell face resolver (dismissal on submit lock / escape). */
   popup?: (() => PopupDismissFace | undefined) | undefined
+  /** Whether a queued-message edit has temporarily taken over the composer. */
+  queueEditorBusy?(): boolean
+  /**
+   * Deliver the transferred queue row this composer holds. Present while a
+   * queue edit occupies the composer, where every submission gesture means
+   * the queue delivery rather than an ordinary prompt.
+   */
+  queueEditorSubmit?(mode: InputSubmitMode): void
   /** Agent Inbox projection; its next-turn list is overlaid onto InputState.queue. */
   inbox?: ObservableSnapshot<InboxState | undefined> | undefined
   /** Loaded Session event window whose human prompts the arrow keys recall; absent = no recall. */
@@ -69,12 +81,14 @@ export interface SessionInputDeps {
    * the Host's acceptance is known before the returned outcome, so the editor
    * shrinks before the message's echo renders.
    */
+  commandGuard?(): string | undefined
   defaultSink(
     text: string,
     attachmentIds: readonly DraftAttachmentId[],
     mode: InputSubmitMode,
     signal: AbortSignal,
     accept: () => void,
+    quoteRanges?: SerializedPrompt['quoteRanges'],
   ): Promise<SubmitOutcome>
   /** Read the Session facts whose removal and subagent mode gate quote and reference insertion; absent permits both. */
   session?: (() => Pick<SessionSnapshot, 'removed' | 'subagent'>) | undefined
@@ -207,15 +221,18 @@ export class SessionInputShell implements SessionInput {
   private lastPublishedDraft: DraftSnapshot | undefined
   private draftSnapshotCache: { revision: number; value: DraftSnapshot } | undefined
   private attachmentIds: readonly DraftAttachmentId[] = []
+  private submissionReference: { release(): void } | undefined
   private disposed = false
   /** Conversation store writer for the current semantic document. */
   private persistDraft: ((draft: DraftSnapshot) => void) | undefined
+  private detachedDraftWriter = false
   /** A restored draft's command token waiting for the trigger pipeline, with the revision its restore produced. */
   private pendingCommand: { readonly token: string; readonly rev: number } | undefined
   /** The in-flight claim resolution for a restored command chip. */
   private commandRestore: AbortController | undefined
   /** The mounted composer's file-picker opener (scoped pick-files event target). */
   private filePicker: Parameters<ComposerKeyboard['bindFilePicker']>[0] | undefined
+  private editorComposerId: ComposerOccurrenceId | undefined
   private readonly unsubscribeInbox: (() => void) | undefined
   /**
    * The log seq of the recalled prompt the draft shows and the draft revision
@@ -254,11 +271,21 @@ export class SessionInputShell implements SessionInput {
       this.dispatchRun(({ type: 'draft-changed', command: this.projection.command }))
     }
     const caret = this.projection.caret
-    if (caret !== null) {
+    // A transferred queue row is delivered literally, so its text never opens
+    // the command menu or becomes a claimed command chip.
+    if (caret !== null && this.deps.queueEditorBusy?.() !== true) {
       this.deps.inputTriggers?.()?.track(
-        this.projection.detectText, caret, { tier: guardOf(this.core.state.phase) }, this.rev,
+        this.projection.detectText, caret, { tier: guardOf(this.core.state.phase) }, this.rev, this.editorComposerId,
       )
     }
+  }
+
+  /**
+   * Route subsequent editor tracking to the view that owns the root.
+   * @param composerId - owner of the editor root, or undefined on detach.
+   */
+  setEditorComposer(composerId: ComposerOccurrenceId | undefined): void {
+    this.editorComposerId = composerId
   }
 
   // ---- SessionInput face ----
@@ -278,6 +305,25 @@ export class SessionInputShell implements SessionInput {
     if (draft.command === undefined) return
     this.pendingCommand = { token: draft.command.token, rev: this.rev }
     this.restoreCommand()
+  }
+
+  /**
+   * Replace the whole draft with adopted queued-message content and cut the
+   * undo history, so the dropped draft cannot return through Undo/Redo and the
+   * persisted draft records only the adoption.
+   * @param text - the adopted text or document with explicit quotes.
+   * @param attachments - images to seat in the draft rail, replacing the ones there.
+   * @returns the draft attachment ids the adoption displaced, or undefined when the composer refused it.
+   */
+  adoptDraft(text: DraftInput, attachments: readonly DraftAttachmentId[]): readonly DraftAttachmentId[] | undefined {
+    if (this.disposed || frozen(this.snapshot.phase)) return undefined
+    const displaced = this.attachmentIds
+    this.cancelCommandRestore()
+    this.setDraft(text)
+    this.attachmentIds = attachments
+    this.draftEditor.clearHistory()
+    this.publish()
+    return displaced
   }
 
   /**
@@ -383,11 +429,24 @@ export class SessionInputShell implements SessionInput {
     return this.deps.composerBlock?.() === undefined
   }
 
-  /** Append ordered attachment ids unless an admission transaction is locked. */
-  addAttachments(ids: readonly DraftAttachmentId[]): boolean {
-    if (frozen(this.snapshot.phase)) return false
+  /** Only the active queue editor may reclaim its temporarily hidden images. */
+  get editingQueue(): boolean { return this.deps.queueEditorBusy?.() === true }
+
+  /**
+   * Append attachments or restore temporarily hidden images among the files still in the draft.
+   * @param ids - new or reauthorized attachments.
+   * @param originalOrder - selection before the authorization interruption.
+   * @returns whether the editable draft accepted the attachments.
+   */
+  addAttachments(ids: readonly DraftAttachmentId[], originalOrder?: readonly DraftAttachmentId[]): boolean {
+    if (this.disposed || frozen(this.snapshot.phase)) return false
     if (ids.length === 0) return true
-    this.attachmentIds = [...this.attachmentIds, ...ids]
+    if (originalOrder === undefined) this.attachmentIds = [...this.attachmentIds, ...ids]
+    else {
+      const remaining = new Set([...this.attachmentIds, ...ids])
+      const restored = originalOrder.filter(id => remaining.delete(id))
+      this.attachmentIds = [...restored, ...remaining]
+    }
     this.publish()
     return true
   }
@@ -436,6 +495,16 @@ export class SessionInputShell implements SessionInput {
   }
 
   /**
+   * Cancel an admission before discarding images whose authorization ended.
+   * @param ids - affected draft attachments.
+   */
+  discardAttachments(ids: readonly DraftAttachmentId[]): void {
+    if (ids.length === 0) return
+    this.attachmentIds = this.attachmentIds.filter(id => !ids.includes(id))
+    this.dispatchRun({ type: 'release' })
+  }
+
+  /**
    * Keep only ids that still resolve in the browser attachment registry.
    * @param available - live registry ids.
    */
@@ -464,10 +533,18 @@ export class SessionInputShell implements SessionInput {
    * out from the machine; this method only feeds the event. Lock entry
    * (adjudicating/submitting/sending) force-closes the transient layers: the
    * popup dismisses and the menu tracks frozen.
+   * @param mode - delivery mode for an ordinary message.
+   * @param source - submission gesture, when started by a composer.
+   * @param composerId - mounted composer, when the gesture comes from a view.
    * @param allowEmpty - explicitly admit empty continuation input through the default sink.
    */
-  submit(mode: InputSubmitMode = 'queue', source?: 'click' | 'enter', allowEmpty = false): void {
+  submit(mode: InputSubmitMode = 'queue', source?: 'click' | 'enter', composerId?: ComposerOccurrenceId, allowEmpty = false): void {
     if (this.disposed) return
+    // One submission handler: while a queue row occupies the composer, the
+    // gesture delivers that row and never runs the ordinary submit machine.
+    if (this.editingQueue) { this.deps.queueEditorSubmit?.(mode); return }
+    const blocked = this.deps.draftGuard?.()
+    if (blocked !== undefined) { this.notify('error', blocked); return }
     const timestamp = Date.now()
     let state: MessageSubmissionState | undefined
     if (this.snapshot.phase === 'plain' && (this.snapshot.draft.trim() !== '' || this.attachmentIds.length > 0)) {
@@ -481,11 +558,15 @@ export class SessionInputShell implements SessionInput {
     // Enter-time adjudication applies the same policy for unclaimed lines
     // inside the command source itself.
     const before = this.snapshot
+    if ((before.phase === 'claimed' || before.draft.trimStart().startsWith('/')) && this.deps.commandGuard !== undefined) {
+      const reason = this.deps.commandGuard()
+      if (reason !== undefined) { this.notify('error', reason); return }
+    }
     if (before.phase === 'claimed' && this.attachmentIds.length > 0 && before.claim?.attachments !== true) {
       this.notify('error', this.deps.commandAttachments.unsupportedNotice(before.claim?.token ?? before.draft))
       return
     }
-    this.dispatchRun({
+    const effects = this.core.dispatch({
       type: 'enter',
       ...allowEmpty ? { allowEmpty: true } : {},
       mode,
@@ -495,20 +576,30 @@ export class SessionInputShell implements SessionInput {
       attachmentIds: [...this.attachmentIds],
       submission,
     })
-    if (frozen(this.snapshot.phase)) {
+    if (effects.length > 0 && frozen(this.core.state.phase)) {
+      try {
+        this.submissionReference = this.deps.retainImageSubmission?.(this.attachmentIds)
+        if (this.submissionReference !== undefined) this.notices.set(null)
+      } catch (error) {
+        this.dispatchRun({ type: 'release' })
+        this.notify('error', errorText(error))
+        return
+      }
       this.deps.popup?.()?.dismiss()
       this.deps.inputTriggers?.()?.track(this.projection.detectText, 0, { tier: 'frozen' }, this.rev)
     }
+    this.run(effects, composerId)
   }
 
   /**
    * Keyboard arbitration while the menu is open.
    * @param key - the intercepted key.
    * @param composing - IME composition guard state.
+   * @param composerId - mounted composer supplying the gesture, when available.
    * @returns the menu's verdict; 'pass' when no pipeline is mounted.
    */
-  arbitrate(key: ArbitrateKey, composing: boolean): ArbitrateOutcome {
-    return this.deps.inputTriggers?.()?.arbitrate(key, composing) ?? 'pass'
+  arbitrate(key: ArbitrateKey, composing: boolean, composerId?: ComposerOccurrenceId): ArbitrateOutcome {
+    return this.deps.inputTriggers?.()?.arbitrate(key, composing, composerId) ?? 'pass'
   }
 
   /**
@@ -698,11 +789,12 @@ export class SessionInputShell implements SessionInput {
    * Teardown the shell, abort the in-flight attempt, and return every
    * browser-owned attachment the draft still holds, including those of a
    * message the Host has not accepted yet.
-   * @returns attachment ids the scope disposer must release.
+   * @returns attachment ids the hub must park or release.
    */
   dispose(): readonly DraftAttachmentId[] {
     if (this.disposed) return []
-    const retained = [...this.attachmentIds]
+    const retained = this.attachmentIds
+    this.attachmentIds = []
     this.disposed = true
     this.cancelCommandRestore()
     this.dispatchRun(({ type: 'release' }))
@@ -723,8 +815,11 @@ export class SessionInputShell implements SessionInput {
    */
   bindDraftPersistence(write: (draft: DraftSnapshot) => void): () => void {
     this.persistDraft = write
+    this.detachedDraftWriter = false
     return () => {
-      if (this.persistDraft === write) this.persistDraft = undefined
+      if (this.persistDraft !== write) return
+      if (this.submissionReference === undefined) this.persistDraft = undefined
+      else this.detachedDraftWriter = true
     }
   }
 
@@ -765,12 +860,18 @@ export class SessionInputShell implements SessionInput {
     this.run(this.core.dispatch(ev))
   }
 
-  private run(effects: readonly InputEffect[]): void {
-    for (const fx of effects) this.execute(fx)
+  private run(effects: readonly InputEffect[], composerId?: ComposerOccurrenceId): void {
+    for (const fx of effects) this.execute(fx, composerId)
     this.publish()
+    if (!frozen(this.core.state.phase) && this.submissionReference !== undefined) {
+      const reference = this.submissionReference
+      this.submissionReference = undefined
+      if (this.detachedDraftWriter) this.persistDraft = undefined
+      reference.release()
+    }
   }
 
-  private execute(fx: InputEffect): void {
+  private execute(fx: InputEffect, composerId?: ComposerOccurrenceId): void {
     switch (fx.type) {
       case 'notice': {
         this.noticeSeq += 1
@@ -778,7 +879,7 @@ export class SessionInputShell implements SessionInput {
         return
       }
       case 'adjudicate': {
-        this.adjudicate(fx.attempt, fx.draft)
+        this.adjudicate(fx.attempt, fx.draft, composerId)
         return
       }
       case 'begin-submit': {
@@ -831,13 +932,16 @@ export class SessionInputShell implements SessionInput {
       if (inputTriggers === undefined) throw new Error(`no serializer for reference source "${source}"`)
       return inputTriggers.serializeReference(source, ref, attempt.signal)
     })
-    const send = (text: string): void => {
+    const send = ({ text, quoteRanges }: SerializedPrompt): void => {
       if (this.dead(attempt)) return
       if (text === '' && draft !== '' && attachmentIds.length === 0) {
         this.settleSink(attempt, Promise.resolve({ kind: 'success' }))
         return
       }
-      this.settleSink(attempt, this.deps.defaultSink(text, attachmentIds, mode, attempt.signal, () => { this.acceptSink(attempt) }))
+      this.settleSink(attempt, this.deps.defaultSink(
+        text, attachmentIds, mode, attempt.signal, () => { this.acceptSink(attempt) },
+        ...quoteRanges === undefined ? [] : [quoteRanges],
+      ))
     }
     if (!(prompt instanceof Promise)) { send(prompt); return }
     void prompt.then(send, (error: unknown) => { this.failSink(attempt, error) })
@@ -886,14 +990,17 @@ export class SessionInputShell implements SessionInput {
   }
 
   /** Enter adjudication: poll the session controller; failure = notice + draft retained (never a silent downgrade). */
-  private adjudicate(attempt: SubmitAttempt, draft: string): void {
+  private adjudicate(attempt: SubmitAttempt, draft: string, composerId?: ComposerOccurrenceId): void {
     const inputTriggers = this.deps.inputTriggers?.()
     if (inputTriggers === undefined) {
       // No pipeline mounted: the '/' line is an ordinary message.
       this.dispatchRun(({ type: 'adjudicated', attempt, outcome: undefined }))
       return
     }
-    inputTriggers.adjudicate(draft.trim(), attempt.signal, { attachments: this.attachmentIds.length }).then(
+    inputTriggers.adjudicate(draft.trim(), attempt.signal, {
+      attachments: attempt.attachmentIds.length,
+      ...composerId === undefined ? {} : { composerId },
+    }).then(
       (outcome: PickOutcome) => {
         if (this.dead(attempt)) return
         this.dispatchRun(({ type: 'adjudicated', attempt, outcome }))
@@ -921,6 +1028,8 @@ export class SessionInputShell implements SessionInput {
         // Serialization may outlive the attempt (large files, session
         // teardown); a dead attempt must not reach the Host executor.
         if (this.dead(attempt)) return undefined
+        const reason = this.deps.commandGuard?.()
+        if (reason !== undefined) return { kind: 'error' as const, text: reason }
         return claim.submit(args, this.deps.actx, attachments)
       })
       .then(
@@ -955,11 +1064,13 @@ export class SessionInputShell implements SessionInput {
 
   private compose(): InputState {
     const core = this.core.state
+    const sendingAttempt = this.core.sendingAttempt?.seq
     return {
       draft: this.projection.clipboardText,
       attachmentIds: this.attachmentIds,
       draftRev: this.rev,
       phase: core.phase,
+      ...(sendingAttempt === undefined ? {} : { sendingAttempt }),
       ...(core.claim !== undefined ? { claim: core.claim } : {}),
       occurrences: this.projection.occurrences,
       queue: this.deps.inbox?.getSnapshot()?.['next-turn'] ?? EMPTY_QUEUE,

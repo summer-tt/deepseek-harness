@@ -7,7 +7,7 @@ import { describe, expect, onTestFinished, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import type { SessionId } from '@deepseek-ai/dsh-api-remotes/client'
 import type { SubagentAddress } from '@deepseek-ai/dsh-subagent/client'
-import { SessionSeq } from '@deepseek-ai/dsh-session/types'
+import { SessionSeq, type SessionOrigin } from '@deepseek-ai/dsh-session/types'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
 import { ok, type RemoteMock } from '@deepseek-ai/dsh-remote-mock'
 import {
@@ -17,7 +17,7 @@ import type {} from '@deepseek-ai/dsh-session-title/client'
 import { SessionManager } from '../src/client/sessions/manager.ts'
 import { ClientSessions } from '../src/client/sessions/service.ts'
 import type { SessionRemotes } from '../src/client/sessions/remotes.ts'
-import type { SessionProjectionHints } from '../src/types.ts'
+import type { RelaySessionSnapshot, SessionProjectionHints } from '../src/types.ts'
 import { entries, plainTurn } from './event-script.client.ts'
 import { FOLLOW, err, followScript, sessionWorld } from './remote/session.client.ts'
 
@@ -34,7 +34,7 @@ type SummaryOver = Partial<{
   blank: boolean
   cwd: string
   parentSessionId: SessionId
-  origin: 'subagent'
+  origin: SessionOrigin
 }>
 
 function summary(sessionId: SessionId, over: SummaryOver = {}) {
@@ -50,7 +50,320 @@ function makeManager(
   return new SessionManager(remote as unknown as SessionRemotes)
 }
 
+describe('relay Session snapshots', () => {
+  const clientId = '1c200ade-19f6-439c-809f-55f54611dbff'
+  const serverId = '11223344'
+  const first = 'zr~11223344~first' as SessionId
+  const second = 'zr~11223344~second' as SessionId
+  const child = 'zr~11223344~child' as SessionId
+  const other = 'zr~55667788~other' as SessionId
+  const local = { items: [summary(S1)], deferredRelayServers: [serverId, '55667788'] }
+  const offer = ok({ ...local, relaySnapshotVersion: 1 as const })
+  const snapshot: RelaySessionSnapshot = { serverId, revision: 1, complete: true, items: [summary(first)], changedSessionIds: [] }
+  const ids = (manager: SessionManager) => manager.getListSnapshot().items.map(row => row.sessionId).sort()
+
+  async function subscribe(mock: RemoteMock, remote: ClientTestFixtures['remote']) {
+    const manager = makeManager(mock, remote)
+    onTestFinished(() => manager.dispose())
+    manager.connectHistory(1, clientId)
+    remote.session.list.mockResolvedValue(offer)
+    await manager.refreshList()
+    return manager
+  }
+
+  it('requires both a stream identity and an offer, and retries a legacy list after a downgrade', async ({ mock, remote }) => {
+    const manager = makeManager(mock, remote)
+    onTestFinished(() => manager.dispose())
+    const list = remote.session.list
+    manager.connectHistory(1)
+    list.mockResolvedValueOnce(offer)
+    await manager.refreshList()
+    expect(list).toHaveBeenCalledOnce()
+    manager.handleRelaySnapshot(snapshot)
+    expect(ids(manager)).toEqual([S1])
+    manager.connectHistory(2, clientId)
+    list.mockResolvedValueOnce(ok(local))
+    await manager.refreshList()
+    expect(list).toHaveBeenCalledTimes(2)
+    manager.handleRelaySnapshot(snapshot)
+    expect(ids(manager)).toEqual([S1])
+    list.mockResolvedValue(offer)
+    await manager.refreshList()
+    manager.handleRelaySnapshot(snapshot)
+    expect(ids(manager)).toEqual([S1, first])
+    list.mockResolvedValueOnce(ok({ items: [] })).mockResolvedValueOnce(ok(local))
+    await manager.refreshList()
+    expect(list.mock.calls.slice(-2).map(([request]) => request)).toEqual([
+      { incrementalRelay: true, relaySnapshotVersion: 1, relayEventClientId: clientId }, { incrementalRelay: true },
+    ])
+    manager.handleRelaySnapshot({ ...snapshot, revision: 2, items: [] })
+    expect(ids(manager)).toEqual([S1, first])
+  })
+
+  it('ignores late confirmation failures after a full refresh confirms the same stream', async ({ mock, remote }) => {
+    const manager = makeManager(mock, remote)
+    onTestFinished(() => manager.dispose())
+    manager.connectHistory(1, clientId)
+    const list = remote.session.list
+    const response = Promise.withResolvers<Awaited<ReturnType<typeof list>>>()
+    list.mockResolvedValue(offer).mockResolvedValueOnce(offer).mockReturnValueOnce(response.promise)
+    await manager.refreshList()
+    expect(manager.getListSnapshot().phase).toBe('ready')
+    await manager.refreshList()
+    response.resolve(ok(local))
+    await response.promise
+    manager.handleRelaySnapshot(snapshot)
+    expect(ids(manager)).toEqual([S1, first])
+  })
+
+  const confirmation = { incrementalRelay: true, relaySnapshotVersion: 1, relayEventClientId: clientId }
+
+  it.for(['result', 'transport'] as const)(
+    'accepts snapshots on the same stream after losing the confirmation response through %s',
+    async (source, { mock, remote }) => {
+      const manager = makeManager(mock, remote)
+      onTestFinished(() => manager.dispose())
+      manager.connectHistory(1, clientId)
+      manager.handleSessionAdded(summary(second))
+      const list = remote.session.list
+      const failure = new RemoteError('gateway/internal', 'confirmation response lost', {})
+      list.mockResolvedValue(offer).mockResolvedValueOnce(offer)
+      if (source === 'result') list.mockResolvedValueOnce(err(failure))
+      else list.mockRejectedValueOnce(failure)
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      try {
+        await manager.refreshList()
+        expect(list.mock.calls[1]?.[0]).toEqual(confirmation)
+        expect(ids(manager)).toEqual([S1, second])
+        manager.handleRelaySnapshot(snapshot)
+        expect(ids(manager)).toEqual([S1, first])
+        await vi.runOnlyPendingTimersAsync()
+        expect(list).toHaveBeenCalledTimes(2)
+        await manager.refreshList()
+        expect(list.mock.calls[2]?.[0]).toEqual(confirmation)
+        manager.connectHistory(undefined)
+        manager.handleRelaySnapshot({ ...snapshot, revision: 2, items: [] })
+        expect(ids(manager)).toEqual([S1, first])
+      } finally {
+        vi.useRealTimers()
+      }
+    },
+  )
+
+  it.for(['success', 'disconnect'] as const)(
+    'retries confirmation with the same stream identity and stops on %s',
+    async (outcome, { mock, remote }) => {
+      const manager = makeManager(mock, remote)
+      onTestFinished(() => manager.dispose())
+      manager.connectHistory(1, clientId)
+      const list = remote.session.list
+      const failure = new RemoteError('gateway/internal', 'offline', {})
+      list.mockResolvedValueOnce(offer).mockResolvedValue(err(failure))
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      try {
+        await manager.refreshList()
+        expect(list.mock.calls.map(([request]) => request)).toEqual([{ incrementalRelay: true }, confirmation])
+        const delays = [1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000]
+        for (const [index, delay] of delays.entries()) {
+          await vi.advanceTimersByTimeAsync(delay - 1)
+          expect(list).toHaveBeenCalledTimes(index + 2)
+          if (outcome === 'success' && index === delays.length - 1) list.mockResolvedValueOnce(offer)
+          await vi.advanceTimersByTimeAsync(1)
+          expect(list.mock.calls[index + 2]?.[0]).toEqual(confirmation)
+        }
+        if (outcome === 'disconnect') manager.connectHistory(undefined)
+        await vi.advanceTimersByTimeAsync(60_000)
+        expect(list).toHaveBeenCalledTimes(delays.length + 2)
+        manager.handleRelaySnapshot(snapshot)
+        expect(ids(manager)).toEqual(outcome === 'success' ? [S1, first] : [S1])
+      } finally {
+        vi.useRealTimers()
+      }
+    },
+  )
+
+  it('retains a concurrent local refresh when a shared Session with projections is removed', async ({ mock, remote }) => {
+    const manager = await subscribe(mock, remote)
+    const route = { serverId, routeEpoch: 'one', available: true }
+    manager.handleHistoryRoute(route)
+    const item = { ...summary(first), projections: { kind: 'cached' as const, asOfSeq: 2, values: { title: 'early' } } }
+    manager.handleRelaySnapshot({ ...snapshot, items: [item] })
+    await vi.waitFor(() => { expect(manager.getListSnapshot().items.find(row => row.sessionId === first)?.title).toBe('early') })
+    const same = manager.getListSnapshot()
+    manager.handleRelaySnapshot({ ...snapshot, revision: 2, items: [structuredClone(item)] })
+    await Promise.resolve()
+    expect(manager.getListSnapshot()).toBe(same)
+    remote.session.list.mockResolvedValueOnce(ok({ ...local, items: [summary(S2)], relaySnapshotVersion: 1 }))
+    const refreshing = manager.refreshList()
+    manager.handleHistoryUnshared({ ...route, sessionId: first })
+    manager.handleRelaySnapshot({ ...snapshot, revision: 3, items: [item], changedSessionIds: [first] })
+    manager.handleSessionRemoved(first)
+    await refreshing
+    expect(ids(manager)).toEqual([S2])
+    expect(manager.getListSnapshot().state).toBe('idle')
+    expect(manager.projectionValues(first)).toBeUndefined()
+  })
+
+  it('replays batch additions and withdrawals in order with live events during a local read', async ({ mock, remote }) => {
+    const manager = await subscribe(mock, remote)
+    manager.handleSessionAdded(summary(first))
+    manager.handleSessionAdded(summary(other))
+    manager.handleSessionAdded(summary(child, { origin: 'subagent', parentSessionId: first }))
+    const resident = manager.get(first)
+    const read = manager.refreshList()
+    manager.handleRelaySnapshot({ ...snapshot, items: [summary(second)] })
+    expect(resident.getSnapshot().removed).toBe(true)
+    manager.handleSessionStatus(second, true)
+    manager.handleSessionAdded(summary(first, { updatedAt: 110 }))
+    manager.handleSessionActivity(second, 210)
+    await read
+    expect(ids(manager)).toEqual([S1, child, first, second, other])
+    expect(manager.getListSnapshot().items.find(row => row.sessionId === second)).toMatchObject({ running: true, updatedAt: 210 })
+    expect(resident.getSnapshot().removed).toBe(false)
+    const remove = manager.refreshList()
+    manager.handleRelaySnapshot({ ...snapshot, revision: 2, items: [] })
+    await remove
+    expect(ids(manager)).toEqual([S1, child, other])
+    manager.handleRelaySnapshot({ ...snapshot, revision: 3, items: [summary(first), summary(second)] })
+    expect(ids(manager)).toEqual([S1, child, first, second, other])
+    expect(resident.getSnapshot().removed).toBe(false)
+  })
+
+  it('protects changed identities, partial pages and subagents and compares revisions per Host', async ({ mock, remote }) => {
+    const manager = await subscribe(mock, remote)
+    manager.handleSessionAdded(summary(first, { running: true, updatedAt: 300 }))
+    manager.handleRelaySnapshot({ ...snapshot, revision: 3, changedSessionIds: [first, second], items: [summary(second)] })
+    expect(ids(manager)).toEqual([S1, first])
+    manager.handleRelaySnapshot({ ...snapshot, revision: 4, complete: false, items: [summary(second), summary(child, { origin: 'subagent' })] })
+    manager.handleRelaySnapshot({ ...snapshot, revision: 3, items: [] })
+    manager.handleRelaySnapshot({ ...snapshot, serverId: '55667788', items: [summary(other)] })
+    expect(ids(manager)).toEqual([S1, first, second, other])
+    manager.handleRelaySnapshot({ ...snapshot, revision: 5, changedSessionIds: [first] })
+    expect(ids(manager)).toEqual([S1, first, other])
+    expect(manager.getListSnapshot().items.find(row => row.sessionId === first)).toMatchObject({ running: true, updatedAt: 300 })
+  })
+
+  it('keeps remote side and rewind children attached to their source without making them subagents', async ({ mock, remote }) => {
+    const manager = await subscribe(mock, remote)
+    manager.handleRelaySnapshot({ ...snapshot, items: [
+      summary(first),
+      summary(second, { origin: 'side', parentSessionId: first }),
+      summary(child, { origin: 'rewind', parentSessionId: second }),
+    ] })
+    const entries = manager.getListSnapshot().items
+    expect(entries.find(row => row.sessionId === second)).toMatchObject({ origin: 'side', parentSessionId: first })
+    expect(entries.find(row => row.sessionId === child)).toMatchObject({ origin: 'rewind', parentSessionId: second })
+    expect(manager.subagentAddress(second)).toBeUndefined()
+    expect(manager.subagentAddress(child)).toBeUndefined()
+  })
+
+  it('rejects duplicate and foreign virtual identities atomically without consuming revisions', async ({ mock, remote }) => {
+    const manager = await subscribe(mock, remote)
+    manager.handleSessionAdded(summary(second))
+    using warnings = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    for (const invalid of [
+      { items: [summary(first), summary(other)] }, { items: [summary(first), summary(first)] },
+      { items: [summary(first, { parentSessionId: other })] }, { items: [summary(S1)] },
+      { changedSessionIds: [other] }, { changedSessionIds: [first, first] }, { revision: 0.5 }, { serverId: '' },
+    ]) {
+      manager.handleRelaySnapshot({ ...snapshot, ...invalid })
+      expect(ids(manager)).toEqual([S1, second])
+    }
+    expect(warnings).toHaveBeenCalledWith(expect.stringContaining('ignored malformed relay snapshot'))
+    manager.handleRelaySnapshot(snapshot)
+    expect(ids(manager)).toEqual([S1, first])
+  })
+
+  it('respects suspension, terminal route withdrawal and connection rejection', async ({ mock, remote }) => {
+    const manager = await subscribe(mock, remote)
+    const route = { serverId, routeEpoch: 'one', available: true, continuityEpoch: 'continuous' }
+    manager.handleHistoryRoute(route)
+    manager.handleRelaySnapshot(snapshot)
+    manager.handleHistoryRoute({ ...route, available: false, suspended: true })
+    manager.handleRelaySnapshot({ ...snapshot, revision: 2, items: [] })
+    expect(ids(manager)).toEqual([S1, first])
+    manager.handleHistoryRoute({ ...route, available: false })
+    manager.handleRelaySnapshot({ ...snapshot, revision: 3 })
+    expect(ids(manager)).toEqual([S1])
+    manager.handleHistoryRoute({ ...route, routeEpoch: 'two' })
+    manager.handleRelaySnapshot({ ...snapshot, revision: 4 })
+    expect(ids(manager)).toEqual([S1, first])
+    manager.endHistoryAuthorization(1, true)
+    manager.handleRelaySnapshot({ ...snapshot, revision: 5 })
+    expect(ids(manager)).toEqual([])
+  })
+
+  it('restores and clears a thousand rows with one list notification per batch', async ({ mock, remote }) => {
+    const manager = await subscribe(mock, remote)
+    const items = Array.from({ length: 1_000 }, (_, index) => ({
+      ...summary(`zr~${serverId}~${String(index)}` as SessionId),
+      projections: { kind: 'cached' as const, asOfSeq: 1, values: { title: String(index) } },
+    }))
+    const changed = vi.fn()
+    const off = manager.subscribe(changed)
+    try {
+      manager.handleRelaySnapshot({ ...snapshot, items })
+      await new Promise<void>((resolve) => { queueMicrotask(resolve) })
+      expect(changed).toHaveBeenCalledTimes(1)
+      expect(ids(manager)).toHaveLength(1_001)
+      manager.handleRelaySnapshot({ ...snapshot, revision: 2, items: [] })
+      await new Promise<void>((resolve) => { queueMicrotask(resolve) })
+      expect(changed).toHaveBeenCalledTimes(2)
+      expect(ids(manager)).toEqual([S1])
+    } finally {
+      off()
+    }
+  })
+
+  it('merges newer metadata and restores missing rows without replaying unchanged resident state', async ({ mock, remote }) => {
+    const manager = await subscribe(mock, remote)
+    manager.handleSessionAdded(summary(first, { updatedAt: 500 }))
+    const resident = manager.get(first)
+    const listed = vi.spyOn(resident, 'handleListed')
+    manager.handleTitleRefresh(first, { kind: 'sequenced', asOfSeq: 20, values: { title: 'live' } })
+    const row = { ...summary(first, { blank: true, running: true, cwd: '/remote' }), titleSnapshot: { asOfSeq: SessionSeq(5), title: 'old' } }
+    manager.handleRelaySnapshot({ ...snapshot, items: [row] })
+    expect(manager.getListSnapshot().items.find(item => item.sessionId === first)).toMatchObject({
+      title: 'live', running: true, updatedAt: 500, blank: false, cwd: '/remote',
+    })
+    const items = manager.getListSnapshot().items
+    manager.handleRelaySnapshot({ ...snapshot, items: [row], revision: 2 })
+    expect(manager.getListSnapshot().items).toBe(items)
+    expect(listed).toHaveBeenCalledOnce()
+    manager.handleRelaySnapshot({ ...snapshot, items: [row], revision: 3, complete: false })
+    manager.handleRelaySnapshot({ ...snapshot, items: [], revision: 4 })
+    expect(ids(manager)).toEqual([S1])
+    expect(manager.projectionValues(first)).toBeUndefined()
+  })
+})
+
 describe('SessionManager instances', () => {
+  it('retains only deferred relay rows and replays concurrent additions and removals', async ({ mock, remote }) => {
+    const manager = makeManager(mock, remote)
+    onTestFinished(() => manager.dispose())
+    const first = 'zr~11223344~first' as SessionId
+    const other = 'zr~55667788~other' as SessionId
+    const second = 'zr~11223344~second' as SessionId
+    manager.handleSessionAdded(summary(first))
+    manager.handleSessionAdded(summary(other))
+    manager.handleSessionAdded(summary(S2))
+    const local = ok({ items: [summary(S1)], deferredRelayServers: ['11223344'] })
+    remote.session.list.mockResolvedValueOnce(local)
+    await manager.refreshList()
+    expect(remote.session.list).toHaveBeenCalledWith({ incrementalRelay: true })
+    const ids = () => manager.getListSnapshot().items.map(row => row.sessionId).sort()
+    expect(ids()).toEqual([S1, first])
+    remote.session.list.mockResolvedValueOnce(local)
+    const refresh = manager.refreshList()
+    manager.handleSessionAdded(summary(second))
+    manager.handleSessionRemoved(first)
+    await refresh
+    expect(ids()).toEqual([S1, second])
+    remote.session.list.mockResolvedValueOnce(ok({ items: [summary(S1)] }))
+    await manager.refreshList()
+    expect(ids()).toEqual([S1])
+  })
+
   it.for(['event', 'list'] as const)(
     'forgets running when an unretained identity disappears through a %s',
     async (source, { mock, remote }) => {
@@ -574,7 +887,23 @@ describe('list lifecycle', () => {
     await manager.refreshList()
 
     manager.handleSessionActivity(S1, 500)
+    manager.handleSessionAdded(summary(S1, { updatedAt: 300 }))
     expect(manager.getListSnapshot().items[0]?.updatedAt).toBe(500)
+    for (const kind of ['cached', 'sequenced'] as const) {
+      remote.session.list.mockResolvedValue(ok({ items: [{
+        ...summary(S1, { updatedAt: 300 }),
+        projections: { kind, asOfSeq: 7, values: { sessionLastTurnAt: 300 } },
+      }] }))
+      manager.handleConnected()
+      await manager.refreshList()
+      expect(manager.getListSnapshot().items[0]?.updatedAt).toBe(500)
+    }
+
+    manager.handleControlFrame({
+      type: 'projection', sessionId: S1, seq: SessionSeq(8),
+      changes: [{ key: 'sessionLastTurnAt', val: 800 }],
+    })
+    expect(manager.getListSnapshot().items[0]?.updatedAt).toBe(800)
   })
 
   it('keeps the error in the list snapshot on failure', async ({ mock, remote }) => {
@@ -678,6 +1007,26 @@ describe('list lifecycle', () => {
     expect(items.find(item => item.sessionId === S2)?.title).toBe('Pushed')
   })
 
+  it('refreshes an unopened title by ID without changing a same-named row or list activity', async ({ mock, remote }) => {
+    const manager = makeManager(mock, remote)
+    const initial = { kind: 'cached' as const, asOfSeq: 10, values: { title: 'Same name' } }
+    remote.session.list.mockResolvedValue(ok({ items: [
+      { ...summary(S1, { running: true, updatedAt: 200 }), projections: initial,
+        titleSnapshot: { title: 'Verified before open', asOfSeq: 11 } },
+      { ...summary(S2, { updatedAt: 100 }), projections: initial },
+    ] as never[] }))
+    await manager.refreshList()
+    expect(manager.getListSnapshot().items.find(row => row.sessionId === S1)?.title).toBe('Verified before open')
+    manager.handleTitleRefresh(S1, { kind: 'sequenced', asOfSeq: 12, values: { title: 'BDF' } })
+    manager.handleTitleRefresh(S1, initial)
+    manager.handleTitleRefresh(S1, { kind: 'sequenced', asOfSeq: 11, values: { title: 'Delayed' } })
+    await Promise.resolve()
+    const items = manager.getListSnapshot().items
+    expect(items.find(row => row.sessionId === S1)).toMatchObject({ title: 'BDF', running: true, updatedAt: 200 })
+    expect(items.find(row => row.sessionId === S2)).toMatchObject({ title: 'Same name', updatedAt: 100 })
+    expect(manager.getListSnapshot().projectionsBySession[S1]?.state).toBe('idle')
+  })
+
   it('discards the previous generation title before accepting its lower-seq replay', async ({ mock, remote }) => {
     remote.session.list.mockResolvedValue(ok({ items: [summary(S1)] as never[] }))
     const manager = makeManager(mock, remote)
@@ -735,6 +1084,31 @@ describe('search', () => {
 })
 
 describe('Host Remote event routing', () => {
+  it('restores a resident Session from a new roster entry after the Host returns', async ({ mock, remote }) => {
+    for (const source of ['added', 'list']) {
+      for (const running of [false, true]) {
+        const manager = makeManager(mock, remote)
+        onTestFinished(() => manager.dispose())
+        manager.handleSessionAdded(summary(S1, { running: !running }))
+        const session = manager.get(S1)
+        manager.handleSessionRemoved(S1)
+        manager.handleSessionStatus(S1, !running)
+        expect(session.getSnapshot().removed).toBe(true)
+
+        const returned = { ...summary(S1, { running }), titleSnapshot: { asOfSeq: SessionSeq(1), title: 'Returned' } }
+        if (source === 'added') manager.handleSessionAdded(returned)
+        else {
+          remote.session.list.mockResolvedValueOnce(ok({ items: [returned] }))
+          await manager.refreshList()
+        }
+        expect(manager.get(S1)).toBe(session)
+        expect(session.getSnapshot()).toMatchObject({ removed: false, running })
+        expect(session.projections.get('title')).toBe('Returned')
+        expect(manager.getListSnapshot().items[0]?.running).toBe(running)
+      }
+    }
+  })
+
   it('adds/removes/flips sessions and keeps removed instances resident', async ({ mock, remote }) => {
     const manager = makeManager(mock, remote)
     manager.handleSessionAdded(summary(S1, { blank: true }))

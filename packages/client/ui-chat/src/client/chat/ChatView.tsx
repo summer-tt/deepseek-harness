@@ -1,7 +1,7 @@
 // An enclosing `[data-conversation-scroll]` owns scrolling when present;
 // otherwise this view owns it. Each row subscribes to one stable node key.
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type {
   NodeKey, RenderEntry,
 } from '@deepseek-ai/dsh-client-ui-conversation/client'
@@ -20,9 +20,33 @@ import { ChatAside } from './ChatAside.tsx'
 import { mergeTurnRailItems } from './turn-rail-items.ts'
 import { useTextInteraction } from './text-interaction.ts'
 import { useChatScroll } from './use-chat-scroll.ts'
+import type { ChatReadingWindow } from './use-chat-navigation.ts'
+import { createHistoryRegion, rendersTurn, type HistoryRegion } from './history-region.ts'
+import { alignPage, pagePosition, restorePage, scrollport, watchPageEdges } from './history-position.ts'
+import { HistoryRows } from './history-rows.tsx'
+import type { TurnRailItem } from './turn-rail-items.ts'
+
 import { fileMediaUrl, resolveWorkspacePath, sessionFileAddress } from '@deepseek-ai/dsh-util-workspace-path'
 import { selectSessionDirectory } from '@deepseek-ai/dsh-api-session-controller/client/directories'
 import css from './ChatView.module.css'
+
+/** Action deferred until the live list is visible again. */
+type PendingExit =
+  | { readonly kind: 'follow' }
+  | { readonly kind: 'resume'; readonly position: NonNullable<ChatReadingWindow['position']> }
+  /** A rail click the reader made: the ordinary navigation, exactly as if no region existed. */
+  | { readonly kind: 'navigate'; readonly item: TurnRailItem }
+  /** Recovery for a published region that could not place its Turn: paging, never the exact reader. */
+  | {
+    readonly kind: 'legacy'
+    readonly item: TurnRailItem | undefined
+    readonly authority: ChatReadingWindow['authority']
+  }
+
+interface HistoryMount {
+  readonly window: ChatReadingWindow
+  readonly region: HistoryRegion
+}
 
 /** Host/OS refusal text for the file-open dialog; empty throws keep a locale fallback. */
 function openFailureMessage(error: unknown, fallback: string): string {
@@ -65,8 +89,10 @@ const MOTION_TAIL_MS = 800
 export function ChatView({
   useSession, useChat, useConversation, useSessions, renderSlot,
   sessionId, openFile, openExternalLink, resolveFilePath, useContextMenu,
-  loadOlder, consumeOlder, loadThrough, loadImage, inspectCall, inspectRequest, chatScroll, forkAt,
+  loadOlder, consumeOlder, loadThrough, readWindow, readRange, loadImage, inspectCall, inspectRequest, chatScroll, chatReadingPosition,
+  occurrence = 'main', forkAt, createHistoryAssembler, holdsHistoryAuthority, registerHistoryView,
   usePresentation, useProjection, useInteractionIds, dispatchInteraction, t, fileDrag,
+  setReadingView,
 }: ChatViewSlotProps) {
   const { getTriggerProps } = useContextMenu()
   const getMarkdownTriggerProps = useCallback((target: MarkdownMenuTarget) => getTriggerProps(() => {
@@ -84,6 +110,10 @@ export function ChatView({
   const groupedEntries = useConversation(snapshot => snapshot.views.grouped('chat')?.entries)
   const entries = useMemo<readonly RenderEntry[]>(() => groupedEntries
     ?? order.map(key => ({ kind: 'node', key: key as NodeKey })), [groupedEntries, order])
+  // The one synchronous gate every publication goes through. Without an authority probe the
+  // region cannot prove its bytes are current, so it never opens.
+  const holdsAuthority = useCallback((authority: NonNullable<ChatReadingWindow['authority']>): boolean =>
+    holdsHistoryAuthority !== undefined && holdsHistoryAuthority(authority), [holdsHistoryAuthority])
   const nodeStore = useChat(s => s.nodes)
   // A folded Conversation withholds inherited history: the Chat requests no older pages and shows no history control.
   const inheritedFolded = useConversation(snapshot => snapshot.inheritedHistoryFolded === true)
@@ -141,6 +171,16 @@ export function ChatView({
     return () => { clearTimeout(timer) }
   }, [running, deferCompletedTurns])
   const openState = useSession(s => s.openState)
+  const availability = useSession(s => s.historyAvailability ?? (s.openState === 'open' ? 'confirmed' : 'unavailable'))
+  const historyEpoch = useSession(s => s.historyEpoch)
+  const seekRevision = useSession(s => s.seekRevision)
+  const historyWindow = useConversation(s => s.history)
+  const historyVisible = availability !== 'unavailable'
+  const removed = useSession(s => s.removed)
+  const committedHistory = historyVisible && !removed && historyEpoch !== undefined && historyWindow?.historyEpoch === historyEpoch
+  const position = useMemo(() => historyVisible ? chatReadingPosition?.(historyEpoch, occurrence) ?? chatScroll : chatScroll,
+    [chatReadingPosition, historyEpoch, occurrence, chatScroll, historyVisible])
+  const canPage = openState === 'open' && availability === 'confirmed'
   const openError = useSession(s => s.openError)
   const loadingOlder = useSession(s => s.loadingOlder)
   const historyLoadStatus = useSession(s => s.historyLoadStatus)
@@ -223,10 +263,96 @@ export function ChatView({
   const latestSteering = pendingInputs.findLast(item => 'source' in item)
   const steeringId = latestSteering?.source.kind === 'user' && 'rpcId' in latestSteering.source
     ? latestSteering.source.rpcId : latestSteering?.id ?? null
+  // A historical region renders its own rows in its own scroll container; the live list stays
+  // mounted behind it and keeps updating, so the composer and running Turn remain usable.
+  const [region, setRegion] = useState<HistoryMount | undefined>(undefined)
+  // A rewind can change the history version without advancing the Session epoch.
+  useEffect(() => {
+    if (region !== undefined && !holdsAuthority(region.window.authority)) setRegion(undefined)
+  }, [region, holdsAuthority, seekRevision])
+  const openRegion = useCallback((window: ChatReadingWindow): boolean => {
+    if (createHistoryAssembler === undefined || !holdsAuthority(window.authority)) return false
+    const region = createHistoryRegion(createHistoryAssembler())
+    region.replace(window.entries, window.startSeq)
+    if (!rendersTurn(region.getSnapshot(), window.anchorTurn)) return false
+    setRegion({ window, region })
+    return true
+  }, [createHistoryAssembler, holdsAuthority])
+  // Refuse stale rows during render, before effect cleanup releases the region.
+  const liveRegion = region !== undefined && holdsAuthority(region.window.authority) ? region : undefined
+  const initialPosition = useMemo(() => position.read(), [position])
+  // A running tool can have a complete durable tail. Wait for follow only when
+  // the cache cannot prove that the last visible step survived intact.
+  const cachedTailComplete = useSession(s => s.cachedTailComplete)
+  const awaitingStream = running && !cachedTailComplete && openState === 'loading' && availability === 'cached' && initialPosition === null
+  const regionListRef = useRef<HTMLDivElement>(null)
+  const bindingId = historyWindow?.bindingId
+  useLayoutEffect(() => {
+    const list = regionListRef.current
+    if (!list || !liveRegion || !committedHistory || bindingId === undefined) return
+    const authority = liveRegion.window.authority
+    let active = true
+    Object.defineProperty(list, 'getChatHistoryRegion', {
+      configurable: true,
+      value: () => {
+        if (!active || !list.isConnected || !holdsAuthority(authority)) return undefined
+        const chat = liveRegion.region.getSnapshot()
+        return chat === undefined ? undefined : { sessionId, bindingId, historyEpoch, chat }
+      },
+    })
+    return () => {
+      active = false
+      Reflect.deleteProperty(list, 'getChatHistoryRegion')
+    }
+  }, [liveRegion, sessionId, bindingId, historyEpoch, committedHistory, holdsAuthority])
+  const [visibleTurn, setVisibleTurn] = useState<number>()
+  const restoreWindow = useCallback((saved: NonNullable<ReturnType<typeof position.read>>, cacheOnly: boolean) =>
+    restorePage(saved, cacheOnly, railItems, readRange, readWindow), [railItems, readRange, readWindow])
+  useLayoutEffect(() => {
+    const list = regionListRef.current
+    if (list === null || liveRegion === undefined) return
+    const page = liveRegion.window
+    const target = alignPage(list, page)
+    if (target === null) {
+      setPendingAction({ kind: 'legacy', item: page.anchorItem, authority: page.authority })
+      setRegion(undefined)
+      return
+    }
+    const port = scrollport(list)
+    const save = (row?: HTMLElement) => {
+      if (!holdsAuthority(page.authority)) return
+      const saved = pagePosition(list, page, row)
+      if (saved === undefined) return
+      position.save(saved)
+      setVisibleTurn(saved.historyPage?.turn)
+    }
+    setVisibleTurn(page.anchorTurn)
+    save(target)
+    let frame: number | undefined
+    const flush = () => {
+      if (frame === undefined) return
+      cancelAnimationFrame(frame)
+      frame = undefined
+      save()
+    }
+    const sample = () => { frame ??= requestAnimationFrame(flush) }
+    const unregister = position.registerFlush?.(flush)
+    port.addEventListener('scroll', sample)
+    return () => {
+      unregister?.()
+      port.removeEventListener('scroll', sample)
+      if (frame !== undefined) cancelAnimationFrame(frame)
+    }
+  }, [liveRegion, position, holdsAuthority])
   const scroll = useChatScroll({
-    isOpen: openState === 'open',
-    order, firstSeq, lastKey, running, loadingOlder, historyLoadStatus, hasMore, chatScroll,
+    isOpen: canPage,
+    liveListVisible: liveRegion === undefined,
+    historyVisible: availability !== 'unavailable', historyWindow, historyEpoch,
+    order, firstSeq, lastKey, running, loadingOlder, historyLoadStatus, hasMore, chatScroll: position,
     loadOlder, consumeOlder, loadThrough, deferCompletedTurns,
+    ...(readWindow === undefined ? {} : { readWindow }),
+    previewing: committedHistory && availability === 'cached' && openState === 'loading',
+    readRange, railItems, onExactWindow: openRegion, restoreWindow,
     lastIsUser: lastKey !== null && nodeStore.get(lastKey)?.kind === 'user',
     steeringId,
     submissionId: visibleSubmissions.at(-1)?.requestId ?? null,
@@ -234,21 +360,149 @@ export function ChatView({
     loadedTurns: turnNavigationItems,
     transcriptView,
   })
-  const { listRef } = scroll
-  const focusTranscript = useCallback(() => { listRef.current?.focus({ preventScroll: true }) }, [listRef])
+  // One exit for every way back: the in-region control, a rail click, and the floating
+  // return. The action is queued rather than run inline: the live list is still hidden while
+  // this handler runs, and following a hidden list measures a zero box. The queued action runs
+  // in the layout effect below, after the live scroller is visible again.
+  const [pendingAction, setPendingAction] = useState<PendingExit | undefined>(undefined)
+  const closeRegion = useCallback(() => {
+    // A tab change can unmount Chat in the same commit as the click.
+    if (!liveRegion) { scroll.returnToBottom(); return }
+    position.save(null)
+    setPendingAction({ kind: 'follow' })
+    setRegion(undefined)
+  }, [liveRegion, position, scroll.returnToBottom])
+  const previousSubmissions = useRef(visibleSubmissions)
+  useLayoutEffect(() => {
+    const previous = previousSubmissions.current
+    previousSubmissions.current = visibleSubmissions
+    if (liveRegion && visibleSubmissions.some(item => !previous.some(old => old.requestId === item.requestId))) {
+      closeRegion()
+    }
+  }, [liveRegion, visibleSubmissions, closeRegion])
+  const liveStart = historyWindow?.firstSeq ?? firstSeq
+  useLayoutEffect(() => {
+    const list = regionListRef.current
+    if (list === null || liveRegion === undefined || readRange === undefined) return
+    return watchPageEdges(list, liveRegion.window, readRange, holdsAuthority, openRegion, () => position.read(), liveStart, () => {
+      const visible = pagePosition(list, liveRegion.window) ?? position.read()
+      if (visible?.seq !== undefined && liveStart !== null && visible.seq >= liveStart) {
+        const { anchorKey, anchorTop, scrollTop, seq } = visible
+        setPendingAction({ kind: 'resume', position: { anchorKey, anchorTop, scrollTop, seq } })
+        setRegion(undefined)
+        return
+      }
+      const turn = visible?.historyPage?.turn ?? liveRegion.window.anchorTurn ?? 0
+      const next = railItems.find(item => item.anchor.kind === 'loaded' && item.turn > turn)
+      if (next === undefined) closeRegion()
+      else {
+        setPendingAction({ kind: 'navigate', item: next })
+        setRegion(undefined)
+      }
+    })
+  }, [liveRegion, readRange, holdsAuthority, openRegion, position, liveStart, railItems, closeRegion])
+  // A search reveal has validated the live binding and is about to position its own row.
+  useLayoutEffect(() => {
+    const list = scroll.listRef.current
+    if (list === null) return
+    const exit = () => {
+      scroll.pauseForReveal()
+      setPendingAction(undefined)
+      setRegion(undefined)
+    }
+    list.addEventListener('dsh:chat-exit-region', exit)
+    return () => { list.removeEventListener('dsh:chat-exit-region', exit) }
+  }, [scroll.listRef, scroll.pauseForReveal])
+  // The queued return runs only once the live list is actually visible, and only for the
+  // generation that queued it: a newer jump or an unmount clears it first.
+  const liveListRef = scroll.listRef
+  useLayoutEffect(() => {
+    if (pendingAction === undefined) return
+    const list = liveListRef.current
+    // The live list is hidden for exactly as long as a region is mounted.
+    if (list === null || list.getAttribute('aria-hidden') === 'true') return
+    setPendingAction(undefined)
+    if (pendingAction.kind === 'resume') { scroll.restorePosition(pendingAction.position); return }
+    if (pendingAction.kind === 'follow') { scroll.returnToBottom(); return }
+    // A click the reader made runs the ordinary navigation, which reaches a loaded Turn by
+    // scrolling and an unloaded one through the exact reader first. Routing it through the
+    // recovery path would refuse the loaded case outright.
+    if (pendingAction.kind === 'navigate') { scroll.navigateToTurn(pendingAction.item); return }
+    if (pendingAction.item === undefined) return
+    // The recovery is only taken while its request is still the current one: a rewind, a
+    // replaced binding or a lost permission dismisses it instead of paging stale history.
+    if (!holdsAuthority(pendingAction.authority)) return
+    scroll.navigateToTurnLegacy(pendingAction.item)
+  }, [pendingAction, liveListRef, scroll])
+  // An unmount, or a jump that supersedes this one, cancels the queued exit.
+  useEffect(() => () => { setPendingAction(undefined) }, [])
+  // Only a committed live view can attest that the Session's current history is on screen.
+  const readingActive = canPage && !removed && historyWindow?.historyEpoch === historyEpoch
+    && scroll.initialized && !scroll.restoring && scroll.busyTurn === null
+    && pendingAction === undefined && liveRegion === undefined
+  useLayoutEffect(() => {
+    if (occurrence === 'main') return setReadingView(historyEpoch, readingActive)
+  }, [occurrence, setReadingView, historyEpoch, bindingId, readingActive])
+  const frameRef = useRef<HTMLDivElement>(null)
+  const historyView = useRef<ReturnType<NonNullable<ChatViewSlotProps['registerHistoryView']>>>(undefined)
+  const clearedEpoch = useRef<number | undefined>(undefined)
+  useLayoutEffect(() => {
+    const element = frameRef.current
+    const view = registerHistoryView?.()
+    historyView.current = view
+    clearedEpoch.current = undefined
+    return () => {
+      historyView.current = undefined
+      // React can clean up a layout effect before removing its DOM. A dependency
+      // change or Strict Mode replay can also clean up while the DOM stays mounted.
+      if (view !== undefined) queueMicrotask(() => { view.unmount(element !== null && !element.isConnected) })
+    }
+  }, [registerHistoryView])
+  useLayoutEffect(() => {
+    const view = historyView.current
+    if (view === undefined || historyEpoch === undefined || clearedEpoch.current === historyEpoch
+      || availability !== 'unavailable' || liveRegion !== undefined || entries.length !== 0) return
+    const column = scroll.columnRef.current
+    if (column === null || column.querySelector('[data-chat-flow-key]') !== null) return
+    clearedEpoch.current = historyEpoch
+    view.cleared(historyEpoch)
+  }, [availability, entries, historyEpoch, liveRegion, registerHistoryView, scroll.columnRef])
+  const focusTranscript = useCallback(() => {
+    const visibleList = regionListRef.current ?? liveListRef.current
+    visibleList?.focus({ preventScroll: true })
+  }, [liveListRef])
   const interactionSurfaceRef = useRef<HTMLDivElement>(null)
   const interactionIds = useInteractionIds(ids => ids)
   const textInteraction = useTextInteraction(scroll.columnRef, interactionSurfaceRef, dispatchInteraction, interactionIds)
   const flowContext = useMemo<ChatFlowHookContext>(() => ({ motion: scroll.motion }), [scroll.motion])
+  const historyContext = useMemo<ChatFlowHookContext>(() => liveRegion === undefined
+    ? flowContext : { motion: flowContext.motion, history: liveRegion.region.scope }, [flowContext, liveRegion])
 
+  const navigateToTurn = scroll.navigateToTurn
+  const navigate = useCallback((item: TurnRailItem) => {
+    if (region === undefined) { navigateToTurn(item); return }
+    // Resolve a detached mark against the live rail before leaving its page.
+    const destination = railItems.find(mark => mark.turn === item.turn) ?? item
+    setPendingAction({ kind: 'navigate', item: destination })
+    setRegion(undefined)
+  }, [region, railItems, navigateToTurn])
+  const displayedItems = useMemo(() => {
+    if (liveRegion === undefined) return railItems
+    const marks = liveRegion.region.getSnapshot()?.navigation.items() ?? []
+    const byTurn = new Map(marks.map(mark => [mark.turn, mark.anchorKey]))
+    return railItems.map((item) => {
+      const key = byTurn.get(item.turn)
+      return key === undefined ? item : { ...item, anchor: { kind: 'loaded' as const, key } }
+    })
+  }, [liveRegion, railItems])
   return (
-    <div className={css.frame}>
+    <div ref={frameRef} className={css.frame}>
       {scroll.initialized && (
         <TurnNavigator
-          items={railItems}
-          activeTurn={scroll.activeTurn}
+          items={displayedItems}
+          activeTurn={liveRegion === undefined ? scroll.activeTurn : visibleTurn ?? liveRegion.window.anchorTurn ?? null}
           busyTurn={scroll.busyTurn}
-          onNavigate={scroll.navigateToTurn}
+          onNavigate={navigate}
           onHiddenBlur={focusTranscript}
           t={t}
         />
@@ -256,11 +510,42 @@ export function ChatView({
       <ChatAside renderSlot={renderSlot} />
       <div className={css.root} data-chat-following-tail={scroll.followingTail ? '' : undefined}
         data-conversation-overscroll="none" data-conversation-scroll-anchor={scroll.followingTail ? 'none' : undefined}>
-        <div ref={listRef} className={css.scroll} tabIndex={-1}>
+        {liveRegion !== undefined && (
+          // The historical region is the one visible, keyboard-scrollable conversation list
+          // while the reader is in it. The live list stays mounted underneath and keeps
+          // updating, so the composer and a running Turn stay usable.
+          <MarkdownDelegateProvider
+            getTriggerProps={getMarkdownTriggerProps}
+            openFile={requestOpenFile}
+            openExternalLink={openExternalLink}
+            fileImages={fileImages}
+            renderCode={renderCode}
+          >
+            <div ref={regionListRef} className={css.scroll} data-chat-history-region="" tabIndex={0}
+              data-chat-history-binding={bindingId}
+              data-chat-history-session={committedHistory ? sessionId : undefined}
+              data-chat-history-epoch={committedHistory ? historyEpoch : undefined}>
+              <div className={css.column}>
+                <HistoryRows region={liveRegion.region} targetTurn={liveRegion.window.anchorTurn}
+                  targetKey={liveRegion.window.position?.anchorKey} deferCollapse={deferCollapse} cwd={cwd}
+                  openFile={requestOpenFile} inspectCall={inspectCall} inspectRequest={inspectRequest} loadImage={loadImage}>
+                  {owner => renderSlot('conversation.chat.flow', owner, { hookContext: historyContext })}
+                </HistoryRows>
+              </div>
+            </div>
+          </MarkdownDelegateProvider>
+        )}
+        <div ref={liveListRef} className={css.scroll} tabIndex={-1}
+          style={liveRegion === undefined && initialPosition?.historyPage !== undefined && scroll.restoring && historyLoadStatus !== 'error'
+            ? { visibility: 'hidden' } : undefined}
+          {...(liveRegion === undefined ? {} : { hidden: true, 'aria-hidden': true })}>
           <div ref={scroll.columnRef} className={css.column} data-chat-flow=""
+            data-chat-history-binding={historyWindow?.bindingId}
+            data-chat-history-session={committedHistory ? sessionId : undefined}
+            data-chat-history-epoch={committedHistory ? historyEpoch : undefined}
             data-chat-motion={deferCompletedTurns && scroll.initialized
               && (running || motionTail || pendingInputs.length > 0) ? '' : undefined}>
-            {openState === 'loading' && <div className={css.hint}>{t('chat.loadingHistory')}</div>}
+            {openState === 'loading' && availability === 'unavailable' && <div className={css.hint}>{t('chat.loadingHistory')}</div>}
             {openState === 'error' && openError !== null && (
               <div className={css.openError}>
                 {t('chat.loadError', { message: openError.message, code: openError.code })}
@@ -268,7 +553,7 @@ export function ChatView({
             )}
             {!inheritedFolded && (hasMore || historyWasPartial) && (
               <div className={css.older} ref={scroll.historyEdgeRef} data-chat-history={historyLoadStatus}>
-                <button type="button" disabled={!hasMore}
+                <button type="button" disabled={!hasMore || !canPage}
                   onClick={scroll.loadEarlier}>
                   {([
                     ['more', t('chat.loadOlder')],
@@ -294,7 +579,7 @@ export function ChatView({
               fileImages={fileImages}
               renderCode={renderCode}
             >
-              {renderSlot('conversation.chat.flow', {
+              {awaitingStream ? <div className={css.hint}>{t('chat.loadingHistory')}</div> : renderSlot('conversation.chat.flow', {
                 entries, pendingInputs, lastInputTurn, deferCollapse,
                 cwd, openFile: requestOpenFile, inspectCall, inspectRequest, forkAt, loadImage,
               }, { hookContext: flowContext })}
@@ -314,13 +599,14 @@ export function ChatView({
           <div className={css.turnSpacer} data-chat-turn-spacer aria-hidden="true" />
         </div>
       </div>
-      {!scroll.followingTail && (
+      {(liveRegion !== undefined || !scroll.followingTail) && (
         <div className={css.toBottomSlot}>
           <button
             type="button"
             className={css.toBottom}
             aria-label={t('chat.toBottom')}
-            onClick={scroll.returnToBottom}
+            title={t('chat.toBottom')}
+            onClick={closeRegion}
           >
             <IconChevronDownOutlineRegular size={16} />
           </button>

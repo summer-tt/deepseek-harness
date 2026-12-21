@@ -1,6 +1,19 @@
 /** Target-neutral Conversation state assembled from one Session event window. */
+import type { Branded } from '@deepseek-ai/dsh-brand'
 import type { SessionSnapshot } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { ConversationViewSnapshotStore } from './conversation.ts'
+
+/** Durable coverage and reconciliation of the loaded Session log. */
+export interface ConversationHistoryWindow {
+  /** First durable sequence in the window, or null for an empty log. */
+  readonly firstSeq: number | null
+  /** Changes on a full window replacement or a non-live suffix. */
+  readonly reconciliation: number
+  /** Epoch of the event window consumed by this assembly. */
+  readonly historyEpoch?: number
+  /** Unique for this binding even if a replacement reuses the Session id and epoch. */
+  readonly bindingId?: Branded<'ConversationBindingId'>
+}
 
 /** Latest registered target snapshots and their shell-level activity. */
 export interface ConversationSnapshot {
@@ -8,6 +21,8 @@ export interface ConversationSnapshot {
   readonly activeTargets: ReadonlySet<string>
   /** Whether loaded rows before the Session's latest inherited `session/end-seed` marker are withheld; absent means none. */
   readonly inheritedHistoryFolded?: boolean
+  /** Loaded log coverage. Older Conversation sources may omit this metadata. */
+  readonly history?: ConversationHistoryWindow
 }
 
 /** Empty Conversation value used before a Session binding is available. */
@@ -30,6 +45,7 @@ export function conversationPhase(
   conversation: ConversationSnapshot,
 ): ConversationPhase {
   const active = conversation.activeTargets.size > 0
+    || (session.historyAvailability === 'cached' && conversation.history?.firstSeq != null)
     || (!session.blank && !session.awaitingFirstTurn)
     || session.running
   return active ? 'active' : session.promptAttempted ? 'engaging' : 'blank'

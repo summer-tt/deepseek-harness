@@ -7,6 +7,9 @@ import type {} from '@deepseek-ai/dsh-agent-preset-registry'
 import type { ImageAttachmentLimits } from '@deepseek-ai/dsh-attachment'
 import type { Session, SessionHeader, SessionId, SessionOrigin } from '@deepseek-ai/dsh-session'
 import type { ProjectionSnapshot } from '@deepseek-ai/dsh-session-projection'
+import type {} from '@deepseek-ai/dsh-session-persistence'
+import type {} from '@deepseek-ai/dsh-session-projection-cache'
+import { foldSessionTitle } from '@deepseek-ai/dsh-session-title'
 import { SessionQueryError, type SessionRecord, type SessionSearchCursor } from '@deepseek-ai/dsh-session-query'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
 import { z } from 'zod'
@@ -19,6 +22,7 @@ import type {
   SessionSearchValue, SessionSummary,
 } from './types.ts'
 
+const TITLE_REPAIR_CONCURRENCY = 4
 const SEARCH_PROVIDER_CALL_LIMIT = 100
 const SESSION_SEARCH_QUERY_MAX_CHARS = 500
 const MESSAGE_TYPES = new Set(['user/message', 'assistant/message'])
@@ -62,6 +66,14 @@ export class ApiSessionList {
    * @returns when all required registrations are ready.
    */
   async initialize(): Promise<void> {
+    await this.ctx.sessionProjections.register<'sessionLastTurnAt', number | null>({
+      key: 'sessionLastTurnAt',
+      stateSchema: z.number().nullable(),
+      init: () => null,
+      apply: (state, event) => event.type === 'turn/start' ? Math.max(state ?? 0, event.time) : state,
+      wire: { viewSchema: z.number().nullable(), view: state => state },
+      stateVersion: 1,
+    })
     await this.ctx.sessionProjections.register<'imageLimits', null>({
       key: 'imageLimits',
       stateSchema: z.null(),
@@ -92,7 +104,7 @@ export class ApiSessionList {
     const projections = this.projectionsFor(session.header, session)
     return {
       sessionId: session.id,
-      updatedAt: updatedAt(session.header, metadata),
+      updatedAt: updatedAt(session.header, metadata, projections?.values.sessionLastTurnAt),
       agentAvailable: this.ctx.agents.get(session.id)?.session === session,
       formatStatus: 'current',
       running: this.ctx.agents.get(session.id)?.status === 'running',
@@ -128,13 +140,20 @@ export class ApiSessionList {
         yieldDeadline = performance.now() + this.workSliceMs
       }
     }
-    for (const record of cold) {
+    for (let offset = 0; offset < cold.length; offset += TITLE_REPAIR_CONCURRENCY) {
       signal?.throwIfAborted()
-      items.push(this.summarizeCold(record))
-      if (performance.now() >= yieldDeadline) {
-        await scheduler.yield()
+      const batch = cold.slice(offset, offset + TITLE_REPAIR_CONCURRENCY)
+      const repairs = batch.map(record => this.repairColdTitle(record)).filter(repair => repair !== undefined)
+      if (repairs.length > 0) await Promise.all(repairs)
+      signal?.throwIfAborted()
+      for (const record of batch) {
         signal?.throwIfAborted()
-        yieldDeadline = performance.now() + this.workSliceMs
+        items.push(this.summarizeCold(record))
+        if (performance.now() >= yieldDeadline) {
+          await scheduler.yield()
+          signal?.throwIfAborted()
+          yieldDeadline = performance.now() + this.workSliceMs
+        }
       }
     }
     signal?.throwIfAborted()
@@ -142,12 +161,34 @@ export class ApiSessionList {
     return items
   }
 
+  private repairColdTitle({ header, formatStatus }: SessionRecord): Promise<void> | undefined {
+    const cache = this.ctx.get('sessionProjectionCache')
+    const persistence = this.ctx.get('sessionPersistence')
+    if (cache === undefined || persistence === undefined || formatStatus !== 'current') return undefined
+    return cache.repairCachedTitle(header, async () => {
+      const before = await persistence.stat(header.id)
+      if (before === undefined || before.header.createdAt !== header.createdAt
+        || before.header.cwd !== header.cwd || before.header.isSeeded !== header.isSeeded
+        || before.formatStatus !== 'current') return undefined
+      await using handle = await persistence.open(header.id, 'read')
+      const { events } = await handle.read()
+      const after = await persistence.stat(header.id)
+      if (this.ctx.get('sessionPersistence')?.identity !== persistence.identity || after?.revision !== before.revision) return undefined
+      return { title: foldSessionTitle(events)?.title ?? null, asOfSeq: events.at(-1)?.seq ?? -1 }
+    })?.catch((error: unknown) => {
+      this.ctx.logger.warn(`api-session.list: could not verify cached title for "${header.id}": ${String(error)}`)
+    })
+  }
+
   private summarizeCold({ header, formatStatus }: SessionRecord): SessionSummary {
     const projections = this.projectionsFor(header, undefined)
     const metadata = projections?.values.sessionListMetadata
+    const titleSnapshot = formatStatus === 'current'
+      ? this.ctx.get('sessionProjectionCache')?.cachedVerifiedTitle(header)
+      : undefined
     return {
       sessionId: header.id,
-      updatedAt: updatedAt(header, metadata),
+      updatedAt: updatedAt(header, metadata, projections?.values.sessionLastTurnAt),
       agentAvailable: false,
       ...(formatStatus === undefined ? {} : { formatStatus }),
       running: false,
@@ -155,6 +196,7 @@ export class ApiSessionList {
       blank: metadata?.blank ?? false,
       ...listFields(header),
       ...(projections === undefined ? {} : { projections }),
+      ...(titleSnapshot === undefined ? {} : { titleSnapshot }),
     }
   }
 
@@ -336,8 +378,10 @@ function normalizeSearchQuery(query: string): string {
   return normalized
 }
 
-function updatedAt(header: SessionHeader, metadata: SessionListMetadata | undefined): number {
-  return Math.max(header.createdAt, metadata?.lastPromptAt ?? 0)
+function updatedAt(
+  header: SessionHeader, metadata: SessionListMetadata | undefined, lastTurnAt: number | null | undefined,
+): number {
+  return Math.max(header.createdAt, metadata?.lastPromptAt ?? 0, lastTurnAt ?? 0)
 }
 
 function listFields(header: SessionHeader): {

@@ -1,13 +1,21 @@
+import { ComposerCommandTrigger } from './ComposerCommandTrigger.tsx'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import clsx from 'clsx'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import { workspaceDisplayTitle } from '@deepseek-ai/dsh-api-workspace-controller/default-workspace'
-import type { ConversationContentProps, ConversationViewsProps, InputZone } from '../contract/slots.ts'
+import type {
+  ComposerBarOwnerProps, ComposerCommandTriggerProps, ConversationContentProps, ConversationViewsProps,
+  HeroDraftTargetOwnerProps, InputZone,
+} from '../contract/slots.ts'
 import { HeroShell, WorkspaceChip, workspaceLabel } from './EmptyHero.tsx'
 import css from './ConversationRoot.module.css'
 
-function ConversationSessionView({ renderSlot }: ConversationViewsProps) {
-  return renderSlot('conversation.session', {})
+function ConversationMainViews({ renderSlot }: ConversationViewsProps) {
+  return renderSlot('conversation.session', { occurrence: 'main' })
+}
+
+function ConversationEmbeddedViews({ renderSlot }: ConversationViewsProps) {
+  return renderSlot('conversation.session', { occurrence: 'embedded' })
 }
 
 function NoConversationWidthControls() {
@@ -23,10 +31,10 @@ export function ConversationContent(props: ConversationContentProps) {
   const {
     sessionId, phase, hero, useSession, useSessions, useSessionStatus,
     useWorkspaces, useInput, useComposerBlock, renderSlot, renderSlotChain,
-    moveDraft, t, useFactorySlot,
+    moveDraft, renderDraftEditor, t, useFactorySlot,
   } = props
   const session = useSession(snapshot => snapshot)
-  const Views = useFactorySlot('views', ConversationSessionView)
+  const Views = useFactorySlot('views', props.variant === 'main' ? ConversationMainViews : ConversationEmbeddedViews)
   const WidthControls = useFactorySlot('widthControls', NoConversationWidthControls)
   const [body, setBody] = useState<HTMLDivElement | null>(null)
   const pendingInteraction = useSessionStatus(snapshot =>
@@ -65,27 +73,30 @@ export function ConversationContent(props: ConversationContentProps) {
     /* v8 ignore next -- the scroll body renders only inside the Conversation body. */
     if (content === null) return
     let width: number | undefined
-    // Each measurement is written only when its own value changes: the observer
-    // reports both boxes whenever either moves, and repeating a value would
-    // restyle every inheritor of it for nothing.
     let seatHeight: number | undefined
     let viewportHeight: number | undefined
-    seatObserver.current = new ResizeObserver(() => {
-      if (seat.offsetHeight !== seatHeight) {
-        seatHeight = seat.offsetHeight
-        scroller.style.setProperty('--dsh-composer-height', `${seatHeight}px`)
+    seatObserver.current = new ResizeObserver((entries) => {
+      // Composer growth alone must not read the viewport or restyle the transcript.
+      for (const entry of entries) {
+        if (entry.target === seat) {
+          const height = Math.round(entry.borderBoxSize[0]?.blockSize ?? seat.offsetHeight)
+          if (height !== seatHeight) {
+            seatHeight = height
+            scroller.style.setProperty('--dsh-composer-height', `${height}px`)
+          }
+          continue
+        }
+        if (scroller.clientHeight !== viewportHeight) {
+          viewportHeight = scroller.clientHeight
+          scroller.style.setProperty('--dsh-conversation-viewport-height', `${viewportHeight}px`)
+        }
+        if (scroller.clientWidth !== width) {
+          width = scroller.clientWidth
+          content.style.setProperty('--dsh-conversation-viewport-width', `${width}px`)
+        }
       }
-      if (scroller.clientHeight !== viewportHeight) {
-        viewportHeight = scroller.clientHeight
-        scroller.style.setProperty('--dsh-conversation-viewport-height', `${viewportHeight}px`)
-      }
-      // The body is an ancestor of the whole transcript: write its property only when the width changes,
-      // not on every report of the composer's height.
-      if (scroller.clientWidth === width) return
-      width = scroller.clientWidth
-      content.style.setProperty('--dsh-conversation-viewport-width', `${width}px`)
     })
-    seatObserver.current.observe(seat)
+    seatObserver.current.observe(seat, { box: 'border-box' })
     // The scrollport's border box: its end inset changes only the content box, and no published length depends on that.
     seatObserver.current.observe(scroller, { box: 'border-box' })
   }, [])
@@ -132,21 +143,35 @@ export function ConversationContent(props: ConversationContentProps) {
     : workspaceDisplayTitle(storedChipTitle, t('workspace.defaultName'))
 
   const toggleWorkspacePicker = useCallback((): void => { setPickerOpen(open => !open) }, [])
-  const heroWorkspaceRow = (
-    <div className={css.heroWorkspaceRow}>
+  const heroDraft = hero && sessionId === undefined && props.variant === 'main'
+  const renderWorkspace = (
+    options?: Parameters<HeroDraftTargetOwnerProps['renderWorkspace']>[0],
+    filterWorkspace = options?.filterWorkspace,
+  ) => (
+    <>
       <WorkspaceChip
-        buttonRef={pickerAnchor}
-        label={chipTitle}
+        buttonRef={options?.buttonRef ?? pickerAnchor}
+        label={options === undefined ? chipTitle : options.label}
         menuOpen={pickerOpen}
         onClick={toggleWorkspacePicker}
         t={t}
       />
       {renderSlot('conversation.hero.workspace', {
         open: pickerOpen,
-        anchorRef: pickerAnchor,
-        selectedId: pendingWorkspaceId ?? sessionWorkspace?.workspaceId,
+        anchorRef: options?.buttonRef ?? pickerAnchor,
+        selectedId: options === undefined ? pendingWorkspaceId ?? sessionWorkspace?.workspaceId : options.selectedId,
+        filterWorkspace,
+        ...(options === undefined ? {} : {
+          workspaceTitle: options.workspaceTitle,
+          allowAddWorkspace: options.allowAddWorkspace,
+          onAddWorkspace: options.onAddWorkspace,
+        }),
         onPick: (workspaceId) => {
           setPickerOpen(false)
+          if (options !== undefined) {
+            options.onPick(workspaceId)
+            return
+          }
           setPendingWorkspaceId(workspaceId)
           void props.onWorkspaceSelected(workspaceId, moveDraft).catch(() => {
             setPendingWorkspaceId(current => current === workspaceId ? undefined : current)
@@ -154,45 +179,43 @@ export function ConversationContent(props: ConversationContentProps) {
         },
         onClose: () => { setPickerOpen(false) },
       })}
-      {renderSlot('conversation.hero.agentPreset', {})}
-      {sessionId === undefined ? null : <div className={css.heroOptions}>{renderSlot('conversation.hero.options', {})}</div>}
-    </div>
+    </>
   )
 
-  // The placeholder chip ("Choose workspace") and the Workspace-trigger input travel
-  // together: no workspace picked yet (cold start, no session at all), or a
-  // blank session whose workspace vanished (deleted from the sidebar). The
-  // bar is ONE session-maybe slot rendered unconditionally — inert is a prop,
-  // not a different tree, so the textarea DOM survives the transition.
-  const inert = sessionId === undefined || (hero && chipTitle === undefined)
-  // A raised block is the same inert posture with the blocker's own reason:
-  // one disabled textarea, never a second tree. The no-workspace state wins
-  // when both hold — picking a workspace is the earlier prerequisite.
-  const blocked = !inert && composerBlock !== undefined
-  const inputBar = renderSlot('conversation.composer.bar', {
-    variant: hero ? 'hero' : 'composer',
-    occurrence: props.variant,
-    ...(inert
-      ? {
-        disabled: true,
-        placeholder: t('placeholder.workspace'),
-        workspacePickerOpen: pickerOpen,
-        onRequestWorkspace: () => { setPickerOpen(true) },
-      }
-      : blocked
-        // `blocked`, not `disabled`: the bar refuses input either way, but a
-        // block keeps the model seat live because choosing a model is how the
-        // user clears it.
-        ? { blocked: composerBlock, placeholder: composerBlock.reason }
-        : hero ? { placeholder: t('placeholder.hero') } : {}),
-  })
+  // The resident editor stays mounted while the Workspace picker or a plugin blocks input.
+  const bar: ComposerBarOwnerProps = { variant: hero ? 'hero' : 'composer', occurrence: props.variant }
+  if (sessionId === undefined || (hero && chipTitle === undefined)) {
+    bar.disabled = true
+    bar.placeholder = t('placeholder.workspace')
+    bar.workspacePickerOpen = pickerOpen
+    bar.onRequestWorkspace = () => { setPickerOpen(true) }
+    if (composerBlock?.presentation === 'banner') bar.blocked = composerBlock
+  } else if (composerBlock !== undefined) {
+    // Model selection stays live so the user can remove a model block.
+    bar.blocked = composerBlock
+    if (composerBlock.presentation !== 'banner') bar.placeholder = composerBlock.reason
+  } else if (hero) bar.placeholder = t('placeholder.hero')
+  const inputBar = renderSlot('conversation.composer.bar', bar)
 
   const composerBar = (
     <div className={clsx(css.composerStack, hero && css.composerHero)}>
       {hero && <HeroShell t={t} renderSlot={renderSlot} headline={props.headline} />}
-      {hero && heroWorkspaceRow}
+      {hero && (
+        <div className={css.heroWorkspaceRow}>
+          {renderSlot('conversation.hero.draftTarget', {
+            draftAvailable: heroDraft, targetSessionId: sessionId, renderWorkspace, supportsWorkspaceAddAction: true,
+            renderDraftPreset: (draftPreset, fallback) => renderSlot('conversation.hero.agentPreset', { draftPreset }, { fallback }),
+            renderNativeTarget: (presetDisplay, filterWorkspace) => (
+              <>{renderWorkspace(undefined, filterWorkspace)}{renderSlot('conversation.hero.agentPreset', { presetDisplay })}</>
+            ),
+          }, {
+            children: <>{renderWorkspace()}{renderSlot('conversation.hero.agentPreset', {})}</>,
+          })}
+          {sessionId === undefined ? null : <div className={css.heroOptions}>{renderSlot('conversation.hero.options', {})}</div>}
+        </div>
+      )}
       {zone !== undefined && renderSlot('conversation.input.dock', zone)}
-      {inputBar}
+      {renderSlot('conversation.hero.draftComposer', { draftAvailable: heroDraft, renderDraftEditor, renderCommandTrigger }, { children: inputBar })}
     </div>
   )
 
@@ -235,3 +258,5 @@ export function ConversationContent(props: ConversationContentProps) {
     </div>
   )
 }
+
+const renderCommandTrigger = (props: ComposerCommandTriggerProps) => <ComposerCommandTrigger {...props} />

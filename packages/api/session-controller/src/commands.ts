@@ -7,8 +7,8 @@ import { modelAvailable } from './catalog.ts'
 import { randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
-import type { Agent, ModelSelection as AgentModelSelection } from '@deepseek-ai/dsh-agent'
-import { AttachmentError } from '@deepseek-ai/dsh-attachment'
+import type { Agent, InboxQueueMutation, InboxQueueTransfer, ModelSelection as AgentModelSelection } from '@deepseek-ai/dsh-agent'
+import { admitPromptText, AttachmentError } from '@deepseek-ai/dsh-attachment'
 import type {
   AttachmentAdmissionPart,
 } from '@deepseek-ai/dsh-attachment'
@@ -35,6 +35,7 @@ import {
   type ApiSessionCreated,
 } from './agent.ts'
 import type {
+  ModelSelection,
   SessionAttachmentRequest,
   SessionAttachmentValue,
   SessionCancelRequest,
@@ -49,14 +50,13 @@ import type {
   SessionRenameValue,
   SessionSelectModelRequest,
   SessionSelectModelValue,
+  SessionUpdateQueueAdvancedRequest,
   SessionUpdateQueueRequest,
   SessionUpdateQueueValue,
   SessionRequestId,
 } from './types.ts'
 
-type PromptContentCandidate =
-  | SessionPromptRequest['content'][number]
-  | Extract<SessionUpdateQueueRequest['action'], { readonly kind: 'edit' }>['content'][number]
+type PromptContentCandidate = SessionPromptRequest['content'][number] | UserMessage['content'][number]
 
 /**
  * Whether prompt content carries non-whitespace text or an attachment.
@@ -113,10 +113,11 @@ export class SessionCommandController {
   /**
    * Create one ordinary Session for a new conversation, reusing the named
    * blank Session while it is an unarchived member of the requested Workspace.
-   * @param request - optional blank Session to reuse, location, and Agent preset.
+   * @param request - optional blank Session to reuse, location, Agent preset, and initial model.
+   * @param requireExactId - refuse to substitute a new identity when the requested Session cannot be reused.
    * @returns the created or reused Session identity and its preset when configured.
    */
-  async create(request: SessionCreateRequest): Promise<SessionCreateValue> {
+  async create(request: SessionCreateRequest, requireExactId = false): Promise<SessionCreateValue> {
     if (request.workspaceId !== undefined && request.cwd !== undefined) {
       throw new RemoteError('gateway/bad-request', 'session.create accepts workspaceId or cwd, not both', {})
     }
@@ -130,12 +131,17 @@ export class SessionCommandController {
       }
     }
     const cwd = workspace?.path ?? request.cwd ?? this.defaultCwd
+    const initialModelSelection = request.initialModelSelection
     let created: ApiSessionCreated
     try {
       created = await this.agents.createSession({
         ...(request.sessionId === undefined ? {} : { sessionId: request.sessionId }),
         cwd,
         ...(request.agentPreset === undefined ? {} : { agentPreset: request.agentPreset }),
+        ...(initialModelSelection === undefined ? {} : {
+          validateInitialModel: () => this.validateModelSelection(initialModelSelection),
+        }),
+        ...requireExactId ? { requireExactId: true } : {},
         reusable: sessionId => !this.ctx.workspaceRegistry.archivedSessionIds.includes(sessionId)
           && (workspace === undefined || workspace.sessionIds.includes(sessionId)),
       })
@@ -158,39 +164,60 @@ export class SessionCommandController {
   }
 
   /**
-   * Validate and record one Session model selection; save the default in the background.
+   * Validate and record one Session model selection.
    * @param request - Session identity and requested model selection.
+   * @param saveDefault - preserve the legacy background default write when requested.
    * @returns the normalized selection recorded for the Session, without waiting for default persistence.
    */
-  async selectModel(request: SessionSelectModelRequest): Promise<SessionSelectModelValue> {
+  async selectModel(request: SessionSelectModelRequest, saveDefault: boolean): Promise<SessionSelectModelValue> {
     const agent = await this.resolveAgent(request.sessionId)
     return this.agents.serializeImageAdmission(agent, async () => {
+      const selected = await this.validateModelSelection(request)
       try {
-        await this.requireModel(request)
-        const selected: AgentModelSelection = {
-          provider: request.provider,
-          model: request.model,
-          ...(request.reasoningEffort === undefined
-            ? {}
-            : { reasoningEffort: brandString<ReasoningEffortId>(request.reasoningEffort) }),
-        }
-        await this.ctx.llm.resolveCallConfig(selected)
         agent.model.select(selected)
+      } catch (error) {
+        this.rejectSelection(request, error)
+      }
+      if (saveDefault) {
         void this.ctx.agentDefaultModel.saveSelection(selected).catch((error: unknown) => {
           this.ctx.logger.warn(
             `session-controller: model selection changed for the Session but the default was not saved: ${String(error)}`,
           )
         })
-        return { selected: { ...selected } }
-      } catch (error) {
-        if (remoteErrorOf(error) !== undefined) throw error
-        throw new RemoteError(
-          'session/model-unavailable',
-          error instanceof Error ? error.message : String(error),
-          { provider: request.provider, model: request.model },
-        )
       }
+      return { selected }
     })
+  }
+
+  /**
+   * Verify catalog availability and adapter call configuration without writing any state.
+   * @param selection - requested model and optional explicit reasoning effort.
+   * @returns a detached selection with the validated effort, if supplied.
+   */
+  async validateModelSelection(selection: ModelSelection): Promise<AgentModelSelection> {
+    const { provider, model, reasoningEffort } = selection
+    try {
+      await this.requireModel({ provider, model })
+      const selected: AgentModelSelection = {
+        provider,
+        model,
+        ...reasoningEffort === undefined ? {} : { reasoningEffort: brandString<ReasoningEffortId>(reasoningEffort) },
+      }
+      await this.ctx.llm.resolveCallConfig(selected)
+      return selected
+    } catch (error) {
+      this.rejectSelection({ provider, model }, error)
+    }
+  }
+
+  private rejectSelection(selection: Pick<ModelSelection, 'provider' | 'model'>, error: unknown): never {
+    if (remoteErrorOf(error) !== undefined) throw error
+    throw new RemoteError(
+      'session/model-unavailable',
+      error instanceof Error ? error.message : String(error),
+      { provider: selection.provider, model: selection.model },
+      { cause: error },
+    )
   }
 
   /**
@@ -345,6 +372,26 @@ export class SessionCommandController {
    */
   async prompt(request: SessionPromptRequest, source: MessageSource): Promise<SessionPromptValue> {
     const agent = await this.resolveAgent(request.sessionId)
+    if (request.queueEditDelivery === 'check') {
+      if (!this.hasPromptRequest(agent.session, request.requestId)) {
+        throw new RemoteError('session/prompt-receipt-not-found', 'No accepted prompt matches this request.', { sessionId: agent.id })
+      }
+      return this.flushQueueDraftPrompt(agent.session)
+    }
+    const result = await this.admitPrompt(agent, request, source)
+    return request.queueEditDelivery === 'send' ? this.flushQueueDraftPrompt(agent.session) : result
+  }
+
+  private async flushQueueDraftPrompt(session: Session): Promise<SessionPromptValue> {
+    try {
+      if (await this.ctx.sessions.flush(session)) return { accepted: true }
+    } catch (_error) {
+      // The request may already be accepted and replayable. Keep its identity.
+    }
+    throw new RemoteError('session/prompt-persistence-uncertain', 'Could not confirm persistence of the queue draft prompt.', { sessionId: session.id })
+  }
+
+  private async admitPrompt(agent: Agent, request: SessionPromptRequest, source: MessageSource): Promise<SessionPromptValue> {
     if (this.hasPromptRequest(agent.session, request.requestId)) return { accepted: true }
     if (request.content.length === 0) {
       try {
@@ -372,19 +419,7 @@ export class SessionCommandController {
     const admit = async (): Promise<SessionPromptValue> => {
       try {
         if (this.hasPromptRequest(agent.session, request.requestId)) return { accepted: true }
-        if (hasImage) {
-          const current = agent.model.current()
-          if (current !== undefined) {
-            const model = await this.ctx.llm.resolveModelInfo(current.provider, current.model)
-            if (model.inputModalities !== undefined && !model.inputModalities.includes('image')) {
-              throw new RemoteError(
-                'session/attachment-invalid',
-                `Model "${current.model}" does not support image input.`,
-                { reason: 'MODEL_DOES_NOT_SUPPORT_IMAGES' },
-              )
-            }
-          }
-        }
+        if (hasImage) await this.requireImageModel(agent)
         const content = await this.ctx.attachments.admitPromptContent(admission.content)
         if (this.hasPromptRequest(agent.session, request.requestId)) return { accepted: true }
         const message: UserMessage = createUserMessage({ content, source })
@@ -396,7 +431,15 @@ export class SessionCommandController {
           )
         }
         using binding = this.ctx.fileUploads.bindPrompt(agent, admission.receiptIds, request.requestId)
-        if (request.mode === 'steer') agent.steer(message)
+        const expected = request.expectedTurn
+        if (expected !== undefined) {
+          if (agent.steerIfTurn?.(message, expected.startSeq) !== true) {
+            throw new RemoteError('session/prompt-turn-unavailable', 'Original turn is no longer available for steering.', {
+              sessionId: agent.id,
+              startSeq: expected.startSeq,
+            })
+          }
+        } else if (request.mode === 'steer') agent.steer(message)
         else agent.followup(message)
         binding.commit()
       } catch (error) {
@@ -437,6 +480,19 @@ export class SessionCommandController {
       receipts.offset = session.seq
     }
     return receipts.requests.has(requestId)
+  }
+
+  private async requireImageModel(agent: Agent): Promise<void> {
+    const current = agent.model.current()
+    if (current === undefined) return
+    const model = await this.ctx.llm.resolveModelInfo(current.provider, current.model)
+    if (model.inputModalities !== undefined && !model.inputModalities.includes('image')) {
+      throw new RemoteError(
+        'session/attachment-invalid',
+        `Model "${current.model}" does not support image input.`,
+        { reason: 'MODEL_DOES_NOT_SUPPORT_IMAGES' },
+      )
+    }
   }
 
   private async requireModel(selection: Pick<AgentModelSelection, 'provider' | 'model'>): Promise<void> {
@@ -489,25 +545,7 @@ export class SessionCommandController {
         )
       }
     }
-    let agent = this.ctx.agents.get(request.sessionId)
-    if (agent === undefined) {
-      const found = await this.agents.resolveAgent(request.sessionId)
-      if ('error' in found) {
-        if (found.error.code !== 'session/not-found') throw found.error
-        throw new RemoteError('session/queue-item-not-found', 'queued item is no longer pending', { itemId: request.itemId })
-      }
-      agent = found.agent
-    }
-    if (hasApiSessionSubagentOwner(agent.session)) {
-      const snapshot = this.ctx.sessionProjections.getProjections(agent.session, ['subagent'])
-      // A stopped subagent unit fails the ownership check as its own fold did.
-      if ('error' in snapshot) throw snapshot.error
-      const identity = snapshot.values.subagent
-      if (identity?.mode !== 'continuable'
-        || !agent.session.isOwnSeq(identity.seq)) {
-        throw apiSessionSubagentOwnershipError(request.sessionId)
-      }
-    }
+    const agent = await this.resolveQueueAgent(request)
     const nextTurn = agent.inbox.nextTurn.find(message => message.id === request.itemId)
     const nextStep = agent.inbox.nextStep.find(message => message.id === request.itemId)
     const located = nextTurn === undefined
@@ -524,17 +562,13 @@ export class SessionCommandController {
       case 'edit':
         agent.inbox.replace(request.itemId, freezeMessage<UserMessage>({
           ...message,
-          content: [...request.action.content],
+          content: request.action.content.map(admitPromptText),
         }))
         break
-      case 'remove': {
+      case 'remove':
         agent.inbox.remove(request.itemId)
-        const source = message.source
-        if (source.kind === 'user' && 'rpcId' in source) {
-          this.ctx.fileUploads.retirePrompt(agent, source.rpcId)
-        }
+        this.retireQueuedUpload(agent, message.source)
         break
-      }
       case 'steer':
         agent.inbox.remove(request.itemId)
         agent.steer(message)
@@ -544,6 +578,63 @@ export class SessionCommandController {
         assertNever(request.action, 'queue action')
     }
     return { accepted: true }
+  }
+
+  /**
+   * Move an ordinary queued prompt or transfer its content into a client draft.
+   * @param request - scoped item and advanced action after wire validation.
+   * @returns the queue revision and ordered original content for a transfer.
+   */
+  async updateQueueAdvanced(request: SessionUpdateQueueAdvancedRequest): Promise<SessionUpdateQueueValue> {
+    const { itemId, action } = request
+    if (action.kind === 'transferEdit' && !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(action.transferId)) {
+      throw new RemoteError('gateway/bad-request', 'transferId must be a random UUID', {})
+    }
+    if (!isQueueIndex(action.expectedQueueRevision)) {
+      throw new RemoteError('gateway/bad-request', 'expectedQueueRevision must be a non-negative safe integer', {})
+    }
+    const agent = await this.resolveQueueAgent(request)
+    const { inbox } = agent
+    if (agent.session.header.origin === 'subagent' || inbox.moveNextTurn === undefined || inbox.transferQueueEdit === undefined) {
+      throw new RemoteError('session/queue-unsupported', 'This Session does not support advanced queue actions.', {})
+    }
+    const source = action.kind === 'transferEdit' ? inbox.nextTurn.find(message => message.id === itemId)?.source : undefined
+    const mutation = action.kind === 'move'
+      ? inbox.moveNextTurn(itemId, action.anchorItemId, action.position, action.expectedQueueRevision)
+      : inbox.transferQueueEdit(itemId, action.transferId, action.expectedQueueRevision, action.receiptOnly)
+    const value = queueReceipt(itemId, mutation)
+    if (mutation.kind === 'applied' && source !== undefined) this.retireQueuedUpload(agent, source)
+    try {
+      await this.ctx.sessions.flush(agent.session)
+    } catch (error: unknown) {
+      throw new RemoteError('session/queue-persistence-uncertain', 'Queue change reached the Session but persistence could not be confirmed.', { itemId }, { cause: error })
+    }
+    return value
+  }
+
+  private retireQueuedUpload(agent: Agent, source: MessageSource): void {
+    if (source.kind === 'user' && 'rpcId' in source) this.ctx.fileUploads.retirePrompt(agent, source.rpcId)
+  }
+
+  private async resolveQueueAgent({ sessionId, itemId }: Pick<SessionUpdateQueueRequest, 'sessionId' | 'itemId'>): Promise<Agent> {
+    let agent = this.ctx.agents.get(sessionId)
+    if (agent === undefined) {
+      const found = await this.agents.resolveAgent(sessionId)
+      if ('error' in found) {
+        if (found.error.code !== 'session/not-found') throw found.error
+        throw queueItemMissing(itemId)
+      }
+      agent = found.agent
+    }
+    if (hasApiSessionSubagentOwner(agent.session)) {
+      const snapshot = this.ctx.sessionProjections.getProjections(agent.session, ['subagent'])
+      if ('error' in snapshot) throw snapshot.error
+      const identity = snapshot.values.subagent
+      if (identity?.mode !== 'continuable' || !agent.session.isOwnSeq(identity.seq)) {
+        throw apiSessionSubagentOwnershipError(sessionId)
+      }
+    }
+    return agent
   }
 
   /**
@@ -605,6 +696,43 @@ export class SessionCommandController {
       if (workspace !== undefined) return workspace
     }
     return undefined
+  }
+}
+
+function isQueueIndex(value: number): boolean {
+  return Number.isSafeInteger(value) && value >= 0
+}
+
+function queueItemMissing(itemId: MessageId): RemoteError<'session/queue-item-not-found'> {
+  return new RemoteError('session/queue-item-not-found', 'Queued item is no longer pending.', { itemId })
+}
+
+function queueConflict(
+  itemId: MessageId,
+  reason: 'stale' | 'invalid-anchor' | 'ineligible',
+): RemoteError<'session/queue-conflict'> {
+  return new RemoteError('session/queue-conflict', 'The queued item changed or cannot accept this operation.', { itemId, reason })
+}
+
+function queueReceipt(itemId: MessageId, mutation: InboxQueueMutation | InboxQueueTransfer): SessionUpdateQueueValue {
+  switch (mutation.kind) {
+    case 'applied':
+    case 'unchanged':
+    case 'replayed':
+      return {
+        accepted: true, queueRevision: mutation.queueRevision,
+        ...'editContent' in mutation ? { editContent: mutation.editContent } : {},
+      }
+    case 'missing':
+      throw queueItemMissing(itemId)
+    case 'receipt-missing':
+      throw new RemoteError('session/queue-edit-receipt-not-found', 'No transfer receipt matches this queued item and token.', { itemId })
+    case 'stale':
+    case 'invalid-anchor':
+    case 'ineligible':
+      throw queueConflict(itemId, mutation.kind)
+    default:
+      assertNever(mutation, 'queue mutation')
   }
 }
 

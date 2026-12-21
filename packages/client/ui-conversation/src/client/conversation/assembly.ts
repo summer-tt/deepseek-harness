@@ -2,18 +2,18 @@
 import { Service, type Context } from '@deepseek-ai/cordis'
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type {
-  ISessions, SessionBinding, SessionEventSource, SessionEventWindow,
+  ISessions, SessionBinding, SessionEventLikeEntry, SessionEventSource, SessionEventWindow,
 } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session/types'
+import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
 import { WeakMapWithValues } from '@deepseek-ai/dsh-util-values'
 import {
   createSnapshotStore, type ObservableSnapshot, type SnapshotStore,
 } from '@deepseek-ai/dsh-client-store'
 import type {
   ConversationPublication, ConversationViewSnapshotMap,
-  ConversationViewSnapshotStore,
 } from '../contract/conversation.ts'
-import type { ConversationSnapshot } from '../contract/snapshot.ts'
+import type { ConversationHistoryWindow, ConversationSnapshot } from '../contract/snapshot.ts'
 import type {
   ConversationPromptSnapshot, RequestPromptInspection, SystemPromptNode,
 } from '../contract/request-inspection.ts'
@@ -77,9 +77,12 @@ export interface ConversationBinding {
 class BoundConversation implements ConversationBinding {
   readonly snapshot: SnapshotStore<ConversationSnapshot>
   readonly openTurn: SnapshotStore<number | undefined>
-  private readonly viewStore: ConversationViewSnapshotStore
+  private readonly targets = new Set<string>()
+  private disposed = false
   private readonly targetSources = new Map<string, ObservableSnapshot<unknown>>()
+  private readonly bindingId = randomUUID() as NonNullable<ConversationHistoryWindow['bindingId']>
   private revision = -1
+  private history: NonNullable<ConversationSnapshot['history']> = { firstSeq: null, reconciliation: 0 }
   private frame: number | undefined
   private following = false
   /** Whether the assembler holds the window at `revision`; a failed fold leaves nothing to extend incrementally. */
@@ -93,14 +96,15 @@ class BoundConversation implements ConversationBinding {
   /**
    * @param feed - the Session's contiguous event window.
    * @param assembler - this binding's Node assembler.
+   * @param preview - authorized cached views, reused only for the initial retained window.
    * @param retained - whether any reference retains the `conversation` facet; assembly follows the feed only while true.
    */
   constructor(
     private readonly feed: SessionEventSource,
     private readonly assembler: ConversationNodeAssembler,
     private readonly retained: ObservableSnapshot<boolean>,
+    private preview?: ConversationNodeAssembler,
   ) {
-    this.viewStore = assembler
     this.snapshot = createSnapshotStore(this.currentSnapshot())
     this.openTurn = createSnapshotStore(assembler.openTurn())
   }
@@ -119,9 +123,8 @@ class BoundConversation implements ConversationBinding {
   ): ObservableSnapshot<ConversationViewSnapshotMap[Target] | undefined> {
     let source = this.targetSources.get(target)
     if (source === undefined) {
-      const views = this.viewStore as { get(key: string): unknown }
       source = {
-        getSnapshot: () => views.get(target),
+        getSnapshot: () => (this.preview ?? this.assembler).snapshot(target),
         subscribe: (listener) => {
           const unsubscribe = this.snapshot.subscribe(listener)
           this.activate(target)
@@ -134,6 +137,12 @@ class BoundConversation implements ConversationBinding {
   }
 
   activate(target: string): void {
+    if (this.disposed) return
+    this.targets.add(target)
+    if (this.preview !== undefined) {
+      if (this.preview.snapshot(target) !== undefined) return
+      this.replace(this.feed.getSnapshot())
+    }
     this.publishing(() => this.assembler.activateTarget(target))
   }
 
@@ -147,14 +156,33 @@ class BoundConversation implements ConversationBinding {
   rebuild(): void {
     // A binding that does not follow holds no fold; following again rebuilds against the current registry.
     if (!this.following) return
+    if (this.preview !== undefined) {
+      this.preview = undefined
+      this.foldWindow()
+      return
+    }
     this.publish(this.assembler.rebuildRegistry())
   }
 
-  dispose(): void {
+  dispose(): ConversationNodeAssembler | undefined {
+    this.disposed = true
+    const settled = this.following && this.folded && !this.inheritedHidden
+      && this.frame === undefined && this.revision === this.feed.getSnapshot().revision
     this.following = false
     this.disposeRetained()
     this.cancelFrame()
     this.disposeFeed()
+    return settled ? this.preview ?? this.assembler : undefined
+  }
+
+  private recordWindow(window: SessionEventWindow): void {
+    this.revision = window.revision
+    this.history = {
+      firstSeq: window.entries.find(entry => entry.type === 'event')?.event.seq ?? null,
+      reconciliation: this.history.reconciliation + 1,
+      bindingId: this.bindingId,
+      ...(window.historyEpoch === undefined ? {} : { historyEpoch: window.historyEpoch }),
+    }
   }
 
   /**
@@ -168,6 +196,9 @@ class BoundConversation implements ConversationBinding {
     if (!retained) {
       this.disposeFeed()
       this.disposeFeed = () => {}
+      this.preview = undefined
+      this.inheritedHidden = false
+      this.history = { firstSeq: null, reconciliation: this.history.reconciliation + 1, bindingId: this.bindingId }
       this.folded = false
       this.publishing(() => {
         this.assembler.rebuildRegistry([], false)
@@ -180,7 +211,11 @@ class BoundConversation implements ConversationBinding {
     this.disposeFeed = this.feed.subscribe(() => {
       if (this.following) this.accept(this.feed.getSnapshot())
     })
-    this.foldWindow()
+    if (this.preview !== undefined) {
+      this.recordWindow(this.feed.getSnapshot())
+      this.folded = true
+      this.publishSnapshot(false)
+    } else this.foldWindow()
   }
 
   /** Fold the whole current window against the current registry and publish it synchronously. */
@@ -190,7 +225,8 @@ class BoundConversation implements ConversationBinding {
     this.cancelFrame()
     this.publishing(() => {
       this.assembler.rebuildRegistry(window.entries, window.hasMore)
-      this.revision = window.revision
+      this.recordWindow(window)
+      for (const target of this.targets) this.assembler.activateTarget(target)
       this.folded = true
       return this.assembler.flush()
     })
@@ -198,18 +234,32 @@ class BoundConversation implements ConversationBinding {
 
   private replace(window: SessionEventWindow): void {
     const visible = this.cut(window)
-    this.revision = window.revision
-    this.publish(this.assembler.replaceWindow(visible.entries, visible.hasMore))
+    this.recordWindow(visible)
+    // Never publish a new generation through stores retained by an old reader.
+    const replacingPreview = this.preview !== undefined
+    this.preview = undefined
+    const publication = this.assembler.replaceWindow(visible.entries, visible.hasMore)
+    if (replacingPreview) for (const target of this.targets) this.assembler.activateTarget(target)
+    this.publish(publication)
+  }
+
+  private extendHistory(entries: readonly SessionEventLikeEntry[], reconcile = false): void {
+    const first = entries.find(entry => entry.type === 'event')?.event.seq
+    const previous = this.history
+    const firstSeq = first === undefined ? previous.firstSeq : Math.min(previous.firstSeq ?? first, first)
+    if (firstSeq !== previous.firstSeq || reconcile) {
+      this.history = { ...previous, firstSeq, reconciliation: previous.reconciliation + Number(reconcile) }
+    }
   }
 
   /** The window the assembler folds: with the fold on, rows before the latest loaded inherited marker leave it as older history. */
-  private cut(window: SessionEventWindow): Pick<SessionEventWindow, 'entries' | 'hasMore' | 'revision'> {
+  private cut(window: SessionEventWindow): SessionEventWindow {
     const marker = this.foldInherited
       ? window.entries.findLast(entry => entry.event.type === 'session/end-seed' && entry.event.data.inherited === true)?.event.seq
       : undefined
     const entries = marker === undefined ? window.entries : window.entries.filter(entry => entry.event.seq >= marker)
     this.inheritedHidden = entries.length < window.entries.length
-    return { entries, hasMore: window.hasMore || this.inheritedHidden, revision: window.revision }
+    return this.inheritedHidden ? { ...window, entries, hasMore: true } : window
   }
 
   private accept(window: SessionEventWindow): void {
@@ -218,16 +268,19 @@ class BoundConversation implements ConversationBinding {
       return
     }
     if (window.revision === this.revision) return
-    if (window.revision !== this.revision + 1 || window.change.kind === 'replace') {
+    if (this.preview || window.revision !== this.revision + 1 || window.change.kind === 'replace') {
       this.replace(window)
       return
     }
     this.revision = window.revision
     switch (window.change.kind) {
       case 'prepend':
+        this.extendHistory(window.change.entries)
         this.publish(this.assembler.prepend(window.change.entries, window.hasMore))
         return
+      case 'history-append':
       case 'append': {
+        this.extendHistory(window.change.entries, window.change.kind === 'history-append')
         let publication: ConversationPublication = 'none'
         for (const event of window.change.entries) {
           const next = this.assembler.append(event)
@@ -237,6 +290,7 @@ class BoundConversation implements ConversationBinding {
         return
       }
       case 'settle-assistant':
+        if (window.change.entry !== undefined) this.extendHistory([window.change.entry])
         this.publish(this.assembler.settleAssistant(
           window.change.attemptId,
           window.change.entry,
@@ -246,7 +300,10 @@ class BoundConversation implements ConversationBinding {
   }
 
   private publish(publication: ConversationPublication): void {
-    if (publication === 'none') return
+    if (publication === 'none') {
+      if (this.snapshot.getSnapshot().history !== this.history) this.publishSnapshot(false)
+      return
+    }
     if (publication === 'animation-frame' && typeof requestAnimationFrame === 'function') {
       if (this.frame !== undefined) return
       // Cross three paint opportunities before publishing high-frequency stream updates.
@@ -288,14 +345,15 @@ class BoundConversation implements ConversationBinding {
   }
 
   private publishSnapshot(changed: boolean): void {
-    if (changed) this.snapshot.set(this.currentSnapshot())
-    this.openTurn.set(this.assembler.openTurn())
+    if (changed || this.snapshot.getSnapshot().history !== this.history) this.snapshot.set(this.currentSnapshot())
+    this.openTurn.set((this.preview ?? this.assembler).openTurn())
   }
 
   private currentSnapshot(): ConversationSnapshot {
     return {
-      views: this.viewStore,
-      activeTargets: this.assembler.activityTargets(),
+      views: this.preview ?? this.assembler,
+      activeTargets: (this.preview ?? this.assembler).activityTargets(),
+      history: this.history,
       inheritedHistoryFolded: this.inheritedHidden,
     }
   }
@@ -319,6 +377,19 @@ export class UiConversation extends Service {
   readonly userText: UserTextRegistry
   /** Plugin-owned handlers for selection and context-menu gestures. */
   readonly interactions: ConversationInteractionRegistry
+  /**
+   * Build a detached assembler over these registries.
+   *
+   * A second consumer - a historical reading region, for instance - assembles rows with the
+   * same definitions the live window uses, without joining this service's bindings or
+   * publishing into them.
+   * @returns an assembler owned by the caller.
+   */
+  createAssembler(): ConversationNodeAssembler {
+    return new ConversationNodeAssembler(this.events, this.views, this.groups)
+  }
+
+  private previews = new WeakMap<object, ConversationNodeAssembler>()
   private readonly bindings = new WeakMapWithValues<SessionBinding, BindingRecord>()
   private readonly images: HistoricalImageCache
 
@@ -339,6 +410,7 @@ export class UiConversation extends Service {
     }
     let rebuildQueued = false
     const scheduleRebuild = (): void => {
+      this.previews = new WeakMap()
       if (rebuildQueued) return
       rebuildQueued = true
       queueMicrotask(() => {
@@ -374,10 +446,13 @@ export class UiConversation extends Service {
     }
     const current = this.bindings.get(owner)
     if (current !== undefined) return current.binding
+    const retained = this.retainedConversation(owner)
+    const key = retained.getSnapshot() ? owner.takeHistoryViewKey?.() : undefined
     const binding = new BoundConversation(
       owner.eventSource,
       new ConversationNodeAssembler(this.events, this.views, this.groups),
-      this.retainedConversation(owner),
+      retained,
+      key && this.previews.get(key),
     )
     const record: BindingRecord = { source: owner, binding, disposeScope: () => {} }
     this.bindings.set(owner, record)
@@ -405,7 +480,15 @@ export class UiConversation extends Service {
     return {
       getSnapshot: () => this.sessions.binding(owner.sessionId) === owner
         && (info.getSnapshot().retainedFacets?.conversation ?? 0) > 0,
-      subscribe: listener => info.subscribe(listener),
+      subscribe: listener => info.subscribe(() => {
+        if (this.sessions.binding(owner.sessionId) === owner) {
+          listener()
+          return
+        }
+        // A retired binding transfers its settled views before a facet reset can empty the assembler.
+        const record = this.bindings.get(owner)
+        if (record) this.drop(record, false)
+      }),
     }
   }
 
@@ -476,7 +559,9 @@ export class UiConversation extends Service {
   private drop(record: BindingRecord, releaseScope: boolean): void {
     if (this.bindings.get(record.source) !== record) return
     this.bindings.delete(record.source)
-    record.binding.dispose()
+    const preview = record.binding.dispose()
+    const key = record.source.takeHistoryViewKey?.()
+    if (!releaseScope && preview && key) this.previews.set(key, preview)
     if (releaseScope) record.disposeScope()
   }
 }
