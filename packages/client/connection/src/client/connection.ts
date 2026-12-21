@@ -7,6 +7,8 @@ export type { ConnectionRecoveryConfig } from '../recovery-config.ts'
 export interface ConnectionHostInfo {
   /** Host account home used only to abbreviate displayed filesystem paths. */
   readonly home: string
+  /** Identifies the event stream for this generation, including windows sharing a Host peer. */
+  readonly eventClientId?: string
 }
 
 /** One successfully established Host generation. */

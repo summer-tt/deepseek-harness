@@ -31,6 +31,7 @@ async function mounted(secure = false, before?: (ctx: Context) => void) {
     authentication,
     browserPeer: { principal: { kind: 'owner' }, interactions: 'answer', ctx, signal: new AbortController().signal,
       id: 'compat-peer', dispose: async () => {} } as PeerScope,
+    isBrowserPeer() { throw new Error('Peer classification is outside this fixture') },
     allowsRemoteAuthorities: false,
     rpc: {
       handle() { throw new Error('RPC registration is outside this fixture') },

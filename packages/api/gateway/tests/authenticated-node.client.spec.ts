@@ -38,7 +38,7 @@ describe('authenticated Node Client', () => {
         expect(fixture.endpoints).toEqual(['$events'])
       } else {
         expect(fixture.connection.generation.getSnapshot()).toBeUndefined()
-        expect(() => fixture.ctx.remote.$on('fixture/approval' as never, () => {})).toThrow('interactions=answer')
+        expect(() => fixture.ctx.remote.$on('fixture/approval', async (_request, next) => next())).toThrow('interactions=answer')
         const open = vi.fn(() => fixture.ctx.remote.nodeProbe.watch())
         expect(() => fixture.ctx.remote.$stream({ name: 'passive', open, ended: () => new Error('ended') }))
           .toThrow('$stream requires interactions=answer')

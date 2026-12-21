@@ -262,6 +262,9 @@ it('serves token exchanges through WebServer and keeps token-owned Peers outside
   const api = ctx.connection.admit({ headers: apiHeaders })
   if ('rejection' in api) throw new Error('API Cookie was rejected')
   expect(api.peer).not.toBe(admission.peer)
+  expect(ctx.connection.isBrowserPeer(admission.peer)).toBe(true)
+  expect(ctx.connection.isBrowserPeer(anotherAdmission.peer)).toBe(true)
+  expect(ctx.connection.isBrowserPeer(api.peer)).toBe(false)
   ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: '/page.html', auth: 'required',
     resource: async (_request, peer) => Response.json({ id: peer?.id }),
   }))

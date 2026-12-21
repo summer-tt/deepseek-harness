@@ -21,6 +21,20 @@ it('requires a WebServer for a physical RPC channel', () => {
     .toThrow('RPC channels require a WebServer')
 })
 
+it('recognizes only explicitly marked live owner pages created by this Connection', async () => {
+  const { connection } = setup()
+  const page = connection.createPeer({ principal: { kind: 'owner' }, browser: true })
+  const operator = connection.createPeer({ principal: { kind: 'owner' }, interactions: 'answer' })
+  const passive = connection.createPeer({ principal: { kind: 'owner' }, interactions: 'none', browser: true })
+  expect(connection.isBrowserPeer(page)).toBe(true)
+  expect(connection.isBrowserPeer(operator)).toBe(false)
+  expect(connection.isBrowserPeer(passive)).toBe(false)
+  expect(connection.isBrowserPeer(connection.browserPeer)).toBe(false)
+  expect(setup().connection.isBrowserPeer(page)).toBe(false)
+  await page.dispose()
+  expect(connection.isBrowserPeer(page)).toBe(false)
+})
+
 it('checks each request and takes the first live Peer returned by a provider', () => {
   const { connection, authentication } = setup()
   const first = connection.createPeer({ principal: { kind: 'owner' } })

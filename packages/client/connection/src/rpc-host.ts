@@ -120,13 +120,26 @@ export class HostConnectionService extends Service implements HostConnectionHand
     return this.authentication.authenticate(request)
   }
 
+  private readonly browserPeers = new WeakSet<PeerScope>()
+
   /** Create one in-process Peer owned by the Context that read this service. */
   createPeer(options: {
     readonly principal: Principal
     readonly interactions?: ConnectionInteractions
+    readonly browser?: boolean
   }): PeerScope {
     if (this.disposed) throw new Error('connection: cannot create a Peer after disposal')
-    return new Peer(this.ctx, options)
+    const peer = new Peer(this.ctx, options)
+    if (options.browser === true) this.browserPeers.add(peer)
+    return peer
+  }
+
+  /** @inheritdoc */
+  isBrowserPeer(peer: PeerScope): boolean {
+    return !this.disposed && this.browserPeers.has(peer) && !peer.signal.aborted
+      && peer.interactions === 'answer'
+      // oxlint-disable-next-line typescript/no-unnecessary-condition -- other packages merge non-owner kinds into PrincipalMap.
+      && peer.principal.kind === 'owner'
   }
 
   /** Check the deployment's request-source policy without credential verification. */

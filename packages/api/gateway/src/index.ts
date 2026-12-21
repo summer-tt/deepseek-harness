@@ -236,6 +236,9 @@ export class TypertGatewayService extends Service implements TypertGateway {
 
   private srcClaims: ReadonlySet<string> | undefined
   private remoteEvents: RegisteredRemoteEventSource | undefined
+  private disconnectBrowserStreams: (() => void) | undefined
+  // Authenticate the carrier without changing the dynamic stream entry used by relays.
+  private readonly browserEventStreams = new WeakSet<AbortController>()
   private readonly remoteEventClients = new Map<RemoteEventClientId, RemoteEventClient>()
   private readonly pendingRemoteEvents = new Map<RemoteEventId, PendingRemoteEvent>()
 
@@ -262,8 +265,12 @@ export class TypertGatewayService extends Service implements TypertGateway {
     ctx.inject(['connection', 'webServer'], (webCtx) => {
       const listen = (): void => {
         const mux = new RemoteStreamMuxServer(
-          (endpoint, payload, uplink, peer, control, window) =>
-            this.openWireStream(endpoint, payload, uplink, peer, control.signal, control, window),
+          (endpoint, payload, uplink, peer, control, window) => {
+            if (endpoint === REMOTE_EVENT_STREAM_ENDPOINT && webCtx.connection.isBrowserPeer(peer)) {
+              this.browserEventStreams.add(control)
+            }
+            return this.openWireStream(endpoint, payload, uplink, peer, control.signal, control, window)
+          },
           this.wireStream.failure,
           {
             heartbeatIntervalMs: resolved.websocketHeartbeatIntervalMs,
@@ -272,6 +279,13 @@ export class TypertGatewayService extends Service implements TypertGateway {
             compression: resolved.websocketCompression === 'deflate',
           },
         )
+        const disconnect = (): void => { mux.disconnectPeers(peer => webCtx.connection.isBrowserPeer(peer)) }
+        webCtx.effect(() => {
+          this.disconnectBrowserStreams = disconnect
+          return () => {
+            if (this.disconnectBrowserStreams === disconnect) this.disconnectBrowserStreams = undefined
+          }
+        }, 'api-gateway: browser reconnect')
         webCtx.effect(function* () {
           yield async () => {
             await mux.close()
@@ -299,6 +313,11 @@ export class TypertGatewayService extends Service implements TypertGateway {
         }
       }, 'api-gateway: application readiness')
     })
+  }
+
+  /** Restart the browser carrier so open subscriptions use the current Host routing. */
+  reconnectBrowserStreams(): void {
+    this.disconnectBrowserStreams?.()
   }
 
   /**
@@ -513,7 +532,7 @@ export class TypertGatewayService extends Service implements TypertGateway {
       releaseUplink(uplink)
       assertPeerLive(peer, endpoint)
       requireInteractions(peer, endpoint)
-      return this.openRemoteEvents(payload, signal, peer)
+      return this.openRemoteEvents(payload, signal, peer, this.browserEventStreams.has(control))
     }
     return this.openStream({ ...remoteRequest(endpoint, payload, signal, peer), uplink, uplinkWindow }, control)
   }
@@ -522,6 +541,7 @@ export class TypertGatewayService extends Service implements TypertGateway {
     payload: unknown,
     signal: AbortSignal,
     peer: PeerScope,
+    browser: boolean,
   ): AsyncGenerator<
     RemoteEventEmitFrame | RemoteEventInvocationFrame | RemoteEventCancellationFrame
     | RemoteEventReadyFrame
@@ -566,10 +586,28 @@ export class TypertGatewayService extends Service implements TypertGateway {
     }
     try {
       yield { ...REMOTE_EVENT_STREAM_READY, clientId, host: registration.host }
+      if (browser && !lifetime.aborted) {
+        const capabilities = this.browserSessionCapabilities()
+        if (capabilities !== undefined) {
+          yield {
+            type: 'emit',
+            event: 'api-session/history-owner',
+            args: [{ ownerEpoch: peer.id, ...capabilities }],
+          }
+        }
+      }
       yield* client.queue.iterate(lifetime)
     } finally {
       this.removeRemoteEventClient(client)
     }
+  }
+
+  private browserSessionCapabilities(): { supportsHistoryWindowStart: true; supportsExpectedPromptTurn?: true } | undefined {
+    const controller: unknown = this.ctx.get('sessionController')
+    if (!isObject(controller) || Reflect.get(controller, 'supportsHistoryWindowStart') !== true) return undefined
+    return Reflect.get(controller, 'supportsExpectedPromptTurn') === true
+      ? { supportsHistoryWindowStart: true, supportsExpectedPromptTurn: true }
+      : { supportsHistoryWindowStart: true }
   }
 
   private async consumeRemoteEvents(
