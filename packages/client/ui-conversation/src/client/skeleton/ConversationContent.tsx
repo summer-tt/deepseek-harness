@@ -1,11 +1,12 @@
 import { ComposerCommandTrigger } from './ComposerCommandTrigger.tsx'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import clsx from 'clsx'
+import type { SessionSnapshot } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import { workspaceDisplayTitle } from '@deepseek-ai/dsh-api-workspace-controller/default-workspace'
 import type {
   ComposerBarOwnerProps, ComposerCommandTriggerProps, ConversationContentProps, ConversationViewsProps,
-  HeroDraftTargetOwnerProps, InputZone,
+  HeroDraftTargetOwnerProps,
 } from '../contract/slots.ts'
 import { HeroShell, WorkspaceChip, workspaceLabel } from './EmptyHero.tsx'
 import css from './ConversationRoot.module.css'
@@ -20,6 +21,24 @@ function ConversationEmbeddedViews({ renderSlot }: ConversationViewsProps) {
 
 function NoConversationWidthControls() {
   return null
+}
+
+/**
+ * Subscribe the composer dock to the live input state without making the
+ * transcript-bearing ConversationContent rerender for every draft revision.
+ * @param props - session snapshot, input selector, and dock slot renderer.
+ * @returns the session-scoped composer dock entries, or nothing without a Session.
+ */
+function ConversationInputDock({
+  session, useInput, renderSlot,
+}: {
+  readonly session: SessionSnapshot | undefined
+  readonly useInput: ConversationContentProps['useInput']
+  readonly renderSlot: ConversationContentProps['renderSlot']
+}) {
+  const input = useInput(state => state)
+  if (session === undefined || input === undefined) return null
+  return renderSlot('conversation.input.dock', { session, input })
 }
 
 /**
@@ -39,7 +58,6 @@ export function ConversationContent(props: ConversationContentProps) {
   const [body, setBody] = useState<HTMLDivElement | null>(null)
   const pendingInteraction = useSessionStatus(snapshot =>
     sessionId === undefined ? undefined : snapshot.get(sessionId)?.pendingInteraction)
-  const inputState = useInput(s => s)
   const cwd = useSessions(s => sessionId === undefined ? undefined : s.byId[sessionId]?.cwd)
   const workspaces = useWorkspaces(s => s)
   // A plugin this package cannot import (ui-model-selection) says this session cannot
@@ -117,9 +135,6 @@ export function ConversationContent(props: ConversationContentProps) {
       setPendingWorkspaceId(undefined)
     }
   }, [pendingWorkspaceId, sessionWorkspace?.workspaceId, workspaces.phase, pendingWorkspace])
-
-  const zone: InputZone | undefined =
-    session === undefined || inputState === undefined ? undefined : { session, input: inputState }
 
   // The chip is a selector; label resolution walks the flow top-down:
   //   1. a just-picked workspace (pending) → its title;
@@ -214,7 +229,7 @@ export function ConversationContent(props: ConversationContentProps) {
           {sessionId === undefined ? null : <div className={css.heroOptions}>{renderSlot('conversation.hero.options', {})}</div>}
         </div>
       )}
-      {zone !== undefined && renderSlot('conversation.input.dock', zone)}
+      <ConversationInputDock session={session} useInput={useInput} renderSlot={renderSlot} />
       {renderSlot('conversation.hero.draftComposer', { draftAvailable: heroDraft, renderDraftEditor, renderCommandTrigger }, { children: inputBar })}
     </div>
   )
