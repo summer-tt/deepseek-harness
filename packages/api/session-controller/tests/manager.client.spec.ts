@@ -592,6 +592,49 @@ describe('relay Session snapshots', () => {
     expect(manager.getListSnapshot().items.find(row => row.sessionId === first)).toMatchObject({ running: true, updatedAt: 300 })
   })
 
+  it('applies a subagent completion projection from an authorized relay snapshot while retaining its roster row', async ({ mock, remote }) => {
+    const manager = await subscribeSync(mock, remote)
+    manager.handleHistoryRoute(route)
+    manager.handleSessionAdded(summary(child, { origin: 'subagent', parentSessionId: first, running: false, updatedAt: 200 }))
+    const timing = { settledMs: 4_000, lastTurnCompleted: true }
+    const row = {
+      ...summary(child, { origin: 'subagent', parentSessionId: first, running: false, updatedAt: 210 }),
+      projections: { kind: 'sequenced' as const, asOfSeq: 12, values: { title: 'finished child', subagentTiming: timing } },
+    }
+    manager.handleRelaySnapshot({ ...delivery, revision: 3, items: [row] })
+    expect(ids(manager)).toContain(child)
+    expect(rowFor(manager, child)).toMatchObject({
+      running: false,
+      title: 'finished child',
+      titleState: 'ready',
+      projectionValues: { subagentTiming: timing },
+    })
+    expect(manager.projectionValues(child)?.subagentTiming).toEqual(timing)
+  })
+
+  it('retains a roster subagent row omitted by a complete relay snapshot', async ({ mock, remote }) => {
+    const manager = await subscribeSync(mock, remote)
+    manager.handleHistoryRoute(route)
+    manager.handleSessionAdded(summary(child, { origin: 'subagent', parentSessionId: first, running: false, updatedAt: 200 }))
+    manager.handleRelaySnapshot({ ...delivery, revision: 3, items: [] })
+    expect(ids(manager)).toContain(child)
+    expect(rowFor(manager, child)).toMatchObject({ origin: 'subagent', running: false })
+  })
+
+  it('skips projections for an ordinary row protected by changedSessionIds', async ({ mock, remote }) => {
+    const manager = await subscribeSync(mock, remote)
+    manager.handleHistoryRoute(route)
+    manager.handleSessionAdded(summary(first, { updatedAt: 200 }))
+    manager.handleTitleRefresh(first, { kind: 'sequenced', asOfSeq: 20, values: { title: 'live' } })
+    const row = {
+      ...summary(first, { updatedAt: 300 }),
+      projections: { kind: 'sequenced' as const, asOfSeq: 30, values: { title: 'from snapshot' } },
+    }
+    manager.handleRelaySnapshot({ ...delivery, revision: 3, changedSessionIds: [first], items: [row] })
+    expect(rowFor(manager, first)).toMatchObject({ title: 'live', updatedAt: 200 })
+    expect(manager.projectionValues(first)?.title).toBe('live')
+  })
+
   it('keeps remote side and rewind children attached to their source without making them subagents', async ({ mock, remote }) => {
     const manager = await subscribe(mock, remote)
     manager.handleRelaySnapshot({ ...snapshot, items: [

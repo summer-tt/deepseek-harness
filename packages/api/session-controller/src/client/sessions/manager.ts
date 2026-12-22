@@ -1076,6 +1076,12 @@ export class SessionManager {
       return
     }
     const { belongs, protectedIds, incoming } = validated
+    // Roster protection and projection ingestion are independent. A remote
+    // subagent row remains protected from membership/removal decisions, while
+    // its validated summary projections still refresh the cold child row.
+    const subagentProjectionIds = new Set(items
+      .filter(row => row.origin === 'subagent')
+      .map(row => row.sessionId))
     subscription.confirmed()
     const removed = new Set<SessionId>()
     const rows = new Map<SessionId, SessionSummary>()
@@ -1099,7 +1105,8 @@ export class SessionManager {
     // Queue projection notifications before the list's microtask so subscribers see one coherent batch.
     let changed = false
     for (const row of items) {
-      if (protectedIds.has(row.sessionId) || this.addresses.has(row.sessionId)) continue
+      if (this.addresses.has(row.sessionId)
+        || (protectedIds.has(row.sessionId) && !subagentProjectionIds.has(row.sessionId))) continue
       const before = this.projectionStores.get(row.sessionId)?.values()
       this.applySummaryProjections(row, true)
       if (before !== this.projectionStores.get(row.sessionId)?.values()) changed = true
