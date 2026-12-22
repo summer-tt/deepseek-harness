@@ -187,9 +187,8 @@ export function apply(ctx: ClientContext): void {
           return [{ ...candidate, displayTitle, mention }]
         })
         // Older resolvers may match a child's inherited title or working directory.
-        const nativeChildren = native?.filter(item => byId[item.sessionId]?.origin === 'subagent') ?? []
-        const matched = new Set(new TextSearchIndex(nativeChildren, keys).search(query))
-        const resolved = native?.filter(item => byId[item.sessionId]?.origin !== 'subagent' || matched.has(item))
+        const matched = new Set(new TextSearchIndex(native ?? [], keys).search(query))
+        const resolved = native?.filter(item => matched.has(item))
         if (!catalogQuery) return rows(fileItems, resolved ?? [])
         const choices: SessionReferenceCandidate[] = []
         for (const id of ids) {

@@ -322,6 +322,17 @@ describe('subagent mention discovery', () => {
     expect.soft(final).toMatchObject(expected)
   })
 
+  it('filters ordinary Host candidates by title for a query', async () => {
+    const matching = candidate(sid('matching'), '协调任务')
+    const unrelated = candidate(sid('unrelated'), '无关任务')
+    const { source } = await bench(noFiles, async () => ({ ok: true, value: [matching, unrelated] }), {
+      matching: { displayTitle: matching.label, title: matching.label },
+      unrelated: { displayTitle: unrelated.label, title: unrelated.label },
+    })
+    const candidates = await source.candidates(session, request('协调'))
+    expect(candidates.map(item => item.id)).toEqual(['session:matching'])
+  })
+
   it('matches ordinary Sessions by case-insensitive title, id, cwd and an external Host name', async () => {
     const remote = sid('zr~01234567~pinned')
     const archived = sid('zr~01234567~archived')
@@ -812,7 +823,7 @@ describe('candidates', () => {
       },
       ordinary: { updatedAt: UPDATED_AT, projectionValues: { title: 'Ordinary title' } },
     })
-    const candidates = await source.candidates(session, request('worker'))
+    const candidates = await source.candidates(session, request('r'))
     expect(candidates.map(candidate => ({ name: candidate.name, section: candidate.section }))).toEqual([
       { name: 'researcher', section: 'Subagents' },
       { name: 'Ordinary title', section: 'Sessions' },
