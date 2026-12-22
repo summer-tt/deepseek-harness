@@ -46,7 +46,8 @@ function replaceDraft(shell: SessionInputShell, text: string): void {
 }
 
 describe('lazy matching', () => {
-  it('does not track during composition and tracks the final query once after compositionend', () => {
+  it('does not track during composition and tracks the final query after compositionend', async () => {
+    vi.useFakeTimers()
     const track = vi.fn()
     const { shell, root } = makeShell(track)
     replaceDraft(shell, '@')
@@ -57,11 +58,13 @@ describe('lazy matching', () => {
     replaceDraft(shell, '@ab')
     expect(track).not.toHaveBeenCalled()
 
-    composing.mockReturnValue(false)
-    replaceDraft(shell, '@abc')
     root.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: 'c' }))
+    replaceDraft(shell, '@abc')
+    composing.mockReturnValue(false)
+    await vi.runAllTimersAsync()
 
     expect(track).toHaveBeenCalledTimes(1)
     expect(track).toHaveBeenLastCalledWith('@abc', 4, { tier: 'plain' }, shell.snapshot.draftRev, undefined)
+    vi.useRealTimers()
   })
 })

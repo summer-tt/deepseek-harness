@@ -32,6 +32,8 @@ type Lexicon = ReadonlyMap<'/' | '@', readonly string[]>
 /** Model callbacks read at the same editor registration and update points. */
 interface DraftEditorRuntimeDeps {
   readonly onUpdate: () => void
+  /** Notify the owning input shell after native IME composition ends. */
+  readonly onCompositionEnd?: () => void
   readonly quoteLabels: () => QuoteNodeLabels
   readonly openReference: (source: string | undefined, reference: Pick<ReferenceInsert, 'ref' | 'appearance'>) => boolean
   readonly lexicon: () => Lexicon
@@ -105,12 +107,17 @@ export class DraftEditorRuntime {
       }
       return false
     }
+    const onCompositionEnd = (): void => { this.deps.onCompositionEnd?.() }
     const unregister = mergeRegister(
       registerPlainText(this.editor),
       this.editor.registerNodeTransform(QuoteNode, (node) => { node.setLabels(this.deps.quoteLabels()) }),
       this.editor.registerCommand(REMOVE_QUOTE_COMMAND, key => this.removeQuote(key), COMMAND_PRIORITY_CRITICAL),
       this.editor.registerCommand(KEY_BACKSPACE_COMMAND, event => this.deleteAdjacentQuote(event, true), COMMAND_PRIORITY_BEFORE_CRITICAL),
       this.editor.registerCommand(KEY_DELETE_COMMAND, event => this.deleteAdjacentQuote(event, false), COMMAND_PRIORITY_BEFORE_CRITICAL),
+      this.editor.registerRootListener((root, prevRoot) => {
+        prevRoot?.removeEventListener('compositionend', onCompositionEnd)
+        root?.addEventListener('compositionend', onCompositionEnd)
+      }),
       this.editor.registerCommand(BLUR_COMMAND, () => {
         // Finish this batch before an explicit focus can restore its updated selection.
         this.editor.update(preserveExternalSelection, { discrete: true })

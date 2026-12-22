@@ -218,6 +218,8 @@ export class SessionInputShell implements SessionInput {
   private rev = 0
   private readonly unregister: () => void
   private noticeSeq = 0
+  private compositionReconcilePending = false
+  private compositionReconcileTimer: ReturnType<typeof setTimeout> | undefined
   private lastPublishedDraft: DraftSnapshot | undefined
   private draftSnapshotCache: { revision: number; value: DraftSnapshot } | undefined
   private attachmentIds: readonly DraftAttachmentId[] = []
@@ -246,6 +248,7 @@ export class SessionInputShell implements SessionInput {
   constructor(private readonly deps: SessionInputDeps) {
     this.draftEditor = new DraftEditorRuntime({
       onUpdate: () => { this.onEditorUpdate() },
+      onCompositionEnd: () => { this.onCompositionEnd() },
       quoteLabels: () => ({ remove: this.deps.quoteRemoveLabel?.() ?? '' }),
       openReference: (source, reference) =>
         this.deps.inputTriggers?.()?.openReference(source, reference) ?? false,
@@ -280,6 +283,38 @@ export class SessionInputShell implements SessionInput {
       this.deps.inputTriggers?.()?.track(
         this.projection.detectText, caret, { tier: guardOf(this.core.state.phase) }, this.rev, this.editorComposerId,
       )
+      this.finishCompositionReconcile()
+    }
+  }
+
+  /** Re-run trigger matching after the final editor commit following compositionend. */
+  private onCompositionEnd(): void {
+    if (this.disposed) return
+    this.compositionReconcilePending = true
+    if (this.compositionReconcileTimer !== undefined) clearTimeout(this.compositionReconcileTimer)
+    this.compositionReconcileTimer = setTimeout(() => {
+      this.compositionReconcileTimer = undefined
+      if (this.disposed || !this.compositionReconcilePending) return
+      this.draftEditor.editor.update(() => {}, {
+        discrete: true,
+        onUpdate: () => {
+          if (!this.compositionReconcilePending || this.disposed) return
+          const caret = this.projection.caret
+          if (caret === null || this.deps.queueEditorBusy?.() === true) return
+          this.deps.inputTriggers?.()?.track(
+            this.projection.detectText, caret, { tier: guardOf(this.core.state.phase) }, this.rev, this.editorComposerId,
+          )
+          this.finishCompositionReconcile()
+        },
+      })
+    }, 0)
+  }
+
+  private finishCompositionReconcile(): void {
+    this.compositionReconcilePending = false
+    if (this.compositionReconcileTimer !== undefined) {
+      clearTimeout(this.compositionReconcileTimer)
+      this.compositionReconcileTimer = undefined
     }
   }
 
@@ -799,6 +834,7 @@ export class SessionInputShell implements SessionInput {
     const retained = this.attachmentIds
     this.attachmentIds = []
     this.disposed = true
+    this.finishCompositionReconcile()
     this.cancelCommandRestore()
     this.dispatchRun(({ type: 'release' }))
     this.unsubscribeInbox?.()
