@@ -11,7 +11,7 @@ export const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-
 export const clientEvents: ReadonlySet<string> = new Set([
   'connection.ready', 'connection.lost', 'connection.reconnect_requested', 'connection.retry',
   'connection.retry_failed', 'connection.recovered', 'connection.ready_timeout', 'connection.disposed',
-  'connection.events_ended', 'connection.history_recovery',
+  'connection.events_ended', 'connection.history_recovery', 'connection.history_route',
   'network.offline', 'network.online', 'ws.closed', 'ws.error',
 ])
 const reasons = new Set([
@@ -50,6 +50,17 @@ export function projectRecovery(input: RecordFields, record: RecordFields): void
       const value = input[key]
       if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) record[key] = value
     }
+  } else if (input.event === 'connection.history_route') {
+    const generation = input.generation
+    if (typeof generation === 'number' && Number.isSafeInteger(generation) && generation >= 0) record.generation = generation
+    const serverId = input.serverId
+    const routeEpoch = input.routeEpoch
+    const source = input.source
+    if (typeof serverId === 'string' && /^[0-9a-f]{8}$/u.test(serverId)) record.serverId = serverId
+    if (typeof routeEpoch === 'string' && /^[a-zA-Z0-9_-]{1,80}$/u.test(routeEpoch)) record.routeEpoch = routeEpoch
+    if (typeof input.available === 'boolean') record.available = input.available
+    if (typeof input.suspended === 'boolean') record.suspended = input.suspended
+    if (source === 'history-route' || source === 'connect-history') record.source = source
   }
 }
 

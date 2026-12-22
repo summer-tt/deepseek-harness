@@ -23,6 +23,7 @@ import type { SessionListPhase, SessionListSnapshot, SessionSearchResultItem, Se
 import type { Session } from './session.ts'
 import type { SessionListEntry, TitleState } from './lineage.ts'
 import type { SessionHistoryCacheBudget } from '../../history-cache-budget.ts'
+import type { RecoveryReport } from '@deepseek-ai/dsh-client-connection/client'
 import type { DesktopHistoryBridge } from '../../desktop-history-cache.ts'
 
 /** Session list row projected from the host list RPC plus live stream increments. */
@@ -308,9 +309,10 @@ export class ClientSessions implements ISessions {
     desktopHistory?: DesktopHistoryBridge,
     reconnectHistory?: () => void,
     reportRecovery?: (counts: HistoryRecoveryCounts) => void,
+    reportHistoryRoute?: (report: Extract<RecoveryReport, { event: 'connection.history_route' }>) => void,
   ) {
     const recovery = new HistoryRecovery(id => this.retentionSnapshot(id).retainedBy, reportRecovery)
-    this.manager = new SessionManager(remote, restartControl, historyAccess, desktopHistory, reconnectHistory, recovery)
+    this.manager = new SessionManager(remote, restartControl, historyAccess, desktopHistory, reconnectHistory, recovery, reportHistoryRoute)
     this.listProjection = { source: this.manager.getListSnapshot(), state: this.publishedList.getSnapshot() }
     const disposeManagerProjection = this.manager.subscribe(() => { this.publishedList.set(this.list.getSnapshot()) })
     rootCtx.effect(() => async () => {

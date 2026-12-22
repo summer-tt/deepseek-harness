@@ -79,6 +79,17 @@ it('keeps only bounded recovery counts, event outcomes and Host queue measuremen
   expect(JSON.stringify(records.slice(1))).not.toMatch(/secret|queuedBytes|waitingStreams|bufferedBytes/u)
 })
 
+it('projects history route diagnostics with generation and bounded route identity', () => {
+  vi.stubEnv('DSH_DESKTOP_DIAGNOSTICS', undefined)
+  vi.stubEnv('DSH_CONNECTION_LOG_LEVEL', 'info')
+  const write = vi.spyOn(console, 'error').mockImplementation(() => {})
+  emitDiagnostic({ component: 'renderer', level: 'info', event: 'connection.history_route', generation: 4,
+    source: 'history-route', serverId: '11223344', routeEpoch: 'leg-2', available: false, suspended: true })
+  const record = JSON.parse(String(write.mock.calls[0]?.[0])) as Record<string, unknown>
+  expect(record).toMatchObject({ event: 'connection.history_route', generation: 4, source: 'history-route',
+    serverId: '11223344', routeEpoch: 'leg-2', available: false, suspended: true })
+})
+
 it('projects allowlisted stream labels and nonnegative downlink counters', () => {
   vi.stubEnv('DSH_DESKTOP_DIAGNOSTICS', undefined)
   vi.stubEnv('DSH_CONNECTION_LOG_LEVEL', 'info')

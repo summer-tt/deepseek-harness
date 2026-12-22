@@ -965,7 +965,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'RecoveryReport',
-    declaration: 'export type RecoveryReport = {\n    readonly event: \'connection.events_ended\';\n    readonly outcome: \'ended\' | \'error\' | \'delivery-failed\' | \'cancelled\';\n} | {\n    readonly event: \'connection.history_recovery\';\n    readonly active: number;\n    readonly queued: number;\n    readonly mainView: number;\n    readonly sidechat: number;\n    readonly recentViews: number;\n    readonly other: number;\n    readonly batch?: number;\n    readonly sessions?: number;\n};',
+    declaration: 'export type RecoveryReport = {\n    readonly event: \'connection.events_ended\';\n    readonly outcome: \'ended\' | \'error\' | \'delivery-failed\' | \'cancelled\';\n} | {\n    readonly event: \'connection.history_route\';\n    readonly serverId?: string;\n    readonly routeEpoch?: string;\n    readonly available?: boolean;\n    readonly suspended?: boolean;\n    readonly source: \'history-route\' | \'connect-history\';\n    readonly generation?: number;\n} | {\n    readonly event: \'connection.history_recovery\';\n    readonly active: number;\n    readonly queued: number;\n    readonly mainView: number;\n    readonly sidechat: number;\n    readonly recentViews: number;\n    readonly other: number;\n    readonly batch?: number;\n    readonly sessions?: number;\n};',
   },
   {
     name: 'RegisterFactory',

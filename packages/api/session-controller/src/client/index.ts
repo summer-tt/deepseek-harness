@@ -150,7 +150,8 @@ export function apply(ctx: Context): void {
   const desktopHistory = desktopHistoryBridge()
   const sessions = new ClientSessions(ctx, remotes, () => { control.restart() },
     (sessionId, action) => ctx.remoteAccess.source('session', sessionId, action ?? 'session/follow'), desktopHistory, () => { connection.reconnect() },
-    counts => connection.reportDiagnostic?.({ event: 'connection.history_recovery', ...counts }))
+    counts => connection.reportDiagnostic?.({ event: 'connection.history_recovery', ...counts }),
+    report => connection.reportDiagnostic?.({ ...report }))
   ctx.remote.$on('api-session/relay-snapshot', (snapshot) => { sessions.handleRelaySnapshot(snapshot) })
   ctx.remote.$on('api-session/relay-sync-state', (notice) => { sessions.handleRelaySyncState(notice) })
   ctx.remote.$on('api-session/added', (summary) => { sessions.handleSessionAdded(summary) })

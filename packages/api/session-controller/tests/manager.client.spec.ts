@@ -17,6 +17,7 @@ import type {} from '@deepseek-ai/dsh-session-title/client'
 import { SessionManager } from '../src/client/sessions/manager.ts'
 import { ClientSessions } from '../src/client/sessions/service.ts'
 import type { SessionRemotes } from '../src/client/sessions/remotes.ts'
+import type { RecoveryReport } from '@deepseek-ai/dsh-client-connection/client'
 import type { RelaySessionSnapshot, SessionProjectionHints } from '../src/types.ts'
 import { entries, plainTurn } from './event-script.client.ts'
 import { FOLLOW, err, followScript, sessionWorld } from './remote/session.client.ts'
@@ -50,9 +51,9 @@ function makeManager(
 }
 
 /** A second window shares the same mock Host without resetting its Session responses. */
-function createWindowManager(remote: ClientTestFixtures['remote']): SessionManager {
+function createWindowManager(remote: ClientTestFixtures['remote'], report?: (entry: Extract<RecoveryReport, { event: 'connection.history_route' }>) => void): SessionManager {
   // Cases using this helper never open a Session, so they do not need the broader Client Remote's $stream member.
-  return new SessionManager(remote as unknown as SessionRemotes)
+  return new SessionManager(remote as unknown as SessionRemotes, undefined, undefined, undefined, undefined, undefined, report)
 }
 
 describe('relay Session snapshots', () => {
@@ -74,6 +75,19 @@ describe('relay Session snapshots', () => {
     items: [{ ...summary(first), titleSnapshot: { asOfSeq: SessionSeq(5), title: 'verified' } }],
   }
   const rowFor = (manager: SessionManager, id = first) => manager.getListSnapshot().items.find(row => row.sessionId === id)
+
+  it('reports sanitized history route application and connection generation changes', ({ mock, remote }) => {
+    mock.load(sessionWorld)
+    const reports: Extract<RecoveryReport, { event: 'connection.history_route' }>[] = []
+    const manager = createWindowManager(remote, (report) => { reports.push(report) })
+    onTestFinished(() => manager.dispose())
+    manager.connectHistory(3, clientId)
+    manager.handleHistoryRoute({ ...route, available: false, suspended: true })
+    expect(reports).toEqual([
+      { event: 'connection.history_route', source: 'connect-history', generation: 3 },
+      { event: 'connection.history_route', source: 'history-route', generation: 3, serverId, routeEpoch: 'leg-1', available: false, suspended: true },
+    ])
+  })
 
   async function subscribe(mock: RemoteMock, remote: ClientTestFixtures['remote']) {
     const manager = makeManager(mock, remote)

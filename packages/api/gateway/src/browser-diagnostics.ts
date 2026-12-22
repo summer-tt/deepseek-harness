@@ -41,6 +41,13 @@ function parseRecords(body: unknown): Record<string, unknown>[] | undefined {
       if (typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= Number.MAX_SAFE_INTEGER) record[key] = value
     }
     if (typeof entry.wasClean === 'boolean') record.wasClean = entry.wasClean
+    for (const key of ['serverId', 'routeEpoch']) {
+      if (entry[key] !== undefined && typeof entry[key] !== 'string') return
+      if (typeof entry[key] === 'string') record[key] = entry[key]
+    }
+    if (typeof entry.available === 'boolean') record.available = entry.available
+    if (typeof entry.suspended === 'boolean') record.suspended = entry.suspended
+    if (entry.source === 'history-route' || entry.source === 'connect-history') record.source = entry.source
     projectRecovery(entry, record)
     records.push(record)
   }
