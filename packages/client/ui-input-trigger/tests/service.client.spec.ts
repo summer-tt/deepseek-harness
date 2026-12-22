@@ -321,23 +321,30 @@ describe('track', () => {
   })
 
   it('query refinement supersedes the old generation and aborts its fetch', async () => {
-    const cmd = deferredSource('/', 'command')
-    const { controller } = controllerBench([cmd.source])
+    vi.useFakeTimers()
+    try {
+      const cmd = deferredSource('/', 'command')
+      const { controller } = controllerBench([cmd.source])
 
-    controller.track('/g', 2, { tier: 'plain' }, 1)
-    const gen1 = controller.menu.getSnapshot().generation
-    controller.track('/go', 3, { tier: 'plain' }, 1)
-    expect(controller.menu.getSnapshot().generation).toBe(gen1 + 1)
-    expect(cmd.pending[0]!.signal.aborted).toBe(true)
+      controller.track('/g', 2, { tier: 'plain' }, 1)
+      vi.runAllTimers()
+      const gen1 = controller.menu.getSnapshot().generation
+      controller.track('/go', 3, { tier: 'plain' }, 1)
+      vi.runAllTimers()
+      expect(controller.menu.getSnapshot().generation).toBe(gen1 + 1)
+      expect(cmd.pending[0]!.signal.aborted).toBe(true)
 
-    // A late settle of the aborted fetch is dropped even before the
-    // generation gate: the group stays pending until the live fetch lands.
-    cmd.pending[0]!.resolve([{ name: 'stale' }])
-    await tick()
-    expect(controller.menu.getSnapshot().groups[0]!.status).toBe('pending')
-    cmd.pending[1]!.resolve([{ name: 'goal' }])
-    await tick()
-    expect(controller.menu.getSnapshot().groups[0]!.items).toEqual([{ name: 'goal' }])
+      // A late settle of the aborted fetch is dropped even before the
+      // generation gate: the group stays pending until the live fetch lands.
+      cmd.pending[0]!.resolve([{ name: 'stale' }])
+      await tick()
+      expect(controller.menu.getSnapshot().groups[0]!.status).toBe('pending')
+      cmd.pending[1]!.resolve([{ name: 'goal' }])
+      await tick()
+      expect(controller.menu.getSnapshot().groups[0]!.items).toEqual([{ name: 'goal' }])
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('starts empty @ queries immediately, then trailing-debounces non-empty refinements', () => {
@@ -370,23 +377,99 @@ describe('track', () => {
     }
   })
 
-  it('refinement keeps the settled items on screen until the new fetch lands', async () => {
-    const cmd = deferredSource('/', 'command')
-    const { controller } = controllerBench([cmd.source])
-    controller.track('/g', 2, { tier: 'plain' }, 1)
-    cmd.pending[0]!.resolve([{ name: 'goal' }])
-    await tick()
+  it('lazy-matches continuous slash input once with the final query', () => {
+    vi.useFakeTimers()
+    try {
+      const cmd = deferredSource('/', 'command')
+      const { controller } = controllerBench([cmd.source])
 
-    // Stale-while-revalidate: the pending group still carries the items.
-    controller.track('/go', 3, { tier: 'plain' }, 1)
-    expect(controller.menu.getSnapshot().groups[0]).toEqual(
-      { source: 'command', status: 'pending', items: [{ name: 'goal' }] },
-    )
-    cmd.pending[1]!.resolve([{ name: 'goat' }])
-    await tick()
-    expect(controller.menu.getSnapshot().groups[0]).toEqual(
-      { source: 'command', status: 'ready', items: [{ name: 'goat' }] },
-    )
+      controller.track('/g', 2, { tier: 'plain' }, 1)
+      const initialPending = cmd.pending.length
+      controller.track('/go', 3, { tier: 'plain' }, 2)
+      controller.track('/goal', 5, { tier: 'plain' }, 3)
+
+      expect(initialPending).toBe(1)
+      expect(cmd.pending).toHaveLength(initialPending)
+      vi.runAllTimers()
+      expect(cmd.pending).toHaveLength(initialPending + 1)
+      expect(cmd.pending.at(-1)!.query).toBe('goal')
+      expect(controller.menu.getSnapshot().generation).toBe(2)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('lazy-matches continuous Backspace once with the final query', () => {
+    vi.useFakeTimers()
+    try {
+      const cmd = deferredSource('/', 'command')
+      const { controller } = controllerBench([cmd.source])
+
+      controller.track('/goal', 5, { tier: 'plain' }, 1)
+      const initialPending = cmd.pending.length
+      controller.track('/go', 3, { tier: 'plain' }, 2)
+      controller.track('/', 1, { tier: 'plain' }, 3)
+
+      expect(initialPending).toBe(1)
+      expect(cmd.pending).toHaveLength(initialPending)
+      vi.runAllTimers()
+      expect(cmd.pending).toHaveLength(initialPending + 1)
+      expect(cmd.pending.at(-1)!.query).toBe('')
+      expect(controller.menu.getSnapshot().generation).toBe(2)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('deleting @ through the empty draft closes without rebuilding each character', () => {
+    vi.useFakeTimers()
+    try {
+      const reference = deferredSource('@', 'reference')
+      const { controller } = controllerBench([reference.source])
+
+      controller.track('@goal', 5, { tier: 'plain' }, 1)
+      const initialPending = reference.pending.length
+      controller.track('@goa', 4, { tier: 'plain' }, 2)
+      controller.track('@go', 3, { tier: 'plain' }, 3)
+      controller.track('@', 1, { tier: 'plain' }, 4)
+      controller.track('', 0, { tier: 'plain' }, 5)
+
+      vi.runAllTimers()
+      expect(reference.pending).toHaveLength(initialPending)
+      expect(controller.menu.getSnapshot().open).toBe(false)
+      // Closing preserves the generation so any in-flight settlement remains stale.
+      expect(controller.menu.getSnapshot().generation).toBe(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('refinement keeps the settled items on screen until the new fetch lands', async () => {
+    vi.useFakeTimers()
+    try {
+      const cmd = deferredSource('/', 'command')
+      const { controller } = controllerBench([cmd.source])
+      controller.track('/g', 2, { tier: 'plain' }, 1)
+      cmd.pending[0]!.resolve([{ name: 'goal' }])
+      await tick()
+
+      // Lazy refinement keeps the settled rows visible while its timer waits.
+      controller.track('/go', 3, { tier: 'plain' }, 1)
+      expect(controller.menu.getSnapshot().groups[0]).toEqual(
+        { source: 'command', status: 'ready', items: [{ name: 'goal' }] },
+      )
+      vi.runAllTimers()
+      expect(controller.menu.getSnapshot().groups[0]).toEqual(
+        { source: 'command', status: 'pending', items: [{ name: 'goal' }] },
+      )
+      cmd.pending[1]!.resolve([{ name: 'goat' }])
+      await tick()
+      expect(controller.menu.getSnapshot().groups[0]).toEqual(
+        { source: 'command', status: 'ready', items: [{ name: 'goat' }] },
+      )
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('same hit re-track refreshes the span stamp without refetching', () => {
@@ -1060,26 +1143,32 @@ describe('arbitrate', () => {
   })
 
   it('tab during a pending refinement is consumed: no pick, no focus traversal', async () => {
-    const picks: string[] = []
-    const cmd = deferredSource('/', 'command', {
-      onPick: (pick) => { picks.push(pick.candidate.name); return undefined },
-    })
-    const { controller } = controllerBench([cmd.source])
-    controller.track('/g', 2, { tier: 'plain' }, 1)
-    cmd.pending[0]!.resolve([{ name: 'goal' }, { name: 'plan' }])
-    await tick()
-    expect(controller.menu.getSnapshot().highlight).toEqual({ source: 'command', index: 0 })
-    // Refinement: previous rows and highlight stay visible while the fetch pends.
-    controller.track('/go', 3, { tier: 'plain' }, 2)
-    expect(controller.menu.getSnapshot().highlight).toEqual({ source: 'command', index: 0 })
-    expect(controller.arbitrate('tab', false)).toBe('consumed')
-    expect(picks).toHaveLength(0)
-    expect(controller.menu.getSnapshot().open).toBe(true)
-    // Settled: the same gesture settles the highlighted completion.
-    cmd.pending[1]!.resolve([{ name: 'goal' }])
-    await tick()
-    expect(controller.arbitrate('tab', false)).toBe('pick-highlighted')
-    expect(picks).toEqual(['goal'])
+    vi.useFakeTimers()
+    try {
+      const picks: string[] = []
+      const cmd = deferredSource('/', 'command', {
+        onPick: (pick) => { picks.push(pick.candidate.name); return undefined },
+      })
+      const { controller } = controllerBench([cmd.source])
+      controller.track('/g', 2, { tier: 'plain' }, 1)
+      cmd.pending[0]!.resolve([{ name: 'goal' }, { name: 'plan' }])
+      await tick()
+      expect(controller.menu.getSnapshot().highlight).toEqual({ source: 'command', index: 0 })
+      // Refinement: previous rows and highlight stay visible while the fetch waits.
+      controller.track('/go', 3, { tier: 'plain' }, 2)
+      expect(controller.menu.getSnapshot().highlight).toEqual({ source: 'command', index: 0 })
+      expect(controller.arbitrate('tab', false)).toBe('consumed')
+      expect(picks).toHaveLength(0)
+      expect(controller.menu.getSnapshot().open).toBe(true)
+      // Settled: the same gesture settles the highlighted completion.
+      vi.runAllTimers()
+      cmd.pending[1]!.resolve([{ name: 'goal' }])
+      await tick()
+      expect(controller.arbitrate('tab', false)).toBe('pick-highlighted')
+      expect(picks).toEqual(['goal'])
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('a settling pick reports the pick action', async () => {
@@ -1108,26 +1197,32 @@ describe('arbitrate', () => {
   })
 
   it('enter during a pending refinement is consumed: no pick, no submit fallthrough', async () => {
-    const picks: string[] = []
-    const cmd = deferredSource('/', 'command', {
-      onPick: (pick) => { picks.push(pick.candidate.name); return undefined },
-    })
-    const { controller } = controllerBench([cmd.source])
-    controller.track('/g', 2, { tier: 'plain' }, 1)
-    cmd.pending[0]!.resolve([{ name: 'goal' }, { name: 'plan' }])
-    await tick()
-    expect(controller.menu.getSnapshot().highlight).toEqual({ source: 'command', index: 0 })
-    // Refinement: previous rows and highlight stay visible while the fetch pends.
-    controller.track('/go', 3, { tier: 'plain' }, 2)
-    expect(controller.menu.getSnapshot().highlight).toEqual({ source: 'command', index: 0 })
-    expect(controller.arbitrate('enter', false)).toBe('consumed')
-    expect(picks).toHaveLength(0)
-    expect(controller.menu.getSnapshot().open).toBe(true)
-    // Settled: the same gesture picks again.
-    cmd.pending[1]!.resolve([{ name: 'goal' }])
-    await tick()
-    expect(controller.arbitrate('enter', false)).toBe('pick-highlighted')
-    expect(picks).toEqual(['goal'])
+    vi.useFakeTimers()
+    try {
+      const picks: string[] = []
+      const cmd = deferredSource('/', 'command', {
+        onPick: (pick) => { picks.push(pick.candidate.name); return undefined },
+      })
+      const { controller } = controllerBench([cmd.source])
+      controller.track('/g', 2, { tier: 'plain' }, 1)
+      cmd.pending[0]!.resolve([{ name: 'goal' }, { name: 'plan' }])
+      await tick()
+      expect(controller.menu.getSnapshot().highlight).toEqual({ source: 'command', index: 0 })
+      // Refinement: previous rows and highlight stay visible while the fetch waits.
+      controller.track('/go', 3, { tier: 'plain' }, 2)
+      expect(controller.menu.getSnapshot().highlight).toEqual({ source: 'command', index: 0 })
+      expect(controller.arbitrate('enter', false)).toBe('consumed')
+      expect(picks).toHaveLength(0)
+      expect(controller.menu.getSnapshot().open).toBe(true)
+      // Settled: the same gesture picks again.
+      vi.runAllTimers()
+      cmd.pending[1]!.resolve([{ name: 'goal' }])
+      await tick()
+      expect(controller.arbitrate('enter', false)).toBe('pick-highlighted')
+      expect(picks).toEqual(['goal'])
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
 
