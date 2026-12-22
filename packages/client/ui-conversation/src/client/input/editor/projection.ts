@@ -59,26 +59,30 @@ export function $composerLayout(): ComposerLayout {
   const byKey = new Map<NodeKey, ComposerSegment>()
   const children = new Map<NodeKey, readonly NodeKey[]>()
   const bounds = new Map<NodeKey, { start: number; end: number }>()
-  let detect = ''
-  let clipboard = ''
+  const detectPieces: string[] = []
+  const clipboardPieces: string[] = []
+  let detectLength = 0
+  let clipboardLength = 0
 
   const pushLeaf = (kind: 'text' | 'chip' | 'linebreak', node: LexicalNode, detectPiece: string, clipboardPiece: string): void => {
     const segment: ComposerSegment = {
       kind,
       node,
-      detectStart: detect.length,
+      detectStart: detectLength,
       detectLength: detectPiece.length,
-      clipboardStart: clipboard.length,
+      clipboardStart: clipboardLength,
       clipboardLength: clipboardPiece.length,
     }
     segments.push(segment)
     byKey.set(node.getKey(), segment)
-    detect += detectPiece
-    clipboard += clipboardPiece
+    detectPieces.push(detectPiece)
+    clipboardPieces.push(clipboardPiece)
+    detectLength += detectPiece.length
+    clipboardLength += clipboardPiece.length
   }
 
   const walkElement = (element: ElementNode): void => {
-    const start = detect.length
+    const start = detectLength
     const kids = element.getChildren()
     children.set(element.getKey(), kids.map(kid => kid.getKey()))
     for (const kid of kids) {
@@ -96,37 +100,39 @@ export function $composerLayout(): ComposerLayout {
       // Unknown inline decorators contribute nothing: this composer registers
       // no other decorator type, so the arm is unreachable by construction.
     }
-    bounds.set(element.getKey(), { start, end: detect.length })
+    bounds.set(element.getKey(), { start, end: detectLength })
   }
 
   const root = $getRoot()
   const blocks = root.getChildren()
   children.set(root.getKey(), blocks.map(block => block.getKey()))
-  const rootStart = detect.length
+  const rootStart = detectLength
   blocks.forEach((block, index) => {
     const previous = blocks[index - 1]
     if (index > 0 && previous !== undefined) {
       segments.push({
         kind: 'gap',
         node: null,
-        detectStart: detect.length,
+        detectStart: detectLength,
         detectLength: 1,
-        clipboardStart: clipboard.length,
+        clipboardStart: clipboardLength,
         clipboardLength: 1,
         gapBetween: { before: previous.getKey(), after: block.getKey() },
       })
-      detect += '\n'
-      clipboard += '\n'
+      detectPieces.push('\n')
+      clipboardPieces.push('\n')
+      detectLength += 1
+      clipboardLength += 1
     }
     if ($isElementNode(block)) walkElement(block)
   })
-  bounds.set(root.getKey(), { start: rootStart, end: detect.length })
+  bounds.set(root.getKey(), { start: rootStart, end: detectLength })
 
   return {
     segments,
-    detectLength: detect.length,
-    detectText: detect,
-    clipboardText: clipboard,
+    detectLength,
+    detectText: detectPieces.join(''),
+    clipboardText: clipboardPieces.join(''),
     byKey,
     children,
     bounds,

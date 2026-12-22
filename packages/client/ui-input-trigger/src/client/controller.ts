@@ -37,6 +37,12 @@ function dismissedHit(dismissed: DismissedHit, hit: TriggerHit): boolean {
     && dismissed.start === hit.span.start && dismissed.end === hit.span.end
 }
 
+/** Whether two detected hits carry the same menu intent, ignoring draft revision. */
+function sameHit(left: TriggerHit, right: TriggerHit): boolean {
+  return left.trigger === right.trigger && left.query === right.query && left.quoted === right.quoted
+    && left.position === right.position && left.span.start === right.span.start && left.span.end === right.span.end
+}
+
 /** Roster access the controller borrows from the root service (registration order preserved). */
 export interface SourceRoster {
   sources(trigger: string): readonly InputTriggerSource[]
@@ -59,6 +65,8 @@ export interface InputTriggerControllerDeps {
  * pointer picks back through {@link InputTriggerController.pick}.
  */
 export class InputTriggerController {
+  /** Coalesce rapid trigger refinements into one candidate round. */
+  private static readonly MATCH_DEBOUNCE_MS = 150
   /** Menu state store (per-session; survives session switches, dies with the scope). */
   readonly menu: SnapshotStore<MenuState> = createSnapshotStore<MenuState>(MENU_CLOSED)
   /**
@@ -100,6 +108,8 @@ export class InputTriggerController {
   /** Whether the open menu was reached by a drill pick; cleared with the menu. */
   private drilled = false
   private fetch: AbortController | null = null
+  private matchTimer: ReturnType<typeof setTimeout> | null = null
+  private matchingPending = false
   private disposed = false
   /** Per-source lexicon unsubscribers (sources without the hook never enter). */
   private readonly lexiconOffs = new Map<InputTriggerSource, () => void>()
@@ -162,24 +172,35 @@ export class InputTriggerController {
       }
     }
     const prev = this.menu.getSnapshot()
-    const same = !launched && prev.open && prev.composerId === composerId && prev.hit !== null
-      && prev.hit.trigger === hit.trigger && prev.hit.query === hit.query
-      && prev.hit.quoted === hit.quoted
-      && prev.hit.span.start === hit.span.start && prev.hit.span.end === hit.span.end
+    const same = !launched && prev.open && prev.composerId === composerId && prev.hit !== null && sameHit(prev.hit, hit)
+    const pendingSame = !launched && this.matchingPending && prev.open && prev.composerId === composerId
+      && this.hit !== null && sameHit(this.hit, hit)
     this.hit = hit
-    if (same) return
+    if (same || pendingSame) return
     const roster = this.deps.roster.sources(hit.trigger)
     if (roster.length === 0) {
       this.stopFetch()
       this.reduce({ type: 'close' })
       return
     }
-    if (launched || !prev.open || prev.hit === null || prev.hit.trigger !== hit.trigger) {
-      this.menu.set(seedGroups(this.menu.getSnapshot(), roster))
+    const refinement = prev.open && prev.hit !== null && prev.hit.trigger === hit.trigger
+    if (!launched && refinement) {
+      // Keep the old rows visible while the latest intent settles. Keyboard and
+      // pointer picks are blocked by matchingPending, so stale rows cannot win.
+      this.stopFetch()
+      this.matchingPending = true
+      this.matchTimer = setTimeout(() => {
+        this.matchTimer = null
+        if (this.disposed || this.hit !== hit) {
+          this.matchingPending = false
+          return
+        }
+        this.matchingPending = false
+        this.applyMatch(hit, roster, composerId, false)
+      }, InputTriggerController.MATCH_DEBOUNCE_MS)
+      return
     }
-    this.reduce({ type: 'hit', hit, ...composerId === undefined ? {} : { composerId } })
-    this.refreshHeaders(hit, roster)
-    this.fetchCandidates(hit, roster)
+    this.applyMatch(hit, roster, composerId, launched)
   }
 
   /**
@@ -223,7 +244,7 @@ export class InputTriggerController {
   pick(source: string, index: number, action: PickAction = 'pick', composerId?: ComposerOccurrenceId): void {
     const state = this.menu.getSnapshot()
     const hit = this.hit
-    if (this.disposed || !state.open || !this.matchesComposer(state, composerId) || hit === null) return
+    if (this.disposed || this.matchingPending || !state.open || !this.matchesComposer(state, composerId) || hit === null) return
     const group = state.groups.find(g => g.source === source)
     const candidate = group !== undefined && group.status === 'ready' ? group.items[index] : undefined
     if (candidate === undefined) return
@@ -243,7 +264,7 @@ export class InputTriggerController {
   pickCrumb(source: string, index: number, composerId?: ComposerOccurrenceId): void {
     const hit = this.hit
     const state = this.menu.getSnapshot()
-    if (this.disposed || !state.open || !this.matchesComposer(state, composerId) || hit === null) return
+    if (this.disposed || this.matchingPending || !state.open || !this.matchesComposer(state, composerId) || hit === null) return
     const crumb = this.headers.getSnapshot().get(source)?.[index]
     if (crumb === undefined || crumb.current === true) return
     const src = this.deps.roster.sources(hit.trigger).find(s => s.name === source)
@@ -278,6 +299,7 @@ export class InputTriggerController {
     if (composing || this.disposed) return 'pass'
     const state = this.menu.getSnapshot()
     if (!state.open || !this.matchesComposer(state, composerId)) return 'pass'
+    if (this.matchingPending && (key === 'enter' || key === 'tab')) return 'consumed'
     switch (key) {
       case 'up': {
         this.reduce({ type: 'move', dir: -1 })
@@ -332,7 +354,7 @@ export class InputTriggerController {
    */
   onSpace(): boolean {
     const hit = this.hit
-    if (this.disposed || hit === null || hit.position !== 'leading') return false
+    if (this.disposed || this.matchingPending || hit === null || hit.position !== 'leading') return false
     const token = hit.trigger + hit.query
     const projection = this.project()
     for (const src of this.deps.roster.sources(hit.trigger)) {
@@ -552,8 +574,29 @@ export class InputTriggerController {
   }
 
   /** Launch the candidate fetch for one hit generation, superseding the previous one. */
-  private fetchCandidates(hit: TriggerHit, roster: readonly InputTriggerSource[]): void {
+  private fetchCandidates(
+    hit: TriggerHit,
+    roster: readonly InputTriggerSource[],
+  ): void {
     this.stopFetch()
+    this.startCandidateFetch(hit, roster)
+  }
+
+  /** Apply one settled menu intent after any matching debounce. */
+  private applyMatch(
+    hit: TriggerHit, roster: readonly InputTriggerSource[], composerId: ComposerOccurrenceId | undefined, launched: boolean,
+  ): void {
+    const state = this.menu.getSnapshot()
+    if (launched || !state.open || state.hit === null || state.hit.trigger !== hit.trigger) {
+      this.menu.set(seedGroups(state, roster))
+    }
+    this.reduce({ type: 'hit', hit, ...composerId === undefined ? {} : { composerId } })
+    this.refreshHeaders(hit, roster)
+    this.fetchCandidates(hit, roster)
+  }
+
+  /** Start one candidate round after any optional refinement debounce. */
+  private startCandidateFetch(hit: TriggerHit, roster: readonly InputTriggerSource[]): void {
     const controller = new AbortController()
     this.fetch = controller
     const generation = this.menu.getSnapshot().generation
@@ -592,6 +635,11 @@ export class InputTriggerController {
   private stopFetch(): void {
     this.fetch?.abort()
     this.fetch = null
+    this.matchingPending = false
+    if (this.matchTimer !== null) {
+      clearTimeout(this.matchTimer)
+      this.matchTimer = null
+    }
   }
 
   /**

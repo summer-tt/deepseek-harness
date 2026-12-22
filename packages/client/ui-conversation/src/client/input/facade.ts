@@ -273,7 +273,10 @@ export class SessionInputShell implements SessionInput {
     const caret = this.projection.caret
     // A transferred queue row is delivered literally, so its text never opens
     // the command menu or becomes a claimed command chip.
-    if (caret !== null && this.deps.queueEditorBusy?.() !== true) {
+    // Lexical publishes intermediate composition commits while the IME still
+    // owns the text. Keep the draft projection current, but defer trigger
+    // matching until the compositionend reconciliation commit.
+    if (caret !== null && !this.draftEditor.editor.isComposing() && this.deps.queueEditorBusy?.() !== true) {
       this.deps.inputTriggers?.()?.track(
         this.projection.detectText, caret, { tier: guardOf(this.core.state.phase) }, this.rev, this.editorComposerId,
       )

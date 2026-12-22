@@ -495,6 +495,16 @@ describe('ConversationRoot resident composer', () => {
     expect(dispatchCount()).toBe(before)
   })
 
+  it('does not rerender the transcript when the composer draft changes', () => {
+    const b = mount(sessionSnapshotOf())
+    const viewCount = () => b.slotCalls.filter(key => key === 'conversation.session').length
+    const before = viewCount()
+
+    act(() => { b.wiring.setDraft('draft revision') })
+
+    expect(viewCount()).toBe(before)
+  })
+
   it('renders the composer inert with the blocker\u2019s own reason', () => {
     const b = mount(sessionSnapshotOf(), undefined, undefined, {
       composerBlock: { reason: 'select a model first' },
