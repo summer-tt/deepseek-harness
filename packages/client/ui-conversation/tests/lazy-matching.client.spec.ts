@@ -67,4 +67,27 @@ describe('lazy matching', () => {
     expect(track).toHaveBeenLastCalledWith('@abc', 4, { tier: 'plain' }, shell.snapshot.draftRev, undefined)
     vi.useRealTimers()
   })
+
+  it('re-tracks the final editor commit when it arrives after compositionend reconciliation', async () => {
+    vi.useFakeTimers()
+    const track = vi.fn()
+    const { shell, root } = makeShell(track)
+    replaceDraft(shell, '@')
+    track.mockClear()
+    const composing = vi.spyOn(shell.editor, 'isComposing').mockReturnValue(true)
+    root.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }))
+    await vi.runAllTimersAsync()
+
+    // macOS IME can deliver compositionend before Lexical's final text commit.
+    // The reconciliation update therefore sees the pre-commit projection while
+    // the editor is still composing, then the final commit arrives afterwards.
+    // jsdom does not reliably invoke the empty reconciliation update's timer
+    // callback, so this assertion protects the pending retry through the final
+    // commit path without claiming that the stale `@` track ran here.
+    replaceDraft(shell, '@协调')
+    expect(track.mock.calls.map(([query]) => query)).toEqual(['@协调'])
+    expect(track).toHaveBeenLastCalledWith('@协调', 3, { tier: 'plain' }, shell.snapshot.draftRev, undefined)
+    composing.mockReturnValue(false)
+    vi.useRealTimers()
+  })
 })

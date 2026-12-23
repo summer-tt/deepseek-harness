@@ -265,11 +265,12 @@ export class SessionInputShell implements SessionInput {
   /** Re-project, sync the claim with the leading command chip, publish, and feed trigger tracking after every editor commit. */
   private onEditorUpdate(): void {
     const prev = this.draftEditor.refreshProjection()
+    const contentChanged = projectionContentChanged(prev, this.projection)
     // Selection-only commits advance neither the revision nor the published
     // state: menus still track the caret below, while draftRev moves only
     // with content so a snapshot-built span (apply.ts) stays CAS-valid across
     // caret motion and subscribers do not re-render per caret move.
-    if (projectionContentChanged(prev, this.projection)) {
+    if (contentChanged) {
       this.rev += 1
       this.dispatchRun(({ type: 'draft-changed', command: this.projection.command }))
     }
@@ -278,8 +279,15 @@ export class SessionInputShell implements SessionInput {
     // the command menu or becomes a claimed command chip.
     // Lexical publishes intermediate composition commits while the IME still
     // owns the text. Keep the draft projection current, but defer trigger
-    // matching until the compositionend reconciliation commit.
-    if (caret !== null && !this.draftEditor.editor.isComposing() && this.deps.queueEditorBusy?.() !== true) {
+    // matching until the compositionend reconciliation commit. The native
+    // compositionend can precede Lexical's final text commit, while
+    // editor.isComposing() remains true for that commit. A content-changing
+    // commit after compositionend is therefore the final commit by ordering,
+    // and must be tracked even when Lexical's composing flag is stale.
+    const finalCompositionCommit = this.compositionReconcilePending && contentChanged
+    const ordinaryCommit = !this.compositionReconcilePending && !this.draftEditor.editor.isComposing()
+    if (caret !== null && (finalCompositionCommit || ordinaryCommit)
+      && this.deps.queueEditorBusy?.() !== true) {
       this.deps.inputTriggers?.()?.track(
         this.projection.detectText, caret, { tier: guardOf(this.core.state.phase) }, this.rev, this.editorComposerId,
       )
@@ -287,7 +295,7 @@ export class SessionInputShell implements SessionInput {
     }
   }
 
-  /** Re-run trigger matching after the final editor commit following compositionend. */
+  /** Flush one post-composition editor update so onEditorUpdate can match the final commit. */
   private onCompositionEnd(): void {
     if (this.disposed) return
     this.compositionReconcilePending = true
@@ -295,18 +303,11 @@ export class SessionInputShell implements SessionInput {
     this.compositionReconcileTimer = setTimeout(() => {
       this.compositionReconcileTimer = undefined
       if (this.disposed || !this.compositionReconcilePending) return
-      this.draftEditor.editor.update(() => {}, {
-        discrete: true,
-        onUpdate: () => {
-          if (!this.compositionReconcilePending || this.disposed) return
-          const caret = this.projection.caret
-          if (caret === null || this.deps.queueEditorBusy?.() === true) return
-          this.deps.inputTriggers?.()?.track(
-            this.projection.detectText, caret, { tier: guardOf(this.core.state.phase) }, this.rev, this.editorComposerId,
-          )
-          this.finishCompositionReconcile()
-        },
-      })
+      // Let the regular editor update listener own projection refresh and
+      // trigger tracking. This update only flushes Lexical's post-composition
+      // reconciliation. Tracking here would read the pre-commit projection
+      // when macOS delivers compositionend before the final text commit.
+      this.draftEditor.editor.update(() => {}, { discrete: true })
     }, 0)
   }
 
