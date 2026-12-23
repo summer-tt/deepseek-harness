@@ -192,7 +192,8 @@ export function ShortcutReference({
             {group !== 'application' && <h3 className={css.group}>{t(group)}</h3>}
             <ul className={css.rows}>{rows.map(row => <li key={row.id} className={css.row}>
               {'modified' in row && target?.id !== row.id && <button type="button" className={css.rowButton}
-                aria-label={t('edit-label', { command: row.label })} disabled={busy || config.status !== 'ready'}
+                aria-label={t('edit-label', { command: row.label })} aria-keyshortcuts={row.aria}
+                disabled={busy || config.status !== 'ready'}
                 onClick={() => { setTarget(row) }} />}
               <span className={css.commandLabel}>{row.label}</span>
               <span className={css.binding}>
