@@ -41,6 +41,8 @@ For a truncated reference, an optional spill backend saves the full captured tex
 
 `listCandidates(agent, query?, limit?)` excludes the current Session and subagents of other parents. Shared [text search](../../util/text-search/README.md) matches ordinary titles and direct subagent tasks and names fuzzily. Session IDs and ordinary working directories match by substring. Sessions in the same working directory rank first, followed by match relevance. Each `label` retains the projected title or falls back to the Session ID. A child’s `displayTitle` shows “task · name”, either part alone when the other is missing, or its ID when both are absent. `sameWorkspace` indicates a shared working directory. `ctx.remote.sessionReferenceResolver.candidates` uses the display title for the canonical mention and the Session ID for its target.
 
+Pinyin also matches Chinese text in the display title, including a direct subagent’s task or name. For example, `xietiao` and `xt` match `协调`. Session IDs and working directories retain substring matching.
+
 ### Configuration
 
 | Field | Default | Meaning |

@@ -43,6 +43,8 @@ The defaults suit a typical workspace, so the minimal mount needs no configurati
 
 Typing `@` in a host UI returns up to `maxResults` ranked path candidates for the addressed agent. A query containing `/` lists the matching directory's entries directly; a bare query fuzzy-ranks the bounded recursive index. Directory candidates keep the mention open with a trailing slash. After any tool result the agent's index is marked stale: the next query still answers from it and its replacement builds in the background, so a rebuild never sits in front of the caret.
 
+Use pinyin or consecutive initials to find Chinese names. In `@docs/xietiao` and `@docs/xt`, the provider opens the literal `docs` directory and matches `协调` in its entries. Press Tab on a directory to continue with its actual name.
+
 ### Configuration
 
 | Field | Default | Meaning |
@@ -78,7 +80,7 @@ The provider maintains one reusable `WorkspaceFileSearch` per agent, rooted at t
 
 ### Main flow
 
-A `list(agent, query, signal)` call either lists one directory's entries or reads the shared bounded index, ranks the candidates (exact, prefix, substring, then subsequence scores with directory bonuses), and returns at most `maxResults` in deterministic order. `tool/result` events mark the addressed agent's index stale so a later bare query observes a fresh tree. An unreadable or excluded subtree contributes no candidates, while an unreadable root fails its traversal instead: a transient failure must not replace still-good entries with an empty index.
+A `list(agent, query, signal)` call ranks directory entries or indexed paths before applying `maxResults`. Literal matches precede full pinyin, followed by subsequences and then initials. Directories win ties. `tool/result` events mark the addressed agent's index stale so a later bare query observes a fresh tree. An unreadable or excluded subtree contributes no candidates. If the root is unreadable, traversal fails and the previous index stays available.
 
 </details>
 

@@ -691,6 +691,34 @@ describe('model-relative reference budgets', () => {
 })
 
 describe('session reference discovery and preparation', () => {
+  it('matches title pinyin before applying workspace priority and the Host candidate limit', async () => {
+    const ctx = await harness({ candidateLimit: 1 })
+    try {
+      const cwd = '/work/目录'
+      const target = await createLiveSession(ctx, { id: brandString<SessionId>('target'), meta: { cwd } })
+      const source = await createLiveSession(ctx, { id: brandString<SessionId>('source'), meta: { cwd, createdAt: 1 } })
+      const title = 'DSH 修改协调者'
+      source.append('session/title', { title, messageSeqs: [], source: { kind: 'user' } })
+      const newer = await createLiveSession(ctx, { id: brandString<SessionId>('newer'), meta: { cwd, createdAt: 2 } })
+      const other = await createLiveSession(ctx, { id: brandString<SessionId>('other'), meta: { cwd: '/else', createdAt: 3 } })
+      other.append('session/title', { title: 'xietiao', messageSeqs: [], source: { kind: 'user' } })
+      const candidates = (query: string) => ctx.sessionReferenceResolver.remoteExportCandidates(
+        fakeAgent(target), query, new AbortController().signal,
+      )
+      expect(await candidates('')).toMatchObject([{ sessionId: newer.id }])
+      const mention = formatSessionReferenceMention({ sessionId: source.id, label: title })
+      for (const query of ['xie', 'xiet', 'xieti', 'xietia', 'xietiao', 'xtz', 'DSH xtz']) {
+        expect(await candidates(query), query).toMatchObject([{ sessionId: source.id, displayTitle: title, mention }])
+      }
+      for (const query of ['xiediao', 'mulu', 'xietiaox']) expect(await candidates(query), query).toEqual([])
+      source.append('session/title', { title: 'Renamed', messageSeqs: [], source: { kind: 'user' } })
+      expect(await candidates('xtz')).toEqual([])
+      expect(await candidates('xietiao')).toMatchObject([{ sessionId: other.id }])
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('matches candidate metadata and titles before ranking by cwd', async () => {
     const ctx = await harness()
     const target = await createLiveSession(ctx, { id: brandString<SessionId>('target'), meta: { cwd: '/same', createdAt: 10 } })
@@ -765,14 +793,20 @@ describe('session reference discovery and preparation', () => {
     readTitles.mockRestore()
   })
 
-  it('fails candidate listing with the thrown value of a live label unit stopped by a failed transition', async () => {
+  it.each(['catalog', 'label'])('propagates a failed %s projection during candidate listing', async (unit) => {
     const ctx = await harness()
     const target = await createLiveSession(ctx, { id: brandString<SessionId>('target'), meta: { cwd: '/same' } })
     await createLiveSession(ctx, { id: brandString<SessionId>('live'), meta: { cwd: '/same' } })
-    const failure = new Error('label unit stopped')
-    vi.spyOn(ctx.sessionProjections, 'getProjections').mockReturnValue({ asOfSeq: -1, values: {}, meta: {}, error: failure })
-    await expect(ctx.sessionReferenceResolver.listCandidates(fakeAgent(target))).rejects.toBe(failure)
-    vi.restoreAllMocks()
+    const failure = new Error(`${unit} unit stopped`)
+    const catalog = ctx.sessionProjections.getProjections(target, ['subagentCatalog'])
+    const read = vi.spyOn(ctx.sessionProjections, 'getProjections').mockReturnValue({ asOfSeq: -1, values: {}, meta: {}, error: failure })
+    if (unit === 'label') read.mockReturnValueOnce(catalog)
+    try {
+      await expect(ctx.sessionReferenceResolver.listCandidates(fakeAgent(target))).rejects.toBe(failure)
+    } finally {
+      read.mockRestore()
+      await ctx.fiber.dispose()
+    }
   })
 
   it('labels a cold session from its checkpoint and reads no log', async () => {
@@ -822,9 +856,11 @@ describe('session reference discovery and preparation', () => {
       )
       expect(ctx.sessionProjections.getProjections(parent).values.subagentCatalog).toHaveLength(20)
       expect.soft(await candidates('历史窗口恢复')).toMatchObject(expected)
+      expect.soft(await candidates('chuangkou reviewer-19')).toMatchObject([expected[0]])
       expect.soft(await candidates('REVIEWER-19')).toMatchObject([expected[0]])
       expect.soft(await candidates('child-19')).toMatchObject([expected[0]])
       expect.soft(await candidates(title)).toEqual([])
+      expect.soft(await candidates('xietiao')).toEqual([])
       expect.soft(await candidates('common-project')).toEqual([])
     } finally {
       await ctx.fiber.dispose()

@@ -37,7 +37,7 @@ import { createPathPresence, type MentionSessionId } from './path-presence.ts'
 import { fileReferenceRule, folderReferenceRule, mentionPath } from './user-text-rules.ts'
 import { crossHostReference, sessionRoute } from './session-target.ts'
 import { formatSessionReferenceMention } from '@deepseek-ai/dsh-session-reference/grammar'
-import { TextSearchIndex, type SearchKeys } from '@deepseek-ai/dsh-util-text-search'
+import { pinyinSearch, TextSearchIndex, type SearchKeys } from '@deepseek-ai/dsh-util-text-search'
 export type {} from './user-text-rules.ts'
 import type {
   ClientSessionContext, InputTriggerCrumb, InputTriggerServiceContract, InputTriggerSource,
@@ -142,10 +142,12 @@ export function apply(ctx: ClientContext): void {
       }
       let fileItems: readonly FileReferenceCandidate[] = []
       let nativeSessions: readonly SessionReferenceMentionCandidate[] | undefined
+      let replyIndex: TextSearchIndex<SessionReferenceCandidate> | undefined
       const currentRows = () => {
         if (signal.aborted) return []
         const workspace = ctx.workspaces.list.getSnapshot()
         if (workspace.phase === 'pending') return rows(fileItems, [])
+        if (!catalogQuery && !nativeSessions?.length) return rows(fileItems, [])
         const archived = new Set<string>(workspace.archivedSessionIds)
         const { ids, byId, projectionsBySession } = sessions.list.getSnapshot()
         const target = byId[session.sessionId]
@@ -167,11 +169,18 @@ export function apply(ctx: ClientContext): void {
           return id !== session.sessionId && !row?.blank && !archived.has(id) && !seen.has(id)
             && (row?.origin !== 'subagent' || (!otherHost && row.parentId === session.sessionId))
         }
-        const keys = ({ sessionId, label, displayTitle = label, cwd }: SessionReferenceCandidate): SearchKeys => {
-          const child = byId[sessionId]?.origin === 'subagent'
+        const keys = (candidate: SessionReferenceCandidate): SearchKeys => {
+          const { sessionId, label, displayTitle = label, cwd } = candidate
+          const row = byId[sessionId]
+          const child = row?.origin === 'subagent'
           const host = sessionRoute(sessionId) === route ? undefined : peerTargets?.hostLabel(sessionId)
+          const title = displayTitle === sessionId ? undefined : displayTitle
+          // An untitled catalog row can display its directory name. Host mentions
+          // and child labels already carry the resolver's own display text.
+          const hasTitle = child || 'mention' in candidate || Boolean(row?.title?.trim())
           return {
-            fuzzy: [displayTitle === sessionId ? undefined : displayTitle, host],
+            fuzzy: [title, host],
+            pinyin: hasTitle ? [title] : [],
             substring: child ? [sessionId] : [sessionId, cwd],
           }
         }
@@ -186,15 +195,11 @@ export function apply(ctx: ClientContext): void {
           const mention = formatSessionReferenceMention({ label: displayTitle, sessionId: id })
           return [{ ...candidate, displayTitle, mention }]
         })
-        // Older resolvers may match a child's inherited title or working directory.
-        const matched = new Set(new TextSearchIndex(native ?? [], keys).search(query))
-        const resolved = native?.filter(item => matched.has(item))
-        if (!catalogQuery) return rows(fileItems, resolved ?? [])
         const choices: SessionReferenceCandidate[] = []
-        for (const id of ids) {
+        for (const id of catalogQuery ? ids : []) {
           const row = byId[id]
           const foreign = sessionRoute(id) !== route
-          if (!row || (!foreign && resolved !== undefined) || !eligible(id, foreign)) continue
+          if (!row || (!foreign && native !== undefined) || !eligible(id, foreign)) continue
           const label = row.origin === 'subagent' ? childLabel(id) : row.displayTitle.trim() || row.title?.trim() || id
           seen.add(id)
           choices.push({
@@ -204,8 +209,21 @@ export function apply(ctx: ClientContext): void {
           })
         }
         choices.sort((left, right) => right.createdAt - left.createdAt)
-        catalogIndex = catalogIndex?.update(choices, keys) ?? new TextSearchIndex(choices, keys)
-        const hits = catalogIndex.search(query)
+        // Reuse prepared titles across publications without replacing the next keystroke's
+        // full catalog with a limited Host reply.
+        const items = native === undefined ? choices : choices.concat(native)
+        const index = (replyIndex ?? catalogIndex)?.update(items, keys) ?? new TextSearchIndex(items, keys, pinyinSearch)
+        const hits = index.search(query)
+        let resolved: SessionReferenceMentionCandidate[] | undefined
+        if (native === undefined) catalogIndex = index
+        else {
+          replyIndex = index
+          // Older resolvers may match a child's inherited title or working directory.
+          // Filter those hits without reordering the Host's workspace-ranked results.
+          const matched = new Set(hits)
+          resolved = native.filter(item => matched.has(item))
+          if (!catalogQuery) return rows(fileItems, resolved)
+        }
         const cached = (foreign: boolean) => hits.filter(item => (sessionRoute(item.sessionId) !== route) === foreign)
           .sort((left, right) => Number(right.sameWorkspace) - Number(left.sameWorkspace))
           .slice(0, 50)

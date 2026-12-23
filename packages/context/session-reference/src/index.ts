@@ -9,7 +9,7 @@ import { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent'
 import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
-import { TextSearchIndex, type SearchKeys } from '@deepseek-ai/dsh-util-text-search'
+import { pinyinSearch, TextSearchIndex, type SearchKeys } from '@deepseek-ai/dsh-util-text-search'
 import { createUserMessage, freezeMessage, LlmError } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, LlmCallConfig, LlmResolvedModelInfo, UserMessage } from '@deepseek-ai/dsh-llm'
 import type { SessionId } from '@deepseek-ai/dsh-session'
@@ -89,12 +89,14 @@ interface LabelledCandidate {
 }
 
 /**
- * Candidate search text. A Session without a title is labelled by its id,
- * which matches only as a substring.
+ * Only displayed titles and child labels support pinyin. A Session without
+ * a title is labelled by its id, which matches only as a substring.
  */
 function candidateKeys({ record, displayTitle, child }: LabelledCandidate): SearchKeys {
+  const titles = displayTitle === record.header.id ? [] : [displayTitle]
   return {
-    fuzzy: displayTitle === record.header.id ? [] : [displayTitle],
+    fuzzy: titles,
+    pinyin: titles,
     substring: child ? [record.header.id] : [record.header.id, record.header.cwd],
   }
 }
@@ -221,7 +223,7 @@ export class SessionReferenceResolver extends TypertRemoteService {
     const labelled = this.projectedLabels(agent, records)
     // Discovery runs at keystroke rate: each call updates the previous call's
     // index so unchanged titles, ids, and paths keep their preparation.
-    const index = this.candidateIndex?.update(labelled, candidateKeys) ?? new TextSearchIndex(labelled, candidateKeys)
+    const index = this.candidateIndex?.update(labelled, candidateKeys) ?? new TextSearchIndex(labelled, candidateKeys, pinyinSearch)
     this.candidateIndex = index
     return index.search(query).map((match, rank) => ({ ...match, rank }))
       .sort((a, b) => candidateRank(a.record.header.cwd, targetCwd) - candidateRank(b.record.header.cwd, targetCwd)

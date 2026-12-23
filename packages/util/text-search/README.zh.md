@@ -56,14 +56,17 @@ const next = index.update([...rows, { id: 'session-search' }], keys)
 | `index.search(query)` | 查询为空白时直接返回构建时的列表本身。否则按空白字符拆分查询，保留每个查询词都能匹配至少一个键的条目，并先按总分、再按构建顺序排序。 |
 | `index.update(items, keys)` | 基于完整的新列表返回一个新索引；新增、删除、重排和键的变化都由这份列表表达。本索引已预处理的键字符串会被复用，不再被任何条目使用的字符串会被丢弃，本索引仍然有效。 |
 | `localizedValues(text)` | `LocalizedText` 的所有语言值；参数为 `undefined` 时返回 `[]`。 |
-| `SearchKeys` | `{ fuzzy?, substring? }`；`undefined` 和空值永远不会匹配。 |
+| `SearchKeys` | `{ fuzzy?, substring?, pinyin? }` 会忽略缺失的字段和空值。 |
+| `new TextSearchIndex(items, keys, pinyinSearch)` | 为当前索引及后续更新启用 `pinyin` 字段。只有启用拼音的调用方需要引入词典。 |
+| `preparePinyin(text)` 和 `matchPinyin(key, query)` | 在索引之外预处理中文名称并匹配拼音，适用于路径排序等场景。 |
 
 匹配规则：
 
 - 两类键和查询都先经过 NFKC 规范化、去除拉丁式变音符号（U+0300–U+036F）和字母笔画、转为小写，再进行比较，因此 `web` 匹配 `ＷＥＢ`，`lodz` 匹配 `Łódź`。在其他文字中会改变字母的附加符号（如假名浊音符号）保持不变。只由被去除的附加符号组成的查询词会被忽略。
 - 查询词是某个 **`fuzzy`** 键的子串，或是该键的 fuzzysort 子序列且该子序列从词首开始（分隔符之后、驼峰命名的大写字母处，或任一 CJK 字符处）时，该键匹配，因此 `cpt` 匹配 `compact`，但 `fab` 不匹配 `Refactor build`。
 - 只有查询词是某个 **`substring`** 键的连续子串时，该键才匹配。分散在一句话中的子序列不算匹配，因此 `invoice` 不会匹配无关的任务提示词。
-- 每个查询词按档位计分，依次为：`fuzzy` 键前缀、`fuzzy` 键子串、模糊子序列（按 fuzzysort 分数）、`substring` 键命中；分数相同时保持构建顺序。
+- 拼音匹配要求至少输入两个字母，从音节开头匹配，忽略大小写。最后一个音节可以只输入一部分，也可以输入连续汉字的首字母。用 `v` 表示 `ü`。词典按词组选择读音。
+- 每个查询词优先匹配 `fuzzy` 键前缀，其次是 `fuzzy` 键子串、全拼前缀、全拼子串、模糊子序列、`substring` 键子串和拼音首字母。分数相同时保持构建顺序。
 
 <a id="model-experience"></a>
 ## 模型体验
