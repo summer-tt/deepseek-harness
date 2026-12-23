@@ -1,5 +1,5 @@
 import { Context } from '@deepseek-ai/cordis'
-import type { ISessions, SessionListState } from '@deepseek-ai/dsh-api-session-controller/client'
+import type { ISessions, SessionListState, SessionSummary } from '@deepseek-ai/dsh-api-session-controller/client'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type { SessionPendingInteraction } from '@deepseek-ai/dsh-client-ui-session/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
@@ -11,6 +11,7 @@ import type { SessionReadState } from '../src/types.ts'
 
 const sessionId = (value: string): SessionId => value as SessionId
 const pendingQuestion = (id: SessionId) => ({ key: 'question:1', kind: 'question', sessionId: id }) as SessionPendingInteraction
+const relaySource = (relayRevision: number) => ({ relayRevision })
 const roots: Context[] = []
 
 afterEach(async () => {
@@ -21,10 +22,10 @@ afterEach(async () => {
 function bench() {
   const ctx = new Context()
   roots.push(ctx)
-  let statusListener: ((id: SessionId, running: boolean) => void) | undefined
+  let statusListener: ((id: SessionId, running: boolean, source?: { readonly relayRevision: number }) => void) | undefined
   const remoteMark = vi.fn(async () => ({ ok: true as const, value: undefined }))
   ctx.provide('remote', {
-    $on: (_event: string, listener: (id: SessionId, running: boolean) => void) => {
+    $on: (_event: string, listener: (id: SessionId, running: boolean, source?: { readonly relayRevision: number }) => void) => {
       statusListener = listener
       return () => { if (statusListener === listener) statusListener = undefined }
     },
@@ -55,20 +56,25 @@ function bench() {
       draft.byId[id] = { id, displayTitle: id, running: false, retainedBy: {}, blank: false, updatedAt: 1 }
     })
   }
+  const childRow = (id: SessionId, updates: Partial<SessionSummary> = {}) => {
+    list.update((draft) => {
+      draft.byId[id] = { id, displayTitle: id, running: false, retainedBy: {}, blank: false, updatedAt: 1, ...updates }
+    })
+  }
   const setMainView = (id: SessionId, count: number) => {
     list.update((draft) => {
       draft.byId[id] = { ...draft.byId[id]!, retainedBy: count === 0 ? {} : { mainView: count } }
     })
   }
-  const emitStatus = (id: SessionId, running: boolean) => {
+  const emitStatus = (id: SessionId, running: boolean, source?: { readonly relayRevision: number }) => {
     if (statusListener === undefined) throw new Error('api-session/status is not subscribed')
-    statusListener(id, running)
+    statusListener(id, running, source)
   }
   const record = (id: SessionId, value: Partial<SessionReadState>): SessionReadState => ({
     sessionId: id, completedTurn: 0, failed: false, readTurn: 0, manualUnread: false, ...value,
   })
   return {
-    ctx, list, pending, reading, remoteMark, create, status, row, setMainView, emitStatus, record,
+    ctx, list, pending, reading, remoteMark, create, status, row, childRow, setMainView, emitStatus, record,
     subscribed: () => statusListener !== undefined,
   }
 }
@@ -124,6 +130,8 @@ describe('Session running status', () => {
     expect(service.getSnapshot().get(id)).toEqual({
       running: false, pendingInteraction: undefined, completionUnread: false, completionFailed: false,
     })
+    b.row(sessionId('unrelated'))
+    expect(service.getSnapshot().get(id)?.running).toBe(false)
     b.list.update((draft) => { draft.phase = 'ready' })
     expect(service.getSnapshot().has(id)).toBe(false)
   })
@@ -144,6 +152,102 @@ describe('Session running status', () => {
     b.emitStatus(id, true)
     expect(service.getSnapshot()).not.toBe(before)
     expect(changed).toHaveBeenCalledOnce()
+  })
+
+  it('ignores relay companion status events and keeps ordinary status events', () => {
+    const b = bench()
+    const id = sessionId('s1')
+    b.row(id)
+    const service = b.status()
+    expect(service.getSnapshot().get(id)?.running).toBe(false)
+
+    b.emitStatus(id, true, relaySource(4))
+    expect(service.getSnapshot().get(id)?.running).toBe(false)
+
+    b.emitStatus(id, true)
+    expect(service.getSnapshot().get(id)?.running).toBe(true)
+
+    b.emitStatus(id, false, relaySource(5))
+    expect(service.getSnapshot().get(id)?.running).toBe(true)
+
+    b.list.update((draft) => { draft.byId[id]!.running = true })
+    expect(service.getSnapshot().get(id)?.running).toBe(true)
+    b.list.update((draft) => { draft.byId[id]!.running = false })
+    expect(service.getSnapshot().get(id)?.running).toBe(false)
+  })
+
+  it('ignores direct relay status events and clears running when a revoked child row leaves the list', () => {
+    const b = bench()
+    const id = sessionId('zr~11223344~child')
+    b.childRow(id, { running: false, retainedBy: { mainView: 1 } })
+    const service = b.status()
+    expect(service.getSnapshot().get(id)?.running).toBeUndefined()
+
+    b.emitStatus(id, true)
+    expect(service.getSnapshot().get(id)?.running).toBeUndefined()
+
+    b.childRow(id, { running: true, agentAvailable: true, retainedBy: { mainView: 1 } })
+    expect(service.getSnapshot().get(id)?.running).toBe(true)
+    b.emitStatus(id, false)
+    expect(service.getSnapshot().get(id)?.running).toBe(true)
+
+    b.list.update((draft) => { draft.byId = {} })
+    expect(service.getSnapshot().get(id)?.running).toBeUndefined()
+    expect(service.getSnapshot().has(id)).toBe(false)
+    b.emitStatus(id, true)
+    expect(service.getSnapshot().has(id)).toBe(false)
+  })
+
+  it('clears a relay child running state when its row disappears before the list baseline', () => {
+    const b = bench()
+    const id = sessionId('zr~11223344~pending-child')
+    b.list.update((draft) => { draft.phase = 'pending' })
+    b.childRow(id, { running: true, agentAvailable: true, retainedBy: { mainView: 1 } })
+    const service = b.status()
+    expect(service.getSnapshot().get(id)?.running).toBe(true)
+
+    b.list.update((draft) => { draft.byId = {} })
+    expect(service.getSnapshot().get(id)?.running).toBeUndefined()
+    expect(service.getSnapshot().has(id)).toBe(false)
+  })
+
+  it('syncs Host-confirmed child running state without letting fallbacks or companions override it', () => {
+    const b = bench()
+    const childId = sessionId('child')
+    const retainedId = sessionId('retained')
+    b.childRow(childId, { running: false })
+    b.childRow(retainedId, { running: false, retainedBy: { mainView: 1 } })
+    const service = b.status()
+    expect(service.getSnapshot().get(childId)?.running).toBeUndefined()
+    expect(service.getSnapshot().get(retainedId)?.running).toBeUndefined()
+
+    b.emitStatus(childId, true)
+    b.childRow(childId, { running: false })
+    expect(service.getSnapshot().get(childId)?.running).toBe(true)
+    b.emitStatus(childId, false, relaySource(9))
+    expect(service.getSnapshot().get(childId)?.running).toBe(true)
+
+    b.childRow(childId, { running: false, agentAvailable: false })
+    expect(service.getSnapshot().get(childId)?.running).toBe(false)
+    b.childRow(childId, { running: true, agentAvailable: true })
+    expect(service.getSnapshot().get(childId)?.running).toBe(true)
+    b.childRow(childId, { running: false })
+    expect(service.getSnapshot().get(childId)?.running).toBe(true)
+    b.emitStatus(childId, false, relaySource(10))
+    expect(service.getSnapshot().get(childId)?.running).toBe(true)
+    b.childRow(childId, { running: false, agentAvailable: false })
+    expect(service.getSnapshot().get(childId)?.running).toBe(false)
+    b.emitStatus(childId, true, relaySource(11))
+    expect(service.getSnapshot().get(childId)?.running).toBe(false)
+
+    b.childRow(retainedId, { running: true, retainedBy: { mainView: 1 } })
+    expect(service.getSnapshot().get(retainedId)?.running).toBeUndefined()
+    b.childRow(retainedId, { running: true, agentAvailable: true, retainedBy: { mainView: 1 } })
+    expect(service.getSnapshot().get(retainedId)?.running).toBe(true)
+    b.childRow(retainedId, { running: false, retainedBy: { mainView: 1 } })
+    expect(service.getSnapshot().get(retainedId)?.running).toBe(true)
+    b.childRow(retainedId, { running: false, agentAvailable: false, retainedBy: { mainView: 1 } })
+    expect(service.getSnapshot().get(retainedId)?.running).toBe(false)
   })
 })
 

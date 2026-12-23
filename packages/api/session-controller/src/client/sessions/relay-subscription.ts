@@ -8,8 +8,12 @@ import type { SessionRemotes } from './remotes.ts'
 export interface RelayHostSync {
   requiresRoute: boolean
   state: 'pending' | 'failed' | 'revoked' | 'applied'
-  /** A withdrawal wins over snapshots and control events on the same route. */
+  /** Direct withdrawals block the Session on the current route. */
   readonly withdrawn: Set<SessionId>
+  /** A child address stays blocked across routes until a summary confirms its parent is visible. */
+  readonly withdrawnParents: Map<SessionId, SessionId>
+  /** Live Agent events received since this Host started recovering its roster. */
+  readonly liveStatuses: Set<SessionId>
 }
 
 export class RelaySubscription {

@@ -42,7 +42,7 @@ Each `SessionStatus` has four fields:
 
 | Field | Source |
 |---|---|
-| `running` | Host Session list baselines and `api-session/status` events; absent until either establishes it. Subagent catalog rows and retained subagent fallback rows do not establish it. |
+| `running` | Host Session list baselines and direct local `api-session/status` events; absent until either establishes it. Relay Sessions take running state only from Controller-authorized list rows; relay snapshot companions and direct relay status events are ignored. Subagent catalog rows and retained subagent fallback rows establish or replace it only through a Host-confirmed `agentAvailable` on their list row; their display fallbacks do not. A revoked Session leaving the list drops its cached running state. |
 | `pendingInteraction` | The same object `ctx.uiSession.pendingInteractions` publishes for that Session. Domain plugins register requests through `ctx.uiSession.registerPendingInteraction(precedence)`. |
 | `completionUnread` | The Host record carries a manual unread mark, or its latest completed turn exceeds the read position. A visible, focused main conversation hides the latter while it displays the current history generation. |
 | `completionFailed` | The Session is unread and its latest completed turn ended with an execution error this Host observed |
@@ -63,7 +63,7 @@ The Client submits `throughTurn` and echoes `completionToken` when available. Th
 
 Only the ordered subscription updates Client records. The Client uses `ctx.remote.$stream` and `RemoteSnapshotStream` while `ctx.remoteAccess` allows `sessionStatus/follow`. Each baseline replaces the table, including a relay's updated baseline after a remote Host disconnects. A `changed` frame replaces one record. Revocation clears the Client copy and cancels pending automatic acknowledgements. LiveShare viewers keep `readingReady` false.
 
-The Client combines list baselines, `api-session/status`, pending interactions and reading records under `ctx.uiSession.sessionStatus`. Automatic acknowledgement requires the current main-view binding, matching Session and event-window epochs, and a loaded `turn/end` matching the observed sequence, time and turn. For older Hosts without tokens, the Client uses turn positions. Replacing the binding for the same Session preserves manual marks.
+The Client combines list baselines, direct local `api-session/status` events, pending interactions and reading records under `ctx.uiSession.sessionStatus`. Relay Sessions (identities starting with `zr~`) do not consume raw status events: the Controller publishes authorized relay state through the list, where catalog-only and retained child rows carry Host-confirmed `agentAvailable`, and revocation removes their rows. Automatic acknowledgement requires the current main-view binding, matching Session and event-window epochs, and a loaded `turn/end` matching the observed sequence, time and turn. For older Hosts without tokens, the Client uses turn positions. Replacing the binding for the same Session preserves manual marks.
 
 </details>
 

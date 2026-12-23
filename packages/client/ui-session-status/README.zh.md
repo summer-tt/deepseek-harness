@@ -42,7 +42,7 @@ Web bundle 中唯一的 `ui-session-status` 行同时加载两个面：宿主阅
 
 | 字段 | 来源 |
 |---|---|
-| `running` | 宿主会话列表基线和 `api-session/status` 事件；两者都未建立之前为缺省。Subagent 目录行和已保留子会话的 fallback 行不会建立它。 |
+| `running` | 宿主会话列表基线和本地直接 `api-session/status` 事件；两者都未建立之前为缺省。中继会话只从 Controller 已授权的列表行获取运行态；中继快照伴随事件与直接中继状态事件会被忽略。Subagent 目录行和已保留子会话的 fallback 行仅通过其列表行上宿主证实的 `agentAvailable` 建立或替换运行态；显示 fallback 不会。撤权会话离开列表时会丢弃缓存的运行态。 |
 | `pendingInteraction` | `ctx.uiSession.pendingInteractions` 为该会话发布的同一个对象。领域插件通过 `ctx.uiSession.registerPendingInteraction(precedence)` 登记请求。 |
 | `completionUnread` | 宿主记录带有手动未读标记，或最近完成的轮次超过已读位置。可见且聚焦的主对话显示当前历史版本时，会隐藏后一种提醒。 |
 | `completionFailed` | 会话未读，且最近完成的轮次以本宿主观察到的执行错误结束 |
@@ -63,7 +63,7 @@ Web bundle 中唯一的 `ui-session-status` 行同时加载两个面：宿主阅
 
 只有有序订阅流更新前端记录。`ctx.remoteAccess` 允许 `sessionStatus/follow` 时，前端通过 `ctx.remote.$stream` 和 `RemoteSnapshotStream` 接收记录。每个基线都会替换整张表，包括远端宿主断开后中继更新的基线。`changed` 帧只替换一条记录。撤权会清空前端副本并取消正在等待的自动确认。LiveShare 查看者的 `readingReady` 保持 false。
 
-前端把列表基线、`api-session/status`、待交互请求和阅读记录汇总到 `ctx.uiSession.sessionStatus`。自动确认需要当前主视图的 binding、相同历史版本的会话与事件窗口，以及序号、时间和轮次都与完成记录相符的 `turn/end`。旧宿主没有完成标识时，前端按轮次判断位置。仅替换同一会话的 binding 会保留手动标记。
+前端把列表基线、本地直接 `api-session/status` 事件、待交互请求和阅读记录汇总到 `ctx.uiSession.sessionStatus`。中继会话（以 `zr~` 开头的标识）不消费原始状态事件：Controller 通过列表发布已授权的中继状态，catalog-only 与已保留子会话行会携带宿主证实的 `agentAvailable`，撤权时移除其行。自动确认需要当前主视图的 binding、相同历史版本的会话与事件窗口，以及序号、时间和轮次都与完成记录相符的 `turn/end`。旧宿主没有完成标识时，前端按轮次判断位置。仅替换同一会话的 binding 会保留手动标记。
 
 </details>
 
