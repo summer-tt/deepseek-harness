@@ -43,6 +43,8 @@ EditorProps) {
   const restart = useRef(() => {})
   const desktopChords = runtime === 'desktop' && (platform === 'macos' || platform === 'windows')
   const targetId = target.id
+  const targetPolicy = { ...(target.dispatch === undefined ? {} : { dispatch: target.dispatch }),
+    ...(target.unmodified === undefined ? {} : { unmodified: target.unmodified }) }
   const stale = revision !== config.revision
   const report = (text: string): void => { setMessage(text); onError(text) }
   const save = async (operation: ShortcutEdit, reviewedRevision = revision): Promise<void> => {
@@ -58,7 +60,7 @@ EditorProps) {
   }
   const capture = (binding: ShortcutBinding, id: ShortcutCommandId): void => {
     setCandidate(binding); setCaptured(true); setRetry(null)
-    const described = describeBinding(binding)
+    const described = describeBinding(binding, targetPolicy)
     const conflicts = described.conflicts.filter(value => value !== id)
       .map(value => [...catalog, ...fixed].find(row => row.id === value)?.label ?? value)
     if (described.issue !== null) {
@@ -116,7 +118,8 @@ EditorProps) {
       }
       try {
         const codes: [string, ...string[]] = [event.code, ...desktopChords ? [...held].filter(value => value !== event.code) : []]
-        pending = describeBinding({ code: codes[0], ...(codes[1] === undefined ? {} : { secondCode: codes[1] }), modifiers }).binding
+        pending = describeBinding({ code: codes[0], ...(codes[1] === undefined ? {} : { secondCode: codes[1] }), modifiers }, targetPolicy)
+          .binding
         setCandidate(pending); setCaptured(desktopChords); setMessage(''); setRetry(null)
       } catch (_error) { blocked = desktopChords; pending = null; handlers.current.report(t('unsupported-key')) }
     }
@@ -150,7 +153,7 @@ EditorProps) {
       document.removeEventListener('compositionstart', blur, true)
       void recording(false).catch(() => { /* The owning window may already be closed. */ })
     }
-  }, [describeBinding, recording, t, targetId, runtime, platform, desktopChords])
+  }, [describeBinding, recording, t, targetId, target.dispatch, target.unmodified, runtime, platform, desktopChords])
   useEffect(() => {
     const element = recorder.current
     if (nativeReady && element !== null) focusWithoutRing(element)
@@ -169,7 +172,7 @@ EditorProps) {
         onBlur={() => { restart.current() }}
         aria-label={t('record')} aria-invalid={message !== ''} aria-describedby={descriptionId}
         onClick={() => { if (!writing.current) { restart.current(); setCaptured(false); setMessage(''); setRetry(null) } }}>
-        {captured && message === '' ? <ShortcutKeys keys={describeBinding(candidate).keys} className={css.recorded} /> : t('record')}
+        {captured && message === '' ? <ShortcutKeys keys={describeBinding(candidate, targetPolicy).keys} className={css.recorded} /> : t('record')}
       </button>
     </div>
     <span id={descriptionId} className={css.srOnly}>{message || (desktopChords ? '' : t(runtime === 'web'

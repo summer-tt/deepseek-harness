@@ -33,7 +33,7 @@ export function apply(ctx: Context): void {
   const store: typeof handle = { ...handle, create: () => instance }
   const edit: typeof ctx.shortcuts.edit = (...args) => ctx.shortcuts.edit(...args)
   const recording = (active: boolean) => ctx.shortcuts.recording(active)
-  const describeBinding: typeof ctx.shortcuts.describeBinding = binding => ctx.shortcuts.describeBinding(binding)
+  const describeBinding: typeof ctx.shortcuts.describeBinding = (binding, policy) => ctx.shortcuts.describeBinding(binding, policy)
   for (const command of fixedCommands(t)) {
     ctx.effect(() => ctx.shortcuts.registerFixed(command), `shortcuts: ${command.id}`)
   }
