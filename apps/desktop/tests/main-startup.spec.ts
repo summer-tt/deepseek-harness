@@ -2018,6 +2018,57 @@ describe('desktop main startup', () => {
     expect(window.listenerCount('ready-to-show')).toBe(0)
   })
 
+  it.each(['native', 'onboarding', 'both'])('recovers a Mac window missing %s signals after boot', async (missing) => {
+    vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin')
+    await import('../src/main.ts')
+    await harness.preparing.promise
+    const window = harness.windows[0]!
+    const boot = Promise.resolve(invoke(DESKTOP_IPC.boot))
+    if (missing === 'onboarding') window.emit('ready-to-show')
+    await vi.advanceTimersByTimeAsync(31_000)
+    expect(window.show).not.toHaveBeenCalled()
+    harness.prepared.resolve()
+    await harness.hostStarted.promise
+    harness.hosts[0]!.ready.resolve()
+    await boot
+    if (missing === 'native') signalIntroduction(window)
+    await vi.advanceTimersByTimeAsync(29_999)
+    harness.app.emit('activate', {}, false)
+    expect(window.show).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(window.show).toHaveBeenCalledTimes(1)
+    expect(window.listenerCount('ready-to-show')).toBe(0)
+    paintMacWindow(window)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(window.show).toHaveBeenCalledTimes(1)
+    window.hide()
+    harness.app.emit('activate', {}, false)
+    expect(window.isVisible()).toBe(true)
+  })
+
+  it('recovers only the stalled Mac window while other windows finish or close', async () => {
+    vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin')
+    await readyWorkspace()
+    const open = newWindowMenu('darwin').click as () => void
+    open()
+    open()
+    open()
+    const slow = harness.windows[1]!
+    const stalled = harness.windows[2]!
+    const closed = harness.windows[3]!
+    for (const window of [slow, stalled, closed]) window.emit('ready-to-show')
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(slow.show).not.toHaveBeenCalled()
+    closed.destroy()
+    signalIntroduction(slow)
+    await slow.shown.promise
+    expect(stalled.show).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(20_000)
+    expect(stalled.show).toHaveBeenCalledTimes(1)
+    expect(slow.show).toHaveBeenCalledTimes(1)
+    expect(closed.show).not.toHaveBeenCalled()
+  })
+
   it.each([true, false])('waits for both Mac paint and the owning renderer (paint first=%s)', async (paintFirst) => {
     vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin')
     await readyWorkspace()

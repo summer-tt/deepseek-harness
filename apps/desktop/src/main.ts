@@ -887,8 +887,7 @@ async function main(): Promise<void> {
     // A confirmation on a hidden window would go unseen, so it waits for the next show; the mandatory
     // flow keeps its own taskbar and Dock attention instead.
     if (!isMandatory()) await windowShown()
-    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- A quit can begin while the show is awaited.
-    if (quitting) return state
+    if (isQuitting()) return state
     return updates.install(version, revision)
   }
   const windowShown = (): Promise<void> => new Promise((resolve) => {
@@ -1483,24 +1482,28 @@ async function main(): Promise<void> {
     }
   }
   // Record both signals before navigation. The native paint may precede Host startup by several seconds.
+  const firstPaintTimeoutMs = 30_000
   function watchFirstPaint(window: BrowserWindow) {
     const boot = Promise.withResolvers<void>()
     const native = Promise.withResolvers<void>()
     const introduction = Promise.withResolvers<void>()
-    const closed = Promise.withResolvers<void>()
+    const released = Promise.withResolvers<void>()
+    let timeout: ReturnType<typeof setTimeout> | undefined
     window.once('ready-to-show', native.resolve)
     const dispose = (): void => {
+      clearTimeout(timeout)
       window.off('ready-to-show', native.resolve)
       window.off('closed', dispose)
       pendingIntroductions.delete(window)
-      closed.resolve()
+      released.resolve()
     }
     window.once('closed', dispose)
     const wait = async (): Promise<void> => {
-      // Keep the native window hidden until the renderer has painted the actual workspace. Showing
-      // earlier exposes the account plugin's full-page "Loading settings…" fallback on slow starts.
+      // Start only after Host and welcome checks. Slow settings should paint before reveal, but a
+      // missing account plugin never signals ready. Leave the final visibility decision to the caller.
       boot.resolve()
-      await Promise.race([Promise.all([native.promise, introduction.promise]), closed.promise])
+      timeout ??= setTimeout(released.resolve, firstPaintTimeoutMs)
+      await Promise.race([Promise.all([native.promise, introduction.promise]), released.promise])
       dispose()
     }
     return { boot: boot.promise, rendered: introduction.resolve, wait }
@@ -1624,7 +1627,7 @@ async function main(): Promise<void> {
       void loadApplication(window).then(async () => {
         const pending = pendingIntroductions.get(window)
         if (pending) await pending.wait()
-        if (quitting || shuttingDown || window.isDestroyed()) return
+        if (quitting || shuttingDown || recovery.active || window.isDestroyed()) return
         if (!enteredWorkspace || isMandatory()) {
           if (!enteredWorkspace) welcomeSuspended.add(window)
           if (isMandatory() && window !== policyWindow) policySuspended.add(window)
