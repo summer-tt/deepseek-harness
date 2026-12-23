@@ -1,6 +1,7 @@
 /** Agent activation, composition, and initial model route owned by API Session. */
 
 import type {} from '@deepseek-ai/dsh-fs'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomUUID } from 'node:crypto'
 import { mkdir } from 'node:fs/promises'
 import type { Context } from '@deepseek-ai/cordis'
@@ -10,9 +11,15 @@ import { installModelSelection } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent-preset-registry'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { SessionSeq, type Session, type SessionId } from '@deepseek-ai/dsh-session'
+import type { ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
 import { SessionQueryError, type SessionObservation } from '@deepseek-ai/dsh-session-query'
 import { RemoteError, remoteErrorOf } from '@deepseek-ai/dsh-typert-protocol'
 import type {} from '@deepseek-ai/dsh-typert-registry'
+import type { SessionCommandController } from './commands.ts'
+import {
+  FirstPromptAdmission, firstPromptProjection, type FirstPromptState,
+  type SessionFirstPromptHooks, type SessionFirstPromptRequest, type SessionFirstPromptValue,
+} from './first-prompt.ts'
 
 /** Cold Session identity absent from persistence. */
 export class ApiSessionNotFound extends Error {}
@@ -87,6 +94,27 @@ interface ApiSessionComposition {
   readonly setup: AgentSetup
 }
 
+/** An Agent factory may retain its setup function. Drop the reservation and caller hooks when setup starts. */
+function firstPromptSetup(composition: ApiSessionComposition, admission: FirstPromptAdmission): AgentSetup {
+  let pending: FirstPromptAdmission | undefined = admission
+  return async (agentCtx, agent) => {
+    const current = pending
+    pending = undefined
+    if (current === undefined) throw new RemoteError('gateway/internal', 'First prompt setup ran twice.', {})
+    const prepared = await composition.setup(agentCtx, agent)
+    current.checkBlank(agent, false)
+    await current.flush(agent.session)
+    await current.hooks.authorize?.()
+    current.checkBlank(agent, false)
+    await current.hooks.beforePublish?.(agent.session)
+    await current.hooks.authorize?.()
+    return { commit: () => {
+      prepared?.commit()
+      current.checkBlank(agent, false)
+    } }
+  }
+}
+
 /** Failures produced while resolving one ordinary Session identity to its live Agent. */
 export type ApiSessionAgentError = RemoteError<'session/not-found' | 'session/agent-busy' | 'session/writer-held' | 'gateway/internal'>
 
@@ -119,6 +147,9 @@ export function apiSessionSubagentOwnershipError(sessionId: SessionId): ApiSessi
 
 /** Owns every operation that may create, resume, or configure a Web Agent. */
 export class ApiSessionAgentController {
+  private firstPrompts!: ProjectionHandle<FirstPromptState>
+  private readonly owned = new WeakSet<Agent>()
+  private readonly executing = new AsyncLocalStorage<readonly { id?: SessionId; image: boolean }[]>()
   private readonly resumes = new Map<SessionId, Promise<Agent>>()
   private readonly claims = new Map<SessionId, Promise<void>>()
   private readonly imageAdmissionChains = new WeakMap<Agent, Promise<void>>()
@@ -126,9 +157,7 @@ export class ApiSessionAgentController {
   /** @param ctx - Host context carrying Agent, model, persistence, and Typert services. */
   constructor(private readonly ctx: Context) {}
 
-  /**
-   * Configure Session and Agent lookups for Typert.
-   */
+  /** Configure Session and Agent lookups for Typert. */
   initialize(): void {
     const ctx = this.ctx
     ctx.typert.lookups.configure('agent', async (sessionId: SessionId) => {
@@ -146,6 +175,14 @@ export class ApiSessionAgentController {
       if ('error' in found) throw found.error
       return found.agent.ctx
     })
+  }
+
+  /**
+   * Register the Host-only first-input projection.
+   * @returns when the Host can distinguish first-input receipts from later prompts.
+   */
+  async initializeFirstPrompts(): Promise<void> {
+    this.firstPrompts = await this.ctx.sessionProjections.register(firstPromptProjection)
   }
 
   /**
@@ -176,10 +213,16 @@ export class ApiSessionAgentController {
     if (attached !== undefined && hasApiSessionSubagentOwner(attached)) {
       return { error: apiSessionSubagentOwnershipError(sessionId) }
     }
-
     let resume = this.resumes.get(sessionId)
+    if (this.blocksNestedWait(sessionId, resume !== undefined || this.claims.has(sessionId))) {
+      return { error: this.reentrant(sessionId) }
+    }
     if (resume === undefined) {
-      resume = this.resume(sessionId, observation).finally(() => { this.resumes.delete(sessionId) })
+      resume = this.inOrder(sessionId, async () => {
+        const published = this.ctx.agents.get(sessionId)
+        if (published !== undefined) return published
+        return this.resume(sessionId, observation)
+      }).finally(() => { this.resumes.delete(sessionId) })
       this.resumes.set(sessionId, resume)
     }
     try {
@@ -221,8 +264,8 @@ export class ApiSessionAgentController {
    * is not resolved, and a change is logged as `agent-preset/selected` before
    * the Agent is published. A named Session that has started a turn, fails the
    * caller's placement rule, or is written by another owner stays unchanged,
-   * and a new Session is created instead. Requests naming one identity run in
-   * arrival order, including their preset resolution, and check the named
+   * and a new Session is created instead. Callers hold `inOrder` for named
+   * identities through Workspace attachment. Requests check the named
    * Session's directory and ownership before resolving the preset.
    * @param request - optional Session to reuse, directory, preset, and placement rule.
    * @returns the reused or created Session and the preset it ran when this request finished.
@@ -238,7 +281,89 @@ export class ApiSessionAgentController {
       const selection = await request.validateInitialModel?.()
       return this.created(await this.createMinted(request.cwd, await this.composeAgent(request.agentPreset), selection))
     }
-    return this.inOrder(named, async () => this.created(await this.claim(named, request, await request.validateInitialModel?.())))
+    return this.created(await this.claim(named, request, await request.validateInitialModel?.()))
+  }
+
+  /**
+   * Serialize the entire first submission with named creates and cold activations.
+   * @param request - trusted Host reservation and initial input.
+   * @param hooks - call-local authorization and setup, omitted for ordinary Host policy.
+   * @param commands - the controller's existing model, Workspace and prompt operations.
+   * @returns a confirmed new or replayed receipt without transferring Agent ownership.
+   */
+  async admitFirstPrompt(
+    request: SessionFirstPromptRequest, hooks: SessionFirstPromptHooks, commands: SessionCommandController,
+  ): Promise<SessionFirstPromptValue> {
+    const { sessionId, workspaceId, initialModelSelection, agentPreset } = request
+    return this.inOrder(sessionId, async () => {
+      await hooks.authorize?.()
+      const workspace = commands.requireWorkspace(workspaceId)
+      const cwd = await this.canonical(workspace.path)
+      const preset = agentPreset ?? this.ctx.get('agentPresets')?.defaultId
+      const admission = new FirstPromptAdmission(this.ctx, this.firstPrompts, request, hooks, workspace, cwd, preset)
+      const status = await admission.inspect()
+      if (status === 'replay') {
+        await hooks.authorize?.()
+        admission.checkWorkspace(true)
+        return { sessionId, accepted: true, replayed: true }
+      }
+      const selection = await commands.validateModelSelection(initialModelSelection)
+      const composition = await this.composeAgent(preset)
+      if (composition.agentPreset !== preset) admission.conflict()
+      await hooks.authorize?.()
+      admission.checkWorkspace(false)
+      const agent = await this.firstPromptAgent(admission, composition, selection, status)
+      await hooks.authorize?.()
+      admission.checkBlank(agent, false)
+      if (!workspace.sessionIds.includes(sessionId)) await commands.attachSession(workspace, sessionId)
+      admission.checkBlank(agent, true)
+      await commands.submitFirstPrompt(agent, admission)
+      await admission.flush(agent.session)
+      return { sessionId, accepted: true, replayed: false }
+    })
+  }
+
+  private async firstPromptAgent(
+    admission: FirstPromptAdmission, composition: ApiSessionComposition, selection: ModelSelection, status: 'new' | 'blank',
+  ): Promise<Agent> {
+    const { sessionId } = admission.request
+    const live = this.ctx.agents.get(sessionId)
+    if (live !== undefined) {
+      if (status === 'new' || !this.owned.has(live)) admission.conflict()
+      admission.checkBlank(live, false)
+      await admission.flush(live.session)
+      return live
+    }
+    const setup = firstPromptSetup(composition, admission)
+    try {
+      if (status === 'new') return await this.createAgent(sessionId, admission.cwd, { ...composition, setup }, selection)
+      // Check the acquired writer before restore can announce a Session or append a resume marker.
+      const storage = this.ctx.get('sessionData')
+      if (!storage) throw new RemoteError('gateway/internal', 'Session data service is unavailable.', {})
+      const abort = new AbortController()
+      const detach = this.ctx.effect(() => () => { abort.abort() })
+      try {
+        const data = await storage.open(sessionId, { mode: 'write', signal: abort.signal })
+        let transferred = false
+        try {
+          admission.checkWorkspace(false)
+          if (admission.inspectData(data).requestId !== null) admission.conflict()
+          const options = { mode: 'restore', agentOptions: this.agentOptions(), setup } as const
+          const agents = this.ctx.agents
+          transferred = true
+          return this.remember((await agents.createFromData(data, options)).agent)
+        } finally {
+          if (!transferred) await data.close()
+        }
+      } finally {
+        await detach()
+      }
+    } catch (error) {
+      if (error instanceof Error && error.name === 'SessionAlreadyOwnedError') {
+        throw new RemoteError('session/writer-held', error.message, { sessionId }, { cause: error })
+      }
+      throw error
+    }
   }
 
   /**
@@ -256,10 +381,17 @@ export class ApiSessionAgentController {
    * @param operation - asynchronous operation admitted after prior work settles.
    * @returns the operation result or rejection.
    */
-  serializeImageAdmission<Value>(agent: Agent, operation: () => Promise<Value>): Promise<Value> {
-    const result = (this.imageAdmissionChains.get(agent) ?? Promise.resolve()).then(operation)
-    this.imageAdmissionChains.set(agent, result.then(() => undefined, () => undefined))
-    return result
+  async serializeImageAdmission<Value>(agent: Agent, operation: () => Promise<Value>): Promise<Value> {
+    const previous = this.imageAdmissionChains.get(agent)
+    if (this.blocksNestedWait(agent.id, previous !== undefined, true)) throw this.reentrant(agent.id)
+    const result = (previous ?? Promise.resolve()).then(() => this.run(agent.id, true, operation))
+    const settled = result.then(() => undefined, () => undefined)
+    this.imageAdmissionChains.set(agent, settled)
+    try {
+      return await result
+    } finally {
+      if (this.imageAdmissionChains.get(agent) === settled) this.imageAdmissionChains.delete(agent)
+    }
   }
 
   /**
@@ -319,15 +451,58 @@ export class ApiSessionAgentController {
     if (published !== undefined && hasApiSessionSubagentOwner(published)) {
       throw new ApiSessionSubagentOwnership(sessionId)
     }
-    return (await this.ctx.agents.resume({
-      resumeSessionId: sessionId,
-      agentOptions: this.agentOptions(),
-      setup: composition.setup,
-    })).agent
+    return this.resumeAgent(sessionId, composition.setup)
   }
 
-  private async inOrder<Value>(sessionId: SessionId, operation: () => Promise<Value>): Promise<Value> {
-    const result = (this.claims.get(sessionId) ?? Promise.resolve()).then(operation)
+  private async resumeAgent(sessionId: SessionId, setup: AgentSetup): Promise<Agent> {
+    return this.remember((await this.ctx.agents.resume({
+      resumeSessionId: sessionId,
+      agentOptions: this.agentOptions(),
+      setup,
+    })).agent)
+  }
+
+  private remember(agent: Agent): Agent {
+    this.owned.add(agent)
+    return agent
+  }
+
+  // Independent admission chains cannot see each other's ancestors. A nested operation may
+  // acquire a free identity, but must not queue behind a different identity while holding one.
+  private blocksNestedWait(id: SessionId, occupied: boolean, imageOnly = false): boolean {
+    return this.executing.getStore()?.some((scope) => {
+      if (scope.id === undefined) return false
+      if (scope.id !== id) return occupied
+      return !imageOnly || scope.image
+    }) === true
+  }
+
+  private reentrant(sessionId: SessionId): RemoteError<'session/agent-busy'> {
+    return new RemoteError('session/agent-busy', `nested admission cannot wait for session "${sessionId}"`, {
+      reason: 'REENTRANT_SESSION_ADMISSION',
+    })
+  }
+
+  private async run<Value>(id: SessionId, image: boolean, operation: () => Promise<Value>): Promise<Value> {
+    // Descendant tasks can outlive admission. Retain no operation, Agent or Session in their async context.
+    const scope: { id?: SessionId; image: boolean } = { id, image }
+    try {
+      return await this.executing.run([...(this.executing.getStore() ?? []), scope], operation)
+    } finally {
+      delete scope.id
+    }
+  }
+
+  /**
+   * Serialize operations that can acquire the same Session writer.
+   * @param sessionId - exact Session identity shared by activation, creation, and initial submission.
+   * @param operation - work to run once earlier claims settle, including Workspace attachment.
+   * @returns the operation's result, rejecting nested waits on occupied identities.
+   */
+  async inOrder<Value>(sessionId: SessionId, operation: () => Promise<Value>): Promise<Value> {
+    const previous = this.claims.get(sessionId)
+    if (this.blocksNestedWait(sessionId, previous !== undefined)) throw this.reentrant(sessionId)
+    const result = (previous ?? Promise.resolve()).then(() => this.run(sessionId, false, operation))
     const settled = result.then(() => undefined, () => undefined)
     this.claims.set(sessionId, settled)
     try {
@@ -389,11 +564,7 @@ export class ApiSessionAgentController {
     if (!reusable) return this.substitute(sessionId, request, composition, selection)
     this.assertPresetApplicable(sessionId, request.agentPreset)
     try {
-      return (await this.ctx.agents.resume({
-        resumeSessionId: sessionId,
-        agentOptions: this.agentOptions(),
-        setup: this.reuseSetup(composition, request, selection),
-      })).agent
+      return await this.resumeAgent(sessionId, this.reuseSetup(composition, request, selection))
     } catch (error: unknown) {
       if (error instanceof ApiSessionStartedSinceObserved) return this.substitute(sessionId, request, composition, selection)
       if (!(error instanceof Error) || error.name !== 'SessionAlreadyOwnedError') throw error
@@ -503,7 +674,7 @@ export class ApiSessionAgentController {
     } catch (error: unknown) {
       throw new Error(`failed to ensure project directory "${cwd}": ${String(error)}`, { cause: error })
     }
-    return (await this.ctx.agents.create({
+    return this.remember((await this.ctx.agents.create({
       sessionId,
       agentOptions: this.agentOptions(),
       // Seed events are stored before Session entry and visible to Session-created observers.
@@ -515,7 +686,7 @@ export class ApiSessionAgentController {
         ...(composition.agentPreset === undefined ? {} : { agentPreset: composition.agentPreset }),
       },
       setup: composition.setup,
-    })).agent
+    })).agent)
   }
 
   /** The canonical spelling of a project directory, which new headers record; see SessionHeader.cwd. */

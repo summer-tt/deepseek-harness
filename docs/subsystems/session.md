@@ -1285,6 +1285,15 @@ resolveAgent(sessionId: SessionId): Promise<ApiSessionAgentResult>
 createWithInitialModel(request: SessionCreateWithInitialModelRequest): Promise<SessionCreateValue>
 
 /**
+ * Admit a trusted Host caller's first input under an exact reservation. The Session Controller owns the Agent.
+ * @param request - reserved Session, Workspace, initial configuration, and stable request identity.
+ * @param hooks - optional call-local policy. Replay checks authorization only. No hook survives this call.
+ * @returns a durable receipt for a new or previously accepted first input.
+ * @throws On conflict or failed policy, preparation, or persistence. Retry uncertain outcomes with the same IDs.
+ */
+async admitFirstPrompt(request: SessionFirstPromptRequest, hooks: SessionFirstPromptHooks = {}): Promise<SessionFirstPromptValue>
+
+/**
  * Check the initial model against the current Host before reserving a Session identity.
  * Creation validates again against the Host state at execution time.
  * @param selection - requested model and optional explicit reasoning effort.

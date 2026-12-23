@@ -24,7 +24,8 @@ import { SessionQueryError, type SessionObservation } from '@deepseek-ai/dsh-ses
 import { SessionTitleInvalidError } from '@deepseek-ai/dsh-session-title'
 import { assertNever } from '@deepseek-ai/dsh-util-values'
 import { RemoteError, remoteErrorOf } from '@deepseek-ai/dsh-typert-protocol'
-import type { Workspace } from '@deepseek-ai/dsh-workspace'
+import type { Workspace, WorkspaceId } from '@deepseek-ai/dsh-workspace'
+import type { FirstPromptAdmission } from './first-prompt.ts'
 import {
   ApiSessionAgentController,
   ApiSessionCwdConflict,
@@ -121,15 +122,12 @@ export class SessionCommandController {
     if (request.workspaceId !== undefined && request.cwd !== undefined) {
       throw new RemoteError('gateway/bad-request', 'session.create accepts workspaceId or cwd, not both', {})
     }
-    let workspace: Workspace | undefined
-    if (request.workspaceId !== undefined) {
-      workspace = this.ctx.workspaceRegistry.get(request.workspaceId)
-      if (workspace === undefined) {
-        throw new RemoteError('workspace/not-found', `workspace "${request.workspaceId}" not found`, {
-          workspaceId: request.workspaceId,
-        })
-      }
-    }
+    if (request.sessionId === undefined) return this.createAndAttach(request, requireExactId)
+    return this.agents.inOrder(request.sessionId, () => this.createAndAttach(request, requireExactId))
+  }
+
+  private async createAndAttach(request: SessionCreateRequest, requireExactId: boolean): Promise<SessionCreateValue> {
+    const workspace = request.workspaceId === undefined ? undefined : this.requireWorkspace(request.workspaceId)
     const cwd = workspace?.path ?? request.cwd ?? this.defaultCwd
     const initialModelSelection = request.initialModelSelection
     let created: ApiSessionCreated
@@ -149,18 +147,37 @@ export class SessionCommandController {
       this.rejectCreation(error)
     }
     const sessionId = created.agent.id
-    if (workspace !== undefined) {
-      try {
-        await workspace.attachSession(sessionId)
-      } catch (error) {
-        throw new RemoteError(
-          'session/workspace-attach-failed',
-          `session "${sessionId}" was created but could not attach to workspace "${workspace.id}": ${String(error)}`,
-          { sessionId, workspaceId: workspace.id },
-        )
-      }
-    }
+    if (workspace !== undefined) await this.attachSession(workspace, sessionId)
     return { sessionId, ...(created.agentPreset === undefined ? {} : { agentPreset: created.agentPreset }) }
+  }
+
+  /**
+   * Resolve a Workspace before changing Session state.
+   * @param workspaceId - requested placement.
+   * @returns the registered Workspace or throws if missing.
+   */
+  requireWorkspace(workspaceId: WorkspaceId): Workspace {
+    const workspace = this.ctx.workspaceRegistry.get(workspaceId)
+    if (workspace === undefined) throw new RemoteError('workspace/not-found', `workspace "${workspaceId}" not found`, { workspaceId })
+    return workspace
+  }
+
+  /**
+   * Record Workspace membership without substituting another Session on failure.
+   * @param workspace - target Workspace.
+   * @param sessionId - created Session identity retained on failure.
+   * @returns when membership is recorded.
+   */
+  async attachSession(workspace: Workspace, sessionId: SessionId): Promise<void> {
+    try {
+      await workspace.attachSession(sessionId)
+    } catch (error) {
+      throw new RemoteError(
+        'session/workspace-attach-failed',
+        `session "${sessionId}" was created but could not attach to workspace "${workspace.id}": ${String(error)}`,
+        { sessionId, workspaceId: workspace.id }, { cause: error },
+      )
+    }
   }
 
   /**
@@ -382,6 +399,22 @@ export class SessionCommandController {
     return request.queueEditDelivery === 'send' ? this.flushQueueDraftPrompt(agent.session) : result
   }
 
+  /**
+   * Submit a first prompt directly through the acquired writer without another Agent lookup.
+   * @param agent - the writer already acquired in Session creation order.
+   * @param admission - reservation with validated prompt and call-local checks.
+   * @returns when the first request is present in this writer's log.
+   */
+  async submitFirstPrompt(agent: Agent, admission: FirstPromptAdmission): Promise<void> {
+    const { sessionId, prompt } = admission.request
+    const { requestId, content, clientTimeZone } = prompt
+    const source: MessageSource = { kind: 'user', rpcId: requestId, ...clientTimeZone === undefined ? {} : { clientTimeZone } }
+    await this.admitPrompt(agent, { sessionId, requestId, content, mode: 'queue' }, source, admission)
+    if (!this.hasPromptRequest(agent.session, requestId)) {
+      throw new RemoteError('session/prompt-receipt-not-found', 'The first prompt has no inbox receipt.', { sessionId })
+    }
+  }
+
   private async flushQueueDraftPrompt(session: Session): Promise<SessionPromptValue> {
     try {
       if (await this.ctx.sessions.flush(session)) return { accepted: true }
@@ -391,8 +424,10 @@ export class SessionCommandController {
     throw new RemoteError('session/prompt-persistence-uncertain', 'Could not confirm persistence of the queue draft prompt.', { sessionId: session.id })
   }
 
-  private async admitPrompt(agent: Agent, request: SessionPromptRequest, source: MessageSource): Promise<SessionPromptValue> {
-    if (this.hasPromptRequest(agent.session, request.requestId)) return { accepted: true }
+  private async admitPrompt(
+    agent: Agent, request: SessionPromptRequest, source: MessageSource, first?: FirstPromptAdmission,
+  ): Promise<SessionPromptValue> {
+    if (first === undefined && this.hasPromptRequest(agent.session, request.requestId)) return { accepted: true }
     if (request.content.length === 0) {
       try {
         return await agent.runMaintenance(() => {
@@ -417,12 +452,28 @@ export class SessionCommandController {
     // Encoded images and image upload receipts both make an image prompt.
     const hasImage = admission.content.some(part => part.type === 'image')
     const admit = async (): Promise<SessionPromptValue> => {
+      let checking = false
       try {
-        if (this.hasPromptRequest(agent.session, request.requestId)) return { accepted: true }
+        if (first === undefined && this.hasPromptRequest(agent.session, request.requestId)) return { accepted: true }
         if (hasImage) await this.requireImageModel(agent)
         const content = await this.ctx.attachments.admitPromptContent(admission.content)
-        if (this.hasPromptRequest(agent.session, request.requestId)) return { accepted: true }
+        if (first === undefined && this.hasPromptRequest(agent.session, request.requestId)) return { accepted: true }
         const message: UserMessage = createUserMessage({ content, source })
+        if (first !== undefined) {
+          checking = true
+          first.checkBlank(agent, true)
+          await first.hooks.beforePrompt?.(agent.session)
+          await this.validateModelSelection(first.request.initialModelSelection)
+          if (hasImage) await this.requireImageModel(agent)
+          const authorization = first.hooks.authorize?.()
+          if (authorization !== undefined) {
+            await authorization
+            await this.validateModelSelection(first.request.initialModelSelection)
+            if (hasImage) await this.requireImageModel(agent)
+          }
+          first.checkBlank(agent, true)
+          checking = false
+        }
         if (this.ctx.agents.get(agent.id) !== agent) {
           throw new RemoteError(
             'session/not-found',
@@ -443,6 +494,7 @@ export class SessionCommandController {
         else agent.followup(message)
         binding.commit()
       } catch (error) {
+        if (checking) throw error
         if (this.hasPromptRequest(agent.session, request.requestId)) return { accepted: true }
         if (remoteErrorOf(error) !== undefined) throw error
         if (error instanceof AttachmentError) {

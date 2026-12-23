@@ -18,6 +18,7 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { remoteMethods, type PeerId, type PeerScope, type Principal, type RemoteInvocation } from '@deepseek-ai/dsh-typert-protocol'
 import TypertRegistry from '@deepseek-ai/dsh-typert-registry'
+import { WorkspaceId } from '@deepseek-ai/dsh-workspace'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type SessionController from '../src/index.ts'
 import { ApiSessionList } from '../src/list.ts'
@@ -264,6 +265,18 @@ describe('Session Controller access', () => {
     expect(await projected(guest)).toBe(SHARED)
     abort.abort()
     await Promise.all([guest.return?.(), owner.return?.()])
+  })
+
+  it('denies first-prompt admission from a non-owner invocation before running Host policy', async () => {
+    const { shared, as } = await harness()
+    const before = shared.session.seq
+    const authorize = vi.fn()
+    await expect(as(GUEST, 'prompt').sessionController.admitFirstPrompt({
+      sessionId: SHARED, workspaceId: WorkspaceId('test'), initialModelSelection: { provider: 'p', model: 'm' },
+      prompt: { requestId: brandString<SessionRequestId>('guest-first'), content: [{ type: 'text', text: 'hi' }] },
+    }, { authorize })).rejects.toMatchObject({ code: 'remote-access/denied', details: { reason: 'owner-only' } })
+    expect(authorize).not.toHaveBeenCalled()
+    expect(shared.session.seq).toBe(before)
   })
 
   it.each(['send', 'check'] as const)('denies a non-owner queue draft %s without enqueuing input', async (queueEditDelivery) => {

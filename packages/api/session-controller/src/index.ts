@@ -16,6 +16,7 @@ import {
   type ApiSessionAgentResult,
 } from './agent.ts'
 import { SessionCommandController, hasPromptContent } from './commands.ts'
+import type { SessionFirstPromptHooks, SessionFirstPromptRequest, SessionFirstPromptValue } from './first-prompt.ts'
 import { resolveSessionResource } from './session-resource.ts'
 import { SessionControlController } from './control.ts'
 import { HistoryController } from './history/controller.ts'
@@ -64,6 +65,7 @@ import type {
 } from './types.ts'
 
 export type * from './types.ts'
+export type { SessionFirstPromptHooks, SessionFirstPromptRequest, SessionFirstPromptValue } from './first-prompt.ts'
 export { ApiSessionNotFound } from './agent.ts'
 export { SessionSkillCatalog } from './skill-catalog.ts'
 
@@ -94,6 +96,15 @@ const fixedPolicy = {
   historyOpeningWaitMs: z.natural().max(MAX_HISTORY_OPENING_WAIT_MS).default(MAX_HISTORY_OPENING_WAIT_MS),
 }
 const resolveFixedPolicy = z.object(fixedPolicy)
+
+function promptTimeZone(value: string | undefined): string | undefined {
+  if (value === undefined) return undefined
+  const zone = canonicalClientTimeZone(value)
+  if (zone === undefined) {
+    throw new RemoteError('session/invalid-time-zone', 'clientTimeZone must be UTC or a valid IANA Area/Location name', { value })
+  }
+  return zone
+}
 
 /** Host service backing the generated `ctx.remote.session` namespace. */
 export class SessionController extends TypertRemoteService {
@@ -294,7 +305,7 @@ export class SessionController extends TypertRemoteService {
     this.stateController = new StateController(ctx, this.historyController)
     this.webController = new WebController(ctx, this.historyController, observation => this.promote(observation), this.historyOpeningWaitMs)
     this.listState = new ApiSessionList(ctx, this.listWorkSliceMs)
-    await this.commands.initialize()
+    await Promise.all([this.agents.initializeFirstPrompts(), this.commands.initialize()])
     ctx.fiber.assertActive()
     await this.listState.initialize()
     ctx.fiber.assertActive()
@@ -411,6 +422,32 @@ export class SessionController extends TypertRemoteService {
   }
 
   /**
+   * Admit a trusted Host caller's first input under an exact reservation. The Session Controller owns the Agent.
+   * @param request - reserved Session, Workspace, initial configuration, and stable request identity.
+   * @param hooks - optional call-local policy. Replay checks authorization only. No hook survives this call.
+   * @returns a durable receipt for a new or previously accepted first input.
+   * @throws On conflict or failed policy, preparation, or persistence. Retry uncertain outcomes with the same IDs.
+   */
+  async admitFirstPrompt(request: SessionFirstPromptRequest, hooks: SessionFirstPromptHooks = {}): Promise<SessionFirstPromptValue> {
+    if (principalOf(this.ctx.invocation) !== undefined) {
+      throw new RemoteError('remote-access/denied', 'First prompt admission requires an owner route.', {
+        action: 'session/prompt', reason: 'owner-only',
+      })
+    }
+    const { sessionId, workspaceId, agentPreset, prompt } = request
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/u.test(sessionId) || !workspaceId.trim() || !prompt.requestId.trim()
+      || agentPreset?.trim() === '' || !hasPromptContent(prompt.content)) {
+      throw new RemoteError('gateway/bad-request', 'First prompt requires a reserved Session, Workspace, request ID and content.', {})
+    }
+    const clientTimeZone = promptTimeZone(prompt.clientTimeZone)
+    return this.agents.admitFirstPrompt({
+      sessionId, workspaceId, ...agentPreset === undefined ? {} : { agentPreset },
+      initialModelSelection: { ...request.initialModelSelection },
+      prompt: { requestId: prompt.requestId, content: prompt.content, ...clientTimeZone === undefined ? {} : { clientTimeZone } },
+    }, hooks, this.commands)
+  }
+
+  /**
    * Check the initial model against the current Host before reserving a Session identity.
    * Creation validates again against the Host state at execution time.
    * @param selection - requested model and optional explicit reasoning effort.
@@ -501,16 +538,7 @@ export class SessionController extends TypertRemoteService {
     if (delivery !== 'check' && request.content.length > 0 && !hasPromptContent(request.content)) {
       throw new RemoteError('gateway/bad-request', 'prompt content must include non-whitespace text or an attachment', {})
     }
-    const clientTimeZone = request.clientTimeZone === undefined
-      ? undefined
-      : canonicalClientTimeZone(request.clientTimeZone)
-    if (request.clientTimeZone !== undefined && clientTimeZone === undefined) {
-      throw new RemoteError(
-        'session/invalid-time-zone',
-        'clientTimeZone must be UTC or a valid IANA Area/Location name',
-        { value: request.clientTimeZone },
-      )
-    }
+    const clientTimeZone = promptTimeZone(request.clientTimeZone)
     // The caller is recorded only when it is not the owner, so owner messages keep their exact source.
     const source: MessageSource = {
       kind: request.content.length === 0 ? 'retry' : 'user',

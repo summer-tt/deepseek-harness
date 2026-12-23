@@ -4432,6 +4432,13 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         throws: ['RemoteError if the model is unavailable or the identity cannot be reused for this request.'],
       },
       {
+        signature: 'async admitFirstPrompt(request: SessionFirstPromptRequest, hooks: SessionFirstPromptHooks = {}): Promise<SessionFirstPromptValue>',
+        description: 'Admit a trusted Host caller\'s first input under an exact reservation. The Session Controller owns the Agent.',
+        parameters: [{ name: 'request', description: 'reserved Session, Workspace, initial configuration, and stable request identity.' }, { name: 'hooks', description: 'optional call-local policy. Replay checks authorization only. No hook survives this call.' }],
+        returns: 'a durable receipt for a new or previously accepted first input.',
+        throws: ['On conflict or failed policy, preparation, or persistence. Retry uncertain outcomes with the same IDs.'],
+      },
+      {
         signature: 'validateInitialModelSelection(selection: ModelSelection): Promise<ModelSelection>',
         description: 'Check the initial model against the current Host before reserving a Session identity. Creation validates again against the Host state at execution time.',
         parameters: [{ name: 'selection', description: 'requested model and optional explicit reasoning effort.' }],
@@ -12376,6 +12383,18 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'SessionFeedbackSessionNotFound',
     declaration: 'export interface SessionFeedbackSessionNotFound {\n    readonly code: \'session-not-found\';\n    readonly sessionId: SessionId;\n}',
+  },
+  {
+    name: 'SessionFirstPromptHooks',
+    declaration: 'export interface SessionFirstPromptHooks {\n    authorize?(): void | Promise<void>;\n    beforePublish?(session: Session): void | Promise<void>;\n    beforePrompt?(session: Session): void | Promise<void>;\n}',
+  },
+  {
+    name: 'SessionFirstPromptRequest',
+    declaration: 'export interface SessionFirstPromptRequest extends Omit<SessionCreateWithInitialModelRequest, \'cwd\'> {\n    readonly workspaceId: WorkspaceId;\n    readonly prompt: Pick<SessionPromptRequest, \'requestId\' | \'content\' | \'clientTimeZone\'>;\n}',
+  },
+  {
+    name: 'SessionFirstPromptValue',
+    declaration: 'export interface SessionFirstPromptValue {\n    readonly sessionId: SessionId;\n    readonly accepted: true;\n    readonly replayed: boolean;\n}',
   },
   {
     name: 'SessionFollowFrame',
