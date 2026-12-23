@@ -271,7 +271,7 @@ export function apply(ctx: ClientContext): void {
           const protectedAncestor = element?.closest('iframe, webview, [inert], [role="dialog"][aria-modal="true"], [data-menu-popup], [role="menu"]') ?? null
           if (protectedAncestor !== null) return { status: 'pass' }
           const current: FocusRegion = focusRegionOf(element)
-          const next = adjacentFocusRegion(current, direction, context.modal !== null)
+          const next = adjacentFocusRegion(current, direction)
           if (next === undefined) return { status: 'handled', run: () => {} }
           return { status: 'handled', run: () => { focusNavigator.move(current, next) } }
         },
