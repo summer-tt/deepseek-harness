@@ -67,7 +67,6 @@ export function installTurnShortcuts(shortcuts: Pick<Shortcuts, 'register'>, tur
   try {
     for (const entry of commands) {
       const id = `chat.turn.${entry.command}` as const
-      const adjacent = entry.command === 'previous' || entry.command === 'next'
       const command: ShortcutCommand = {
         id: id as ShortcutCommandId,
         label: () => t(id),
@@ -80,7 +79,7 @@ export function installTurnShortcuts(shortcuts: Pick<Shortcuts, 'register'>, tur
           'web:windows': { code: entry.code, modifiers: ['primary', 'shift'] },
           'web:linux': { code: entry.code, modifiers: ['primary', 'shift'] },
         },
-        regions: adjacent ? ['page', 'editable'] : ['page'],
+        regions: ['page', 'editable'],
         modals: [],
         dispatch: 'local',
         resolve: (context) => {

@@ -130,9 +130,30 @@ function inSidebar(element: Element, regions: FocusRegions): boolean {
 }
 
 /**
+ * Check visibility before targeting a conversation or restoring its editor.
+ * @param element - candidate in the current document.
+ * @returns whether the element is exposed and its layout permits interaction.
+ */
+export function isVisibleTarget(element: Element): boolean {
+  return element.isConnected && element.closest(PROTECTED_LAYER) === null
+    && (typeof element.checkVisibility !== 'function'
+      || element.checkVisibility({ visibilityProperty: true, opacityProperty: true }))
+}
+
+// Removing a focused popup or transcript row can return keyboard focus to the document.
+// Only the document background may use a main Session without an explicit focus owner.
+function backgroundSession<T extends ConversationFocusTarget>(element: Element, targets: readonly T[]): T | undefined {
+  const doc = element.ownerDocument
+  if (element !== doc.body && element !== doc.documentElement) return undefined
+  const mains = targets.filter(({ variant, sessionId, content }) =>
+    variant === 'main' && sessionId !== undefined && content.ownerDocument === doc && isVisibleTarget(content))
+  return mains.length === 1 ? mains[0] : undefined
+}
+
+/**
  * Resolve the composer focus owner for the current document focus.
- * Conversation content selects its own occurrence; the left sidebar falls back
- * to the main Conversation; the right sidebar and page background never fall back.
+ * Conversation content selects its own occurrence. The left sidebar targets the
+ * main Conversation. Document focus requires a single visible main Session.
  * @param element - focused element, or the command's original input target.
  * @param targets - mounted Conversation occurrences.
  * @param regions - outer frame columns used to recognize the left sidebar.
@@ -150,7 +171,7 @@ export function resolveComposerFocusTarget<T extends ConversationFocusTarget>(
   if (current !== undefined) return current
   const owned = ownerTargetOf(element, sideOwner ?? sideOwnersOf(targets))
   if (owned !== undefined) return owned
-  if (!inSidebar(element, regions)) return undefined
+  if (!inSidebar(element, regions)) return backgroundSession(element, targets)
   return targets.find(target => target.variant === 'main' && target.content.isConnected)
 }
 
@@ -177,6 +198,7 @@ export function resolveConversationScrollTarget<T extends ConversationFocusTarge
   }
   if (!isPageFocus(element)) return undefined
   return conversationTargetOf(element, targets) ?? ownerTargetOf(element, sideOwner ?? sideOwnersOf(targets))
+    ?? backgroundSession(element, targets)
 }
 
 /**
