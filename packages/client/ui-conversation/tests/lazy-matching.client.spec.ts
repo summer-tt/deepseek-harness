@@ -90,4 +90,43 @@ describe('lazy matching', () => {
     composing.mockReturnValue(false)
     vi.useRealTimers()
   })
+
+  it('tracks the final draft when compositionend is followed only by marker cleanup mutation', async () => {
+    vi.useFakeTimers()
+    const track = vi.fn()
+    const { shell, root } = makeShell(track)
+    replaceDraft(shell, '@')
+    track.mockClear()
+    vi.spyOn(shell.editor, 'isComposing').mockReturnValue(true)
+
+    root.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }))
+    root.dispatchEvent(new CompositionEvent('compositionupdate', { bubbles: true, data: '卡顿' }))
+    root.dispatchEvent(new InputEvent('beforeinput', {
+      bubbles: true,
+      data: '卡顿',
+      inputType: 'insertCompositionText',
+      isComposing: true,
+    }))
+    root.dispatchEvent(new InputEvent('input', {
+      bubbles: true,
+      data: '卡顿',
+      inputType: 'insertCompositionText',
+      isComposing: true,
+    }))
+    // The input event has already committed the final semantic draft while the
+    // browser still leaves its zero-width composition marker in the DOM.
+    replaceDraft(shell, '@卡顿')
+    root.textContent = '@卡顿\u200b'
+
+    root.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '卡顿' }))
+    // The browser now only removes the marker from the DOM. No editor update
+    // or input event carries the already-final semantic draft any further.
+    root.textContent = '@卡顿'
+    await vi.runAllTimersAsync()
+
+    expect(shell.snapshot.draft).toBe('@卡顿')
+    expect(track.mock.calls.map(([query]) => query)).toEqual(['@卡顿'])
+    expect(track).toHaveBeenLastCalledWith('@卡顿', 3, { tier: 'plain' }, shell.snapshot.draftRev, undefined)
+    vi.useRealTimers()
+  })
 })

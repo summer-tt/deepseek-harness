@@ -34,6 +34,8 @@ interface DraftEditorRuntimeDeps {
   readonly onUpdate: () => void
   /** Notify the owning input shell after native IME composition ends. */
   readonly onCompositionEnd?: () => void
+  /** Notify the owning input shell after the post-composition DOM mutation. */
+  readonly onCompositionMutation?: () => void
   readonly quoteLabels: () => QuoteNodeLabels
   readonly openReference: (source: string | undefined, reference: Pick<ReferenceInsert, 'ref' | 'appearance'>) => boolean
   readonly lexicon: () => Lexicon
@@ -107,7 +109,32 @@ export class DraftEditorRuntime {
       }
       return false
     }
-    const onCompositionEnd = (): void => { this.deps.onCompositionEnd?.() }
+    let compositionMutationPending = false
+    let compositionMutationQueued = false
+    let compositionMutationTimer: ReturnType<typeof setTimeout> | undefined
+    let compositionObserver: MutationObserver | undefined
+    const onCompositionEnd = (): void => {
+      // Drop records from the editor's own reconciliation before arming the
+      // observer. The next record is therefore the browser's post-composition
+      // DOM cleanup, when Safari has no trailing input event.
+      compositionObserver?.takeRecords()
+      compositionMutationPending = true
+      this.deps.onCompositionEnd?.()
+    }
+    const onCompositionMutation = (records: readonly MutationRecord[]): void => {
+      if (records.length === 0 || !compositionMutationPending || compositionMutationQueued) return
+      compositionMutationQueued = true
+      // Lexical installs its own root observer before this runtime observer.
+      // Wait one macrotask so Lexical and the browser finish the same mutation
+      // round before the facade reads the final editor projection.
+      compositionMutationTimer = setTimeout(() => {
+        compositionMutationTimer = undefined
+        compositionMutationQueued = false
+        if (!compositionMutationPending) return
+        compositionMutationPending = false
+        this.deps.onCompositionMutation?.()
+      }, 0)
+    }
     const unregister = mergeRegister(
       registerPlainText(this.editor),
       this.editor.registerNodeTransform(QuoteNode, (node) => { node.setLabels(this.deps.quoteLabels()) }),
@@ -116,7 +143,17 @@ export class DraftEditorRuntime {
       this.editor.registerCommand(KEY_DELETE_COMMAND, event => this.deleteAdjacentQuote(event, false), COMMAND_PRIORITY_BEFORE_CRITICAL),
       this.editor.registerRootListener((root, prevRoot) => {
         prevRoot?.removeEventListener('compositionend', onCompositionEnd)
+        compositionObserver?.disconnect()
+        compositionObserver = undefined
+        if (compositionMutationTimer !== undefined) clearTimeout(compositionMutationTimer)
+        compositionMutationTimer = undefined
+        compositionMutationPending = false
+        compositionMutationQueued = false
         root?.addEventListener('compositionend', onCompositionEnd)
+        if (root !== null && typeof MutationObserver !== 'undefined') {
+          compositionObserver = new MutationObserver(onCompositionMutation)
+          compositionObserver.observe(root, { childList: true, characterData: true, subtree: true })
+        }
       }),
       this.editor.registerCommand(BLUR_COMMAND, () => {
         // Finish this batch before an explicit focus can restore its updated selection.
@@ -140,6 +177,8 @@ export class DraftEditorRuntime {
     )
     return () => {
       unregister()
+      compositionObserver?.disconnect()
+      if (compositionMutationTimer !== undefined) clearTimeout(compositionMutationTimer)
       this.editor.setRootElement(null)
     }
   }

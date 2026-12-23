@@ -249,6 +249,7 @@ export class SessionInputShell implements SessionInput {
     this.draftEditor = new DraftEditorRuntime({
       onUpdate: () => { this.onEditorUpdate() },
       onCompositionEnd: () => { this.onCompositionEnd() },
+      onCompositionMutation: () => { this.onCompositionMutation() },
       quoteLabels: () => ({ remove: this.deps.quoteRemoveLabel?.() ?? '' }),
       openReference: (source, reference) =>
         this.deps.inputTriggers?.()?.openReference(source, reference) ?? false,
@@ -263,7 +264,7 @@ export class SessionInputShell implements SessionInput {
   // ---- editor plumbing ----
 
   /** Re-project, sync the claim with the leading command chip, publish, and feed trigger tracking after every editor commit. */
-  private onEditorUpdate(): void {
+  private onEditorUpdate(forceCompositionRetry = false): void {
     const prev = this.draftEditor.refreshProjection()
     const contentChanged = projectionContentChanged(prev, this.projection)
     // Selection-only commits advance neither the revision nor the published
@@ -284,7 +285,7 @@ export class SessionInputShell implements SessionInput {
     // editor.isComposing() remains true for that commit. A content-changing
     // commit after compositionend is therefore the final commit by ordering,
     // and must be tracked even when Lexical's composing flag is stale.
-    const finalCompositionCommit = this.compositionReconcilePending && contentChanged
+    const finalCompositionCommit = this.compositionReconcilePending && (contentChanged || forceCompositionRetry)
     const ordinaryCommit = !this.compositionReconcilePending && !this.draftEditor.editor.isComposing()
     if (caret !== null && (finalCompositionCommit || ordinaryCommit)
       && this.deps.queueEditorBusy?.() !== true) {
@@ -309,6 +310,12 @@ export class SessionInputShell implements SessionInput {
       // when macOS delivers compositionend before the final text commit.
       this.draftEditor.editor.update(() => {}, { discrete: true })
     }, 0)
+  }
+
+  /** Re-run trigger matching after the browser's marker-only DOM cleanup. */
+  private onCompositionMutation(): void {
+    if (this.disposed || !this.compositionReconcilePending) return
+    this.onEditorUpdate(true)
   }
 
   private finishCompositionReconcile(): void {
