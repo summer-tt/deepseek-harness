@@ -14,6 +14,25 @@ import type { createShortcutsStore } from '../src/client/store.ts'
 const it = createClientTest({ roster: webApp })
 
 describe('assembled shortcut command owners', () => {
+  it('rebinds, clears and restores the Session panel command through the shortcut reference', async ({ start }) => {
+    const { ctx } = await start()
+    const overlay = ctx.slots.entries('shell.overlay').find(entry => entry.options.id === 'shortcuts')!
+    const { hooks, edit }: Partial<ReferenceInjected> = overlay.inject?.() ?? {}
+    if (hooks === undefined || edit === undefined) throw new Error('expected shortcut editing actions')
+    await vi.waitFor(() => { expect(hooks.config.getSnapshot().status).toBe('ready') })
+    const id = 'session.panel.toggle' as ShortcutCommandId
+    const row = () => hooks.catalog.getSnapshot().find(entry => entry.id === id)
+    const original = row()
+    expect(original).toMatchObject({ binding: { code: 'BracketRight' }, issue: null, conflicts: [], modified: false })
+    const save = (change: Parameters<typeof edit>[0]) => edit(change, hooks.config.getSnapshot().revision)
+    expect((await save({ type: 'set', id, binding: { code: 'BracketLeft', modifiers: ['primary', 'alt'] } })).status).toBe('saved')
+    expect(row()).toMatchObject({ binding: { code: 'BracketLeft' }, modified: true, conflicts: [] })
+    expect((await save({ type: 'set', id, binding: null })).status).toBe('saved')
+    expect(row()).toMatchObject({ binding: null, modified: true })
+    expect((await save({ type: 'reset', id })).status).toBe('saved')
+    expect(row()).toEqual(original)
+  }, 30_000)
+
   it('keeps desktop defaults out of Web and removes commands on owner unload', async ({ start }) => {
     const client = await start()
     const shortcuts = client.ctx.shortcuts

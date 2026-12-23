@@ -6,6 +6,7 @@ import { act, cleanup, createEvent, fireEvent, render, screen } from '@testing-l
 import { useRef, type ReactNode } from 'react'
 import { Tooltip, useModalLayer } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { SlotTestRuntime, bindSnapshotSelector, contextMenuHook, makeTranslate, responsiveHooks } from '@deepseek-ai/dsh-client-test-runtime'
+import type { ShortcutCatalogEntry, ShortcutCommandId } from '@deepseek-ai/dsh-client-shortcuts/client'
 import type { FactoryComponentPropsOf } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { EnvironmentSection } from '../src/client/EnvironmentSection.tsx'
@@ -64,6 +65,12 @@ function tooltipAfterHover(anchor: Element): { readonly early: boolean; readonly
 }
 
 describe('SessionPanelToggle', () => {
+  const shortcut: ShortcutCatalogEntry = {
+    id: 'session.panel.toggle' as ShortcutCommandId, label: 'Toggle session panel', aliases: [],
+    binding: { code: 'BracketLeft', modifiers: ['control', 'alt'] }, keys: ['Ctrl', 'Alt', '['],
+    aria: 'Control+Alt+[', modified: true, conflicts: [], issue: null,
+  }
+
   /** One source's island part. */
   function work(id: string, title: string, count?: number): SessionIslandPart {
     return { id, title, count }
@@ -81,7 +88,7 @@ describe('SessionPanelToggle', () => {
     const props = {
       ...responsiveHooks({ matches: () => false }),
       sessionId: SID, renderSlot, useDockable: selectorOf(entries), useVisibility: selectorOf(visibility),
-      useIsland: selectorOf(island), watchIsland, toggle, t,
+      useIsland: selectorOf(island), useShortcuts: selectorOf([shortcut]), watchIsland, toggle, t,
     } as SessionPanelToggleProps
     return { props, toggle, watchIsland, renderSlot }
   }
@@ -231,10 +238,16 @@ describe('SessionPanelToggle', () => {
     expect(screen.getByRole('button').getAttribute('aria-expanded')).toBe('true')
   })
 
-  it('shows its tooltip after 500ms of hover', () => {
+  it('shows the current shortcut on the button and in its tooltip after 500ms of hover', () => {
     const { props } = toggleProps(true, DOCKED)
-    render(<SessionPanelToggle {...props} />)
-    expect(tooltipAfterHover(screen.getByRole('button'))).toEqual({ early: false, at500: true })
+    const view = render(<SessionPanelToggle {...props} />)
+    const button = screen.getByRole('button')
+    expect(button.getAttribute('aria-keyshortcuts')).toBe(shortcut.aria)
+    expect(tooltipAfterHover(button)).toEqual({ early: false, at500: true })
+    expect(screen.getByRole('tooltip', { hidden: true }).textContent).toContain('CtrlAlt[')
+    const cleared = { ...shortcut, binding: null, keys: [], aria: undefined }
+    view.rerender(<SessionPanelToggle {...props} useShortcuts={selectorOf([cleared])} />)
+    expect(button.hasAttribute('aria-keyshortcuts')).toBe(false)
   })
 
   it('is unavailable and says why while no Chat View shows the Session', () => {
@@ -244,6 +257,7 @@ describe('SessionPanelToggle', () => {
     expect(button.getAttribute('aria-disabled')).toBe('true')
     expect(button.getAttribute('aria-expanded')).toBe('false')
     expect(button.hasAttribute('aria-controls')).toBe(false)
+    expect(button.hasAttribute('aria-keyshortcuts')).toBe(false)
     fireEvent.keyDown(document.body, { key: 'Tab' })
     fireEvent.focus(button)
     expect(screen.getByRole('tooltip', { hidden: true }).textContent).toBe('切换到「对话」视图后可显示会话面板')

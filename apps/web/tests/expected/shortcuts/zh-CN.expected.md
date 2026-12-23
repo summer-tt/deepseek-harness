@@ -37,6 +37,9 @@
         - button "修改展开／收起右侧栏快捷键"
         - text: 展开／收起右侧栏 ⇧ ⌘ B
       - listitem:
+        - button "修改显示或隐藏会话面板快捷键"
+        - text: 显示或隐藏会话面板 ⌥ ⌘ ]
+      - listitem:
         - button "修改工作区文件快捷键"
         - text: 工作区文件 ⌥ ⌘ P
       - listitem:
@@ -54,6 +57,33 @@
       - listitem:
         - button "修改关闭当前页面／窗口快捷键"
         - text: 关闭当前页面／窗口 ⌥ ⌘ W
+      - listitem:
+        - button "修改跳到第一轮快捷键"
+        - text: 跳到第一轮 ⇧ ⌘ Home
+      - listitem:
+        - button "修改跳到最后一轮快捷键"
+        - text: 跳到最后一轮 ⇧ ⌘ End
+      - listitem:
+        - button "修改跳到下一轮快捷键"
+        - text: 跳到下一轮 ⇧ ⌘ ↓
+      - listitem:
+        - button "修改跳到上一轮快捷键"
+        - text: 跳到上一轮 ⇧ ⌘ ↑
+      - listitem:
+        - button "修改聚焦输入框快捷键"
+        - text: 聚焦输入框 I
+      - listitem:
+        - button "修改向下翻页快捷键"
+        - text: 向下翻页 ⌥ ⌘ D
+      - listitem:
+        - button "修改向上翻页快捷键"
+        - text: 向上翻页 ⌥ ⌘ U
+      - listitem:
+        - button "修改聚焦左侧栏快捷键"
+        - text: 聚焦左侧栏 ⌥ ⌘ H
+      - listitem:
+        - button "修改聚焦右侧栏快捷键"
+        - text: 聚焦右侧栏 ⌥ ⌘ L
       - listitem:
         - button "修改切换已读/未读快捷键"
         - text: 切换已读/未读 ⇧ ⌘ U

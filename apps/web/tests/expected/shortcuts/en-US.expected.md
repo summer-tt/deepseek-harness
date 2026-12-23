@@ -37,6 +37,9 @@
         - button "Edit shortcut for Toggle right sidebar"
         - text: Toggle right sidebar Ctrl + Shift + B
       - listitem:
+        - button "Edit shortcut for Toggle session panel"
+        - text: Toggle session panel Ctrl + Alt + ]
+      - listitem:
         - button "Edit shortcut for Workspace files"
         - text: Workspace files Ctrl + Alt + P
       - listitem:
@@ -54,6 +57,33 @@
       - listitem:
         - button "Edit shortcut for Close current page or window"
         - text: Close current page or window Ctrl + Alt + W
+      - listitem:
+        - button "Edit shortcut for Jump to first turn"
+        - text: Jump to first turn Ctrl + Shift + Home
+      - listitem:
+        - button "Edit shortcut for Jump to last turn"
+        - text: Jump to last turn Ctrl + Shift + End
+      - listitem:
+        - button "Edit shortcut for Jump to next turn"
+        - text: Jump to next turn Ctrl + Shift + ↓
+      - listitem:
+        - button "Edit shortcut for Jump to previous turn"
+        - text: Jump to previous turn Ctrl + Shift + ↑
+      - listitem:
+        - button "Edit shortcut for Focus composer"
+        - text: Focus composer I
+      - listitem:
+        - button "Edit shortcut for Scroll down half a page"
+        - text: Scroll down half a page Ctrl + Alt + D
+      - listitem:
+        - button "Edit shortcut for Scroll up half a page"
+        - text: Scroll up half a page Ctrl + Alt + U
+      - listitem:
+        - button "Edit shortcut for Focus left sidebar"
+        - text: Focus left sidebar Ctrl + Alt + H
+      - listitem:
+        - button "Edit shortcut for Focus right sidebar"
+        - text: Focus right sidebar Ctrl + Alt + L
       - listitem:
         - button "Edit shortcut for Toggle read/unread"
         - text: Toggle read/unread Ctrl + Shift + U
