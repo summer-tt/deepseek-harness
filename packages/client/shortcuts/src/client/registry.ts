@@ -170,6 +170,9 @@ export class ShortcutRegistry {
     if ((scope === 'local' && !local) || (scope === 'native' && local)) return { status: 'pass' }
     const priority = !local && this.runtime === 'desktop' && (this.platform === 'windows' || this.platform === 'macos')
     if (!priority && !command.regions.includes(context.region)) return { status: 'pass' }
+    // A local binding must never steal typing, Shift selection or input in a modal editor.
+    if (local && context.region === 'editable' && (context.modal !== null || !this.bindings.has(key)
+      || (!gesture.control && !gesture.alt && !gesture.meta))) return { status: 'pass' }
     if (command.unmodified === 'page-only' && !gesture.control && !gesture.alt && !gesture.shift && !gesture.meta
       && context.region !== 'page') return { status: 'pass' }
     if (!priority && context.region === 'terminal' && gesture.control && !gesture.meta && !gesture.alt && !gesture.shift

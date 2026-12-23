@@ -1,6 +1,6 @@
-/** Main-document keyboard adapter; local controls arbitrate before window bubbling. */
+/** Main-document keyboard adapter for capture in editors and window bubbling. */
 import { modalSelector, observeComposition } from '@deepseek-ai/dsh-client-ui-primitives/client'
-import type { ShortcutContext, ShortcutFixedInput } from './types.ts'
+import type { ShortcutContext, ShortcutFixedInput, ShortcutGesture } from './types.ts'
 import type { ShortcutRegistry } from './registry.ts'
 import type { ShortcutPlatform, ShortcutRuntime } from '../protocol.ts'
 
@@ -20,12 +20,17 @@ export function detectEnvironment(document: Document, navigator: Navigator): {
     platform: /darwin|mac|iphone|ipad/iu.test(device) ? 'macos' : /win/iu.test(device) ? 'windows' : 'linux' }
 }
 
+function gestureOf(event: KeyboardEvent, composing: boolean): ShortcutGesture {
+  return { code: event.code, control: event.ctrlKey, alt: event.altKey, shift: event.shiftKey,
+    meta: event.metaKey, repeat: event.repeat, composing, defaultPrevented: event.defaultPrevented }
+}
+
 /**
- * Install document composition tracking, modal-cache invalidation, and dispatch after local handlers.
+ * Install document composition tracking, modal-cache invalidation, and DOM dispatch.
  * @param window - input window owned by the client plugin.
  * @param shortcuts - command registry for this window.
  * @param fixed - optional fixed-sequence consumer after local controls.
- * @param native - native input owns configurable bindings; DOM delivery only feeds fixed actions.
+ * @param native - native input owns configurable bindings except local commands.
  * @returns disposer releasing every listener, the modal observer, and cached nodes.
  */
 export function installKeyboard(window: Window, shortcuts: Pick<ShortcutRegistry, 'dispatch' | 'runtime' | 'platform'>,
@@ -49,10 +54,39 @@ export function installKeyboard(window: Window, shortcuts: Pick<ShortcutRegistry
   const observer = new MutationObserver(changedModals)
   observer.observe(document.documentElement, { childList: true, subtree: true,
     attributes: true, attributeFilter: ['role', 'aria-modal', 'data-menu-popup'], attributeOldValue: true })
-  const capture = (): void => {
+  // The composition guard consumes a closing keydown. Both phases must see the same answer.
+  const composing = new WeakSet<KeyboardEvent>()
+  const contextOf = (event: KeyboardEvent): ShortcutContext => {
+    const target = event.composedPath().find(value => value instanceof Element)
+    const element = target instanceof Element ? target : document.activeElement
+    let region: ShortcutContext['region'] = 'page'
+    if (element?.closest('.xterm')) region = 'terminal'
+    else if (element?.closest('input, textarea, select, [contenteditable="true"], [contenteditable=""]')) region = 'editable'
+    dialogs ??= document.querySelectorAll<HTMLElement>(modalSelector)
+    const top = dialogs[dialogs.length - 1]
+    return { region, modal: top === undefined ? null : top.dataset.shortcutModal ?? 'other', target: element }
+  }
+  // Editors can mutate text on keydown even if a later listener cancels the default.
+  const captureEditorKey = (event: KeyboardEvent): boolean => {
+    if (!(event.ctrlKey || event.metaKey || event.altKey) || event.defaultPrevented
+      || composing.has(event) || deadKey || event.key === 'Dead' || event.getModifierState('AltGraph')) return false
+    const context = contextOf(event)
+    if (context.region !== 'editable' || context.modal !== null) return false
+    return shortcuts.dispatch(gestureOf(event, false), context, () => {
+      event.preventDefault()
+      event.stopPropagation()
+    }, 'local').status !== 'pass'
+  }
+  const capture = (event: KeyboardEvent): void => {
     if (pending) reset()
     window.clearTimeout(pendingTimer)
     changedModals(observer.takeRecords())
+    if (composition.guards(event)) composing.add(event)
+    if (captureEditorKey(event)) {
+      pending = false
+      reset()
+      return
+    }
     pending = true
     // Native event listeners can yield a microtask checkpoint before bubbling.
     pendingTimer = window.setTimeout(() => {
@@ -65,24 +99,16 @@ export function installKeyboard(window: Window, shortcuts: Pick<ShortcutRegistry
     window.clearTimeout(pendingTimer)
     pendingTimer = undefined
     pending = false
-    const target = event.composedPath().find(value => value instanceof Element)
-    const element = target instanceof Element ? target : document.activeElement
-    const region = element?.closest('.xterm') ? 'terminal'
-      : element?.closest('input, textarea, select, [contenteditable="true"], [contenteditable=""]') ? 'editable' : 'page'
     // Local handlers can change modals before MutationObserver delivers its records.
     changedModals(observer.takeRecords())
-    dialogs ??= document.querySelectorAll<HTMLElement>(modalSelector)
-    const top = dialogs[dialogs.length - 1]
-    const context: ShortcutContext = { region, modal: top === undefined ? null : top.dataset.shortcutModal ?? 'other', target: element }
-    const guarded = composition.guards(event) || deadKey
-      || event.getModifierState('AltGraph')
+    const context = contextOf(event)
+    const guarded = composing.has(event) || deadKey || event.getModifierState('AltGraph')
     const isDead = event.key === 'Dead'
     // macOS can report Option+Command+N as Dead outside input-method composition.
     const commandDeadKey = isDead && shortcuts.runtime === 'web' && shortcuts.platform === 'macos'
       && event.code === 'KeyN' && event.metaKey && event.altKey && !event.ctrlKey && !event.shiftKey
     deadKey = isDead
-    const gesture = { code: event.code, control: event.ctrlKey, alt: event.altKey, shift: event.shiftKey,
-      meta: event.metaKey, repeat: event.repeat, composing: guarded || isDead, defaultPrevented: event.defaultPrevented }
+    const gesture = gestureOf(event, guarded || isDead)
     const consume = (): void => {
       event.preventDefault()
       if (commandDeadKey) deadKey = false

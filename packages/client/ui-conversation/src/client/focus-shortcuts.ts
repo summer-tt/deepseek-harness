@@ -72,11 +72,12 @@ function focusTargetOf(context: Parameters<ShortcutCommand['resolve']>[0]): Elem
 /**
  * Whether a command may own the current keyboard event on this page.
  * @param context - shortcut context supplied by the active adapter.
- * @returns false for editable, terminal, modal, and embedded-frame input.
+ * @param allowEditor - allow the scroll target resolver to inspect an editable element.
+ * @returns whether the command can try resolving its DOM target.
  */
-function ownsPageInput(context: Parameters<ShortcutCommand['resolve']>[0]): boolean {
+function ownsPageInput(context: Parameters<ShortcutCommand['resolve']>[0], allowEditor = false): boolean {
   return context.source !== 'iframe' && context.source !== 'webview'
-    && context.region === 'page' && context.modal === null
+    && (context.region === 'page' || (allowEditor && context.region === 'editable')) && context.modal === null
 }
 
 /**
@@ -94,7 +95,7 @@ export function installConversationFocusShortcuts(
   labels: ConversationFocusShortcutLabels,
 ): () => void {
   const resolveScroll = (context: Parameters<ShortcutCommand['resolve']>[0], direction: 'up' | 'down') => {
-    if (!ownsPageInput(context)) return { status: 'pass' as const }
+    if (!ownsPageInput(context, true)) return { status: 'pass' as const }
     const doc = context.target?.ownerDocument
       ?? (typeof globalThis.document === 'undefined' ? undefined : globalThis.document)
     if (doc === undefined) return { status: 'pass' as const }
@@ -169,7 +170,7 @@ export function installConversationFocusShortcuts(
     label: labels.scrollHalfPageUp,
     aliases: ['向上翻页', 'half page up', 'scroll half page up'],
     defaults: defaultsFor('KeyU', ['control'], ['primary', 'alt']),
-    regions: ['page'],
+    regions: ['page', 'editable'],
     modals: [],
     dispatch: 'local',
     resolve: context => resolveScroll(context, 'up'),
@@ -179,7 +180,7 @@ export function installConversationFocusShortcuts(
     label: labels.scrollHalfPageDown,
     aliases: ['向下翻页', 'half page down', 'scroll half page down'],
     defaults: defaultsFor('KeyD', ['control'], ['primary', 'alt']),
-    regions: ['page'],
+    regions: ['page', 'editable'],
     modals: [],
     dispatch: 'local',
     resolve: context => resolveScroll(context, 'down'),
