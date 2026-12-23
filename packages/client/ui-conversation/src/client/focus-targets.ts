@@ -12,6 +12,8 @@ export interface ConversationFocusTarget {
   readonly sessionId?: SessionId
   /** Focus the mounted composer of a sessionless occurrence; present only when that occurrence owns a composer. */
   readonly focusComposer?: () => boolean | void
+  /** Publish a visible-status announcement for a blocked composer shortcut. */
+  readonly announceUnavailable?: (message: string) => void
 }
 
 /** Outer frame columns that surround a Conversation region. */

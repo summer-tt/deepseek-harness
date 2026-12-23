@@ -17,6 +17,8 @@ export interface ConversationFocusShortcutLabels {
   readonly scrollHalfPageUp: () => string
   readonly scrollHalfPageDown: () => string
   readonly composerUnavailable: () => string
+  /** Optional cross-occurrence announcement hook for blocked composer commands. */
+  readonly announceUnavailable?: (target: ConversationFocusTarget, message: string) => void
 }
 
 function binding(code: string, modifiers: readonly BindingModifier[]): ShortcutBinding {
@@ -137,15 +139,21 @@ export function installConversationFocusShortcuts(
       if (focusComposer !== undefined) {
         return { status: 'handled', run: () => { focusComposer() } }
       }
+      const unavailable = (): { status: 'blocked'; reason: string } => {
+        const message = labels.composerUnavailable()
+        target.announceUnavailable?.(message)
+        labels.announceUnavailable?.(target, message)
+        return { status: 'blocked', reason: message }
+      }
       const sessionId: SessionId | undefined = target.sessionId
-      if (sessionId === undefined) return { status: 'blocked', reason: labels.composerUnavailable() }
+      if (sessionId === undefined) return unavailable()
       const scope = sessions.scope(sessionId)
       const conversation = scope?.get('conversation')
       const editor = target.content.querySelector<HTMLElement>('[data-composer-input]')
       if (scope === undefined || conversation === undefined || editor === null
         || editor.getAttribute('contenteditable') === 'false' || editor.getAttribute('aria-disabled') === 'true'
         || editor.closest('[inert]') !== null) {
-        return { status: 'blocked', reason: labels.composerUnavailable() }
+        return unavailable()
       }
       return {
         status: 'handled',

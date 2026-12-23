@@ -56,6 +56,10 @@ export function ConversationContent(props: ConversationContentProps) {
   const Views = useFactorySlot('views', props.variant === 'main' ? ConversationMainViews : ConversationEmbeddedViews)
   const WidthControls = useFactorySlot('widthControls', NoConversationWidthControls)
   const [body, setBody] = useState<HTMLDivElement | null>(null)
+  const [shortcutStatus, setShortcutStatus] = useState('')
+  const announceUnavailable = useCallback((message: string): void => {
+    setShortcutStatus(message)
+  }, [])
   const focusComposer = useCallback((): boolean => {
     if (body === null) return false
     const input = body.querySelector<HTMLElement>('[data-composer-input]')
@@ -73,8 +77,9 @@ export function ConversationContent(props: ConversationContentProps) {
       content: body,
       ...sessionId === undefined ? {} : { sessionId },
       ...sessionId === undefined ? { focusComposer } : {},
+      announceUnavailable,
     })
-  }, [body, sessionId, props.variant, focusComposer, registerConversationTarget])
+  }, [body, sessionId, props.variant, focusComposer, announceUnavailable, registerConversationTarget])
   const pendingInteraction = useSessionStatus(snapshot =>
     sessionId === undefined ? undefined : snapshot.get(sessionId)?.pendingInteraction)
   const cwd = useSessions(s => sessionId === undefined ? undefined : s.byId[sessionId]?.cwd)
@@ -289,6 +294,7 @@ export function ConversationContent(props: ConversationContentProps) {
         ),
       })}
       <WidthControls container={body} phase={phase} />
+      <div className={css.visuallyHidden} role="status" aria-live="polite" data-conversation-shortcut-status="">{shortcutStatus}</div>
     </div>
   )
 }
