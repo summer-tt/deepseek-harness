@@ -6,7 +6,7 @@ import type {
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import {
   halfPageScrollTop, resolveComposerFocusTarget, resolveConversationScrollTarget,
-  type ConversationFocusTarget, type FocusRegions,
+  sideOwnersOf, type ConversationFocusTarget, type FocusRegions,
 } from './focus-targets.ts'
 
 type BindingModifier = 'primary' | 'control' | 'alt' | 'shift' | 'meta'
@@ -96,7 +96,10 @@ export function installConversationFocusShortcuts(
     const doc = context.target?.ownerDocument
       ?? (typeof globalThis.document === 'undefined' ? undefined : globalThis.document)
     if (doc === undefined) return { status: 'pass' as const }
-    const target = resolveConversationScrollTarget(focusTargetOf(context), targets(), regionsOf(doc))
+    const currentTargets = targets()
+    const target = resolveConversationScrollTarget(
+      focusTargetOf(context), currentTargets, regionsOf(doc), sideOwnersOf(currentTargets),
+    )
     if (target === undefined) return { status: 'pass' as const }
     const scrollport = target.content.querySelector<HTMLElement>('[data-conversation-scroll]')
     if (scrollport === null) return { status: 'pass' as const }
@@ -125,8 +128,15 @@ export function installConversationFocusShortcuts(
       const doc = context.target?.ownerDocument
         ?? (typeof globalThis.document === 'undefined' ? undefined : globalThis.document)
       if (doc === undefined) return { status: 'pass' }
-      const target = resolveComposerFocusTarget(focusTargetOf(context), targets(), regionsOf(doc))
+      const currentTargets = targets()
+      const target = resolveComposerFocusTarget(
+        focusTargetOf(context), currentTargets, regionsOf(doc), sideOwnersOf(currentTargets),
+      )
       if (target === undefined) return { status: 'pass' }
+      const focusComposer = target.focusComposer
+      if (focusComposer !== undefined) {
+        return { status: 'handled', run: () => { focusComposer() } }
+      }
       const sessionId: SessionId | undefined = target.sessionId
       if (sessionId === undefined) return { status: 'blocked', reason: labels.composerUnavailable() }
       const scope = sessions.scope(sessionId)

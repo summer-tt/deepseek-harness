@@ -56,10 +56,25 @@ export function ConversationContent(props: ConversationContentProps) {
   const Views = useFactorySlot('views', props.variant === 'main' ? ConversationMainViews : ConversationEmbeddedViews)
   const WidthControls = useFactorySlot('widthControls', NoConversationWidthControls)
   const [body, setBody] = useState<HTMLDivElement | null>(null)
+  const focusComposer = useCallback((): boolean => {
+    if (body === null) return false
+    const input = body.querySelector<HTMLElement>('[data-composer-input]')
+    const target = input !== null && input.tabIndex >= 0
+      ? input
+      : body.querySelector<HTMLElement>('[data-composer-card]')
+    if (target === null) return false
+    target.focus({ preventScroll: true })
+    return body.ownerDocument.activeElement === target
+  }, [body])
   useEffect(() => {
-    if (body === null || sessionId === undefined || registerConversationTarget === undefined) return undefined
-    return registerConversationTarget({ variant: props.variant, content: body, sessionId })
-  }, [body, sessionId, props.variant, registerConversationTarget])
+    if (body === null || registerConversationTarget === undefined) return undefined
+    return registerConversationTarget({
+      variant: props.variant,
+      content: body,
+      ...sessionId === undefined ? {} : { sessionId },
+      ...sessionId === undefined ? { focusComposer } : {},
+    })
+  }, [body, sessionId, props.variant, focusComposer, registerConversationTarget])
   const pendingInteraction = useSessionStatus(snapshot =>
     sessionId === undefined ? undefined : snapshot.get(sessionId)?.pendingInteraction)
   const cwd = useSessions(s => sessionId === undefined ? undefined : s.byId[sessionId]?.cwd)

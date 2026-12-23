@@ -10,6 +10,8 @@ export interface ConversationFocusTarget {
   readonly content: Element
   /** Session whose composer and scrollport this occurrence renders. */
   readonly sessionId?: SessionId
+  /** Focus the mounted composer of a sessionless occurrence; present only when that occurrence owns a composer. */
+  readonly focusComposer?: () => boolean | void
 }
 
 /** Outer frame columns that surround a Conversation region. */
@@ -74,6 +76,53 @@ function conversationTargetOf<T extends ConversationFocusTarget>(
 }
 
 /**
+ * Index embedded Conversation occurrences by the dockkit pane that hosts each content root.
+ * @param targets - mounted Conversation occurrences.
+ * @returns owner map containing only right-sidebar panes with an embedded Conversation.
+ */
+export function sideOwnersOf<T extends ConversationFocusTarget>(
+  targets: readonly T[],
+): ReadonlyMap<Element, T> {
+  const owners = new Map<Element, T>()
+  for (const target of targets) {
+    if (target.variant !== 'embedded' || !target.content.isConnected) continue
+    const owner = target.content.closest('[data-dockkit-pane], [data-dockkit-float]')
+    if (owner !== null) owners.set(owner, target)
+  }
+  return owners
+}
+
+/**
+ * Whether focus sits on an owner element or inside one of its registered chrome/body regions.
+ * @param element - focused element.
+ * @param owner - matched owner element from the side-owner map.
+ * @returns true when the focus belongs to the owner's interactive region.
+ */
+function isOwnerRegion(element: Element, owner: Element): boolean {
+  if (element === owner) return true
+  return element.closest('[data-dockkit-strip], [data-dockkit-pane-body], [data-dockkit-float-grip], '
+    + '[data-dockkit-float-title], [data-sidebar-chat], [data-sidechat]') !== null
+}
+
+/**
+ * Resolve an explicit side-owner registration by walking focus ancestors.
+ * @param element - focused element.
+ * @param sideOwner - owner-element map registered by Conversation hosts.
+ * @returns the embedded occurrence owning the focused right-sidebar region.
+ */
+function ownerTargetOf<T extends ConversationFocusTarget>(
+  element: Element,
+  sideOwner?: ReadonlyMap<Element, T>,
+): T | undefined {
+  if (sideOwner === undefined) return undefined
+  for (let current: Element | null = element; current !== null; current = current.parentElement) {
+    const target = sideOwner.get(current)
+    if (target !== undefined && isOwnerRegion(element, current)) return target
+  }
+  return undefined
+}
+
+/**
  * Whether an element belongs to the left sidebar column.
  * @param element - focused element.
  * @param regions - supplied outer columns.
@@ -91,16 +140,20 @@ function inSidebar(element: Element, regions: FocusRegions): boolean {
  * @param element - focused element, or the command's original input target.
  * @param targets - mounted Conversation occurrences.
  * @param regions - outer frame columns used to recognize the left sidebar.
+ * @param sideOwner - optional right-sidebar owner map registered by Conversation hosts.
  * @returns the target occurrence whose composer should receive focus.
  */
 export function resolveComposerFocusTarget<T extends ConversationFocusTarget>(
   element: Element | null | undefined,
   targets: readonly T[],
   regions: FocusRegions = {},
+  sideOwner?: ReadonlyMap<Element, T>,
 ): T | undefined {
   if (!isPageFocus(element)) return undefined
   const current = conversationTargetOf(element, targets)
   if (current !== undefined) return current
+  const owned = ownerTargetOf(element, sideOwner ?? sideOwnersOf(targets))
+  if (owned !== undefined) return owned
   if (!inSidebar(element, regions)) return undefined
   return targets.find(target => target.variant === 'main' && target.content.isConnected)
 }
@@ -113,15 +166,17 @@ export function resolveComposerFocusTarget<T extends ConversationFocusTarget>(
  * @param element - focused element, or the command's original input target.
  * @param targets - mounted Conversation occurrences.
  * @param _regions - outer frame columns; accepted for symmetry with composer resolution.
+ * @param sideOwner - optional right-sidebar owner map registered by Conversation hosts.
  * @returns the target occurrence whose scrollport should scroll.
  */
 export function resolveConversationScrollTarget<T extends ConversationFocusTarget>(
   element: Element | null | undefined,
   targets: readonly T[],
   _regions: FocusRegions = {},
+  sideOwner?: ReadonlyMap<Element, T>,
 ): T | undefined {
   if (!isPageFocus(element)) return undefined
-  return conversationTargetOf(element, targets)
+  return conversationTargetOf(element, targets) ?? ownerTargetOf(element, sideOwner ?? sideOwnersOf(targets))
 }
 
 /**
