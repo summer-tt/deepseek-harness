@@ -8,7 +8,6 @@ import type {} from '@deepseek-ai/dsh-api-remotes/client'
 import type { SessionBinding, SessionFace } from '@deepseek-ai/dsh-api-session-controller/client'
 import { sessionDirectory } from '@deepseek-ai/dsh-api-session-controller/client/directories'
 import type { GroupKey } from '@deepseek-ai/dsh-client-ui-conversation/client'
-import type { ShortcutCommand, ShortcutCommandId } from '@deepseek-ai/dsh-client-shortcuts/client'
 import { createSnapshotStore, type ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar-right/client'
@@ -39,7 +38,7 @@ import { PAGE_LENGTH } from './chat/history-position.ts'
 import { HistoryViewRetirement } from './chat/history-view-retirement.ts'
 import { ChatView } from './chat/ChatView.tsx'
 import { ChatFlow } from './chat/ChatFlow.tsx'
-import type { TurnRailCommand } from './chat/turn-rail-items.ts'
+import { installTurnShortcuts } from './turn-shortcuts.ts'
 import { chatReadingPosition, EMPTY_CHAT_SCROLL } from './chat/reading-position.ts'
 import { registerChatNodeRenderers } from './chat/register-node-renderers.ts'
 import { UserContent } from './chat/UserContent.tsx'
@@ -85,14 +84,6 @@ export const CHAT_NODE_INJECT: ChatNodeInjected = {
   },
 }
 
-/** Local input owners that keep turn navigation keys for their own controls. */
-const TURN_COMMAND_PROTECTED_SELECTOR = [
-  'input', 'textarea', 'select', '[contenteditable]:not([contenteditable="false"])',
-  '.xterm', 'iframe', 'webview', '[data-composer-seat]', '[data-composer-card]',
-  '[data-composer-region="composer"]', '[data-conversation-region="composer"]',
-  '[role="dialog"][aria-modal="true"]', '[data-menu-popup]', '[role="menu"]', '[inert]',
-].join(', ')
-
 /** Services required by the Chat target and its presentation registrations. */
 export const inject = [
   'slots', 'sessions', 'uiWorkspace', 'uiSession', 'uiSession.sessionStatus', 'uiConversation', 'locale',
@@ -129,21 +120,6 @@ export function apply(ctx: Context): void {
   const registerTurnTarget = (target: ChatTurnTarget): (() => void) => {
     turnTargets.add(target)
     return () => { turnTargets.delete(target) }
-  }
-  const resolveTurnTarget = (element: Element | null): ChatTurnTarget | undefined => {
-    const mounted = [...turnTargets].filter(target => target.element.isConnected)
-    if (mounted.length === 0) return undefined
-    if (element !== null && element.isConnected) {
-      if (element.closest(TURN_COMMAND_PROTECTED_SELECTOR) !== null) return undefined
-      const direct = mounted.find(target => target.element.contains(element))
-      if (direct !== undefined) return direct
-      const content = element.closest('[data-conversation-content]')
-      if (content !== null) return mounted.find(target => content.contains(target.element))
-      const owner = element.ownerDocument
-      if (element !== owner.body && element !== owner.documentElement) return undefined
-    }
-    const mains = mounted.filter(target => target.occurrence === 'main')
-    return mains.length === 1 ? mains[0] : undefined
   }
   const quotaNotice = createSnapshotStore<QuotaNoticeState | null>(null)
   let quotaNoticeSeq = 0
@@ -239,55 +215,7 @@ export function apply(ctx: Context): void {
   ctx.effect(() => ctx.locale.register(NS, { zh, en, ja, es, fr, de, ru, pt }), 'ui-chat: dictionaries')
   const t = ctx.locale.bind(NS)
   ctx.inject(['shortcuts'], (scope) => {
-    const commands: readonly {
-      readonly id: string
-      readonly command: TurnRailCommand
-      readonly label: 'chat.turn.previous' | 'chat.turn.next' | 'chat.turn.first' | 'chat.turn.last'
-      readonly aliases: readonly string[]
-      readonly code: string
-    }[] = [
-      {
-        id: 'chat.turn.previous', command: 'previous', label: 'chat.turn.previous', code: 'ArrowUp',
-        aliases: ['上一轮', '上一条提问', 'previous turn', 'previous prompt', '轮次导航', 'turn navigation'],
-      },
-      {
-        id: 'chat.turn.next', command: 'next', label: 'chat.turn.next', code: 'ArrowDown',
-        aliases: ['下一轮', '下一条提问', 'next turn', 'next prompt', '轮次导航', 'turn navigation'],
-      },
-      {
-        id: 'chat.turn.first', command: 'first', label: 'chat.turn.first', code: 'Home',
-        aliases: ['第一轮', '首轮', 'first turn', '轮次导航', 'turn navigation'],
-      },
-      {
-        id: 'chat.turn.last', command: 'last', label: 'chat.turn.last', code: 'End',
-        aliases: ['最后一轮', '末轮', '最新提问', 'last turn', '轮次导航', 'turn navigation'],
-      },
-    ]
-    for (const entry of commands) {
-      const command: ShortcutCommand = {
-        id: entry.id as ShortcutCommandId,
-        label: () => t(entry.label),
-        aliases: entry.aliases,
-        defaults: {
-          'desktop:macos': { code: entry.code, modifiers: ['control'] },
-          'desktop:windows': { code: entry.code, modifiers: ['control'] },
-          'desktop:linux': { code: entry.code, modifiers: ['control'] },
-          'web:macos': { code: entry.code, modifiers: ['primary', 'shift'] },
-          'web:windows': { code: entry.code, modifiers: ['primary', 'shift'] },
-          'web:linux': { code: entry.code, modifiers: ['primary', 'shift'] },
-        },
-        regions: ['page'],
-        modals: [],
-        dispatch: 'local',
-        resolve: (context) => {
-          if (context.source === 'iframe' || context.source === 'webview') return { status: 'pass' }
-          const target = resolveTurnTarget(context.target)
-          if (target === undefined) return { status: 'pass' }
-          return { status: 'handled', run: () => { target.navigate(entry.command) } }
-        },
-      }
-      scope.effect(() => scope.shortcuts.register(command), `ui-chat: ${entry.id}`)
-    }
+    scope.effect(() => installTurnShortcuts(scope.shortcuts, turnTargets, t), 'ui-chat: turn shortcuts')
   })
   const chatStore = createChatStore()
   const chatSettings = ctx.configForms.get<ChatSettings>(CHAT_SETTINGS_NAMESPACE)

@@ -25,30 +25,24 @@ export interface FocusRegions {
 /** Direction of one half-page scroll step. */
 export type HalfPageDirection = 'up' | 'down'
 
-/**
- * Elements whose local input must never be redirected by global navigation.
- * The composer card, terminal, embedded frames, menus, and modal dialogs all
- * retain their own keyboard behavior.
- */
-const PROTECTED_SELECTOR = [
-  'input',
-  'textarea',
-  'select',
-  '[contenteditable]:not([contenteditable="false"])',
+/** Controls and layers that retain input even when they contain an editor. */
+const PROTECTED_LAYER = [
   '.xterm',
   'iframe',
   'webview',
-  '[data-composer-card]',
-  '[data-composer-seat]',
   '[data-composer-overlay]',
-  '[data-composer-region="composer"]',
-  '[data-conversation-region="composer"]',
   '[role="dialog"][aria-modal="true"]',
   '[data-menu-popup]',
   '[role="menu"]',
   '[hidden]',
   '[aria-hidden="true"]',
   '[inert]',
+].join(', ')
+
+const PROTECTED_SELECTOR = [
+  PROTECTED_LAYER, 'input', 'textarea', 'select', '[contenteditable]:not([contenteditable="false"])',
+  '[data-composer-input]', '[data-composer-seat]', '[data-composer-card]',
+  '[data-composer-region="composer"]', '[data-conversation-region="composer"]',
 ].join(', ')
 
 /**
@@ -162,9 +156,8 @@ export function resolveComposerFocusTarget<T extends ConversationFocusTarget>(
 
 /**
  * Resolve the Conversation scrollport owner for the current document focus.
- * Only focus inside a Conversation body outside its composer can scroll it;
- * the left sidebar, composer, terminal, inputs, modals, and non-conversation
- * right-sidebar panes keep their local input.
+ * A draft editor scrolls only its own occurrence. Other input controls,
+ * the left sidebar and non-conversation panes keep their local input.
  * @param element - focused element, or the command's original input target.
  * @param targets - mounted Conversation occurrences.
  * @param _regions - outer frame columns; accepted for symmetry with composer resolution.
@@ -177,6 +170,11 @@ export function resolveConversationScrollTarget<T extends ConversationFocusTarge
   _regions: FocusRegions = {},
   sideOwner?: ReadonlyMap<Element, T>,
 ): T | undefined {
+  if (element?.isConnected && element.matches('[data-composer-input][contenteditable="true"]')) {
+    if (element.closest(PROTECTED_LAYER) || element.getAttribute('aria-disabled') === 'true') return undefined
+    const content = element.closest('[data-conversation-content]')
+    return targets.find(target => target.content === content)
+  }
   if (!isPageFocus(element)) return undefined
   return conversationTargetOf(element, targets) ?? ownerTargetOf(element, sideOwner ?? sideOwnersOf(targets))
 }

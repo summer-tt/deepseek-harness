@@ -270,6 +270,7 @@ export function useVirtualFlow(entries: readonly RenderEntry[], nodes: ChatNodeS
         || reveal(fallback, undefined, detail) === undefined)) return
       if (!history) column.dispatchEvent(new Event('dsh:chat-exit-region', { bubbles: true }))
     }
+    let previousMinHeight: string | undefined
     const update = () => {
       if (!large || pending.current || list.hidden) return
       const height = scroller.clientHeight
@@ -279,7 +280,15 @@ export function useVirtualFlow(entries: readonly RenderEntry[], nodes: ChatNodeS
       const high = Math.min(entries.length, layout.index(top + height * 2) + 2)
       // Keep the closing rows above a tall answer available to the fold driver.
       if (high === entries.length) low = Math.min(low, entries.length - TAIL_ROWS)
-      if (low !== start || high !== end) mount({ layout, start: low, end: high })
+      if (low === start && high === end) return
+      // Removing rows before React grows the leading spacer can transiently
+      // clamp the scrollport. Keep its current range through the DOM mutation.
+      if (previousMinHeight === undefined && low > start
+        && scroller.scrollHeight - scroller.scrollTop - height < layout.offset(low) - before) {
+        previousMinHeight = column.style.minHeight
+        column.style.minHeight = `${column.getBoundingClientRect().height}px`
+      }
+      mount({ layout, start: low, end: high })
     }
     const compensate = (delta: number) => {
       if (!delta || pending.current || column.hasAttribute('data-input-fold')) return
@@ -369,6 +378,7 @@ export function useVirtualFlow(entries: readonly RenderEntry[], nodes: ChatNodeS
       }
     }
     return () => {
+      if (previousMinHeight !== undefined) column.style.minHeight = previousMinHeight
       release()
       request?.search?.signal?.removeEventListener('abort', abandon)
       observer?.disconnect()

@@ -4,6 +4,7 @@ import { expect, it, onTestFinished, vi } from 'vitest'
 import { ChatViewport } from '../src/client/chat/use-chat-viewport.ts'
 import { ScrollFollow, scrollMetrics } from '../src/client/chat/use-scroll-follow.ts'
 import { CHAT_REVEAL_READING_ANCHOR } from '../src/client/chat/searchable-hidden.ts'
+import { VIRTUAL_SCROLL, type VirtualColumn } from '../src/client/chat/virtual-flow.ts'
 
 function fixture() {
   const column = document.createElement('div')
@@ -740,4 +741,33 @@ it('releases a removed paging row without navigating to unrelated content', () =
   expect(h.viewport.preserve()).toBeNull()
   expect(h.viewport.preserving).toBe(false)
   expect(h.scroller.scrollTop).toBe(80)
+})
+
+it('keeps an unsampled reader displacement when a shrinking virtual row lowers the floor', () => {
+  const h = fixture()
+  let scrollHeight = 1300
+  Object.defineProperty(h.column, 'scrollHeight', { configurable: true, get: () => scrollHeight })
+  h.column.scrollTop = 1000
+  h.viewport.acknowledge(scrollMetrics(h.column))
+  expect(h.viewport.readScroll()).toMatchObject({ metrics: { top: 1000, floor: 1000 }, movedByReader: false })
+  h.column.scrollTop = 600
+  scrollHeight = 1200
+  ;(h.column as VirtualColumn)[VIRTUAL_SCROLL]?.adjust(-100)
+  expect(h.column.scrollTop).toBe(500)
+  expect(h.viewport.readScroll()).toMatchObject({ metrics: { top: 500, floor: 900 }, movedByReader: true })
+})
+
+it('releases retained paging and reports intent for the conversation scroll-intent event', () => {
+  const h = fixture()
+  h.row(h.column, 'old', 0)
+  h.viewport.beginPreserving()
+  expect(h.viewport.preserving).toBe(true)
+  const intent = vi.fn()
+  const disconnect = h.viewport.connect({
+    scroll: () => {}, scrollEnd: () => {}, resize: () => {}, interact: () => {}, intent,
+  })
+  onTestFinished(disconnect)
+  h.column.dispatchEvent(new Event('dsh:conversation-scroll-intent'))
+  expect(h.viewport.preserving).toBe(false)
+  expect(intent).toHaveBeenCalledOnce()
 })

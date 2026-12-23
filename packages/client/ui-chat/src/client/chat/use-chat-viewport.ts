@@ -83,7 +83,7 @@ function readingSeq(row: HTMLElement): number | undefined {
   return seq === undefined ? undefined : Number(seq)
 }
 
-const READING_INTENTS = ['wheel', 'touchstart', 'pointerdown', 'keydown', 'beforematch'] as const
+const READING_INTENTS = ['wheel', 'touchstart', 'pointerdown', 'keydown', 'beforematch', 'dsh:conversation-scroll-intent'] as const
 const SCROLL_KEYS = new Set(['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '])
 
 /** Owns one Chat scrollport's DOM operations, event listeners, and size observer. */
@@ -140,10 +140,10 @@ export class ChatViewport {
       adjust: (delta) => {
         if (this.paging || this.historyPrepend || this.motion.inputActive() || this.reader?.follow.animating) return
         const top = scroller.scrollTop
-        // A shorter mounted range can already have clamped scrollTop to its new floor.
-        // Keep an owned tail there and never compensate that shrink a second time.
         const floor = Math.max(0, scroller.scrollHeight - scroller.clientHeight)
-        const observed = Math.min(this.observation.top, floor)
+        // Only discount a shrink if the browser actually clamped us to the new floor.
+        // Away from it the reader's displacement may still be awaiting its first sample.
+        const observed = top < floor - 0.5 ? this.observation.top : Math.min(this.observation.top, floor)
         if (this.observation.landing?.position === null && Math.abs(top - observed) < 1) {
           scroller.scrollTop = floor
           this.observation.top = scroller.scrollTop
