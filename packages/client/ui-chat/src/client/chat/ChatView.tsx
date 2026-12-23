@@ -17,7 +17,7 @@ import type { ChatSnapshot } from '../contract/snapshot.ts'
 import { markdownLabels } from '../markdown-labels.ts'
 import { TurnNavigator } from './TurnNavigator.tsx'
 import { ChatAside } from './ChatAside.tsx'
-import { mergeTurnRailItems } from './turn-rail-items.ts'
+import { mergeTurnRailItems, resolveTurnRailCommand, type TurnRailCommand } from './turn-rail-items.ts'
 import { useTextInteraction } from './text-interaction.ts'
 import { useChatScroll } from './use-chat-scroll.ts'
 import type { ChatReadingWindow } from './use-chat-navigation.ts'
@@ -92,6 +92,7 @@ export function ChatView({
   loadOlder, consumeOlder, loadThrough, readWindow, readRange, loadImage, inspectCall, inspectRequest, chatScroll, chatReadingPosition,
   occurrence = 'main', forkAt, createHistoryAssembler, holdsHistoryAuthority, registerHistoryView,
   usePresentation, useProjection, useInteractionIds, dispatchInteraction, t, fileDrag,
+  registerTurnTarget,
   setReadingView,
 }: ChatViewSlotProps) {
   const { getTriggerProps } = useContextMenu()
@@ -495,6 +496,27 @@ export function ChatView({
       return key === undefined ? item : { ...item, anchor: { kind: 'loaded' as const, key } }
     })
   }, [liveRegion, railItems])
+  const turnCommand = useRef<(command: TurnRailCommand) => void>(() => {})
+  const regionTurn = visibleTurn ?? liveRegion?.window.anchorTurn ?? null
+  useLayoutEffect(() => {
+    turnCommand.current = (command) => {
+      if (liveRegion === undefined) {
+        scroll.navigateTurn(displayedItems, scroll.activeTurn, command)
+        return
+      }
+      const item = resolveTurnRailCommand(displayedItems, regionTurn, command)
+      if (item !== undefined) navigate(item)
+    }
+  })
+  useLayoutEffect(() => {
+    const element = frameRef.current
+    if (element === null || registerTurnTarget === undefined) return
+    return registerTurnTarget({
+      element,
+      occurrence,
+      navigate: (command) => { turnCommand.current(command) },
+    })
+  }, [registerTurnTarget, occurrence])
   return (
     <div ref={frameRef} className={css.frame}>
       {scroll.initialized && (

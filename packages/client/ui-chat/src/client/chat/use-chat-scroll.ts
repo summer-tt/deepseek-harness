@@ -37,6 +37,8 @@ interface ChatScrollState extends ChatReadingState {
   readonly columnRef: RefObject<HTMLDivElement | null>
   readonly busyTurn: number | null
   readonly navigateToTurn: ChatNavigation['navigateToTurn']
+  /** Resolve and execute one keyboard turn command against the merged rail. */
+  readonly navigateTurn: ChatNavigation['navigateTurn']
   /** Reach an unloaded Turn through paging, skipping the exact reader. */
   readonly navigateToTurnLegacy: ChatNavigation['navigateToTurnLegacy']
   readonly loadEarlier: ChatNavigation['loadEarlier']
@@ -270,6 +272,7 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
   return {
     listRef, columnRef, ...state, busyTurn, motion: viewport.motion,
     navigateToTurn: navigation.navigateToTurn,
+    navigateTurn: navigation.navigateTurn,
     navigateToTurnLegacy: (item) => { navigation.navigateToTurnLegacy(item) },
     loadEarlier: navigation.loadEarlier,
     restoring,

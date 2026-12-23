@@ -23,6 +23,9 @@ export interface TurnRailItem {
     | { readonly kind: 'unloaded'; readonly seq: SessionSeq }
 }
 
+/** Keyboard turn navigation command resolved against the merged rail. */
+export type TurnRailCommand = 'previous' | 'next' | 'first' | 'last'
+
 const EMPTY_ITEMS: readonly TurnRailItem[] = []
 
 /**
@@ -86,4 +89,33 @@ export function mergeTurnRailItems(
   }
   if (byTurn.size === 0) return EMPTY_ITEMS
   return [...byTurn.values()].sort((left, right) => left.turn - right.turn)
+}
+
+/**
+ * Resolve one keyboard turn command against the ordered rail.
+ * Adjacent commands follow array order so turn-number gaps stay navigable;
+ * boundaries return undefined instead of wrapping. An absent active turn
+ * supports boundary jumps but no relative target.
+ * @param items - merged rail items in ascending turn order.
+ * @param activeTurn - current reading turn, or null when not yet established.
+ * @param command - relative or boundary navigation command.
+ * @returns the target rail item, or undefined when no turn is reachable.
+ */
+export function resolveTurnRailCommand(
+  items: readonly TurnRailItem[],
+  activeTurn: number | null,
+  command: TurnRailCommand,
+): TurnRailItem | undefined {
+  if (items.length === 0) return undefined
+  if (command === 'first') return items[0]
+  if (command === 'last') return items.at(-1)
+  if (activeTurn === null) return undefined
+  const exact = items.findIndex(item => item.turn === activeTurn)
+  if (exact !== -1) return items[exact + (command === 'previous' ? -1 : 1)]
+  if (command === 'next') return items.find(item => item.turn > activeTurn)
+  for (let index = items.length - 1; index >= 0; index -= 1) {
+    const item = items[index]
+    if (item !== undefined && item.turn < activeTurn) return item
+  }
+  return undefined
 }

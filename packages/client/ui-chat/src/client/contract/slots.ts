@@ -25,6 +25,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import type {} from '@deepseek-ai/dsh-client-ui-session/client'
 import type { createChatStore } from '../stores.ts'
 import type { ChatPresentationPolicy } from '../presentation-policy.ts'
+import type { TurnRailCommand } from '../chat/turn-rail-items.ts'
 import type { FlowMotionRows } from '../chat/flow-motion.ts'
 import type { DisclosureOwner, ToolCallId } from './store.ts'
 import type { ChatConversationViewNode, ChatNode, ChatNodeKind } from './chat-nodes.ts'
@@ -367,6 +368,19 @@ export interface PerformanceUsageInjected {
   }
 }
 
+/** One mounted Chat view addressed by root-owned keyboard turn commands. */
+export interface ChatTurnTarget {
+  /** Chat frame element whose mounted view owns the command. */
+  readonly element: HTMLElement
+  /** Conversation occurrence that owns the frame. */
+  readonly occurrence: 'main' | 'embedded'
+  /**
+   * Execute one turn command against the mounted view's current rail and reading turn.
+   * @param command - relative or boundary navigation command.
+   */
+  navigate(command: TurnRailCommand): void
+}
+
 /** Business callbacks injected into the Chat view. */
 export interface ChatViewInjected {
   /** File preparation and failure callbacks owned by the file-drag plugin. */
@@ -427,6 +441,8 @@ export interface ChatViewInjected {
   chatScroll: ChatScrollMemory
   /** Register this main view's committed reading state until it changes or the view unmounts. */
   setReadingView: (epoch: number | undefined, active: boolean) => () => void
+  /** Register this mounted Chat frame for root-owned turn commands; absent for standalone views. */
+  readonly registerTurnTarget?: ((target: ChatTurnTarget) => () => void) | undefined
   /** The live Session validates the rendered Turn end. Historical regions omit this action. */
   forkAt?: ((seq: number, turn?: TurnLocation) => void) | undefined
 }

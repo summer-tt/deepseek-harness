@@ -1,7 +1,7 @@
 /** Fixed-pitch virtual turn rail with independent activation and scroll controls. */
 import {
   forwardRef, memo, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState,
-  type CSSProperties, type ForwardedRef,
+  type CSSProperties, type ForwardedRef, type KeyboardEvent as ReactKeyboardEvent,
 } from 'react'
 import { defaultRangeExtractor, elementScroll, observeElementOffset, useVirtualizer, type Range } from '@tanstack/react-virtual'
 import type { ChatViewSlotProps } from '../contract/slots.ts'
@@ -44,6 +44,7 @@ interface TurnMarkProps extends Pick<TurnNavigatorProps, 'onNavigate' | 't'> {
   readonly index: number
   readonly active: boolean
   readonly busy: boolean
+  readonly tabIndex: number
   readonly previewId: string | undefined
   readonly registerElement: (element: HTMLButtonElement | null) => void
   readonly onPreview: (turn: number | null) => void
@@ -51,7 +52,7 @@ interface TurnMarkProps extends Pick<TurnNavigatorProps, 'onNavigate' | 't'> {
 }
 
 const TurnMark = memo(function TurnMark({
-  item, index, active, busy, previewId, registerElement, onNavigate, onPreview, onFocusChange, t,
+  item, index, active, busy, tabIndex, previewId, registerElement, onNavigate, onPreview, onFocusChange, t,
 }: TurnMarkProps) {
   const classes = [css.mark]
   if (item.anchor.kind === 'unloaded') classes.push(css.markUnloaded)
@@ -63,6 +64,7 @@ const TurnMark = memo(function TurnMark({
       ref={registerElement}
       data-index={index}
       type="button"
+      tabIndex={tabIndex}
       className={classes.join(' ')}
       aria-label={t(
         item.anchor.kind === 'loaded' ? 'chat.turnNavigation.jump' : 'chat.turnNavigation.jumpLoad',
@@ -85,6 +87,7 @@ function TurnNavigatorRail(
 ) {
   const [previewTurn, setPreviewTurn] = useState<number | null>(null)
   const [focusedTurn, setFocusedTurn] = useState<number | null>(null)
+  const [pendingFocusTurn, setPendingFocusTurn] = useState<number | null>(null)
   const scrollerRef = useRef<HTMLDivElement | null>(null)
   // ConversationContent publishes this measurement. A standalone embedded scrollport has no seat observer.
   const viewportObserver = useRef<ResizeObserver | null>(null)
@@ -115,6 +118,7 @@ function TurnNavigatorRail(
   const activeIndex = activeTurn === null ? undefined : turnIndexes.get(activeTurn)
   useLayoutEffect(() => { initialization.current.index = activeIndex ?? 0 }, [activeIndex])
   const focusedIndex = focusedTurn === null ? undefined : turnIndexes.get(focusedTurn)
+  const pendingFocusIndex = pendingFocusTurn === null ? undefined : turnIndexes.get(pendingFocusTurn)
   const previewIndex = previewTurn === null ? undefined : turnIndexes.get(previewTurn)
   const onFocusChange = useCallback((turn: number | null) => {
     setFocusedTurn(turn)
@@ -178,15 +182,16 @@ function TurnNavigatorRail(
     overscan: 3,
     rangeExtractor: useCallback((range: Range) => {
       const indexes = defaultRangeExtractor(range)
-      if (focusedIndex !== undefined) {
-        const last = Math.min(range.count - 1, focusedIndex + 1)
-        for (let index = Math.max(0, focusedIndex - 1); index <= last; index++) {
+      for (const target of [focusedIndex, pendingFocusIndex]) {
+        if (target === undefined) continue
+        const last = Math.min(range.count - 1, target + 1)
+        for (let index = Math.max(0, target - 1); index <= last; index++) {
           if (!indexes.includes(index)) indexes.push(index)
         }
-        indexes.sort((left, right) => left - right)
       }
+      indexes.sort((left, right) => left - right)
       return indexes
-    }, [focusedIndex]),
+    }, [focusedIndex, pendingFocusIndex]),
   })
   const scrollTop = virtualizer.scrollOffset ?? 0
   const viewHeight = virtualizer.scrollRect?.height ?? 0
@@ -209,6 +214,58 @@ function TurnNavigatorRail(
     const delta = Math.max(0, Math.min(max, target)) - current
     if (delta !== 0) virtualizer.scrollBy(delta, { behavior })
   }, [virtualizer])
+
+  const markElement = useCallback((index: number): HTMLButtonElement | null => {
+    const scroller = scrollerRef.current
+    return scroller === null ? null : scroller.querySelector<HTMLButtonElement>(`button[data-index="${String(index)}"]`)
+  }, [])
+  const activeMounted = activeIndex !== undefined && virtualItems.some(item => item.index === activeIndex)
+  const fallbackTabIndex = activeMounted ? activeIndex : virtualItems[0]?.index ?? 0
+  const tabbableIndex = focusedIndex ?? fallbackTabIndex
+  const pendingFocusMounted = pendingFocusIndex !== undefined
+    && virtualItems.some(item => item.index === pendingFocusIndex)
+
+  useLayoutEffect(() => {
+    if (pendingFocusTurn === null || pendingFocusIndex === undefined || !pendingFocusMounted) return
+    const button = markElement(pendingFocusIndex)
+    if (button === null) return
+    scrollToIndex(pendingFocusIndex, 'always', 'auto')
+    button.focus({ preventScroll: true })
+    setPendingFocusTurn(null)
+  }, [pendingFocusTurn, pendingFocusIndex, pendingFocusMounted, markElement, scrollToIndex])
+
+  const onRailKeyDown = useCallback((event: ReactKeyboardEvent<HTMLElement>): void => {
+    if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey
+      || event.nativeEvent.isComposing) return
+    const target = event.target instanceof Element ? event.target.closest<HTMLButtonElement>('button[data-index]') : null
+    if (target === null || !event.currentTarget.contains(target)) return
+    const currentIndex = Number(target.dataset.index)
+    if (!Number.isInteger(currentIndex) || currentIndex < 0 || currentIndex >= items.length) return
+    if (event.key === 'Enter' || event.key === ' ' || event.key === 'Space' || event.code === 'Space') {
+      const item = items[currentIndex]
+      if (item === undefined) return
+      event.preventDefault()
+      if (!event.repeat) onNavigate(item)
+      return
+    }
+    let nextIndex: number
+    if (event.key === 'ArrowDown') nextIndex = currentIndex + 1
+    else if (event.key === 'ArrowUp') nextIndex = currentIndex - 1
+    else if (event.key === 'Home') nextIndex = 0
+    else if (event.key === 'End') nextIndex = items.length - 1
+    else return
+    event.preventDefault()
+    if (nextIndex < 0 || nextIndex >= items.length) return
+    const item = items[nextIndex]
+    if (item === undefined) return
+    const button = markElement(nextIndex)
+    if (button !== null) {
+      scrollToIndex(nextIndex, 'if-needed', 'auto')
+      button.focus({ preventScroll: true })
+      return
+    }
+    setPendingFocusTurn(item.turn)
+  }, [items, markElement, onNavigate, scrollToIndex])
 
   useImperativeHandle(ref, (): TurnNavigatorHandle => ({
     activateTurn(turn) {
@@ -249,6 +306,7 @@ function TurnNavigatorRail(
         ref={setRail}
         className={css.frame}
         aria-label={t('chat.turnNavigation.label')}
+        onKeyDown={onRailKeyDown}
         onBlur={(event) => {
           // A width change can hide the focused mark without another element taking focus.
           if (event.relatedTarget === null && getComputedStyle(event.currentTarget).display === 'none') onHiddenBlur?.()
@@ -271,6 +329,7 @@ function TurnNavigatorRail(
                   index={index}
                   active={item.turn === activeTurn}
                   busy={item.turn === busyTurn}
+                  tabIndex={index === tabbableIndex ? 0 : -1}
                   previewId={item.turn === previewTurn ? previewId : undefined}
                   registerElement={virtualizer.measureElement}
                   onNavigate={onNavigate}

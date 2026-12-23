@@ -4,7 +4,7 @@ import type { SessionSnapshot } from '@deepseek-ai/dsh-api-session-controller/cl
 import { SessionSeq } from '@deepseek-ai/dsh-session/types'
 import type { ChatNode } from '../contract/chat-nodes.ts'
 import type { ChatHistoryPage, ChatScrollPosition, ChatViewSlotProps } from '../contract/slots.ts'
-import type { TurnRailItem } from './turn-rail-items.ts'
+import { resolveTurnRailCommand, type TurnRailCommand, type TurnRailItem } from './turn-rail-items.ts'
 import type { ChatReading, ReadingSample } from './use-chat-reading.ts'
 import type { ChatViewport } from './use-chat-viewport.ts'
 import { PAGE_LENGTH } from './history-position.ts'
@@ -243,6 +243,26 @@ export class ChatNavigation {
     }, () => {
       if (this.jump === jump) this.request(jump)
     })
+  }
+
+  /**
+   * Apply one keyboard turn command against the merged rail.
+   * A pending jump's target is the base for the next relative command, so
+   * consecutive keys reach successive turns and superseded completions stay
+   * inert; repeating the pending target does not issue another request.
+   * @param rail - merged rail items in ascending turn order.
+   * @param activeTurn - reading turn reported by the committed view.
+   * @param command - relative or boundary navigation command.
+   */
+  readonly navigateTurn = (
+    rail: readonly TurnRailItem[],
+    activeTurn: number | null,
+    command: TurnRailCommand,
+  ): void => {
+    const pendingTurn = this.jump?.turn ?? this.previewJump?.turn ?? null
+    const item = resolveTurnRailCommand(rail, pendingTurn ?? activeTurn, command)
+    if (item === undefined || item.turn === pendingTurn) return
+    this.navigateToTurn(item)
   }
 
   /** Request and consume one page, retaining the click until success, exhaustion, or failure. */
