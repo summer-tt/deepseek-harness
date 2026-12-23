@@ -976,3 +976,55 @@ it('shares shortcut preferences but leaves catalog, recording and navigation sta
   expect(contents.send).toHaveBeenCalledExactlyOnceWith(DESKTOP_IPC.shortcutsInput, expect.objectContaining({ code: 'KeyJ' }))
   expect(f.contents.send).not.toHaveBeenCalled()
 })
+
+it.each(['macos', 'windows', 'linux'] as const)('leaves local-dispatch %s bindings to DOM without native interception or loss of customization', async (platform) => {
+  const f = await fixture(platform)
+  const definitions: readonly ShortcutDefinition[] = [
+    { id: 'sidebar.left.toggle' as ShortcutCommandId, defaults: desktopDefaults({ code: 'KeyB', modifiers: ['primary'] }) },
+    { id: 'chat.turn.previous' as ShortcutCommandId, defaults: desktopDefaults({ code: 'ArrowUp', modifiers: ['control'] }), dispatch: 'local' },
+    { id: 'conversation.focusComposer' as ShortcutCommandId, defaults: desktopDefaults({ code: 'KeyI', modifiers: [] }),
+      dispatch: 'local', unmodified: 'page-only' },
+    { id: 'layout.focusLeft' as ShortcutCommandId, defaults: desktopDefaults({ code: 'KeyH', modifiers: ['control'] }), dispatch: 'local' },
+  ]
+  let snapshot = await f.call<ShortcutConfigSnapshot>(DESKTOP_IPC.shortcutsGet, definitions)
+  expect(snapshot.status).toBe('ready')
+  const press = (code: string, options: { control?: boolean; meta?: boolean } = {}) => {
+    const preventDefault = vi.fn()
+    const control = options.control ?? false
+    const meta = options.meta ?? false
+    f.contents.emit('before-input-event', { preventDefault }, {
+      type: 'keyDown', code, key: code.startsWith('Key') ? code.slice(3).toLowerCase() : code,
+      modifiers: [...control ? ['control'] : [], ...meta ? ['meta'] : []],
+      control, meta, alt: false, shift: false, isAutoRepeat: false, isComposing: false,
+    })
+    return preventDefault
+  }
+  for (const embedded of [false, true]) {
+    Object.assign(f.contents, { focusedFrame: embedded ? { name: 'browser', parent: f.frame } : f.frame })
+    const nativeKey = press('KeyB', platform === 'macos' ? { meta: true } : { control: true })
+    if (platform === 'linux' && !embedded) expect(nativeKey).not.toHaveBeenCalled()
+    else {
+      expect(nativeKey).toHaveBeenCalledOnce()
+      expect(f.contents.send).toHaveBeenLastCalledWith(DESKTOP_IPC.shortcutsInput,
+        expect.objectContaining({ kind: embedded ? 'iframe' : 'keyboard', code: 'KeyB' }))
+    }
+    f.contents.send.mockClear()
+    expect(press('KeyI')).not.toHaveBeenCalled()
+    expect(press('ArrowUp', { control: true })).not.toHaveBeenCalled()
+    expect(press('KeyH', { control: true })).not.toHaveBeenCalled()
+    expect(f.contents.send).not.toHaveBeenCalled()
+  }
+  const saved = await f.call<ShortcutSaveResult>(DESKTOP_IPC.shortcutsEdit,
+    { type: 'set', id: 'conversation.focusComposer', binding: { code: 'KeyJ', modifiers: [] } }, snapshot.revision)
+  expect(saved.status).toBe('saved')
+  snapshot = saved.snapshot
+  Object.assign(f.contents, { focusedFrame: f.frame })
+  f.contents.send.mockClear()
+  expect(press('KeyJ')).not.toHaveBeenCalled()
+  expect(f.contents.send).not.toHaveBeenCalled()
+  if (platform !== 'linux') {
+    const conflict = await f.call<ShortcutSaveResult>(DESKTOP_IPC.shortcutsEdit,
+      { type: 'set', id: 'layout.focusLeft', binding: { code: 'KeyJ', modifiers: [] } }, snapshot.revision)
+    expect(conflict).toMatchObject({ status: 'conflict', conflicts: ['conversation.focusComposer'] })
+  }
+})
