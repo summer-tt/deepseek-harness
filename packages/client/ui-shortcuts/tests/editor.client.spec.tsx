@@ -70,18 +70,19 @@ async function mount(options: {
   result?: () => Promise<ShortcutSaveResult>
   runtime?: 'web' | 'desktop'
   platform?: 'macos' | 'windows' | 'linux'
+  command?: Parameters<ShortcutRegistry['register']>[0]
+  targetPolicy?: { readonly dispatch?: 'native' | 'local'; readonly unmodified?: 'page-only' }
   describe?: Parameters<typeof ShortcutEditor>[0]['describeBinding']
   setup?: (registry: ShortcutRegistry) => void
 } = {}) {
   const platform = options.platform ?? 'macos'
   const runtime = options.runtime ?? 'desktop'
   const registry = new ShortcutRegistry(runtime, platform)
-  registry.register({ id, label: () => 'Toggle sidebar', aliases: [], defaults: {
+  registry.register(options.command ?? { id, label: () => 'Toggle sidebar', aliases: [], defaults: {
     [`${runtime}:${platform}`]: platform === 'linux' && runtime === 'web'
       ? { code: 'Slash', modifiers: ['primary'] }
       : { code: 'KeyB', modifiers: runtime === 'desktop' ? ['primary'] : ['primary', 'alt'] },
-  },
-  regions: ['page'], modals: [], resolve: () => ({ status: 'handled', run() {} }) })
+  }, regions: ['page'], modals: [], resolve: () => ({ status: 'handled', run() {} }) })
   const describeBinding: Parameters<typeof ShortcutEditor>[0]['describeBinding'] = (binding) => {
     const normalized = binding === null ? null : normalizeBinding(binding, platform)
     return { binding: normalized,
@@ -102,7 +103,9 @@ async function mount(options: {
   persistence.setDefinitions(registry.definitions()); await persistence.readCurrent()
   options.setup?.(registry)
   const onClose = vi.fn(), onSaved = vi.fn(), onError = vi.fn(), recording = vi.fn(options.recording ?? (async () => {}))
-  const view = render(<ShortcutEditor target={registry.catalog.getSnapshot()[0]!}
+  const catalogRow = registry.catalog.getSnapshot()[0]!
+  const target = options.targetPolicy === undefined ? catalogRow : { ...catalogRow, ...options.targetPolicy }
+  const view = render(<ShortcutEditor target={target}
     useFixedCatalog={bindSnapshotSelector(registry.fixedCatalog)}
     useCatalog={bindSnapshotSelector(registry.catalog)} useConfig={bindSnapshotSelector(registry.config)}
     runtime={runtime} platform={platform}
@@ -561,4 +564,31 @@ it.each(['macos', 'windows'] as const)('retains %s Web Escape cancellation, Tab 
   expect(f.onClose).toHaveBeenCalledOnce()
   expect(f.storage.write).not.toHaveBeenCalled()
   expect(screen.queryByRole('button', { name: 'Cancel recording' })).toBeNull()
+})
+
+it('forwards catalog dispatch and unmodified policy while recording a page-only bare key', async () => {
+  const policies: unknown[] = []
+  const f = await mount({
+    runtime: 'web', platform: 'linux',
+    command: {
+      id: 'conversation.focusComposer' as ShortcutCommandId, label: () => 'Focus composer', aliases: [],
+      defaults: {}, regions: ['page'], modals: [], resolve: () => ({ status: 'handled', run() {} }),
+    },
+    targetPolicy: { dispatch: 'local', unmodified: 'page-only' },
+    describe: (binding, policy) => {
+      policies.push(policy)
+      const normalized = binding === null ? null : normalizeBinding(binding, 'linux')
+      return { binding: normalized, keys: normalized === null ? [] : presentBinding(normalized, 'linux').keys,
+        issue: normalized === null ? null : policy?.unmodified === 'page-only' ? null : 'modifier-required',
+        conflicts: [] }
+    },
+  })
+  const recorder = screen.getByRole('button', { name: en.record })
+  recorder.focus()
+  fireEvent.keyDown(recorder, { code: 'KeyJ', key: 'j' })
+  fireEvent.keyUp(recorder, { code: 'KeyJ', key: 'j' })
+  await waitFor(() => { expect(f.onSaved).toHaveBeenCalledOnce() })
+  expect(policies.length).toBeGreaterThan(0)
+  for (const policy of policies) expect(policy).toMatchObject({ dispatch: 'local', unmodified: 'page-only' })
+  expect(f.registry.catalog.getSnapshot()[0]?.binding).toEqual({ code: 'KeyJ', modifiers: [] })
 })

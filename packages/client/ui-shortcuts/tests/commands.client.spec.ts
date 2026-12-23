@@ -157,4 +157,19 @@ describe('assembled shortcut command owners', () => {
     menu('shortcuts.open' as ShortcutCommandId)
     expect(reference.getSnapshot().open).toBe(false)
   })
+
+  it('forwards the command dispatch policy through the reference describeBinding wrapper', async ({ start }) => {
+    const client = await start()
+    const shortcuts = client.ctx.shortcuts
+    const overlay = client.ctx.slots.entries('shell.overlay').find(entry => entry.options.id === 'shortcuts')!
+    const injected: Partial<ReferenceInjected> | undefined = overlay.inject?.()
+    if (injected?.describeBinding === undefined) throw new Error('expected the shortcut reference actions')
+    await vi.waitFor(() => { expect(shortcuts.config.getSnapshot().status).toBe('ready') })
+    const spy = vi.spyOn(shortcuts, 'describeBinding')
+    onTestFinished(() => { spy.mockRestore() })
+    const binding = { code: 'KeyI', modifiers: [] } as const
+    const policy = { dispatch: 'local', unmodified: 'page-only' } as const
+    injected.describeBinding(binding, policy)
+    expect(spy).toHaveBeenCalledWith(binding, policy)
+  }, 30_000)
 })
