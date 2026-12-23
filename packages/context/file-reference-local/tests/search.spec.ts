@@ -1,9 +1,24 @@
 import { chmod, mkdir, mkdtemp, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import LocalFileReferenceService from '../src/index.ts'
 import { activeAtToken, DEFAULT_FILE_SEARCH_EXCLUDED_DIRECTORIES, formatFileMention, WorkspaceFileSearch } from '../src/search.ts'
+
+const pinyinControl = vi.hoisted(() => ({
+  prepared: [] as string[],
+}))
+
+vi.mock('@deepseek-ai/dsh-util-text-search', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@deepseek-ai/dsh-util-text-search')>()
+  return {
+    ...actual,
+    preparePinyin: vi.fn((text: string) => {
+      pinyinControl.prepared.push(text)
+      return actual.preparePinyin(text)
+    }),
+  }
+})
 
 it('can list an authorized draft workspace through the package entry without an Agent', async () => {
   const root = await mkdtemp(join(tmpdir(), 'draft-files-'))
@@ -62,6 +77,17 @@ async function workspace(): Promise<string> {
   return root
 }
 
+async function filesIn(paths: readonly string[]): Promise<string> {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-file-autocomplete-'))
+  roots.push(root)
+  for (const path of paths) {
+    const absolute = join(root, path)
+    await mkdir(dirname(absolute), { recursive: true })
+    await writeFile(absolute, 'content')
+  }
+  return root
+}
+
 function search(root: string, overrides: Partial<ConstructorParameters<typeof WorkspaceFileSearch>[1]> = {}): WorkspaceFileSearch {
   const instance = new WorkspaceFileSearch(root, {
     maxResults: overrides.maxResults ?? 20,
@@ -76,6 +102,7 @@ afterEach(async () => {
   for (const locked of locks.splice(0)) await chmod(locked, 0o700).catch(() => undefined)
   for (const instance of searches.splice(0)) instance.dispose()
   await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true })))
+  pinyinControl.prepared.length = 0
   vi.mocked(readdir).mockClear()
 })
 
@@ -330,5 +357,257 @@ describe('WorkspaceFileSearch', () => {
     const nonErrorPending = files.list('tui', nonErrorAbort.signal)
     nonErrorAbort.abort('cancelled')
     await expect(nonErrorPending).rejects.toThrow('file search aborted')
+  })
+
+  it('matches Chinese file and directory names by full pinyin, initials, incomplete syllables, and ü=v', async () => {
+    const root = await filesIn([
+      '协调/计划.md',
+      '修改协调者.md',
+      '旅行.md',
+      '重庆.md',
+    ])
+    const files = search(root)
+    const signal = new AbortController().signal
+
+    for (const query of ['xietiao', 'xie', 'xiet', 'xt']) {
+      expect(await files.list(query, signal)).toEqual([
+        { path: '协调', kind: 'directory' },
+        { path: '修改协调者.md', kind: 'file' },
+        { path: '协调/计划.md', kind: 'file' },
+      ])
+    }
+    expect(await files.list('xiugai', signal)).toEqual([
+      { path: '修改协调者.md', kind: 'file' },
+    ])
+    expect(await files.list('lvxing', signal)).toEqual([
+      { path: '旅行.md', kind: 'file' },
+    ])
+    expect(await files.list('chongqing', signal)).toEqual([
+      { path: '重庆.md', kind: 'file' },
+    ])
+    expect(await files.list('x', signal)).toEqual([])
+  })
+
+  it('ranks literal matches above full pinyin prefix, contains, literal fuzzy, and initials', async () => {
+    const root = await filesIn(['xie.md', '协调.md', '修改协调者.md', 'x-i-e.md', 'xt.md', 'x-t.md'])
+    const files = search(root)
+    const signal = new AbortController().signal
+
+    expect(await files.list('xie', signal)).toEqual([
+      { path: 'xie.md', kind: 'file' },
+      { path: '协调.md', kind: 'file' },
+      { path: '修改协调者.md', kind: 'file' },
+      { path: 'x-i-e.md', kind: 'file' },
+    ])
+    expect(await files.list('xt', signal)).toEqual([
+      { path: 'xt.md', kind: 'file' },
+      { path: 'x-t.md', kind: 'file' },
+      { path: '协调.md', kind: 'file' },
+      { path: '修改协调者.md', kind: 'file' },
+    ])
+  })
+
+  it('matches Chinese directory entries by the last fragment only and keeps visibility and exclusions', async () => {
+    const root = await filesIn([
+      '协调/计划.md',
+      '协调/说明.md',
+      '.hidden/协调.md',
+      'node_modules/协调.md',
+      '.秘密.md',
+      '秘密公开.md',
+    ])
+    const files = search(root)
+    const signal = new AbortController().signal
+
+    expect(await files.list('协调/', signal)).toEqual([
+      { path: '协调/计划.md', kind: 'file' },
+      { path: '协调/说明.md', kind: 'file' },
+    ])
+    expect(await files.list('协调/ji', signal)).toEqual([
+      { path: '协调/计划.md', kind: 'file' },
+    ])
+    expect(await files.list('协调/xietiao', signal)).toEqual([])
+    expect(await files.list('协调/xie', signal)).toEqual([])
+    expect(await files.list('.hidden/xietiao', signal)).toEqual([
+      { path: '.hidden/协调.md', kind: 'file' },
+    ])
+    expect(await files.list('node_modules/', signal)).toEqual([])
+    expect(await files.list('xietiao', signal)).toEqual([
+      { path: '协调', kind: 'directory' },
+      { path: '协调/计划.md', kind: 'file' },
+      { path: '协调/说明.md', kind: 'file' },
+    ])
+    expect(await files.list('mimi', signal)).toEqual([
+      { path: '秘密公开.md', kind: 'file' },
+    ])
+    expect(await files.list('.秘密', signal)).toEqual([
+      { path: '.秘密.md', kind: 'file' },
+    ])
+  })
+
+  it('finds Chinese matches after scanning more than maxResults candidates', async () => {
+    const english = Array.from({ length: 25 }, (_, index) => `alpha-${String(index + 1).padStart(2, '0')}.txt`)
+    const root = await filesIn([
+      ...english,
+      '修改协调者.md',
+      ...english.map(name => `big/${name}`),
+      'big/修改协调者.md',
+    ])
+    const files = search(root, { maxResults: 20 })
+    const signal = new AbortController().signal
+
+    expect(await files.list('xietiao', signal)).toEqual([
+      { path: '修改协调者.md', kind: 'file' },
+      { path: 'big/修改协调者.md', kind: 'file' },
+    ])
+    expect(await files.list('big/xietiao', signal)).toEqual([
+      { path: 'big/修改协调者.md', kind: 'file' },
+    ])
+  })
+
+  it('matches a Chinese filename progressively as pinyin characters are typed', async () => {
+    const root = await filesIn(['协调计划.md'])
+    const files = search(root)
+    const signal = new AbortController().signal
+
+    expect(await files.list('x', signal)).toEqual([])
+    for (const query of ['xi', 'xie', 'xiet', 'xieti', 'xietia', 'xietiao', 'xietiaoj', 'xietiaoji']) {
+      expect(await files.list(query, signal)).toEqual([{ path: '协调计划.md', kind: 'file' }])
+    }
+  })
+
+  it('prepares readings once per unique Chinese segment, skips pure English, and reuses keys', async () => {
+    const root = await filesIn([
+      'alpha.txt',
+      'src/beta.ts',
+      '协调/计划.md',
+      '协调/说明.md',
+      '修改协调者.md',
+    ])
+    const files = search(root)
+    const signal = new AbortController().signal
+
+    expect(await files.list('alpha.txt', signal)).toEqual([{ path: 'alpha.txt', kind: 'file' }])
+    expect(pinyinControl.prepared).toEqual([])
+    expect(await files.list('xietiao', signal)).toEqual([
+      { path: '协调', kind: 'directory' },
+      { path: '修改协调者.md', kind: 'file' },
+      { path: '协调/计划.md', kind: 'file' },
+      { path: '协调/说明.md', kind: 'file' },
+    ])
+    expect(pinyinControl.prepared).toHaveLength(4)
+    expect(pinyinControl.prepared).toEqual(expect.arrayContaining(['协调', '计划.md', '说明.md', '修改协调者.md']))
+    const conversions = pinyinControl.prepared.length
+
+    expect(await files.list('xt', signal)).toEqual([
+      { path: 'alpha.txt', kind: 'file' },
+      { path: '协调', kind: 'directory' },
+      { path: '修改协调者.md', kind: 'file' },
+      { path: '协调/计划.md', kind: 'file' },
+      { path: '协调/说明.md', kind: 'file' },
+    ])
+    expect(await files.list('xieti', signal)).toEqual([
+      { path: '协调', kind: 'directory' },
+      { path: '修改协调者.md', kind: 'file' },
+      { path: '协调/计划.md', kind: 'file' },
+      { path: '协调/说明.md', kind: 'file' },
+    ])
+    expect(await files.list('协调/ji', signal)).toEqual([
+      { path: '协调/计划.md', kind: 'file' },
+    ])
+    expect(pinyinControl.prepared).toHaveLength(conversions)
+  })
+
+  it('reuses prepared readings for unchanged paths across invalidation and clears on dispose', async () => {
+    const root = await filesIn(['稳定.md', '旧协调.md'])
+    const files = search(root)
+    const signal = new AbortController().signal
+
+    expect(await files.list('xietiao', signal)).toEqual([{ path: '旧协调.md', kind: 'file' }])
+    expect(pinyinControl.prepared).toHaveLength(2)
+    const initial = pinyinControl.prepared.length
+
+    await rm(join(root, '旧协调.md'))
+    await writeFile(join(root, '新协调.md'), 'new')
+    files.invalidate()
+    await vi.waitFor(async () => {
+      expect(await files.list('xinxietiao', signal)).toEqual([{ path: '新协调.md', kind: 'file' }])
+    })
+    expect(pinyinControl.prepared).toHaveLength(initial + 1)
+    expect(pinyinControl.prepared.filter(text => text === '稳定.md')).toHaveLength(1)
+    expect(await files.list('jiuxietiao', signal)).toEqual([])
+    files.dispose()
+    expect(await files.list('xietiao', signal)).toEqual([])
+  })
+
+  it('searches Chinese directory names and deeper path segments', async () => {
+    const root = await filesIn(['项目/协调/说明.md'])
+    const files = search(root)
+    const signal = new AbortController().signal
+
+    expect(await files.list('xiangmu', signal)).toEqual([
+      { path: '项目', kind: 'directory' },
+      { path: '项目/协调', kind: 'directory' },
+      { path: '项目/协调/说明.md', kind: 'file' },
+    ])
+    expect(await files.list('xietiao', signal)).toEqual([
+      { path: '项目/协调', kind: 'directory' },
+      { path: '项目/协调/说明.md', kind: 'file' },
+    ])
+    expect(await files.list('shuoming', signal)).toEqual([
+      { path: '项目/协调/说明.md', kind: 'file' },
+    ])
+  })
+
+  it('matches Chinese directories for English-named files and prefers literal fuzzy over initials', async () => {
+    const root = await filesIn(['协调/design.md', '协调/x-t.md'])
+    const files = search(root)
+    const signal = new AbortController().signal
+
+    expect(await files.list('xietiao', signal)).toEqual([
+      { path: '协调', kind: 'directory' },
+      { path: '协调/x-t.md', kind: 'file' },
+      { path: '协调/design.md', kind: 'file' },
+    ])
+    expect(await files.list('xt', signal)).toEqual([
+      { path: '协调/x-t.md', kind: 'file' },
+      { path: '协调', kind: 'directory' },
+      { path: '协调/design.md', kind: 'file' },
+    ])
+  })
+
+  it('keeps the basename score when both basename and parent pinyin match', async () => {
+    const root = await filesIn(['协调/协调计划.md'])
+    const files = search(root)
+    const signal = new AbortController().signal
+
+    expect(await files.list('xietiao', signal)).toEqual([
+      { path: '协调', kind: 'directory' },
+      { path: '协调/协调计划.md', kind: 'file' },
+    ])
+  })
+
+  it('bounds prepared readings to maxEntries without churning cached segments', async () => {
+    const root = await filesIn(['甲.md', '乙.md', '丙.md'])
+    const files = search(root, { maxEntries: 2 })
+    const signal = new AbortController().signal
+
+    expect(await files.list('./bi', signal)).toEqual([{ path: './丙.md', kind: 'file' }])
+    expect(pinyinControl.prepared).toHaveLength(3)
+    expect(await files.list('./bin', signal)).toEqual([{ path: './丙.md', kind: 'file' }])
+    expect(pinyinControl.prepared).toHaveLength(4)
+    expect(await files.list('./bing', signal)).toEqual([{ path: './丙.md', kind: 'file' }])
+    expect(pinyinControl.prepared).toHaveLength(5)
+    expect(pinyinControl.prepared.slice(3)).toEqual(['甲.md', '甲.md'])
+  })
+
+  it('keeps a Han segment without a dictionary reading cached without reconverting it', async () => {
+    const root = await filesIn(['𠀀.md'])
+    const files = search(root)
+    const signal = new AbortController().signal
+
+    expect(await files.list('./xie', signal)).toEqual([])
+    expect(await files.list('./xie', signal)).toEqual([])
+    expect(pinyinControl.prepared).toEqual(['𠀀.md'])
   })
 })

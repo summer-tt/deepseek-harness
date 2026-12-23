@@ -56,14 +56,17 @@ Build the index when the list changes and call `search` on every keystroke; a Re
 | `index.search(query)` | Returns the build list itself for a blank query. Otherwise splits the query on whitespace, keeps the items where every term matches some key, and orders them by total score, then build order. |
 | `index.update(items, keys)` | Returns a new index over the complete new list; additions, removals, reorders, and changed keys are all expressed by that list. Key strings this index already prepared are reused, strings no item uses any more are dropped, and this index stays valid. |
 | `localizedValues(text)` | Every language of a `LocalizedText`; `[]` for `undefined`. |
-| `SearchKeys` | `{ fuzzy?, substring? }`; `undefined` and empty values never match. |
+| `SearchKeys` | `{ fuzzy?, substring?, pinyin? }` ignores missing and empty values. |
+| `new TextSearchIndex(items, keys, pinyinSearch)` | Enables `pinyin` fields for this index and its updates. Only callers that opt in need the pronunciation dictionary. |
+| `preparePinyin(text)` and `matchPinyin(key, query)` | Prepare Chinese names and match them independently of the index, for example when ranking paths. |
 
 Matching rules:
 
 - Both key kinds and the query are compared after NFKC normalization, removal of Latin-style diacritics (U+0300–U+036F) and letter strokes, and lowercasing, so `web` matches `ＷＥＢ` and `lodz` matches `Łódź`. Marks that change a letter in other scripts, such as kana voicing, stay. A query term made only of removed marks is ignored.
 - A **`fuzzy`** key matches when the term is a substring of it, or a fuzzysort subsequence of it that starts at a word start (after a separator, at a camel-case hump, or at any CJK character), so `cpt` matches `compact` but `fab` does not match `Refactor build`.
 - A **`substring`** key matches only when the term is a contiguous substring. A subsequence scattered across a sentence does not count, so `invoice` does not match an unrelated task prompt.
-- Each term scores by tier: `fuzzy`-key prefix, then `fuzzy`-key substring, then fuzzy subsequence by fuzzysort score, then `substring`-key hit; equal scores keep the build order.
+- Pinyin matches at least two letters at a syllable boundary, ignoring case. The final syllable can be incomplete. Consecutive initials also match. Use `v` for `ü`. The dictionary chooses a reading for each phrase.
+- A `fuzzy` prefix ranks first, followed by a `fuzzy` substring, full pinyin at the start or inside the name, a fuzzy subsequence, a `substring` hit and finally pinyin initials. Ties keep the build order.
 
 <a id="model-experience"></a>
 ## Model Experience

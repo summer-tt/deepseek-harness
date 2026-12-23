@@ -24,6 +24,9 @@
       "path": "../file-reference"
     },
     {
+      "path": "../../util/text-search"
+    },
+    {
       "path": "../../session/working-directory"
     }
   ]

@@ -23,6 +23,7 @@ import type { FileReferenceCandidate } from '@deepseek-ai/dsh-file-reference/typ
 import type { SessionReferenceMentionCandidate } from '@deepseek-ai/dsh-session-reference/types'
 import { apply, inject } from '../src/client/index.ts'
 import { formatSessionReferenceMention } from '@deepseek-ai/dsh-session-reference/grammar'
+import { pinyinSearch } from '@deepseek-ai/dsh-util-text-search'
 import { formatSessionTarget } from '../src/client/session-target.ts'
 import { apply as nodeApply } from '../src/index.ts'
 
@@ -196,7 +197,7 @@ describe('subagent mention discovery', () => {
     }
   })
 
-  it.each(['DSH 修改协调者', 'common-project'])('rejects inherited matches for %s in the catalog and legacy Host reply', async (query) => {
+  it.each(['DSH 修改协调者', 'xietiao', 'common-project'])('rejects inherited matches for %s in the catalog and legacy Host reply', async (query) => {
     const { source } = await bench(noFiles, async () => ({ ok: true, value: [candidate(sid('child-19'), '验证历史窗口恢复 19', title)] }), catalog)
     const publish = vi.fn<(items: readonly InputTriggerCandidate[]) => void>()
     const final = await source.candidates(session, { ...request(query), publish })
@@ -204,7 +205,7 @@ describe('subagent mention discovery', () => {
     expect.soft(final).toEqual([])
   })
 
-  it.each(['REVIEWER-19', '窗口恢复 19', 'CHILD-19'])('finds %s while the native lookup is unavailable', async (query) => {
+  it.each(['REVIEWER-19', '窗口恢复 19', 'chuangkou 19', 'CHILD-19'])('finds %s while the native lookup is unavailable', async (query) => {
     const { source } = await bench(noFiles, () => Promise.reject(new Error('disconnected')), catalog)
     const publish = vi.fn<(items: readonly InputTriggerCandidate[]) => void>()
     const final = await source.candidates(session, { ...request(query), publish })
@@ -242,7 +243,7 @@ describe('subagent mention discovery', () => {
       : { code, message: 'sharing was withdrawn', details: {} }
     const { source, ctx, sessions } = await bench(noFiles, async () => ({ ok: false, error: denial }), {
       [remote.sessionId]: { projectionValues: { subagentCatalog: [child] } },
-      [id]: { ...childSummary, parentId: remote.sessionId }, [ordinary]: { displayTitle: 'Research' },
+      [id]: { ...childSummary, parentId: remote.sessionId }, [ordinary]: { displayTitle: 'Research', title: 'Research' },
     })
     sessions.retainFor(ctx, remote.sessionId)
     const publish = vi.fn<(items: readonly InputTriggerCandidate[]) => void>()
@@ -308,7 +309,7 @@ describe('subagent mention discovery', () => {
     const id = sid('zr~01234567~worker')
     const wrong = sid('zr~89abcdef~worker')
     const child = { id, createdAt: CREATED_AT, mode: 'continuable' as const, label: '核查历史', name: 'auditor' }
-    const native = [candidate(id, child.label, title), candidate(wrong, child.label, title)]
+    const native = [candidate(id, child.label, title), candidate(wrong, child.label, title), candidate(sid('zr~01234567~unlisted'), child.label)]
     const { source, ctx, sessions } = await bench(noFiles, async () => ({ ok: true, value: native }), {
       [remote.sessionId]: { projectionValues: { subagentCatalog: [child] } },
       [id]: { ...childSummary, parentId: remote.sessionId },
@@ -320,6 +321,86 @@ describe('subagent mention discovery', () => {
     const expected = [{ id: `session:${id}`, name: '核查历史 · auditor', section: 'Subagents' }]
     expect.soft(publish.mock.calls[0]?.[0]).toMatchObject(expected)
     expect.soft(final).toMatchObject(expected)
+    expect(await source.candidates(remote, request('lishi'))).toMatchObject(expected)
+  })
+
+  it('reuses title pinyin across local and peer publications and picks the original Session addresses', async () => {
+    const local = candidate(sid('local'), title)
+    const archived = candidate(sid('archived'), title)
+    const remote = sid('zr~01234567~peer')
+    const address = 'zr~89abcdef~peer'
+    const summary = { title, displayTitle: title, cwd }
+    const unrelated = { ...candidate(sid('other'), '其他事项'), cwd: '/work/协调者' }
+    const { source, ctx, workspaces } = await bench(noFiles, async () => ({ ok: true, value: [unrelated, archived, local] }), {
+      local: summary, archived: summary, [remote]: summary,
+      omitted: { displayTitle: '仅在缓存中', title: '仅在缓存中' },
+      other: { displayTitle: unrelated.label, title: unrelated.label, cwd: unrelated.cwd },
+      'zr~87654321~other': { displayTitle: '其他事项', title: '其他事项' },
+    })
+    await workspaces.update((draft) => { draft.archivedSessionIds = [archived.sessionId] })
+    const locate = vi.fn(() => address)
+    ctx.provide('zenSessionTargets', { locate, hostLabel: () => '协调者', refresh: () => Promise.resolve() })
+    const prepare = vi.spyOn(pinyinSearch, 'prepare')
+    onTestFinished(() => { prepare.mockRestore() })
+    const expected = [{ id: 'session:local', name: title }, { id: `session:${remote}`, name: title }]
+    for (const query of ['xie', 'xiet', 'xieti', 'xietia', 'xietiao', 'xtz']) {
+      const publish = vi.fn<(items: readonly InputTriggerCandidate[]) => void>()
+      const final = await source.candidates(session, { ...request(query), publish })
+      expect(publish.mock.calls.length).toBeGreaterThan(1)
+      for (const [items] of publish.mock.calls) expect(items, query).toMatchObject(expected)
+      expect(final, query).toMatchObject(expected)
+      expect(pick(source, final[0]!)).toMatchObject({ insert: { label: title, ref: local.mention } })
+      const text = `@${title} [DSH session target: ${address}]`
+      expect(pick(source, final[1]!)).toMatchObject({ insert: { label: title, ref: text, clipboardText: text } })
+    }
+    expect(prepare.mock.calls.filter(([text]) => text.includes('修改协调者'))).toHaveLength(1)
+    expect(prepare.mock.calls.filter(([text]) => text === '仅在缓存中')).toHaveLength(1)
+    expect(locate).toHaveBeenCalledWith(session.sessionId, remote)
+    expect(await source.candidates(session, request('ietiao'))).toEqual([])
+    expect(await source.candidates(session, request('xiediao'))).toEqual([])
+  })
+
+  it('searches the full peer catalog before truncation and keeps the Host order for local hits', async () => {
+    const first = candidate(sid('first'), title)
+    const second = candidate(sid('second'), 'xietiao')
+    const peer = sid('zr~01234567~older')
+    const newer = Array.from({ length: 50 }, (_, index) => [
+      `zr~01234567~row-${index}`, { displayTitle: 'Unrelated', title: 'Unrelated', updatedAt: UPDATED_AT },
+    ] as const)
+    const { source } = await bench(noFiles, async () => ({ ok: true, value: [first, second] }), {
+      ...Object.fromEntries(newer), [peer]: { displayTitle: title, title, updatedAt: CREATED_AT },
+    })
+    const publish = vi.fn<(items: readonly InputTriggerCandidate[]) => void>()
+    const final = await source.candidates(session, { ...request('xietiao'), publish })
+    expect(publish.mock.calls[0]?.[0]).toMatchObject([{ id: `session:${peer}` }])
+    expect(final.map(row => row.id)).toEqual(['session:first', 'session:second', `session:${peer}`])
+  })
+
+  it('keeps untitled local and peer directory labels searchable only by their original text', async () => {
+    const peer = sid('zr~01234567~peer')
+    const summary = { displayTitle: '协调者', cwd: '/work/协调者' }
+    const { source } = await bench(noFiles, () => Promise.reject(new Error('offline')), {
+      local: summary, [peer]: summary, untitled: { displayTitle: '  ', title: '  ' },
+    })
+    for (const query of ['xietiao', 'xtz']) {
+      const publish = vi.fn<(items: readonly InputTriggerCandidate[]) => void>()
+      expect(await source.candidates(session, { ...request(query), publish })).toEqual([])
+      expect(publish.mock.calls[0]?.[0]).toEqual([])
+    }
+    expect(await source.candidates(session, request('协调'))).toMatchObject([
+      { id: 'session:local', name: '协调者' }, { id: `session:${peer}`, name: '协调者' },
+    ])
+    expect(await source.candidates(session, request('untitled'))).toMatchObject([{ name: 'untitled' }])
+  })
+
+  it('keeps Host cwd hits for a path query without searching peer rows when file lookup rejects', async () => {
+    const native = candidate(sid('local'), title)
+    const { source } = await bench(() => Promise.reject(new Error('offline')), async () => ({ ok: true, value: [native] }), {
+      'zr~01234567~peer': { displayTitle: title, title, cwd },
+    })
+    const final = await source.candidates(session, request('/work/common'))
+    expect(final).toMatchObject([{ id: 'session:local', name: title }])
+    expect(pick(source, final[0]!)).toMatchObject({ insert: { ref: native.mention } })
   })
 
   it('filters ordinary Host candidates by title for a query', async () => {
@@ -340,7 +421,7 @@ describe('subagent mention discovery', () => {
     const summary = { displayTitle: 'Research', title: 'Research', cwd }
     const { source, ctx, workspaces } = await bench(noFiles, () => Promise.reject(new Error('offline')), {
       [remote]: summary, [archived]: summary, [local]: summary,
-      'zr~12345678~pinned': { displayTitle: 'Unrelated' },
+      'zr~12345678~pinned': { displayTitle: 'Unrelated', title: 'Unrelated' },
     })
     await workspaces.update((draft) => { draft.archivedSessionIds = [archived] })
     const locate = vi.fn(() => remote)
@@ -716,6 +797,37 @@ describe('candidates', () => {
     await expect(source.candidates(session, request('research'))).resolves.toEqual([
       expect.objectContaining({ name: 'Research', icon: 'session' }),
     ])
+  })
+
+  it('shows only files until the workspace archive list is available', async () => {
+    const { source, workspaces } = await bench(undefined, undefined, { source: { title: 'Research', displayTitle: 'Research' } })
+    await workspaces.update((draft) => { draft.phase = 'pending' })
+    const publish = vi.fn<(items: readonly InputTriggerCandidate[]) => void>()
+    const final = await source.candidates(session, { ...request(''), publish })
+    expect(final.map(item => item.id)).toEqual(['file:src', 'file:docs/a b.md'])
+    for (const [items] of publish.mock.calls) expect(items.some(item => item.icon === 'session')).toBe(false)
+  })
+
+  it('drops a result cancelled after both lookups settle while the peer catalog is refreshing', async () => {
+    const refresh = Promise.withResolvers<undefined>()
+    const controller = new AbortController()
+    const { source, sessions } = await bench(undefined, undefined, { 'zr~01234567~peer': { updatedAt: UPDATED_AT } })
+    vi.spyOn(sessions, 'refresh').mockReturnValue(refresh.promise)
+    const publish = vi.fn<(items: readonly InputTriggerCandidate[]) => void>()
+    const pending = source.candidates(session, { ...request('', { signal: controller.signal }), publish })
+    try {
+      await vi.waitFor(() => {
+        expect(sessions.retainInfo(session.sessionId).getSnapshot().referenceCount).toBe(1)
+        expect(publish.mock.lastCall?.[0].map(item => item.id)).toContain('session:source')
+      })
+      controller.abort()
+      publish.mockClear()
+      refresh.resolve(undefined)
+      await expect(pending).resolves.toEqual([])
+      expect(publish).not.toHaveBeenCalled()
+    } finally {
+      refresh.resolve(undefined)
+    }
   })
 
   it('drops a completed result when the query signal was superseded', async () => {
