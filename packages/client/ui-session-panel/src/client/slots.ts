@@ -1,5 +1,6 @@
 /** Session panel slot declarations and composed component props. */
 import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
+import type { ShortcutCatalogEntry } from '@deepseek-ai/dsh-client-shortcuts/client'
 import type {
   InjectFace, PropsLocale, PropsRenderFactories, PropsRenderSlots, PropsRuntime,
 } from '@deepseek-ai/dsh-client-ui-slots/client'
@@ -262,11 +263,12 @@ export type SessionPanelProbes = ReadonlyMap<string, boolean>
 
 /** Business face of the header toggle. */
 export interface SessionPanelToggleInjected {
-  /** Shared visibility, the room to dock, and ongoing work; bound as `useVisibility`, `useDockable`, and `useIsland`. */
+  /** Shared visibility, room to dock, ongoing work and effective shortcut bindings. */
   readonly hooks: {
     readonly visibility: ObservableSnapshot<SessionPanelVisibility>
     readonly dockable: ObservableSnapshot<SessionPanelDockable>
     readonly island: ObservableSnapshot<SessionIsland>
+    readonly shortcuts: ObservableSnapshot<readonly ShortcutCatalogEntry[]>
   }
   /**
    * Hold the Session's activities live while its toggle is mounted. Holds are

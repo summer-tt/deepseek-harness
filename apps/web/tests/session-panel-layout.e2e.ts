@@ -391,6 +391,124 @@ describe.skipIf(MODE === 'record')('web e2e: Session panel layout', () => {
     expect(tripwire.pageErrors).toEqual([])
   })
 
+  async function openNarrowChat(platform?: string) {
+    const chat = await newPanelPage(browser)
+    onTestFinished(() => chat.close())
+    const errors = watchConsole(chat)
+    await chat.emulateMedia({ reducedMotion: 'reduce' })
+    await chat.setViewportSize({ width: 1100, height: 1000 })
+    if (platform !== undefined) await chat.addInitScript((value) => { Object.defineProperty(navigator, 'platform', { value }) }, platform)
+    await chat.goto(scaffold.authenticatedUrl)
+    await openSeed(chat)
+    await shows(chat, null)
+    await chat.locator('[data-conversation-scroll]').click({ position: { x: 8, y: 8 } })
+    const press = async (key: string, presentation: 'docked' | 'overlay' | null) => {
+      await chat.keyboard.press(key)
+      await shows(chat, presentation)
+    }
+    return { chat, errors, press }
+  }
+
+  it('shares overlay and docking state between the session panel shortcut and button only in Chat', async () => {
+    const { chat, errors, press } = await openNarrowChat()
+    const panelKey = 'ControlOrMeta+Alt+BracketRight'
+    const toggle = chat.locator('[data-session-panel-toggle]')
+    await press(panelKey, 'overlay')
+    expect(await panelState(chat)).toMatchObject({ expanded: 'true', pinned: true })
+    await press(panelKey, null)
+    expect(await panelState(chat)).toMatchObject({ expanded: 'false', pinned: true })
+    const composer = chat.locator('[data-composer-input][contenteditable="true"]')
+    await composer.focus()
+    expect(await composer.evaluate(element => element === document.activeElement)).toBe(true)
+    await press(panelKey, 'overlay')
+    await press('Escape', null)
+    await press(panelKey, 'overlay')
+    await chat.locator('[data-conversation-scroll]').click({ position: { x: 8, y: 8 } })
+    await shows(chat, null)
+
+    await chat.setViewportSize({ width: 2200, height: 1000 })
+    await shows(chat, 'docked')
+    await press(panelKey, null)
+    expect(await panelState(chat)).toMatchObject({ expanded: 'false', pinned: false })
+    await toggle.click()
+    await shows(chat, 'docked')
+    await toggle.click()
+    await shows(chat, null)
+    await press(panelKey, 'docked')
+    expect(await panelState(chat)).toMatchObject({ expanded: 'true', pinned: true })
+
+    await chat.getByRole('tab', { name: 'Trajectory', exact: true }).click()
+    await chat.getByLabel('Trajectory timeline').waitFor()
+    expect(await toggle.isDisabled()).toBe(true)
+    expect(await toggle.getAttribute('aria-keyshortcuts')).toBeNull()
+    await toggle.hover()
+    await chat.getByRole('tooltip', { name: 'Switch to the Chat view to show the session panel', exact: true }).waitFor()
+    await chat.keyboard.press(panelKey)
+    expect(await chat.locator('[data-session-panel]').isVisible()).toBe(false)
+    await chat.getByRole('tab', { name: 'Chat', exact: true }).click()
+    await shows(chat, 'docked')
+    expect(errors).toEqual({ warnings: [], pageErrors: [] })
+  })
+
+  it.each([
+    { platform: 'Win32', primary: 'Control', aria: 'Control+Alt+', hint: 'Ctrl + Alt +' },
+    { platform: 'MacIntel', primary: 'Meta', aria: 'Alt+Meta+', hint: '⌥ ⌘' },
+    { platform: 'Linux x86_64', primary: 'Control', aria: 'Control+Alt+', hint: 'Ctrl Alt' },
+  ])('rebinds, removes, and restores the session panel shortcut on $platform', async ({ platform, primary, aria, hint }) => {
+    const { chat, errors, press } = await openNarrowChat(platform)
+    const panelKey = `${primary}+Alt+BracketRight`
+    const custom = `${primary}+Alt+BracketLeft`
+    const toggle = chat.locator('[data-session-panel-toggle]')
+    const checkToggle = async (key: '[' | ']' | null) => {
+      expect(await toggle.getAttribute('aria-keyshortcuts')).toBe(key === null ? null : aria + key)
+      const name = key === null ? 'Show session panel' : `Show session panel ${hint} ${key}`
+      await toggle.hover()
+      const tooltip = chat.getByRole('tooltip', { name, exact: true })
+      await tooltip.waitFor()
+      await chat.mouse.move(5, 5)
+      await tooltip.waitFor({ state: 'hidden' })
+    }
+    const dialog = chat.getByRole('dialog', { name: 'Keyboard shortcuts', exact: true })
+    const editor = dialog.getByRole('group', { name: 'Toggle session panel', exact: true })
+    const edit = async () => {
+      await chat.keyboard.press(`${primary}+Slash`)
+      await dialog.waitFor()
+      const button = dialog.getByRole('button', { name: 'Edit shortcut for Toggle session panel', exact: true })
+      expect(await button.count()).toBe(1)
+      await button.click()
+      await editor.waitFor()
+    }
+    const close = async () => {
+      await editor.waitFor({ state: 'hidden' })
+      await chat.keyboard.press('Escape')
+      await dialog.waitFor({ state: 'hidden' })
+    }
+
+    await checkToggle(']')
+    await edit()
+    await chat.keyboard.press(custom)
+    await close()
+    await checkToggle('[')
+    await press(panelKey, null)
+    await press(custom, 'overlay')
+    await press('Escape', null)
+
+    await edit()
+    await editor.getByRole('button', { name: 'Remove', exact: true }).click()
+    await dialog.getByRole('listitem').filter({ hasText: 'Toggle session panel' }).getByText('No shortcut').waitFor()
+    await close()
+    await checkToggle(null)
+    await press(custom, null)
+    await press(panelKey, null)
+
+    await edit()
+    await editor.getByRole('button', { name: 'Restore default', exact: true }).click()
+    await close()
+    await checkToggle(']')
+    await press(panelKey, 'overlay')
+    expect(errors).toEqual({ warnings: [], pageErrors: [] })
+  })
+
   it('resizes the transcript from either width handle beside the docked panel, moving only its start edge', async () => {
     onTestFailed(() => saveFailureShot(page, 'web-e2e-session-panel-width'))
     await openSession()

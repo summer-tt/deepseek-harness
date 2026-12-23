@@ -188,10 +188,12 @@ describe('web e2e: shortcut reference', () => {
         if (query === 'abc') await compareOrRefreshGolden(join(expected, `${locale}-empty.expected.md`),
           await captureStableAria(page, '[data-shortcut-modal="shortcuts"]', scaffold.workspaceCwd), mode)
       }
+      const toggleLabel = locale === 'zh-CN' ? '展开／收起左侧栏' : 'Toggle left sidebar'
       for (const query of [locale === 'zh-CN' ? '左侧栏' : 'toggle left', 'tgllft', 'toggle left sidebar']) {
         await page.getByRole('searchbox').fill(query)
-        expect(await dialog.getByRole('listitem').count()).toBe(1)
-        expect(await dialog.getByRole('listitem').textContent()).toContain(locale === 'zh-CN' ? '展开／收起左侧栏' : 'Toggle left sidebar')
+        const matches = query === '左侧栏' ? [toggleLabel, '聚焦左侧栏'] : [toggleLabel]
+        expect(await rows.count()).toBe(matches.length)
+        for (const name of matches) expect(await rows.getByText(name, { exact: true }).count()).toBe(1)
       }
       await page.keyboard.press(`${key}+Alt+Comma`)
       expect(await referenceNode!.evaluate(element => element.isConnected)).toBe(true)

@@ -38,6 +38,7 @@ const coreActionOrder = new Map<string, number>([
   'fontSize.decrease',
   'workspace.openLocal',
   'sidebar.right.toggle',
+  'session.panel.toggle',
   'workspace.files',
   'browser.new',
   'terminal.new',

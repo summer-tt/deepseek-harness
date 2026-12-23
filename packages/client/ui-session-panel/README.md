@@ -27,6 +27,10 @@ English | [中文](README.zh.md)
 
 The `@deepseek-ai/dsh-web-app` bundle loads this package by default. The toggle is the first Session header utility, before sharing and the schedule catalog. It is an icon button with the panel name and any [work on the Session island](#session-island) as its accessible name, a tooltip that says whether a press shows or hides the panel, shown after 500ms of hover or at once on keyboard focus, and `aria-expanded` for whether the panel shows.
 
+In the main Chat view, press `Command+Option+]` on macOS or `Ctrl+Alt+]` on Windows and Linux to show or hide the panel. This works in the composer as well as on the page, in both Desktop and Web. The shortcut and the header button share the same docking preference and overlay. The button's tooltip shows the current binding.
+
+Open Keyboard shortcuts with `Mod+/` or from Settings → General → Interaction and shortcuts → Edit shortcuts. Search for “Toggle session panel” to change, remove or reset the binding. `Mod` is Command on macOS and Control elsewhere.
+
 <a id="docking"></a>
 ### Docking and the overlay
 

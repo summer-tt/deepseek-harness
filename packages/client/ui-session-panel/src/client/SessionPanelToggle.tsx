@@ -5,6 +5,7 @@ import { Button, IconFlatListOutlineRegular, Tooltip } from '@deepseek-ai/dsh-cl
 import type {} from '@deepseek-ai/dsh-client-ui-responsive/client'
 import { panelElementId, toggleElementId } from './element-ids.ts'
 import { createBorderGlowController, type BorderGlowController } from './glow.ts'
+import { PANEL_TOGGLE } from './shortcut.ts'
 import type { SessionIslandPart, SessionPanelToggleProps } from './slots.ts'
 import { presentationOf } from './visibility.ts'
 import css from './SessionPanelToggle.module.css'
@@ -43,13 +44,14 @@ function Collapse({ shown, className, children }: { shown: boolean; className: s
  * @returns the header entry.
  */
 export function SessionPanelToggle({
-  sessionId, renderSlot, useDockable, useVisibility, useIsland, watchIsland, toggle, useMediaQuery, t,
+  sessionId, renderSlot, useDockable, useVisibility, useIsland, useShortcuts, watchIsland, toggle, useMediaQuery, t,
 }: SessionPanelToggleProps): ReactNode {
   const dockable = useDockable(entries => entries.get(sessionId))
   const shown = useVisibility(visibility => presentationOf(dockable === true, visibility, sessionId) !== 'hidden')
   const island = useIsland(entries => entries.get(sessionId)) ?? NO_ISLAND
   const reducedMotion = useMediaQuery('(prefers-reduced-motion: reduce)')
   const available = dockable !== undefined
+  const shortcut = useShortcuts(entries => available ? entries.find(entry => entry.id === PANEL_TOGGLE) : undefined)
   const open = available && shown
   const running = island.filter(part => part.count !== 0)
   const hasRunning = running.length > 0
@@ -85,10 +87,11 @@ export function SessionPanelToggle({
   // The name and the running work join with a space, as the referenced elements of a label do.
   const labelledBy = summarized ? `${nameId} ${islandId}` : nameId
   return (
-    <Tooltip label={label} side="bottom" delayMs={500}>
+    <Tooltip label={label} shortcutKeys={shortcut?.keys} side="bottom" delayMs={500}>
       <Button
         size="sm"
         id={toggleElementId(sessionId)}
+        aria-keyshortcuts={shortcut?.aria}
         className={css.trigger}
         aria-expanded={open}
         aria-controls={open ? panelElementId(sessionId) : undefined}

@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 /**
  * ui-session-panel plugin halves: the browser entry's dictionaries, fold
  * control Factory, header toggle, panel, Environment section, and project row
@@ -6,13 +7,15 @@
  * the panel activity lists and Session island it derives, fiber teardown
  * removing every contribution (HMR safety), and the inert node entry.
  */
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { SlotRegistry } from '@deepseek-ai/dsh-client-ui-renderer/client'
 import { StaticUiResponsive, stubConfigForm } from '@deepseek-ai/dsh-client-test-runtime'
 import { apply as applyLocale, inject as localeInject } from '@deepseek-ai/dsh-client-locale/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
+import { installKeyboard } from '../../shortcuts/src/client/dom.ts'
+import { ShortcutRegistry } from '../../shortcuts/src/client/registry.ts'
 import { apply, inject } from '../src/client/index.ts'
 import {
   SessionPanelActivityHub,
@@ -23,6 +26,7 @@ import type { ProjectRowInjected, SessionPanelInjected, SessionPanelToggleInject
 import { apply as applyNode } from '../src/index.ts'
 
 const SID = 'session-1' as SessionId
+const commandId = 'session.panel.toggle'
 
 /**
  * An activity source the test drives: `publish` reports one activity per given
@@ -69,12 +73,21 @@ function activityFixture(id: string, over: Partial<SessionPanelActivity> = {}) {
 const flush = (): Promise<void> => new Promise((resolve) => { queueMicrotask(() => { queueMicrotask(resolve) }) })
 
 afterEach(() => {
+  document.body.replaceChildren()
+  localStorage.clear()
+  vi.unstubAllGlobals()
   vi.restoreAllMocks()
 })
 
 /** Boot the browser half over a real slot tree that declares the header utilities and the Chat aside. */
-async function bench() {
+async function bench(registry = new ShortcutRegistry('web', 'linux')) {
   const ctx = new Context()
+  onTestFinished(async () => { await ctx.fiber.dispose() })
+  const current = createSnapshotStore<{ key: SessionId | undefined }>({ key: SID })
+  const panelInfo = createSnapshotStore<{ activePanelId: string | null }>({ activePanelId: null })
+  ctx.provide('shortcuts', registry)
+  ctx.provide('uiSession', { adapter: { current } })
+  ctx.provide('layout', { panelInfo })
   await ctx.plugin(SlotRegistry).await()
   ctx.slots.register({
     name: 'root',
@@ -92,7 +105,7 @@ async function bench() {
   ctx.locale.setLocale('zh')
   const fiber = ctx.plugin({ inject: [...inject], apply })
   await fiber.await()
-  return { ctx, fiber, host }
+  return { ctx, fiber, host, registry, current, panelInfo }
 }
 
 /** Inject face of one registration, called for the test Session. */
@@ -103,9 +116,116 @@ function faceOf(ctx: Context, slot: string, id: string | undefined): unknown {
   return face(SID)
 }
 
+async function keyboardBench(registry = new ShortcutRegistry('web', 'linux')) {
+  const b = await bench(registry)
+  const { platform, runtime } = registry
+  onTestFinished(installKeyboard(window, registry, undefined, runtime === 'desktop' && platform !== 'linux'))
+  const toggle = faceOf(b.ctx, 'conversation.session.header.utilities', 'session-panel') as SessionPanelToggleInjected
+  const panel = faceOf(b.ctx, 'conversation.chat.aside', undefined) as SessionPanelInjected
+  const attach = panel.createProbeRef(SID, 'main')
+  attach(document.createElement('span'))
+  const press = (target: Element = document.body, options: KeyboardEventInit = {}) => {
+    const event = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, key: ']', code: 'BracketRight',
+      altKey: true, ctrlKey: platform !== 'macos', metaKey: platform === 'macos', ...options })
+    target.dispatchEvent(event)
+    return event.defaultPrevented
+  }
+  return { ...b, panel, toggle, attach, press, visibility: () => panel.hooks.visibility.getSnapshot() }
+}
+
+describe('Session panel keyboard shortcut', () => {
+  it.each([
+    ['desktop', 'macos'], ['desktop', 'windows'], ['desktop', 'linux'],
+    ['web', 'macos'], ['web', 'windows'], ['web', 'linux'],
+  ] as const)('toggles the same overlay as the header on %s %s and unregisters on disposal', async (runtime, platform) => {
+    const registry = new ShortcutRegistry(runtime, platform)
+    const { ctx, fiber, press, toggle, visibility } = await keyboardBench(registry)
+    const row = () => registry.catalog.getSnapshot().find(entry => entry.id === commandId)
+    expect(toggle.hooks.shortcuts).toBe(registry.catalog)
+    expect(row()).toMatchObject({ label: '显示或隐藏会话面板', dispatch: 'local', issue: null, conflicts: [], modified: false })
+    ctx.locale.setLocale('en')
+    registry.refreshLabels()
+    expect(row()?.label).toBe('Toggle session panel')
+    expect(press()).toBe(true)
+    expect(visibility()).toEqual({ pinned: true, overlay: SID })
+    toggle.toggle(SID)
+    expect(visibility().overlay).toBeNull()
+    await fiber.dispose()
+    expect(row()).toBeUndefined()
+    expect(press()).toBe(false)
+  })
+
+  it('shares the docking preference with the header and ignores auto-repeat', async () => {
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(private readonly report: ResizeObserverCallback) {}
+      observe(target: Element) { this.report([{ target, contentRect: { width: 1 } } as ResizeObserverEntry], this) }
+      unobserve() {}
+      disconnect() {}
+    })
+    const { toggle, press, visibility } = await keyboardBench()
+    press()
+    expect(visibility()).toEqual({ pinned: false, overlay: null })
+    press(document.body, { repeat: true })
+    expect(visibility().pinned).toBe(false)
+    toggle.toggle(SID)
+    expect(visibility().pinned).toBe(true)
+  })
+
+  it('follows the visible Session and skips other main panels, absent Sessions and detached probes', async () => {
+    const { panel, current, panelInfo, attach, press, visibility } = await keyboardBench()
+    const other = 'session-2' as SessionId
+    panel.createProbeRef(other, 'other')(document.createElement('span'))
+    current.set({ key: other })
+    press()
+    expect(visibility().overlay).toBe(other)
+    press()
+    expect(visibility().overlay).toBeNull()
+    panelInfo.set({ activePanelId: 'settings' })
+    press()
+    expect(visibility().overlay).toBeNull()
+    panelInfo.set({ activePanelId: null })
+    current.set({ key: undefined })
+    press()
+    expect(visibility().overlay).toBeNull()
+    current.set({ key: SID })
+    attach(null)
+    press()
+    expect(visibility().overlay).toBeNull()
+  })
+
+  it('accepts the main composer and protects IME, dialogs, other editors, terminals and embedded views', async () => {
+    const { registry, press, visibility } = await keyboardBench(new ShortcutRegistry('desktop', 'windows'))
+    document.body.innerHTML = `
+      <div data-conversation-content data-conversation-variant="main"><div data-composer-input contenteditable="true"></div></div>
+      <div data-conversation-variant="embedded"><div data-composer-input contenteditable="true"></div></div>
+      <div data-sidebar-right-session><div data-composer-input contenteditable="true"></div></div>
+      <input><textarea></textarea><div contenteditable="true"></div><div class="xterm"></div><iframe></iframe><webview></webview>`
+    const main = document.querySelector('[data-composer-input]')!
+    expect(press(main)).toBe(true)
+    expect(visibility().overlay).toBe(SID)
+    for (const target of document.querySelectorAll('input, textarea, [contenteditable], .xterm, iframe, webview')) {
+      if (target !== main) expect(press(target), target.outerHTML).toBe(false)
+    }
+    for (const source of ['iframe', 'webview'] as const) {
+      const gesture = { code: 'BracketRight', control: true, alt: true, shift: false, meta: false,
+        repeat: false, composing: false, defaultPrevented: false }
+      expect(registry.dispatch(gesture, { source, region: 'page', modal: null, target: null }, vi.fn()).status).toBe('pass')
+    }
+    const dialog = document.createElement('div')
+    dialog.setAttribute('role', 'dialog')
+    dialog.setAttribute('aria-modal', 'true')
+    document.body.append(dialog)
+    expect(press(main)).toBe(false)
+    press(dialog)
+    dialog.remove()
+    expect(press(main, { isComposing: true })).toBe(false)
+    expect(visibility().overlay).toBe(SID)
+  })
+})
+
 describe('ui-session-panel browser half', () => {
   it('declares the services it binds', () => {
-    expect(inject).toEqual(['slots', 'locale', 'remote', 'uiResponsive'])
+    expect(inject).toEqual(['slots', 'locale', 'remote', 'uiResponsive', 'shortcuts', 'uiSession', 'layout'])
   })
 
   it('registers the fold control and row details Factories, the toggle first among the header utilities, the panel in the Chat aside, the Environment section, and the project row', async () => {
@@ -129,8 +249,7 @@ describe('ui-session-panel browser half', () => {
     const panel = faceOf(ctx, 'conversation.chat.aside', undefined) as SessionPanelInjected
     expect(toggle.hooks.visibility).toBe(panel.hooks.visibility)
     const attach = panel.createProbeRef(SID, 'main')
-    // The node suite has no DOM or ResizeObserver; the probe enters without room and stays unobserved.
-    attach({} as HTMLElement)
+    attach(document.createElement('span'))
     expect(panel.hooks.probes.getSnapshot().get('main')).toBe(false)
     expect(toggle.hooks.dockable.getSnapshot().get(SID)).toBe(false)
     toggle.toggle(SID)

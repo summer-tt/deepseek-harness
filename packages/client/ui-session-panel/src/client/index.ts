@@ -23,6 +23,7 @@ import { PanelFold } from './PanelFold.tsx'
 import { ProjectRow } from './ProjectRow.tsx'
 import { SessionPanel } from './SessionPanel.tsx'
 import { SessionPanelToggle } from './SessionPanelToggle.tsx'
+import { registerPanelShortcut } from './shortcut.ts'
 import { ENVIRONMENT_SECTION_ID, sectionSource } from './sections.ts'
 import type {
   ProjectRowInjected, SessionPanelInjected, SessionPanelToggleInjected,
@@ -56,10 +57,9 @@ declare module '@deepseek-ai/cordis' {
 }
 
 /**
- * Required services: the slot registry, dictionaries, the Host facts of the Remote carrier, and the `uiResponsive`
- * owner of the panel's `useMediaQuery` prop.
+ * Panel slots, copy, Host facts, responsive hooks and the shortcut's active main Session and layout.
  */
-export const inject = ['slots', 'locale', 'remote', 'uiResponsive']
+export const inject = ['slots', 'locale', 'remote', 'uiResponsive', 'shortcuts', 'uiSession', 'layout']
 
 /**
  * Client plugin body: register the dictionaries, provide `sessionPanelActivities`,
@@ -72,6 +72,7 @@ export function apply(ctx: ClientContext): void {
   const t = ctx.locale.bind(NS)
   const state = new SessionPanelState()
   ctx.effect(() => () => { state.dispose() }, 'ui-session-panel: overlay follower and dock probes')
+  ctx.effect(() => registerPanelShortcut(ctx, state), 'ui-session-panel: toggle shortcut')
   const activities = new SessionPanelActivityHub()
   const sections = sectionSource(ctx, activities.registeredActivities)
   const island = islandSource(activities, sections)
@@ -98,7 +99,7 @@ export function apply(ctx: ClientContext): void {
       'conversation.session.panel.activity.icon': { kind: 'keyed', scope: 'session', inline: true },
     },
     inject: (): SessionPanelToggleInjected => ({
-      hooks: { visibility: state.visibility, dockable: state.dockable, island },
+      hooks: { visibility: state.visibility, dockable: state.dockable, island, shortcuts: ctx.shortcuts.catalog },
       toggle: (sessionId) => { state.toggle(sessionId) },
       watchIsland: sessionId => activities.hold(sessionId),
     }),
