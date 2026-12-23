@@ -430,6 +430,15 @@ export const InputBar = memo(function InputBar({
     focusDraftEditor(editor, () => { revealDraftSelection(scrollRef) })
   }, [editor])
 
+  // Horizontal keyboard navigation targets this occurrence, including when
+  // another view shares its editor. Restore Lexical's selection on the new root.
+  useLayoutEffect(() => {
+    const root = editorRef.current
+    if (root === null || !editable) return
+    root.addEventListener('dsh:focus-composer', focusComposer)
+    return () => { root.removeEventListener('dsh:focus-composer', focusComposer) }
+  }, [editable, focusComposer])
+
   const onCommandPress = useCallback(() => { editorRef.current?.focus({ preventScroll: true }) }, [])
   const onToggleCommandMenu = useCallback((): void => {
     if (keyboard === undefined) return

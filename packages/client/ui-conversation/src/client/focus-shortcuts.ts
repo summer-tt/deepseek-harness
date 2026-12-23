@@ -5,7 +5,7 @@ import type {
 } from '@deepseek-ai/dsh-client-shortcuts/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import {
-  halfPageScrollTop, resolveComposerFocusTarget, resolveConversationScrollTarget,
+  halfPageScrollTop, isVisibleTarget, resolveComposerFocusTarget, resolveConversationScrollTarget,
   sideOwnersOf, type ConversationFocusTarget, type FocusRegions,
 } from './focus-targets.ts'
 
@@ -155,7 +155,7 @@ export function installConversationFocusShortcuts(
       const editor = target.content.querySelector<HTMLElement>('[data-composer-input]')
       if (scope === undefined || conversation === undefined || editor === null
         || editor.getAttribute('contenteditable') === 'false' || editor.getAttribute('aria-disabled') === 'true'
-        || editor.closest('[inert]') !== null) {
+        || !isVisibleTarget(editor)) {
         return unavailable()
       }
       return {

@@ -260,16 +260,24 @@ export function apply(ctx: ClientContext): void {
         label: () => t(labelKey),
         aliases: direction === 'left' ? ['聚焦左侧栏', 'focus left'] : ['聚焦右侧栏', 'focus right'],
         defaults: focusBinding(direction === 'left' ? 'KeyH' : 'KeyL'),
-        regions: ['page'],
+        regions: ['page', 'editable'],
         modals: [],
         dispatch: 'local',
         resolve: (context) => {
           if (context.source === 'iframe' || context.source === 'webview') return { status: 'pass' }
-          if (context.region !== 'page' || context.modal !== null) return { status: 'pass' }
+          if (context.region === 'terminal' || context.modal !== null) return { status: 'pass' }
           if (typeof document === 'undefined') return { status: 'pass' }
           const element = context.target ?? document.activeElement
           const protectedAncestor = element?.closest('iframe, webview, [inert], [role="dialog"][aria-modal="true"], [data-menu-popup], [role="menu"]') ?? null
           if (protectedAncestor !== null) return { status: 'pass' }
+          if (context.region === 'editable') {
+            const editor = focusNavigator.adjacentComposer(element, direction)
+            if (editor === undefined) return { status: 'pass' }
+            return { status: 'handled', run: () => {
+              editor.dispatchEvent(new Event('dsh:focus-composer'))
+              if (editor.ownerDocument.activeElement !== editor) editor.focus({ preventScroll: true })
+            } }
+          }
           const current: FocusRegion = focusRegionOf(element)
           const next = adjacentFocusRegion(current, direction)
           if (next === undefined) return { status: 'handled', run: () => {} }

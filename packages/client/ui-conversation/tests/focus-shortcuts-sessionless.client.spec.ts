@@ -110,4 +110,13 @@ describe('sessionless focus composer command', () => {
       status: 'blocked', reason: 'Composer unavailable',
     })
   })
+
+  it('does not take over document background focus for a sessionless target', () => {
+    const b = bench()
+    const focusComposer = vi.fn()
+    b.targets.push({ variant: 'main', content: b.content, focusComposer })
+    expect(focusCommand(b).resolve(b.context(document.body))).toEqual({ status: 'pass' })
+    expect(focusCommand(b).resolve(b.context(document.documentElement))).toEqual({ status: 'pass' })
+    expect(focusComposer).not.toHaveBeenCalled()
+  })
 })

@@ -34,6 +34,18 @@ const el = (tag: string, attrs: Record<string, string> = {}) => {
   for (const [name, value] of Object.entries(attrs)) node.setAttribute(name, value)
   return node
 }
+function modelButton(parent: Element, attributes: Record<string, string> = {}, options: {
+  type?: string | null
+  disabled?: boolean
+} = {}) {
+  const button = document.createElement('button')
+  if (options.type !== null) button.setAttribute('type', options.type ?? 'button')
+  for (const [name, value] of Object.entries(attributes)) button.setAttribute(name, value)
+  if (options.disabled === true) button.disabled = true
+  button.tabIndex = 0
+  parent.append(button)
+  return button
+}
 const prevented = (events: readonly KeyboardEvent[]) => events.map(event => event.defaultPrevented)
 afterEach(() => { document.body.replaceChildren(); vi.restoreAllMocks() })
 
@@ -47,7 +59,8 @@ function occurrence(variant: 'main' | 'embedded', sessionId: string, parent: Ele
   const seat = el('div', { 'data-composer-seat': '', 'data-composer-region': 'composer', 'data-conversation-region': 'composer' })
   const root = el('div', { 'data-composer-input': '', contenteditable: 'true' })
   root.tabIndex = 0
-  seat.append(root); scroll.append(seat); content.append(frame, scroll); parent.append(content)
+  const card = el('div', { 'data-composer-card': '', tabindex: '-1' })
+  card.append(root); seat.append(card); scroll.append(seat); content.append(frame, scroll); parent.append(content)
   const runtime: DraftEditorRuntime = new DraftEditorRuntime({ onUpdate: () => { runtime.refreshProjection() },
     quoteLabels: () => ({ remove: 'Remove quote' }), openReference: () => false, lexicon: () => new Map(), resolveLexicon: () => undefined })
   const dispose = runtime.register()
@@ -66,7 +79,7 @@ function occurrence(variant: 'main' | 'embedded', sessionId: string, parent: Ele
   runtime.setDraft('keep draft')
   select(2, 6)
   return {
-    content, scroll, root, frame,
+    content, scroll, root, frame, card,
     caret: (offset: number) => { root.focus(); select(offset, offset) },
     target: { variant, content, sessionId: sessionId as SessionId } satisfies ConversationFocusTarget,
     draft: () => runtime.editor.getEditorState().read(() => $getRoot().getTextContent()),
@@ -89,8 +102,15 @@ function bench(runtime: 'desktop' | 'web' = 'desktop', platform: 'macos' | 'wind
   const main = occurrence('main', 'session-main', document.body)
   const embedded = occurrence('embedded', 'session-embedded', document.body)
   const focus = vi.fn()
-  const scope = { get: (name: string) => name === 'conversation' ? { input: { for: () => ({ focus }) } } : undefined }
-  const sessions = { scope: vi.fn((id: SessionId) => id === 'session-main' ? scope : undefined) } as unknown as ISessions
+  const embeddedFocus = vi.fn()
+  const scopeFor = (spy: ReturnType<typeof vi.fn>) => ({
+    get: (name: string) => name === 'conversation' ? { input: { for: () => ({ focus: spy }) } } : undefined,
+  })
+  const mainScope = scopeFor(focus)
+  const embeddedScope = scopeFor(embeddedFocus)
+  const sessions = {
+    scope: vi.fn((id: SessionId) => id === 'session-main' ? mainScope : id === 'session-embedded' ? embeddedScope : undefined),
+  } as unknown as ISessions
   const navigations: [string, string][] = []
   const targets = new Set<ChatTurnTarget>([
     { element: main.frame, occurrence: 'main', navigate: (command) => { navigations.push(['main', command]) } },
@@ -109,7 +129,7 @@ function bench(runtime: 'desktop' | 'web' = 'desktop', platform: 'macos' | 'wind
     registry.configure({ ...registry.config.getSnapshot(), revision: `revision-${String(++revision)}` as ShortcutConfigSnapshot['revision'],
       document: { schemaVersion: 1, profiles: { [`${runtime}:${platform}`]: bindings } } })
   }
-  return { main, embedded, focus, navigations, configure }
+  return { main, embedded, focus, embeddedFocus, navigations, configure }
 }
 
 describe('composer-focused navigation shortcuts', () => {
@@ -143,11 +163,172 @@ describe('composer-focused navigation shortcuts', () => {
       const defaults = [
         press(b.main.root, 'u', { ...primary, altKey: true }), press(b.main.root, 'd', { ...primary, altKey: true }),
         press(b.main.root, 'up', { ...primary, shiftKey: true }), press(b.main.root, 'down', { ...primary, shiftKey: true }),
+        press(b.main.root, 'home', { ...primary, shiftKey: true }), press(b.main.root, 'end', { ...primary, shiftKey: true }),
       ]
-      expect(prevented(defaults)).toEqual([true, true, true, true])
-      expect([b.main.scroll.scrollTop, b.navigations]).toEqual([800, [['main', 'previous'], ['main', 'next']]])
+      expect(prevented(defaults)).toEqual([true, true, true, true, true, true])
+      expect([b.main.scroll.scrollTop, b.navigations]).toEqual([800,
+        [['main', 'previous'], ['main', 'next'], ['main', 'first'], ['main', 'last']]])
     },
   )
+  it.each(['macos', 'windows', 'linux'] as const)(
+    'navigates first and last turns from the focused main and embedded composer on desktop %s', (platform) => {
+      const b = bench('desktop', platform)
+      const selection = b.main.selection()
+      b.main.root.focus()
+      expect(prevented([press(b.main.root, 'home', { ctrlKey: true }), press(b.main.root, 'end', { ctrlKey: true })]))
+        .toEqual([true, true])
+      expect(b.navigations).toEqual([['main', 'first'], ['main', 'last']])
+      expect([b.main.draft(), b.main.selection()]).toEqual(['keep draft', selection])
+      b.embedded.root.focus()
+      expect(prevented([press(b.embedded.root, 'end', { ctrlKey: true }), press(b.embedded.root, 'home', { ctrlKey: true })]))
+        .toEqual([true, true])
+      expect(b.navigations).toEqual([['main', 'first'], ['main', 'last'], ['embedded', 'last'], ['embedded', 'first']])
+      expect([b.embedded.draft(), b.embedded.selection()]).toEqual(['keep draft', selection])
+      b.main.root.focus()
+      for (const key of ['home', 'end'] as const) press(b.main.root, key)
+      expect(b.navigations).toHaveLength(4)
+    },
+  )
+  it.each(['body', 'documentElement'] as const)(
+    'navigates main-session turns and half pages from %s focus', (focus) => {
+      const b = bench('desktop', 'linux')
+      const selection = b.main.selection()
+      const target = focus === 'body' ? document.body : document.documentElement
+      expect(prevented([press(target, 'home', { ctrlKey: true }), press(target, 'd', { ctrlKey: true })]))
+        .toEqual([true, true])
+      expect([b.main.scroll.scrollTop, b.navigations]).toEqual([1000, [['main', 'first']]])
+      expect(prevented([press(target, 'end', { ctrlKey: true }), press(target, 'u', { ctrlKey: true })]))
+        .toEqual([true, true])
+      expect([b.main.scroll.scrollTop, b.navigations]).toEqual([800, [['main', 'first'], ['main', 'last']]])
+      expect(prevented([press(target, 'up', { ctrlKey: true }), press(target, 'down', { ctrlKey: true })]))
+        .toEqual([true, true])
+      expect(b.navigations).toEqual([['main', 'first'], ['main', 'last'], ['main', 'previous'], ['main', 'next']])
+      expect(b.embedded.scroll.scrollTop).toBe(800)
+      expect([b.main.draft(), b.main.selection()]).toEqual(['keep draft', selection])
+    },
+  )
+  it('navigates main-session turns and half pages after background focus becomes active', () => {
+    const b = bench('desktop', 'linux')
+    b.main.root.focus()
+    document.body.tabIndex = -1
+    document.body.focus()
+    expect(document.activeElement).toBe(document.body)
+    expect(prevented([
+      press(document.activeElement as Element, 'home', { ctrlKey: true }),
+      press(document.activeElement as Element, 'd', { ctrlKey: true }),
+    ])).toEqual([true, true])
+    expect([b.main.scroll.scrollTop, b.navigations]).toEqual([1000, [['main', 'first']]])
+    expect(press(document.activeElement as Element, 'i').defaultPrevented).toBe(true)
+    expect(b.focus).toHaveBeenCalledOnce()
+  })
+  it.each(['body', 'documentElement'] as const)(
+    'focuses the unique main composer with i from %s focus', (focus) => {
+      const b = bench('desktop', 'linux')
+      const selection = b.main.selection()
+      const target = focus === 'body' ? document.body : document.documentElement
+      expect(press(target, 'i').defaultPrevented).toBe(true)
+      expect(b.focus).toHaveBeenCalledOnce()
+      expect([b.main.draft(), b.main.selection()]).toEqual(['keep draft', selection])
+    },
+  )
+  it('does not focus a disabled main composer from document background i', () => {
+    const b = bench('desktop', 'linux')
+    b.main.root.setAttribute('contenteditable', 'false')
+    press(document.body, 'i')
+    expect(b.focus).not.toHaveBeenCalled()
+    b.main.root.setAttribute('contenteditable', 'true')
+    b.main.root.setAttribute('aria-disabled', 'true')
+    press(document.body, 'i')
+    expect(b.focus).not.toHaveBeenCalled()
+  })
+  it.each(['main', 'embedded'] as const)(
+    'focuses the %s composer from its ordinary composer-card button with i', (variant) => {
+      const b = bench('desktop', 'linux')
+      const selection = b.main.selection()
+      const owner = variant === 'main' ? b.main : b.embedded
+      const other = variant === 'main' ? b.embedded : b.main
+      const button = variant === 'main'
+        ? modelButton(owner.card)
+        : modelButton(owner.card, { 'aria-haspopup': 'dialog', 'aria-expanded': 'false' })
+      button.focus()
+      expect(prevented([
+        press(button, 'u', { ctrlKey: true }), press(button, 'd', { ctrlKey: true }),
+        press(button, 'up', { ctrlKey: true }), press(button, 'down', { ctrlKey: true }),
+        press(button, 'home', { ctrlKey: true }), press(button, 'end', { ctrlKey: true }),
+      ])).toEqual([false, false, false, false, false, false])
+      expect([b.main.scroll.scrollTop, b.embedded.scroll.scrollTop, b.navigations]).toEqual([800, 800, []])
+      expect(press(button, 'i').defaultPrevented).toBe(true)
+      expect(variant === 'main' ? b.focus : b.embeddedFocus).toHaveBeenCalledOnce()
+      expect(variant === 'main' ? b.embeddedFocus : b.focus).not.toHaveBeenCalled()
+      expect([owner.draft(), owner.selection()]).toEqual(['keep draft', selection])
+      expect([other.draft(), other.selection()]).toEqual(['keep draft', selection])
+    },
+  )
+  it('focuses from plain and closed-menu composer-card buttons', () => {
+    const b = bench('desktop', 'linux')
+    const selection = b.main.selection()
+    const buttons = [
+      modelButton(b.main.card),
+      modelButton(b.main.card, { 'aria-haspopup': 'dialog', 'aria-expanded': 'false' }),
+      modelButton(b.main.card, { 'aria-haspopup': 'menu', 'aria-expanded': 'false' }),
+    ]
+    for (const button of buttons) {
+      button.focus()
+      expect(press(button, 'i').defaultPrevented).toBe(true)
+    }
+    expect(b.focus).toHaveBeenCalledTimes(3)
+    expect([b.main.draft(), b.main.selection()]).toEqual(['keep draft', selection])
+  })
+  it('protects expanded, non-ordinary, overlaid, modal, terminal, editor-internal, and IME model buttons', () => {
+    const b = bench('desktop', 'linux')
+    const nonButton = el('div', { role: 'button', 'aria-haspopup': 'dialog', 'aria-expanded': 'false', tabindex: '0' })
+    b.main.card.append(nonButton)
+    const controls: HTMLElement[] = [
+      modelButton(b.main.card, { 'aria-expanded': 'true' }),
+      modelButton(b.main.card, { 'aria-haspopup': 'menu', 'aria-expanded': 'true' }),
+      modelButton(b.main.card, {}, { type: 'submit' }),
+      modelButton(b.main.card, {}, { type: 'reset' }),
+      modelButton(b.main.card, {}, { type: null }),
+      modelButton(b.main.card, {}, { disabled: true }),
+      nonButton,
+    ]
+    const overlay = el('div', { 'data-composer-overlay': '' })
+    b.main.card.append(overlay)
+    const terminal = el('div', { class: 'xterm' })
+    b.main.card.append(terminal)
+    const editorButton = modelButton(b.main.root)
+    controls.push(modelButton(overlay), modelButton(terminal), editorButton)
+    for (const control of controls) {
+      control.focus()
+      expect(press(control, 'i').defaultPrevented, control.outerHTML.slice(0, 120)).toBe(false)
+    }
+    expect(b.focus).not.toHaveBeenCalled()
+
+    const menu = el('div', { 'data-menu-popup': '' })
+    const menuButton = modelButton(menu)
+    b.main.card.append(menu)
+    menuButton.focus()
+    press(menuButton, 'i')
+    expect(b.focus).not.toHaveBeenCalled()
+    menu.remove()
+
+    const modal = el('div', { role: 'dialog', 'aria-modal': 'true' })
+    document.body.append(modal)
+    const modalButton = modelButton(b.main.card)
+    modalButton.focus()
+    press(modalButton, 'i')
+    expect(b.focus).not.toHaveBeenCalled()
+    modal.remove()
+
+    fireEvent.compositionStart(modalButton)
+    expect(press(modalButton, 'i').defaultPrevented).toBe(false)
+    expect(b.focus).not.toHaveBeenCalled()
+    fireEvent.compositionEnd(modalButton)
+    fireEvent.keyUp(modalButton)
+    expect(press(modalButton, 'i').defaultPrevented).toBe(true)
+    expect(b.focus).toHaveBeenCalledOnce()
+    editorButton.remove()
+  })
   it('honors customized and cleared bindings while leaving keys to the target and history', () => {
     const b = bench('desktop', 'linux')
     const targetKeys: string[] = []
@@ -215,16 +396,23 @@ describe('composer-focused navigation shortcuts', () => {
     const disabled = Object.assign(document.createElement('div'), { tabIndex: 0 })
     disabled.setAttribute('data-composer-input', '')
     disabled.setAttribute('contenteditable', 'false')
+    const sidebar = el('aside', { 'data-sidebar': '' })
+    const sidebarButton = document.createElement('button')
+    sidebar.append(sidebarButton)
+    const outside = document.createElement('button')
+    document.body.append(sidebar, outside)
     b.main.content.append(input, textarea, select, ordinary, terminal, disabled)
-    for (const target of [input, textarea, select, ordinary, terminal, disabled]) {
+    for (const target of [input, textarea, select, ordinary, terminal, disabled, sidebarButton, outside]) {
       target.focus()
-      for (const key of ['u', 'd', 'up', 'down'] as const) {
+      for (const key of ['u', 'd', 'up', 'down', 'home', 'end'] as const) {
         expect(press(target, key, { ctrlKey: true }).defaultPrevented).toBe(false)
       }
+      if (target !== sidebarButton) expect(press(target, 'i').defaultPrevented).toBe(false)
     }
+    expect(b.focus).not.toHaveBeenCalled()
     b.main.root.focus()
-    for (const key of ['up', 'down'] as const) expect(press(b.main.root, key).defaultPrevented).toBe(false)
-    for (const key of ['home', 'end'] as const) expect(press(b.main.root, key, { ctrlKey: true }).defaultPrevented).toBe(false)
+    for (const key of ['up', 'down', 'home', 'end'] as const) press(b.main.root, key)
+    expect(b.navigations).toEqual([])
     expect(press(b.main.root, 'i').defaultPrevented).toBe(false)
     expect(b.focus).not.toHaveBeenCalled()
     const page = document.createElement('button')
@@ -256,5 +444,12 @@ describe('composer-focused navigation shortcuts', () => {
     expect([press(b.main.root, 'd', { ctrlKey: true, isComposing: true }).defaultPrevented, b.main.scroll.scrollTop])
       .toEqual([false, 800])
     expect([press(b.main.root, 'u', { ctrlKey: true }).defaultPrevented, b.main.scroll.scrollTop]).toEqual([true, 600])
+    fireEvent.compositionStart(document.body)
+    expect(press(document.body, 'i').defaultPrevented).toBe(false)
+    expect(b.focus).not.toHaveBeenCalled()
+    fireEvent.compositionEnd(document.body)
+    fireEvent.keyUp(document.body)
+    expect(press(document.body, 'i').defaultPrevented).toBe(true)
+    expect(b.focus).toHaveBeenCalledOnce()
   })
 })

@@ -1,6 +1,6 @@
-/** Composer-focused half-page navigation keeps the focused draft, selection, and stable transcript geometry in Web. */
+/** Composer-focused navigation keeps the focused draft, selection, and stable transcript geometry in Web. */
 import { chromium, type Browser, type Page } from 'playwright'
-import { afterAll, beforeAll, describe, expect, it, onTestFailed } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import type { ChatScrollFixture } from './chat-scroll-fixture.ts'
 import { createChatScrollFixture } from './chat-scroll-fixture.ts'
 import { launchWebScaffold, seedSession, watchConsole, type WebScaffold } from './scaffold.ts'
@@ -15,7 +15,12 @@ const SESSION_ID = 'composer-navigation-scroll-e2e'
 const DRAFT = 'test draft 387'
 const HALF_UP = 'ControlOrMeta+Alt+KeyU'
 const HALF_DOWN = 'ControlOrMeta+Alt+KeyD'
+const TURN_FIRST = 'ControlOrMeta+Shift+Home'
+const TURN_LAST = 'ControlOrMeta+Shift+End'
+const TURN_PREVIOUS = 'ControlOrMeta+Shift+ArrowUp'
+const TURN_NEXT = 'ControlOrMeta+Shift+ArrowDown'
 const TOLERANCE = 2
+const COMPOSER_STATE = { focused: true, text: DRAFT, selected: 'st dr', anchor: 2, focus: 7 }
 
 interface TurnMark {
   readonly turn: string
@@ -32,6 +37,8 @@ interface Snapshot {
   readonly selected: string
   readonly anchor: number | null
   readonly focus: number | null
+  readonly active: string
+  readonly activeTranscript: boolean
   readonly marks: readonly TurnMark[]
 }
 
@@ -55,6 +62,9 @@ function snapshot(page: Page): Promise<Snapshot> {
       selected: selection?.toString() ?? '',
       anchor: selection === null ? null : selection.anchorOffset,
       focus: selection === null ? null : selection.focusOffset,
+      active: document.activeElement?.tagName ?? '',
+      activeTranscript: document.activeElement instanceof Element
+        && document.activeElement.closest('[data-conversation-scroll]') !== null,
       marks: [...port.querySelectorAll<HTMLElement>('[data-chat-anchor-key]:not([hidden])')].flatMap((element) => {
         const rect = element.getBoundingClientRect()
         const turn = element.getAttribute('data-chat-turn') ?? ''
@@ -152,21 +162,46 @@ function expectMarkerShift(before: Snapshot, after: Snapshot, expected: number, 
   ).toBeLessThanOrEqual(TOLERANCE)
 }
 
+function expectMarkerMoved(before: Snapshot, after: Snapshot, sign: 1 | -1, label: string): void {
+  const shift = commonMarkerShift(before, after)
+  if (shift === undefined) {
+    throw new Error(`${label}: no visible turn marker survived: ${JSON.stringify({ before, after })}`)
+  }
+  expect(sign * shift.delta, `${label}: turn ${shift.turn} moved ${shift.delta}px`).toBeGreaterThan(0)
+}
+
+function composerState(state: Snapshot) {
+  return {
+    focused: state.focused, text: state.text, selected: state.selected, anchor: state.anchor, focus: state.focus,
+  }
+}
+
+function expectComposerPreserved(state: Snapshot, label: string): void {
+  expect(composerState(state), `${label}: focus, draft, and selection must survive`).toEqual(COMPOSER_STATE)
+}
+
+async function expectComposerRestored(page: Page, label: string): Promise<void> {
+  await expect.poll(async () => composerState(await snapshot(page)), { timeout: 15_000 }).toEqual(COMPOSER_STATE)
+  expect((await snapshot(page)).focused, label).toBe(true)
+}
+
+async function pressComposerKey(page: Page, key: string): Promise<{ before: Snapshot; after: Snapshot }> {
+  const before = await snapshot(page)
+  await page.keyboard.press(key)
+  await settle(page)
+  const after = await snapshot(page)
+  expectComposerPreserved(after, key)
+  return { before, after }
+}
+
 describe('web e2e: composer navigation scroll', () => {
   let scaffold: WebScaffold
   let browser: Browser
-  let page: Page
-  let tripwire: ReturnType<typeof watchConsole>
 
   beforeAll(async () => {
     scaffold = await launchWebScaffold({})
     await seedSession(scaffold, FIXTURE.log, SESSION_ID)
     browser = await chromium.launch()
-    page = await newEnglishPage(browser, 840)
-    tripwire = watchConsole(page)
-    await page.goto(scaffold.authenticatedUrl, { waitUntil: 'load' })
-    await page.waitForSelector('[class*="frame"]', { timeout: 30_000 })
-    await page.getByText('Ungrouped', { exact: true }).waitFor({ timeout: 30_000 })
   }, 120_000)
 
   afterAll(async () => {
@@ -174,60 +209,228 @@ describe('web e2e: composer navigation scroll', () => {
     await scaffold?.close()
   })
 
-  it('keeps composer focus, selection, draft, and half-page geometry across first and mid-transcript U/D round trips', async () => {
-    onTestFailed(() => saveFailureShot(page, 'web-e2e-composer-navigation-scroll'))
-    await openFixture(page, FIXTURE)
-    await settle(page)
+  const withFixture = async (
+    name: string,
+    run: (page: Page, tripwire: ReturnType<typeof watchConsole>) => Promise<void>,
+  ): Promise<void> => {
+    const page = await newEnglishPage(browser, 840)
+    const tripwire = watchConsole(page)
+    try {
+      await page.goto(scaffold.authenticatedUrl, { waitUntil: 'load' })
+      await page.waitForSelector('[class*="frame"]', { timeout: 30_000 })
+      await page.getByText('Ungrouped', { exact: true }).waitFor({ timeout: 30_000 })
+      await openFixture(page, FIXTURE)
+      await settle(page)
+      await run(page, tripwire)
+    } catch (error) {
+      await saveFailureShot(page, name)
+      throw error
+    } finally {
+      await page.context().close()
+    }
+  }
+
+  const prepareComposer = async (page: Page): Promise<ReturnType<Page['locator']>> => {
     const input = page.locator('[data-conversation-content] [data-composer-input][contenteditable="true"]').first()
     await input.waitFor({ timeout: 15_000 })
     await writeComposerDraft(page, input, DRAFT)
     await selectDraft(input, 2, 7)
     await settle(page)
+    return input
+  }
 
-    const pressKey = async (key: string) => {
-      const before = await snapshot(page)
-      await page.keyboard.press(key)
+  it('keeps composer focus, selection, draft, and half-page geometry across first and mid-transcript U/D round trips', async () => {
+    await withFixture('web-e2e-composer-navigation-scroll', async (page, tripwire) => {
+      await prepareComposer(page)
+      const initial = await snapshot(page)
+      expect(initial).toMatchObject(COMPOSER_STATE)
+      expect(initial.max - initial.top, 'fixture must open at the transcript bottom').toBeLessThanOrEqual(1)
+      expect(initial.max).toBeGreaterThan(initial.height * 2)
+
+      const firstUp = await pressComposerKey(page, HALF_UP)
+      expectMarkerShift(firstUp.before, firstUp.after, firstUp.before.height / 2, 'first U')
+      const firstDown = await pressComposerKey(page, HALF_DOWN)
+      expectMarkerShift(firstDown.before, firstDown.after, -firstDown.before.height / 2, 'first D')
+      expect(firstDown.after.max - firstDown.after.top).toBeLessThanOrEqual(1)
+
+      for (let index = 0; index < 5; index += 1) {
+        const step = await pressComposerKey(page, HALF_UP)
+        expectMarkerShift(step.before, step.after, step.before.height / 2, `mid-page U ${String(index + 1)}`)
+      }
       await settle(page)
-      const after = await snapshot(page)
-      expect({
-        focused: after.focused, text: after.text, selected: after.selected, anchor: after.anchor, focus: after.focus,
-      }, `focus, draft, and selection must survive ${key}`).toEqual({
-        focused: true, text: DRAFT, selected: 'st dr', anchor: 2, focus: 7,
+      const midBefore = await snapshot(page)
+      expect(midBefore.max - midBefore.top).toBeGreaterThan(midBefore.height)
+      expect(midBefore.top).toBeGreaterThan(midBefore.height)
+      const midUp = await pressComposerKey(page, HALF_UP)
+      expectMarkerShift(midUp.before, midUp.after, midUp.before.height / 2, 'mid-page U')
+      const midDown = await pressComposerKey(page, HALF_DOWN)
+      expectMarkerShift(midDown.before, midDown.after, -midDown.before.height / 2, 'mid-page D')
+      expect(tripwire.pageErrors).toEqual([])
+      expect(tripwire.warnings).toEqual([])
+    })
+  }, 180_000)
+
+  it('navigates first and last turns from the focused composer while leaving plain Home and End alone', async () => {
+    await withFixture('web-e2e-composer-first-last', async (page, tripwire) => {
+      const input = await prepareComposer(page)
+      const initial = await snapshot(page)
+      expect(initial).toMatchObject(COMPOSER_STATE)
+      await page.keyboard.press('Home')
+      await settle(page)
+      const afterHome = await snapshot(page)
+      expect([afterHome.top, afterHome.marks, afterHome.text]).toEqual([initial.top, initial.marks, DRAFT])
+      await page.keyboard.press('End')
+      await settle(page)
+      const afterEnd = await snapshot(page)
+      expect([afterEnd.top, afterEnd.marks, afterEnd.text]).toEqual([initial.top, initial.marks, DRAFT])
+      await selectDraft(input, 2, 7)
+
+      await page.keyboard.press(TURN_FIRST)
+      await expect.poll(async () => (await snapshot(page)).marks.some(mark => mark.turn === '1'), { timeout: 10_000 }).toBe(true)
+      await settle(page)
+      const first = await snapshot(page)
+      expectComposerPreserved(first, 'first turn')
+      expect(first.marks.some(mark => mark.turn === '1')).toBe(true)
+      await page.keyboard.press(TURN_LAST)
+      await expect.poll(async () => (await snapshot(page)).marks.some(mark => mark.turn === '28'), { timeout: 10_000 }).toBe(true)
+      await settle(page)
+      const last = await snapshot(page)
+      expectComposerPreserved(last, 'last turn')
+      expect(last.marks.some(mark => mark.turn === '28')).toBe(true)
+      expect(last.top).toBeGreaterThan(first.top)
+      expect(tripwire.pageErrors).toEqual([])
+      expect(tripwire.warnings).toEqual([])
+    })
+  }, 180_000)
+
+  it.each(['transcript', 'body'] as const)(
+    'keeps main-session background navigation working after %s focus', async (focus) => {
+      await withFixture(`web-e2e-composer-background-${focus}`, async (page, tripwire) => {
+        await page.locator('[data-conversation-scroll]').first().click()
+        const clicked = await snapshot(page)
+        expect(clicked.focused).toBe(false)
+        if (focus === 'transcript') {
+          expect(clicked.active).toBe('DIV')
+          expect(clicked.activeTranscript).toBe(true)
+        } else {
+          await page.evaluate(() => {
+            const active = document.activeElement
+            if (active instanceof HTMLElement) active.blur()
+          })
+        }
+        const background = await snapshot(page)
+        expect(background.focused).toBe(false)
+        if (focus === 'body') expect(background.active).toMatch(/^(BODY|HTML)$/)
+        const initial = background
+
+        await page.keyboard.press(TURN_FIRST)
+        await expect.poll(async () => (await snapshot(page)).marks.some(mark => mark.turn === '1'), { timeout: 10_000 }).toBe(true)
+        await settle(page)
+        const first = await snapshot(page)
+        expect(first.top).toBeLessThan(initial.top)
+        await page.keyboard.press(HALF_DOWN)
+        await settle(page)
+        const afterDown = await snapshot(page)
+        expectMarkerShift(first, afterDown, -first.height / 2, `${focus} Ctrl+Home then Ctrl+D`)
+
+        await page.keyboard.press(TURN_LAST)
+        await expect.poll(async () => (await snapshot(page)).marks.some(mark => mark.turn === '28'), { timeout: 10_000 }).toBe(true)
+        await settle(page)
+        const last = await snapshot(page)
+        await page.keyboard.press(HALF_UP)
+        await settle(page)
+        const afterUp = await snapshot(page)
+        expectMarkerShift(last, afterUp, last.height / 2, `${focus} Ctrl+End then Ctrl+U`)
+
+        const beforePrevious = await snapshot(page)
+        await page.keyboard.press(TURN_PREVIOUS)
+        await settle(page)
+        const afterPrevious = await snapshot(page)
+        expectMarkerMoved(beforePrevious, afterPrevious, 1, `${focus} previous turn`)
+        const beforeNext = await snapshot(page)
+        await page.keyboard.press(TURN_NEXT)
+        await settle(page)
+        const afterNext = await snapshot(page)
+        expectMarkerMoved(beforeNext, afterNext, -1, `${focus} next turn`)
+
+        const guarded = await snapshot(page)
+        const searchButton = page.getByRole('button', { name: 'Search sessions' })
+        await searchButton.focus()
+        await page.keyboard.press(HALF_DOWN)
+        await page.keyboard.press(TURN_FIRST)
+        await settle(page)
+        expect(await snapshot(page)).toMatchObject({ top: guarded.top, marks: guarded.marks })
+        if (await searchButton.getAttribute('aria-expanded') !== 'true') await searchButton.click()
+        const search = page.getByRole('textbox', { name: 'Search session names', exact: true })
+        await search.focus()
+        await page.keyboard.press(HALF_DOWN)
+        await page.keyboard.press(TURN_FIRST)
+        await settle(page)
+        expect(await snapshot(page)).toMatchObject({ top: guarded.top, marks: guarded.marks })
+        expect(tripwire.pageErrors).toEqual([])
+        expect(tripwire.warnings).toEqual([])
       })
-      return { before, after }
-    }
+    },
+    180_000,
+  )
 
-    const initial = await snapshot(page)
-    expect(initial).toMatchObject({ focused: true, text: DRAFT, selected: 'st dr', anchor: 2, focus: 7 })
-    expect(initial.max - initial.top, 'fixture must open at the transcript bottom').toBeLessThanOrEqual(1)
-    expect(initial.max).toBeGreaterThan(initial.height * 2)
+  it('restores the composer draft and selection with i after floating-window focus is removed', async () => {
+    await withFixture('web-e2e-composer-background-focus', async (page, tripwire) => {
+      await prepareComposer(page)
+      await page.evaluate(() => {
+        const floating = document.createElement('input')
+        floating.id = 'composer-nav-floating'
+        floating.style.position = 'fixed'
+        floating.style.top = '4px'
+        floating.style.left = '4px'
+        document.body.append(floating)
+        floating.focus()
+      })
+      await expect.poll(() => page.evaluate(() => document.activeElement?.id ?? '')).toBe('composer-nav-floating')
+      await page.keyboard.press('i')
+      expect(await page.evaluate(() => (document.getElementById('composer-nav-floating') as HTMLInputElement).value)).toBe('i')
+      expect((await snapshot(page)).focused).toBe(false)
+      await page.evaluate(() => { document.getElementById('composer-nav-floating')?.remove() })
+      await expect.poll(() => page.evaluate(() => document.activeElement?.tagName ?? '')).toMatch(/^(BODY|HTML)$/)
+      await page.keyboard.press('i')
+      await expectComposerRestored(page, 'after background i')
 
-    const firstUp = await pressKey(HALF_UP)
-    expectMarkerShift(firstUp.before, firstUp.after, firstUp.before.height / 2, 'first U')
-    const firstDown = await pressKey(HALF_DOWN)
-    expectMarkerShift(firstDown.before, firstDown.after, -firstDown.before.height / 2, 'first D')
-    expect(
-      firstDown.after.max - firstDown.after.top,
-      `first D must return to the transcript bottom: ${JSON.stringify({ top: firstDown.after.top, max: firstDown.after.max })}`,
-    ).toBeLessThanOrEqual(1)
+      await page.evaluate(() => {
+        document.documentElement.tabIndex = -1
+        document.documentElement.focus()
+      })
+      await expect.poll(() => page.evaluate(() => document.activeElement === document.documentElement)).toBe(true)
+      await page.keyboard.press('i')
+      await expectComposerRestored(page, 'after documentElement i')
+      expect(tripwire.pageErrors).toEqual([])
+      expect(tripwire.warnings).toEqual([])
+    })
+  }, 180_000)
 
-    // Leave the bottom by several half-pages so mid-transcript U/D cannot clamp at a boundary.
-    for (let index = 0; index < 5; index += 1) {
-      const step = await pressKey(HALF_UP)
-      expectMarkerShift(step.before, step.after, step.before.height / 2, `mid-page U ${String(index + 1)}`)
-    }
-    await settle(page)
-    const midBefore = await snapshot(page)
-    expect(midBefore.max - midBefore.top).toBeGreaterThan(midBefore.height)
-    expect(midBefore.top).toBeGreaterThan(midBefore.height)
-
-    const midUp = await pressKey(HALF_UP)
-    expectMarkerShift(midUp.before, midUp.after, midUp.before.height / 2, 'mid-page U')
-
-    const midDown = await pressKey(HALF_DOWN)
-    expectMarkerShift(midDown.before, midDown.after, -midDown.before.height / 2, 'mid-page D')
-
-    expect(tripwire.pageErrors).toEqual([])
-    expect(tripwire.warnings).toEqual([])
+  it('focuses the composer from an ordinary composer-card button and replaces the restored selection with a typed i', async () => {
+    await withFixture('web-e2e-composer-model-button', async (page, tripwire) => {
+      await prepareComposer(page)
+      await page.evaluate(() => {
+        const card = document.querySelector('[data-conversation-content] [data-composer-card]')
+        if (card === null) throw new Error('composer card is missing')
+        const button = document.createElement('button')
+        button.id = 'composer-model-button'
+        button.type = 'button'
+        button.setAttribute('aria-haspopup', 'dialog')
+        button.setAttribute('aria-expanded', 'false')
+        card.append(button)
+        button.focus()
+      })
+      await expect.poll(() => page.evaluate(() => document.activeElement?.id ?? '')).toBe('composer-model-button')
+      expect((await snapshot(page)).focused).toBe(false)
+      await page.keyboard.press('i')
+      const expectedDraft = `${DRAFT.slice(0, 2)}i${DRAFT.slice(7)}`
+      await expectComposerRestored(page, 'after model button i')
+      await page.keyboard.type('i')
+      await expect.poll(async () => (await snapshot(page)).text, { timeout: 10_000 }).toBe(expectedDraft)
+      expect((await snapshot(page)).focused).toBe(true)
+      expect(tripwire.pageErrors).toEqual([])
+      expect(tripwire.warnings).toEqual([])
+    })
   }, 180_000)
 })

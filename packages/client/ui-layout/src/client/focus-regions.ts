@@ -1,12 +1,12 @@
 /** DOM focus movement between the shell's sidebar, main column, and rightbar. */
-import type { FocusRegion } from './service.ts'
+import type { FocusDirection, FocusRegion } from './service.ts'
 
 /** Structural right-sidebar face used to expand and focus its active pane. */
 export interface SidebarRightFocusFace {
   isExpanded?(): boolean
   active?(): unknown
   toggleExpanded?(): void
-  commandTarget?(element?: Element | null): { readonly paneId?: string } | undefined
+  commandTarget?(element?: Element | null): { readonly paneId?: string; readonly tabId?: string } | undefined
   focusedTarget?(element?: Element | null): { readonly paneId?: string } | undefined
 }
 
@@ -59,12 +59,56 @@ function firstFocusable(container: Element): HTMLElement | null {
   return [...container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)].find(isUsable) ?? null
 }
 
+const COMPOSER = '[data-composer-input][contenteditable="true"]'
+const PROTECTED_INPUT = [
+  '[aria-disabled="true"]', '[data-composer-composing]', '[data-composer-overlay]',
+  '.xterm', '[role="dialog"]', '[role="menu"]', '[data-menu-popup]',
+].join(', ')
+
+function usableComposer(element: Element | null): element is HTMLElement {
+  return element instanceof HTMLElement && element.matches(COMPOSER) && isUsable(element)
+    && element.closest(PROTECTED_INPUT) === null
+    && (typeof element.checkVisibility !== 'function'
+      || element.checkVisibility({ visibilityProperty: true, opacityProperty: true }))
+}
+
 /** Stateful region focus owner for the layout plugin lifetime. */
 export class ShellFocusNavigator {
   private readonly remembered = new Map<FocusRegion, HTMLElement>()
 
   /** @param host - document access, sidebar toggle, and optional right-sidebar face. */
   constructor(private readonly host: ShellFocusHost) {}
+
+  /**
+   * Resolve an editor-to-editor move without opening a panel or restoring a remembered control.
+   * @param source - original keyboard target.
+   * @param direction - configured horizontal movement.
+   * @returns a single usable editor in the destination, if present.
+   */
+  adjacentComposer(source: Element | null, direction: FocusDirection): HTMLElement | undefined {
+    if (!usableComposer(source)) return undefined
+    const fromMain = direction === 'right'
+    if (focusRegionOf(source) !== (fromMain ? 'main' : 'rightbar')) return undefined
+    const variant = source.closest('[data-conversation-content]')?.getAttribute('data-conversation-variant')
+    if (variant !== (fromMain ? 'main' : 'embedded')) return undefined
+
+    // Never fall back to another pane if the active tab has no editor.
+    const service = fromMain ? this.host.rightbar() : undefined
+    if (service?.isExpanded?.() === false) return undefined
+    const active = service?.commandTarget?.(null)
+    if (fromMain && active?.paneId === undefined) return undefined
+    const editors = [...source.ownerDocument.querySelectorAll<HTMLElement>(COMPOSER)].filter((editor) => {
+      if (editor === source || !usableComposer(editor)) return false
+      const content = editor.closest<HTMLElement>('[data-conversation-content]')
+      if (!fromMain) return content?.dataset.conversationVariant === 'main' && focusRegionOf(editor) === 'main'
+      if (content?.dataset.conversationVariant !== 'embedded' || focusRegionOf(editor) !== 'rightbar') return false
+      const pane = editor.closest<HTMLElement>('[data-dockkit-pane], [data-dockkit-float]')
+      if (!active || !pane || (pane.dataset.dockkitPane ?? pane.dataset.dockkitFloat) !== active.paneId) return false
+      const tab = editor.closest<HTMLElement>('[data-sidebar-right-tab]')
+      return active.tabId === undefined || tab?.dataset.sidebarRightTab === active.tabId
+    })
+    return editors.length === 1 ? editors[0] : undefined
+  }
 
   /**
    * Move focus to the next region, remembering the element left in the old region.

@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 /** Pure focus-target resolution for composer focus and half-page scrolling. */
 import { afterEach, describe, expect, it } from 'vitest'
+import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import {
   resolveComposerFocusTarget, resolveConversationScrollTarget,
 } from '../src/client/focus-targets.ts'
@@ -122,6 +123,33 @@ describe('resolveComposerFocusTarget', () => {
     expect(resolveComposerFocusTarget(f.terminal, f.targets, f.regions)).toBeUndefined()
   })
 
+  it('resolves ordinary buttons inside a composer card only for composer focus', () => {
+    const f = fixture()
+    const main = { variant: 'main' as const, content: f.main.content, sessionId: 'main-session' as SessionId }
+    const embedded = { variant: 'embedded' as const, content: f.embedded.content, sessionId: 'embedded-session' as SessionId }
+    const cardButton = (parent: HTMLElement, attributes: Record<string, string> = {}, type = 'button') => {
+      const card = append('div', parent, { 'data-composer-card': '' })
+      return append('button', card, { type, tabindex: '0', ...attributes }) as HTMLButtonElement
+    }
+    const mainButton = cardButton(f.mainComposer)
+    const embeddedButton = cardButton(f.embeddedComposer, { 'aria-haspopup': 'dialog', 'aria-expanded': 'false' })
+    const menuButton = cardButton(f.mainComposer, { 'aria-haspopup': 'menu', 'aria-expanded': 'false' })
+    expect(resolveComposerFocusTarget(mainButton, [main, embedded], f.regions)).toBe(main)
+    expect(resolveComposerFocusTarget(embeddedButton, [main, embedded], f.regions)).toBe(embedded)
+    expect(resolveComposerFocusTarget(menuButton, [main, embedded], f.regions)).toBe(main)
+    expect(resolveConversationScrollTarget(mainButton, [main, embedded], f.regions)).toBeUndefined()
+    mainButton.setAttribute('aria-expanded', 'true')
+    expect(resolveComposerFocusTarget(mainButton, [main, embedded], f.regions)).toBeUndefined()
+    mainButton.setAttribute('aria-expanded', 'false')
+    mainButton.setAttribute('type', 'submit')
+    expect(resolveComposerFocusTarget(mainButton, [main, embedded], f.regions)).toBeUndefined()
+    mainButton.setAttribute('type', 'reset')
+    expect(resolveComposerFocusTarget(mainButton, [main, embedded], f.regions)).toBeUndefined()
+    mainButton.setAttribute('type', 'button')
+    mainButton.disabled = true
+    expect(resolveComposerFocusTarget(mainButton, [main, embedded], f.regions)).toBeUndefined()
+  })
+
   it.each([
     ['main composer editor', (f: Fixture) => f.mainComposer.querySelector<HTMLElement>('[contenteditable="true"]')!],
     ['embedded composer editor', (f: Fixture) => f.embeddedComposer.querySelector<HTMLElement>('[contenteditable="true"]')!],
@@ -143,6 +171,7 @@ describe('resolveComposerFocusTarget', () => {
     expect(resolveComposerFocusTarget(null, f.targets, f.regions)).toBeUndefined()
     expect(resolveComposerFocusTarget(detached, f.targets, f.regions)).toBeUndefined()
     expect(resolveComposerFocusTarget(document.body, f.targets, f.regions)).toBeUndefined()
+    expect(resolveComposerFocusTarget(document.documentElement, f.targets, f.regions)).toBeUndefined()
   })
 })
 
@@ -163,5 +192,45 @@ describe('resolveConversationScrollTarget', () => {
     }
     expect(resolveConversationScrollTarget(null, f.targets, f.regions)).toBeUndefined()
     expect(resolveConversationScrollTarget(document.body, f.targets, f.regions)).toBeUndefined()
+    expect(resolveConversationScrollTarget(document.documentElement, f.targets, f.regions)).toBeUndefined()
   })
 })
+
+it.each(['composer', 'scroll'] as const)(
+  'falls back to the unique visible session main target from document background for %s resolution',
+  (kind) => {
+    const f = fixture()
+    type Target = { variant: 'main' | 'embedded'; content: Element; sessionId?: SessionId }
+    const resolve = (element: Element | null | undefined, targets: readonly Target[]) =>
+      kind === 'composer'
+        ? resolveComposerFocusTarget(element, targets, f.regions)
+        : resolveConversationScrollTarget(element, targets, f.regions)
+    const main: Target = { variant: 'main', content: f.main.content, sessionId: 'main-session' as SessionId }
+    const embedded: Target = { variant: 'embedded', content: f.embedded.content, sessionId: 'embedded-session' as SessionId }
+    const secondMain: Target = {
+      variant: 'main',
+      content: append('div', document.body, { 'data-conversation-content': '', 'data-conversation-variant': 'main' }),
+      sessionId: 'second-session' as SessionId,
+    }
+    expect(resolve(document.body, [main, embedded])).toBe(main)
+    expect(resolve(document.documentElement, [main, embedded])).toBe(main)
+    expect(resolve(document.body, [embedded])).toBeUndefined()
+    expect(resolve(document.body, [{ variant: 'main', content: f.main.content }])).toBeUndefined()
+    expect(resolve(document.body, [main, secondMain])).toBeUndefined()
+    expect(resolve(document.documentElement, [main, secondMain])).toBeUndefined()
+    main.content.setAttribute('hidden', '')
+    expect(resolve(document.body, [main, embedded])).toBeUndefined()
+    main.content.removeAttribute('hidden')
+    main.content.setAttribute('inert', '')
+    expect(resolve(document.body, [main, embedded])).toBeUndefined()
+    main.content.removeAttribute('inert')
+    const disconnected: Target = {
+      variant: 'main',
+      content: main.content.cloneNode(true) as HTMLElement,
+      sessionId: 'disconnected-session' as SessionId,
+    }
+    expect(resolve(document.body, [disconnected, embedded])).toBeUndefined()
+    expect(resolve(f.rightbarButton, [main, embedded])).toBeUndefined()
+    expect(resolve(f.embeddedBody, [main, embedded])).toBe(embedded)
+  },
+)
