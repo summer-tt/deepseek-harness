@@ -50,12 +50,16 @@ export function ConversationContent(props: ConversationContentProps) {
   const {
     sessionId, phase, hero, useSession, useSessions, useSessionStatus,
     useWorkspaces, useInput, useComposerBlock, renderSlot, renderSlotChain,
-    moveDraft, renderDraftEditor, t, useFactorySlot,
+    moveDraft, renderDraftEditor, registerConversationTarget, t, useFactorySlot,
   } = props
   const session = useSession(snapshot => snapshot)
   const Views = useFactorySlot('views', props.variant === 'main' ? ConversationMainViews : ConversationEmbeddedViews)
   const WidthControls = useFactorySlot('widthControls', NoConversationWidthControls)
   const [body, setBody] = useState<HTMLDivElement | null>(null)
+  useEffect(() => {
+    if (body === null || sessionId === undefined || registerConversationTarget === undefined) return undefined
+    return registerConversationTarget({ variant: props.variant, content: body, sessionId })
+  }, [body, sessionId, props.variant, registerConversationTarget])
   const pendingInteraction = useSessionStatus(snapshot =>
     sessionId === undefined ? undefined : snapshot.get(sessionId)?.pendingInteraction)
   const cwd = useSessions(s => sessionId === undefined ? undefined : s.byId[sessionId]?.cwd)
@@ -263,7 +267,7 @@ export function ConversationContent(props: ConversationContentProps) {
       {/* The frame wraps the scroll body in every phase, so leaving the home keeps the composer mounted. */}
       {renderSlot('conversation.hero.frame', { hero: hero && props.variant !== 'embedded' }, {
         children: (
-          <div className={css.scrollBody} data-conversation-scroll="">
+          <div className={css.scrollBody} data-conversation-scroll="" tabIndex={-1}>
             {sessionId === undefined ? null : <Views />}
             {composerSeat}
           </div>

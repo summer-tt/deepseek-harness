@@ -15,6 +15,34 @@ import type { createLayoutStore } from './stores.ts'
 /** Identity shared by a sidebar panel entry and its main-slot occupant. */
 export type MainPanelId = Branded<'MainPanelId'>
 
+/** Keyboard-focusable shell regions in left-to-right order. */
+export type FocusRegion = 'sidebar' | 'main' | 'rightbar'
+
+/** Horizontal direction of one focus-region move. */
+export type FocusDirection = 'left' | 'right'
+
+/** Shell columns ordered from the left sidebar through the main column to the right sidebar. */
+const FOCUS_REGION_ORDER: readonly FocusRegion[] = ['sidebar', 'main', 'rightbar']
+
+/**
+ * Find the adjacent focus region while staying at both outer boundaries.
+ * @param region - region that currently owns focus.
+ * @param direction - requested horizontal move.
+ * @param modal - whether a foreground modal owns input.
+ * @returns the adjacent region, or undefined at a boundary or behind a modal.
+ */
+export function adjacentFocusRegion(
+  region: FocusRegion,
+  direction: FocusDirection,
+  modal = false,
+): FocusRegion | undefined {
+  if (modal) return undefined
+  const index = FOCUS_REGION_ORDER.indexOf(region)
+  /* v8 ignore next -- FocusRegion is a closed union of the ordered entries. */
+  if (index < 0) return undefined
+  return FOCUS_REGION_ORDER[index + (direction === 'left' ? -1 : 1)]
+}
+
 /** Root-scoped navigation state exposed to panel-aware components. */
 export interface PanelInfo {
   /** Selected global panel; null displays the current Conversation. */

@@ -58,6 +58,8 @@ import { ConversationSession, ConversationSessionHeader } from './skeleton/Conve
 import { InputBar } from './skeleton/InputBar.tsx'
 import { todoDockEntry } from './skeleton/TodoPanel.tsx'
 import { installStopShortcut } from './stop-shortcut.ts'
+import { installConversationFocusShortcuts } from './focus-shortcuts.ts'
+import type { ConversationFocusTarget } from './focus-targets.ts'
 import { TRAJECTORY_VIEW_ID, resolveActiveView } from './view-selection.ts'
 import { createViewPins } from './view-pins.ts'
 import { en, ja, es, fr, de, ru, pt, NS, zh, type ConversationKey } from './locales.ts'
@@ -277,6 +279,11 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
     })
   }
   const stopShortcut = createSnapshotStore<readonly string[]>([])
+  const conversationTargets = new Set<ConversationFocusTarget>()
+  const registerConversationTarget = (target: ConversationFocusTarget): () => void => {
+    conversationTargets.add(target)
+    return () => { conversationTargets.delete(target) }
+  }
   ctx.inject(['shortcuts'], (scope) => {
     const fixedInputs: readonly ShortcutFixedCommand[] = [
       { id: 'fixed.send' as ShortcutCommandId, label: () => t('input.send'), keys: ['Enter'],
@@ -306,6 +313,15 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
       stopShortcut.set(command.keys)
       return () => { stopShortcut.set([]); dispose() }
     }, 'ui-conversation: fixed stop reference')
+    scope.effect(() => installConversationFocusShortcuts(
+      scope.shortcuts, sessions, () => [...conversationTargets],
+      {
+        focusComposer: () => t('shortcut.focusComposer'),
+        scrollHalfPageUp: () => t('shortcut.scrollHalfPageUp'),
+        scrollHalfPageDown: () => t('shortcut.scrollHalfPageDown'),
+        composerUnavailable: () => t('shortcut.composerUnavailable'),
+      },
+    ), 'ui-conversation: focus shortcuts')
   })
 
   const outbox = new SessionOutbox(sessions)
@@ -559,6 +575,7 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
           }
         }
       },
+      registerConversationTarget,
     }),
   }, ConversationContent)
 

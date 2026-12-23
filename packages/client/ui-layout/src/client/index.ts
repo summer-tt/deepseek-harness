@@ -19,10 +19,11 @@ import type { PanelInfo } from './service.ts'
 import { AppFrame } from './AppFrame.tsx'
 import type { AppFrameInjected } from './AppFrame.tsx'
 import { createLayoutStore, LAYOUT_WIDTHS_STORAGE_KEY, saveLayoutWidths } from './stores.ts'
-import { LayoutController } from './service.ts'
-import type { ShortcutCommandId } from '@deepseek-ai/dsh-client-shortcuts/client'
+import { adjacentFocusRegion, LayoutController, type FocusRegion } from './service.ts'
+import type { ShortcutBinding, ShortcutCommand, ShortcutCommandId } from '@deepseek-ai/dsh-client-shortcuts/client'
 import { en, ja, es, fr, de, ru, pt, zh } from './shortcut-locales.ts'
 import { ThemePresenter } from './theme-presenter.ts'
+import { ShellFocusNavigator, focusRegionOf, type SidebarRightFocusFace } from './focus-regions.ts'
 
 // Contract exports only (export-convergence rule: cross-package consumers
 // keep a symbol exported; test-only/package-internal symbols live off /src).
@@ -160,6 +161,20 @@ export interface RightbarOwnerProps {
 /** Required services (cordis fiber inject — the loader passes all module exports as an object plugin). */
 export const inject = ['slots', 'theme', 'locale', 'shortcuts']
 
+type BindingModifier = 'primary' | 'control' | 'alt' | 'shift' | 'meta'
+
+function focusBinding(code: string): ShortcutCommand['defaults'] {
+  const desktop = (modifiers: readonly BindingModifier[]): ShortcutBinding => ({ code, modifiers })
+  return {
+    'desktop:macos': desktop(['control']),
+    'desktop:windows': desktop(['control']),
+    'desktop:linux': desktop(['control']),
+    'web:macos': desktop(['primary', 'alt']),
+    'web:windows': desktop(['primary', 'alt']),
+    'web:linux': desktop(['primary', 'alt']),
+  }
+}
+
 /**
  * Client plugin body: provide ctx.layout, then one register() call — AppFrame
  * into 'root' with its child-slot declarations, the layout store seat,
@@ -230,9 +245,47 @@ export function apply(ctx: ClientContext): void {
         ? { status: 'pass' }
         : { status: 'handled', run: () => { layout.toggleSidebar() } },
     })
+    const focusNavigator = new ShellFocusNavigator({
+      document: () => (typeof document === 'undefined' ? undefined : document),
+      toggleSidebar: () => { layout.toggleSidebar() },
+      rightbar: () => ctx.get('sidebarRight') as SidebarRightFocusFace | undefined,
+    })
+    const registerFocusShortcut = (
+      direction: 'left' | 'right',
+      id: string,
+      labelKey: 'focusLeft' | 'focusRight',
+    ): (() => void) => {
+      const command: ShortcutCommand = {
+        id: id as ShortcutCommandId,
+        label: () => t(labelKey),
+        aliases: direction === 'left' ? ['聚焦左侧栏', 'focus left'] : ['聚焦右侧栏', 'focus right'],
+        defaults: focusBinding(direction === 'left' ? 'KeyH' : 'KeyL'),
+        regions: ['page'],
+        modals: [],
+        dispatch: 'local',
+        resolve: (context) => {
+          if (context.source === 'iframe' || context.source === 'webview') return { status: 'pass' }
+          if (context.region !== 'page' || context.modal !== null) return { status: 'pass' }
+          if (typeof document === 'undefined') return { status: 'pass' }
+          const element = context.target ?? document.activeElement
+          const protectedAncestor = element?.closest('iframe, webview, [inert], [role="dialog"][aria-modal="true"], [data-menu-popup], [role="menu"]') ?? null
+          if (protectedAncestor !== null) return { status: 'pass' }
+          const current: FocusRegion = focusRegionOf(element)
+          const next = adjacentFocusRegion(current, direction, context.modal !== null)
+          if (next === undefined) return { status: 'handled', run: () => {} }
+          return { status: 'handled', run: () => { focusNavigator.move(current, next) } }
+        },
+      }
+      return ctx.shortcuts.register(command)
+    }
+    const disposeFocusShortcuts = [
+      registerFocusShortcut('left', 'layout.focusLeft', 'focusLeft'),
+      registerFocusShortcut('right', 'layout.focusRight', 'focusRight'),
+    ]
     const disposePanels = ctx.slots.subscribe('main', retainMainPanels)
     retainMainPanels()
     return () => {
+      for (const dispose of disposeFocusShortcuts.reverse()) dispose()
       disposeShortcut()
       layout.dispose()
       disposePanels()

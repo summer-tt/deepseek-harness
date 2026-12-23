@@ -26,6 +26,7 @@ import type { BusyEnterBehavior } from './composer-submission.ts'
 import type { ConversationSnapshot } from './snapshot.ts'
 import type { ConversationFocus, ConversationViewRequest, ViewTab } from './views.ts'
 import type { UserTextDocumentInput, UserTextEvaluator, UserTextId, UserTextNode } from './user-text.ts'
+import type { ConversationFocusTarget } from '../focus-targets.ts'
 
 declare module '@deepseek-ai/dsh-client-ui-context-menu/client' {
   interface ContextMenuTargetMap {
@@ -539,6 +540,8 @@ export interface ConversationInjected {
   renderDraftEditor: (props: SessionlessDraftEditorProps) => ReactNode
   /** Session-addressed composer block source, or the stable absent source. */
   hooks: { composerBlock: ObservableSnapshot<ComposerBlock | undefined> }
+  /** Register one mounted Conversation occurrence as a focus/scroll target. */
+  registerConversationTarget?: (target: ConversationFocusTarget) => () => void
 }
 
 /** Business callbacks injected into the strict Session body. */

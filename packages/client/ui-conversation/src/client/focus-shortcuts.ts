@@ -1,0 +1,177 @@
+/** Conversation-owned keyboard commands for composer focus and half-page scrolling. */
+import type { ISessions } from '@deepseek-ai/dsh-api-session-controller/client'
+import type {
+  ShortcutBinding, ShortcutCommand, ShortcutCommandId, Shortcuts,
+} from '@deepseek-ai/dsh-client-shortcuts/client'
+import type { SessionId } from '@deepseek-ai/dsh-session/types'
+import {
+  halfPageScrollTop, resolveComposerFocusTarget, resolveConversationScrollTarget,
+  type ConversationFocusTarget, type FocusRegions,
+} from './focus-targets.ts'
+
+type BindingModifier = 'primary' | 'control' | 'alt' | 'shift' | 'meta'
+
+/** Localized command labels owned by the Conversation plugin. */
+export interface ConversationFocusShortcutLabels {
+  readonly focusComposer: () => string
+  readonly scrollHalfPageUp: () => string
+  readonly scrollHalfPageDown: () => string
+  readonly composerUnavailable: () => string
+}
+
+function binding(code: string, modifiers: readonly BindingModifier[]): ShortcutBinding {
+  return { code, modifiers }
+}
+
+/**
+ * Build one command's six per-profile defaults.
+ * @param code - physical key code.
+ * @param desktop - modifiers for every Desktop platform.
+ * @param web - modifiers for every Web platform.
+ * @returns defaults for all six runtime/platform profiles.
+ */
+function defaultsFor(
+  code: string,
+  desktop: readonly BindingModifier[],
+  web: readonly BindingModifier[],
+): ShortcutCommand['defaults'] {
+  return {
+    'desktop:macos': binding(code, desktop),
+    'desktop:windows': binding(code, desktop),
+    'desktop:linux': binding(code, desktop),
+    'web:macos': binding(code, web),
+    'web:windows': binding(code, web),
+    'web:linux': binding(code, web),
+  }
+}
+
+/**
+ * Resolve the outer frame columns from the focused element's document.
+ * @param document - product document containing the shell.
+ * @returns the current sidebar and rightbar column elements.
+ */
+function regionsOf(document: Document): FocusRegions {
+  return {
+    sidebar: document.querySelector('[data-sidebar-col], [data-sidebar]'),
+    rightbar: document.querySelector('[data-rightbar-col], [data-rightbar]'),
+  }
+}
+
+/**
+ * Resolve the input target for a command resolution.
+ * @param context - shortcut context supplied by the active adapter.
+ * @returns the original target, or live document focus when the adapter has none.
+ */
+function focusTargetOf(context: Parameters<ShortcutCommand['resolve']>[0]): Element | null {
+  if (context.target !== null) return context.target
+  return typeof document === 'undefined' ? null : document.activeElement
+}
+
+/**
+ * Whether a command may own the current keyboard event on this page.
+ * @param context - shortcut context supplied by the active adapter.
+ * @returns false for editable, terminal, modal, and embedded-frame input.
+ */
+function ownsPageInput(context: Parameters<ShortcutCommand['resolve']>[0]): boolean {
+  return context.source !== 'iframe' && context.source !== 'webview'
+    && context.region === 'page' && context.modal === null
+}
+
+/**
+ * Register the Conversation focus and half-page scroll commands.
+ * @param shortcuts - effective command registry for this window.
+ * @param sessions - live session scopes used to resolve each mounted composer.
+ * @param targets - mounted Conversation occurrences.
+ * @param labels - localized command labels and unavailable status.
+ * @returns disposer releasing all three commands.
+ */
+export function installConversationFocusShortcuts(
+  shortcuts: Pick<Shortcuts, 'register'>,
+  sessions: ISessions,
+  targets: () => readonly ConversationFocusTarget[],
+  labels: ConversationFocusShortcutLabels,
+): () => void {
+  const resolveScroll = (context: Parameters<ShortcutCommand['resolve']>[0], direction: 'up' | 'down') => {
+    if (!ownsPageInput(context)) return { status: 'pass' as const }
+    const doc = context.target?.ownerDocument
+      ?? (typeof globalThis.document === 'undefined' ? undefined : globalThis.document)
+    if (doc === undefined) return { status: 'pass' as const }
+    const target = resolveConversationScrollTarget(focusTargetOf(context), targets(), regionsOf(doc))
+    if (target === undefined) return { status: 'pass' as const }
+    const scrollport = target.content.querySelector<HTMLElement>('[data-conversation-scroll]')
+    if (scrollport === null) return { status: 'pass' as const }
+    return {
+      status: 'handled' as const,
+      run: () => {
+        if (!scrollport.isConnected) return
+        scrollport.scrollTop = halfPageScrollTop(
+          scrollport.scrollTop, scrollport.clientHeight, scrollport.scrollHeight, direction,
+        )
+      },
+    }
+  }
+
+  const focusComposerCommand: ShortcutCommand = {
+    id: 'conversation.focusComposer' as ShortcutCommandId,
+    label: labels.focusComposer,
+    aliases: ['聚焦输入框', 'focus composer', 'composer'],
+    defaults: defaultsFor('KeyI', [], []),
+    regions: ['page'],
+    modals: [],
+    dispatch: 'local',
+    unmodified: 'page-only',
+    resolve: (context) => {
+      if (!ownsPageInput(context)) return { status: 'pass' }
+      const doc = context.target?.ownerDocument
+        ?? (typeof globalThis.document === 'undefined' ? undefined : globalThis.document)
+      if (doc === undefined) return { status: 'pass' }
+      const target = resolveComposerFocusTarget(focusTargetOf(context), targets(), regionsOf(doc))
+      if (target === undefined) return { status: 'pass' }
+      const sessionId: SessionId | undefined = target.sessionId
+      if (sessionId === undefined) return { status: 'blocked', reason: labels.composerUnavailable() }
+      const scope = sessions.scope(sessionId)
+      const conversation = scope?.get('conversation')
+      const editor = target.content.querySelector<HTMLElement>('[data-composer-input]')
+      if (scope === undefined || conversation === undefined || editor === null
+        || editor.getAttribute('contenteditable') === 'false' || editor.getAttribute('aria-disabled') === 'true'
+        || editor.closest('[inert]') !== null) {
+        return { status: 'blocked', reason: labels.composerUnavailable() }
+      }
+      return {
+        status: 'handled',
+        run: () => {
+          if (sessions.scope(sessionId) !== scope) return
+          conversation.input.for(scope).focus()
+        },
+      }
+    },
+  }
+  const scrollUpCommand: ShortcutCommand = {
+    id: 'conversation.scrollHalfPageUp' as ShortcutCommandId,
+    label: labels.scrollHalfPageUp,
+    aliases: ['向上翻页', 'half page up', 'scroll half page up'],
+    defaults: defaultsFor('KeyU', ['control'], ['primary', 'alt']),
+    regions: ['page'],
+    modals: [],
+    dispatch: 'local',
+    resolve: context => resolveScroll(context, 'up'),
+  }
+  const scrollDownCommand: ShortcutCommand = {
+    id: 'conversation.scrollHalfPageDown' as ShortcutCommandId,
+    label: labels.scrollHalfPageDown,
+    aliases: ['向下翻页', 'half page down', 'scroll half page down'],
+    defaults: defaultsFor('KeyD', ['control'], ['primary', 'alt']),
+    regions: ['page'],
+    modals: [],
+    dispatch: 'local',
+    resolve: context => resolveScroll(context, 'down'),
+  }
+  const disposers = [
+    shortcuts.register(focusComposerCommand),
+    shortcuts.register(scrollUpCommand),
+    shortcuts.register(scrollDownCommand),
+  ]
+  return () => {
+    for (const dispose of disposers.reverse()) dispose()
+  }
+}
