@@ -71,7 +71,6 @@ async function mount(options: {
   runtime?: 'web' | 'desktop'
   platform?: 'macos' | 'windows' | 'linux'
   command?: Parameters<ShortcutRegistry['register']>[0]
-  targetPolicy?: { readonly dispatch?: 'native' | 'local'; readonly unmodified?: 'page-only' }
   describe?: Parameters<typeof ShortcutEditor>[0]['describeBinding']
   setup?: (registry: ShortcutRegistry) => void
 } = {}) {
@@ -103,9 +102,7 @@ async function mount(options: {
   persistence.setDefinitions(registry.definitions()); await persistence.readCurrent()
   options.setup?.(registry)
   const onClose = vi.fn(), onSaved = vi.fn(), onError = vi.fn(), recording = vi.fn(options.recording ?? (async () => {}))
-  const catalogRow = registry.catalog.getSnapshot()[0]!
-  const target = options.targetPolicy === undefined ? catalogRow : { ...catalogRow, ...options.targetPolicy }
-  const view = render(<ShortcutEditor target={target}
+  const view = render(<ShortcutEditor target={registry.catalog.getSnapshot()[0]!}
     useFixedCatalog={bindSnapshotSelector(registry.fixedCatalog)}
     useCatalog={bindSnapshotSelector(registry.catalog)} useConfig={bindSnapshotSelector(registry.config)}
     runtime={runtime} platform={platform}
@@ -572,9 +569,9 @@ it('forwards catalog dispatch and unmodified policy while recording a page-only 
     runtime: 'web', platform: 'linux',
     command: {
       id: 'conversation.focusComposer' as ShortcutCommandId, label: () => 'Focus composer', aliases: [],
-      defaults: {}, regions: ['page'], modals: [], resolve: () => ({ status: 'handled', run() {} }),
+      defaults: {}, regions: ['page'], modals: [], dispatch: 'local', unmodified: 'page-only',
+      resolve: () => ({ status: 'handled', run() {} }),
     },
-    targetPolicy: { dispatch: 'local', unmodified: 'page-only' },
     describe: (binding, policy) => {
       policies.push(policy)
       const normalized = binding === null ? null : normalizeBinding(binding, 'linux')
