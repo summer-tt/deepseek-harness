@@ -1,6 +1,8 @@
 /** Command contributions and immutable catalog values. */
 import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
-import type { BindingIssue, NormalizedBinding, ShortcutConfigSnapshot, ShortcutEdit, ShortcutRevision, ShortcutSaveResult, ShortcutBinding, ShortcutCommandId, ShortcutPlatform, ShortcutProfile, ShortcutRuntime } from '../protocol.ts'
+import type { BindingIssue, NormalizedBinding, ShortcutBindingPolicy, ShortcutConfigSnapshot, ShortcutDispatch, ShortcutEdit,
+  ShortcutRevision, ShortcutSaveResult, ShortcutBinding, ShortcutCommandId, ShortcutPlatform, ShortcutProfile,
+  ShortcutRuntime, ShortcutUnmodified } from '../protocol.ts'
 
 /** Local input owner resolved before an application command. */
 export type ShortcutRegion = 'page' | 'editable' | 'terminal'
@@ -28,6 +30,10 @@ export interface ShortcutCommand {
    * Windows/macOS Desktop keyboard bindings take priority.
    */
   readonly modals: readonly string[]
+  /** Input dispatch owner; local commands are delivered by the DOM adapter instead of native interception. */
+  readonly dispatch?: ShortcutDispatch
+  /** Permit unmodified ordinary letter and digit bindings only while the page region owns input. */
+  readonly unmodified?: ShortcutUnmodified
   resolve(context: ShortcutContext): ShortcutResolution
 }
 /** JSON-compatible catalog row, shared by reference, tooltips, and controls. */
@@ -41,6 +47,10 @@ export interface ShortcutCatalogEntry {
   readonly modified: boolean
   readonly conflicts: readonly ShortcutCommandId[]
   readonly issue: BindingIssue | null
+  /** Input dispatch owner for controls that validate recording against the command policy. */
+  readonly dispatch?: ShortcutDispatch
+  /** Page-only unmodified-key policy for controls that validate recording against the command policy. */
+  readonly unmodified?: ShortcutUnmodified
 }
 /** Keyboard adapter input, with composition and local consumption already resolved. */
 export interface ShortcutGesture {
@@ -108,7 +118,7 @@ export interface Shortcuts {
    * @param binding - candidate combination, or null for an unbound command.
    * @returns canonical binding, visible keys, rejection reason, and overlapping editable/fixed command IDs.
    */
-  describeBinding(binding: ShortcutBinding | null): {
+  describeBinding(binding: ShortcutBinding | null, policy?: ShortcutBindingPolicy): {
     binding: NormalizedBinding | null
     keys: readonly string[]
     issue: BindingIssue | null

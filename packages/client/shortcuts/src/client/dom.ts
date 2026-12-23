@@ -88,7 +88,11 @@ export function installKeyboard(window: Window, shortcuts: Pick<ShortcutRegistry
       if (commandDeadKey) deadKey = false
     }
     fixed?.({ type: 'keydown', gesture, context, consume })
-    if (native) return
+    if (native) {
+      shortcuts.dispatch({ ...gesture, composing: guarded || (isDead && !commandDeadKey),
+        defaultPrevented: event.defaultPrevented }, context, consume, 'local')
+      return
+    }
     shortcuts.dispatch({ ...gesture, composing: guarded || (isDead && !commandDeadKey),
       defaultPrevented: event.defaultPrevented }, context, consume)
   }

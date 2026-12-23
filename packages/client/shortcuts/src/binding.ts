@@ -28,6 +28,7 @@ const keyNames: Readonly<Record<string, string>> = {
   Slash: '/', Comma: ',', Period: '.', Backslash: '\\', Backquote: '`', Minus: '-', Equal: '=',
   BracketLeft: '[', BracketRight: ']', Semicolon: ';', Quote: "'", Enter: 'Enter',
   Escape: 'Esc', Space: 'Space', Tab: 'Tab', Backspace: 'Backspace', Delete: 'Delete',
+  Home: 'Home', End: 'End',
   ArrowUp: '↑', ArrowDown: '↓', ArrowLeft: '←', ArrowRight: '→',
 }
 const modifierOrder = ['control', 'alt', 'shift', 'meta'] as const
@@ -88,22 +89,23 @@ export function presentBinding(binding: NormalizedBinding | null, platform: Shor
 }
 
 /**
- * Check Web combinations: Windows and macOS also admit any three or four modifiers; Linux retains the limited set.
+ * Check Web combinations: Windows and macOS admit any three or four modifiers, while Linux admits two-modifier
+ * extensions of Control plus Alt or Shift; all platforms retain the explicit single-modifier list.
  * @param binding - normalized candidate.
  * @param platform - receiving device platform.
  * @returns whether this combination is admitted; admission does not guarantee browser or system delivery.
  */
 export function isWebBindingAllowed(binding: NormalizedBinding, platform: ShortcutPlatform): boolean {
   if (binding.secondCode !== undefined) return false
+  const primary = platform === 'macos' ? 'meta' : 'control'
   if (platform === 'windows' || platform === 'macos') {
     if (binding.modifiers.length >= 3) return true
-    const primary = platform === 'macos' ? 'meta' : 'control'
     if (binding.modifiers.length === 1
       && ((['Comma', 'Backslash'].includes(binding.code) && binding.modifiers[0] === primary)
         || (binding.code === 'Backquote' && binding.modifiers[0] === 'control'))) return true
-    if (binding.modifiers.length === 2 && binding.modifiers.includes(primary)
-      && (binding.modifiers.includes('alt') || binding.modifiers.includes('shift'))) return true
   }
+  if (binding.modifiers.length === 2 && binding.modifiers.includes(primary)
+    && (binding.modifiers.includes('alt') || binding.modifiers.includes('shift'))) return true
   return [
     { code: 'Slash', modifiers: ['primary'] as const },
     { code: 'Comma', modifiers: ['primary', 'shift'] as const },

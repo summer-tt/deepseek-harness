@@ -93,11 +93,14 @@ export function installDesktopShortcuts(
   const indexBindings = (state: WindowKeys): void => {
     const rows = snapshot === undefined || snapshot.status === 'loading' || state.definitions === undefined ? []
       : effectiveShortcuts(state.definitions, snapshot.document, 'desktop', platform)
+    const definitions = new Map((state.definitions ?? []).map(definition => [definition.id, definition]))
     state.keys = new Set(rows.flatMap(row => row.binding !== null && row.issue === null && row.conflicts.length === 0
+      && definitions.get(row.id)?.dispatch !== 'local'
       ? [bindingKey(row.binding)] : []))
     const activeBinding = (id: string): NormalizedBinding | null => {
       const row = rows.find(entry => entry.id === id)
-      return row?.issue === null && row.conflicts.length === 0 ? row.binding : null
+      return row?.issue === null && row.conflicts.length === 0
+        && definitions.get(row.id)?.dispatch !== 'local' ? row.binding : null
     }
     state.closeBinding = activeBinding('page.close')
     state.settingsBinding = activeBinding('settings.open')

@@ -38,8 +38,10 @@ export class ShortcutRegistry {
    * @returns definitions without callbacks or localized labels.
    */
   definitions(): readonly ShortcutDefinition[] {
-    return [...[...this.commands.values()].map(({ id, defaults }) => ({ id, defaults })),
-      ...[...this.fixedCommands.values()].map(({ id, bindings }) => ({ id, defaults: {}, fixed: bindings }))]
+    return [...[...this.commands.values()].map(({ id, defaults, dispatch, unmodified }) => ({ id, defaults,
+      ...(dispatch === undefined ? {} : { dispatch }),
+      ...(unmodified === undefined ? {} : { unmodified }) })),
+    ...[...this.fixedCommands.values()].map(({ id, bindings }) => ({ id, defaults: {}, fixed: bindings }))]
   }
 
   /**
@@ -88,10 +90,11 @@ export class ShortcutRegistry {
         const candidate = resolveShortcutDefault(command, runtime, platform)
         if (candidate === undefined) continue
         const binding = normalizeBinding(candidate, platform)
-        if (runtime === 'web' && !isWebBindingAllowed(binding, platform)) {
+        const issue = bindingIssue(binding, runtime, platform, command)
+        if (runtime === 'web' && !isWebBindingAllowed(binding, platform) && issue !== null) {
           throw new Error(`Unsupported Web shortcut: ${command.id}`)
         }
-        if (bindingIssue(binding, runtime, platform) !== null) throw new Error(`Reserved shortcut default: ${command.id}`)
+        if (issue !== null) throw new Error(`Reserved shortcut default: ${command.id}`)
         for (const existing of this.commands.values()) {
           const other = resolveShortcutDefault(existing, runtime, platform)
           if (other !== undefined && overlappingBindings(binding, normalizeBinding(other, platform))) {
@@ -125,6 +128,8 @@ export class ShortcutRegistry {
         this.conflicts.set(bindingKey(row.binding), command)
       }
       return { ...row, label: command.label(), aliases: command.aliases,
+        ...(command.dispatch === undefined ? {} : { dispatch: command.dispatch }),
+        ...(command.unmodified === undefined ? {} : { unmodified: command.unmodified }),
         ...presentBinding(row.binding, this.platform),
         aria: enabled ? presentBinding(row.binding, this.platform).aria : undefined }
     })
@@ -149,17 +154,24 @@ export class ShortcutRegistry {
    * @param gesture - normalized DOM/native input facts.
    * @param context - synchronous input and modal owner.
    * @param consume - adapter's preventDefault, called before business execution.
+   * @param scope - restrict matching to local or native commands; all commands match by default.
    * @returns handled, blocked with a reason, or pass for local/system input.
    */
-  dispatch(gesture: ShortcutGesture, context: ShortcutContext, consume: () => void): ShortcutDispatch {
+  dispatch(gesture: ShortcutGesture, context: ShortcutContext, consume: () => void,
+    scope: 'all' | 'local' | 'native' = 'all'): ShortcutDispatch {
     if (gesture.defaultPrevented || gesture.composing) return { status: 'pass' }
     const modifiers = (['control', 'alt', 'shift', 'meta'] as const).filter(value => gesture[value])
     const pairKey = bindingKey({ code: gesture.code, modifiers,
       ...(gesture.secondCode === undefined ? {} : { secondCode: gesture.secondCode }) })
     const key = this.bindings.has(pairKey) || this.conflicts.has(pairKey) ? pairKey : bindingKey({ code: gesture.code, modifiers })
     const command = this.bindings.get(key) ?? this.conflicts.get(key)
-    const priority = this.runtime === 'desktop' && (this.platform === 'windows' || this.platform === 'macos')
-    if (command === undefined || (!priority && !command.regions.includes(context.region))) return { status: 'pass' }
+    if (command === undefined) return { status: 'pass' }
+    const local = command.dispatch === 'local'
+    if ((scope === 'local' && !local) || (scope === 'native' && local)) return { status: 'pass' }
+    const priority = !local && this.runtime === 'desktop' && (this.platform === 'windows' || this.platform === 'macos')
+    if (!priority && !command.regions.includes(context.region)) return { status: 'pass' }
+    if (command.unmodified === 'page-only' && !gesture.control && !gesture.alt && !gesture.shift && !gesture.meta
+      && context.region !== 'page') return { status: 'pass' }
     if (!priority && context.region === 'terminal' && gesture.control && !gesture.meta && !gesture.alt && !gesture.shift
       && (gesture.code === 'KeyW' || gesture.code === 'KeyR')) return { status: 'pass' }
     if (!this.bindings.has(key)) {

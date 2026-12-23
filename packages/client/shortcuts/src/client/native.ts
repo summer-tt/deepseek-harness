@@ -27,19 +27,19 @@ export function installNativeKeyboard(window: Window, keyboard: DesktopKeyboardA
     const context = { target, region, modal: top?.dataset.shortcutModal ?? (top === undefined ? null : 'other') }
     if (input.kind === 'menu') { registry.invoke(input.commandId, context); return }
     if (input.kind === 'keyboard') {
-      registry.dispatch({ ...input, composing: false, defaultPrevented: false }, context, () => {})
+      registry.dispatch({ ...input, composing: false, defaultPrevented: false }, context, () => {}, 'native')
       return
     }
     // Renderer focus and embedding identity may change after preload verification.
     if (input.kind === 'webview') {
       if (target?.matches('webview[data-sidebar-browser-frame]') !== true || !target.isConnected
         || input.frameName === '' || target.getAttribute('name') !== input.frameName) return
-      registry.dispatch({ ...input, composing: false, defaultPrevented: false }, { ...context, source: 'webview' }, () => {})
+      registry.dispatch({ ...input, composing: false, defaultPrevented: false }, { ...context, source: 'webview' }, () => {}, 'native')
       return
     }
     if (!(target instanceof HTMLIFrameElement) || !target.isConnected
       || !target.matches('iframe[data-sidebar-browser-frame], iframe[data-html-preview]')
       || input.frameName === '' || target.name !== input.frameName) return
-    registry.dispatch({ ...input, composing: false, defaultPrevented: false }, { ...context, source: 'iframe' }, () => {})
+    registry.dispatch({ ...input, composing: false, defaultPrevented: false }, { ...context, source: 'iframe' }, () => {}, 'native')
   })
 }
