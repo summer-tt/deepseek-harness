@@ -1487,25 +1487,21 @@ async function main(): Promise<void> {
     const boot = Promise.withResolvers<void>()
     const native = Promise.withResolvers<void>()
     const introduction = Promise.withResolvers<void>()
-    const fallback = Promise.withResolvers<void>()
+    const closed = Promise.withResolvers<void>()
     window.once('ready-to-show', native.resolve)
     const dispose = (): void => {
       window.off('ready-to-show', native.resolve)
       window.off('closed', dispose)
       pendingIntroductions.delete(window)
-      fallback.resolve()
+      closed.resolve()
     }
     window.once('closed', dispose)
     const wait = async (): Promise<void> => {
-      // Only start the fallback once the Host and welcome checks allow the workspace to render.
+      // Keep the native window hidden until the renderer has painted the actual workspace. Showing
+      // earlier exposes the account plugin's full-page "Loading settings…" fallback on slow starts.
       boot.resolve()
-      const timeout = setTimeout(fallback.resolve, 2000)
-      try {
-        await Promise.race([Promise.all([native.promise, introduction.promise]), fallback.promise])
-      } finally {
-        clearTimeout(timeout)
-        dispose()
-      }
+      await Promise.race([Promise.all([native.promise, introduction.promise]), closed.promise])
+      dispose()
     }
     return { boot: boot.promise, rendered: introduction.resolve, wait }
   }

@@ -1999,7 +1999,7 @@ describe('desktop main startup', () => {
     expect(harness.windows[1]!.isVisible()).toBe(true)
   })
 
-  it.each([true, false])('bounds the initial Mac wait and never resurrects a destroyed window (destroy=%s)', async (destroy) => {
+  it.each([true, false])('keeps the initial Mac window hidden until the renderer is ready (destroy=%s)', async (destroy) => {
     vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin')
     await readyForUpdate()
     await Promise.resolve(invoke(DESKTOP_IPC.boot))
@@ -2008,7 +2008,13 @@ describe('desktop main startup', () => {
     expect(window.isVisible()).toBe(false)
     if (destroy) window.destroy()
     await vi.advanceTimersByTimeAsync(1)
-    expect(window.show).toHaveBeenCalledTimes(destroy ? 0 : 1)
+    expect(window.show).not.toHaveBeenCalled()
+    if (!destroy) {
+      window.emit('ready-to-show')
+      signalIntroduction(window)
+      await window.shown.promise
+      expect(window.show).toHaveBeenCalledTimes(1)
+    }
     expect(window.listenerCount('ready-to-show')).toBe(0)
   })
 
@@ -2048,7 +2054,7 @@ describe('desktop main startup', () => {
     expect(second.show).toHaveBeenCalledTimes(1)
   })
 
-  it('bounds the Mac wait and releases closed windows independently', async () => {
+  it('keeps pending Mac windows hidden and releases closed windows independently', async () => {
     vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin')
     await readyWorkspace()
     const open = newWindowMenu('darwin').click as () => void
@@ -2065,7 +2071,7 @@ describe('desktop main startup', () => {
     expect(closed.listenerCount('ready-to-show')).toBe(0)
     expect(pending.show).not.toHaveBeenCalled()
     await vi.advanceTimersByTimeAsync(1000)
-    expect(pending.isVisible()).toBe(true)
+    expect(pending.isVisible()).toBe(false)
     signalIntroduction(pending)
     await vi.advanceTimersByTimeAsync(0)
     expect(pending.show).toHaveBeenCalledTimes(1)
