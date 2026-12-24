@@ -84,8 +84,9 @@ export class UiSessionStatus extends Service implements HostObservable<SessionSt
     }
     ctx.effect(() => {
       const disposeStatus = sessions.list.subscribe(() => { this.reconcileStatus() })
-      const disposeRemoteStatus = ctx.remote.$on('api-session/status', (sessionId, running) => {
-        this.observeRunning(sessionId, running)
+      const disposeRemoteStatus = ctx.remote.$on('api-session/status', (sessionId, running, source) => {
+        // Relay Sessions publish running state only through Controller-authorized list data.
+        if (source === undefined && !isRelaySession(sessionId)) this.observeRunning(sessionId, running)
       })
       const disposePending = pendingInteractions.subscribe(() => { this.publishStatus() })
       const disposeReading = reading.state.subscribe(() => { this.publishStatus() })
@@ -146,19 +147,17 @@ export class UiSessionStatus extends Service implements HostObservable<SessionSt
 
   private reconcileStatus(): void {
     const list = this.sessions.list.getSnapshot()
-    const present = new Set(Object.keys(list.byId) as SessionId[])
-    // Subagent catalog rows and retained subagent fallback rows do not establish Host running state.
-    for (const id of list.ids) {
-      const row = list.byId[id] as SessionSummary
-      const previous = this.running.get(id)
-      if (previous === undefined) this.running.set(id, row.running)
-      else if (previous !== row.running) this.observeRunning(id, row.running)
+    const present = new Map(Object.entries(list.byId) as [SessionId, SessionSummary][])
+    const listed = new Set(list.ids)
+    for (const [id, row] of present) {
+      // Subagent catalog rows and retained subagent fallback rows carry display fallbacks; only a
+      // Host-confirmed availability establishes or replaces their running state.
+      if (!listed.has(id) && row.agentAvailable === undefined) continue
+      this.running.set(id, row.running)
     }
-    if (list.phase === 'ready') {
-      for (const id of this.running.keys()) {
-        if (present.has(id)) continue
-        this.running.delete(id)
-      }
+    for (const id of this.running.keys()) {
+      if (present.has(id)) continue
+      if (list.phase === 'ready' || isRelaySession(id)) this.running.delete(id)
     }
     this.followMainView(list)
     this.publishStatus()
@@ -221,6 +220,11 @@ export class UiSessionStatus extends Service implements HostObservable<SessionSt
 /** Whether the page is visible and focused; without a document there is no view. */
 function viewVisible(): boolean {
   return typeof document !== 'undefined' && document.visibilityState === 'visible' && document.hasFocus()
+}
+
+/** Whether the Session identity addresses a relay Host's virtual Session. */
+function isRelaySession(sessionId: SessionId): boolean {
+  return sessionId.startsWith('zr~')
 }
 
 /**

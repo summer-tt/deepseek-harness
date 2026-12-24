@@ -209,6 +209,30 @@ it('applies ordered whole-record reading changes after the baseline', async ({ m
   await vi.waitFor(() => { expect(status.getSnapshot().get(parentId)?.completionUnread).toBe(false) })
 })
 
+it('publishes relay child running state only through the Controller list', async ({ mock, start }) => {
+  const relayParent = 'zr~11223344~parent' as SessionId
+  const relayChild = 'zr~11223344~child' as SessionId
+  mock.remote.session.list.mockResolvedValue(ok({ items: [{
+    sessionId: relayParent, updatedAt: 1, running: false, blank: false, agentAvailable: true,
+  }] }))
+  mock.remote.session.projections.mockResolvedValue(ok({
+    kind: 'sequenced', asOfSeq: 0,
+    values: { subagentCatalog: [{ id: relayChild, createdAt: 1, mode: 'continuable', label: 'Child' }] },
+  }))
+  const client = await start()
+  const sessions = client.ctx.sessions
+  const status = client.ctx.uiSession.sessionStatus
+  await sessions.refresh()
+  await sessions.refreshProjections(relayParent)
+  await client.flush()
+  expect(sessions.list.getSnapshot().byId[relayChild]).toBeDefined()
+  expect(status.getSnapshot().get(relayChild)?.running).toBeUndefined()
+
+  mock.streams.push('$events', { type: 'emit', event: 'api-session/status', args: [relayChild, true] })
+  await mock.streams.drained('$events')
+  await vi.waitFor(() => { expect(status.getSnapshot().get(relayChild)?.running).toBe(true) })
+})
+
 it('retains reminders after a stream ends, replaces the reconnect baseline, and reports terminal failure', async ({ mock, start }) => {
   const report = vi.spyOn(console, 'error').mockImplementation(() => {})
   onTestFinished(() => { report.mockRestore() })

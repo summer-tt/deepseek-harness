@@ -38,7 +38,11 @@ export function diagnosticStream(endpoint: string): string {
 type RecordFields = Record<string, unknown>
 type DiagnosticSink = (record: RecordFields) => void
 
-/** Project the same closed set of recovery fields at HTTP ingress and at the final log sink. */
+/**
+ * Project the same closed set of recovery fields at HTTP ingress and at the final log sink.
+ * @param input - untrusted diagnostic fields, including the event name.
+ * @param record - destination to update in place with validated fields for that event.
+ */
 export function projectRecovery(input: RecordFields, record: RecordFields): void {
   if (input.event === 'connection.events_ended') {
     const outcome = input.outcome

@@ -121,7 +121,10 @@ export class ConnectionDiagnostics {
 
   constructor(private readonly generation: () => number, private readonly report: (record: Diagnostic) => void) {}
 
-  /** Sample recovery work once per second per socket. Always record how its event stream ended. */
+  /**
+   * Sample recovery counts at most once per second per socket. Report route changes and stream endings immediately.
+   * @param input - aggregate history counts, route details or the event stream's final outcome.
+   */
   recovery(input: RecoveryReport): void {
     try {
       const { event } = input

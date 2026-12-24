@@ -239,6 +239,8 @@ export interface Config {
    * order. A frame larger than the budget must occupy the queue alone. @default 1048576
    */
   readonly streamOutboxBytes?: number
+  /** Per-stream budget for queued, unwritten UTF-8 item frame bytes. It cannot exceed `streamOutboxBytes`. @default 262144 */
+  readonly streamOutboxBytesPerStream?: number
   /** Per-message compression for the Remote stream WebSocket; `'none'` disables the extension. @default 'deflate' */
   readonly websocketCompression?: 'none' | 'deflate'
 }

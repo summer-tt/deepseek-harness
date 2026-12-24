@@ -595,21 +595,119 @@ describe('relay Session snapshots', () => {
   it('applies a subagent completion projection from an authorized relay snapshot while retaining its roster row', async ({ mock, remote }) => {
     const manager = await subscribeSync(mock, remote)
     manager.handleHistoryRoute(route)
-    manager.handleSessionAdded(summary(child, { origin: 'subagent', parentSessionId: first, running: false, updatedAt: 200 }))
+    manager.handleSessionAdded(summary(child, { origin: 'subagent', parentSessionId: first, running: true, updatedAt: 200 }))
+    const resident = manager.get(child)
+    const read = manager.refreshList()
     const timing = { settledMs: 4_000, lastTurnCompleted: true }
     const row = {
-      ...summary(child, { origin: 'subagent', parentSessionId: first, running: false, updatedAt: 210 }),
+      ...summary(child, { origin: 'subagent', parentSessionId: first, running: false, agentAvailable: false, updatedAt: 210 }),
       projections: { kind: 'sequenced' as const, asOfSeq: 12, values: { title: 'finished child', subagentTiming: timing } },
     }
     manager.handleRelaySnapshot({ ...delivery, revision: 3, items: [row] })
+    expect(resident.getSnapshot().running).toBe(false)
+    await read
     expect(ids(manager)).toContain(child)
     expect(rowFor(manager, child)).toMatchObject({
-      running: false,
+      running: false, agentAvailable: false, parentSessionId: first, updatedAt: 200,
       title: 'finished child',
       titleState: 'ready',
       projectionValues: { subagentTiming: timing },
     })
     expect(manager.projectionValues(child)?.subagentTiming).toEqual(timing)
+    manager.handleRelaySnapshot({ ...delivery, revision: 4, items: [{ ...row, agentAvailable: true }] })
+    expect(rowFor(manager, child)).toMatchObject({ running: false, agentAvailable: true })
+    manager.handleRelaySnapshot({ ...delivery, revision: 5, items: [{ ...row, agentAvailable: true, running: true }] })
+    expect(rowFor(manager, child)).toMatchObject({ running: true, projectionValues: { subagentTiming: timing } })
+    expect(resident.getSnapshot().running).toBe(true)
+  })
+
+  it('reconciles only the recovering Host and preserves live status after a route resumes', async ({ mock, remote }) => {
+    const manager = await subscribeSync(mock, remote)
+    manager.handleHistoryRoute(route)
+    const row = summary(child, { origin: 'subagent', parentSessionId: first, agentAvailable: false })
+    manager.handleSessionAdded(row)
+    manager.resolveTarget({ parentSessionId: first, childSessionId: child, mode: 'continuable' })
+    const resident = manager.get(child)
+    manager.handleSessionStatus(child, true)
+    manager.handleSessionStatus(other, true)
+    manager.handleHistoryRoute({ ...route, available: false, suspended: true })
+    manager.handleRelaySnapshot({ ...delivery, items: [row] })
+    expect(resident.getSnapshot().running).toBe(true)
+    manager.handleHistoryRoute({ ...route, routeEpoch: 'new' })
+    manager.handleRelaySnapshot({ ...delivery, revision: 2, items: [row] })
+    expect(resident.getSnapshot().running).toBe(true)
+    const next = { ...delivery, routeEpoch: 'new', items: [row] }
+    manager.handleRelaySnapshot({ ...next, revision: 3 })
+    expect(rowFor(manager, child)).toMatchObject({ running: false, agentAvailable: false })
+    expect(resident.getSnapshot()).toMatchObject({ running: false, removed: false })
+    manager.handleSessionStatus(child, true)
+    manager.handleRelaySnapshot({ ...next, revision: 4 })
+    expect(rowFor(manager, child)).toMatchObject({ running: true, agentAvailable: true })
+    expect(resident.getSnapshot().running).toBe(true)
+    const pending = { serverId, state: 'pending' as const, requiresRoute: true, relayEventClientId: clientId }
+    manager.handleRelaySyncState(pending)
+    manager.handleSessionStatus(child, true)
+    manager.handleRelaySnapshot({ ...next, revision: 5, relayEventClientId: 'another-window' })
+    manager.handleRelaySnapshot({ ...next, revision: 5 })
+    expect(resident.getSnapshot().running).toBe(true)
+    manager.handleRelaySyncState(pending)
+    manager.handleSessionStatus(child, true)
+    manager.handleRelaySyncState(pending)
+    manager.handleRelaySnapshot({ ...next, revision: 6 })
+    expect(resident.getSnapshot().running).toBe(false)
+    manager.handleSessionAdded({ ...row, agentAvailable: true, running: true })
+    expect(resident.getSnapshot().running).toBe(true)
+    manager.handleSessionAdded(summary(other))
+    expect(rowFor(manager, other)?.running).toBe(true)
+  })
+
+  it('ignores changed children and stale or unauthorized deliveries without introducing membership', async ({ mock, remote }) => {
+    const manager = await subscribeSync(mock, remote)
+    const row = summary(child, { origin: 'subagent', parentSessionId: first, running: true })
+    const batch = { ...delivery, items: [{ ...row, titleSnapshot: { asOfSeq: SessionSeq(7), title: 'child title' } }] }
+    manager.handleRelaySnapshot(batch)
+    manager.handleHistoryRoute(route)
+    manager.handleRelaySnapshot({ ...batch, revision: 2, changedSessionIds: [child] })
+    expect(manager.agentState(child)).toBeUndefined()
+    expect(manager.projectionValues(child)).toBeUndefined()
+    manager.handleRelaySnapshot({ ...batch, revision: 3 })
+    expect(manager.agentState(child)?.running).toBe(true)
+    expect(manager.subagentAddress(child)).toBeUndefined()
+    expect(ids(manager)).not.toContain(child)
+    manager.handleRelaySnapshot({ ...batch, revision: 2, items: [{ ...row, running: false }] })
+    expect(manager.agentState(child)?.running).toBe(true)
+    manager.handleRelaySnapshot({ ...batch, revision: 4, items: [] })
+    expect(manager.agentState(child)?.running).toBe(true)
+    manager.handleHistoryUnshared({ ...route, sessionId: child })
+    manager.handleRelaySnapshot({ ...batch, revision: 5 })
+    expect(manager.agentState(child)).toBeUndefined()
+    manager.handleHistoryRoute({ ...route, routeEpoch: 'new' })
+    manager.handleRelaySnapshot({ ...batch, revision: 6, routeEpoch: 'new' })
+    expect(manager.agentState(child)?.running).toBe(true)
+    manager.handleRelaySyncState({ serverId, state: 'revoked', requiresRoute: true, relayEventClientId: clientId })
+    expect(manager.agentState(child)).toBeUndefined()
+  })
+
+  it.for(['parent', 'child'])('keeps both withdrawals when revoking the %s first', async (initial, { mock, remote }) => {
+    const manager = await subscribeSync(mock, remote)
+    manager.handleHistoryRoute(route)
+    manager.resolveTarget({ parentSessionId: first, childSessionId: child, mode: 'continuable' })
+    const resident = manager.get(child)
+    manager.handleSessionStatus(child, true)
+    expect(resident.getSnapshot().running).toBe(true)
+    const order = initial === 'parent' ? [first, child] : [child, first]
+    for (const sessionId of order) manager.handleHistoryUnshared({ ...route, sessionId })
+    expect(resident.getSnapshot().running).toBe(false)
+    const independent = summary(child, { origin: 'subagent', running: true })
+    manager.handleRelaySnapshot({ ...delivery, items: [independent] })
+    expect(remote.session.list.mock.calls.at(-1)?.[0].relaySyncAck?.result).toBe('unauthorized')
+    const routeEpoch = 'leg-2'
+    manager.handleHistoryRoute({ ...route, routeEpoch })
+    manager.handleRelaySnapshot({ ...delivery, revision: 2, routeEpoch, items: [independent] })
+    expect(resident.getSnapshot().running).toBe(false)
+    expect(manager.agentState(child)).toBeUndefined()
+    manager.handleRelaySnapshot({ ...delivery, revision: 3, routeEpoch, items: [{ ...independent, parentSessionId: first }] })
+    expect(resident.getSnapshot().running).toBe(true)
   })
 
   it('retains a roster subagent row omitted by a complete relay snapshot', async ({ mock, remote }) => {

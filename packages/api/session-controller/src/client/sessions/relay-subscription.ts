@@ -8,11 +8,17 @@ import type { SessionRemotes } from './remotes.ts'
 export interface RelayHostSync {
   requiresRoute: boolean
   state: 'pending' | 'failed' | 'revoked' | 'applied'
-  /** A withdrawal wins over snapshots and control events on the same route. */
+  /** Direct withdrawals block the Session on the current route. */
   readonly withdrawn: Set<SessionId>
+  /** A child address stays blocked across routes until a summary confirms its parent is visible. */
+  readonly withdrawnParents: Map<SessionId, SessionId>
+  /** Live Agent events received since this Host started recovering its roster. */
+  readonly liveStatuses: Set<SessionId>
 }
 
+/** Negotiate snapshot delivery and manage refreshes and receipts for one window's event stream. */
 export class RelaySubscription {
+  /** Highest valid revision seen per Host, including snapshots denied by the current route. */
   readonly revisions = new Map<string, number>()
   private readonly lifetime = new AbortController()
   private readonly refreshes = new Map<string, AbortController>()
@@ -21,10 +27,14 @@ export class RelaySubscription {
 
   constructor(readonly clientId: string, private readonly remote: SessionRemotes) {}
 
+  /** Whether the relay has yet to advertise its delivery mode for this negotiation. */
   get opening(): boolean { return this.mode === 'opening' }
+  /** Whether this window accepts relay snapshots. */
   get enabled(): boolean { return this.mode === 'snapshots' || this.mode === 'receipts' }
+  /** Whether this window and the relay agreed to snapshot receipts. */
   get sync(): boolean { return this.mode === 'receipts' }
 
+  /** List request fields binding snapshot delivery to this window and requesting receipts when negotiated. */
   get headers(): SessionListRequest {
     return {
       incrementalRelay: true, relaySnapshotVersion: 1, relayEventClientId: this.clientId,
@@ -32,11 +42,13 @@ export class RelaySubscription {
     }
   }
 
+  /** Abort outstanding receipts, binding confirmation and Host refreshes when this stream closes. */
   dispose(): void {
     this.lifetime.abort()
     this.renegotiate()
   }
 
+  /** Cancel confirmation and refreshes while preserving each Host's revision across negotiations. */
   renegotiate(): void {
     this.confirmed()
     this.mode = 'opening'
@@ -44,19 +56,26 @@ export class RelaySubscription {
     this.refreshes.clear()
   }
 
-  /** A successful list confirms the event binding only. Each Host still needs its own snapshot. */
+  /**
+   * A successful list confirms the event binding only. Each Host still needs its own snapshot.
+   * @param value - list response advertising the relay's snapshot and receipt versions.
+   */
   offered(value: SessionListValue): void {
     this.confirmed()
     if (value.relaySnapshotVersion !== 1) this.mode = 'events'
     else this.mode = value.relaySyncVersion === 1 ? 'receipts' : 'snapshots'
   }
 
+  /** Stop the pending binding check or its scheduled retry. */
   confirmed(): void {
     this.confirmation?.abort()
     delete this.confirmation
   }
 
-  /** Keep accepting snapshots while retrying a binding whose reply may have been lost. */
+  /**
+   * Keep accepting snapshots while retrying a binding whose reply may have been lost.
+   * @param retryMs - delay in milliseconds before the next attempt. Subsequent delays double up to one minute.
+   */
   async confirm(retryMs = 1_000): Promise<void> {
     const controller = new AbortController()
     this.confirmation = controller
@@ -76,12 +95,21 @@ export class RelaySubscription {
     controller.signal.addEventListener('abort', () => { clearTimeout(timer) }, { once: true })
   }
 
+  /**
+   * Abort a pending refresh and its retries without affecting other Hosts.
+   * @param serverId - relay Host whose refresh is no longer needed.
+   */
   cancel(serverId: string): void {
     this.refreshes.get(serverId)?.abort()
     this.refreshes.delete(serverId)
   }
 
-  /** Coalesce requests for this Host. An RPC result cannot confirm application of its event. */
+  /**
+   * Coalesce requests for this Host. An RPC result cannot confirm application of its event.
+   * @param serverId - relay Host whose Session list needs a new snapshot.
+   * @returns `failed` on rejection or exhausted retries, otherwise `undefined` for an accepted,
+   * coalesced or cancelled request.
+   */
   async refresh(serverId: string): Promise<'failed' | undefined> {
     if (this.refreshes.has(serverId)) return
     const controller = new AbortController()
@@ -116,7 +144,11 @@ export class RelaySubscription {
     }
   }
 
-  /** Never echo a malformed receipt identity or a different window's delivery. */
+  /**
+   * Send a best-effort receipt. Never echo a malformed receipt identity or a different window's delivery.
+   * @param snapshot - delivery identifying the Host, revision and optional route epoch.
+   * @param result - this window's outcome for the snapshot.
+   */
   async acknowledge(snapshot: RelaySessionSnapshot, result: RelaySyncAck['result']): Promise<void> {
     const { serverId, revision, routeEpoch } = snapshot
     if (!this.sync || snapshot.relaySyncVersion !== 1 || snapshot.relayEventClientId !== this.clientId

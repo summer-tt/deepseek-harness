@@ -110,6 +110,124 @@ describe('Session Controller Client apply', () => {
     expect(sessions.list.getSnapshot().ids).not.toContain(id)
   })
 
+  it('restores catalog and retained children after a lost status without adding them to the roster', async ({ mock, start }) => {
+    const serverId = '11223344'
+    const parent = sid('zr~11223344~parent')
+    const child = sid('zr~11223344~child')
+    const retained = sid('zr~11223344~retained')
+    const clientId = '97101d2a-491e-45ab-bbe1-30796704816d'
+    mock.stream(EVENTS, (_args, stream) => {
+      stream.push({ type: 'ready', clientId, host: { home: '/home/mock' } })
+    })
+    const list = mock.remote.session.list
+    list.mockResolvedValue(ok({ items: [], deferredRelayServers: [serverId], relaySnapshotVersion: 1, relaySyncVersion: 1 }))
+    const { sessions } = await bench(start)
+    await vi.waitFor(() => { expect(list).toHaveBeenCalledTimes(2) })
+    using ref = sessions.retain({ parentSessionId: parent, childSessionId: retained, mode: 'continuable' },
+      { source: 'gateway', connection: false })
+    await ref.ready
+    sessions.handleControlFrame({ type: 'projection', sessionId: parent, seq: 1,
+      changes: [{ key: 'subagentCatalog', val: [{ id: child, createdAt: 1, mode: 'continuable' }] }] })
+    const row = (id: SessionId) => sessions.list.getSnapshot().byId[id]
+    expect(row(child)).not.toHaveProperty('agentAvailable')
+    expect(row(retained)).not.toHaveProperty('agentAvailable')
+    const state = { serverId, relayEventClientId: clientId, requiresRoute: false, state: 'pending' }
+    const items = [child, retained].map(sessionId => ({ sessionId, parentSessionId: parent, origin: 'subagent',
+      updatedAt: 10, running: true, blank: false, agentAvailable: true }))
+    const baseline = { serverId, relayEventClientId: clientId, relaySyncVersion: 1, revision: 1,
+      complete: true, items, changedSessionIds: [] }
+    await emit(mock, 'api-session/relay-snapshot', baseline)
+    expect(row(child)).toMatchObject({ running: true, agentAvailable: true })
+    expect(ref.binding.session.getSnapshot().running).toBe(true)
+    using acquired = sessions.retain(child, { source: 'gateway', connection: false })
+    await acquired.ready
+    expect(acquired.binding.session.getSnapshot().running).toBe(true)
+    acquired.release()
+    expect(sessions.binding(child)).toBeUndefined()
+    for (const id of [child, retained]) await emit(mock, 'api-session/status', id, true)
+    await emit(mock, 'api-session/relay-sync-state', state)
+    const idle = items.map(item => ({ ...item, running: false, agentAvailable: false }))
+    await emit(mock, 'api-session/relay-snapshot', { ...baseline, revision: 2, items: idle })
+    await emit(mock, 'api-session/status', child, true, { relayRevision: 1 })
+    expect(sessions.list.getSnapshot().ids).toEqual([])
+    expect(ref.binding.session.getSnapshot().running).toBe(false)
+    for (const id of [child, retained]) {
+      expect(row(id)).toMatchObject({ running: false, agentAvailable: false, parentId: parent })
+      await emit(mock, 'api-session/status', id, true)
+      expect(row(id)).toMatchObject({ running: true, agentAvailable: true })
+    }
+    expect(ref.binding.session.getSnapshot().running).toBe(true)
+  })
+
+  it('withdraws child status from retained, catalog and listed rows until the address is authorized again', async ({ mock, start }) => {
+    const serverId = '11223344'
+    const parent = sid('zr~11223344~parent')
+    const retained = sid('zr~11223344~retained')
+    const listed = sid('zr~11223344~listed')
+    const catalog = sid('zr~11223344~catalog')
+    const other = sid('zr~11223344~other')
+    const relayEventClientId = '97101d2a-491e-45ab-bbe1-30796704816d'
+    mock.stream(EVENTS, (_args, stream) => {
+      stream.push({ type: 'ready', clientId: relayEventClientId, host: { home: '/home/mock' } })
+    })
+    const list = mock.remote.session.list
+    list.mockResolvedValue(ok({ items: [], deferredRelayServers: [serverId], relaySnapshotVersion: 1, relaySyncVersion: 1 }))
+    const { sessions } = await bench(start)
+    await vi.waitFor(() => { expect(list).toHaveBeenCalledTimes(2) })
+    const route = { serverId, routeEpoch: 'one', available: true }
+    await emit(mock, 'api-session/history-owner', { ownerEpoch: 'local-owner', supportsHistoryWindowStart: true })
+    await emit(mock, 'api-session/history-route', route)
+    using ref = sessions.retain({ parentSessionId: parent, childSessionId: retained, mode: 'continuable' },
+      { source: 'gateway', connection: false })
+    await ref.ready
+    const child = (sessionId: SessionId) => ({ sessionId, origin: 'subagent', running: true, agentAvailable: true, updatedAt: 1, blank: false })
+    await emit(mock, 'api-session/added', { ...child(listed), parentSessionId: parent })
+    await emit(mock, 'api-session/added', child(other))
+    sessions.handleControlFrame({ type: 'projection', sessionId: parent, seq: 1,
+      changes: [{ key: 'subagentCatalog', val: [{ id: catalog, createdAt: 1, mode: 'continuable' }] }] })
+    const row = (id: SessionId) => sessions.list.getSnapshot().byId[id]
+    for (const id of [catalog, retained]) {
+      await emit(mock, 'api-session/status', id, true)
+      expect(row(id)?.running).toBe(true)
+      await emit(mock, 'api-session/history-unshared', { ...route, sessionId: id })
+      await emit(mock, 'api-session/status', id, true)
+      expect(row(id)).toBeUndefined()
+    }
+    expect(ref.binding.session.getSnapshot().running).toBe(false)
+    const next = { ...route, routeEpoch: 'two' }
+    await emit(mock, 'api-session/history-route', next)
+    const snapshot = { serverId, relayEventClientId, relaySyncVersion: 1, revision: 1, routeEpoch: next.routeEpoch,
+      complete: true, items: [child(retained), child(listed), child(other)], changedSessionIds: [] }
+    await emit(mock, 'api-session/relay-snapshot', snapshot)
+    expect(ref.binding.session.getSnapshot().running).toBe(true)
+    expect(row(listed)?.running).toBe(true)
+    await emit(mock, 'api-session/history-unshared', { ...next, sessionId: parent })
+    for (const id of [listed, retained]) await emit(mock, 'api-session/status', id, true)
+    await emit(mock, 'api-session/relay-snapshot', { ...snapshot, revision: 2 })
+    expect(row(retained)).toBeUndefined()
+    expect(row(listed)).toBeUndefined()
+    expect(ref.binding.session.getSnapshot().running).toBe(false)
+    using reopened = sessions.retain({ parentSessionId: parent, childSessionId: listed, mode: 'continuable' },
+      { source: 'gateway', connection: false })
+    await reopened.ready
+    expect(reopened.binding.session.getSnapshot().running).toBe(false)
+    await sessions.refresh()
+    expect(reopened.binding.session.getSnapshot().running).toBe(false)
+    await emit(mock, 'api-session/history-route', { ...route, routeEpoch: 'three' })
+    const items = [child(retained), child(listed), { ...child(other), running: false }]
+    await emit(mock, 'api-session/relay-snapshot', { ...snapshot, revision: 3, routeEpoch: 'three', items })
+    expect(row(retained)).toBeUndefined()
+    expect(row(listed)).toBeUndefined()
+    expect(row(other)?.running).toBe(false)
+    expect(ref.binding.session.getSnapshot().running).toBe(false)
+    await emit(mock, 'api-session/relay-snapshot', { ...snapshot, revision: 4, routeEpoch: 'three',
+      items: [child(other), ...[retained, listed].map(id => ({ ...child(id), parentSessionId: parent }))] })
+    expect(row(retained)?.running).toBe(true)
+    expect(row(listed)?.running).toBe(true)
+    expect(ref.binding.session.getSnapshot().running).toBe(true)
+    expect(reopened.binding.session.getSnapshot().running).toBe(true)
+  })
+
   it('keeps a failed relay list retryable until this window applies a route-bound snapshot', async ({ mock, start }) => {
     const serverId = '11223344'
     const relayEventClientId = '97101d2a-491e-45ab-bbe1-30796704816d'
