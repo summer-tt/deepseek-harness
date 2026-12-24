@@ -133,6 +133,23 @@ describe('history consumption intent', () => {
     root.remove()
   })
 
+  it.each([true, false])('resumes a touch-deferred page after returning to the tail (checked=%s)', (checked) => {
+    const h = fixture()
+    h.check()
+    h.mode.mockReturnValue('touch')
+    h.ready()
+    if (checked) h.check()
+    h.navigation.cancel()
+    h.mode.mockReturnValue('native')
+    h.check()
+    expect(h.consumeOlder).not.toHaveBeenCalled()
+    h.navigation.readerSampled({ position: null, followingTail: false, movedByReader: true })
+    h.check()
+    expect(h.consumeOlder).toHaveBeenCalledOnce()
+    expect(h.loadOlder).toHaveBeenCalledOnce()
+    h.navigation.dispose()
+  })
+
   it('does not consume a cached page on a fresh view until clicked', () => {
     const h = fixture()
     h.ready()

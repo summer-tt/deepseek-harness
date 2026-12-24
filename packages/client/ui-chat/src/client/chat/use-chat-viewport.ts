@@ -137,8 +137,20 @@ export class ChatViewport {
     const elements: ViewportElements = { list, column, scroller, composer, spacer }
     this.elements = elements
     elements.column[VIRTUAL_SCROLL] = {
-      adjust: (delta) => {
+      settled: () => {
+        // The release may have targeted a recycled row outside the document.
+        this.historyTouch = false
+        this.events?.history?.()
+      },
+      adjust: (delta, previousTop) => {
         if (this.paging || this.historyPrepend || this.motion.inputActive() || this.reader?.follow.animating) return
+        if (previousTop !== undefined) {
+          // The gesture captured its position before releasing temporary room.
+          // Use that origin even if WebKit has already clamped the scrollport.
+          scroller.scrollTop = previousTop + delta
+          this.observation.top += scroller.scrollTop - previousTop
+          return
+        }
         const top = scroller.scrollTop
         const floor = Math.max(0, scroller.scrollHeight - scroller.clientHeight)
         // Only discount a shrink if the browser actually clamped us to the new floor.
@@ -941,6 +953,7 @@ export class ChatViewport {
   /** Capture a manual paging anchor without consulting automatic-consumption blockers. */
   beginManualPaging(): void {
     if (this.elements === null) return
+    this.elements.column[VIRTUAL_FLOW]?.flush()
     if (this.elements.scroller.scrollTop <= 0.5) this.beginPaging()
     else {
       this.beginPreserving()
@@ -1076,6 +1089,7 @@ export class ChatViewport {
    * position; native scroll delivery moves it.
    */
   scrollToBottom(follow: ScrollFollow, behavior: 'instant' | 'smooth' = 'instant'): ViewportLanding | null {
+    this.elements?.column[VIRTUAL_FLOW]?.flush()
     const metrics = this.metrics()
     if (metrics === null || this.elements === null) return null
     this.observation = { top: metrics.top, landing: null }
@@ -1093,6 +1107,7 @@ export class ChatViewport {
   }
 
   private align(row: HTMLElement, offset: number, turn: number | null): ViewportLanding | null {
+    this.elements?.column[VIRTUAL_FLOW]?.flush()
     const metrics = this.metrics()
     if (metrics === null || this.elements === null) return null
     const top = row.getBoundingClientRect().top - this.elements.scroller.getBoundingClientRect().top
@@ -1160,7 +1175,7 @@ export class ChatViewport {
   historyConsumption(): 'motion' | 'touch' | 'pointer' | 'inner-scroll' | 'unavailable' | 'native' | 'preserve' | 'prepend' {
     const elements = this.elements
     if (elements === null) return 'unavailable'
-    if (this.historyTouch) return 'touch'
+    if (this.historyTouch || elements.column[VIRTUAL_FLOW]?.draggingOrCoasting) return 'touch'
     if (this.historyScrolling.size > 0
       && (this.historyScrolling.size !== 1 || !this.historyScrolling.has(elements.scroller))) return 'inner-scroll'
     if (this.motion.active() || this.reader?.follow.animating) return 'motion'

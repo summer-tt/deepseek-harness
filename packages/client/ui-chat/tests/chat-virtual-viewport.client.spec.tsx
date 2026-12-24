@@ -46,7 +46,8 @@ function layout() {
     if (!turn) return Number.parseFloat(element.style.height) || 0
     return sizes.get(turn) ?? (turn % 2 ? 80 : 160)
   }
-  const contentHeight = () => Array.from(flow()?.children ?? []).reduce((sum, item) => sum + size(item as HTMLElement), 0)
+  const margin = () => Number.parseFloat(flow()?.parentElement?.style.marginTop ?? '') || 0
+  const contentHeight = () => Array.from(flow()?.children ?? []).reduce((sum, item) => sum + size(item as HTMLElement), margin())
   Object.defineProperties(scroller, {
     clientHeight: { value: height },
     scrollHeight: { get: contentHeight },
@@ -55,8 +56,8 @@ function layout() {
   vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
     if (this === scroller) return new DOMRect(0, 0, 640, height)
     if (this.dataset.chatGroupPart) return this.closest<HTMLElement>('[data-chat-group-key]')!.getBoundingClientRect()
-    if (this.parentElement !== flow()) return new DOMRect(0, -scroller.scrollTop, 640, contentHeight())
-    let top = -scroller.scrollTop
+    if (this.parentElement !== flow()) return new DOMRect(0, margin() - scroller.scrollTop, 640, contentHeight())
+    let top = margin() - scroller.scrollTop
     for (let prev = this.previousElementSibling; prev !== null; prev = prev.previousElementSibling) {
       top += size(prev as HTMLElement)
     }
@@ -187,6 +188,7 @@ function mount(saved: ChatScrollPosition | null = null, start = 1, group?: 'live
     return <>
       <div ref={state.listRef}>
         <div ref={state.columnRef} data-chat-flow="" {...identity}>
+          {input.hasMore && <div ref={state.historyEdgeRef} data-history-edge="" />}
           <div data-slot="conversation.chat.flow">{group ? <GroupFlow /> : <ChatFlow {...current.props} />}</div>
         </div>
         <div data-chat-turn-spacer="" />
@@ -221,6 +223,104 @@ function mount(saved: ChatScrollPosition | null = null, start = 1, group?: 'live
   settle()
   return { ...page, input, view, settle, update, readMiddle }
 }
+
+function iphone() {
+  vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148')
+  return mount()
+}
+
+it('iPhone 首次上翻跨越多个虚拟窗口时保持可见行位置，惯性结束后只写入一次', () => {
+  const page = iphone()
+  const host = page.scroller
+  let top = host.scrollTop
+  const writes: number[] = []
+  Object.defineProperty(host, 'scrollTop', {
+    configurable: true, get: () => top,
+    set: (value: number) => { writes.push(value - top); top = value },
+  })
+  for (const [pass, direction] of [-1, 1, -1].entries()) {
+    writes.length = 0
+    let drift = 0
+    fireEvent.touchStart(host)
+    for (let step = 0; step < 60; step++) {
+      if (step === 10) fireEvent.touchEnd(host)
+      const anchor = page.rows().find(row => row.getBoundingClientRect().bottom > 0)!
+      const start = anchor.getBoundingClientRect().top
+      top += direction * 48
+      fireEvent.scroll(host)
+      page.resize()
+      act(() => { vi.advanceTimersByTime(16) })
+      drift = Math.max(drift, Math.abs(anchor.getBoundingClientRect().top - start + direction * 48))
+    }
+    expect(page.rows().length).toBeLessThan(60)
+    expect(drift).toBeLessThan(1)
+    expect(writes).toEqual([])
+    const anchor = page.rows().find(row => row.getBoundingClientRect().bottom > 0)!
+    const y = anchor.getBoundingClientRect().top
+    fireEvent(host, new Event('scrollend'))
+    page.settle()
+    expect(writes).toHaveLength(pass === 0 ? 1 : 0)
+    expect(anchor.getBoundingClientRect().top).toBeCloseTo(y)
+  }
+})
+
+it.each([175, -42, 30000])('iPhone 未收到 scrollend 时仍结算屏幕上方的高度变化 %i', (delta) => {
+  const page = iphone()
+  const { turn, anchor, top } = page.readMiddle()
+  const initial = page.scroller.scrollTop
+  fireEvent.touchStart(page.scroller)
+  page.sizes.set(turn - 2, page.row(turn - 2)!.getBoundingClientRect().height + delta)
+  page.resize()
+  expect(page.scroller.scrollTop).toBe(initial)
+  expect(anchor.getBoundingClientRect().top).toBeCloseTo(top)
+  fireEvent.touchEnd(page.scroller)
+  act(() => { vi.advanceTimersByTime(300) })
+  expect(page.scroller.scrollTop).toBeCloseTo(initial + delta)
+  expect(anchor.getBoundingClientRect().top).toBeCloseTo(top)
+})
+
+it('iPhone 切换列表后不再写入旧会话的高度差', () => {
+  const page = iphone()
+  const { turn } = page.readMiddle()
+  fireEvent.touchStart(page.scroller)
+  page.sizes.set(turn - 2, 600)
+  page.resize()
+  fireEvent.touchEnd(page.scroller)
+  page.view.unmount()
+  page.scroller.scrollTop = 100
+  act(() => { vi.advanceTimersByTime(500) })
+  expect(page.scroller.scrollTop).toBe(100)
+})
+
+it('iPhone 允许提前请求历史，惯性停止后才插入已准备的上一页', () => {
+  const page = iphone()
+  page.readMiddle()
+  Object.assign(page.input, { hasMore: true, consumeOlder: vi.fn(() => true) })
+  fireEvent.touchStart(page.scroller)
+  page.update(count)
+  expect(page.input.loadOlder).toHaveBeenCalledOnce()
+  fireEvent.touchEnd(page.scroller)
+  fireEvent.scroll(page.scroller)
+  Object.assign(page.input, { historyLoadStatus: 'pendingConsumption' })
+  page.update(count)
+  expect(page.input.consumeOlder).not.toHaveBeenCalled()
+  act(() => { vi.advanceTimersByTime(300) })
+  expect(page.input.consumeOlder).toHaveBeenCalledOnce()
+})
+
+it('iPhone 惯性期间主动跳转到离屏轮次，停止后不再修正旧位置', () => {
+  const page = iphone()
+  const { turn } = page.readMiddle()
+  fireEvent.touchStart(page.scroller)
+  page.sizes.set(turn - 2, 620)
+  page.resize()
+  fireEvent.touchEnd(page.scroller)
+  fireEvent.click(page.view.getByText('第 40 轮'))
+  page.settle()
+  expect(page.row(40)?.getBoundingClientRect().top).toBeCloseTo(24)
+  act(() => { vi.advanceTimersByTime(300) })
+  expect(page.row(40)?.getBoundingClientRect().top).toBeCloseTo(24)
+})
 
 it('长会话只挂载可视行和缓冲行，滚动到开头时切换挂载范围', () => {
   const page = mount()

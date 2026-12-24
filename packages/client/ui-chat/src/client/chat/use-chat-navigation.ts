@@ -67,6 +67,7 @@ export class ChatNavigation {
   private settleFrame: number | null = null
   private historyFrame: number | null = null
   private historyIntent: HistoryIntent = 'none'
+  private deferredTouchPage = false
   private historyRequested = false
   private waitingForRestore = false
 
@@ -85,6 +86,10 @@ export class ChatNavigation {
    */
   setInput(input: ChatNavigationInput): void {
     this.input = input
+    if (!input.isOpen || input.historyLoadStatus !== 'pendingConsumption') this.deferredTouchPage = false
+    // A return to the tail can cancel the request before the first frame
+    // that checks whether this prepared page may be inserted.
+    else if (this.historyIntent === 'auto' && this.viewport.historyConsumption() === 'touch') this.deferredTouchPage = true
     this.historyRequested = false
     if (!input.isOpen && this.restoration !== null) delete this.restoration.requestedHead
     if (!input.isOpen || input.historyLoadStatus === 'error' || !input.hasMore) this.setHistoryIntent('none')
@@ -92,6 +97,7 @@ export class ChatNavigation {
 
   /** Cancel navigation when opening a Chat view. */
   reset(): void {
+    this.deferredTouchPage = false
     this.cancel()
   }
 
@@ -331,6 +337,8 @@ export class ChatNavigation {
       const mode = this.viewport.historyConsumption()
       switch (mode) {
         case 'touch':
+          this.deferredTouchPage = true
+          return
         case 'inner-scroll':
           return
         case 'motion':
@@ -368,6 +376,7 @@ export class ChatNavigation {
   }
 
   private consumeHistory(mode: 'native' | 'preserve' | 'prepend'): void {
+    this.deferredTouchPage = false
     this.historyRequested = true
     if (this.input.consumeOlder()) this.setHistoryIntent('none')
     else {
@@ -384,6 +393,11 @@ export class ChatNavigation {
   readerSampled(sample: ReadingSample): void {
     if (sample.movedByReader && this.jump?.landing === 'landed') this.jump.landing = 'interrupted'
     if (sample.followingTail || sample.movedByReader) this.viewport.stopPreserving()
+    // Returning to the tail can cancel an automatic request after its page
+    // arrived. Only fresh reader movement near the start can reclaim it.
+    if (this.deferredTouchPage && sample.movedByReader && !sample.followingTail
+      && this.historyIntent === 'none' && this.input.liveListVisible !== false
+      && this.viewport.confirmHistoryStart()) this.setHistoryIntent('auto')
   }
 
   /**

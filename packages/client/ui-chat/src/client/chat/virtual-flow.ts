@@ -6,6 +6,7 @@ import type { ChatNodeStore } from '../contract/snapshot.ts'
 import { CHAT_REVEAL_READING_ANCHOR } from './searchable-hidden.ts'
 import { VirtualLayout, virtualKey } from './virtual-layout.ts'
 import { ScrollFollow, scrollMetrics } from './use-scroll-follow.ts'
+import { trackIosMomentum } from './ios-momentum.ts'
 
 /** Private communication between the slot and its containing ChatViewport. */
 export const VIRTUAL_FLOW = Symbol('Chat flow')
@@ -18,12 +19,15 @@ export interface VirtualColumn extends HTMLElement {
     reveal(key: string, ready?: () => void): number | undefined
     update(): void
     cancel(): void
+    flush(): void
+    readonly draggingOrCoasting: boolean
     readonly revealing: boolean
     readonly large: boolean
   } | undefined
   [VIRTUAL_SCROLL]?: {
-    adjust(delta: number): void
+    adjust(delta: number, previousTop?: number): void
     found(row: HTMLElement): void
+    settled(): void
   } | undefined
 }
 
@@ -59,6 +63,57 @@ interface Request {
 const TAIL_ROWS = 16
 const MAX_SMALL_CONTENT = 32
 const MAX_SMALL_ROWS = 48
+
+// A signed leading margin moves the layout origin by the measured error.
+// Unlike the head spacer it survives reaching the first window and can
+// absorb a reply taller than all the remaining estimates combined.
+function trackFlow(head: HTMLElement, column: VirtualColumn, list: HTMLElement, port: HTMLElement) {
+  let deferred = 0
+  const initialMargin = column.style.marginTop
+  let minHeight: string | undefined
+  // The browser clamps the scroll range before ResizeObserver can report a
+  // shrinking buffer. Hold the list's extent until its margin absorbs it.
+  const hold = () => {
+    if (list === port || list.hidden || minHeight !== undefined) return
+    minHeight = list.style.minHeight
+    list.style.minHeight = `${list.getBoundingClientRect().height}px`
+  }
+  const reset = () => {
+    if (minHeight !== undefined) list.style.minHeight = minHeight
+    minHeight = undefined
+    if (deferred) column.style.marginTop = initialMargin
+    deferred = 0
+  }
+  const flush = () => {
+    if (!deferred) { reset(); return }
+    if (list.hidden || !port.contains(head)) { reset(); return }
+    // Removing positive space may already clamp the browser to a lower floor.
+    const previousTop = port.scrollTop
+    const delta = deferred
+    reset()
+    if (column[VIRTUAL_SCROLL]) column[VIRTUAL_SCROLL].adjust(delta, previousTop)
+    else port.scrollTop = previousTop + delta
+  }
+  const gesture = trackIosMomentum(port, () => {
+    flush()
+    if (!list.hidden) column[VIRTUAL_SCROLL]?.settled()
+  })
+  if (!gesture) return undefined
+  port.addEventListener('touchstart', hold, { passive: true, capture: true })
+  return {
+    get active() { return gesture.active },
+    adjust(delta: number) {
+      deferred += delta
+      column.style.marginTop = deferred ? `${-deferred}px` : initialMargin
+    },
+    flush,
+    dispose() {
+      port.removeEventListener('touchstart', hold, true)
+      gesture.dispose()
+      reset()
+    },
+  }
+}
 
 /**
  * Resolve the transcript column for a mounted row.
@@ -179,6 +234,7 @@ export function useVirtualFlow(entries: readonly RenderEntry[], nodes: ChatNodeS
 } {
   const large = !isSmall(entries, nodes)
   const marker = useRef<HTMLDivElement>(null)
+  const momentum = useRef<ReturnType<typeof trackFlow>>(undefined)
   const pending = useRef<Request | null>(null)
   const previous = useRef<Range | null>(null)
   const [target, setTarget] = useState({ targetTurn, targetKey })
@@ -212,10 +268,19 @@ export function useVirtualFlow(entries: readonly RenderEntry[], nodes: ChatNodeS
   // cleanup lets Chromium adjust the scroll position before we measure the new window.
   useLayoutEffect(() => {
     if (!large) return
-    const column = flowColumn(marker.current?.parentElement ?? null)
-    column?.setAttribute('data-chat-windowed', '')
-    return () => { column?.removeAttribute('data-chat-windowed') }
-  }, [large])
+    const head = marker.current
+    const column = flowColumn(head?.parentElement ?? null)
+    const list = column?.parentElement
+    if (!head || !column || !list) return
+    column.setAttribute('data-chat-windowed', '')
+    const port = list.closest<HTMLElement>('[data-conversation-scroll]') ?? list
+    momentum.current = trackFlow(head, column, list, port)
+    return () => {
+      momentum.current?.dispose()
+      momentum.current = undefined
+      column.removeAttribute('data-chat-windowed')
+    }
+  }, [large, targetKey, targetTurn])
 
   // Correct the range before paint. Slot anchors use display:contents, so only their children
   // report actual box heights, including layout changes from images, fonts and streamed Markdown.
@@ -254,6 +319,7 @@ export function useVirtualFlow(entries: readonly RenderEntry[], nodes: ChatNodeS
     const reveal = (key: string, ready?: () => void, search?: SearchTarget) => {
       const index = layout.locate(key, grouped)
       if (index === undefined) return undefined
+      momentum.current?.flush()
       cancel()
       pending.current = { key, ready, search }
       mount({ ...large ? around(layout, index) : range, memberTarget: { key } })
@@ -292,6 +358,10 @@ export function useVirtualFlow(entries: readonly RenderEntry[], nodes: ChatNodeS
     }
     const compensate = (delta: number) => {
       if (!delta || pending.current || column.hasAttribute('data-input-fold')) return
+      if (momentum.current?.active) {
+        momentum.current.adjust(delta)
+        return
+      }
       const viewport = column[VIRTUAL_SCROLL]
       if (viewport) viewport.adjust(delta)
       else scroller.scrollTop += delta
@@ -322,7 +392,12 @@ export function useVirtualFlow(entries: readonly RenderEntry[], nodes: ChatNodeS
       scroller.addEventListener('scroll', update, { passive: true })
       measure()
     }
-    column[VIRTUAL_FLOW] = { reveal, update, cancel, large, get revealing() { return pending.current !== null } }
+    column[VIRTUAL_FLOW] = {
+      reveal, update, cancel, large,
+      get revealing() { return pending.current !== null },
+      get draggingOrCoasting() { return momentum.current?.active ?? false },
+      flush() { momentum.current?.flush() },
+    }
     source.dataset.chatVirtual = 'true'
     source.addEventListener('dsh:chat-reveal', search)
     const request = pending.current
