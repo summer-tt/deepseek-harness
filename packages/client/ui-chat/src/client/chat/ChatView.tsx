@@ -500,6 +500,13 @@ export function ChatView({
   const regionTurn = visibleTurn ?? liveRegion?.window.anchorTurn ?? null
   useLayoutEffect(() => {
     turnCommand.current = (command) => {
+      // A single Turn has the same prompt for both jumps. Use the live tail for End,
+      // but don't infer a single Turn from a partially loaded history without its outline.
+      if (command === 'last' && railItems.length === 1
+        && (!hasMore || (Array.isArray(turnOutline) && turnOutline.length === 1))) {
+        closeRegion()
+        return
+      }
       if (liveRegion === undefined) {
         scroll.navigateTurn(displayedItems, scroll.activeTurn, command)
         return

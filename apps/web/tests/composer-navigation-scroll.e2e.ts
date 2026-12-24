@@ -11,6 +11,8 @@ const FIXTURE = await createChatScrollFixture({
   title: 'COMPOSER_NAVIGATION_SCROLL',
   turns: 28,
 })
+const SINGLE = await longLastReply(1)
+const MULTIPLE = await longLastReply(2)
 const SESSION_ID = 'composer-navigation-scroll-e2e'
 const DRAFT = 'test draft 387'
 const HALF_UP = 'ControlOrMeta+Alt+KeyU'
@@ -21,6 +23,13 @@ const TURN_PREVIOUS = 'ControlOrMeta+Shift+ArrowUp'
 const TURN_NEXT = 'ControlOrMeta+Shift+ArrowDown'
 const TOLERANCE = 2
 const COMPOSER_STATE = { focused: true, text: DRAFT, selected: 'st dr', anchor: 2, focus: 7 }
+
+async function longLastReply(turns: number): Promise<ChatScrollFixture> {
+  const fixture = await createChatScrollFixture({ markerPrefix: `LONG${turns}`, title: `LONG_REPLY_${turns}`, turns })
+  const marker = fixture.markers.assistant(turns)
+  const prose = ' This final answer spans several screens of the transcript.'.repeat(180)
+  return { ...fixture, log: fixture.log.replace(marker, marker + prose) }
+}
 
 interface TurnMark {
   readonly turn: string
@@ -201,6 +210,8 @@ describe('web e2e: composer navigation scroll', () => {
   beforeAll(async () => {
     scaffold = await launchWebScaffold({})
     await seedSession(scaffold, FIXTURE.log, SESSION_ID)
+    await seedSession(scaffold, SINGLE.log, `${SESSION_ID}-single`)
+    await seedSession(scaffold, MULTIPLE.log, `${SESSION_ID}-multiple`)
     browser = await chromium.launch()
   }, 120_000)
 
@@ -212,6 +223,7 @@ describe('web e2e: composer navigation scroll', () => {
   const withFixture = async (
     name: string,
     run: (page: Page, tripwire: ReturnType<typeof watchConsole>) => Promise<void>,
+    fixture = FIXTURE,
   ): Promise<void> => {
     const page = await newEnglishPage(browser, 840)
     const tripwire = watchConsole(page)
@@ -219,7 +231,7 @@ describe('web e2e: composer navigation scroll', () => {
       await page.goto(scaffold.authenticatedUrl, { waitUntil: 'load' })
       await page.waitForSelector('[class*="frame"]', { timeout: 30_000 })
       await page.getByText('Ungrouped', { exact: true }).waitFor({ timeout: 30_000 })
-      await openFixture(page, FIXTURE)
+      await openFixture(page, fixture)
       await settle(page)
       await run(page, tripwire)
     } catch (error) {
@@ -301,6 +313,59 @@ describe('web e2e: composer navigation scroll', () => {
       expect(tripwire.pageErrors).toEqual([])
       expect(tripwire.warnings).toEqual([])
     })
+  }, 180_000)
+
+  it('jumps to the bottom of the only turn from the top, middle and bottom and follows new content', async () => {
+    await withFixture('web-e2e-composer-only-turn', async (page, tripwire) => {
+      await prepareComposer(page)
+      const { after: first } = await pressComposerKey(page, TURN_FIRST)
+      expect(first.top).toBeLessThanOrEqual(TOLERANCE)
+      expect(first.max).toBeGreaterThan(first.height * 2)
+
+      const jumpToBottom = async (from: string) => {
+        const { after } = await pressComposerKey(page, TURN_LAST)
+        expect(after.max - after.top, `distance from bottom after jumping from ${from}`).toBeLessThanOrEqual(TOLERANCE)
+        return after
+      }
+      const last = await jumpToBottom('top')
+      await page.locator('[data-conversation-scroll]').hover()
+      await page.mouse.wheel(0, -last.max / 2)
+      await settle(page)
+      const middle = await snapshot(page)
+      expect(middle.top).toBeGreaterThan(middle.max / 3)
+      expect(middle.top).toBeLessThan(middle.max * 2 / 3)
+      await jumpToBottom('middle')
+      const bottom = await jumpToBottom('bottom')
+
+      // Grow the same rendered response without starting a second turn.
+      await page.locator('[data-conversation-scroll]').getByText(SINGLE.markers.assistant(1)).evaluate((element) => {
+        element.append(' Additional response text.'.repeat(100))
+      })
+      await settle(page)
+      const grown = await snapshot(page)
+      expect(grown.max).toBeGreaterThan(bottom.max + 100)
+      expect(grown.max - grown.top).toBeLessThanOrEqual(TOLERANCE)
+      expectComposerPreserved(grown, 'growing response')
+      expect(tripwire.pageErrors).toEqual([])
+      expect(tripwire.warnings).toEqual([])
+    }, SINGLE)
+  }, 180_000)
+
+  it('lands at the final prompt when a multi-turn chat ends with a long reply', async () => {
+    await withFixture('web-e2e-composer-long-last-turn', async (page, tripwire) => {
+      await prepareComposer(page)
+      await pressComposerKey(page, TURN_FIRST)
+      const { after } = await pressComposerKey(page, TURN_LAST)
+      const port = page.locator('[data-conversation-scroll]')
+      const prompt = port.getByText(MULTIPLE.markers.user(2))
+      const y = await prompt.evaluate(element => element.getBoundingClientRect().top
+        - element.closest('[data-conversation-scroll]')!.getBoundingClientRect().top)
+      expect(y).toBeGreaterThanOrEqual(0)
+      expect(y).toBeLessThanOrEqual(160)
+      expect(after.max - after.top).toBeGreaterThan(after.height)
+      expect(tripwire.pageErrors).toEqual([])
+      expect(tripwire.warnings).toEqual([])
+    }, MULTIPLE)
   }, 180_000)
 
   it.each(['transcript', 'body'] as const)(

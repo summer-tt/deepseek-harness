@@ -16,7 +16,7 @@ import { useMarkdownDelegate, type MarkdownDelegateFenceInfo, type MarkdownMenuT
 import type {
   AssistantMessageNode, ChatFlowHookContext, ChatFlowOwnerProps, ChatFlowSlotProps,
   ChatNode, ChatNodeHookContext, ChatNodeOwnerProps, ChatSnapshot, UserActionOwnerProps, UserBeforeOwnerProps,
-  ChatViewSlotProps, CommandNode, CompactionSummaryNode, ContextMessageNode, ConversationNode,
+  ChatTurnTarget, ChatViewSlotProps, CommandNode, CompactionSummaryNode, ContextMessageNode, ConversationNode,
   LegacyConversationSlice, ModelRetryNode, StartedToolCall, SteeringMessageNode,
   ToolCallBlock, ToolResultNode, TurnErrorNode, TurnMaxTokensNode,
   TranscriptViewMode, UserContentInput, UserMessageNode,
@@ -43,6 +43,9 @@ import { PartialArguments } from '@deepseek-ai/dsh-util-values'
 import { createChatStore } from '../src/client/stores.ts'
 import { derivePresentationPolicy, type CollapseTiming, type FoldedReplies } from '../src/client/presentation-policy.ts'
 import { CHAT_FLOW_INJECT, CHAT_NODE_INJECT } from '../src/client/apply.ts'
+import { installTurnShortcuts } from '../src/client/turn-shortcuts.ts'
+import { installKeyboard } from '../../shortcuts/src/client/dom.ts'
+import { ShortcutRegistry } from '../../shortcuts/src/client/registry.ts'
 import { ChatView } from '../src/client/chat/ChatView.tsx'
 import { ChatFlow } from '../src/client/chat/ChatFlow.tsx'
 import { en, zh, pt } from '../src/client/locale.ts'
@@ -737,6 +740,18 @@ function readerScroll(element: HTMLElement, top: number): void {
   element.scrollTop = top
   fireEvent.scroll(element)
   fireEvent(element, new Event('scrollend'))
+}
+
+/** Route local Desktop keys to the same mounted targets as the Chat plugin. */
+function desktopTurnKeys(): NonNullable<ChatViewSlotProps['registerTurnTarget']> {
+  const targets = new Set<ChatTurnTarget>()
+  const registry = new ShortcutRegistry('desktop', 'macos')
+  onTestFinished(installTurnShortcuts(registry, targets, key => key))
+  onTestFinished(installKeyboard(window, registry, undefined, true))
+  return (target) => {
+    targets.add(target)
+    return () => { targets.delete(target) }
+  }
 }
 
 /** Let the public history scheduler run one frame, including React's commit of its updates. */
@@ -1823,6 +1838,38 @@ describe('ChatView', () => {
     })
     expect(document.activeElement?.contains(view.getByText('second prompt'))).toBe(true)
     expect(document.activeElement).not.toBe(document.body)
+  })
+
+  it.each([
+    { history: 'one complete turn', turns: [1], hasMore: false, outline: undefined, follow: true },
+    { history: 'one turn spanning pages', turns: [1], hasMore: true, outline: [1], follow: true },
+    { history: 'two loaded turns', turns: [1, 2], hasMore: false, outline: undefined, follow: false },
+    { history: 'one loaded turn without an outline', turns: [2], hasMore: true, outline: undefined, follow: false },
+    { history: 'an older turn in the outline', turns: [2], hasMore: true, outline: [1, 2], follow: false },
+  ])('routes Desktop Ctrl+End to the tail only for a known single turn: $history', ({ turns, hasMore, outline, follow }) => {
+    const nodes = turns.flatMap(turn => [userInTurn(2 * turn, `prompt ${turn}`, turn), assistant(2 * turn + 1, 'answer', turn)])
+    const h = makeHarness({ nodes }, { hasMore })
+    h.setOutline(outline?.map(turn => ({ turn, seq: 2 * turn, prompt: `prompt ${turn}`, response: 'answer' })))
+    const view = render(<h.ChatView {...h.props} registerTurnTarget={desktopTurnKeys()} />)
+    const scroller = view.container.querySelector('[data-chat-flow]')!.parentElement!
+    const metrics = installScrollMetrics(scroller, 1_500, 300)
+    for (const turn of turns) {
+      const row = scroller.querySelector(`[data-chat-flow-key="fixture:user:${2 * turn}"]`)!
+      const top = (turn - 1) * 200 + 24 // Prompt positions include the rail jump's top inset.
+      vi.spyOn(row, 'getBoundingClientRect').mockImplementation(() => new DOMRect(0, top - scroller.scrollTop, 400, 60))
+    }
+    readerScroll(scroller, 600)
+    const press = (code: string) => { expect(fireEvent.keyDown(scroller, { code, ctrlKey: true })).toBe(false) }
+    if (follow) {
+      press('Home')
+      expect(scroller.scrollTop).toBe(0)
+    }
+    press('End')
+    expect(scroller.scrollTop).toBe(follow ? 1_200 : 200)
+    expect(view.container.querySelector('[data-chat-following-tail]') !== null).toBe(follow)
+    metrics.setHeight(1_800)
+    act(() => { h.setSession({ running: true }) })
+    expect(scroller.scrollTop).toBe(follow ? 1_500 : 200)
   })
 
   it('jumps to a turn anchor and reflows stable marks after an older page arrives', async () => {
@@ -6053,6 +6100,30 @@ describe('historical region mount', () => {
     expect(back.closest('[data-chat-history-region]')).toBeNull()
     fireEvent.click(back)
     await vi.waitFor(() => { expect(view.container.querySelector('[data-chat-history-region]')).toBeNull() })
+  })
+
+  it('returns from a saved historical prompt to the live tail of the same turn on Ctrl+End', async () => {
+    const entries: SessionLiveEventEntry[] = [
+      { type: 'event', event: { type: 'turn/start', seq: SessionSeq(0), time: 1, data: { turn: 1 } } },
+      { type: 'event', event: { type: 'user/message', seq: SessionSeq(1), time: 2, surfaceOp: 'append',
+        data: { id: brandString<MessageId>('prompt'), role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'saved prompt' }] } } },
+    ]
+    const readWindow = vi.fn(async () => ({ entries, startSeq: 0, endSeq: 2, historyVersion: 'v1', authority }))
+    const h = makeHarness({
+      nodes: [assistant(8, 'live answer', 1)], readWindow,
+      createHistoryAssembler: await historyAssemblerFactory(), holdsHistoryAuthority: token => token === authority,
+    }, { hasMore: true })
+    h.setOutline([{ turn: 1, seq: 0, prompt: 'saved prompt', response: 'live answer' }])
+    h.chatScroll.save({ anchorKey: 'user:prompt', seq: 1, anchorTop: 24, scrollTop: 0, historyPage: { start: 0, end: 2, turn: 1 } })
+    const view = render(<h.ChatView {...h.props} registerTurnTarget={desktopTurnKeys()} />)
+    const region = (await view.findByText('saved prompt')).closest<HTMLElement>('[data-chat-history-region]')!
+    const live = view.getByText('live answer').closest('[data-chat-flow]')!.parentElement!
+    installScrollMetrics(live, 1_500, 300)
+    expect(fireEvent.keyDown(region, { code: 'End', ctrlKey: true })).toBe(false)
+    expect(region.isConnected).toBe(false)
+    expect(live.scrollTop).toBe(1_200)
+    expect(h.chatScroll.read()).toBeNull()
+    expect(readWindow).toHaveBeenCalledOnce()
   })
 
   it('restores the last historical row from its Turn start after remount and forgets it on return', async () => {

@@ -37,6 +37,8 @@ Windows and macOS Desktop accept one or two distinct supported non-modifier keys
 
 With the composer focused on Desktop, use Ctrl+↑/↓ to visit the previous or next Turn, Ctrl+Home/End to visit the first or last Turn, and Ctrl+U/D to scroll by half a page. Web uses Mod+Shift+↑/↓, Mod+Shift+Home/End and Mod+Alt+U/D respectively. Mod is Command on macOS and Control elsewhere. Navigation preserves the draft and selection and follows your current bindings. Unmodified keys and Shift alone stay available for typing and selection.
 
+In a single-Turn conversation, jumping to the last Turn scrolls to the bottom and follows the reply as it grows. Jumping to the first Turn returns to the prompt. With multiple Turns, jumping to the last Turn takes you to the start of that Turn.
+
 When a side conversation is open, press Ctrl+L in the main composer to edit the active side conversation. Press Ctrl+H in the side composer to return to the main composer. Web uses Mod+Alt+L and Mod+Alt+H. Each composer keeps its draft and selection. If the destination has no visible, editable composer, focus stays where it is.
 
 When focus returns to the page background, you can keep scrolling by half a page or press `i` to focus the composer if there is a single visible main Session. If focus stays on a composer button after you close a menu, press `i` to resume editing in that same composer, including in a side conversation. Typing `i` in an editor still enters text.
