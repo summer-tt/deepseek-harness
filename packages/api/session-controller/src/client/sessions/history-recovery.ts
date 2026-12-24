@@ -64,7 +64,10 @@ export class HistoryRecovery {
     return ready.promise
   }
 
-  /** @param signal - exact generation whose snapshot was applied or cancelled. */
+  /**
+   * Remove the wait or free the opening slot and schedule the next dispatch. Repeated releases are harmless.
+   * @param signal - exact generation whose snapshot was applied or cancelled.
+   */
   release(signal: AbortSignal): void {
     const opening = this.openings.get(signal)
     if (!opening) return

@@ -116,6 +116,7 @@ export interface Shortcuts {
   /**
    * Describe a candidate using the device's physical-key and reservation rules; invalid codes throw.
    * @param binding - candidate combination, or null for an unbound command.
+   * @param policy - optional command dispatch and unmodified-key rules for validating the candidate.
    * @returns canonical binding, visible keys, rejection reason, and overlapping editable/fixed command IDs.
    */
   describeBinding(binding: ShortcutBinding | null, policy?: ShortcutBindingPolicy): {

@@ -6,6 +6,7 @@ import type { JobListFrame } from '../types.ts'
 import { sleep } from '../wake.ts'
 import type { ClientJobsModel } from './model.ts'
 
+/** Gateway operations for streaming job rosters for one Session or a batch of Sessions. */
 export type JobsRemote = Pick<ClientRemote, '$stream' | 'job'>
 
 interface Watch {

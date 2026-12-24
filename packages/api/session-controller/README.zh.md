@@ -65,6 +65,10 @@ Client 列表刷新保留未变化的行对象，并在顺序和值均相同时�
 
 订阅事件的 Client 可以在 `session.list` 请求中指定 `incrementalRelay`，保留 `deferredRelayServers` 的已有列表行，并按连接用 `relayEventClientId` 协商 `relaySnapshotVersion: 1`。只有完整的 `api-session/relay-snapshot` 才能移除缺失的主会话。路由已撤销、ID 重复或属于其他 Host、修订号过期时，Client 会忽略整批数据。
 
+通过授权校验的快照会更新列表中、父会话目录中和本地保留的子会话的 `running` 与 `agentAvailable`，不会增删子会话。Client 跳过 `changedSessionIds` 中的会话，优先采用恢复期间收到的实时状态。对于不在 `ids` 中的子会话，只有 `byId` 行包含 `agentAvailable` 时，才能确认其运行状态，即使该字段值为 `false`。
+
+撤销子会话或其直接父会话的访问权限后，Client 会隐藏受影响的子会话行并清除其运行状态。若撤销的是父会话权限，Client 需要通过新摘要确认父会话重新可见，才会恢复原有的子会话地址。
+
 当中继还支持 `relaySyncVersion: 1` 时，Client 会在同一窗口的订阅请求中带上该字段。`relaySyncServers` 中的每台 Host 都需要有效的授权路由 `routeEpoch`。窗口会拒绝来自其他事件流的快照，并在恢复授权后请求新快照。`api-session/relay-sync-state` 通知窗口还有待同步的数据、同步失败或授权已撤销。窗口只为自己的快照通过 `session.list` 发送 `relaySyncAck` 回执，应用完整列表和标题后才回报 `applied`。仅完成列表 RPC 时，同步仍未完成。
 
 远端列表行通过 `titleState` 表示标题状态。投影提供了标题或明确返回 null 时为 `ready`，等待核验时为 `syncing`。路由暂停且授权连续时，窗口可以保留标题并标记为 `offline`。撤权后，窗口会清除标题。对于状态为 `failed` 的行，调用 `ctx.sessions.retryTitleSync(sessionId)` 可以重新请求所属 Host 的会话列表。旧版中继沿用原有的列表刷新方式，Client 不发送回执。

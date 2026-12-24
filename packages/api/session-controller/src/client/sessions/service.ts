@@ -41,8 +41,10 @@ export interface SessionSummary {
   origin?: SessionOrigin
   /** Format classification supplied by the Host list, when available. */
   formatStatus?: SessionListEntry['formatStatus']
-  /** Host running state for `ids` members; a display fallback for other rows. */
+  /** Host running state for `ids` members and rows with `agentAvailable`. Other rows carry a display fallback. */
   running: boolean
+  /** Whether the Host has a live Agent. Absent on child rows with no Host status. */
+  agentAvailable?: boolean
   /** Local ownership counts; Host metadata refreshes cannot overwrite them. */
   readonly retainedBy: SessionRetainInfo['retainedBy']
   /**
@@ -811,6 +813,7 @@ export class ClientSessions implements ISessions {
         id: entry.sessionId,
         displayTitle: displayTitleOf(entry.title, entry.cwd, entry.sessionId),
         running: entry.running,
+        agentAvailable: entry.agentAvailable,
         retainedBy: this.retentionSnapshot(entry.sessionId).retainedBy,
         blank: entry.blank,
         updatedAt: entry.updatedAt,
@@ -827,7 +830,7 @@ export class ClientSessions implements ISessions {
     }
     for (const [parentId, projection] of Object.entries(projectionsBySession)) {
       for (const child of projection.values.subagentCatalog ?? []) {
-        if (child.mode === 'external') continue
+        if (child.mode === 'external' || this.manager.relayRowRevoked(child.id)) continue
         const childId = child.id
         const summary = byId[childId]
         const projectionValues = summary?.projectionValues ?? this.manager.projectionValues(childId)
@@ -838,8 +841,7 @@ export class ClientSessions implements ISessions {
           byId[childId] = {
             id: childId, displayTitle, parentId: parentId as SessionId,
             origin: 'subagent',
-            running: this.manager.runningState(childId)
-              ?? this.scopes.get(childId)?.session.getSnapshot().running ?? false,
+            ...this.manager.agentState(childId) ?? { running: this.scopes.get(childId)?.session.getSnapshot().running ?? false },
             blank: false, updatedAt: 0,
             retainedBy: this.retentionSnapshot(childId).retainedBy,
             ...(projectionValues === undefined ? {} : { projectionValues }),
@@ -855,7 +857,7 @@ export class ClientSessions implements ISessions {
       }
     }
     for (const [id, record] of this.scopes) {
-      if (byId[id] !== undefined) continue
+      if (byId[id] !== undefined || this.manager.relayRowRevoked(id)) continue
       const address = this.manager.subagentAddress(id)
       if (address === undefined) continue
       const snapshot = record.session.getSnapshot()
@@ -864,7 +866,7 @@ export class ClientSessions implements ISessions {
       const title = typeof projectedTitle === 'string' && projectedTitle !== '' ? projectedTitle : undefined
       byId[id] = {
         id, displayTitle: title ?? id, updatedAt: 0,
-        running: snapshot.running,
+        ...this.manager.agentState(id) ?? { running: snapshot.running },
         retainedBy: record.retention.retainedBy,
         blank: snapshot.blank,
         parentId: address.parentSessionId,

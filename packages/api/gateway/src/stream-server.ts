@@ -47,6 +47,7 @@ export type RemoteStreamFailureMapper = (error: unknown) => RemoteStreamFailure
 const IDLE_HEARTBEATS = 2
 /** The default gives a busy browser 16 seconds at the normal Ping cadence. */
 export const DEFAULT_BUSY_HEARTBEATS = 8
+/** Default byte budget for unwritten UTF-8 item frames queued by one logical stream. */
 export const DEFAULT_STREAM_OUTBOX_BYTES_PER_STREAM = 262_144
 
 /** Inbound activity starts a new heartbeat window. Outbound work can only extend the current one. */

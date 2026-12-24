@@ -422,6 +422,7 @@ describe('Typert Remote streams', () => {
       websocketBusyHeartbeatLimit: 8,
       streamInboxBytes: 262_144,
       streamOutboxBytes: 1_048_576,
+      streamOutboxBytesPerStream: 262_144,
       websocketCompression: 'deflate',
     })
     expect(TypertGatewayService.Config({
@@ -429,16 +430,21 @@ describe('Typert Remote streams', () => {
       websocketBusyHeartbeatLimit: 2,
       streamInboxBytes: 1,
       streamOutboxBytes: 1,
+      streamOutboxBytesPerStream: 1,
       websocketCompression: 'none',
     })).toEqual({
       websocketHeartbeatIntervalMs: MAX_TIMER_DELAY_MS,
       websocketBusyHeartbeatLimit: 2,
       streamInboxBytes: 1,
       streamOutboxBytes: 1,
+      streamOutboxBytesPerStream: 1,
       websocketCompression: 'none',
     })
     for (const streamOutboxBytes of [0, 1.5]) {
       expect(() => TypertGatewayService.Config({ streamOutboxBytes })).toThrow()
+    }
+    for (const streamOutboxBytesPerStream of [0, 1.5]) {
+      expect(() => TypertGatewayService.Config({ streamOutboxBytesPerStream })).toThrow()
     }
     for (const websocketHeartbeatIntervalMs of [0, 1.5, MAX_TIMER_DELAY_MS + 1]) {
       expect(() => TypertGatewayService.Config({ websocketHeartbeatIntervalMs })).toThrow()
@@ -452,6 +458,12 @@ describe('Typert Remote streams', () => {
     for (const websocketCompression of ['gzip', 'DEFLATE', '', 1]) {
       expect(() => TypertGatewayService.Config({ websocketCompression } as never)).toThrow()
     }
+  })
+
+  it('allows a stream to use the entire connection outbox but rejects a larger budget', async () => {
+    await setup(false, { streamOutboxBytes: 128, streamOutboxBytesPerStream: 128 })
+    await expect(setup(false, { streamOutboxBytes: 128, streamOutboxBytesPerStream: 129 }))
+      .rejects.toThrow('streamOutboxBytesPerStream cannot exceed streamOutboxBytes')
   })
 
   it('applies the configured compression mode to the Remote stream carrier', async () => {
