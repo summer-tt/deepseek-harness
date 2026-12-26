@@ -96,5 +96,24 @@ export function registerSidebarShortcuts(shortcuts: Pick<Shortcuts, 'register' |
       },
     }))
   }
+  // Tab cycling stays local: native interception would take Ctrl+Tab from every
+  // other surface, while this command only acts on the focused sidebar pane and
+  // leaves the gesture alone everywhere else.
+  for (const step of [1, -1] as const) {
+    const binding: ShortcutBinding = { code: 'Tab', modifiers: step === 1 ? ['control'] : ['control', 'shift'] }
+    disposers.push(shortcuts.register({
+      id: (step === 1 ? 'sidebar.tab.next' : 'sidebar.tab.previous') as ShortcutCommandId,
+      label: () => t(step === 1 ? 'command.nextTab' : 'command.previousTab'),
+      aliases: step === 1 ? ['next tab', 'sidebar tab'] : ['previous tab', 'sidebar tab'],
+      defaults: { 'desktop:macos': binding, 'desktop:windows': binding, 'desktop:linux': binding },
+      regions: ['page', 'editable'], modals: [],
+      dispatch: 'local',
+      resolve: ({ target: element }) => {
+        const target = sidebar.focusedTarget(element)
+        if (target === undefined) return { status: 'pass' }
+        return { status: 'handled', run: () => { sidebar.cycleTab(target, step) } }
+      },
+    }))
+  }
   return () => { for (const dispose of disposers.reverse()) dispose() }
 }

@@ -6,7 +6,7 @@ import { cleanup, render } from '@testing-library/react'
 import { Modal } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { Context } from '@deepseek-ai/cordis'
 import { activeDockPaneId, findTabPane, getPane } from '@deepseek-ai/dsh-client-ui-dockkit/client'
-import type { TabId } from '@deepseek-ai/dsh-client-ui-dockkit/client'
+import type { PaneId, TabId } from '@deepseek-ai/dsh-client-ui-dockkit/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { createSidebarRightController } from '../src/client/service.ts'
 import { createSidebarRightStore } from '../src/client/stores.ts'
@@ -568,9 +568,9 @@ describe('sidebar keyboard commands', () => {
   })
 
   it.each([
-    { platform: 'macos', keys: ['Shift+Meta+B', 'Meta+\\', 'Alt+Meta+Enter', 'Alt+Meta+W', undefined] },
-    { platform: 'windows', keys: ['Control+Shift+B', 'Control+\\', 'Control+Alt+Enter', 'Control+Alt+W', 'Control+Alt+R'] },
-    { platform: 'linux', keys: [undefined, undefined, undefined, undefined, undefined] },
+    { platform: 'macos', keys: ['Shift+Meta+B', 'Meta+\\', 'Alt+Meta+Enter', 'Alt+Meta+W', undefined, undefined, undefined] },
+    { platform: 'windows', keys: ['Control+Shift+B', 'Control+\\', 'Control+Alt+Enter', 'Control+Alt+W', 'Control+Alt+R', undefined, undefined] },
+    { platform: 'linux', keys: [undefined, undefined, undefined, undefined, undefined, undefined, undefined] },
   ] as const)('publishes the Web defaults and unbound commands on $platform', ({ platform, keys }) => {
     const h = harness()
     const registry = new ShortcutRegistry('web', platform)
@@ -578,8 +578,77 @@ describe('sidebar keyboard commands', () => {
       runtime: registry.runtime }, h.controller, makeTranslate(en), vi.fn()))
     expect(registry.catalog.getSnapshot().map(row => row.id)).toEqual([
       'sidebar.right.toggle', 'pane.split', 'pane.fullscreen.toggle', 'page.close', 'page.refresh',
+      'sidebar.tab.next', 'sidebar.tab.previous',
     ])
     expect(registry.catalog.getSnapshot().map(row => row.aria)).toEqual(keys)
+  })
+})
+
+describe('sidebar tab cycling', () => {
+  const gesture = (shift: boolean, repeat = false) => ({ code: 'Tab', control: true, meta: false, alt: false, shift,
+    repeat, composing: false, defaultPrevented: false })
+
+  it.each(['macos', 'windows', 'linux'] as const)('wraps the focused strip on %s and passes every other input owner', (platform) => {
+    const h = harness()
+    const registry = new ShortcutRegistry('desktop', platform)
+    releases.push(registerSidebarShortcuts({ register: command => registry.register(command),
+      runtime: 'desktop' }, h.controller, makeTranslate(en), vi.fn()))
+    h.controller.openTab('files')
+    const files = h.controller.active()!.id
+    h.controller.openTab('terminal')
+    const terminal = h.controller.active()!.id
+    const guide = getPane(h.layout(), activeDockPaneId(h.layout())).tabs[0]!
+    const consume = vi.fn()
+    // DOM focus rests on an inactive chip: the strip's own selection is the origin.
+    const context = { target: h.tabElement(guide), region: 'page' as const, modal: null }
+    expect(registry.dispatch(gesture(false, true), context, consume).status).toBe('handled')
+    expect(h.controller.active()!.id).toBe(terminal)
+    expect(registry.dispatch(gesture(false), context, consume).status).toBe('handled')
+    expect(h.controller.active()!.id).toBe(guide)
+    expect(registry.dispatch(gesture(true), context, consume).status).toBe('handled')
+    expect(h.controller.active()!.id).toBe(terminal)
+    expect(registry.dispatch(gesture(true), context, consume).status).toBe('handled')
+    expect(h.controller.active()!.id).toBe(files)
+    expect(registry.dispatch(gesture(false), context, consume).status).toBe('handled')
+    expect(h.controller.active()!.id).toBe(terminal)
+    expect(consume).toHaveBeenCalledTimes(5)
+    const outside = document.createElement('button')
+    document.body.append(outside)
+    expect(registry.dispatch(gesture(false), { target: outside, region: 'page', modal: null }, consume).status).toBe('pass')
+    expect(registry.dispatch(gesture(false), { target: null, region: 'page', modal: null }, consume).status).toBe('pass')
+    expect(registry.dispatch(gesture(false), context, consume, 'native').status).toBe('pass')
+    expect(registry.dispatch(gesture(false), { ...context, region: 'terminal' }, consume).status).toBe('pass')
+    expect(registry.dispatch(gesture(false), { ...context, modal: 'settings' }, consume))
+      .toMatchObject({ status: 'blocked', reason: 'modal' })
+    expect(consume).toHaveBeenCalledTimes(6)
+    expect(h.controller.active()!.id).toBe(terminal)
+    const input = document.createElement('input')
+    h.paneElement().append(input)
+    expect(registry.dispatch(gesture(false), { target: input, region: 'editable', modal: null }, consume).status).toBe('handled')
+    expect(h.controller.active()!.id).toBe(guide)
+  })
+
+  it('refuses stale, foreign, single-page and floating captures', () => {
+    const h = harness()
+    h.controller.openTab('files')
+    const files = h.controller.active()!.id
+    const target = h.controller.focusedTarget(h.tabElement(files))!
+    expect(h.controller.cycleTab(target, 1)).toBe(true)
+    expect(h.controller.active()!.kind).toBe('guide')
+    expect(h.controller.cycleTab({ ...target, paneId: 'gone' as PaneId }, 1)).toBe(false)
+    h.controller.close(files)
+    expect(h.controller.cycleTab(target, 1)).toBe(false)
+    const guide = h.controller.focusedTarget(h.tabElement(h.controller.active()!.id))!
+    expect(h.controller.cycleTab(guide, -1)).toBe(false)
+    h.controller.openTab('terminal')
+    const terminal = h.controller.active()!.id
+    h.controller.float(terminal)
+    const floating = h.controller.focusedTarget(h.tabElement(terminal))!
+    expect(floating.host).toBe('float')
+    expect(h.controller.isTargetCurrent(floating)).toBe(true)
+    expect(h.controller.cycleTab(floating, 1)).toBe(false)
+    releases.push(h.show('missing-session' as SessionId))
+    expect(h.controller.cycleTab(target, 1)).toBe(false)
   })
 })
 

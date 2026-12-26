@@ -680,6 +680,27 @@ export class SidebarRightController implements ISidebarRight {
   }
 
   /**
+   * Select the neighbouring page of a captured pane, wrapping at the strip's ends.
+   * Not part of `ISidebarRight`: the sidebar's own keyboard commands' path.
+   * @param target - pane captured while resolving the command.
+   * @param step - `1` for the next page, `-1` for the previous one.
+   * @returns whether a neighbouring page was selected.
+   */
+  cycleTab(target: SidebarRightTarget, step: 1 | -1): boolean {
+    const surface = this.mountedSurface()
+    const pane = surface?.layout.nodes[target.paneId]
+    if (surface === undefined || pane?.kind !== 'pane' || !this.isTargetCurrent(target)) return false
+    const { tabs, activeTabId } = pane
+    if (tabs.length < 2) return false
+    // The strip's own selection is the origin: DOM focus may rest on an inactive chip.
+    const index = tabs.indexOf(activeTabId as TabId)
+    const next = tabs[(index + step + tabs.length) % tabs.length] as TabId
+    const { sessionId, actions } = this.require()
+    this.host.openWithFocus(sessionId, () => { actions.focusTab(sessionId, next); return target.paneId })
+    return true
+  }
+
+  /**
    * Capture the page owning current DOM focus; outside focus never uses layout history.
    * @param element - explicit input target, including an embedding iframe; defaults to live document focus.
    * @returns current focused page identity, or undefined outside a visible sidebar page.

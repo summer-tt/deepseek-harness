@@ -469,6 +469,31 @@ describe('RightbarSeat presentation', () => {
     expect(document.activeElement?.getAttribute('data-dockkit-pane')).toBe(created)
   })
 
+  it.each(['macos', 'windows', 'linux'] as const)('cycles the focused strip twice on %s with focus kept on its pane', async (platform) => {
+    const h = await mountSeat()
+    const registry = new ShortcutRegistry('desktop', platform)
+    h.runtime.ctx.effect(() => registerSidebarShortcuts({ register: command => registry.register(command),
+      runtime: 'desktop' }, h.controller, h.runtime.ctx.locale.bind('sidebarRight'), vi.fn()))
+    const first = h.open('a.txt')
+    const second = h.open('b.txt')
+    element(h.view.container, `[data-dockkit-tab="${second.id}"]`).focus()
+    const cycle = (shift: boolean): string => {
+      let status = ''
+      act(() => { status = registry.dispatch({ code: 'Tab', control: true, meta: false, alt: false, shift,
+        repeat: false, composing: false, defaultPrevented: false },
+      { target: document.activeElement, region: 'page', modal: null }, vi.fn()).status })
+      return status
+    }
+    expect(cycle(false)).toBe('handled')
+    expect(h.controller.active()?.id).toBe(first.id)
+    expect(document.activeElement?.hasAttribute('data-dockkit-pane')).toBe(true)
+    expect(cycle(false)).toBe('handled')
+    expect(h.controller.active()?.id).toBe(second.id)
+    expect(document.activeElement?.hasAttribute('data-dockkit-pane')).toBe(true)
+    expect(cycle(true)).toBe('handled')
+    expect(h.controller.active()?.id).toBe(first.id)
+  })
+
   it('focuses the dock on expansion while leaving floating focus alone on collapse', async () => {
     const h = await mountSeat()
     const tab = h.open()

@@ -56,6 +56,8 @@ The panel has no header row. Its two controls — the presentation switch and th
 
 The shortcut reference includes right-sidebar toggle, split and panel fullscreen commands. The same effective binding appears on the corresponding controls. Split and fullscreen require focus within a visible dock pane; conversation focus leaves them unavailable. Split remains visible when unavailable; its focusable tooltip shows the current binding and explains the pane limit or width requirement. Files, browser, and terminal providers contribute their own commands. Guide buttons display effective shortcuts as unboxed text inline without duplicate tooltips.
 
+Two more commands, `sidebar.tab.next` and `sidebar.tab.previous`, select the neighbouring page of the focused pane's strip and wrap at its ends. They are Desktop-only local commands on `Ctrl+Tab` and `Ctrl+Shift+Tab`, they act only while a visible sidebar pane owns focus, and Web declares no default binding for them. A pane holding one page, a floating panel, and focus outside the sidebar leave the gesture alone.
+
 While the panel is hidden, one button in the conversation header's corner seat (`conversation.session.header.corner`, past the utilities' right edge and level with the Session log control) is the way back in. Its glyph is the left sidebar's collapse icon mirrored. It uses the shared compact Button, matching the adjacent More action’s radius and hover fill. It shares the panel's store (the slot runtime allows one handle across two same-scope seats). On mobile devices, as the [`useMobile`](../ui-responsive/README.md) standard prop reports them, the expanded panel leaves this button mounted, hidden, and disabled, retaining its header space so the title and utilities do not shift during the overlay slide. On desktop devices, the button renders nothing while the panel is shown and the corner seat collapses, regardless of window width or manual fullscreen mode. A collapsed Sidebar therefore costs the conversation nothing: no rail, no width, and the transcript's scrollbar stays at the column's edge. Without a session there is no button and no panel.
 
 The panel takes the conversation's ground colour and content font sizes rather than a raised layer of its own: it is a column of the page, not a card over it.
@@ -157,6 +159,7 @@ None; this package neither assembles nor sends a provider request.
 - **Undo is not exposed.** The recorded sequence is stepped only through the `@internal` service methods; product controls are deliberately absent.
 - **Titles are fixed at open time.** A type's `title(address)` is captured into the record; a live title comes only from the optional title seat.
 - **No content navigation stack.** Stepping back replays layout operations; an editor-style back/forward over visited content is not built.
+- **Tab cycling is local Desktop input.** `Ctrl+Tab` and `Ctrl+Shift+Tab` cycle pages only while a visible sidebar pane owns focus and no modal is open: an embedded terminal or an open menu takes the gesture first, an open modal consumes it without cycling, and Web declares no default binding.
 
 <a id="dev-note"></a>
 ### Dev Note
