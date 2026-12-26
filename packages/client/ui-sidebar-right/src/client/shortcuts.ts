@@ -23,8 +23,9 @@ export function observeTerminalTabCycle(document: Document, shortcuts: Pick<Shor
     if (!(element instanceof Element) || !element.closest('.xterm') || document.querySelector(modalSelector)) return
     // Only enabled single-key bindings have an aria value. A cleared or conflicting
     // binding must leave terminal input alone, and swapping directions must work.
-    const aria = event.shiftKey ? 'Control+Shift+Tab' : 'Control+Tab'
-    const id = shortcuts.catalog.getSnapshot().find(row => row.aria === aria)?.id
+    const id = shortcuts.catalog.getSnapshot().find(({ aria, binding }) => aria !== undefined && binding?.code === event.code
+      && binding.modifiers.length === (event.shiftKey ? 2 : 1) && binding.modifiers.includes('control')
+      && binding.modifiers.includes('shift') === event.shiftKey)?.id
     if (id !== 'sidebar.tab.next' && id !== 'sidebar.tab.previous') return
     const target = sidebar.focusedTarget(element)
     if (target === undefined) return
