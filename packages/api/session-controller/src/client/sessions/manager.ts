@@ -15,6 +15,9 @@ import type {
   SessionHistoryInvalidation,
   SessionHistoryOwner,
   SessionHistoryRoute,
+  SessionAllocateBlankRequest,
+  SessionLocalBlankRequest,
+  SessionCreateValue,
   SessionProjectionHints,
   SessionRenameValue,
   SessionSummary,
@@ -820,13 +823,56 @@ export class SessionManager {
     const payload = opts.workspaceId !== undefined
       ? { workspaceId: opts.workspaceId, ...shared }
       : { ...(opts.cwd === undefined ? {} : { cwd: opts.cwd }), ...shared }
+    return this.recordCreation(() => this.remote.session.create(payload), opts.cwd)
+  }
+
+  /**
+   * Request an interactive Session and update the active catalog with its identity.
+   * @param request - target Workspace, optional Agent preset and stable ID for retries of the same open.
+   * @param signal - cancellation forwarded to the Host.
+   * @returns the Host allocation result or Remote failure.
+   */
+  allocateBlank(request: SessionAllocateBlankRequest, signal?: AbortSignal): Promise<RemoteResult<SessionCreateValue>> {
     const epoch = this.retiredCatalogEpoch
-    const result = await this.remote.session.create(payload)
+    return this.recordCreation(async () => {
+      const result = await this.remote.session.allocateBlank(request, signal)
+      // Only the serving Host can accept an unqualified create. Never retry an
+      // ambiguous allocation, or reinterpret a remote Workspace on this Host.
+      if (result.ok || signal?.aborted || epoch !== this.retiredCatalogEpoch || request.hostObservation !== undefined
+        || request.workspaceId.startsWith('zr~') || request.agentPreset?.startsWith('zr~')
+        || !this.missingAllocation(result.error)) return result
+      return this.remote.session.create({ workspaceId: request.workspaceId,
+        ...(request.agentPreset === undefined ? {} : { agentPreset: request.agentPreset }) })
+    })
+  }
+
+  private missingAllocation(error: RemoteFailure): boolean {
+    return (error.code === 'gateway/internal'
+      && error.message === 'client api: session/allocateBlank failed: transport failure for /api/session/allocateBlank: HTTP 404')
+      || (error.code === 'gateway/invocation-unavailable' && error.details.endpoint === 'session/allocateBlank'
+        && error.message === 'typert gateway: session/allocateBlank: no active Remote method exports this endpoint')
+  }
+
+  /**
+   * Create or restore a local blank and record it in the active catalog.
+   * @param request - local Workspace, optional exact Session to restore and optional Agent preset.
+   * @param signal - cancellation forwarded to the Host.
+   * @returns the created or restored Session details or Remote failure.
+   */
+  connectLocalBlank(request: SessionLocalBlankRequest, signal?: AbortSignal): Promise<RemoteResult<SessionCreateValue>> {
+    return this.recordCreation(() => this.remote.session.connectLocalBlank(request, signal))
+  }
+
+  private async recordCreation(
+    create: () => Promise<RemoteResult<SessionCreateValue>>, cwd?: string,
+  ): Promise<RemoteResult<SessionCreateValue>> {
+    const epoch = this.retiredCatalogEpoch
+    const result = await create()
     if (epoch !== this.retiredCatalogEpoch) return result
     if (result.ok) {
       this.recordMutation({ kind: 'placeholder', summary: { agentAvailable: true,
         sessionId: result.value.sessionId, updatedAt: Date.now(), running: false, blank: true,
-        ...(opts.cwd !== undefined ? { cwd: opts.cwd } : {}),
+        ...(cwd !== undefined ? { cwd } : {}),
       } })
     } else {
       const publishedSessionId = workspaceAttachSessionId(result.error)

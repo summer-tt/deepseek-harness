@@ -319,6 +319,87 @@ export interface SessionCreateWithInitialModelRequest extends SessionCreateReque
   readonly initialModelSelection: ModelSelection
 }
 
+/** A local Workspace blank, or the exact existing unsubmitted blank to open again. */
+export interface SessionLocalBlankRequest {
+  readonly workspaceId: WorkspaceId
+  readonly sessionId?: SessionId
+  readonly agentPreset?: string
+}
+
+/** A window's stable identity for a single interactive open, never a caller-selected Session id. */
+export interface SessionAllocateBlankRequest {
+  readonly workspaceId: WorkspaceId
+  readonly openRequestId: string
+  /** Origin relay generation guard, stripped before native allocation. */
+  readonly hostObservation?: string
+  readonly agentPreset?: string
+}
+
+/** Host allocation result indicating whether the same interactive open already had a Session. */
+export interface SessionAllocateBlankValue extends SessionCreateValue {
+  readonly replayed: boolean
+}
+
+/** Target an ordinary Session, optionally requiring the generation observed by the caller. */
+export interface SessionDraftRequest {
+  readonly sessionId: SessionId
+  readonly draftGeneration?: string
+}
+
+/** Replace the given draft version with a serialized document, or clear it with an empty string. */
+export interface SessionWriteDraftRequest extends SessionDraftRequest {
+  readonly version: number
+  readonly document: string
+  readonly summary: string
+  readonly attachmentCount: number
+  readonly title?: string
+}
+
+/** Draft metadata for listing edits and viewer counts without transferring the editor document. */
+export interface SessionDraftSummary {
+  readonly sessionId: SessionId
+  readonly generation?: string
+  readonly configured?: boolean
+  readonly version: number
+  readonly updatedAt: number
+  readonly summary: string
+  readonly attachmentCount: number
+  readonly title?: string
+  readonly viewers: number
+}
+
+/** Complete shared input snapshot including the most recently accepted draft version, if any. */
+export interface SessionDraftValue extends SessionDraftSummary {
+  readonly document: string
+  readonly sentVersion?: number
+}
+
+/** Select the Workspace whose accessible Session drafts to list. */
+export interface SessionDraftListRequest {
+  readonly workspaceId: WorkspaceId
+}
+
+/** Nonempty draft summaries ordered from newest to oldest edit. */
+export interface SessionDraftListValue {
+  readonly items: readonly SessionDraftSummary[]
+}
+
+/** Transfer a chunk at a byte offset. Supply base64 data and total bytes only for uploads. */
+export interface SessionDraftBlobRequest extends SessionDraftRequest {
+  readonly blobId: string
+  readonly offset: number
+  readonly data?: string
+  readonly total?: number
+}
+
+/** Upload acknowledgement with the next byte offset, or base64 download data at the requested offset. */
+export interface SessionDraftBlobValue {
+  readonly blobId: string
+  readonly offset: number
+  readonly total: number
+  readonly data?: string
+}
+
 /** Session creation response value. */
 export interface SessionCreateValue {
   /** The created or reused Session, which may differ from the requested `sessionId`. */
@@ -367,6 +448,9 @@ export interface SessionForkValue {
 
 /** Session prompt request. */
 export interface SessionPromptRequest {
+  readonly draftGeneration?: string
+  /** Only interactive submissions of an acknowledged shared draft supply its version. */
+  readonly draftVersion?: number
   /** Client-minted identity persisted on the accepted inbox input, including empty continuation. */
   readonly requestId: SessionRequestId
   readonly sessionId: SessionId

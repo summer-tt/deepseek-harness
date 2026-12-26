@@ -2192,6 +2192,56 @@ describe('remaining branches', () => {
     expect(await manager.create()).toMatchObject({ ok: false })
   })
 
+  describe('legacy allocateBlank', () => {
+    const endpoint = 'session/allocateBlank'
+    const webMessage = 'client api: session/allocateBlank failed: transport failure for /api/session/allocateBlank: HTTP 404'
+    const gatewayMessage = 'typert gateway: session/allocateBlank: no active Remote method exports this endpoint'
+    const missing = [
+      new RemoteError('gateway/invocation-unavailable', gatewayMessage, { endpoint }),
+      new RemoteError('gateway/internal', webMessage, {}),
+    ]
+    const request = { workspaceId: 'work' as never, agentPreset: 'minimal', openRequestId: 'window-a' }
+
+    it.for(missing)('uses create exactly once for a local Workspace on $code', async (error, { mock, remote }) => {
+      const manager = makeManager(mock, remote)
+      remote.session.allocateBlank.mockResolvedValue(err(error))
+      remote.session.create.mockResolvedValue(ok({ sessionId: S2 }))
+      const result = await manager.allocateBlank(request)
+      expect(remote.session.allocateBlank).toHaveBeenCalledOnce()
+      expect(remote.session.create).toHaveBeenCalledExactlyOnceWith({ workspaceId: 'work', agentPreset: 'minimal' })
+      expect(remote.session.create.mock.calls[0]![0]).not.toHaveProperty('openRequestId')
+      expect(result).toMatchObject({ ok: true, value: { sessionId: S2 } })
+      expect(manager.getListSnapshot().items).toEqual([expect.objectContaining({ sessionId: S2, blank: true })])
+    })
+
+    it.for(missing)('never creates locally for a virtual Workspace on $code', async (error, { mock, remote }) => {
+      const manager = makeManager(mock, remote)
+      remote.session.allocateBlank.mockResolvedValue(err(error))
+      const result = await manager.allocateBlank({ ...request, workspaceId: 'zr~1234abcd~work' as never })
+      expect(result).toMatchObject({ ok: false })
+      expect(remote.session.create).not.toHaveBeenCalled()
+      expect(manager.getListSnapshot().items).toEqual([])
+    })
+
+    it.for([
+      new RemoteError('gateway/internal', 'offline', {}),
+      new RemoteError('gateway/internal', 'request timed out', {}),
+      new RemoteError('gateway/internal', 'HTTP 404', {}),
+      new RemoteError('gateway/internal', webMessage.replace('404', '503'), {}),
+      new RemoteError('gateway/internal', webMessage.replace('/api/session/allocateBlank', '/api/session/readDraft'), {}),
+      new RemoteError('gateway/invocation-unavailable', gatewayMessage, { endpoint: 'session/readDraft' }),
+      new RemoteError('gateway/invocation-unavailable', 'temporarily unavailable', { endpoint }),
+      new RemoteError('remote-access/denied', 'denied', { action: endpoint, reason: 'no-allow' }),
+    ])('preserves the allocation failure without creating on $message', async (error, { mock, remote }) => {
+      const manager = makeManager(mock, remote)
+      remote.session.allocateBlank.mockResolvedValue(err(error))
+      const result = await manager.allocateBlank(request)
+      expect(result).toMatchObject({ ok: false, error: { code: error.code, message: error.message } })
+      expect(remote.session.create).not.toHaveBeenCalled()
+      expect(manager.getListSnapshot().items).toEqual([])
+    })
+  })
+
   it('create forwards the requested Agent preset and catalogs the identity the Host returns', async ({ mock, remote }) => {
     remote.session.create.mockResolvedValue(ok({ sessionId: S2, agentPreset: 'minimal' }))
     const manager = makeManager(mock, remote)

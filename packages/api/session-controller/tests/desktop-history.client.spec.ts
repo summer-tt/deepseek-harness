@@ -14,6 +14,7 @@ import { paginate, pageRecords } from '../src/history.ts'
 import type { Session } from '../src/client/sessions/session.ts'
 import { DesktopHistoryPool } from '../../../../apps/desktop/src/history-cache.ts'
 import { entries, ev, historyValue } from './event-script.client.ts'
+import { assertExactHistory } from './exact-history.client.ts'
 import { FOLLOW, followSnapshot } from './remote/session.client.ts'
 
 const it = createClientTest({ roster: webApp.closure(['@deepseek-ai/dsh-api-session-controller']) })
@@ -207,6 +208,7 @@ for (const relay of [false, true]) {
     using ref = ctx.sessions.retain(id, { source: 'gateway' })
     const { session, eventSource } = ref.binding
     try {
+      assertExactHistory(session)
       await vi.waitFor(() => { expect(desktop.request).toHaveBeenCalledWith('preview', ticket) })
       expect(await session.seekHistory(40, 44)).toBeUndefined()
       expect(desktop.request.mock.calls.some(([cmd]) => cmd === read)).toBe(false)
@@ -240,6 +242,7 @@ it('seeks remote anchors through Main and rejects a late result after rewind', a
   using ref = retained
   await ref.ready
   const { session } = ref.binding
+  assertExactHistory(session)
   expect(ref.binding.eventSource.getSnapshot().entries.map(({ event }) => event.seq)).toEqual([400])
   expect(desktop.request).toHaveBeenCalledWith('verify', expect.any(Number), { startSeq: 400, endSeq: 401, historyVersion: version })
   expect(desktop.request.mock.calls.some(([command]) => command === 'relayWarm')).toBe(false)
@@ -274,6 +277,7 @@ for (const kind of ['seek', 'page'] as const) {
     using ref = retained
     await ref.ready
     const { session } = ref.binding
+    assertExactHistory(session)
     expect(desktop.request.mock.calls.some(([cmd]) => cmd === 'verify')).toBe(kind === 'seek')
     answer.historyVersion = 'different'
     if (kind === 'seek') expect(await session.seekHistory(254, 258)).toBeUndefined()
@@ -291,6 +295,7 @@ it('retires old relay reads on a new opening without rejecting appends or unvers
   using ref = retained
   await ref.ready
   const { session } = ref.binding
+  assertExactHistory(session)
   const first = await session.seekHistory(254, 258)
   expect(first && session.holdsSeekAuthority(first.authority)).toBe(true)
   state.delayed = true
@@ -638,6 +643,7 @@ it('clears the renderer history when Main invalidates the pooled version', async
   using retained = ctx.sessions.retain(ID, { source: 'gateway' })
   await retained.ready
   const session = retained.binding.session
+  assertExactHistory(session)
   const latest = events.at(-1)!.seq
   const window = await session.seekHistory(latest - 1, latest + 1)
   expect(window).toBeDefined()
@@ -769,6 +775,7 @@ it('clamps a near-tail exact window to the attested cut', async ({ mock, start }
   using retained = ctx.sessions.retain(ID, { source: 'gateway' })
   await retained.ready
   const session = retained.binding.session
+  assertExactHistory(session)
   expect(session.getSnapshot().historyAvailability).toBe('confirmed')
   const cut = (events.at(-1)?.seq ?? -1) + 1
   // An anchor near the tail: the fixed lookahead would run past the attested cut.
@@ -801,6 +808,7 @@ it('keeps the accepted cut when the live follow appends past it', async ({ mock,
   using retained = ctx.sessions.retain(ID, { source: 'gateway' })
   await retained.ready
   const session = retained.binding.session
+  assertExactHistory(session)
   expect(session.getSnapshot().historyAvailability).toBe('confirmed')
   const accepted = (events.at(-1)?.seq ?? -1) + 1
   // The live follow is still open, so these rows arrive after the opening was accepted.

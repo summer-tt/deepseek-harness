@@ -280,6 +280,8 @@ export interface Config {
 ```ts config-catalog
 /** Session Controller deployment policy. */
 export interface Config {
+  /** Defaults to shared-drafts under the Host home when available. An empty string disables storage. */
+  readonly draftDirectory?: string
   /** Moved to the `workspace-files` plugin; a value here fails configuration loading. */
   readonly nativeOpen?: never
   /** Positive integral milliseconds of list work before yielding between complete rows. */

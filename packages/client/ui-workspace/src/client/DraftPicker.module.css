@@ -1,0 +1,79 @@
+.body, .row, .body label {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 13px;
+  line-height: 20px;
+  overflow-wrap: anywhere;
+}
+
+.body {
+  gap: 12px;
+}
+
+.body label {
+  grid-template-columns: minmax(72px, 25%) minmax(0, 1fr);
+  align-items: center;
+}
+
+.body :is(select, input) {
+  min-width: 0;
+  padding: 8px;
+  background: transparent;
+  color: var(--dsw-alias-label-primary);
+  border: 1px solid var(--dsw-alias-border-l4);
+  border-radius: var(--dsw-radius-sm);
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.row {
+  padding-block: 12px 4px;
+  border-top: 1px solid var(--dsw-alias-border-l4);
+}
+
+.open {
+  padding: 0;
+  background: transparent;
+  border: none;
+  cursor: pointer;
+  text-align: start;
+  font: inherit;
+  color: inherit;
+  overflow-wrap: anywhere;
+}
+
+.open img {
+  float: inline-start;
+  width: 56px;
+  height: 56px;
+  object-fit: cover;
+  margin-inline-end: 12px;
+  border-radius: var(--dsw-radius-sm);
+}
+
+.open strong {
+  color: var(--dsw-alias-label-primary);
+  font-size: 14px;
+  line-height: 22px;
+}
+
+.open span {
+  display: block;
+}
+
+.open:is(:hover, :focus-visible) strong {
+  color: var(--dsw-alias-link);
+}
+
+.error {
+  color: var(--dsw-alias-state-error-primary);
+}

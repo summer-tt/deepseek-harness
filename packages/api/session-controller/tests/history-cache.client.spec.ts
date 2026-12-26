@@ -12,6 +12,7 @@ import { expect, vi } from 'vitest'
 import type { SessionEventsPage, SessionFollowRequest } from '../src/types.ts'
 import { FOLLOW, PAGE, followSnapshot } from './remote/session.client.ts'
 import { ev, historyValue, plainTurn } from './event-script.client.ts'
+import { assertExactHistory } from './exact-history.client.ts'
 
 declare module '@deepseek-ai/dsh-api-session-controller/client' {
   interface SessionRetainFacetMap {
@@ -684,6 +685,7 @@ it('keeps seek independent of buffered recent pages and retains each restored en
   using recent = ctx.sessions.retain(A, { source: 'gateway' })
   await Promise.all([first.ready, recent.ready])
   const { session, eventSource } = recent.binding
+  assertExactHistory(session)
   first.release()
   const tail = eventSource.getSnapshot()
   expect(tail.entries.length).toBeLessThan(events.length)
@@ -814,6 +816,7 @@ it('joins adjacent Web history windows and withdraws their authority when a remo
   using retained = ctx.sessions.retain(PARENT, { source: 'gateway' })
   await retained.ready
   const { session, eventSource } = retained.binding
+  assertExactHistory(session)
   for (const start of [40, 44]) {
     mock.remote.session.page.mockResolvedValueOnce(ok({ ...page(start, start + 3), cursor: 910, historyVersion }))
     expect((await session.seekHistory(start, start + 4))?.entries).toHaveLength(4)
@@ -855,6 +858,7 @@ for (const failure of ['gap', 'cursor', 'short', 'missing version', 'rewind']) {
     using retained = ctx.sessions.retain(A, { source: 'gateway' })
     await retained.ready
     const { session } = retained.binding
+    assertExactHistory(session)
     mock.remote.session.page.mockResolvedValueOnce(ok({ ...page(40, 43), cursor: 910, historyVersion: version }))
     const prior = await session.seekHistory(40, 44)
     expect(prior && session.holdsSeekAuthority(prior.authority)).toBe(true)
@@ -888,6 +892,7 @@ it('keeps ordinary paging available on an older Peer without versioned Web histo
   using retained = ctx.sessions.retain(PARENT, { source: 'gateway' })
   await retained.ready
   const { session, eventSource } = retained.binding
+  assertExactHistory(session)
   expect(await session.seekHistory(40, 44)).toBeUndefined()
   expect(mock.remote.session.page).not.toHaveBeenCalled()
   mock.remote.session.page.mockResolvedValueOnce(ok({ ...page(890, 899), cursor: 910 }))
@@ -908,6 +913,7 @@ it('bounds Web history windows before dispatch and does not retain an oversized 
   using retained = ctx.sessions.retain(A, { source: 'gateway' })
   await retained.ready
   const { session } = retained.binding
+  assertExactHistory(session)
   for (const [first, end] of [[-1, 8], [2, 2], [8, 4], [2, 259], [911, 920]] as const) {
     expect(await session.seekHistory(first, end)).toBeUndefined()
   }
@@ -948,6 +954,7 @@ for (const id of [A, PARENT]) {
     using first = ctx.sessions.retain(id, { source: 'gateway' })
     await first.ready
     const { session, eventSource } = first.binding
+    assertExactHistory(session)
     const tail = eventSource.getSnapshot()
     expect(tail.entries[0]?.event.seq).toBe(10_000)
     const result = await session.seekHistory(40, 44)
@@ -969,6 +976,7 @@ for (const id of [A, PARENT]) {
     using reopened = ctx.sessions.retain(id, { source: 'gateway' })
     const returning = reopened.binding.session
     try {
+      assertExactHistory(returning)
       expect(returning.getSnapshot().historyAvailability).toBe('cached')
       expect(returning.readingPosition?.('chat')?.read()).toEqual({ seq: 41, offset: 17 })
       const cached = returning.peekHistory?.(40, 44)
@@ -1001,6 +1009,7 @@ for (const id of [A, PARENT]) {
     using retained = ctx.sessions.retain(id, { source: 'gateway' })
     await retained.ready
     const { session } = retained.binding
+    assertExactHistory(session)
     mock.remote.session.page.mockResolvedValueOnce(ok({ ...page(40, 43), cursor: 10_010, historyVersion }))
     const held = await session.seekHistory(40, 44)
     expect(held && session.holdsSeekAuthority(held.authority)).toBe(true)

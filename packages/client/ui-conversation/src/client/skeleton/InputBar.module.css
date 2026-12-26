@@ -51,6 +51,28 @@
   line-height: 18px;
 }
 
+.draftCompare {
+  max-height: 30vh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
+.draftCompare pre {
+  white-space: pre-wrap;
+  margin: 2px 0 8px;
+  font: inherit;
+  color: var(--dsw-alias-label-primary);
+  user-select: text;
+}
+
+.draftActions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  overflow-wrap: anywhere;
+}
+
 .card {
   box-sizing: border-box;
   position: relative; /* overlay anchor positioning context */

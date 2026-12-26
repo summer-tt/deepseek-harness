@@ -312,6 +312,9 @@ export type DirectoryPickingHooks = PropsHooks<DirectoryPickingInjected['hooks']
  * browsing region drives.
  */
 export type WorkspaceBrowserInjected = {
+  showDrafts?: () => void
+  saveDraftAndStart?: () => void
+  returnToDraft?: () => void
   /** Dismiss the settled Workspace dialog. */
   settleWorkspaceAction: () => void
   hooks: DirectoryPickingInjected['hooks'] & {
@@ -327,10 +330,11 @@ export type WorkspaceBrowserInjected = {
     hostInfo: HostObservable<RemoteHostFacts>
     workspaceShortcuts: HostObservable<WorkspaceShortcutState>
     shortcuts: HostObservable<readonly ShortcutCatalogEntry[]>
-    sidebarReveal: HostObservable<SidebarRevealRequest | undefined>
+    sidebarReveal?: HostObservable<SidebarRevealRequest | undefined>
+    draftReturn?: HostObservable<boolean>
   }
   /** Acknowledge a pending reveal if it still belongs to the current navigation. */
-  consumeSidebarReveal: (request: SidebarRevealRequest) => boolean
+  consumeSidebarReveal?: (request: SidebarRevealRequest) => boolean
   /** Open the browser search and focus its input. */
   requestSearch: () => void
   /** Request the existing directory picker. */
@@ -348,7 +352,7 @@ export type WorkspaceBrowserInjected = {
   /** Open a real Session. */
   open: (sessionId: SessionId) => void
   /** Retry title synchronization on this Session's Host without navigating. */
-  retryTitleSync: (sessionId: SessionId) => void
+  retryTitleSync?: ((sessionId: SessionId) => void) | undefined
   /**
    * Search current visible conversation messages. The Host fixes the result
    * bound; `hasMore` means the query needs narrowing.
@@ -418,6 +422,7 @@ export type RowToast =
    * a report can be searched by it — and any other failure's own message.
    */
   | { kind: 'createFailed'; message: string }
+  | { kind: 'draftSent' }
 
 /** The notice on display; `seq` keys remounts so a repeated notice restarts its hold. */
 export type RowToastState = RowToast & { seq: number }
@@ -575,22 +580,34 @@ export type RowToastProps =
   & Pick<RowToastInjected, 'dismissToast'>
   & PropsHooks<RowToastInjected['hooks']>
 
+type WorkspaceBrowserChildren =
+  | 'sidebar.workspaces.directoryFlow'
+  | 'sidebar.workspaces.session.row.action'
+  | 'sidebar.session.row.trailing'
+  | 'sidebar.session.row.leading'
+  | 'sidebar.session.row.hover'
+
 /** Full browser props: shell owner share + viewing store + injected actions + the locale seat. */
 export type WorkspaceBrowserProps =
   PropsRuntime<'sidebar.workspaces'>
   & PropsRenderFactories
-  & PropsRenderSlots<
-    | 'sidebar.workspaces.directoryFlow'
-    | 'sidebar.workspace.row.identity'
-    | 'sidebar.workspaces.session.row.action'
-    | 'sidebar.session.row.trailing'
-    | 'sidebar.session.row.leading'
-    | 'sidebar.session.row.hover'
-  >
+  & PropsRenderSlots<WorkspaceBrowserChildren>
   & PropsStore<WorkspaceViewStoreHandle>
   & Omit<WorkspaceBrowserInjected, 'hooks'>
-  & PropsHooks<WorkspaceBrowserInjected['hooks']>
+  & PropsHooks<Omit<WorkspaceBrowserInjected['hooks'], 'sidebarReveal' | 'draftReturn'>>
+  & Partial<PropsHooks<Required<Pick<WorkspaceBrowserInjected['hooks'], 'sidebarReveal' | 'draftReturn'>>>>
   & PropsLocale<'workspace'>
+
+/** The built-in browser supplies sidebar reveal as a bound hook and its matching action. */
+export type WorkspaceBrowserRegistration = WorkspaceBrowserInjected
+  & { hooks: Required<WorkspaceBrowserInjected['hooks']> }
+  & Required<Pick<WorkspaceBrowserInjected, 'consumeSidebarReveal'>>
+
+/** Props assembled by the built-in Workspace Browser registration. */
+export type RegisteredWorkspaceBrowserProps = Omit<WorkspaceBrowserProps, 'renderSlot' | '__renders'>
+  & PropsRenderSlots<WorkspaceBrowserChildren | 'sidebar.workspace.row.identity'>
+  & PropsHooks<Omit<WorkspaceBrowserRegistration['hooks'], 'draftReturn'>>
+  & Pick<WorkspaceBrowserRegistration, 'consumeSidebarReveal'>
 
 /**
  * Picker-private injected share. Pick semantics remain in the owner's onPick

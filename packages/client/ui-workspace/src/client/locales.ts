@@ -4,8 +4,29 @@
  * messages (wire error strings) pass through untranslated by policy.
  */
 
+const draftEn = {
+  'draft.list': 'Drafts', 'draft.saveNew': 'Save draft and start new', 'draft.back': 'Return to previous draft',
+  'draft.unavailable': 'The draft or its workspace is no longer available. Check your connection and access.',
+  'draft.conflict': 'This draft changed on another device. Refresh and try again.',
+  'draft.host': 'Host', 'draft.preset': 'Agent preset', 'draft.default': 'Use Host default',
+  'draft.latest': 'Continue latest draft', 'draft.refresh': 'Refresh', 'draft.empty': 'No drafts in this workspace',
+  'draft.attachments': 'Attachments: {n}', 'draft.viewers': 'Viewing: {n}', 'draft.upload': 'Upload incomplete',
+  'draft.saved': 'Saved on Host', 'draft.pending': 'Working…', 'draft.delete': 'Delete draft',
+  'draft.deleteConfirm': 'Clear the unsent input on all devices? Conversation history will be kept.',
+  'draft.sent': 'This draft was sent. Opened its original conversation.', 'draft.save': 'Save',
+}
+
 /** Simplified Chinese dictionary (the key-set source of truth). */
 export const zh = {
+  'draft.list': '草稿', 'draft.saveNew': '保存草稿并新建', 'draft.back': '返回刚才的草稿',
+  'draft.unavailable': '草稿或工作区已不可用，请检查连接和访问权限。',
+  'draft.conflict': '其他设备已修改草稿，请刷新后重试。',
+  'draft.host': 'Host', 'draft.preset': 'Agent preset', 'draft.default': '跟随 Host 默认设置',
+  'draft.latest': '继续最近草稿', 'draft.refresh': '刷新', 'draft.empty': '当前工作区还没有草稿',
+  'draft.attachments': '附件 {n} 个', 'draft.viewers': '正在查看 {n} 人', 'draft.upload': '附件上传未完成',
+  'draft.saved': '已保存到 Host', 'draft.pending': '正在处理…', 'draft.delete': '删除草稿',
+  'draft.deleteConfirm': '清除所有设备上这份未发送的输入？对话历史将保留。',
+  'draft.sent': '这份草稿已发送，已打开原对话。', 'draft.save': '保存',
   'defaultWorkspace.failed': '无法创建默认工作区，请通过“选择工作区”选择文件夹',
   'draft.workspaceRequired': '请先选择工作区',
   'draft.initializationFailed': '暂时无法填入草稿，请稍后重试',
@@ -155,6 +176,7 @@ export type WorkspaceKey = keyof typeof zh
 
 /** English dictionary, checked complete against the zh key set. */
 export const en = {
+  ...draftEn,
   'defaultWorkspace.failed': 'Unable to create default workspace. Use Choose workspace to select a folder.',
   'draft.workspaceRequired': 'Choose a workspace first.',
   'draft.initializationFailed': 'Could not fill the draft. Please try again shortly.',
@@ -301,6 +323,7 @@ export const en = {
 
 /** Japanese copy, checked against the English keys. */
 export const ja = {
+  ...draftEn,
   'defaultWorkspace.failed': 'デフォルトのワークスペースを作成できません。ワークスペースを選択してフォルダーを選んでください。',
   'draft.workspaceRequired': '先にワークスペースを選択してください。',
   'draft.initializationFailed': '下書きを埋め込めませんでした。しばらくしてからもう一度お試しください。',
@@ -447,6 +470,7 @@ export const ja = {
 
 /** Spanish dictionary, checked against the English keys. */
 export const es = {
+  ...draftEn,
   'defaultWorkspace.failed': 'No se puede crear el espacio de trabajo predeterminado. Utilice Elegir espacio de trabajo para seleccionar una carpeta.',
   'draft.workspaceRequired': 'Elija un espacio de trabajo primero.',
   'draft.initializationFailed': 'No se pudo completar el borrador. Inténtelo de nuevo en breve.',
@@ -593,6 +617,7 @@ export const es = {
 
 /** French dictionary, checked against the English keys. */
 export const fr = {
+  ...draftEn,
   'defaultWorkspace.failed': 'Impossible de créer un espace de travail par défaut. Utilisez Choisir un espace de travail pour sélectionner un dossier.',
   'draft.workspaceRequired': "Choisissez d'abord un espace de travail.",
   'draft.initializationFailed': 'Impossible de remplir le projet. Veuillez réessayer sous peu.',
@@ -739,6 +764,7 @@ export const fr = {
 
 /** German dictionary, checked against the English keys. */
 export const de = {
+  ...draftEn,
   'defaultWorkspace.failed': 'Der Standardarbeitsbereich kann nicht erstellt werden. Verwenden Sie „Arbeitsbereich auswählen“, um einen Ordner auszuwählen.',
   'draft.workspaceRequired': 'Wählen Sie zunächst einen Arbeitsbereich.',
   'draft.initializationFailed': 'Der Entwurf konnte nicht ausgefüllt werden. Bitte versuchen Sie es in Kürze noch einmal.',
@@ -885,6 +911,7 @@ export const de = {
 
 /** Russian dictionary, checked against the English keys. */
 export const ru = {
+  ...draftEn,
   'defaultWorkspace.failed': 'Невозможно создать рабочую область по умолчанию. Используйте «Выбрать рабочее пространство», чтобы выбрать папку.',
   'draft.workspaceRequired': 'Сначала выберите рабочее место.',
   'draft.initializationFailed': 'Не удалось заполнить черновик. Пожалуйста, повторите попытку в ближайшее время.',
@@ -1031,6 +1058,7 @@ export const ru = {
 
 /** Portuguese dictionary, checked against the English keys. */
 export const pt = {
+  ...draftEn,
   'defaultWorkspace.failed': 'Não foi possível criar o espaço de trabalho padrão. Use Escolher espaço de trabalho para selecionar uma pasta.',
   'draft.workspaceRequired': 'Escolha um espaço de trabalho primeiro.',
   'draft.initializationFailed': 'Não foi possível preencher o rascunho. Por favor, tente novamente em breve.',

@@ -214,7 +214,7 @@ export interface ChatFlowScope {
 }
 
 /** The authorized page returned by the Session reader, before attaching a Chat target. */
-export type ChatHistoryPage = NonNullable<Awaited<ReturnType<SessionFace['seekHistory']>>>
+export type ChatHistoryPage = NonNullable<Awaited<ReturnType<NonNullable<SessionFace['seekHistory']>>>>
 
 /** Viewport capability supplied once for each rendered Chat flow. */
 export interface ChatFlowHookContext {
@@ -276,8 +276,10 @@ export interface ChatNodeOwnerProps {
   inspectCall: ((callId: ToolCallId) => void) | undefined
   /** Open one model request's inspector record; absent without an inspection target. */
   inspectRequest: ((turn: number, step: number) => void) | undefined
-  /** The live Session validates the rendered Turn end. Historical regions omit this action. */
-  forkAt?: ((seq: number, turn?: TurnLocation) => void) | undefined
+  /** Request a branch at a rendered Turn end. A detached history page ignores the request. */
+  forkAt: (seq: number, turn?: TurnLocation) => void
+  /** False on detached history pages. Omission preserves the live renderer's access checks. */
+  canFork?: boolean | undefined
   /** Session-authorized image loader supplied by the Chat view. */
   loadImage: MessageImageLoader
   /** Turn-process state when this Node belongs to a projected Turn. */
@@ -443,8 +445,8 @@ export interface ChatViewInjected {
   setReadingView: (epoch: number | undefined, active: boolean) => () => void
   /** Register this mounted Chat frame for root-owned turn commands; absent for standalone views. */
   readonly registerTurnTarget?: ((target: ChatTurnTarget) => () => void) | undefined
-  /** The live Session validates the rendered Turn end. Historical regions omit this action. */
-  forkAt?: ((seq: number, turn?: TurnLocation) => void) | undefined
+  /** Request a branch after the live Session validates the rendered Turn end. */
+  forkAt: (seq: number, turn?: TurnLocation) => void
 }
 
 /** Session-owned node sources shared with the view, plus the flow's connection state. */
@@ -457,7 +459,7 @@ export type ChatFlowDataInjected = Pick<ChatViewInjected, 'keyedHooks'> & {
 
 /** Ordered rows and reconciled local echoes rendered inside one Chat viewport. */
 export interface ChatFlowOwnerProps extends Pick<ChatNodeOwnerProps,
-  'cwd' | 'openFile' | 'inspectCall' | 'inspectRequest' | 'forkAt' | 'loadImage'> {
+  'cwd' | 'openFile' | 'inspectCall' | 'inspectRequest' | 'forkAt' | 'canFork' | 'loadImage'> {
   readonly entries: readonly RenderEntry[]
   /** A detached history region must mount its target before its first alignment. */
   readonly targetTurn?: number | undefined

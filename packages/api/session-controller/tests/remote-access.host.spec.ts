@@ -221,6 +221,48 @@ describe('Session Controller access', () => {
     expect(owner.items.map(item => item.sessionId).sort()).toEqual([PRIVATE, SHARED].sort())
   })
 
+  it('lists only the serving Host through the separately authorized session/localList', async () => {
+    const { ctx, controller } = await harness()
+    await ctx.plugin(TypertGatewayService)
+    const held = guestPolicy(ctx, LIST_CALLS, READS_SHARED)
+    const read = (): Promise<unknown> => guestCall(ctx, 'localList', {})
+    await expect(read()).rejects.toMatchObject({ code: 'remote-access/denied', details: { action: 'session/localList' } })
+    held.push({
+      resource: { kind: 'global' },
+      role: { name: 'test:local-list', resource: 'global', actions: ['session/localList'] },
+    })
+    await expect(read()).resolves.toEqual({ items: [] })
+    held.push({
+      resource: { kind: 'session', id: SHARED },
+      role: { name: 'test:local-session-reader', resource: 'session', actions: ['session/localList'] },
+    })
+    await expect(read()).resolves.toEqual({ items: [expect.objectContaining({ sessionId: SHARED })] })
+    const signal = new AbortController().signal
+    await expect(controller.localList(signal)).resolves.toEqual(await controller.list({}, signal))
+  })
+
+  it('rechecks Workspace access with the actual non-owner invocation before explicit blank creation', async () => {
+    const { ctx } = await harness()
+    await ctx.plugin(TypertGatewayService)
+    const lookup = vi.fn(() => undefined)
+    ctx.provide('workspaceRegistry', { get: lookup } as never)
+    const action = 'session/connectLocalBlank'
+    const workspaceId = WorkspaceId('not-shared')
+    const held = guestPolicy(ctx, {
+      role: { name: 'test:explicit-blank-global', resource: 'global', actions: [action] }, resource: { kind: 'global' },
+    })
+    const create = (): Promise<unknown> => guestCall(ctx, 'connectLocalBlank', { request: { workspaceId } })
+    await expect(create()).rejects.toMatchObject({ code: 'remote-access/denied', details: { action } })
+    expect(lookup).not.toHaveBeenCalled()
+    expect(ctx.agents.list().map(agent => agent.id).sort()).toEqual([PRIVATE, SHARED].sort())
+    held.push({
+      resource: { kind: 'workspace', id: workspaceId },
+      role: { name: 'test:explicit-blank-workspace', resource: 'workspace', actions: [action] },
+    })
+    await expect(create()).rejects.toMatchObject({ code: 'workspace/not-found' })
+    expect(lookup).toHaveBeenCalledExactlyOnceWith(workspaceId)
+  })
+
   it('returns a non-owner only the session/search hits whose Session a Session role admits', async () => {
     const { ctx, as } = await harness()
     await ctx.plugin(TypertGatewayService)

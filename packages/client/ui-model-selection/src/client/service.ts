@@ -19,7 +19,7 @@ import type { SessionBinding } from '@deepseek-ai/dsh-api-session-controller/cli
 import type { ComposerOccurrenceId } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { WeakMapWithValues } from '@deepseek-ai/dsh-util-values'
-import { ModelCatalogDirectory } from './catalog.ts'
+import { ModelCatalogDirectory, type ModelHosts } from './catalog.ts'
 import { ModelDirectory, modelSelectable } from './directory.ts'
 
 declare module '@deepseek-ai/cordis' {
@@ -50,6 +50,7 @@ export class ModelDirectoryResolver extends Service {
     pickerOpeners: new WeakMap(),
   }
   private readonly catalog: ModelCatalogDirectory
+  private readonly scopedCatalogs = new Set<ModelCatalogDirectory>()
 
   /**
    * @param ctx - context owning the directory and picker registrations.
@@ -57,16 +58,21 @@ export class ModelDirectoryResolver extends Service {
   constructor(ctx: Context) {
     super(ctx, 'modelDirectories')
     this.catalog = new ModelCatalogDirectory(ctx)
-    void this.catalog.load().catch(() => { /* selectors expose the shared error */ })
+    if (!ctx.get('sessionHosts')) void this.catalog.load().catch(() => { /* selectors expose the shared error */ })
     ctx.on('connection/reset', () => {
-      this.catalog.resetGeneration()
+      if (!ctx.get('sessionHosts')) this.catalog.resetGeneration()
+      for (const catalog of this.scopedCatalogs) catalog.resetGeneration()
       for (const directory of this.live.directories.values) directory.resetConnected()
     })
-    ctx.remote.$on('llm/adapters-updated', () => { this.catalog.refresh() })
-    ctx.remote.$on('llm/models-updated', () => { this.catalog.refresh() })
-    ctx.remote.$on('settings/document-updated', () => { this.catalog.refresh() })
-    ctx.remote.$on('credentials/record-updated', () => { this.catalog.refresh() })
-    ctx.remote.$on('credentials/reference-updated', () => { this.catalog.refresh() })
+    const refresh = () => {
+      if (!ctx.get('sessionHosts')) this.catalog.refresh()
+      for (const catalog of this.scopedCatalogs) catalog.refresh()
+    }
+    ctx.remote.$on('llm/adapters-updated', refresh)
+    ctx.remote.$on('llm/models-updated', refresh)
+    ctx.remote.$on('settings/document-updated', refresh)
+    ctx.remote.$on('credentials/record-updated', refresh)
+    ctx.remote.$on('credentials/reference-updated', refresh)
   }
 
   /**
@@ -135,6 +141,8 @@ export class ModelDirectoryResolver extends Service {
     if (binding === undefined) throw new Error(`ui-model-selection: session "${String(sessionId)}" resolved no binding`)
     const existing = live.directories.get(binding)
     if (existing !== undefined) return existing
+    const hosts = this.ctx.get('sessionHosts') as ModelHosts | undefined
+    const catalog = hosts ? new ModelCatalogDirectory(this.ctx, { hosts, id: sessionId }) : this.catalog
     const directory = new ModelDirectory(
       (selection) => {
         const address = sessions.subagentAddress(sessionId)
@@ -146,14 +154,18 @@ export class ModelDirectoryResolver extends Service {
       },
       sessionId,
       () => sessions.subagentAddress(sessionId),
-      this.catalog,
+      catalog,
       binding.session.projections.faceOf('modelSelection'),
       () => binding.session.getSnapshot().blank,
       (name, attributes) => this.ctx.get('productAnalytics')?.track(name, attributes),
     )
     live.directories.set(binding, directory)
+    if (hosts) this.scopedCatalogs.add(catalog)
+    const stop = catalog.watch(() => { directory.resetConnected() })
     actx.effect(() => () => {
       directory.dispose()
+      stop()
+      this.scopedCatalogs.delete(catalog)
       live.directories.delete(binding)
     }, 'ui-model-selection: session directory')
     return directory

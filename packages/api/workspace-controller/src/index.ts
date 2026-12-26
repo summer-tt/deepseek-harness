@@ -220,6 +220,21 @@ export class WorkspaceController extends TypertRemoteService {
    */
   @Remote({ mode: 'stream' })
   async *follow(signal: AbortSignal): AsyncIterable<WorkspaceFollowFrame> {
+    yield* this.followRegistry(signal)
+  }
+
+  /**
+   * Follow only the serving Host, even when a Relay composes the legacy Workspace stream.
+   * The new endpoint has its own Remote access action and uses the same filtering and feed.
+   * @param signal - generation cancellation.
+   * @returns this Host's Workspace baseline and ordered increments.
+   */
+  @Remote({ mode: 'stream' })
+  async *followLocal(signal: AbortSignal): AsyncIterable<WorkspaceFollowFrame> {
+    yield* this.followRegistry(signal)
+  }
+
+  private async *followRegistry(signal: AbortSignal): AsyncIterable<WorkspaceFollowFrame> {
     const access = this.ctx.remoteAccess
     const visible = (workspaceId: WorkspaceId): boolean => access.allows({ kind: 'workspace', id: workspaceId })
     const sessions = (sessionIds: readonly SessionId[]): SessionId[] =>

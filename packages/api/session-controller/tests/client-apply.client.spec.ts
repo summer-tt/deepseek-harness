@@ -252,6 +252,7 @@ describe('Session Controller Client apply', () => {
     expect(current()?.titleState).toBe('syncing')
     await emit(mock, 'api-session/relay-sync-state', { ...state, state: 'failed' })
     expect(current()?.titleState).toBe('failed')
+    if (sessions.retryTitleSync === undefined) throw new Error('missing title retry on ClientSessions')
     sessions.retryTitleSync(id)
     expect(list.mock.calls.at(-1)?.[0]).toEqual({ ...headers, relaySyncServerId: serverId })
     await emit(mock, 'api-session/relay-sync-state', { ...state, state: 'pending' })

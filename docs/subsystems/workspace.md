@@ -510,6 +510,14 @@ Host service backing the generated `ctx.remote.workspace` namespace.
  * @returns baseline followed by ordered Workspace increments.
  */
 @Remote({ mode: 'stream' }) async *follow(signal: AbortSignal): AsyncIterable<WorkspaceFollowFrame>
+
+/**
+ * Follow only the serving Host, even when a Relay composes the legacy Workspace stream.
+ * The new endpoint has its own Remote access action and uses the same filtering and feed.
+ * @param signal - generation cancellation.
+ * @returns this Host's Workspace baseline and ordered increments.
+ */
+@Remote({ mode: 'stream' }) async *followLocal(signal: AbortSignal): AsyncIterable<WorkspaceFollowFrame>
 ```
 
 Source: [`packages/api/workspace-controller/src/index.ts`](../../packages/api/workspace-controller/src/index.ts)

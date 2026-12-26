@@ -292,7 +292,7 @@
   display: inline-flex;
 }
 
-:global(html[data-input-modality='keyboard']) .projectRow[data-workspace-row-identity]:focus-within .rowActions {
+:global(html[data-input-modality='keyboard']) .projectRow[data-workspace-row-identity]:focus-within:has([data-workspace-row-custom-identity]) .rowActions {
   display: inline-flex;
 }
 

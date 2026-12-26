@@ -51,14 +51,11 @@ export const ChatFlow = memo(function ChatFlow(props: ChatFlowSlotProps) {
     return (location?.kind === 'turn' || location?.kind === 'step') && location.turn.status === 'open'
   })
   const holding = live && !running && latestTurnOpen
-  // A historical region must not offer live-only verbs: `forkAt` is validated against the
-  // live Session, so a fork from an old row could name a Turn the live window no longer
-  // shows. Omitting it removes the action from the row rather than failing a visible click.
   const seatProps = {
     nodeStore, useChatNode, useChatNodeBottom, useChatNodeProcess, usePresentation,
     useStore, actions, renderSlot, t, useGroupAction, deferCollapse,
     cwd, openFile, inspectCall, inspectRequest, loadImage,
-    ...(live && forkAt !== undefined ? { forkAt } : {}),
+    forkAt, canFork: live && props.canFork !== false && typeof forkAt === 'function',
   }
   const liveGroups = props.useConversation(snapshot => live ? snapshot.views.grouped('chat') : undefined)
   const groups = scope === undefined ? liveGroups : scope.grouped

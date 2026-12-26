@@ -7,8 +7,35 @@ export const NS = 'conversation'
 const PLAN_NEXT_ACTION_ZH = '描述你的任务以生成计划'
 const PLAN_NEXT_ACTION_EN = 'describe your task to generate plan'
 
+const sharedDraftLabels = {
+  'shared.synced': 'Synced', 'shared.syncing': 'Syncing…', 'shared.local': 'Saved on this device only',
+  'shared.error': 'Draft could not be saved or loaded. Keep this window open.',
+  'shared.conflict': 'This draft changed elsewhere. Compare both versions before sending.',
+  'shared.sent': 'Another device sent the previous version. Your changes were not sent.',
+  'shared.unknown': 'Delivery unconfirmed. Check before retrying with the original request.',
+  'shared.blocked': 'Resolve the draft or wait for its attachments before sending.',
+  'shared.uploading': 'Attachments pending. Wait for the source device, retry or reselect the files.',
+  'shared.others': 'Other viewers', 'shared.mine': 'Local version', 'shared.theirs': 'Host version',
+  'shared.extra': 'New unsent content', 'shared.copy': 'Copy local text', 'shared.copied': 'Copied',
+  'shared.restore': 'Use local version', 'shared.append': 'Append local version', 'shared.discard': 'Discard local changes',
+  'shared.addition': 'Restore additions only', 'shared.retry': 'Retry', 'shared.retrySend': 'Check and retry delivery',
+  'shared.remove': 'Remove attachment', 'shared.failed': 'Could not complete the operation.',
+}
+
 /** Simplified Chinese dictionary (the key-set source of truth). */
 export const zh = {
+  'shared.synced': '已同步', 'shared.syncing': '同步中…', 'shared.local': '仅保存在本机',
+  'shared.error': '草稿保存或读取失败，请保留当前窗口。',
+  'shared.conflict': '其他窗口也修改了草稿，请比较两个版本后再发送。',
+  'shared.sent': '另一设备已发送上一版。你的修改未发送。',
+  'shared.unknown': '发送结果未知。可先核对状态，再用同一请求重试。',
+  'shared.blocked': '请先解决草稿冲突，或等待附件就绪后再发送。',
+  'shared.uploading': '附件未就绪。请等待来源设备完成上传，或重试、重新选择文件。',
+  'shared.others': '其他查看者', 'shared.mine': '本地版本', 'shared.theirs': '目标 Host 版本',
+  'shared.extra': '未发送的新增内容', 'shared.copy': '复制本地文字', 'shared.copied': '已复制',
+  'shared.restore': '使用本地版本', 'shared.append': '追加本地版本', 'shared.discard': '丢弃本地修改',
+  'shared.addition': '仅恢复新增内容', 'shared.retry': '重试', 'shared.retrySend': '核对并重试发送',
+  'shared.remove': '移除附件', 'shared.failed': '操作失败，请重试。',
   'quote.remove': '移除引用',
   'shortcut.newline': '换行',
   'shortcut.complementary': '使用互补的 Queue／Steer 方式',
@@ -485,6 +512,7 @@ export type ConversationKey = keyof typeof zh
 
 /** English dictionary, checked complete against the zh key set. */
 export const en = {
+  ...sharedDraftLabels,
   'quote.remove': 'Remove quote',
   'shortcut.newline': 'New line',
   'shortcut.complementary': 'Use the complementary Queue / Steer action',
@@ -960,6 +988,7 @@ export const en = {
 
 /** Japanese copy, checked against the English keys. */
 export const ja = {
+  ...sharedDraftLabels,
   'quote.remove': '引用を削除',
   'shortcut.newline': '改行',
   'shortcut.complementary': '補助のキュー / 実行中の指示変更を使用',
@@ -1433,6 +1462,7 @@ export const ja = {
 
 /** Spanish dictionary, checked against the English keys. */
 export const es = {
+  ...sharedDraftLabels,
   'quote.remove': 'Eliminar cotización',
   'shortcut.newline': 'Nueva linea',
   'shortcut.complementary': 'Usar la acción alternativa de poner en cola o redirigir',
@@ -1908,6 +1938,7 @@ export const es = {
 
 /** French dictionary, checked against the English keys. */
 export const fr = {
+  ...sharedDraftLabels,
   'quote.remove': 'Supprimer le devis',
   'shortcut.newline': 'Nouvelle ligne',
   'shortcut.complementary': 'Utiliser l’action alternative de mise en attente ou de guidage',
@@ -2383,6 +2414,7 @@ export const fr = {
 
 /** German dictionary, checked against the English keys. */
 export const de = {
+  ...sharedDraftLabels,
   'quote.remove': 'Zitat entfernen',
   'shortcut.newline': 'Neue Zeile',
   'shortcut.complementary': 'Die alternative Aktion zum Vormerken oder Lenken verwenden',
@@ -2858,6 +2890,7 @@ export const de = {
 
 /** Russian dictionary, checked against the English keys. */
 export const ru = {
+  ...sharedDraftLabels,
   'quote.remove': 'Удалить цитату',
   'shortcut.newline': 'Новая линия',
   'shortcut.complementary': 'Использовать альтернативное действие: поставить в очередь или направить',
@@ -3333,6 +3366,7 @@ export const ru = {
 
 /** Portuguese dictionary, checked against the English keys. */
 export const pt = {
+  ...sharedDraftLabels,
   'quote.remove': 'Remover cotação',
   'shortcut.newline': 'Nova linha',
   'shortcut.complementary': 'Usar a ação alternativa de enfileirar ou orientar',

@@ -8,6 +8,7 @@
  * its Settings row and invalidates that row on host settings changes.
  */
 import { Context } from '@deepseek-ai/cordis'
+import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { SlotRegistry } from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
@@ -45,8 +46,9 @@ const CATALOG: PermissionCatalog = {
   ],
 }
 
-async function bench() {
+async function bench(hosts?: object) {
   const ctx = new Context()
+  if (hosts) ctx.provide('sessionHosts', hosts as never)
   await ctx.plugin(SlotRegistry)
   const locale = new LocaleRuntime(ctx)
   locale.setLocale('en')
@@ -103,6 +105,7 @@ async function bench() {
   })
   const values = new Map<SessionId, PermissionSelection>()
   const commands: string[] = []
+  const commandTargets: SessionId[] = []
   let commandResult: { ok: boolean; matched?: boolean } = { ok: true, matched: true }
   const session = (id: SessionId) => ({
     projections: {
@@ -112,20 +115,26 @@ async function bench() {
       }),
     },
     command: (line: string) => {
+      commandTargets.push(id)
       commands.push(line)
       return Promise.resolve(commandResult.ok
         ? { ok: true as const, value: { matched: commandResult.matched ?? true } }
         : { ok: false as const, error: { code: 'gateway/internal', message: 'boom' } })
     },
   })
+  const bindings = new Map<SessionId, { sessionId: SessionId; session: ReturnType<typeof session>; ctx: Context }>()
   ctx.provide('sessions', {
-    binding: (id: SessionId) => (values.has(id) ? { sessionId: id, session: session(id) } : undefined),
+    binding: (id: SessionId) => {
+      if (!values.has(id)) return undefined
+      if (!bindings.has(id)) bindings.set(id, { sessionId: id, session: session(id), ctx })
+      return bindings.get(id)
+    },
   })
   const fiber = ctx.plugin({ inject: [...inject], apply })
   await fiber.await()
   await vi.waitFor(() => { expect(catalogCalls).toBe(1) })
   return {
-    ctx, fiber, locale, values, commands, remote, dismissed,
+    ctx, fiber, locale, values, commands, commandTargets, remote, dismissed,
     catalogCalls: () => catalogCalls,
     setCatalog: (value: PermissionCatalog) => {
       catalog = value
@@ -154,6 +163,117 @@ async function bench() {
 }
 
 describe('ui-permission browser plugin', () => {
+  function targets(ambiguous = false) {
+    const options = [{ value: 'review', name: 'Remote review' }, { value: 'edit', name: 'Remote edit' }]
+    const work = { workspaceId: 'work', path: '/work', sessionIds: ['draft'] }
+    const local = { ref: { providerId: 'core', hostId: 'local' }, readPermissions: async () => CATALOG,
+      readWorkspaces: async () => ({ items: [{ ...work, sessionIds: ['local'] }], archivedSessionIds: [] }) }
+    const remote = {
+      ref: { providerId: 'zen', hostId: 'cdev-a' },
+      readWorkspaces: async () => ({ items: [
+        { ...work, workspaceId: 'other', sessionIds: ambiguous ? ['draft'] : [] }, work,
+      ], archivedSessionIds: [] }),
+      readPermissions: vi.fn(async (workspaceId: string) => {
+        if (workspaceId !== 'work') throw new Error('wrong workspace')
+        return { options, defaultOptions: options, defaultPreset: 'review' }
+      }),
+    }
+    const directory = createSnapshotStore({ pendingProviders: [], hosts: [local, remote].map(({ ref }) => ({
+      ref, phase: 'ready', generation: 1, label: ref.hostId, capabilities: { connectBlank: true },
+    })) })
+    return { local, remote, directory, forSession: (id: SessionId) => id === sid('draft') ? remote : local }
+  }
+
+  it('binds the slash menu and composer to the owning workspace and rejects a stale local pick', async () => {
+    const hosts = targets()
+    const b = await bench(hosts)
+    const sessionId = sid('draft')
+    b.values.set(sessionId, { currentValue: 'review' })
+    b.values.set(sid('local'), { currentValue: 'read-only' })
+    const injectSeat = b.permissionSelect()!.inject as unknown as (id: SessionId) => PermissionSelectInjected
+    const seat = injectSeat(sessionId)
+    const other = injectSeat(sid('local'))
+    const rows = await b.popup().options({ sessionId }, new AbortController().signal)
+    expect(rows.map(row => row.id)).toEqual(['review', 'edit'])
+    expect(rows[0]?.active).toBe(true)
+    expect(hosts.remote.readPermissions.mock.calls[0]?.[0]).toBe('work')
+    await vi.waitFor(() => { expect(seat.hooks.permissionCatalog.getSnapshot().value?.defaultPreset).toBe('review') })
+    expect(other.hooks.permissionCatalog.getSnapshot().value).toEqual(CATALOG)
+    expect(b.commands).toEqual([])
+    expect(await seat.select('workspace-write').catch(() => false)).toBe(false)
+    await expect(seat.select('edit')).resolves.toBe(true)
+    await expect(other.select('workspace-write')).resolves.toBe(true)
+    expect(b.commands).toEqual(['/permission edit', '/permission workspace-write'])
+    expect(b.commandTargets).toEqual([sessionId, sid('local')])
+  })
+
+  it('keeps native permission choices for a confirmed local cwd-only Session without workspace membership', async () => {
+    const hosts = targets()
+    const sessionId = sid('cwd-only')
+    expect(hosts.forSession(sessionId)).toBe(hosts.local)
+    const b = await bench(hosts)
+    b.values.set(sessionId, { currentValue: 'read-only' })
+    const rows = await b.popup().options({ sessionId }, new AbortController().signal)
+    expect(rows.map(row => row.id)).toEqual(CATALOG.options.map(option => option.value))
+    expect(rows.find(row => row.active)?.id).toBe('read-only')
+    const injectSeat = b.permissionSelect()!.inject as unknown as (id: SessionId) => PermissionSelectInjected
+    const seat = injectSeat(sessionId)
+    await vi.waitFor(() => { expect(seat.hooks.permissionCatalog.getSnapshot().value).toEqual(CATALOG) })
+    await expect(seat.select('workspace-write')).resolves.toBe(true)
+    expect(b.commandTargets).toEqual([sessionId])
+    expect(hosts.remote.readPermissions).not.toHaveBeenCalled()
+  })
+
+  it('does not grant local permission choices to a remote Session without workspace membership', async () => {
+    const hosts = targets()
+    hosts.remote.readWorkspaces = async () => ({ items: [], archivedSessionIds: [] })
+    const sessionId = sid('draft')
+    const b = await bench(hosts)
+    b.values.set(sessionId, { currentValue: 'review' })
+    const rows = await b.popup().options({ sessionId }, new AbortController().signal).catch((error: unknown) => {
+      expect(error).toBeInstanceOf(Error)
+      expect(error).not.toBeInstanceOf(TypeError)
+      return []
+    })
+    expect(rows).toEqual([])
+    expect(hosts.remote.readPermissions).not.toHaveBeenCalled()
+    expect(b.commands).toEqual([])
+  })
+
+  it('withholds local permissions when remote workspace membership is ambiguous', async () => {
+    const hosts = targets(true)
+    const b = await bench(hosts)
+    const sessionId = sid('draft')
+    b.values.set(sessionId, { currentValue: 'review' })
+    const rows = await b.popup().options({ sessionId }, new AbortController().signal).catch((error: unknown) => {
+      expect(error).toBeInstanceOf(Error)
+      expect(error).not.toBeInstanceOf(TypeError)
+      return []
+    })
+    expect(rows).toEqual([])
+    expect(hosts.remote.readPermissions).not.toHaveBeenCalled()
+    expect(b.commands).toEqual([])
+  })
+
+  it('does not execute a previously displayed permission command after its remote Host goes offline', async () => {
+    const hosts = targets()
+    const b = await bench(hosts)
+    const sessionId = sid('draft')
+    b.values.set(sessionId, { currentValue: 'review' })
+    const popup = b.popup()
+    const rows = await popup.options({ sessionId }, new AbortController().signal)
+    const choice = rows.find(row => !row.active)!
+    expect(choice).toBeDefined()
+    const before = hosts.directory.getSnapshot()
+    hosts.directory.set({ ...before, hosts: before.hosts.map(host => host.ref === hosts.remote.ref
+      ? { ...host, phase: 'offline', generation: 2 } : host) })
+    await Promise.resolve(popup.onSelect(choice, { sessionId })).catch((error: unknown) => {
+      expect(error).toBeInstanceOf(Error)
+      expect(error).not.toBeInstanceOf(TypeError)
+    })
+    expect(b.commands).toEqual([])
+  })
+
   it('dismisses stale slash choices on a catalog invalidation and removes that subscription on disposal', async () => {
     const b = await bench()
     const initial = b.dismissed.length

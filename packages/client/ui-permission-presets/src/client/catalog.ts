@@ -1,9 +1,35 @@
-/** Identity-stable process permission catalog shared by both selection surfaces. */
+/** Permission catalog shared by the slash menu and Composer for one target. */
 
 import type { Context as ClientContext } from '@deepseek-ai/cordis'
 import type { ConnectionHandle } from '@deepseek-ai/dsh-client-connection/client'
-import { createSnapshotStore, type SnapshotStore } from '@deepseek-ai/dsh-client-store'
+import { createSnapshotStore, type ObservableSnapshot, type SnapshotStore } from '@deepseek-ai/dsh-client-store'
+import type { SessionId, WorkspaceBaseline, WorkspaceId } from '@deepseek-ai/dsh-api-remotes/client'
 import type { PermissionCatalog } from '@deepseek-ai/dsh-permission-presets/client'
+
+interface PermissionHost {
+  readonly ref: { providerId: string; hostId: string }
+  readWorkspaces(signal: AbortSignal): Promise<WorkspaceBaseline>
+  readPermissions(id: WorkspaceId, signal: AbortSignal): Promise<PermissionCatalog>
+}
+
+/** Session ownership and connection state used to route permission catalog reads. */
+export interface PermissionHosts {
+  readonly local: PermissionHost
+  forSession(id: SessionId): PermissionHost | undefined
+  readonly directory: ObservableSnapshot<{
+    hosts: readonly { ref: PermissionHost['ref']; phase: string; generation: number }[]
+    pendingProviders: readonly string[]
+  }>
+}
+
+function owner(hosts: PermissionHosts, sessionId: SessionId) {
+  const host = hosts.forSession(sessionId)
+  if (!host) return undefined
+  const snapshot = hosts.directory.getSnapshot()
+  const info = snapshot.hosts.find(({ ref }) => ref.providerId === host.ref.providerId && ref.hostId === host.ref.hostId)
+  return info?.phase === 'ready' && !snapshot.pendingProviders.includes(host.ref.providerId)
+    ? { host, generation: info.generation } : undefined
+}
 
 /** Observable complete catalog for the current Host generation. */
 export interface PermissionCatalogState {
@@ -11,7 +37,7 @@ export interface PermissionCatalogState {
   value: PermissionCatalog | null
 }
 
-/** One latest-result-wins catalog reader for the whole browser process. */
+/** Keep only the latest complete catalog for this Session or the local settings page. */
 export class PermissionCatalogDirectory {
   /** Complete snapshot consumed by both the slash popup and composer seat. */
   readonly store: SnapshotStore<PermissionCatalogState> = createSnapshotStore({
@@ -35,14 +61,32 @@ export class PermissionCatalogDirectory {
   private pending: Promise<void> | undefined
   private failure = new Error('permission catalog has no complete value')
   private disposed = false
+  private readonly stopHost?: () => void
+  private route: ReturnType<typeof owner>
+  private controller = new AbortController()
 
   /**
    * Subscribe to both invalidation sources before the first read, closing the
    * install/read race.
    * @param ctx - root Client context carrying Remote and Connection.
+   * @param target - Session whose Host supplies choices, omitted for local settings.
    */
-  constructor(private readonly ctx: ClientContext) {
+  constructor(
+    private readonly ctx: ClientContext,
+    private readonly target?: { hosts: PermissionHosts; id: SessionId; local: PermissionCatalogDirectory },
+  ) {
     this.connection = ctx.get('connection') as ConnectionHandle
+    if (target) {
+      this.route = owner(target.hosts, target.id)
+      this.stopHost = target.hosts.directory.subscribe(() => {
+        const next = owner(target.hosts, target.id)
+        if (next?.host === this.route?.host && next?.generation === this.route?.generation) return
+        this.route = next
+        this.invalidate()
+        this.store.set({ value: null })
+        this.refresh()
+      })
+    }
     this.stopCatalog = ctx.remote.$on('permission-presets/catalog-changed', () => {
       this.invalidate()
       this.refresh()
@@ -108,6 +152,54 @@ export class PermissionCatalogDirectory {
     this.pending = undefined
     this.stopGeneration()
     this.stopCatalog()
+    this.stopHost?.()
+    this.controller.abort()
+  }
+
+  /**
+   * Recheck a rendered option before applying it to a Session.
+   * @param preset - permission preset value submitted by the picker.
+   * @returns False after disposal. Local settings accept any value. A Session requires
+   * the same Host and connection generations and a settled catalog containing the preset.
+   */
+  canSelect(preset: string): boolean {
+    if (this.disposed) return false
+    if (!this.target) return true
+    const route = owner(this.target.hosts, this.target.id)
+    return route !== undefined && route.host === this.route?.host && route.generation === this.route.generation
+      && this.connection.generation.getSnapshot()?.id === this.generationId && this.pending === undefined
+      && this.store.getSnapshot().value?.options.some(option => option.value === preset) === true
+  }
+
+  private async read(signal: AbortSignal): Promise<PermissionCatalog> {
+    if (!this.target) {
+      const result = await this.ctx.remote.permissionPresets.catalog()
+      if (!result.ok) throw new Error(`${result.error.code}: ${result.error.message}`)
+      return result.value
+    }
+    const { hosts, id } = this.target
+    const route = this.route
+    const verify = () => {
+      signal.throwIfAborted()
+      const current = owner(hosts, id)
+      if (!route || route.host !== current?.host || route.generation !== current.generation) throw new Error('Session Host changed')
+      return route.host
+    }
+    const host = verify()
+    // A confirmed local Session can be created by a plugin with cwd alone.
+    // Only remote permissions depend on a uniquely identified Workspace.
+    if (host === hosts.local) {
+      const value = await this.target.local.load()
+      verify()
+      return value
+    }
+    const baseline = await host.readWorkspaces(signal)
+    const workspaces = baseline.items.filter(item => item.sessionIds.includes(id))
+    const workspace = workspaces.length === 1 ? workspaces[0] : undefined
+    if (!workspace) throw new Error('Cannot identify the Session workspace')
+    const value = await verify().readPermissions(workspace.workspaceId, signal)
+    verify()
+    return value
   }
 
   /** Observe generation loss/replacement and hard-clear the old Host value. */
@@ -130,12 +222,13 @@ export class PermissionCatalogDirectory {
   /** Start one independent read; the newest epoch in the same generation wins. */
   private startRead(generationId: number): void {
     const epoch = ++this.epoch
+    this.controller.abort()
+    this.controller = new AbortController()
     this.failure = new Error('permission catalog has no complete value')
-    const operation = this.ctx.remote.permissionPresets.catalog()
-      .then((result) => {
-        if (!result.ok) throw new Error(`${result.error.code}: ${result.error.message}`)
+    const operation = this.read(this.controller.signal)
+      .then((value) => {
         if (!this.accepts(epoch, generationId)) return
-        this.store.set({ value: result.value })
+        this.store.set({ value })
       })
       .catch((error: unknown) => {
         if (!this.accepts(epoch, generationId)) return

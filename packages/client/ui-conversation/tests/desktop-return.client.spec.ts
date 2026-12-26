@@ -3,7 +3,7 @@
 import { createClientTest, TestClient, webApp } from '@deepseek-ai/dsh-client-test-runtime/src/assembly/index.ts'
 import type { SessionReference } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { DesktopHistoryAllocation, DesktopHistoryNotice } from '@deepseek-ai/dsh-api-session-controller/desktop-history-cache'
-import type { SessionFollowRequest } from '@deepseek-ai/dsh-api-session-controller/types'
+import type { SessionDraftRequest, SessionDraftValue, SessionFollowRequest } from '@deepseek-ai/dsh-api-session-controller/types'
 import { SessionId, SessionSeq } from '@deepseek-ai/dsh-session/types'
 import { ok, type RemoteMock } from '@deepseek-ai/dsh-remote-mock'
 import { afterEach, expect, vi } from 'vitest'
@@ -64,9 +64,16 @@ async function setup(mock: RemoteMock, start: () => Promise<TestClient>, options
     request,
     subscribe(cb: (notice: DesktopHistoryNotice) => void) { listeners.add(cb); return () => { listeners.delete(cb) } },
   } })
-  mock.unary('session/list', ok({ items: [id, B, C].map(sessionId => ({
+  const items = [id, B, C].map(sessionId => ({
     sessionId, agentAvailable: true, blank: false, running: false, updatedAt: 1,
-  })) }))
+  }))
+  mock.unary('session/list', ok({ items }))
+  mock.unary('session/localList', ok({ items: items.filter(row => row.sessionId !== REMOTE) }))
+  const draft = ({ sessionId }: SessionDraftRequest): SessionDraftValue => ({
+    sessionId, generation: `draft-${sessionId}`, version: 0, updatedAt: 0, document: '', summary: '', attachmentCount: 0, viewers: 1,
+  })
+  mock.unary('session/readDraft', (request: SessionDraftRequest) => ok(draft(request)))
+  mock.stream('session/followDraft', ([request], stream) => { stream.push(draft(request as SessionDraftRequest)) })
   const requests: SessionFollowRequest[] = []
   mock.stream(FOLLOW, async ([value], stream) => {
     const req = value as SessionFollowRequest

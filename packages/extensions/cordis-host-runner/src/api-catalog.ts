@@ -192,6 +192,12 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'Current presets, each marked when it is the default.',
       },
       {
+        signature: '@Remote(\'localList\') async remoteExportLocalList(): Promise<AgentPresetRoster>',
+        description: 'Read only the serving Host\'s roster, without Relay aggregation.',
+        parameters: [],
+        returns: 'Current Host presets, each marked when it is the default.',
+      },
+      {
         signature: 'async resolve(id?: string): Promise<AgentPreset>',
         description: 'Resolve an identity without starting an Agent.',
         parameters: [{ name: 'id', description: 'Explicit preset or the current default.' }],
@@ -4413,6 +4419,12 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'visible Session summaries ordered by activity.',
       },
       {
+        signature: '@Remote(\'localList\') async localList(signal: AbortSignal): Promise<SessionListValue>',
+        description: 'Read this Host\'s visible Session rows without waiting for Relay peers or resuming an Agent.',
+        parameters: [{ name: 'signal', description: 'cancellation for persistence reads and summary generation.' }],
+        returns: 'visible Session summaries ordered by activity.',
+      },
+      {
         signature: '@Remote(\'search\') async search(request: SessionSearchRequest, signal: AbortSignal): Promise<SessionSearchValue>',
         description: 'Search visible Session content without resuming an Agent. A non-owner receives only the hits whose Session `allows()` admits; `hasMore` describes the bounded result before that filtering.',
         parameters: [{ name: 'request', description: 'literal message-content query.' }, { name: 'signal', description: 'cancellation for list and search reads.' }],
@@ -4423,6 +4435,48 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         description: 'Create one ordinary Session for a new conversation, reusing the named blank Session while it is reusable.',
         parameters: [{ name: 'request', description: 'optional blank Session to reuse, location, Agent preset, and initial model.' }],
         returns: 'the created or reused Session identity and its preset when configured.',
+      },
+      {
+        signature: '@Remote async allocateBlank(request: SessionAllocateBlankRequest, signal: AbortSignal): Promise<SessionAllocateBlankValue>',
+        description: 'Allocate a Host-generated Session identity for one interactive open.',
+        parameters: [{ name: 'request', description: 'target Workspace, optional Agent preset, and an open request ID stable across retries.' }, { name: 'signal', description: 'cancellation checked whenever the Host revalidates access.' }],
+        returns: 'the Session identity, its optional preset, and whether the Host recovered an existing allocation.',
+      },
+      {
+        signature: '@Remote async readDraft(request: SessionDraftRequest, signal: AbortSignal): Promise<SessionDraftValue>',
+        description: 'Read the shared input for an ordinary Session, reconciling any interrupted submission.',
+        parameters: [{ name: 'request', description: 'Session identity and optional generation to guard against ID reuse.' }, { name: 'signal', description: 'cancellation during Session lookup.' }],
+        returns: 'the current snapshot and generation, with version zero if no record exists.',
+      },
+      {
+        signature: '@Remote async writeDraft(request: SessionWriteDraftRequest, signal: AbortSignal): Promise<SessionDraftValue>',
+        description: 'Replace unsent input only if the supplied version still matches the stored draft.',
+        parameters: [{ name: 'request', description: 'Session, expected revision and replacement content. An empty document clears the draft.' }, { name: 'signal', description: 'cancellation checked before publishing the replacement.' }],
+        returns: 'the resulting snapshot, or the current snapshot unchanged on a version mismatch.',
+      },
+      {
+        signature: '@Remote async listDrafts(request: SessionDraftListRequest, signal: AbortSignal): Promise<SessionDraftListValue>',
+        description: 'List shared drafts separately from the ordinary Session catalog and history index.',
+        parameters: [{ name: 'request', description: 'Workspace whose accessible, unarchived ordinary Sessions to inspect.' }, { name: 'signal', description: 'cancellation during the Session scan.' }],
+        returns: 'summaries of nonempty drafts, most recently edited first.',
+      },
+      {
+        signature: '@Remote({ mode: \'stream\' }) async *followDraft(request: SessionDraftRequest, signal: AbortSignal): AsyncIterable<SessionDraftValue>',
+        description: 'Follow the shared input and viewer count for one ordinary Session.',
+        parameters: [{ name: 'request', description: 'Session identity and optional generation to guard against ID reuse.' }, { name: 'signal', description: 'abort to stop watching and release the viewer registration.' }],
+        returns: 'the initial snapshot and subsequent snapshots when the version or viewer count changes.',
+      },
+      {
+        signature: '@Remote async draftBlob(request: SessionDraftBlobRequest, signal: AbortSignal): Promise<SessionDraftBlobValue>',
+        description: 'Upload a draft attachment chunk or download a chunk referenced by the current draft.',
+        parameters: [{ name: 'request', description: 'Session, blob ID and byte offset, plus base64 data and total size for uploads.' }, { name: 'signal', description: 'cancellation checked before writes and before returning downloaded data.' }],
+        returns: 'the total size and either the next upload offset or base64 data at the requested offset.',
+      },
+      {
+        signature: '@Remote(\'connectLocalBlank\') connectLocalBlank(request: SessionLocalBlankRequest, signal: AbortSignal): Promise<SessionCreateValue>',
+        description: 'Connect an ordinary blank on the serving Host. A named blank must still exist and be reusable; refusal never creates a replacement or resets the named blank\'s configuration.',
+        parameters: [{ name: 'request', description: 'local Workspace, optional blank identity, and requested preset.' }, { name: 'signal', description: 'cancel before entering the ordered creation step.' }],
+        returns: 'the real Host Session identity.',
       },
       {
         signature: 'createWithInitialModel(request: SessionCreateWithInitialModelRequest): Promise<SessionCreateValue>',
@@ -6562,6 +6616,12 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         description: 'Stream a complete Workspace baseline followed by ordered increments. A non-owner receives only the Workspaces and Sessions `allows()` admits. When a delivered Workspace is no longer admitted at its next change or the next order change, the stream sends a `replace` frame with the complete filtered state instead of a `remove`, because a Client never resurrects a removed Workspace; a `remove` frame reports a deletion and reaches only a Client that received that Workspace.',
         parameters: [{ name: 'signal', description: 'generation cancellation.' }],
         returns: 'baseline followed by ordered Workspace increments.',
+      },
+      {
+        signature: '@Remote({ mode: \'stream\' }) async *followLocal(signal: AbortSignal): AsyncIterable<WorkspaceFollowFrame>',
+        description: 'Follow only the serving Host, even when a Relay composes the legacy Workspace stream. The new endpoint has its own Remote access action and uses the same filtering and feed.',
+        parameters: [{ name: 'signal', description: 'generation cancellation.' }],
+        returns: 'this Host\'s Workspace baseline and ordered increments.',
       },
     ],
   },
@@ -12161,6 +12221,14 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type SessionAddress = {\n    readonly kind: \'session\';\n    readonly sessionId: SessionId;\n} | {\n    readonly kind: \'subagent\';\n    readonly parentSessionId: SessionId;\n    readonly childSessionId: SessionId;\n    readonly mode: \'one-shot\' | \'continuable\' | \'unknown\';\n};',
   },
   {
+    name: 'SessionAllocateBlankRequest',
+    declaration: 'export interface SessionAllocateBlankRequest {\n    readonly workspaceId: WorkspaceId;\n    readonly openRequestId: string;\n    readonly hostObservation?: string;\n    readonly agentPreset?: string;\n}',
+  },
+  {
+    name: 'SessionAllocateBlankValue',
+    declaration: 'export interface SessionAllocateBlankValue extends SessionCreateValue {\n    readonly replayed: boolean;\n}',
+  },
+  {
     name: 'SessionAssistantStreamAttempt',
     declaration: 'export interface SessionAssistantStreamAttempt {\n    readonly attemptId: LlmAttemptId;\n    readonly startedAfterSeq: SessionSeqCursor;\n    readonly turn: number;\n    readonly step: number;\n    readonly nextIndex: number;\n    readonly stream: readonly JsonValue[];\n}',
   },
@@ -12279,6 +12347,34 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'SessionDataWriteOptions',
     declaration: 'export interface SessionDataWriteOptions {\n    readonly mode: \'write\';\n    readonly signal?: AbortSignal;\n}',
+  },
+  {
+    name: 'SessionDraftBlobRequest',
+    declaration: 'export interface SessionDraftBlobRequest extends SessionDraftRequest {\n    readonly blobId: string;\n    readonly offset: number;\n    readonly data?: string;\n    readonly total?: number;\n}',
+  },
+  {
+    name: 'SessionDraftBlobValue',
+    declaration: 'export interface SessionDraftBlobValue {\n    readonly blobId: string;\n    readonly offset: number;\n    readonly total: number;\n    readonly data?: string;\n}',
+  },
+  {
+    name: 'SessionDraftListRequest',
+    declaration: 'export interface SessionDraftListRequest {\n    readonly workspaceId: WorkspaceId;\n}',
+  },
+  {
+    name: 'SessionDraftListValue',
+    declaration: 'export interface SessionDraftListValue {\n    readonly items: readonly SessionDraftSummary[];\n}',
+  },
+  {
+    name: 'SessionDraftRequest',
+    declaration: 'export interface SessionDraftRequest {\n    readonly sessionId: SessionId;\n    readonly draftGeneration?: string;\n}',
+  },
+  {
+    name: 'SessionDraftSummary',
+    declaration: 'export interface SessionDraftSummary {\n    readonly sessionId: SessionId;\n    readonly generation?: string;\n    readonly configured?: boolean;\n    readonly version: number;\n    readonly updatedAt: number;\n    readonly summary: string;\n    readonly attachmentCount: number;\n    readonly title?: string;\n    readonly viewers: number;\n}',
+  },
+  {
+    name: 'SessionDraftValue',
+    declaration: 'export interface SessionDraftValue extends SessionDraftSummary {\n    readonly document: string;\n    readonly sentVersion?: number;\n}',
   },
   {
     name: 'SessionEndInput',
@@ -12481,6 +12577,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface SessionListValue {\n    readonly deferredRelayServers?: readonly SessionHistoryRoute[\'serverId\'][];\n    readonly relaySnapshotVersion?: 1;\n    readonly relaySyncVersion?: 1;\n    readonly relaySyncServers?: readonly SessionHistoryRoute[\'serverId\'][];\n    readonly items: readonly SessionSummary[];\n}',
   },
   {
+    name: 'SessionLocalBlankRequest',
+    declaration: 'export interface SessionLocalBlankRequest {\n    readonly workspaceId: WorkspaceId;\n    readonly sessionId?: SessionId;\n    readonly agentPreset?: string;\n}',
+  },
+  {
     name: 'SessionLocation',
     declaration: 'export interface SessionLocation {\n    readonly kind: string;\n    readonly path: string;\n}',
   },
@@ -12650,7 +12750,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SessionPromptRequest',
-    declaration: 'export interface SessionPromptRequest {\n    readonly requestId: SessionRequestId;\n    readonly sessionId: SessionId;\n    readonly mode: \'queue\' | \'steer\';\n    readonly expectedTurn?: {\n        readonly startSeq: SessionSeq;\n    };\n    readonly expectedRouteEpoch?: string;\n    readonly content: readonly PromptContentPart[];\n    readonly clientTimeZone?: string;\n    readonly queueEditDelivery?: \'send\' | \'check\';\n}',
+    declaration: 'export interface SessionPromptRequest {\n    readonly draftGeneration?: string;\n    readonly draftVersion?: number;\n    readonly requestId: SessionRequestId;\n    readonly sessionId: SessionId;\n    readonly mode: \'queue\' | \'steer\';\n    readonly expectedTurn?: {\n        readonly startSeq: SessionSeq;\n    };\n    readonly expectedRouteEpoch?: string;\n    readonly content: readonly PromptContentPart[];\n    readonly clientTimeZone?: string;\n    readonly queueEditDelivery?: \'send\' | \'check\';\n}',
   },
   {
     name: 'SessionPromptValue',
@@ -12907,6 +13007,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'SessionWireHeader',
     declaration: 'export interface SessionWireHeader {\n    readonly version: number;\n    readonly id: SessionId;\n    readonly createdAt: number;\n    readonly cwd?: string;\n    readonly parentSession?: SessionId;\n    readonly isSeeded: boolean;\n    readonly origin?: SessionOrigin;\n    readonly delegationDepth?: number;\n    readonly agentPreset?: string;\n}',
+  },
+  {
+    name: 'SessionWriteDraftRequest',
+    declaration: 'export interface SessionWriteDraftRequest extends SessionDraftRequest {\n    readonly version: number;\n    readonly document: string;\n    readonly summary: string;\n    readonly attachmentCount: number;\n    readonly title?: string;\n}',
   },
   {
     name: 'SetRelayRequest',

@@ -12,10 +12,10 @@ import type {
 import type { ModelCatalogFailure, ModelProviderGroup } from '@deepseek-ai/dsh-api-settings-controller/types'
 import type { SubagentAddress } from '@deepseek-ai/dsh-subagent/client'
 import type { SessionId } from '@deepseek-ai/dsh-api-remotes/client'
-import type { RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
+import { RemoteError, type RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
 import type { ObservableSnapshot, SnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
-import type { ModelCatalogDirectory } from './catalog.ts'
+import { offersSelection, type ModelCatalogDirectory } from './catalog.ts'
 
 /** Directory snapshot both entries render from. */
 export interface ModelDirectoryState {
@@ -104,13 +104,16 @@ export class ModelDirectory {
    */
   async select(selection: ModelSelection): Promise<RemoteResult<void>> {
     this.assertAvailable()
+    if (this.disposed || !this.catalog.accepts(selection)) {
+      return { ok: false, error: new RemoteError('gateway/bad-request', 'Choose an available model on the current Session Host', {}) }
+    }
     const previous = this.store.getSnapshot().current
     const previousEffort = previous?.reasoningEffort ?? (previous === null ? undefined : this.catalog.reasoningFor(previous)?.defaultEffort)
     const nextEffort = selection.reasoningEffort ?? this.catalog.reasoningFor(selection)?.defaultEffort
     const generation = ++this.generation
     this.store.update((s) => { s.status = 'selecting'; s.pending = selection; s.error = null })
     const result = await this.selectModel(selection)
-    if (this.disposed || generation !== this.generation) {
+    if (generation !== this.generation) {
       return result.ok ? { ok: true, value: undefined } : result
     }
     if (!result.ok) {
@@ -151,6 +154,7 @@ export class ModelDirectory {
   /** Scope teardown: late settlements lose write access to the store. */
   dispose(): void {
     this.disposed = true
+    ++this.generation
     this.unsubscribeSelection()
     this.unsubscribeCatalog()
   }
@@ -187,8 +191,7 @@ export class ModelDirectory {
       return
     }
     const selection = projected.next ?? defaultSelection
-    const routable = selection !== undefined && catalog.value.groups.some(group => group.id === selection.provider
-      && group.models.some(model => model.id === selection.model))
+    const routable = selection !== undefined && offersSelection(catalog.value, selection)
     this.store.set({
       current: selection ?? null,
       ...retainedEffort === undefined ? {} : { retainedEffort },

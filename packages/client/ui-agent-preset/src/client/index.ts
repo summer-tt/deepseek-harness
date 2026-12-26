@@ -107,7 +107,9 @@ export function apply(ctx: ClientContext): void {
     seats.set(binding, seat)
     const dispose = binding.ctx.effect(() => {
       const stop = ctx.sessions.list.subscribe(() => { void seat.apply() })
+      const stopHost = seat.watchHost()
       return () => {
+        stopHost()
         stop()
         seats.delete(binding)
         boundSeatDisposers.delete(dispose)
