@@ -5,7 +5,9 @@ import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import type {
   ISessions, SessionListState, SessionReference, SessionSnapshot, SessionSummary,
 } from '@deepseek-ai/dsh-api-session-controller/client'
-import { SessionForkError } from '@deepseek-ai/dsh-api-session-controller/client'
+import { SessionCreateError, SessionForkError } from '@deepseek-ai/dsh-api-session-controller/client'
+import type { ClientRemote, WorkspaceBaseline } from '@deepseek-ai/dsh-api-remotes/client'
+import type { ConnectionGeneration, ConnectionState } from '@deepseek-ai/dsh-client-connection/client'
 import type { WorkspaceId, WorkspaceSnapshot, WorkspaceView } from '@deepseek-ai/dsh-api-workspace-controller/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { SlotRegistry } from '@deepseek-ai/dsh-client-ui-renderer/client'
@@ -31,6 +33,10 @@ import { FLAT_SESSION_ORDER_KEY } from '../src/client/stores.ts'
 import { UNGROUPED_KEY } from '../src/client/tree.ts'
 import { SECTION_HOOK_CONTEXT, SECTION_INJECT } from './section-scroller.client.ts'
 import { provideSessionStatus } from './session-status.client.ts'
+import { createLocalSessionHost } from '../src/client/local-session-host.ts'
+import type { createDraftPicker } from '../src/client/draft-picker.ts'
+import { HostOpenAttempts } from '../src/client/host-open-attempts.ts'
+import { createSessionHostRegistry, type SessionHostNavigationAttempt } from '../src/client/session-hosts.ts'
 
 const sid = (id: string) => id as SessionId
 const summary = (id: string, updatedAt: number): SessionSummary => ({
@@ -161,7 +167,8 @@ async function bench(access: 'fake' | 'static' = 'fake') {
   } as never)
   const pickDirectory = vi.fn(() => Promise.resolve({ ok: true as const, value: '/projects/picked' }))
   const directoryPicker = { pick: pickDirectory }
-  Object.assign(new TestRemote(ctx), { directoryPicker })
+  const remote = new TestRemote(ctx)
+  Object.assign(remote, { directoryPicker })
   ctx.provide('remote.directoryPicker', directoryPicker as never)
   const locale = new LocaleRuntime(ctx)
   // These specs assert the shipped Chinese copy. There is no jsdom `window`
@@ -171,7 +178,7 @@ async function bench(access: 'fake' | 'static' = 'fake') {
   ctx.provide('locale', locale)
   return {
     ctx, slots: ctx.get('slots') as SlotRegistry, locale, create, rename, commands, accessSource,
-    whenResourceAccess, stopGuard, status,
+    whenResourceAccess, stopGuard, status, remote,
     retain, using, selectPanel, search, renameSession, binding, fork, pickDirectory, pinSession, unpinSession,
     workspacesSubscribe, initializeDefault, history, scope, sessionOf,
     setWorkspaces: (snapshot: WorkspaceSnapshot): void => { workspaceSnapshot = snapshot },
@@ -238,12 +245,637 @@ function viewInstance(slots: SlotRegistry) {
 /** Let the injected callbacks' Host-call chains settle: one macrotask drains every pending microtask. */
 const settled = (): Promise<void> => new Promise((resolve) => { setTimeout(resolve, 0) })
 
+describe('ordinary blank allocation and shared drafts', () => {
+  const work = workspace('work', ['archived', 'other-preset', 'A', 'B', 'C'])
+  const workspaceId = work.workspaceId
+  const request = { workspaceId, openRequestId: 'open-1', agentPreset: 'coder' }
+
+  async function navigationBench() {
+    const b = await bench()
+    onTestFinished(() => b.ctx.fiber.dispose())
+    const flushDraft = vi.fn(async (_id: SessionId): Promise<void> => {})
+    const initialize = vi.fn(() => 'applied')
+    b.ctx.provide('conversation', { flushDraft, input: { requestDraftInitialization: initialize } } as never)
+    const allocateBlank = vi.fn(async (_request: { workspaceId: WorkspaceId; openRequestId: string }) => sid('B'))
+    const create = vi.fn(async (input: { sessionId?: SessionId }) => input.sessionId ?? sid('new'))
+    Object.assign(b.ctx.sessions, { allocateBlank, create })
+    let navigation = new AbortController()
+    Object.assign(b.ctx.layout, { beginNavigation: () => {
+      navigation.abort()
+      navigation = new AbortController()
+      return navigation.signal
+    } })
+    const row = { sessionId: sid('A'), version: 4, generation: 'generation-a', updatedAt: 42, summary: 'draft A', attachmentCount: 1, viewers: 1 }
+    const doc = { ...row, document: JSON.stringify({ text: 'draft A', attachments: ['one'] }) }
+    const listDrafts = vi.fn(async (_request: { workspaceId: WorkspaceId }) => ({ ok: true, value: { items: [row] } }))
+    const readDraft = vi.fn(async ({ sessionId }: { sessionId: SessionId }) => ({ ok: true, value: { ...doc, sessionId } }))
+    const writeDraft = vi.fn(async (input: Partial<typeof doc>) => ({ ok: true, value: { ...doc, ...input, version: 5 } }))
+    b.remote.provideNamespaces({ session: {
+      listDrafts, readDraft, writeDraft, localList: async () => ({ ok: true, value: { items: [] } }),
+    } })
+    b.binding.mockImplementation(id => ({
+      sessionId: sid(id), session: { rename: b.renameSession, getSnapshot: () => ({
+        openState: 'open' as const, historyAvailability: 'confirmed', subagent: null, blank: id !== 'C',
+        pendingSubmissions: [], removed: false, running: id === 'C',
+      }) },
+    }))
+    await b.ctx.plugin({ inject: [...inject], apply }, syncedConfig({ recentViewLimit: 0 })).await()
+    b.setWorkspaces(workspaceState([work], [sid('archived')]))
+    b.setSessions(sessionState(work.sessionIds.map(id => ({
+      ...summary(id, 1), blank: id !== 'C', cwd: work.path,
+      projectionValues: { agentPreset: id === 'other-preset' ? 'other' : 'coder' },
+    }))))
+    const ui = b.ctx.uiWorkspace
+    return { ...b, ui, allocateBlank, create, initialize, flushDraft, listDrafts, readDraft, writeDraft, row, doc }
+  }
+
+  it('preserves the first compatible candidate and coalesces concurrent plugin connections per preset', async () => {
+    const b = await navigationBench()
+    const connect = (agentPreset: string) => b.ui.connectWorkspace(workspaceId, { agentPreset })
+    await expect(Promise.all([connect('coder'), connect('coder'), connect('other')])).resolves.toEqual(['A', 'A', 'other-preset'])
+    expect(b.create.mock.calls).toEqual([
+      [{ workspaceId, sessionId: 'A', agentPreset: 'coder' }],
+      [{ workspaceId, sessionId: 'other-preset', agentPreset: 'other' }],
+    ])
+    expect(b.allocateBlank).not.toHaveBeenCalled()
+    expect(b.retain).not.toHaveBeenCalled()
+  })
+
+  it('allows an unprojected preset in the public candidate order and refreshes the declined blank', async () => {
+    const b = await navigationBench()
+    const refresh = vi.spyOn(b.ctx.sessions, 'refreshProjections')
+    b.setSessions(sessionState([
+      { ...summary('A', 1), blank: true, cwd: work.path },
+      { ...summary('B', 2), blank: true, cwd: work.path, projectionValues: { agentPreset: 'coder' } },
+    ]))
+    b.create.mockResolvedValueOnce(sid('replacement'))
+    await expect(b.ui.connectWorkspace(workspaceId, { agentPreset: 'coder' })).resolves.toBe('replacement')
+    expect(b.create).toHaveBeenCalledExactlyOnceWith({ workspaceId, sessionId: 'A', agentPreset: 'coder' })
+    expect(refresh).toHaveBeenCalledExactlyOnceWith('A')
+  })
+
+  it('keeps the active plugin opener when a previous registration is disposed', async () => {
+    const b = await navigationBench()
+    const previous = vi.fn(() => true)
+    const current = vi.fn(() => true)
+    const dispose = b.ui.registerNewSessionDraft!(previous)
+    const stop = b.ui.registerNewSessionDraft!(current)
+    dispose()
+    b.ui.startSession(workspaceId)
+    expect(previous).not.toHaveBeenCalled()
+    expect(current).toHaveBeenCalledExactlyOnceWith(workspaceId)
+    expect(b.create).not.toHaveBeenCalled()
+    expect(b.allocateBlank).not.toHaveBeenCalled()
+    stop()
+  })
+
+  it.each(['append', 'keep', 'replace'] as const)('retains plugin draft initialization policy %s and opener precedence', async (whenDraftExists) => {
+    const b = await navigationBench()
+    const opener = vi.fn(() => true)
+    const dispose = b.ui.registerNewSessionDraft!(opener)
+    b.ui.startSession(workspaceId)
+    expect(opener).toHaveBeenCalledExactlyOnceWith(workspaceId)
+    expect(b.create).not.toHaveBeenCalled()
+    expect(b.allocateBlank).not.toHaveBeenCalled()
+    const options = { prompt: 'from plugin', whenDraftExists, clearPreviousDraft: true }
+    b.ui.startSession(workspaceId, { ...options, agentPreset: 'coder' })
+    await vi.waitFor(() => { expect(b.initialize).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ sessionId: 'A' }), options) })
+    expect(opener).toHaveBeenCalledOnce()
+    expect(b.allocateBlank).not.toHaveBeenCalled()
+    expect(b.retain.mock.calls.map(([id]) => id)).toEqual(['A'])
+    dispose()
+  })
+
+  it('allocates a separate ordinary blank for interactive New and coalesces repeated clicks', async () => {
+    const b = await navigationBench()
+    const pending = Promise.withResolvers<SessionId>()
+    b.allocateBlank.mockReturnValueOnce(pending.promise)
+    b.ui.startSession(workspaceId)
+    b.ui.startSession(workspaceId)
+    pending.resolve(sid('B'))
+    await vi.waitFor(() => { expect(b.retain.mock.calls.map(([id]) => id)).toEqual(['B']) })
+    expect(b.allocateBlank).toHaveBeenCalledOnce()
+    expect(b.allocateBlank.mock.calls[0]?.[0].workspaceId).toBe(workspaceId)
+    expect(b.allocateBlank.mock.calls[0]?.[0].openRequestId).toMatch(/\S/)
+    expect(b.create).not.toHaveBeenCalled()
+    expect(b.initialize).not.toHaveBeenCalled()
+  })
+
+  it('saves A before allocating B, then saves B and returns to A even when A now has history', async () => {
+    const b = await navigationBench()
+    b.ui.openSession(sid('A'))
+    const saved = Promise.withResolvers<undefined>()
+    b.flushDraft.mockReturnValueOnce(saved.promise)
+    const opening = b.ui.saveDraftAndStart!()
+    await vi.waitFor(() => { expect(b.flushDraft).toHaveBeenCalledWith('A') })
+    expect(b.allocateBlank).not.toHaveBeenCalled()
+    saved.resolve(undefined)
+    await opening
+    expect(b.allocateBlank.mock.calls[0]?.[0]).toMatchObject({ workspaceId })
+    b.setSessions(sessionState([summary('A', 2), summary('B', 3)]))
+    await b.ui.returnToDraft!()
+    expect(b.flushDraft.mock.calls.map(([id]) => id)).toEqual(['A', 'B'])
+    expect(b.retain.mock.calls.map(([id]) => id)).toEqual(['A', 'B', 'A'])
+    expect(b.create).not.toHaveBeenCalled()
+    expect(b.initialize).not.toHaveBeenCalled()
+  })
+
+  it('keeps the current Session on failed save without allocating or clearing its input', async () => {
+    const b = await navigationBench()
+    b.ui.openSession(sid('A'))
+    b.flushDraft.mockRejectedValueOnce(new Error('not saved'))
+    await expect(b.ui.saveDraftAndStart!()).rejects.toThrow()
+    expect(b.flushDraft).toHaveBeenCalledWith('A')
+    expect(b.allocateBlank).not.toHaveBeenCalled()
+    expect(b.scope('A')).toBe(b.ctx)
+    expect(b.initialize).not.toHaveBeenCalled()
+  })
+
+  it('opens a running follow-up draft by exact ID without creating another Session', async () => {
+    const b = await navigationBench()
+    await b.ui.openDraft!(sid('C'), workspaceId)
+    expect(b.retain.mock.calls.map(([id]) => id)).toEqual(['C'])
+    expect(b.create).not.toHaveBeenCalled()
+    expect(b.allocateBlank).not.toHaveBeenCalled()
+    await expect(b.ui.openDraft!(sid('C'), 'other' as WorkspaceId)).rejects.toThrow()
+    expect(b.retain).toHaveBeenCalledOnce()
+  })
+
+  it('shows a sent notice and opens the original conversation without restoring sent input', async () => {
+    const b = await navigationBench()
+    declare(b.slots, 'shell.overlay')
+    const toast = faceOf(entry(b.slots, 'shell.overlay', 'workspace.row-toast')) as RowToastInjected
+    const sent = { ...b.doc, sessionId: sid('C'), version: 5, sentVersion: 4, document: '', summary: '', attachmentCount: 0 }
+    b.readDraft.mockResolvedValueOnce({ ok: true, value: sent })
+    await b.ui.openDraft!(sid('C'), workspaceId)
+    expect(b.retain.mock.calls.map(([id]) => id)).toEqual(['C'])
+    expect(toast.hooks.toast.getSnapshot()).toMatchObject({ kind: 'draftSent' })
+    expect(b.initialize).not.toHaveBeenCalled()
+    expect(b.writeDraft).not.toHaveBeenCalled()
+  })
+
+  it.each([undefined, 2])('refuses a deleted draft even after an earlier send at version %s', async (sentVersion) => {
+    const b = await navigationBench()
+    b.ui.openSession(sid('A'))
+    const deleted = { ...b.doc, sessionId: sid('C'), version: 5, sentVersion, document: '', summary: '', attachmentCount: 0 }
+    b.readDraft.mockResolvedValueOnce({ ok: true, value: deleted })
+    await expect(b.ui.openDraft!(sid('C'), workspaceId)).rejects.toThrow()
+    expect(b.scope('A')).toBe(b.ctx)
+    expect(b.retain.mock.calls.map(([id]) => id)).toEqual(['A'])
+    expect(b.allocateBlank).not.toHaveBeenCalled()
+  })
+
+  it('never lets a slow save replace a later explicit navigation', async () => {
+    const b = await navigationBench()
+    b.ui.openSession(sid('A'))
+    const saved = Promise.withResolvers<undefined>()
+    b.flushDraft.mockReturnValueOnce(saved.promise)
+    const opening = b.ui.saveDraftAndStart!().catch(() => {})
+    await vi.waitFor(() => { expect(b.flushDraft).toHaveBeenCalledWith('A') })
+    b.ui.openSession(sid('C'))
+    saved.resolve(undefined)
+    await opening
+    expect(b.retain.mock.calls.map(([id]) => id)).toEqual(['A', 'C'])
+    expect(b.scope('C')).toBe(b.ctx)
+  })
+
+  it('does not substitute a new blank when access to the requested draft has been revoked', async () => {
+    const b = await navigationBench()
+    b.ui.openSession(sid('A'))
+    b.accessSource.mockImplementation((_kind, id) => createSnapshotStore(id !== 'C'))
+    await expect(b.ui.openDraft!(sid('C'), workspaceId)).rejects.toThrow()
+    expect(b.retain.mock.calls.map(([id]) => id)).toEqual(['A'])
+    expect(b.allocateBlank).not.toHaveBeenCalled()
+    expect(b.create).not.toHaveBeenCalled()
+  })
+
+  it('preserves A after a failed allocation and allows a retry before returning to A', async () => {
+    const b = await navigationBench()
+    b.ui.openSession(sid('A'))
+    b.allocateBlank.mockRejectedValueOnce(new Error('response lost'))
+    await expect(b.ui.saveDraftAndStart!()).rejects.toThrow()
+    expect(b.scope('A')).toBe(b.ctx)
+    await b.ui.saveDraftAndStart!()
+    expect(b.allocateBlank).toHaveBeenCalledTimes(2)
+    expect(b.allocateBlank.mock.calls[0]?.[0].openRequestId).toMatch(/\S/)
+    expect(b.allocateBlank.mock.calls[1]?.[0].openRequestId).toEqual(b.allocateBlank.mock.calls[0]?.[0].openRequestId)
+    await b.ui.returnToDraft!()
+    expect(b.retain.mock.calls.map(([id]) => id)).toEqual(['A', 'B', 'A'])
+  })
+
+  it('uses a fresh open request after explicit not-shared refusal', async () => {
+    const b = await navigationBench()
+    b.ui.openSession(sid('A'))
+    // Zen supplies its own wire code outside Core's RemoteErrorDetailsMap.
+    const rpcError = new RemoteError('gateway/internal', 'access revoked', {})
+    Object.assign(rpcError, { code: 'not-shared' })
+    const refused = new SessionCreateError(rpcError, undefined)
+    b.allocateBlank.mockRejectedValueOnce(refused)
+    await expect(b.ui.saveDraftAndStart!()).rejects.toThrow()
+    expect(b.scope('A')).toBe(b.ctx)
+    await b.ui.saveDraftAndStart!()
+    const ids = b.allocateBlank.mock.calls.map(([input]) => input.openRequestId)
+    expect(ids).toEqual([expect.stringMatching(/\S/), expect.stringMatching(/\S/)])
+    expect(ids[1]).not.toBe(ids[0])
+    expect(b.retain.mock.calls.map(([id]) => id)).toEqual(['A', 'B'])
+  })
+
+  it('refuses to return to a reallocated A with the same Session ID and version', async () => {
+    const b = await navigationBench()
+    b.ui.openSession(sid('A'))
+    await b.ui.saveDraftAndStart!()
+    b.readDraft.mockResolvedValueOnce({ ok: true, value: { ...b.doc, generation: 'reassigned' } })
+    await expect(b.ui.returnToDraft!()).rejects.toThrow()
+    expect(b.scope('B')).toBe(b.ctx)
+    expect(b.retain.mock.calls.map(([id]) => id)).toEqual(['A', 'B'])
+    expect(b.initialize).not.toHaveBeenCalled()
+    expect(b.writeDraft).not.toHaveBeenCalled()
+    expect(b.allocateBlank).toHaveBeenCalledOnce()
+  })
+
+  it('lists only the selected Workspace and renames a version without losing the document or attachments', async () => {
+    const b = await navigationBench()
+    await expect(b.ui.listDrafts!(workspaceId)).resolves.toEqual([b.row])
+    expect(b.listDrafts.mock.calls[0]).toContainEqual({ workspaceId })
+    await b.ui.renameDraft!(sid('A'), 4, 'renamed')
+    expect(b.writeDraft.mock.calls[0]?.[0]).toMatchObject({
+      sessionId: 'A', version: 4, document: b.doc.document, title: 'renamed', summary: 'draft A', attachmentCount: 1,
+    })
+    expect(b.retain).not.toHaveBeenCalled()
+  })
+
+  it.each(['rename', 'delete'])('checks the draft generation before %s and forwards it to the Host', async (operation) => {
+    const b = await navigationBench()
+    const update = (generation: string) => operation === 'rename'
+      ? b.ui.renameDraft!(sid('A'), 4, 'renamed', generation)
+      : b.ui.deleteDraft!(sid('A'), 4, generation)
+    await expect(update('previous')).rejects.toThrow()
+    expect(b.writeDraft).not.toHaveBeenCalled()
+    await update(b.row.generation)
+    expect(b.writeDraft.mock.calls[0]?.[0]).toMatchObject({ sessionId: 'A', version: 4, draftGeneration: b.row.generation })
+  })
+
+  it('rejects stale draft deletion and clears only the current input on a matching version', async () => {
+    const b = await navigationBench()
+    const archive = vi.spyOn(b.ctx.workspaces, 'archiveSession')
+    await expect(b.ui.deleteDraft!(sid('C'), 3)).rejects.toThrow()
+    expect(b.writeDraft).not.toHaveBeenCalled()
+    await b.ui.deleteDraft!(sid('C'), 4)
+    expect(b.writeDraft.mock.calls[0]?.[0]).toMatchObject({ sessionId: 'C', version: 4, document: '', attachmentCount: 0 })
+    expect(archive).not.toHaveBeenCalled()
+  })
+
+  it('saves and returns to a Host-confirmed configuration-only draft without reporting it as sent', async () => {
+    const b = await navigationBench()
+    declare(b.slots, 'shell.overlay')
+    const toast = faceOf(entry(b.slots, 'shell.overlay', 'workspace.row-toast')) as RowToastInjected
+    // configurationChanged persists a structured document even when the editable text is empty.
+    const document = JSON.stringify({ draft: { text: '', references: [] }, attachments: [], configured: true })
+    const configured = { ...b.doc, configured: true, document, summary: '', attachmentCount: 0 }
+    b.readDraft.mockResolvedValue({ ok: true, value: configured })
+    b.ui.openSession(sid('A'))
+    await b.ui.saveDraftAndStart!()
+    expect(b.readDraft.mock.calls[0]?.[0]).toMatchObject({ sessionId: 'A' })
+    await b.ui.returnToDraft!()
+    expect(b.readDraft.mock.calls.at(-1)?.[0]).toMatchObject({ sessionId: 'A', draftGeneration: configured.generation })
+    expect(b.retain.mock.calls.map(([id]) => id)).toEqual(['A', 'B', 'A'])
+    expect(toast.hooks.toast.getSnapshot()?.kind).not.toBe('draftSent')
+    expect(b.initialize).not.toHaveBeenCalled()
+  })
+
+  it('does not allocate when the latest Host read no longer confirms a configuration-only draft', async () => {
+    const b = await navigationBench()
+    const cleared = { ...b.doc, configured: false, document: '', summary: '', attachmentCount: 0 }
+    b.readDraft.mockResolvedValueOnce({ ok: true, value: cleared })
+    b.ui.openSession(sid('A'))
+    await expect(b.ui.saveDraftAndStart!()).rejects.toThrow()
+    expect(b.readDraft).toHaveBeenCalledOnce()
+    expect(b.allocateBlank).not.toHaveBeenCalled()
+    expect(b.scope('A')).toBe(b.ctx)
+  })
+
+  it('keeps a later explicit selection when a delayed return reads the original draft', async () => {
+    const b = await navigationBench()
+    b.ui.openSession(sid('A'))
+    await b.ui.saveDraftAndStart!()
+    b.readDraft.mockClear()
+    const read = Promise.withResolvers<Awaited<ReturnType<typeof b.readDraft>>>()
+    b.readDraft.mockReturnValueOnce(read.promise)
+    const returning = b.ui.returnToDraft!().catch(() => {})
+    await vi.waitFor(() => { expect(b.readDraft).toHaveBeenCalledOnce() })
+    expect(b.readDraft.mock.calls[0]?.[0]).toMatchObject({ sessionId: 'A', draftGeneration: b.doc.generation })
+    b.ui.openSession(sid('C'))
+    read.resolve({ ok: true, value: b.doc })
+    await returning
+    expect(b.retain.mock.calls.map(([id]) => id)).toEqual(['A', 'B', 'C'])
+    expect(b.scope('C')).toBe(b.ctx)
+  })
+
+  async function multiHostBench(ownership: 'remote' | 'local' | 'ambiguous' = 'remote') {
+    const b = await navigationBench()
+    declare(b.slots, 'shell.overlay')
+    b.ctx.provide('connection', {
+      generation: createSnapshotStore({ id: 1, host: { home: '/projects' } }), state: createSnapshotStore('connected'),
+    } as never)
+    b.remote.provideNamespaces({
+      workspace: { async *followLocal() {
+        yield { type: 'baseline', value: workspaceState([workspace(ownership === 'remote' ? 'other-local' : 'work', [])]) }
+      } },
+      agentPresets: {}, models: {}, permissionPresets: {},
+    })
+    await vi.waitFor(() => { expect(b.ctx.get('sessionHosts')).toBeDefined() })
+    const hosts = b.ctx.sessionHosts
+    const ref = { providerId: 'zen', hostId: 'cdev-a' }
+    const readWorkspaces = vi.fn(async () => ({ items: [work], archivedSessionIds: [], pinnedSessionIds: [] }))
+    const readAgentPresets = vi.fn(async () => ({ presets: [] }))
+    const connectBlank = vi.fn(async () => ({ sessionId: sid('B') }))
+    const host = { ...hosts.local, ref, readWorkspaces, readAgentPresets, connectBlank }
+    const discovery = (generation: number) => ({ phase: 'ready' as const, hosts: [
+      { ref, label: 'cdev-a', generation, phase: 'ready' as const, capabilities: { connectBlank: true } },
+    ] })
+    const directory = createSnapshotStore(discovery(1))
+    const unregister = hosts.registerProvider({
+      id: 'zen', resolve: () => host, hosts: directory,
+      hostForWorkspace: id => ownership !== 'local' && id === workspaceId ? ref.hostId : undefined,
+      hostForSession: id => work.sessionIds.includes(id) ? ref.hostId : undefined,
+    })
+    onTestFinished(unregister)
+    const overlay = faceOf(entry(b.slots, 'shell.overlay', 'workspace.drafts')) as ReturnType<typeof createDraftPicker>
+    return { ...b, overlay, ref, readWorkspaces, readAgentPresets, connectBlank, unregister,
+      reconnect: () => { directory.set(discovery(2)) } }
+  }
+
+  it.each(['local', 'ambiguous'] as const)('does not query merged drafts for a remote picker with %s Workspace ownership', async (ownership) => {
+    const b = await multiHostBench(ownership)
+    const hosts = b.ctx.sessionHosts
+    await hosts.local.readWorkspaces(new AbortController().signal)
+    expect(hosts.forWorkspace(workspaceId)).toBe(ownership === 'local' ? hosts.local : undefined)
+    b.ui.startSession()
+    b.overlay.selectDraftTarget(b.ref, workspaceId)
+    await vi.waitFor(() => { expect(b.readWorkspaces).toHaveBeenCalled() })
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(b.listDrafts).not.toHaveBeenCalled()
+    expect(b.readDraft).not.toHaveBeenCalled()
+    expect(b.overlay.hooks.draftOptions.getSnapshot().rows ?? []).toEqual([])
+  })
+
+  it('removes the picker summary and preview when session/follow access is revoked', async () => {
+    const b = await multiHostBench()
+    const grant = createSnapshotStore(true)
+    b.accessSource.mockImplementation((_kind, id, action) => id === 'A' && action === 'session/follow' ? grant : ALLOWED)
+    b.ui.startSession()
+    b.overlay.selectDraftTarget(b.ref, workspaceId)
+    const options = b.overlay.hooks.draftOptions
+    await vi.waitFor(() => {
+      expect(options.getSnapshot().rows?.[0]?.summary).toBe('draft A')
+      expect(options.getSnapshot().previews?.['A']).toBeDefined()
+    })
+    grant.set(false)
+    expect(options.getSnapshot().rows?.some(row => row.sessionId === sid('A')) ?? false).toBe(false)
+    expect(options.getSnapshot().previews?.['A']).toBeUndefined()
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(options.getSnapshot().rows?.some(row => row.sessionId === sid('A')) ?? false).toBe(false)
+  })
+
+  it('refuses creation after a Host generation change during flush even with the same adapter', async () => {
+    const b = await multiHostBench()
+    b.ui.openSession(sid('A'))
+    const flush = Promise.withResolvers<undefined>()
+    b.flushDraft.mockReturnValueOnce(flush.promise)
+    const opening = b.ui.saveDraftAndStart!()
+    await vi.waitFor(() => { expect(b.flushDraft).toHaveBeenCalledWith('A') })
+    b.reconnect()
+    flush.resolve(undefined)
+    await expect(opening).rejects.toThrow()
+    expect(b.connectBlank).not.toHaveBeenCalled()
+    expect(b.allocateBlank).not.toHaveBeenCalled()
+    expect(b.scope('A')).toBe(b.ctx)
+  })
+
+  it('opens a multi-Host picker and routes the chosen Workspace and preset to that Host only', async () => {
+    const b = await multiHostBench()
+    const { overlay, ref, readWorkspaces, readAgentPresets, connectBlank, unregister } = b
+    b.ui.startSession()
+    expect(overlay.hooks.draftPicker.getSnapshot()).toEqual(expect.any(Object))
+    expect(b.create).not.toHaveBeenCalled()
+    expect(b.allocateBlank).not.toHaveBeenCalled()
+    await overlay.readTargets(ref, new AbortController().signal)
+    expect(readWorkspaces).toHaveBeenCalledOnce()
+    expect(readAgentPresets).toHaveBeenCalledOnce()
+    await overlay.createOnHost(ref, workspaceId, 'coder')
+    expect(connectBlank).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ workspaceId, agentPreset: 'coder' }), expect.any(AbortSignal))
+    expect(b.retain.mock.calls.map(([id]) => id)).toEqual(['B'])
+    expect(b.allocateBlank).not.toHaveBeenCalled()
+    overlay.closeDrafts()
+    expect(overlay.hooks.draftPicker.getSnapshot()).toBeNull()
+    unregister()
+    await expect(overlay.createOnHost(ref, workspaceId)).rejects.toThrow()
+    expect(b.create).not.toHaveBeenCalled()
+    expect(b.allocateBlank).not.toHaveBeenCalled()
+  })
+
+  it('refreshes local ownership on connection readiness and ignores both late lists from an old generation', async () => {
+    const b = await bench()
+    onTestFinished(() => b.ctx.fiber.dispose())
+    const generation = createSnapshotStore<ConnectionGeneration | undefined>(undefined)
+    b.ctx.provide('connection', { generation, state: createSnapshotStore('connected') } as never)
+    const delayed = Promise.withResolvers<undefined>()
+    const followLocal = vi.fn(async function* () {
+      const id = generation.getSnapshot()?.id
+      if (id === 2) await delayed.promise
+      yield { type: 'baseline', value: workspaceState([workspace(`work-${id}`, [`session-${id}`])]) }
+    })
+    const localList = vi.fn(async () => {
+      const id = generation.getSnapshot()?.id
+      if (id === 2) await delayed.promise
+      return { ok: true, value: { items: [{ sessionId: sid(`session-${id}`) }] } }
+    })
+    b.remote.provideNamespaces({ workspace: { followLocal }, session: { localList } })
+    const local = createLocalSessionHost(b.ctx, b.ctx.sessions)
+    const { localOwnership } = local
+    const hosts = createSessionHostRegistry({ ...local, coordinator: { connectHostWorkspace: vi.fn() } })
+    onTestFinished(() => { hosts.dispose() })
+    const published: number[] = []
+    onTestFinished(hosts.directory.subscribe(() => {
+      for (const id of [1, 2, 3]) {
+        if (hosts.forSession(sid(`session-${id}`)) === hosts.local
+          && hosts.forWorkspace(`work-${id}` as WorkspaceId) === hosts.local) published.push(id)
+      }
+    }))
+    const owns = (id: number) => [
+      localOwnership.hostForSession!(sid(`session-${id}`)),
+      localOwnership.hostForWorkspace!(`work-${id}` as WorkspaceId),
+    ]
+    const connect = (id: number) => { generation.set({ id, host: { home: '/projects' } }) }
+    expect(owns(1)).toEqual([false, false])
+    connect(1)
+    await vi.waitFor(() => { expect(owns(1)).toEqual([true, true]) })
+    generation.set(undefined)
+    expect(owns(1)).toEqual([false, false])
+    connect(2)
+    await vi.waitFor(() => {
+      expect(localList).toHaveBeenCalledTimes(2)
+      expect(followLocal).toHaveBeenCalledTimes(2)
+    })
+    connect(3)
+    await vi.waitFor(() => { expect(owns(3)).toEqual([true, true]) })
+    delayed.resolve(undefined)
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(owns(2)).toEqual([false, false])
+    expect(owns(3)).toEqual([true, true])
+    expect(published).toContain(1)
+    expect(published).toContain(3)
+    expect(published).not.toContain(2)
+  })
+
+  it('confirms an ungrouped plugin Session via refreshed localList without claiming remote rows', async () => {
+    const b = await bench()
+    onTestFinished(() => b.ctx.fiber.dispose())
+    b.ctx.provide('connection', {
+      generation: createSnapshotStore({ id: 1, host: { home: '/projects' } }), state: createSnapshotStore('connected'),
+    } as never)
+    const list = createSnapshotStore(sessionState([summary('existing', 0)]))
+    Object.assign(b.ctx.sessions, { list })
+    const added = Promise.withResolvers<undefined>()
+    const localList = vi.fn(async () => {
+      const items = [{ sessionId: sid('existing') }]
+      if (list.getSnapshot().ids.includes(sid('plugin'))) {
+        await added.promise
+        items.push({ sessionId: sid('plugin') })
+      }
+      return { ok: true, value: { items } }
+    })
+    b.remote.provideNamespaces({
+      workspace: { async *followLocal() { yield { type: 'baseline', value: workspaceState([]) } } },
+      session: { localList },
+    })
+    const { localOwnership } = createLocalSessionHost(b.ctx, b.ctx.sessions)
+    const owns = (id: string) => localOwnership.hostForSession!(sid(id))
+    await vi.waitFor(() => { expect(owns('existing')).toBe(true) })
+    localList.mockClear()
+    list.set(sessionState([summary('existing', 0), summary('plugin', 1), summary('remote', 1)]))
+    await vi.waitFor(() => { expect(localList).toHaveBeenCalled() })
+    expect(owns('plugin')).toBe(false)
+    expect(owns('remote')).toBe(false)
+    added.resolve(undefined)
+    await vi.waitFor(() => { expect(owns('plugin')).toBe(true) })
+    expect(owns('remote')).toBe(false)
+  })
+
+  async function localHost() {
+    const b = await bench()
+    onTestFinished(() => b.ctx.fiber.dispose())
+    const generation = createSnapshotStore<ConnectionGeneration | undefined>({ id: 1, host: { home: '/projects' } })
+    b.ctx.provide('connection', { generation, state: createSnapshotStore('connected') } as never)
+    const allocateBlank = vi.fn(async () => sid('B'))
+    const connectLocalBlank = vi.fn(async () => sid('A'))
+    Object.assign(b.ctx.sessions, { allocateBlank, connectLocalBlank })
+    const localList = vi.fn(async () => ({ ok: true, value: { items: [
+      { sessionId: 'A', cwd: work.path, blank: true, projections: { values: { agentPreset: 'coder' } } },
+    ] } }))
+    b.binding.mockImplementation(() => undefined as never)
+    b.remote.provideNamespaces({
+      workspace: { async *followLocal() { yield { type: 'baseline', value: workspaceState([work]) } } },
+      session: { localList },
+    })
+    const { local } = createLocalSessionHost(b.ctx, b.ctx.sessions)
+    return { local, generation, allocateBlank, connectLocalBlank, localList }
+  }
+
+  it('delegates ordinary local opens to the allocator without adopting the first cached blank', async () => {
+    const b = await localHost()
+    const signal = new AbortController().signal
+    await expect(b.local.connectBlank(request, signal)).resolves.toEqual({ sessionId: 'B' })
+    expect(b.allocateBlank).toHaveBeenCalledExactlyOnceWith(request, signal)
+    expect(b.connectLocalBlank).not.toHaveBeenCalled()
+  })
+
+  it('keeps explicit recovery exact and refuses a replacement ID', async () => {
+    const b = await localHost()
+    const signal = new AbortController().signal
+    const restore = { ...request, resumeSessionId: sid('A') }
+    await expect(b.local.connectBlank(restore, signal)).resolves.toEqual({ sessionId: 'A' })
+    b.connectLocalBlank.mockResolvedValueOnce(sid('B'))
+    await expect(b.local.connectBlank(restore, signal)).rejects.toThrow()
+    expect(b.allocateBlank).not.toHaveBeenCalled()
+  })
+
+  it('rejects a late allocation when the connection changes, without falling back to local creation', async () => {
+    const b = await localHost()
+    b.allocateBlank.mockImplementationOnce(async () => {
+      b.generation.set({ id: 2, host: { home: '/projects' } })
+      return sid('B')
+    })
+    await expect(b.local.connectBlank(request, new AbortController().signal)).rejects.toThrow()
+    expect(b.allocateBlank).toHaveBeenCalledOnce()
+    expect(b.connectLocalBlank).not.toHaveBeenCalled()
+  })
+
+  it('joins concurrent opens and permits a same-ID retry after a lost response', async () => {
+    const opens = new HostOpenAttempts()
+    const signal = new AbortController().signal
+    const connectBlank = vi.fn(async () => ({ sessionId: sid('B') })).mockRejectedValueOnce(new Error('response lost'))
+    const attempt = { request, host: { connectBlank } } as unknown as SessionHostNavigationAttempt
+    const first = opens.connect(attempt, signal)
+    expect(opens.connect(attempt, signal)).toBe(first)
+    expect(() => opens.connect({ ...attempt, request: { ...request, agentPreset: 'different' } }, signal)).toThrow()
+    await expect(first).rejects.toThrow('response lost')
+    await expect(opens.connect(attempt, signal)).resolves.toEqual({ sessionId: 'B' })
+    expect(connectBlank).toHaveBeenCalledTimes(2)
+    expect(connectBlank).toHaveBeenLastCalledWith(request, signal)
+  })
+})
+
 describe('ui-workspace apply', () => {
   it('declares the services it drives', () => {
     expect(inject).toEqual(['contextMenus',
       'slots', 'sessions', 'workspaces', 'locale', 'remote', 'remote.directoryPicker', 'layout', 'shortcuts', 'remoteAccess',
       'uiSession', 'uiSession.sessionStatus',
     ])
+  })
+
+  it('keeps legacy navigation usable and mounts explicit Host RPCs only in their own fiber', async () => {
+    const b = await bench()
+    onTestFinished(() => b.ctx.fiber.dispose())
+    const fiber = b.ctx.plugin({ inject: [...inject], apply }, syncedConfig({ recentViewLimit: 10 }))
+    await fiber.await()
+    expect(typeof b.ctx.uiWorkspace.connectWorkspace).toBe('function')
+    expect(b.ctx.get('sessionHosts')).toBeUndefined()
+
+    const generation = createSnapshotStore<ConnectionGeneration | undefined>({ id: 1, host: { home: '/projects' } })
+    const state = createSnapshotStore<ConnectionState | undefined>('connected')
+    b.ctx.provide('connection', { generation, state } as never)
+    const baseline: WorkspaceBaseline = {
+      items: [workspace('w1', [])], archivedSessionIds: [], pinnedSessionIds: [],
+    }
+    const frames = async function* () { yield { type: 'baseline' as const, value: baseline } }
+    const followLocal = vi.fn<ClientRemote['workspace']['followLocal']>(
+      () => frames() as unknown as ReturnType<ClientRemote['workspace']['followLocal']>,
+    )
+    const follow = vi.fn()
+    const provide = await b.ctx.plugin((scope) => {
+      const faces = {
+        workspace: { followLocal, follow }, session: { localList: async () => ({ ok: true, value: { items: [] } }) },
+        agentPresets: {}, models: {}, permissionPresets: {},
+      }
+      Object.assign(b.remote, faces)
+      for (const [name, face] of Object.entries(faces)) {
+        scope.provide(`remote.${name}`, face)
+      }
+    }).await()
+
+    await vi.waitFor(() => { expect(b.ctx.get('sessionHosts')).toBeDefined() })
+    const registry = b.ctx.get('sessionHosts')
+    if (registry === undefined) throw new Error('explicit Host capability is not active')
+    const signal = new AbortController().signal
+    // Ignore the independent connection-ready refresh when checking this explicit read.
+    followLocal.mockClear()
+    await expect(registry.local.readWorkspaces(signal)).resolves.toEqual(baseline)
+    expect(followLocal).toHaveBeenCalledExactlyOnceWith(signal)
+    expect(follow).not.toHaveBeenCalled()
+    await provide.dispose()
+    await vi.waitFor(() => { expect(b.ctx.get('sessionHosts')).toBeUndefined() })
+    expect(typeof b.ctx.uiWorkspace.connectWorkspace).toBe('function')
   })
 
   it('publishes the Workspace access Hook over the remoteAccess service', async () => {
@@ -347,7 +979,7 @@ describe('ui-workspace apply', () => {
     expect(b.slots.entries('workspace.toast').map(row => row.options.key)).toEqual([
       'readingFailed',
       'sessionIdCopied', 'sessionIdCopyFailed', 'pinFailed', 'unpinFailed', 'archivedNotOpenable',
-      'defaultWorkspaceFailed', 'shortcutForkFailed', 'createFailed', 'forkRequiresOpen', 'archived', 'stoppedAndArchived',
+      'defaultWorkspaceFailed', 'shortcutForkFailed', 'createFailed', 'draftSent', 'forkRequiresOpen', 'archived', 'stoppedAndArchived',
       'workspaceSessionsArchived', 'workspaceSessionsActive', 'workspaceSessionsArchiveFailed',
     ])
     for (const registration of b.slots.entries('workspace.toast')) {

@@ -84,6 +84,7 @@ describe('declarative preset revisions', () => {
     expect(await ctx.agentPresets.mount(scope.ctx)).toEqual({ id: 'standard' })
     const roster = await ctx.agentPresets.remoteExportList()
     expect(roster.presets.find(row => row.id === 'standard')?.isDefault).toBe(true)
+    await expect(ctx.agentPresets.remoteExportLocalList()).resolves.toEqual(roster)
   })
 
   it('rejects duplicate IDs without disposing the first definition', async () => {

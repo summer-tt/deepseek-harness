@@ -10,7 +10,7 @@ import type {} from '@deepseek-ai/dsh-agent-default-model'
 import { installModelSelection } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent-preset-registry'
 import { brandString } from '@deepseek-ai/dsh-brand'
-import { SessionSeq, type Session, type SessionId } from '@deepseek-ai/dsh-session'
+import { SessionSeq, type Session, type SessionEvent, type SessionHeader, type SessionId } from '@deepseek-ai/dsh-session'
 import type { ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
 import { SessionQueryError, type SessionObservation } from '@deepseek-ai/dsh-session-query'
 import { RemoteError, remoteErrorOf } from '@deepseek-ai/dsh-typert-protocol'
@@ -72,6 +72,10 @@ export interface ApiSessionCreateRequest {
   readonly validateInitialModel?: () => Promise<ModelSelection>
   /** Report a reuse conflict instead of minting a substitute identity. */
   readonly requireExactId?: boolean
+  /** Reopen an existing, unsubmitted ordinary blank without replacing its configuration. */
+  readonly preserveBlank?: boolean
+  /** Recheck a local explicit request at the latest boundary before creation or restore. */
+  readonly beforeMutation?: () => void
   /**
    * Placement rule the caller owns, such as Workspace membership and archive state.
    * @param sessionId - existing Session named by the request.
@@ -279,7 +283,9 @@ export class ApiSessionAgentController {
     const named = request.sessionId
     if (named === undefined) {
       const selection = await request.validateInitialModel?.()
-      return this.created(await this.createMinted(request.cwd, await this.composeAgent(request.agentPreset), selection))
+      const composition = await this.composeAgent(request.agentPreset)
+      request.beforeMutation?.()
+      return this.created(await this.createMinted(request.cwd, composition, selection))
     }
     return this.created(await this.claim(named, request, await request.validateInitialModel?.()))
   }
@@ -518,6 +524,7 @@ export class ApiSessionAgentController {
     request: ApiSessionCreateRequest,
     selection: ModelSelection | undefined,
   ): Promise<Agent> {
+    if (request.preserveBlank) return this.reopenBlank(sessionId, request)
     const attached = this.ctx.sessions.get(sessionId)
     const live = this.ctx.agents.get(sessionId)
     if (attached !== undefined && hasApiSessionSubagentOwner(attached)) {
@@ -573,6 +580,54 @@ export class ApiSessionAgentController {
         ? this.substitute(sessionId, request, composition, selection)
         : this.claim(sessionId, request, selection)
     }
+  }
+
+  private async reopenBlank(sessionId: SessionId, request: ApiSessionCreateRequest): Promise<Agent> {
+    const reject = (): never => {
+      throw new RemoteError('session/reuse-conflict', `session "${sessionId}" is no longer a reusable blank`, { sessionId })
+    }
+    const check = (header: SessionHeader, events: readonly SessionEvent[], preset: string | undefined): void => {
+      if (!request.reusable(sessionId) || header.origin !== undefined || header.parentSession !== undefined
+        || header.isSeeded || (request.agentPreset !== undefined && request.agentPreset !== preset)
+        || events.some(event => event.type === 'turn/start' || event.type === 'user/message'
+          || (event.type === 'agent/inbox/spliced' && event.data.inserted.length > 0))) reject()
+    }
+    const checkLive = (session: Session): void => {
+      // oxlint-disable-next-line typescript/no-deprecated -- Confirm the exact writer before reuse, even after an input left the inbox.
+      check(session.header, session.snapshotEvents(), this.presetForSession(session))
+    }
+    if (!request.reusable(sessionId)) return reject()
+    const existing = this.ctx.agents.get(sessionId)
+    if (existing !== undefined) {
+      if (!await this.namesDirectory(existing.session.header.cwd, request.cwd)
+        || this.ctx.agents.get(sessionId) !== existing) return reject()
+      request.beforeMutation?.()
+      checkLive(existing.session)
+      return existing
+    }
+    let observation: SessionObservation
+    try {
+      observation = await this.ctx.sessionQuery.observeSession(sessionId)
+    } catch (error: unknown) {
+      if (error instanceof SessionQueryError && error.code === 'SESSION_QUERY_SESSION_NOT_FOUND') return reject()
+      throw error
+    }
+    using observed = observation
+    if (!await this.namesDirectory(observed.header.cwd, request.cwd)) return reject()
+    const preset = this.presetForObservation(observed)
+    // oxlint-disable-next-line typescript/no-deprecated -- Check the observed log again under the writer before publishing.
+    check(observed.header, observed.events, preset)
+    const composition = await this.composeAgent(preset)
+    request.beforeMutation?.()
+    return await this.resumeAgent(sessionId, async (ctx, agent) => {
+      const prepared = await composition.setup(ctx, agent)
+      return { commit: () => {
+        request.beforeMutation?.()
+        checkLive(agent.session)
+        if (this.presetForSession(agent.session) !== preset) reject()
+        prepared?.commit()
+      } }
+    })
   }
 
   /** @returns the live blank Session under the requested preset, or undefined when it cannot be reused. */

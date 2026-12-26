@@ -1,0 +1,338 @@
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { chromium, type Page, type WebSocketRoute } from 'playwright'
+import { expect, it, onTestFinished } from 'vitest'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import type { SessionId } from '@deepseek-ai/dsh-session'
+import { launchWebScaffold, watchConsole, type LaunchOptions, type WebScaffold } from './scaffold.ts'
+import { newEnglishPage } from './support.ts'
+
+const editor = (page: Page) => page.locator('[data-composer-input][contenteditable="true"]').last()
+const title = 'Drafts workspace'
+const newButton = (page: Page) => page.getByRole('button', { name: `New session in ${title}`, exact: true })
+async function selected(page: Page): Promise<string | undefined> {
+  return page.evaluate(() => (JSON.parse(localStorage.getItem('dsh.sessions.current') ?? '{}') as { sessionId?: string }).sessionId)
+}
+
+async function openEmptyHost(page: Page, scaffold: WebScaffold) {
+  // The sidebar can render before startup checks the default workspace. Let the Host answer
+  // while the directory is still empty, so startup cannot allocate a second blank in the fixture.
+  const [startup] = await Promise.all([
+    page.waitForResponse('**/api/workspace/initializeDefault', { timeout: 30_000 }),
+    page.goto(scaffold.authenticatedUrl),
+  ])
+  expect(await startup.json()).toMatchObject({ result: { ok: true } })
+  await page.getByRole('button', { name: 'Add workspace', exact: true }).waitFor({ timeout: 30_000 })
+}
+
+async function windows(options: LaunchOptions = {}, prepare?: (page: Page) => Promise<void>) {
+  const scaffold = await launchWebScaffold(options)
+  onTestFinished(() => scaffold.close())
+  const browser = await chromium.launch()
+  onTestFinished(() => browser.close())
+  const pages = await Promise.all([newEnglishPage(browser), newEnglishPage(browser)] as const)
+  await prepare?.(pages[0])
+  const checks = pages.map(page => watchConsole(page))
+  await Promise.all(pages.map(page => openEmptyHost(page, scaffold)))
+  // Add the test workspace only after startup, so automatic navigation cannot satisfy the assertions.
+  const workspace = await scaffold.ctx.workspaceRegistry.create(scaffold.workspaceCwd, title)
+  const seed = await scaffold.ctx.agents.create({
+    sessionId: brandString<SessionId>('session-shared-draft-seed'),
+    meta: { cwd: scaffold.workspaceCwd },
+    agentOptions: scaffold.ctx.agentDefaultModel.currentSelection(),
+  })
+  await workspace.attachSession(seed.agent.id)
+  await Promise.all(pages.map(async (page) => {
+    await page.getByText(title, { exact: true }).first().hover({ timeout: 15_000 })
+    expect(await selected(page)).toBeUndefined()
+  }))
+  return { scaffold, workspace, pages, check: (disconnected = false) => {
+    for (const check of checks) {
+      expect(check.pageErrors).toEqual([])
+      expect(check.warnings.filter(message => !disconnected || !/^\[connection\] connection lost, retry #\d+$/.test(message))).toEqual([])
+    }
+  } }
+}
+
+async function create(page: Page) {
+  const [response] = await Promise.all([
+    page.waitForResponse('**/api/session/allocateBlank', { timeout: 15_000 }),
+    newButton(page).click({ timeout: 10_000 }),
+  ])
+  const body = await response.json() as { result: { value: { sessionId: string } } }
+  expect(body).toMatchObject({ result: { ok: true } })
+  const id = body.result.value.sessionId
+  expect(id).toBeTypeOf('string')
+  await page.locator(`[data-conversation-session="${id}"]`).waitFor({ timeout: 15_000 })
+  await editor(page).waitFor({ timeout: 15_000 })
+  await expect.poll(() => selected(page)).toBe(id)
+  return id
+}
+
+async function expectInput(page: Page, text: string) {
+  await expect.poll(() => editor(page).textContent({ timeout: 5_000 }), { timeout: 10_000 }).toBe(text)
+}
+
+async function openDraft(page: Page, sessionId: string, scaffold: WebScaffold) {
+  // Wait for this particular Session's first write. The previous empty state can also say Synced.
+  await expect.poll(async () => {
+    const row = await scaffold.ctx.sessionController.readDraft({
+      sessionId: brandString<SessionId>(sessionId),
+    }, new AbortController().signal)
+    return !!row.document
+  }, { timeout: 10_000 }).toBe(true)
+  await page.getByTestId('draft-list').click({ timeout: 10_000 })
+  await page.locator(`[data-draft-session="${sessionId}"]`).click({ timeout: 10_000 })
+  await expect.poll(() => selected(page)).toBe(sessionId)
+}
+
+it('preserves Chinese text and UTF-16 cursor offsets across edits from either browser', async () => {
+  const { scaffold, pages: [first, other], check } = await windows()
+  const id = await create(first)
+  await editor(first).click()
+  await first.keyboard.insertText('中文🌱草稿')
+  await first.locator('[data-draft-status="synced"]').waitFor({ timeout: 5_000 })
+  await openDraft(other, id, scaffold)
+  await expectInput(other, '中文🌱草稿')
+  await editor(other).press('End')
+  await other.keyboard.press('ArrowLeft')
+  await other.keyboard.press('ArrowLeft')
+  await other.keyboard.insertText('共享')
+  await expectInput(other, '中文🌱共享草稿')
+  await expectInput(first, '中文🌱共享草稿')
+  await editor(first).press('End')
+  await first.keyboard.insertText('，继续')
+  await expectInput(other, '中文🌱共享草稿，继续')
+  check()
+})
+
+it('restores pending files and decodes the uploaded image in both independent browsers', async () => {
+  const { scaffold, pages: [first, other], check } = await windows()
+  const id = await create(first)
+  const rail = (page: Page) => page.getByRole('group', { name: 'Pending attachments' })
+  const image = await readFile(new URL('../../../snapshots/session/read-image/workspace/red.png', import.meta.url))
+  await first.locator('input[type="file"]').setInputFiles([
+    { name: 'first.txt', mimeType: 'text/plain', buffer: Buffer.from('来自第一个窗口') },
+    { name: 'red.png', mimeType: 'image/png', buffer: image },
+  ])
+  await rail(first).getByTitle('first.txt').waitFor({ timeout: 10_000 })
+  await first.locator('[data-draft-status="synced"]').waitFor({ timeout: 15_000 })
+  await openDraft(other, id, scaffold)
+  await rail(other).getByTitle('first.txt').waitFor({ timeout: 10_000 })
+  await rail(other).locator('img').evaluate(async (img: HTMLImageElement) => { await img.decode() }, undefined, { timeout: 10_000 })
+  await other.locator('input[type="file"]').setInputFiles({ name: 'second.txt', mimeType: 'text/plain', buffer: Buffer.from('来自第二个窗口') })
+  await rail(first).getByTitle('second.txt').waitFor({ timeout: 15_000 })
+  for (const page of [first, other]) {
+    expect(await rail(page).locator(':scope > *').count()).toBe(3)
+    expect(await selected(page)).toBe(id)
+  }
+  check()
+})
+
+it('allocates separate sessions when two independent windows click New in the same workspace', async () => {
+  const { pages, workspace, check } = await windows()
+  const ids = await Promise.all(pages.map(create))
+  for (const id of ids) expect(workspace.sessionIds).toContain(id)
+  expect(ids[0]).not.toBe(ids[1])
+  check()
+})
+
+it('opens a writable fresh composer on the first and subsequent workspace clicks', async () => {
+  const scaffold = await launchWebScaffold({})
+  onTestFinished(() => scaffold.close())
+  const browser = await chromium.launch()
+  onTestFinished(() => browser.close())
+  const page = await newEnglishPage(browser)
+  const check = watchConsole(page)
+  await openEmptyHost(page, scaffold)
+  const workspace = await scaffold.ctx.workspaceRegistry.create(scaffold.workspaceCwd, title)
+  const seen = new Set<string>()
+  for (let i = 0; i < 4; i++) {
+    await page.getByText(title, { exact: true }).first().hover({ timeout: 15_000 })
+    const previous = await selected(page)
+    const count = scaffold.ctx.agents.list().length
+    // Measure from the actual click, excluding Playwright's pointer travel and actionability waits.
+    await newButton(page).evaluate((button) => {
+      button.addEventListener('click', () => { performance.mark('draft-new-click') }, { once: true, capture: true })
+    })
+    await newButton(page).click({ timeout: 10_000 })
+    const timing = await page.waitForFunction((oldId) => {
+      const id = (JSON.parse(localStorage.getItem('dsh.sessions.current') ?? '{}') as { sessionId?: string }).sessionId
+      const box = document.querySelector<HTMLElement>('[data-composer-input][contenteditable="true"]')
+      if (!id || oldId === id || !box || box.textContent || !box.getClientRects().length || box.closest('[inert]')) return null
+      return { id, ms: performance.measure('draft-editor-ready', 'draft-new-click').duration }
+    }, previous, { timeout: 15_000 })
+    const result = await timing.jsonValue()
+    if (!result) throw new Error('The new editor was not ready')
+    const { id, ms } = result
+    const after = scaffold.ctx.agents.list().length
+    expect(workspace.sessionIds).toContain(id)
+    expect(seen.has(id)).toBe(false)
+    seen.add(id)
+    await editor(page).fill(`draft ${i}`)
+    await expectInput(page, `draft ${i}`)
+    await page.locator('[data-draft-status="synced"]').waitFor({ timeout: 10_000 })
+    console.log('draft-open', { index: i, ms, before: count, after, synced: scaffold.ctx.agents.list().length })
+  }
+  expect(check.pageErrors).toEqual([])
+  expect(check.warnings).toEqual([])
+})
+
+it('keeps a saved draft bound to its exact session across new and back navigation', async () => {
+  const { scaffold, pages: [first, other], workspace, check } = await windows()
+  const original = await create(first)
+  await editor(first).fill('草稿 A')
+  await first.getByTestId('draft-save-new').click({ timeout: 5_000 })
+  await expect.poll(() => selected(first), { timeout: 5_000 }).toSatisfy(id => !!id && id !== original)
+  const next = await selected(first)
+  expect(workspace.sessionIds).toContain(next)
+  await expectInput(first, '')
+  await editor(first).fill('草稿 B')
+  await first.getByTestId('draft-back').click()
+  await expect.poll(() => selected(first)).toBe(original)
+  await expectInput(first, '草稿 A')
+  expect(await selected(other)).toBeUndefined()
+  await openDraft(other, next!, scaffold)
+  await expectInput(other, '草稿 B')
+  expect(await selected(other)).toBe(next)
+  expect(await selected(first)).toBe(original)
+  check()
+})
+
+async function send(scaffold: WebScaffold, page: Page, id: string) {
+  const sendButton = page.getByRole('button', { name: 'Send message', exact: true })
+  await sendButton.waitFor({ timeout: 10_000 })
+  const [actual] = await Promise.all([scaffold.whenTurnSettled(), sendButton.click()])
+  expect(actual).toBe(id)
+  await expectInput(page, '')
+}
+
+async function replayOptions(...answers: string[]) {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-draft-replay-'))
+  onTestFinished(() => rm(dir, { recursive: true, force: true }))
+  const replayOverride = join(dir, 'replay.override.json')
+  await writeFile(replayOverride, JSON.stringify(answers.map(text => ({
+    kind: 'chunks', chunks: [
+      { type: 'block-start', index: 0, blockType: 'text' },
+      { type: 'text-delta', index: 0, text },
+      { type: 'block-end', index: 0, block: { type: 'text', text } },
+      { type: 'usage', usage: { inputTokens: 10, outputTokens: 2 } },
+      { type: 'finish', reason: { kind: 'stop' } },
+    ],
+  }))))
+  return { replayFixture: join(dir, 'override-only.jsonl'), replayOverride }
+}
+
+async function replay(...answers: string[]) {
+  return windows(await replayOptions(...answers))
+}
+
+it.each([false, true])('protects offline edits after the other browser sends, reload before reconnect: %s', async (reload) => {
+  let offline = false
+  let sockets: WebSocketRoute[] = []
+  const { scaffold, pages: [first, other], check } = await windows(await replayOptions('Only the previous version was sent'), async (page) => {
+    await page.routeWebSocket(url => url.pathname.endsWith('/api/remote.mux'), async (client) => {
+      if (offline) {
+        await client.close({ code: 1012, reason: 'offline draft scenario' })
+        return
+      }
+      sockets = [client, client.connectToServer()]
+    })
+  })
+  const id = await create(first)
+  const base = '分析项目'
+  const addition = '，只分析，不改代码'
+  await editor(first).fill(base)
+  await first.locator('[data-draft-status="synced"]').waitFor({ timeout: 5_000 })
+  await openDraft(other, id, scaffold)
+  await expectInput(other, base)
+  expect(await selected(first)).toBe(id)
+  expect(sockets).toHaveLength(2)
+  offline = true
+  await Promise.all(sockets.map(socket => socket.close({ code: 1012, reason: 'offline draft scenario' })))
+  await first.locator('[data-draft-status="local"]').waitFor({ timeout: 10_000 })
+  await editor(first).fill(base + addition, { timeout: 5_000 })
+  await expectInput(first, base + addition)
+  expect(await selected(first)).toBe(id)
+  await expectInput(other, base)
+  await send(scaffold, other, id)
+  await other.getByText('Only the previous version was sent', { exact: true }).first().waitFor({ timeout: 10_000 })
+  if (reload) await first.reload({ waitUntil: 'commit' })
+  offline = false
+  const conflict = first.locator('[data-draft-status="conflict"]')
+  await conflict.waitFor({ timeout: 20_000 })
+  expect(await conflict.innerText()).toContain('Another device sent the previous version. Your changes were not sent.')
+  expect(await conflict.innerText()).toContain(base + addition)
+  expect(await selected(first)).toBe(id)
+  await expectInput(other, '')
+  await conflict.getByRole('button', { name: 'Restore additions only' }).click({ timeout: 5_000 })
+  await expectInput(first, addition)
+  await expectInput(other, addition)
+  check(true)
+})
+
+it('sends B while another viewer edits A and returns to the latest version of A', async () => {
+  const { scaffold, pages: [first, other], check } = await replay('Answer in B')
+  const original = await create(first)
+  await editor(first).fill('保留草稿 A')
+  await first.locator('[data-draft-status="synced"]').waitFor({ timeout: 5_000 })
+  await openDraft(other, original, scaffold)
+  await expectInput(other, '保留草稿 A')
+  await first.getByTestId('draft-save-new').click()
+  await expect.poll(() => selected(first), { timeout: 5_000 }).toSatisfy(id => !!id && id !== original)
+  const next = (await selected(first))!
+  await expectInput(first, '')
+  expect(await selected(other)).toBe(original)
+  await editor(other).fill('另一窗口更新了草稿 A')
+  await other.locator('[data-draft-status="synced"]').waitFor({ timeout: 5_000 })
+  await editor(first).fill('仅发送 B')
+  await send(scaffold, first, next)
+  await first.getByText('Answer in B', { exact: true }).first().waitFor({ timeout: 10_000 })
+  await first.getByTestId('draft-back').click({ timeout: 10_000 })
+  await expect.poll(() => selected(first)).toBe(original)
+  await expectInput(first, '另一窗口更新了草稿 A')
+  await expectInput(other, '另一窗口更新了草稿 A')
+  expect(await selected(other)).toBe(original)
+  check()
+})
+
+it('shares an unsent follow-up when the second window restores an existing conversation', async () => {
+  const { scaffold, pages: [first, other], check } = await replay('Existing answer')
+  const original = await create(first)
+  await editor(first).fill('Draft follow-up example')
+  await send(scaffold, first, original)
+  await first.getByText('Existing answer', { exact: true }).first().waitFor({ timeout: 10_000 })
+  // Use the existing startup restoration path independently of the draft picker.
+  await other.evaluate((sessionId) => { localStorage.setItem('dsh.sessions.current', JSON.stringify({ sessionId })) }, original)
+  await other.reload()
+  await expect.poll(() => selected(other)).toBe(original)
+  await other.getByText('Existing answer', { exact: true }).first().waitFor({ timeout: 10_000 })
+  await editor(first).fill('追问尚未发送')
+  await expectInput(other, '追问尚未发送')
+  await editor(other).fill('追问已在另一窗口编辑')
+  await expectInput(first, '追问已在另一窗口编辑')
+  check()
+})
+
+it('shares the same composer between isolated browsers before and after the first turn', async () => {
+  const { scaffold, pages: [first, other], check } = await replay('First answer', 'Second answer')
+  const original = await create(first)
+  await editor(first).fill('第一条消息')
+  await first.locator('[data-draft-status="synced"]').waitFor({ timeout: 5_000 })
+  await openDraft(other, original, scaffold)
+  await expectInput(other, '第一条消息')
+  await editor(other).fill('第一条消息，已修改')
+  await expectInput(first, '第一条消息，已修改')
+  await send(scaffold, first, original)
+  await expectInput(other, '')
+  await other.getByText('First answer', { exact: true }).first().waitFor()
+  await editor(first).fill('继续追问')
+  await expectInput(other, '继续追问')
+  await send(scaffold, other, original)
+  await expectInput(first, '')
+  await first.getByText('Second answer', { exact: true }).first().waitFor()
+  expect(await selected(first)).toBe(original)
+  expect(await selected(other)).toBe(original)
+  check()
+})

@@ -103,6 +103,12 @@ export function registerToasts(
       }),
     }, ToastEntry<PropsRuntime<'workspace.toast', 'createFailed'>>)
     yield ctx.slots.register({
+      name: 'workspace.toast', key: 'draftSent', locale: 'workspace',
+      inject: (): ToastDisplayInjected<'draftSent'> => ({
+        display: (_notice, t) => ({ text: t('draft.sent'), tone: 'plain' }),
+      }),
+    }, ToastEntry<PropsRuntime<'workspace.toast', 'draftSent'>>)
+    yield ctx.slots.register({
       name: 'workspace.toast', key: 'forkRequiresOpen', locale: 'workspace',
       inject: (): ToastDisplayInjected<'forkRequiresOpen'> => ({
         display: (notice, t, dismiss) => ({

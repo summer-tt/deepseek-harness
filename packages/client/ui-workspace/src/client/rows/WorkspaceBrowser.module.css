@@ -25,6 +25,29 @@
   height: 100cqh;
 }
 
+.draftActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 0 8px 4px;
+}
+
+.draftActions button {
+  min-height: 32px;
+  padding: 4px 8px;
+  background: transparent;
+  border: none;
+  border-radius: var(--dsw-radius-sm);
+  color: var(--dsw-alias-label-secondary);
+  font-size: 13px;
+  line-height: 20px;
+  cursor: pointer;
+}
+
+.draftActions button:is(:hover, :focus-visible) {
+  color: var(--dsw-alias-link);
+}
+
 .iconButton {
   flex: none;
   display: inline-flex;

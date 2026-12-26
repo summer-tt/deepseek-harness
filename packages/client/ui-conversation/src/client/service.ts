@@ -27,6 +27,7 @@ import type {
 import type { PromptContentPart, QueueAction } from '@deepseek-ai/dsh-api-session-controller/types'
 import type { MessageId } from '@deepseek-ai/dsh-llm/types'
 import { ConversationError } from './error.ts'
+import type { DraftDelivery } from './input/shared-draft.ts'
 import type { ComposerBlocks } from './contract/composer-blocks.ts'
 import type {
   DraftAttachmentId, DraftAttachmentSerializationResult, SessionInputResolver, SubmitAttachment, SubmitOutcome,
@@ -39,6 +40,18 @@ import type { InputSubmitMode, SerializedPrompt } from './contract/composer-subm
  * test fake must supply.
  */
 export interface IConversation {
+  /**
+   * Persist the open composer's draft, including pending shared uploads.
+   * @param id - Session whose input should be saved.
+   * @returns A promise that rejects if the input is unavailable or synchronization fails.
+   */
+  flushDraft?(id: SessionId): Promise<void>
+  /**
+   * Check for draft content without opening a session.
+   * @param id - Session to inspect.
+   * @returns Whether its mounted input has text, attachments or a nonempty shared draft on either side of a conflict.
+   */
+  hasDraftContent?(id: SessionId): boolean
   /** The per-session input machine registry (SessionInputResolver face). */
   readonly input: SessionInputResolver
   /**
@@ -155,6 +168,13 @@ const ABSENT_UPLOAD_LIMIT = 2
 
 /** Scope-addressed conversation service (root singleton, provided as `conversation`). */
 export class ConversationController extends Service implements IConversation {
+  async flushDraft(id: SessionId): Promise<void> {
+    if (!this.input.flushDraft) throw new Error('Draft storage unavailable')
+    await this.input.flushDraft(id)
+  }
+
+  hasDraftContent(id: SessionId): boolean { return this.input.hasDraftContent?.(id) === true }
+
   /** The per-session input machine registry (SessionInputResolver face). */
   readonly input: SessionInputResolver
   /** The per-session composer-block registry. */
@@ -239,6 +259,7 @@ export class ConversationController extends Service implements IConversation {
    * @param signal - optional cancellation for the complete Host admission.
    * @param accept - called inside the Session's acceptance, before the echo renders, so the composer settles with it.
    * @param quoteRanges - explicit quote offsets in the serialized prompt.
+   * @param delivery - shared draft revision, optional retry identity and callbacks for tracking admission.
    * @returns the Host admission outcome; local attachment preparation failures reject.
    */
   async sendSession(
@@ -249,6 +270,7 @@ export class ConversationController extends Service implements IConversation {
     signal?: AbortSignal,
     accept?: () => void,
     quoteRanges?: SerializedPrompt['quoteRanges'],
+    delivery?: DraftDelivery,
   ): Promise<SubmitOutcome> {
     const attachments = this.resolveDraftAttachments(attachmentIds)
     const stillOwned = () => attachmentIds.every(id => this.draftAttachments.get(id)?.sessionId === session.sessionId)
@@ -295,10 +317,12 @@ export class ConversationController extends Service implements IConversation {
     const prompt: SerializedPrompt = quoteRanges === undefined ? { text } : { text, quoteRanges }
     const submission = session.beginSubmission({
       mode,
+      ...(delivery?.requestId ? { requestId: delivery.requestId } : {}),
       ...prompt,
       attachments: pendingAttachments,
       onAccept: () => {
         ownership.accepted = true
+        delivery?.accepted()
         accept?.()
         acceptance.resolve(undefined)
       },
@@ -325,9 +349,22 @@ export class ConversationController extends Service implements IConversation {
     }
     // An Inbox row can show the acceptance before the receipt; a receipt that fails afterwards changes
     // nothing here because the Host already holds the message.
-    const result = await Promise.race([session.prompt(content, mode, signal, submission.requestId), acceptance.promise])
+    const submit = async () => {
+      if (!delivery) return session.prompt(content, mode, signal, submission.requestId)
+      try { delivery.begin(submission.requestId) } catch (error) { submission.abandon(); throw error }
+      try {
+        return await session.prompt(content, mode, signal, submission.requestId, undefined, undefined, undefined,
+          delivery.version, delivery.draftGeneration)
+      } catch (error) {
+        if (!ownership.accepted) { delivery.failed(true); submission.abandon() }
+        throw error
+      }
+    }
+    const result = await Promise.race([submit(), acceptance.promise])
     if (result !== undefined && !result.ok) {
       const { error } = result
+      if (!ownership.accepted) delivery?.failed(error.code === 'session/prompt-persistence-uncertain'
+        || !error.code.startsWith('session/'))
       if (!ownership.accepted && error.code === 'session/attachment-invalid' && error.details.reason === 'FILE_NOT_STAGED') {
         // The Host does not identify which receipt expired. Offer retry only for unchanged image receipts in this send.
         this.fileUploads.update((draft) => {
@@ -341,6 +378,7 @@ export class ConversationController extends Service implements IConversation {
       }
       return { kind: 'error' }
     }
+    if (!ownership.accepted) delivery?.accepted()
     ownership.accepted = true
     // An accepted prompt whose echo already retired unobserved, as when its queue entry was removed.
     if (ownership.retiredUnobserved) this.releaseDraftAttachments(attachments)

@@ -29,6 +29,12 @@ describe('viewer endpoint classification', () => {
 })
 
 describe('owner-only namespaces', () => {
+  it.each(['allocateBlank', 'readDraft', 'writeDraft', 'listDrafts', 'followDraft', 'draftBlob'] as const)(
+    'keeps session/%s private even when the conversation is shared', (method) => {
+      expect(VIEWER_ENDPOINT_CLASSES[`session/${method}`]).toBe('owner-only')
+    },
+  )
+
   it('classifies every permission preset endpoint, read or write, as owner-only', () => {
     const presets = Object.entries(VIEWER_ENDPOINT_CLASSES)
       .filter(([endpoint]) => endpoint.startsWith('permissionPresets/'))
