@@ -17,6 +17,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { apply, inject } from '../src/client/index.ts'
 import { intentsFor } from '../src/client/shell/SidebarRight.tsx'
 import { registerSidebarShortcuts } from '../src/client/shortcuts.ts'
+import { installKeyboard } from '@deepseek-ai/dsh-client-shortcuts/src/client/dom.ts'
 import { ShortcutRegistry } from '@deepseek-ai/dsh-client-shortcuts/src/client/registry.ts'
 import type { SidebarRightTabInfo, SidebarRightTabMenuOwnerProps } from '../src/client/contract/slots.ts'
 import type { createSidebarRightStore } from '../src/client/stores.ts'
@@ -86,7 +87,7 @@ async function mountSeat(viewportWidth = 1440, canShow = true, entryCount = 0, o
   const locale = new LocaleRuntime(runtime.ctx)
   runtime.ctx.provide('locale', locale)
   const catalog = createSnapshotStore<readonly ShortcutCatalogEntry[]>([])
-  runtime.ctx.provide('shortcuts', { register: () => () => {}, catalog } as never)
+  runtime.ctx.provide('shortcuts', { register: () => () => {}, catalog, runtime: 'desktop' } as never)
   runtime.slots.installLocale(locale)
   await runtime.mount({ inject: [...injectMenus], apply: applyMenus }, syncedConfig({ resolutionTimeoutMs: 1000 }))
   await runtime.declare({
@@ -492,6 +493,89 @@ describe('RightbarSeat presentation', () => {
     expect(document.activeElement?.hasAttribute('data-dockkit-pane')).toBe(true)
     expect(cycle(true)).toBe('handled')
     expect(h.controller.active()?.id).toBe(first.id)
+  })
+
+  it.each(['macos', 'windows', 'linux'] as const)('cycles through a focused terminal without PTY input on %s', async (platform) => {
+    const h = await mountSeat(1920, true, 0, false, true)
+    const registry = new ShortcutRegistry('desktop', platform)
+    h.runtime.ctx.effect(() => registerSidebarShortcuts(registry, h.controller, h.runtime.ctx.locale.bind('sidebarRight'), vi.fn()))
+    h.runtime.ctx.effect(() => installKeyboard(window, registry, undefined, platform !== 'linux'))
+    const bindings = registry.catalog.getSnapshot()
+    act(() => { h.catalog.set(bindings) })
+    const output: string[] = []
+    const input = document.createElement('textarea')
+    input.className = 'xterm-helper-textarea'
+    input.addEventListener('keydown', (event) => {
+      output.push(event.shiftKey ? '\x1b[Z' : '\t')
+      event.preventDefault()
+      event.stopPropagation()
+    }, true)
+    const attach = (node: HTMLDivElement | null): void => { node?.append(input) }
+    function WritableTerminal({ useTabInfo }: PropsRuntime<'sidebar.right.pane.tab'>) {
+      const { visible } = useTabInfo().tab
+      useEffect(() => {
+        let current = visible
+        queueMicrotask(() => { if (current) input.focus() })
+        return () => { current = false }
+      }, [visible])
+      return <div className="xterm" ref={attach} />
+    }
+    act(() => {
+      h.runtime.ctx.sidebarRightTabs.register({ id: 'test/terminal', kind: 'terminal', multiple: true, title: () => 'Terminal' })
+      h.runtime.slots.register({ name: 'sidebar.right.pane.tab', key: 'test/terminal' }, WritableTerminal)
+    })
+    const a = h.open('A.txt')
+    act(() => { h.controller.openTab('terminal') })
+    const terminal = h.controller.active()!
+    const b = h.open('B.txt')
+    const left = h.layout().activePaneId
+    act(() => { h.controller.split() })
+    const right = h.layout().activePaneId
+    const other = h.open('other.txt')
+    const press = (shiftKey = false, repeat = false, ctrlKey = true): void => {
+      const event = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, code: 'Tab', key: 'Tab', ctrlKey, shiftKey, repeat })
+      act(() => { document.activeElement!.dispatchEvent(event) })
+      expect(event.defaultPrevented).toBe(true)
+      expect(getPane(h.layout(), right).activeTabId).toBe(other.id)
+    }
+    element(h.view.container, `[data-dockkit-tab="${b.id}"]`).focus()
+    press()
+    expect(getPane(h.layout(), left).activeTabId).toBe(a.id)
+    for (const shift of [false, true]) {
+      if (shift) press(true)
+      press(shift)
+      expect(getPane(h.layout(), left).activeTabId).toBe(terminal.id)
+      // Simulate a writable connection becoming ready after the pane commits.
+      await act(async () => { await Promise.resolve() })
+      expect(document.activeElement).toBe(input)
+      press(shift, true)
+      expect(getPane(h.layout(), left).activeTabId).toBe(terminal.id)
+      press(shift)
+      expect(getPane(h.layout(), left).activeTabId).toBe(shift ? a.id : b.id)
+      expect(output).toEqual([])
+      press(shift)
+      expect(getPane(h.layout(), left).activeTabId).toBe(shift ? b.id : a.id)
+    }
+    press(true)
+    input.focus()
+    press(false, false, false)
+    press()
+    expect(getPane(h.layout(), left).activeTabId).toBe(b.id)
+    expect(output).toEqual(['\t'])
+    press(true)
+    input.focus()
+    act(() => { h.catalog.set([]) })
+    press()
+    expect(output).toEqual(['\t', '\t'])
+    act(() => { h.catalog.set(bindings) })
+    const external = document.createElement('div')
+    external.className = 'xterm'
+    h.view.container.append(external)
+    external.append(input)
+    input.focus()
+    press(true)
+    expect(output.at(-1)).toBe('\x1b[Z')
+    expect(getPane(h.layout(), left).activeTabId).toBe(terminal.id)
   })
 
   it('focuses the dock on expansion while leaving floating focus alone on collapse', async () => {

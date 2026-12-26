@@ -159,7 +159,7 @@ None; this package neither assembles nor sends a provider request.
 - **Undo is not exposed.** The recorded sequence is stepped only through the `@internal` service methods; product controls are deliberately absent.
 - **Titles are fixed at open time.** A type's `title(address)` is captured into the record; a live title comes only from the optional title seat.
 - **No content navigation stack.** Stepping back replays layout operations; an editor-style back/forward over visited content is not built.
-- **Tab cycling is local Desktop input.** `Ctrl+Tab` and `Ctrl+Shift+Tab` cycle pages only while a visible sidebar pane owns focus: an embedded terminal or an open menu takes the gesture first, and Web declares no default binding. An open modal consumes the gesture without cycling while focus sits in the page region, as it does for every other command that declares no allowed modals; focus inside an input leaves the gesture to the editor instead.
+- **Tab cycling is local Desktop input.** In a focused sidebar terminal, the sidebar captures `Ctrl+Tab` and `Ctrl+Shift+Tab` before xterm when bound to a cycling command. Cycling continues even when a writable terminal takes focus automatically. Holding a key cycles once, and neither gesture sends terminal input. Plain `Tab` still reaches the shell for completion. An open menu takes the gesture first. A modal blocks cycling and consumes the gesture in the page region, while an input retains its own keyboard handling. Web declares no default binding.
 
 <a id="dev-note"></a>
 ### Dev Note

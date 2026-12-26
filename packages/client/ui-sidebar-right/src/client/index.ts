@@ -26,7 +26,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-context-menu/client'
  */
 import type {} from '@deepseek-ai/dsh-client-shortcuts/client'
 import { observeSidebarFocus } from './focus.ts'
-import { registerSidebarShortcuts } from './shortcuts.ts'
+import { observeTerminalTabCycle, registerSidebarShortcuts } from './shortcuts.ts'
 import type { Context as ClientContext } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-client-resources/client'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
@@ -199,6 +199,9 @@ export function apply(ctx: ClientContext): void {
     void ctx.shortcuts.closeWindow().catch((error: unknown) => { console.error('Window close failed', error) })
   }), 'ui-sidebar-right: shortcuts')
   if (typeof document !== 'undefined') ctx.effect(() => observeSidebarFocus(document), 'ui-sidebar-right: focus')
+  if (typeof document !== 'undefined' && ctx.shortcuts.runtime === 'desktop') {
+    ctx.effect(() => observeTerminalTabCycle(document, ctx.shortcuts, controller), 'ui-sidebar-right: terminal tab cycling')
+  }
 
   ctx.effect(() => {
     const handle = createSidebarRightStore(() => defaultSeed(tabs))
