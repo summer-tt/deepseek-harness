@@ -79,6 +79,58 @@ function outlineOf(ctx: Context, session: Session): readonly TurnOutlineEntry[] 
   return ctx.sessionProjections.getProjections(session).values.turnOutline as readonly TurnOutlineEntry[]
 }
 
+describe('user input positions', () => {
+  it('publishes only human event positions and preserves them across unrelated events', async () => {
+    const { ctx, session } = await harness(true)
+    const changes: SessionSeq[] = []
+    ctx.sessionProjections.onChanged((_session, key, _value, seq) => {
+      if (key === 'userInputPositions') changes.push(seq)
+    })
+    const initial = appendPrompt(session, 'outside a turn')
+    session.append('turn/start', { turn: 1 })
+    const first = appendPrompt(session, 'first')
+    session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'context' }], source: { kind: 'test-injector', form: 'relay' },
+    }), { surfaceOp: 'append' })
+    appendAssistant(session, 1, 1, 'answer')
+    const steer = appendPrompt(session, 'steer')
+    endTurn(session, 1)
+    appendPrompt(session, 'between turns')
+    session.append('turn/start', { turn: 3 })
+    const last = appendPrompt(session, 'next')
+    const positions = [{ turn: 1, seq: first }, { turn: 1, seq: steer }, { turn: 3, seq: last }]
+    expect(ctx.sessionProjections.getProjections(session).values.userInputPositions).toEqual(positions)
+    expect(changes).toEqual([initial, first, steer, last])
+    expect(checkpointRowsOf(ctx, session).userInputPositions?.val).toEqual({ openTurn: 3, positions })
+  })
+
+  it('restores an open turn and removes withdrawn inputs across later turns on replay', async () => {
+    const { ctx, session } = await harness(true)
+    session.append('turn/start', { turn: 1 })
+    const kept = appendPrompt(session, 'kept')
+    const checkpoint = checkpointRowsOf(ctx, session)
+    const extra = appendPrompt(session, 'kept steer')
+    const cut = appendPrompt(session, 'withdrawn steer')
+    endTurn(session, 1)
+    session.append('turn/start', { turn: 2 })
+    const end = appendPrompt(session, 'withdrawn next turn')
+    session.append('user/message', createUserMessage({ content: [], source: { kind: 'dsh-rewind' } }), {
+      surfaceOp: { op: 'replace', startSeq: cut, endSeq: end }, sourceEventSeqs: [cut, end],
+    })
+    session.append('turn/start', { turn: 3 })
+    const next = appendPrompt(session, 'new branch')
+    const log = logOf(session)
+    const full = restoreCheckpoint(ctx, {}, log)
+    expect(full.snapshot.values.userInputPositions).toEqual([{ turn: 1, seq: kept }, { turn: 1, seq: extra }, { turn: 3, seq: next }])
+    expect(restoreCheckpoint(ctx, checkpoint, log)).toEqual(full)
+    const row = checkpoint.userInputPositions!
+    const duplicate = { turn: 1, seq: kept }
+    const invalid = { ...row, val: { openTurn: 1, positions: [duplicate, duplicate] } }
+    expect(restoreCheckpoint(ctx, { userInputPositions: invalid }, log)).toEqual(full)
+    expect(restoreCheckpoint(ctx, { userInputPositions: { ...row, ver: 0 } }, log)).toEqual(full)
+  })
+})
+
 describe('turn outline projection unit', () => {
   it('exposes the turn boundary as a branded event identity', () => {
     expectTypeOf<TurnOutlineEntry['seq']>().toEqualTypeOf<ReturnType<typeof SessionSeq>>()
@@ -299,8 +351,10 @@ describe('turn outline projection unit', () => {
     expect('turnOutline' in ctx.sessionProjections.getProjections(session).values).toBe(false)
     const fiber = await ctx.plugin(SessionTurnOutlinePlugin)
     session.append('turn/start', { turn: 1 })
+    expect(ctx.sessionProjections.getProjections(session).values.userInputPositions).toEqual([])
     expect('turnOutline' in ctx.sessionProjections.getProjections(session).values).toBe(true)
     await fiber.dispose()
+    expect(ctx.sessionProjections.getProjections(session).values).not.toHaveProperty('userInputPositions')
     expect('turnOutline' in ctx.sessionProjections.getProjections(session).values).toBe(false)
   })
 

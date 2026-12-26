@@ -23,7 +23,7 @@ import { z } from 'zod'
 import type { ZodType } from 'zod'
 import { SessionSeq, type SessionEvent } from '@deepseek-ai/dsh-session'
 import type { ProjectionDefinition } from '@deepseek-ai/dsh-session-projection'
-import type { TurnOutlineEntry, TurnOutlineState } from './types.ts'
+import type { TurnOutlineEntry, TurnOutlineState, UserInputPosition } from './types.ts'
 
 /** Prompt budget: one rail-card line (13px over ~276px), ASCII worst case included. */
 const PROMPT_PREVIEW_LIMIT = 50
@@ -59,6 +59,49 @@ function preview(content: MessageContent, limit: number): string {
 }
 
 const eventSeq = z.number().int().nonnegative().transform(SessionSeq)
+
+function rewindStart(event: SessionEvent<'user/message'>): SessionSeq | undefined {
+  const kind: string = event.data.source.kind
+  if (kind === 'dsh-rewind' && event.surfaceOp !== 'append'
+    && event.sourceEventSeqs?.includes(event.surfaceOp.startSeq)) return event.surfaceOp.startSeq
+  return undefined
+}
+
+interface InputState {
+  readonly openTurn: number | null
+  readonly positions: readonly UserInputPosition[]
+}
+
+const positionsSchema: ZodType<readonly UserInputPosition[]> = z.array(z.object({
+  turn: z.number().int().nonnegative(),
+  seq: eventSeq,
+}).strict()).refine(entries => entries.every((entry, i) => entry.seq > (entries[i - 1]?.seq ?? -1)),
+  'user input positions must be strictly increasing by event sequence')
+
+/** Exact input locations. Turn boundaries alone preserve the published array. */
+export const userInputPositionsProjectionDefinition = {
+  key: 'userInputPositions',
+  stateVersion: 1,
+  stateSchema: z.object({ openTurn: z.number().int().nonnegative().nullable(), positions: positionsSchema }).strict(),
+  init: (): InputState => ({ openTurn: null, positions: [] }),
+  apply: (state, event) => {
+    switch (event.type) {
+      case 'turn/start': return { ...state, openTurn: event.data.turn }
+      case 'turn/end': return { ...state, openTurn: null }
+      case 'user/message': {
+        const start = rewindStart(event)
+        if (start !== undefined) {
+          const index = state.positions.findIndex(input => input.seq >= start)
+          return { openTurn: null, positions: index < 0 ? state.positions : state.positions.slice(0, index) }
+        }
+        if (state.openTurn === null || event.surfaceOp !== 'append' || event.data.source.kind !== 'user') return state
+        return { ...state, positions: [...state.positions, { turn: state.openTurn, seq: event.seq }] }
+      }
+      default: return state
+    }
+  },
+  wire: { viewSchema: positionsSchema, view: state => state.positions, summary: false },
+} satisfies ProjectionDefinition<'userInputPositions', InputState>
 
 const turnOutlineEntriesSchema: ZodType<readonly TurnOutlineEntry[]> = z.array(z.object({
   turn: z.number().int().nonnegative(),
@@ -129,11 +172,8 @@ export const turnOutlineProjectionDefinition = {
         }
       }
       case 'user/message': {
-        const sourceKind: string = event.data.source.kind
-        if (sourceKind === 'dsh-rewind' && event.surfaceOp !== 'append'
-          && event.sourceEventSeqs?.includes(event.surfaceOp.startSeq)) {
-          return rewind(state, event.surfaceOp.startSeq)
-        }
+        const start = rewindStart(event)
+        if (start !== undefined) return rewind(state, start)
         if (event.data.source.kind !== 'user') return state
         const last = state.turns.at(-1)
         if (last === undefined || last.prompt !== '') return state

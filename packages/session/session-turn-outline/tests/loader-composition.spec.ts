@@ -78,10 +78,10 @@ describe('real Loader composition', () => {
 
     const session = await createLiveSession(loaded, { id: brandString<SessionId>('composed') })
     const boundary = session.append('turn/start', { turn: 1 }).seq
-    session.append('user/message', createUserMessage({
+    const prompt = session.append('user/message', createUserMessage({
       content: [{ type: 'text', text: 'composed prompt' }],
       source: { kind: 'user' },
-    }), { surfaceOp: 'append' })
+    }), { surfaceOp: 'append' }).seq
     session.append('assistant/message', {
       stream: [],
       turn: 1,
@@ -103,6 +103,7 @@ describe('real Loader composition', () => {
       surfaceOp: { op: 'replace', startSeq: cut, endSeq: cut }, sourceEventSeqs: [cut],
     })
     const next = session.append('turn/start', { turn: 3 }).seq
+    expect(loaded.sessionProjections.getProjections(session).values.userInputPositions).toEqual([{ turn: 1, seq: prompt }])
     expect(loaded.sessionProjections.getProjections(session).values.turnOutline).toEqual([
       { turn: 1, seq: boundary, prompt: 'composed prompt', response: 'composed answer' },
       { turn: 3, seq: next, prompt: '', response: '' },

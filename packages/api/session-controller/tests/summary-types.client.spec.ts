@@ -20,6 +20,8 @@ import type { SessionProjectionSnapshot } from '../src/client/sessions/manager.t
 function contract(summary: SessionSummary, full: SessionProjectionSnapshot): void {
   // @ts-expect-error turnOutline is excluded from Session summary values
   void summary.projectionValues?.turnOutline
+  // @ts-expect-error userInputPositions is excluded from Session summary values
+  void summary.projectionValues?.userInputPositions
   // @ts-expect-error sessionStats is excluded from Session summary values
   void summary.projectionValues?.sessionStats
   // @ts-expect-error todos is excluded from Session summary values
@@ -33,7 +35,7 @@ function contract(summary: SessionSummary, full: SessionProjectionSnapshot): voi
   const outline: readonly unknown[] | undefined = full.values.turnOutline
   const todos: readonly TodoItem[] | null | undefined = full.values.todos
   const limits = full.values.imageLimits
-  void [title, outline, todos, limits]
+  void [title, outline, full.values.userInputPositions, todos, limits]
 }
 
 describe('session summary projection types', () => {
