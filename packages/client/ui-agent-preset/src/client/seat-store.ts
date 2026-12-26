@@ -21,10 +21,11 @@ import type { Context as ClientContext } from '@deepseek-ai/cordis'
 // Type-only: pulls the ctx.remote merge into this program.
 import type {} from '@deepseek-ai/dsh-api-remotes/client'
 import type { SessionSummary } from '@deepseek-ai/dsh-api-session-controller/client'
+import type { SessionHost } from '@deepseek-ai/dsh-client-ui-workspace/client'
 import { createSnapshotStore, type SnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type {} from '@deepseek-ai/dsh-agent-preset-registry/types'
 import { presetOptions, readRoster } from './settings-store.ts'
-import type { AgentPresetOption } from './settings-store.ts'
+import type { AgentPresetOption, RosterRead } from './settings-store.ts'
 
 /** Hero-chip snapshot. */
 export interface AgentPresetSeatState {
@@ -69,6 +70,17 @@ const UNCHANGED: AgentPresetApplyOutcome = { kind: 'unchanged' }
 /** The Session summary fields a chip reads about its current Session. */
 type SeatSession = Pick<SessionSummary, 'id' | 'blank' | 'projectionValues'>
 
+interface PresetTarget {
+  host: SessionHost
+  generation: number
+  id: SessionSummary['id']
+  local: boolean
+}
+
+function sameTarget(a: PresetTarget | undefined, b: PresetTarget | undefined): boolean {
+  return a?.host === b?.host && a?.generation === b?.generation && a?.id === b?.id
+}
+
 /** Stages the next session's preset and applies it when one appears. */
 export class AgentPresetSeatController {
   /** Chip snapshot the renderer subscribes to. */
@@ -88,6 +100,9 @@ export class AgentPresetSeatController {
 
   /** Only the newest roster read may publish after overlapping refreshes. */
   private loadGeneration = 0
+  private loadedTarget: PresetTarget | undefined
+  private bound = false
+  private loading: AbortController | undefined
   /** Completion of the active Host selection; Settings choices wait before staging. */
   private pendingSelection: Promise<undefined> | undefined
 
@@ -107,14 +122,71 @@ export class AgentPresetSeatController {
     this.staged.introduce = false
   }
 
+  private hosts() {
+    const source: Partial<Pick<ClientContext, 'get'>> = this.ctx
+    return source.get?.('sessionHosts')
+  }
+
+  private target(session: SeatSession | undefined): PresetTarget | undefined {
+    const hosts = this.hosts()
+    if (!hosts || !session) return undefined
+    const host = hosts.forSession(session.id)
+    if (!host) return undefined
+    const snapshot = hosts.directory.getSnapshot()
+    const info = snapshot.hosts.find(({ ref }) => ref.providerId === host.ref.providerId && ref.hostId === host.ref.hostId)
+    if (info?.phase !== 'ready' || snapshot.pendingProviders.includes(host.ref.providerId)) return undefined
+    return { id: session.id, host, generation: info.generation, local: host === hosts.local }
+  }
+
+  private local(session: SeatSession | undefined): boolean {
+    return session === undefined || !this.hosts() || this.target(session)?.local === true
+  }
+
+  /** Keep a retained seat in sync when ownership arrives late or a Host disconnects. */
+  watchHost(): () => void {
+    const hosts = this.hosts()
+    const stop = hosts?.directory.subscribe(() => {
+      const session = this.currentSession()
+      if (session && !sameTarget(this.target(session), this.loadedTarget)) void this.load()
+    })
+    return () => {
+      stop?.()
+      this.loading?.abort()
+      this.loadGeneration++
+    }
+  }
+
+  private async roster(target: PresetTarget, signal: AbortSignal): Promise<RosterRead> {
+    try {
+      return { ok: true, value: await target.host.readAgentPresets(signal) }
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) }
+    }
+  }
+
   /**
    * Read the roster and open the chip on the Host-effective default.
   * @returns once the snapshot reflects the host.
   */
   async load(): Promise<void> {
     const generation = ++this.loadGeneration
-    const roster = await readRoster(this.ctx)
-    if (generation !== this.loadGeneration) return
+    this.loading?.abort()
+    this.loading = new AbortController()
+    const initial = this.currentSession()
+    const target = this.target(initial)
+    if (initial && this.hosts()) this.bound = true
+    if (!sameTarget(this.loadedTarget, target)) {
+      this.loadedTarget = target
+      this.composed = undefined
+      this.set({ options: [], current: '', error: null, introduce: false })
+    }
+    if (initial && this.hosts() && !target) {
+      this.set({ options: [], current: '', error: 'Session Host is unavailable' })
+      return
+    }
+    const valid = () => generation === this.loadGeneration && sameTarget(target, this.target(this.currentSession()))
+    const roster = target ? await this.roster(target, this.loading.signal) : await readRoster(this.ctx)
+    if (!valid()) return
     if (!roster.ok) {
       // A roster refresh can finish after a selection; leave its announcement for the chip.
       const announced = this.store.getSnapshot().error
@@ -126,22 +198,25 @@ export class AgentPresetSeatController {
     const session = this.currentSession()
     if (session !== undefined && presetOf(session) === undefined) {
       const preset = await this.readComposed(session.id)
-      if (generation !== this.loadGeneration) return
+      if (!valid()) return
       this.composed = preset === undefined ? undefined : { sessionId: session.id, preset }
     }
     // Read after the waits above: a selection refused during either keeps its announcement for the chip.
     const error = this.store.getSnapshot().error
+    const options = presetOptions(presets)
+    const current = this.shown(session)
+    const unavailable = target && current !== '' && !options.some(option => option.id === current)
     this.set({
-      options: presetOptions(presets),
+      options,
       // Staged pick first, then the composition the current session
       // already carries, then the Host-effective default. The middle term is
       // what keeps a late-landing load from regressing the display after
       // an applied stage was consumed — the chip mounts (and loads) only
       // once the flow's session is current, so the reply can arrive after
       // apply() already composed it.
-      current: this.shown(session),
-      error: typeof error === 'object' ? error : null,
-      introduce: this.staged.introduce,
+      current,
+      error: unavailable ? 'Saved preset unavailable. Select another preset.' : typeof error === 'object' ? error : null,
+      introduce: this.local(session) && this.staged.introduce,
     })
     await this.apply()
   }
@@ -163,6 +238,7 @@ export class AgentPresetSeatController {
 
   /** The preset the chip names: the stage, then the current Session's preset, then the Host-effective default without one. */
   private shown(session: SeatSession | undefined): string {
+    if (session && !this.local(session)) return this.presetOfSession(session) ?? ''
     return this.staged.id ?? (session === undefined ? this.fallback : this.presetOfSession(session) ?? '')
   }
 
@@ -184,6 +260,15 @@ export class AgentPresetSeatController {
   async select(id: string): Promise<AgentPresetApplyOutcome> {
     if (this.store.getSnapshot().busy) return UNCHANGED
     const session = this.currentSession()
+    // A detached Session chip must never turn a stale click into a local hero pick.
+    if (!session && this.bound) return UNCHANGED
+    if (session && this.hosts()) {
+      const target = this.target(session)
+      if (!target || !sameTarget(target, this.loadedTarget) || !this.store.getSnapshot().options.some(option => option.id === id)) {
+        return { kind: 'refused', reason: 'Preset unavailable on the current Session Host' }
+      }
+      if (session.blank && !target.local) return this.presetOfSession(session) === id ? UNCHANGED : this.commit(session, id)
+    }
     if (session !== undefined && !session.blank) {
       if (session.projectionValues?.agentPresetSelectable !== true || this.presetOfSession(session) === id) return UNCHANGED
       return await this.commit(session, id)
@@ -224,7 +309,7 @@ export class AgentPresetSeatController {
    */
   blankSessionId(): SessionSummary['id'] | undefined {
     const session = this.currentSession()
-    return session?.blank === true ? session.id : undefined
+    return session?.blank === true && this.local(session) ? session.id : undefined
   }
 
   /**
@@ -240,7 +325,7 @@ export class AgentPresetSeatController {
   ): Promise<string | undefined> {
     while (this.pendingSelection !== undefined) await this.pendingSelection
     const session = this.currentSession()
-    if (session === undefined || !session.blank || session.id !== expectedSessionId) return undefined
+    if (session === undefined || !session.blank || session.id !== expectedSessionId || !this.local(session)) return undefined
     this.stage(id)
     const outcome = await this.apply()
     return outcome.kind === 'refused' ? outcome.reason : undefined
@@ -265,7 +350,7 @@ export class AgentPresetSeatController {
     if (this.store.getSnapshot().busy) return UNCHANGED
     const staged = this.staged.id
     const session = this.currentSession()
-    if (staged === undefined) {
+    if (staged === undefined || !this.local(session)) {
       const current = this.shown(session)
       const shown = this.store.getSnapshot()
       if (current !== shown.current) this.set({ current })
@@ -291,18 +376,22 @@ export class AgentPresetSeatController {
     session: Pick<SessionSummary, 'id' | 'projectionValues'>,
     id: string,
   ): Promise<AgentPresetApplyOutcome> {
+    const target = this.target(this.currentSession())
+    const valid = () => !this.hosts() || (target !== undefined && sameTarget(target, this.target(this.currentSession())))
     const completion = Promise.withResolvers<undefined>()
     this.pendingSelection = completion.promise
     const refuse = (reason: string): AgentPresetApplyOutcome => {
+      if (!valid()) return UNCHANGED
       this.set({
         error: { reason, preset: this.store.getSnapshot().options.find(option => option.id === id) ?? { id } },
-        current: this.staged.id ?? this.presetOfSession(session) ?? '',
+        current: (target?.local === false ? undefined : this.staged.id) ?? this.presetOfSession(session) ?? '',
       })
       return { kind: 'refused', reason }
     }
     try {
       this.set({ busy: true, error: null })
       const result = await this.ctx.remote.agentPresets.select(session.id, id)
+      if (!valid()) return UNCHANGED
       if (!result.ok) {
         const { error } = result
         // Prefer the bare cause; the Toast already names the rejected preset.
@@ -312,7 +401,7 @@ export class AgentPresetSeatController {
         return refuse(refusal)
       }
       this.composed = { sessionId: session.id, preset: result.value }
-      this.set({ current: this.staged.id ?? result.value })
+      this.set({ current: (target?.local === false ? undefined : this.staged.id) ?? result.value })
       return result.value === id ? { kind: 'applied' } : UNCHANGED
     } catch (error) {
       return refuse(error instanceof Error ? error.message : String(error))

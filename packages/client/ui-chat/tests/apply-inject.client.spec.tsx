@@ -275,6 +275,57 @@ describe('Chat inject API', () => {
     }
   })
 
+  it.each(['both', 'seekHistory', 'holdsSeekAuthority'])('uses ordinary paging when missing %s', async (missing) => {
+    const b = await bench()
+    try {
+      const peekHistory = vi.fn()
+      const session = b.rootReference.binding.session
+      Object.assign(session, { peekHistory })
+      if (missing !== 'holdsSeekAuthority') Object.assign(session, { seekHistory: undefined })
+      if (missing !== 'seekHistory') Object.assign(session, { holdsSeekAuthority: undefined })
+      const { injected } = b.chatViewApi(b.rootReference)
+      expect(injected.readWindow).toBeUndefined()
+      expect(injected.readRange).toBeUndefined()
+      expect(injected.createHistoryAssembler).toBeUndefined()
+      expect(injected.holdsHistoryAuthority).toBeUndefined()
+      await injected.loadThrough(SessionSeq(42))
+      injected.loadOlder()
+      expect(b.session.loadThrough).toHaveBeenCalledExactlyOnceWith(42)
+      expect(b.session.loadOlder).toHaveBeenCalledExactlyOnceWith({ deferConsumption: true })
+      expect(peekHistory).not.toHaveBeenCalled()
+    } finally {
+      await b.runtime.dispose()
+    }
+  })
+
+  it('rejects a cached page and stops exact reads when its authority check disappears', async () => {
+    const b = await bench()
+    try {
+      const authority = {
+        generation: 1, historyVersion: 'v1', address: { kind: 'session', sessionId: ROOT }, binding: { browser: true },
+      } as const
+      const page = {
+        entries: [{ type: 'event', event: { type: 'turn/start', seq: SessionSeq(0), time: 0, data: { turn: 1 } } }],
+        startSeq: 0, endSeq: 1, historyVersion: 'v1', authority,
+      } as const
+      const peekHistory = vi.fn(() => page)
+      const seekHistory = vi.fn(async () => page)
+      const session = b.rootReference.binding.session
+      Object.assign(session, { peekHistory, seekHistory, holdsSeekAuthority: () => true } satisfies Partial<ISession>)
+      const { injected } = b.chatViewApi(b.rootReference)
+      expect(injected.readRange?.(0, 1, true)).toBe(page)
+      expect(injected.holdsHistoryAuthority?.(authority)).toBe(true)
+      Object.assign(session, { holdsSeekAuthority: undefined })
+      expect(injected.holdsHistoryAuthority?.(authority)).toBe(false)
+      expect(injected.readRange?.(0, 1, true)).toBeUndefined()
+      expect(await injected.readWindow?.(0)).toBeUndefined()
+      expect(peekHistory).toHaveBeenCalledOnce()
+      expect(seekHistory).not.toHaveBeenCalled()
+    } finally {
+      await b.runtime.dispose()
+    }
+  })
+
   it('loads older history and forks through Workspace navigation', async () => {
     const b = await bench()
     const { injected } = b.chatViewApi(b.rootReference)
@@ -307,11 +358,12 @@ describe('Chat inject API', () => {
       return turn
     }
     const { forkAt } = injected
-    if (forkAt === undefined) throw new Error('missing fork callback')
     const rendered = await replace(17)
     await b.runtime.sessions.updateSessionSnapshot(ROOT, (state) => { state.historyAvailability = 'cached' })
+    injected.forkAt(17)
     forkAt(17, rendered)
     expect(forkCreated).not.toHaveBeenCalled()
+    expect(track).not.toHaveBeenCalled()
     await b.runtime.sessions.updateSessionSnapshot(ROOT, (state) => {
       state.openState = 'open'
       state.historyAvailability = 'confirmed'

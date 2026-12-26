@@ -319,6 +319,78 @@ export interface SessionCreateWithInitialModelRequest extends SessionCreateReque
   readonly initialModelSelection: ModelSelection
 }
 
+/** A local Workspace blank, or the exact existing unsubmitted blank to open again. */
+export interface SessionLocalBlankRequest {
+  readonly workspaceId: WorkspaceId
+  readonly sessionId?: SessionId
+  readonly agentPreset?: string
+}
+
+/** A window's stable identity for a single interactive open, never a caller-selected Session id. */
+export interface SessionAllocateBlankRequest {
+  readonly workspaceId: WorkspaceId
+  readonly openRequestId: string
+  /** Origin relay generation guard, stripped before native allocation. */
+  readonly hostObservation?: string
+  readonly agentPreset?: string
+}
+
+export interface SessionAllocateBlankValue extends SessionCreateValue {
+  readonly replayed: boolean
+}
+
+export interface SessionDraftRequest {
+  readonly sessionId: SessionId
+  readonly draftGeneration?: string
+}
+
+export interface SessionWriteDraftRequest extends SessionDraftRequest {
+  readonly version: number
+  readonly document: string
+  readonly summary: string
+  readonly attachmentCount: number
+  readonly title?: string
+}
+
+export interface SessionDraftSummary {
+  readonly sessionId: SessionId
+  readonly generation?: string
+  readonly configured?: boolean
+  readonly version: number
+  readonly updatedAt: number
+  readonly summary: string
+  readonly attachmentCount: number
+  readonly title?: string
+  readonly viewers: number
+}
+
+export interface SessionDraftValue extends SessionDraftSummary {
+  readonly document: string
+  readonly sentVersion?: number
+}
+
+export interface SessionDraftListRequest {
+  readonly workspaceId: WorkspaceId
+}
+
+export interface SessionDraftListValue {
+  readonly items: readonly SessionDraftSummary[]
+}
+
+export interface SessionDraftBlobRequest extends SessionDraftRequest {
+  readonly blobId: string
+  readonly offset: number
+  readonly data?: string
+  readonly total?: number
+}
+
+export interface SessionDraftBlobValue {
+  readonly blobId: string
+  readonly offset: number
+  readonly total: number
+  readonly data?: string
+}
+
 /** Session creation response value. */
 export interface SessionCreateValue {
   /** The created or reused Session, which may differ from the requested `sessionId`. */
@@ -367,6 +439,9 @@ export interface SessionForkValue {
 
 /** Session prompt request. */
 export interface SessionPromptRequest {
+  readonly draftGeneration?: string
+  /** Only interactive submissions of an acknowledged shared draft supply its version. */
+  readonly draftVersion?: number
   /** Client-minted identity persisted on the accepted inbox input, including empty continuation. */
   readonly requestId: SessionRequestId
   readonly sessionId: SessionId

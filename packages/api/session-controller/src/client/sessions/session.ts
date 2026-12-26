@@ -348,6 +348,8 @@ export class Session implements SessionFace {
     expectedTurn?: SessionPromptRequest['expectedTurn'],
     expectedRouteEpoch?: string,
     queueEditDelivery?: SessionPromptRequest['queueEditDelivery'],
+    draftVersion?: number,
+    draftGeneration?: string,
   ): Promise<RemoteResult<{ accepted: true }>> {
     if (queueEditDelivery !== undefined && (requestId === undefined || !this.canUpdateQueue())) {
       if (requestId !== undefined && queueEditDelivery === 'send') this.retireFailedSubmission(requestId)
@@ -384,6 +386,8 @@ export class Session implements SessionFace {
         ...(expectedTurn === undefined ? {} : { expectedTurn }),
         ...(expectedRouteEpoch === undefined ? {} : { expectedRouteEpoch }),
         ...(queueEditDelivery === undefined ? {} : { queueEditDelivery }),
+        ...(draftVersion === undefined ? {} : { draftVersion }),
+        ...(draftGeneration === undefined ? {} : { draftGeneration }),
       }, signal)
     } else if (expectedTurn !== undefined) {
       result = { ok: false, error: new RemoteError('gateway/bad-request', 'conditional steering requires an ordinary Session', {}) }

@@ -1,11 +1,13 @@
 /** Session Remote owner: cold reads, explicit Agent commands, and live control state. */
 
+import { createHash } from 'node:crypto'
+import { basename, join } from 'node:path'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { Context, Service, type Volatile } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { errorChain, type MessageSource } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-client-file-upload'
-import { SessionSeq, type SessionId } from '@deepseek-ai/dsh-session'
+import { SessionSeq, type Session, type SessionHeader, type SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionObservation } from '@deepseek-ai/dsh-session-query'
 import { Remote, RemoteError, TypertRemoteService, principalOf, type PeerScope } from '@deepseek-ai/dsh-typert-protocol'
 import { canonicalClientTimeZone } from '@deepseek-ai/dsh-util-time'
@@ -16,6 +18,8 @@ import {
   type ApiSessionAgentResult,
 } from './agent.ts'
 import { SessionCommandController, hasPromptContent } from './commands.ts'
+import { BlankAllocation } from './blank-allocation.ts'
+import { SharedDraftStore } from './shared-drafts/index.ts'
 import type { SessionFirstPromptHooks, SessionFirstPromptRequest, SessionFirstPromptValue } from './first-prompt.ts'
 import { resolveSessionResource } from './session-resource.ts'
 import { SessionControlController } from './control.ts'
@@ -47,6 +51,10 @@ import type {
   SessionForkValue,
   SessionListRequest,
   SessionListValue,
+  SessionLocalBlankRequest,
+  SessionAllocateBlankRequest, SessionAllocateBlankValue,
+  SessionDraftRequest, SessionWriteDraftRequest, SessionDraftValue,
+  SessionDraftListRequest, SessionDraftListValue, SessionDraftBlobRequest, SessionDraftBlobValue,
   SessionEventsPage, SessionPageRequest, SessionEventFrame, SessionObserveEventRequest,
   SessionProjectionFrame, SessionStateRequest, SessionState, SessionWaitRequest, SessionWaitValue,
   SessionPromptRequest,
@@ -78,6 +86,8 @@ declare module '@deepseek-ai/cordis' {
 
 /** Session Controller deployment policy. */
 export interface Config {
+  /** Private Host directory for unsent input, separate from Session history. */
+  readonly draftDirectory?: string
   /** Moved to the `workspace-files` plugin; a value here fails configuration loading. */
   readonly nativeOpen?: never
   /** Positive integral milliseconds of list work before yielding between complete rows. */
@@ -91,6 +101,7 @@ export interface Config {
 }
 
 const fixedPolicy = {
+  draftDirectory: z.string(),
   nativeOpen: z.never().description('Moved to the workspace-files plugin configuration.'),
   listWorkSliceMs: z.natural().min(1).default(16),
   historyOpeningWaitMs: z.natural().max(MAX_HISTORY_OPENING_WAIT_MS).default(MAX_HISTORY_OPENING_WAIT_MS),
@@ -265,6 +276,11 @@ export class SessionController extends TypertRemoteService {
 
   private agents!: ApiSessionAgentController
   private commands!: SessionCommandController
+  private allocation!: BlankAllocation
+  private readonly draftDirectory: string | undefined
+  private readonly watchedDrafts = new Map<string, { store: SharedDraftStore; readers: number }>()
+  private readonly draftSettings = new Map<string, Promise<void>>()
+  private readonly interactiveSessions = new WeakSet<Session>()
   private controlState!: SessionControlController
   private listState!: ApiSessionList
   private readonly listWorkSliceMs: number
@@ -278,6 +294,7 @@ export class SessionController extends TypertRemoteService {
   constructor(ctx: Context, config: Config) {
     super(ctx, 'sessionController', { namespace: 'session' })
     const policy = resolveFixedPolicy(config)
+    this.draftDirectory = policy.draftDirectory
     this.listWorkSliceMs = policy.listWorkSliceMs
     this.historyOpeningWaitMs = policy.historyOpeningWaitMs
   }
@@ -288,6 +305,7 @@ export class SessionController extends TypertRemoteService {
     this.agents = new ApiSessionAgentController(ctx)
     this.agents.initialize()
     this.commands = new SessionCommandController(ctx, this.agents, process.cwd())
+    this.allocation = new BlankAllocation(ctx, this.commands)
     ctx.effect(() => ctx.fileUploads.registerAgentResolver(async (sessionId) => {
       const result = await this.agents.resolveAgent(sessionId)
       if ('error' in result) throw result.error
@@ -328,6 +346,11 @@ export class SessionController extends TypertRemoteService {
       }
     }
     ctx.on('agent/created', publishAgentAvailability)
+    ctx.on('agent/created', ({ agent, source }) => {
+      // A read-only draft snapshot may precede acquisition of the resumed Session writer.
+      if (source === 'resume' && this.draftDirectory && agent.session.header.origin !== 'subagent'
+        && agent.session.header.origin !== 'side') this.interactiveSessions.add(agent.session)
+    })
     ctx.on('agent/disposed', publishAgentAvailability)
     ctx.on('agent/status', ({ agent, status }) => {
       ctx.emit('api-session/status', agent.id, status === 'running')
@@ -336,6 +359,10 @@ export class SessionController extends TypertRemoteService {
       ctx.emit('api-session/error', agent.id, errorChain(error))
     })
     ctx.on('session/event', (session, event) => {
+      if (this.interactiveSessions.has(session)
+        && ['model/selection', 'permission/preset', 'agent-preset/selected'].includes(event.type)) {
+        void this.recordConfiguration(session)
+      }
       if (event.type === 'turn/start' || (event.type === 'user/message' && event.data.source.kind === 'user')) {
         ctx.emit('api-session/activity', session.id, event.time)
       }
@@ -383,6 +410,20 @@ export class SessionController extends TypertRemoteService {
    */
   @Remote('list')
   async list(_request: SessionListRequest, signal: AbortSignal): Promise<SessionListValue> {
+    return this.listVisible(signal)
+  }
+
+  /**
+   * Read this Host's visible Session rows without waiting for Relay peers or resuming an Agent.
+   * @param signal - cancellation for persistence reads and summary generation.
+   * @returns visible Session summaries ordered by activity.
+   */
+  @Remote('localList')
+  async localList(signal: AbortSignal): Promise<SessionListValue> {
+    return this.listVisible(signal)
+  }
+
+  private async listVisible(signal: AbortSignal): Promise<SessionListValue> {
     const items = await this.listState.list(signal)
     return { items: items.filter(item => this.ctx.remoteAccess.allows({ kind: 'session', id: item.sessionId })) }
   }
@@ -409,6 +450,183 @@ export class SessionController extends TypertRemoteService {
   @Remote('create')
   create(request: SessionCreateRequest): Promise<SessionCreateValue> {
     return this.commands.create(request)
+  }
+
+  /** Interactive opens never adopt a Session identity supplied by a caller. */
+  @Remote
+  async allocateBlank(request: SessionAllocateBlankRequest, signal: AbortSignal): Promise<SessionAllocateBlankValue> {
+    if (request.hostObservation !== undefined || 'sessionId' in request) {
+      throw new RemoteError('gateway/bad-request', 'Invalid allocation target.', {})
+    }
+    const authorize = (sessionId?: SessionId): void => {
+      signal.throwIfAborted()
+      if (principalOf(this.ctx.invocation) !== undefined
+        || !this.ctx.remoteAccess.allows({ kind: 'workspace', id: request.workspaceId })
+        || (sessionId !== undefined && !this.ctx.remoteAccess.allows({ kind: 'session', id: sessionId }))) {
+        throw new RemoteError('remote-access/denied', 'The target is unavailable.', {
+          action: 'session/allocateBlank', reason: 'no-allow',
+        })
+      }
+    }
+    authorize()
+    const result = await this.allocation.allocate(request, authorize)
+    const live = this.ctx.sessions.get(result.sessionId)
+    if (live && this.draftDirectory && !result.replayed) {
+      this.interactiveSessions.add(live)
+      if (request.agentPreset !== undefined) await this.recordConfiguration(live)
+    }
+    authorize(result.sessionId)
+    return result
+  }
+
+  /** Ignore initial defaults. Once editing starts, a setting change invalidates earlier send decisions. */
+  private recordConfiguration(session: Session): Promise<void> {
+    if (!this.draftDirectory) return Promise.resolve()
+    const scope = this.draftScope(this.draftDirectory, session.header)
+    const previous = this.draftSettings.get(scope)
+    const pending = (async () => {
+      // A later successful flush also covers changes left buffered by an earlier failed flush.
+      await previous?.catch(() => undefined)
+      if (!await this.ctx.sessions.flush(session)) throw new Error('Could not persist Session configuration')
+      const boundary = this.ctx.agents.turnBoundaryOf(session)
+      await this.storeFor(scope).configurationChanged(session.id, boundary.openTurnStartSeq === null && boundary.lastTurn === 0)
+    })()
+    this.draftSettings.set(scope, pending)
+    void pending.then(() => {
+      if (this.draftSettings.get(scope) === pending) this.draftSettings.delete(scope)
+    }, () => { this.ctx.logger.warn('Could not confirm an updated draft configuration') })
+    return pending
+  }
+
+  private draftRoot(action: string, signal: AbortSignal, sessionId?: SessionId): string {
+    signal.throwIfAborted()
+    if (principalOf(this.ctx.invocation) !== undefined || !this.draftDirectory
+      || (sessionId !== undefined && !this.ctx.remoteAccess.allows({ kind: 'session', id: sessionId }))) {
+      throw new RemoteError('remote-access/denied', 'Shared input is unavailable.', { action, reason: 'no-allow' })
+    }
+    return this.draftDirectory
+  }
+
+  /** Public create can reuse an absent ID. Never let its new log inherit an orphan's draft or blobs. */
+  private draftScope(root: string, header: SessionHeader): string {
+    const key = JSON.stringify([header.id, header.cwd, header.createdAt])
+    return join(root, createHash('sha256').update(key).digest('hex'))
+  }
+
+  private storeFor(scope: string): SharedDraftStore {
+    return this.watchedDrafts.get(scope)?.store ?? new SharedDraftStore(scope,
+      (sessionId, requestId) => this.commands.hasDurablePrompt(sessionId, requestId))
+  }
+
+  private async draftSession(action: string, signal: AbortSignal, request: SessionDraftRequest): Promise<string> {
+    const { sessionId, draftGeneration } = request
+    const root = this.draftRoot(action, signal, sessionId)
+    const live = this.ctx.sessions.get(sessionId)
+    using observed = live === undefined
+      ? await this.ctx.sessionQuery.observeSession(sessionId, { projectionMode: 'none', signal }) : undefined
+    const header = live?.header ?? observed?.header
+    if (!header || header.origin === 'subagent' || header.origin === 'side') {
+      throw new RemoteError('session/not-found', 'Ordinary Session required.', { sessionId })
+    }
+    this.draftRoot(action, signal, sessionId)
+    const scope = this.draftScope(root, header)
+    if (live) this.interactiveSessions.add(live)
+    await this.draftSettings.get(scope)
+    signal.throwIfAborted()
+    if (draftGeneration !== undefined && draftGeneration !== basename(scope)) {
+      throw new RemoteError('session/reuse-conflict', 'The original Session is no longer available.', { sessionId })
+    }
+    return scope
+  }
+
+  /** Read an exact Session without creating an Agent or changing the edit timestamp. */
+  @Remote
+  async readDraft(request: SessionDraftRequest, signal: AbortSignal): Promise<SessionDraftValue> {
+    const scope = await this.draftSession('session/readDraft', signal, request)
+    return { ...await this.storeFor(scope).readDraft(request), generation: basename(scope) }
+  }
+
+  /** Replace only the acknowledged revision of this Session's unsent input. */
+  @Remote
+  async writeDraft(request: SessionWriteDraftRequest, signal: AbortSignal): Promise<SessionDraftValue> {
+    const scope = await this.draftSession('session/writeDraft', signal, request)
+    // A plugin may have created a new ordinary Session whose header is still buffered.
+    // Do not acknowledge a draft that would outlive the only reference to that Session.
+    const live = this.ctx.sessions.get(request.sessionId)
+    if (live && request.version === 0 && !await this.ctx.sessions.flush(live)) {
+      throw new RemoteError('gateway/internal', 'Could not persist the draft Session.', {})
+    }
+    return { ...await this.storeFor(scope).writeDraft(request, signal), generation: basename(scope) }
+  }
+
+  /** Keep unsent summaries out of the ordinary catalog and history index. */
+  @Remote
+  async listDrafts(request: SessionDraftListRequest, signal: AbortSignal): Promise<SessionDraftListValue> {
+    const root = this.draftRoot('session/listDrafts', signal)
+    const workspace = this.commands.requireWorkspace(request.workspaceId)
+    const members = new Set(workspace.sessionIds)
+    const allowed = (id: SessionId): boolean => members.has(id)
+      && !this.ctx.workspaceRegistry.archivedSessionIds.includes(id)
+      && this.ctx.remoteAccess.allows({ kind: 'session', id })
+    const records = await this.ctx.sessionQuery.listSessions(signal)
+    const items = []
+    for (const { header } of records) {
+      signal.throwIfAborted()
+      if (!allowed(header.id) || header.origin === 'subagent' || header.origin === 'side') continue
+      const scope = this.draftScope(root, header)
+      await this.draftSettings.get(scope)
+      const summaries = await this.storeFor(scope).listDrafts([header.id])
+      for (const summary of summaries) items.push({ ...summary, generation: basename(scope) })
+    }
+    signal.throwIfAborted()
+    if (workspace !== this.commands.requireWorkspace(request.workspaceId)) return { items: [] }
+    return { items: items.filter(item => workspace.sessionIds.includes(item.sessionId) && allowed(item.sessionId))
+      .sort((left, right) => right.updatedAt - left.updatedAt) }
+  }
+
+  /** Subscribe to complete, versioned snapshots, including the initial state. */
+  @Remote({ mode: 'stream' })
+  async *followDraft(request: SessionDraftRequest, signal: AbortSignal): AsyncIterable<SessionDraftValue> {
+    const scope = await this.draftSession('session/followDraft', signal, request)
+    const active = this.watchedDrafts.get(scope) ?? { store: this.storeFor(scope), readers: 0 }
+    active.readers++
+    this.watchedDrafts.set(scope, active)
+    try {
+      for await (const value of active.store.followDraft(request, signal)) {
+        this.draftRoot('session/followDraft', signal, request.sessionId)
+        yield { ...value, generation: basename(scope) }
+      }
+    } finally {
+      if (--active.readers === 0) this.watchedDrafts.delete(scope)
+    }
+  }
+
+  /** Transfer one bounded chunk belonging to this exact Session. */
+  @Remote
+  async draftBlob(request: SessionDraftBlobRequest, signal: AbortSignal): Promise<SessionDraftBlobValue> {
+    const store = this.storeFor(await this.draftSession('session/draftBlob', signal, request))
+    return store.draftBlob(request, signal)
+  }
+
+  /**
+   * Connect an ordinary blank on the serving Host. A named blank must still exist and be reusable;
+   * refusal never creates a replacement or resets the named blank's configuration.
+   * @param request - local Workspace, optional blank identity, and requested preset.
+   * @param signal - cancel before entering the ordered creation step.
+   * @returns the real Host Session identity.
+   */
+  @Remote('connectLocalBlank')
+  connectLocalBlank(request: SessionLocalBlankRequest, signal: AbortSignal): Promise<SessionCreateValue> {
+    const access = this.ctx.remoteAccess
+    const authorize = (): void => {
+      if (!access.allows({ kind: 'workspace', id: request.workspaceId })
+        || (request.sessionId !== undefined && !access.allows({ kind: 'session', id: request.sessionId }))) {
+        throw new RemoteError('remote-access/denied', 'This connection cannot open the selected blank.', {
+          action: 'session/connectLocalBlank', reason: 'no-allow',
+        })
+      }
+    }
+    return this.commands.connectLocalBlank(request, signal, authorize)
   }
 
   /**
@@ -546,7 +764,24 @@ export class SessionController extends TypertRemoteService {
       ...(clientTimeZone === undefined ? {} : { clientTimeZone }),
       ...(principal === undefined ? {} : { principal }),
     }
-    return this.commands.prompt(request, source)
+    const { draftVersion } = request
+    if (draftVersion === undefined) return this.commands.prompt(request, source)
+    if (delivery !== undefined || !Number.isSafeInteger(draftVersion) || draftVersion < 1 || !request.content.length) {
+      throw new RemoteError('gateway/bad-request', 'Invalid shared input submission.', {})
+    }
+    const scope = await this.draftSession('session/prompt', signal, request)
+    const store = this.storeFor(scope)
+    const check = (): void => {
+      const root = this.draftRoot('session/prompt', signal, request.sessionId)
+      const live = this.ctx.sessions.get(request.sessionId)
+      if (!live || this.draftSettings.has(scope) || this.draftScope(root, live.header) !== scope) {
+        throw new RemoteError('session/reuse-conflict', 'The Session changed during submission.', { sessionId: request.sessionId })
+      }
+    }
+    return store.send({ ...request, draftVersion }, () => {
+      check()
+      return this.commands.prompt(request, source, check)
+    })
   }
 
   /**

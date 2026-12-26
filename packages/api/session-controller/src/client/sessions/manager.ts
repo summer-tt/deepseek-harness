@@ -15,6 +15,9 @@ import type {
   SessionHistoryInvalidation,
   SessionHistoryOwner,
   SessionHistoryRoute,
+  SessionAllocateBlankRequest,
+  SessionLocalBlankRequest,
+  SessionCreateValue,
   SessionProjectionHints,
   SessionRenameValue,
   SessionSummary,
@@ -820,13 +823,27 @@ export class SessionManager {
     const payload = opts.workspaceId !== undefined
       ? { workspaceId: opts.workspaceId, ...shared }
       : { ...(opts.cwd === undefined ? {} : { cwd: opts.cwd }), ...shared }
+    return this.recordCreation(() => this.remote.session.create(payload), opts.cwd)
+  }
+
+  allocateBlank(request: SessionAllocateBlankRequest, signal?: AbortSignal): Promise<RemoteResult<SessionCreateValue>> {
+    return this.recordCreation(() => this.remote.session.allocateBlank(request, signal))
+  }
+
+  connectLocalBlank(request: SessionLocalBlankRequest, signal?: AbortSignal): Promise<RemoteResult<SessionCreateValue>> {
+    return this.recordCreation(() => this.remote.session.connectLocalBlank(request, signal))
+  }
+
+  private async recordCreation(
+    create: () => Promise<RemoteResult<SessionCreateValue>>, cwd?: string,
+  ): Promise<RemoteResult<SessionCreateValue>> {
     const epoch = this.retiredCatalogEpoch
-    const result = await this.remote.session.create(payload)
+    const result = await create()
     if (epoch !== this.retiredCatalogEpoch) return result
     if (result.ok) {
       this.recordMutation({ kind: 'placeholder', summary: { agentAvailable: true,
         sessionId: result.value.sessionId, updatedAt: Date.now(), running: false, blank: true,
-        ...(opts.cwd !== undefined ? { cwd: opts.cwd } : {}),
+        ...(cwd !== undefined ? { cwd } : {}),
       } })
     } else {
       const publishedSessionId = workspaceAttachSessionId(result.error)

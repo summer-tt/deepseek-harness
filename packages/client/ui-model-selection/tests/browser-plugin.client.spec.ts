@@ -9,6 +9,7 @@
  * Scope disposal drops the directory (HMR safety).
  */
 import { Context } from '@deepseek-ai/cordis'
+import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { describe, expect, it, vi } from 'vitest'
 import { createScope } from '@deepseek-ai/dsh-api-session-controller/client'
 import { ProjectionValueStore } from '@deepseek-ai/dsh-api-session-controller/src/client/sessions/projection-store.ts'
@@ -72,8 +73,9 @@ const GROUPS = [{
 }]
 
 /** Boot the plugin over fake faces + a stateful fake host (current moves on selectSessionModel). */
-async function bench(locale: 'zh' | 'en' = 'zh') {
+async function bench(locale: 'zh' | 'en' = 'zh', hosts?: object) {
   const ctx = new Context()
+  if (hosts) ctx.provide('sessionHosts', hosts as never)
   let defaultSelection: ModelSelection = { provider: 'deepseek-official', model: 'deepseek-v4-flash' }
   let selected = defaultSelection
   const calls = { models: 0, select: 0, childSelect: 0 }
@@ -246,6 +248,75 @@ async function bench(locale: 'zh' | 'en' = 'zh') {
 const projection = (id: string) => ({ sessionId: sid(id) })
 
 describe('ui-model-selection dual entry', () => {
+  function targets() {
+    const local = { ref: { providerId: 'core', hostId: 'local' }, readModels: async () => ({
+      default: { provider: 'deepseek-official', model: 'deepseek-v4-flash' },
+      routableProviders: ['deepseek-official'], groups: [GROUPS[0]], failures: [],
+    }) }
+    const choice = { provider: 'peer', model: 'solver' }
+    const remote = { ref: { providerId: 'zen', hostId: 'cdev-a' }, readModels: async () => ({
+      default: choice, routableProviders: ['peer'], failures: [],
+      groups: [{ id: 'peer', name: 'Peer', models: [{ id: 'solver', name: 'Solver', reasoning: {
+        efforts: [{ id: 'high', name: 'High' }, { id: 'max', name: 'Max' }], defaultEffort: 'high',
+      } }] }],
+    }) }
+    const directory = createSnapshotStore({ pendingProviders: [], hosts: [local, remote].map(({ ref }) => ({
+      ref, phase: 'ready', generation: 1, label: ref.hostId, capabilities: { connectBlank: true },
+    })) })
+    return { local, remote, directory, choice, forSession: (id: SessionId) => id === sid('draft') ? remote : local }
+  }
+
+  it('rejects a previously displayed model after the remote Host goes offline', async () => {
+    const hosts = targets()
+    const b = await bench('en', hosts)
+    b.mint('draft', true)
+    const draft = b.ctx.modelDirectories.directoryFor(sid('draft'))
+    expect((await draft.load()).current).toEqual(hosts.choice)
+    const seat = b.seat().inject!(sid('draft'))
+    const before = hosts.directory.getSnapshot()
+    hosts.directory.set({ ...before, hosts: before.hosts.map(host => host.ref === hosts.remote.ref
+      ? { ...host, phase: 'offline', generation: 2 } : host) })
+    const result = await seat.select({ ...hosts.choice, reasoningEffort: brandString<ReasoningEffortId>('max') })
+    expect(result).toMatchObject({ ok: false })
+    expect(b.calls.select).toBe(0)
+    expect(b.selectModel).not.toHaveBeenCalled()
+  })
+
+  it('isolates a remote draft and a local composer and follows only the owning Host default', async () => {
+    const hosts = targets()
+    const { choice } = hosts
+    const b = await bench('en', hosts)
+    b.mint('draft', true)
+    b.mint('other')
+    const draft = b.ctx.modelDirectories.directoryFor(sid('draft'))
+    const other = b.ctx.modelDirectories.directoryFor(sid('other'))
+    const [first, second] = await Promise.all([draft.load(), other.load()])
+    expect(first.current).toEqual(choice)
+    expect(first.groups.map(group => group.id)).toEqual(['peer'])
+    expect(second.current).toEqual({ provider: 'deepseek-official', model: 'deepseek-v4-flash' })
+    expect(b.calls.select).toBe(0)
+    const explicit = { ...choice, reasoningEffort: brandString<ReasoningEffortId>('max') }
+    await b.seat().inject!(sid('draft')).select(explicit)
+    expect(b.lastSelection()).toEqual({ sessionId: sid('draft'), ...explicit })
+    expect(draft.store.getSnapshot().current).toEqual(explicit)
+    expect(other.store.getSnapshot().current).toEqual(second.current)
+    b.setProjected(sid('draft'), { next: (await hosts.local.readModels()).default, lastUsed: null })
+    await vi.waitFor(() => { expect(draft.store.getSnapshot()).toMatchObject({ current: second.current, routable: false }) })
+    expect(b.calls.select).toBe(1)
+    expect(b.selectModel).not.toHaveBeenCalled()
+  })
+
+  it('marks a removed explicit reasoning effort unavailable even when the model still exists', async () => {
+    const b = await bench()
+    b.mint('restored', true)
+    const next = { provider: 'deepseek-official', model: 'deepseek-v4-flash', reasoningEffort: brandString<ReasoningEffortId>('removed') }
+    b.setProjected(sid('restored'), { lastUsed: null, next })
+    const directory = b.ctx.modelDirectories.directoryFor(sid('restored'))
+    expect(await directory.load()).toMatchObject({ current: next, routable: false })
+    expect(b.calls.select).toBe(0)
+    expect(b.selectModel).not.toHaveBeenCalled()
+  })
+
   it('keeps the current selection when an older Host lacks the session-only method', async () => {
     const b = await bench()
     b.mint('older-host')

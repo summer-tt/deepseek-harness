@@ -463,7 +463,7 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
       if (!rejected && generation !== undefined) inputHub.authorizeDraftRoute(route)
     })
     scope.remote.$on('api-session/history-unshared', (invalidation) => { inputHub.invalidateDraftRouteSession(invalidation) })
-    scope.remote.$on('api-session/removed', (id) => { inputHub.releaseDraftSession(id); outbox.clear(id) })
+    scope.remote.$on('api-session/removed', (id) => { inputHub.removed(id); outbox.clear(id) })
     scope.on('connection/authentication-rejected', ({ generation: ended }) => {
       if (ended !== generation && !(generation === undefined && ended === lastGeneration)) return
       rejected = true
@@ -620,7 +620,10 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
             subscribe: subscribeInspection,
           },
         },
-        bindDraftPersistence: write => inputHub.shell(sessionId).bindDraftPersistence(write),
+        bindDraftPersistence: (write) => {
+          const shell = inputHub.shell(sessionId)
+          return shell.sharedDraft ? () => {} : shell.bindDraftPersistence(write)
+        },
         openView,
       }
     },
@@ -705,7 +708,7 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
           for (const file of files) {
             const directory = directories.has(file)
             if (bridge === undefined && directory) return t('attachment.directoryDesktopOnly')
-            const path = bridge?.pathFor(file) ?? ''
+            const path = sessionId.startsWith('zr~') ? '' : bridge?.pathFor(file) ?? ''
             if (directory && path === '') return t('attachment.pathUnavailable')
             if (path === '' || (!directory && isImageMediaType(file.type))) {
               uploads.push(file)

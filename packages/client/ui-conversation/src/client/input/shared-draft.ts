@@ -1,0 +1,544 @@
+import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
+import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
+import type { SessionId } from '@deepseek-ai/dsh-session/types'
+import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/types'
+import type { SessionInputShell } from './facade.ts'
+import type { DraftAttachmentId } from '../contract/input.ts'
+import { SharedFiles, type AttachmentRegistry } from './shared-files.ts'
+import { additions, append, decode, encode, merge } from './shared-document.ts'
+import type { Document, DraftFrame, DraftRemote } from './shared-document.ts'
+import { readConversationDraft } from '../stores.ts'
+
+interface Conflict { local: string; remote: string; sent: boolean; addition?: string; localFiles: string[]; remoteFiles: string[] }
+interface View {
+  pending?: { name: string; key: string; loaded: number; size: number; missing: boolean }[]
+  status: 'synced' | 'syncing' | 'local' | 'conflict' | 'uploading' | 'unknown' | 'error'
+  viewers: number
+  conflict?: Conflict
+}
+type Choice = 'remote' | 'local' | 'append' | 'addition'
+interface Journal {
+  modified: number
+  version: number
+  base: string
+  document: string
+  sending?: Pending
+}
+interface Pending { requestId: SessionRequestId; mode: 'queue' | 'steer'; version: number }
+export interface DraftDelivery {
+  version: number
+  draftGeneration?: string
+  requestId?: SessionRequestId
+  begin(id: SessionRequestId): void
+  accepted(): void
+  failed(unknown: boolean): void
+}
+
+/** A single writer for the lifetime of one native Session binding. Full snapshots
+ * can skip versions. A new authorization must re-read the Host before resuming. */
+export class SharedDraft {
+  readonly view = createSnapshotStore<View>({ status: 'syncing', viewers: 0 })
+  private local = decode('')
+  private base: Pick<DraftFrame, 'version' | 'document'> = { version: -1, document: '' }
+  private latest: DraftFrame | undefined
+  private conflict: DraftFrame | undefined
+  private scope: string | undefined
+  private readonly writer = randomUUID()
+  private recovered: { key: string; raw: string } | undefined
+  private owner: string | undefined
+  private controller: AbortController | undefined
+  private writing: Promise<void> = Promise.resolve()
+  private ready: Promise<void> | undefined
+  private timer: ReturnType<typeof setTimeout> | undefined
+  private reconnect: ReturnType<typeof setTimeout> | undefined
+  private applying = false
+  private queue = false
+  private stopped = false
+  private storageError = false
+  private readonly unsubscribe: () => void
+  private readonly files: SharedFiles
+  private sending: Pending | undefined
+  private retrying = false
+  private downloading = false
+  private streamed: DraftFrame | undefined
+  private consumedCommand = false
+  private hiddenImages: readonly DraftAttachmentId[] = []
+  legacy = false
+
+  constructor(private readonly sessionId: SessionId, private readonly shell: SessionInputShell, private readonly rpc: DraftRemote,
+    registry: () => AttachmentRegistry) {
+    this.files = new SharedFiles(sessionId, rpc, registry, () => { this.storageError = true; this.show('error') })
+    this.unsubscribe = shell.state.subscribe(() => { this.change() })
+  }
+
+  get hasContent(): boolean { return !!encode(this.local) || !!this.conflict?.document }
+  get blocked(): boolean {
+    return !!this.conflict || (!!this.sending && !this.retrying) || !this.controller || this.incomplete
+  }
+  private get incomplete(): boolean {
+    return this.downloading || this.local.attachments.some(row => !row.blobId || !this.files.has(row))
+  }
+  private get dirty(): boolean { return encode(this.local) !== this.base.document }
+  private get busy(): boolean {
+    return this.shell.editingQueue || this.shell.editor.isComposing() || !['plain', 'claimed'].includes(this.shell.snapshot.phase)
+  }
+
+  authorize(owner: string): void {
+    if (this.stopped) return
+    if (this.owner && owner !== this.owner) this.revoke()
+    if (this.controller && this.owner === owner) return
+    this.owner = owner
+    this.connect()
+  }
+
+  private connect(): void {
+    clearTimeout(this.reconnect)
+    const controller = this.controller = new AbortController()
+    const signal = controller.signal
+    this.ready = this.open(signal).catch(() => { this.offline(signal) })
+  }
+
+  private async open(signal: AbortSignal): Promise<void> {
+    const result = await this.rpc.readDraft({ sessionId: this.sessionId }, signal)
+    signal.throwIfAborted()
+    if (!result.ok) {
+      if ((!this.scope || this.legacy) && ['remote-unsupported', 'gateway/method-not-found'].includes(result.error.code)) {
+        this.legacy = true
+        this.scope = `dsh.legacy-draft.${JSON.stringify([this.owner, this.sessionId])}`
+        this.base = { version: 0, document: '' }
+        if (!this.dirty) this.recover({ sessionId: this.sessionId, version: 0, updatedAt: 0,
+          document: '', summary: '', attachmentCount: 0, viewers: 0 })
+        this.save()
+        this.show('local')
+        return
+      }
+      return this.failure(result.error.code, signal)
+    }
+    if (this.legacy) {
+      this.legacy = false
+      this.scope = undefined
+      this.base = { version: -1, document: '' }
+    }
+    const frame = this.validate(result.value)
+    this.files.generation = frame.generation
+    this.scope = `dsh.shared-draft.${JSON.stringify([this.owner, this.sessionId, frame.generation])}`
+    if (this.base.version < 0 && !this.dirty) this.recover(frame)
+    await this.receive(frame, signal)
+    signal.throwIfAborted()
+    void this.follow(signal)
+  }
+
+  private async follow(signal: AbortSignal): Promise<void> {
+    try {
+      for await (const frame of this.rpc.followDraft({ sessionId: this.sessionId, ...this.files.identity }, signal)) {
+        if (signal.aborted) return
+        const valid = this.validate(frame)
+        if (!this.streamed || valid.version >= this.streamed.version) this.streamed = valid
+        await this.serial(() => this.receive(valid, signal))
+      }
+    } catch { /* A replacement stream starts with a fresh authorized read. */ }
+    this.offline(signal)
+  }
+
+  private validate(frame: DraftFrame): DraftFrame {
+    if (this.scope && this.files.generation !== frame.generation) {
+      this.revoke()
+      throw new Error('Draft generation changed')
+    }
+    if (frame.sessionId !== this.sessionId || !Number.isSafeInteger(frame.version) || frame.version < 0) {
+      throw new Error('Invalid draft identity')
+    }
+    const doc = decode(frame.document)
+    if (frame.configured && frame.document) doc.configured = true
+    if (doc.attachments.length !== frame.attachmentCount) throw new Error('Invalid attachment count')
+    return { ...frame, document: encode(doc) }
+  }
+
+  private failure(code: string, signal: AbortSignal): never {
+    if (!signal.aborted && ['not-shared', 'forbidden', 'session/not-found', 'gateway/forbidden', 'remote-access/denied',
+      'session/unsupported', 'gateway/method-not-found', 'forbidden-method'].includes(code)) this.revoke()
+    throw new Error(code)
+  }
+
+  private offline(signal: AbortSignal): void {
+    if (signal.aborted) return
+    this.suspend()
+    this.reconnect = setTimeout(() => { if (this.owner && !this.stopped) this.connect() }, 2000)
+  }
+
+  suspend(): void {
+    clearTimeout(this.reconnect)
+    clearTimeout(this.timer)
+    this.controller?.abort()
+    this.controller = undefined
+    this.downloading = false
+    this.ready = undefined
+    this.writing = Promise.resolve()
+    this.show('local')
+  }
+
+  revoke(): void {
+    this.suspend()
+    this.scope = undefined
+    this.owner = undefined
+    this.hiddenImages = []
+    this.recovered = this.streamed = undefined
+    this.sending = undefined
+    this.legacy = false
+    this.downloading = false
+    this.latest = this.conflict = undefined
+    this.local = decode('')
+    this.base = { version: -1, document: '' }
+    if (!this.shell.editingQueue) this.display(this.local)
+    this.files.clear()
+    this.show('error')
+  }
+
+  async dispose(): Promise<void> {
+    if (this.stopped) return
+    this.stopped = true
+    this.unsubscribe()
+    try {
+      // Detach the DOM immediately, but let the current owner finish its pending save.
+      if (this.controller && !this.sending && !this.conflict && (this.dirty || this.incomplete)) await this.flush()
+    } catch { /* The journal already holds the unsynchronized content. */ }
+    finally { this.suspend() }
+  }
+
+  hideImages(ids: readonly DraftAttachmentId[]): void { this.hiddenImages = ids }
+
+  private serial(task: () => Promise<void>): Promise<void> {
+    const result = this.writing.then(task)
+    this.writing = result.catch(() => {})
+    return result
+  }
+
+  private recover(frame: DraftFrame): void {
+    if (!this.scope) return
+    try {
+      // Keep each window's unconfirmed edits independent, even when it goes offline.
+      const prefix = `${this.scope}.writer.`
+      let latest: Journal | undefined
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i)
+        if (!key?.startsWith(prefix)) continue
+        const raw = localStorage.getItem(key)
+        if (!raw) continue
+        const candidate = JSON.parse(raw) as Journal
+        if (!latest || candidate.modified > latest.modified) {
+          latest = candidate
+          this.recovered = { key, raw }
+        }
+      }
+      if (latest) {
+        const record = latest
+        if (!Number.isSafeInteger(record.version) || record.version > frame.version) throw new Error('Wrong draft generation')
+        this.base = { version: record.version, document: encode(decode(record.base)) }
+        this.sending = record.sending
+        this.local = decode(record.document)
+        this.display(this.local)
+      } else if (!this.sessionId.startsWith('zr~') && !localStorage.getItem(`dsh.draft-migrated.${this.sessionId}`)) {
+        // Earlier local drafts had no revision. Never import an unscoped Zen draft.
+        const draft = readConversationDraft(this.sessionId)
+        if (draft.text) {
+          this.local = { draft, attachments: [] }
+          this.display(this.local)
+        }
+      }
+    } catch { this.storageError = true }
+  }
+
+  private save(): void {
+    if (!this.scope) return
+    try {
+      const key = `${this.scope}.writer.${this.writer}`
+      if (this.dirty || this.conflict || this.sending || this.local.attachments.some(row => !row.blobId && this.files.has(row))) {
+        const record: Journal = { modified: Date.now(), version: this.base.version, base: this.base.document, document: encode(this.local),
+          ...(this.sending ? { sending: this.sending } : {}) }
+        localStorage.setItem(key, JSON.stringify(record))
+      } else localStorage.removeItem(key)
+      if (this.recovered && this.recovered.key !== key && localStorage.getItem(this.recovered.key) === this.recovered.raw) {
+        localStorage.removeItem(this.recovered.key)
+      }
+      this.recovered = undefined
+      if (!this.sessionId.startsWith('zr~')) localStorage.setItem(`dsh.draft-migrated.${this.sessionId}`, '1')
+      this.storageError = false
+    } catch { this.storageError = true }
+  }
+
+  private show(status: View['status']): void {
+    const viewers = this.latest?.viewers ?? 0
+    const pending = this.local.attachments.filter(row => !row.blobId || !this.files.has(row))
+      .map(row => ({ ...row, missing: !this.files.has(row) }))
+    if (this.conflict) {
+      const sent = (this.conflict.sentVersion ?? -1) >= Math.max(0, this.base.version)
+      const extra = additions(decode(this.base.document), this.local)
+      const remote = decode(this.conflict.document)
+      this.view.set({ status: 'conflict', viewers, conflict: {
+        local: this.local.draft.text, remote: remote.draft.text, sent,
+        localFiles: this.local.attachments.map(f => f.name), remoteFiles: remote.attachments.map(f => f.name),
+        ...(extra ? { addition: extra.draft.text } : {}),
+      } })
+    } else this.view.set({ status: this.sending ? 'unknown' : this.storageError ? 'error'
+      : status === 'synced' && this.incomplete ? 'uploading' : status, viewers, pending })
+  }
+
+  private display(doc: Document): void {
+    if (this.stopped) return
+    this.applying = true
+    try {
+      const ids = this.files.ids(doc.attachments)
+      const displaced = this.shell.adoptDraft(doc.draft, ids)
+      if (displaced?.length) this.files.release(displaced.filter(id => !ids.includes(id)))
+    } finally { this.applying = false }
+  }
+
+  private async restoreFiles(signal: AbortSignal): Promise<void> {
+    const scope = this.scope
+    if (!scope || this.stopped) return
+    const rows = this.local.attachments
+    if (!rows.some(row => !this.files.has(row))) return
+    this.downloading = true
+    this.show('uploading')
+    try {
+      for (const row of rows) {
+        await this.files.restore(scope, row, signal, () => this.local.attachments.some(item => item.key === row.key))
+        signal.throwIfAborted()
+      }
+      if (!this.busy) this.display(this.local)
+    } finally { if (!signal.aborted) this.downloading = false }
+  }
+
+  private change(): void {
+    if (this.applying || this.stopped || this.shell.adopting) return
+    if (this.shell.editingQueue) { this.queue = true; return }
+    if (this.busy) return
+    if (this.queue) {
+      this.queue = false
+      if (!this.shell.snapshot.draft && !this.shell.snapshot.attachmentIds.length) {
+        this.files.rebind(this.local.attachments)
+        this.display(this.local)
+        this.resume()
+        return
+      }
+    }
+    const draft = this.shell.draftSnapshot
+    const visible = this.shell.snapshot.attachmentIds
+    const ids = this.hiddenImages.length ? [...new Set([...visible, ...this.hiddenImages])] : visible
+    const attachments = this.files.capture(ids, this.local.attachments, this.scope)
+    const candidate = { ...this.local, draft, attachments }
+    if (this.consumedCommand && !candidate.draft.text && !candidate.attachments.length && this.latest
+      && this.latest.version > this.base.version) {
+      this.resume()
+      return
+    }
+    if (draft.text) this.consumedCommand = false
+    if (encode(candidate) === encode(this.local)) { this.resume(); return }
+    this.local = candidate
+    this.save()
+    if (this.legacy) { this.show('local'); return }
+    this.schedule()
+  }
+
+  commandSucceeded(): void { this.consumedCommand = true }
+
+  compositionEnded(): void {
+    clearTimeout(this.timer)
+    this.timer = setTimeout(() => { this.change() }, 0)
+  }
+
+  private resume(): void {
+    const signal = this.controller?.signal
+    const frame = this.latest
+    if (signal && frame && frame.version > this.base.version && !this.conflict) {
+      void this.serial(() => this.receive(frame, signal)).catch(() => { this.offline(signal) })
+    }
+  }
+
+  private schedule(): void {
+    clearTimeout(this.timer)
+    if (this.stopped) return
+    this.show(this.controller ? 'syncing' : 'local')
+    if (!this.controller || this.conflict || this.sending) return
+    this.timer = setTimeout(() => { void this.flush().catch(() => {}) }, 150)
+  }
+
+  private async receive(frame: DraftFrame, signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted()
+    if (frame.version < Math.max(this.base.version, this.latest?.version ?? -1)) return
+    this.latest = frame
+    if (this.busy) return
+    if (this.sending && frame.sentVersion === this.sending.version) this.sending = undefined
+    if (this.sending && frame.version > this.sending.version) {
+      // A newer accepted revision cannot prove what happened to this particular input.
+      this.conflict = frame
+      this.save()
+      this.show('conflict')
+      return
+    }
+    if (this.consumedCommand && frame.version > this.base.version && !this.shell.snapshot.draft
+      && !this.shell.snapshot.attachmentIds.length) {
+      this.local = decode(this.base.document)
+      this.consumedCommand = false
+    }
+    const remote = decode(frame.document)
+    if (frame.document === encode(this.local)) {
+      this.base = frame
+      this.conflict = undefined
+    } else if (!this.dirty && !this.conflict) {
+      this.display(remote)
+      this.local = remote
+      this.base = frame
+    } else if (frame.version !== this.base.version) {
+      const sent = (frame.sentVersion ?? -1) >= Math.max(0, this.base.version)
+      const merged = sent || this.conflict || (this.base.version < 0 && frame.document) ? undefined
+        : merge(decode(this.base.document), this.local, remote)
+      if (!merged) this.conflict = frame
+      else {
+        if (encode(merged) !== encode(this.local)) this.display(merged)
+        this.local = merged
+        this.base = frame
+      }
+    }
+    await this.restoreFiles(signal)
+    signal.throwIfAborted()
+    this.save()
+    if (this.dirty || this.local.attachments.some(row => !row.blobId && this.files.has(row))) this.schedule()
+    else this.show('synced')
+  }
+
+  async resolve(choice: Choice): Promise<void> {
+    const frame = this.conflict
+    if (!frame || !this.controller || this.busy) return
+    const remote = decode(frame.document)
+    const extra = additions(decode(this.base.document), this.local)
+    if (choice === 'addition' && !extra) return
+    const doc = choice === 'remote' ? remote : choice === 'local' ? this.local : append(remote, choice === 'addition' && extra ? extra : this.local)
+    const scope = this.scope
+    this.sending = undefined
+    if (scope && choice !== 'remote') {
+      doc.attachments = doc.attachments.map(row => remote.attachments.some(item => item.key === row.key)
+        ? row : this.files.fresh(scope, row))
+    }
+    this.display(doc)
+    this.base = frame
+    this.local = doc
+    this.conflict = undefined
+    await this.restoreFiles(this.controller.signal)
+    this.save()
+    await this.flush()
+  }
+
+  removeMissing(key: string): void {
+    if (this.busy || this.sending || this.conflict) return
+    this.local = { ...this.local, attachments: this.local.attachments.filter(row => row.key !== key || this.files.has(row)) }
+    this.save()
+    this.schedule()
+  }
+
+  async flush(): Promise<void> {
+    clearTimeout(this.timer)
+    const signal = this.controller?.signal
+    if (!signal) throw new Error('Draft unavailable')
+    await this.ready
+    if (this.legacy) {
+      if (this.storageError || this.local.attachments.length > 0) throw new Error('Local draft incomplete')
+      return
+    }
+    await this.serial(async () => {
+      signal.throwIfAborted()
+      if (this.conflict || this.base.version < 0 || this.shell.editor.isComposing() || (this.sending && !this.retrying)) {
+        throw new Error('Draft not synchronized')
+      }
+      const write = async () => {
+        while (this.dirty) {
+          const doc = this.local
+          const document = encode(doc)
+          const result = await this.rpc.writeDraft({ sessionId: this.sessionId, ...this.files.identity, version: this.base.version,
+            document, summary: doc.draft.text.trim().split('\n', 1)[0]?.slice(0, 120) ?? '', attachmentCount: doc.attachments.length }, signal)
+          signal.throwIfAborted()
+          if (!result.ok) return this.failure(result.error.code, signal)
+          const frame = this.validate(result.value)
+          if (frame.document !== document) {
+            if (this.consumedCommand && !this.local.draft.text && !this.local.attachments.length) {
+              this.local = decode(this.base.document)
+              this.consumedCommand = false
+            }
+            await this.receive(frame, signal)
+            throw new Error('The draft was edited elsewhere')
+          }
+          this.latest = this.base = frame
+          this.consumedCommand = false
+          this.save()
+        }
+      }
+      await write()
+      for (const row of this.local.attachments) {
+        if (row.blobId || !this.files.has(row)) continue
+        const current = () => this.local.attachments.some(item => item.key === row.key)
+          && (!this.streamed || this.streamed.version <= this.base.version
+            || decode(this.streamed.document).attachments.some(item => item.key === row.key))
+        await this.files.upload(row, signal, current, async (loaded) => {
+          this.local = { ...this.local, attachments: this.local.attachments.map(item => item.key === row.key
+            ? { ...item, loaded, blobId: loaded === item.size ? item.key : '' } : item) }
+          this.save()
+          await write()
+        })
+      }
+      if (this.scope) this.files.trim(this.scope, this.local.attachments)
+      this.show('synced')
+      if (this.incomplete || (this.sending && !this.retrying)) throw new Error('Draft is pending')
+    }).catch((error: unknown) => {
+      if (!signal.aborted && !this.conflict) this.show('error')
+      throw error
+    })
+  }
+
+  async prepare(mode: 'queue' | 'steer'): Promise<DraftDelivery> {
+    await this.flush()
+    const signal = this.controller?.signal
+    const version = this.base.version
+    const retry = this.retrying ? this.sending : undefined
+    this.retrying = false
+    if (!signal || (this.latest?.version ?? -1) > version || !this.base.document || this.dirty || this.incomplete
+      || (retry && (retry.version !== version || retry.mode !== mode))) throw new Error('Draft changed before submission')
+    return {
+      version, ...this.files.identity, ...(retry ? { requestId: retry.requestId } : {}),
+      begin: (requestId) => {
+        signal.throwIfAborted()
+        if (this.dirty || this.base.version !== version || this.latest?.version !== version) throw new Error('Draft changed before submission')
+        this.sending = { requestId, version, mode }
+        this.save()
+      },
+      accepted: () => {
+        if (signal.aborted || this.sending?.version !== version) return
+        this.sending = undefined
+        this.base = { version: version + 1, document: '' }
+        this.local = decode('')
+        if (this.scope) this.files.trim(this.scope, [])
+        this.save()
+        this.show('synced')
+      },
+      failed: (unknown) => {
+        if (signal.aborted) return
+        if (!unknown) this.sending = undefined
+        this.save()
+        this.show(unknown ? 'unknown' : 'error')
+        this.resume()
+      },
+    }
+  }
+
+  async retry(): Promise<void> {
+    const signal = this.controller?.signal
+    if (!signal || this.busy) return
+    const reply = await this.rpc.readDraft({ sessionId: this.sessionId }, signal)
+    signal.throwIfAborted()
+    if (!reply.ok) return this.failure(reply.error.code, signal)
+    await this.serial(() => this.receive(this.validate(reply.value), signal))
+    if (this.sending && !this.dirty && !this.conflict && this.sending.version === this.base.version) {
+      this.retrying = true
+      this.shell.submit(this.sending.mode)
+    } else if (!this.sending && !this.conflict) await this.flush()
+  }
+}

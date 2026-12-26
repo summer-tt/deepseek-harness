@@ -31,6 +31,9 @@ import { SessionInputShell } from './facade.ts'
 import { reportMessageSubmission } from './submission-analytics.ts'
 import { promptErrorText } from '../image-labels.ts'
 import { readConversationDraft } from '../stores.ts'
+import { SharedDraft } from './shared-draft.ts'
+import type { DraftRemote } from './shared-document.ts'
+import type { DraftDelivery } from './shared-draft.ts'
 
 /** Structural command face for per-session popup resolution. */
 interface CommandFace {
@@ -54,7 +57,9 @@ interface ConversationAttachmentFace {
     signal?: AbortSignal,
     accept?: () => void,
     quoteRanges?: SerializedPrompt['quoteRanges'],
+    delivery?: DraftDelivery,
   ): Promise<SubmitOutcome>
+  createDrafts(id: SessionId, files: readonly File[], uploadImages: boolean): readonly ComposerAttachment[]
   serializeDraftAttachments(attachmentIds: readonly DraftAttachmentId[]): Promise<DraftAttachmentSerializationResult>
   resolveDraftAttachments(ids: readonly DraftAttachmentId[]): readonly ComposerAttachment[]
   releaseDraftAttachment(id: DraftAttachmentId): void
@@ -126,7 +131,31 @@ export class InputHub implements SessionInputResolver {
     readonly failure?: string
   }>()
   private readonly routes = new Map<string, SessionHistoryRoute>()
+  private readonly finishing = new Map<SharedDraft, SessionId>()
   private ownerEpoch: string | undefined
+
+  async flushDraft(id: SessionId): Promise<void> {
+    const shell = this.mounted.get(id)?.shell
+    if (!shell) throw new Error('Session is no longer open')
+    if (shell.sharedDraft) await shell.sharedDraft.flush()
+    else shell.persistCurrentDraft()
+  }
+
+  hasDraftContent(id: SessionId): boolean {
+    const shell = this.mounted.get(id)?.shell
+    return !!shell && (!!shell.sharedDraft?.hasContent || !!shell.snapshot.draft || shell.snapshot.attachmentIds.length > 0)
+  }
+
+  private authorizeShared(id: SessionId): void {
+    const shared = this.mounted.get(id)?.shell.sharedDraft
+    const grant = this.authorization(id)
+    if (!grant || !shared) return
+    const route = grant.route
+    const hosts = this.rootCtx.get('sessionHosts') as { forSession(id: SessionId): { draftScope?: string } | undefined } | undefined
+    const host = route && hosts?.forSession(id)
+    shared.authorize(JSON.stringify([grant.ownerEpoch, route?.serverId,
+      host?.draftScope ?? route?.cacheEpoch ?? route?.continuityEpoch ?? route?.routeEpoch]))
+  }
 
   /**
    * Bind retained drafts to the authenticated browser owner.
@@ -135,9 +164,14 @@ export class InputHub implements SessionInputResolver {
   authorizeDraftOwner(ownerEpoch: string): void {
     if (this.ownerEpoch === ownerEpoch) return
     // Zen can publish an already-online route before the local owner frame.
-    if (this.ownerEpoch !== undefined) this.routes.clear()
+    if (this.ownerEpoch !== undefined) {
+      for (const shared of this.finishing.keys()) shared.suspend()
+      for (const { shell } of this.mounted.values()) shell.sharedDraft?.revoke()
+      this.routes.clear()
+    }
     this.ownerEpoch = ownerEpoch
     for (const id of this.draftSessions()) {
+      this.authorizeShared(id)
       if (this.parkedImages.get(id)?.ownerEpoch === ownerEpoch) this.restoreImages(id)
       else this.releaseDraftSession(id)
     }
@@ -145,7 +179,9 @@ export class InputHub implements SessionInputResolver {
 
   /** Hide drafts across a carrier interruption until the new connection confirms both grants. */
   suspendDraftAuthorization(): void {
+    for (const shared of this.finishing.keys()) shared.suspend()
     for (const id of this.draftSessions()) {
+      this.mounted.get(id)?.shell.sharedDraft?.suspend()
       const host = remoteHost(id)
       if (host !== undefined && !this.routes.get(host)?.continuityEpoch) this.releaseDraftSession(id)
       else this.suspendImages(id)
@@ -163,6 +199,9 @@ export class InputHub implements SessionInputResolver {
    */
   authorizeDraftRoute(route: SessionHistoryRoute): void {
     const previous = this.routes.get(route.serverId)
+    if (!route.available || (previous && !sameDraftRoute(previous, route))) {
+      for (const [shared, id] of this.finishing) if (remoteHost(id) === route.serverId) shared.suspend()
+    }
     if (route.available) {
       this.routes.set(route.serverId, route)
     } else if (route.revokedCacheEpoch !== undefined) {
@@ -171,7 +210,10 @@ export class InputHub implements SessionInputResolver {
     } else {
       if (previous?.routeEpoch !== route.routeEpoch) return
       if (route.suspended && route.continuityEpoch && previous.continuityEpoch === route.continuityEpoch) {
-        for (const id of this.mounted.keys()) if (remoteHost(id) === route.serverId) this.suspendImages(id)
+        for (const id of this.mounted.keys()) if (remoteHost(id) === route.serverId) {
+          this.mounted.get(id)?.shell.sharedDraft?.suspend()
+          this.suspendImages(id)
+        }
         this.routes.set(route.serverId, { ...previous, available: false, suspended: true })
         return
       }
@@ -179,6 +221,9 @@ export class InputHub implements SessionInputResolver {
     }
     for (const id of this.draftSessions()) {
       if (remoteHost(id) !== route.serverId) continue
+      const shared = this.mounted.get(id)?.shell.sharedDraft
+      if (!route.available || (previous && !sameDraftRoute(previous, route))) shared?.revoke()
+      if (route.available) this.authorizeShared(id)
       if (route.available && previous !== undefined && sameDraftRoute(previous, route)) this.restoreImages(id)
       else this.releaseDraftSession(id)
     }
@@ -191,15 +236,22 @@ export class InputHub implements SessionInputResolver {
   invalidateDraftRouteSession(invalidation: SessionHistoryInvalidation): void {
     if (this.routes.get(invalidation.serverId)?.routeEpoch === invalidation.routeEpoch
       && remoteHost(invalidation.sessionId) === invalidation.serverId) {
-      this.releaseDraftSession(invalidation.sessionId)
+      this.removed(invalidation.sessionId)
     }
   }
 
   /** Erase image drafts when the browser authorization ends. */
   resetDraftAuthorization(): void {
+    for (const shared of this.finishing.keys()) shared.suspend()
     this.ownerEpoch = undefined
     this.routes.clear()
-    for (const id of this.draftSessions()) this.releaseDraftSession(id)
+    for (const id of this.draftSessions()) this.removed(id)
+  }
+
+  removed(id: SessionId): void {
+    for (const [shared, sessionId] of this.finishing) if (sessionId === id) shared.suspend()
+    this.mounted.get(id)?.shell.sharedDraft?.revoke()
+    this.releaseDraftSession(id)
   }
 
   private mountedImages(id: SessionId): DraftAttachmentId[] {
@@ -220,6 +272,7 @@ export class InputHub implements SessionInputResolver {
       return
     }
     this.parkedImages.set(id, { ids, ...grant, queueEdit: mounted.shell.editingQueue, originalOrder: mounted.shell.snapshot.attachmentIds })
+    mounted.shell.sharedDraft?.hideImages(ids)
     mounted.shell.discardAttachments(ids)
   }
 
@@ -235,6 +288,7 @@ export class InputHub implements SessionInputResolver {
     }
     const present = this.conversation().resolveDraftAttachments(images.ids)
     if (!mounted.shell.addAttachments(present.map(attachment => attachment.id), images.originalOrder)) return
+    mounted.shell.sharedDraft?.hideImages([])
     this.parkedImages.delete(id)
     if (images.failure !== undefined && present.length > 0) mounted.shell.notify('error', images.failure)
   }
@@ -260,6 +314,11 @@ export class InputHub implements SessionInputResolver {
 
   private detachShell(session: SessionFace, shell: SessionInputShell): void {
     const id = session.sessionId
+    const shared = shell.sharedDraft
+    if (shared && !this.finishing.has(shared)) {
+      this.finishing.set(shared, id)
+      void shared.dispose().finally(() => { this.finishing.delete(shared) })
+    }
     const drafts = shell.dispose()
     if (this.mounted.get(id)?.shell === shell) {
       this.mounted.delete(id)
@@ -392,10 +451,11 @@ export class InputHub implements SessionInputResolver {
     // A new binding can be requested before Cordis finishes disposing the old fiber.
     const previous = this.mounted.get(sessionId)
     if (previous !== undefined) this.detachShell(previous.session, previous.shell)
-    const shell = new SessionInputShell({
+    const shell: SessionInputShell = new SessionInputShell({
       actx,
       retainImageSubmission: ids => this.retainImageSubmission(binding, ids),
-      draftGuard: () => this.parkedImages.has(sessionId) ? this.t('offline.attachmentsUnsupported') : undefined,
+      draftGuard: () => this.parkedImages.has(sessionId) ? this.t('offline.attachmentsUnsupported')
+        : shell.sharedDraft?.blocked ? this.t('shared.blocked') : undefined,
       submissionState: () => {
         const state = session.getSnapshot()
         const model = session.projections.faceOf('modelSelection').getSnapshot() as ModelSelectionProjection | undefined
@@ -422,9 +482,16 @@ export class InputHub implements SessionInputResolver {
       queueEditorSubmit: (mode) => { this.queueEditorSubmit?.(binding, mode) },
       inbox: session.projections.faceOf('inbox') as ObservableSnapshot<InboxState | undefined>,
       events: binding.eventSource,
-      defaultSink: async (text, attachmentIds, mode, signal, accept, quoteRanges) =>
-        this.stage?.(sessionId, text, attachmentIds, mode, quoteRanges)
-          ?? this.sink(session, text, attachmentIds, mode, signal, accept, quoteRanges),
+      defaultSink: async (text, attachmentIds, mode, signal, accept, quoteRanges) => {
+        const shared = shell.sharedDraft
+        if (shared && !shared.legacy && (text !== '' || attachmentIds.length)) {
+          const delivery = await shared.prepare(mode)
+          signal.throwIfAborted()
+          return this.conversation().sendSession(session, text, attachmentIds, mode, signal, accept, quoteRanges, delivery)
+        }
+        return this.stage?.(sessionId, text, attachmentIds, mode, quoteRanges)
+          ?? this.sink(session, text, attachmentIds, mode, signal, accept, quoteRanges)
+      },
       commandGuard: () => this.deferCommands?.(sessionId) === true ? this.t('offline.commandsUnavailable') : undefined,
       quoteRemoveLabel: () => this.t('quote.remove'),
       session: () => session.getSnapshot(),
@@ -476,7 +543,11 @@ export class InputHub implements SessionInputResolver {
         return () => { shell.refreshLexiconSubscription() }
       }, 'conversation.input: reference catalogs')
     })
-    shell.setDraft(readConversationDraft(sessionId))
+    const rpc = this.rootCtx.get('remote.session') as DraftRemote | undefined
+    if (session.getSnapshot().subagent === null && typeof rpc?.readDraft === 'function' && typeof rpc.followDraft === 'function') {
+      shell.sharedDraft = new SharedDraft(sessionId, shell, rpc, () => this.conversation())
+      this.authorizeShared(sessionId)
+    } else shell.setDraft(readConversationDraft(sessionId))
     this.restoreImages(sessionId)
     // A reload discarded the browser-owned attachments; say so instead of dropping them silently.
     if (takeUnloadMark(binding.sessionId)) shell.notify('error', this.t('attachments.unavailable'))

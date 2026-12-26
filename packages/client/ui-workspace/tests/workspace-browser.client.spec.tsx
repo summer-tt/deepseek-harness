@@ -16,7 +16,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client'
 import { zh as commonZh } from '@deepseek-ai/dsh-client-locale/src/locales/zh.ts'
 import type {
-  DirectoryFlowOwnerProps, WorkspaceActionRequest, WorkspaceBrowserProps, WorkspaceRowIdentityOwnerProps,
+  DirectoryFlowOwnerProps, RegisteredWorkspaceBrowserProps as WorkspaceBrowserProps, WorkspaceActionRequest, WorkspaceRowIdentityOwnerProps,
 } from '../src/client/contract/slots.ts'
 import { createWorkspaceShortcutControls } from '../src/client/shortcuts.ts'
 import { createWorkspaceViewStore, FLAT_SESSION_ORDER_KEY } from '../src/client/stores.ts'
@@ -185,6 +185,17 @@ function rerender(b: ReturnType<typeof mount>, overrides: Partial<WorkspaceBrows
 }
 
 describe('WorkspaceBrowser', () => {
+  it('reports a failed title without offering retry when the Session service lacks it', () => {
+    const remote = 'zr~abc12345~history'
+    const b = mount({
+      retryTitleSync: undefined,
+      useSessions: hook(sessionState([summary(remote, 1, { titleState: 'failed', title: '过期标题' })])),
+    })
+    act(() => { b.store.actions.setGroupBy('flat') })
+    const row = screen.getByRole('treeitem', { name: /标题同步失败/ })
+    expect(within(row).queryByRole('button', { name: '重试同步会话标题' })).toBeNull()
+  })
+
   it.each(['workspace', 'workspace-tree', 'flat'] as const)('keeps local rows intact while retrying remote titles in %s mode', (mode) => {
     const remote = 'zr~abc12345~history'
     const preferences = createWorkspaceViewStore().create()

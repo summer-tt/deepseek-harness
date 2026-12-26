@@ -1260,6 +1260,13 @@ resolveAgent(sessionId: SessionId): Promise<ApiSessionAgentResult>
 @Remote('list') async list(_request: SessionListRequest, signal: AbortSignal): Promise<SessionListValue>
 
 /**
+ * Read this Host's visible Session rows without waiting for Relay peers or resuming an Agent.
+ * @param signal - cancellation for persistence reads and summary generation.
+ * @returns visible Session summaries ordered by activity.
+ */
+@Remote('localList') async localList(signal: AbortSignal): Promise<SessionListValue>
+
+/**
  * Search visible Session content without resuming an Agent. A non-owner
  * receives only the hits whose Session `allows()` admits; `hasMore`
  * describes the bounded result before that filtering.
@@ -1275,6 +1282,15 @@ resolveAgent(sessionId: SessionId): Promise<ApiSessionAgentResult>
  * @returns the created or reused Session identity and its preset when configured.
  */
 @Remote('create') create(request: SessionCreateRequest): Promise<SessionCreateValue>
+
+/**
+ * Connect an ordinary blank on the serving Host. A named blank must still exist and be reusable;
+ * refusal never creates a replacement or resets the named blank's configuration.
+ * @param request - local Workspace, optional blank identity, and requested preset.
+ * @param signal - cancel before entering the ordered creation step.
+ * @returns the real Host Session identity.
+ */
+@Remote('connectLocalBlank') connectLocalBlank(request: SessionLocalBlankRequest, signal: AbortSignal): Promise<SessionCreateValue>
 
 /**
  * Create under the exact identity and record the initial model before publishing a new Session.

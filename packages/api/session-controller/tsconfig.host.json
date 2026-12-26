@@ -16,6 +16,10 @@
     "src/remote-events.ts",
     "src/session-resource.ts",
     "src/agent.ts",
+    "src/blank-allocation.ts",
+    "src/shared-drafts/index.ts",
+    "src/shared-drafts/blobs.ts",
+    "src/shared-drafts/storage.ts",
     "src/first-prompt.ts",
     "src/assistant-stream.ts",
     "src/catalog.ts",
@@ -37,6 +41,9 @@
     "src/continuation.ts"
   ],
   "references": [
+    {
+      "path": "../../util/atomic-write"
+    },
     {
       "path": "../gateway/tsconfig.host.json"
     },
@@ -105,6 +112,9 @@
     },
     {
       "path": "../../skill/skill"
+    },
+    {
+      "path": "../../storage/storage-domain"
     },
     {
       "path": "../../subagent/subagent"

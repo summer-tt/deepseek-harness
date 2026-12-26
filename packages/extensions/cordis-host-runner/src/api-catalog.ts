@@ -192,6 +192,12 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'Current presets, each marked when it is the default.',
       },
       {
+        signature: '@Remote(\'localList\') async remoteExportLocalList(): Promise<AgentPresetRoster>',
+        description: 'Read only the serving Host\'s roster, without Relay aggregation.',
+        parameters: [],
+        returns: 'Current Host presets, each marked when it is the default.',
+      },
+      {
         signature: 'async resolve(id?: string): Promise<AgentPreset>',
         description: 'Resolve an identity without starting an Agent.',
         parameters: [{ name: 'id', description: 'Explicit preset or the current default.' }],
@@ -4413,6 +4419,12 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'visible Session summaries ordered by activity.',
       },
       {
+        signature: '@Remote(\'localList\') async localList(signal: AbortSignal): Promise<SessionListValue>',
+        description: 'Read this Host\'s visible Session rows without waiting for Relay peers or resuming an Agent.',
+        parameters: [{ name: 'signal', description: 'cancellation for persistence reads and summary generation.' }],
+        returns: 'visible Session summaries ordered by activity.',
+      },
+      {
         signature: '@Remote(\'search\') async search(request: SessionSearchRequest, signal: AbortSignal): Promise<SessionSearchValue>',
         description: 'Search visible Session content without resuming an Agent. A non-owner receives only the hits whose Session `allows()` admits; `hasMore` describes the bounded result before that filtering.',
         parameters: [{ name: 'request', description: 'literal message-content query.' }, { name: 'signal', description: 'cancellation for list and search reads.' }],
@@ -4423,6 +4435,12 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         description: 'Create one ordinary Session for a new conversation, reusing the named blank Session while it is reusable.',
         parameters: [{ name: 'request', description: 'optional blank Session to reuse, location, Agent preset, and initial model.' }],
         returns: 'the created or reused Session identity and its preset when configured.',
+      },
+      {
+        signature: '@Remote(\'connectLocalBlank\') connectLocalBlank(request: SessionLocalBlankRequest, signal: AbortSignal): Promise<SessionCreateValue>',
+        description: 'Connect an ordinary blank on the serving Host. A named blank must still exist and be reusable; refusal never creates a replacement or resets the named blank\'s configuration.',
+        parameters: [{ name: 'request', description: 'local Workspace, optional blank identity, and requested preset.' }, { name: 'signal', description: 'cancel before entering the ordered creation step.' }],
+        returns: 'the real Host Session identity.',
       },
       {
         signature: 'createWithInitialModel(request: SessionCreateWithInitialModelRequest): Promise<SessionCreateValue>',
@@ -6562,6 +6580,12 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         description: 'Stream a complete Workspace baseline followed by ordered increments. A non-owner receives only the Workspaces and Sessions `allows()` admits. When a delivered Workspace is no longer admitted at its next change or the next order change, the stream sends a `replace` frame with the complete filtered state instead of a `remove`, because a Client never resurrects a removed Workspace; a `remove` frame reports a deletion and reaches only a Client that received that Workspace.',
         parameters: [{ name: 'signal', description: 'generation cancellation.' }],
         returns: 'baseline followed by ordered Workspace increments.',
+      },
+      {
+        signature: '@Remote({ mode: \'stream\' }) async *followLocal(signal: AbortSignal): AsyncIterable<WorkspaceFollowFrame>',
+        description: 'Follow only the serving Host, even when a Relay composes the legacy Workspace stream. The new endpoint has its own Remote access action and uses the same filtering and feed.',
+        parameters: [{ name: 'signal', description: 'generation cancellation.' }],
+        returns: 'this Host\'s Workspace baseline and ordered increments.',
       },
     ],
   },
@@ -12479,6 +12503,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'SessionListValue',
     declaration: 'export interface SessionListValue {\n    readonly deferredRelayServers?: readonly SessionHistoryRoute[\'serverId\'][];\n    readonly relaySnapshotVersion?: 1;\n    readonly relaySyncVersion?: 1;\n    readonly relaySyncServers?: readonly SessionHistoryRoute[\'serverId\'][];\n    readonly items: readonly SessionSummary[];\n}',
+  },
+  {
+    name: 'SessionLocalBlankRequest',
+    declaration: 'export interface SessionLocalBlankRequest {\n    readonly workspaceId: WorkspaceId;\n    readonly sessionId?: SessionId;\n    readonly agentPreset?: string;\n}',
   },
   {
     name: 'SessionLocation',

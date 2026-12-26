@@ -26,6 +26,9 @@ import type { RowToast } from './contract/slots.ts'
 import { pinOrderAccounts, pinOrderSource } from './pin-order.ts'
 import { RecentSessionViews } from './recent-views.ts'
 import type { WorkspaceViewStoreActions } from './stores.ts'
+import { HostOpenAttempts, waitForHost } from './host-open-attempts.ts'
+import type { SessionHostConnectSignals, SessionHostNavigationAttempt, SessionHostRef } from './session-hosts.ts'
+import { DraftNavigation, type DraftRow } from './draft-navigation.ts'
 
 interface MainSelection {
   readonly sessionId?: SessionId
@@ -51,6 +54,14 @@ export interface SidebarRevealRequest {
 
 /** Workspace archive and directory operations consumed by Client UI domains. */
 export interface UiWorkspace {
+  /** Window-local actions. Older clients may not provide shared draft support. */
+  showDrafts?(): void
+  saveDraftAndStart?(): Promise<void>
+  returnToDraft?(): Promise<void>
+  openDraft?(sessionId: SessionId, workspaceId: WorkspaceId): Promise<void>
+  listDrafts?(workspaceId: WorkspaceId): Promise<readonly DraftRow[]>
+  renameDraft?(sessionId: SessionId, version: number, title: string, generation?: string): Promise<void>
+  deleteDraft?(sessionId: SessionId, version: number, generation?: string): Promise<void>
   /**
    * Select a Session and show its Conversation as one UI navigation action.
    * @param target - known Session identity or durable direct-parent subagent address to display.
@@ -95,9 +106,8 @@ export interface UiWorkspace {
    */
   connectWorkspace(workspaceId: WorkspaceId, options?: Pick<StartSessionOptions, 'agentPreset'>): Promise<SessionId>
   /**
-   * Open the Workspace blank `connectWorkspace` resolves, so New Session returns to that blank's
-   * unsent draft. A creation the Host refuses is shown through the Workspace notice and leaves the
-   * selection as it was.
+   * Interactive New allocates a separate blank. Explicit draft initialization keeps the
+   * Workspace candidate and initialization policy of connectWorkspace.
    * @param workspaceId - explicit target; absent inherits the current or most recent Workspace.
    * @param options - initial content, the blank's preset, and `whenDraftExists`, which decides
    * whether existing text or attachments are kept, replaced, or followed by the prompt.
@@ -108,12 +118,12 @@ export interface UiWorkspace {
    * @param open - return true to handle the action in the requested workspace.
    * @returns A disposer that removes this opener if it is still registered.
    */
-  registerNewSessionDraft(open: (workspaceId?: WorkspaceId) => boolean): () => void
+  registerNewSessionDraft?(open: (workspaceId?: WorkspaceId) => boolean): () => void
   /**
    * Show the native empty Conversation.
    * @returns A signal that aborts when another navigation supersedes the draft.
    */
-  openSessionDraft(): AbortSignal
+  openSessionDraft?(): AbortSignal
   /**
    * Archive a Session and clear it when it is the current selection.
    * @param sessionId - Session to archive.
@@ -224,9 +234,12 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     {}, { persist: { name: 'dsh.sessions.current', storage: windowViewStorage } },
   )
   private mainReference: SessionReference | undefined
+  private readonly hostOpens = new HostOpenAttempts()
+  readonly drafts: DraftNavigation
   private readonly recentViews: RecentSessionViews
   private newSessionDraft: ((workspaceId?: WorkspaceId) => boolean) | undefined
   private sessionDraftNavigation: AbortSignal | undefined
+  private explicitHostNavigationStarted = false
   private restorationNavigation: AbortSignal | undefined
 
   /**
@@ -249,6 +262,17 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     recentViewLimit: ObservableSnapshot<number | undefined>,
   ) {
     super(ctx, 'uiWorkspace')
+    this.drafts = new DraftNavigation(ctx, workspaces, this.lifetime.signal, {
+      sent: () => { this.notify({ kind: 'draftSent' }) },
+      current: () => this.mainReference?.sessionId,
+      open: (id) => { this.openSession(id) },
+      connect: async (workspaceId, openRequestId, signal, agentPreset) => {
+        if (!sessions.allocateBlank) throw new Error('Independent Session allocation unavailable')
+        const id = await sessions.allocateBlank({ workspaceId, openRequestId, ...agentPreset === undefined ? {} : { agentPreset } }, signal)
+        signal.throwIfAborted()
+        await this.bindAllocated(id, signal, () => { signal.throwIfAborted() })
+      },
+    })
     this.recentViews = new RecentSessionViews(sessions, workspaces, ctx.uiSession.sessionStatus, recentViewLimit)
     ctx.effect(() => {
       const stop = this.watchNavigation()
@@ -266,6 +290,58 @@ class UiWorkspaceService extends Service implements UiWorkspace {
 
   connectWorkspace(workspaceId: WorkspaceId, options: Pick<StartSessionOptions, 'agentPreset'> = {}): Promise<SessionId> {
     return this.connectBlank(workspaceId, options)
+  }
+
+  /**
+   * Complete an explicit Host navigation only after its ordinary Session binding is usable.
+   * @param attempt - exact target and request verified by the Host Registry.
+   * @param signals - independent wait and target lifetimes.
+   * @returns the selected Session ID.
+   */
+  async connectHostWorkspace(attempt: SessionHostNavigationAttempt, signals: SessionHostConnectSignals): Promise<SessionId> {
+    signals.wait?.throwIfAborted()
+    signals.target.throwIfAborted()
+    this.lifetime.signal.throwIfAborted()
+    signals.assertCurrent()
+    this.explicitHostNavigationStarted = true
+    const navigation = this.ctx.layout.beginNavigation()
+    const signal = AbortSignal.any([
+      navigation, this.lifetime.signal, signals.target, ...(signals.wait === undefined ? [] : [signals.wait]),
+    ])
+    const { sessionId } = await waitForHost(this.hostOpens.connect(attempt, signals.target), signal)
+    return this.bindAllocated(sessionId, signal, () => { signals.assertCurrent() })
+  }
+
+  private async bindAllocated(sessionId: SessionId, signal: AbortSignal, assertCurrent: () => void): Promise<SessionId> {
+    signal.throwIfAborted()
+    if (typeof sessionId !== 'string' || sessionId.length === 0) throw new Error('The target Host returned an invalid Session ID')
+    assertCurrent()
+    const canOpen = this.ctx.remoteAccess.source('session', sessionId, 'session/follow')
+    if (!canOpen.getSnapshot()) throw new Error('The Session history is not authorized for this connection')
+    const reference = this.sessions.retain(sessionId, { source: 'mainView', facets: { conversation: true } })
+    const revoked = new AbortController()
+    let stopAccess: (() => void) | undefined
+    try {
+      stopAccess = canOpen.subscribe(() => {
+        if (!canOpen.getSnapshot()) revoked.abort(new Error('The Session history grant was revoked while opening'))
+      })
+      const binding = await waitForHost(reference.ready, AbortSignal.any([signal, revoked.signal]))
+      signal.throwIfAborted()
+      revoked.signal.throwIfAborted()
+      const state = binding.session.getSnapshot()
+      if (!canOpen.getSnapshot() || binding.sessionId !== sessionId || !state.blank || state.pendingSubmissions.length > 0
+        || state.removed || state.subagent !== null
+        || state.openState !== 'open' || state.historyAvailability !== 'confirmed') {
+        throw new Error(state.openError?.message ?? 'The selected Host did not open an authorized live Session binding')
+      }
+      assertCurrent()
+      this.commitMain(reference, sessionId, signal, 'reveal')
+      // The layout aborts its own navigation token when selection succeeds.
+      return sessionId
+    } finally {
+      stopAccess?.()
+      if (this.mainReference !== reference) reference.release()
+    }
   }
 
   /**
@@ -350,7 +426,32 @@ class UiWorkspaceService extends Service implements UiWorkspace {
   }
 
   openSession(target: SessionTarget, options?: OpenSessionOptions): void {
+    this.drafts.cancel()
     this.replaceMain(target, this.lifetime.signal, 'reveal', undefined, options?.revealInSidebar)
+  }
+
+  showDrafts(): void {
+    this.explicitHostNavigationStarted = true
+    this.ctx.layout.beginNavigation()
+    this.drafts.show()
+  }
+  saveDraftAndStart(): Promise<void> { return this.drafts.create(undefined, undefined, undefined, true) }
+  returnToDraft(): Promise<void> { return this.drafts.back() }
+  openDraft(id: SessionId, workspace: WorkspaceId): Promise<void> { return this.drafts.open(id, workspace) }
+  listDrafts(workspace: WorkspaceId): Promise<readonly DraftRow[]> { return this.drafts.list(workspace) }
+  renameDraft(id: SessionId, version: number, title: string, generation?: string): Promise<void> {
+    return this.drafts.update(id, version, title, generation)
+  }
+  deleteDraft(id: SessionId, version: number, generation?: string): Promise<void> {
+    return this.drafts.update(id, version, undefined, generation)
+  }
+  createOnHost(host: SessionHostRef, workspace: WorkspaceId, preset?: string): Promise<void> {
+    return this.drafts.create(workspace, host, preset)
+  }
+
+  reportDraftFailure(reason: unknown): void {
+    if (reason instanceof Error && reason.name === 'AbortError') return
+    this.notify({ kind: 'createFailed', message: creationFailureMessage(reason) })
   }
 
   openWorkspace(
@@ -427,6 +528,14 @@ class UiWorkspaceService extends Service implements UiWorkspace {
 
   startSession(workspaceId?: WorkspaceId, options?: StartSessionOptions): void {
     if (options === undefined && this.newSessionDraft?.(workspaceId) === true) return
+    const hosts = this.ctx.get('sessionHosts')
+    const independent = this.sessions.allocateBlank !== undefined && options?.prompt === undefined
+      && options?.whenDraftExists === undefined && options?.clearPreviousDraft !== true
+    if (independent && workspaceId === undefined && options?.agentPreset === undefined && hosts !== undefined
+      && (hosts.directory.getSnapshot().hosts.length > 1 || hosts.directory.getSnapshot().pendingProviders.length > 0)) {
+      this.showDrafts()
+      return
+    }
     const { agentPreset, ...draft } = options ?? {}
     const draftOptions = options === undefined ? undefined : draft
     const initializeDraft = draftOptions !== undefined && (draftOptions.prompt !== undefined
@@ -441,6 +550,11 @@ class UiWorkspaceService extends Service implements UiWorkspace {
       ? recentWorkspace(workspace.items, sessions.byId)
       : undefined
     const target = workspaceId ?? currentWorkspaceId ?? recent
+    if (independent && target !== undefined) {
+      this.explicitHostNavigationStarted = true
+      void this.drafts.create(target, undefined, agentPreset).catch((reason: unknown) => { this.reportDraftFailure(reason) })
+      return
+    }
     if (target === undefined) {
       if (initializeDraft) {
         this.notify({ kind: 'createFailed', message: this.ctx.locale.bind('workspace')('draft.workspaceRequired') })
@@ -529,23 +643,55 @@ class UiWorkspaceService extends Service implements UiWorkspace {
 
   private watchNavigation(): () => void {
     let initial: 'waiting' | 'connecting' | 'done' = 'waiting'
+    const saved = this.selection.getSnapshot()
+    const exact = this.sessions.allocateBlank && !saved.subagentAddress ? saved.sessionId : undefined
+    let observed = false
+    let stopGrant: (() => void) | undefined
+    const finish = (): void => {
+      initial = 'done'
+      stopGrant?.()
+      stopGrant = undefined
+    }
     const reconcile = (): void => {
       if (this.lifetime.signal.aborted) return
       if (this.clearArchivedCurrent()) return
-      if (initial !== 'waiting' || this.restorationNavigation?.aborted === true
+      if (initial !== 'waiting' || this.explicitHostNavigationStarted || this.restorationNavigation?.aborted === true
         || this.sessionDraftNavigation?.aborted === false) return
       const workspace = this.workspaces.list.getSnapshot()
       const sessions = this.sessions.list.getSnapshot()
       if (workspace.phase !== 'ready' || sessions.phase !== 'ready') return
       if (this.mainReference !== undefined) {
-        initial = 'done'
+        finish()
         return
+      }
+      if (exact !== undefined) {
+        // A relay summary and the access baseline can arrive independently after both local lists.
+        // Removal after observation ends this restore even if the same id is later created again.
+        const present = sessions.byId[exact] !== undefined
+        if (this.selection.getSnapshot().sessionId !== exact || workspace.archivedSessionIds.includes(exact)
+          || (observed && !present)) {
+          finish()
+          return
+        }
+        observed = present
+        if (!present) return
+        const grant = this.ctx.remoteAccess.source('session', exact, 'session/follow')
+        if (!grant.getSnapshot()) {
+          stopGrant ??= grant.subscribe(reconcile)
+          return
+        }
+        stopGrant?.()
+        stopGrant = undefined
       }
       initial = 'connecting'
       void this.restoreSelection(workspace, sessions).then(
-        () => { initial = 'done' },
+        finish,
         (reason: unknown) => {
           if (this.lifetime.signal.aborted) return
+          if (this.restorationNavigation?.aborted && reason instanceof Error && reason.name === 'AbortError') {
+            finish()
+            return
+          }
           initial = 'waiting'
           console.warn('initial Session restoration failed:', reason)
         },
@@ -554,6 +700,10 @@ class UiWorkspaceService extends Service implements UiWorkspace {
 
     const disposeWorkspaces = this.workspaces.list.subscribe(reconcile)
     const disposeSessions = this.sessions.list.subscribe(reconcile)
+    if (exact !== undefined) {
+      this.restorationNavigation = AbortSignal.any([this.ctx.layout.beginNavigation(), this.lifetime.signal])
+      this.restorationNavigation.addEventListener('abort', finish, { once: true })
+    }
     reconcile()
     return () => {
       this.lifetime.abort()
@@ -569,6 +719,11 @@ class UiWorkspaceService extends Service implements UiWorkspace {
       return
     }
     const summary = saved.sessionId === undefined ? undefined : sessions.byId[saved.sessionId]
+    if (saved.sessionId !== undefined && this.sessions.allocateBlank !== undefined) {
+      // watchNavigation just checked both membership and the current grant in this call stack.
+      this.replaceMain(saved.sessionId, this.restorationNavigation ?? this.lifetime.signal, 'preserve')
+      return
+    }
     const workspace = summary === undefined ? undefined
       : workspaces.items.find(item => item.sessionIds.includes(summary.id))
     if (summary !== undefined && (!summary.blank || workspace === undefined)) {
@@ -582,11 +737,29 @@ class UiWorkspaceService extends Service implements UiWorkspace {
       && !workspaces.archivedSessionIds.includes(summary.id)) {
       sessionId = await this.restoreBlank(workspace.workspaceId, summary.id)
     }
-    let target = workspace?.workspaceId ?? recentWorkspace(workspaces.items, sessions.byId)
+    let candidates = workspaces.items
+    let target = workspace?.workspaceId ?? recentWorkspace(candidates, sessions.byId)
     if (target === undefined && workspaces.items.length === 0 && sessions.ids.length === 0) {
       const prepared = await this.initializeDefaultWorkspace(navigation)
       if (navigation.aborted) return
+      if (prepared) candidates = [prepared]
       target = prepared?.workspaceId
+    }
+    if (sessionId === undefined && target !== undefined && this.sessions.allocateBlank !== undefined) {
+      const hosts = this.ctx.get('sessionHosts')
+      if (hosts) {
+        const local = await hosts.local.readWorkspaces(navigation)
+        navigation.throwIfAborted()
+        // The second read only confirms ownership. A concurrently added Workspace must
+        // not enter this window's original choice set or change the order of equal rows.
+        const paths = new Map(local.items.map(item => [item.workspaceId, item.path]))
+        target = recentWorkspace(candidates.filter(item => paths.get(item.workspaceId) === item.path), sessions.byId)
+        if (target === undefined || hosts.forWorkspace(target) !== hosts.local) return
+      }
+      navigation.throwIfAborted()
+      // Use the same verified Workspace routing as interactive New so a pending click joins it.
+      await this.drafts.create(target)
+      return
     }
     if (sessionId === undefined && target !== undefined) sessionId = await this.connectWorkspace(target)
     if (sessionId !== undefined && !navigation.aborted) {
@@ -631,6 +804,17 @@ class UiWorkspaceService extends Service implements UiWorkspace {
   ): void {
     signal.throwIfAborted()
     const reference = this.sessions.retain(target, { source: 'mainView', facets: { conversation: true } })
+    this.commitMain(reference, target, signal, panel, beforeOpen, revealInSidebar)
+  }
+
+  private commitMain(
+    reference: SessionReference,
+    target: SessionTarget,
+    signal: AbortSignal,
+    panel: 'reveal' | 'preserve',
+    beforeOpen?: (sessionId: SessionId) => void,
+    revealInSidebar = false,
+  ): void {
     try {
       signal.throwIfAborted()
       beforeOpen?.(reference.sessionId)

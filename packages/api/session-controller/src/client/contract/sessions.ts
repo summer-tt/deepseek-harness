@@ -9,6 +9,7 @@ import type { SubagentAddress } from '@deepseek-ai/dsh-subagent/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import type { RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
+import type { SessionAllocateBlankRequest, SessionLocalBlankRequest } from '../../types.ts'
 import type { AgentContext } from '../scope.ts'
 import type { SessionSearchResultItem } from '../sessions/manager.ts'
 import type { SessionBinding, SessionListState } from '../sessions/service.ts'
@@ -68,10 +69,10 @@ export interface ISessions {
   /** Host catalog and local reference-source counts; navigation belongs to view owners. */
   readonly list: ObservableSnapshot<SessionListState>
   /**
-   * Request a fresh list for the Session's relay Host on this window.
+   * Request a fresh list for the Session's relay Host on this window when supported.
    * @param sessionId - visible Session whose remote title needs synchronization.
    */
-  retryTitleSync(sessionId: SessionId): void
+  retryTitleSync?(sessionId: SessionId): void
   /**
    * Retain an exact Client generation and start its shared initial history opening.
    * @param target - known identity or durable direct-parent address.
@@ -114,6 +115,17 @@ export interface ISessions {
     sessionId?: SessionId
     agentPreset?: string
   }): Promise<SessionId>
+  /** Allocate an independent interactive Session; retry the same open with the same request identity. */
+  allocateBlank?(request: SessionAllocateBlankRequest, signal?: AbortSignal): Promise<SessionId>
+  /**
+   * Open an ordinary blank on the serving Host; restore never substitutes a different identity.
+   * @param request - local Workspace, optional exact Session to restore, and optional Agent preset.
+   * @param signal - cancellation of the underlying request.
+   * @returns the catalogued Session identity, ready to be retained by the caller.
+   */
+  connectLocalBlank?(
+    request: SessionLocalBlankRequest, signal?: AbortSignal,
+  ): Promise<SessionId>
   /**
    * Resolve an already discovered direct-parent address without opening it.
    * @param id - possible addressed child id.
