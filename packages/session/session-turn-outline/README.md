@@ -49,6 +49,10 @@ The wire value is the complete entry array, strictly increasing by `turn` (whole
 
 A rewind removes withdrawn turns. If the first prompt remains and the response is withdrawn, the outline clears its response preview. Checkpoints that predate rewind support rebuild from the event log.
 
+The independent `userInputPositions` projection lists every retained human `user/message` appended during a turn, including steering and image-only messages. Each `{ turn, seq }` identifies the turn and the exact message event. Clients replace the array in increasing `seq` order and can read `[seq, seq + 1)` through authorized history. A rewind removes the withdrawn suffix. Session summaries omit both projections.
+
+For `n` retained inputs, positions take O(n) space without message content. Appending an input or applying a rewind costs O(n), and replaying `n` inputs from scratch costs O(n²). Each publication sends the complete array. Other events take constant time and preserve the array reference.
+
 ### Failures and recovery
 
 The unit is inert without the projection registry: `inject` keeps the fiber pending and nothing registers, so other assemblies lack the `turnOutline` key. Unmounting the plugin removes the key, because registrations are effects on the mounting fiber. Persisted-cache rows are schema-validated on restore — including the strictly-increasing turn order — so a corrupt row is discarded instead of seeding a broken fold.

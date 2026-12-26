@@ -1,6 +1,5 @@
 /**
- * Pure types of the turn-outline domain: the ONE home of the `turnOutline`
- * projection-key declaration, free of this package's host-side value imports
+ * Pure types of the turn outline and user input positions, free of host-side value imports
  * (zod, the projection definition). Host consumers import `./types`; client
  * aggregates import `./client`, which re-exports this module.
  *
@@ -45,8 +44,18 @@ export interface TurnOutlineState {
   readonly draftSeq?: SessionSeq | undefined
 }
 
+/** One retained human input, including steering and image-only messages. */
+export interface UserInputPosition {
+  /** Host-assigned number of the enclosing turn. */
+  readonly turn: number
+  /** Exact `user/message` event to read through authorized history. */
+  readonly seq: SessionSeq
+}
+
 declare module '@deepseek-ai/dsh-session-projection/types' {
   interface SessionProjectionMap {
+    /** Human inputs in increasing event order, excluded from Session summaries. */
+    userInputPositions: SessionProjectionSummaryExcluded<readonly UserInputPosition[]>
     /**
      * Every started turn with its `turn/start` seq and bounded previews,
      * strictly increasing by turn; see {@link TurnOutlineEntry}. Excluded from

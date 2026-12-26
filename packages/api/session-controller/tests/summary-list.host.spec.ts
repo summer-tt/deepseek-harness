@@ -1,7 +1,7 @@
 /**
  * Session-list summary payloads: a `session.list` row carries every registered
  * wire projection except the units that declare `summary: false`
- * (`turnOutline`, `sessionStats`, `todos`, `imageLimits`, `contextPressure`,
+ * (`turnOutline`, `userInputPositions`, `sessionStats`, `todos`, `imageLimits`, `contextPressure`,
  * `contextBreakdown`), while an opened Session's
  * `session/follow` opening snapshot keeps serving them.
  */
@@ -11,6 +11,7 @@ import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import { agentPresetProjectionDefinition } from '@deepseek-ai/dsh-agent-preset-registry'
 import { createLiveSession } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { type SessionId } from '@deepseek-ai/dsh-session'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import SessionStore from '@deepseek-ai/dsh-session-store'
@@ -29,7 +30,9 @@ import {
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
 import { createSessionTestRemote } from './test-remote.ts'
 
-const SUMMARY_EXCLUDED_KEYS = ['turnOutline', 'sessionStats', 'todos', 'imageLimits', 'contextPressure', 'contextBreakdown'] as const
+const SUMMARY_EXCLUDED_KEYS = [
+  'turnOutline', 'userInputPositions', 'sessionStats', 'todos', 'imageLimits', 'contextPressure', 'contextBreakdown',
+] as const
 
 const ownedContexts = new Set<Context>()
 afterEach(async () => {
@@ -90,6 +93,9 @@ async function harness(): Promise<{ ctx: Context; sessionContext: Context }> {
 async function seedSession(ctx: Context): Promise<{ id: SessionId }> {
   const session = await createLiveSession(ctx, { id: brandString<SessionId>('summary-seeded-standard-preset'), meta: { cwd: '/workspace', agentPreset: 'standard' } })
   session.append('turn/start', { turn: 1 })
+  session.append('user/message', createUserMessage({
+    content: [{ type: 'text', text: 'first input' }], source: { kind: 'user' },
+  }), { surfaceOp: 'append' })
   session.append('todo/write', { todos: [{ content: 'ship it', status: 'in_progress' }] })
   session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
   return { id: session.id }
@@ -132,6 +138,7 @@ describe('session.list summary payload', () => {
       expect(snapshot.projections.values[key as keyof typeof snapshot.projections.values])
         .toEqual(everyValue[key as keyof typeof everyValue])
     }
+    expect(snapshot.projections.values.userInputPositions).toEqual([{ turn: 1, seq: 1 }])
     expect(snapshot.projections.values.todos).toEqual([{ content: 'ship it', status: 'in_progress' }])
     expect(snapshot.projections.values.imageLimits).toEqual(ctx.attachments.imageLimits)
   })
@@ -145,6 +152,7 @@ describe('session.list summary payload', () => {
       if (!response.ok) throw new Error('unreachable')
       const row = response.value.items.find(item => item.sessionId === id)
       expect(row?.projections?.values, `attempt ${String(attempt)}`).not.toHaveProperty('turnOutline')
+      expect(row?.projections?.values, `attempt ${String(attempt)}`).not.toHaveProperty('userInputPositions')
       expect(row?.projections?.values, `attempt ${String(attempt)}`).not.toHaveProperty('sessionStats')
       expect(row?.projections?.values, `attempt ${String(attempt)}`).not.toHaveProperty('todos')
       expect(row?.projections?.values, `attempt ${String(attempt)}`).not.toHaveProperty('imageLimits')

@@ -921,6 +921,35 @@ it('bounds Web history windows before dispatch and does not retain an oversized 
 })
 
 for (const id of [A, PARENT]) {
+  it(`reads one projected user input without paging the Web conversation for ${id}`, async ({ mock, start }) => {
+    catalog(mock, id)
+    const historyVersion = 'journal-one'
+    const positions = [{ turn: 3, seq: SessionSeq(41) }, { turn: 3, seq: SessionSeq(48) }]
+    mock.stream(FOLLOW, ([value], stream) => {
+      const opening = followSnapshot(page(100, 110), followRequest(value))
+      stream.push({ ...opening, historyVersion, projections: { asOfSeq: 110, values: { userInputPositions: positions } } })
+    })
+    const target = historyValue([ev.user(SessionSeq(48), 'steering beyond the preview')], true)
+    mock.remote.session.page.mockResolvedValue(ok({ ...target, cursor: 110, historyVersion }))
+    const { ctx } = await start()
+    await ctx.sessions.refresh()
+    await emit(mock, 'api-session/history-owner', OWNER)
+    if (id === PARENT) await emit(mock, 'api-session/history-route', versionedRoute)
+    using ref = ctx.sessions.retain(id, { source: 'gateway' })
+    await ref.ready
+    const { session, eventSource } = ref.binding
+    const tail = eventSource.getSnapshot()
+    const inputs = session.projections.faceOf('userInputPositions').getSnapshot() as typeof positions | undefined
+    expect(inputs).toEqual(positions)
+    const input = inputs?.[1]
+    if (!input) throw new Error('missing second user input')
+    const result = await session.seekHistory(input.seq, input.seq + 1)
+    expect(result?.entries).toEqual(target.records)
+    expect(result && session.holdsSeekAuthority(result.authority)).toBe(true)
+    expect(mock.remote.session.page.mock.calls[0]?.[0]).toMatchObject({ beforeSeq: 49, maxEvents: 1 })
+    expect(eventSource.getSnapshot()).toBe(tail)
+  })
+
   it(`seeks a disjoint Web history window and restores it before follow confirms for ${id}`, async ({ mock, start }) => {
     catalog(mock, id, B)
     const followReady = Promise.withResolvers<undefined>()
