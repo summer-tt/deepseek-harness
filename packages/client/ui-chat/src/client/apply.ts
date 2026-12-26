@@ -27,7 +27,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import type {} from '@deepseek-ai/dsh-client-ui-workspace/client'
 import type { ConnectionHandle } from '@deepseek-ai/dsh-client-connection/client'
 import type {
-  ChatFlowDataInjected, ChatFlowInjected, ChatNodeInjected, ChatTurnTarget, ChatViewInjected, ChatViewSlotProps,
+  ChatFlowDataInjected, ChatFlowInjected, ChatHistoryPage, ChatNodeInjected, ChatTurnTarget, ChatViewInjected, ChatViewSlotProps,
   QuotaNoticeInjected, QuotaNoticeState,
 } from './contract/slots.ts'
 import type { ChatSnapshot } from './contract/snapshot.ts'
@@ -97,8 +97,8 @@ export const inject = [
  * @returns The window when it can actually render the requested Turn.
  */
 export async function readExactTurn(
-  session: Pick<SessionFace, 'seekHistory'>, anchorSeq: number,
-): ReturnType<SessionFace['seekHistory']> {
+  session: Required<Pick<SessionFace, 'seekHistory'>>, anchorSeq: number,
+): Promise<ChatHistoryPage | undefined> {
   const window = await session.seekHistory(anchorSeq, anchorSeq + PAGE_LENGTH)
   if (window === undefined) return undefined
   const start = window.entries.findIndex(({ event }) => event.seq === anchorSeq && event.type === 'turn/start')
@@ -109,6 +109,33 @@ export async function readExactTurn(
     if ((event.type === 'user/message' || event.type === 'assistant/message') && event.surfaceOp === 'append') return window
   }
   return undefined
+}
+
+function supportsExactHistory(session: SessionFace): session is SessionFace &
+  Required<Pick<SessionFace, 'seekHistory' | 'holdsSeekAuthority'>> {
+  return typeof session.seekHistory === 'function' && typeof session.holdsSeekAuthority === 'function'
+}
+
+/** Offer detached reads only while the same binding can validate the result, including cache hits. */
+function exactHistory(ctx: Context, binding: SessionBinding): Pick<ChatViewInjected,
+  'readWindow' | 'readRange' | 'createHistoryAssembler' | 'holdsHistoryAuthority'> {
+  const { session, sessionId } = binding
+  if (!supportsExactHistory(session)) return {}
+  const current = () => ctx.sessions.binding(sessionId) === binding && supportsExactHistory(session)
+  return {
+    readWindow: async (seq) => {
+      if (!current()) return undefined
+      return readExactTurn(session, seq)
+    },
+    readRange: (start, end, cacheOnly) => {
+      if (!current()) return undefined
+      const cached = session.peekHistory?.(start, end)
+      if (cached !== undefined || cacheOnly) return cached
+      return session.seekHistory(start, end)
+    },
+    createHistoryAssembler: () => ctx.uiConversation.createAssembler(),
+    holdsHistoryAuthority: authority => current() && session.holdsSeekAuthority(authority),
+  }
 }
 
 /**
@@ -369,28 +396,8 @@ export function apply(ctx: Context): void {
           loadOlder: () => { void session.loadOlder({ deferConsumption: true }) },
           consumeOlder: () => session.consumeOlder(),
           loadThrough: seq => session.loadThrough(seq),
-          // The exact reader is offered only beside the binding it was opened on, so a jump
-          // that sees a replaced Session falls back to ordinary paging.
-          readWindow: seq => ctx.sessions.binding(sessionId) === binding
-            ? readExactTurn(session, seq)
-            : Promise.resolve(undefined),
-          readRange: (start, end, cacheOnly) => {
-            if (ctx.sessions.binding(sessionId) !== binding) return undefined
-            const cached = session.peekHistory?.(start, end)
-            if (cached !== undefined || cacheOnly) return cached
-            return session.seekHistory(start, end)
-          },
-          // A historical region assembles through the registries this conversation already
-          // registered, so its rows use the same definitions as the live window.
-          createHistoryAssembler: () => ctx.uiConversation.createAssembler(),
-          // The view re-checks the captured authority itself before publishing, so a stale
-          // answer is refused even when no notification has arrived yet.
+          ...exactHistory(ctx, binding),
           registerHistoryView: registerHistoryViewFor(binding),
-          holdsHistoryAuthority: (authority) => {
-            if (ctx.sessions.binding(sessionId) !== binding) return false
-            const current = ctx.sessions.binding(sessionId)
-            return current !== undefined && current.session.holdsSeekAuthority(authority)
-          },
           loadImage: Object.assign(
             (attachment: ImageAttachmentRef) => ctx.uiConversation.imageUrl(sessionId, attachment),
             { peek: (attachment: ImageAttachmentRef) => ctx.uiConversation.peekImageUrl(sessionId, attachment) },

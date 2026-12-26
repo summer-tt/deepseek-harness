@@ -71,6 +71,7 @@ function displayTitle(node: SessionNode | SearchResultNode, t: RowTranslate): st
 function RetryTitleSync({ sessionId, retryTitleSync, t }: Pick<WorkspaceBrowserProps, 'retryTitleSync' | 't'> & {
   sessionId: SessionNode['id']
 }) {
+  if (retryTitleSync === undefined) return null
   const label = t('session.retryTitleSync')
   return (
     <Tooltip label={label} side="bottom" align="end" delayMs={500} portal>

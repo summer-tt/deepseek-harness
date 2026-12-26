@@ -235,6 +235,19 @@ export class AgentPresetRegistry extends TypertRemoteService {
    */
   @Remote('list')
   async remoteExportList(): Promise<AgentPresetRoster> {
+    return this.localRoster()
+  }
+
+  /**
+   * Read only the serving Host's roster, without Relay aggregation.
+   * @returns Current Host presets, each marked when it is the default.
+   */
+  @Remote('localList')
+  async remoteExportLocalList(): Promise<AgentPresetRoster> {
+    return this.localRoster()
+  }
+
+  private async localRoster(): Promise<AgentPresetRoster> {
     const defaultId = this.defaultId
     return { presets: (await this.list()).map(row => ({ ...row, isDefault: row.id === defaultId })) }
   }

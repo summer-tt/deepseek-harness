@@ -26,7 +26,7 @@ function turnEnd(seq: number, turn: number): SessionLiveEventEntry {
   return { type: 'event', event: { seq: SessionSeq(seq), time: seq, type: 'turn/end', data: { turn, reason: { kind: 'completed' } } } }
 }
 
-function sessionReturning(entries: readonly SessionLiveEventEntry[] | undefined, startSeq = 0): Pick<SessionFace, 'seekHistory'> {
+function sessionReturning(entries: readonly SessionLiveEventEntry[] | undefined, startSeq = 0): Required<Pick<SessionFace, 'seekHistory'>> {
   const address = { kind: 'session', sessionId: brandString<SessionId>('s1') } as const
   const authority = { generation: 1, historyVersion: 'v1', address, binding: { browser: true } } as const
   return {

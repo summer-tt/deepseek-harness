@@ -95,10 +95,10 @@ const WORKSPACE_VIEWER: RemoteAccessRole<'workspace'> = { name: 'test:workspace-
 /** Shows one Session id in the follow stream. */
 const SESSION_VIEWER: RemoteAccessRole<'session'> = { name: 'test:session-viewer', resource: 'session', actions: ['workspace/follow'] }
 
-/** The Context a Gateway dispatch of `workspace/follow` binds for `principal`. */
-function followerContext(ctx: Context, principal: Principal): Context {
+/** The Context a Gateway dispatch of a Workspace stream binds for `principal`. */
+function followerContext(ctx: Context, principal: Principal, method: 'follow' | 'followLocal' = 'follow'): Context {
   const invocation: RemoteInvocation = {
-    request: { namespace: 'workspace', method: 'follow', args: {} },
+    request: { namespace: 'workspace', method, args: {} },
     service: 'workspaceController',
     peer: { id: 'workspace-access-peer' as PeerId, ctx, principal, interactions: 'answer', signal: new AbortController().signal, dispose: async () => {} },
     signal: new AbortController().signal,
@@ -542,6 +542,39 @@ describe('WorkspaceController follow', () => {
 
     abort.abort()
     await expect(iterator.next()).resolves.toEqual({ done: true, value: undefined })
+  })
+
+  it('applies the local stream action to each Workspace without changing legacy roles', async () => {
+    const { controller, ctx, root } = await harness()
+    const shown = (await controller.create({ path: stageDir(root, 'shown') })).workspace
+    await controller.create({ path: stageDir(root, 'hidden') })
+    const abort = new AbortController()
+    const owner = controller.followLocal(abort.signal)[Symbol.asyncIterator]()
+    const legacy = controller.follow(abort.signal)[Symbol.asyncIterator]()
+    try {
+      expect(await nextFrame(owner)).toEqual(await nextFrame(legacy))
+    } finally {
+      await owner.return?.()
+      await legacy.return?.()
+    }
+
+    ctx.remoteAccess.registerPolicy('test-guest', {
+      bindings: () => [{
+        role: { name: 'test:local-workspace', resource: 'workspace', actions: ['workspace/followLocal'] },
+        resource: { kind: 'workspace', id: shown.workspaceId },
+      }],
+    })
+    const guest = { kind: 'test-guest', guest: 'workspace-local' } as const
+    const view = followerContext(ctx, guest, 'followLocal').workspaceController
+    const visible = view.followLocal(abort.signal)[Symbol.asyncIterator]()
+    try {
+      await expect(nextFrame(visible)).resolves.toMatchObject({
+        type: 'baseline', value: { items: [{ workspaceId: shown.workspaceId }] },
+      })
+    } finally {
+      abort.abort()
+      await visible.return?.()
+    }
   })
 
   it('sends a non-owner a replace increment when a delivered Workspace loses visibility, so it can reappear', async () => {

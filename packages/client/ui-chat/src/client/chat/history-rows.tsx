@@ -9,11 +9,14 @@ import type { ChatFlowOwnerProps } from '../contract/slots.ts'
 import type { HistoryRegion } from './history-region.ts'
 
 /** Props for one region's rows. */
-export interface HistoryRowsProps extends Omit<ChatFlowOwnerProps, 'entries' | 'pendingInputs' | 'lastInputTurn'> {
+export interface HistoryRowsProps extends Omit<ChatFlowOwnerProps, 'entries' | 'pendingInputs' | 'lastInputTurn' | 'forkAt' | 'canFork'> {
   readonly region: HistoryRegion
   readonly deferCollapse: boolean
   readonly children: (owner: ChatFlowOwnerProps) => ReactNode
 }
+
+/** Older flow renderers call forkAt unconditionally. Detached pages have no live fork authority. */
+function ignoreHistoryFork(): void {}
 
 /**
  * @param props - the region, the shared owner props, and the flow dispatcher.
@@ -32,6 +35,8 @@ export function HistoryRows({ region, children, deferCollapse, ...owner }: Histo
   if (snapshot === undefined || entries === undefined) return null
   return children({
     ...owner,
+    forkAt: ignoreHistoryFork,
+    canFork: false,
     deferCollapse,
     entries,
     pendingInputs: [],

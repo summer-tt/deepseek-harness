@@ -69,6 +69,7 @@ function processFixture(openTurn = true, nested = false) {
     useGroupAction: CHAT_FLOW_INJECT.hooks.groupAction(standard, { motion }),
     useGroupHeaderAction: CHAT_FLOW_INJECT.hooks.groupHeaderAction(standard, { motion }),
     deferCollapse: false,
+    forkAt: vi.fn(),
     openFile: vi.fn(), inspectCall: undefined, inspectRequest: undefined, loadImage: vi.fn(async () => ''),
     t: makeTranslate(zh),
     renderSlot: (_slot, _owner, options) => nested

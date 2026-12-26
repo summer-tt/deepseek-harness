@@ -12,6 +12,7 @@ import type { Agent, AgentFactory } from '@deepseek-ai/dsh-agent'
 import { createLiveSession, prepareStoredSession } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { agentPresetProjectionDefinition } from '@deepseek-ai/dsh-agent-preset-registry'
 import { buildSessionHeader, SESSION_FORMAT_VERSION, type SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import SessionStore from '@deepseek-ai/dsh-session-store'
 import type { Session, SessionEvent, SessionHeader } from '@deepseek-ai/dsh-session'
 import type { SessionData } from '@deepseek-ai/dsh-session-data'
@@ -732,5 +733,68 @@ describe('session.create Workspace placement', () => {
     expect(created.value.sessionId).not.toBe('placed-draft')
     expect(selections).toEqual([])
     expect(presetOf(draft)).toBe('minimal')
+  })
+})
+
+describe('session.connectLocalBlank', () => {
+  it('creates a new ordinary blank in the requested non-virtual Workspace', async () => {
+    const { ctx, remote } = await harness({ presets: ['standard', 'minimal'] })
+    const created = await remote.connectLocalBlank({ workspaceId: WORKSPACE, agentPreset: 'minimal' })
+    if (!created.ok) throw new Error(created.error.message)
+    expect(ctx.sessions.get(created.value.sessionId)).toBeDefined()
+    expect(created.value.agentPreset).toBe('minimal')
+  })
+
+  it('reopens the exact blank without replacing its preset with the current default', async () => {
+    const draft = brandString<SessionId>('local-draft')
+    const { remote, selections, presetOf } = await harness({ presets: ['standard', 'minimal'], workspace: { members: [draft], archived: [] } })
+    await remote.create({ sessionId: draft, agentPreset: 'minimal' })
+    await expect(remote.connectLocalBlank({ workspaceId: WORKSPACE, sessionId: draft })).resolves.toEqual({
+      ok: true, value: { sessionId: draft, agentPreset: 'minimal' },
+    })
+    await expect(remote.connectLocalBlank({ workspaceId: WORKSPACE, sessionId: draft, agentPreset: 'standard' })).resolves.toMatchObject({
+      ok: false, error: { code: 'session/reuse-conflict' },
+    })
+    expect(presetOf(draft)).toBe('minimal')
+    expect(selections).toEqual([])
+  })
+
+  it('restores only an eligible cold blank while retaining its recorded configuration', async () => {
+    const draft = brandString<SessionId>('cold-local-draft')
+    const archived = brandString<SessionId>('archived-local-draft')
+    const { ctx, remote, cwd, resumed, selections } = await harness({
+      presets: ['standard', 'minimal'], workspace: { members: [draft, archived], archived: [archived] },
+    })
+    for (const id of [draft, archived]) {
+      await storeSession(ctx, storedHeader(id, cwd, { agentPreset: 'minimal' }), [modelSelection(0)])
+    }
+    await expect(remote.connectLocalBlank({ workspaceId: WORKSPACE, sessionId: archived })).resolves.toMatchObject({
+      ok: false, error: { code: 'session/reuse-conflict' },
+    })
+    await expect(remote.connectLocalBlank({ workspaceId: WORKSPACE, sessionId: draft })).resolves.toMatchObject({
+      ok: true, value: { sessionId: draft, agentPreset: 'minimal' },
+    })
+    expect(resumed).toEqual([draft])
+    expect(selections).toEqual([])
+    expect(ctx.sessions.list().map(session => session.id)).toEqual([draft])
+  })
+
+  it('does not create a substitute for an absent member or an accepted input before turn/start', async () => {
+    const draft = brandString<SessionId>('local-engaged')
+    const missing = brandString<SessionId>('local-missing')
+    const { ctx, remote } = await harness({ presets: ['standard'], workspace: { members: [draft, missing], archived: [] } })
+    await remote.create({ sessionId: draft })
+    const active = ctx.sessions.get(draft)
+    if (active === undefined) throw new Error('fixture draft is missing')
+    active.append('agent/inbox/spliced', {
+      target: 'next-turn', start: 0,
+      inserted: [createUserMessage({ content: [{ type: 'text', text: 'accepted' }], source: { kind: 'user' } })],
+    })
+    for (const sessionId of [draft, missing]) {
+      await expect(remote.connectLocalBlank({ workspaceId: WORKSPACE, sessionId })).resolves.toMatchObject({
+        ok: false, error: { code: 'session/reuse-conflict' },
+      })
+    }
+    expect(ctx.sessions.list().map(session => session.id)).toEqual([draft])
   })
 })

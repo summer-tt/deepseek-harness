@@ -27,6 +27,12 @@ kind: "package-reference"
 <a id="use-this-package"></a>
 ## 使用本包
 
+交互式新建使用 `allocateBlank` 在工作区中分配独立 Session。同一次操作重试时沿用 `openRequestId`，每次独立操作使用新值。Host 在创建前记录自行分配的 Session ID。重试命中已有结果时返回 `replayed: true`，不会授予新的共享权限。插件仍可使用 `create` 指定待复用的空白会话，或按尚不存在的 ID 创建会话。
+
+Web bundle 将 `draftDirectory` 设为 Harness 主目录下的 `shared-drafts`，省略该配置会禁用共享输入。所有者客户端使用 `readDraft` 和 `followDraft` 获取完整快照，使用 `listDrafts` 查看工作区草稿摘要，通过 `draftBlob` 分块传输附件。写入、传输和发送时，将快照的 `generation` 作为 `draftGeneration` 传入。`writeDraft` 校验版本，冲突时返回当前快照。空文档只清除未发送的输入，保留对话历史。
+
+发送首条消息或追问时，调用 `prompt` 并携带已确认的 `draftVersion`。同一版本只接受一次提交。结果不确定时，使用原请求 ID 和原内容重试。未指定草稿版本的消息不会清除共享输入。查看人数只统计当前控制器上的订阅。
+
 fork 保留包含截点的 `atSeq` 请求字段，并默认选择已完成轮次的截点。命令用 `data.fork()` 在截点处 fork 观察的 Session 数据，并以 `create` 模式把子数据交给 `ctx.agents.createFromData()`。子会话 log 依次包含截至截点的父事件、子会话的标记和修复事件。存储共享截至截点的父前缀；冷观察的 `persistedEventCount` 更小时则截至该值，因此冷读取修复事件留在子会话后缀中。共享前缀的后端在引用前先排空父写者；父会话已存储历史短于截点时不会创建子会话。创建参数见 [fork 升级指南](../../../docs/upgrade-guide/v0.2.2-rc.3/session-fork-source/guide.zh.md)。
 
 提示重试按首次已提交入队记录中的请求标识去重，消息被领取或删除后仍然有效。异步附件准备结束后再次检查，因此并发重试只接受一条输入。接受确认入队，不代表执行或完成。
@@ -43,7 +49,7 @@ fork 保留包含截点的 `atSeq` 请求字段，并默认选择已完成轮次
 
 Client journal 在发布 follow 快照、live entry 或历史页之前验证当前 Session 事件 envelope。它复用浏览器安全的 Session validator，检查必需的 surface marker、精确的 replacement endpoint、更早且唯一的 source seq、内嵌 Assistant 提供方元数据、request header 可选字段的省略规则以及工具错误一致性。无效 record 直接失败，不删除字段或归一化；范围成员与来源存在性仍由 Host 的持久日志检查。
 
-每个 endpoint 都声明自己的激活策略。对冷 Session，列表通常只读取持久化的 header 和投影缓存。当前格式的旧标题缓存尚未验证时，Host 会读取日志，确认持久化版本未变后再修复标题。已验证的 `titleSnapshot` 携带独立的 `asOfSeq`。已接入 Session 从其内存日志生成摘要。当前格式 cache identity 可以提供全部列表 hint；生命周期匹配的 predecessor cache 只能提供版本兼容的 title，作为可能过时的展示事实，绝不能作为权威 fold seed。搜索、历史页、日志跟随、以及 skill 发现可以在不激活 Agent 的情况下检查 persistence。取消要求 live 状态；queue 变更、模型、重命名、prompt 和文件引用操作可以解析或恢复普通 Session。提示词会在解析 Agent 或追加 Session 事件前，拒绝既没有非空白文本也没有附件的 content；原地队列编辑只接受非空文本。prompt 准入从注入的 [`fileUploads`](../../client/file-upload/README.zh.md) Host 服务取得不透明凭证，在把完整有序内容列表交给 `ctx.attachments` 前解析每个属于同一 Agent 的凭证。凭证指向一个暂存文件或一张暂存图片；图片凭证与编码图片一样要经过图片输入检查。`requestId` 已进入 queue 或日志时，prompt 重试直接返回原来的接受结果，不会重复插入消息。Remote 操作中只有 create 与 fork 会直接创建新 Agent。该服务把同一套感知 preset 的恢复策略和由 `origin: 'subagent'` 确定的 subagent ownership fence 同时用于自身方法，以及其他 Remote namespace 使用的 Typert Agent 与 Session lookup。Queue 变更只有一个狭窄例外：当前 projection identity 为 continuable 且来自自身非 seed suffix 的在线 child，可以在两个 inbox 目标上使用普通 Edit、Remove 与 QueueDock Steer action。One-shot、缺失、未知、损坏、仅含 seed identity 或冷 child 继续被拒绝，且不会恢复。skill 目录优先使用已有 live Agent 的有效工作目录与限定范围内的注册表。冷态列表使用投影中的当前目录，依次回退到记录的起始目录与配置的默认目录。它保留 preset 常驻 scope，不会激活 Agent。`session.projections` 正常读取准确基线，包括当前格式的冷日志，返回 `kind: sequenced`。只有需要迁移时才返回不带 `asOfSeq` 的 `kind: migration-required` 提示，缺少的键保持缺席。Session 不存在时返回 null。Fork 调用者可设置 `allowMigration: false`，在源历史需要迁移时收到 `session/migration-required`；省略则保持自动迁移。Fork 调用方也可以设置 `origin: 'side'`，把子 Session header 记录为侧边对话；Client 占位行带有相同的 origin。Client 通过 `projectionsBySession` 暴露共享值和显式读取状态，由领域选择自身的 key。Session 列表摘要携带 `agentAvailable`，通过已有摘要与状态事件更新，与持久化 projection 相互独立。有序读取与实时 projection 帧使用相同的序号排序规则；缓存读取只补充提示，不替换有序值。
+每个 endpoint 都声明自己的激活策略。对冷 Session，列表通常只读取持久化的 header 和投影缓存。当前格式的旧标题缓存尚未验证时，Host 会读取日志，确认持久化版本未变后再修复标题。已验证的 `titleSnapshot` 携带独立的 `asOfSeq`。已接入 Session 从其内存日志生成摘要。当前格式 cache identity 可以提供全部列表 hint；生命周期匹配的 predecessor cache 只能提供版本兼容的 title，作为可能过时的展示事实，绝不能作为权威 fold seed。搜索、历史页、日志跟随、以及 skill 发现可以在不激活 Agent 的情况下检查 persistence。取消要求 live 状态；queue 变更、模型、重命名、prompt 和文件引用操作可以解析或恢复普通 Session。提示词会在解析 Agent 或追加 Session 事件前，拒绝既没有非空白文本也没有附件的 content；原地队列编辑只接受非空文本。prompt 准入从注入的 [`fileUploads`](../../client/file-upload/README.zh.md) Host 服务取得不透明凭证，在把完整有序内容列表交给 `ctx.attachments` 前解析每个属于同一 Agent 的凭证。凭证指向一个暂存文件或一张暂存图片；图片凭证与编码图片一样要经过图片输入检查。`requestId` 已进入 queue 或日志时，prompt 重试直接返回原来的接受结果，不会重复插入消息。`create`、`allocateBlank` 和 `fork` 都可以直接创建 Agent。该服务把同一套感知 preset 的恢复策略和由 `origin: 'subagent'` 确定的 subagent ownership fence 同时用于自身方法，以及其他 Remote namespace 使用的 Typert Agent 与 Session lookup。Queue 变更只有一个狭窄例外：当前 projection identity 为 continuable 且来自自身非 seed suffix 的在线 child，可以在两个 inbox 目标上使用普通 Edit、Remove 与 QueueDock Steer action。One-shot、缺失、未知、损坏、仅含 seed identity 或冷 child 继续被拒绝，且不会恢复。skill 目录优先使用已有 live Agent 的有效工作目录与限定范围内的注册表。冷态列表使用投影中的当前目录，依次回退到记录的起始目录与配置的默认目录。它保留 preset 常驻 scope，不会激活 Agent。`session.projections` 正常读取准确基线，包括当前格式的冷日志，返回 `kind: sequenced`。只有需要迁移时才返回不带 `asOfSeq` 的 `kind: migration-required` 提示，缺少的键保持缺席。Session 不存在时返回 null。Fork 调用者可设置 `allowMigration: false`，在源历史需要迁移时收到 `session/migration-required`；省略则保持自动迁移。Fork 调用方也可以设置 `origin: 'side'`，把子 Session header 记录为侧边对话；Client 占位行带有相同的 origin。Client 通过 `projectionsBySession` 暴露共享值和显式读取状态，由领域选择自身的 key。Session 列表摘要携带 `agentAvailable`，通过已有摘要与状态事件更新，与持久化 projection 相互独立。有序读取与实时 projection 帧使用相同的序号排序规则；缓存读取只补充提示，不替换有序值。
 
 每个 Remote 端点都受访问控制：principal 不是 owner 的 Peer 只有在本次调用访问的每个资源上，该 principal kind 在 [`dsh-api-remote-access`](../remote-access/README.zh.md) 中的 policy 都有某个 binding 授予列出该 action 的 role 时，才能调用该端点。控制器注入 `remoteAccess`，并经 `typert.resources` 为 `session` 资源种类登记默认 resolver。它读取具名 `sessionId` 参数，否则读取第一个对象参数的 `sessionId` 或 `address`；无关字符串参数不指明 Session。对象同时包含 `sessionId` 和 `address` 时无效，即使两者指向同一 Session。`session/events`、已弃用的 `session/page`、`session/observeEvent` 与 `session/follow` 使用该 resolver：对普通 Session 地址读 `address.sessionId`，对 subagent 地址读 `address.childSessionId`；父会话的访问权是否覆盖其子会话由 policy 决定。`session/projections`、`session/observeProjections`、`session/state`、`session/observeState` 与 `session/wait` 从 `request.sessionId` 读取会话资源，因此每次调用与订阅都只点名它可读的会话。`session/list`、`session/search` 与 `session/control` 不读取资源，其调用访问 `global` 资源，需要 `global` role；对非 owner 调用方，`session/list` 只返回其 Session 被 `ctx.remoteAccess.allows()` 按同一 action 允许的行，`session/search` 只返回这类 Session 的命中，`session/control` 也只返回这类 Session 的 baseline projection 与 projection 帧，因此该 action 也要列在 `session` role 中；owner 的结果不过滤。`session/prompt` 在其 Remote 方法内构造持久的 `user-rpc` 消息 source，且只为非 owner 调用方记录经 `principalOf(this.ctx.invocation)` 读取的 `principal`；不带 `principal` 的 source 属于 owner。
 
@@ -51,11 +57,15 @@ Client journal 在发布 follow 快照、live entry 或历史页之前验证当�
 
 列表行在状态可用时携带 `formatStatus`，Client 无需请求其投影即可识别需要迁移的 Session。
 
+`session/localList` 只读取当前响应请求的 Host，沿用相同的摘要和逐会话权限过滤。对非 owner 调用者，该操作的授权独立于 `session/list`。
+
 Host 仅在配置的工作时间片耗尽时，于完整条目之间让出事件循环；剩余工作较少时直接返回，不强制让出。每行及每次让出之后检查请求取消，取消时拒绝返回部分结果。每行同步计算；列表不承诺跨 Session 的统一快照。已经进入冷态队列的 Session 若在让出期间接入，仍返回缓存行：Client 对进行中请求的变更重放会纠正其可用性，带序号的投影会覆盖缓存提示。已接入 Session 的摘要通过[`sessionQuery.getListMetadata`](../../session-query/session-query/README.zh.md#session-list-metadata)读取是否为空和最后一次提示词的最近活动时间，其投影提示携带通过 `getProjections` 计算的每个摘要 key。已接入 Session 的首次摘要在其完整内存日志上计算这些投影，之后的摘要增量推进；这次计算在单行的同步工作内进行，`listWorkSliceMs` 无法切分它。
 
 Client 列表行和驻留 Session 使用当前 `sessionListMetadata` 投影纠正过期的空白会话提示；最近活动时间取摘要时间、最近一次用户提示词时间和 `sessionLastTurnAt` 三者中的最大值。来自其他 Session 的消息本身不计为用户提示词，轮次开始后才会更新活动时间。当 SessionManager 在列表行到达前创建实例时，会使用已保留的该 Session 元数据对账空白状态。因此，即使旧列表响应仍将已有对话标为空白，新会话操作也不会复用已经打开过的对话。
 
 `session.create` 返回一个用于新对话的 Session，响应指明实际使用的 Session。请求指明的 `sessionId` 在满足以下条件时被复用：仍为空白（尚未开始任何轮次）、属于请求的目录、是请求的工作区中未归档的成员，且未被其他写者占用；活动 Session 原地复用，持久化 Session 被恢复并持续持有其写锁。被复用的 Session 运行请求的 `agentPreset`，请求未指明时运行配置的默认 preset：不解析它记录的 preset，变更在 Agent 发布前记录为 `agent-preset/selected`。指明的 Session 若已开始、不满足工作区归属，或被其他写者占用，则保持不变，改为新建 Session。没有对应已存储 Session 的 `sessionId` 成为新 Session 的标识。指明其他目录中的 Session 返回 `session/conflict`，指明由 subagent 路由拥有的 Session 返回 `session/agent-busy`；这两项检查先于 preset 解析。记录目录的符号链接写法指向同一目录。指明同一标识的创建请求按到达顺序执行，preset 解析也包含在内，每个响应报告其自身请求完成时该 Session 运行的 preset。`session.list` 根据缓存元数据判断持久化会话是否为空白。
+
+`session/connectLocalBlank` 在当前 Host 的 Workspace 创建普通空白 Session，或按指定 ID 恢复已存在的空白 Session。恢复保留记录的配置；若会话不存在、已归档、不再属于相应 Workspace，或已接受输入，即使尚未开始轮次也会拒绝。恢复失败不创建替代 Session。调用者需要获得该操作对 Workspace 的授权；指定会话时，还需要获得对该会话的授权。
 
 Client 列表刷新保留未变化的行对象，并在顺序和值均相同时复用条目数组。每行的 `retainedBy` 包含正数的本地引用来源计数，Host 元数据刷新不能覆盖它们。缓存成员检查使用每次刷新构建的 ID 集合，因此对账成本随当前列表和保留缓存的规模线性增长。 Host 摘要更新会替换运行状态与 Agent 可用性；本地 create/fork 响应只补充已有行缺失的元数据。普通 Session 被移除后，仅在目录仍有子项时保留其投影 store。
 
@@ -71,7 +81,7 @@ Client 列表刷新保留未变化的行对象，并在顺序和值均相同时�
 
 当中继还支持 `relaySyncVersion: 1` 时，Client 会在同一窗口的订阅请求中带上该字段。`relaySyncServers` 中的每台 Host 都需要有效的授权路由 `routeEpoch`。窗口会拒绝来自其他事件流的快照，并在恢复授权后请求新快照。`api-session/relay-sync-state` 通知窗口还有待同步的数据、同步失败或授权已撤销。窗口只为自己的快照通过 `session.list` 发送 `relaySyncAck` 回执，应用完整列表和标题后才回报 `applied`。仅完成列表 RPC 时，同步仍未完成。
 
-远端列表行通过 `titleState` 表示标题状态。投影提供了标题或明确返回 null 时为 `ready`，等待核验时为 `syncing`。路由暂停且授权连续时，窗口可以保留标题并标记为 `offline`。撤权后，窗口会清除标题。对于状态为 `failed` 的行，调用 `ctx.sessions.retryTitleSync(sessionId)` 可以重新请求所属 Host 的会话列表。旧版中继沿用原有的列表刷新方式，Client 不发送回执。
+远端列表行通过 `titleState` 表示标题状态。投影提供了标题或明确返回 null 时为 `ready`，等待核验时为 `syncing`。路由暂停且授权连续时，窗口可以保留标题并标记为 `offline`。撤权后，窗口会清除标题。对于状态为 `failed` 的行，只有在 `ctx.sessions.retryTitleSync` 可用时才提供重试操作。调用该方法并传入会话 ID 即可重新请求所属 Host 的会话列表。旧版中继沿用原有的列表刷新方式，Client 不发送回执。
 
 后台 job 的名册行与观测流属于 [`dsh-api-job-controller`](../job-controller/README.zh.md)；控制流只承载投影。
 

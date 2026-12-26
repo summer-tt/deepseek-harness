@@ -629,6 +629,12 @@ async list(): Promise<AgentPreset[]>
  */
 @Remote('list') async remoteExportList(): Promise<AgentPresetRoster>
 
+/**
+ * Read only the serving Host's roster, without Relay aggregation.
+ * @returns Current Host presets, each marked when it is the default.
+ */
+@Remote('localList') async remoteExportLocalList(): Promise<AgentPresetRoster>
+
 /** Resolve an identity without starting an Agent.
  * @param id Explicit preset or the current default.
  * @returns Current metadata, including failure when activation failed.

@@ -136,6 +136,8 @@ export interface ISession {
     expectedTurn?: SessionPromptRequest['expectedTurn'],
     expectedRouteEpoch?: string,
     queueEditDelivery?: SessionPromptRequest['queueEditDelivery'],
+    draftVersion?: number,
+    draftGeneration?: string,
   ): Promise<RemoteResult<{ accepted: true }>>
   /**
    * Resolve one stored image using this Session's gateway permission scope.
@@ -197,6 +199,7 @@ export interface ISession {
   loadThrough(seq: SessionSeq): Promise<void>
   /**
    * Read one exact bounded window by its own offsets, beside the committed window.
+   * Use this method only with `holdsSeekAuthority`. If either is absent, use `loadThrough`.
    *
    * The answer is never prepended: it covers only the offsets it names, so a caller renders
    * it in its own region and the rows around it stay absent rather than implied. The
@@ -206,7 +209,7 @@ export interface ISession {
    * @returns the requested entries with the generation that authorized them, or a miss the
    *   caller resolves through its ordinary paging path.
    */
-  seekHistory(startSeq: number, endSeq: number): Promise<SeekHistoryWindow | undefined>
+  seekHistory?(startSeq: number, endSeq: number): Promise<SeekHistoryWindow | undefined>
   /**
    * Read a retained target synchronously, including while a cached opening awaits follow.
    * @param startSeq Inclusive first offset.
@@ -215,11 +218,12 @@ export interface ISession {
    */
   peekHistory?(startSeq: number, endSeq: number): SeekHistoryWindow | undefined
   /**
-   * Whether a captured read authority still describes this Session.
+   * Whether a captured read authority still describes this Session. Without this check,
+   * callers must discard detached pages, including cache hits.
    * @param authority - the authority recorded when the read was dispatched.
    * @returns whether bytes produced under it may still be published.
    */
-  holdsSeekAuthority(authority: SeekHistoryAuthority): boolean
+  holdsSeekAuthority?(authority: SeekHistoryAuthority): boolean
   /** Register the document's session-local history removal observer. */
   observeDesktopHistoryRetirement?(
     observer: (revision: number, apply: () => number | undefined, acknowledge: () => void) => void,

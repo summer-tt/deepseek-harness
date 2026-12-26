@@ -36,6 +36,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { zh as commonZh } from '@deepseek-ai/dsh-client-locale/src/locales/zh.ts'
 import type { DraftAttachmentId } from '../src/client/contract/input.ts'
 import { SessionInputShell } from '../src/client/input/facade.ts'
+import { SharedDraft } from '../src/client/input/shared-draft.ts'
 import { $replaceDetectSpanWithText } from '../src/client/input/editor/span-map.ts'
 import { InputBar } from '../src/client/skeleton/InputBar.tsx'
 import type { InputBarProps } from '../src/client/skeleton/InputBar.tsx'
@@ -245,7 +246,7 @@ async function scopedBench(register?: (inputTriggers: InputTriggerService) => vo
     })
   }
   return {
-    runtime, inputTriggers, controller, shell, wiring, view, textarea, barProps,
+    runtime, sessionId, inputTriggers, controller, shell, wiring, view, textarea, barProps,
     type, space, append, erase, deleteCharacter, sink, serialize, release,
   }
 }
@@ -257,6 +258,29 @@ async function bench(executeImpl?: (line: string) => Promise<SubmitOutcome>) {
   const base = await scopedBench((inputTriggers) => { inputTriggers.registerSource(source) })
   return { ...base, execute, executed, envelopes }
 }
+
+it.each(['main', 'embedded'] as const)('keeps empty legacy input quiet before and after Enter in the %s composer', async (occurrence) => {
+  const b = await scopedBench()
+  const shared = new SharedDraft(b.sessionId, b.shell, {
+    readDraft: async () => ({ ok: false, error: { code: 'remote-unsupported' } }),
+    writeDraft: vi.fn(), followDraft: vi.fn(), draftBlob: vi.fn(),
+  }, () => ({ createDrafts: vi.fn(), resolveDraftAttachments: () => [], releaseDraftAttachment: vi.fn() }))
+  onTestFinished(async () => { await shared.dispose(); localStorage.clear() })
+  b.shell.sharedDraft = shared
+  b.view.rerender(<InputBar {...b.barProps} occurrence={occurrence} />)
+  await act(async () => { shared.authorize('owner'); await b.runtime.flush() })
+  expect(shared.legacy).toBe(true)
+  const notice = () => b.view.container.querySelector('[data-draft-status]')
+  expect.soft(notice()).toBeNull()
+  const editor = b.view.container.querySelector<HTMLDivElement>('[data-composer-input]')!
+  await act(async () => { editor.focus() })
+  b.type('旧端发送')
+  expect(shared.blocked).toBe(false)
+  await act(async () => { fireEvent.keyDown(editor, { key: 'Enter', keyCode: 13 }) })
+  await vi.waitFor(() => { expect(b.shell.snapshot.draft).toBe('') })
+  expect(b.sink).toHaveBeenCalledOnce()
+  expect(notice()).toBeNull()
+})
 
 it('routes bare Enter, menu Enter, and a pointer menu pick to their composer in the same Session', async () => {
   const entered = vi.fn<NonNullable<InputTriggerSource['matchEnter']>>()
