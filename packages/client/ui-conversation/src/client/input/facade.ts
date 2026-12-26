@@ -31,6 +31,7 @@ import { serializeDraftPrompt } from './prompt.ts'
 import { SubmitMachine } from './machine.ts'
 import { resolveDraftInput, snapshotDraft } from '../draft.ts'
 import { DraftEditorRuntime } from './editor/runtime.ts'
+import type { SharedDraft } from './shared-draft.ts'
 import type { EditorProjection } from './editor/projection.ts'
 
 /** Popup face the shell needs (dismissal only; typed structurally to avoid a value import). */
@@ -187,6 +188,10 @@ const EMPTY_LEXICON: ReadonlyMap<'/' | '@', readonly string[]> = new Map()
 export class SessionInputShell implements SessionInput {
   /** Published editor projection + submit-plane state + queue overlay (the InputZone currency source). */
   readonly state: SnapshotStore<InputState>
+  /** Coordinates persistence and synchronization when this input uses a shared draft. */
+  sharedDraft?: SharedDraft
+  /** Suppresses shared draft capture while adoption replaces text and attachments together. */
+  adopting = false
   /** Latest surfaced notice (null after clear); the bar renders errors as banners and information inline. */
   readonly notices: SnapshotStore<InputNotice | null> = createSnapshotStore<InputNotice | null>(null)
   /** The shell-owned editor (text + chip truth); the composer binds its contenteditable to it. */
@@ -299,6 +304,7 @@ export class SessionInputShell implements SessionInput {
   /** Flush one post-composition editor update so onEditorUpdate can match the final commit. */
   private onCompositionEnd(): void {
     if (this.disposed) return
+    this.sharedDraft?.compositionEnded()
     this.compositionReconcilePending = true
     if (this.compositionReconcileTimer !== undefined) clearTimeout(this.compositionReconcileTimer)
     this.compositionReconcileTimer = setTimeout(() => {
@@ -365,8 +371,11 @@ export class SessionInputShell implements SessionInput {
     if (this.disposed || frozen(this.snapshot.phase)) return undefined
     const displaced = this.attachmentIds
     this.cancelCommandRestore()
-    this.setDraft(text)
-    this.attachmentIds = attachments
+    this.adopting = true
+    try {
+      this.setDraft(text)
+      this.attachmentIds = attachments
+    } finally { this.adopting = false }
     this.draftEditor.clearHistory()
     this.publish()
     return displaced
@@ -1082,6 +1091,7 @@ export class SessionInputShell implements SessionInput {
       .then(
         (outcome) => {
           if (outcome === undefined || this.dead(attempt)) return
+          if (outcome.kind === 'success') this.sharedDraft?.commandSucceeded()
           if (outcome.kind === 'success' && attachmentIds.length > 0) {
             const submitted = new Set(attachmentIds)
             this.attachmentIds = this.attachmentIds.filter(id => !submitted.has(id))

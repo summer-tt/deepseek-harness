@@ -59,8 +59,11 @@ describe('Client Cordis inspect catalog', () => {
     const workspace = queryServiceApi('uiWorkspace') as {
       referencedTypes: readonly { name: string; declaration: string }[]
     }
-    expect(workspace.referencedTypes.find(type => type.name === 'ISessions')?.declaration)
-      .toContain('retryTitleSync(sessionId: SessionId): void')
+    const methods = workspace.referencedTypes.find(type => type.name === 'ISessions')?.declaration
+      .split('\n').map(line => line.trim())
+    expect(methods).toContain('retryTitleSync?(sessionId: SessionId): void;')
+    expect(methods).toContain('allocateBlank?(request: SessionAllocateBlankRequest, signal?: AbortSignal): Promise<SessionId>;')
+    expect(methods).toContain('connectLocalBlank?(request: SessionLocalBlankRequest, signal?: AbortSignal): Promise<SessionId>;')
     const result = queryServiceApi('sessions') as {
       referencedTypes: readonly { name: string; declaration: string }[]
     }

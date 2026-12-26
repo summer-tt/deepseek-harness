@@ -13,7 +13,7 @@
  * trigger instead of a parallel tree.
  */
 
-import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { ChangeEvent, KeyboardEvent, MouseEvent } from 'react'
 import clsx from 'clsx'
 import { ComposerCommandTrigger } from './ComposerCommandTrigger.tsx'
@@ -35,6 +35,7 @@ import type { ComposerOccurrenceId } from '../contract/draft-editor.ts'
 import type { ComposerBarProps, inputBarChildren } from '../contract/slots.ts'
 import type { QueueEditorActions, QueueEditView } from '../contract/queue-edit.ts'
 import { DraftEditor } from '../input/editor/DraftEditor.tsx'
+import type { SharedDraft } from '../input/shared-draft.ts'
 import {
   focusDraftEditor, installDraftFilePicker, installDraftKeyboardDismissal, installDraftKeymap, installDraftWheel,
   revealDraftSelection,
@@ -95,6 +96,49 @@ function QueueEditNotice({ state, actions, canRecover, missingImages, t }: Props
 
 const SEND_PROGRESS_DELAY_MS = 250
 
+function SharedDraftNotice({ draft, t }: PropsLocale<'conversation'> & { draft: SharedDraft }) {
+  const subscribe = useCallback((listener: () => void) => draft.view.subscribe(listener), [draft])
+  const { status, viewers, conflict, pending } = useSyncExternalStore(subscribe, () => draft.view.getSnapshot())
+  const [feedback, setFeedback] = useState('')
+  const run = useCallback((action: () => Promise<void>, success = '') => {
+    setFeedback('')
+    void Promise.resolve().then(action).then(() => { setFeedback(success) }, () => { setFeedback(t('shared.failed')) })
+  }, [t])
+  const remove = useCallback((event: MouseEvent<HTMLButtonElement>) => { draft.removeMissing(event.currentTarget.value) }, [draft])
+  const choose = useCallback((event: MouseEvent<HTMLButtonElement>) => {
+    const choice = event.currentTarget.value
+    if (choice === 'local' || choice === 'remote' || choice === 'addition' || choice === 'append') run(() => draft.resolve(choice))
+  }, [draft, run])
+  const copy = useCallback(() => { if (conflict) run(() => navigator.clipboard.writeText(conflict.local), t('shared.copied')) }, [conflict, run, t])
+  const retry = useCallback(() => { run(() => draft.retry()) }, [draft, run])
+  return <div className={css.notice} data-draft-status={status}>
+    <div role="status">
+      {t(conflict?.sent ? 'shared.sent' : `shared.${status}`)}
+      {viewers > 1 && <span> · {t('shared.others')} {viewers - 1}</span>}
+      {feedback && <span> · {feedback}</span>}
+    </div>
+    {pending?.map(file => <div key={file.key} className={css.draftActions}>
+      <span>{file.name}</span><progress max={file.size || 1} value={file.loaded} />
+      {file.missing && <Button size="sm" value={file.key} onClick={remove}>{t('shared.remove')}</Button>}
+    </div>)}
+    {conflict && <div className={css.draftCompare}>
+      <strong>{t('shared.mine')}</strong><pre>{conflict.local}</pre>{conflict.localFiles.join(', ')}
+      <strong>{t('shared.theirs')}</strong><pre>{conflict.remote}</pre>{conflict.remoteFiles.join(', ')}
+      {conflict.addition && <><strong>{t('shared.extra')}</strong><pre>{conflict.addition}</pre></>}
+      <div className={css.draftActions}>
+        <Button size="sm" onClick={copy}>{t('shared.copy')}</Button>
+        {conflict.addition !== undefined && <Button size="sm" value="addition" onClick={choose}>{t('shared.addition')}</Button>}
+        <Button size="sm" value="local" onClick={choose}>{t('shared.restore')}</Button>
+        {conflict.remote && <Button size="sm" value="append" onClick={choose}>{t('shared.append')}</Button>}
+        <Button size="sm" value="remote" onClick={choose}>{t('shared.discard')}</Button>
+      </div>
+    </div>}
+    {['local', 'unknown', 'uploading', 'error'].includes(status) && <Button size="sm" onClick={retry}>
+      {t(status === 'unknown' ? 'shared.retrySend' : 'shared.retry')}
+    </Button>}
+  </div>
+}
+
 export const InputBar = memo(function InputBar({
   useSession, useInput, inputActions, keyboard, addFiles, removeAttachment, resolveDraftAttachments,
   retryFileUpload, registerFileIntake,
@@ -106,6 +150,7 @@ export const InputBar = memo(function InputBar({
   placeholder, accessory,
 }: InputBarProps) {
   const composerId = useId() as ComposerOccurrenceId
+  const shared = (keyboard as { sharedDraft?: SharedDraft } | undefined)?.sharedDraft
   const input = useInput(s => s)
   const notice = useNotices(s => s)
   const busyEnter = useBusyEnter(s => s)
@@ -527,6 +572,7 @@ export const InputBar = memo(function InputBar({
 
   return (
     <div className={clsx(css.root, variant === 'hero' && css.hero)}>
+      {shared && !queueEditing && <SharedDraftNotice key={sessionId} draft={shared} t={t} />}
       {toast !== null && (
         <Toast
           key={toast.seq}

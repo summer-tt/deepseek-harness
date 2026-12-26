@@ -189,7 +189,7 @@ export class FixtureSession implements SessionFace {
    * on the fixture's session face to exercise a hit.
    * @returns undefined — no exact window.
    */
-  seekHistory(): ReturnType<SessionFace['seekHistory']> {
+  seekHistory(): ReturnType<NonNullable<SessionFace['seekHistory']>> {
     return Promise.resolve(undefined)
   }
 

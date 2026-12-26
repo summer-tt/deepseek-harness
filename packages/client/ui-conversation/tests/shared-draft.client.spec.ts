@@ -1,0 +1,859 @@
+// @vitest-environment jsdom
+import { randomUUID } from 'node:crypto'
+import type {
+  SessionDraftBlobRequest as BlobRequest, SessionDraftValue as Frame, SessionWriteDraftRequest as Write,
+} from '@deepseek-ai/dsh-api-session-controller/types'
+import { AttachmentId } from '@deepseek-ai/dsh-attachment'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import type { FileUploadValue } from '@deepseek-ai/dsh-client-file-upload/client'
+import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
+import { makeTranslate, SlotTestRuntime } from '@deepseek-ai/dsh-client-test-runtime'
+import type { SessionId } from '@deepseek-ai/dsh-session/types'
+import { afterEach, expect, it, onTestFinished, vi } from 'vitest'
+import type { DraftSnapshot } from '../src/client/contract/draft-editor.ts'
+import { ComposerBlockRegistry } from '../src/client/input/blocks.ts'
+import { InputHub } from '../src/client/input/hub.ts'
+import { zh } from '../src/client/locales.ts'
+import { ConversationController } from '../src/client/service.ts'
+
+interface Attachment {
+  key: string
+  blobId: string
+  name: string
+  type: string
+  size: number
+  loaded: number
+}
+function documentOf(input: string | DraftSnapshot, attachments: Attachment[] = []) {
+  const draft = typeof input === 'string' ? { text: input, references: [] } : input
+  return draft.text || attachments.length ? JSON.stringify({ draft, attachments }) : ''
+}
+interface StoredDocument { draft: DraftSnapshot; attachments: Attachment[]; configured?: boolean }
+function contents(frame: Write): StoredDocument {
+  return frame.document ? JSON.parse(frame.document) as StoredDocument : { draft: { text: '', references: [] }, attachments: [] }
+}
+
+/** Independent peer snapshots, including delayed and duplicated frames. No local echo from the fixture. */
+function host(text = '', attachments: Attachment[] = [], sessionId = `shared-${randomUUID()}` as SessionId) {
+  const generation = randomUUID()
+  let current: Frame = { sessionId, generation, version: 4, document: documentOf(text, attachments), summary: text,
+    attachmentCount: attachments.length, updatedAt: 1000, viewers: 2 }
+  const listeners = new Set<(value: Frame) => void>()
+  const emit = (frame: Frame) => { for (const listener of listeners) listener(frame) }
+  const advance = (patch: Partial<Frame>) => {
+    current = { ...current, version: current.version + 1, updatedAt: current.updatedAt + 1, ...patch }
+    return current
+  }
+  type Result = { ok: true; value: Frame } | { ok: false; error: { code: string } }
+  const readDraft = vi.fn(async (): Promise<Result> => ({ ok: true, value: current }))
+  const writeDraft = vi.fn(async (request: Write): Promise<Result> => {
+    if (request.version === current.version && request.sessionId === sessionId) {
+      const { document, summary, attachmentCount } = request
+      advance({ document, summary, attachmentCount })
+    }
+    return { ok: true as const, value: current }
+  })
+  const followDraft = vi.fn(async function* (_request: { sessionId: SessionId }, signal: AbortSignal) {
+    const queue: Frame[] = []
+    let wake = Promise.withResolvers<undefined>()
+    const stop = () => { wake.resolve(undefined) }
+    const push = (frame: Frame) => { queue.push(frame); stop() }
+    listeners.add(push)
+    signal.addEventListener('abort', stop)
+    try {
+      yield current
+      while (!signal.aborted) {
+        if (!queue.length) await wake.promise
+        wake = Promise.withResolvers<undefined>()
+        while (queue.length && !signal.aborted) yield queue.shift()!
+      }
+    } finally {
+      listeners.delete(push)
+      signal.removeEventListener('abort', stop)
+    }
+  })
+  const draftBlob = vi.fn(async (request: BlobRequest) => ({ ok: true as const, value: {
+    blobId: request.blobId, offset: request.offset + atob(request.data ?? '').length, total: request.total ?? 3,
+    ...(request.data === undefined ? { data: 'AQID' } : {}),
+  } }))
+  return { sessionId, generation, rpc: { readDraft, writeDraft, followDraft, draftBlob }, emit, advance,
+    get current() { return current }, get readers() { return listeners.size } }
+}
+
+async function client(peer: ReturnType<typeof host>, blank = true) {
+  const runtime = await SlotTestRuntime.create()
+  const id = peer.sessionId
+  runtime.fileUpload.upload = vi.fn(async () => ({ ok: true as const, value: {
+    receiptId: brandString<FileUploadValue['receiptId']>('local-file'),
+    file: { attachmentId: AttachmentId(`sha256:${'a'.repeat(64)}`), name: 'notes.txt', bytes: 3 },
+  } }))
+  runtime.fileUpload.uploadImage = vi.fn(async () => ({ ok: true as const, value: {
+    receiptId: brandString<FileUploadValue['receiptId']>('local-image'),
+    image: { attachmentId: AttachmentId(`sha256:${'b'.repeat(64)}`), mediaType: 'image/png' as const, bytes: 3, width: 1, height: 1 },
+  } }))
+  const prompt = vi.fn(async (..._args: unknown[]) => ({ ok: true as const, value: { accepted: true as const } }))
+  runtime.remote.provideNamespaces({ session: peer.rpc })
+  await runtime.sessions.add({ id, session: { prompt } })
+  const reference = runtime.sessions.retain(id)
+  const release = vi.fn(() => { reference.release() })
+  onTestFinished(async () => { if (!release.mock.calls.length) release(); await runtime.dispose() })
+  await reference.ready
+  await runtime.sessions.updateSessionSnapshot(id, (state) => { state.blank = blank; state.running = !blank })
+  const queue = { busy: false }
+  const hub = new InputHub(runtime.ctx, makeTranslate(zh, {}), undefined, undefined, () => queue.busy)
+  hub.authorizeDraftOwner('local-owner')
+  if (id.startsWith('zr~')) hub.authorizeDraftRoute({ serverId: '1234abcd', routeEpoch: 'route-1', available: true })
+  await runtime.ctx.plugin(ConversationController, {
+    input: hub, blocks: new ComposerBlockRegistry(), maxConcurrentFileUploads: createSnapshotStore(2),
+  }).await()
+  const root = runtime.ctx.get('conversation') as ConversationController
+  const shell = hub.shellFor(reference.binding)
+  return { runtime, id, root, shell, hub, prompt, queue, release }
+}
+
+afterEach(() => { vi.restoreAllMocks(); localStorage.clear() })
+
+it.each([true, false])('opens the shared input before editing (blank=%s) and writes the exact UTF-16 reference', async (blank) => {
+  const peer = host('分析项目')
+  const { shell, hub, id } = await client(peer, blank)
+  await vi.waitFor(() => { expect(shell.snapshot.draft).toBe('分析项目') })
+  expect(hub.hasDraftContent(id)).toBe(true)
+  const prefix = '请分析🧭 '
+  const mention = '@main.ts'
+  const draft: DraftSnapshot = { text: prefix + mention, references: [{ source: 'reference', ref: mention,
+    clipboardText: mention, label: 'main.ts', appearance: 'file', offset: prefix.length, length: mention.length }] }
+  shell.setDraft(draft)
+  expect(shell.draftSnapshot).toEqual(draft)
+  await hub.flushDraft(id)
+  expect(peer.rpc.writeDraft).toHaveBeenCalledOnce()
+  const request = peer.rpc.writeDraft.mock.calls[0]![0]
+  expect(request).toMatchObject({ sessionId: id, version: 4, attachmentCount: 0 })
+  expect(contents(request).draft).toEqual(draft)
+  expect(shell.sharedDraft?.view.getSnapshot()).toMatchObject({ status: 'synced', viewers: 2 })
+})
+
+it('accepts peer edits without echo, ignoring old and repeated snapshots', async () => {
+  const peer = host()
+  const { shell, hub, id } = await client(peer)
+  await vi.waitFor(() => { expect(peer.readers).toBe(1) })
+  const stale = peer.current
+  const changed = peer.advance({ document: documentOf('新追问') })
+  peer.emit(changed)
+  await vi.waitFor(() => { expect(shell.snapshot.draft).toBe('新追问') })
+  peer.emit(stale)
+  peer.emit(changed)
+  await vi.waitFor(() => { expect(shell.sharedDraft?.view.getSnapshot().status).toBe('synced') })
+  await hub.flushDraft(id)
+  expect(shell.snapshot.draft).toBe('新追问')
+  expect(peer.rpc.writeDraft).not.toHaveBeenCalled()
+})
+
+it('keeps both conflicting replacements until the user chooses the peer version', async () => {
+  const peer = host('初稿')
+  const { shell, hub, id } = await client(peer)
+  await vi.waitFor(() => { expect(shell.snapshot.draft).toBe('初稿') })
+  shell.setDraft('甲替换全文')
+  peer.advance({ document: documentOf('乙替换全文') })
+  await hub.flushDraft(id).catch(() => {})
+  expect(shell.sharedDraft?.view.getSnapshot()).toMatchObject({ status: 'conflict',
+    conflict: { local: '甲替换全文', remote: '乙替换全文', sent: false } })
+  await shell.sharedDraft!.resolve('remote')
+  expect(shell.snapshot.draft).toBe('乙替换全文')
+  expect(contents(peer.current).draft.text).toBe('乙替换全文')
+})
+
+it('offers only the unsent suffix for explicit recovery after another device sends the base', async () => {
+  const peer = host('分析项目')
+  const { shell, hub, id, prompt } = await client(peer)
+  await vi.waitFor(() => { expect(shell.snapshot.draft).toBe('分析项目') })
+  peer.rpc.writeDraft.mockRejectedValueOnce(new Error('offline'))
+  shell.setDraft('分析项目，只分析，不改代码')
+  await hub.flushDraft(id).catch(() => {})
+  expect(shell.snapshot.draft).toBe('分析项目，只分析，不改代码')
+  expect(shell.sharedDraft?.view.getSnapshot().status).not.toBe('synced')
+  peer.emit(peer.advance({ document: '', summary: '', sentVersion: 4 }))
+  await vi.waitFor(() => { expect(shell.sharedDraft?.view.getSnapshot()).toMatchObject({ status: 'conflict',
+    conflict: { local: '分析项目，只分析，不改代码', remote: '', sent: true, addition: '，只分析，不改代码' } }) })
+  expect(peer.current.document).toBe('')
+  await shell.sharedDraft!.resolve('addition')
+  expect(shell.snapshot.draft).toBe('，只分析，不改代码')
+  expect(prompt).not.toHaveBeenCalled()
+})
+
+it('keeps the queue editor transaction and IME preedit out of shared storage, then saves committed quotes', async () => {
+  const peer = host()
+  const { shell, hub, id, queue } = await client(peer, false)
+  await vi.waitFor(() => { expect(peer.readers).toBe(1) })
+  queue.busy = true
+  shell.setDraft('正在修改队列项')
+  await hub.flushDraft(id).catch(() => {})
+  expect(peer.rpc.writeDraft).not.toHaveBeenCalled()
+  shell.setDraft('')
+  queue.busy = false
+  const composing = vi.spyOn(shell.editor, 'isComposing').mockReturnValue(true)
+  shell.setDraft('nihao')
+  await hub.flushDraft(id).catch(() => {})
+  expect(peer.rpc.writeDraft).not.toHaveBeenCalled()
+  composing.mockReturnValue(false)
+  shell.setDraft('你好🙂')
+  expect(shell.insertQuote('第一行\n第二行')).toBe(true)
+  await hub.flushDraft(id)
+  expect(contents(peer.current).draft).toEqual(shell.draftSnapshot)
+  expect(contents(peer.current).draft.quotes?.[0]?.text).toBe('第一行\n第二行')
+})
+
+it.each([['queue', true], ['queue', false], ['steer', false]] as const)(
+  'sends %s with the saved version and original request identity (blank=%s)', async (mode, blank) => {
+    const peer = host()
+    const { shell, prompt } = await client(peer, blank)
+    shell.setDraft('立即发送')
+    shell.submit(mode)
+    await vi.waitFor(() => { expect(prompt).toHaveBeenCalledOnce() })
+    const args = prompt.mock.calls[0]!
+    expect(args[0]).toEqual([{ type: 'text', text: '立即发送' }])
+    expect(args[1]).toBe(mode)
+    expect(args[3]).toBe('test-submission-1')
+    expect(args[7]).toBe(5)
+    expect(contents(peer.rpc.writeDraft.mock.calls[0]![0]).draft.text).toBe('立即发送')
+    await vi.waitFor(() => { expect(shell.snapshot.draft).toBe('') })
+  },
+)
+
+function attachment(name: string, type: string, ready = true): Attachment {
+  const key = randomUUID()
+  return { key, blobId: ready ? key : '', name, type, size: 3, loaded: ready ? 3 : 1 }
+}
+
+it('rehydrates a remote image and file in order with local previews and fresh upload receipts', async () => {
+  const rows = [attachment('pic.png', 'image/png'), attachment('notes.txt', 'text/plain')]
+  const peer = host('带附件', rows)
+  vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:restored')
+  const { shell, root, prompt, id } = await client(peer)
+  await vi.waitFor(() => { expect(shell.snapshot.attachmentIds).toHaveLength(2) })
+  const restored = root.resolveDraftAttachments(shell.snapshot.attachmentIds)
+  expect(restored.map(item => item.file.name)).toEqual(['pic.png', 'notes.txt'])
+  expect(restored[0]).toMatchObject({ kind: 'image', previewUrl: 'blob:restored' })
+  for (const [index, item] of restored.entries()) {
+    expect(item.file).toBeInstanceOf(File)
+    expect(item.file.size).toBe(3)
+    expect(item.id).not.toBe(rows[index]!.blobId)
+    await vi.waitFor(() => { expect(root.fileUploads.getSnapshot()[item.id]?.status).toBe('ready') })
+  }
+  expect(peer.rpc.draftBlob.mock.calls.map(([request]) => request.sessionId)).toEqual([id, id])
+  expect(peer.rpc.writeDraft).not.toHaveBeenCalled()
+  shell.submit('queue')
+  await vi.waitFor(() => { expect(prompt).toHaveBeenCalledOnce() })
+  expect(prompt.mock.calls[0]![0]).toEqual([
+    { type: 'file', receiptId: 'local-image' }, { type: 'file', receiptId: 'local-file' }, { type: 'text', text: '带附件' },
+  ])
+  expect(prompt.mock.calls[0]![7]).toBe(4)
+})
+
+it('blocks partial sends while the peer only has an upload placeholder', async () => {
+  const peer = host('不能漏发', [attachment('notes.txt', 'text/plain', false)])
+  const { shell, prompt, hub, id } = await client(peer)
+  await vi.waitFor(() => { expect(shell.sharedDraft?.view.getSnapshot().status).toBe('uploading') })
+  expect(hub.hasDraftContent(id)).toBe(true)
+  shell.submit('queue')
+  await hub.flushDraft(id).catch(() => {})
+  expect(prompt).not.toHaveBeenCalled()
+  expect(shell.snapshot.draft).toBe('不能漏发')
+  expect(peer.rpc.draftBlob).not.toHaveBeenCalled()
+})
+
+it('publishes a placeholder before the first bytes and persists stable blob IDs, never browser receipts', async () => {
+  const peer = host()
+  const { shell, root, id } = await client(peer)
+  const [file] = root.createDrafts(id, [new File([Uint8Array.of(1, 2, 3)], 'notes.txt', { type: 'text/plain' })], true)
+  expect(shell.addAttachments([file!.id])).toBe(true)
+  await vi.waitFor(() => { expect(peer.rpc.draftBlob).toHaveBeenCalled() })
+  const first = peer.rpc.writeDraft.mock.calls[0]![0]
+  expect(first.attachmentCount).toBe(1)
+  expect(peer.rpc.writeDraft.mock.invocationCallOrder[0]!).toBeLessThan(peer.rpc.draftBlob.mock.invocationCallOrder[0]!)
+  const row = contents(first).attachments[0]!
+  expect(row).toMatchObject({ name: 'notes.txt', blobId: '', loaded: 0, size: 3 })
+  expect(peer.rpc.draftBlob.mock.calls[0]![0]).toMatchObject({ sessionId: id, blobId: row.key, offset: 0, total: 3, data: 'AQID' })
+  await vi.waitFor(() => { expect(contents(peer.current).attachments[0]).toMatchObject({ blobId: row.key, loaded: 3 }) })
+  expect(peer.current.document).not.toContain('local-file')
+})
+
+it('stops observing after authorization ends and rejects late updates from the withdrawn owner', async () => {
+  const peer = host('旧账号草稿')
+  const { shell, hub } = await client(peer)
+  await vi.waitFor(() => { expect(shell.snapshot.draft).toBe('旧账号草稿') })
+  hub.resetDraftAuthorization()
+  await vi.waitFor(() => { expect(peer.readers).toBe(0) })
+  peer.emit(peer.advance({ document: documentOf('撤权后的新内容') }))
+  expect(shell.snapshot.draft).toBe('')
+  expect(peer.rpc.writeDraft).not.toHaveBeenCalled()
+})
+
+it('does not revive a removed attachment when its in-flight upload completes', async () => {
+  const peer = host()
+  const gate = Promise.withResolvers<undefined>()
+  peer.rpc.draftBlob.mockImplementationOnce(async (request) => {
+    await gate.promise
+    return { ok: true, value: { blobId: request.blobId, offset: 3, total: 3 } }
+  })
+  const { shell, root, id, hub } = await client(peer)
+  shell.setDraft('仍需保留')
+  const [file] = root.createDrafts(id, [new File([Uint8Array.of(1, 2, 3)], 'notes.txt', { type: 'text/plain' })], true)
+  shell.addAttachments([file!.id])
+  try {
+    await vi.waitFor(() => { expect(peer.rpc.draftBlob).toHaveBeenCalledOnce() })
+    expect(shell.removeAttachment(file!.id)).toBe(true)
+    root.releaseDraftAttachment(file!.id)
+  } finally {
+    gate.resolve(undefined)
+  }
+  await hub.flushDraft(id)
+  expect(contents(peer.current)).toMatchObject({ draft: { text: '仍需保留' }, attachments: [] })
+  expect(shell.snapshot.attachmentIds).toEqual([])
+})
+
+it('preserves input after a lost prompt response and prevents blind resubmission', async () => {
+  const peer = host()
+  const { shell, prompt, runtime } = await client(peer)
+  prompt.mockRejectedValueOnce(new Error('connection lost after admission'))
+  shell.setDraft('只发送一次')
+  shell.submit('queue')
+  await vi.waitFor(() => { expect(prompt).toHaveBeenCalledOnce() })
+  await vi.waitFor(() => { expect(shell.sharedDraft?.view.getSnapshot().status).toBe('unknown') })
+  expect(shell.snapshot.draft).toBe('只发送一次')
+  shell.submit('queue')
+  await runtime.flush()
+  expect(prompt).toHaveBeenCalledOnce()
+})
+
+it('keeps an independent plugin prompt outside the draft submission and follows a subsequent remote send', async () => {
+  const peer = host('追问')
+  const { runtime, shell, id, prompt } = await client(peer, false)
+  await vi.waitFor(() => { expect(shell.snapshot.draft).toBe('追问') })
+  const scoped = runtime.sessions.scope(id)!.get('conversation') as ConversationController
+  await scoped.send('追问')
+  expect(prompt.mock.calls[0]![7]).toBeUndefined()
+  expect(shell.snapshot.draft).toBe('追问')
+  peer.emit(peer.advance({ document: '', summary: '', sentVersion: 4 }))
+  await vi.waitFor(() => { expect(shell.snapshot.draft).toBe('') })
+  expect(peer.rpc.writeDraft).not.toHaveBeenCalled()
+})
+
+it('syncs two independent editors in both directions without requiring an explicit save', async () => {
+  const peer = host()
+  const a = await client(peer)
+  const b = await client(peer)
+  await vi.waitFor(() => { expect(peer.readers).toBe(2) })
+  a.shell.paste('从 Mac 粘贴')
+  await vi.waitFor(() => { expect(contents(peer.current).draft.text).toBe('从 Mac 粘贴') })
+  peer.emit(peer.current)
+  await vi.waitFor(() => { expect(b.shell.snapshot.draft).toBe('从 Mac 粘贴') })
+  b.shell.setDraft('手机补充')
+  await vi.waitFor(() => { expect(contents(peer.current).draft.text).toBe('手机补充') })
+  peer.emit(peer.current)
+  await vi.waitFor(() => { expect(a.shell.snapshot.draft).toBe('手机补充') })
+  expect(peer.rpc.writeDraft.mock.calls.map(([request]) => request.version)).toEqual([4, 5])
+  expect(a.prompt).not.toHaveBeenCalled()
+  expect(b.prompt).not.toHaveBeenCalled()
+})
+
+it('reports intermediate shared progress and transfers independently decodable contiguous chunks', async () => {
+  const peer = host()
+  const { shell, root, id } = await client(peer)
+  const size = 192 * 1024 + 7
+  const bytes = Uint8Array.from({ length: size }, (_, index) => index % 251)
+  const [file] = root.createDrafts(id, [new File([bytes], 'large.bin', { type: 'application/octet-stream' })], true)
+  expect(shell.addAttachments([file!.id])).toBe(true)
+  await vi.waitFor(() => { expect(contents(peer.current).attachments[0]?.blobId).toBeTruthy() }, { timeout: 2500 })
+  const rows = peer.rpc.writeDraft.mock.calls.map(([request]) => contents(request).attachments[0]!)
+  expect(rows.some(row => row.loaded > 0 && row.loaded < size && !row.blobId)).toBe(true)
+  let copied = 0
+  const roundtrip = new Uint8Array(size)
+  for (const [request] of peer.rpc.draftBlob.mock.calls) {
+    expect(request).toMatchObject({ sessionId: id, blobId: rows[0]!.key, offset: copied })
+    const chunk = Uint8Array.from(atob(request.data!), char => char.charCodeAt(0))
+    expect(chunk.length).toBeLessThanOrEqual(192 * 1024)
+    roundtrip.set(chunk, copied)
+    copied += chunk.length
+  }
+  expect(copied).toBe(size)
+  expect(roundtrip.every((byte, index) => byte === bytes[index])).toBe(true)
+})
+
+it('keeps text and prevents an incomplete send when the peer blob is unavailable', async () => {
+  const peer = host('附上报告', [attachment('notes.txt', 'text/plain')])
+  peer.rpc.draftBlob.mockRejectedValue(new Error('blob missing'))
+  const { shell, prompt, runtime } = await client(peer)
+  await vi.waitFor(() => { expect(peer.rpc.draftBlob).toHaveBeenCalled() })
+  await vi.waitFor(() => { expect(['error', 'uploading', 'local']).toContain(shell.sharedDraft?.view.getSnapshot().status) })
+  expect(shell.snapshot.draft).toBe('附上报告')
+  shell.submit('queue')
+  await runtime.flush()
+  expect(prompt).not.toHaveBeenCalled()
+  expect(peer.current.attachmentCount).toBe(1)
+})
+
+it('binds writes, blob reads and uploads to the generation confirmed by the Host', async () => {
+  const peer = host('保留附件', [attachment('notes.txt', 'text/plain')])
+  const { shell, hub, root, id } = await client(peer)
+  await vi.waitFor(() => { expect(shell.snapshot.attachmentIds).toHaveLength(1) })
+  const [file] = root.createDrafts(id, [new File([Uint8Array.of(1, 2, 3)], 'next.txt', { type: 'text/plain' })], true)
+  expect(shell.addAttachments([file!.id])).toBe(true)
+  await hub.flushDraft(id)
+  expect(peer.rpc.writeDraft).toHaveBeenCalled()
+  const blobs = peer.rpc.draftBlob.mock.calls.map(([request]) => request)
+  expect(blobs.some(row => row.data === undefined)).toBe(true)
+  expect(blobs.some(row => row.data === 'AQID')).toBe(true)
+  for (const request of [...blobs, ...peer.rpc.writeDraft.mock.calls.map(([row]) => row)]) {
+    expect.soft(request).toMatchObject({ sessionId: id, draftGeneration: peer.generation })
+  }
+})
+
+it('submits the generation alongside the saved version and request identity', async () => {
+  const peer = host('不要发给同名新会话')
+  const { shell, prompt } = await client(peer, false)
+  await vi.waitFor(() => { expect(shell.snapshot.draft).toBe('不要发给同名新会话') })
+  shell.submit('steer')
+  await vi.waitFor(() => { expect(prompt).toHaveBeenCalledOnce() })
+  expect(prompt.mock.calls[0]![3]).toBe('test-submission-1')
+  expect(prompt.mock.calls[0]!.slice(7, 9)).toEqual([4, peer.generation])
+})
+
+it('isolates unsaved local edits when the same session ID and revision return under another generation', async () => {
+  const original = host()
+  const old = await client(original)
+  await vi.waitFor(() => { expect(original.readers).toBe(1) })
+  old.hub.suspendDraftAuthorization()
+  old.shell.setDraft('仅属于旧会话的草稿')
+  expect(old.shell.snapshot.draft).toBe('仅属于旧会话的草稿')
+  const replacement = host('', [], original.sessionId)
+  const fresh = await client(replacement)
+  await vi.waitFor(() => { expect(replacement.readers).toBe(1) })
+  await fresh.hub.flushDraft(fresh.id)
+  expect.soft(fresh.shell.snapshot.draft).toBe('')
+  expect.soft(replacement.rpc.writeDraft).not.toHaveBeenCalled()
+  expect(replacement.current.document).toBe('')
+  expect(fresh.prompt).not.toHaveBeenCalled()
+})
+
+it('recovers unsaved edits after reopening the same generation under the same owner', async () => {
+  const peer = host()
+  const old = await client(peer)
+  await vi.waitFor(() => { expect(peer.readers).toBe(1) })
+  old.hub.suspendDraftAuthorization()
+  old.shell.setDraft('重连后保留')
+  await vi.waitFor(() => { expect(peer.readers).toBe(0) })
+  const reopened = await client(peer)
+  await vi.waitFor(() => { expect(reopened.shell.snapshot.draft).toBe('重连后保留') })
+  await reopened.hub.flushDraft(reopened.id)
+  expect(contents(peer.current).draft.text).toBe('重连后保留')
+  expect(reopened.prompt).not.toHaveBeenCalled()
+})
+
+it('protects a configured blank and preserves its configured flag through edits, clear and attachment upload', async () => {
+  const peer = host()
+  peer.advance({ document: JSON.stringify({ draft: { text: '', references: [] }, attachments: [], configured: true }) })
+  const { shell, hub, id, root } = await client(peer)
+  await vi.waitFor(() => { expect(peer.readers).toBe(1) })
+  expect.soft(hub.hasDraftContent(id)).toBe(true)
+  expect(peer.rpc.writeDraft).not.toHaveBeenCalled()
+  shell.setDraft('临时文字')
+  await hub.flushDraft(id)
+  expect.soft(contents(peer.current)).toMatchObject({ configured: true, draft: { text: '临时文字' } })
+  shell.setDraft('')
+  await hub.flushDraft(id)
+  expect.soft(contents(peer.current)).toMatchObject({ configured: true, draft: { text: '' } })
+  expect.soft(hub.hasDraftContent(id)).toBe(true)
+  const [file] = root.createDrafts(id, [new File([Uint8Array.of(1, 2, 3)], 'notes.txt', { type: 'text/plain' })], true)
+  shell.addAttachments([file!.id])
+  await hub.flushDraft(id)
+  expect(contents(peer.current)).toMatchObject({ configured: true, attachments: [{ loaded: 3 }] })
+})
+
+it.each(['deleted', 'sent'])('resets the configured flag after the draft was %s', async (action) => {
+  const peer = host()
+  const frame = peer.advance({ document: JSON.stringify({ draft: { text: '', references: [] }, attachments: [], configured: true }) })
+  const { hub, id, shell } = await client(peer)
+  await vi.waitFor(() => { expect(hub.hasDraftContent(id)).toBe(true) })
+  if (action === 'sent') {
+    peer.emit(peer.advance({ document: JSON.stringify({ draft: { text: '首发', references: [] }, attachments: [], configured: true }) }))
+    await vi.waitFor(() => { expect(shell.snapshot.draft).toBe('首发') })
+  }
+  peer.emit(peer.advance({ document: '', ...(action === 'sent' ? { sentVersion: frame.version + 1 } : {}) }))
+  await vi.waitFor(() => { expect(hub.hasDraftContent(id)).toBe(false) })
+  shell.setDraft('下一份')
+  await hub.flushDraft(id)
+  expect(contents(peer.current)).not.toHaveProperty('configured', true)
+})
+
+it('migrates an authorized legacy local draft once without resurrecting it after a remote send', async () => {
+  const peer = host()
+  peer.advance({ version: 0 })
+  localStorage.setItem(`dsh.conversation.${peer.sessionId}`, JSON.stringify({ draft: '本地旧稿', view: 'trajectory' }))
+  const a = await client(peer)
+  await vi.waitFor(() => { expect(a.shell.snapshot.draft).toBe('本地旧稿') })
+  await a.hub.flushDraft(a.id)
+  expect(contents(peer.current).draft.text).toBe('本地旧稿')
+  peer.emit(peer.advance({ sentVersion: peer.current.version, document: '', summary: '' }))
+  await vi.waitFor(() => { expect(a.shell.snapshot.draft).toBe('') })
+  const b = await client(peer)
+  await vi.waitFor(() => { expect(peer.readers).toBe(2) })
+  await b.hub.flushDraft(b.id)
+  expect(b.shell.snapshot.draft).toBe('')
+  expect(peer.rpc.writeDraft).toHaveBeenCalledOnce()
+})
+
+it('preserves both legacy and Host text for review without silently overwriting the Host', async () => {
+  const peer = host('已同步的草稿')
+  localStorage.setItem(`dsh.conversation.${peer.sessionId}`, JSON.stringify({ draft: '浏览器旧稿' }))
+  const { shell, prompt } = await client(peer)
+  await vi.waitFor(() => { expect(shell.sharedDraft?.view.getSnapshot()).toMatchObject({ status: 'conflict',
+    conflict: { local: '浏览器旧稿', remote: '已同步的草稿' } }) })
+  expect(peer.rpc.writeDraft).not.toHaveBeenCalled()
+  expect(prompt).not.toHaveBeenCalled()
+})
+
+it('restores the ordinary follow-up after the queue editor vacates the input', async () => {
+  const peer = host('原普通追问')
+  const { shell, queue, hub, id } = await client(peer, false)
+  await vi.waitFor(() => { expect(shell.snapshot.draft).toBe('原普通追问') })
+  queue.busy = true
+  shell.adoptDraft('队列项', [])
+  shell.setDraft('修改后的队列项')
+  queue.busy = false
+  shell.adoptDraft('', [])
+  await vi.waitFor(() => { expect(shell.snapshot.draft).toBe('原普通追问') })
+  await hub.flushDraft(id)
+  expect(peer.rpc.writeDraft).not.toHaveBeenCalled()
+})
+
+it('accepts a new follow-up after a remote send and ignores its delayed empty frame', async () => {
+  const peer = host('上一条消息')
+  const { shell, hub, id, prompt } = await client(peer, false)
+  await vi.waitFor(() => { expect(shell.snapshot.draft).toBe('上一条消息') })
+  const sent = peer.advance({ sentVersion: 4, document: '', summary: '' })
+  peer.emit(sent)
+  await vi.waitFor(() => { expect(shell.snapshot.draft).toBe('') })
+  shell.setDraft('本次追问')
+  await hub.flushDraft(id)
+  peer.emit(sent)
+  peer.emit({ ...peer.current, viewers: 3 })
+  await vi.waitFor(() => { expect(shell.sharedDraft?.view.getSnapshot().viewers).toBe(3) })
+  expect(shell.snapshot.draft).toBe('本次追问')
+  expect(contents(peer.current).draft.text).toBe('本次追问')
+  expect(peer.rpc.writeDraft.mock.calls.map(([request]) => request.version)).toEqual([5])
+  expect(prompt).not.toHaveBeenCalled()
+})
+
+it.each(['command', 'quote'])('keeps nonempty native draft text for a standalone %s chip', async (kind) => {
+  const peer = host()
+  const { shell, hub, id } = await client(peer)
+  await vi.waitFor(() => { expect(peer.readers).toBe(1) })
+  if (kind === 'command') {
+    shell.setDraft('/goal ')
+    expect(shell.beginCommand({ name: 'goal', token: '/goal ', submit: async () => ({ kind: 'success' }) },
+      { start: 0, end: '/goal '.length, draftRev: shell.snapshot.draftRev })).toBe(true)
+    expect(shell.draftSnapshot.command?.token).toBe('/goal ')
+    expect(shell.draftSnapshot.text.trim()).toBe('/goal')
+  } else {
+    expect(shell.insertQuote('单独引用')).toBe(true)
+    expect(shell.draftSnapshot.quotes?.[0]?.text).toBe('单独引用')
+    expect(shell.draftSnapshot.text).toContain('单独引用')
+  }
+  await hub.flushDraft(id)
+  expect(hub.hasDraftContent(id)).toBe(true)
+  expect(contents(peer.current).draft).toEqual(shell.draftSnapshot)
+})
+
+it.each(['', '原文'])('preserves the offline editor journal when a sibling observes its unchanged baseline %j', async (text) => {
+  const peer = host(text)
+  const a = await client(peer)
+  const b = await client(peer)
+  await vi.waitFor(() => { expect(peer.readers).toBe(2) })
+  a.hub.suspendDraftAuthorization()
+  await vi.waitFor(() => { expect(peer.readers).toBe(1) })
+  a.shell.setDraft('A 离线补充')
+  peer.emit({ ...peer.current, viewers: 1 })
+  await vi.waitFor(() => { expect(b.shell.sharedDraft?.view.getSnapshot().viewers).toBe(1) })
+  await b.hub.flushDraft(b.id)
+  expect(b.shell.snapshot.draft).toBe(text)
+  b.hub.suspendDraftAuthorization()
+  const reopened = await client(peer)
+  await vi.waitFor(() => { expect(reopened.shell.snapshot.draft).toBe('A 离线补充') })
+  await reopened.hub.flushDraft(reopened.id)
+  expect(contents(peer.current).draft.text).toBe('A 离线补充')
+})
+
+it('retains top-level configured when the existing document omits the flag and text is erased', async () => {
+  const peer = host('只清除正文')
+  peer.advance({ configured: true })
+  const { hub, id, shell } = await client(peer)
+  await vi.waitFor(() => { expect(shell.snapshot.draft).toBe('只清除正文') })
+  shell.setDraft('')
+  await hub.flushDraft(id)
+  expect.soft(hub.hasDraftContent(id)).toBe(true)
+  expect(contents(peer.current)).toMatchObject({ configured: true, draft: { text: '' } })
+})
+
+it('explicitly retries an unknown submission with its original mode, request, version and generation', async () => {
+  const peer = host('确认结果')
+  const { shell, prompt, runtime, id } = await client(peer, false)
+  // TestSessions always mints an ID. Match native beginSubmission when a retry supplies its original ID.
+  const session = runtime.sessions.binding(id)!.session
+  const begin = session.beginSubmission.bind(session)
+  vi.spyOn(session, 'beginSubmission').mockImplementation(input => input.requestId
+    ? { requestId: input.requestId, abandon: () => {} } : begin(input))
+  await vi.waitFor(() => { expect(shell.snapshot.draft).toBe('确认结果') })
+  prompt.mockRejectedValueOnce(new Error('connection lost after admission'))
+  shell.submit('steer')
+  await vi.waitFor(() => { expect(shell.sharedDraft?.view.getSnapshot().status).toBe('unknown') })
+  const reads = peer.rpc.readDraft.mock.calls.length
+  await shell.sharedDraft!.retry()
+  await vi.waitFor(() => { expect(prompt).toHaveBeenCalledTimes(2) })
+  expect(peer.rpc.readDraft.mock.calls.length).toBeGreaterThan(reads)
+  for (const args of prompt.mock.calls) {
+    expect(args[1]).toBe('steer')
+    expect(args[3]).toBe('test-submission-1')
+    expect(args.slice(7, 9)).toEqual([4, peer.generation])
+  }
+  await vi.waitFor(() => { expect(shell.snapshot.draft).toBe('') })
+})
+
+it('can send the ordinary attachment after the queue editor releases displaced attachments', async () => {
+  const peer = host('普通追问', [attachment('notes.txt', 'text/plain')])
+  const { shell, queue, root, prompt } = await client(peer, false)
+  await vi.waitFor(() => { expect(shell.snapshot.attachmentIds).toHaveLength(1) })
+  queue.busy = true
+  const displaced = shell.adoptDraft('正在改队列消息', [])!
+  expect(displaced).toHaveLength(1)
+  root.releaseDraftAttachments(root.resolveDraftAttachments(displaced))
+  queue.busy = false
+  shell.adoptDraft('', [])
+  await vi.waitFor(() => {
+    expect(shell.snapshot.draft).toBe('普通追问')
+    const restored = root.resolveDraftAttachments(shell.snapshot.attachmentIds)
+    expect(restored).toHaveLength(1)
+    expect(root.fileUploads.getSnapshot()[restored[0]!.id]?.status).toBe('ready')
+  })
+  shell.submit('queue')
+  await vi.waitFor(() => { expect(prompt).toHaveBeenCalledOnce() })
+  expect(prompt.mock.calls[0]![0]).toEqual([{ type: 'file', receiptId: 'local-file' }, { type: 'text', text: '普通追问' }])
+})
+
+it('does not write a late completion after the Host deleted the pending attachment', async () => {
+  const peer = host()
+  const gate = Promise.withResolvers<undefined>()
+  peer.rpc.draftBlob.mockImplementationOnce(async (request) => {
+    await gate.promise
+    return { ok: true, value: { blobId: request.blobId, offset: 3, total: 3 } }
+  })
+  const { root, shell, hub, id, runtime } = await client(peer)
+  await vi.waitFor(() => { expect(peer.readers).toBe(1) })
+  const [file] = root.createDrafts(id, [new File([Uint8Array.of(1, 2, 3)], 'notes.txt', { type: 'text/plain' })], true)
+  shell.addAttachments([file!.id])
+  const pending = hub.flushDraft(id).catch(() => {})
+  try {
+    await vi.waitFor(() => { expect(peer.rpc.draftBlob).toHaveBeenCalledOnce() })
+    expect(peer.current.attachmentCount).toBe(1)
+    peer.rpc.writeDraft.mockClear()
+    peer.emit(peer.advance({ document: '', attachmentCount: 0 }))
+    await runtime.flush()
+  } finally { gate.resolve(undefined) }
+  await pending
+  await runtime.flush()
+  expect.soft(peer.rpc.writeDraft).not.toHaveBeenCalled()
+  expect.soft(shell.snapshot.attachmentIds).toEqual([])
+  expect(peer.current.document).toBe('')
+})
+
+it('stops a pending editor submission when its save conflicts with a newer Host version', async () => {
+  const peer = host('原稿')
+  const { shell, prompt, runtime } = await client(peer)
+  await vi.waitFor(() => { expect(shell.snapshot.draft).toBe('原稿') })
+  shell.setDraft('窗口 A')
+  peer.advance({ document: documentOf('窗口 B') })
+  shell.submit('queue')
+  await vi.waitFor(() => { expect(peer.rpc.writeDraft).toHaveBeenCalled() })
+  await runtime.flush()
+  expect(prompt).not.toHaveBeenCalled()
+  expect(contents(peer.current).draft.text).toBe('窗口 B')
+  expect(shell.snapshot.draft).toBe('窗口 A')
+  expect(shell.sharedDraft?.view.getSnapshot().status).toBe('conflict')
+})
+
+it('does not revive an accepted local first prompt on a delayed pre-send frame', async () => {
+  const peer = host()
+  const { shell, prompt, runtime, hub, id } = await client(peer)
+  shell.setDraft('一次首发')
+  await hub.flushDraft(id)
+  const stale = peer.current
+  shell.submit('queue')
+  await vi.waitFor(() => { expect(prompt).toHaveBeenCalledOnce() })
+  await vi.waitFor(() => { expect(shell.snapshot.draft).toBe('') })
+  peer.emit(stale)
+  await runtime.flush()
+  expect(shell.snapshot.draft).toBe('')
+  expect(hub.hasDraftContent(id)).toBe(false)
+})
+
+it('blocks subsequent writes after remote-access/denied', async () => {
+  const peer = host('已有草稿')
+  const { shell, hub, id } = await client(peer)
+  await vi.waitFor(() => { expect(shell.snapshot.draft).toBe('已有草稿') })
+  peer.rpc.writeDraft.mockResolvedValue({ ok: false, error: { code: 'remote-access/denied' } })
+  shell.setDraft('撤权时修改')
+  await expect(hub.flushDraft(id)).rejects.toThrow()
+  shell.setDraft('撤权后修改')
+  await hub.flushDraft(id).catch(() => {})
+  expect.soft(peer.rpc.writeDraft).toHaveBeenCalledOnce()
+  await vi.waitFor(() => { expect(peer.readers).toBe(0) })
+})
+
+it('retains the disconnected editor journal when a sibling receives a newer revision without editing', async () => {
+  const peer = host('共同基线')
+  const a = await client(peer)
+  const b = await client(peer)
+  await vi.waitFor(() => { expect(peer.readers).toBe(2) })
+  a.hub.suspendDraftAuthorization()
+  a.shell.setDraft('离线窗口的改动')
+  peer.emit(peer.advance({ document: documentOf('远端最新版本') }))
+  await vi.waitFor(() => { expect(b.shell.snapshot.draft).toBe('远端最新版本') })
+  await b.hub.flushDraft(b.id)
+  b.hub.suspendDraftAuthorization()
+  const reopened = await client(peer)
+  await vi.waitFor(() => { expect(reopened.shell.sharedDraft?.view.getSnapshot()).toMatchObject({
+    status: 'conflict', conflict: { local: '离线窗口的改动', remote: '远端最新版本' },
+  }) })
+  expect(peer.rpc.writeDraft).not.toHaveBeenCalled()
+})
+
+it.each(['Zen', 'Core'])('uses native submission for an explicit legacy %s remote-unsupported reply', async (target) => {
+  const peer = host('', [], target === 'Zen' ? `zr~1234abcd~${randomUUID()}` as SessionId : undefined)
+  peer.rpc.readDraft.mockResolvedValue({ ok: false, error: { code: 'remote-unsupported' } })
+  const { shell, prompt, runtime } = await client(peer)
+  await vi.waitFor(() => { expect(peer.rpc.readDraft).toHaveBeenCalledOnce() })
+  await runtime.flush()
+  shell.setDraft('旧端原生发送')
+  shell.submit('queue')
+  await vi.waitFor(() => { expect(prompt).toHaveBeenCalledOnce() })
+  const args = prompt.mock.calls[0]!
+  expect(args[0]).toEqual([{ type: 'text', text: '旧端原生发送' }])
+  expect(args[3]).toBe('test-submission-1')
+  expect(args[7]).toBeUndefined()
+  expect(args[8]).toBeUndefined()
+  expect(peer.rpc.writeDraft).not.toHaveBeenCalled()
+})
+
+it.each(['remote-access/denied', 'not-shared'])('never falls back to native submission after %s', async (code) => {
+  const peer = host('', [], `zr~1234abcd~${randomUUID()}` as SessionId)
+  peer.rpc.readDraft.mockResolvedValue({ ok: false, error: { code } })
+  const { shell, prompt, runtime } = await client(peer)
+  await vi.waitFor(() => { expect(peer.rpc.readDraft).toHaveBeenCalledOnce() })
+  await runtime.flush()
+  shell.setDraft('不得越权发送')
+  shell.submit('queue')
+  await vi.waitFor(() => { expect(shell.snapshot.phase).toBe('plain') })
+  expect(prompt).not.toHaveBeenCalled()
+  expect(peer.rpc.writeDraft).not.toHaveBeenCalled()
+})
+
+it.each(['unchanged', 'newer'])('clears only the successful slash command revision when the Host draft is %s', async (state) => {
+  const peer = host()
+  const { shell, hub, id, prompt } = await client(peer)
+  await vi.waitFor(() => { expect(peer.readers).toBe(1) })
+  const gate = Promise.withResolvers<undefined>()
+  const submit = vi.fn(async () => {
+    await gate.promise
+    return { kind: 'success' as const }
+  })
+  shell.setDraft('/command ')
+  expect(shell.beginCommand({ name: 'command', token: '/command ', submit },
+    { start: 0, end: '/command '.length, draftRev: shell.snapshot.draftRev })).toBe(true)
+  await hub.flushDraft(id)
+  const submitted = peer.current
+  expect(contents(submitted).draft.command?.token).toBe('/command ')
+  peer.rpc.writeDraft.mockClear()
+  shell.submit('queue')
+  try {
+    await vi.waitFor(() => { expect(submit).toHaveBeenCalledOnce() })
+    if (state === 'newer') peer.emit(peer.advance({ document: documentOf('另一端的新追问') }))
+  } finally { gate.resolve(undefined) }
+  await vi.waitFor(() => { expect(shell.snapshot.phase).toBe('plain') })
+  if (state === 'unchanged') {
+    await vi.waitFor(() => { expect(peer.current.document).toBe('') })
+    expect(peer.rpc.writeDraft.mock.calls[0]![0]).toMatchObject({ version: submitted.version,
+      draftGeneration: peer.generation, sessionId: id, document: '' })
+  } else {
+    await vi.waitFor(() => { expect(shell.snapshot.draft).toBe('另一端的新追问') })
+    expect(contents(peer.current).draft.text).toBe('另一端的新追问')
+    expect(peer.rpc.writeDraft.mock.calls.every(([request]) => request.version === submitted.version)).toBe(true)
+  }
+  expect(prompt).not.toHaveBeenCalled()
+})
+
+it('keeps the original shared image identity through temporary authorization suspension', async () => {
+  const image = attachment('pic.png', 'image/png')
+  const peer = host('', [image])
+  vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:resume')
+  const { hub, shell, root, id } = await client(peer)
+  await vi.waitFor(() => { expect(shell.snapshot.attachmentIds).toHaveLength(1) })
+  hub.suspendDraftAuthorization()
+  await vi.waitFor(() => { expect(peer.readers).toBe(0) })
+  expect(shell.snapshot.attachmentIds).toHaveLength(0)
+  hub.authorizeDraftOwner('local-owner')
+  await vi.waitFor(() => { expect(peer.readers).toBe(1) })
+  await hub.flushDraft(id)
+  expect(root.resolveDraftAttachments(shell.snapshot.attachmentIds).map(entry => entry.file.name)).toEqual(['pic.png'])
+  expect.soft(contents(peer.current).attachments).toEqual([image])
+  expect(peer.rpc.writeDraft).not.toHaveBeenCalled()
+})
+
+it('saves online edits to the Host when the binding is released before debounce', async () => {
+  const peer = host('起点')
+  const { shell, release, runtime } = await client(peer)
+  await vi.waitFor(() => { expect(shell.snapshot.draft).toBe('起点') })
+  shell.setDraft('立刻切走前的修改')
+  release()
+  await runtime.flush()
+  await vi.waitFor(() => { expect(contents(peer.current).draft.text).toBe('立刻切走前的修改') })
+  expect(peer.rpc.writeDraft).toHaveBeenCalledOnce()
+})
+
+it('preserves both edits when a peer replaces text during IME composition', async () => {
+  const peer = host('原文')
+  const { shell, hub, id, runtime } = await client(peer)
+  await vi.waitFor(() => { expect(shell.snapshot.draft).toBe('原文') })
+  const composing = vi.spyOn(shell.editor, 'isComposing').mockReturnValue(true)
+  shell.setDraft('zhongwen')
+  peer.emit(peer.advance({ document: documentOf('另一端输入') }))
+  await runtime.flush()
+  expect(shell.snapshot.draft).toBe('zhongwen')
+  expect(peer.rpc.writeDraft).not.toHaveBeenCalled()
+  composing.mockReturnValue(false)
+  shell.setDraft('中文输入')
+  await hub.flushDraft(id).catch(() => {})
+  await vi.waitFor(() => {
+    expect(shell.sharedDraft?.view.getSnapshot()).toMatchObject({ status: 'conflict',
+      conflict: { local: '中文输入', remote: '另一端输入' } })
+  })
+  expect(contents(peer.current).draft.text).toBe('另一端输入')
+})
+
+it('prevents resending edited unknown input and retains the suffix when the original is confirmed sent', async () => {
+  const peer = host('分析项目')
+  const { shell, prompt, runtime } = await client(peer)
+  await vi.waitFor(() => { expect(shell.snapshot.draft).toBe('分析项目') })
+  prompt.mockRejectedValueOnce(new Error('response lost'))
+  shell.submit('queue')
+  await vi.waitFor(() => { expect(shell.sharedDraft?.view.getSnapshot().status).toBe('unknown') })
+  shell.setDraft('分析项目，不修改文件')
+  shell.submit('queue')
+  await runtime.flush()
+  expect(prompt).toHaveBeenCalledOnce()
+  peer.emit(peer.advance({ document: '', summary: '', sentVersion: 4 }))
+  await vi.waitFor(() => {
+    expect(shell.sharedDraft?.view.getSnapshot()).toMatchObject({ status: 'conflict',
+      conflict: { local: '分析项目，不修改文件', addition: '，不修改文件', sent: true } })
+  })
+  expect(prompt).toHaveBeenCalledOnce()
+  expect(peer.rpc.writeDraft).not.toHaveBeenCalled()
+})

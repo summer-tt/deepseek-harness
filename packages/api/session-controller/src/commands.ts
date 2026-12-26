@@ -43,6 +43,7 @@ import type {
   SessionCancelValue,
   SessionCreateRequest,
   SessionCreateValue,
+  SessionLocalBlankRequest,
   SessionForkRequest,
   SessionForkValue,
   SessionPromptRequest,
@@ -126,7 +127,26 @@ export class SessionCommandController {
     return this.agents.inOrder(request.sessionId, () => this.createAndAttach(request, requireExactId))
   }
 
-  private async createAndAttach(request: SessionCreateRequest, requireExactId: boolean): Promise<SessionCreateValue> {
+  /**
+   * Restore an exact local Workspace member or create a blank when no Session ID is supplied.
+   * @param request - local Workspace, optional blank Session identity and optional Agent preset.
+   * @param signal - cancellation checked before creation and mutation.
+   * @param authorize - recheck the caller's access before changing Session state.
+   * @returns the created or restored Session identity and its preset when configured.
+   */
+  async connectLocalBlank(request: SessionLocalBlankRequest, signal: AbortSignal, authorize: () => void): Promise<SessionCreateValue> {
+    const { sessionId } = request
+    const create = (): Promise<SessionCreateValue> => {
+      signal.throwIfAborted()
+      authorize()
+      return this.createAndAttach(request, true, { authorize, signal })
+    }
+    return sessionId === undefined ? create() : this.agents.inOrder(sessionId, create)
+  }
+
+  private async createAndAttach(
+    request: SessionCreateRequest, requireExactId: boolean, localBlank?: { authorize: () => void; signal: AbortSignal },
+  ): Promise<SessionCreateValue> {
     const workspace = request.workspaceId === undefined ? undefined : this.requireWorkspace(request.workspaceId)
     const cwd = workspace?.path ?? request.cwd ?? this.defaultCwd
     const initialModelSelection = request.initialModelSelection
@@ -140,14 +160,27 @@ export class SessionCommandController {
           validateInitialModel: () => this.validateModelSelection(initialModelSelection),
         }),
         ...requireExactId ? { requireExactId: true } : {},
+        ...(localBlank === undefined ? {} : {
+          preserveBlank: true,
+          beforeMutation: () => {
+            localBlank.signal.throwIfAborted()
+            localBlank.authorize()
+            if (workspace !== undefined && this.ctx.workspaceRegistry.get(workspace.id) !== workspace) {
+              throw new RemoteError('workspace/not-found', 'The requested Workspace is no longer present.', { workspaceId: workspace.id })
+            }
+          },
+        }),
         reusable: sessionId => !this.ctx.workspaceRegistry.archivedSessionIds.includes(sessionId)
-          && (workspace === undefined || workspace.sessionIds.includes(sessionId)),
+          && (workspace === undefined || (workspace.sessionIds.includes(sessionId)
+            && (localBlank === undefined || this.ctx.workspaceRegistry.get(workspace.id) === workspace))),
       })
     } catch (error) {
       this.rejectCreation(error)
     }
     const sessionId = created.agent.id
-    if (workspace !== undefined) await this.attachSession(workspace, sessionId)
+    if (workspace !== undefined && (localBlank === undefined || request.sessionId === undefined)) {
+      await this.attachSession(workspace, sessionId)
+    }
     return { sessionId, ...(created.agentPreset === undefined ? {} : { agentPreset: created.agentPreset }) }
   }
 
@@ -385,9 +418,10 @@ export class SessionCommandController {
    * has already validated the content and built the durable message source.
    * @param request - Session identity, prompt content, and delivery mode.
    * @param source - caller metadata recorded on the accepted ordinary or retry user message.
+   * @param beforeEnqueue - optional guard that can throw to stop a new message from entering the inbox.
    * @returns acknowledgement that the Agent accepted the prompt.
    */
-  async prompt(request: SessionPromptRequest, source: MessageSource): Promise<SessionPromptValue> {
+  async prompt(request: SessionPromptRequest, source: MessageSource, beforeEnqueue?: () => void): Promise<SessionPromptValue> {
     const agent = await this.resolveAgent(request.sessionId)
     if (request.queueEditDelivery === 'check') {
       if (!this.hasPromptRequest(agent.session, request.requestId)) {
@@ -395,8 +429,22 @@ export class SessionCommandController {
       }
       return this.flushQueueDraftPrompt(agent.session)
     }
-    const result = await this.admitPrompt(agent, request, source)
-    return request.queueEditDelivery === 'send' ? this.flushQueueDraftPrompt(agent.session) : result
+    const result = await this.admitPrompt(agent, request, source, undefined, beforeEnqueue)
+    return request.queueEditDelivery === 'send' || request.draftVersion !== undefined
+      ? this.flushQueueDraftPrompt(agent.session) : result
+  }
+
+  /**
+   * Check the native prompt receipt index to resolve an interrupted draft submission.
+   * @param sessionId - Session that received the prompt.
+   * @param requestId - original prompt request identity.
+   * @returns false for a missing receipt or true after flushing a matching receipt to storage.
+   */
+  async hasDurablePrompt(sessionId: SessionId, requestId: SessionRequestId): Promise<boolean> {
+    const agent = await this.resolveAgent(sessionId)
+    if (!this.hasPromptRequest(agent.session, requestId)) return false
+    await this.flushQueueDraftPrompt(agent.session)
+    return true
   }
 
   /**
@@ -426,6 +474,7 @@ export class SessionCommandController {
 
   private async admitPrompt(
     agent: Agent, request: SessionPromptRequest, source: MessageSource, first?: FirstPromptAdmission,
+    beforeEnqueue?: () => void,
   ): Promise<SessionPromptValue> {
     if (first === undefined && this.hasPromptRequest(agent.session, request.requestId)) return { accepted: true }
     if (request.content.length === 0) {
@@ -481,6 +530,7 @@ export class SessionCommandController {
             { sessionId: agent.id },
           )
         }
+        beforeEnqueue?.()
         using binding = this.ctx.fileUploads.bindPrompt(agent, admission.receiptIds, request.requestId)
         const expected = request.expectedTurn
         if (expected !== undefined) {
