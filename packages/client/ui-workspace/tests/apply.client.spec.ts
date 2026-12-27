@@ -812,6 +812,16 @@ describe('ordinary blank allocation and shared drafts', () => {
     expect(b.retain).not.toHaveBeenCalled()
   })
 
+  it('ignores the previous connection’s workspaces after the same Host reconnects', async () => {
+    const b = await multiHostBench()
+    const hero = faceOf(entry(b.slots, 'conversation.hero.draftTarget', 'workspace.hero-host')) as HeroHostInjected
+    const request = hero.switchHost(b.ref, new AbortController().signal)
+    b.reconnect()
+    await expect(request).rejects.toThrow()
+    expect(b.connectBlank).not.toHaveBeenCalled()
+    expect(b.allocateBlank).not.toHaveBeenCalled()
+  })
+
   it('rejects a late Hero Workspace list when the selected Host is unregistered', async () => {
     const b = await multiHostBench()
     const hero = faceOf(entry(b.slots, 'conversation.hero.draftTarget', 'workspace.hero-host')) as HeroHostInjected
@@ -825,6 +835,29 @@ describe('ordinary blank allocation and shared drafts', () => {
     await expect(targets).rejects.toThrow()
     await expect(hero.readTargets(b.ref, signal)).rejects.toThrow()
     expect(b.readWorkspaces).toHaveBeenCalledOnce()
+    expect(b.connectBlank).not.toHaveBeenCalled()
+    expect(b.allocateBlank).not.toHaveBeenCalled()
+  })
+
+  it('opens an owned workspace directly when switching Host and never falls back to local', async () => {
+    const b = await multiHostBench()
+    const hero = faceOf(entry(b.slots, 'conversation.hero.draftTarget', 'workspace.hero-host')) as HeroHostInjected
+    const signal = new AbortController().signal
+    b.readWorkspaces.mockResolvedValueOnce({ items: [], archivedSessionIds: [], pinnedSessionIds: [] })
+    await expect(hero.switchHost(b.ref, signal)).rejects.toThrow()
+    expect(b.connectBlank).not.toHaveBeenCalled()
+    await hero.switchHost(b.ref, signal)
+    expect(b.connectBlank).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ workspaceId }), expect.any(AbortSignal))
+    expect(b.allocateBlank).not.toHaveBeenCalled()
+  })
+
+  it('drops a delayed workspace response after leaving the Hero', async () => {
+    const b = await multiHostBench()
+    const hero = faceOf(entry(b.slots, 'conversation.hero.draftTarget', 'workspace.hero-host')) as HeroHostInjected
+    const controller = new AbortController()
+    const request = hero.switchHost(b.ref, controller.signal)
+    controller.abort()
+    await expect(request).rejects.toMatchObject({ name: 'AbortError' })
     expect(b.connectBlank).not.toHaveBeenCalled()
     expect(b.allocateBlank).not.toHaveBeenCalled()
   })

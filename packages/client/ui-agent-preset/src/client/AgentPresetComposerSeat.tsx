@@ -25,6 +25,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {} from '@deepseek-ai/dsh-agent-preset-registry/types'
 import type { AgentPresetSeatInjected } from './AgentPresetSeat.tsx'
 import { presetDisplayText } from './locales.ts'
+import { pickerDisplaySource } from './settings-store.ts'
 import { PresetPicker } from './PresetPicker.tsx'
 import css from './AgentPresetComposerSeat.module.css'
 
@@ -85,10 +86,11 @@ export function AgentPresetComposerSeat({
   if (!offered) return null
 
   const chosen = state.options.find(option => option.id === state.current)
-  const name = chosen === undefined ? state.current : presetDisplayText(chosen, t).name
+  const source = pickerDisplaySource(chosen ?? { id: state.current })
+  const name = chosen === undefined ? source.id : presetDisplayText(source, t).name
   // The notice names Standard mode and Chat mode, so it shows only where the menu offers both.
-  const namesOfferedPresets = state.options.some(option => option.id === 'standard')
-    && state.options.some(option => option.id === 'chat')
+  const namesOfferedPresets = state.options.some(option => pickerDisplaySource(option).id === 'standard')
+    && state.options.some(option => pickerDisplaySource(option).id === 'chat')
   return (
     <PresetPicker
       state={state}

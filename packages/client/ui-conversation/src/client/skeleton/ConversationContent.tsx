@@ -186,40 +186,56 @@ export function ConversationContent(props: ConversationContentProps) {
   const renderWorkspace = (
     options?: Parameters<HeroDraftTargetOwnerProps['renderWorkspace']>[0],
     filterWorkspace = options?.filterWorkspace,
-  ) => (
-    <>
-      <WorkspaceChip
-        buttonRef={options?.buttonRef ?? pickerAnchor}
-        label={options === undefined ? chipTitle : options.label}
-        menuOpen={pickerOpen}
-        onClick={toggleWorkspacePicker}
-        t={t}
-      />
-      {renderSlot('conversation.hero.workspace', {
-        open: pickerOpen,
-        anchorRef: options?.buttonRef ?? pickerAnchor,
-        selectedId: options === undefined ? pendingWorkspaceId ?? sessionWorkspace?.workspaceId : options.selectedId,
-        filterWorkspace,
-        ...(options === undefined ? {} : {
-          workspaceTitle: options.workspaceTitle,
-          allowAddWorkspace: options.allowAddWorkspace,
-          onAddWorkspace: options.onAddWorkspace,
-        }),
-        onPick: (workspaceId) => {
-          setPickerOpen(false)
-          if (options !== undefined) {
-            options.onPick(workspaceId)
-            return
-          }
-          setPendingWorkspaceId(workspaceId)
-          void props.onWorkspaceSelected(workspaceId, moveDraft).catch(() => {
-            setPendingWorkspaceId(current => current === workspaceId ? undefined : current)
-          })
-        },
-        onClose: () => { setPickerOpen(false) },
-      })}
-    </>
-  )
+    target?: Parameters<NonNullable<HeroDraftTargetOwnerProps['renderHostTarget']>>[0],
+  ) => {
+    const rows = target?.directory
+    const selected = typeof rows !== 'string' && sessionId !== undefined
+      ? rows?.find(row => row.sessionIds.includes(sessionId)) : undefined
+    const title = pendingWorkspace?.originalTitle ?? pendingWorkspace?.title ?? selected?.originalTitle ?? selected?.title
+      ?? sessionWorkspace?.originalTitle ?? storedChipTitle
+    const label = target && title !== undefined ? workspaceDisplayTitle(title, t('workspace.defaultName')) : chipTitle
+    const selectedId = pendingWorkspaceId ?? selected?.workspaceId ?? sessionWorkspace?.workspaceId
+    return (
+      <>
+        <WorkspaceChip
+          buttonRef={options?.buttonRef ?? pickerAnchor}
+          label={options === undefined ? label : options.label}
+          menuOpen={pickerOpen}
+          onClick={toggleWorkspacePicker}
+          t={t}
+        />
+        {renderSlot('conversation.hero.workspace', {
+          open: pickerOpen,
+          anchorRef: options?.buttonRef ?? pickerAnchor,
+          selectedId: options === undefined ? selectedId : options.selectedId,
+          filterWorkspace,
+          ...(target && { hostDirectory: target.directory, allowAddWorkspace: target.allowAddWorkspace }),
+          ...(options === undefined ? {} : {
+            workspaceTitle: options.workspaceTitle,
+            allowAddWorkspace: options.allowAddWorkspace,
+            onAddWorkspace: options.onAddWorkspace,
+          }),
+          onPick: (workspaceId) => {
+            setPickerOpen(false)
+            if (target && workspaceId === selectedId) return
+            if (target?.onPick) {
+              target.onPick(workspaceId)
+              return
+            }
+            if (options !== undefined) {
+              options.onPick(workspaceId)
+              return
+            }
+            setPendingWorkspaceId(workspaceId)
+            void props.onWorkspaceSelected(workspaceId, moveDraft).catch(() => {
+              setPendingWorkspaceId(current => current === workspaceId ? undefined : current)
+            })
+          },
+          onClose: () => { setPickerOpen(false) },
+        })}
+      </>
+    )
+  }
 
   // The resident editor stays mounted while the Workspace picker or a plugin blocks input.
   const bar: ComposerBarOwnerProps = { variant: hero ? 'hero' : 'composer', occurrence: props.variant }
@@ -244,6 +260,8 @@ export function ConversationContent(props: ConversationContentProps) {
         <div className={css.heroWorkspaceRow}>
           {renderSlot('conversation.hero.draftTarget', {
             draftAvailable: heroDraft, targetSessionId: sessionId, renderWorkspace, supportsWorkspaceAddAction: true,
+            workspaceMenuOpen: pickerOpen,
+            renderHostTarget: target => <>{renderWorkspace(undefined, undefined, target)}{renderSlot('conversation.hero.agentPreset', {})}</>,
             renderDraftPreset: (draftPreset, fallback) => renderSlot('conversation.hero.agentPreset', { draftPreset }, { fallback }),
             renderNativeTarget: (presetDisplay, filterWorkspace) => (
               <>{renderWorkspace(undefined, filterWorkspace)}{renderSlot('conversation.hero.agentPreset', { presetDisplay })}</>

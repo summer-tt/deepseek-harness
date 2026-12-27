@@ -21,6 +21,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {} from '@deepseek-ai/dsh-client-ui-responsive/client'
 import type { AgentPresetSeatState } from './seat-store.ts'
 import { presetDisplayText } from './locales.ts'
+import { pickerDisplaySource } from './settings-store.ts'
 import { PresetPicker } from './PresetPicker.tsx'
 import css from './AgentPresetSeat.module.css'
 
@@ -98,10 +99,10 @@ export function AgentPresetSeat({
   }, [load, draftPreset === undefined])
 
   const chosen = state.options.find(option => option.id === state.current)
-  const chosenText = chosen === undefined ? undefined : presetDisplayText(chosen, t)
+  const chosenText = chosen === undefined ? undefined : presetDisplayText(pickerDisplaySource(chosen), t)
   const displayed = chosenText === undefined ? undefined : presetDisplay?.(state.current, chosenText.name)
   const label = displayed ?? chosenText?.name
-    ?? (state.current || t('seatHint'))
+    ?? (pickerDisplaySource({ id: state.current }).id || t('seatHint'))
   const ready = draftPreset !== undefined || (state.options.length > 0 && state.current !== '')
 
   // The introduce cue: the pick was staged from another screen (the settings
@@ -150,7 +151,7 @@ export function AgentPresetSeat({
   return (
     <PresetPicker
       state={state}
-      developerTools={developerTools || draftPreset?.remote === true}
+      developerTools={developerTools}
       presetDisplay={presetDisplay}
       draft={draftPreset !== undefined}
       select={choose}

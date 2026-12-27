@@ -874,6 +874,14 @@ export interface HeroDraftComposerOwnerProps {
 export interface HeroDraftTargetOwnerProps {
   readonly draftAvailable: boolean
   readonly targetSessionId?: SessionId | undefined
+  /** Request the active Host's own directory only while its Workspace menu is open. */
+  readonly workspaceMenuOpen?: boolean
+  /** Render a Host-scoped Workspace menu and keep the native Agent preset control. */
+  readonly renderHostTarget?: (options: {
+    directory: NonNullable<EmptyWorkspaceOwnerProps['hostDirectory']>
+    allowAddWorkspace: boolean
+    onPick?: (id: WorkspaceId) => void
+  }) => ReactNode
   readonly renderDraftPreset?: ((control: HeroDraftPresetControl, fallback: ReactNode) => ReactNode) | undefined
   /** Render the native target controls with optional preset labels and a restricted Workspace list. */
   readonly renderNativeTarget?: ((
@@ -898,6 +906,8 @@ export interface HeroDraftTargetOwnerProps {
 export interface EmptyWorkspaceOwnerProps {
   open: boolean
   anchorRef?: RefObject<HTMLElement | null>
+  /** Replace the merged Workspace list with the selected Host's authoritative rows or load state. */
+  hostDirectory?: WorkspaceSnapshot['items'] | 'loading' | 'unavailable' | undefined
   /** Currently selected Workspace, when available. */
   selectedId?: WorkspaceId | undefined
   /** Optional restriction applied to the native list. */

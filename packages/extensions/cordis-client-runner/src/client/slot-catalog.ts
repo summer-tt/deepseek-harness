@@ -1767,9 +1767,10 @@ export const CLIENT_SLOT_API: readonly ClientSlotEntry[] = [
       },
     ],
     ownerProps: [
-      '/** Native workspace control available to a sessionless hero draft. */\nexport interface HeroDraftTargetOwnerProps {\n  readonly draftAvailable: boolean\n  readonly targetSessionId?: SessionId | undefined\n  readonly renderDraftPreset?: ((control: HeroDraftPresetControl, fallback: ReactNode) => ReactNode) | undefined\n  /** Render the native target controls with optional preset labels and a restricted Workspace list. */\n  readonly renderNativeTarget?: ((\n    display: NonNullable<HeroAgentPresetOwnerProps[\'presetDisplay\']>,\n    filterWorkspace?: (id: WorkspaceId) => boolean,\n  ) => ReactNode) | undefined\n  /** Whether the native Workspace menu can delegate its Add Workspace action. */\n  readonly supportsWorkspaceAddAction?: true\n  readonly renderWorkspace: (options: {\n    label?: string | undefined\n    selectedId?: WorkspaceId | undefined\n    filterWorkspace: (id: WorkspaceId) => boolean\n    workspaceTitle?: ((id: WorkspaceId, title: string) => string) | undefined\n    allowAddWorkspace: boolean\n    onAddWorkspace?: (() => void) | undefined\n    buttonRef?: RefObject<HTMLButtonElement | null> | undefined\n    onPick: (id: WorkspaceId) => void\n  }) => ReactNode\n}',
+      '/** Native workspace control available to a sessionless hero draft. */\nexport interface HeroDraftTargetOwnerProps {\n  readonly draftAvailable: boolean\n  readonly targetSessionId?: SessionId | undefined\n  /** Request the active Host\'s own directory only while its Workspace menu is open. */\n  readonly workspaceMenuOpen?: boolean\n  /** Render a Host-scoped Workspace menu and keep the native Agent preset control. */\n  readonly renderHostTarget?: (options: {\n    directory: NonNullable<EmptyWorkspaceOwnerProps[\'hostDirectory\']>\n    allowAddWorkspace: boolean\n    onPick?: (id: WorkspaceId) => void\n  }) => ReactNode\n  readonly renderDraftPreset?: ((control: HeroDraftPresetControl, fallback: ReactNode) => ReactNode) | undefined\n  /** Render the native target controls with optional preset labels and a restricted Workspace list. */\n  readonly renderNativeTarget?: ((\n    display: NonNullable<HeroAgentPresetOwnerProps[\'presetDisplay\']>,\n    filterWorkspace?: (id: WorkspaceId) => boolean,\n  ) => ReactNode) | undefined\n  /** Whether the native Workspace menu can delegate its Add Workspace action. */\n  readonly supportsWorkspaceAddAction?: true\n  readonly renderWorkspace: (options: {\n    label?: s /* …truncated — full shape in source */',
     ],
     ownerPropsReferences: [
+      'EmptyWorkspaceOwnerProps',
       'HeroAgentPresetOwnerProps',
       'HeroDraftPresetControl',
       'SessionId',
@@ -1934,9 +1935,11 @@ export const CLIENT_SLOT_API: readonly ClientSlotEntry[] = [
     doc: 'Workspace picker shown by the blank-session Hero.',
     registerOptions: [],
     ownerProps: [
-      '/** Owner share common to blank-session Workspace pickers. */\nexport interface EmptyWorkspaceOwnerProps {\n  open: boolean\n  anchorRef?: RefObject<HTMLElement | null>\n  /** Currently selected Workspace, when available. */\n  selectedId?: WorkspaceId | undefined\n  /** Optional restriction applied to the native list. */\n  filterWorkspace?: ((id: WorkspaceId) => boolean) | undefined\n  /** Display-only title override for the filtered list. */\n  workspaceTitle?: ((id: WorkspaceId, title: string) => string) | undefined\n  /** Whether the native local directory picker is available for this target. */\n  allowAddWorkspace?: boolean | undefined\n  onAddWorkspace?: (() => void) | undefined\n  onPick: (workspaceId: WorkspaceId) => void\n  onClose: () => void\n}',
+      '/** Owner share common to blank-session Workspace pickers. */\nexport interface EmptyWorkspaceOwnerProps {\n  open: boolean\n  anchorRef?: RefObject<HTMLElement | null>\n  /** Replace the merged Workspace list with the selected Host\'s authoritative rows or load state. */\n  hostDirectory?: WorkspaceSnapshot[\'items\'] | \'loading\' | \'unavailable\' | undefined\n  /** Currently selected Workspace, when available. */\n  selectedId?: WorkspaceId | undefined\n  /** Optional restriction applied to the native list. */\n  filterWorkspace?: ((id: WorkspaceId) => boolean) | undefined\n  /** Display-only title override for the filtered list. */\n  workspaceTitle?: ((id: WorkspaceId, title: string) => string) | undefined\n  /** Whether the native local directory picker is available for this target. */\n  allowAddWorkspace?: boolean | undefined\n  onAddWorkspace?: (() => void) | undefined\n  onPick: (workspaceId: WorkspaceId) => void\n  onClose: () => void\n}',
     ],
-    ownerPropsReferences: [],
+    ownerPropsReferences: [
+      'WorkspaceSnapshot',
+    ],
     standardProps: [
       'useRemoteAccess: (action: RemoteEndpoint) => boolean',
       'useResource: UseResource',

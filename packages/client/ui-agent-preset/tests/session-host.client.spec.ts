@@ -30,6 +30,22 @@ function setup(initial = 'review') {
 }
 
 describe('Session Host preset choices', () => {
+  it('rejects other Hosts and nested IDs in a Zen Session even when returned by a mixed roster', async () => {
+    const { seat, draft, peer, select } = setup('zr~35458358~standard')
+    draft.id = 'zr~35458358~draft' as SessionId
+    peer.readAgentPresets = async () => ({ presets: [
+      { id: 'zr~35458358~standard', isDefault: true }, { id: 'zr~35458358~chat' },
+      { id: 'zr~ab112233~chat' }, { id: 'standard' }, { id: 'zr~35458358~zr~ab112233~chat' }, { id: 'zr~35458358~' },
+    ] })
+    await seat.load()
+    expect(seat.store.getSnapshot().options.map(row => row.id)).toEqual(['zr~35458358~standard', 'zr~35458358~chat'])
+    await seat.select('zr~ab112233~chat')
+    await seat.select('standard')
+    expect(select).not.toHaveBeenCalled()
+    await seat.select('zr~35458358~chat')
+    expect(select).toHaveBeenCalledExactlyOnceWith(draft.id, 'zr~35458358~chat')
+  })
+
   it('loads independent rosters and never writes defaults when restoring two windows', async () => {
     const { seat, sibling, select, update, draft } = setup()
     await Promise.all([seat.load(), sibling.load()])

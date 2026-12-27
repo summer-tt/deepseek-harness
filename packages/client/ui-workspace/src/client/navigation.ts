@@ -965,8 +965,13 @@ function creationFailureMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-/** Stable tie-breaking follows Host Workspace order. */
-function recentWorkspace(
+/**
+ * Choose the most recently used workspace, preserving Host order on ties.
+ * @param workspaces - Available choices for this navigation.
+ * @param sessions - Session summaries indexed by public ID.
+ * @returns The selected workspace ID, or undefined when there are no choices.
+ */
+export function recentWorkspace(
   workspaces: readonly WorkspaceView[],
   sessions: SessionListState['byId'],
 ): WorkspaceId | undefined {

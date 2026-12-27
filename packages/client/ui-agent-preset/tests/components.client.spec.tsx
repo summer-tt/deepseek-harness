@@ -178,6 +178,46 @@ function renderLabel(
 }
 
 describe('the new-session chip', () => {
+  it('renders the Zen Host built-ins with localized names and descriptions while selecting the full ID', () => {
+    const prefix = 'zr~35458358~'
+    const options = ['standard', 'chat', 'ptc', 'minimal', 'cordis'].map(id => ({ id: prefix + id }))
+    const actions = renderSeat({ current: prefix + 'standard', options: [
+      ...options, { id: prefix + 'hub', name: 'Hub 配置助手', description: '管理 Hub 配置' },
+    ] })
+    fireEvent.click(screen.getByRole('button', { name: en.presetStandardName }))
+    for (const key of ['Standard', 'Chat', 'Ptc', 'Minimal', 'Cordis'] as const) {
+      const item = screen.getByText(en[`preset${key}Description`]).closest('[role="menuitem"]')
+      expect(item?.textContent).toContain(en[`preset${key}Name`])
+    }
+    expect(screen.getByRole('menuitem', { name: /^Hub 配置助手\s*管理 Hub 配置$/ })).toBeTruthy()
+    expect(screen.queryByText(/zr~/)).toBeNull()
+    fireEvent.click(screen.getByRole('menuitem', { name: /^Chat mode/ }))
+    expect(actions.select).toHaveBeenCalledExactlyOnceWith(prefix + 'chat')
+  })
+
+  it.each([false, true])('applies Developer tools %s to the native IDs of remote draft presets', (enabled) => {
+    renderSeat({}, undefined, undefined, enabled, {}, {
+      options: ['standard', 'minimal', 'ptc'].map(id => ({ id: `zr~35458358~${id}` })),
+      selectedId: 'zr~35458358~standard', remote: true, onSelect: vi.fn(),
+    })
+    fireEvent.click(screen.getByRole('button', { name: en.presetStandardName }))
+    expect(screen.queryByText(en.presetPtcName) !== null).toBe(enabled)
+    expect(screen.queryByText(en.presetMinimalName) !== null).toBe(enabled)
+  })
+
+  it('keeps named overrides and user descriptions and omits the Host prefix for unnamed custom presets', () => {
+    const onSelect = vi.fn()
+    renderSeat({}, undefined, undefined, false, {}, {
+      options: [{ id: 'zr~35458358~ptc', name: 'Custom PTC', description: 'Local override' },
+        { id: 'zr~35458358~mine', description: 'A custom preset' }],
+      selectedId: 'zr~35458358~ptc', remote: true, onSelect,
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Custom PTC' }))
+    expect(screen.getByText('Local override')).toBeTruthy()
+    fireEvent.click(screen.getByRole('menuitem', { name: /^mine\s*A custom preset$/ }))
+    expect(onSelect).toHaveBeenCalledExactlyOnceWith('zr~35458358~mine')
+  })
+
   it('renders the draft roster with native descriptions and stages the draft selection only', () => {
     const onSelect = vi.fn()
     const actions = renderSeat({}, undefined, undefined, false, {}, {
@@ -537,6 +577,13 @@ describe('the composer chip', () => {
 
 describe('the composer chip notice', () => {
   const WITH_CHAT: Partial<AgentPresetSeatState> = { options: [{ id: 'standard' }, { id: 'chat' }, { id: 'mine' }] }
+
+  it('recognizes Standard and Chat in the remote composer and names the current preset', () => {
+    renderComposerSeat(IMPORTED, { options: [{ id: 'zr~35458358~standard' }, { id: 'zr~35458358~chat' }],
+      current: 'zr~35458358~standard' }, 1, false, 'card-and-editor')
+    expect(screen.getByRole('note', { name: en.composerNoticeTitle })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Agent preset: Standard mode' })).toBeTruthy()
+  })
 
   it('says above the chip that the preset can be chosen, and dismisses on its close button', () => {
     const actions = renderComposerSeat(IMPORTED, WITH_CHAT, 1, false, 'card-and-editor')

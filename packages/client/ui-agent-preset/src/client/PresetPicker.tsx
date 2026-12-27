@@ -13,7 +13,7 @@ import {
 import { ComposerPresetNotice, type ComposerPresetNoticeProps } from './ComposerPresetNotice.tsx'
 import type { AgentPresetSeatState } from './seat-store.ts'
 import { presetDisplayText } from './locales.ts'
-import { requiresCodingTools } from './settings-store.ts'
+import { pickerDisplaySource, requiresCodingTools } from './settings-store.ts'
 import css from './PresetPicker.module.css'
 
 /** Duration of a selection-refusal banner, including a revision becoming unavailable during a pick. */
@@ -87,8 +87,9 @@ export function PresetPicker({
 
   const options = useMemo(
     () => state.options.flatMap((option) => {
-      if (!developerTools && requiresCodingTools(option)) return []
-      const text = presetDisplayText(option, t)
+      const source = pickerDisplaySource(option)
+      if (!developerTools && requiresCodingTools(source)) return []
+      const text = presetDisplayText(source, t)
       const name = presetDisplay === undefined ? text.name : presetDisplay(option.id, text.name)
       return name === undefined ? [] : [{ id: option.id, text: { ...text, name } }]
     }),
@@ -168,7 +169,7 @@ function RefusalToast({ error, t, dismiss }: {
   const done = useCallback((): void => { dismiss(error) }, [dismiss, error])
   return (
     <Toast
-      text={t('switchRefused', { name: presetDisplayText(error.preset, t).name, reason: error.reason })}
+      text={t('switchRefused', { name: presetDisplayText(pickerDisplaySource(error.preset), t).name, reason: error.reason })}
       icon={<IconWarningOutlineRegular />}
       holdMs={REFUSAL_HOLD_MS}
       // The composer card, which is the content column both chips belong

@@ -52,7 +52,7 @@ import {
   type WorkspacePickerInjected,
 } from './contract/slots.ts'
 import { createWorkspaceShortcutControls, installWorkspaceShortcuts } from './shortcuts.ts'
-import { UiWorkspaceService } from './navigation.ts'
+import { recentWorkspace, UiWorkspaceService } from './navigation.ts'
 import { createLocalSessionHost } from './local-session-host.ts'
 import { createSessionHostRegistry } from './session-hosts.ts'
 import { createDraftPicker } from './draft-picker.ts'
@@ -198,11 +198,24 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
       owner: id => hosts.forSession(id)?.ref,
       readTargets: async (ref, signal) => {
         const host = hosts.resolve(ref)
-        if (!host) throw new Error(ctx.locale.bind(NS)('draft.unavailable'))
+        const current = () => hosts.directory.getSnapshot().hosts.find(info => info.ref.providerId === ref.providerId
+          && info.ref.hostId === ref.hostId && info.phase === 'ready' && info.capabilities.connectBlank)
+        const target = current()
+        if (!host || !target) throw new Error(ctx.locale.bind(NS)('draft.unavailable'))
         const rows = await host.readWorkspaces(signal)
         signal.throwIfAborted()
-        if (hosts.resolve(ref) !== host) throw new Error(ctx.locale.bind(NS)('draft.unavailable'))
+        if (hosts.resolve(ref) !== host || current()?.generation !== target.generation) {
+          throw new Error(ctx.locale.bind(NS)('draft.unavailable'))
+        }
         return { ...rows, items: rows.items.filter(row => hosts.forWorkspace(row.workspaceId) === host) }
+      },
+      switchHost: async (ref, lifetime) => {
+        const signal = AbortSignal.any([lifetime, ctx.layout.beginNavigation()])
+        const { items } = await hero.readTargets(ref, signal)
+        signal.throwIfAborted()
+        const workspace = recentWorkspace(items, sessions.list.getSnapshot().byId)
+        if (!workspace) throw new Error(ctx.locale.bind(NS)('hero.noWorkspaces'))
+        await hero.createOnHost(ref, workspace)
       },
       createOnHost: (ref, workspace, preset) => uiWorkspace.createOnHost(ref, workspace, preset),
       reportFailure: (reason) => { uiWorkspace.reportDraftFailure(reason) },

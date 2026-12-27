@@ -13,6 +13,8 @@ import { zh as commonZh } from '@deepseek-ai/dsh-client-locale/src/locales/zh.ts
 import type { SessionStatusSnapshot } from '@deepseek-ai/dsh-client-ui-session-status/client'
 import type { DirectoryFlowOwnerProps, WorkspacePickerProps } from '../src/client/contract/slots.ts'
 import { WorkspacePicker } from '../src/client/WorkspacePicker.tsx'
+import { HeroWorkspace } from '../src/client/HeroWorkspace.tsx'
+import { LOCAL_HOST_REF, type SessionHostInfo } from '../src/client/session-hosts.ts'
 import { zh } from '../src/client/locales.ts'
 
 // Every fixture carries the resource hook the resources plugin merges into GlobalStandardProps.
@@ -92,6 +94,8 @@ function mount(
   filterWorkspace?: (id: WorkspaceId) => boolean,
   onAddWorkspace?: () => void,
   workspaceTitle?: WorkspacePickerProps['workspaceTitle'],
+  hostDirectory?: WorkspacePickerProps['hostDirectory'],
+  allowAddWorkspace = onAddWorkspace === undefined,
 ) {
   const onPick = vi.fn()
   const onClose = vi.fn()
@@ -112,7 +116,8 @@ function mount(
       useWorkspaces={hook(workspaceState(currentItems))}
       filterWorkspace={filterWorkspace}
       workspaceTitle={workspaceTitle}
-      allowAddWorkspace={onAddWorkspace === undefined}
+      allowAddWorkspace={allowAddWorkspace}
+      hostDirectory={hostDirectory}
       onAddWorkspace={onAddWorkspace}
       {...allowAllAccess}
       {...responsiveHooks()} {...themeHooks()}
@@ -143,6 +148,85 @@ function chooseAdd(): void {
 }
 
 describe('WorkspacePicker', () => {
+  it('searches and disambiguates only the selected Host’s original workspace titles and paths', () => {
+    const remote = [
+      { ...workspace('remote-a', 'Edge · Demo'), originalTitle: 'Demo', path: '/opt/team-a/demo' },
+      { ...workspace('remote-b', 'Edge · Demo'), originalTitle: 'Demo', path: '/opt/team-b/demo' },
+      workspace('remote-c', 'Title · with separator'),
+    ]
+    const b = mount([workspace('local'), workspace('other-host')], vi.fn(), occupancySource(),
+      undefined, undefined, undefined, remote, false)
+    expect(screen.getAllByRole('menuitem')).toHaveLength(3)
+    expect(screen.queryByText(/Edge/)).toBeNull()
+    expect(screen.getByText('Title · with separator')).toBeTruthy()
+    expect(screen.getByRole('menuitem', { name: /Demo .*team-a/ })).toBeTruthy()
+    expect(screen.getByRole('menuitem', { name: /Demo .*team-b/ })).toBeTruthy()
+    const search = screen.getByRole('searchbox')
+    for (const value of ['Edge', 'other-host', 'local']) {
+      fireEvent.change(search, { target: { value } })
+      expect(screen.queryByRole('menuitem')).toBeNull()
+    }
+    fireEvent.change(search, { target: { value: 'team-b' } })
+    fireEvent.click(screen.getByRole('menuitem'))
+    expect(b.onPick).toHaveBeenCalledWith('remote-b')
+    expect(b.createWorkspace).not.toHaveBeenCalled()
+  })
+
+  it.each([{ directory: 'loading' }, { directory: 'unavailable' }, { directory: [] }] as const)(
+    'never opens the local directory for remote status $directory', ({ directory }) => {
+      const b = mount([workspace('local')], vi.fn(), occupancySource(), undefined, undefined, undefined, directory, false)
+      expect(screen.queryByText('local')).toBeNull()
+      expect(screen.queryByText('添加工作区…')).toBeNull()
+      expect(screen.queryByRole('searchbox')).toBeNull()
+      expect(screen.getByRole<HTMLButtonElement>('menuitem').disabled).toBe(true)
+      expect(b.probe.owner?.open).toBe(false)
+    })
+
+  it('retains local Add workspace when the selected Host has an empty directory', () => {
+    const b = mount([workspace('other-host')], vi.fn(), occupancySource(), undefined, undefined, undefined, [])
+    expect(screen.queryByText('other-host')).toBeNull()
+    expect(b.probe.owner?.open).toBe(true)
+  })
+
+  it('loads only the active Host on open, fences late reads and routes a pick to its provider', async () => {
+    const local: SessionHostInfo = { ref: LOCAL_HOST_REF, label: 'local', phase: 'ready', generation: 1,
+      capabilities: { connectBlank: true } }
+    const remote = { ...local, ref: { providerId: 'zen', hostId: 'remote' } }
+    const baseline = workspaceState([workspace('remote-only')])
+    const delayed = Promise.withResolvers<typeof baseline>()
+    const readTargets = vi.fn((_ref: SessionHostInfo['ref'], _signal: AbortSignal) => Promise.resolve(baseline))
+      .mockReturnValueOnce(delayed.promise)
+    const createOnHost = vi.fn(async () => {})
+    const reportFailure = vi.fn()
+    type Target = Parameters<NonNullable<Parameters<typeof HeroWorkspace>[0]['renderHostTarget']>>[0]
+    let target!: Target
+    function show(active: SessionHostInfo | undefined, open = true) {
+      return <HeroWorkspace active={active} workspaceMenuOpen={open} reportFailure={reportFailure}
+        readTargets={readTargets} createOnHost={createOnHost} renderHostTarget={renderTarget}>fallback</HeroWorkspace>
+    }
+    function renderTarget(options: Target) { target = options; return null }
+    const view = render(show(local, false))
+    expect(readTargets).not.toHaveBeenCalled()
+    view.rerender(show(local))
+    expect(readTargets).toHaveBeenCalledOnce()
+    expect(target.allowAddWorkspace).toBe(true)
+    view.rerender(show(remote))
+    expect(readTargets.mock.calls[0]![1].aborted).toBe(true)
+    expect(readTargets.mock.calls[1]![0]).toEqual(remote.ref)
+    await act(async () => { delayed.resolve(workspaceState([workspace('local')])) })
+    expect(target.directory).toEqual(baseline.items)
+    expect(target.allowAddWorkspace).toBe(false)
+    target.onPick!(wid('local'))
+    expect(createOnHost).not.toHaveBeenCalled()
+    target.onPick!(wid('remote-only'))
+    expect(createOnHost).toHaveBeenCalledWith(remote.ref, 'remote-only')
+    view.rerender(show(undefined))
+    expect(target.directory).toBe('unavailable')
+    expect(target.allowAddWorkspace).toBe(false)
+    expect(readTargets).toHaveBeenCalledTimes(2)
+    expect(reportFailure).not.toHaveBeenCalled()
+  })
+
   it('shows the sole workspace without search and clears a query when the list shrinks', () => {
     const alpha = workspace('alpha', 'Alpha')
     const beta = workspace('beta', 'Beta')

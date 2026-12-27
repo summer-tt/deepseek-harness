@@ -24,7 +24,7 @@ import type { SessionSummary } from '@deepseek-ai/dsh-api-session-controller/cli
 import type { SessionHost } from '@deepseek-ai/dsh-client-ui-workspace/client'
 import { createSnapshotStore, type SnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type {} from '@deepseek-ai/dsh-agent-preset-registry/types'
-import { presetOptions, readRoster } from './settings-store.ts'
+import { belongsToSessionHost, presetOptions, readRoster } from './settings-store.ts'
 import type { AgentPresetOption, RosterRead } from './settings-store.ts'
 
 /** Hero-chip snapshot. */
@@ -196,7 +196,7 @@ export class AgentPresetSeatController {
       if (typeof announced !== 'object' || announced === null) this.set({ error: roster.error })
       return
     }
-    const { presets } = roster.value
+    const presets = target ? roster.value.presets.filter(row => belongsToSessionHost(target.id, row.id)) : roster.value.presets
     this.fallback = presets.find(preset => preset.isDefault)?.id ?? presets[0]?.id ?? ''
     const session = this.currentSession()
     if (session !== undefined && presetOf(session) === undefined) {

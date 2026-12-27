@@ -48,6 +48,29 @@ export interface AgentPresetOption {
   description?: string
 }
 
+const zenPrefix = /^zr~[0-9a-f]{8}~/
+
+/**
+ * Match the routing prefix of a Zen Session before offering or accepting a preset.
+ * @param sessionId - Session whose Host supplied the roster.
+ * @param id - Original preset ID from that roster.
+ * @returns Whether the preset belongs to this Session's Host.
+ */
+export function belongsToSessionHost(sessionId: string, id: string): boolean {
+  const prefix = zenPrefix.exec(sessionId)?.[0]
+  if (!prefix) return !zenPrefix.test(id)
+  return id.startsWith(prefix) && id.length > prefix.length && !zenPrefix.test(id.slice(prefix.length))
+}
+
+/**
+ * Restore the Host-native key for locale lookup without changing selection or RPC identities.
+ * @param option - Original picker entry, including any custom copy.
+ * @returns A display-only entry with the Zen routing prefix removed.
+ */
+export function pickerDisplaySource(option: AgentPresetOption): AgentPresetOption {
+  return zenPrefix.test(option.id) ? { ...option, id: option.id.replace(zenPrefix, '') } : option
+}
+
 /** Whether a shipped preset requires the Coding Tools preference.
  * @param preset Roster entry; named custom overrides keep their own behavior.
  * @returns True only for the built-in PTC and Minimal presets.
