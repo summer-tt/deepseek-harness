@@ -87,6 +87,28 @@ async function openDraft(page: Page, sessionId: string, scaffold: WebScaffold) {
   await expect.poll(() => selected(page)).toBe(sessionId)
 }
 
+it.each([false, true])('recovers a transient draft write without duplicating an acknowledged revision, persisted: %s', async (persisted) => {
+  const { scaffold, pages: [first, other], check } = await windows()
+  const id = await create(first)
+  await first.locator('[data-draft-status="synced"]').waitFor()
+  let writes = 0
+  await first.route('**/api/session/writeDraft', async (route) => {
+    if (++writes > 1) return route.continue()
+    if (persisted) await route.fetch()
+    await route.fulfill({ status: 503, body: 'temporarily unavailable' })
+  })
+  const failure = first.waitForResponse(response => response.url().endsWith('/api/session/writeDraft') && response.status() === 503)
+  await editor(first).fill('跨设备恢复草稿')
+  await failure
+  // The follow stream can confirm a committed write before the failed response reaches the editor.
+  if (!persisted) await first.getByRole('button', { name: /Retrying automatically/ }).waitFor({ timeout: 5000 })
+  await first.locator('[data-draft-status="synced"]').waitFor({ timeout: 5000 })
+  await openDraft(other, id, scaffold)
+  await expectInput(other, '跨设备恢复草稿')
+  expect(writes).toBe(persisted ? 1 : 2)
+  check()
+})
+
 it('preserves Chinese text and UTF-16 cursor offsets across edits from either browser', async () => {
   const { scaffold, pages: [first, other], check } = await windows()
   const id = await create(first)
@@ -266,6 +288,18 @@ it.each([false, true])('protects offline edits after the other browser sends, re
   expect(await conflict.innerText()).toContain(base + addition)
   expect(await selected(first)).toBe(id)
   await expectInput(other, '')
+  if (reload) {
+    // Rotate with a real conflict already open. Its recovery actions must stay reachable.
+    const details = conflict.locator('[role="status"]').locator('..')
+    for (const size of [{ width: 320, height: 568 }, { width: 844, height: 390 }]) {
+      await first.setViewportSize(size)
+      await expect.poll(() => details.evaluate((node) => {
+        const box = node.getBoundingClientRect()
+        return box.top >= 0 && box.bottom <= innerHeight && box.left >= 0 && box.right <= innerWidth
+          && box.height > 30 && node.scrollWidth <= node.clientWidth
+      })).toBe(true)
+    }
+  }
   await conflict.getByRole('button', { name: 'Restore additions only' }).click({ timeout: 5_000 })
   await expectInput(first, addition)
   await expectInput(other, addition)

@@ -269,7 +269,7 @@ describe('ConversationController', () => {
     await b.runtime.dispose()
   })
 
-  it('keeps no refusal reason when an image upload fails in transport', async () => {
+  it('schedules a retry without a refusal reason when an image upload fails in transport', async () => {
     const b = await bench()
     const created = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:flaky')
     try {
@@ -281,7 +281,7 @@ describe('ConversationController', () => {
         new File([Uint8Array.of(1)], 'flaky.png', { type: 'image/png' }),
       ], UPLOAD_IMAGES)
       await vi.waitFor(() => {
-        expect(b.root.fileUploads.getSnapshot()[draft!.id]).toEqual({ status: 'error', message: 'connection reset' })
+        expect(b.root.fileUploads.getSnapshot()[draft!.id]).toEqual({ status: 'error', message: 'connection reset', autoRetry: 'syncing' })
       })
     } finally {
       created.mockRestore()

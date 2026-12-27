@@ -18,7 +18,7 @@ import type { ChangeEvent, KeyboardEvent, MouseEvent } from 'react'
 import clsx from 'clsx'
 import { ComposerCommandTrigger } from './ComposerCommandTrigger.tsx'
 import {
-  Button, focusWithoutRing, IconTriangleRightFillRegular, IconWarningOutlineRegular, Toast, Tooltip,
+  Button, focusWithoutRing, IconTriangleRightFillRegular, IconWarningOutlineRegular, Toast, Tooltip, useDismissOnOutsidePointer,
 } from '@deepseek-ai/dsh-client-ui-primitives/client'
 // Type-only: the `useMobile` standard prop merge.
 import type {} from '@deepseek-ai/dsh-client-ui-responsive/client'
@@ -96,10 +96,84 @@ function QueueEditNotice({ state, actions, canRecover, missingImages, t }: Props
 
 const SEND_PROGRESS_DELAY_MS = 250
 
-function SharedDraftNotice({ draft, t }: PropsLocale<'conversation'> & { draft: SharedDraft }) {
+function SharedDraftIndicator({ draft, t, upload, retryUploads }: PropsLocale<'conversation'> & {
+  draft: SharedDraft
+  upload: 'syncing' | 'local' | undefined
+  retryUploads: () => void
+}) {
   const subscribe = useCallback((listener: () => void) => draft.view.subscribe(listener), [draft])
-  const { status, viewers, conflict, pending } = useSyncExternalStore(subscribe, () => draft.view.getSnapshot())
+  const view = useSyncExternalStore(subscribe, () => draft.view.getSnapshot())
+  const { viewers, conflict, pending, recovering } = view
+  const uploadRetry = upload && !recovering && (view.status === 'synced' || (draft.legacy && view.status === 'local'))
+  const status = uploadRetry ? upload : view.status
+  const root = useRef<HTMLDivElement>(null)
+  const trigger = useRef<HTMLButtonElement>(null)
+  const panel = useRef<HTMLDivElement>(null)
+  const panelId = useId()
+  const missing = pending?.some(file => file.missing) === true
+  const attention = status === 'conflict' || status === 'error' || status === 'unknown' || missing
+  const [open, setOpen] = useState(attention)
   const [feedback, setFeedback] = useState('')
+  useDismissOnOutsidePointer(root, open, setOpen)
+  useEffect(() => { setOpen(attention); setFeedback('') }, [attention, status])
+  useLayoutEffect(() => {
+    const surface = panel.current
+    const anchor = root.current
+    const button = trigger.current
+    if (!open || !surface || !anchor || !button) return
+    const viewport = window.visualViewport
+    const scroller = anchor.closest('[data-conversation-scroll]')
+    const card = anchor.closest('[data-composer-card]')
+    const place = () => {
+      const bounds = button.getBoundingClientRect()
+      const clip = scroller?.getBoundingClientRect()
+      // Keyboards can pan or shrink the visual viewport without resizing the window.
+      const top = viewport?.offsetTop ?? 0
+      const height = viewport?.height ?? window.innerHeight
+      const bottom = Math.min(top + height, clip?.bottom ?? Infinity)
+      const above = bounds.top - Math.max(top, clip?.top ?? top) - 12
+      const cap = height * 0.4
+      const needed = Math.min(cap, surface.scrollHeight)
+      const cardBottom = card?.getBoundingClientRect().bottom ?? bounds.bottom
+      // Prefer the far edge of the card to keep the toolbar available.
+      const start = bottom - cardBottom - 12 >= needed ? cardBottom : bounds.bottom
+      const below = bottom - start - 12
+      const down = above < needed && below > above
+      const available = Math.max(0, Math.min(cap, down ? below : above))
+      const origin = anchor.getBoundingClientRect().top
+      surface.style.maxHeight = `${available}px`
+      surface.style.top = `${(down ? start + 4 : bounds.top - 4 - surface.offsetHeight) - origin}px`
+      surface.toggleAttribute('data-inset', down && start < cardBottom)
+    }
+    place()
+    const observer = new ResizeObserver(place)
+    observer.observe(surface)
+    if (card) observer.observe(card)
+    if (scroller) observer.observe(scroller)
+    window.addEventListener('resize', place)
+    viewport?.addEventListener('resize', place)
+    viewport?.addEventListener('scroll', place)
+    scroller?.addEventListener('scroll', place)
+    return () => {
+      observer.disconnect()
+      window.removeEventListener('resize', place)
+      viewport?.removeEventListener('resize', place)
+      viewport?.removeEventListener('scroll', place)
+      scroller?.removeEventListener('scroll', place)
+    }
+  }, [open])
+  useEffect(() => {
+    if (!open) return
+    const dismiss = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== 'Escape') return
+      event.stopPropagation()
+      event.preventDefault()
+      if (root.current?.contains(document.activeElement)) trigger.current?.focus({ preventScroll: true })
+      setOpen(false)
+    }
+    document.addEventListener('keydown', dismiss, true)
+    return () => { document.removeEventListener('keydown', dismiss, true) }
+  }, [open])
   const run = useCallback((action: () => Promise<void>, success = '') => {
     setFeedback('')
     void Promise.resolve().then(action).then(() => { setFeedback(success) }, () => { setFeedback(t('shared.failed')) })
@@ -110,34 +184,42 @@ function SharedDraftNotice({ draft, t }: PropsLocale<'conversation'> & { draft: 
     if (choice === 'local' || choice === 'remote' || choice === 'addition' || choice === 'append') run(() => draft.resolve(choice))
   }, [draft, run])
   const copy = useCallback(() => { if (conflict) run(() => navigator.clipboard.writeText(conflict.local), t('shared.copied')) }, [conflict, run, t])
-  const retry = useCallback(() => { run(() => draft.retry()) }, [draft, run])
+  const retry = useCallback(() => {
+    if (upload) retryUploads()
+    if (!uploadRetry) run(() => draft.retry())
+  }, [draft, run, upload, uploadRetry, retryUploads])
   // Legacy Hosts use the composer's native upload progress and retry controls.
-  if (draft.legacy && status === 'local' && !pending?.length) return null
-  return <div className={css.notice} data-draft-status={status}>
-    <div role="status">
-      {t(conflict?.sent ? 'shared.sent' : `shared.${status}`)}
-      {viewers > 1 && <span> · {t('shared.others')} {viewers - 1}</span>}
-      {feedback && <span> · {feedback}</span>}
-    </div>
-    {pending?.map(file => <div key={file.key} className={css.draftActions}>
-      <span>{file.name}</span><progress max={file.size || 1} value={file.loaded} />
-      {file.missing && <Button size="sm" value={file.key} onClick={remove}>{t('shared.remove')}</Button>}
-    </div>)}
-    {conflict && <div className={css.draftCompare}>
-      <strong>{t('shared.mine')}</strong><pre>{conflict.local}</pre>{conflict.localFiles.join(', ')}
-      <strong>{t('shared.theirs')}</strong><pre>{conflict.remote}</pre>{conflict.remoteFiles.join(', ')}
-      {conflict.addition && <><strong>{t('shared.extra')}</strong><pre>{conflict.addition}</pre></>}
-      <div className={css.draftActions}>
-        <Button size="sm" onClick={copy}>{t('shared.copy')}</Button>
-        {conflict.addition !== undefined && <Button size="sm" value="addition" onClick={choose}>{t('shared.addition')}</Button>}
-        <Button size="sm" value="local" onClick={choose}>{t('shared.restore')}</Button>
-        {conflict.remote && <Button size="sm" value="append" onClick={choose}>{t('shared.append')}</Button>}
-        <Button size="sm" value="remote" onClick={choose}>{t('shared.discard')}</Button>
-      </div>
+  if (draft.legacy && status === 'local' && !pending?.length && !uploadRetry) return null
+  const message = t(conflict?.sent ? 'shared.sent' : uploadRetry ? 'shared.uploadRetry' : recovering ? 'shared.recovering' : `shared.${status}`)
+  const label = viewers > 1 ? `${message} · ${t('shared.others')} ${viewers - 1}` : message
+  return <div ref={root} className={css.draftStatus} data-draft-status={status} data-composer-overlay>
+    <Tooltip label={label} side="top" align="end" delayMs={300} disabled={open} portal>
+      <button ref={trigger} type="button" className={css.draftIndicator} data-draft-indicator
+        aria-label={label} aria-expanded={open} aria-controls={open ? panelId : undefined}
+        onMouseDown={(event) => { event.preventDefault() }} onClick={() => { setOpen(value => !value) }} />
+    </Tooltip>
+    {open && <div ref={panel} id={panelId} className={css.draftPanel}>
+      <div role="status">{label}{feedback && <span> · {feedback}</span>}</div>
+      {pending?.map(file => <div key={file.key} className={css.draftActions}>
+        <span>{file.name}</span><progress max={file.size || 1} value={file.loaded} />
+        {file.missing && <Button size="sm" value={file.key} onClick={remove}>{t('shared.remove')}</Button>}
+      </div>)}
+      {conflict && <div className={css.draftCompare}>
+        <strong>{t('shared.mine')}</strong><pre>{conflict.local}</pre>{conflict.localFiles.join(', ')}
+        <strong>{t('shared.theirs')}</strong><pre>{conflict.remote}</pre>{conflict.remoteFiles.join(', ')}
+        {conflict.addition && <><strong>{t('shared.extra')}</strong><pre>{conflict.addition}</pre></>}
+        <div className={css.draftActions}>
+          <Button size="sm" onClick={copy}>{t('shared.copy')}</Button>
+          {conflict.addition !== undefined && <Button size="sm" value="addition" onClick={choose}>{t('shared.addition')}</Button>}
+          <Button size="sm" value="local" onClick={choose}>{t('shared.restore')}</Button>
+          {conflict.remote && <Button size="sm" value="append" onClick={choose}>{t('shared.append')}</Button>}
+          <Button size="sm" value="remote" onClick={choose}>{t('shared.discard')}</Button>
+        </div>
+      </div>}
+      {(uploadRetry || recovering || ['local', 'unknown', 'uploading', 'error'].includes(status)) && <Button size="sm" onClick={retry}>
+        {t(status === 'unknown' ? 'shared.retrySend' : 'shared.retry')}
+      </Button>}
     </div>}
-    {['local', 'unknown', 'uploading', 'error'].includes(status) && <Button size="sm" onClick={retry}>
-      {t(status === 'unknown' ? 'shared.retrySend' : 'shared.retry')}
-    </Button>}
   </div>
 }
 
@@ -213,6 +295,17 @@ export const InputBar = memo(function InputBar({
   )
   const empty = draft.trim() === '' && attachments.length === 0
   const uploads = useFileUploads(snapshot => snapshot)
+  const retryable = useMemo(() => attachments.filter(({ id }) => {
+    const upload = uploads[id]
+    return upload?.status === 'error' && upload.autoRetry !== undefined
+  }), [attachments, uploads])
+  const retryUploads = useCallback(() => {
+    for (const { id } of retryable) retryFileUpload?.(id)
+  }, [retryFileUpload, retryable])
+  const uploadRetry = retryable.some(({ id }) => {
+    const upload = uploads[id]
+    return upload?.status === 'error' && upload.autoRetry === 'local'
+  }) ? 'local' : retryable.length ? 'syncing' : undefined
   // Send waits for every picked file and every uploading image: uploading and
   // failed drafts both hold the gate (a failed upload is retried or removed,
   // never silently dropped). An image draft without an upload sends inline.
@@ -574,7 +667,6 @@ export const InputBar = memo(function InputBar({
 
   return (
     <div className={clsx(css.root, variant === 'hero' && css.hero)}>
-      {shared && !queueEditing && <SharedDraftNotice key={sessionId} draft={shared} t={t} />}
       {toast !== null && (
         <Toast
           key={toast.seq}
@@ -629,6 +721,8 @@ export const InputBar = memo(function InputBar({
               size: imageSizeText(imageLimits.maxImageBytes),
             },
           })}
+          {shared && !queueEditing && <SharedDraftIndicator key={sessionId} draft={shared} t={t} upload={uploadRetry}
+            retryUploads={retryUploads} />}
           {/* One scrollport, one text surface: the contenteditable grows with
               its content and .scroll — capped at 14 lines in CSS — is the only
               thing that scrolls. Chips are decorator portals inside the same

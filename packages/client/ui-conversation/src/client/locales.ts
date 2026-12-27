@@ -9,6 +9,8 @@ const PLAN_NEXT_ACTION_EN = 'describe your task to generate plan'
 
 const sharedDraftLabels = {
   'shared.synced': 'Synced', 'shared.syncing': 'Syncing…', 'shared.local': 'Saved on this device only',
+  'shared.recovering': 'Draft sync interrupted. Retrying automatically…',
+  'shared.uploadRetry': 'Attachment upload interrupted. Retrying automatically…',
   'shared.error': 'Draft could not be saved or loaded. Keep this window open.',
   'shared.conflict': 'This draft changed elsewhere. Compare both versions before sending.',
   'shared.sent': 'Another device sent the previous version. Your changes were not sent.',
@@ -25,6 +27,8 @@ const sharedDraftLabels = {
 /** Simplified Chinese dictionary (the key-set source of truth). */
 export const zh = {
   'shared.synced': '已同步', 'shared.syncing': '同步中…', 'shared.local': '仅保存在本机',
+  'shared.recovering': '草稿同步中断，正在自动重试…',
+  'shared.uploadRetry': '附件上传中断，正在自动重试…',
   'shared.error': '草稿保存或读取失败，请保留当前窗口。',
   'shared.conflict': '其他窗口也修改了草稿，请比较两个版本后再发送。',
   'shared.sent': '另一设备已发送上一版。你的修改未发送。',

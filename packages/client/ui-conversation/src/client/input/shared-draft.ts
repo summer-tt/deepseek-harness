@@ -5,12 +5,14 @@ import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/t
 import type { SessionInputShell } from './facade.ts'
 import type { DraftAttachmentId } from '../contract/input.ts'
 import { SharedFiles, type AttachmentRegistry } from './shared-files.ts'
+import { DraftRetry, temporaryDraftFailure } from './draft-retry.ts'
 import { additions, append, decode, encode, merge } from './shared-document.ts'
 import type { Document, DraftFrame, DraftRemote } from './shared-document.ts'
 import { readConversationDraft } from '../stores.ts'
 
 interface Conflict { local: string; remote: string; sent: boolean; addition?: string; localFiles: string[]; remoteFiles: string[] }
 interface View {
+  recovering?: boolean
   pending?: { name: string; key: string; loaded: number; size: number; missing: boolean }[]
   status: 'synced' | 'syncing' | 'local' | 'conflict' | 'uploading' | 'unknown' | 'error'
   viewers: number
@@ -52,7 +54,8 @@ export class SharedDraft {
   private writing: Promise<void> = Promise.resolve()
   private ready: Promise<void> | undefined
   private timer: ReturnType<typeof setTimeout> | undefined
-  private reconnect: ReturnType<typeof setTimeout> | undefined
+  private readonly recovery = new DraftRetry()
+  private reconnectAllowed = false
   private applying = false
   private queue = false
   private stopped = false
@@ -112,12 +115,12 @@ export class SharedDraft {
   }
 
   private connect(): void {
-    clearTimeout(this.reconnect)
-    this.reconnect = undefined
+    this.reconnectAllowed = false
+    this.recovery.clear(false)
     this.checkingLegacy = this.legacy
     const controller = this.controller = new AbortController()
     const signal = controller.signal
-    this.ready = this.open(signal).catch(() => { this.offline(signal) })
+    this.ready = this.open(signal).catch((error: unknown) => { this.offline(signal, error) })
   }
 
   private lacksDraftRead(error: { code: string; message?: string; details?: { endpoint?: string } }, nativeOnly = false): boolean {
@@ -187,7 +190,7 @@ export class SharedDraft {
     signal.throwIfAborted()
     if (!result.ok) {
       if ((!this.scope || this.legacy) && this.lacksDraftRead(result.error)) return this.openLocal(signal)
-      return this.failure(result.error.code, signal)
+      return this.failure(result.error, signal)
     }
     if (this.legacy) {
       // Move this writer's pending edits to the versioned journal only after a
@@ -221,7 +224,7 @@ export class SharedDraft {
         if (!this.streamed || valid.version >= this.streamed.version) this.streamed = valid
         await this.serial(() => this.receive(valid, signal))
       }
-    } catch { /* A replacement stream starts with a fresh authorized read. */ }
+    } catch (error) { this.offline(signal, error); return }
     this.offline(signal)
   }
 
@@ -239,31 +242,44 @@ export class SharedDraft {
     return { ...frame, document: encode(doc) }
   }
 
-  private failure(code: string, signal: AbortSignal): never {
+  private failure(error: { code: string; message?: string }, signal: AbortSignal): never {
+    const { code } = error
     if (!signal.aborted && ['not-shared', 'forbidden', 'session/not-found', 'gateway/forbidden', 'remote-access/denied',
       'session/unsupported', 'gateway/method-not-found', 'forbidden-method'].includes(code)) this.revoke()
-    throw new Error(code)
+    throw Object.assign(new Error(error.message ?? code), { code })
   }
 
-  private offline(signal: AbortSignal): void {
+  private offline(signal: AbortSignal, error?: unknown): void {
     if (signal.aborted) return
-    this.suspend()
-    this.reconnect = setTimeout(() => { if (this.owner && !this.stopped) this.connect() }, 2000)
+    this.disconnect()
+    this.reconnectAllowed = !!this.owner && !this.stopped
+    if (error !== undefined && !temporaryDraftFailure(error)) {
+      this.recovery.clear()
+      this.show('error')
+      return
+    }
+    if (this.reconnectAllowed) this.recovery.schedule(() => { this.connect() })
+    this.show('local')
   }
 
   /** Cancel timers and active requests while retaining local edits for reconnection. */
   suspend(): void {
+    this.reconnectAllowed = false
+    this.disconnect()
+    this.recovery.clear()
+    this.show('local')
+  }
+
+  private disconnect(): void {
     this.nativeProbe?.abort()
     this.nativeProbe = undefined
-    clearTimeout(this.reconnect)
-    this.reconnect = undefined
+    this.recovery.clear(false)
     clearTimeout(this.timer)
     this.controller?.abort()
     this.controller = undefined
     this.downloading = false
     this.ready = undefined
     this.writing = Promise.resolve()
-    this.show('local')
   }
 
   /** Suspend synchronization and forget the owner's in-memory draft without replacing a queue edit. */
@@ -366,6 +382,9 @@ export class SharedDraft {
   }
 
   private show(status: View['status']): void {
+    if (this.controller && (this.conflict || this.sending || (status === 'synced' && !this.incomplete && !this.dirty))) this.recovery.clear()
+    const recovering = this.recovery.pending && !this.storageError && !this.sending && !this.conflict
+    if (recovering) status = this.base.version < 0 || this.recovery.prolonged || !navigator.onLine ? 'local' : 'syncing'
     const viewers = this.latest?.viewers ?? 0
     const pending = this.local.attachments.filter(row => (!this.legacy && !row.blobId) || !this.files.has(row))
       .map(row => ({ ...row, missing: !this.files.has(row) }))
@@ -379,7 +398,7 @@ export class SharedDraft {
         ...(extra ? { addition: extra.draft.text } : {}),
       } })
     } else this.view.set({ status: this.sending ? 'unknown' : this.storageError ? 'error'
-      : status === 'synced' && this.incomplete ? 'uploading' : status, viewers, pending })
+      : status === 'synced' && this.incomplete ? 'uploading' : status, viewers, pending, ...(recovering ? { recovering } : {}) })
   }
 
   private display(doc: Document): void {
@@ -456,16 +475,39 @@ export class SharedDraft {
     const signal = this.controller?.signal
     const frame = this.latest
     if (signal && frame && frame.version > this.base.version && !this.conflict) {
-      void this.serial(() => this.receive(frame, signal)).catch(() => { this.offline(signal) })
+      void this.serial(() => this.receive(frame, signal)).catch((error: unknown) => { this.offline(signal, error) })
     }
   }
 
   private schedule(): void {
     clearTimeout(this.timer)
+    if (this.controller && !navigator.onLine && !this.legacy) this.deferSave(this.controller.signal)
     if (this.stopped) return
     this.show(this.controller ? 'syncing' : 'local')
-    if (!this.controller || this.conflict || this.sending) return
+    if (!this.controller || this.conflict || this.sending || this.recovery.pending) return
     this.timer = setTimeout(() => { void this.flush().catch(() => {}) }, 150)
+  }
+
+  private deferSave(signal: AbortSignal): void {
+    if (this.stopped || signal.aborted || this.sending || this.conflict || this.legacy) return
+    clearTimeout(this.timer)
+    this.recovery.schedule(() => {
+      if (this.stopped || signal.aborted || this.sending || this.conflict) return
+      if (this.busy) { this.deferSave(signal); return }
+      // Reconcile lost acknowledgements and concurrent edits before continuing. Never call submit here.
+      void this.refresh(signal).then(() => {
+        if (signal.aborted || this.sending || this.conflict) return
+        if (this.busy) { this.deferSave(signal); return }
+        if (this.dirty || this.incomplete) void this.flush().catch(() => {})
+      }, (error: unknown) => { this.saveFailed(signal, error) })
+    })
+  }
+
+  private saveFailed(signal: AbortSignal, error: unknown): void {
+    if (signal.aborted || this.conflict) return
+    if (temporaryDraftFailure(error)) this.deferSave(signal)
+    else this.recovery.clear()
+    this.show('error')
   }
 
   private async receive(frame: DraftFrame, signal: AbortSignal): Promise<void> {
@@ -576,7 +618,7 @@ export class SharedDraft {
           const result = await this.rpc.writeDraft({ sessionId: this.sessionId, ...this.files.identity, version: this.base.version,
             document, summary: doc.draft.text.trim().split('\n', 1)[0]?.slice(0, 120) ?? '', attachmentCount: doc.attachments.length }, signal)
           signal.throwIfAborted()
-          if (!result.ok) return this.failure(result.error.code, signal)
+          if (!result.ok) return this.failure(result.error, signal)
           const frame = this.validate(result.value)
           if (frame.document !== document) {
             if (this.consumedCommand && !this.local.draft.text && !this.local.attachments.length) {
@@ -608,7 +650,7 @@ export class SharedDraft {
       this.show('synced')
       if (this.incomplete || (this.sending && !this.retrying)) throw new Error('Draft is pending')
     }).catch((error: unknown) => {
-      if (!signal.aborted && !this.conflict) this.show('error')
+      this.saveFailed(signal, error)
       throw error
     })
   }
@@ -659,12 +701,23 @@ export class SharedDraft {
     }
   }
 
+  private async refresh(signal: AbortSignal): Promise<void> {
+    const reply = await this.rpc.readDraft({ sessionId: this.sessionId }, signal)
+    signal.throwIfAborted()
+    if (!reply.ok) return this.failure(reply.error, signal)
+    await this.serial(() => {
+      signal.throwIfAborted()
+      return this.receive(this.validate(reply.value), signal)
+    })
+    signal.throwIfAborted()
+  }
+
   /**
    * Recheck the Host before resubmitting an unchanged pending revision or flushing unsaved edits.
    * @returns A promise covering reconciliation and any flush, without waiting for a resubmitted prompt's receipt.
    */
   async retry(): Promise<void> {
-    if (this.reconnect !== undefined && this.owner && !this.stopped) {
+    if (!this.controller && this.owner && !this.stopped && this.reconnectAllowed) {
       this.connect()
       return this.ready
     }
@@ -677,10 +730,8 @@ export class SharedDraft {
       this.show('local')
       return this.flush()
     }
-    const reply = await this.rpc.readDraft({ sessionId: this.sessionId }, signal)
-    signal.throwIfAborted()
-    if (!reply.ok) return this.failure(reply.error.code, signal)
-    await this.serial(() => this.receive(this.validate(reply.value), signal))
+    this.recovery.clear(false)
+    try { await this.refresh(signal) } catch (error) { this.saveFailed(signal, error); throw error }
     if (this.sending && !this.dirty && !this.conflict && this.sending.version === this.base.version) {
       this.retrying = true
       this.shell.submit(this.sending.mode)

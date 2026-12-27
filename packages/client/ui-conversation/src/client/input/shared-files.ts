@@ -161,7 +161,8 @@ export class SharedFiles {
         const reply = await this.rpc.draftBlob({ sessionId: this.sessionId, ...this.identity, blobId: row.blobId, offset }, signal)
         signal.throwIfAborted()
         if (!current()) return
-        if (!reply.ok || reply.value.blobId !== row.blobId || reply.value.total !== row.size
+        if (!reply.ok) throw Object.assign(new Error('Draft attachment download failed'), reply.error)
+        if (reply.value.blobId !== row.blobId || reply.value.total !== row.size
           || reply.value.offset !== offset || reply.value.data === undefined) throw new Error('Invalid draft attachment')
         const chunk = Uint8Array.from(atob(reply.value.data), c => c.charCodeAt(0))
         if (chunk.length > CHUNK || offset + chunk.length > row.size || (row.size && !chunk.length)) throw new Error('Invalid attachment chunk')
@@ -198,7 +199,8 @@ export class SharedFiles {
       }, signal)
       signal.throwIfAborted()
       if (!current()) return
-      if (!response.ok || response.value.blobId !== row.key || response.value.offset !== end || response.value.total !== file.size) {
+      if (!response.ok) throw Object.assign(new Error('Draft attachment upload failed'), response.error)
+      if (response.value.blobId !== row.key || response.value.offset !== end || response.value.total !== file.size) {
         throw new Error('Attachment upload was not confirmed')
       }
       offset = end

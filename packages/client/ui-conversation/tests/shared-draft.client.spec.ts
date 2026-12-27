@@ -7,14 +7,15 @@ import { AttachmentId } from '@deepseek-ai/dsh-attachment'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { FileUploadValue } from '@deepseek-ai/dsh-client-file-upload/client'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
-import { makeTranslate, SlotTestRuntime, StaticRemoteAccess } from '@deepseek-ai/dsh-client-test-runtime'
+import { makeTranslate, RemoteError, SlotTestRuntime, StaticRemoteAccess } from '@deepseek-ai/dsh-client-test-runtime'
 import { InputTriggerService } from '@deepseek-ai/dsh-client-ui-input-trigger/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import { afterEach, expect, it, onTestFinished, vi } from 'vitest'
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import type { DraftSnapshot } from '../src/client/contract/draft-editor.ts'
 import { ComposerBlockRegistry } from '../src/client/input/blocks.ts'
 import { InputHub } from '../src/client/input/hub.ts'
 import { zh } from '../src/client/locales.ts'
+import { queueEditImages } from '../src/client/queue/edit-images.ts'
 import { ConversationController } from '../src/client/service.ts'
 
 interface Attachment {
@@ -143,6 +144,322 @@ async function client(peer: ReturnType<typeof host>, blank = true, origin?: 'sid
 }
 
 afterEach(() => { vi.restoreAllMocks(); localStorage.clear() })
+
+describe('automatic draft recovery', () => {
+  afterEach(() => { vi.useRealTimers() })
+
+  async function connected(peer: ReturnType<typeof host>) {
+    const editor = await client(peer)
+    await vi.waitFor(() => { expect(peer.readers).toBe(1) })
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+    return editor
+  }
+
+  const delays = [1000, 2000, 4000, 8000, 16000, 30000, 30000]
+
+  it('reopens an interrupted follow stream after one second and picks up peer edits', async () => {
+    const peer = host('原文')
+    const closed = Promise.withResolvers<undefined>()
+    peer.rpc.followDraft.mockImplementationOnce(async function* () {
+      yield peer.current
+      await closed.promise
+    })
+    const { shell } = await client(peer)
+    await vi.waitFor(() => { expect(shell.snapshot.draft).toBe('原文') })
+    vi.useFakeTimers()
+    closed.resolve(undefined)
+    await vi.advanceTimersByTimeAsync(999)
+    expect(peer.rpc.readDraft).toHaveBeenCalledOnce()
+    expect.soft(shell.sharedDraft!.view.getSnapshot().status).toBe('syncing')
+    peer.advance({ document: documentOf('另一端修改') })
+    await vi.advanceTimersByTimeAsync(1)
+    expect(peer.rpc.readDraft).toHaveBeenCalledTimes(2)
+    expect(peer.readers).toBe(1)
+    expect(shell.snapshot.draft).toBe('另一端修改')
+    expect(shell.sharedDraft!.view.getSnapshot().status).toBe('synced')
+  })
+
+  it('backs off interrupted reads to 30 seconds before opening a single stream', async () => {
+    const peer = host('已恢复')
+    const first = Promise.withResolvers<Awaited<ReturnType<typeof peer.rpc.readDraft>>>()
+    peer.rpc.readDraft.mockReturnValueOnce(first.promise)
+    for (let i = 1; i < delays.length; i++) peer.rpc.readDraft.mockRejectedValueOnce(new Error('network failure'))
+    const { shell } = await client(peer)
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+    first.resolve({ ok: false, error: { code: 'offline' } })
+    for (const [index, delay] of delays.entries()) {
+      await vi.advanceTimersByTimeAsync(delay - 1)
+      expect(peer.rpc.readDraft).toHaveBeenCalledTimes(index + 1)
+      expect(shell.sharedDraft!.view.getSnapshot().status).toBe('local')
+      await vi.advanceTimersByTimeAsync(1)
+      expect(peer.rpc.readDraft).toHaveBeenCalledTimes(index + 2)
+    }
+    expect(peer.readers).toBe(1)
+    expect(shell.snapshot.draft).toBe('已恢复')
+    expect(shell.sharedDraft!.view.getSnapshot().status).toBe('synced')
+  })
+
+  it('backs off failed saves, changes status after three failures and resets on success', async () => {
+    const peer = host()
+    const { shell, id, hub, prompt } = await connected(peer)
+    for (let i = 0; i < delays.length; i++) peer.rpc.writeDraft.mockRejectedValueOnce(new Error('connection reset'))
+    shell.setDraft('保存原文')
+    await expect(hub.flushDraft(id)).rejects.toThrow()
+    for (const [index, delay] of delays.entries()) {
+      await vi.advanceTimersByTimeAsync(delay - 1)
+      expect(peer.rpc.writeDraft).toHaveBeenCalledTimes(index + 1)
+      expect.soft(shell.sharedDraft!.view.getSnapshot().status).toBe(index < 2 ? 'syncing' : 'local')
+      await vi.advanceTimersByTimeAsync(1)
+      expect(peer.rpc.writeDraft).toHaveBeenCalledTimes(index + 2)
+    }
+    expect(contents(peer.current).draft.text).toBe('保存原文')
+    expect(shell.sharedDraft!.view.getSnapshot().status).toBe('synced')
+    peer.rpc.writeDraft.mockResolvedValueOnce({ ok: false, error: { code: 'offline' } })
+    shell.setDraft('下一轮')
+    await expect(hub.flushDraft(id)).rejects.toThrow()
+    await vi.advanceTimersByTimeAsync(999)
+    expect(shell.sharedDraft!.view.getSnapshot().status).toBe('syncing')
+    expect(contents(peer.current).draft.text).toBe('保存原文')
+    await vi.advanceTimersByTimeAsync(1)
+    expect(contents(peer.current).draft.text).toBe('下一轮')
+    expect(prompt).not.toHaveBeenCalled()
+  })
+
+  it.each([503, 403])('distinguishes gateway/internal HTTP %i when saving', async (status) => {
+    const peer = host()
+    const { shell, hub, id } = await connected(peer)
+    const error = { code: 'gateway/internal',
+      message: `client api: session/writeDraft failed: transport failure for /api/session/writeDraft: HTTP ${status}` }
+    peer.rpc.writeDraft.mockResolvedValueOnce({ ok: false, error })
+    shell.setDraft('等待同步')
+    await expect(hub.flushDraft(id)).rejects.toThrow()
+    await vi.advanceTimersByTimeAsync(999)
+    expect(peer.rpc.writeDraft).toHaveBeenCalledOnce()
+    await vi.advanceTimersByTimeAsync(1)
+    if (status === 503) {
+      expect(peer.rpc.writeDraft).toHaveBeenCalledTimes(2)
+      expect(contents(peer.current).draft.text).toBe('等待同步')
+      expect(shell.sharedDraft!.view.getSnapshot().status).toBe('synced')
+    } else {
+      window.dispatchEvent(new Event('online'))
+      await vi.advanceTimersByTimeAsync(60000)
+      expect(peer.rpc.writeDraft).toHaveBeenCalledOnce()
+      expect(peer.rpc.readDraft).toHaveBeenCalledOnce()
+      expect(peer.current.document).toBe('')
+    }
+  })
+
+  it('saves the latest edits once without shortening backoff when typing continues', async () => {
+    const peer = host()
+    const { shell, id, hub } = await connected(peer)
+    peer.rpc.writeDraft.mockRejectedValueOnce(new Error('network failure'))
+    shell.setDraft('旧内容')
+    await expect(hub.flushDraft(id)).rejects.toThrow()
+    await vi.advanceTimersByTimeAsync(300)
+    shell.setDraft('继续输入')
+    await vi.advanceTimersByTimeAsync(699)
+    expect(peer.rpc.writeDraft).toHaveBeenCalledOnce()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(contents(peer.current).draft.text).toBe('继续输入')
+    await vi.advanceTimersByTimeAsync(60000)
+    expect(peer.rpc.writeDraft).toHaveBeenCalledTimes(2)
+  })
+
+  it('detects a remote replacement during backoff before attempting a second write', async () => {
+    const peer = host('初始稿')
+    const { shell, hub, id, prompt } = await connected(peer)
+    peer.rpc.writeDraft.mockRejectedValueOnce(new Error('network failure'))
+    shell.setDraft('本地改写')
+    await expect(hub.flushDraft(id)).rejects.toThrow()
+    peer.advance({ document: documentOf('远端改写') })
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(shell.sharedDraft!.view.getSnapshot()).toMatchObject({ status: 'conflict',
+      conflict: { local: '本地改写', remote: '远端改写' } })
+    window.dispatchEvent(new Event('pageshow'))
+    await vi.advanceTimersByTimeAsync(60000)
+    expect(peer.rpc.writeDraft).toHaveBeenCalledOnce()
+    expect(contents(peer.current).draft.text).toBe('远端改写')
+    expect(shell.snapshot.draft).toBe('本地改写')
+    expect(prompt).not.toHaveBeenCalled()
+  })
+
+  it('cancels the pending timer when a manual retry succeeds', async () => {
+    const peer = host()
+    const { shell, hub, id } = await connected(peer)
+    peer.rpc.writeDraft.mockRejectedValueOnce(new Error('network failure'))
+    shell.setDraft('手动重试')
+    await expect(hub.flushDraft(id)).rejects.toThrow()
+    await vi.advanceTimersByTimeAsync(500)
+    await shell.sharedDraft!.retry()
+    expect(contents(peer.current).draft.text).toBe('手动重试')
+    const reads = peer.rpc.readDraft.mock.calls.length
+    await vi.advanceTimersByTimeAsync(60000)
+    expect(peer.rpc.readDraft).toHaveBeenCalledTimes(reads)
+    expect(peer.rpc.writeDraft).toHaveBeenCalledTimes(2)
+    expect(shell.sharedDraft!.view.getSnapshot().status).toBe('synced')
+  })
+
+  it.each(['online', 'pageshow', 'visibilitychange'])('wakes a failed save immediately on %s', async (event) => {
+    const peer = host()
+    const { shell, hub, id } = await connected(peer)
+    peer.rpc.writeDraft.mockRejectedValueOnce(new Error('network failure'))
+    shell.setDraft('恢复后保存')
+    await expect(hub.flushDraft(id)).rejects.toThrow()
+    if (event === 'visibilitychange') {
+      const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+      document.dispatchEvent(new Event(event))
+      await vi.advanceTimersByTimeAsync(0)
+      expect(peer.rpc.writeDraft).toHaveBeenCalledOnce()
+      visibility.mockReturnValue('visible')
+      document.dispatchEvent(new Event(event))
+    } else window.dispatchEvent(new Event(event))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(contents(peer.current).draft.text).toBe('恢复后保存')
+    await vi.advanceTimersByTimeAsync(60000)
+    expect(peer.rpc.writeDraft).toHaveBeenCalledTimes(2)
+    expect(peer.readers).toBe(1)
+  })
+
+  it('resumes a shared upload at the last confirmed offset with the original blob identity', async () => {
+    const peer = host()
+    const { shell, hub, id, root, prompt } = await connected(peer)
+    vi.spyOn(queueEditImages, 'write').mockResolvedValue(undefined)
+    const chunk = 192 * 1024
+    const size = chunk + 3
+    const [file] = root.createDrafts(id, [new File([new Uint8Array(size)], 'draft.bin')], true)
+    peer.rpc.draftBlob.mockImplementationOnce(async request => ({ ok: true, value: {
+      blobId: request.blobId, offset: chunk, total: size,
+    } })).mockRejectedValueOnce(new Error('network failure'))
+    expect(shell.addAttachments([file!.id])).toBe(true)
+    await expect(hub.flushDraft(id)).rejects.toThrow()
+    const row = contents(peer.current).attachments[0]!
+    expect(row).toMatchObject({ loaded: chunk, blobId: '' })
+    await vi.advanceTimersByTimeAsync(999)
+    expect(peer.rpc.draftBlob).toHaveBeenCalledTimes(2)
+    expect.soft(shell.sharedDraft!.view.getSnapshot().status).toBe('syncing')
+    await vi.advanceTimersByTimeAsync(1)
+    // FileReader finishes on the jsdom event loop, independently of the retry timer.
+    await vi.waitFor(() => { expect(contents(peer.current).attachments[0]).toMatchObject({ loaded: size, blobId: row.key }) })
+    expect(peer.rpc.draftBlob.mock.calls.map(([request]) => request.offset)).toEqual([0, chunk, chunk])
+    expect(peer.rpc.draftBlob.mock.calls[2]![0]).toEqual(peer.rpc.draftBlob.mock.calls[1]![0])
+    expect(shell.sharedDraft!.view.getSnapshot().status).toBe('synced')
+    expect(prompt).not.toHaveBeenCalled()
+  })
+
+  it.each(['file', 'image'])('retries a native legacy %s upload without resubmitting the prompt', async (kind) => {
+    const peer = host()
+    peer.rpc.readDraft.mockResolvedValue({ ok: false, error: { code: 'remote-unsupported' } })
+    vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:legacy')
+    const { shell, runtime, id, root, prompt } = await client(peer)
+    await runtime.flush()
+    expect(shell.sharedDraft!.legacy).toBe(true)
+    vi.useFakeTimers()
+    const image = kind === 'image'
+    const upload = image ? vi.mocked(runtime.fileUpload.uploadImage) : vi.mocked(runtime.fileUpload.upload)
+    for (let i = 0; i < delays.length; i++) upload.mockRejectedValueOnce(new TypeError('Failed to fetch'))
+    const bytes = new File([Uint8Array.of(1, 2, 3)], image ? 'pic.png' : 'notes.txt', { type: image ? 'image/png' : 'text/plain' })
+    const [file] = root.createDrafts(id, [bytes], true)
+    expect(shell.addAttachments([file!.id])).toBe(true)
+    for (const [index, delay] of delays.entries()) {
+      await vi.advanceTimersByTimeAsync(delay - 1)
+      expect(upload).toHaveBeenCalledTimes(index + 1)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(upload).toHaveBeenCalledTimes(index + 2)
+    }
+    expect(root.fileUploads.getSnapshot()[file!.id]?.status).toBe('ready')
+    expect(peer.rpc.draftBlob).not.toHaveBeenCalled()
+    expect(prompt).not.toHaveBeenCalled()
+  })
+
+  it.each(['session/attachment-invalid', 'remote-access/denied'])('does not retry native upload after %s', async (code) => {
+    const peer = host()
+    const { runtime, id, root } = await connected(peer)
+    const upload = vi.mocked(runtime.fileUpload.upload)
+    if (code === 'session/attachment-invalid') upload.mockResolvedValueOnce({ ok: false,
+      error: new RemoteError('session/attachment-invalid', 'too large', { reason: 'IMAGE_TOO_LARGE' }) })
+    else upload.mockRejectedValueOnce(Object.assign(new Error('upload rejected'), { code }))
+    const [file] = root.createDrafts(id, [new File(['abc'], 'notes.txt')], true)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(root.fileUploads.getSnapshot()[file!.id]?.status).toBe('error')
+    window.dispatchEvent(new Event('online'))
+    await vi.advanceTimersByTimeAsync(60000)
+    expect(upload).toHaveBeenCalledOnce()
+    expect(root.fileUploads.getSnapshot()[file!.id]?.status).toBe('error')
+  })
+
+  it('cancels a native upload retry when the attachment is removed', async () => {
+    const peer = host()
+    const { shell, runtime, id, root } = await connected(peer)
+    const upload = vi.mocked(runtime.fileUpload.upload).mockRejectedValueOnce(new TypeError('Failed to fetch'))
+    const [file] = root.createDrafts(id, [new File(['abc'], 'notes.txt')], true)
+    expect(shell.addAttachments([file!.id])).toBe(true)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(upload).toHaveBeenCalledOnce()
+    expect(shell.removeAttachment(file!.id)).toBe(true)
+    root.releaseDraftAttachment(file!.id)
+    window.dispatchEvent(new Event('online'))
+    await vi.advanceTimersByTimeAsync(60000)
+    expect(upload).toHaveBeenCalledOnce()
+    expect(root.fileUploads.getSnapshot()[file!.id]).toBeUndefined()
+    expect(peer.rpc.draftBlob).not.toHaveBeenCalled()
+  })
+
+  it('keeps a browser-offline edit local until the online event', async () => {
+    const peer = host()
+    const { shell } = await connected(peer)
+    const online = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false)
+    window.dispatchEvent(new Event('offline'))
+    shell.setDraft('断网时输入')
+    await vi.advanceTimersByTimeAsync(60000)
+    expect(shell.sharedDraft!.view.getSnapshot().status).toBe('local')
+    expect(peer.rpc.writeDraft).not.toHaveBeenCalled()
+    online.mockReturnValue(true)
+    window.dispatchEvent(new Event('online'))
+    await vi.advanceTimersByTimeAsync(150)
+    expect(contents(peer.current).draft.text).toBe('断网时输入')
+    expect(peer.rpc.writeDraft).toHaveBeenCalledOnce()
+  })
+
+  it.each(['suspend', 'revoke', 'release', 'denied', 'conflict'])('stops recovery after %s', async (reason) => {
+    const peer = host('旧文')
+    const { shell, hub, id, release, prompt } = await connected(peer)
+    if (reason === 'denied') peer.rpc.writeDraft.mockResolvedValueOnce({ ok: false, error: { code: 'remote-access/denied' } })
+    else if (reason === 'conflict') peer.advance({ document: documentOf('远端改写') })
+    else peer.rpc.writeDraft.mockRejectedValue(new Error('network failure'))
+    shell.setDraft('本地改写')
+    await expect(hub.flushDraft(id)).rejects.toThrow()
+    if (reason === 'suspend') hub.suspendDraftAuthorization()
+    if (reason === 'revoke') hub.resetDraftAuthorization()
+    if (reason === 'release') release()
+    // Releasing the binding may trigger one final best-effort flush.
+    await vi.advanceTimersByTimeAsync(0)
+    const writes = peer.rpc.writeDraft.mock.calls.length
+    window.dispatchEvent(new Event('online'))
+    window.dispatchEvent(new Event('pageshow'))
+    await vi.advanceTimersByTimeAsync(60000)
+    expect(peer.rpc.readDraft).toHaveBeenCalledOnce()
+    expect(peer.rpc.writeDraft).toHaveBeenCalledTimes(writes)
+    if (reason === 'suspend') expect(shell.sharedDraft!.view.getSnapshot().status).toBe('local')
+    if (reason === 'conflict') expect(shell.sharedDraft!.view.getSnapshot().status).toBe('conflict')
+    expect(prompt).not.toHaveBeenCalled()
+  })
+
+  it('never retries an unconfirmed prompt on timer or browser recovery', async () => {
+    const peer = host('只发送一次')
+    const { shell, prompt } = await connected(peer)
+    prompt.mockRejectedValueOnce(new Error('response lost'))
+    shell.submit('queue')
+    await vi.waitFor(() => { expect(shell.sharedDraft!.view.getSnapshot().status).toBe('unknown') })
+    window.dispatchEvent(new Event('online'))
+    window.dispatchEvent(new Event('pageshow'))
+    document.dispatchEvent(new Event('visibilitychange'))
+    await vi.advanceTimersByTimeAsync(120000)
+    expect(prompt).toHaveBeenCalledOnce()
+    expect(peer.rpc.writeDraft).not.toHaveBeenCalled()
+    expect(shell.sharedDraft!.view.getSnapshot().status).toBe('unknown')
+    expect(shell.snapshot.draft).toBe('只发送一次')
+  })
+})
 
 it.each([true, false])('opens the shared input before editing (blank=%s) and writes the exact UTF-16 reference', async (blank) => {
   const peer = host('分析项目')

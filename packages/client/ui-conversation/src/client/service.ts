@@ -28,6 +28,7 @@ import type { PromptContentPart, QueueAction } from '@deepseek-ai/dsh-api-sessio
 import type { MessageId } from '@deepseek-ai/dsh-llm/types'
 import { ConversationError } from './error.ts'
 import type { DraftDelivery } from './input/shared-draft.ts'
+import { DraftRetry, temporaryDraftFailure } from './input/draft-retry.ts'
 import type { ComposerBlocks } from './contract/composer-blocks.ts'
 import type {
   DraftAttachmentId, DraftAttachmentSerializationResult, SessionInputResolver, SubmitAttachment, SubmitOutcome,
@@ -187,6 +188,7 @@ export class ConversationController extends Service implements IConversation {
     readonly done: Promise<void>
   }>()
   private readonly pendingFileUploads = new Set<Promise<void>>()
+  private readonly uploadRetries = new Map<DraftAttachmentId, DraftRetry>()
   private readonly fileUploadQueue: Array<{
     readonly run: () => Promise<void>
     readonly settle: () => void
@@ -218,6 +220,8 @@ export class ConversationController extends Service implements IConversation {
     ctx.effect(() => async () => {
       const operations = [...this.fileUploadOperations.values()]
       for (const operation of operations) operation.controller.abort()
+      for (const retry of this.uploadRetries.values()) retry.clear()
+      this.uploadRetries.clear()
       await Promise.allSettled([...this.pendingFileUploads])
       this.fileUploadOperations.clear()
       this.fileUploadQueue.length = 0
@@ -447,7 +451,9 @@ export class ConversationController extends Service implements IConversation {
     }
   }
 
-  private beginFileUpload(sessionId: SessionId, attachment: ComposerAttachment): void {
+  private beginFileUpload(sessionId: SessionId, attachment: ComposerAttachment, retry = new DraftRetry()): void {
+    this.uploadRetries.get(attachment.id)?.clear(false)
+    this.uploadRetries.delete(attachment.id)
     this.fileUploadOperations.get(attachment.id)?.controller.abort()
     const controller = new AbortController()
     this.fileUploads.update((draft) => {
@@ -470,6 +476,22 @@ export class ConversationController extends Service implements IConversation {
         }
       })
     }
+    const defer = (error: unknown) => {
+      if (controller.signal.aborted || !temporaryDraftFailure(error)) return {}
+      this.uploadRetries.set(attachment.id, retry)
+      retry.schedule(() => {
+        this.uploadRetries.delete(attachment.id)
+        const current = this.draftAttachments.get(attachment.id)
+        if (current?.sessionId !== sessionId || current.attachment !== attachment || controller.signal.aborted
+          || this.fileUploads.getSnapshot()[attachment.id]?.status !== 'error') return
+        if (this.draftBlock?.(sessionId) !== undefined) {
+          defer(error)
+          return
+        }
+        this.beginFileUpload(sessionId, attachment, retry)
+      })
+      return { autoRetry: retry.prolonged || !navigator.onLine ? 'local' as const : 'syncing' as const }
+    }
     const run = async (): Promise<void> => {
       try {
         if (controller.signal.aborted
@@ -485,6 +507,7 @@ export class ConversationController extends Service implements IConversation {
           )
           : await this.ctx.fileUpload.upload(sessionId, attachment.file, name, controller.signal, onProgress)
         if (this.fileUploadOperations.get(attachment.id)?.controller !== controller) return
+        const recovery = result.ok ? {} : defer(result.error)
         this.fileUploads.update((draft) => {
           if (!(attachment.id in draft)) return
           if (result.ok) {
@@ -497,15 +520,17 @@ export class ConversationController extends Service implements IConversation {
           // A Host refusal keeps its reason: retrying the same bytes cannot succeed.
           draft[attachment.id] = error.code === 'session/attachment-invalid' || error.code === 'subagent/attachment-invalid'
             ? { status: 'error', message: error.message, reason: error.details.reason }
-            : { status: 'error', message: error.message }
+            : { status: 'error', message: error.message, ...recovery }
         })
       } catch (error) {
         if (this.fileUploadOperations.get(attachment.id)?.controller !== controller) return
+        const recovery = defer(error)
         this.fileUploads.update((draft) => {
           if (!(attachment.id in draft)) return
           draft[attachment.id] = {
             status: 'error',
             message: error instanceof Error ? error.message : String(error),
+            ...recovery,
           }
         })
       } finally {
@@ -597,6 +622,8 @@ export class ConversationController extends Service implements IConversation {
 
   /** Drop one draft's upload state. */
   private forgetUpload(id: DraftAttachmentId): void {
+    this.uploadRetries.get(id)?.clear()
+    this.uploadRetries.delete(id)
     const uploads = this.fileUploads.getSnapshot()
     if (!(id in uploads)) return
     this.fileUploads.set(Object.fromEntries(Object.entries(uploads).filter(([key]) => key !== id)))
