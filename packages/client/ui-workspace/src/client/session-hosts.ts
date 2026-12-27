@@ -11,6 +11,7 @@ import type {
 import type {} from '@deepseek-ai/cordis'
 import { createSnapshotStore, type ObservableSnapshot, type SnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
+import type { ReactNode } from 'react'
 
 type RemoteValue<T> = T extends Promise<RemoteResult<infer Value>> ? Value : never
 
@@ -48,6 +49,8 @@ export interface SessionHostCapabilities {
 export interface SessionHostInfo {
   readonly ref: SessionHostRef
   readonly label: string
+  /** Optional decorative icon provided by the client plugin, independent of routing. */
+  readonly icon?: ReactNode
   readonly phase: SessionHostPhase
   /** Connection sequence observed for this Host; older generations are fenced by adapters. */
   readonly generation: number
@@ -855,6 +858,7 @@ function cloneHostInfo(info: SessionHostInfo): SessionHostInfo {
   return {
     ref: { providerId: info.ref.providerId, hostId: info.ref.hostId },
     label: info.label,
+    ...info.icon === undefined ? {} : { icon: info.icon },
     phase: info.phase,
     generation: info.generation,
     ...info.ownershipRevision === undefined ? {} : { ownershipRevision: info.ownershipRevision },
@@ -863,7 +867,8 @@ function cloneHostInfo(info: SessionHostInfo): SessionHostInfo {
 }
 
 function sameHostInfo(left: SessionHostInfo, right: SessionHostInfo): boolean {
-  return sameTargetRevision(left, right) && left.label === right.label && left.ownershipRevision === right.ownershipRevision
+  return sameTargetRevision(left, right) && left.label === right.label && left.icon === right.icon
+    && left.ownershipRevision === right.ownershipRevision
 }
 
 function sameTargetRevision(left: SessionHostInfo, right: SessionHostInfo): boolean {

@@ -34,6 +34,18 @@ export function HeroHost(props: Props) {
   </>
 }
 
+function HostIcon({ info }: { info: SessionHostInfo }) {
+  const local = info.ref.providerId === LOCAL_HOST_REF.providerId
+  return <span aria-hidden="true" className={css.icon} data-hero-host-icon={local ? 'local' : 'remote'}>
+    {!local && info.icon != null ? info.icon : <svg width="16" height="16" viewBox="0 0 16 16" fill="none"
+      stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round">
+      <path d={local
+        ? 'M6 14h4m-2-3v3M2.5 2.5h11a1 1 0 0 1 1 1V10a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1V3.5a1 1 0 0 1 1-1Z'
+        : 'M3 2.5h10a1 1 0 0 1 1 1v3a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1v-3a1 1 0 0 1 1-1Zm0 6h10a1 1 0 0 1 1 1v3a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1v-3a1 1 0 0 1 1-1ZM4.5 5h.25m-.25 6h.25'} />
+    </svg>}
+  </span>
+}
+
 function HostMenu({ hosts, selected, switchHost, reportFailure, t }: Props & {
   hosts: readonly SessionHostInfo[]
   selected: string | undefined
@@ -70,6 +82,7 @@ function HostMenu({ hosts, selected, switchHost, reportFailure, t }: Props & {
   const title = pending ? t('hero.switching') : active ? label(active) : t('draft.host')
   const items: MenuEntry[] = hosts.map(info => ({
     id: hostKey(info.ref), label: label(info),
+    icon: <HostIcon info={info} />,
     disabled: info.phase !== 'ready' || !info.capabilities.connectBlank,
   }))
 

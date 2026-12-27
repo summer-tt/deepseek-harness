@@ -18,7 +18,7 @@ const client = `window.__ModuleLoader__.load({
       const ref = { providerId: 'fixture', hostId: 'peer' }
       const workspaceId = 'fixture-peer-workspace'
       const discovery = { phase: 'ready', hosts: [
-        { ref, label: '远端主机', generation: 1, phase: 'ready', capabilities: { connectBlank: true } },
+        { ref, label: '远端主机', icon: '◆', generation: 1, phase: 'ready', capabilities: { connectBlank: true } },
       ] }
       const calls = []
       const peer = {
@@ -310,6 +310,12 @@ it('closes the Host menu after one choice and sends the first message on the sel
   await host.click()
   const peer = menu.getByText('远端主机', { exact: true })
   await peer.waitFor()
+  const localIcon = menu.locator('[data-hero-host-icon="local"] svg path')
+  expect(await localIcon.getAttribute('d')).toMatch(/^M6 14h4m-2-3v3/)
+  const remoteIcon = menu.locator('[data-hero-host-icon="remote"]')
+  expect(await remoteIcon.textContent()).toBe('◆')
+  expect(await remoteIcon.getAttribute('aria-hidden')).toBe('true')
+  expect((await remoteIcon.boundingBox())!.x).toBeLessThan((await peer.boundingBox())!.x)
   await capture(page, 'hosts')
   await peer.click()
   await menu.waitFor({ state: 'hidden' })
