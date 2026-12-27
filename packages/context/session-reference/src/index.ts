@@ -226,8 +226,8 @@ export class SessionReferenceResolver extends TypertRemoteService {
     const index = this.candidateIndex?.update(labelled, candidateKeys) ?? new TextSearchIndex(labelled, candidateKeys, pinyinSearch)
     this.candidateIndex = index
     const rank = query.trim() ? createTitleRanker(query) : undefined
-    return index.search(query).map(match => ({ ...match, rank: rank?.(match.displayTitle) ?? 0 }))
-      .sort((a, b) => a.rank - b.rank
+    return index.searchTitles(query).map(({ item, skipped }) => ({ ...item, skipped, rank: rank?.(item.displayTitle) ?? 0 }))
+      .sort((a, b) => Number(a.skipped) - Number(b.skipped) || a.rank - b.rank
         || (rank ? b.record.header.createdAt - a.record.header.createdAt : 0)
         || candidateRank(a.record.header.cwd, targetCwd) - candidateRank(b.record.header.cwd, targetCwd))
       .slice(0, limit)

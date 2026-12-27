@@ -160,11 +160,62 @@ interface PinyinPart {
   readonly run: LazyPinyin
 }
 
+interface PreparedTitle {
+  readonly text: string
+  readonly parts: readonly PinyinPart[]
+  tokens?: readonly string[]
+}
+
+/** Called only after ordinary matching has prepared every Han run in this title. */
+function titleTokens(title: PreparedTitle): string[] {
+  const tokens: string[] = []
+  const addWords = (text: string) => {
+    for (const word of text.matchAll(/[a-z]+/giu)) tokens.push(word[0].toLowerCase())
+  }
+  let offset = 0
+  for (const { run } of title.parts) {
+    const start = title.text.indexOf(run.text, offset)
+    addWords(title.text.slice(offset, start))
+    offset = start + run.text.length
+    const chars = Array.from(run.text)
+    for (const { starts, full } of run.key ?? []) {
+      for (const [i, at] of starts.entries()) {
+        // The dictionary defaults to zhong for 重连. Keep the original search intact.
+        const reconnect = chars[i] === '重' && chars[i + 1] === '连'
+        tokens.push(reconnect ? 'chong' : full.slice(at, starts[i + 1]))
+      }
+    }
+  }
+  addWords(title.text.slice(offset))
+  return tokens
+}
+
+/** Keep every possible segmentation, consuming a token at most once. Only the last may be partial. */
+function orderedSpelling(title: PreparedTitle, term: string): boolean {
+  const tokens = title.tokens ??= titleTokens(title)
+  const reachable = [true]
+  let last = 0
+  for (const token of tokens) {
+    for (let at = last; at >= 0; at--) {
+      if (!reachable[at] || term[at] !== token[0]) continue
+      const end = at + token.length
+      if (end >= term.length) {
+        if (token.startsWith(term.slice(at))) return true
+      } else if (term.startsWith(token, at)) {
+        reachable[end] = true
+        last = Math.max(last, end)
+      }
+    }
+  }
+  return false
+}
+
 /** One item's keys prepared at build. */
 interface PreparedKeys {
   readonly fuzzy: readonly PreparedName[]
   readonly substring: readonly string[]
   readonly pinyin: readonly PinyinPart[] | undefined
+  readonly title: PreparedTitle | undefined
 }
 
 /** One query term in the forms the tiers compare. */
@@ -178,7 +229,7 @@ interface Term {
 interface Preparations {
   readonly fuzzy: Map<string, PreparedName>
   readonly substring: Map<string, string>
-  readonly pinyin: Map<string, readonly PinyinPart[]>
+  readonly pinyin: Map<string, PreparedTitle>
   readonly runs: Map<string, LazyPinyin>
   readonly converter: typeof pinyinSearch | undefined
 }
@@ -193,9 +244,9 @@ function prepareParts(value: string, reuse: Preparations | undefined, into: Prep
   if (PRINTABLE_ASCII.test(value)) return []
   const existing = into.pinyin.get(value) ?? reuse?.pinyin.get(value)
   if (existing) {
-    for (const { run } of existing) into.runs.set(run.text, run)
+    for (const { run } of existing.parts) into.runs.set(run.text, run)
     into.pinyin.set(value, existing)
-    return existing
+    return existing.parts
   }
   const parts: PinyinPart[] = []
   for (const match of value.matchAll(HAN_RUN)) {
@@ -204,7 +255,7 @@ function prepareParts(value: string, reuse: Preparations | undefined, into: Prep
     into.runs.set(text, run)
     parts.push({ prefix: match.index === 0, run })
   }
-  into.pinyin.set(value, parts)
+  into.pinyin.set(value, { text: value, parts })
   return parts
 }
 
@@ -235,7 +286,8 @@ function prepareKeys(keys: SearchKeys, reuse: Preparations | undefined, into: Pr
   let pinyin: readonly PinyinPart[] | undefined
   if (keys.pinyin?.length === 1 && keys.pinyin[0]) pinyin = prepareParts(keys.pinyin[0], reuse, into)
   else if (keys.pinyin) pinyin = keys.pinyin.flatMap(value => value ? prepareParts(value, reuse, into) : [])
-  return { fuzzy, substring, pinyin }
+  const title = keys.pinyin?.length === 1 && keys.pinyin[0] ? into.pinyin.get(keys.pinyin[0]) : undefined
+  return { fuzzy, substring, pinyin, title }
 }
 
 /** Prepare every item's keys. */
@@ -381,6 +433,23 @@ export class TextSearchIndex<T> {
    * score first and build order on ties.
    */
   search(query: string): readonly T[] {
+    const ranked = this.#matches(query, false)
+    if (!ranked) return this.#items
+    return ranked.map(entry => this.#items[entry.index] as T)
+  }
+
+  /**
+   * Match a single pinyin title per item, allowing ordered syllables and English words.
+   * @param query - input for title discovery.
+   * @returns ranked matches, flagging weaker matches for sorting before truncation.
+   */
+  searchTitles(query: string): readonly { item: T; skipped: boolean }[] {
+    const matches = this.#matches(query, true)
+    if (!matches) return this.#items.map(item => ({ item, skipped: false }))
+    return matches.map(({ index, skipped }) => ({ item: this.#items[index] as T, skipped }))
+  }
+
+  #matches(query: string, titles: boolean) {
     // A term made only of combining marks folds to nothing and constrains nothing.
     const terms = query.trim().split(/\s+/u)
       .map((term): Term => ({
@@ -388,18 +457,24 @@ export class TextSearchIndex<T> {
         pinyin: this.#preparations.converter ? pinyinTerm(term) : undefined,
       }))
       .filter(term => term.folded !== '')
-    if (terms.length === 0) return this.#items
-    const ranked: { readonly index: number; readonly score: number }[] = []
+    if (terms.length === 0) return undefined
+    const ranked: { readonly index: number; readonly score: number; readonly skipped: boolean }[] = []
     this.#keys.forEach((itemKeys, index) => {
       let score = 0
+      let skipped = false
       for (const term of terms) {
         const hit = termScore(term, itemKeys)
-        if (hit === undefined) return
-        score += hit
+        if (hit !== undefined) {
+          score += hit
+          continue
+        }
+        if (!titles || !itemKeys.title || !term.pinyin || term.pinyin.length < 4) return
+        if (!orderedSpelling(itemKeys.title, term.pinyin)) return
+        skipped = true
       }
-      ranked.push({ index, score })
+      ranked.push({ index, score, skipped })
     })
-    ranked.sort((left, right) => right.score - left.score || left.index - right.index)
-    return ranked.map(entry => this.#items[entry.index] as T)
+    ranked.sort((left, right) => Number(left.skipped) - Number(right.skipped) || right.score - left.score || left.index - right.index)
+    return ranked
   }
 }

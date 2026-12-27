@@ -399,6 +399,22 @@ describe('subagent mention discovery', () => {
     expect(compact.map(row => row.id).sort()).toEqual(ids.slice(0, 5).sort())
   })
 
+  it('matches compact and mixed spellings across Hosts and keeps continuous hits first', async () => {
+    const local = candidate(sid('local'), '排查 Mac 休眠后 DSH 会话重连异常')
+    const peer = sid('zr~01234567~older')
+    const { source } = await bench(noFiles, async () => ({ ok: true, value: [local] }), {
+      [peer]: { displayTitle: '休眠异常', title: '休眠异常', updatedAt: CREATED_AT },
+      'zr~01234567~delivery': { displayTitle: 'DSH 交付', title: 'DSH 交付' },
+      'zr~01234567~tab': { displayTitle: 'fix tab issue', title: 'fix tab issue' },
+    })
+    const search = async (query: string) => (await source.candidates(session, { ...request(query), referenceScope: 'sessions' })).map(row => row.id)
+    expect(await search('xiumianyich')).toEqual([`session:${peer}`, 'session:local'])
+    expect(await search('dsh交付')).toEqual(['session:zr~01234567~delivery'])
+    expect(await search('dshjiaofu')).toEqual(['session:zr~01234567~delivery'])
+    expect(await search('fixtabiss')).toEqual(['session:zr~01234567~tab'])
+    expect(await search('xmyc')).toEqual([`session:${peer}`])
+  })
+
   it('searches the full peer catalog before truncation and ranks literal titles above pinyin', async () => {
     const first = candidate(sid('first'), title)
     const second = candidate(sid('second'), 'xietiao')

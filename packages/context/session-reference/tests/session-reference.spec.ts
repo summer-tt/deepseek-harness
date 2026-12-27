@@ -691,6 +691,24 @@ describe('model-relative reference budgets', () => {
 })
 
 describe('session reference discovery and preparation', () => {
+  it('prefers continuous spellings to newer gapped titles before limiting Host results', async () => {
+    const ctx = await harness({ candidateLimit: 1 })
+    try {
+      const target = await createLiveSession(ctx, { id: brandString<SessionId>('target'), meta: { cwd: '/work' } })
+      const titles = ['休眠异常', '排查 Mac 休眠后 DSH 会话重连异常', 'DSH 交付', 'fix tab issue']
+      for (const [i, title] of titles.entries()) {
+        const row = await createLiveSession(ctx, { id: brandString<SessionId>(`row-${i}`), meta: { cwd: '/work', createdAt: i + 1 } })
+        row.append('session/title', { title, messageSeqs: [], source: { kind: 'user' } })
+      }
+      for (const [query, i] of [['xiumianyichang', 0], ['macxiumianyich', 1], ['DSH交付', 2], ['dshjiaofu', 2], ['fixtabiss', 3]] as const) {
+        const rows = await ctx.sessionReferenceResolver.remoteExportCandidates(fakeAgent(target), query, new AbortController().signal)
+        expect(rows, query).toMatchObject([{ displayTitle: titles[i] }])
+      }
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('ranks literal titles ahead of pinyin before the Host candidate limit and keeps workspace priority when blank', async () => {
     const ctx = await harness({ candidateLimit: 1 })
     try {

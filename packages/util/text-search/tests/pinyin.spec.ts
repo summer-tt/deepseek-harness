@@ -11,6 +11,31 @@ function match(text: string, query: string) {
 describe('pinyin matching', () => {
   const title = 'DSH 修改协调者'
 
+  it('keeps ordered spellings local to title discovery and accepts each final syllable prefix', () => {
+    const item = '排查 Mac 休眠后 DSH 会话重连异常'
+    const index = new TextSearchIndex([item], text => ({ pinyin: [text] }), pinyinSearch)
+    const query = 'xiumianyichang'
+    expect(index.search(query)).toEqual([])
+    for (let n = 8; n <= query.length; n++) {
+      expect(index.searchTitles(query.slice(0, n))).toEqual([{ item, skipped: true }])
+    }
+    for (const term of ['MacXiuMianYiChang', 'dshchonglianyichang', 'chonglian', 'zhonglian', 'xiumian yichang']) {
+      expect(index.searchTitles(term), term).toHaveLength(1)
+    }
+    for (const term of ['xmyc', 'xiumiyichang', 'yichangxiumian', 'xiumianmian', 'xiumacdsh']) {
+      expect(index.searchTitles(term), term).toEqual([])
+    }
+    expect(index.update(['新标题'], text => ({ pinyin: [text] })).searchTitles(query)).toEqual([])
+  })
+
+  it('keeps ambiguous syllable boundaries and handles queries longer than 32 letters', () => {
+    const item = '先西安' + '会话'.repeat(6) + '问题异常'
+    const index = new TextSearchIndex([item], text => ({ pinyin: [text] }), pinyinSearch)
+    expect(index.searchTitles('xian' + 'huihua'.repeat(6) + 'yichang')).toHaveLength(1)
+    expect(index.searchTitles('xiananhuihua')).toHaveLength(1)
+    expect(index.searchTitles('xian' + 'huihua'.repeat(7))).toEqual([])
+  })
+
   it('keeps the contextual reading and accepts a partial last syllable', () => {
     expect(match(title, 'XieTiao')).toEqual({ kind: 'full', prefix: false, complete: true })
     expect(match(title, 'xiet')).toEqual({ kind: 'full', prefix: false, complete: false })
