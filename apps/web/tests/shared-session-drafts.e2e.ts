@@ -87,6 +87,85 @@ async function openDraft(page: Page, sessionId: string, scaffold: WebScaffold) {
   await expect.poll(() => selected(page)).toBe(sessionId)
 }
 
+it('opens an editable Hero before allocation and adopts input once without changing the previous draft', async () => {
+  const { pages: [page, other], scaffold, check } = await windows({}, async (first) => {
+    await first.addInitScript(() => { Object.defineProperty(navigator, 'platform', { value: 'MacIntel' }) })
+  })
+  const original = await create(page)
+  await page.locator('[data-draft-status="synced"]').waitFor()
+  await editor(page).fill('previous draft')
+  const release = Promise.withResolvers<undefined>()
+  let allocations = 0
+  await page.route('**/api/session/allocateBlank', async (route) => {
+    allocations++
+    await release.promise
+    await route.continue()
+  })
+  const field = page.locator('[data-pending-hero] textarea')
+  try {
+    await page.evaluate(() => {
+      window.addEventListener('keydown', (event) => {
+        if (event.code === 'KeyN') performance.mark('new-key')
+      }, { capture: true })
+      window.addEventListener('focusin', (event) => {
+        if (event.target instanceof HTMLTextAreaElement && event.target.closest('[data-pending-hero]')) performance.mark('early-input')
+      })
+    })
+    await page.keyboard.press('Meta+Alt+KeyN')
+    await field.waitFor({ timeout: 3000 })
+    expect(await field.evaluate(el => document.activeElement === el)).toBe(true)
+    await page.keyboard.insertText('abcd')
+    await page.keyboard.press('ArrowLeft')
+    await newButton(page).click()
+    await expect.poll(() => allocations).toBe(1)
+    expect(await field.inputValue()).toBe('abcd')
+    expect(await selected(page)).toBe(original)
+    const dir = process.env.DSH_UI_REVIEW_OUTPUT
+    if (dir) {
+      const elapsed = await page.evaluate(() => performance.measure('focus', 'new-key', 'early-input').duration)
+      await writeFile(join(dir, 'focus.json'), JSON.stringify({ keyToFocusMs: elapsed, allocationBlocked: true }))
+      await page.screenshot({ path: join(dir, 'opening.png') })
+    }
+  } finally {
+    release.resolve(undefined)
+  }
+  await expectInput(page, 'abcd')
+  expect(await selected(page)).not.toBe(original)
+  await page.keyboard.insertText('!')
+  await expectInput(page, 'abc!d')
+  expect(allocations).toBe(1)
+  await openDraft(other, original, scaffold)
+  await expectInput(other, 'previous draft')
+  check()
+})
+
+it('keeps the editable Hero on failure and resumes the local draft after returning', async () => {
+  const { pages: [page] } = await windows({}, async (first) => {
+    await first.addInitScript(() => { Object.defineProperty(navigator, 'platform', { value: 'MacIntel' }) })
+  })
+  const id = await create(page)
+  await page.locator('[data-draft-status="synced"]').waitFor()
+  await page.route('**/api/session/allocateBlank', route => route.fulfill({ status: 422 }), { times: 1 })
+  await newButton(page).click()
+  const field = page.locator('[data-pending-hero] textarea')
+  await field.fill('Not lost')
+  await page.locator('[data-pending-hero]').getByRole('button', { name: 'Retry' }).waitFor({ timeout: 5000 })
+  if (process.env.DSH_UI_REVIEW_OUTPUT) {
+    await page.emulateMedia({ colorScheme: 'dark' })
+    await page.setViewportSize({ width: 480, height: 720 })
+    await page.mouse.click(450, 200)
+    await field.click()
+    await page.screenshot({ path: join(process.env.DSH_UI_REVIEW_OUTPUT, 'retry.png'), animations: 'disabled' })
+    await page.setViewportSize({ width: 1680, height: 1000 })
+  }
+  await field.press('Escape')
+  await editor(page).waitFor()
+  expect(await selected(page)).toBe(id)
+  await expectInput(page, '')
+  await page.keyboard.press('Meta+Alt+KeyN')
+  await expectInput(page, 'Not lost')
+})
+
 it('saves confirmed words after cancelling a long composition without advertising an error', async () => {
   const { scaffold, pages: [first, other], check } = await windows()
   const id = await create(first)

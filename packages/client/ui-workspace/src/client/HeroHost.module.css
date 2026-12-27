@@ -26,10 +26,15 @@
   cursor: pointer;
 }
 
-.label {
+.label, .workspace {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.workspace {
+  font-size: 13px;
+  font-weight: 500;
 }
 
 .host > svg {

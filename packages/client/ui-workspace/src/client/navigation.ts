@@ -29,6 +29,14 @@ import type { WorkspaceViewStoreActions } from './stores.ts'
 import { HostOpenAttempts, waitForHost } from './host-open-attempts.ts'
 import type { SessionHostConnectSignals, SessionHostNavigationAttempt, SessionHostRef } from './session-hosts.ts'
 import { DraftNavigation, type DraftRow } from './draft-navigation.ts'
+import { PendingHero } from './pending-hero.ts'
+
+declare module '@deepseek-ai/dsh-api-session-controller/client' {
+  interface SessionReferenceSourceMap {
+    /** Keep the previous editor and the incoming blank alive without presenting either. */
+    pendingHero: unknown
+  }
+}
 
 interface MainSelection {
   readonly sessionId?: SessionId
@@ -271,6 +279,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
   private readonly hostOpens = new HostOpenAttempts()
   /** Picker state, return targets and draft operations for this window. */
   readonly drafts: DraftNavigation
+  readonly hero = new PendingHero()
   private readonly recentViews: RecentSessionViews
   private newSessionDraft: ((workspaceId?: WorkspaceId) => boolean) | undefined
   private sessionDraftNavigation: AbortSignal | undefined
@@ -315,6 +324,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
       return () => {
         stop()
         this.lifetime.abort()
+        this.hero.finish()
         const reference = this.mainReference
         this.mainReference = undefined
         reference?.release()
@@ -344,23 +354,36 @@ class UiWorkspaceService extends Service implements UiWorkspace {
       navigation, this.lifetime.signal, signals.target, ...(signals.wait === undefined ? [] : [signals.wait]),
     ])
     const { sessionId } = await waitForHost(this.hostOpens.connect(attempt, signals.target), signal)
-    return this.bindAllocated(sessionId, signal, () => { signals.assertCurrent() })
+    return this.bindAllocated(sessionId, signal, () => { signals.assertCurrent() }, attempt.request.openRequestId)
   }
 
-  private async bindAllocated(sessionId: SessionId, signal: AbortSignal, assertCurrent: () => void): Promise<SessionId> {
+  private async bindAllocated(
+    sessionId: SessionId, signal: AbortSignal, assertCurrent: () => void, requestId?: string,
+  ): Promise<SessionId> {
     signal.throwIfAborted()
     if (typeof sessionId !== 'string' || sessionId.length === 0) throw new Error('The target Host returned an invalid Session ID')
     assertCurrent()
     const canOpen = this.ctx.remoteAccess.source('session', sessionId, 'session/follow')
     if (!canOpen.getSnapshot()) throw new Error('The Session history is not authorized for this connection')
-    const reference = this.sessions.retain(sessionId, { source: 'mainView', facets: { conversation: true } })
+    const pending = this.hero.current
+    const adopting = pending && requestId !== undefined && requestId === pending.requestId
+    const reference = this.sessions.retain(sessionId, { source: adopting ? 'pendingHero' : 'mainView', facets: { conversation: true } })
     const revoked = new AbortController()
     let stopAccess: (() => void) | undefined
     try {
       stopAccess = canOpen.subscribe(() => {
         if (!canOpen.getSnapshot()) revoked.abort(new Error('The Session history grant was revoked while opening'))
       })
-      const binding = await waitForHost(reference.ready, AbortSignal.any([signal, revoked.signal]))
+      const valid = AbortSignal.any([signal, revoked.signal])
+      const binding = await waitForHost(reference.ready, valid)
+      const input = this.ctx.get('conversation')?.input
+      if (adopting) {
+        if (binding.sessionId !== sessionId || this.hero.current !== pending) throw new DOMException('Cancelled', 'AbortError')
+        if (pending.input.text || pending.input.files.length || pending.composition) {
+          if (input?.prepareHero) await waitForHost(input.prepareHero(binding), valid)
+          while (pending.composition) await waitForHost(pending.composition.promise, valid)
+        }
+      }
       signal.throwIfAborted()
       revoked.signal.throwIfAborted()
       const state = binding.session.getSnapshot()
@@ -370,7 +393,12 @@ class UiWorkspaceService extends Service implements UiWorkspace {
         throw new Error(state.openError?.message ?? 'The selected Host did not open an authorized live Session binding')
       }
       assertCurrent()
-      this.commitMain(reference, sessionId, signal, 'reveal')
+      if (adopting) {
+        if (this.hero.current !== pending) throw new DOMException('Cancelled', 'AbortError')
+        if ((pending.input.text || pending.input.files.length) && !input?.adoptHero?.(binding, pending.input)) this.draftPreparationFailed()
+        this.hero.finish(true)
+        this.replaceMain(sessionId, signal, 'reveal')
+      } else this.commitMain(reference, sessionId, signal, 'reveal')
       // The layout aborts its own navigation token when selection succeeds.
       return sessionId
     } finally {
@@ -462,6 +490,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
 
   openSession(target: SessionTarget, options?: OpenSessionOptions): void {
     this.drafts.cancel()
+    this.hero.finish()
     this.replaceMain(target, this.lifetime.signal, 'reveal', undefined, options?.revealInSidebar)
   }
 
@@ -629,6 +658,62 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     this.openSessionDraft()
   }
 
+  /** Show the sessionless Hero while keeping the previous draft's binding available for flush and return. */
+  private previewHero(target: WorkspaceId): boolean {
+    const hosts = this.ctx.get('sessionHosts')
+    const previous = this.mainReference
+    const workspace = this.workspaces.list.getSnapshot().items.find(item => item.workspaceId === target)
+    if (!hosts || !previous || !workspace || !this.ctx.get('conversation')?.input.adoptHero) return false
+    const owner = hosts.forWorkspace(target)
+      ?? (workspace.sessionIds.includes(previous.sessionId) ? hosts.forSession(previous.sessionId) : undefined)
+    if (!owner) return false
+    if (this.hero.current?.workspace === target) {
+      if (this.hero.view.getSnapshot()?.failed) this.retryHero()
+      return true
+    }
+    this.drafts.cancel()
+    this.hero.finish()
+    this.hero.begin(target, workspace.originalTitle ?? workspace.title, owner)
+    this.mainReference = this.sessions.retain(this.sessions.subagentAddress(previous.sessionId) ?? previous.sessionId,
+      { source: 'pendingHero', facets: { conversation: true } })
+    previous.release()
+    this.ctx.layout.selectPanel(null)
+    this.retryHero()
+    return true
+  }
+
+  retryHero(): void {
+    const pending = this.hero.current
+    if (!pending) return
+    this.hero.setFailed(false)
+    void this.drafts.create(pending.workspace, pending.host, undefined, false, pending).catch((error: unknown) => {
+      if (this.hero.current !== pending || this.lifetime.signal.aborted) return
+      this.hero.setFailed(true)
+      const hosts = this.ctx.get('sessionHosts')
+      if (hosts) {
+        const ready = () => {
+          const directory = hosts.directory.getSnapshot()
+          return !directory.pendingProviders.includes(pending.host.providerId)
+            && directory.hosts.some(info => info.ref.providerId === pending.host.providerId
+              && info.ref.hostId === pending.host.hostId && info.phase === 'ready' && info.capabilities.connectBlank)
+        }
+        if (!ready()) {
+          this.hero.waitForReconnect(hosts.directory, () => {
+            if (!ready() || hosts.forWorkspace(pending.workspace)?.draftScope !== pending.scope) return
+            this.retryHero()
+          })
+          return
+        }
+      }
+      if (error instanceof Error && error.name !== 'AbortError' && error.message !== 'Draft unavailable') this.reportDraftFailure(error)
+    })
+  }
+
+  returnFromHero(): void {
+    const previous = this.mainReference
+    if (previous && this.hero.current) this.openSession(this.sessions.subagentAddress(previous.sessionId) ?? previous.sessionId)
+  }
+
   startSession(workspaceId?: WorkspaceId, options?: StartSessionOptions): void {
     if (options === undefined && this.newSessionDraft?.(workspaceId) === true) return
     const independent = this.sessions.allocateBlank !== undefined && options?.prompt === undefined
@@ -654,6 +739,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     const target = workspaceId ?? currentWorkspaceId ?? recent
     if (independent && target !== undefined) {
       this.explicitHostNavigationStarted = true
+      if (options === undefined && this.previewHero(target)) return
       void this.drafts.create(target, undefined, agentPreset).catch((reason: unknown) => { this.reportDraftFailure(reason) })
       return
     }
@@ -888,6 +974,10 @@ class UiWorkspaceService extends Service implements UiWorkspace {
   }
 
   private clearMain(): void {
+    if (this.hero.current) {
+      this.drafts.cancel()
+      this.hero.finish()
+    }
     const previous = this.mainReference
     this.mainReference = undefined
     this.sidebarReveal.set(undefined)
@@ -936,6 +1026,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
       throw error
     }
     const previous = this.mainReference
+    this.hero.finish()
     this.mainReference = reference
     // Both main references are held here, so the previous Session moves to the recent views without a gap.
     this.recentViews.show(reference.sessionId)

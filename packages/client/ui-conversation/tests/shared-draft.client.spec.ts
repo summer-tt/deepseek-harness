@@ -145,6 +145,83 @@ async function client(peer: ReturnType<typeof host>, blank = true, origin?: 'sid
 
 afterEach(() => { vi.restoreAllMocks(); localStorage.clear() })
 
+describe('navigation while draft synchronization is suspended', () => {
+  async function opened(text = '') {
+    const peer = host(text)
+    const { shell } = await client(peer)
+    await vi.waitFor(() => { expect(peer.readers).toBe(1) })
+    return { peer, shell, shared: shell.sharedDraft! }
+  }
+
+  it.each(['', 'saved'])('allows only navigation after a confirmed unchanged revision (%s)', async (text) => {
+    const { peer, shell, shared } = await opened(text)
+    shared.suspend()
+    await expect(shared.flushForNavigation()).resolves.toBeUndefined()
+    await expect(shared.flush()).rejects.toThrow('Draft unavailable')
+    await expect(shared.prepare('queue')).rejects.toThrow('Draft unavailable')
+    expect(shell.snapshot.draft).toBe(text)
+    expect(peer.rpc.writeDraft).not.toHaveBeenCalled()
+  })
+
+  it.each(['edit', 'delete', 'revoke', 'compose', 'hidden image', 'send', 'conflict'])('protects %s', async (action) => {
+    const { peer, shell, shared } = await opened('saved')
+    if (action === 'edit') shell.setDraft('edited')
+    if (action === 'delete') shell.setDraft('')
+    if (action === 'compose') vi.spyOn(shell.editor, 'isComposing').mockReturnValue(true)
+    if (action === 'hidden image') shared.hideImages([brandString<Parameters<typeof shared.hideImages>[0][number]>('parked')])
+    if (action === 'send') {
+      const delivery = (await shared.prepare('queue'))!
+      delivery.begin(brandString<Parameters<typeof delivery.begin>[0]>('pending'))
+    }
+    if (action === 'conflict') {
+      shell.setDraft('mine')
+      peer.emit(peer.advance({ document: documentOf('theirs') }))
+      await vi.waitFor(() => { expect(shared.view.getSnapshot().status).toBe('conflict') })
+    }
+    if (action === 'revoke') shared.revoke()
+    else shared.suspend()
+    await expect(shared.flushForNavigation()).rejects.toThrow('Draft unavailable')
+  })
+
+  it('protects attachments even when upload has finished', async () => {
+    const peer = host()
+    const { shell, root, id } = await client(peer)
+    await vi.waitFor(() => { expect(peer.readers).toBe(1) })
+    const [file] = root.createDrafts(id, [new File(['abc'], 'notes.txt', { type: 'text/plain' })], true)
+    expect(shell.addAttachments([file!.id])).toBe(true)
+    const shared = shell.sharedDraft!
+    await shared.flushForNavigation()
+    expect(peer.current.attachmentCount).toBe(1)
+    shared.suspend()
+    await expect(shared.flushForNavigation()).rejects.toThrow('Draft unavailable')
+  })
+
+  it('rejects suspension before the first authorized read', async () => {
+    const peer = host()
+    const pending = Promise.withResolvers<Awaited<ReturnType<typeof peer.rpc.readDraft>>>()
+    peer.rpc.readDraft.mockReturnValueOnce(pending.promise)
+    const { shell } = await client(peer)
+    const shared = shell.sharedDraft!
+    shared.suspend()
+    pending.resolve({ ok: true, value: peer.current })
+    await expect(shared.flushForNavigation()).rejects.toThrow('Draft unavailable')
+  })
+
+  it('does not treat undoing an unacknowledged write as a clean revision', async () => {
+    const { peer, shell, shared } = await opened()
+    const pending = Promise.withResolvers<Awaited<ReturnType<typeof peer.rpc.writeDraft>>>()
+    peer.rpc.writeDraft.mockReturnValueOnce(pending.promise)
+    shell.setDraft('sent to storage')
+    const saving = shared.flushForNavigation()
+    await vi.waitFor(() => { expect(peer.rpc.writeDraft).toHaveBeenCalledOnce() })
+    shell.setDraft('')
+    shared.suspend()
+    pending.resolve({ ok: true, value: peer.current })
+    await expect(saving).rejects.toThrow()
+    await expect(shared.flushForNavigation()).rejects.toThrow('Draft unavailable')
+  })
+})
+
 describe('IME autosave', () => {
   afterEach(() => { vi.useRealTimers() })
 

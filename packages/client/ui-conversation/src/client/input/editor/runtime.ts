@@ -3,7 +3,7 @@ import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 import type { LexicalEditor, NodeKey } from 'lexical'
 import type { QuoteSummary } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import {
-  $addUpdateTag, $createParagraphNode, $createTextNode, $getAdjacentNode, $isTextNode,
+  $addUpdateTag, $createParagraphNode, $createTextNode, $getAdjacentNode, $isTextNode, $isParagraphNode,
   $getRoot, $getSelection, $getNodeByKey, $isRangeSelection, $setSelection,
   BLUR_COMMAND, CLEAR_HISTORY_COMMAND, COMMAND_PRIORITY_BEFORE_CRITICAL, COMMAND_PRIORITY_CRITICAL, createEditor,
   HISTORY_MERGE_TAG, PASTE_TAG,
@@ -309,13 +309,25 @@ export class DraftEditorRuntime {
    * @param text - the full next draft.
    * @param undoable - record the replacement as a separate undo step.
    */
-  setDraft(text: string, undoable = false): void {
+  setDraft(text: string, undoable = false, selection?: [number, number]): void {
     const clean = text.replace(REFERENCE_PLACEHOLDER_RE, '')
     if (clean === this.projection.clipboardText && this.projection.occurrences.length === 0 && this.projection.quotes.length === 0) return
     if (undoable) this.keepUndoBaseline()
     this.editor.update(() => {
       $getRoot().clear()
       $appendParagraphs(clean)
+      const range = $getSelection()
+      if (selection && $isRangeSelection(range)) {
+        const paragraphs = $getRoot().getChildren()
+        for (const [index, point] of [range.anchor, range.focus].entries()) {
+          const lines = text.slice(0, selection[index]).replace(REFERENCE_PLACEHOLDER_RE, '').split('\n')
+          const paragraph = paragraphs[lines.length - 1]
+          if (!$isParagraphNode(paragraph)) continue
+          const node = paragraph.getFirstChild()
+          if (node) point.set(node.getKey(), lines.at(-1)?.length ?? 0, 'text')
+          else point.set(paragraph.getKey(), 0, 'element')
+        }
+      }
     }, { discrete: true, tag: undoable ? HISTORY_PUSH_TAG : HISTORY_MERGE_TAG })
   }
 

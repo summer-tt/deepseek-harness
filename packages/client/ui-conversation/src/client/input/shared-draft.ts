@@ -58,6 +58,8 @@ export class SharedDraft {
   private owner: string | undefined
   private controller: AbortController | undefined
   private writing: Promise<void> = Promise.resolve()
+  // A local undo can match the base while a write against that base is still unacknowledged.
+  private unconfirmedWriteVersion: number | undefined
   private ready: Promise<void> | undefined
   private timer: ReturnType<typeof setTimeout> | undefined
   private compositionTimer: ReturnType<typeof setTimeout> | undefined
@@ -93,6 +95,20 @@ export class SharedDraft {
 
   /** Whether the local document or a conflicting Host document has content or configuration. */
   get hasContent(): boolean { return !!encode(this.local) || !!this.conflict?.document }
+
+  /** Read the destination baseline without flushing or replacing another writer's draft. */
+  async prepareHero(): Promise<void> {
+    const signal = this.controller?.signal
+    if (!signal) throw new Error('Draft unavailable')
+    await this.ready
+    signal.throwIfAborted()
+    if (!this.canAdoptHero) throw new DraftPending('Draft not synchronized')
+  }
+
+  get canAdoptHero(): boolean {
+    return !this.blocked && !this.hasContent && !this.busy && !this.dirty && !this.storageError
+      && !this.sending && !this.conflict && !this.hiddenImages.length && (this.legacy || this.base.version >= 0)
+  }
   /** Whether a conflict, pending send, suspended connection or incomplete attachment prevents submission. */
   get blocked(): boolean {
     return !!this.conflict || (!!this.sending && !this.retrying) || !this.controller || this.checkingLegacy || this.incomplete
@@ -304,6 +320,7 @@ export class SharedDraft {
     this.checkingLegacy = false
     this.downloading = false
     this.latest = this.conflict = undefined
+    this.unconfirmedWriteVersion = undefined
     this.local = decode('')
     this.base = { version: -1, document: '' }
     if (!this.shell.editingQueue) this.display(this.local)
@@ -637,6 +654,27 @@ export class SharedDraft {
     this.schedule()
   }
 
+  private get confirmedEditor(): boolean {
+    const { version, document } = this.base
+    if (!this.owner || !this.scope || this.legacy || this.stopped || this.storageError || this.recovered) return false
+    if (version < 0 || this.latest?.version !== version || (this.streamed?.version ?? -1) > version
+      || (this.unconfirmedWriteVersion ?? -1) >= version || this.conflict || this.sending || this.retrying) return false
+    if (this.busy || this.queue || this.shell.adopting || this.applying || this.compositionTimer !== undefined
+      || this.shell.snapshot.phase !== 'plain') return false
+    if (this.hiddenImages.length || this.shell.snapshot.attachmentIds.length || this.local.attachments.length) return false
+    // Compare both the journal and the live editor. An empty editor can be an unsaved deletion.
+    return !this.dirty && encode({ ...this.local, draft: this.shell.draftSnapshot }) === document
+  }
+
+  /**
+   * Leave an unchanged shared editor during suspension without granting submission authority.
+   * @returns The strict save unless a confirmed revision still covers the entire editor.
+   */
+  async flushForNavigation(): Promise<void> {
+    if (!this.controller && this.confirmedEditor) return
+    await this.flush()
+  }
+
   /**
    * Write pending revisions and attachment progress, or check local storage in legacy mode.
    * @returns A promise that rejects if the draft cannot be saved or remains incomplete.
@@ -665,6 +703,7 @@ export class SharedDraft {
           }
           const doc = this.local
           const document = encode(doc)
+          this.unconfirmedWriteVersion = this.base.version
           const result = await this.rpc.writeDraft({ sessionId: this.sessionId, ...this.files.identity, version: this.base.version,
             document, summary: doc.draft.text.trim().split('\n', 1)[0]?.slice(0, 120) ?? '', attachmentCount: doc.attachments.length }, signal)
           signal.throwIfAborted()
@@ -679,6 +718,7 @@ export class SharedDraft {
             throw new DraftPending('The draft was edited elsewhere')
           }
           this.latest = this.base = frame
+          this.unconfirmedWriteVersion = undefined
           this.consumedCommand = false
           this.save()
         }

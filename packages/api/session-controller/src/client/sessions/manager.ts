@@ -7,6 +7,7 @@ import type { SessionProjectionMap, SessionProjectionViewValues } from '@deepsee
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import type {
   RelaySessionSnapshot,
+  RelaySnapshotFrame,
   RelaySyncAck,
   RelaySyncState,
   SessionAddress,
@@ -1061,6 +1062,7 @@ export class SessionManager {
       || typeof notice.serverId !== 'string' || !/^[0-9a-f]{8}$/u.test(notice.serverId) || typeof notice.requiresRoute !== 'boolean'
       || !['pending', 'failed', 'revoked'].includes(notice.state)) return
     const { serverId, state } = notice
+    subscription.forgetRows(serverId)
     const previous = this.relayHosts.get(serverId)
     // A second outage can begin before the preceding read settles.
     if (state === 'pending') previous?.liveStatuses.clear()
@@ -1104,17 +1106,18 @@ export class SessionManager {
 
   /**
    * Apply one relay's authorized primary rows without disturbing other Hosts or newer live events.
-   * @param snapshot - virtual rows from the current window's negotiated event stream.
+   * @param frame - virtual rows from the current window's negotiated event stream.
    */
-  handleRelaySnapshot(snapshot: RelaySessionSnapshot): void {
+  handleRelaySnapshot(frame: RelaySnapshotFrame): void {
     const subscription = this.relaySubscription
-    if (!subscription?.enabled || this.catalogBlocked || !relayRecord(snapshot)) return
-    if (subscription.sync && (snapshot.relaySyncVersion !== 1 || snapshot.relayEventClientId !== subscription.clientId)) return
-    if (!subscription.sync && snapshot.relaySyncVersion !== undefined) return
-    const validated = indexRelaySnapshot(snapshot)
-    if (!validated) {
+    if (!subscription?.enabled || this.catalogBlocked || !relayRecord(frame)) return
+    if (subscription.sync && (frame.relaySyncVersion !== 1 || frame.relayEventClientId !== subscription.clientId)) return
+    if (!subscription.sync && frame.relaySyncVersion !== undefined) return
+    const snapshot = subscription.expand(frame)
+    const validated = snapshot && indexRelaySnapshot(snapshot)
+    if (!snapshot || !validated) {
       console.warn('[session-controller] ignored malformed relay snapshot, retaining current Sessions')
-      void subscription.acknowledge(snapshot, 'invalid')
+      void subscription.acknowledge(frame, 'invalid')
       return
     }
     const { serverId, revision, complete, items } = snapshot
@@ -1228,6 +1231,7 @@ export class SessionManager {
     host.state = state
     if (complete) host.liveStatuses.clear()
     subscription.cancel(serverId)
+    if (applied) subscription.rememberRows(snapshot)
     void subscription.acknowledge(snapshot, applied ? 'applied' : 'incomplete')
   }
 
@@ -1520,6 +1524,7 @@ export class SessionManager {
     if (!this.history.isCurrentRoute(invalidation) || relayServer(invalidation.sessionId) !== invalidation.serverId) return
     const host = this.relayHost(invalidation.serverId)
     host.withdrawn.add(invalidation.sessionId)
+    this.relaySubscription?.forgetRows(invalidation.serverId)
     host.liveStatuses.delete(invalidation.sessionId)
     this.agentStates.delete(invalidation.sessionId)
     const grant = this.history.authorization({ kind: 'session', sessionId: invalidation.sessionId })

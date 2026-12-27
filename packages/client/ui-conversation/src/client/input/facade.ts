@@ -348,11 +348,11 @@ export class SessionInputShell implements SessionInput {
    * end. Merged into history so a seed is not an undoable step of its own.
    * @param text - plain text or the complete semantic document.
    */
-  setDraft(text: DraftInput): void {
+  setDraft(text: DraftInput, selection?: [number, number]): void {
     const draft = resolveDraftInput(text)
     this.recallPosition = undefined
     this.cancelCommandRestore()
-    if (draft.references.length === 0 && (draft.quotes?.length ?? 0) === 0) this.draftEditor.setDraft(draft.text)
+    if (draft.references.length === 0 && (draft.quotes?.length ?? 0) === 0) this.draftEditor.setDraft(draft.text, false, selection)
     else this.draftEditor.restoreDraft(draft.text, draft.references, draft.quotes, { remove: this.deps.quoteRemoveLabel?.() ?? '' })
     if (draft.command === undefined) return
     this.pendingCommand = { token: draft.command.token, rev: this.rev }

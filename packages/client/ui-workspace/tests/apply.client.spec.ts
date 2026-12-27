@@ -607,6 +607,7 @@ describe('ordinary blank allocation and shared drafts', () => {
     onTestFinished(unregister)
     const overlay = faceOf(entry(b.slots, 'shell.overlay', 'workspace.drafts')) as ReturnType<typeof createDraftPicker>
     return { ...b, overlay, ref, readWorkspaces, readAgentPresets, connectBlank, unregister,
+      suspend: () => { directory.set({ phase: 'loading' }) },
       reconnect: () => { directory.set(discovery(2)) } }
   }
 
@@ -736,6 +737,86 @@ describe('ordinary blank allocation and shared drafts', () => {
     expect(b.create).not.toHaveBeenCalled()
     expect(b.initialize).not.toHaveBeenCalled()
     expect(b.writeDraft).not.toHaveBeenCalled()
+  })
+
+  it('previews the exact remote target before flush, retaining both editors through composition and repeated New', async () => {
+    const b = await multiHostBench()
+    const ui = b.ui as UiWorkspaceService
+    const flush = Promise.withResolvers<undefined>()
+    const adoptHero = vi.fn(() => true)
+    Object.assign(b.ctx.conversation.input, { adoptHero })
+    const flushForNavigation = vi.fn(() => flush.promise)
+    Object.assign(b.ctx.conversation, { flushForNavigation })
+    ui.openSession(sid('A'))
+    ui.startSession()
+    expect(ui.hero.view.getSnapshot()).toMatchObject({ host: b.ref, workspace: workspaceId })
+    const pending = ui.hero.current!
+    pending.input.text = 'first'
+    ui.hero.composing(true)
+    ui.startSession()
+    expect(ui.hero.current).toBe(pending)
+    await settled()
+    expect(flushForNavigation).toHaveBeenCalledExactlyOnceWith('A')
+    expect(b.connectBlank).not.toHaveBeenCalled()
+    flush.resolve(undefined)
+    await settled()
+    expect(b.scope('A')).toBeDefined()
+    expect(b.scope('B')).toBeDefined()
+    expect(adoptHero).not.toHaveBeenCalled()
+    pending.input.text = 'first input'
+    ui.hero.composing(false)
+    await settled()
+    expect(b.connectBlank).toHaveBeenCalledOnce()
+    expect(adoptHero).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ sessionId: 'B' }), pending.input)
+    expect(ui.hero.current).toBeUndefined()
+    expect(b.scope('A')).toBeUndefined()
+  })
+
+  it('keeps local input on failure and ignores a late allocation after returning to the prior editor', async () => {
+    const b = await multiHostBench()
+    const ui = b.ui as UiWorkspaceService
+    const adoptHero = vi.fn(() => true)
+    Object.assign(b.ctx.conversation.input, { adoptHero })
+    ui.openSession(sid('A'))
+    b.flushDraft.mockRejectedValueOnce(new Error('Draft unavailable'))
+    ui.startSession()
+    ui.hero.current!.input.text = 'pending'
+    await settled()
+    expect(ui.hero.view.getSnapshot()?.failed).toBe(true)
+    expect(b.connectBlank).not.toHaveBeenCalled()
+    const late = Promise.withResolvers<{ sessionId: SessionId }>()
+    b.connectBlank.mockReturnValueOnce(late.promise)
+    ui.retryHero()
+    await settled()
+    expect(b.connectBlank).toHaveBeenCalledOnce()
+    ui.returnFromHero()
+    late.resolve({ sessionId: sid('B') })
+    await settled()
+    expect(b.scope('A')).toBeDefined()
+    expect(b.scope('B')).toBeUndefined()
+    expect(adoptHero).not.toHaveBeenCalled()
+    ui.startSession()
+    expect(ui.hero.current?.input.text).toBe('pending')
+    ui.returnFromHero()
+  })
+
+  it('waits for the selected provider to reconnect before resuming a typed Hero', async () => {
+    const b = await multiHostBench()
+    const ui = b.ui as UiWorkspaceService
+    const adoptHero = vi.fn(() => true)
+    Object.assign(b.ctx.conversation.input, { adoptHero })
+    ui.openSession(sid('A'))
+    ui.startSession()
+    ui.hero.current!.input.text = 'keep through reconnect'
+    b.suspend()
+    await settled()
+    expect(ui.hero.view.getSnapshot()?.failed).toBe(true)
+    expect(b.connectBlank).not.toHaveBeenCalled()
+    b.reconnect()
+    await settled()
+    expect(b.connectBlank).toHaveBeenCalledOnce()
+    expect(adoptHero).toHaveBeenCalledWith(expect.objectContaining({ sessionId: 'B' }),
+      expect.objectContaining({ text: 'keep through reconnect' }))
   })
 
   it('keeps the original Session and draft when the flush for global New fails', async () => {
