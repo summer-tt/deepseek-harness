@@ -57,6 +57,7 @@ import { createLocalSessionHost } from './local-session-host.ts'
 import { createSessionHostRegistry } from './session-hosts.ts'
 import { createDraftPicker } from './draft-picker.ts'
 import { DraftPicker } from './DraftPicker.tsx'
+import { HeroHost, type HeroHostInjected } from './HeroHost.tsx'
 import { createWorkspaceViewStore } from './stores.ts'
 import { WorkspaceBrowser } from './rows/WorkspaceBrowser.tsx'
 import { ArchiveSessionRowButton, SessionArchiveConfirmDialog } from './session-actions/ArchiveSession.tsx'
@@ -192,6 +193,23 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
   ], (scope) => {
     const hosts = createSessionHostRegistry({ ...createLocalSessionHost(scope, sessions), coordinator: uiWorkspace })
     scope.provide('sessionHosts', hosts)
+    const hero: HeroHostInjected = {
+      hooks: { heroHosts: hosts.directory },
+      owner: id => hosts.forSession(id)?.ref,
+      readTargets: async (ref, signal) => {
+        const host = hosts.resolve(ref)
+        if (!host) throw new Error(ctx.locale.bind(NS)('draft.unavailable'))
+        const rows = await host.readWorkspaces(signal)
+        signal.throwIfAborted()
+        if (hosts.resolve(ref) !== host) throw new Error(ctx.locale.bind(NS)('draft.unavailable'))
+        return { ...rows, items: rows.items.filter(row => hosts.forWorkspace(row.workspaceId) === host) }
+      },
+      createOnHost: (ref, workspace, preset) => uiWorkspace.createOnHost(ref, workspace, preset),
+      reportFailure: (reason) => { uiWorkspace.reportDraftFailure(reason) },
+    }
+    scope.slots.inject('conversation.hero.draftTarget', () => scope.slots.register({
+      name: 'conversation.hero.draftTarget', id: 'workspace.hero-host', locale: NS, inject: () => hero,
+    }, HeroHost))
     const picker = createDraftPicker(scope, hosts, uiWorkspace)
     scope.slots.inject('shell.overlay', () => scope.slots.register({
       name: 'shell.overlay', id: 'workspace.drafts', locale: NS, inject: () => picker,

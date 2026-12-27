@@ -507,14 +507,34 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     return this.drafts.update(id, version, undefined, generation)
   }
   /**
-   * Open a blank Session on the Host selected in the picker.
+   * Open a blank Session on the Host selected in the Hero.
    * @param host - explicit destination Host.
    * @param workspace - Workspace on that Host.
    * @param preset - optional Agent preset for the Session.
-   * @returns A promise that resolves once navigation succeeds and the picker closes.
+   * @returns A promise that resolves once the new binding is active.
    */
   createOnHost(host: SessionHostRef, workspace: WorkspaceId, preset?: string): Promise<void> {
     return this.drafts.create(workspace, host, preset)
+  }
+
+  private multipleHosts(): boolean {
+    const directory = this.ctx.get('sessionHosts')?.directory.getSnapshot()
+    return directory !== undefined && (directory.hosts.length > 1 || directory.pendingProviders.length > 0)
+  }
+
+  /**
+   * Keep a shared draft on its original Session when the Hero changes Host or Workspace.
+   * @param workspaceId - Workspace chosen on the Hero.
+   * @param adopt - transfer the previous input in the original single-Host flow.
+   */
+  async openHeroWorkspace(workspaceId: WorkspaceId, adopt: (id: SessionId) => void): Promise<void> {
+    if (!this.sessions.allocateBlank || !this.multipleHosts()) return this.openWorkspace(workspaceId, adopt)
+    try {
+      await this.drafts.create(workspaceId)
+    } catch (error) {
+      this.reportDraftFailure(error)
+      throw error
+    }
   }
 
   /**
@@ -598,16 +618,21 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     return navigation
   }
 
+  private async openUntargetedHero(current: SessionId | undefined): Promise<void> {
+    this.explicitHostNavigationStarted = true
+    this.drafts.cancel()
+    if (current !== undefined) {
+      const navigation = this.ctx.layout.beginNavigation()
+      await this.ctx.get('conversation')?.flushDraft?.(current)
+      if (navigation.aborted || this.lifetime.signal.aborted || this.mainReference?.sessionId !== current) return
+    }
+    this.openSessionDraft()
+  }
+
   startSession(workspaceId?: WorkspaceId, options?: StartSessionOptions): void {
     if (options === undefined && this.newSessionDraft?.(workspaceId) === true) return
-    const hosts = this.ctx.get('sessionHosts')
     const independent = this.sessions.allocateBlank !== undefined && options?.prompt === undefined
       && options?.whenDraftExists === undefined && options?.clearPreviousDraft !== true
-    if (independent && workspaceId === undefined && options?.agentPreset === undefined && hosts !== undefined
-      && (hosts.directory.getSnapshot().hosts.length > 1 || hosts.directory.getSnapshot().pendingProviders.length > 0)) {
-      this.showDrafts()
-      return
-    }
     const { agentPreset, ...draft } = options ?? {}
     const draftOptions = options === undefined ? undefined : draft
     const initializeDraft = draftOptions !== undefined && (draftOptions.prompt !== undefined
@@ -618,6 +643,11 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     const currentWorkspaceId = current === undefined
       ? undefined
       : workspace.items.find(item => item.sessionIds.includes(current))?.workspaceId
+    if (independent && workspaceId === undefined && currentWorkspaceId === undefined && agentPreset === undefined && this.multipleHosts()) {
+      // With no current target a recent Workspace could belong to another Host.
+      void this.openUntargetedHero(current).catch((reason: unknown) => { this.reportDraftFailure(reason) })
+      return
+    }
     const recent = workspace.phase === 'ready' && sessions.phase === 'ready'
       ? recentWorkspace(workspace.items, sessions.byId)
       : undefined

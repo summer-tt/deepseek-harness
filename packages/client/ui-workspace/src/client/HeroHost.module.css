@@ -1,0 +1,33 @@
+.host {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: min(32%, 180px);
+  min-height: 28px;
+  padding: 0 8px;
+  border: none;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--dsw-alias-label-primary);
+  font-size: 13px;
+  line-height: 20px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.host span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.host svg {
+  flex: none;
+  color: var(--dsw-alias-label-caption);
+}
+
+.host:hover,
+.host[aria-expanded='true'] {
+  background: var(--dsw-alias-interactive-bg-hover);
+}

@@ -1,6 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { WorkspaceId } from '@deepseek-ai/dsh-api-workspace-controller/client'
-import type { AgentPresetRoster } from '@deepseek-ai/dsh-agent-preset-registry/types'
 import type { WorkspaceBaseline } from '@deepseek-ai/dsh-api-remotes/client'
 import { createSnapshotStore, type SnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
@@ -12,7 +11,6 @@ interface DraftPreview { thumbnail?: string; uploading: boolean; model?: string;
 interface PickerState {
   host?: SessionHostRef
   workspaces?: WorkspaceBaseline
-  presets?: AgentPresetRoster
   workspace?: WorkspaceId
   rows?: readonly DraftRow[]
   previews?: Readonly<Record<string, DraftPreview>>
@@ -25,10 +23,8 @@ interface DraftPicker {
     draftHosts: SessionHosts['directory']
     draftOptions: SnapshotStore<PickerState>
   }
-  readTargets: (ref: SessionHostRef, signal: AbortSignal) => Promise<{ workspaces: WorkspaceBaseline; presets: AgentPresetRoster }>
   selectDraftTarget: (ref: SessionHostRef, workspace?: WorkspaceId) => void
   closeDrafts: () => void
-  createOnHost: UiWorkspaceService['createOnHost']
   openDraft: (id: SessionId, workspace: WorkspaceId, generation?: string) => Promise<void>
   renameDraft: UiWorkspaceService['renameDraft']
   deleteDraft: UiWorkspaceService['deleteDraft']
@@ -58,10 +54,10 @@ export function createDraftPicker(ctx: Context, hosts: SessionHosts, ui: UiWorks
   const readTargets = async (ref: SessionHostRef, signal: AbortSignal) => {
     const host = hosts.resolve(ref)
     if (!host) throw unavailable()
-    const [workspaces, presets] = await Promise.all([host.readWorkspaces(signal), host.readAgentPresets(signal)])
+    const workspaces = await host.readWorkspaces(signal)
     signal.throwIfAborted()
     if (hosts.resolve(ref) !== host) throw unavailable()
-    return { workspaces, presets }
+    return { workspaces }
   }
   const preview = async (row: DraftRow, signal: AbortSignal): Promise<DraftPreview> => {
     const { sessionId } = row
@@ -107,7 +103,7 @@ export function createDraftPicker(ctx: Context, hosts: SessionHosts, ui: UiWorks
       const items = targets.workspaces.items
       const selected = workspace === undefined ? items[0]?.workspaceId : items.find(w => w.workspaceId === workspace)?.workspaceId
       // Draft RPCs route on the public Workspace identity, not the picker label.
-      // Reject unknown or ambiguous ownership before exposing a create action or reading summaries.
+      // Reject unknown or ambiguous ownership before reading summaries.
       const owner = hosts.resolve(ref)
       if (!owner || (selected !== undefined && hosts.forWorkspace(selected) !== owner)) {
         state.set({ host: ref, ...targets })
@@ -164,10 +160,8 @@ export function createDraftPicker(ctx: Context, hosts: SessionHosts, ui: UiWorks
   }, 'ui-workspace: authorized draft list')
   return {
     hooks: { draftPicker: ui.drafts.picker, draftHosts: hosts.directory, draftOptions: state },
-    readTargets,
     selectDraftTarget: load,
     closeDrafts: () => { ui.drafts.cancel() },
-    createOnHost: (ref: SessionHostRef, workspace: WorkspaceId, preset?: string) => ui.createOnHost(ref, workspace, preset),
     openDraft: (id: SessionId, workspace: WorkspaceId, generation?: string) => ui.drafts.open(id, workspace, undefined, generation),
     renameDraft: (id: SessionId, version: number, title: string, generation?: string) => ui.renameDraft(id, version, title, generation),
     deleteDraft: (id: SessionId, version: number, generation?: string) => ui.deleteDraft(id, version, generation),

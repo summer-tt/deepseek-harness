@@ -10,7 +10,7 @@ import css from './DraftPicker.module.css'
 type Face = ReturnType<typeof createDraftPicker>
 type Props = PropsRuntime<'shell.overlay'> & PropsLocale<'workspace'> & Omit<Face, 'hooks'> & PropsHooks<Face['hooks']>
 
-/** One form per invocation; a Host change also resets pending edits and preset selection. */
+/** Manage saved drafts independently of the Hero's new Session controls. */
 export function DraftPicker(props: Props) {
   const request = props.useDraftPicker(value => value)
   const options = props.useDraftOptions(value => value)
@@ -18,11 +18,10 @@ export function DraftPicker(props: Props) {
   return <PickerForm key={JSON.stringify([options.host, options.workspace])} {...props} />
 }
 
-function PickerForm({ useDraftHosts, useDraftOptions, createOnHost, selectDraftTarget,
+function PickerForm({ useDraftHosts, useDraftOptions, selectDraftTarget,
   openDraft, renameDraft, deleteDraft, closeDrafts, t }: Props) {
   const hosts = useDraftHosts(value => value.hosts)
-  const { host, workspace, workspaces, presets, rows, previews, error } = useDraftOptions(value => value)
-  const [preset, setPreset] = useState('')
+  const { host, workspace, workspaces, rows, previews, error } = useDraftOptions(value => value)
   const [busy, setBusy] = useState(false)
   const [failure, setFailure] = useState<string>()
   const [edit, setEdit] = useState<{ row: DraftRow; title?: string }>()
@@ -40,9 +39,6 @@ function PickerForm({ useDraftHosts, useDraftOptions, createOnHost, selectDraftT
     if (workspace) run(() => openDraft(row.sessionId, workspace, row.generation))
   }, [openDraft, run, workspace])
   const latest = useCallback(() => { if (rows?.[0]) open(rows[0]) }, [rows, open])
-  const create = useCallback(() => {
-    if (host && workspace) run(() => createOnHost(host, workspace, preset || undefined))
-  }, [createOnHost, host, preset, run, workspace])
   const refresh = useCallback(() => {
     if (!host) return
     setFailure(undefined)
@@ -60,13 +56,10 @@ function PickerForm({ useDraftHosts, useDraftOptions, createOnHost, selectDraftT
     run(() => title === undefined ? deleteDraft(row.sessionId, row.version, row.generation)
       : renameDraft(row.sessionId, row.version, title, row.generation))
   }, [deleteDraft, edit, renameDraft, run])
-  const blocked = busy || !!edit || !workspace || active?.phase !== 'ready' || !active.capabilities.connectBlank
-    || (!!preset && !presets?.presets.some(item => item.id === preset && !item.broken))
   return (
     <Modal open title={t('draft.list')} closeLabel={t('close')} onClose={closeDrafts}
       footer={<div className={css.actions}>
         <Button variant="outline" disabled={busy || !!edit || !rows?.length} onClick={latest}>{t('draft.latest')}</Button>
-        <Button variant="primary" data-testid="draft-create" disabled={blocked} onClick={create}>{t('actions.newSession')}</Button>
       </div>}>
       <div className={css.body} data-testid="draft-picker">
         <label>{t('draft.host')}
@@ -87,12 +80,6 @@ function PickerForm({ useDraftHosts, useDraftOptions, createOnHost, selectDraftT
             {workspaces?.items.map(w => <option key={w.workspaceId} value={w.workspaceId}>
               {workspaceDisplayTitle(w.title, t('workspace.defaultName'))} · {w.path}
             </option>)}
-          </select>
-        </label>
-        <label>{t('draft.preset')}
-          <select value={preset} disabled={busy || !presets} onChange={(event) => { setPreset(event.target.value) }}>
-            <option value="">{t('draft.default')}</option>
-            {presets?.presets.map(item => <option key={item.id} value={item.id} disabled={!!item.broken}>{item.name || item.id}</option>)}
           </select>
         </label>
         <div className={css.actions}>

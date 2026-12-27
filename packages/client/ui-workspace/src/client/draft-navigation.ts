@@ -95,7 +95,7 @@ export class DraftNavigation {
     }
     if (ref) {
       const host = hosts.resolve(ref)
-      if (!host) throw this.unavailable()
+      if (!host || hosts.forWorkspace(workspaceId) !== host) throw this.unavailable()
       return host
     }
     let owner = hosts.forWorkspace(workspaceId)
@@ -156,7 +156,8 @@ export class DraftNavigation {
       const openRequestId = this.retry.id
       const hosts = this.ctx.get('sessionHosts')
       if (host !== undefined) {
-        if (!hosts || this.connection(host) !== connection || this.scope(host) !== scope) throw this.unavailable()
+        if (!hosts || hosts.forWorkspace(workspace) !== host || this.connection(host) !== connection
+          || this.scope(host) !== scope) throw this.unavailable()
         await hosts.connectHostWorkspace({ host: host.ref, workspaceId: workspace }, {
           openRequestId, signal, ...preset === undefined ? {} : { agentPreset: preset },
         })

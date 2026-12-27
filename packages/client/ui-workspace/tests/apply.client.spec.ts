@@ -35,6 +35,8 @@ import { SECTION_HOOK_CONTEXT, SECTION_INJECT } from './section-scroller.client.
 import { provideSessionStatus } from './session-status.client.ts'
 import { createLocalSessionHost } from '../src/client/local-session-host.ts'
 import type { createDraftPicker } from '../src/client/draft-picker.ts'
+import type { HeroHostInjected } from '../src/client/HeroHost.tsx'
+import type { UiWorkspaceService } from '../src/client/navigation.ts'
 import { HostOpenAttempts } from '../src/client/host-open-attempts.ts'
 import { createSessionHostRegistry, type SessionHostNavigationAttempt } from '../src/client/session-hosts.ts'
 
@@ -186,16 +188,19 @@ async function bench(access: 'fake' | 'static' = 'fake') {
   }
 }
 
-type HoleName = 'sidebar.workspaces' | 'conversation.hero.workspace' | 'conversation.empty.workspace' | 'shell.overlay'
+type HoleName = 'sidebar.workspaces' | 'conversation.hero.workspace' | 'conversation.hero.draftTarget' | 'conversation.empty.workspace' | 'shell.overlay'
 
 const MENU_ITEM = 'sidebar.workspaces.session.menu.item'
 const ROW_ACTION = 'sidebar.workspaces.session.row.action'
-type RowListName = typeof MENU_ITEM | typeof ROW_ACTION | 'shell.overlay'
+type RowListName = typeof MENU_ITEM | typeof ROW_ACTION | 'shell.overlay' | 'conversation.hero.draftTarget'
 
 /** Declare any subset of the holes with a single root registration ('root' is a single slot); the overlay is a list. */
 function declare(slots: SlotRegistry, ...names: HoleName[]): () => void {
   const children = Object.fromEntries([...names, 'contextMenu.content', 'contextMenu.icon'].map(name => [
-    name, { kind: name === 'shell.overlay' ? 'list' : name.startsWith('contextMenu.') ? 'keyed' : 'single', scope: 'root',
+    name, {
+      kind: name === 'shell.overlay' ? 'list' : name === 'conversation.hero.draftTarget' ? 'hoc'
+        : name.startsWith('contextMenu.') ? 'keyed' : 'single',
+      scope: 'root',
       ...name === 'contextMenu.icon' ? { inline: true } : {},
       ...name === 'sidebar.workspaces' ? { inject: SECTION_INJECT } : {} },
   ]))
@@ -571,9 +576,9 @@ describe('ordinary blank allocation and shared drafts', () => {
     expect(b.scope('C')).toBe(b.ctx)
   })
 
-  async function multiHostBench(ownership: 'remote' | 'local' | 'ambiguous' = 'remote') {
+  async function multiHostBench(ownership: 'remote' | 'local' | 'ambiguous' = 'remote', pending = false) {
     const b = await navigationBench()
-    declare(b.slots, 'shell.overlay')
+    declare(b.slots, 'shell.overlay', 'conversation.hero.draftTarget')
     b.ctx.provide('connection', {
       generation: createSnapshotStore({ id: 1, host: { home: '/projects' } }), state: createSnapshotStore('connected'),
     } as never)
@@ -588,16 +593,16 @@ describe('ordinary blank allocation and shared drafts', () => {
     const ref = { providerId: 'zen', hostId: 'cdev-a' }
     const readWorkspaces = vi.fn(async () => ({ items: [work], archivedSessionIds: [], pinnedSessionIds: [] }))
     const readAgentPresets = vi.fn(async () => ({ presets: [] }))
-    const connectBlank = vi.fn(async () => ({ sessionId: sid('B') }))
+    const connectBlank = vi.fn(async (_request: { workspaceId: WorkspaceId; openRequestId: string }) => ({ sessionId: sid('B') }))
     const host = { ...hosts.local, ref, readWorkspaces, readAgentPresets, connectBlank }
     const discovery = (generation: number) => ({ phase: 'ready' as const, hosts: [
       { ref, label: 'cdev-a', generation, phase: 'ready' as const, capabilities: { connectBlank: true } },
     ] })
-    const directory = createSnapshotStore(discovery(1))
+    const directory = createSnapshotStore(pending ? { phase: 'loading' as const } : discovery(1))
     const unregister = hosts.registerProvider({
       id: 'zen', resolve: () => host, hosts: directory,
       hostForWorkspace: id => ownership !== 'local' && id === workspaceId ? ref.hostId : undefined,
-      hostForSession: id => work.sessionIds.includes(id) ? ref.hostId : undefined,
+      hostForSession: id => ownership !== 'local' && work.sessionIds.includes(id) ? ref.hostId : undefined,
     })
     onTestFinished(unregister)
     const overlay = faceOf(entry(b.slots, 'shell.overlay', 'workspace.drafts')) as ReturnType<typeof createDraftPicker>
@@ -610,7 +615,7 @@ describe('ordinary blank allocation and shared drafts', () => {
     const hosts = b.ctx.sessionHosts
     await hosts.local.readWorkspaces(new AbortController().signal)
     expect(hosts.forWorkspace(workspaceId)).toBe(ownership === 'local' ? hosts.local : undefined)
-    b.ui.startSession()
+    b.ui.showDrafts!()
     b.overlay.selectDraftTarget(b.ref, workspaceId)
     await vi.waitFor(() => { expect(b.readWorkspaces).toHaveBeenCalled() })
     await new Promise<void>(resolve => setImmediate(resolve))
@@ -623,7 +628,7 @@ describe('ordinary blank allocation and shared drafts', () => {
     const b = await multiHostBench()
     const grant = createSnapshotStore(true)
     b.accessSource.mockImplementation((_kind, id, action) => id === 'A' && action === 'session/follow' ? grant : ALLOWED)
-    b.ui.startSession()
+    b.ui.showDrafts!()
     b.overlay.selectDraftTarget(b.ref, workspaceId)
     const options = b.overlay.hooks.draftOptions
     await vi.waitFor(() => {
@@ -652,24 +657,199 @@ describe('ordinary blank allocation and shared drafts', () => {
     expect(b.scope('A')).toBe(b.ctx)
   })
 
-  it('opens a multi-Host picker and routes the chosen Workspace and preset to that Host only', async () => {
-    const b = await multiHostBench()
-    const { overlay, ref, readWorkspaces, readAgentPresets, connectBlank, unregister } = b
+  it.each(['multi-Host', 'pending provider'] as const)('shows the sessionless Hero without guessing a recent Workspace with %s', async (mode) => {
+    const b = await multiHostBench('local', mode === 'pending provider')
+    await b.ctx.sessionHosts.local.readWorkspaces(new AbortController().signal)
+    expect(b.ctx.sessionHosts.forWorkspace(workspaceId)).toBe(b.ctx.sessionHosts.local)
+    b.ui.openSession(sid('unmapped'))
+    b.selectPanel.mockClear()
     b.ui.startSession()
-    expect(overlay.hooks.draftPicker.getSnapshot()).toEqual(expect.any(Object))
+    await settled()
+    expect(b.overlay.hooks.draftPicker.getSnapshot()).toBeNull()
+    expect(b.selectPanel).toHaveBeenCalledWith(null)
+    expect(b.scope('unmapped')).toBeUndefined()
+    expect(b.retain.mock.calls.map(([id]) => id)).toEqual(['unmapped'])
+    expect(b.connectBlank).not.toHaveBeenCalled()
     expect(b.create).not.toHaveBeenCalled()
     expect(b.allocateBlank).not.toHaveBeenCalled()
-    await overlay.readTargets(ref, new AbortController().signal)
-    expect(readWorkspaces).toHaveBeenCalledOnce()
-    expect(readAgentPresets).toHaveBeenCalledOnce()
-    await overlay.createOnHost(ref, workspaceId, 'coder')
+    expect(b.initialize).not.toHaveBeenCalled()
+    expect(b.writeDraft).not.toHaveBeenCalled()
+  })
+
+  it('keeps an unmapped Session when flushing its draft before the sessionless Hero fails', async () => {
+    const b = await multiHostBench()
+    b.ui.openSession(sid('unmapped'))
+    b.flushDraft.mockRejectedValueOnce(new Error('save failed'))
+    b.ui.startSession()
+    await settled()
+    expect(b.scope('unmapped')).toBeDefined()
+    expect(b.flushDraft).toHaveBeenCalledExactlyOnceWith('unmapped')
+    expect(b.overlay.hooks.draftPicker.getSnapshot()).toBeNull()
+    expect(b.connectBlank).not.toHaveBeenCalled()
+    expect(b.allocateBlank).not.toHaveBeenCalled()
+    expect(b.create).not.toHaveBeenCalled()
+    expect(b.writeDraft).not.toHaveBeenCalled()
+  })
+
+  it('switches Hero Workspaces through the exact Host without adopting the previous draft', async () => {
+    const b = await multiHostBench()
+    b.setWorkspaces(workspaceState([workspace('other-local', ['original']), work]))
+    b.ui.openSession(sid('original'))
+    const adopt = vi.fn()
+    const ui = b.ui as UiWorkspaceService
+    await ui.openHeroWorkspace(workspaceId, adopt)
+    expect(b.flushDraft).toHaveBeenCalledExactlyOnceWith('original')
+    expect(b.connectBlank).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ workspaceId }), expect.any(AbortSignal))
+    expect(b.retain.mock.calls.map(([id]) => id)).toEqual(['original', 'B'])
+    expect(adopt).not.toHaveBeenCalled()
+    expect(b.create).not.toHaveBeenCalled()
+    expect(b.allocateBlank).not.toHaveBeenCalled()
+    expect(b.initialize).not.toHaveBeenCalled()
+    expect(b.writeDraft).not.toHaveBeenCalled()
+  })
+
+  it.each(['remote', 'pending provider'] as const)('flushes the old draft before independent New on the current Workspace owner with %s', async (mode) => {
+    const pending = mode === 'pending provider'
+    const b = await multiHostBench(pending ? 'local' : 'remote', pending)
+    await b.ctx.sessionHosts.local.readWorkspaces(new AbortController().signal)
+    const recent = workspace('more-recent', ['latest'])
+    b.setWorkspaces(workspaceState([recent, work]))
+    b.setSessions(sessionState([summary('latest', 100), summary('A', 1), summary('B', 2)]))
+    b.ui.openSession(sid('A'))
+    const flush = Promise.withResolvers<undefined>()
+    b.flushDraft.mockReturnValueOnce(flush.promise)
+    b.ui.startSession()
+    b.ui.startSession()
+    await settled()
+    expect(b.overlay.hooks.draftPicker.getSnapshot()).toBeNull()
+    expect(b.flushDraft).toHaveBeenCalledExactlyOnceWith('A')
+    expect(b.scope('A')).toBe(b.ctx)
+    expect(b.connectBlank).not.toHaveBeenCalled()
+    expect(b.allocateBlank).not.toHaveBeenCalled()
+    flush.resolve(undefined)
+    await vi.waitFor(() => { expect(b.retain.mock.calls.map(([id]) => id)).toEqual(['A', 'B']) })
+    const allocate = pending ? b.allocateBlank : b.connectBlank
+    const openRequestId = allocate.mock.calls[0]?.[0].openRequestId
+    expect(openRequestId).toMatch(/\S/)
+    expect(allocate).toHaveBeenCalledExactlyOnceWith({ workspaceId, openRequestId }, expect.any(AbortSignal))
+    expect(pending ? b.connectBlank : b.allocateBlank).not.toHaveBeenCalled()
+    expect(b.create).not.toHaveBeenCalled()
+    expect(b.initialize).not.toHaveBeenCalled()
+    expect(b.writeDraft).not.toHaveBeenCalled()
+  })
+
+  it('keeps the original Session and draft when the flush for global New fails', async () => {
+    const b = await multiHostBench()
+    const toast = faceOf(entry(b.slots, 'shell.overlay', 'workspace.row-toast')) as RowToastInjected
+    b.ui.openSession(sid('A'))
+    b.flushDraft.mockRejectedValueOnce(new Error('save failed'))
+    b.ui.startSession()
+    await settled()
+    expect(b.overlay.hooks.draftPicker.getSnapshot()).toBeNull()
+    expect(b.flushDraft).toHaveBeenCalledExactlyOnceWith('A')
+    expect(toast.hooks.toast.getSnapshot()).toMatchObject({ kind: 'createFailed' })
+    expect(b.scope('A')).toBe(b.ctx)
+    expect(b.retain.mock.calls.map(([id]) => id)).toEqual(['A'])
+    expect(b.connectBlank).not.toHaveBeenCalled()
+    expect(b.allocateBlank).not.toHaveBeenCalled()
+    expect(b.initialize).not.toHaveBeenCalled()
+    expect(b.writeDraft).not.toHaveBeenCalled()
+  })
+
+  it('keeps the original draft when global New cannot resolve unique Workspace ownership', async () => {
+    const b = await multiHostBench('ambiguous')
+    await b.ctx.sessionHosts.local.readWorkspaces(new AbortController().signal)
+    expect(b.ctx.sessionHosts.forWorkspace(workspaceId)).toBeUndefined()
+    b.ui.openSession(sid('A'))
+    b.ui.startSession()
+    await settled()
+    expect(b.overlay.hooks.draftPicker.getSnapshot()).toBeNull()
+    expect(b.scope('A')).toBe(b.ctx)
+    expect(b.allocateBlank).not.toHaveBeenCalled()
+    expect(b.connectBlank).not.toHaveBeenCalled()
+    expect(b.create).not.toHaveBeenCalled()
+    expect(b.writeDraft).not.toHaveBeenCalled()
+  })
+
+  it('opens draft management explicitly without exposing creation or loading preset options', async () => {
+    const b = await multiHostBench()
+    const { overlay } = b
+    b.ui.showDrafts!()
+    expect(overlay.hooks.draftPicker.getSnapshot()).toEqual(expect.any(Object))
+    overlay.selectDraftTarget(b.ref, workspaceId)
+    await vi.waitFor(() => { expect(overlay.hooks.draftOptions.getSnapshot().rows).toEqual([b.row]) })
+    expect(b.readWorkspaces).toHaveBeenCalledOnce()
+    expect(b.readAgentPresets).not.toHaveBeenCalled()
+    expect(overlay).not.toHaveProperty('readTargets')
+    expect(overlay).not.toHaveProperty('createOnHost')
+    expect(b.connectBlank).not.toHaveBeenCalled()
+    overlay.closeDrafts()
+    expect(overlay.hooks.draftPicker.getSnapshot()).toBeNull()
+  })
+
+  it.each(['local', 'ambiguous'] as const)('excludes %s and unclaimed Workspaces from remote Hero choices', async (ownership) => {
+    const b = await multiHostBench(ownership)
+    const hero = faceOf(entry(b.slots, 'conversation.hero.draftTarget', 'workspace.hero-host')) as HeroHostInjected
+    const signal = new AbortController().signal
+    await b.ctx.sessionHosts.local.readWorkspaces(signal)
+    b.readWorkspaces.mockResolvedValueOnce({ items: [work, workspace('unclaimed', [])], archivedSessionIds: [], pinnedSessionIds: [] })
+    const targets = await hero.readTargets(b.ref, signal)
+    expect(targets.items).toEqual([])
+    expect(b.connectBlank).not.toHaveBeenCalled()
+    expect(b.allocateBlank).not.toHaveBeenCalled()
+  })
+
+  it.each(['local', 'ambiguous'] as const)('rejects explicit remote Hero creation with %s Workspace ownership', async (ownership) => {
+    const b = await multiHostBench(ownership)
+    const hosts = b.ctx.sessionHosts
+    await hosts.local.readWorkspaces(new AbortController().signal)
+    expect(hosts.forWorkspace(workspaceId)).toBe(ownership === 'local' ? hosts.local : undefined)
+    const hero = faceOf(entry(b.slots, 'conversation.hero.draftTarget', 'workspace.hero-host')) as HeroHostInjected
+    await expect(hero.createOnHost(b.ref, workspaceId)).rejects.toThrow()
+    expect(b.connectBlank).not.toHaveBeenCalled()
+    expect(b.allocateBlank).not.toHaveBeenCalled()
+    expect(b.create).not.toHaveBeenCalled()
+    expect(b.retain).not.toHaveBeenCalled()
+  })
+
+  it('rejects a late Hero Workspace list when the selected Host is unregistered', async () => {
+    const b = await multiHostBench()
+    const hero = faceOf(entry(b.slots, 'conversation.hero.draftTarget', 'workspace.hero-host')) as HeroHostInjected
+    const signal = new AbortController().signal
+    const pending = Promise.withResolvers<Awaited<ReturnType<typeof b.readWorkspaces>>>()
+    b.readWorkspaces.mockReturnValueOnce(pending.promise)
+    const targets = hero.readTargets(b.ref, signal)
+    expect(b.readWorkspaces).toHaveBeenCalledOnce()
+    b.unregister()
+    pending.resolve({ items: [work], archivedSessionIds: [], pinnedSessionIds: [] })
+    await expect(targets).rejects.toThrow()
+    await expect(hero.readTargets(b.ref, signal)).rejects.toThrow()
+    expect(b.readWorkspaces).toHaveBeenCalledOnce()
+    expect(b.connectBlank).not.toHaveBeenCalled()
+    expect(b.allocateBlank).not.toHaveBeenCalled()
+  })
+
+  it('routes the explicit Hero Workspace and preset to the selected Host only', async () => {
+    const b = await multiHostBench()
+    const { overlay, ref, connectBlank, unregister } = b
+    const hero = faceOf(entry(b.slots, 'conversation.hero.draftTarget', 'workspace.hero-host')) as HeroHostInjected
+    b.ui.startSession()
+    await settled()
+    expect(overlay.hooks.draftPicker.getSnapshot()).toBeNull()
+    expect(b.create).not.toHaveBeenCalled()
+    expect(b.allocateBlank).not.toHaveBeenCalled()
+    expect(connectBlank).not.toHaveBeenCalled()
+    const targets = await hero.readTargets(ref, new AbortController().signal)
+    expect(targets.items).toEqual([work])
+    expect(b.readWorkspaces).toHaveBeenCalledOnce()
+    expect(b.readAgentPresets).not.toHaveBeenCalled()
+    await hero.createOnHost(ref, workspaceId, 'coder')
     expect(connectBlank).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ workspaceId, agentPreset: 'coder' }), expect.any(AbortSignal))
     expect(b.retain.mock.calls.map(([id]) => id)).toEqual(['B'])
     expect(b.allocateBlank).not.toHaveBeenCalled()
-    overlay.closeDrafts()
     expect(overlay.hooks.draftPicker.getSnapshot()).toBeNull()
     unregister()
-    await expect(overlay.createOnHost(ref, workspaceId)).rejects.toThrow()
+    await expect(hero.createOnHost(ref, workspaceId)).rejects.toThrow()
     expect(b.create).not.toHaveBeenCalled()
     expect(b.allocateBlank).not.toHaveBeenCalled()
   })
