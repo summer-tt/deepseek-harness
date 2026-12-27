@@ -381,8 +381,8 @@ export const InputBar = memo(function InputBar({
     showToast(promptErrorText(t, promptError.error, imageLimits))
   }, [promptError, showToast, t, imageLimits])
   useEffect(() => {
-    if (notice?.level === 'error') showToast(notice.text)
-  }, [notice, showToast])
+    if (notice?.level === 'error' && keyboard?.claimErrorNotice?.(notice.seq) !== false) showToast(notice.text)
+  }, [keyboard, notice, showToast])
   const rowRef = useRef<HTMLDivElement | null>(null)
   useLayoutEffect(() => {
     const row = rowRef.current

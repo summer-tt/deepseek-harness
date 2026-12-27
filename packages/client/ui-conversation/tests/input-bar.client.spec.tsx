@@ -2503,6 +2503,31 @@ describe('strips and variants', () => {
     }
   })
 
+  it('announces each composer failure once across Session switches, including a new failure with identical text', () => {
+    const { view, shell, props } = bench()
+    const message = 'Draft not synchronized'
+    act(() => { shell.notify('error', message) })
+    expect(view.getByRole('alert').textContent).toContain(message)
+    for (const key of ['back', 'again']) {
+      view.rerender(<InputBar key={key} {...props} />)
+      expect(view.queryByRole('alert')).toBeNull()
+    }
+    act(() => { shell.notify('error', message) })
+    expect(view.getByRole('alert').textContent).toContain(message)
+  })
+
+  it('announces an unseen failure on return and keeps unresolved Host errors visible on remount', () => {
+    const { view, shell, props } = bench()
+    view.rerender(<></>)
+    act(() => { shell.notify('error', 'Draft not synchronized') })
+    view.rerender(<InputBar {...props} />)
+    expect(view.getByRole('alert').textContent).toContain('Draft not synchronized')
+    view.unmount()
+    const send = bench({ promptError: { op: 'send', error: new RemoteError('session/agent-busy', 'busy', { reason: 'busy' }) } })
+    send.view.rerender(<InputBar key="back" {...send.props} />)
+    expect(send.view.getByRole('alert').textContent).toContain('session/agent-busy')
+  })
+
   it('renders an information notice from the machine store as a status strip', () => {
     const { view, shell } = bench()
     act(() => { shell.notify('info', '命令完成了') })
