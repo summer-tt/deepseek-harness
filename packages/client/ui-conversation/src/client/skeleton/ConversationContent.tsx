@@ -12,10 +12,13 @@ import { HeroShell, WorkspaceChip, workspaceLabel } from './EmptyHero.tsx'
 import { installHeroKeys } from './hero-keys.ts'
 import css from './ConversationRoot.module.css'
 import barCss from './InputBar.module.css'
+import { SendIcon, StashPreview } from './HeroControls.tsx'
 
 const pendingClasses = {
   bar: clsx(barCss.root, barCss.hero), card: barCss.card, editor: barCss.input,
   controls: barCss.row, attach: barCss.add, send: barCss.primary,
+  tools: barCss.tools, trailing: barCss.trailing, status: barCss.draftStatus, indicator: barCss.draftIndicator,
+  sendIcon: <SendIcon />, renderStash: (empty: boolean) => <StashPreview empty={empty} />,
 }
 
 function ConversationMainViews({ renderSlot }: ConversationViewsProps) {
@@ -265,6 +268,12 @@ export function ConversationContent(props: ConversationContentProps) {
     if (composerBlock.presentation !== 'banner') bar.placeholder = composerBlock.reason
   } else if (hero) bar.placeholder = t('placeholder.hero')
   const inputBar = renderSlot('conversation.composer.bar', bar)
+  const layout = heroDraft ? { ...pendingClasses, placeholder: t('placeholder.hero'), addImages: t('queue.addImages') } : undefined
+  const resident = renderSlot('conversation.hero.openingBar', {
+    draftAvailable: heroDraft, pendingLayout: layout,
+    renderOpeningBar: openingDraft => openingDraft && heroDraft
+      ? renderSlot('conversation.composer.bar', { ...bar, openingDraft }) : inputBar,
+  }, { fallback: inputBar })
 
   const composerBar = (
     <div className={clsx(css.composerStack, hero && css.composerHero)}>
@@ -288,8 +297,8 @@ export function ConversationContent(props: ConversationContentProps) {
       <ConversationInputDock session={session} useInput={useInput} renderSlot={renderSlot} />
       {renderSlot('conversation.hero.draftComposer', {
         draftAvailable: heroDraft, renderDraftEditor, renderCommandTrigger,
-        ...(heroDraft && { pendingLayout: { ...pendingClasses, placeholder: t('placeholder.hero'), addImages: t('queue.addImages') } }),
-      }, { children: inputBar })}
+        ...(layout && { pendingLayout: layout }),
+      }, { children: resident })}
     </div>
   )
 

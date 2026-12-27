@@ -219,6 +219,7 @@ function mount(
     if (key === 'conversation.input.model' || key === 'conversation.input.plan') {
       seatOwners.push({ key, owner })
     }
+    if (key === 'conversation.hero.openingBar') return opts?.fallback
     if (key === 'conversation.hero.workspace') { pickerOwner = owner; return null }
     if (key === 'conversation.hero.draftTarget' && options.renderDraftTarget !== undefined) {
       return options.renderDraftTarget(owner as HeroDraftTargetOwnerProps)

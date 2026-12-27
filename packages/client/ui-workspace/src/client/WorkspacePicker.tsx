@@ -11,7 +11,7 @@
 import type { ReactElement, ReactNode, RefObject } from 'react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
-  Button, IconFolderCloseRegular, IconPlusOutlineRegular, Menu, Modal, type MenuEntry,
+  Button, IconFolderCloseRegular, IconPlusOutlineRegular, Menu, Modal, pointerModality, type MenuEntry,
 } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type {
   WorkspaceId, WorkspaceSnapshot, WorkspaceView,
@@ -102,7 +102,16 @@ export function WorkspacePickFlow({
     const rows = hostDirectory ?? workspaceSnapshot.items
     return filterWorkspace === undefined ? rows : rows.filter(row => filterWorkspace(row.workspaceId))
   }, [workspaceSnapshot.items, hostDirectory, filterWorkspace])
-  const showSearch = !addOnly && (workspaces.length > 1 || (hero && (workspaces.length > 0 || hostDirectory === 'loading')))
+  // Keep the opening gesture stable across directory refreshes. Once shown, retain the field and its query until close.
+  const [heroSearch, setHeroSearch] = useState<'hidden' | 'initial' | 'late'>()
+  const heroOpen = hero && open && !addOnly
+  if (!heroOpen && heroSearch) setHeroSearch(undefined)
+  if (heroOpen && !heroSearch) {
+    const keyboard = !pointerModality() && (workspaces.length > 0 || hostDirectory === 'loading')
+    setHeroSearch(workspaces.length > 1 || keyboard ? 'initial' : 'hidden')
+  }
+  if (heroOpen && heroSearch === 'hidden' && workspaces.length > 1) setHeroSearch('late')
+  const showSearch = !addOnly && (workspaces.length > 1 || (heroOpen && (heroSearch === 'initial' || heroSearch === 'late')))
   const [query, setQuery] = useState('')
   if ((!open || !showSearch) && query !== '') setQuery('')
   const [errorOpen, setErrorOpen] = useState(false)
@@ -257,6 +266,7 @@ export function WorkspacePickFlow({
           value: query,
           onChange: setQuery,
           emptyMessage: t('picker.noResults'),
+          autoFocus: heroSearch !== 'late',
           skipAutoFocusOnTouch: true,
           navigateResults: hero,
         } : undefined}

@@ -1,19 +1,10 @@
-.field {
-  display: block;
-  field-sizing: content;
-  max-height: var(--dsh-composer-text-max-height);
-  width: calc(100% - 4px);
-  background: transparent;
-  border: none;
-  resize: none;
-}
-
-.field::placeholder {
-  color: var(--dsw-alias-label-caption);
-  opacity: 1;
-}
-
 .actions {
+  position: absolute;
+  inset: 100% 8px auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-top: 4px;
   font-size: 13px;
   color: var(--dsw-alias-label-secondary);
 }
@@ -26,13 +17,30 @@
   overflow: hidden;
 }
 
-.files {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-  padding: 0 14px;
-  max-height: 25vh;
-  overflow-y: auto;
+.quiet {
+  clip-path: inset(50%);
+}
+
+.preview {
+  position: relative;
+  width: 60px;
+  height: 28px;
+  pointer-events: none;
+}
+
+.preview span { position: absolute; }
+
+.preview span::before,
+.preview:empty::before {
+  content: '';
+  position: absolute;
+  inset: 28% 8%;
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+@container (width < 420px) {
+  .preview:empty { width: 20px; }
 }
 
 .action {

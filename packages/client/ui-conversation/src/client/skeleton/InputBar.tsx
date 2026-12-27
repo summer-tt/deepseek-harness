@@ -18,6 +18,7 @@ import type { ChangeEvent, KeyboardEvent, MouseEvent } from 'react'
 import clsx from 'clsx'
 import { ComposerCommandTrigger } from './ComposerCommandTrigger.tsx'
 import { StashControl } from './StashControl.tsx'
+import { PendingFiles, SendIcon } from './HeroControls.tsx'
 import {
   Button, focusWithoutRing, IconTriangleRightFillRegular, IconWarningOutlineRegular, modalSelector,
   Toast, Tooltip, useDismissOnOutsidePointer,
@@ -230,7 +231,7 @@ export function SharedDraftIndicator({ draft, t, upload, retryUploads }: PropsLo
   if (draft.legacy && status === 'local' && !pending?.length && !uploadRetry) return null
   const message = t(conflict?.sent ? 'shared.sent' : uploadRetry ? 'shared.uploadRetry' : recovering ? 'shared.recovering' : `shared.${status}`)
   const label = viewers > 1 ? `${message} · ${t('shared.others')} ${viewers - 1}` : message
-  return <div ref={root} className={css.draftStatus} data-draft-status={status} data-draft-tone={tone} data-composer-overlay>
+  return <div ref={root} className={css.draftStatus} data-hero-status="" data-draft-status={status} data-draft-tone={tone} data-composer-overlay>
     <Tooltip label={label} side="top" align="end" delayMs={300} disabled={open || !!quiet} portal>
       <button ref={trigger} type="button" className={css.draftIndicator} data-draft-indicator
         aria-label={label} aria-expanded={open} aria-controls={open ? panelId : undefined}
@@ -269,8 +270,9 @@ export const InputBar = memo(function InputBar({
   useAccess, useMobile, useDocumentPortal, queueEditor, useQueueEdit,
   useProjection, sessionId, variant, occurrence, consumeComposerFocus, disabled: inert = false, blocked,
   workspacePickerOpen = false, onRequestWorkspace, getStashActions,
-  placeholder, accessory,
+  placeholder, accessory, openingDraft,
 }: InputBarProps) {
+  const opening = sessionId === undefined && occurrence === 'main' && variant === 'hero' ? openingDraft : undefined
   const composerId = useId() as ComposerOccurrenceId
   const shared = (keyboard as { sharedDraft?: SharedDraft } | undefined)?.sharedDraft
   const input = useInput(s => s)
@@ -388,7 +390,7 @@ export const InputBar = memo(function InputBar({
     const row = rowRef.current
     if (row === null) return
     return observeControlRow(row)
-  }, [])
+  }, [opening?.input])
   const cardRef = useRef<HTMLDivElement | null>(null)
   const editorRef = useRef<HTMLDivElement>(null)
   const onEditorBinding = useCallback((bound: boolean): void => {
@@ -422,7 +424,7 @@ export const InputBar = memo(function InputBar({
   // existing picker trigger. Message controls stay locked until a Session
   // exists; the trigger itself is read-only rather than disabled so pointer
   // and keyboard users can reach the recovery action.
-  const workspaceTrigger = inert && !removed && onRequestWorkspace !== undefined
+  const workspaceTrigger = !opening && inert && !removed && onRequestWorkspace !== undefined
   const editorDisabled = removed || (locked && !workspaceTrigger)
   const editable = live && !locked && !machineBusy
   const stash = !queueEditing && !promptDenied && !staging && !activity && editable ? getStashActions?.() : undefined
@@ -741,6 +743,7 @@ export const InputBar = memo(function InputBar({
         tabIndex={-1}
         className={clsx(css.card, workspaceTrigger && css.cardWorkspaceTrigger)}
         data-composer-card
+        data-pending-hero={opening ? '' : undefined}
         data-queue-edit={queueEditing ? '' : undefined}
         onClick={workspaceTrigger ? onRequestWorkspace : undefined}
         onPointerDown={workspaceTrigger ? (e) => { e.stopPropagation() } : undefined}
@@ -758,47 +761,49 @@ export const InputBar = memo(function InputBar({
             <div className={css.overlayAnchor} data-composer-overlay>{renderSlot('conversation.input.overlay', { composerId, focusComposer })}</div>
           )}
           {accessory !== undefined && <div className={css.accessory}>{accessory}</div>}
-          {renderSlot('conversation.input.attachments', {
-            attachments,
-            ...(variant === 'hero' && occurrence === 'main' && !mobile && !inert && { rememberHeroComposer: rememberImageFocus }),
-            canAcceptDrop,
-            onAddFiles: intakeFiles,
-            onRemoveAttachment: (id) => { removeAttachment?.(id) },
-            uploads,
-            onRetryFile: (id) => { retryFileUpload?.(id) },
-            uploadFailureText: reason => attachmentErrorText(t, reason, imageLimits),
-            dropLimits: imageLimits === undefined ? undefined : {
-              count: imageLimits.maxImagesPerMessage,
-              size: imageSizeText(imageLimits.maxImageBytes),
-            },
-          })}
-          {shared && !queueEditing && <SharedDraftIndicator key={sessionId} draft={shared} t={t} upload={uploadRetry}
-            retryUploads={retryUploads} />}
+          {opening ? <PendingFiles files={opening.files} remove={opening.removeFile} renderSlot={renderSlot} />
+            : renderSlot('conversation.input.attachments', {
+              attachments,
+              ...(variant === 'hero' && occurrence === 'main' && !mobile && !inert && { rememberHeroComposer: rememberImageFocus }),
+              canAcceptDrop,
+              onAddFiles: intakeFiles,
+              onRemoveAttachment: (id) => { removeAttachment?.(id) },
+              uploads,
+              onRetryFile: (id) => { retryFileUpload?.(id) },
+              uploadFailureText: reason => attachmentErrorText(t, reason, imageLimits),
+              dropLimits: imageLimits === undefined ? undefined : {
+                count: imageLimits.maxImagesPerMessage,
+                size: imageSizeText(imageLimits.maxImageBytes),
+              },
+            })}
+          {opening ? opening.renderStatus() : shared && !queueEditing && <SharedDraftIndicator key={sessionId}
+            draft={shared} t={t} upload={uploadRetry} retryUploads={retryUploads} />}
           {/* One scrollport, one text surface: the contenteditable grows with
               its content and .scroll — capped at 14 lines in CSS — is the only
               thing that scrolls. Chips are decorator portals inside the same
               surface, so wrapping, caret geometry, and scrolling are the
               browser's own. */}
           <DraftEditor
+            opening={opening}
             classNames={css}
             editor={editor}
             editorRef={editorRef}
             onEditorBinding={onEditorBinding}
             scrollRef={scrollRef}
-            editable={editable}
-            editorDisabled={editorDisabled}
+            editable={opening ? !opening.input.sendRequested : editable}
+            editorDisabled={!opening && editorDisabled}
             phase={input?.phase ?? 'inert'}
-            placeholderText={placeholderText}
+            placeholderText={opening?.placeholder ?? placeholderText}
             placeholderSessionId={editable && !canSteerQueue ? sessionId : undefined}
             renderSlotChain={renderSlotChain}
-            ariaLabel={workspaceTrigger ? t('hero.chooseWorkspace') : placeholderText}
+            ariaLabel={opening?.label ?? (workspaceTrigger ? t('hero.chooseWorkspace') : placeholderText)}
             workspaceTrigger={workspaceTrigger}
             workspacePickerOpen={workspacePickerOpen}
             onWorkspaceKeyDown={onWorkspaceKeyDown}
             hint={hint}
-            showPlaceholder={draft === '' && attachments.length === 0 && !claimActive}
+            showPlaceholder={opening ? !opening.input.text && !opening.files.length : draft === '' && attachments.length === 0 && !claimActive}
           />
-          <div ref={rowRef} className={css.row}>
+          {opening ? opening.renderControls(onCommandPress) : <div ref={rowRef} className={css.row}>
             <div className={css.tools} hidden={activity}>
               <ComposerCommandTrigger label={t('input.commands')} open={commandMenuOpen}
                 disabled={staging || locked || toggleCommandMenu === undefined} onToggle={onToggleCommandMenu}
@@ -814,7 +819,7 @@ export const InputBar = memo(function InputBar({
                 hidden
                 onChange={onPickFiles}
               />
-              <div className={css.modes}>
+              <div className={css.modes} data-hero-modes="">
                 {sessionId === undefined ? null : renderSlot('conversation.input.permission', { locked })}
                 {sessionId === undefined ? null : renderSlot('conversation.input.plan', { locked })}
               </div>
@@ -823,7 +828,7 @@ export const InputBar = memo(function InputBar({
                 : renderSlot('conversation.input.left', {})}
             </div>
             <div className={clsx(css.trailing, activity && css.trailingActive)}>
-              <div className={css.standardControls} hidden={activity}>
+              <div className={css.standardControls} data-hero-controls="" hidden={activity}>
                 {input === undefined || sessionId === undefined
                   ? null
                   : renderSlot('conversation.input.right', { composerId })}
@@ -875,16 +880,12 @@ export const InputBar = memo(function InputBar({
                       </svg>
                     ) : primaryRetries ? (
                       <IconTriangleRightFillRegular size={16} className={css.continueIcon} />
-                    ) : (
-                      <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden>
-                        <path d="M8.3125 0.980183C8.66767 1.0531 8.97902 1.20418 9.2627 1.43233C9.48724 1.61297 9.73029 1.85793 9.97949 2.10714L14.707 6.83468L13.293 8.24874L9 3.95577V15.0417H7V3.95577L2.70703 8.24874L1.29297 6.83468L6.02051 2.10714C6.26971 1.85793 6.51277 1.61297 6.7373 1.43233C6.97662 1.23986 7.28445 1.04402 7.6875 0.980183C7.8973 0.947006 8.1031 0.95516 8.3125 0.980183Z" fill="currentColor" />
-                      </svg>
-                    )}
+                    ) : <SendIcon />}
                   </button>
                 </Tooltip>
               )}
             </div>
-          </div>
+          </div>}
         </div>
       </div>
       <div className={css.dock} data-composer-dock>
