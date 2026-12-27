@@ -99,7 +99,7 @@ Pass `{ revealInSidebar: true }` to expand the selected row’s ancestors and ce
 
 Interactive draft providers use `registerNewSessionDraft` and `openSessionDraft` only when both optional methods are present. The standard Workspace browser supplies sidebar reveal. A Session service without title synchronization retry keeps the failure label but has no retry action.
 
-New Session opens the Hero in the current Workspace. With multiple Hosts, use the Host menu beside the Workspace control to choose another Host and then one of its Workspaces. Without a current Workspace, the Hero waits for an explicit choice. Open Drafts separately to resume, rename or delete saved input.
+New Session opens the Hero in the current Workspace. When it interrupts a shared draft, the Session list header offers a shortcut back to that draft. Choose View options → Drafts to resume, rename or delete saved input. With multiple Hosts, use the Host menu beside the Workspace control to choose another Host and then one of its Workspaces. Without a current Workspace, the Hero waits for an explicit choice.
 
 While connecting to a known Workspace, type or add images in the window-local composer. Enter requests delivery of plain text with the new Session's defaults once the authorized editor opens. Cancel the request to resume editing. Changing targets or failing to connect cancels delivery and keeps the input in this window. Commands and attachments require submission in the connected editor. Wait for that editor to review or change the model and permissions before sending.
 
