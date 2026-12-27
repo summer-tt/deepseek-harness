@@ -51,9 +51,99 @@
   line-height: 18px;
 }
 
-.draftCompare {
-  max-height: 30vh;
+/* Keep the indicator alongside the first line, below any attachment rail and
+   outside the editor scrollport. Only reserve space when a marker is present. */
+.draftStatus {
+  position: relative;
+  height: 32px;
+  margin-bottom: -32px;
+  pointer-events: none;
+  --draft-color: var(--dsw-alias-state-business-primary);
+}
+
+.draftStatus + .scroll {
+  margin-right: 40px;
+}
+
+.draftStatus[data-draft-status='synced'] {
+  --draft-color: var(--dsw-alias-state-success-primary);
+}
+
+.draftStatus:is([data-draft-status='local'], [data-draft-status='unknown']) {
+  --draft-color: var(--dsw-alias-state-warn-primary);
+}
+
+.draftStatus:is([data-draft-status='error'], [data-draft-status='conflict']) {
+  --draft-color: var(--dsw-alias-state-error-primary);
+}
+
+.draftIndicator {
+  position: absolute;
+  pointer-events: auto;
+  top: calc(var(--dsh-content-font-delta, 0px) / 2);
+  right: 8px;
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  corner-shape: round;
+  background: transparent;
+  -webkit-tap-highlight-color: transparent;
+  cursor: pointer;
+}
+
+.draftIndicator::before {
+  content: '';
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  corner-shape: round;
+  background: var(--draft-color);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--draft-color) 10%, transparent);
+  transition: background-color 160ms, box-shadow 160ms;
+}
+
+.draftIndicator:is(:focus-visible, [aria-expanded='true']) {
+  background: color-mix(in srgb, var(--draft-color) 8%, transparent);
+}
+
+.draftPanel {
+  position: absolute;
+  pointer-events: auto;
+  z-index: 2;
+  bottom: calc(100% + 4px);
+  right: 8px;
+  box-sizing: border-box;
+  display: grid;
+  justify-items: start;
+  gap: 8px;
+  width: max-content;
+  max-width: min(360px, calc(100% - 16px));
+  max-height: 40dvh;
   overflow: auto;
+  overflow-wrap: anywhere;
+  padding: 7px 12px;
+  border-radius: var(--dsw-radius-lg);
+  background: var(--dsw-specific-menu);
+  backdrop-filter: var(--dsw-menu-backdrop-filter);
+  --dsw-elevation-stroke-color: var(--dsw-alias-border-l1);
+  box-shadow: var(--dsw-elevation-prominent);
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dsw-alias-label-primary);
+}
+
+.draftPanel[data-below] {
+  top: calc(100% + 4px);
+  bottom: auto;
+}
+
+.draftCompare {
+  min-width: 0;
+  max-width: 100%;
   overflow-wrap: anywhere;
 }
 

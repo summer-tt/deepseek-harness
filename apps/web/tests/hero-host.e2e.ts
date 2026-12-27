@@ -48,7 +48,7 @@ const client = `window.__ModuleLoader__.load({
   },
 })`
 
-async function openHero(send = false) {
+async function openHero(send = false, options?: { viewport: { width: number; height: number }; hasTouch: boolean }) {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-hero-host-'))
   onTestFinished(() => rm(dir, { recursive: true, force: true }))
   const manifest = join(dir, 'package.json')
@@ -73,7 +73,7 @@ async function openHero(send = false) {
   const executablePath = process.env.DSH_PLAYWRIGHT_EXECUTABLE_PATH
   const browser = await chromium.launch(executablePath ? { executablePath } : {})
   onTestFinished(() => browser.close())
-  const page = await browser.newPage({ locale: 'zh-CN' })
+  const page = await browser.newPage({ locale: 'zh-CN', ...options })
   page.setDefaultTimeout(8000)
   const check = watchConsole(page)
   const workspace = await scaffold.ctx.workspaceRegistry.create(scaffold.workspaceCwd, '本地项目')
@@ -95,8 +95,9 @@ async function capture(page: Page, stage: string) {
   await page.screenshot({ path: join(dir, `${stage}.png`), animations: 'disabled' })
   await writeFile(join(dir, `${stage}.json`), JSON.stringify(await page.evaluate(() => ({
     title: document.title, width: innerWidth, height: innerHeight,
-    controls: Array.from(document.querySelectorAll('button, [role="menu"], [data-composer-input]'), node => ({
+    controls: Array.from(document.querySelectorAll('button, [role="menu"], [data-composer-input], [data-composer-card], [data-draft-status]'), node => ({
       label: node.getAttribute('aria-label'), text: node.textContent, rect: node.getBoundingClientRect().toJSON() as DOMRectInit,
+      expanded: node.getAttribute('aria-expanded'),
     })),
   })), null, 2))
 }
@@ -124,6 +125,68 @@ it('opens the native Hero from global New with multiple hosts and reserves the d
   expect(await page.getByTestId('draft-create').count()).toBe(0)
   expect(await picker.locator('select:not([data-testid="draft-host"], [data-testid="draft-workspace"])').count()).toBe(0)
   await capture(page, 'draft-list')
+  expect(check.pageErrors).toEqual([])
+})
+
+it.each([
+  { viewport: { width: 390, height: 844 }, hasTouch: true },
+  { viewport: { width: 1280, height: 720 }, hasTouch: false },
+])('shows draft sync inside the composer without moving it at $viewport.width px', async (options) => {
+  const { page, editor, host, check } = await openHero(false, options)
+  await host.waitFor()
+  await editor.click({ trial: true })
+  const card = page.locator('[data-composer-card]').filter({ has: editor })
+  const layout = () => Promise.all([card.boundingBox(), editor.boundingBox()])
+  const before = await layout()
+  await editor.fill('保留这条草稿')
+  await page.locator('[data-draft-status="synced"]').waitFor()
+  const stage = `draft-${options.viewport.width}`
+  await capture(page, stage)
+  const indicator = card.locator('[data-draft-status="synced"] button[data-draft-indicator]')
+  expect(await indicator.count()).toBe(1)
+  expect(await indicator.getAttribute('aria-label')).toContain('已同步')
+  expect(await indicator.getAttribute('aria-expanded')).toBe('false')
+  const description = page.getByText(/已同步/)
+  await description.waitFor({ state: 'hidden' })
+  const [frame, input] = await layout()
+  expect([frame, input]).toEqual(before)
+  const button = (await indicator.boundingBox())!
+  expect(button.width).toBeGreaterThanOrEqual(28)
+  expect(button.height).toBeGreaterThanOrEqual(28)
+  expect(button.x).toBeGreaterThanOrEqual(input!.x + input!.width)
+  const right = frame!.x + frame!.width - button.x - button.width
+  const top = button.y - frame!.y
+  for (const inset of [right, top]) {
+    expect(inset).toBeGreaterThanOrEqual(0)
+    expect(inset).toBeLessThanOrEqual(16)
+  }
+  expect(await indicator.evaluate((node) => {
+    const dot = getComputedStyle(node, '::before')
+    return [dot.width, dot.height]
+  })).toEqual(['7px', '7px'])
+
+  if (options.hasTouch) await indicator.tap()
+  else await indicator.click()
+  await description.waitFor()
+  expect(await indicator.getAttribute('aria-expanded')).toBe('true')
+  await capture(page, `${stage}-open`)
+  expect(await layout()).toEqual(before)
+  if (options.hasTouch) await editor.tap()
+  else await editor.click()
+  await description.waitFor({ state: 'hidden' })
+  expect(await indicator.getAttribute('aria-expanded')).toBe('false')
+  expect(await layout()).toEqual(before)
+  await editor.fill('长文本与草稿状态不重叠。'.repeat(120))
+  await indicator.waitFor()
+  const [tallCard, longInput] = await layout()
+  const marker = (await indicator.boundingBox())!
+  expect(marker.y - tallCard!.y).toBe(top)
+  expect(marker.x).toBeGreaterThanOrEqual(longInput!.x + longInput!.width)
+  await indicator.focus()
+  await page.keyboard.press('Enter')
+  await expect.poll(() => indicator.getAttribute('aria-expanded')).toBe('true')
+  await page.keyboard.press('Escape')
+  await expect.poll(() => indicator.getAttribute('aria-expanded')).toBe('false')
   expect(check.pageErrors).toEqual([])
 })
 
