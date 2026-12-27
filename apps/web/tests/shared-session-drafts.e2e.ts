@@ -82,7 +82,8 @@ async function openDraft(page: Page, sessionId: string, scaffold: WebScaffold) {
     }, new AbortController().signal)
     return !!row.document
   }, { timeout: 10_000 }).toBe(true)
-  await page.getByTestId('draft-list').click({ timeout: 10_000 })
+  await page.getByRole('button', { name: 'View options' }).click({ timeout: 10_000 })
+  await page.getByRole('menuitem', { name: 'Drafts', exact: true }).click({ timeout: 10_000 })
   await page.locator(`[data-draft-session="${sessionId}"]`).click({ timeout: 10_000 })
   await expect.poll(() => selected(page)).toBe(sessionId)
 }
@@ -398,7 +399,7 @@ it('keeps a saved draft bound to its exact session across new and back navigatio
   const { scaffold, pages: [first, other], workspace, check } = await windows()
   const original = await create(first)
   await editor(first).fill('草稿 A')
-  await first.getByTestId('draft-save-new').click({ timeout: 5_000 })
+  await first.getByRole('button', { name: 'New session', exact: true }).filter({ hasText: 'New Session' }).click({ timeout: 5_000 })
   await expect.poll(() => selected(first), { timeout: 5_000 }).toSatisfy(id => !!id && id !== original)
   const next = await selected(first)
   expect(workspace.sessionIds).toContain(next)
@@ -406,6 +407,7 @@ it('keeps a saved draft bound to its exact session across new and back navigatio
   await editor(first).fill('草稿 B')
   await first.getByTestId('draft-back').click()
   await expect.poll(() => selected(first)).toBe(original)
+  await expect.poll(() => first.getByTestId('draft-back').count()).toBe(0)
   await expectInput(first, '草稿 A')
   expect(await selected(other)).toBeUndefined()
   await openDraft(other, next!, scaffold)
@@ -506,7 +508,7 @@ it('sends B while another viewer edits A and returns to the latest version of A'
   await first.locator('[data-draft-status="synced"]').waitFor({ timeout: 5_000 })
   await openDraft(other, original, scaffold)
   await expectInput(other, '保留草稿 A')
-  await first.getByTestId('draft-save-new').click()
+  await newButton(first).click()
   await expect.poll(() => selected(first), { timeout: 5_000 }).toSatisfy(id => !!id && id !== original)
   const next = (await selected(first))!
   await expectInput(first, '')

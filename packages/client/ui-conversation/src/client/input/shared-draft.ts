@@ -102,6 +102,11 @@ export class SharedDraft {
   /** Whether the local document or a conflicting Host document has content or configuration. */
   get hasContent(): boolean { return !!encode(this.local) || !!this.conflict?.document }
 
+  /** Only shared, nonempty documents can be reopened through the Host draft API. */
+  get returnGeneration(): string | undefined {
+    return !this.legacy && this.hasContent ? this.files.generation : undefined
+  }
+
   /** Read the destination baseline without flushing or replacing another writer's draft. */
   async prepareHero(): Promise<void> {
     const signal = this.controller?.signal

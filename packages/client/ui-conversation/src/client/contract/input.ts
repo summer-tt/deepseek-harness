@@ -253,6 +253,8 @@ export interface SessionInputResolver {
   /** Adopt only into an empty, current binding. Files remain browser-owned until this step. */
   adoptHero?(binding: SessionBinding, input: { text: string; selection: [number, number]; files: readonly File[] }): boolean
   hasDraftContent?(id: import('@deepseek-ai/dsh-session/types').SessionId): boolean
+  /** Read the mounted shared draft's generation for return navigation after a successful save. */
+  draftReturnGeneration?(id: import('@deepseek-ai/dsh-session/types').SessionId): string | undefined
   /** Resolve the facade for one session-scope ctx. */
   for(actx: Context): SessionInput
   /**

@@ -152,6 +152,8 @@ export class DraftNavigation {
       if (saved && !saved.document && !saved.configured) throw this.unavailable()
       before.throwIfAborted()
       if (current !== this.navigation.current()) throw this.unavailable()
+      const generation = save ? saved?.generation : current !== undefined && this.workspace(current) === workspace
+        ? this.ctx.get('conversation')?.input.draftReturnGeneration?.(current) : undefined
       if (this.retry?.key !== retryKey) {
         const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('')
         this.retry = { key: retryKey, id }
@@ -174,9 +176,9 @@ export class DraftNavigation {
       }
       signal.throwIfAborted()
       delete this.retry
-      if (save && current !== undefined) {
+      if ((save || generation !== undefined) && current !== undefined && current !== this.navigation.current()) {
         this.stack.push({ sessionId: current, workspaceId: workspace, scope,
-          ...saved?.generation === undefined ? {} : { generation: saved.generation },
+          ...generation === undefined ? {} : { generation },
         })
         this.canReturn.set(true)
       }
@@ -189,6 +191,17 @@ export class DraftNavigation {
     }).finally(() => { if (this.pending?.task === task) delete this.pending })
     this.pending = { key, task }
     return task
+  }
+
+  /**
+   * Consume a return target even when the user opens it from the Session list.
+   * @param id - Newly selected Session.
+   */
+  selected(id: SessionId): void {
+    const index = this.stack.findIndex(target => target.sessionId === id)
+    if (index < 0) return
+    this.stack.splice(index, 1)
+    this.canReturn.set(this.stack.length > 0)
   }
 
   /**
