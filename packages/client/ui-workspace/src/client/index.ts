@@ -199,6 +199,7 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
     const hero: HeroHostInjected = {
       hooks: { heroHosts: hosts.directory, openingHero: uiWorkspace.hero.view },
       owner: id => hosts.forSession(id)?.ref,
+      resolveHost: ref => hosts.resolve(ref),
       readTargets: async (ref, signal) => {
         const host = hosts.resolve(ref)
         const current = () => hosts.directory.getSnapshot().hosts.find(info => info.ref.providerId === ref.providerId

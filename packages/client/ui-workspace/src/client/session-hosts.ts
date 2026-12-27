@@ -12,6 +12,7 @@ import type {} from '@deepseek-ai/cordis'
 import { createSnapshotStore, type ObservableSnapshot, type SnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { ReactNode } from 'react'
+import type { PropsRenderFactories } from '@deepseek-ai/dsh-client-ui-slots/client'
 
 type RemoteValue<T> = T extends Promise<RemoteResult<infer Value>> ? Value : never
 
@@ -101,6 +102,12 @@ export interface SessionHost {
   readonly ref: SessionHostRef
   /** Opaque authorization scope for draft recovery. Rotate on revocation or re-pairing. */
   readonly draftScope?: string
+  /** Render the Host's directory chooser alongside the native target controls. */
+  renderWorkspaceAdder?(props: {
+    renderFactorySlot: PropsRenderFactories['renderFactorySlot'] | undefined
+    renderTarget: (open?: () => void) => ReactNode
+    onAdded: (workspace: WorkspaceId) => void
+  }): ReactNode
   readWorkspaces(signal: AbortSignal): Promise<WorkspaceBaseline>
   readAgentPresets(signal: AbortSignal): Promise<AgentPresetRoster>
   readModels(signal: AbortSignal): Promise<SessionHostModelCatalog>
