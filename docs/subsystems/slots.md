@@ -267,6 +267,9 @@ Factory: conversation.content [ConversationContent]
 │  └─ conversation.input.right
 ├─ conversation.input.dock
 │  └─ id=queue [QueueDock]
+│     ├─ conversation.input.queue.preview [chain, inline]
+│     ├─ conversation.input.queue.summary [chain, inline]
+│     ├─ conversation.input.queue.editor [chain, inline]
 │     └─ calls Factory: conversation.user.text
 ├─ conversation.hero.frame [hoc]
 │  └─ id=pixel-whale [PixelWhale]

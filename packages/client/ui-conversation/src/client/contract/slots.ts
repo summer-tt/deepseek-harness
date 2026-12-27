@@ -1,5 +1,6 @@
 /** Target-neutral Conversation slot declarations and composed component props. */
 import type { ReactNode, RefObject } from 'react'
+import type { UserMessage } from '@deepseek-ai/dsh-llm/types'
 import type { FileAttachmentRef, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type { SessionSnapshot } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/types'
@@ -322,6 +323,27 @@ declare module '@deepseek-ai/dsh-client-ui-slots/client' {
      * because the docked composer contains them.
      */
     'conversation.input.dock': { kind: 'list'; scope: 'session'; owner: InputZone }
+    /** Replace a queued message's preview and single-row glyph. The dock retains attachments and actions. */
+    'conversation.input.queue.preview': {
+      kind: 'chain'
+      scope: 'session'
+      inline: true
+      owner: QueuePreviewOwnerProps
+    }
+    /** Non-interactive inline content after the count in the collapsed queue button. Excludes local echoes. */
+    'conversation.input.queue.summary': {
+      kind: 'chain'
+      scope: 'session'
+      inline: true
+      owner: QueueSummaryOwnerProps
+    }
+    /** Replace the inline text editor only. Transfers to the resident composer bypass this slot. */
+    'conversation.input.queue.editor': {
+      kind: 'chain'
+      scope: 'session'
+      inline: true
+      owner: QueueEditorOwnerProps
+    }
     /**
      * Floating entries rendered inside the resident composer card; fixed overlays must portal to
      * the document body because the docked composer contains them.
@@ -491,6 +513,30 @@ export interface ConversationHeaderLineageOwnerProps {
 export interface InputZone {
   readonly session: SessionSnapshot
   readonly input: InputState
+}
+
+/** Preview for one queued message accepted by the Host. */
+export interface QueuePreviewOwnerProps {
+  readonly message: UserMessage
+  /** True when this is the only row, including local echoes in the count. */
+  readonly single: boolean
+}
+
+/** Messages in display order for the collapsed queue button. */
+export interface QueueSummaryOwnerProps {
+  /** Host-accepted rows only, even when the count includes local echoes. */
+  readonly messages: readonly UserMessage[]
+}
+
+/** Inline editing of one text-only queue row. The dock retains the save and cancel actions. */
+export interface QueueEditorOwnerProps {
+  readonly message: UserMessage
+  /** Complete draft text, including any parts the editor hides. */
+  readonly value: string
+  /** Save raw text. Use body for blank checks and draft recovery, or raw when omitted. */
+  readonly onEdit: (raw: string, body?: string) => void
+  /** Render the dock's textarea with its save and cancel shortcuts for the editable text. */
+  readonly renderEditor: (value: string, onEdit: (value: string) => void) => ReactNode
 }
 
 /** Conversation View entries obtain their data from registered standard hooks. */
