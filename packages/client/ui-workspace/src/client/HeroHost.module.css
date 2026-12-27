@@ -1,5 +1,6 @@
 .icon {
   display: inline-flex;
+  flex: none;
   color: #606875;
 }
 
@@ -25,13 +26,13 @@
   cursor: pointer;
 }
 
-.host span {
+.label {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.host svg {
+.host > svg {
   flex: none;
   color: var(--dsw-alias-label-caption);
 }
