@@ -90,7 +90,8 @@ function HostMenu({ hosts, selected, switchHost, reportFailure, t }: Props & {
     <button ref={anchor} type="button" className={css.host} data-testid="hero-host" aria-haspopup="menu" aria-expanded={open}
       disabled={pending} aria-busy={pending}
       title={title} onClick={() => { if (open) close(); else setOpen(true) }}>
-      <span>{title}</span><IconChevronDownOutlineRegular size={12} />
+      {active && <HostIcon info={active} />}
+      <span className={css.label}>{title}</span><IconChevronDownOutlineRegular size={12} />
     </button>
     <Menu open={open} anchor={null} anchorRef={anchor} portal items={items} maxVisibleRows={6}
       selectedId={selected} onSelect={choose} onClose={close} />
