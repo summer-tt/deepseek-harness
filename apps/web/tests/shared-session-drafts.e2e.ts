@@ -101,37 +101,38 @@ it('opens an editable Hero before allocation and adopts input once without chang
     await release.promise
     await route.continue()
   })
-  const field = page.locator('[data-pending-hero] textarea')
+  const field = page.locator('[data-pending-hero] [data-composer-input]')
   const pendingCard = page.locator('[data-pending-hero]')
+  let resident: Awaited<ReturnType<typeof field.elementHandle>>
   let opening: Awaited<ReturnType<typeof pendingCard.boundingBox>> = null
   try {
     await page.evaluate(() => {
       window.addEventListener('keydown', (event) => {
         if (event.code === 'KeyN') performance.mark('new-key')
       }, { capture: true })
-      window.addEventListener('focusin', (event) => {
-        if (event.target instanceof HTMLTextAreaElement && event.target.closest('[data-pending-hero]')) performance.mark('early-input')
-      })
     })
     await page.keyboard.press('Meta+Alt+KeyN')
     await field.waitFor({ timeout: 3000 })
-    expect(await field.evaluate(el => document.activeElement === el)).toBe(true)
+    resident = await field.elementHandle()
+    expect(await field.evaluate(el => el instanceof HTMLElement && el.isContentEditable && document.activeElement === el)).toBe(true)
     opening = await pendingCard.boundingBox()
     await page.keyboard.insertText('abcd')
     await page.keyboard.press('ArrowLeft')
     await newButton(page).click()
     await expect.poll(() => allocations).toBe(1)
-    expect(await field.inputValue()).toBe('abcd')
+    expect(await field.textContent()).toBe('abcd')
     expect(await selected(page)).toBe(original)
     const dir = process.env.DSH_UI_REVIEW_OUTPUT
     if (dir) {
-      const elapsed = await page.evaluate(() => performance.measure('focus', 'new-key', 'early-input').duration)
+      const elapsed = await page.evaluate(() => performance.measure('focus', 'new-key', 'dsh.newSession.focus').duration)
       await writeFile(join(dir, 'focus.json'), JSON.stringify({ keyToFocusMs: elapsed, allocationBlocked: true }))
       await page.screenshot({ path: join(dir, 'opening.png') })
     }
   } finally {
     release.resolve(undefined)
   }
+  await pendingCard.waitFor({ state: 'detached', timeout: 5000 })
+  expect(await editor(page).evaluate((el, before) => el === before, resident)).toBe(true)
   await expectInput(page, 'abcd')
   const ready = await editor(page).evaluate((el) => {
     const card = el.closest('[data-composer-card]')
@@ -160,6 +161,33 @@ it('opens an editable Hero before allocation and adopts input once without chang
   check()
 })
 
+it('keeps the opening editor focused through IME confirmation after the Host is ready', async () => {
+  const { pages: [page], check } = await windows()
+  const previous = await create(page)
+  await page.locator('[data-draft-status="synced"]').waitFor()
+  const ime = await page.context().newCDPSession(page)
+  const release = Promise.withResolvers<undefined>()
+  await page.route('**/api/session/allocateBlank', async (route) => {
+    await release.promise
+    await route.continue()
+  })
+  const pending = page.locator('[data-pending-hero] [data-composer-input]')
+  try {
+    await newButton(page).click()
+    await pending.waitFor({ timeout: 3000 })
+    await ime.send('Input.imeSetComposition', { text: 'zhong', selectionStart: 5, selectionEnd: 5 })
+  } finally { release.resolve(undefined) }
+  await page.waitForFunction(() => performance.getEntriesByName('dsh.newSession.bound').length > 0, undefined, { timeout: 5000 })
+  expect(await selected(page)).toBe(previous)
+  const field = await pending.elementHandle({ timeout: 3000 })
+  await ime.send('Input.insertText', { text: '中文' })
+  await pending.waitFor({ state: 'detached', timeout: 5000 })
+  expect(await editor(page).evaluate((el, before) => el === before && el === document.activeElement, field)).toBe(true)
+  await expectInput(page, '中文')
+  expect(await selected(page)).not.toBe(previous)
+  check()
+})
+
 it('cancels or delivers a pending plain message only in the newly selected Session', async () => {
   const { pages: [page], scaffold, check } = await replay('New session response')
   const original = await create(page)
@@ -169,7 +197,7 @@ it('cancels or delivers a pending plain message only in the newly selected Sessi
     await release.promise
     await route.continue()
   })
-  const field = page.locator('[data-pending-hero] textarea')
+  const field = page.locator('[data-pending-hero] [data-composer-input]')
   const settled = scaffold.whenTurnSettled()
   try {
     await newButton(page).click()
@@ -200,7 +228,7 @@ it('keeps the editable Hero on failure and resumes the local draft after returni
   await page.locator('[data-draft-status="synced"]').waitFor()
   await page.route('**/api/session/allocateBlank', route => route.fulfill({ status: 422 }), { times: 1 })
   await newButton(page).click()
-  const field = page.locator('[data-pending-hero] textarea')
+  const field = page.locator('[data-pending-hero] [data-composer-input]')
   await field.fill('Not lost')
   await page.locator('[data-pending-hero]').getByRole('button', { name: 'Retry' }).waitFor({ timeout: 5000 })
   if (process.env.DSH_UI_REVIEW_OUTPUT) {

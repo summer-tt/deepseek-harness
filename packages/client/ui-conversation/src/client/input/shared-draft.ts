@@ -672,7 +672,8 @@ export class SharedDraft {
     this.schedule()
   }
 
-  private get confirmedEditor(): boolean {
+  /** True only while both the live editor and its journal match the last confirmed revision. */
+  get confirmedEditor(): boolean {
     const { version, document } = this.base
     if (!this.owner || !this.scope || this.legacy || this.stopped || this.storageError || this.recovered) return false
     if (version < 0 || this.latest?.version !== version || (this.streamed?.version ?? -1) > version

@@ -269,8 +269,9 @@ export const InputBar = memo(function InputBar({
   useAccess, useMobile, useDocumentPortal, queueEditor, useQueueEdit,
   useProjection, sessionId, variant, occurrence, consumeComposerFocus, disabled: inert = false, blocked,
   workspacePickerOpen = false, onRequestWorkspace, getStashActions,
-  placeholder, accessory,
+  placeholder, accessory, openingDraft,
 }: InputBarProps) {
+  const opening = sessionId === undefined && occurrence === 'main' && variant === 'hero' ? openingDraft : undefined
   const composerId = useId() as ComposerOccurrenceId
   const shared = (keyboard as { sharedDraft?: SharedDraft } | undefined)?.sharedDraft
   const input = useInput(s => s)
@@ -388,7 +389,7 @@ export const InputBar = memo(function InputBar({
     const row = rowRef.current
     if (row === null) return
     return observeControlRow(row)
-  }, [])
+  }, [opening?.input])
   const cardRef = useRef<HTMLDivElement | null>(null)
   const editorRef = useRef<HTMLDivElement>(null)
   const onEditorBinding = useCallback((bound: boolean): void => {
@@ -422,7 +423,7 @@ export const InputBar = memo(function InputBar({
   // existing picker trigger. Message controls stay locked until a Session
   // exists; the trigger itself is read-only rather than disabled so pointer
   // and keyboard users can reach the recovery action.
-  const workspaceTrigger = inert && !removed && onRequestWorkspace !== undefined
+  const workspaceTrigger = !opening && inert && !removed && onRequestWorkspace !== undefined
   const editorDisabled = removed || (locked && !workspaceTrigger)
   const editable = live && !locked && !machineBusy
   const stash = !queueEditing && !promptDenied && !staging && !activity && editable ? getStashActions?.() : undefined
@@ -741,6 +742,7 @@ export const InputBar = memo(function InputBar({
         tabIndex={-1}
         className={clsx(css.card, workspaceTrigger && css.cardWorkspaceTrigger)}
         data-composer-card
+        data-pending-hero={opening ? '' : undefined}
         data-queue-edit={queueEditing ? '' : undefined}
         onClick={workspaceTrigger ? onRequestWorkspace : undefined}
         onPointerDown={workspaceTrigger ? (e) => { e.stopPropagation() } : undefined}
@@ -758,7 +760,7 @@ export const InputBar = memo(function InputBar({
             <div className={css.overlayAnchor} data-composer-overlay>{renderSlot('conversation.input.overlay', { composerId, focusComposer })}</div>
           )}
           {accessory !== undefined && <div className={css.accessory}>{accessory}</div>}
-          {renderSlot('conversation.input.attachments', {
+          {opening ? opening.renderFiles() : renderSlot('conversation.input.attachments', {
             attachments,
             ...(variant === 'hero' && occurrence === 'main' && !mobile && !inert && { rememberHeroComposer: rememberImageFocus }),
             canAcceptDrop,
@@ -780,25 +782,26 @@ export const InputBar = memo(function InputBar({
               surface, so wrapping, caret geometry, and scrolling are the
               browser's own. */}
           <DraftEditor
+            opening={opening}
             classNames={css}
             editor={editor}
             editorRef={editorRef}
             onEditorBinding={onEditorBinding}
             scrollRef={scrollRef}
-            editable={editable}
-            editorDisabled={editorDisabled}
+            editable={opening ? !opening.input.sendRequested : editable}
+            editorDisabled={!opening && editorDisabled}
             phase={input?.phase ?? 'inert'}
-            placeholderText={placeholderText}
+            placeholderText={opening?.placeholder ?? placeholderText}
             placeholderSessionId={editable && !canSteerQueue ? sessionId : undefined}
             renderSlotChain={renderSlotChain}
-            ariaLabel={workspaceTrigger ? t('hero.chooseWorkspace') : placeholderText}
+            ariaLabel={opening?.label ?? (workspaceTrigger ? t('hero.chooseWorkspace') : placeholderText)}
             workspaceTrigger={workspaceTrigger}
             workspacePickerOpen={workspacePickerOpen}
             onWorkspaceKeyDown={onWorkspaceKeyDown}
             hint={hint}
-            showPlaceholder={draft === '' && attachments.length === 0 && !claimActive}
+            showPlaceholder={opening ? !opening.input.text : draft === '' && attachments.length === 0 && !claimActive}
           />
-          <div ref={rowRef} className={css.row}>
+          {opening ? opening.renderControls(onCommandPress) : <div ref={rowRef} className={css.row}>
             <div className={css.tools} hidden={activity}>
               <ComposerCommandTrigger label={t('input.commands')} open={commandMenuOpen}
                 disabled={staging || locked || toggleCommandMenu === undefined} onToggle={onToggleCommandMenu}
@@ -884,7 +887,7 @@ export const InputBar = memo(function InputBar({
                 </Tooltip>
               )}
             </div>
-          </div>
+          </div>}
         </div>
       </div>
       <div className={css.dock} data-composer-dock>

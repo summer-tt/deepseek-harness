@@ -258,8 +258,8 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
       retry: () => { uiWorkspace.retryHero() },
       back: () => { uiWorkspace.returnFromHero() },
     }
-    scope.slots.inject('conversation.hero.draftComposer', () => scope.slots.register({
-      name: 'conversation.hero.draftComposer', id: 'workspace.pending-hero', locale: NS, inject: () => composer,
+    scope.slots.inject('conversation.hero.openingBar', () => scope.slots.register({
+      name: 'conversation.hero.openingBar', locale: NS, inject: () => composer,
     }, PendingComposer))
     const picker = createDraftPicker(scope, hosts, uiWorkspace)
     scope.slots.inject('shell.overlay', () => scope.slots.register({

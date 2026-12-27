@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from 'vitest'
+import type { ComponentProps } from 'react'
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { makeTranslate } from '@deepseek-ai/dsh-client-test-runtime'
 import type { WorkspaceId } from '@deepseek-ai/dsh-api-workspace-controller/client'
@@ -11,16 +12,29 @@ import type { HeroInput } from '../src/client/pending-hero.ts'
 
 afterEach(cleanup)
 
+const renderOpeningBar: ComponentProps<typeof PendingComposer>['renderOpeningBar'] = draft => !draft ? 'Ready' : (
+  <div data-pending-hero="" data-composer-card="">
+    {draft.renderFiles()}
+    <textarea autoFocus placeholder={draft.placeholder} defaultValue={draft.input.text} readOnly={draft.input.sendRequested}
+      onChange={(event) => { draft.input.text = event.currentTarget.value; draft.onEdit() }}
+      onKeyDown={draft.onKey} onCompositionStart={() => { draft.onComposition(true) }}
+      onCompositionEnd={() => { draft.onComposition(false) }}
+      onPaste={(event) => { draft.onFiles(Array.from(event.clipboardData.files)) }} />
+    {draft.renderControls(() => { screen.getByRole('textbox').focus() })}
+  </div>
+)
+
 function setup() {
   const input: HeroInput = { text: '', files: [], selection: [0, 0] }
   const readInput = vi.fn(() => input)
   const pending = { title: 'Project', workspace: 'main' as WorkspaceId, host: LOCAL_HOST_REF, failed: false }
   const props = {
+    renderOpeningBar,
     readInput, composing: vi.fn(), picking: vi.fn(), retry: vi.fn(), back: vi.fn(), t: makeTranslate(zh, commonZh),
     usePendingHero: <S,>(selector: (state: typeof pending) => S) => selector(pending),
     pendingLayout: { bar: '', card: '', editor: '', controls: '', attach: '', send: '', placeholder: 'Write', addImages: 'Images' },
   }
-  const component = (draftAvailable = true) => <PendingComposer {...props} draftAvailable={draftAvailable}>Ready</PendingComposer>
+  const component = (draftAvailable = true) => <PendingComposer {...props} draftAvailable={draftAvailable} />
   const view = render(component())
   const field = screen.getByRole('textbox')
   const type = (value: string) => fireEvent.change(field, { target: { value } })

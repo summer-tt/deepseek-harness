@@ -44,7 +44,15 @@ type SessionStatuses = SessionStatusSnapshot
  *   through `list`; a missing parent or a lineage cycle stops at the last such Session reached.
  */
 export function currentRowSessionId(list: SessionListState): SessionId | undefined {
-  let session = Object.values(list.byId).find(row => (row.retainedBy.mainView ?? 0) > 0)
+  let session: SessionSummary | undefined
+  for (const key in list.byId) {
+    if (!Object.hasOwn(list.byId, key)) continue
+    const row = list.byId[key as SessionId]
+    if ((row?.retainedBy.mainView ?? 0) > 0) {
+      session = row
+      break
+    }
+  }
   const seen = new Set<SessionId>()
   while ((session?.origin === 'subagent' || session?.origin === 'side') && session.parentId !== undefined && !seen.has(session.id)) {
     seen.add(session.id)
@@ -331,12 +339,12 @@ function orderedUngrouped(
  */
 function groupByWorkspace(
   list: SessionListState,
+  current: SessionId | undefined,
   workspaces: readonly WorkspaceView[],
   archived: ReadonlySet<SessionId>,
   archivedFilter: ArchivedFilter,
   ungroupedOrder: readonly string[] | undefined,
 ): Group[] {
-  const current = currentRowSessionId(list)
   const groups: Group[] = []
   const accounted = new Set<SessionId>()
   for (const workspace of workspaces) {
@@ -457,7 +465,7 @@ export function deriveGroups(
     ? undefined
     : owningGroupKey(workspaces, current)
   const groups: GroupNode[] = []
-  for (const g of groupByWorkspace(list, workspaces, archived, rowState.archivedFilter, view.ungroupedOrder)) {
+  for (const g of groupByWorkspace(list, current, workspaces, archived, rowState.archivedFilter, view.ungroupedOrder)) {
     const expanded = expandedGroups.has(g.key)
     groups.push({
       ...g,

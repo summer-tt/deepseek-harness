@@ -844,6 +844,22 @@ describe('ordinary blank allocation and shared drafts', () => {
     expect(b.connectBlank).not.toHaveBeenCalled()
   })
 
+  it('starts the verified Host request in the same event for a confirmed draft and coalesces repeated New', async () => {
+    const b = await multiHostBench()
+    const ui = b.ui as UiWorkspaceService
+    const canLeaveImmediately = vi.fn(() => true)
+    Object.assign(b.ctx.conversation.input, { adoptHero: () => true, canLeaveImmediately })
+    ui.openSession(sid('A'))
+    ui.startSession()
+    expect(canLeaveImmediately).toHaveBeenCalledExactlyOnceWith('A')
+    expect(b.connectBlank).toHaveBeenCalledOnce()
+    ui.startSession()
+    await settled()
+    expect(b.connectBlank).toHaveBeenCalledOnce()
+    expect(b.flushDraft).not.toHaveBeenCalled()
+    expect(ui.hero.current).toBeUndefined()
+  })
+
   it('previews the exact remote target before flush, retaining both editors through composition and repeated New', async () => {
     const b = await multiHostBench()
     const ui = b.ui as UiWorkspaceService

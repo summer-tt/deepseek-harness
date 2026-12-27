@@ -310,6 +310,8 @@ declare module '@deepseek-ai/dsh-client-ui-slots/client' {
      * and pass through `children` otherwise. Without a layer, the resident composer renders directly.
      */
     'conversation.hero.draftComposer': { kind: 'hoc'; scope: 'root'; owner: HeroDraftComposerOwnerProps }
+    /** Keep the native bar mounted through local editing and Session adoption. */
+    'conversation.hero.openingBar': { kind: 'single'; scope: 'root'; owner: OpeningBarProps }
     /** Layers wrapping the Conversation scroll body; `hero` reports a blank, standalone home. */
     'conversation.hero.frame': { kind: 'hoc'; scope: 'root'; owner: HeroFrameOwnerProps }
     /** Brand mark shown before the blank-session headline. */
@@ -428,6 +430,7 @@ declare module '@deepseek-ai/dsh-client-ui-slots/client' {
         'conversation.hero.workspace': { kind: 'single'; scope: 'root' }
         'conversation.hero.draftTarget': { kind: 'hoc'; scope: 'root' }
         'conversation.hero.draftComposer': { kind: 'hoc'; scope: 'root' }
+        'conversation.hero.openingBar': { kind: 'single'; scope: 'root' }
         'conversation.hero.agentPreset': { kind: 'single'; scope: 'session-maybe' }
         'conversation.hero.options': { kind: 'list'; scope: 'session' }
       }
@@ -662,6 +665,8 @@ export interface ConversationSessionHeaderInjected {
 
 /** Owner share of the resident composer bar. */
 export interface ComposerBarOwnerProps {
+  /** Local input for the main Hero until the Session authorizes its own draft. */
+  openingDraft?: OpeningDraft
   /** Hero uses centered placement; composer uses the active bottom placement. */
   variant: 'hero' | 'composer'
   /** Conversation content occurrence rendering this composer; an unaddressed document paste reaches the main one. */
@@ -911,6 +916,27 @@ export interface ComposerCommandTriggerProps {
   onToggle: () => void
   controls?: string | undefined
   onPress?: (() => void) | undefined
+}
+
+/** Workspace-owned input and controls before a blank Session is available. */
+interface OpeningDraft {
+  readonly input: { text: string; selection: [number, number]; sendRequested?: boolean }
+  readonly label: string
+  readonly placeholder: string
+  readonly onFocus: () => void
+  readonly onEdit: () => void
+  readonly onComposition: (active: boolean) => void
+  readonly onFiles: (files: File[]) => void
+  readonly onKey: (event: import('react').KeyboardEvent<HTMLElement>) => void
+  readonly renderFiles: () => ReactNode
+  readonly renderControls: (focus: () => void) => ReactNode
+}
+
+/** Let Workspace navigation supply draft actions without replacing the native composer. */
+interface OpeningBarProps {
+  readonly draftAvailable: boolean
+  readonly renderOpeningBar: (draft?: OpeningDraft) => ReactNode
+  readonly pendingLayout?: HeroDraftComposerOwnerProps['pendingLayout']
 }
 
 /** Native controls available to a plugin that supplies its own draft before Session creation. */
