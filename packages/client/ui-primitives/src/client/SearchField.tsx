@@ -18,7 +18,7 @@ export function SearchField({ inputRef, rootRef, className, placeholder, value, 
   onChange: (value: string) => void
   clearLabel?: string | undefined
   onClear: () => void
-} & Pick<ComponentPropsWithoutRef<'input'>, 'aria-label' | 'role'>) {
+} & Pick<ComponentPropsWithoutRef<'input'>, 'aria-label' | 'role' | 'aria-activedescendant' | 'aria-controls'>) {
   return (
     <div ref={rootRef} data-search-field="" className={clsx(css.field, className)}>
       <span className={css.leading} aria-hidden="true"><IconSearchOutlineRegular size={14} /></span>

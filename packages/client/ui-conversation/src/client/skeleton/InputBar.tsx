@@ -18,7 +18,8 @@ import type { ChangeEvent, KeyboardEvent, MouseEvent } from 'react'
 import clsx from 'clsx'
 import { ComposerCommandTrigger } from './ComposerCommandTrigger.tsx'
 import {
-  Button, focusWithoutRing, IconTriangleRightFillRegular, IconWarningOutlineRegular, Toast, Tooltip, useDismissOnOutsidePointer,
+  Button, focusWithoutRing, IconTriangleRightFillRegular, IconWarningOutlineRegular, modalSelector,
+  Toast, Tooltip, useDismissOnOutsidePointer,
 } from '@deepseek-ai/dsh-client-ui-primitives/client'
 // Type-only: the `useMobile` standard prop merge.
 import type {} from '@deepseek-ai/dsh-client-ui-responsive/client'
@@ -42,6 +43,7 @@ import {
 } from '../input/editor/view-binding.ts'
 import { resolveSubmitMode } from '../input/submission-policy.ts'
 import { attachmentErrorText, imageSizeText, promptErrorText } from '../image-labels.ts'
+import { rememberHeroComposer } from './hero-keys.ts'
 import { IMAGE_MEDIA_TYPES, isImageMediaType } from '../service.ts'
 import { ContextMeter } from './ContextMeter.tsx'
 import { observeControlRow } from './control-row-layout.ts'
@@ -447,6 +449,12 @@ export const InputBar = memo(function InputBar({
   useEffect(() => {
     if (locked || queueEditing || editor === null || editor.getRootElement() !== editorRef.current) return
     if (mobile || consumeComposerFocus?.() === false) return
+    if (variant === 'hero' && occurrence === 'main') {
+      const active = document.activeElement
+      if (active !== editorRef.current && active?.closest(
+        `input, textarea, select, [contenteditable="true"], [role="search"], [role="searchbox"], [role="textbox"], [role="dialog"], [role="listbox"], ${modalSelector}`,
+      )) return
+    }
     focusDraftEditor(editor, revealSelection)
   }, [locked, sessionId, editor, mobile, consumeComposerFocus])
 
@@ -605,6 +613,11 @@ export const InputBar = memo(function InputBar({
     focusDraftEditor(editor, () => { revealDraftSelection(scrollRef) })
   }, [editor])
 
+  const rememberImageFocus = useCallback(() => {
+    const body = cardRef.current?.closest<HTMLElement>('[data-conversation-content]')
+    return body ? rememberHeroComposer(body) : focusComposer
+  }, [focusComposer])
+
   // Horizontal keyboard navigation targets this occurrence, including when
   // another view shares its editor. Restore Lexical's selection on the new root.
   useLayoutEffect(() => {
@@ -745,6 +758,7 @@ export const InputBar = memo(function InputBar({
           {accessory !== undefined && <div className={css.accessory}>{accessory}</div>}
           {renderSlot('conversation.input.attachments', {
             attachments,
+            ...(variant === 'hero' && occurrence === 'main' && !mobile && !inert && { rememberHeroComposer: rememberImageFocus }),
             canAcceptDrop,
             onAddFiles: intakeFiles,
             onRemoveAttachment: (id) => { removeAttachment?.(id) },

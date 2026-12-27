@@ -230,7 +230,18 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
         }
         await hero.createOnHost(ref, workspace)
       },
-      createOnHost: (ref, workspace, preset) => uiWorkspace.createOnHost(ref, workspace, preset),
+      createOnHost: async (ref, workspace, preset) => {
+        const pending = uiWorkspace.hero.current
+        if (!pending) return uiWorkspace.createOnHost(ref, workspace, preset)
+        const owner = hosts.resolve(ref)
+        const row = (await hero.readTargets(ref, ctx.layout.beginNavigation())).items.find(item => item.workspaceId === workspace)
+        if (uiWorkspace.hero.current !== pending) return
+        if (!owner || !row || hosts.forWorkspace(workspace) !== owner) throw new Error(ctx.locale.bind(NS)('draft.unavailable'))
+        uiWorkspace.drafts.cancel()
+        uiWorkspace.hero.finish()
+        uiWorkspace.hero.begin(workspace, row.originalTitle ?? row.title, owner)
+        uiWorkspace.retryHero()
+      },
       reportFailure: (reason) => { uiWorkspace.reportDraftFailure(reason) },
     }
     scope.slots.inject('conversation.hero.draftTarget', () => scope.slots.register({

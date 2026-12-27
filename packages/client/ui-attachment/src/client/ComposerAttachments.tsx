@@ -12,6 +12,7 @@ import { FileCard } from '../FileCard.tsx'
 import { ImageLightbox } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { attachmentRailLabels, dropOverlayLabels, fileCardLabels, lightboxLabels } from './labels.ts'
 import { installDocumentDropEvents } from './drop-events.ts'
+import { imageIndex, imageModifier, useImageHints } from './image-shortcuts.ts'
 import type { InjectFace } from '@deepseek-ai/dsh-client-ui-slots/client'
 import css from './ComposerAttachments.module.css'
 
@@ -28,10 +29,13 @@ export interface ComposerAttachmentsInjected {
 /** The owner share and locale seat the attachment rail reads from its slot props. */
 type ComposerAttachmentsInput = Pick<ComposerAttachmentsProps,
   | 'attachments' | 'canAcceptDrop' | 'onAddFiles' | 'onRemoveAttachment' | 'uploads' | 'onRetryFile'
-  | 'uploadFailureText' | 'dropLimits' | 't' | 'useDocumentPortal'>
+  | 'uploadFailureText' | 'dropLimits' | 't' | 'useDocumentPortal' | 'rememberHeroComposer'>
 
 /** One rail item: the pending-file card, or the image thumbnail with its progress and removal. */
-function ComposerRailCard({ attachment, uploads, t, uploadFailureText, onRemove, onRetry, onOpenPreview }: {
+function ComposerRailCard({ attachment, uploads, t, uploadFailureText, onRemove, onRetry, onOpenPreview, shortcut, showHints, hero }: {
+  readonly shortcut: readonly string[] | undefined
+  readonly showHints: boolean
+  readonly hero: boolean
   readonly attachment: ComposerAttachment
   readonly uploads: ComposerAttachmentsInput['uploads']
   readonly t: ComposerAttachmentsInput['t']
@@ -97,16 +101,20 @@ function ComposerRailCard({ attachment, uploads, t, uploadFailureText, onRemove,
             </Tooltip>
           )
           : (
-            <button
-              type="button"
-              className={css.thumbnail}
-              title={t('image.openOriginal')}
-              aria-busy={upload?.status === 'uploading'}
-              onClick={() => { onOpenPreview(attachment) }}
-            >
-              <img src={attachment.previewUrl} alt={name} />
-            </button>
+            <Tooltip label={t('image.openOriginal')} shortcutKeys={shortcut} disabled={!hero} side="top" delayMs={300} portal>
+              <button
+                type="button"
+                className={css.thumbnail}
+                title={hero ? undefined : t('image.openOriginal')}
+                aria-busy={upload?.status === 'uploading'}
+                onMouseDown={hero ? (event) => { if (event.button === 0) event.preventDefault() } : undefined}
+                onClick={() => { onOpenPreview(attachment) }}
+              >
+                <img src={attachment.previewUrl} alt={name} />
+              </button>
+            </Tooltip>
           )}
+      {showHints && shortcut && <span className={css.shortcut} aria-hidden>{shortcut.join('')}</span>}
       {upload?.status === 'uploading' && (
         <span className={css.progressTrack} aria-hidden>
           <span
@@ -132,16 +140,34 @@ function ComposerRailCard({ attachment, uploads, t, uploadFailureText, onRemove,
 /** Draft image previews, pending-file cards, drop target, and original-image preview. */
 export function ComposerAttachments({
   attachments, canAcceptDrop, onAddFiles, onRemoveAttachment, uploads, onRetryFile, uploadFailureText, dropLimits, t, readFileDrag,
-  useDocumentPortal,
+  useDocumentPortal, rememberHeroComposer,
 }: ComposerAttachmentsInput & InjectFace<ComposerAttachmentsInjected>) {
   const Portal = useDocumentPortal()
-  const [preview, setPreview] = useState<ComposerImageAttachment | null>(null)
+  const rail = useRef<HTMLDivElement>(null)
+  const [preview, setPreview] = useState<{ id: ComposerImageAttachment['id']; restore: (() => void) | undefined } | null>(null)
+  const images = useMemo(() => attachments.filter((item): item is ComposerImageAttachment => item.kind === 'image'), [attachments])
+  const current = images.findIndex(image => image.id === preview?.id)
+  const image = images[current]
+  const modifier = rememberHeroComposer && images.length ? imageModifier() : undefined
+  const openPreview = useCallback((item: ComposerImageAttachment) => {
+    setPreview({ id: item.id, restore: rememberHeroComposer?.() })
+  }, [rememberHeroComposer])
+  const select = useCallback((event: KeyboardEvent) => {
+    if (!modifier) return
+    const index = imageIndex(event, modifier, images.length)
+    if (index === undefined || event.repeat) return
+    const item = images[index]
+    if (!item) return
+    if (preview) setPreview({ ...preview, id: item.id })
+    else openPreview(item)
+  }, [images, modifier, openPreview, preview])
+  const showHints = useImageHints(rail, preview ? undefined : modifier, select)
   const [dragActive, setDragActive] = useState(false)
   const dragDepth = useRef(0)
   const closePreview = useCallback(() => { setPreview(null) }, [])
   useEffect(() => {
-    if (preview !== null && !attachments.some(attachment => attachment.id === preview.id)) setPreview(null)
-  }, [attachments, preview])
+    if (preview && !image) setPreview(null)
+  }, [image, preview])
 
   useEffect(() => {
     return installDocumentDropEvents(canAcceptDrop, onAddFiles, dragDepth, setDragActive, readFileDrag)
@@ -151,17 +177,21 @@ export function ComposerAttachments({
     id: attachment.id,
     attachment,
   })), [attachments])
-  const renderRailItem = useCallback((item: ComposerRailItem) => (
-    <ComposerRailCard
+  const renderRailItem = useCallback((item: ComposerRailItem) => {
+    const index = images.findIndex(candidate => candidate.id === item.id)
+    return <ComposerRailCard
+      hero={!!modifier}
+      shortcut={modifier && index >= 0 && index < 9 ? [modifier, String(index + 1)] : undefined}
+      showHints={showHints}
       attachment={item.attachment}
       uploads={uploads}
       t={t}
       uploadFailureText={uploadFailureText}
       onRemove={onRemoveAttachment}
       onRetry={onRetryFile}
-      onOpenPreview={setPreview}
+      onOpenPreview={openPreview}
     />
-  ), [onRemoveAttachment, onRetryFile, setPreview, t, uploadFailureText, uploads])
+  }, [images, modifier, showHints, onRemoveAttachment, onRetryFile, openPreview, t, uploadFailureText, uploads])
 
   return (
     <>
@@ -173,7 +203,7 @@ export function ComposerAttachments({
         />
       )}
       {railItems.length > 0 && (
-        <div className={css.rail}>
+        <div ref={rail} className={css.rail}>
           <AttachmentRail
             items={railItems}
             labels={attachmentRailLabels(t)}
@@ -181,12 +211,22 @@ export function ComposerAttachments({
           />
         </div>
       )}
-      {preview !== null && (
+      {preview && image && (
         <ImageLightbox
-          src={preview.previewUrl}
-          alt={preview.file.name || t('image.original')}
+          src={image.previewUrl}
+          alt={image.file.name || t('image.original')}
           labels={lightboxLabels(t)}
           onClose={closePreview}
+          restoreFocus={preview.restore}
+          onShortcut={modifier ? select : undefined}
+          gallery={modifier && images.length > 1 ? {
+            position: `${String(current + 1)} / ${String(images.length)}`,
+            previous: t('image.previous'), next: t('image.next'), hint: t('image.navigationHint'),
+            step: (direction) => {
+              const target = images[(current + direction + images.length) % images.length]
+              if (target) setPreview({ ...preview, id: target.id })
+            },
+          } : undefined}
         />
       )}
     </>

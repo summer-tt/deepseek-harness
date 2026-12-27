@@ -105,8 +105,9 @@ function menuButtons(container: HTMLElement | null): HTMLButtonElement[] {
 }
 
 /** One data row, with its pointer, focus, and activation handlers bound to that entry. */
-function MenuEntryRow({ entry, reserveIcon, selected, selection, submenu, onSelect }: {
+function MenuEntryRow({ entry, reserveIcon, selected, selection, submenu, onSelect, activeId }: {
   readonly entry: MenuItem
+  readonly activeId: string | undefined
   readonly reserveIcon: boolean
   readonly selected: boolean
   readonly selection: 'check' | 'fill'
@@ -129,6 +130,7 @@ function MenuEntryRow({ entry, reserveIcon, selected, selection, submenu, onSele
   }, [entry.id, hasSub, onSelect, submenu])
   return (
     <MenuRow icon={entry.icon} reserveIcon={reserveIcon}
+      id={activeId} data-search-active={activeId ? '' : undefined}
       disabled={entry.disabled} danger={entry.danger} shortcut={entry.shortcut}
       selected={selected} selection={selection}
       aria-haspopup={hasSub ? 'menu' : undefined}
@@ -188,7 +190,8 @@ function MenuEntryRow({ entry, reserveIcon, selected, selection, submenu, onSele
  * by a hairline; contextual menus reuse an explicit leading separator. These rows stay visible while the items above scroll.
  * @param props.search - controlled field above the rows. It focuses on open unless
  * `skipAutoFocusOnTouch` is set and opened by touch. Enter activates the first available
- * result in the scrolling rows. `clearLabel` enables a clear button that restores input focus.
+ * result in the scrolling rows or the highlighted result with `navigateResults`.
+ * `clearLabel` enables a clear button that restores input focus.
  * The owner filters `items` and provides the labels and empty message.
  * @param props.maxVisibleRows - cap the scrolling viewport at this many row heights.
  * @param props.children - component rows rendered after `items` in the same
@@ -231,6 +234,8 @@ export function Menu({ open, anchor, items = [], children, submenuBackLabel, sel
     emptyMessage?: string | undefined
     /** Leave the search field unfocused when touch opens the menu. */
     skipAutoFocusOnTouch?: boolean
+    /** Keep focus in search while arrows highlight enabled data rows, starting at the selection. */
+    navigateResults?: boolean
   } | undefined
   maxVisibleRows?: number | undefined
   selectedId?: string | undefined
@@ -262,6 +267,17 @@ export function Menu({ open, anchor, items = [], children, submenuBackLabel, sel
   const skipAutoFocusOnTouch = search?.skipAutoFocusOnTouch === true
   const openedByTouch = useRef(false)
   const menuId = useId()
+  const [highlight, setHighlight] = useState<string>()
+  const navigateResults = open && search?.navigateResults === true
+  if (!navigateResults && highlight !== undefined) setHighlight(undefined)
+  const candidates = navigateResults ? items.filter(item => !('type' in item) && !item.disabled) : []
+  const preferred = highlight ?? (search?.value.trim() ? undefined : selectedId)
+  const candidateIndex = Math.max(0, candidates.findIndex(item => item.id === preferred))
+  const candidate = candidates[candidateIndex]
+  const activeId = candidate && `${menuId}-result-${candidateIndex}`
+  // Keep the document composition observer alive when the result list changes.
+  const results = useRef({ candidates, candidateIndex, activeId })
+  results.current = { candidates, candidateIndex, activeId }
   const pointX = anchorPoint?.x
   const pointY = anchorPoint?.y
   const point = useMemo(() => {
@@ -400,6 +416,16 @@ export function Menu({ open, anchor, items = [], children, submenuBackLabel, sel
   }, [open, autoFocus, hasSearch, items.length, footer?.length, positioned, exiting])
 
   useEffect(() => {
+    const viewport = viewportRef.current
+    if (!positioned || !activeId || !viewport) return
+    const row = document.getElementById(activeId)?.getBoundingClientRect()
+    if (!row) return
+    const bounds = viewport.getBoundingClientRect()
+    if (row.top < bounds.top) viewport.scrollTop += row.top - bounds.top
+    else if (row.bottom > bounds.bottom) viewport.scrollTop += row.bottom - bounds.bottom
+  }, [positioned, activeId, candidate?.id])
+
+  useEffect(() => {
     if (!open || exiting !== undefined) {
       walkIndex.current = null
       return
@@ -435,8 +461,22 @@ export function Menu({ open, anchor, items = [], children, submenuBackLabel, sel
       const insideList = listRef.current?.contains(focused) === true || submenuEvents.current.contains(focused)
       const anchored = focused === returnFocus?.() || anchorRef?.current?.contains(focused) === true
         || rootRef.current?.contains(focused) === true || insideList || (hasSearch && focused === triggerRef.current)
+      if (inSearch && navigateResults && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+        e.preventDefault()
+        const { candidates, candidateIndex } = results.current
+        if (candidates.length) {
+          const step = e.key === 'ArrowDown' ? 1 : -1
+          setHighlight(candidates[(candidateIndex + step + candidates.length) % candidates.length]?.id)
+        }
+        return
+      }
       if (inSearch && e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault()
+        if (navigateResults) {
+          const { activeId } = results.current
+          if (activeId && !e.repeat) document.getElementById(activeId)?.click()
+          return
+        }
         if (!e.repeat) menuButtons(viewportRef.current).find(button =>
           button.getAttribute('role') === 'menuitem' && button.getAttribute('aria-disabled') !== 'true')?.click()
         return
@@ -550,7 +590,8 @@ export function Menu({ open, anchor, items = [], children, submenuBackLabel, sel
       document.removeEventListener('keydown', onEscape, true)
       window.removeEventListener('blur', onWindowBlur)
     }
-  }, [open, onClose, autoFocus, hasSearch, hasSearchClear, contextual, exiting, anchorRef, returnFocus, isExternalTrigger])
+  }, [open, onClose, autoFocus, hasSearch, hasSearchClear, contextual, exiting, anchorRef, returnFocus, isExternalTrigger,
+    navigateResults])
 
   useLayoutEffect(() => {
     if (exiting === 'dismiss' && listRef.current?.contains(document.activeElement)) refocusAnchor()
@@ -569,6 +610,7 @@ export function Menu({ open, anchor, items = [], children, submenuBackLabel, sel
   const renderEntry = (entry: MenuEntry, columns: ReadonlySet<MenuEntry>) => {
     if ('type' in entry) return renderMenuDecoration(entry)
     return <MenuEntryRow key={entry.id} entry={entry} reserveIcon={columns.has(entry)}
+      activeId={entry === candidate ? activeId : undefined}
       selected={entry.id === selectedId || selectedIds?.includes(entry.id) === true} selection={selection}
       submenu={submenu} onSelect={onSelect} />
   }
@@ -592,6 +634,7 @@ export function Menu({ open, anchor, items = [], children, submenuBackLabel, sel
     ...(maxVisibleRows === undefined ? {} : { '--dsh-menu-visible-rows': maxVisibleRows }),
   }
   const updateSearch = useCallback((value: string): void => {
+    setHighlight(undefined)
     if (viewportRef.current !== null) viewportRef.current.scrollTop = 0
     search?.onChange(value)
   }, [search])
@@ -648,6 +691,8 @@ export function Menu({ open, anchor, items = [], children, submenuBackLabel, sel
           rootRef={searchFieldRef}
           className={css.search}
           role="searchbox"
+          aria-activedescendant={activeId}
+          aria-controls={navigateResults ? `${menuId}-results` : undefined}
           aria-label={search.label}
           placeholder={search.label}
           value={search.value}
@@ -656,7 +701,7 @@ export function Menu({ open, anchor, items = [], children, submenuBackLabel, sel
           onClear={clearSearch}
         />
         {search.emptyMessage !== undefined && items.length === 0 && <div role="status" className={css.searchStatus}>{search.emptyMessage}</div>}
-        <div ref={searchRowsRef} className={css.searchRows} role={searchRowsRole}>{rows}</div>
+        <div ref={searchRowsRef} id={navigateResults ? `${menuId}-results` : undefined} className={css.searchRows} role={searchRowsRole}>{rows}</div>
       </>}
     </MenuSurface>
   )

@@ -2004,6 +2004,19 @@ describe('running and lock semantics', () => {
     expect(document.activeElement).toBe(main.textarea)
   })
 
+  it.each(['search', 'dialog', 'menu', 'listbox'])('keeps focus in a %s selected before Hero unlocks', (role) => {
+    const hero = bench({ variant: 'hero', inert: true })
+    const panel = document.createElement('div')
+    panel.setAttribute('role', role)
+    const control = document.createElement(role === 'search' ? 'input' : 'button')
+    panel.append(control)
+    document.body.append(panel)
+    onTestFinished(() => { panel.remove() })
+    act(() => { control.focus() })
+    hero.view.rerender(<InputBar {...hero.props} disabled={false} />)
+    expect(document.activeElement).toBe(control)
+  })
+
   it('leaves focus on a control selected while a restored side composer was locked', () => {
     const side = bench({ occurrence: 'embedded', inert: true, consumeComposerFocus: () => false })
     const other = document.createElement('button')

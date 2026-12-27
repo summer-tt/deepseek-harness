@@ -9,6 +9,7 @@ import type {
   HeroDraftTargetOwnerProps,
 } from '../contract/slots.ts'
 import { HeroShell, WorkspaceChip, workspaceLabel } from './EmptyHero.tsx'
+import { installHeroKeys } from './hero-keys.ts'
 import css from './ConversationRoot.module.css'
 
 function ConversationMainViews({ renderSlot }: ConversationViewsProps) {
@@ -56,6 +57,10 @@ export function ConversationContent(props: ConversationContentProps) {
   const Views = useFactorySlot('views', props.variant === 'main' ? ConversationMainViews : ConversationEmbeddedViews)
   const WidthControls = useFactorySlot('widthControls', NoConversationWidthControls)
   const [body, setBody] = useState<HTMLDivElement | null>(null)
+  useEffect(() => {
+    if (body && hero && props.variant === 'main') return installHeroKeys(body)
+    return undefined
+  }, [body, hero, props.variant])
   const [shortcutStatus, setShortcutStatus] = useState('')
   const announceUnavailable = useCallback((message: string): void => {
     setShortcutStatus(message)
@@ -191,10 +196,10 @@ export function ConversationContent(props: ConversationContentProps) {
     const rows = target?.directory
     const selected = typeof rows !== 'string' && sessionId !== undefined
       ? rows?.find(row => row.sessionIds.includes(sessionId)) : undefined
-    const title = pendingWorkspace?.originalTitle ?? pendingWorkspace?.title ?? selected?.originalTitle ?? selected?.title
-      ?? sessionWorkspace?.originalTitle ?? storedChipTitle
+    const title = target?.preview?.title ?? pendingWorkspace?.originalTitle ?? pendingWorkspace?.title
+      ?? selected?.originalTitle ?? selected?.title ?? sessionWorkspace?.originalTitle ?? storedChipTitle
     const label = target && title !== undefined ? workspaceDisplayTitle(title, t('workspace.defaultName')) : chipTitle
-    const selectedId = pendingWorkspaceId ?? selected?.workspaceId ?? sessionWorkspace?.workspaceId
+    const selectedId = target?.preview?.workspace ?? pendingWorkspaceId ?? selected?.workspaceId ?? sessionWorkspace?.workspaceId
     return (
       <>
         <WorkspaceChip

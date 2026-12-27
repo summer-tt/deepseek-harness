@@ -14,6 +14,7 @@ import type { SessionStatusSnapshot } from '@deepseek-ai/dsh-client-ui-session-s
 import type { DirectoryFlowOwnerProps, WorkspacePickerProps } from '../src/client/contract/slots.ts'
 import { WorkspacePicker } from '../src/client/WorkspacePicker.tsx'
 import { HeroWorkspace } from '../src/client/HeroWorkspace.tsx'
+import { HeroHost } from '../src/client/HeroHost.tsx'
 import { LOCAL_HOST_REF, type SessionHostInfo } from '../src/client/session-hosts.ts'
 import { zh } from '../src/client/locales.ts'
 
@@ -96,6 +97,7 @@ function mount(
   workspaceTitle?: WorkspacePickerProps['workspaceTitle'],
   hostDirectory?: WorkspacePickerProps['hostDirectory'],
   allowAddWorkspace = onAddWorkspace === undefined,
+  selectedId?: WorkspaceId,
 ) {
   const onPick = vi.fn()
   const onClose = vi.fn()
@@ -118,6 +120,7 @@ function mount(
       workspaceTitle={workspaceTitle}
       allowAddWorkspace={allowAddWorkspace}
       hostDirectory={hostDirectory}
+      selectedId={selectedId}
       onAddWorkspace={onAddWorkspace}
       {...allowAllAccess}
       {...responsiveHooks()} {...themeHooks()}
@@ -132,6 +135,10 @@ function mount(
   const view = render(renderPicker())
   return {
     view, onPick, onClose, createWorkspace, probe, occupancy, anchor: anchorRef.current,
+    setDirectory: (next: WorkspacePickerProps['hostDirectory']) => {
+      hostDirectory = next
+      view.rerender(renderPicker())
+    },
     rerenderItems: (nextItems: readonly WorkspaceView[]) => {
       currentItems = nextItems
       view.rerender(renderPicker())
@@ -148,6 +155,60 @@ function chooseAdd(): void {
 }
 
 describe('WorkspacePicker', () => {
+  it('searches Hosts and skips offline targets while keeping focus in the field', async () => {
+    const local: SessionHostInfo = { ref: LOCAL_HOST_REF, label: 'Local Host', phase: 'ready', generation: 1,
+      capabilities: { connectBlank: true } }
+    const remote = { ...local, label: 'Edge', ref: { providerId: 'zen', hostId: 'edge' } }
+    const hosts = [local, { ...remote, phase: 'offline' as const, ref: { ...remote.ref, hostId: 'down' } }, remote]
+    const switchHost = vi.fn(async () => {}).mockRejectedValueOnce(new Error('Connection failed'))
+    render(<HeroHost draftAvailable={false} useHeroHosts={hook({ hosts, pendingProviders: [] })} useOpeningHero={hook(null)}
+      useSessions={hook(sessions)} useWorkspaces={hook(workspaceState([]))}
+      useSessionStatus={hook(noPendingInteraction)} useSessionRetainInfo={() => undefined}
+      usePanelInfo={usePanelInfo} useContextMenu={contextMenuHook()} useResource={useResource}
+      {...allowAllAccess} {...responsiveHooks()} {...themeHooks()}
+      owner={vi.fn()} readTargets={vi.fn()} createOnHost={vi.fn()} switchHost={switchHost} reportFailure={vi.fn()}
+      renderWorkspace={() => null} t={t}>{null}</HeroHost>)
+    fireEvent.click(screen.getByTestId('hero-host'))
+    const field = screen.getByRole('searchbox', { name: '搜索 Host' })
+    const highlighted = () => document.getElementById(field.getAttribute('aria-activedescendant')!)
+    expect(highlighted()?.textContent).toBe('本机')
+    fireEvent.keyDown(field, { key: 'ArrowDown' })
+    expect(highlighted()?.textContent).toBe('Edge')
+    expect(document.activeElement).toBe(field)
+    fireEvent.change(field, { target: { value: 'no-such-host' } })
+    expect(screen.getByRole('status').textContent).toBe('未找到匹配的 Host')
+    fireEvent.keyDown(field, { key: 'Enter' })
+    expect(switchHost).not.toHaveBeenCalled()
+    fireEvent.change(field, { target: { value: 'edge' } })
+    await act(async () => { fireEvent.keyDown(field, { key: 'Enter' }) })
+    expect(switchHost).toHaveBeenCalledExactlyOnceWith(remote.ref, expect.any(AbortSignal))
+    expect(screen.getByRole('alert').textContent).toBe('Connection failed')
+    expect(document.activeElement).toBe(field)
+    await act(async () => { fireEvent.keyDown(field, { key: 'Enter' }) })
+    expect(switchHost).toHaveBeenCalledTimes(2)
+    expect(screen.queryByRole('searchbox')).toBeNull()
+  })
+
+  it('keeps the typed query while loading and resets the highlight to the selection after clearing', () => {
+    const b = mount([], undefined, undefined, undefined, undefined, undefined, 'loading', false, wid('beta'))
+    const field = screen.getByRole('searchbox')
+    const highlighted = () => document.getElementById(field.getAttribute('aria-activedescendant')!)
+    fireEvent.change(field, { target: { value: 'al' } })
+    fireEvent.keyDown(field, { key: 'Enter' })
+    expect(b.onPick).not.toHaveBeenCalled()
+    b.setDirectory([workspace('alpha'), workspace('beta')])
+    expect(highlighted()?.textContent).toBe('alpha')
+    fireEvent.change(field, { target: { value: '' } })
+    expect(highlighted()?.textContent).toBe('beta')
+    fireEvent.keyDown(field, { key: 'ArrowUp' })
+    expect(highlighted()?.textContent).toBe('alpha')
+    fireEvent.keyDown(field, { key: 'Enter', isComposing: true })
+    fireEvent.keyDown(field, { key: 'Enter', repeat: true })
+    expect(b.onPick).not.toHaveBeenCalled()
+    fireEvent.keyDown(field, { key: 'Enter' })
+    expect(b.onPick).toHaveBeenCalledExactlyOnceWith(wid('alpha'))
+  })
+
   it('searches and disambiguates only the selected Host’s original workspace titles and paths', () => {
     const remote = [
       { ...workspace('remote-a', 'Edge · Demo'), originalTitle: 'Demo', path: '/opt/team-a/demo' },
@@ -177,7 +238,7 @@ describe('WorkspacePicker', () => {
       const b = mount([workspace('local')], vi.fn(), occupancySource(), undefined, undefined, undefined, directory, false)
       expect(screen.queryByText('local')).toBeNull()
       expect(screen.queryByText('添加工作区…')).toBeNull()
-      expect(screen.queryByRole('searchbox')).toBeNull()
+      expect(Boolean(screen.queryByRole('searchbox'))).toBe(directory === 'loading')
       expect(screen.getByRole<HTMLButtonElement>('menuitem').disabled).toBe(true)
       expect(b.probe.owner?.open).toBe(false)
     })
@@ -227,11 +288,11 @@ describe('WorkspacePicker', () => {
     expect(reportFailure).not.toHaveBeenCalled()
   })
 
-  it('shows the sole workspace without search and clears a query when the list shrinks', () => {
+  it('keeps keyboard search available when the directory shrinks to one workspace', () => {
     const alpha = workspace('alpha', 'Alpha')
     const beta = workspace('beta', 'Beta')
     const b = mount([alpha])
-    expect(screen.queryByRole('searchbox')).toBeNull()
+    expect(screen.getByRole('searchbox')).toBe(document.activeElement)
     expect(screen.getByRole('menuitem', { name: 'Alpha' })).toBeTruthy()
     expect(screen.getByRole('menuitem', { name: '添加工作区…' })).toBeTruthy()
 
@@ -239,7 +300,8 @@ describe('WorkspacePicker', () => {
     fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'Beta' } })
     expect(screen.queryByRole('menuitem', { name: 'Alpha' })).toBeNull()
     b.rerenderItems([alpha])
-    expect(screen.queryByRole('searchbox')).toBeNull()
+    expect(screen.queryByRole('menuitem', { name: 'Alpha' })).toBeNull()
+    fireEvent.change(screen.getByRole('searchbox'), { target: { value: '' } })
     expect(screen.getByRole('menuitem', { name: 'Alpha' })).toBeTruthy()
 
     b.rerenderItems([alpha, beta])
@@ -291,7 +353,8 @@ describe('WorkspacePicker', () => {
     expect(screen.getByRole('menuitem', { name: 'Other 0' })).toBeTruthy()
     fireEvent.change(search, { target: { value: 'release' } })
     fireEvent.keyDown(search, { key: 'ArrowDown' })
-    expect(document.activeElement).toBe(screen.getByRole('menuitem', { name: 'Later Release' }))
+    expect(document.activeElement).toBe(search)
+    expect(search.getAttribute('aria-activedescendant')).toBe(screen.getByRole('menuitem', { name: 'Earlier release' }).id)
     fireEvent.click(screen.getByRole('menuitem', { name: 'Earlier release' }))
     expect(b.onPick).toHaveBeenCalledWith(wid('early'))
   })
