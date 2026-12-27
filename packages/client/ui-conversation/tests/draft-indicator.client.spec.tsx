@@ -28,7 +28,7 @@ function mount(upload?: 'syncing' | 'local') {
 
 function advance(ms: number) { act(() => { vi.advanceTimersByTime(ms) }) }
 
-afterEach(() => { cleanup(); vi.useRealTimers() })
+afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.useRealTimers() })
 
 it('reports pending writes immediately and delays only the progress color for 500 ms', () => {
   const { root, trigger, update } = mount()
@@ -69,25 +69,39 @@ it('keeps manually opened details live and lets the user retry even during the n
   expect(root.dataset.draftTone).toBe('local')
 })
 
-it.each([false, true])('reveals the same failure once and allows new alerts after recovery (dismissed: %s)', (dismissed) => {
-  const { root, trigger, update } = mount()
+it('keeps sync failures silent until explicitly opened and preserves manual retry', async () => {
+  const { root, trigger, update, draft } = mount()
   update('syncing')
   advance(400)
   update('error')
   expect(root.dataset.draftTone).toBe('error')
+  expect(trigger.getAttribute('aria-expanded')).toBe('false')
+  expect(trigger.getAttribute('aria-label')).toBe(zh['shared.error'])
+  vi.stubGlobal('matchMedia', () => ({ matches: true }))
+  fireEvent.pointerEnter(trigger, { pointerType: 'mouse' })
+  advance(600)
+  expect(screen.queryByText(zh['shared.error'])).toBeNull()
+  fireEvent.click(trigger)
   expect(screen.getByRole('status').textContent).toBe(zh['shared.error'])
-  if (dismissed) fireEvent.click(trigger)
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: zh['shared.retry'] })) })
+  expect(draft.retry).toHaveBeenCalledOnce()
+  fireEvent.click(trigger)
   update('syncing', { recovering: true })
   update('error')
   expect(screen.queryByRole('status')).toBeNull()
+  update('synced')
+  update('error')
+  expect(screen.queryByRole('status')).toBeNull()
+})
+
+it('still prompts for delivery decisions and conflicts but closes automatic details on sync failure', () => {
+  const { update } = mount()
   update('unknown')
   expect(screen.getByRole('button', { name: zh['shared.retrySend'] })).toBeTruthy()
   update('conflict', { conflict: { local: 'left', remote: 'right', sent: false, localFiles: [], remoteFiles: [] } })
   expect(screen.getByRole('button', { name: zh['shared.discard'] })).toBeTruthy()
-  update('synced')
-  expect(screen.queryByRole('status')).toBeNull()
   update('error')
-  expect(screen.getByRole('status')).toBeTruthy()
+  expect(screen.queryByRole('status')).toBeNull()
 })
 
 it('allows removal of missing files immediately without hiding them behind the progress delay', () => {

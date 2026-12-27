@@ -129,6 +129,25 @@ it('saves confirmed words after cancelling a long composition without advertisin
   check()
 })
 
+it('shows a failed save by color only until the user opens the indicator to retry', async () => {
+  const { scaffold, pages: [first, other], check } = await windows()
+  const id = await create(first)
+  await first.locator('[data-draft-status="synced"]').waitFor()
+  await first.route('**/api/session/writeDraft', route => route.fulfill({ status: 422 }), { times: 1 })
+  await editor(first).fill('主动重试')
+  const indicator = first.locator('[data-draft-tone="error"] [data-draft-indicator]')
+  await indicator.hover({ timeout: 5000 })
+  await first.evaluate(() => new Promise<void>(resolve => setTimeout(resolve, 500)))
+  expect(await indicator.getAttribute('aria-expanded')).toBe('false')
+  expect(await first.getByText(/Draft could not be saved/).count()).toBe(0)
+  await indicator.click()
+  await first.getByRole('button', { name: 'Retry', exact: true }).click({ timeout: 5000 })
+  await first.locator('[data-draft-status="synced"]').waitFor({ timeout: 5000 })
+  await openDraft(other, id, scaffold)
+  await expectInput(other, '主动重试')
+  check()
+})
+
 it.each([false, true])('recovers a transient draft write without duplicating an acknowledged revision, persisted: %s', async (persisted) => {
   const { scaffold, pages: [first, other], check } = await windows()
   const id = await create(first)

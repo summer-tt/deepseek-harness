@@ -117,8 +117,9 @@ export function SharedDraftIndicator({ draft, t, upload, retryUploads }: PropsLo
   const panel = useRef<HTMLDivElement>(null)
   const panelId = useId()
   const missing = pending?.find(file => file.missing)
-  const failure = status === 'conflict' || status === 'error' || status === 'unknown'
-  const attention = failure ? status : missing && `missing:${missing.key}`
+  const decision = status === 'conflict' || status === 'unknown'
+  const quiet = status === 'error' || status === 'local' || recovering || uploadRetry
+  const attention = decision ? status : !quiet && missing ? `missing:${missing.key}` : undefined
   const progressing = !attention && (status === 'syncing' || status === 'uploading')
   const [showProgress, setShowProgress] = useState(false)
   useEffect(() => {
@@ -126,7 +127,7 @@ export function SharedDraftIndicator({ draft, t, upload, retryUploads }: PropsLo
     const timer = setTimeout(() => { setShowProgress(true) }, DRAFT_PROGRESS_DELAY_MS)
     return () => { clearTimeout(timer) }
   }, [progressing])
-  const tone = progressing && !showProgress ? 'neutral' : missing && !failure ? 'local' : status
+  const tone = progressing && !showProgress ? 'neutral' : missing && !decision && !quiet ? 'local' : status
   const [mode, setMode] = useState<'manual' | 'auto'>()
   const lastAlert = useRef<string | undefined>(undefined)
   const open = mode !== undefined
@@ -222,7 +223,7 @@ export function SharedDraftIndicator({ draft, t, upload, retryUploads }: PropsLo
   const message = t(conflict?.sent ? 'shared.sent' : uploadRetry ? 'shared.uploadRetry' : recovering ? 'shared.recovering' : `shared.${status}`)
   const label = viewers > 1 ? `${message} · ${t('shared.others')} ${viewers - 1}` : message
   return <div ref={root} className={css.draftStatus} data-draft-status={status} data-draft-tone={tone} data-composer-overlay>
-    <Tooltip label={label} side="top" align="end" delayMs={300} disabled={open} portal>
+    <Tooltip label={label} side="top" align="end" delayMs={300} disabled={open || !!quiet} portal>
       <button ref={trigger} type="button" className={css.draftIndicator} data-draft-indicator
         aria-label={label} aria-expanded={open} aria-controls={open ? panelId : undefined}
         onMouseDown={(event) => { event.preventDefault() }} onClick={() => { setMode(open ? undefined : 'manual') }} />
