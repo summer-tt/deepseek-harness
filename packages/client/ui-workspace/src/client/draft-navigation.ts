@@ -87,18 +87,20 @@ export class DraftNavigation {
     await conversation.flushDraft(id)
   }
 
+  private explicitHost(workspaceId: WorkspaceId, ref: SessionHostRef): SessionHost {
+    const hosts = this.ctx.get('sessionHosts')
+    const host = hosts?.resolve(ref)
+    if (!hosts || !host || hosts.forWorkspace(workspaceId) !== host) throw this.unavailable()
+    return host
+  }
+
   private async resolveHost(
-    workspaceId: WorkspaceId, ref: SessionHostRef | undefined, signal: AbortSignal,
+    workspaceId: WorkspaceId, signal: AbortSignal,
   ): Promise<SessionHost | undefined> {
     const hosts = this.ctx.get('sessionHosts')
     if (!hosts) {
-      if (ref || !this.workspaces.list.getSnapshot().items.some(item => item.workspaceId === workspaceId)) throw this.unavailable()
+      if (!this.workspaces.list.getSnapshot().items.some(item => item.workspaceId === workspaceId)) throw this.unavailable()
       return undefined
-    }
-    if (ref) {
-      const host = hosts.resolve(ref)
-      if (!host || hosts.forWorkspace(workspaceId) !== host) throw this.unavailable()
-      return host
     }
     let owner = hosts.forWorkspace(workspaceId)
     if (!owner) {
@@ -139,14 +141,20 @@ export class DraftNavigation {
     if (this.pending?.key === key) return this.pending.task
     const signal = this.start()
     const before = AbortSignal.any([signal, this.ctx.layout.beginNavigation()])
-    const task = (async () => {
-      const host = await this.resolveHost(workspace, ref, before)
+    const opening = Promise.withResolvers<void>()
+    const task = opening.promise
+    this.pending = { key, task }
+    const connect = async () => {
+      const host = ref ? this.explicitHost(workspace, ref) : await this.resolveHost(workspace, before)
       before.throwIfAborted()
       const scope = this.scope(host)
       const connection = this.connection(host)
       const retryKey = JSON.stringify([key, scope])
       if (hero && (!host || host.draftScope !== hero.scope)) throw this.unavailable()
-      if (current !== undefined && (save || this.ctx.get('conversation')?.flushDraft)) await this.flush(current, !save)
+      const conversation = this.ctx.get('conversation')
+      if (current !== undefined && (save || conversation?.flushDraft)) {
+        if (save || !hero || !conversation?.input.canLeaveImmediately?.(current)) await this.flush(current, !save)
+      }
       before.throwIfAborted()
       const saved = save && current !== undefined ? await this.read(current, before) : undefined
       if (saved && !saved.document && !saved.configured) throw this.unavailable()
@@ -181,13 +189,13 @@ export class DraftNavigation {
         this.canReturn.set(true)
       }
       this.picker.set(null)
-    })().catch((reason: unknown) => {
+    }
+    opening.resolve(connect().catch((reason: unknown) => {
       // A definitive authorization refusal retires the allocation. Transport loss does not.
       if (this.pending?.task === task && reason instanceof Error && 'rpcError' in reason
         && (reason.rpcError as { code?: string } | undefined)?.code === 'not-shared') delete this.retry
       throw reason
-    }).finally(() => { if (this.pending?.task === task) delete this.pending })
-    this.pending = { key, task }
+    }).finally(() => { if (this.pending?.task === task) delete this.pending }))
     return task
   }
 
@@ -221,7 +229,7 @@ export class DraftNavigation {
   async open(id: SessionId, workspaceId: WorkspaceId, expectedScope?: string, generation?: string): Promise<void> {
     const signal = AbortSignal.any([this.start(), this.ctx.layout.beginNavigation()])
     if (!this.allowed(id, workspaceId)) throw this.unavailable()
-    const host = await this.resolveHost(workspaceId, undefined, signal)
+    const host = await this.resolveHost(workspaceId, signal)
     const connection = this.connection(host)
     if (expectedScope !== undefined && this.scope(host) !== expectedScope) throw this.unavailable()
     const current = this.navigation.current()

@@ -54,8 +54,15 @@ export interface ComposerKeymapHandlers {
   pasteText(text: string): void
 }
 
-/** Composition state a keydown can trust (see the module doc's Safari note). */
-function isComposingEvent(event: KeyboardEvent, recentlyComposing: () => boolean): boolean {
+/** Keep a composition-closing key with the IME even when it follows compositionend. */
+export const COMPOSITION_END_GUARD_MS = 10
+
+/**
+ * @param event - native keydown on the composer.
+ * @param recentlyComposing - active composition or a late closing key.
+ * @returns whether the IME owns this gesture.
+ */
+export function isComposingEvent(event: KeyboardEvent, recentlyComposing: () => boolean): boolean {
   // keyCode 229 is the legacy IME-composition signal engines emit without isComposing.
   // oxlint-disable-next-line typescript/no-deprecated
   return event.isComposing || event.keyCode === 229 || recentlyComposing()
@@ -236,7 +243,7 @@ export function registerComposerKeymap(editor: LexicalEditor, handlers: Composer
   }
   const onCompositionEnd = (): void => {
     composing = false
-    composingUntil = Date.now() + 10
+    composingUntil = Date.now() + COMPOSITION_END_GUARD_MS
     // The native event can precede the committed draft, including an empty
     // cancellation. The callback also runs when no document text changed.
     editor.update(() => {}, { onUpdate: syncComposition })

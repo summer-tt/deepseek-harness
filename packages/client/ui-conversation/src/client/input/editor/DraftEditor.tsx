@@ -9,9 +9,12 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { InputState } from '../../contract/input.ts'
 import { ComposerContentEditable } from './ComposerContentEditable.tsx'
 import { DecoratorPortals } from './DecoratorPortals.tsx'
+import type { ComposerBarOwnerProps } from '../../contract/slots.ts'
+import { useOpeningEditor } from './opening-draft.ts'
 
 /** Text-area values and the scrollport reference retained by InputBar. */
 export interface DraftEditorProps {
+  readonly opening?: ComposerBarOwnerProps['openingDraft']
   readonly classNames: Readonly<Record<string, string>>
   readonly editor: LexicalEditor | null
   /** Composer-owned ref. A standalone editor uses its own ref. */
@@ -40,10 +43,13 @@ export interface DraftEditorProps {
  * @returns the existing text-area DOM without an additional wrapper.
  */
 export function DraftEditor({
-  classNames: css, editor, editorRef, onEditorBinding, scrollRef, editable, editorDisabled, phase, placeholderText, ariaLabel,
+  classNames: css, editor: sessionEditor, editorRef, onEditorBinding, scrollRef, editable, editorDisabled, phase,
+  placeholderText, ariaLabel, opening,
   workspaceTrigger, workspacePickerOpen, onWorkspaceKeyDown, hint, showPlaceholder, placeholderSessionId, renderSlotChain,
 }: DraftEditorProps): ReactNode {
   const placeholderId = useId()
+  const local = useOpeningEditor(opening)
+  const editor = local?.runtime.editor ?? sessionEditor
   return (
     <div ref={scrollRef} className={css.scroll} data-input-scroll>
       <HoverCardGroup className={css.grow}>
@@ -55,12 +61,14 @@ export function DraftEditor({
           className={clsx(css.input, editorDisabled && css.inputDisabled)}
           data-phase={phase}
           aria-disabled={editorDisabled || undefined}
+          aria-readonly={opening?.input.sendRequested || undefined}
           data-placeholder={placeholderText}
           aria-label={ariaLabel}
           aria-labelledby={showPlaceholder && placeholderSessionId !== undefined ? placeholderId : undefined}
           aria-haspopup={workspaceTrigger ? 'menu' : undefined}
           aria-expanded={workspaceTrigger ? workspacePickerOpen : undefined}
-          tabIndex={workspaceTrigger ? 0 : undefined}
+          tabIndex={workspaceTrigger || opening ? 0 : undefined}
+          {...local?.events}
           onKeyDown={workspaceTrigger ? onWorkspaceKeyDown : undefined}
           style={hint === null ? undefined : { '--dsh-composer-hint': JSON.stringify(hint) } as CSSProperties}
         />

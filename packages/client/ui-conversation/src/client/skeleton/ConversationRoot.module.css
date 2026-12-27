@@ -776,6 +776,10 @@
   display: none;
 }
 
+@media (min-width: 768px) and (not (any-pointer: coarse)) {
+  .composerHero:has([data-hero-status]) .heroWorkspaceRow { padding-right: 60px; }
+}
+
 /* Hero: the composer sits inside the session scroll body; center there so
    the tree seat matches active (sticky footer) without a Root remount. */
 .root[data-phase='hero'] :where(:scope, *) .scrollBody,

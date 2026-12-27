@@ -542,6 +542,7 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
       'conversation.hero.workspace': { kind: 'single', scope: 'root' },
       'conversation.hero.draftTarget': { kind: 'hoc', scope: 'root' },
       'conversation.hero.draftComposer': { kind: 'hoc', scope: 'root' },
+      'conversation.hero.openingBar': { kind: 'single', scope: 'root' },
       'conversation.hero.agentPreset': { kind: 'single', scope: 'session-maybe' },
       'conversation.hero.options': { kind: 'list', scope: 'session' },
     },

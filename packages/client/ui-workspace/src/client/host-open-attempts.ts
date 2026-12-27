@@ -35,10 +35,8 @@ export class HostOpenAttempts {
       return earlier.result
     }
     const owned = pending
-    const result = Promise.resolve().then(() => {
-      signal.throwIfAborted()
-      return attempt.host.connectBlank(request, signal)
-    }).catch((error: unknown) => {
+    const opening = Promise.withResolvers<Awaited<PendingBlank['result']>>()
+    const result = opening.promise.catch((error: unknown) => {
       // Retry a lost response with the same Host-side allocation identity.
       if (owned.get(key) === entry) owned.delete(key)
       throw error
@@ -53,6 +51,12 @@ export class HostOpenAttempts {
     })
     const entry: PendingBlank = { fingerprint, result, settled: false }
     owned.set(key, entry)
+    // Register before calling the provider so reentrant opens join the same request.
+    try {
+      opening.resolve(attempt.host.connectBlank(request, signal))
+    } catch (error) {
+      opening.reject(error)
+    }
     return result
   }
 }

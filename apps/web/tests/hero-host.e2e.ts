@@ -21,10 +21,21 @@ const client = `window.__ModuleLoader__.load({
         { ref, label: '远端主机', icon: '◆', generation: 1, phase: 'ready', capabilities: { connectBlank: true } },
       ] }
       const calls = []
+      let empty = window.emptyPeer
+      let cancelled = false
       const peer = {
         ...local, ref,
+        renderWorkspaceAdder({ renderTarget, onAdded }) {
+          return renderTarget(() => {
+            if (!cancelled) { cancelled = true; return }
+            empty = false
+            onAdded(workspaceId)
+          })
+        },
         async readWorkspaces(signal) {
+          if (window.failPeer) throw new Error('Peer unavailable')
           const baseline = await local.readWorkspaces(signal)
+          if (empty) return { ...baseline, items: [] }
           return { ...baseline, items: baseline.items.map(item => ({ ...item, workspaceId, title: '远端项目' })) }
         },
         async connectBlank(request, signal) {
@@ -48,7 +59,7 @@ const client = `window.__ModuleLoader__.load({
   },
 })`
 
-async function openHero(send = false, options?: { viewport: { width: number; height: number }; hasTouch: boolean }) {
+async function openHero(send = false, options?: { viewport: { width: number; height: number }; hasTouch: boolean }, emptyPeer = false) {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-hero-host-'))
   onTestFinished(() => rm(dir, { recursive: true, force: true }))
   const manifest = join(dir, 'package.json')
@@ -78,6 +89,7 @@ async function openHero(send = false, options?: { viewport: { width: number; hei
   const check = watchConsole(page)
   const workspace = await scaffold.ctx.workspaceRegistry.create(scaffold.workspaceCwd, '本地项目')
   await page.addInitScript(() => { localStorage.setItem('dsh.locale', 'zh') })
+  if (emptyPeer) await page.addInitScript(() => { Object.assign(window, { emptyPeer: true }) })
   await page.goto(scaffold.authenticatedUrl)
   const editor = page.locator('[data-composer-input][contenteditable="true"]').last()
   await editor.waitFor()
@@ -154,10 +166,14 @@ it.each([
   expect([frame, input]).toEqual(before)
   const button = (await indicator.boundingBox())!
   expect(Math.min(button.width, button.height)).toBeGreaterThanOrEqual(options.hasTouch ? 40 : 28)
-  expect(button.x).toBeGreaterThanOrEqual(input!.x + input!.width)
+  if (options.hasTouch) expect(button.x).toBeGreaterThanOrEqual(input!.x + input!.width)
+  else {
+    expect(input!.width).toBeCloseTo(frame!.width - 4, 0)
+    expect(button.y + button.height).toBeLessThanOrEqual(frame!.y)
+  }
   const right = frame!.x + frame!.width - button.x - button.width
   const top = button.y - frame!.y
-  for (const inset of [right, top]) {
+  for (const inset of [right, options.hasTouch ? top : -top - button.height]) {
     expect(inset).toBeGreaterThanOrEqual(0)
     expect(inset).toBeLessThanOrEqual(16)
   }
@@ -184,7 +200,12 @@ it.each([
   const [tallCard, longInput] = await layout()
   const marker = (await indicator.boundingBox())!
   expect(marker.y - tallCard!.y).toBe(top)
-  expect(marker.x).toBeGreaterThanOrEqual(longInput!.x + longInput!.width)
+  if (options.hasTouch) expect(marker.x).toBeGreaterThanOrEqual(longInput!.x + longInput!.width)
+  else {
+    // The scrolled text can extend above the card. Compare with its visible scrollport.
+    const visibleTop = await editor.evaluate(el => el.closest('[data-input-scroll]')!.getBoundingClientRect().top)
+    expect(marker.y + marker.height).toBeLessThanOrEqual(visibleTop)
+  }
   await indicator.focus()
   await page.keyboard.press('Enter')
   await expect.poll(() => indicator.getAttribute('aria-expanded')).toBe('true')
@@ -368,6 +389,7 @@ it('keeps workspace choices under their own button and preserves the current dra
   const menu = page.getByRole('menu')
   const current = menu.getByText('本地项目', { exact: true })
   await current.waitFor()
+  expect(await menu.locator('input').count()).toBe(0)
   expect(await host.getAttribute('aria-expanded')).toBe('false')
   expect(await menu.getByText('远端项目').count()).toBe(0)
   await capture(page, 'workspaces')
@@ -382,6 +404,62 @@ it('keeps workspace choices under their own button and preserves the current dra
   expect(await editor.textContent()).toBe('保留正在编辑的内容')
   expect([...workspace.sessionIds]).toEqual(before)
   expect(await calls()).toEqual([])
+  expect(check.pageErrors).toEqual([])
+})
+
+it('keeps a local allocation and cancels automatic delivery when peer discovery fails', async () => {
+  const { page, host, calls, editor, check } = await openHero()
+  await host.waitFor()
+  await page.locator('[data-draft-status="synced"]').waitFor()
+  await page.evaluate(() => { Object.assign(window, { failPeer: true }) })
+  const release = Promise.withResolvers<undefined>()
+  let allocations = 0
+  await page.route('**/api/session/allocateBlank', async (route) => {
+    allocations++
+    await release.promise
+    await route.continue()
+  })
+  const pending = page.locator('[data-pending-hero]')
+  try {
+    await page.getByRole('button', { name: '新建会话', exact: true }).filter({ hasText: '新会话' }).click()
+    const field = pending.locator('[data-composer-input]')
+    await field.fill('只保留在本机')
+    await field.press('Enter')
+    await pending.getByRole('button', { name: '取消发送' }).waitFor()
+    await host.click()
+    await page.getByRole('menu').getByText('远端主机', { exact: true }).click()
+    await page.getByText(/已取消自动发送/).first().waitFor()
+    expect(await field.isEditable()).toBe(true)
+    expect(await field.textContent()).toBe('只保留在本机')
+    await capture(page, 'cancelled-on-switch')
+  } finally { release.resolve(undefined) }
+  await pending.waitFor({ state: 'detached' })
+  expect(await editor.textContent()).toBe('只保留在本机')
+  expect(allocations).toBe(1)
+  expect(await calls()).toEqual([])
+  expect(check.pageErrors).toEqual([])
+})
+
+it('waits for the first workspace on an empty peer and keeps the peer selected after cancelling add', async () => {
+  const { page, host, calls, check } = await openHero(false, undefined, true)
+  await host.click()
+  const menu = page.getByRole('menu')
+  await menu.getByText('远端主机', { exact: true }).click()
+  await host.getByText('远端主机', { exact: true }).waitFor().catch(async (error: unknown) => {
+    await capture(page, 'empty-host')
+    throw error
+  })
+  const folder = page.getByRole('button', { name: '选择工作区', exact: true })
+  for (let i = 0; i < 2; i++) {
+    await folder.click()
+    const add = menu.getByText(/^添加工作区/)
+    await add.waitFor()
+    expect(await calls()).toEqual([])
+    expect(await menu.getByText('本地项目').count()).toBe(0)
+    await add.click()
+    await menu.waitFor({ state: 'hidden' })
+  }
+  await expect.poll(calls, { timeout: 5000 }).toEqual(['fixture-peer-workspace'])
   expect(check.pageErrors).toEqual([])
 })
 

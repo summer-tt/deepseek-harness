@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from 'vitest'
+import type { ComponentProps } from 'react'
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { makeTranslate } from '@deepseek-ai/dsh-client-test-runtime'
 import type { WorkspaceId } from '@deepseek-ai/dsh-api-workspace-controller/client'
@@ -8,19 +9,34 @@ import { zh } from '../src/client/locales.ts'
 import { LOCAL_HOST_REF } from '../src/client/session-hosts.ts'
 import { PendingComposer } from '../src/client/PendingComposer.tsx'
 import type { HeroInput } from '../src/client/pending-hero.ts'
+import { toolbarPreview } from '../src/client/hero-toolbar.ts'
 
 afterEach(cleanup)
+
+const renderOpeningBar: ComponentProps<typeof PendingComposer>['renderOpeningBar'] = draft => !draft ? 'Ready' : (
+  <div data-pending-hero="" data-composer-card="">
+    {draft.files.map((file, i) => <button key={i} onClick={() => { draft.removeFile(i) }}>{file.name} ×</button>)}
+    {draft.renderStatus()}
+    <textarea autoFocus placeholder={draft.placeholder} defaultValue={draft.input.text} readOnly={draft.input.sendRequested}
+      onChange={(event) => { draft.input.text = event.currentTarget.value; draft.onEdit() }}
+      onKeyDown={draft.onKey} onCompositionStart={() => { draft.onComposition(true) }}
+      onCompositionEnd={() => { draft.onComposition(false) }}
+      onPaste={(event) => { draft.onFiles(Array.from(event.clipboardData.files)) }} />
+    {draft.renderControls(() => { screen.getByRole('textbox').focus() })}
+  </div>
+)
 
 function setup() {
   const input: HeroInput = { text: '', files: [], selection: [0, 0] }
   const readInput = vi.fn(() => input)
   const pending = { title: 'Project', workspace: 'main' as WorkspaceId, host: LOCAL_HOST_REF, failed: false }
   const props = {
+    renderOpeningBar,
     readInput, composing: vi.fn(), picking: vi.fn(), retry: vi.fn(), back: vi.fn(), t: makeTranslate(zh, commonZh),
     usePendingHero: <S,>(selector: (state: typeof pending) => S) => selector(pending),
     pendingLayout: { bar: '', card: '', editor: '', controls: '', attach: '', send: '', placeholder: 'Write', addImages: 'Images' },
   }
-  const component = (draftAvailable = true) => <PendingComposer {...props} draftAvailable={draftAvailable}>Ready</PendingComposer>
+  const component = (draftAvailable = true) => <PendingComposer {...props} draftAvailable={draftAvailable} />
   const view = render(component())
   const field = screen.getByRole('textbox')
   const type = (value: string) => fireEvent.change(field, { target: { value } })
@@ -28,6 +44,30 @@ function setup() {
   const button = (name: string) => screen.getByRole('button', { name })
   return { ...props, field, input, type, enter, button, pending, render: (ready = true) => { view.rerender(component(ready)) } }
 }
+
+it('reveals the return action without replacing the opening editor', () => {
+  const { button, back, field } = setup()
+  const dot = button(zh['hero.connecting'])
+  expect(dot.getAttribute('aria-expanded')).toBe('false')
+  fireEvent.click(dot)
+  expect(dot.getAttribute('aria-expanded')).toBe('true')
+  expect(screen.getByRole('textbox')).toBe(field)
+  fireEvent.click(button(zh['hero.return']))
+  expect(back).toHaveBeenCalledOnce()
+})
+
+it('keeps only toolbar dimensions from the selected Session', () => {
+  render(<div data-conversation-variant="main" data-conversation-session="previous">
+    <div data-composer-card="">
+      <div data-composer-input="">private draft</div>
+      <div data-hero-modes=""><button type="button" id="old">Permission</button></div>
+      <div data-hero-controls=""><button type="button">Model</button></div>
+    </div>
+  </div>)
+  expect(toolbarPreview('other')).toBeUndefined()
+  const empty = { width: 0, height: 0, buttons: [] }
+  expect(toolbarPreview('previous')).toEqual({ modes: empty, controls: empty })
+})
 
 it('focuses the local draft and lets the user cancel a queued message by keyboard or button', () => {
   const { field, input, type, enter, button, back, render } = setup()
@@ -59,6 +99,7 @@ it('leaves composition, modified Enter, blank text and commands for the editor',
   enter()
   type(' /help')
   enter()
+  expect(screen.getByRole('status').textContent).toBe(zh['hero.confirmWhenReady'])
   expect(button(zh['hero.queue']).hasAttribute('disabled')).toBe(true)
   fireEvent.compositionStart(field)
   type('消息')
@@ -67,9 +108,22 @@ it('leaves composition, modified Enter, blank text and commands for the editor',
   expect(composing.mock.calls).toEqual([[true], [false]])
   expect(enter({ shiftKey: true })).toBe(true)
   enter({ isComposing: true })
-  enter({ keyCode: 229 })
   enter({ repeat: true })
   expect(input.sendRequested).toBeFalsy()
+})
+
+it('explains plain Enter without scheduling accelerated delivery or swallowing Shift+Enter', () => {
+  const { input, type, enter } = setup()
+  type('hello')
+  expect(enter({ metaKey: true })).toBe(false)
+  expect(enter({ ctrlKey: true })).toBe(false)
+  expect(enter({ shiftKey: true })).toBe(true)
+  expect(input.sendRequested).toBeFalsy()
+  expect(screen.getByRole('status').textContent).toBe(zh['hero.plainEnter'])
+  type('updated')
+  expect(screen.getByRole('status').textContent).toBe(zh['hero.connecting'])
+  enter()
+  expect(input.sendRequested).toBe(true)
 })
 
 it('preserves selected and pasted images for confirmation and ignores late selections after navigation', () => {
@@ -87,6 +141,7 @@ it('preserves selected and pasted images for confirmation and ignores late selec
   enter()
   expect(input.sendRequested).toBeFalsy()
   expect(input.files).toEqual([image])
+  expect(screen.getByRole('status').textContent).toBe(zh['hero.confirmWhenReady'])
   fireEvent.click(button('sample.png ×'))
   expect(input.files).toEqual([])
   fireEvent.paste(field, { clipboardData: { files: [image] } })
