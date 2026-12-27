@@ -19,6 +19,7 @@
     "src/blank-allocation.ts",
     "src/model-preferences.ts",
     "src/shared-drafts/index.ts",
+    "src/shared-drafts/stash.ts",
     "src/shared-drafts/blobs.ts",
     "src/shared-drafts/storage.ts",
     "src/first-prompt.ts",

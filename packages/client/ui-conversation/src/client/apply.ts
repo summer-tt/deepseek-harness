@@ -37,6 +37,7 @@ import type { IConversation } from './service.ts'
 import { ComposerBlockRegistry } from './input/blocks.ts'
 import type { ComposerBlock } from './contract/composer-blocks.ts'
 import { InputHub } from './input/hub.ts'
+import { getStashActions } from './stash.ts'
 import { createComposerFileIntake } from './input/file-intake.ts'
 import { ComposerSubmissionPolicy } from './input/submission-policy.ts'
 import { SessionOutbox, showOutboxRow, type OfflinePrompt } from './outbox/session-outbox.ts'
@@ -701,6 +702,11 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
       return {
         registerFileIntake: fileIntake,
         keyboard: shell,
+        getStashActions: () => getStashActions(ctx, sessionId, () => {
+          if (!sessions.binding(sessionId) || inputHub.draftSuspended(sessionId) || shell.editingQueue
+            || inputHub.queueImagesHidden(sessionId) || inputHub.shell(sessionId) !== shell) return undefined
+          return shell.sharedDraft
+        }),
         addFiles: (files, directories = new Set()) => {
           if (sessions.binding(sessionId) === undefined || inputHub.draftSuspended(sessionId)) return t('file.sessionUnavailable')
           const { phase } = shell.snapshot

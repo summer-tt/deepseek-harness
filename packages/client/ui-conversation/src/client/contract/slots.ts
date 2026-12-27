@@ -663,6 +663,8 @@ export interface ComposerBarInjected {
   /** Transferred queued-message edit the resident composer carries, for a bound Session. */
   queueEditor?: import('./queue-edit.ts').QueueEditorActions
   keyboard: ComposerKeyboard | undefined
+  /** Resolve the current authorization and draft only when the user requests Stash. */
+  getStashActions?: () => import('../stash.ts').StashActions | undefined
   /**
    * Register one picked batch; resolves to the rejection copy or null. Where
    * the browser shell reports host paths (the Desktop application), files

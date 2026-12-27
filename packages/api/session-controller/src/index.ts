@@ -21,6 +21,7 @@ import { SessionCommandController, hasPromptContent } from './commands.ts'
 import { BlankAllocation } from './blank-allocation.ts'
 import { ModelPreferences } from './model-preferences.ts'
 import { SharedDraftStore } from './shared-drafts/index.ts'
+import { draftStash, type StashTarget } from './shared-drafts/stash.ts'
 import type { SessionFirstPromptHooks, SessionFirstPromptRequest, SessionFirstPromptValue } from './first-prompt.ts'
 import { resolveSessionResource } from './session-resource.ts'
 import { SessionControlController } from './control.ts'
@@ -57,6 +58,7 @@ import type {
   SessionAllocateBlankRequest, SessionAllocateBlankValue,
   SessionDraftRequest, SessionWriteDraftRequest, SessionDraftValue,
   SessionDraftListRequest, SessionDraftListValue, SessionDraftBlobRequest, SessionDraftBlobValue,
+  DraftStashRequest, DraftStashValue,
   SessionEventsPage, SessionPageRequest, SessionEventFrame, SessionObserveEventRequest,
   SessionProjectionFrame, SessionStateRequest, SessionState, SessionWaitRequest, SessionWaitValue,
   SessionPromptRequest,
@@ -684,6 +686,88 @@ export class SessionController extends TypertRemoteService {
   async draftBlob(request: SessionDraftBlobRequest, signal: AbortSignal): Promise<SessionDraftBlobValue> {
     const store = this.storeFor(await this.draftSession('session/draftBlob', signal, request))
     return store.draftBlob(request, signal)
+  }
+
+  /**
+   * Manage complete portable drafts in one authorized Workspace.
+   * @param request - operation, Workspace and optional target Session revision.
+   * @param signal - abort when access is revoked or the client disconnects.
+   * @returns a filtered page, a snapshot, one blob chunk or a mutation receipt.
+   */
+  @Remote
+  draftStash(request: DraftStashRequest, signal: AbortSignal): Promise<DraftStashValue> {
+    return this.runDraftStash(request, signal)
+  }
+
+  /**
+   * Trusted relay entry point. Restrict even list counts to directly shared source Sessions.
+   * @param request - stash operation on local Workspace and Session identifiers.
+   * @param signal - cancellation of the authenticated relay connection.
+   * @param allows - current direct Session share check for this peer.
+   * @returns the result filtered by the current share policy.
+   */
+  async draftStashAuthorized(request: DraftStashRequest, signal: AbortSignal,
+    allows: (sessionId: string) => boolean): Promise<DraftStashValue> {
+    return this.runDraftStash(request, signal, allows)
+  }
+
+  private async runDraftStash(request: DraftStashRequest, signal: AbortSignal,
+    allows?: (sessionId: string) => boolean): Promise<DraftStashValue> {
+    const action = 'session/draftStash'
+    const { workspaceId, sessionId, draftGeneration } = request
+    const root = this.draftRoot(action, signal, sessionId)
+    const targetAction = ['stash', 'restore', 'check', 'upload'].includes(request.action)
+    if (targetAction !== (sessionId !== undefined) || (targetAction && !draftGeneration)) {
+      throw new RemoteError('gateway/bad-request', 'Invalid stash target.', {})
+    }
+    const authorize = (): void => {
+      this.draftRoot(action, signal, sessionId)
+      if (!this.ctx.remoteAccess.allows({ kind: 'workspace', id: workspaceId })
+        || (sessionId !== undefined && (allows?.(sessionId) === false
+          || !this.commands.requireWorkspace(workspaceId).sessionIds.includes(sessionId)
+          || this.ctx.workspaceRegistry.archivedSessionIds.includes(sessionId)))) {
+        throw new RemoteError('remote-access/denied', 'Stash unavailable.', { action, reason: 'no-allow' })
+      }
+    }
+    authorize()
+    const workspace = this.commands.requireWorkspace(workspaceId)
+    let target: StashTarget | undefined
+    if (sessionId !== undefined && draftGeneration) {
+      const directory = await this.draftSession(action, signal, { sessionId, draftGeneration })
+      const live = this.ctx.sessions.get(sessionId)
+      if (live && request.version === 0 && !await this.ctx.sessions.flush(live)) {
+        throw new RemoteError('gateway/internal', 'Could not persist the draft Session.', {})
+      }
+      target = { sessionId, directory, store: this.storeFor(directory) }
+    }
+    const guard = (): void => {
+      authorize()
+      if (this.commands.requireWorkspace(workspaceId) !== workspace) {
+        throw new RemoteError('gateway/bad-request', 'Workspace changed.', {})
+      }
+    }
+    // A peer's share of a recreated Session must never expose the original Session's private input.
+    // Local owners retain their independent backups even without the original Session.
+    const generations = new Map<SessionId, string>()
+    const members = allows ? new Set(workspace.sessionIds) : undefined
+    const result = await draftStash(root, request, target, signal, guard, (id, generation) => {
+      if (!allows) return true
+      if (!members?.has(id) || !allows(id) || this.ctx.workspaceRegistry.archivedSessionIds.includes(id)) return false
+      if (generation === undefined) return true
+      const live = this.ctx.sessions.get(id)
+      return (live ? basename(this.draftScope(root, live.header)) : generations.get(id)) === generation
+    }, allows && (async (id) => {
+      if (this.ctx.sessions.get(id)) return
+      try {
+        using observed = await this.ctx.sessionQuery.observeSession(id, { projectionMode: 'none', signal })
+        generations.set(id, basename(this.draftScope(root, observed.header)))
+      } catch {
+        // Missing or unverifiable Sessions cannot authorize peer access to any backup.
+        signal.throwIfAborted()
+      }
+    }))
+    guard()
+    return result
   }
 
   /**

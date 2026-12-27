@@ -672,6 +672,18 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface DraftInitializationOptions {\n    readonly prompt?: string;\n    readonly clearPreviousDraft?: boolean;\n    readonly whenDraftExists?: \'replace\' | \'append\' | \'keep\';\n}',
   },
   {
+    name: 'DraftStashItem',
+    declaration: 'export interface DraftStashItem {\n    readonly id: string;\n    readonly createdAt: number;\n    readonly preset?: string;\n    readonly title?: string;\n    readonly summary: string;\n    readonly attachmentCount: number;\n    readonly imageCount: number;\n}',
+  },
+  {
+    name: 'DraftStashRequest',
+    declaration: 'export interface DraftStashRequest {\n    readonly workspaceId: WorkspaceId;\n    readonly action: \'list\' | \'read\' | \'blob\' | \'claim\' | \'finish\' | \'release\' | \'delete\' | \'rename\' | \'stash\' | \'restore\' | \'check\' | \'upload\';\n    readonly sessionId?: SessionId;\n    readonly draftGeneration?: string;\n    readonly version?: number;\n    readonly requestId?: string;\n    readonly id?: string;\n    readonly blobId?: string;\n    readonly offset?: number;\n    readonly total?: number;\n    readonly data?: string;\n    readonly document?: string;\n    readonly summary?: string;\n    readonly attachmentCount?: number;\n    readonly title?: string;\n    readonly preset?: string;\n    readonly cursor?: string;\n    readonly search?: string;\n}',
+  },
+  {
+    name: 'DraftStashValue',
+    declaration: 'export interface DraftStashValue {\n    readonly items?: readonly DraftStashItem[];\n    readonly cursor?: string;\n    readonly total?: number;\n    readonly item?: DraftStashItem;\n    readonly document?: string;\n    readonly blob?: SessionDraftBlobValue;\n    readonly draft?: SessionDraftValue;\n}',
+  },
+  {
     name: 'DurableHistoryWindow',
     declaration: 'export interface DurableHistoryWindow {\n    readonly header: SessionWireHeader;\n    readonly historyVersion?: string;\n    readonly viewKey?: object;\n    readonly cachedTailComplete?: true;\n    readonly entries: readonly SessionLiveEventEntry[];\n    readonly hasMore: boolean;\n}',
   },
@@ -785,7 +797,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'ISessions',
-    declaration: 'export interface ISessions {\n    readonly list: ObservableSnapshot<SessionListState>;\n    retryTitleSync?(sessionId: SessionId): void;\n    retain(target: SessionTarget, options: SessionRetainOptions): SessionReference;\n    using<T>(target: SessionTarget, options: SessionRetainOptions, operation: (reference: SessionReference) => T | Promise<T>): Promise<T>;\n    retainInfo(id: SessionId): ObservableSnapshot<SessionRetainInfo>;\n    readonly searchResultLimit: number;\n    create(opts?: {\n        useModelPreferences?: boolean;\n        workspaceId?: WorkspaceId;\n        cwd?: string;\n        sessionId?: SessionId;\n        agentPreset?: string;\n    }): Promise<SessionId>;\n    allocateBlank?(request: SessionAllocateBlankRequest, signal?: AbortSignal): Promise<SessionId>;\n    connectLocalBlank?(request: SessionLocalBlankRequest, signal?: AbortSignal): Promise<SessionId>;\n    subagentAddress(id: SessionId): SubagentAddress | undefined;\n    refreshProjections(sessionId: SessionId): Promise<void>;\n    refresh(): Promise<void>;\n    search(query: string, signal: AbortSignal): Promise<RemoteResult<{\n        items: SessionSearchResultItem[];\n        hasMore: boolean;\n    }>>;\n    fork(opts: {\n        sessionId: SessionId;\n        atSeq?: number;\n        increaseTitle?: boolean;\n        onCreated?: (childId: SessionId) => void;\n        allowMigration?: boolean;\n        origin?: \'side\';\n    }): Promise<SessionId>;\n    scope(id: SessionId): AgentContext | undefined;\n    scopeOf(ctx: Context): SessionId | undefined;\n    sessionOf(ctx: Context): SessionFace | undefined;\n    binding(id: SessionId): SessionBinding | undefined;\n}',
+    declaration: 'export interface ISessions {\n    readonly list: ObservableSnapshot<SessionListState>;\n    retryTitleSync?(sessionId: SessionId): void;\n    retain(target: SessionTarget, options: SessionRetainOptions): SessionReference;\n    using<T>(target: SessionTarget, options: SessionRetainOptions, operation: (reference: SessionReference) => T | Promise<T>): Promise<T>;\n    retainInfo(id: SessionId): ObservableSnapshot<SessionRetainInfo>;\n    readonly searchResultLimit: number;\n    create(opts?: {\n        useModelPreferences?: boolean;\n        workspaceId?: WorkspaceId;\n        cwd?: string;\n        sessionId?: SessionId;\n        agentPreset?: string;\n    }): Promise<SessionId>;\n    allocateBlank?(request: SessionAllocateBlankRequest, signal?: AbortSignal): Promise<SessionId>;\n    draftStash?(request: DraftStashRequest, signal?: AbortSignal): Promise<RemoteResult<DraftStashValue>>;\n    connectLocalBlank?(request: SessionLocalBlankRequest, signal?: AbortSignal): Promise<SessionId>;\n    subagentAddress(id: SessionId): SubagentAddress | undefined;\n    refreshProjections(sessionId: SessionId): Promise<void>;\n    refresh(): Promise<void>;\n    search(query: string, signal: AbortSignal): Promise<RemoteResult<{\n        items: SessionSearchResultItem[];\n        hasMore: boolean;\n    }>>;\n    fork(opts: {\n        sessionId: SessionId;\n        atSeq?: number;\n        increaseTitle?: boolean;\n        onCreated?: (childId: SessionId) => void;\n        allowMigration?: boolean;\n        origin?: \'side\';\n    }): Promise<SessionId>;\n    scope(id: SessionId): AgentContext | undefined;\n    scopeOf(ctx: Context): SessionId | undefined;\n    sessionOf(ctx: Context): SessionFace | undefined;\n    binding(id: SessionId): SessionBinding | undefined;\n}',
   },
   {
     name: 'KeyedHooksSources',
@@ -1046,6 +1058,18 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'SessionCommandsRemote',
     declaration: 'export interface SessionCommandsRemote {\n    execute(agentId: SessionId, line: string, attachments: readonly CommandSubmitAttachment[], signal?: AbortSignal): Promise<RemoteResult<object | undefined>>;\n}',
+  },
+  {
+    name: 'SessionDraftBlobValue',
+    declaration: 'export interface SessionDraftBlobValue {\n    readonly blobId: string;\n    readonly offset: number;\n    readonly total: number;\n    readonly data?: string;\n}',
+  },
+  {
+    name: 'SessionDraftSummary',
+    declaration: 'export interface SessionDraftSummary {\n    readonly sessionId: SessionId;\n    readonly generation?: string;\n    readonly configured?: boolean;\n    readonly version: number;\n    readonly updatedAt: number;\n    readonly summary: string;\n    readonly attachmentCount: number;\n    readonly title?: string;\n    readonly viewers: number;\n}',
+  },
+  {
+    name: 'SessionDraftValue',
+    declaration: 'export interface SessionDraftValue extends SessionDraftSummary {\n    readonly document: string;\n    readonly sentVersion?: number;\n}',
   },
   {
     name: 'SessionEventChange',

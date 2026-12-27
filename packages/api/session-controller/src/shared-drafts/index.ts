@@ -95,6 +95,21 @@ export class SharedDraftStore {
     return this.settle(record, await this.receipt(id, record.pending.requestId))
   }
 
+  /** Serialize a portable draft replacement with native saves, uploads and submissions. */
+  replaceFromStash(id: SessionId, signal: AbortSignal,
+    replace: (current: DraftRecord) => Promise<DraftRecord | undefined>): Promise<SessionDraftValue | undefined> {
+    return this.locked(id, async () => {
+      const current = await this.recover(id)
+      const next = await replace(current)
+      if (!next) return undefined
+      if (next !== current) {
+        this.notify(id)
+        if (current.attachmentCount) await removeUnusedBlobs(this.directory, current, next)
+      }
+      return this.snapshot(next)
+    }, signal)
+  }
+
   /**
    * Read the latest draft and check the native receipt if a send was interrupted.
    * @param request - authorized Session.
