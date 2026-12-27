@@ -18,7 +18,7 @@ import type { ChangeEvent, KeyboardEvent, MouseEvent } from 'react'
 import clsx from 'clsx'
 import { ComposerCommandTrigger } from './ComposerCommandTrigger.tsx'
 import {
-  Button, focusWithoutRing, IconTriangleRightFillRegular, IconWarningOutlineRegular, Toast, Tooltip,
+  Button, focusWithoutRing, IconTriangleRightFillRegular, IconWarningOutlineRegular, Toast, Tooltip, useDismissOnOutsidePointer,
 } from '@deepseek-ai/dsh-client-ui-primitives/client'
 // Type-only: the `useMobile` standard prop merge.
 import type {} from '@deepseek-ai/dsh-client-ui-responsive/client'
@@ -96,10 +96,47 @@ function QueueEditNotice({ state, actions, canRecover, missingImages, t }: Props
 
 const SEND_PROGRESS_DELAY_MS = 250
 
-function SharedDraftNotice({ draft, t }: PropsLocale<'conversation'> & { draft: SharedDraft }) {
+function SharedDraftIndicator({ draft, t }: PropsLocale<'conversation'> & { draft: SharedDraft }) {
   const subscribe = useCallback((listener: () => void) => draft.view.subscribe(listener), [draft])
   const { status, viewers, conflict, pending } = useSyncExternalStore(subscribe, () => draft.view.getSnapshot())
+  const root = useRef<HTMLDivElement>(null)
+  const trigger = useRef<HTMLButtonElement>(null)
+  const panel = useRef<HTMLDivElement>(null)
+  const panelId = useId()
+  const missing = pending?.some(file => file.missing) === true
+  const attention = status === 'conflict' || status === 'error' || status === 'unknown' || missing
+  const [open, setOpen] = useState(attention)
   const [feedback, setFeedback] = useState('')
+  useDismissOnOutsidePointer(root, open, setOpen)
+  useEffect(() => { setOpen(attention); setFeedback('') }, [attention, status])
+  useLayoutEffect(() => {
+    const surface = panel.current
+    const anchor = root.current
+    if (!open || !surface || !anchor) return
+    const place = () => {
+      const bounds = anchor.getBoundingClientRect()
+      const above = bounds.top - 12
+      const below = window.innerHeight - bounds.bottom - 12
+      surface.toggleAttribute('data-below', above < surface.offsetHeight && below > above)
+    }
+    place()
+    const observer = new ResizeObserver(place)
+    observer.observe(surface)
+    window.addEventListener('resize', place)
+    return () => { observer.disconnect(); window.removeEventListener('resize', place) }
+  }, [open])
+  useEffect(() => {
+    if (!open) return
+    const dismiss = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== 'Escape') return
+      event.stopPropagation()
+      event.preventDefault()
+      if (root.current?.contains(document.activeElement)) trigger.current?.focus({ preventScroll: true })
+      setOpen(false)
+    }
+    document.addEventListener('keydown', dismiss, true)
+    return () => { document.removeEventListener('keydown', dismiss, true) }
+  }, [open])
   const run = useCallback((action: () => Promise<void>, success = '') => {
     setFeedback('')
     void Promise.resolve().then(action).then(() => { setFeedback(success) }, () => { setFeedback(t('shared.failed')) })
@@ -113,31 +150,36 @@ function SharedDraftNotice({ draft, t }: PropsLocale<'conversation'> & { draft: 
   const retry = useCallback(() => { run(() => draft.retry()) }, [draft, run])
   // Legacy Hosts use the composer's native upload progress and retry controls.
   if (draft.legacy && status === 'local' && !pending?.length) return null
-  return <div className={css.notice} data-draft-status={status}>
-    <div role="status">
-      {t(conflict?.sent ? 'shared.sent' : `shared.${status}`)}
-      {viewers > 1 && <span> · {t('shared.others')} {viewers - 1}</span>}
-      {feedback && <span> · {feedback}</span>}
-    </div>
-    {pending?.map(file => <div key={file.key} className={css.draftActions}>
-      <span>{file.name}</span><progress max={file.size || 1} value={file.loaded} />
-      {file.missing && <Button size="sm" value={file.key} onClick={remove}>{t('shared.remove')}</Button>}
-    </div>)}
-    {conflict && <div className={css.draftCompare}>
-      <strong>{t('shared.mine')}</strong><pre>{conflict.local}</pre>{conflict.localFiles.join(', ')}
-      <strong>{t('shared.theirs')}</strong><pre>{conflict.remote}</pre>{conflict.remoteFiles.join(', ')}
-      {conflict.addition && <><strong>{t('shared.extra')}</strong><pre>{conflict.addition}</pre></>}
-      <div className={css.draftActions}>
-        <Button size="sm" onClick={copy}>{t('shared.copy')}</Button>
-        {conflict.addition !== undefined && <Button size="sm" value="addition" onClick={choose}>{t('shared.addition')}</Button>}
-        <Button size="sm" value="local" onClick={choose}>{t('shared.restore')}</Button>
-        {conflict.remote && <Button size="sm" value="append" onClick={choose}>{t('shared.append')}</Button>}
-        <Button size="sm" value="remote" onClick={choose}>{t('shared.discard')}</Button>
-      </div>
+  const message = t(conflict?.sent ? 'shared.sent' : `shared.${status}`)
+  const label = viewers > 1 ? `${message} · ${t('shared.others')} ${viewers - 1}` : message
+  return <div ref={root} className={css.draftStatus} data-draft-status={status} data-composer-overlay>
+    <Tooltip label={label} side="top" align="end" delayMs={300} disabled={open} portal>
+      <button ref={trigger} type="button" className={css.draftIndicator} data-draft-indicator
+        aria-label={label} aria-expanded={open} aria-controls={open ? panelId : undefined}
+        onMouseDown={(event) => { event.preventDefault() }} onClick={() => { setOpen(value => !value) }} />
+    </Tooltip>
+    {open && <div ref={panel} id={panelId} className={css.draftPanel}>
+      <div role="status">{label}{feedback && <span> · {feedback}</span>}</div>
+      {pending?.map(file => <div key={file.key} className={css.draftActions}>
+        <span>{file.name}</span><progress max={file.size || 1} value={file.loaded} />
+        {file.missing && <Button size="sm" value={file.key} onClick={remove}>{t('shared.remove')}</Button>}
+      </div>)}
+      {conflict && <div className={css.draftCompare}>
+        <strong>{t('shared.mine')}</strong><pre>{conflict.local}</pre>{conflict.localFiles.join(', ')}
+        <strong>{t('shared.theirs')}</strong><pre>{conflict.remote}</pre>{conflict.remoteFiles.join(', ')}
+        {conflict.addition && <><strong>{t('shared.extra')}</strong><pre>{conflict.addition}</pre></>}
+        <div className={css.draftActions}>
+          <Button size="sm" onClick={copy}>{t('shared.copy')}</Button>
+          {conflict.addition !== undefined && <Button size="sm" value="addition" onClick={choose}>{t('shared.addition')}</Button>}
+          <Button size="sm" value="local" onClick={choose}>{t('shared.restore')}</Button>
+          {conflict.remote && <Button size="sm" value="append" onClick={choose}>{t('shared.append')}</Button>}
+          <Button size="sm" value="remote" onClick={choose}>{t('shared.discard')}</Button>
+        </div>
+      </div>}
+      {['local', 'unknown', 'uploading', 'error'].includes(status) && <Button size="sm" onClick={retry}>
+        {t(status === 'unknown' ? 'shared.retrySend' : 'shared.retry')}
+      </Button>}
     </div>}
-    {['local', 'unknown', 'uploading', 'error'].includes(status) && <Button size="sm" onClick={retry}>
-      {t(status === 'unknown' ? 'shared.retrySend' : 'shared.retry')}
-    </Button>}
   </div>
 }
 
@@ -574,7 +616,6 @@ export const InputBar = memo(function InputBar({
 
   return (
     <div className={clsx(css.root, variant === 'hero' && css.hero)}>
-      {shared && !queueEditing && <SharedDraftNotice key={sessionId} draft={shared} t={t} />}
       {toast !== null && (
         <Toast
           key={toast.seq}
@@ -629,6 +670,7 @@ export const InputBar = memo(function InputBar({
               size: imageSizeText(imageLimits.maxImageBytes),
             },
           })}
+          {shared && !queueEditing && <SharedDraftIndicator key={sessionId} draft={shared} t={t} />}
           {/* One scrollport, one text surface: the contenteditable grows with
               its content and .scroll — capped at 14 lines in CSS — is the only
               thing that scrolls. Chips are decorator portals inside the same
