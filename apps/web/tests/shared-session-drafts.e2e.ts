@@ -266,6 +266,18 @@ it.each([false, true])('protects offline edits after the other browser sends, re
   expect(await conflict.innerText()).toContain(base + addition)
   expect(await selected(first)).toBe(id)
   await expectInput(other, '')
+  if (reload) {
+    // Rotate with a real conflict already open. Its recovery actions must stay reachable.
+    const details = conflict.locator('[role="status"]').locator('..')
+    for (const size of [{ width: 320, height: 568 }, { width: 844, height: 390 }]) {
+      await first.setViewportSize(size)
+      await expect.poll(() => details.evaluate((node) => {
+        const box = node.getBoundingClientRect()
+        return box.top >= 0 && box.bottom <= innerHeight && box.left >= 0 && box.right <= innerWidth
+          && box.height > 30 && node.scrollWidth <= node.clientWidth
+      })).toBe(true)
+    }
+  }
   await conflict.getByRole('button', { name: 'Restore additions only' }).click({ timeout: 5_000 })
   await expectInput(first, addition)
   await expectInput(other, addition)

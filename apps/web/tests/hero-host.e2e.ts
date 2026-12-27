@@ -48,7 +48,7 @@ const client = `window.__ModuleLoader__.load({
   },
 })`
 
-async function openHero(send = false) {
+async function openHero(send = false, options?: { viewport: { width: number; height: number }; hasTouch: boolean }) {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-hero-host-'))
   onTestFinished(() => rm(dir, { recursive: true, force: true }))
   const manifest = join(dir, 'package.json')
@@ -73,7 +73,7 @@ async function openHero(send = false) {
   const executablePath = process.env.DSH_PLAYWRIGHT_EXECUTABLE_PATH
   const browser = await chromium.launch(executablePath ? { executablePath } : {})
   onTestFinished(() => browser.close())
-  const page = await browser.newPage({ locale: 'zh-CN' })
+  const page = await browser.newPage({ locale: 'zh-CN', ...options })
   page.setDefaultTimeout(8000)
   const check = watchConsole(page)
   const workspace = await scaffold.ctx.workspaceRegistry.create(scaffold.workspaceCwd, '本地项目')
@@ -95,8 +95,12 @@ async function capture(page: Page, stage: string) {
   await page.screenshot({ path: join(dir, `${stage}.png`), animations: 'disabled' })
   await writeFile(join(dir, `${stage}.json`), JSON.stringify(await page.evaluate(() => ({
     title: document.title, width: innerWidth, height: innerHeight,
-    controls: Array.from(document.querySelectorAll('button, [role="menu"], [data-composer-input]'), node => ({
+    viewport: { top: visualViewport?.offsetTop, height: visualViewport?.height },
+    dark: document.body.hasAttribute('data-ds-dark-theme'),
+    panel: document.getElementById(document.querySelector('[data-draft-indicator]')?.getAttribute('aria-controls') ?? '')?.getBoundingClientRect().toJSON() as DOMRectInit | undefined,
+    controls: Array.from(document.querySelectorAll('button, [role="menu"], [data-composer-input], [data-composer-card], [data-draft-status]'), node => ({
       label: node.getAttribute('aria-label'), text: node.textContent, rect: node.getBoundingClientRect().toJSON() as DOMRectInit,
+      expanded: node.getAttribute('aria-expanded'),
     })),
   })), null, 2))
 }
@@ -124,6 +128,141 @@ it('opens the native Hero from global New with multiple hosts and reserves the d
   expect(await page.getByTestId('draft-create').count()).toBe(0)
   expect(await picker.locator('select:not([data-testid="draft-host"], [data-testid="draft-workspace"])').count()).toBe(0)
   await capture(page, 'draft-list')
+  expect(check.pageErrors).toEqual([])
+})
+
+it.each([
+  { viewport: { width: 390, height: 844 }, hasTouch: true },
+  { viewport: { width: 1280, height: 720 }, hasTouch: false },
+])('shows draft sync inside the composer without moving it at $viewport.width px', async (options) => {
+  const { page, editor, host, check } = await openHero(false, options)
+  await host.waitFor()
+  await editor.click({ trial: true })
+  const card = page.locator('[data-composer-card]').filter({ has: editor })
+  const layout = () => Promise.all([card.boundingBox(), editor.boundingBox()])
+  const before = await layout()
+  await editor.fill('保留这条草稿')
+  await page.locator('[data-draft-status="synced"]').waitFor()
+  const stage = `draft-${options.viewport.width}`
+  await capture(page, stage)
+  const indicator = card.locator('[data-draft-status="synced"] button[data-draft-indicator]')
+  expect(await indicator.count()).toBe(1)
+  expect(await indicator.getAttribute('aria-label')).toContain('已同步')
+  expect(await indicator.getAttribute('aria-expanded')).toBe('false')
+  await page.getByText(/已同步/).waitFor({ state: 'hidden' })
+  const [frame, input] = await layout()
+  expect([frame, input]).toEqual(before)
+  const button = (await indicator.boundingBox())!
+  expect(Math.min(button.width, button.height)).toBeGreaterThanOrEqual(options.hasTouch ? 40 : 28)
+  expect(button.x).toBeGreaterThanOrEqual(input!.x + input!.width)
+  const right = frame!.x + frame!.width - button.x - button.width
+  const top = button.y - frame!.y
+  for (const inset of [right, top]) {
+    expect(inset).toBeGreaterThanOrEqual(0)
+    expect(inset).toBeLessThanOrEqual(16)
+  }
+  expect(await indicator.evaluate((node) => {
+    const dot = getComputedStyle(node, '::before')
+    return [dot.width, dot.height]
+  })).toEqual(['7px', '7px'])
+
+  if (options.hasTouch) await indicator.tap()
+  else await indicator.click()
+  const description = page.locator(`[id="${await indicator.getAttribute('aria-controls')}"]`)
+  await description.waitFor()
+  expect(await description.textContent()).toContain('已同步')
+  expect(await indicator.getAttribute('aria-expanded')).toBe('true')
+  await capture(page, `${stage}-open`)
+  expect(await layout()).toEqual(before)
+  if (options.hasTouch) await editor.tap()
+  else await editor.click()
+  await description.waitFor({ state: 'hidden' })
+  expect(await indicator.getAttribute('aria-expanded')).toBe('false')
+  expect(await layout()).toEqual(before)
+  await editor.fill('长文本与草稿状态不重叠。'.repeat(120))
+  await indicator.waitFor()
+  const [tallCard, longInput] = await layout()
+  const marker = (await indicator.boundingBox())!
+  expect(marker.y - tallCard!.y).toBe(top)
+  expect(marker.x).toBeGreaterThanOrEqual(longInput!.x + longInput!.width)
+  await indicator.focus()
+  await page.keyboard.press('Enter')
+  await expect.poll(() => indicator.getAttribute('aria-expanded')).toBe('true')
+  await page.keyboard.press('Escape')
+  await expect.poll(() => indicator.getAttribute('aria-expanded')).toBe('false')
+  expect(check.pageErrors).toEqual([])
+})
+
+it('keeps the draft panel inside the visual viewport across touch layouts', async () => {
+  const phone = { width: 320, height: 568 }
+  const { page, editor, host, check } = await openHero(false, { viewport: phone, hasTouch: true })
+  await host.waitFor()
+  await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'reduce' })
+  await page.locator('body[data-ds-dark-theme]').waitFor()
+  const card = page.locator('[data-composer-card]').filter({ has: editor })
+  const indicator = card.locator('[data-draft-status="synced"] button[data-draft-indicator]')
+  const draft = '请保留这条草稿，点按状态时不要发送。'
+  await editor.fill(draft)
+  await indicator.waitFor()
+  for (const size of [phone, { width: 768, height: 1024 }, { width: 844, height: 390 }, { width: 1440, height: 900 }]) {
+    await page.setViewportSize(size)
+    if (size.width === 1440) {
+      await page.addStyleTag({ content: '[data-composer-card] { width: 280px !important; flex: none !important; }' })
+      expect((await card.boundingBox())!.width).toBe(280)
+    }
+    await indicator.tap()
+    const panel = page.locator(`[id="${await indicator.getAttribute('aria-controls')}"]`)
+    await panel.waitFor()
+    const stage = `touch-${size.width}`
+    await capture(page, stage)
+    const button = (await indicator.boundingBox())!
+    const input = (await editor.boundingBox())!
+    expect.soft(Math.min(button.width, button.height), stage).toBeGreaterThanOrEqual(40)
+    expect(button.x).toBeGreaterThanOrEqual(input.x + input.width)
+    expect(await panel.textContent()).toContain('已同步')
+    const fits = () => panel.evaluate((node) => {
+      const rect = node.getBoundingClientRect()
+      const view = window.visualViewport!
+      return rect.left >= view.offsetLeft && rect.right <= view.offsetLeft + view.width
+        && rect.top >= view.offsetTop && rect.bottom <= view.offsetTop + view.height
+    })
+    expect(await fits()).toBe(true)
+    if (size.width === phone.width) {
+      // Chromium's headless touchscreen does not open an OS keyboard.
+      const keyboard = (top: number | null) => page.evaluate((offset) => {
+        const view = window.visualViewport!
+        if (offset === null) {
+          Reflect.deleteProperty(view, 'offsetTop')
+          Reflect.deleteProperty(view, 'height')
+        } else {
+          Object.defineProperties(view, {
+            offsetTop: { configurable: true, value: offset },
+            height: { configurable: true, value: 180 },
+          })
+        }
+        view.dispatchEvent(new Event('resize'))
+        view.dispatchEvent(new Event('scroll'))
+      }, top)
+      try {
+        await keyboard(button.y - 10)
+        await page.evaluate(() => new Promise<void>((resolve) => {
+          requestAnimationFrame(() => { requestAnimationFrame(() => { resolve() }) })
+        }))
+        await capture(page, `${stage}-keyboard`)
+        expect.soft(await fits(), 'keyboard').toBe(true)
+        const send = (await card.locator('[data-composer-primary-action]').boundingBox())!
+        const details = (await panel.boundingBox())!
+        expect(details.y >= send.y + send.height || details.y + details.height <= send.y
+          || details.x + details.width <= send.x).toBe(true)
+      } finally {
+        await keyboard(null)
+      }
+    }
+    await editor.tap()
+    await panel.waitFor({ state: 'hidden' })
+    expect(await editor.textContent()).toBe(draft)
+    expect(await page.getByRole('button', { name: '发送消息', exact: true }).isEnabled()).toBe(true)
+  }
   expect(check.pageErrors).toEqual([])
 })
 
