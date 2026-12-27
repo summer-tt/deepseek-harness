@@ -56,11 +56,21 @@ export function installDesktopHistoryCache(
   const ports = new WeakMap<WebContents, HistoryDocumentPort>()
   const pool = new DesktopHistoryPool((notice, addressed) => {
     for (const window of windows.all()) {
-      const contents = window.webContents
-      const port = ports.get(contents)
-      if (port !== undefined && addressed?.has(port)) continue
-      if (documents.has(contents) && windows.sender({ sender: contents, senderFrame: contents.mainFrame }) !== undefined) {
-        contents.send(DESKTOP_IPC.historyNotice, notice)
+      // A previous delivery can close another window in this snapshot.
+      if (window.isDestroyed()) continue
+      let contents: WebContents | undefined
+      try {
+        contents = window.webContents
+        const client = documents.get(contents)
+        if (client === undefined || contents.isDestroyed()) continue
+        const port = ports.get(contents)
+        if (port !== undefined && addressed?.has(port)) continue
+        if (windows.sender({ sender: contents, senderFrame: contents.mainFrame }) !== window) continue
+        if (documents.get(contents) === client && !contents.isDestroyed()) contents.send(DESKTOP_IPC.historyNotice, notice)
+      } catch (error) {
+        // Electron can tear down the native object during frame lookup or send.
+        if (!(error instanceof TypeError && error.message === 'Object has been destroyed'
+          && (window.isDestroyed() || contents?.isDestroyed()))) throw error
       }
     }
   }, retirement?.admit === undefined ? undefined
@@ -75,12 +85,13 @@ export function installDesktopHistoryCache(
     const client = {}
     documents.set(contents, client)
     const detach = (): void => {
-      ports.get(contents)?.close()
-      pool.detach(client)
+      // Both port retirement and pool.detach can publish synchronously.
+      if (documents.get(contents) !== client) return
       documents.delete(contents)
       contents.off('did-start-navigation', navigation)
       contents.off('render-process-gone', detach)
       contents.off('destroyed', detach)
+      try { ports.get(contents)?.close() } finally { pool.detach(client) }
     }
     const navigation = ({ isMainFrame, isSameDocument }: Electron.WebContentsDidStartNavigationEventParams): void => {
       if (isMainFrame && !isSameDocument) detach()

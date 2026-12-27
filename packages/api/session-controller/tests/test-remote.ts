@@ -41,6 +41,7 @@ import {
 } from '@deepseek-ai/dsh-typert-protocol'
 import RemoteAccessService from '@deepseek-ai/dsh-api-remote-access'
 import SessionController from '../src/index.ts'
+import type { SessionHistoryCacheBudget } from '../src/history-cache-budget.ts'
 import type {
   SessionAttachmentRequest,
   SessionAttachmentValue,
@@ -55,6 +56,7 @@ import type {
   SessionFollowRequest,
   SessionListRequest,
   SessionListValue,
+  SessionLocalBlankRequest,
   SessionEventsPage,
   SessionPageRequest,
   SessionPromptRequest,
@@ -77,6 +79,7 @@ export interface TestSessionRemote {
   list(request: SessionListRequest, signal?: AbortSignal): Promise<RemoteResult<SessionListValue>>
   search(request: SessionSearchRequest, signal?: AbortSignal): Promise<RemoteResult<SessionSearchValue>>
   create(request: SessionCreateRequest): Promise<RemoteResult<SessionCreateValue>>
+  connectLocalBlank(request: SessionLocalBlankRequest, signal?: AbortSignal): Promise<RemoteResult<SessionCreateValue>>
   selectModel(request: SessionSelectModelRequest): Promise<RemoteResult<SessionSelectModelValue>>
   selectSessionModel(request: SessionSelectModelRequest): Promise<RemoteResult<SessionSelectModelValue>>
   rename(request: SessionRenameRequest): Promise<RemoteResult<SessionRenameValue>>
@@ -97,6 +100,8 @@ export interface TestSessionRemote {
 export interface TestSessionRemoteDefaults {
   readonly defaultModelSelection: () => AgentModelSelection
   readonly cwd: string
+  readonly historyCacheBudget?: SessionHistoryCacheBudget
+  readonly draftDirectory?: string
   readonly saveDefaultModelSelection?: (selection: AgentModelSelection) => void | Promise<void>
   readonly listWorkSliceMs?: number
 }
@@ -399,6 +404,8 @@ async function installControllers(
       ctx,
       {
         ...defaults.listWorkSliceMs === undefined ? {} : { listWorkSliceMs: defaults.listWorkSliceMs },
+        ...defaults.historyCacheBudget,
+        ...defaults.draftDirectory === undefined ? {} : { draftDirectory: defaults.draftDirectory },
       },
     )
     await controller.initialize()
@@ -453,6 +460,7 @@ export async function createSessionTestRemote(
       signal,
     ),
     create: request => remoteResult(() => direct.create(request)),
+    connectLocalBlank: (request, signal = new AbortController().signal) => remoteResult(() => direct.connectLocalBlank(request, signal)),
     selectModel: request => remoteResult(() => direct.selectModel(request)),
     selectSessionModel: request => remoteResult(() => direct.selectSessionModel(request)),
     rename: request => remoteResult(() => direct.rename(request)),

@@ -33,7 +33,7 @@ import type { WorkspaceId, WorkspaceView } from '@deepseek-ai/dsh-api-workspace-
 import { workspaceDisplayTitle } from '@deepseek-ai/dsh-api-workspace-controller/default-workspace'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots/client'
-import type { DirectoryFlowOwnerProps, WorkspaceBrowserProps } from '../contract/slots.ts'
+import type { DirectoryFlowOwnerProps, RegisteredWorkspaceBrowserProps, WorkspaceBrowserProps } from '../contract/slots.ts'
 import type { ArchivedFilter, GroupNode, SessionNode, SessionOrderBy, SessionRowState } from '../tree.ts'
 import {
   currentRowSessionId, deriveFlat, deriveGroups, deriveSearchResults, orderByRecency, sessionSearchIndex, owningGroupKey,
@@ -1023,6 +1023,7 @@ export function WorkspaceBrowser({
   useStore,
   actions,
   startSession,
+  showDrafts, saveDraftAndStart, returnToDraft, useDraftReturn,
   open,
   retryTitleSync,
   requestSessionRename,
@@ -1046,8 +1047,9 @@ export function WorkspaceBrowser({
   setDirectoryBusy,
   renderSlot, renderFactorySlot, useContextMenuOpener, useContextMenu,
   t,
-}: WorkspaceBrowserProps) {
+}: RegisteredWorkspaceBrowserProps) {
   const home = useHostInfo(info => info.home)
+  const canReturn = useDraftReturn?.(value => value)
   const shortcuts = useShortcuts(rows => rows)
   const searchShortcut = shortcuts.find(row => row.id === 'session.search')
   const addShortcut = shortcuts.find(row => row.id === 'workspace.add')
@@ -1496,6 +1498,13 @@ export function WorkspaceBrowser({
         />
       </div>
 
+      {wide && showDrafts && !searchExpanded && (
+        <div className={css.draftActions}>
+          <button type="button" data-testid="draft-list" onClick={showDrafts}>{t('draft.list')}</button>
+          {currentRowId && <button type="button" data-testid="draft-save-new" onClick={saveDraftAndStart}>{t('draft.saveNew')}</button>}
+          {canReturn && <button type="button" data-testid="draft-back" onClick={returnToDraft}>{t('draft.back')}</button>}
+        </div>
+      )}
       {/* The collapsed rail keeps search as its own 36px control. */}
       {!wide && <div className={css.search}>
         <Tooltip label={t('search')} shortcutKeys={searchShortcut?.keys} portal>

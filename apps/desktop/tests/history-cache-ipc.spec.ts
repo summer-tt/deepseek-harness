@@ -380,6 +380,84 @@ it('shares one allocation, isolates cloned payloads, and retains history across 
   expect(await replacement.history.request('usage')).toEqual(await second.history.request('usage'))
 })
 
+async function allocatedWindow(f: ReturnType<typeof setup>) {
+  const product = await f.openProduct(true, OWNER)
+  const allocation = { address: address('renderer'), estimatedBytes: 32 }
+  await expect(product.history.request('renderer', allocation)).resolves.toBe(true)
+  return product
+}
+
+function destroyContents(native: NativeWindow, frame = native.webContents.mainFrame) {
+  const contents = native.webContents
+  const read = vi.fn(() => { throw new TypeError('Object has been destroyed') })
+  Object.defineProperty(contents, 'mainFrame', { get: read, configurable: true })
+  onTestFinished(() => { Object.defineProperty(contents, 'mainFrame', { value: frame }) })
+  contents.isDestroyed = () => true
+  contents.emit('destroyed')
+  return read
+}
+
+it('releases consecutive renderer allocations before their BrowserWindows close', async () => {
+  const f = setup()
+  const first = await allocatedWindow(f)
+  const second = await allocatedWindow(f)
+  const last = await f.openProduct(false, OWNER)
+  for (const { native } of [first, second]) {
+    const read = destroyContents(native)
+    expect(read).not.toHaveBeenCalled()
+  }
+  expect((await last.history.request('usage')).usedBytes).toBe(0)
+  expect(last.notices).toEqual([{ type: 'usage' }, { type: 'usage' }])
+})
+
+it('unsubscribes a live document before releasing its renderer allocation', async () => {
+  const f = setup()
+  const { native } = await allocatedWindow(f)
+  const last = await f.openProduct(false, OWNER)
+  const send = vi.spyOn(native.webContents, 'send')
+  native.webContents.emit('render-process-gone')
+  expect(send).not.toHaveBeenCalled()
+  expect((await last.history.request('usage')).usedBytes).toBe(0)
+  expect(last.notices).toEqual([{ type: 'usage' }])
+})
+
+it.each(['close', 'mainFrame', 'send'])('keeps broadcasting across destruction during %s', async (step) => {
+  const f = setup()
+  const first = await f.openProduct(false, OWNER)
+  const { native } = await allocatedWindow(f)
+  const last = await f.openProduct(true, OWNER)
+  const contents = native.webContents
+  const frame = contents.mainFrame
+  const fail = () => {
+    destroyContents(native, frame)
+    throw new TypeError('Object has been destroyed')
+  }
+  if (step === 'close') {
+    vi.spyOn(first.native.webContents, 'send').mockImplementationOnce(() => {
+      native.close()
+      Object.defineProperty(native, 'webContents', { get() { throw new TypeError('Object has been destroyed') } })
+    })
+  } else if (step === 'mainFrame') {
+    Object.defineProperty(contents, 'mainFrame', { get: fail, configurable: true })
+  } else {
+    vi.spyOn(contents, 'send').mockImplementationOnce(fail)
+  }
+  for (const sessionId of [SessionId('current'), SessionId('next')]) {
+    f.pool.invalidateHistoryVersion(sessionId)
+    await Promise.resolve()
+    expect(last.notices).toContainEqual({ type: 'version-invalidated', sessionId })
+  }
+  expect((await last.history.request('usage')).usedBytes).toBe(0)
+})
+
+it.each(['send failed', 'Object has been destroyed'])('propagates a live renderer send error: %s', async (message) => {
+  const f = setup()
+  const { native } = await allocatedWindow(f)
+  const error = new TypeError(message)
+  vi.spyOn(native.webContents, 'send').mockImplementationOnce(() => { throw error })
+  expect(() => { f.pool.invalidateHistoryVersion(SessionId('current')) }).toThrow(error)
+})
+
 it('keeps a newer journal cut when an older asynchronous checkout returns late', async () => {
   const f = setup()
   const first = await f.openProduct(false, OWNER)

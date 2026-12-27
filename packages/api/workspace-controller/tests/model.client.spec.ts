@@ -165,6 +165,10 @@ class FakeWorkspaceRemote implements WorkspaceRemote {
     return streamHandle<WorkspaceFollowFrame>((async function* () {})())
   }
 
+  followLocal(_signal?: AbortSignal): RemoteStreamHandle<WorkspaceFollowFrame, never> {
+    throw new Error('the legacy ClientWorkspaceModel must not use the explicit Host stream')
+  }
+
   private record(method: string, request: unknown): void {
     this.calls.push({ method, request })
   }

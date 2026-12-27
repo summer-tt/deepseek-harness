@@ -1,12 +1,12 @@
 /**
  * Permission preset plugin, browser half — a popupSelect DECORATION hung on
  * the host `/permission` command: one flat list of presets, current value
- * marked active, a pick executes the switch. One process catalog directory is
+ * marked active, a pick executes the switch. A Session's catalog directory is
  * shared with the composer slot; Session projection carries current value
  * only. The decoration owns only the
  * bare invocation; the host command keeps its catalog row, the argued path
  * (`/permission <preset>` still switches directly), and the lifecycle
- * logging. Options read the process catalog and the active mark reads the
+ * logging. Options read the target catalog and the active mark reads the
  * session's `permissions` projection; a
  * pick submits the `/permission <preset>` command line, so both surfaces
  * write through one path and the pushed projection frame is the one
@@ -35,7 +35,7 @@ import type {} from '@deepseek-ai/dsh-api-remotes/client'
 import type { CommandUiContract, SelectOption } from '@deepseek-ai/dsh-client-ui-commands/client'
 import type { ClientSessionContext } from '@deepseek-ai/dsh-client-ui-input-trigger/client'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots/client'
-import { PermissionCatalogDirectory } from './catalog.ts'
+import { PermissionCatalogDirectory, type PermissionHosts } from './catalog.ts'
 import { PermissionSelect } from './PermissionSelect.tsx'
 import type { PermissionSelectInjected } from './PermissionSelect.tsx'
 import { PermissionRow } from './PermissionRow.tsx'
@@ -133,6 +133,7 @@ export function apply(ctx: ClientContext): void {
   const submit = async (sessionId: SessionId, preset: string): Promise<boolean> => {
     const live = sessions.binding(sessionId)?.session
     if (live === undefined) throw new Error('this session is not materialized yet')
+    if (!catalogFor(sessionId).canSelect(preset)) throw new Error('Permission is unavailable for the current Session')
     const result = await live.command(`/permission ${preset}`)
     if (!result.ok) {
       throw new Error(`permission switch failed: ${result.error.code}: ${result.error.message}`)
@@ -142,6 +143,27 @@ export function apply(ctx: ClientContext): void {
   }
 
   const catalog = new PermissionCatalogDirectory(ctx)
+  const scoped = new Map<SessionId, PermissionCatalogDirectory>()
+  const catalogFor = (id: SessionId): PermissionCatalogDirectory => {
+    const existing = scoped.get(id)
+    if (existing) return existing
+    const hosts = ctx.get('sessionHosts') as PermissionHosts | undefined
+    if (!hosts) return catalog
+    const directory = new PermissionCatalogDirectory(ctx, { hosts, id, local: catalog })
+    scoped.set(id, directory)
+    const stop = directory.invalidations.subscribe(() => { command.dismiss('permission') })
+    const scope = sessions.binding(id)?.ctx
+    scope?.effect(() => () => {
+      stop()
+      directory.dispose()
+      if (scoped.get(id) === directory) scoped.delete(id)
+    }, 'ui-permission: bound Session catalog')
+    return directory
+  }
+  ctx.effect(() => () => {
+    for (const directory of scoped.values()) directory.dispose()
+    scoped.clear()
+  }, 'ui-permission: Session catalogs')
   ctx.effect(() => () => { catalog.dispose() }, 'ui-permission: process catalog directory')
   ctx.effect(
     // Only an invalidation makes displayed options stale; publishing the result
@@ -178,7 +200,7 @@ export function apply(ctx: ClientContext): void {
     name: 'conversation.input.permission',
     locale: PERMISSION_ACCESS_NS,
     inject: (sessionId: SessionId): PermissionSelectInjected => ({
-      hooks: { permissionCatalog: catalog.store },
+      hooks: { permissionCatalog: catalogFor(sessionId).store },
       select: preset => submit(sessionId, preset),
     }),
   }, PermissionSelect))
@@ -194,7 +216,7 @@ export function apply(ctx: ClientContext): void {
       options: async (session) => {
         const selection = selectionOf(sessionFor(session))
         if (selection === undefined) throw new Error('permission presets are not available on this host')
-        return optionsOf(await catalog.load(), selection.currentValue, t)
+        return optionsOf(await catalogFor(session.sessionId).load(), selection.currentValue, t)
       },
       onSelect: (option, session) => submit(session.sessionId, option.id).then(() => undefined),
     },

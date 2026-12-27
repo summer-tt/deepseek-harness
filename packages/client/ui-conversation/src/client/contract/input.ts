@@ -246,6 +246,8 @@ export interface SessionInput extends InputTarget {
 
 /** Session-addressed access to the per-session input facade. */
 export interface SessionInputResolver {
+  flushDraft?(id: import('@deepseek-ai/dsh-session/types').SessionId): Promise<void>
+  hasDraftContent?(id: import('@deepseek-ai/dsh-session/types').SessionId): boolean
   /** Resolve the facade for one session-scope ctx. */
   for(actx: Context): SessionInput
   /**

@@ -97,6 +97,10 @@ Session 行渲染运行时的实时 `pendingInteraction` 分类：审批显示**
 
 传入 `{ revealInSidebar: true }` 可在已打开的会话列表中展开目标行的祖先分组，若该行未完整显示，则在列表内将它滚动到居中位置。侧栏关闭、有搜索词或仅显示已归档会话时，保留当前状态。省略选项或传入 `false` 时跳过定位请求。从搜索结果打开会话仍会定位到对应行。Desktop 的次要窗口从各自的 `sessionStorage` 恢复选择，Web 和 Desktop 主窗口使用 `localStorage`。
 
+交互式草稿 Provider 仅在 `registerNewSessionDraft` 和 `openSessionDraft` 两个可选方法均存在时使用它们。标准 Workspace 浏览器提供侧栏定位。如果 Session service 不支持重试标题同步，会话行仍显示失败提示，但不提供重试操作。
+
+用 `ctx.get('sessionHosts')` 检查是否支持显式选择 Host。先通过目标适配器读取该 Host 的 Workspace 与 preset 目录，再调用 `connectHostWorkspace({ host, workspaceId }, { openRequestId, signal })`。原生历史 binding 确认后，调用返回已选中的 Session。目标断开或调用者取消时，不会改为打开其他 Host。同一窗口重试相同操作时沿用原请求 ID；本机适配器不提供跨浏览器或 Host 重启的持久预留。`startSession` 和 `connectWorkspace` 保持原有路由。
+
 `mainView` 引用保留 `conversation` 子要素。主视图离开一个非空白、未归档的 Session 时，导航先以不带子要素的 `recentViews` 引用保留它，因此其历史仍已加载，切回时无需再请求历史，而 Conversation 组装在重新显示前停止。运行中、等待用户或完成未读的最近访问会话始终保留且不计数；其余最近访问会话最多保留 `recentViewLimit` 个（默认 10），不含主视图 Session。`recentViewLimit` 是插件 Host `Config` 的 volatile 字段，在其 `cordis.yml` 行中设置，并经 [Client Modules](../modules/README.zh.md#synced-plugin-configuration) 同步到浏览器；修改后无需刷新页面即生效，按新上限释放或保留最近访问会话，已释放的 Session 不会回来。浏览器收到值之前，所有计数的最近访问会话都会保留。超出时先释放最早离开的未置顶会话，再释放最早离开的置顶会话；被释放的最近访问会话只有在主视图再次离开该 Session 时才会回来。Session 回到主视图、被移除或归档，或插件卸载时，会释放其最近访问引用。
 
 Session 行与 Workspace 行的可用操作来自浏览器根的访问 Hook：`useWorkspaceAccess` 门控 Workspace 的新建、重命名、删除与排序动作，`useSessionAccess` 门控 Session 行的重命名、分叉、重排拖拽、置顶、归档与取消归档动作，以及搜索结果的恢复控件。被拒绝的动作不渲染，但每个发往 Host 的请求仍以其授权为准。Ungrouped 标题行不提供新建会话，因为它没有可在其中新建会话的后备 Workspace。启动恢复会 retain 主 reference，不改变已选面板，也不取消后续导航。归档主 Session 会释放其 reference 并清除主选择。选择失败时保留当前全局面板。主视图显示子代理 Session 时，其在列表中最近的非子代理祖先行显示为选中。Session 行读取 `usePanelInfo`，在全局面板活跃时不显示 Session 选中样式；仅把焦点移到搜索框或目录选择器不会离开该面板。

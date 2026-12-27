@@ -21,6 +21,7 @@ import type { DraftInitializationOptions, SessionInputResolver } from '@deepseek
 import type { SessionStatusSnapshot } from '@deepseek-ai/dsh-client-ui-session-status/client'
 import type { RowToast } from '../src/client/contract/slots.ts'
 import { DirectoryBrowseError, UiWorkspaceService } from '../src/client/navigation.ts'
+import { createSessionHostRegistry, LOCAL_HOST_REF, type SessionHost, type SessionHostNavigationAttempt } from '../src/client/session-hosts.ts'
 import { en, zh } from '../src/client/locales.ts'
 import { createWorkspaceViewStore, FLAT_SESSION_ORDER_KEY } from '../src/client/stores.ts'
 import { UNGROUPED_KEY } from '../src/client/tree.ts'
@@ -165,7 +166,6 @@ class FakeSessions implements ISessions {
   declare readonly retainInfo: ISessions['retainInfo']
   declare readonly searchResultLimit: ISessions['searchResultLimit']
   declare readonly refresh: ISessions['refresh']
-  declare readonly retryTitleSync: ISessions['retryTitleSync']
   declare readonly search: ISessions['search']
   declare readonly scope: ISessions['scope']
   declare readonly scopeOf: ISessions['scopeOf']
@@ -308,6 +308,8 @@ function bench(options: BenchOptions = {}) {
   const notify = vi.fn<(toast: RowToast) => void>()
   const status = new MutableSource<SessionStatusSnapshot>(new Map())
   ctx.provide('uiSession', { sessionStatus: status } as never)
+  const authorized = createSnapshotStore(true)
+  ctx.provide('remoteAccess', { source: () => authorized } as never)
   const uiWorkspace = new UiWorkspaceService(
     ctx,
     directoryPicker.remote,
@@ -317,7 +319,10 @@ function bench(options: BenchOptions = {}) {
     notify,
     createSnapshotStore<number | undefined>(10),
   )
-  return { ctx, directoryPicker, sessions, uiWorkspace, workspaces, layout, selectPanel, view, notify, requestDraftInitialization, status }
+  return {
+    ctx, directoryPicker, sessions, uiWorkspace, workspaces, layout, selectPanel, view,
+    notify, requestDraftInitialization, status, authorized,
+  }
 }
 
 function lastOpening(open: MockInstance<UiWorkspaceService['openWorkspace']>): Promise<void> {
@@ -325,6 +330,308 @@ function lastOpening(open: MockInstance<UiWorkspaceService['openWorkspace']>): P
   if (result?.type !== 'return') throw new Error('startSession did not start Workspace navigation')
   return result.value
 }
+
+function hostAttempt(connectBlank: SessionHost['connectBlank']): SessionHostNavigationAttempt {
+  const target = { host: { providerId: 'fixture', hostId: 'remote' }, workspaceId: wid('w1') }
+  const options = { openRequestId: 'host-open-1' }
+  const host: SessionHost = {
+    ref: target.host,
+    readWorkspaces: vi.fn(), readAgentPresets: vi.fn(), readModels: vi.fn(), readPermissions: vi.fn(),
+    connectBlank,
+  }
+  return {
+    target, host, options, request: { workspaceId: target.workspaceId, ...options },
+    info: { ref: host.ref, label: 'Fixture', phase: 'ready', generation: 3, capabilities: { connectBlank: true } },
+  }
+}
+
+function heldHostSession(sessionId: SessionId, ready: SessionReference['ready']) {
+  const release = vi.fn()
+  return {
+    sessionId, ready, release, [Symbol.dispose]: release,
+    get binding(): SessionReference['binding'] { throw new Error('tests must wait for the binding') },
+  } satisfies SessionReference
+}
+
+function confirmedHostSession(sessionId: SessionId): SessionReference['binding'] {
+  return {
+    sessionId, session: { getSnapshot: () => ({
+      blank: true, pendingSubmissions: [], openState: 'open', historyAvailability: 'confirmed', subagent: null, removed: false,
+    }) },
+  } as unknown as SessionReference['binding']
+}
+
+describe('startup with interactive allocation', () => {
+  function delayedStartup() {
+    persistSelection({})
+    const b = bench({ configureSessions: (sessions) => { Object.assign(sessions, { allocateBlank: vi.fn() }) } })
+    const original = workspace('original')
+    const added = workspace('work-new', [], '2026-01-02T00:00:00.000Z')
+    const directory = Promise.withResolvers<WorkspaceSnapshot>()
+    const readWorkspaces = vi.fn(() => directory.promise)
+    const connectBlank = vi.fn<SessionHost['connectBlank']>(async () => ({ sessionId: sid('A') }))
+    const local = { ...hostAttempt(connectBlank).host, ref: LOCAL_HOST_REF, readWorkspaces }
+    const hosts = createSessionHostRegistry({ local, localOwnership: { hostForWorkspace: () => true }, coordinator: b.uiWorkspace })
+    b.ctx.provide('sessionHosts', hosts)
+    b.ctx.effect(() => () => { hosts.dispose() })
+    b.sessions.retain.mockImplementation((target) => {
+      const id = typeof target === 'string' ? target : target.childSessionId
+      return heldHostSession(id, Promise.resolve(confirmedHostSession(id)))
+    })
+    b.workspaces.list.set(workspaceState([original]))
+    b.sessions.list.set(sessionState([]))
+    expect(readWorkspaces).toHaveBeenCalledOnce()
+    return { ...b, original, added, directory, connectBlank }
+  }
+
+  it('does not steal an explicit New when the startup local directory resolves later', async () => {
+    const b = delayedStartup()
+    b.workspaces.list.set(workspaceState([b.added, b.original]))
+    b.uiWorkspace.startSession(b.added.workspaceId)
+    await setImmediate()
+    expect(b.sessions.retain.mock.calls.map(([target]) => target)).toEqual(['A'])
+    b.connectBlank.mockResolvedValueOnce({ sessionId: sid('B') })
+    b.directory.resolve(workspaceState([b.added, b.original]))
+    await setImmediate()
+    expect(b.connectBlank).toHaveBeenCalledOnce()
+    expect(b.connectBlank.mock.calls[0]?.[0].workspaceId).toBe(b.added.workspaceId)
+    expect(b.sessions.retain.mock.calls.map(([target]) => target)).toEqual(['A'])
+  })
+
+  it('does not choose a newly added Workspace from a delayed startup directory', async () => {
+    const b = delayedStartup()
+    b.workspaces.list.set(workspaceState([b.added, b.original]))
+    b.directory.resolve(workspaceState([b.added, b.original]))
+    await setImmediate()
+    expect(b.connectBlank).toHaveBeenCalledOnce()
+    expect(b.connectBlank.mock.calls[0]?.[0].workspaceId).toBe(b.original.workspaceId)
+  })
+
+  it('never substitutes a different Workspace ID with the same title and path during startup', async () => {
+    const b = delayedStartup()
+    const replacement = { ...b.original, workspaceId: wid('replacement') }
+    b.workspaces.list.set(workspaceState([replacement]))
+    b.directory.resolve(workspaceState([replacement]))
+    await setImmediate()
+    expect(b.connectBlank).not.toHaveBeenCalled()
+    expect(b.sessions.create).not.toHaveBeenCalled()
+    expect(b.sessions.retain).not.toHaveBeenCalled()
+  })
+
+  it('allows another New after the startup Session has already been selected', async () => {
+    const b = delayedStartup()
+    b.directory.resolve(workspaceState([b.original]))
+    await setImmediate()
+    expect(b.sessions.retain.mock.calls.map(([target]) => target)).toEqual(['A'])
+    b.connectBlank.mockResolvedValueOnce({ sessionId: sid('B') })
+    b.uiWorkspace.startSession(b.original.workspaceId)
+    await setImmediate()
+    expect(b.connectBlank).toHaveBeenCalledTimes(2)
+    expect(b.connectBlank.mock.calls[1]?.[0].openRequestId).not.toBe(b.connectBlank.mock.calls[0]?.[0].openRequestId)
+    expect(b.sessions.retain.mock.calls.map(([target]) => target)).toEqual(['A', 'B'])
+  })
+
+  it('joins an outstanding startup allocation when New targets the same local Workspace', async () => {
+    const b = delayedStartup()
+    const allocation = Promise.withResolvers<{ sessionId: SessionId }>()
+    b.connectBlank.mockReturnValueOnce(allocation.promise).mockResolvedValueOnce({ sessionId: sid('B') })
+    b.directory.resolve(workspaceState([b.original]))
+    await setImmediate()
+    expect(b.connectBlank).toHaveBeenCalledOnce()
+    b.uiWorkspace.startSession(b.original.workspaceId)
+    await setImmediate()
+    allocation.resolve({ sessionId: sid('A') })
+    await setImmediate()
+    expect(b.connectBlank).toHaveBeenCalledOnce()
+    expect(b.sessions.retain.mock.calls.map(([target]) => target)).toEqual(['A'])
+  })
+
+  it.each(['blank', 'history', 'manual', 'panel', 'picker', 'disposed', 'archived', 'removed'])('handles a late session/follow grant after both lists are ready (%s)', async (state) => {
+    const saved = sid('saved')
+    const manual = sid('manual')
+    persistSelection({ sessionId: saved })
+    const allocateBlank = vi.fn(async () => sid('unexpected'))
+    const b = bench({ configureSessions: (sessions) => { Object.assign(sessions, { allocateBlank }) } })
+    const grant = createSnapshotStore(false)
+    Object.assign(b.ctx.remoteAccess, {
+      source: (kind: string, id: SessionId, action: string) =>
+        kind === 'session' && id === saved && action === 'session/follow' ? grant : b.authorized,
+    })
+    const members = [workspace('w1', [saved, manual])]
+    b.workspaces.list.set(workspaceState(members))
+    b.sessions.list.set(sessionState([summary('saved', { blank: state !== 'history', cwd: '/w/w1' }), summary('manual')]))
+    await setImmediate()
+    expect(b.sessions.retain).not.toHaveBeenCalled()
+    if (state === 'manual') b.uiWorkspace.openSession(manual)
+    if (state === 'panel') b.layout.selectPanel('other-panel' as MainPanelId)
+    if (state === 'picker') b.uiWorkspace.showDrafts()
+    if (state === 'disposed') await b.ctx.fiber.dispose()
+    if (state === 'archived') {
+      b.workspaces.list.set(workspaceState(members, [saved]))
+      b.workspaces.list.set(workspaceState(members))
+    }
+    if (state === 'removed') {
+      b.sessions.list.set(sessionState([summary('manual')]))
+      b.sessions.list.set(sessionState([summary('saved'), summary('manual')]))
+    }
+    // No directory update follows the grant. A one-shot catalog read cannot recover the selection.
+    grant.set(true)
+    await setImmediate()
+    const expected = state === 'manual' ? [manual] : state === 'blank' || state === 'history' ? [saved] : []
+    expect(b.sessions.retain.mock.calls.map(([target]) => target)).toEqual(expected)
+    grant.set(false)
+    grant.set(true)
+    await setImmediate()
+    expect(b.sessions.retain.mock.calls.map(([target]) => target)).toEqual(expected)
+    expect(b.sessions.create).not.toHaveBeenCalled()
+    expect(allocateBlank).not.toHaveBeenCalled()
+    expect(b.requestDraftInitialization).not.toHaveBeenCalled()
+  })
+
+  it.each(['immediate-grant', 'late-grant', 'manual', 'panel'])('restores a late Zen summary after the local baseline only while startup still owns navigation (%s)', async (state) => {
+    const saved = sid('zr~1234abcd~session-saved')
+    const manual = sid('local-session')
+    persistSelection({ sessionId: saved })
+    const allocateBlank = vi.fn(async () => sid('unexpected'))
+    const b = bench({ configureSessions: (sessions) => { Object.assign(sessions, { allocateBlank }) } })
+    const local = workspace('work', [manual])
+    const localRow = summary(manual, { blank: true, cwd: local.path })
+    if (state === 'late-grant') b.authorized.set(false)
+    b.workspaces.list.set(workspaceState([local]))
+    b.sessions.list.set(sessionState([localRow]))
+    await setImmediate()
+    expect(b.sessions.retain).not.toHaveBeenCalled()
+    expect(b.sessions.create).not.toHaveBeenCalled()
+    expect(allocateBlank).not.toHaveBeenCalled()
+    if (state === 'manual') b.uiWorkspace.openSession(manual)
+    if (state === 'panel') b.layout.selectPanel('other-panel' as MainPanelId)
+    const remote = workspace('zr~1234abcd~work', [saved])
+    b.workspaces.list.set(workspaceState([local, remote]))
+    await setImmediate()
+    b.sessions.list.set(sessionState([localRow, summary(saved, { blank: true, cwd: remote.path })]))
+    await setImmediate()
+    if (state === 'late-grant') {
+      expect(b.sessions.retain).not.toHaveBeenCalled()
+      b.authorized.set(true)
+      await setImmediate()
+    }
+    const expected = state === 'manual' ? [manual] : state === 'panel' ? [] : [saved]
+    expect(b.sessions.retain.mock.calls.map(([target]) => target)).toEqual(expected)
+    expect(b.sessions.create).not.toHaveBeenCalled()
+    expect(allocateBlank).not.toHaveBeenCalled()
+    expect(b.requestDraftInitialization).not.toHaveBeenCalled()
+  })
+
+  it.each(['available', 'revoked', 'archived', 'missing'])('restores a saved blank only by exact identity when %s', async (state) => {
+    const id = sid('saved')
+    persistSelection({ sessionId: id })
+    const allocateBlank = vi.fn(async () => sid('unexpected'))
+    const b = bench({ configureSessions: (sessions) => { Object.assign(sessions, { allocateBlank }) } })
+    if (state === 'revoked') b.authorized.set(false)
+    b.workspaces.list.set(workspaceState([workspace('w1', [id])], state === 'archived' ? [id] : []))
+    b.sessions.list.set(sessionState(state === 'missing' ? [] : [summary('saved', { blank: true, cwd: '/w/w1' })]))
+    await setImmediate()
+    expect(b.sessions.retain.mock.calls.map(([target]) => target)).toEqual(state === 'available' ? [id] : [])
+    expect(b.sessions.create).not.toHaveBeenCalled()
+    expect(allocateBlank).not.toHaveBeenCalled()
+    expect(b.requestDraftInitialization).not.toHaveBeenCalled()
+  })
+
+  it.each([true, false])('never automatically allocates on a recent remote Workspace (local available: %s)', async (hasLocal) => {
+    persistSelection({})
+    const allocateBlank = vi.fn(async () => sid('unexpected'))
+    const b = bench({ configureSessions: (sessions) => { Object.assign(sessions, { allocateBlank }) } })
+    const remote = hostAttempt(vi.fn()).host
+    const localWorkspaces = hasLocal ? [workspace('local', [sid('older')])] : []
+    const local = {
+      ...remote, ref: { providerId: 'core', hostId: 'local' },
+      readWorkspaces: vi.fn(async () => workspaceState(localWorkspaces)),
+    }
+    const connectHostWorkspace = vi.fn(async () => sid('selected'))
+    b.ctx.provide('sessionHosts', {
+      local, connectHostWorkspace,
+      directory: createSnapshotStore({ pendingProviders: [], hosts: [local, remote].map(({ ref }) => ({
+        ref, label: ref.hostId, phase: 'ready', generation: 1, capabilities: { connectBlank: true },
+      })) }),
+      forWorkspace: (id: WorkspaceId) => id === wid('remote') ? remote : local,
+      resolve: (ref: SessionHost['ref']) => ref.providerId === 'core' ? local : remote,
+    } as never)
+    b.workspaces.list.set(workspaceState([workspace('remote', [sid('recent')]), ...localWorkspaces]))
+    b.sessions.list.set(sessionState([summary('recent', { updatedAt: 10 }), summary('older', { updatedAt: 1 })]))
+    await setImmediate()
+    expect(connectHostWorkspace).toHaveBeenCalledTimes(hasLocal ? 1 : 0)
+    if (hasLocal) expect(connectHostWorkspace).toHaveBeenCalledWith({ host: local.ref, workspaceId: 'local' }, expect.anything())
+    expect(b.sessions.create).not.toHaveBeenCalled()
+    expect(allocateBlank).not.toHaveBeenCalled()
+  })
+})
+
+describe('explicit Host navigation', () => {
+  it('waits for one exact binding and does not mistake its own panel commit for cancellation', async () => {
+    const restored = sid('previous-session')
+    persistSelection({ sessionId: restored })
+    const b = bench({ sessions: sessionState([], 'pending') })
+    const sessionId = sid('bound-draft')
+    const ready = Promise.withResolvers<SessionReference['binding']>()
+    const reference = heldHostSession(sessionId, ready.promise)
+    b.sessions.retain.mockReturnValueOnce(reference)
+    const attempt = hostAttempt(vi.fn(async () => ({ sessionId })))
+    const opening = b.uiWorkspace.connectHostWorkspace(attempt, {
+      wait: undefined, target: new AbortController().signal, assertCurrent: () => {},
+    })
+    await vi.waitFor(() => { expect(b.sessions.retain).toHaveBeenCalledOnce() })
+    // Baselines arriving during the explicit navigation cannot restore the previous view over it.
+    b.workspaces.list.set(workspaceState([workspace('w1', [restored])]))
+    b.sessions.list.set(sessionState([summary('previous-session')]))
+    expect(b.selectPanel).not.toHaveBeenCalled()
+    ready.resolve(confirmedHostSession(sessionId))
+    await expect(opening).resolves.toBe(sessionId)
+    expect(b.selectPanel).toHaveBeenCalledExactlyOnceWith(null)
+    expect(b.sessions.retain).toHaveBeenCalledOnce()
+    expect(reference.release).not.toHaveBeenCalled()
+  })
+
+  it('shares creation across another click without carrying over the first navigation', async () => {
+    const b = bench()
+    const sessionId = sid('shared-blank')
+    const connected = Promise.withResolvers<{ sessionId: SessionId }>()
+    const connectBlank = vi.fn(() => connected.promise)
+    const attempt = hostAttempt(connectBlank)
+    const target = new AbortController().signal
+    const signals = { wait: undefined, target, assertCurrent: () => {} }
+    const first = b.uiWorkspace.connectHostWorkspace(attempt, signals)
+    const rejected = expect(first).rejects.toMatchObject({ name: 'AbortError' })
+    const second = b.uiWorkspace.connectHostWorkspace(attempt, signals)
+    b.sessions.retain.mockReturnValueOnce(heldHostSession(sessionId, Promise.resolve(confirmedHostSession(sessionId))))
+    await rejected
+    expect(target.aborted).toBe(false)
+    connected.resolve({ sessionId })
+    await expect(second).resolves.toBe(sessionId)
+    expect(connectBlank).toHaveBeenCalledExactlyOnceWith(attempt.request, target)
+    expect(b.selectPanel).toHaveBeenCalledOnce()
+  })
+
+  it.each(['user cancel', 'Host rotation', 'Session revocation'] as const)('releases the pending binding on %s', async (cause) => {
+    const b = bench()
+    const sessionId = sid('binding-not-ready')
+    const ready = Promise.withResolvers<SessionReference['binding']>()
+    const reference = heldHostSession(sessionId, ready.promise)
+    b.sessions.retain.mockReturnValueOnce(reference)
+    const attempt = hostAttempt(vi.fn(async () => ({ sessionId })))
+    const target = new AbortController()
+    const wait = new AbortController()
+    const opening = b.uiWorkspace.connectHostWorkspace(attempt, { wait: wait.signal, target: target.signal, assertCurrent: () => {} })
+    const rejected = expect(opening).rejects.toBeDefined()
+    await vi.waitFor(() => { expect(b.sessions.retain).toHaveBeenCalledOnce() })
+    if (cause === 'user cancel') wait.abort()
+    else if (cause === 'Host rotation') target.abort()
+    else b.authorized.set(false)
+    await rejected
+    ready.resolve(confirmedHostSession(sessionId))
+    expect(reference.release).toHaveBeenCalledOnce()
+    expect(b.selectPanel).not.toHaveBeenCalled()
+  })
+})
 
 describe('UiWorkspaceService', () => {
   it('prepares and selects the default Workspace after both startup baselines', async () => {

@@ -46,7 +46,7 @@ function turnDataOf(node: ChatNode | undefined): ConversationLocationDataStore<C
  */
 export const ChatNodeSeat = memo(function ChatNodeSeat({
   nodeKey, groupPart, useChatNode, useChatNodeProcess, usePresentation,
-  cwd, openFile, inspectCall, inspectRequest, forkAt,
+  cwd, openFile, inspectCall, inspectRequest, forkAt, canFork,
   loadImage, useStore, actions, renderSlot, t, useChatNodeBottom, deferCollapse, useGroupAction,
 }: ChatNodeSeatProps) {
   const bottom = useChatNodeBottom(nodeKey)
@@ -55,10 +55,9 @@ export const ChatNodeSeat = memo(function ChatNodeSeat({
   const location = node?.location
   const renderedTurn = location?.kind === 'turn' || location?.kind === 'step' ? location.turn : undefined
   const turn = renderedTurn?.turn
-  // A region that hides forking supplies no handler, so this seat offers no branch action.
-  const forkFromNode = useCallback<NonNullable<ChatNodeOwnerProps['forkAt']>>((seq, boundary = renderedTurn) => {
-    if (forkAt !== undefined && boundary?.end?.seq === seq) forkAt(seq, boundary)
-  }, [forkAt, renderedTurn])
+  const forkFromNode = useCallback<ChatNodeOwnerProps['forkAt']>((seq, boundary = renderedTurn) => {
+    if (canFork !== false && boundary?.end?.seq === seq) forkAt(seq, boundary)
+  }, [canFork, forkAt, renderedTurn])
   const processPresentation = useChatNodeProcess(nodeKey)
   const processSpec = processPresentation?.spec
   const storedOpen = useStore(state => processSpec !== undefined
@@ -151,13 +150,14 @@ export const ChatNodeSeat = memo(function ChatNodeSeat({
       openFile,
       inspectCall,
       inspectRequest,
-      ...(forkAt === undefined ? {} : { forkAt: forkFromNode }),
+      forkAt: forkFromNode,
+      canFork,
       loadImage,
       turnProcess,
       stepRunsGrouped: stepRunsGroupedHere,
     }
   }, [
-    node, groupPart, cwd, openFile, inspectCall, inspectRequest, forkAt, forkFromNode,
+    node, groupPart, cwd, openFile, inspectCall, inspectRequest, canFork, forkFromNode,
     loadImage, turnProcess, stepRunsGroupedHere,
   ])
   if (routedNode === undefined || owner === null) return null

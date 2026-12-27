@@ -4,7 +4,7 @@ import type { SubagentAddress } from '@deepseek-ai/dsh-subagent/client'
 import { SessionSeq, type SessionId, type SessionOrigin } from '@deepseek-ai/dsh-session/types'
 import { workspaceTitleOf } from '@deepseek-ai/dsh-util-workspace-path'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
-import { SESSION_SEARCH_RESULT_LIMIT } from '../../types.ts'
+import { SESSION_SEARCH_RESULT_LIMIT, type SessionAllocateBlankRequest, type SessionLocalBlankRequest } from '../../types.ts'
 import type { SessionProjectionSummaryValues } from '@deepseek-ai/dsh-session-projection/types'
 import { createSnapshotStore, notifySubscribers, type ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 import type { RemoteFailure, RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
@@ -589,6 +589,22 @@ export class ClientSessions implements ISessions {
   } = {}): Promise<SessionId> {
     const result = await this.manager.create(opts)
     if (!result.ok) throw new SessionCreateError(result.error, opts.sessionId)
+    this.projectList()
+    return result.value.sessionId
+  }
+
+  /** Publish the Host's confirmed allocation through the ordinary Session catalog. */
+  async allocateBlank(request: SessionAllocateBlankRequest, signal?: AbortSignal): Promise<SessionId> {
+    const result = await this.manager.allocateBlank(request, signal)
+    if (!result.ok) throw new SessionCreateError(result.error, undefined)
+    this.projectList()
+    return result.value.sessionId
+  }
+
+  /** Publish a confirmed local blank in the native catalog before its navigation retains it. */
+  async connectLocalBlank(request: SessionLocalBlankRequest, signal?: AbortSignal): Promise<SessionId> {
+    const result = await this.manager.connectLocalBlank(request, signal)
+    if (!result.ok) throw new SessionCreateError(result.error, request.sessionId)
     this.projectList()
     return result.value.sessionId
   }

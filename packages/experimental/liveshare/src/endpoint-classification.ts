@@ -121,6 +121,15 @@ export const VIEWER_ENDPOINT_CLASSES = {
   'job/kill': 'owner-only', // owner background jobs
   'job/listMany': 'owner-only', // aggregated rosters may span several private sessions
   'session/create': 'owner-only', // owner creates a Session
+  'session/allocateBlank': 'owner-only',
+  'session/readDraft': 'owner-only',
+  'session/writeDraft': 'owner-only',
+  'session/listDrafts': 'owner-only',
+  'session/followDraft': 'owner-only',
+  'session/draftBlob': 'owner-only',
+  'session/connectLocalBlank': 'owner-only', // owner opens or creates a blank in a chosen Workspace
+  'session/localList': 'owner-only', // explicit Host-local catalog is not the reader's scoped list
+  'workspace/followLocal': 'owner-only', // explicit Host-local directory is not a share view
   'models/localCatalog': 'owner-only', // only the owner configures local model routes
   'models/initializeDefaultModel': 'owner-only', // owner initializes the deployment default model
   'desktopFiles/open': 'owner-only', // owner opens or reveals a Host path on the desktop
@@ -254,6 +263,7 @@ export const VIEWER_ENDPOINT_CLASSES = {
   'web/listProviders': 'owner-only', // owner web search and fetch settings
   'agentPresets/composed': 'owner-only', // owner agent presets
   'agentPresets/list': 'owner-only', // owner agent presets
+  'agentPresets/localList': 'owner-only', // owner local agent presets
   'agentPresets/read': 'owner-only', // owner agent presets
   'agentPresets/select': 'owner-only', // owner agent presets
   'agentTeams/setEnabled': 'owner-only', // owner Team mode

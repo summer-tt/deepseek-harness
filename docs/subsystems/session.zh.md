@@ -1260,6 +1260,13 @@ resolveAgent(sessionId: SessionId): Promise<ApiSessionAgentResult>
 @Remote('list') async list(_request: SessionListRequest, signal: AbortSignal): Promise<SessionListValue>
 
 /**
+ * Read this Host's visible Session rows without waiting for Relay peers or resuming an Agent.
+ * @param signal - cancellation for persistence reads and summary generation.
+ * @returns visible Session summaries ordered by activity.
+ */
+@Remote('localList') async localList(signal: AbortSignal): Promise<SessionListValue>
+
+/**
  * Search visible Session content without resuming an Agent. A non-owner
  * receives only the hits whose Session `allows()` admits; `hasMore`
  * describes the bounded result before that filtering.
@@ -1275,6 +1282,63 @@ resolveAgent(sessionId: SessionId): Promise<ApiSessionAgentResult>
  * @returns the created or reused Session identity and its preset when configured.
  */
 @Remote('create') create(request: SessionCreateRequest): Promise<SessionCreateValue>
+
+/**
+ * Allocate a Host-generated Session identity for one interactive open.
+ * @param request - target Workspace, optional Agent preset, and an open request ID stable across retries.
+ * @param signal - cancellation checked whenever the Host revalidates access.
+ * @returns the Session identity, its optional preset, and whether the Host recovered an existing allocation.
+ */
+@Remote async allocateBlank(request: SessionAllocateBlankRequest, signal: AbortSignal): Promise<SessionAllocateBlankValue>
+
+/**
+ * Read the shared input for an ordinary Session, reconciling any interrupted submission.
+ * @param request - Session identity and optional generation to guard against ID reuse.
+ * @param signal - cancellation during Session lookup.
+ * @returns the current snapshot and generation, with version zero if no record exists.
+ */
+@Remote async readDraft(request: SessionDraftRequest, signal: AbortSignal): Promise<SessionDraftValue>
+
+/**
+ * Replace unsent input only if the supplied version still matches the stored draft.
+ * @param request - Session, expected revision and replacement content. An empty document clears the draft.
+ * @param signal - cancellation checked before publishing the replacement.
+ * @returns the resulting snapshot, or the current snapshot unchanged on a version mismatch.
+ */
+@Remote async writeDraft(request: SessionWriteDraftRequest, signal: AbortSignal): Promise<SessionDraftValue>
+
+/**
+ * List shared drafts separately from the ordinary Session catalog and history index.
+ * @param request - Workspace whose accessible, unarchived ordinary Sessions to inspect.
+ * @param signal - cancellation during the Session scan.
+ * @returns summaries of nonempty drafts, most recently edited first.
+ */
+@Remote async listDrafts(request: SessionDraftListRequest, signal: AbortSignal): Promise<SessionDraftListValue>
+
+/**
+ * Follow the shared input and viewer count for one ordinary Session.
+ * @param request - Session identity and optional generation to guard against ID reuse.
+ * @param signal - abort to stop watching and release the viewer registration.
+ * @returns the initial snapshot and subsequent snapshots when the version or viewer count changes.
+ */
+@Remote({ mode: 'stream' }) async *followDraft(request: SessionDraftRequest, signal: AbortSignal): AsyncIterable<SessionDraftValue>
+
+/**
+ * Upload a draft attachment chunk or download a chunk referenced by the current draft.
+ * @param request - Session, blob ID and byte offset, plus base64 data and total size for uploads.
+ * @param signal - cancellation checked before writes and before returning downloaded data.
+ * @returns the total size and either the next upload offset or base64 data at the requested offset.
+ */
+@Remote async draftBlob(request: SessionDraftBlobRequest, signal: AbortSignal): Promise<SessionDraftBlobValue>
+
+/**
+ * Connect an ordinary blank on the serving Host. A named blank must still exist and be reusable;
+ * refusal never creates a replacement or resets the named blank's configuration.
+ * @param request - local Workspace, optional blank identity, and requested preset.
+ * @param signal - cancel before entering the ordered creation step.
+ * @returns the real Host Session identity.
+ */
+@Remote('connectLocalBlank') connectLocalBlank(request: SessionLocalBlankRequest, signal: AbortSignal): Promise<SessionCreateValue>
 
 /**
  * Create under the exact identity and record the initial model before publishing a new Session.

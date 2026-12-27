@@ -48,10 +48,15 @@ import {
   type ArchiveSessionInjected, type DirectoryFlowSlotName, type ForkSessionInjected, menuOpenStateFactory, type PinSessionInjected,
   type SessionArchiveConfirmInjected, type SessionArchiveConfirmRequest,
   type RenameSessionInjected, type RowToast, type RowToastInjected, type RowToastState, type SessionRenameDialogInjected,
-  type WorkspaceActionRequest, type SessionIdInjected, type WorkspaceBrowserInjected, type WorkspacePickerInjected,
+  type WorkspaceActionRequest, type SessionIdInjected, type WorkspaceBrowserInjected, type WorkspaceBrowserRegistration,
+  type WorkspacePickerInjected,
 } from './contract/slots.ts'
 import { createWorkspaceShortcutControls, installWorkspaceShortcuts } from './shortcuts.ts'
 import { UiWorkspaceService } from './navigation.ts'
+import { createLocalSessionHost } from './local-session-host.ts'
+import { createSessionHostRegistry } from './session-hosts.ts'
+import { createDraftPicker } from './draft-picker.ts'
+import { DraftPicker } from './DraftPicker.tsx'
 import { createWorkspaceViewStore } from './stores.ts'
 import { WorkspaceBrowser } from './rows/WorkspaceBrowser.tsx'
 import { ArchiveSessionRowButton, SessionArchiveConfirmDialog } from './session-actions/ArchiveSession.tsx'
@@ -65,6 +70,12 @@ import { WorkspacePicker, WorkspacePickerFactory } from './WorkspacePicker.tsx'
 import { en, ja, es, fr, de, ru, pt, zh, type WorkspaceKey } from './locales.ts'
 
 export type { OpenSessionOptions, StartSessionOptions, UiWorkspace } from './navigation.ts'
+export type {
+  SessionHost, SessionHostCapabilities, SessionHostConnectBlankRequest, SessionHostConnectBlankResult,
+  SessionHostConnectOptions, SessionHostConnectTarget, SessionHostDirectory, SessionHostDiscovery, SessionHostDiscoveryPhase,
+  SessionHostInfo, SessionHostModelCatalog, SessionHostPermissionCatalog, SessionHostPhase, SessionHostProvider,
+  SessionHostRef, SessionHostRegistryError, SessionHostRegistryErrorCode, SessionHosts,
+} from './session-hosts.ts'
 export type {
   DirectoryFlowOwnerProps, DirectoryFlowSlotName, DirectoryPickingHooks, DirectoryPickingInjected,
   MenuOpenState, RowToast, SessionDragType, SessionRenameTarget, SessionRowOwnerProps, UseMenuOpenState, WorkspaceBrowserInjected,
@@ -175,6 +186,18 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
   const uiWorkspace = new UiWorkspaceService(
     ctx, ctx.remote.directoryPicker, workspaces, sessions, viewInstance.actions, notify, config.recentViewLimit,
   )
+  // These Remote namespaces are required by explicit Host navigation, not by the legacy browser and draft path.
+  ctx.inject([
+    'connection', 'remote.workspace', 'remote.session', 'remote.agentPresets', 'remote.models', 'remote.permissionPresets',
+  ], (scope) => {
+    const hosts = createSessionHostRegistry({ ...createLocalSessionHost(scope, sessions), coordinator: uiWorkspace })
+    scope.provide('sessionHosts', hosts)
+    const picker = createDraftPicker(scope, hosts, uiWorkspace)
+    scope.slots.inject('shell.overlay', () => scope.slots.register({
+      name: 'shell.overlay', id: 'workspace.drafts', locale: NS, inject: () => picker,
+    }, DraftPicker))
+    scope.effect(() => () => { hosts.dispose() }, 'ui-workspace: Session Host Registry')
+  })
   ctx.slots.provideRoot({
     hooks: { workspaces: workspaces.list },
     keyedHooks: {
@@ -386,13 +409,20 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
         run: () => { archiveAllSessions(workspaceId) } }]
     },
   }), 'workspace: archive sessions menu action')
-  const browserInjected = (): WorkspaceBrowserInjected => ({
+  const retryTitleSync = sessions.retryTitleSync?.bind(sessions)
+  const reportFailure = (reason: unknown) => { uiWorkspace.reportDraftFailure(reason) }
+  const browserInjected = (): WorkspaceBrowserRegistration => ({
+    ...sessions.allocateBlank === undefined ? {} : {
+      showDrafts: () => { uiWorkspace.showDrafts() },
+      saveDraftAndStart: () => { void uiWorkspace.saveDraftAndStart().catch(reportFailure) },
+      returnToDraft: () => { void uiWorkspace.returnToDraft().catch(reportFailure) },
+    },
     settleWorkspaceAction: () => { workspaceActionRequest.set(null) },
     // Explicit group actions keep their target; unscoped New Session inherits
     // the current Session Workspace before the recent-Workspace fallback.
     startSession: (workspaceId, options) => { uiWorkspace.startSession(workspaceId, options) },
     open: openSession,
-    retryTitleSync: (sessionId) => { sessions.retryTitleSync(sessionId) },
+    retryTitleSync,
     searchSessions,
     searchResultLimit: sessions.searchResultLimit,
     requestSessionRename,
@@ -410,6 +440,7 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
     setDirectoryBusy: shortcutControls.directoryBusy,
     consumeSidebarReveal: request => uiWorkspace.consumeSidebarReveal(request),
     hooks: { workspaceActionRequest, contextMenuOpener: ctx.contextMenus.opener, directoryFlow: browserFlowSource, hostInfo,
+      draftReturn: uiWorkspace.drafts.canReturn,
       workspaceShortcuts: shortcutControls.state, shortcuts: ctx.shortcuts.catalog, sidebarReveal: uiWorkspace.sidebarRevealSource },
   })
   const pickerInjected = (directoryFlow: HostObservable<boolean>) => (): WorkspacePickerInjected => ({

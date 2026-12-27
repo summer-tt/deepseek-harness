@@ -128,6 +128,8 @@
     # Session commands, cold reads, and live control over Typert Remote.
     - id: session-controller
       name: '@deepseek-ai/dsh-api-session-controller'
+      config:
+        draftDirectory: !!js dshHomePath('shared-drafts')
 
     # Optional session_send_message tool; it activates targets through the
     # Session controller above and lets an Agent message any ordinary Session.

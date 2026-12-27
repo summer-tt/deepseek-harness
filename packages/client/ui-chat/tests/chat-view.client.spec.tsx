@@ -476,7 +476,7 @@ function makeHarness(
     save: (position) => { savedScroll = position },
     read: () => savedScroll,
   }
-  const forkAt = vi.fn<NonNullable<ChatViewSlotProps['forkAt']>>()
+  const forkAt = vi.fn<ChatViewSlotProps['forkAt']>()
   const openCompaction = vi.fn<(seq: number, signal: AbortSignal) => Promise<string | null>>(async () => null)
   const compactionPreview = createSnapshotStore(true)
   const compaction = { openCompaction, useCompactionPreview: bindSnapshotSelector(compactionPreview) }
@@ -4306,7 +4306,7 @@ describe('ChatView', () => {
   it('supplies the rendered Turn to a keyed renderer calling forkAt with only a sequence', () => {
     const h = makeHarness({ nodes: [user(1, 'prompt'), assistant(2, 'answer')], turnEnds: new Map([[1, 3]]) })
     h.setNodeRenderer((_name, owner) => owner.node.kind === 'turn-tail'
-      ? <button type="button" onClick={() => { owner.forkAt?.(3) }}>Legacy fork</button> : null)
+      ? <button type="button" onClick={() => { owner.forkAt(3) }}>Legacy fork</button> : null)
     render(<h.ChatView {...h.props} />)
     fireEvent.click(screen.getByRole('button', { name: 'Legacy fork' }))
     expect(h.forkAt).toHaveBeenCalledOnce()
@@ -5982,6 +5982,50 @@ describe('historical region mount', () => {
   })
   const address = { kind: 'session', sessionId: SID } as const
   const authority = { generation: 1, historyVersion: 'v1', address, binding: { ticket: 1, address, scope: undefined } }
+
+  it.each(['built-in', 'legacy'])('keeps completed history read-only for a %s renderer', async (renderer) => {
+    const { ConversationNodeAssembler } = await import('@deepseek-ai/dsh-client-ui-conversation/client')
+    const { assistantDefinition } = await import('../src/client/conversation-nodes/assistant.ts')
+    const { turnTailDefinition } = await import('../src/client/conversation-nodes/turn-tail.ts')
+    const { chatViewDefinition } = await import('../src/client/conversation-nodes/chat-snapshot-builder.ts')
+    const entries: SessionLiveEventEntry[] = [
+      { type: 'event', event: { type: 'turn/start', seq: SessionSeq(3), time: 3, data: { turn: 2 } } },
+      { type: 'event', event: { type: 'step/start', seq: SessionSeq(4), time: 4, data: { turn: 2, step: 1 } } },
+      { type: 'event', event: { type: 'assistant/message', seq: SessionSeq(5), time: 5, surfaceOp: 'append', data: {
+        turn: 2, step: 1, stream: [], message: { id: brandString<MessageId>('older'), role: 'assistant',
+          source: { kind: 'model', provider: 'fixture', model: 'fixture' }, content: [{ type: 'text', text: 'older answer' }] },
+      } } },
+      { type: 'event', event: { type: 'step/end', seq: SessionSeq(6), time: 6, data: { turn: 2, step: 1 } } },
+      { type: 'event', event: { type: 'turn/end', seq: SessionSeq(7), time: 7, data: { turn: 2, reason: { kind: 'completed' } } } },
+    ]
+    const h = makeHarness({
+      nodes: [userInTurn(8, 'latest prompt', 3)],
+      readWindow: async () => ({ entries, startSeq: 3, endSeq: 8, historyVersion: 'v1', authority }),
+      createHistoryAssembler: () => new ConversationNodeAssembler(
+        { entries: () => [assistantDefinition, turnTailDefinition], fallbackEntry: () => undefined },
+        { entries: () => [chatViewDefinition] },
+      ),
+      holdsHistoryAuthority: token => token === authority,
+    }, { hasMore: true })
+    h.setOutline([{ turn: 2, seq: 3, prompt: 'older turn', response: '' }, { turn: 3, seq: 8, prompt: 'latest prompt', response: '' }])
+    if (renderer === 'legacy') {
+      h.setNodeRenderer((_name, owner) => {
+        if (owner.node.kind !== 'turn-tail') return null
+        expect(owner.canFork).toBe(false)
+        return <button type="button" onClick={() => { owner.forkAt(7) }}>Legacy fork</button>
+      })
+    }
+    const view = render(<h.ChatView {...h.props} />)
+    fireEvent.click(await view.findByRole('button', { name: '加载并跳转到第 2 轮' }))
+    if (renderer === 'legacy') {
+      fireEvent.click(await view.findByRole('button', { name: 'Legacy fork' }))
+    } else {
+      const region = (await view.findByText('older answer')).closest<HTMLElement>('[data-chat-history-region]')!
+      expect(region.querySelector('[data-turn-tail="2"]')).toBeTruthy()
+      expect(within(region).queryByRole('button', { name: '在新对话中分支' })).toBeNull()
+    }
+    expect(h.forkAt).not.toHaveBeenCalled()
+  })
 
   describe('turn navigation during a cached preview', () => {
     async function preview(cacheHit = false) {
