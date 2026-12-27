@@ -87,6 +87,48 @@ async function openDraft(page: Page, sessionId: string, scaffold: WebScaffold) {
   await expect.poll(() => selected(page)).toBe(sessionId)
 }
 
+it('saves confirmed words after cancelling a long composition without advertising an error', async () => {
+  const { scaffold, pages: [first, other], check } = await windows()
+  const id = await create(first)
+  await first.locator('[data-draft-status="synced"]').waitFor()
+  const ime = await first.context().newCDPSession(first)
+  const compose = (text: string) => ime.send('Input.imeSetComposition', { text, selectionStart: text.length, selectionEnd: text.length })
+  const writes: string[] = []
+  first.on('request', (request) => {
+    if (request.url().endsWith('/api/session/writeDraft')) writes.push(request.postData() ?? '')
+  })
+  await editor(first).click()
+  const alerts = await first.evaluateHandle(() => {
+    const observed: string[] = []
+    const observer = new MutationObserver((changes) => {
+      for (const change of changes) {
+        if (change.oldValue === 'error' || (change.oldValue === 'true' && (change.target as Element).hasAttribute('data-draft-indicator'))) {
+          observed.push(change.attributeName ?? '')
+        }
+      }
+    })
+    observer.observe(document.body, { subtree: true, attributeOldValue: true, attributeFilter: ['data-draft-status', 'aria-expanded'] })
+    return { observer, observed }
+  })
+  for (const [pinyin, word] of [['kuai', '快'], ['su', '速'], ['shu', '输'], ['ru', '入']] as const) {
+    await compose(pinyin)
+    await ime.send('Input.insertText', { text: word })
+  }
+  await compose('quxiao')
+  await first.evaluate(() => new Promise<void>(resolve => setTimeout(resolve, 650)))
+  expect(await first.locator('[data-draft-status="error"], [data-draft-indicator][aria-expanded="true"]').count()).toBe(0)
+  expect(writes).toEqual([])
+  await compose('')
+  await expectInput(first, '快速输入')
+  await openDraft(other, id, scaffold)
+  await expectInput(other, '快速输入')
+  expect(writes).toHaveLength(1)
+  expect(writes[0]).not.toContain('quxiao')
+  expect(await alerts.evaluate(({ observer, observed }) => { observer.disconnect(); return observed })).toEqual([])
+  await alerts.dispose()
+  check()
+})
+
 it.each([false, true])('recovers a transient draft write without duplicating an acknowledged revision, persisted: %s', async (persisted) => {
   const { scaffold, pages: [first, other], check } = await windows()
   const id = await create(first)

@@ -10,6 +10,12 @@ import { additions, append, decode, encode, merge } from './shared-document.ts'
 import type { Document, DraftFrame, DraftRemote } from './shared-document.ts'
 import { readConversationDraft } from '../stores.ts'
 
+const SAVE_DELAY = 400
+const MAX_SAVE_DELAY = 2000
+
+// Explicit callers must still wait for a confirmed revision. Waiting is not a transport failure.
+class DraftPending extends Error {}
+
 interface Conflict { local: string; remote: string; sent: boolean; addition?: string; localFiles: string[]; remoteFiles: string[] }
 interface View {
   recovering?: boolean
@@ -54,6 +60,8 @@ export class SharedDraft {
   private writing: Promise<void> = Promise.resolve()
   private ready: Promise<void> | undefined
   private timer: ReturnType<typeof setTimeout> | undefined
+  private compositionTimer: ReturnType<typeof setTimeout> | undefined
+  private saveDeadline: number | undefined
   private readonly recovery = new DraftRetry()
   private reconnectAllowed = false
   private applying = false
@@ -274,7 +282,7 @@ export class SharedDraft {
     this.nativeProbe?.abort()
     this.nativeProbe = undefined
     this.recovery.clear(false)
-    clearTimeout(this.timer)
+    this.cancelSave()
     this.controller?.abort()
     this.controller = undefined
     this.downloading = false
@@ -285,6 +293,8 @@ export class SharedDraft {
   /** Suspend synchronization and forget the owner's in-memory draft without replacing a queue edit. */
   revoke(): void {
     this.suspend()
+    clearTimeout(this.compositionTimer)
+    this.compositionTimer = undefined
     this.scope = undefined
     this.owner = undefined
     this.hiddenImages = []
@@ -308,6 +318,9 @@ export class SharedDraft {
   async dispose(): Promise<void> {
     if (this.stopped) return
     this.stopped = true
+    clearTimeout(this.compositionTimer)
+    this.compositionTimer = undefined
+    this.cancelSave()
     this.unsubscribe()
     try {
       // Detach the DOM immediately, but let the current owner finish its pending save.
@@ -382,12 +395,14 @@ export class SharedDraft {
   }
 
   private show(status: View['status']): void {
+    if (status === 'synced' && this.dirty) status = 'syncing'
+    if (status === 'synced' || this.conflict || this.sending) this.cancelSave()
     if (this.controller && (this.conflict || this.sending || (status === 'synced' && !this.incomplete && !this.dirty))) this.recovery.clear()
     const recovering = this.recovery.pending && !this.storageError && !this.sending && !this.conflict
     if (recovering) status = this.base.version < 0 || this.recovery.prolonged || !navigator.onLine ? 'local' : 'syncing'
     const viewers = this.latest?.viewers ?? 0
     const pending = this.local.attachments.filter(row => (!this.legacy && !row.blobId) || !this.files.has(row))
-      .map(row => ({ ...row, missing: !this.files.has(row) }))
+      .map(row => ({ ...row, missing: !this.downloading && !this.files.has(row) }))
     if (this.conflict) {
       const sent = (this.conflict.sentVersion ?? -1) >= Math.max(0, this.base.version)
       const extra = additions(decode(this.base.document), this.local)
@@ -459,6 +474,10 @@ export class SharedDraft {
       this.show('local')
       return
     }
+    if (this.latest && this.latest.version > this.base.version && !this.conflict) {
+      this.resume()
+      return
+    }
     this.schedule()
   }
 
@@ -467,8 +486,12 @@ export class SharedDraft {
 
   /** Defer capture until the editor has applied the final IME composition update. */
   compositionEnded(): void {
-    clearTimeout(this.timer)
-    this.timer = setTimeout(() => { this.change() }, 0)
+    if (this.stopped) return
+    clearTimeout(this.compositionTimer)
+    this.compositionTimer = setTimeout(() => {
+      this.compositionTimer = undefined
+      this.change()
+    }, 0)
   }
 
   private resume(): void {
@@ -476,21 +499,43 @@ export class SharedDraft {
     const frame = this.latest
     if (signal && frame && frame.version > this.base.version && !this.conflict) {
       void this.serial(() => this.receive(frame, signal)).catch((error: unknown) => { this.offline(signal, error) })
+    } else if (this.saveDeadline !== undefined && this.timer === undefined) {
+      // A cancelled composition may leave the document unchanged but its previous save overdue.
+      this.schedule()
     }
+  }
+
+  private cancelSave(): void {
+    clearTimeout(this.timer)
+    this.timer = undefined
+    this.saveDeadline = undefined
   }
 
   private schedule(): void {
     clearTimeout(this.timer)
+    this.timer = undefined
     if (this.controller && !navigator.onLine && !this.legacy) this.deferSave(this.controller.signal)
     if (this.stopped) return
     this.show(this.controller ? 'syncing' : 'local')
     if (!this.controller || this.conflict || this.sending || this.recovery.pending) return
-    this.timer = setTimeout(() => { void this.flush().catch(() => {}) }, 150)
+    const now = Date.now()
+    this.saveDeadline ??= now + MAX_SAVE_DELAY
+    const delay = Math.max(0, Math.min(SAVE_DELAY, this.saveDeadline - now))
+    const timer = setTimeout(() => {
+      // An in-flight save drains later edits or starts backoff. Never queue another write behind it.
+      void this.writing.then(() => {
+        if (this.timer !== timer) return
+        this.timer = undefined
+        if (this.busy || this.compositionTimer !== undefined || this.base.version < 0) return
+        void this.flush().catch(() => {})
+      })
+    }, delay)
+    this.timer = timer
   }
 
   private deferSave(signal: AbortSignal): void {
     if (this.stopped || signal.aborted || this.sending || this.conflict || this.legacy) return
-    clearTimeout(this.timer)
+    this.cancelSave()
     this.recovery.schedule(() => {
       if (this.stopped || signal.aborted || this.sending || this.conflict) return
       if (this.busy) { this.deferSave(signal); return }
@@ -506,7 +551,7 @@ export class SharedDraft {
   private saveFailed(signal: AbortSignal, error: unknown): void {
     if (signal.aborted || this.conflict) return
     if (temporaryDraftFailure(error)) this.deferSave(signal)
-    else this.recovery.clear()
+    else { this.cancelSave(); this.recovery.clear() }
     this.show('error')
   }
 
@@ -597,7 +642,6 @@ export class SharedDraft {
    * @returns A promise that rejects if the draft cannot be saved or remains incomplete.
    */
   async flush(): Promise<void> {
-    clearTimeout(this.timer)
     const signal = this.controller?.signal
     if (!signal) throw new Error('Draft unavailable')
     await this.ready
@@ -608,11 +652,17 @@ export class SharedDraft {
     }
     await this.serial(async () => {
       signal.throwIfAborted()
-      if (this.conflict || this.base.version < 0 || this.shell.editor.isComposing() || (this.sending && !this.retrying)) {
-        throw new Error('Draft not synchronized')
+      if (this.conflict || this.base.version < 0 || this.shell.editor.isComposing() || this.compositionTimer !== undefined
+        || (this.sending && !this.retrying)) {
+        throw new DraftPending('Draft not synchronized')
       }
+      this.cancelSave()
       const write = async () => {
         while (this.dirty) {
+          if (this.shell.editor.isComposing() || this.compositionTimer !== undefined) {
+            this.schedule()
+            throw new DraftPending('Draft not synchronized')
+          }
           const doc = this.local
           const document = encode(doc)
           const result = await this.rpc.writeDraft({ sessionId: this.sessionId, ...this.files.identity, version: this.base.version,
@@ -626,7 +676,7 @@ export class SharedDraft {
               this.consumedCommand = false
             }
             await this.receive(frame, signal)
-            throw new Error('The draft was edited elsewhere')
+            throw new DraftPending('The draft was edited elsewhere')
           }
           this.latest = this.base = frame
           this.consumedCommand = false
@@ -648,9 +698,9 @@ export class SharedDraft {
       }
       if (this.scope) this.files.trim(this.scope, this.local.attachments)
       this.show('synced')
-      if (this.incomplete || (this.sending && !this.retrying)) throw new Error('Draft is pending')
+      if (this.incomplete || (this.sending && !this.retrying)) throw new DraftPending('Draft is pending')
     }).catch((error: unknown) => {
-      this.saveFailed(signal, error)
+      if (!(error instanceof DraftPending)) this.saveFailed(signal, error)
       throw error
     })
   }

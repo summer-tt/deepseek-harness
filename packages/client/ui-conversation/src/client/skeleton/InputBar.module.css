@@ -58,22 +58,26 @@
   height: 32px;
   margin-bottom: -32px;
   pointer-events: none;
-  --draft-color: var(--dsw-alias-state-business-primary);
+  --draft-color: var(--dsw-alias-label-tertiary);
 }
 
 .draftStatus + .scroll {
   margin-right: 40px;
 }
 
-.draftStatus[data-draft-status='synced'] {
+.draftStatus:is([data-draft-tone='syncing'], [data-draft-tone='uploading']) {
+  --draft-color: var(--dsw-alias-state-business-primary);
+}
+
+.draftStatus[data-draft-tone='synced'] {
   --draft-color: var(--dsw-alias-state-success-primary);
 }
 
-.draftStatus:is([data-draft-status='local'], [data-draft-status='unknown']) {
+.draftStatus:is([data-draft-tone='local'], [data-draft-tone='unknown']) {
   --draft-color: var(--dsw-alias-state-warn-primary);
 }
 
-.draftStatus:is([data-draft-status='error'], [data-draft-status='conflict']) {
+.draftStatus:is([data-draft-tone='error'], [data-draft-tone='conflict']) {
   --draft-color: var(--dsw-alias-state-error-primary);
 }
 
@@ -103,7 +107,6 @@
   corner-shape: round;
   background: var(--draft-color);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--draft-color) 10%, transparent);
-  transition: background-color 160ms, box-shadow 160ms;
 }
 
 .draftIndicator:is(:focus-visible, [aria-expanded='true']) {
@@ -127,9 +130,10 @@
   }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .draftIndicator::before {
-    transition: none;
+@media (prefers-reduced-motion: no-preference) {
+  /* Never linger on green once another write starts, or delay actionable errors. */
+  .draftStatus[data-draft-tone='synced'] .draftIndicator::before {
+    transition: background-color 160ms, box-shadow 160ms;
   }
 }
 

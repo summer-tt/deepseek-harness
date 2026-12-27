@@ -1,0 +1,111 @@
+// @vitest-environment jsdom
+import './control-row-dom.ts'
+import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
+import { makeTranslate } from '@deepseek-ai/dsh-client-test-runtime'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { afterEach, expect, it, vi } from 'vitest'
+import type { SharedDraft } from '../src/client/input/shared-draft.ts'
+import { zh } from '../src/client/locales.ts'
+import { SharedDraftIndicator } from '../src/client/skeleton/InputBar.tsx'
+
+type View = ReturnType<SharedDraft['view']['getSnapshot']>
+
+function mount(upload?: 'syncing' | 'local') {
+  vi.useFakeTimers()
+  const view = createSnapshotStore<View>({ status: 'synced', viewers: 1 })
+  const draft = { view, legacy: false, retry: vi.fn(async () => {}), resolve: vi.fn(async () => {}), removeMissing: vi.fn() }
+  const retryUploads = vi.fn()
+  const { container, unmount } = render(<SharedDraftIndicator draft={draft} t={makeTranslate(zh, {})}
+    upload={upload} retryUploads={retryUploads} />)
+  const root = container.querySelector<HTMLElement>('[data-draft-status]')!
+  const trigger = screen.getByRole('button')
+  const update = (status: View['status'], rest: Partial<View> = {}) => {
+    act(() => { view.set({ status, viewers: 1, ...rest }) })
+    expect(root.dataset.draftStatus).toBe(status)
+  }
+  return { root, trigger, update, draft, retryUploads, unmount }
+}
+
+function advance(ms: number) { act(() => { vi.advanceTimersByTime(ms) }) }
+
+afterEach(() => { cleanup(); vi.useRealTimers() })
+
+it('reports pending writes immediately and delays only the progress color for 500 ms', () => {
+  const { root, trigger, update } = mount()
+  update('syncing')
+  expect(root.dataset.draftTone).toBe('neutral')
+  expect(trigger.getAttribute('aria-label')).toBe(zh['shared.syncing'])
+  advance(250)
+  update('syncing', { viewers: 2 })
+  advance(249)
+  expect(root.dataset.draftTone).toBe('neutral')
+  update('uploading')
+  advance(1)
+  expect(root.dataset.draftTone).toBe('uploading')
+  update('synced')
+  expect(root.dataset.draftTone).toBe('synced')
+  update('syncing')
+  advance(499)
+  expect(root.dataset.draftTone).toBe('neutral')
+  update('synced')
+  advance(1000)
+  expect(root.dataset.draftTone).toBe('synced')
+})
+
+it('keeps manually opened details live and lets the user retry even during the neutral interval', async () => {
+  const { root, trigger, update, draft } = mount()
+  fireEvent.click(trigger)
+  update('syncing', { recovering: true })
+  expect(screen.getByRole('status').textContent).toBe(zh['shared.recovering'])
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: zh['shared.retry'] })) })
+  expect(draft.retry).toHaveBeenCalledOnce()
+  update('local', { recovering: true })
+  expect(root.dataset.draftTone).toBe('local')
+  fireEvent.keyDown(document, { key: 'Escape' })
+  update('syncing', { recovering: true })
+  update('local')
+  expect(screen.queryByRole('status')).toBeNull()
+  advance(1000)
+  expect(root.dataset.draftTone).toBe('local')
+})
+
+it.each([false, true])('reveals the same failure once and allows new alerts after recovery (dismissed: %s)', (dismissed) => {
+  const { root, trigger, update } = mount()
+  update('syncing')
+  advance(400)
+  update('error')
+  expect(root.dataset.draftTone).toBe('error')
+  expect(screen.getByRole('status').textContent).toBe(zh['shared.error'])
+  if (dismissed) fireEvent.click(trigger)
+  update('syncing', { recovering: true })
+  update('error')
+  expect(screen.queryByRole('status')).toBeNull()
+  update('unknown')
+  expect(screen.getByRole('button', { name: zh['shared.retrySend'] })).toBeTruthy()
+  update('conflict', { conflict: { local: 'left', remote: 'right', sent: false, localFiles: [], remoteFiles: [] } })
+  expect(screen.getByRole('button', { name: zh['shared.discard'] })).toBeTruthy()
+  update('synced')
+  expect(screen.queryByRole('status')).toBeNull()
+  update('error')
+  expect(screen.getByRole('status')).toBeTruthy()
+})
+
+it('allows removal of missing files immediately without hiding them behind the progress delay', () => {
+  const { root, update, draft } = mount()
+  update('uploading', { pending: [{ name: 'notes', key: 'a', size: 1, loaded: 0, missing: true }] })
+  expect(root.dataset.draftTone).toBe('local')
+  fireEvent.click(screen.getByRole('button', { name: zh['shared.remove'] }))
+  expect(draft.removeMissing).toHaveBeenCalledWith('a')
+})
+
+it('retains native upload recovery semantics and cancels the pending color change on unmount', () => {
+  const { root, trigger, retryUploads, draft, unmount } = mount('syncing')
+  expect(root.dataset.draftTone).toBe('neutral')
+  expect(trigger.getAttribute('aria-label')).toBe(zh['shared.uploadRetry'])
+  fireEvent.click(trigger)
+  fireEvent.click(screen.getByRole('button', { name: zh['shared.retry'] }))
+  expect(retryUploads).toHaveBeenCalledOnce()
+  expect(draft.retry).not.toHaveBeenCalled()
+  unmount()
+  expect(vi.getTimerCount()).toBe(0)
+})

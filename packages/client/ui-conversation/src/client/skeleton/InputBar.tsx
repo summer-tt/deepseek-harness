@@ -95,9 +95,15 @@ function QueueEditNotice({ state, actions, canRecover, missingImages, t }: Props
 }
 
 const SEND_PROGRESS_DELAY_MS = 250
+const DRAFT_PROGRESS_DELAY_MS = 500
 
-function SharedDraftIndicator({ draft, t, upload, retryUploads }: PropsLocale<'conversation'> & {
-  draft: SharedDraft
+/**
+ * Show the current draft details immediately, delaying only the blue progress color.
+ * @param props - Shared draft, native file recovery state, retry callback and translations.
+ * @returns A status button and its details, or nothing for a local-only legacy draft.
+ */
+export function SharedDraftIndicator({ draft, t, upload, retryUploads }: PropsLocale<'conversation'> & {
+  draft: Pick<SharedDraft, 'view' | 'legacy' | 'removeMissing' | 'resolve' | 'retry'>
   upload: 'syncing' | 'local' | undefined
   retryUploads: () => void
 }) {
@@ -110,12 +116,35 @@ function SharedDraftIndicator({ draft, t, upload, retryUploads }: PropsLocale<'c
   const trigger = useRef<HTMLButtonElement>(null)
   const panel = useRef<HTMLDivElement>(null)
   const panelId = useId()
-  const missing = pending?.some(file => file.missing) === true
-  const attention = status === 'conflict' || status === 'error' || status === 'unknown' || missing
-  const [open, setOpen] = useState(attention)
+  const missing = pending?.find(file => file.missing)
+  const failure = status === 'conflict' || status === 'error' || status === 'unknown'
+  const attention = failure ? status : missing && `missing:${missing.key}`
+  const progressing = !attention && (status === 'syncing' || status === 'uploading')
+  const [showProgress, setShowProgress] = useState(false)
+  useEffect(() => {
+    if (!progressing) { setShowProgress(false); return }
+    const timer = setTimeout(() => { setShowProgress(true) }, DRAFT_PROGRESS_DELAY_MS)
+    return () => { clearTimeout(timer) }
+  }, [progressing])
+  const tone = progressing && !showProgress ? 'neutral' : missing && !failure ? 'local' : status
+  const [mode, setMode] = useState<'manual' | 'auto'>()
+  const lastAlert = useRef<string | undefined>(undefined)
+  const open = mode !== undefined
+  const close = useCallback(() => { setMode(undefined) }, [])
   const [feedback, setFeedback] = useState('')
-  useDismissOnOutsidePointer(root, open, setOpen)
-  useEffect(() => { setOpen(attention); setFeedback('') }, [attention, status])
+  useDismissOnOutsidePointer(root, open, close)
+  useLayoutEffect(() => {
+    // A retry may pass through syncing repeatedly before the same failure returns.
+    // Keep user-opened details live and only announce each incident once.
+    if (!attention) {
+      if (status === 'synced') lastAlert.current = undefined
+      setMode(current => current === 'auto' ? undefined : current)
+    } else if (attention !== lastAlert.current) {
+      lastAlert.current = attention
+      setMode(current => current ?? 'auto')
+    }
+    setFeedback('')
+  }, [attention, status])
   useLayoutEffect(() => {
     const surface = panel.current
     const anchor = root.current
@@ -169,11 +198,11 @@ function SharedDraftIndicator({ draft, t, upload, retryUploads }: PropsLocale<'c
       event.stopPropagation()
       event.preventDefault()
       if (root.current?.contains(document.activeElement)) trigger.current?.focus({ preventScroll: true })
-      setOpen(false)
+      close()
     }
     document.addEventListener('keydown', dismiss, true)
     return () => { document.removeEventListener('keydown', dismiss, true) }
-  }, [open])
+  }, [open, close])
   const run = useCallback((action: () => Promise<void>, success = '') => {
     setFeedback('')
     void Promise.resolve().then(action).then(() => { setFeedback(success) }, () => { setFeedback(t('shared.failed')) })
@@ -192,11 +221,11 @@ function SharedDraftIndicator({ draft, t, upload, retryUploads }: PropsLocale<'c
   if (draft.legacy && status === 'local' && !pending?.length && !uploadRetry) return null
   const message = t(conflict?.sent ? 'shared.sent' : uploadRetry ? 'shared.uploadRetry' : recovering ? 'shared.recovering' : `shared.${status}`)
   const label = viewers > 1 ? `${message} · ${t('shared.others')} ${viewers - 1}` : message
-  return <div ref={root} className={css.draftStatus} data-draft-status={status} data-composer-overlay>
+  return <div ref={root} className={css.draftStatus} data-draft-status={status} data-draft-tone={tone} data-composer-overlay>
     <Tooltip label={label} side="top" align="end" delayMs={300} disabled={open} portal>
       <button ref={trigger} type="button" className={css.draftIndicator} data-draft-indicator
         aria-label={label} aria-expanded={open} aria-controls={open ? panelId : undefined}
-        onMouseDown={(event) => { event.preventDefault() }} onClick={() => { setOpen(value => !value) }} />
+        onMouseDown={(event) => { event.preventDefault() }} onClick={() => { setMode(open ? undefined : 'manual') }} />
     </Tooltip>
     {open && <div ref={panel} id={panelId} className={css.draftPanel}>
       <div role="status">{label}{feedback && <span> · {feedback}</span>}</div>

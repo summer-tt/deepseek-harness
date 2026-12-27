@@ -145,6 +145,250 @@ async function client(peer: ReturnType<typeof host>, blank = true, origin?: 'sid
 
 afterEach(() => { vi.restoreAllMocks(); localStorage.clear() })
 
+describe('IME autosave', () => {
+  afterEach(() => { vi.useRealTimers() })
+
+  async function editing() {
+    const peer = host()
+    const editor = await client(peer)
+    await vi.waitFor(() => { expect(peer.readers).toBe(1) })
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+    const composing = vi.spyOn(editor.shell.editor, 'isComposing').mockReturnValue(false)
+    const preedit = (text: string) => {
+      composing.mockReturnValue(true)
+      editor.shell.setDraft(text)
+    }
+    const finish = async (text: string) => {
+      editor.shell.setDraft(text)
+      composing.mockReturnValue(false)
+      editor.shell.sharedDraft!.compositionEnded()
+      await vi.advanceTimersByTimeAsync(0)
+    }
+    const journal = () => Object.keys(localStorage).filter(key => key.includes('.writer.'))
+      .map(key => localStorage.getItem(key)).join('')
+    return { ...editor, peer, preedit, finish, journal, view: editor.shell.sharedDraft!.view }
+  }
+
+  it('journals each committed word immediately but writes only after 400 ms of quiet', async () => {
+    const { peer, journal, preedit, finish, view } = await editing()
+    for (const [pinyin, word] of [['ni', '你'], ['你hao', '你好'], ['你好shi', '你好世'], ['你好世jie', '你好世界']] as const) {
+      preedit(pinyin)
+      expect(journal()).not.toContain(pinyin)
+      await finish(word)
+      expect(journal()).toContain(word)
+      await vi.advanceTimersByTimeAsync(200)
+    }
+    await vi.advanceTimersByTimeAsync(199)
+    expect(peer.rpc.writeDraft).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(peer.rpc.writeDraft).toHaveBeenCalledOnce()
+    expect(contents(peer.current).draft.text).toBe('你好世界')
+    expect(view.getSnapshot().status).toBe('synced')
+  })
+
+  it.each([true, false])('keeps an expired save pending during composition, cancelled: %s', async (cancelled) => {
+    const { shell, peer, preedit, finish, journal, view } = await editing()
+    const statuses: string[] = []
+    const unsubscribe = view.subscribe(() => { statuses.push(view.getSnapshot().status) })
+    onTestFinished(unsubscribe)
+    shell.setDraft('输入')
+    await vi.advanceTimersByTimeAsync(100)
+    preedit('输入fa')
+    await vi.advanceTimersByTimeAsync(500)
+    expect(journal()).toContain('输入')
+    expect(journal()).not.toContain('输入fa')
+    expect(peer.rpc.writeDraft).not.toHaveBeenCalled()
+    expect.soft(statuses).not.toContain('error')
+    const text = cancelled ? '输入' : '输入法'
+    await finish(text)
+    await vi.advanceTimersByTimeAsync(400)
+    expect(peer.rpc.writeDraft).toHaveBeenCalledOnce()
+    expect(contents(peer.current).draft.text).toBe(text)
+    expect(view.getSnapshot().status).toBe('synced')
+  })
+
+  it('limits continuous typing to one current snapshot at the two-second deadline', async () => {
+    const { peer, shell } = await editing()
+    for (let n = 1; n <= 10; n++) {
+      shell.setDraft('字'.repeat(n))
+      await vi.advanceTimersByTimeAsync(n === 10 ? 199 : 200)
+    }
+    expect(peer.rpc.writeDraft).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(peer.rpc.writeDraft).toHaveBeenCalledOnce()
+    expect(contents(peer.current).draft.text).toBe('字'.repeat(10))
+    shell.setDraft('下一轮')
+    await vi.advanceTimersByTimeAsync(399)
+    expect(peer.rpc.writeDraft).toHaveBeenCalledOnce()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(peer.rpc.writeDraft).toHaveBeenCalledTimes(2)
+  })
+
+  it('waits past the two-second deadline for the final candidate, then saves immediately', async () => {
+    const { peer, shell, preedit, finish, view } = await editing()
+    shell.setDraft('候选')
+    preedit('候选ci')
+    await vi.advanceTimersByTimeAsync(2300)
+    expect(peer.rpc.writeDraft).not.toHaveBeenCalled()
+    expect.soft(view.getSnapshot().status).not.toBe('error')
+    await finish('候选词')
+    await vi.advanceTimersByTimeAsync(1)
+    expect(peer.rpc.writeDraft).toHaveBeenCalledOnce()
+    expect(contents(peer.current).draft.text).toBe('候选词')
+  })
+
+  it('does not strand an edit when composition is cancelled before the debounce expires', async () => {
+    const { shell, peer, preedit, finish } = await editing()
+    shell.setDraft('已确认')
+    await vi.advanceTimersByTimeAsync(50)
+    preedit('已确认abc')
+    await finish('已确认')
+    await vi.advanceTimersByTimeAsync(400)
+    expect(peer.rpc.writeDraft).toHaveBeenCalledOnce()
+    expect(contents(peer.current).draft.text).toBe('已确认')
+  })
+
+  it.each([false, true])('coalesces edits during a slow write without bypassing recovery, failure: %s', async (failed) => {
+    const { shell, peer, journal, view } = await editing()
+    const gate = Promise.withResolvers<undefined>()
+    peer.rpc.writeDraft.mockImplementationOnce(async ({ document, summary }) => {
+      await gate.promise
+      if (failed) throw new Error('network failure')
+      return { ok: true, value: peer.advance({ document, summary }) }
+    })
+    shell.setDraft('第一版')
+    await vi.advanceTimersByTimeAsync(400)
+    expect(peer.rpc.writeDraft).toHaveBeenCalledOnce()
+    for (const word of ['第二版', '第三版', '最终版']) {
+      shell.setDraft(word)
+      expect(journal()).toContain(word)
+      await vi.advanceTimersByTimeAsync(800)
+      expect(peer.rpc.writeDraft).toHaveBeenCalledOnce()
+    }
+    gate.resolve(undefined)
+    await vi.advanceTimersByTimeAsync(0)
+    if (failed) {
+      expect(view.getSnapshot()).toMatchObject({ recovering: true })
+      await vi.advanceTimersByTimeAsync(999)
+      expect(peer.rpc.writeDraft).toHaveBeenCalledOnce()
+      await vi.advanceTimersByTimeAsync(1)
+    }
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(peer.rpc.writeDraft.mock.calls.map(([request]) => contents(request).draft.text)).toEqual(['第一版', '最终版'])
+    expect(contents(peer.current).draft.text).toBe('最终版')
+    expect(view.getSnapshot().status).toBe('synced')
+  })
+
+  it('pauses the next write when a slow acknowledgement arrives during a new composition', async () => {
+    const { shell, peer, preedit, finish, view } = await editing()
+    const gate = Promise.withResolvers<undefined>()
+    peer.rpc.writeDraft.mockImplementationOnce(async ({ document, summary }) => {
+      await gate.promise
+      return { ok: true, value: peer.advance({ document, summary }) }
+    })
+    shell.setDraft('前')
+    await vi.advanceTimersByTimeAsync(400)
+    expect(peer.rpc.writeDraft).toHaveBeenCalledOnce()
+    shell.setDraft('前一')
+    preedit('前一ju')
+    gate.resolve(undefined)
+    await vi.advanceTimersByTimeAsync(600)
+    expect(peer.rpc.writeDraft).toHaveBeenCalledOnce()
+    expect(view.getSnapshot().status).not.toBe('error')
+    await finish('前一句')
+    await vi.advanceTimersByTimeAsync(400)
+    expect(peer.rpc.writeDraft.mock.calls.map(([request]) => contents(request).draft.text)).toEqual(['前', '前一句'])
+    expect(view.getSnapshot().status).toBe('synced')
+  })
+
+  it('keeps a real permanent autosave failure visible without a retry loop', async () => {
+    const { shell, peer, view, journal } = await editing()
+    peer.rpc.writeDraft.mockResolvedValueOnce({ ok: false, error: { code: 'session/invalid-draft' } })
+    shell.setDraft('保存失败仍然保留')
+    await vi.advanceTimersByTimeAsync(400)
+    expect(view.getSnapshot().status).toBe('error')
+    expect(journal()).toContain('保存失败仍然保留')
+    await vi.advanceTimersByTimeAsync(60000)
+    expect(peer.rpc.writeDraft).toHaveBeenCalledOnce()
+  })
+
+  it('requires an acknowledged revision before sending even inside the debounce interval', async () => {
+    const { shell, peer, prompt } = await editing()
+    const gate = Promise.withResolvers<undefined>()
+    peer.rpc.writeDraft.mockImplementationOnce(async ({ document, summary }) => {
+      await gate.promise
+      return { ok: true, value: peer.advance({ document, summary }) }
+    })
+    shell.setDraft('发出这一版')
+    shell.submit('queue')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(peer.rpc.writeDraft).toHaveBeenCalledOnce()
+    await vi.advanceTimersByTimeAsync(2300)
+    expect(prompt).not.toHaveBeenCalled()
+    gate.resolve(undefined)
+    await vi.advanceTimersByTimeAsync(0)
+    await vi.waitFor(() => { expect(prompt).toHaveBeenCalledOnce() })
+    expect(prompt.mock.calls[0]![0]).toEqual([{ type: 'text', text: '发出这一版' }])
+    expect(prompt.mock.calls[0]![7]).toBe(5)
+    expect(peer.rpc.writeDraft).toHaveBeenCalledOnce()
+  })
+
+  it('retries only the draft after a failed strict save, never the requested message', async () => {
+    const { shell, peer, prompt, journal } = await editing()
+    peer.rpc.writeDraft.mockRejectedValueOnce(new Error('network failure'))
+    shell.setDraft('仅保存这一版')
+    shell.submit('queue')
+    await vi.advanceTimersByTimeAsync(999)
+    expect(journal()).toContain('仅保存这一版')
+    expect(peer.rpc.writeDraft).toHaveBeenCalledOnce()
+    expect(prompt).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(peer.rpc.writeDraft).toHaveBeenCalledTimes(2)
+    expect(contents(peer.current).draft.text).toBe('仅保存这一版')
+    expect(shell.snapshot.draft).toBe('仅保存这一版')
+    expect(prompt).not.toHaveBeenCalled()
+  })
+
+  it('rejects explicit saving and submission during preedit without losing the previous committed draft', async () => {
+    const { shell, peer, preedit, finish, hub, id, prompt } = await editing()
+    shell.setDraft('严格等待')
+    preedit('严格等待wen')
+    await expect(hub.flushDraft(id)).rejects.toThrow()
+    await expect(shell.sharedDraft!.prepare('queue')).rejects.toThrow()
+    expect(peer.rpc.writeDraft).not.toHaveBeenCalled()
+    expect(prompt).not.toHaveBeenCalled()
+    await finish('严格等待文字')
+    await hub.flushDraft(id)
+    expect(contents(peer.current).draft.text).toBe('严格等待文字')
+  })
+
+  it('keeps an explicit flush pending until shared attachment bytes and metadata are acknowledged', async () => {
+    const { shell, peer, root, hub, id, prompt } = await editing()
+    vi.spyOn(queueEditImages, 'write').mockResolvedValue(undefined)
+    const gate = Promise.withResolvers<undefined>()
+    peer.rpc.draftBlob.mockImplementationOnce(async ({ blobId }) => {
+      await gate.promise
+      return { ok: true, value: { blobId, offset: 3, total: 3 } }
+    })
+    const [file] = root.createDrafts(id, [new File(['abc'], 'notes.txt')], true)
+    shell.setDraft('附件确认后再保存')
+    expect(shell.addAttachments([file!.id])).toBe(true)
+    const completed = vi.fn()
+    const saved = hub.flushDraft(id).then(completed)
+    await vi.waitFor(() => { expect(peer.rpc.draftBlob).toHaveBeenCalledOnce() })
+    await vi.advanceTimersByTimeAsync(2400)
+    expect(completed).not.toHaveBeenCalled()
+    expect(prompt).not.toHaveBeenCalled()
+    expect(contents(peer.current).attachments[0]?.blobId).toBe('')
+    gate.resolve(undefined)
+    await saved
+    expect(completed).toHaveBeenCalledOnce()
+    expect(contents(peer.current).attachments[0]?.loaded).toBe(3)
+    expect(contents(peer.current).attachments[0]?.blobId).toBe(contents(peer.current).attachments[0]!.key)
+    expect(peer.rpc.draftBlob).toHaveBeenCalledOnce()
+  })
+})
+
 describe('automatic draft recovery', () => {
   afterEach(() => { vi.useRealTimers() })
 
