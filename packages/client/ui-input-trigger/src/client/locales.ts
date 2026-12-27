@@ -15,6 +15,13 @@ export const zh = {
   'drill.key': 'Tab',
   'crumbs.aria': '目录导航',
   'suggestions.aria': '触发候选建议',
+  'scope.aria': '引用范围',
+  'scope.all': '全部',
+  'scope.files': '文件',
+  'scope.sessions': '会话',
+  'scope.hint': '使用 @@ 或空格时仅搜索会话',
+  'empty.sessions': '未找到匹配的会话',
+  'empty.files': '未找到匹配的文件',
 } satisfies Record<string, string>
 
 /** The slash.menu namespace key union. */
@@ -31,6 +38,13 @@ export const en = {
   'drill.key': 'Tab',
   'crumbs.aria': 'Folder navigation',
   'suggestions.aria': 'Trigger suggestions',
+  'scope.aria': 'Reference scope',
+  'scope.all': 'All',
+  'scope.files': 'Files',
+  'scope.sessions': 'Sessions',
+  'scope.hint': 'Queries with @@ or spaces search sessions only',
+  'empty.sessions': 'No matching sessions',
+  'empty.files': 'No matching files',
 } satisfies Record<MenuKey, string>
 
 /** Japanese copy, checked against the English keys. */
@@ -44,6 +58,13 @@ export const ja = {
   'drill.key': 'Tab',
   'crumbs.aria': 'フォルダナビゲーション',
   'suggestions.aria': '候補を表示',
+  'scope.aria': '参照範囲',
+  'scope.all': 'すべて',
+  'scope.files': 'ファイル',
+  'scope.sessions': 'セッション',
+  'scope.hint': '@@ またはスペースを使うとセッションのみを検索します',
+  'empty.sessions': '一致するセッションがありません',
+  'empty.files': '一致するファイルがありません',
 } satisfies Record<keyof typeof en, string>
 
 /** Spanish dictionary, checked against the English keys. */
@@ -57,6 +78,13 @@ export const es = {
   'drill.key': 'Pestaña',
   'crumbs.aria': 'Navegación de carpetas',
   'suggestions.aria': 'Sugerencias de activación',
+  'scope.aria': 'Ámbito de referencia',
+  'scope.all': 'Todo',
+  'scope.files': 'Archivos',
+  'scope.sessions': 'Sesiones',
+  'scope.hint': 'Con @@ o espacios solo se buscan sesiones',
+  'empty.sessions': 'No se encontraron sesiones coincidentes',
+  'empty.files': 'No se encontraron archivos coincidentes',
 } satisfies Record<keyof typeof en, string>
 
 /** French dictionary, checked against the English keys. */
@@ -70,6 +98,13 @@ export const fr = {
   'drill.key': 'Onglet',
   'crumbs.aria': 'Navigation dans les dossiers',
   'suggestions.aria': 'Suggestions de déclenchement',
+  'scope.aria': 'Portée de la référence',
+  'scope.all': 'Tout',
+  'scope.files': 'Fichiers',
+  'scope.sessions': 'Sessions',
+  'scope.hint': 'Avec @@ ou des espaces, la recherche se limite aux sessions',
+  'empty.sessions': 'Aucune session correspondante',
+  'empty.files': 'Aucun fichier correspondant',
 } satisfies Record<keyof typeof en, string>
 
 /** German dictionary, checked against the English keys. */
@@ -83,6 +118,13 @@ export const de = {
   'drill.key': 'Tab',
   'crumbs.aria': 'Ordnernavigation',
   'suggestions.aria': 'Trigger-Vorschläge',
+  'scope.aria': 'Referenzbereich',
+  'scope.all': 'Alle',
+  'scope.files': 'Dateien',
+  'scope.sessions': 'Sitzungen',
+  'scope.hint': 'Mit @@ oder Leerzeichen werden nur Sitzungen durchsucht',
+  'empty.sessions': 'Keine passenden Sitzungen',
+  'empty.files': 'Keine passenden Dateien',
 } satisfies Record<keyof typeof en, string>
 
 /** Russian dictionary, checked against the English keys. */
@@ -96,6 +138,13 @@ export const ru = {
   'drill.key': 'Вкладка',
   'crumbs.aria': 'Навигация по папкам',
   'suggestions.aria': 'Триггерные предложения',
+  'scope.aria': 'Область поиска',
+  'scope.all': 'Все',
+  'scope.files': 'Файлы',
+  'scope.sessions': 'Сеансы',
+  'scope.hint': 'С @@ или пробелами поиск идёт только по сеансам',
+  'empty.sessions': 'Подходящих сеансов нет',
+  'empty.files': 'Подходящих файлов нет',
 } satisfies Record<keyof typeof en, string>
 
 /** Portuguese dictionary, checked against the English keys. */
@@ -109,4 +158,11 @@ export const pt = {
   'drill.key': 'Guia',
   'crumbs.aria': 'Navegação de pastas',
   'suggestions.aria': 'Sugestões de gatilho',
+  'scope.aria': 'Escopo da referência',
+  'scope.all': 'Tudo',
+  'scope.files': 'Arquivos',
+  'scope.sessions': 'Sessões',
+  'scope.hint': 'Com @@ ou espaços, a pesquisa inclui apenas sessões',
+  'empty.sessions': 'Nenhuma sessão correspondente',
+  'empty.files': 'Nenhum arquivo correspondente',
 } satisfies Record<keyof typeof en, string>

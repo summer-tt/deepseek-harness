@@ -5,10 +5,16 @@
  * aliases; the service shell wires them to ctx.
  */
 import type { ComposerOccurrenceId, TokenSpan } from '@deepseek-ai/dsh-client-ui-conversation/client'
-import type { InputTriggerCandidate, TriggerChar, TriggerGuard, TriggerPosition } from '../types.ts'
+import type { InputTriggerCandidate, ReferenceScope, TriggerChar, TriggerGuard, TriggerPosition } from '../types.ts'
 
 /** A detected trigger token under the caret. */
 export interface TriggerHit {
+  /** Absent for commands, quoted paths and directory traversal. */
+  readonly referenceScope?: ReferenceScope
+  readonly doubleAt?: boolean
+  readonly multiWord?: boolean
+  /** Session scope requested by the user, including the menu button. */
+  readonly explicitSession?: boolean
   readonly trigger: TriggerChar
   /** Text between the trigger char and the caret, live-filtered. */
   readonly query: string
@@ -22,7 +28,7 @@ export interface TriggerHit {
 
 /**
  * Detect a trigger token at the caret under the given guard tier.
- * `@` uses the shared file-reference start/whitespace grammar; `/` accepts
+ * `@` extends the shared file grammar with same-line session terms; `/` accepts
  * punctuation boundaries with URL carve-outs. `user@host` and URL `/` do not
  * trigger.
  * Returns null when no trigger is live at the caret.

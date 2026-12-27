@@ -19,7 +19,7 @@ import { MENU_CLOSED, menuReduce, seedGroups } from '../core/menu.ts'
 import type { MenuEvent, MenuState, TriggerHit } from '../core/contract.ts'
 import type {
   ClientSessionContext, ComposerOccurrenceId, InputTriggerCandidate, InputTriggerCrumb, InputTriggerSource, PickAction,
-  SubmitEnvelope, TriggerChar, TriggerGuard,
+  ReferenceScope, SubmitEnvelope, TriggerChar, TriggerGuard,
 } from '../types.ts'
 
 /** Token identity a dismissal sticks to: the same trigger, query, and span bounds. */
@@ -33,13 +33,17 @@ interface DismissedHit {
 
 /** Whether a tracked hit is the one the user just dismissed (same token, same query). */
 function dismissedHit(dismissed: DismissedHit, hit: TriggerHit): boolean {
+  if (hit.multiWord && dismissed.trigger === '@' && dismissed.start === hit.span.start
+    && hit.span.end > dismissed.end && hit.query.startsWith(dismissed.query)
+    && hit.span.end - hit.query.length === dismissed.end - dismissed.query.length) return true
   return dismissed.trigger === hit.trigger && dismissed.query === hit.query && dismissed.quoted === hit.quoted
     && dismissed.start === hit.span.start && dismissed.end === hit.span.end
 }
 
 /** Whether two detected hits carry the same menu intent, ignoring draft revision. */
 function sameHit(left: TriggerHit, right: TriggerHit): boolean {
-  return left.trigger === right.trigger && left.query === right.query && left.quoted === right.quoted
+  return left.trigger === right.trigger && left.referenceScope === right.referenceScope
+    && left.query === right.query && left.quoted === right.quoted
     && left.position === right.position && left.span.start === right.span.start && left.span.end === right.span.end
 }
 
@@ -143,7 +147,16 @@ export class InputTriggerController {
     if (composerId !== undefined && launcher?.composerId === composerId && guard.tier !== 'frozen'
       && this.hit?.span.draftRev === draftRev) return
     this.clearLauncher()
-    const raw = detectTrigger(draft, caret, guard)
+    const prev = this.menu.getSnapshot()
+    let raw = detectTrigger(draft, caret, guard)
+    if (raw?.referenceScope && !raw.doubleAt && prev.open && prev.composerId === composerId
+      && this.hit?.span.start === raw.span.start && !this.hit.doubleAt) {
+      if (this.hit.explicitSession) raw = { ...raw, referenceScope: 'sessions', explicitSession: true }
+      if (this.hit.referenceScope === 'files') {
+        if (raw.multiWord) this.dismiss()
+        else raw = { ...raw, referenceScope: 'files' }
+      }
+    }
     if (raw === null) {
       // A launcher-opened menu is opened by a gesture, not by a typed token:
       // the focus it takes to drive it with the keyboard re-tracks an empty
@@ -171,13 +184,16 @@ export class InputTriggerController {
         return
       }
     }
-    const prev = this.menu.getSnapshot()
     const same = !launched && prev.open && prev.composerId === composerId && prev.hit !== null && sameHit(prev.hit, hit)
     const pendingSame = !launched && this.matchingPending && prev.open && prev.composerId === composerId
       && this.hit !== null && sameHit(this.hit, hit)
     this.hit = hit
-    if (same || pendingSame) return
-    const roster = this.deps.roster.sources(hit.trigger)
+    if (same) {
+      if (this.matchingPending) this.applyMatch(hit, this.sourcesFor(hit), composerId, false)
+      return
+    }
+    if (pendingSame) return
+    const roster = this.sourcesFor(hit)
     if (roster.length === 0) {
       this.stopFetch()
       this.reduce({ type: 'close' })
@@ -191,12 +207,13 @@ export class InputTriggerController {
       this.matchingPending = true
       this.matchTimer = setTimeout(() => {
         this.matchTimer = null
-        if (this.disposed || this.hit !== hit) {
+        const current = this.hit
+        if (this.disposed || !current || !sameHit(current, hit)) {
           this.matchingPending = false
           return
         }
         this.matchingPending = false
-        this.applyMatch(hit, roster, composerId, false)
+        this.applyMatch(current, roster, composerId, false)
       }, InputTriggerController.MATCH_DEBOUNCE_MS)
       return
     }
@@ -319,7 +336,8 @@ export class InputTriggerController {
         return 'consumed'
       }
       case 'enter': {
-        if (state.highlight === null) return state.highlightRemoved === true ? 'consumed' : 'pass'
+        if (state.highlight === null) return state.highlightRemoved || state.hit?.explicitSession
+          || state.hit?.referenceScope === 'files' || state.hit?.multiWord ? 'consumed' : 'pass'
         // Refinement keeps the previous rows and highlight visible while the
         // next fetch is pending; Enter then neither picks the stale row nor
         // falls through to submit — an explicit no-op until the group is ready.
@@ -484,6 +502,28 @@ export class InputTriggerController {
     return state.composerId === undefined || state.composerId === composerId
   }
 
+  private sourcesFor(hit: TriggerHit): readonly InputTriggerSource[] {
+    const sources = this.deps.roster.sources(hit.trigger)
+    return hit.referenceScope && hit.referenceScope !== 'all'
+      ? sources.filter(source => source.supportsReferenceScope) : sources
+  }
+
+  /**
+   * Change the open menu without rewriting the token or moving the caret.
+   * @param scope - Candidate family selected in the menu.
+   */
+  setReferenceScope(scope: ReferenceScope): void {
+    const state = this.menu.getSnapshot()
+    const hit = this.hit
+    if (this.disposed || !state.open || !hit?.referenceScope || hit.doubleAt || hit.multiWord
+      || scope === hit.referenceScope) return
+    this.stopFetch()
+    this.hit = { ...hit, referenceScope: scope, explicitSession: scope === 'sessions' }
+    const roster = this.sourcesFor(this.hit)
+    if (!roster.length) this.dismiss()
+    else this.applyMatch(this.hit, roster, state.composerId, true)
+  }
+
   /** External dismiss (e.g. pointer outside the composer area). */
   dismiss(): void {
     if (this.disposed) return
@@ -496,7 +536,7 @@ export class InputTriggerController {
   refreshOpenMenu(): void {
     if (this.disposed || !this.menu.getSnapshot().open || this.hit === null) return
     const launched = this.launcher.getSnapshot()
-    const roster = this.deps.roster.sources(this.hit.trigger)
+    const roster = this.sourcesFor(this.hit)
       .filter(source => launched === null || source.name === launched.source)
     if (roster.length === 0) return
     this.fetchCandidates(this.hit, roster)
@@ -568,7 +608,7 @@ export class InputTriggerController {
       // open menu, so one source cannot contribute its previous catalog.
       void Promise.resolve().then(() => {
         if (this.disposed || this.hit !== hit || !this.menu.getSnapshot().open) return
-        this.fetchCandidates(hit, this.deps.roster.sources(hit.trigger))
+        this.fetchCandidates(hit, this.sourcesFor(hit))
       })
     }))
   }
@@ -587,7 +627,8 @@ export class InputTriggerController {
     hit: TriggerHit, roster: readonly InputTriggerSource[], composerId: ComposerOccurrenceId | undefined, launched: boolean,
   ): void {
     const state = this.menu.getSnapshot()
-    if (launched || !state.open || state.hit === null || state.hit.trigger !== hit.trigger) {
+    if (launched || !state.open || state.hit === null || state.hit.trigger !== hit.trigger
+      || state.hit.referenceScope !== hit.referenceScope) {
       this.menu.set(seedGroups(state, roster))
     }
     this.reduce({ type: 'hit', hit, ...composerId === undefined ? {} : { composerId } })
@@ -606,6 +647,7 @@ export class InputTriggerController {
       void source
         .candidates(projection, {
           query: hit.query,
+          ...(hit.referenceScope && { referenceScope: hit.referenceScope }),
           quoted: hit.quoted,
           position: hit.position,
           drilled: this.drilled,
@@ -697,7 +739,10 @@ export class InputTriggerController {
       if (src.header === undefined) continue
       let published: readonly InputTriggerCrumb[] | undefined
       try {
-        published = src.header(projection, { query: hit.query, quoted: hit.quoted, drilled: this.drilled })
+        published = src.header(projection, {
+          query: hit.query, quoted: hit.quoted, drilled: this.drilled,
+          ...(hit.referenceScope && { referenceScope: hit.referenceScope }),
+        })
       } catch (error) {
         // A faulty source drops silently with a console record (the
         // candidate-fetch failure policy); a header is decoration and must
@@ -731,6 +776,7 @@ export class InputTriggerController {
   private reduce(ev: MenuEvent): void {
     const cur = this.menu.getSnapshot()
     const next = menuReduce(cur, ev)
+    if (cur.open && !next.open && ev.type === 'source-settled' && cur.hit?.multiWord) this.rememberDismissed()
     if (next !== cur) this.menu.set(next)
     if (next.open) return
     this.clearLauncher()

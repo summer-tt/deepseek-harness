@@ -691,7 +691,7 @@ describe('model-relative reference budgets', () => {
 })
 
 describe('session reference discovery and preparation', () => {
-  it('matches title pinyin before applying workspace priority and the Host candidate limit', async () => {
+  it('ranks literal titles ahead of pinyin before the Host candidate limit and keeps workspace priority when blank', async () => {
     const ctx = await harness({ candidateLimit: 1 })
     try {
       const cwd = '/work/目录'
@@ -707,7 +707,10 @@ describe('session reference discovery and preparation', () => {
       )
       expect(await candidates('')).toMatchObject([{ sessionId: newer.id }])
       const mention = formatSessionReferenceMention({ sessionId: source.id, label: title })
-      for (const query of ['xie', 'xiet', 'xieti', 'xietia', 'xietiao', 'xtz', 'DSH xtz']) {
+      for (const query of ['xie', 'xiet', 'xieti', 'xietia', 'xietiao']) {
+        expect(await candidates(query), query).toMatchObject([{ sessionId: other.id }])
+      }
+      for (const query of ['xtz', 'DSH xtz', 'sh修改', '协调者   dsh']) {
         expect(await candidates(query), query).toMatchObject([{ sessionId: source.id, displayTitle: title, mention }])
       }
       for (const query of ['xiediao', 'mulu', 'xietiaox']) expect(await candidates(query), query).toEqual([])

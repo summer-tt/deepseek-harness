@@ -50,6 +50,8 @@ Build the index when the list changes and call `search` on every keystroke; a Re
 <a id="api"></a>
 ## API
 
+Session reference search uses `createTitleRanker` on matching rows. It ignores spaces when comparing titles and ranks exact matches, prefixes, contiguous phrases, ordered terms, unordered terms and remaining hits in that order. Other lists keep the index order.
+
 | Export | Role |
 |---|---|
 | `new TextSearchIndex(items, keys)` | Calls `keys` once per item and prepares every key string. The index holds `items` by reference; callers must not mutate the list or its items. |

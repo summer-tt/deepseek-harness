@@ -1,11 +1,13 @@
 /** Slash-menu props for the Conversation-owned input overlay. */
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
-import type { ComposerOccurrenceId, InputTriggerCrumb, PickAction } from '../types.ts'
+import type { ComposerOccurrenceId, InputTriggerCrumb, PickAction, ReferenceScope } from '../types.ts'
 import type { SnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type { MenuState } from '../core/contract.ts'
 
 /** Injected business face of the MenuView overlay entry (copy rides the standard locale seat, not this face). */
 export interface MenuViewInjected {
+  /** Change the candidate family without editing the draft. */
+  onReferenceScope: (scope: ReferenceScope) => void
   /** The service's menu state store (read-only here; MenuView subscribes). */
   menu: SnapshotStore<MenuState>
   /** Crumbs published per source for the open menu; sources without a header never appear. */

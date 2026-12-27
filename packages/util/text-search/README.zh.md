@@ -50,6 +50,8 @@ const next = index.update([...rows, { id: 'session-search' }], keys)
 <a id="api"></a>
 ## API
 
+会话引用搜索用 `createTitleRanker` 对匹配结果排序。比较标题时忽略空格，依次优先显示完整匹配、前缀匹配、连续短语匹配、顺序匹配、乱序匹配和其他结果。其他列表保留索引顺序。
+
 | 导出 | 角色 |
 |---|---|
 | `new TextSearchIndex(items, keys)` | 对每个条目调用一次 `keys`，并预处理每个键字符串。索引按引用持有 `items`；调用方不得修改该列表及其中的条目。 |

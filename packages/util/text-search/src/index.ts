@@ -114,6 +114,29 @@ function fold(value: string): string {
   return strip(value).toLowerCase()
 }
 
+/**
+ * Rank already matched titles, including those indexed with a space-free substring key.
+ * @param query - query shared by the result set.
+ * @returns a lower-is-better rank for exact, prefix, contiguous, ordered, unordered and other hits.
+ */
+export function createTitleRanker(query: string): (title: string) => number {
+  const terms = fold(query).split(/\s+/u).filter(Boolean)
+  const phrase = terms.join('')
+  return (title) => {
+    const text = fold(title).replace(/\s+/gu, '')
+    if (text === phrase) return 0
+    if (text.startsWith(phrase)) return 1
+    if (text.includes(phrase)) return 2
+    let offset = 0
+    for (const term of terms) {
+      const start = text.indexOf(term, offset)
+      if (start < 0) return terms.every(word => text.includes(word)) ? 4 : 5
+      offset = start + term.length
+    }
+    return 3
+  }
+}
+
 /** One fuzzy key prepared at build; word starts and fuzzysort targets fill in on first fuzzy attempt. */
 interface PreparedName {
   readonly stripped: string

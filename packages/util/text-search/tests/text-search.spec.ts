@@ -3,7 +3,14 @@
  * multilingual values, folding, stable ranking, and updates.
  */
 import { describe, expect, it } from 'vitest'
-import { localizedValues, TextSearchIndex, type SearchKeys } from '../src/index.ts'
+import { createTitleRanker, localizedValues, TextSearchIndex, type SearchKeys } from '../src/index.ts'
+
+it('ranks folded title phrases, then ordered and unordered terms before fuzzy hits', () => {
+  const rank = createTitleRanker('  DSH   café  ')
+  const titles = ['DSH Café', 'dsh cafe update', 'new DSH cafe', 'DSH new Cafe', 'Cafe DSH', 'DSH caffee']
+  expect(titles.map(rank)).toEqual([0, 1, 2, 3, 4, 5])
+  expect(createTitleRanker('dshcafe')('ＤＳＨ　Café')).toBe(0)
+})
 
 interface Row { readonly id: string; readonly title?: string; readonly description?: string }
 

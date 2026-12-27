@@ -40,7 +40,7 @@ kind: "package-reference"
 
 ### 查找可引用的会话
 
-`listCandidates(agent, query?, limit?)` 排除当前会话和其他父会话的子代理。共享的[文本搜索](../../util/text-search/README.zh.md)对普通会话标题和直接子代理的任务、名称做模糊匹配，对会话 ID 和普通会话的工作目录做子串匹配。相同工作目录的会话优先，其次按匹配程度排序。每个候选的 `label` 保留投影标题，缺少标题时回退到会话 ID。子代理的 `displayTitle` 显示“任务 · 名称”，缺一项时仅显示另一项，均缺失时显示 ID。`sameWorkspace` 表示是否共用工作目录。`ctx.remote.sessionReferenceResolver.candidates` 用显示标题生成规范 mention，以会话 ID 指定引用目标。
+`listCandidates(agent, query?, limit?)` 排除当前会话和其他父会话的子代理。共享的[文本搜索](../../util/text-search/README.zh.md)对普通会话标题和直接子代理的任务、名称做模糊匹配，对会话 ID 和普通会话的工作目录做子串匹配。查询为空时优先显示相同工作目录的会话。输入关键词后，先按标题匹配程度排序，再按创建时间从新到旧排列，最后截取指定数量的候选项。每个候选的 `label` 保留投影标题，缺少标题时回退到会话 ID。子代理的 `displayTitle` 显示“任务 · 名称”，缺一项时仅显示另一项，均缺失时显示 ID。`sameWorkspace` 表示是否共用工作目录。`ctx.remote.sessionReferenceResolver.candidates` 用显示标题生成规范 mention，以会话 ID 指定引用目标。
 
 显示标题中的中文也支持拼音匹配，包括直接子代理的任务和名称。例如，`xietiao` 和 `xt` 都能匹配“协调”。会话 ID 和工作目录仍按子串匹配。
 

@@ -8,7 +8,7 @@
  * Rows carry only what distinguishes them: a file names its parent directory
  * (nothing at the workspace root), a directory listing names none because its
  * breadcrumb already does, and a session names its workspace only when that
- * workspace is not the current one. A session is dated from the Host session
+ * workspace is not the current one or titles collide. A session is dated from the Host session
  * list, so the `@` menu and the session list never disagree about its age.
  *
  * A file or folder mention in sent text renders as a chip only after the
@@ -37,7 +37,7 @@ import { createPathPresence, type MentionSessionId } from './path-presence.ts'
 import { fileReferenceRule, folderReferenceRule, mentionPath } from './user-text-rules.ts'
 import { crossHostReference, sessionRoute } from './session-target.ts'
 import { formatSessionReferenceMention } from '@deepseek-ai/dsh-session-reference/grammar'
-import { pinyinSearch, TextSearchIndex, type SearchKeys } from '@deepseek-ai/dsh-util-text-search'
+import { createTitleRanker, pinyinSearch, TextSearchIndex, type SearchKeys } from '@deepseek-ai/dsh-util-text-search'
 export type {} from './user-text-rules.ts'
 import type {
   ClientSessionContext, InputTriggerCrumb, InputTriggerServiceContract, InputTriggerSource,
@@ -112,12 +112,17 @@ export function apply(ctx: ClientContext): void {
   const source: InputTriggerSource = {
     trigger: '@',
     name: 'reference',
+    supportsReferenceScope: true,
     showGroupTitle: false,
-    async candidates(session: ClientSessionContext, { query, quoted, drilled, signal, publish }) {
+    async candidates(session: ClientSessionContext, { query, quoted, drilled, signal, publish, referenceScope }) {
       if (sessions.binding(session.sessionId) === undefined) {
         throw new Error(`reference candidates require a retained session "${session.sessionId}"`)
       }
-      const catalogQuery = quoted !== true && query !== '~' && !/[\\/]/u.test(query)
+      const filesOnly = quoted === true || referenceScope === 'files'
+      const sessionsOnly = !filesOnly && referenceScope === 'sessions'
+      const catalogQuery = sessionsOnly || (!filesOnly && query !== '~' && !/[\\/]/u.test(query))
+      const sessionQuery = query.trim().replace(/\s+/gu, ' ')
+      const rank = catalogQuery && sessionQuery ? createTitleRanker(sessionQuery) : undefined
       const route = sessionRoute(session.sessionId)
       const peerTargets = ctx.get('zenSessionTargets')
       const rows = (fileItems: readonly FileReferenceCandidate[], sessionItems: readonly SessionReferenceMentionCandidate[]) => {
@@ -125,13 +130,24 @@ export function apply(ctx: ClientContext): void {
         const now = Date.now()
         const home = ctx.remote.$host.home
         const listed = sessions.list.getSnapshot().byId
+        const titles = new Map<string, number>()
+        const suffixes = new Map<string, number>()
+        for (const item of sessionItems) {
+          const title = item.displayTitle ?? item.label
+          const suffix = item.sessionId.slice(-8)
+          titles.set(title, (titles.get(title) ?? 0) + 1)
+          suffixes.set(suffix, (suffixes.get(suffix) ?? 0) + 1)
+        }
         const sessionRows = sessionItems.map((candidate) => {
           const summary = listed[candidate.sessionId]
           const child = summary?.origin === 'subagent' && summary.parentId === session.sessionId
           const otherHost = sessionRoute(candidate.sessionId) !== route
-          return { child, row: sessionCandidate(candidate, candidate.displayTitle ?? candidate.label,
+          const title = candidate.displayTitle ?? candidate.label
+          const suffix = candidate.sessionId.slice(-8)
+          const hint = titles.get(title) === 1 ? undefined : suffixes.get(suffix) === 1 ? suffix : candidate.sessionId
+          return { child, row: sessionCandidate(candidate, title,
             summary?.updatedAt ?? candidate.createdAt, now, home,
-            t(child ? 'section.subagents' : 'section.sessions'), t,
+            t(child ? 'section.subagents' : 'section.sessions'), t, hint,
             otherHost ? peerTargets?.hostLabel(candidate.sessionId) ?? sessionRoute(candidate.sessionId) ?? 'Local' : undefined) }
         })
         return [
@@ -181,7 +197,7 @@ export function apply(ctx: ClientContext): void {
           return {
             fuzzy: [title, host],
             pinyin: hasTitle ? [title] : [],
-            substring: child ? [sessionId] : [sessionId, cwd],
+            substring: [sessionId, child ? undefined : cwd, title?.replace(/\s+/gu, '')],
           }
         }
         const native = nativeSessions?.flatMap((candidate) => {
@@ -208,27 +224,40 @@ export function apply(ctx: ClientContext): void {
             sameWorkspace: !foreign && row.cwd !== undefined && row.cwd === target?.cwd,
           })
         }
-        choices.sort((left, right) => right.createdAt - left.createdAt)
         // Reuse prepared titles across publications without replacing the next keystroke's
         // full catalog with a limited Host reply.
         const items = native === undefined ? choices : choices.concat(native)
         const index = (replyIndex ?? catalogIndex)?.update(items, keys) ?? new TextSearchIndex(items, keys, pinyinSearch)
-        const hits = index.search(query)
-        let resolved: SessionReferenceMentionCandidate[] | undefined
+        const hits = index.search(sessionQuery)
         if (native === undefined) catalogIndex = index
-        else {
-          replyIndex = index
-          // Older resolvers may match a child's inherited title or working directory.
-          // Filter those hits without reordering the Host's workspace-ranked results.
+        else replyIndex = index
+        // Filter legacy inherited child titles. Only resolved native rows may
+        // survive a successful Host reply, even if its list was empty.
+        const resolved = new Map(native?.map(item => [item.sessionId, item]))
+        if (!catalogQuery) {
           const matched = new Set(hits)
-          resolved = native.filter(item => matched.has(item))
-          if (!catalogQuery) return rows(fileItems, resolved)
+          return rows(fileItems, [...resolved.values()].filter(item => matched.has(item)))
         }
-        const cached = (foreign: boolean) => hits.filter(item => (sessionRoute(item.sessionId) !== route) === foreign)
-          .sort((left, right) => Number(right.sameWorkspace) - Number(left.sameWorkspace))
-          .slice(0, 50)
-          .map(item => ({ ...item, mention: foreign ? '' : formatSessionReferenceMention(item) }))
-        return rows(fileItems, [...(resolved ?? cached(false)), ...cached(true)])
+        const ranked = hits.map(item => ({
+          item,
+          foreign: sessionRoute(item.sessionId) !== route,
+          relevance: rank?.(item.displayTitle ?? item.label) ?? 0,
+          updated: byId[item.sessionId]?.updatedAt ?? item.createdAt,
+        })).sort((a, b) => a.relevance - b.relevance || (rank ? b.updated - a.updated : 0)
+          || Number(a.foreign) - Number(b.foreign)
+          || (native === undefined ? Number(b.item.sameWorkspace) - Number(a.item.sameWorkspace) : 0)
+          || (!rank && (native === undefined || a.foreign) ? b.updated - a.updated : 0))
+        let peers = 0
+        let local = 0
+        const results: SessionReferenceMentionCandidate[] = []
+        for (const { item, foreign } of ranked) {
+          const reply = resolved.get(item.sessionId)
+          if (reply) results.push(reply)
+          else if ((foreign ? peers++ : local++) < 50) {
+            results.push({ ...item, mention: foreign ? '' : formatSessionReferenceMention(item) })
+          }
+        }
+        return rows(fileItems, results)
       }
       const publishCurrent = () => {
         if (!signal.aborted) publish?.(currentRows())
@@ -254,13 +283,13 @@ export function apply(ctx: ClientContext): void {
           if (state.openState !== 'open') {
             throw state.openError ?? new Error(`session "${session.sessionId}" is not open`)
           }
-          const fileLookup = ctx.remote.fileReferences.list(session.sessionId, query, signal)
+          const fileLookup = sessionsOnly ? undefined : ctx.remote.fileReferences.list(session.sessionId, query, signal)
             .then((result) => {
               if (result.ok) fileItems = result.value
               publishCurrent()
             }, () => {})
-          const sessionLookup = quoted === true ? undefined
-            : ctx.remote.sessionReferenceResolver.candidates(session.sessionId, query, signal)
+          const sessionLookup = filesOnly ? undefined
+            : ctx.remote.sessionReferenceResolver.candidates(session.sessionId, sessionQuery, signal)
               .then((result) => {
                 if (result.ok) nativeSessions = result.value
                 else if (['remote-access/denied', 'session/not-found', 'subagent/not-found', 'subagent/unauthorized',
@@ -275,6 +304,7 @@ export function apply(ctx: ClientContext): void {
       return currentRows()
     },
     header(_session: ClientSessionContext, req) {
+      if (req.referenceScope === 'sessions') return undefined
       return crumbsFor(req.query, req.quoted === true, req.drilled, t)
     },
     onPick({ candidate, session, action }) {
@@ -440,13 +470,12 @@ function sessionCandidate(
   home: string | undefined,
   section: string,
   t: Translate,
+  hint: string | undefined,
   foreignHost?: string,
 ) {
   const { unit, n } = relativeTime(updatedAt, now)
   const age = unit === 'now' ? t('time.now') : t(`time.${unit}`, { n })
-  // Candidates are ranked by workspace affinity, so the location only tells
-  // the user something when it is not the workspace they are already in.
-  const location = candidate.sameWorkspace
+  const location = candidate.sameWorkspace && !hint
     ? undefined
     : candidate.cwd === undefined ? t('candidate.noCwd') : abbreviateHomePath(candidate.cwd, home)
   const value: ReferenceCandidateValue = foreignHost === undefined
@@ -455,7 +484,8 @@ function sessionCandidate(
   return {
     id: `session:${candidate.sessionId}`,
     name: label,
-    description: [foreignHost, location, age].filter(part => part !== undefined).join(' · '),
+    description: [foreignHost, hint, location, age]
+      .filter(part => part !== undefined).join(' · '),
     icon: 'session' as const,
     section,
     value: JSON.stringify(value),

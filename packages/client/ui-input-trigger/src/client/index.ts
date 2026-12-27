@@ -76,6 +76,7 @@ export function apply(ctx: ClientContext): void {
         return {
           menu: controller.menu,
           headers: controller.headers,
+          onReferenceScope: (scope) => { controller.setReferenceScope(scope) },
           onPick: (source, index, action, composerId) => { controller.pick(source, index, action, composerId) },
           onCrumb: (source, index, composerId) => { controller.pickCrumb(source, index, composerId) },
           onHover: (source, index) => { controller.hover(source, index) },
