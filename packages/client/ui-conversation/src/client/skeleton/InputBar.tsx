@@ -17,6 +17,7 @@ import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, 
 import type { ChangeEvent, KeyboardEvent, MouseEvent } from 'react'
 import clsx from 'clsx'
 import { ComposerCommandTrigger } from './ComposerCommandTrigger.tsx'
+import { StashControl } from './StashControl.tsx'
 import {
   Button, focusWithoutRing, IconTriangleRightFillRegular, IconWarningOutlineRegular, Toast, Tooltip, useDismissOnOutsidePointer,
 } from '@deepseek-ai/dsh-client-ui-primitives/client'
@@ -260,7 +261,7 @@ export const InputBar = memo(function InputBar({
   renderSlot, renderSlotChain, useBusyEnter, useFileUploads, useNotices, useLexicon, useMenuLauncher, useStopShortcut,
   useAccess, useMobile, useDocumentPortal, queueEditor, useQueueEdit,
   useProjection, sessionId, variant, occurrence, consumeComposerFocus, disabled: inert = false, blocked,
-  workspacePickerOpen = false, onRequestWorkspace,
+  workspacePickerOpen = false, onRequestWorkspace, getStashActions,
   placeholder, accessory,
 }: InputBarProps) {
   const composerId = useId() as ComposerOccurrenceId
@@ -417,6 +418,7 @@ export const InputBar = memo(function InputBar({
   const workspaceTrigger = inert && !removed && onRequestWorkspace !== undefined
   const editorDisabled = removed || (locked && !workspaceTrigger)
   const editable = live && !locked && !machineBusy
+  const stash = !queueEditing && !promptDenied && !staging && !activity && editable ? getStashActions?.() : undefined
   const steeringAvailable = subagent === null || subagent.address.mode === 'continuable'
   const canSteerQueue = !staging && !locked && !machineBusy && !queueEditing && !commandMenuOpen && empty && running
     && steeringAvailable && input.queue.length > 0
@@ -782,6 +784,8 @@ export const InputBar = memo(function InputBar({
               <ComposerCommandTrigger label={t('input.commands')} open={commandMenuOpen}
                 disabled={staging || locked || toggleCommandMenu === undefined} onToggle={onToggleCommandMenu}
                 onPress={onCommandPress} />
+              {stash && <StashControl key={JSON.stringify([sessionId, stash.target.key, stash.target.preset])}
+                actions={stash} editorRef={editorRef} empty={!draft && !input?.attachmentIds.length} t={t} />}
               <input
                 ref={fileInputRef}
                 type="file"

@@ -8,6 +8,19 @@ const PLAN_NEXT_ACTION_ZH = '描述你的任务以生成计划'
 const PLAN_NEXT_ACTION_EN = 'describe your task to generate plan'
 
 const sharedDraftLabels = {
+  'stash.name': 'Stash', 'stash.save': 'Stash this draft', 'stash.open': 'Browse Stash', 'stash.latest': 'Unstash latest',
+  'stash.all': 'All', 'stash.current': 'Current workspace', 'stash.search': 'Search titles, text and file names',
+  'stash.apply': 'Apply', 'stash.take': 'Unstash', 'stash.keep': 'Keep original', 'stash.consume': 'Remove after restore',
+  'stash.empty': 'No matching drafts', 'stash.more': 'Load more', 'stash.expand': 'View all and preview',
+  'stash.from': 'From', 'stash.to': 'To', 'stash.partial': 'Some sources are unavailable. Check the selected draft.',
+  'stash.unknownPreset': 'Preset unknown',
+  'stash.transfer': 'Text and attachments will transfer to the target.', 'stash.backup': 'Your current draft will be stashed first.',
+  'stash.images': 'Images: {count}', 'stash.image': 'Image {index}', 'stash.files': 'Attachments: {count}',
+  'stash.close': 'Close', 'stash.remove': 'Delete', 'stash.confirm': 'Delete this draft and its attachments?',
+  'stash.rename': 'Rename', 'stash.submit': 'Save', 'stash.cancel': 'Cancel', 'stash.loading': 'Loading…',
+  'stash.working': 'Saving draft…', 'stash.progress': 'Transferring attachments: {done} / {total}',
+  'stash.keys': '↑ ↓ Select · Enter Unstash · Shift+Enter Apply', 'stash.previewError': 'Could not load preview.',
+  'stash.failure': 'Check your connection and the current draft before retrying.', 'stash.saved': 'Draft stashed',
   'shared.synced': 'Synced', 'shared.syncing': 'Syncing…', 'shared.local': 'Saved on this device only',
   'shared.recovering': 'Draft sync interrupted. Retrying automatically…',
   'shared.uploadRetry': 'Attachment upload interrupted. Retrying automatically…',
@@ -26,6 +39,19 @@ const sharedDraftLabels = {
 
 /** Simplified Chinese dictionary (the key-set source of truth). */
 export const zh = {
+  'stash.name': 'Stash', 'stash.save': 'Stash 当前草稿', 'stash.open': '浏览 Stash', 'stash.latest': 'Unstash 最近一份',
+  'stash.all': '全部', 'stash.current': '当前工作区', 'stash.search': '搜索标题、正文和文件名',
+  'stash.apply': 'Apply', 'stash.take': 'Unstash', 'stash.keep': '保留原件', 'stash.consume': '恢复成功后移除原件',
+  'stash.empty': '没有匹配的草稿', 'stash.more': '加载更多', 'stash.expand': '查看全部并预览',
+  'stash.from': '来源', 'stash.to': '目标', 'stash.partial': '部分来源不可用，请核对选中的草稿。',
+  'stash.unknownPreset': '未知 preset',
+  'stash.transfer': '正文和附件将传输至目标位置。', 'stash.backup': '当前输入将先另存为一份 Stash。',
+  'stash.images': '{count} 张图片', 'stash.image': '图片 {index}', 'stash.files': '{count} 个附件',
+  'stash.close': '关闭', 'stash.remove': '删除', 'stash.confirm': '确认删除这份草稿和全部附件？',
+  'stash.rename': '重命名', 'stash.submit': '保存', 'stash.cancel': '取消', 'stash.loading': '加载中…',
+  'stash.working': '正在保存草稿…', 'stash.progress': '正在传输附件，已完成 {done} / {total}',
+  'stash.keys': '↑ ↓ 选择 · Enter 取出 · Shift+Enter 保留原件', 'stash.previewError': '无法加载预览。',
+  'stash.failure': '请核对连接和当前草稿后重试。', 'stash.saved': '已 Stash 当前草稿',
   'shared.synced': '已同步', 'shared.syncing': '同步中…', 'shared.local': '仅保存在本机',
   'shared.recovering': '草稿同步中断，正在自动重试…',
   'shared.uploadRetry': '附件上传中断，正在自动重试…',

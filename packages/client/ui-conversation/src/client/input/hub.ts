@@ -608,7 +608,7 @@ export class InputHub implements SessionInputResolver {
     })
     const rpc = this.rootCtx.get('remote.session') as DraftRemote | undefined
     if (session.getSnapshot().subagent === null && typeof rpc?.readDraft === 'function' && typeof rpc.followDraft === 'function') {
-      const shared = shell.sharedDraft = new SharedDraft(sessionId, shell, rpc, () => this.conversation())
+      const shared = shell.sharedDraft = new SharedDraft(sessionId, shell, rpc, () => this.conversation(), this.rootCtx)
       // A retained binding can precede its catalog row. Never infer a side
       // conversation from the placement of a composer or a failed RPC.
       const list = this.sessions().list

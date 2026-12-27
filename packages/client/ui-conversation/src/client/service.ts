@@ -47,7 +47,10 @@ export interface IConversation {
    * @returns A promise that rejects if the input is unavailable or synchronization fails.
    */
   flushDraft?(id: SessionId): Promise<void>
-  /** Leave a verified clean draft untouched while its route is suspended. */
+  /**
+   * Leave a verified clean draft untouched while its route is suspended.
+   * @param id - Session being left during navigation.
+   */
   flushForNavigation?(id: SessionId): Promise<void>
   /**
    * Check for draft content without opening a session.

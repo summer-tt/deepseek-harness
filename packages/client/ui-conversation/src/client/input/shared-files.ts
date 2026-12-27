@@ -13,7 +13,12 @@ export interface AttachmentRegistry {
   releaseDraftAttachment(id: DraftAttachmentId): void
 }
 
-function encodeChunk(blob: Blob): Promise<string> {
+/**
+ * Encode a single bounded draft upload chunk for the wire.
+ * @param blob - Slice of the original file.
+ * @returns Base64 body without the URL prefix.
+ */
+export function encodeChunk(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader()
     reader.onload = () => { resolve((reader.result as string).split(',')[1] ?? '') }
@@ -120,6 +125,21 @@ export class SharedFiles {
    */
   release(ids: readonly DraftAttachmentId[]): void {
     for (const id of ids) this.registry().releaseDraftAttachment(id)
+  }
+
+  /**
+   * Reuse just-transferred bytes only after the destination acknowledges the fresh keys.
+   * @param rows - Attachments in the committed document, which may have advanced during retry.
+   * @param copies - Original bytes indexed by destination upload ID, never by source ID.
+   */
+  adoptCopies(rows: SharedFile[], copies: ReadonlyMap<string, Blob>): void {
+    for (const row of rows) {
+      const blob = copies.get(row.key)
+      if (!blob || blob.size !== row.size || row.blobId !== row.key || this.has(row)) continue
+      const file = new File([blob], row.name, { type: row.type })
+      const [item] = this.registry().createDrafts(this.sessionId, [file], true)
+      if (item) this.live.set(row.key, item)
+    }
   }
 
   /** Forget local bindings and cache bookkeeping without deleting persisted files. */

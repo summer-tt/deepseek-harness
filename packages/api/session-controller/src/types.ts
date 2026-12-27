@@ -440,6 +440,50 @@ export interface SessionDraftBlobValue {
   readonly data?: string
 }
 
+/** Workspace-scoped stash operations. Only stash, upload, restore and check address a live draft. */
+export interface DraftStashRequest {
+  readonly workspaceId: WorkspaceId
+  readonly action: 'list' | 'read' | 'blob' | 'claim' | 'finish' | 'release' | 'delete' | 'rename' | 'stash' | 'restore' | 'check' | 'upload'
+  readonly sessionId?: SessionId
+  readonly draftGeneration?: string
+  readonly version?: number
+  readonly requestId?: string
+  readonly id?: string
+  readonly blobId?: string
+  readonly offset?: number
+  readonly total?: number
+  readonly data?: string
+  readonly document?: string
+  readonly summary?: string
+  readonly attachmentCount?: number
+  readonly title?: string
+  readonly preset?: string
+  readonly cursor?: string
+  readonly search?: string
+}
+
+/** Metadata only. Images are fetched in bounded chunks with the blob action. */
+export interface DraftStashItem {
+  readonly id: string
+  readonly createdAt: number
+  readonly preset?: string
+  readonly title?: string
+  readonly summary: string
+  readonly attachmentCount: number
+  readonly imageCount: number
+}
+
+/** A page, one entry, one chunk, a committed draft, or an empty acknowledgement. */
+export interface DraftStashValue {
+  readonly items?: readonly DraftStashItem[]
+  readonly cursor?: string
+  readonly total?: number
+  readonly item?: DraftStashItem
+  readonly document?: string
+  readonly blob?: SessionDraftBlobValue
+  readonly draft?: SessionDraftValue
+}
+
 /** Session creation response value. */
 export interface SessionCreateValue {
   /** The created or reused Session, which may differ from the requested `sessionId`. */

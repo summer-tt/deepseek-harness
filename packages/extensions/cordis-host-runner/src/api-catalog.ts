@@ -4473,6 +4473,18 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'the total size and either the next upload offset or base64 data at the requested offset.',
       },
       {
+        signature: '@Remote draftStash(request: DraftStashRequest, signal: AbortSignal): Promise<DraftStashValue>',
+        description: 'Manage complete portable drafts in one authorized Workspace.',
+        parameters: [{ name: 'request', description: 'operation, Workspace and optional target Session revision.' }, { name: 'signal', description: 'abort when access is revoked or the client disconnects.' }],
+        returns: 'a filtered page, a snapshot, one blob chunk or a mutation receipt.',
+      },
+      {
+        signature: 'async draftStashAuthorized(request: DraftStashRequest, signal: AbortSignal, allows: (sessionId: string) => boolean): Promise<DraftStashValue>',
+        description: 'Trusted relay entry point. Restrict even list counts to directly shared source Sessions.',
+        parameters: [{ name: 'request', description: 'stash operation on local Workspace and Session identifiers.' }, { name: 'signal', description: 'cancellation of the authenticated relay connection.' }, { name: 'allows', description: 'current direct Session share check for this peer.' }],
+        returns: 'the result filtered by the current share policy.',
+      },
+      {
         signature: '@Remote(\'connectLocalBlank\') async connectLocalBlank(request: SessionLocalBlankRequest, signal: AbortSignal): Promise<SessionCreateValue>',
         description: 'Connect an ordinary blank on the serving Host. A named blank must still exist and be reusable; refusal never creates a replacement or resets the named blank\'s configuration.',
         parameters: [{ name: 'request', description: 'local Workspace, optional blank identity, and requested preset.' }, { name: 'signal', description: 'cancel before entering the ordered creation step.' }],
@@ -9133,6 +9145,18 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface DraftRow {\n    readonly key: string;\n    readonly value: string;\n    readonly secret: boolean;\n    readonly ref?: string | undefined;\n}',
   },
   {
+    name: 'DraftStashItem',
+    declaration: 'export interface DraftStashItem {\n    readonly id: string;\n    readonly createdAt: number;\n    readonly preset?: string;\n    readonly title?: string;\n    readonly summary: string;\n    readonly attachmentCount: number;\n    readonly imageCount: number;\n}',
+  },
+  {
+    name: 'DraftStashRequest',
+    declaration: 'export interface DraftStashRequest {\n    readonly workspaceId: WorkspaceId;\n    readonly action: \'list\' | \'read\' | \'blob\' | \'claim\' | \'finish\' | \'release\' | \'delete\' | \'rename\' | \'stash\' | \'restore\' | \'check\' | \'upload\';\n    readonly sessionId?: SessionId;\n    readonly draftGeneration?: string;\n    readonly version?: number;\n    readonly requestId?: string;\n    readonly id?: string;\n    readonly blobId?: string;\n    readonly offset?: number;\n    readonly total?: number;\n    readonly data?: string;\n    readonly document?: string;\n    readonly summary?: string;\n    readonly attachmentCount?: number;\n    readonly title?: string;\n    readonly preset?: string;\n    readonly cursor?: string;\n    readonly search?: string;\n}',
+  },
+  {
+    name: 'DraftStashValue',
+    declaration: 'export interface DraftStashValue {\n    readonly items?: readonly DraftStashItem[];\n    readonly cursor?: string;\n    readonly total?: number;\n    readonly item?: DraftStashItem;\n    readonly document?: string;\n    readonly blob?: SessionDraftBlobValue;\n    readonly draft?: SessionDraftValue;\n}',
+  },
+  {
     name: 'DshEnvironment',
     declaration: 'export type DshEnvironment = Readonly<Record<DshEnvironmentKey, string>>;',
   },
@@ -11782,7 +11806,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'RelaySyncAck',
-    declaration: 'export interface RelaySyncAck {\n    readonly serverId: SessionHistoryRoute[\'serverId\'];\n    readonly revision: number;\n    readonly routeEpoch?: string;\n    readonly result: \'applied\' | \'suspended\' | \'stale\' | \'invalid\' | \'incomplete\' | \'unauthorized\';\n}',
+    declaration: 'export interface RelaySyncAck {\n    readonly relayReuseVersion?: 1;\n    readonly serverId: SessionHistoryRoute[\'serverId\'];\n    readonly revision: number;\n    readonly routeEpoch?: string;\n    readonly result: \'applied\' | \'suspended\' | \'stale\' | \'invalid\' | \'incomplete\' | \'unauthorized\';\n}',
   },
   {
     name: 'Reload',

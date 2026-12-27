@@ -80,10 +80,11 @@ export async function syncParent(path: string): Promise<void> {
  * @param directory - private Host storage root.
  * @param value - complete next record under the Session's write lock.
  * @param signal - revocation signal unless settling a prior submission.
+ * @param destination - private staging file for a recoverable stash operation.
  * @returns after publishing a flushed replacement in the same directory.
  */
-export async function saveRecord(directory: string, value: DraftRecord, signal?: AbortSignal): Promise<void> {
-  const path = `${draftPath(directory, value.sessionId)}.json`
+export async function saveRecord(directory: string, value: DraftRecord, signal?: AbortSignal, destination?: string): Promise<void> {
+  const path = destination ?? `${draftPath(directory, value.sessionId)}.json`
   const temporary = join(directory, `${randomUUID()}.tmp`)
   try {
     await writeFile(temporary, JSON.stringify(value), { flag: 'wx', mode: 0o600, flush: true })

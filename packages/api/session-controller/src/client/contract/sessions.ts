@@ -9,7 +9,7 @@ import type { SubagentAddress } from '@deepseek-ai/dsh-subagent/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import type { RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
-import type { SessionAllocateBlankRequest, SessionLocalBlankRequest } from '../../types.ts'
+import type { DraftStashRequest, DraftStashValue, SessionAllocateBlankRequest, SessionLocalBlankRequest } from '../../types.ts'
 import type { AgentContext } from '../scope.ts'
 import type { SessionSearchResultItem } from '../sessions/manager.ts'
 import type { SessionBinding, SessionListState } from '../sessions/service.ts'
@@ -123,6 +123,14 @@ export interface ISessions {
    * @returns the Session identity assigned by the Host for this open.
    */
   allocateBlank?(request: SessionAllocateBlankRequest, signal?: AbortSignal): Promise<SessionId>
+
+  /**
+   * Manage portable drafts when the serving Host supports stashes.
+   * @param request - workspace-scoped operation and optional native draft identity.
+   * @param signal - cancel an outstanding transfer or catalog read.
+   * @returns the authenticated Host's stash result or transport failure.
+   */
+  draftStash?(request: DraftStashRequest, signal?: AbortSignal): Promise<RemoteResult<DraftStashValue>>
   /**
    * Open an ordinary blank on the serving Host; restore never substitutes a different identity.
    * @param request - local Workspace, optional exact Session to restore, and optional Agent preset.
