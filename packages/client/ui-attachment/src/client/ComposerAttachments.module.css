@@ -30,6 +30,20 @@
   object-fit: cover;
 }
 
+.shortcut {
+  position: absolute;
+  top: 4px;
+  left: 4px;
+  padding: 1px 4px;
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 600;
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-mask-photo);
+  color: var(--dsw-alias-label-on-color);
+  pointer-events: none;
+}
+
 .thumbnailFailed {
   border-color: var(--dsw-alias-state-error-primary);
   cursor: pointer;

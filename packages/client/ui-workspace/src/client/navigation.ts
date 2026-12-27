@@ -543,7 +543,14 @@ class UiWorkspaceService extends Service implements UiWorkspace {
    * @returns A promise that resolves once the new binding is active.
    */
   createOnHost(host: SessionHostRef, workspace: WorkspaceId, preset?: string): Promise<void> {
-    return this.drafts.create(workspace, host, preset)
+    return this.changeHeroTarget(workspace, host, preset)
+  }
+
+  private async changeHeroTarget(workspace: WorkspaceId, host?: SessionHostRef, preset?: string): Promise<void> {
+    const current = this.mainReference?.sessionId
+    const kept = current !== undefined && !this.hero.current && this.ctx.get('conversation')?.hasDraftContent?.(current)
+    await this.drafts.create(workspace, host, preset)
+    if (kept && this.mainReference?.sessionId !== current) this.notify({ kind: 'draftKept' })
   }
 
   private multipleHosts(): boolean {
@@ -559,7 +566,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
   async openHeroWorkspace(workspaceId: WorkspaceId, adopt: (id: SessionId) => void): Promise<void> {
     if (!this.sessions.allocateBlank || !this.multipleHosts()) return this.openWorkspace(workspaceId, adopt)
     try {
-      await this.drafts.create(workspaceId)
+      await this.changeHeroTarget(workspaceId)
     } catch (error) {
       this.reportDraftFailure(error)
       throw error

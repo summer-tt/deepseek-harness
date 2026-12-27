@@ -4,10 +4,11 @@
 import { useState } from 'react'
 import type { ReactNode, Ref } from 'react'
 import {
-  FISH_LOGO_PATH, FISH_LOGO_VIEWBOX, IconChevronDownOutlineRegular, IconFolderCloseRegular, IconFolderOpenRegular,
+  FISH_LOGO_PATH, FISH_LOGO_VIEWBOX, IconChevronDownOutlineRegular, IconFolderCloseRegular, IconFolderOpenRegular, Tooltip,
 } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { workspaceTitleOf } from '@deepseek-ai/dsh-util-workspace-path'
 import type { ConversationContentProps } from '../contract/slots.ts'
+import { macHeroKeys } from './hero-keys.ts'
 import css from './HeroShell.module.css'
 
 /** The owner's locale seat type, passed to hero chrome as a plain prop. */
@@ -43,21 +44,26 @@ export function WorkspaceChip({ buttonRef, label, menuOpen = false, onClick, t }
   t: HeroTranslate
 }) {
   return (
-    <button
-      ref={buttonRef}
-      type="button"
-      className={css.workspace}
-      aria-label={t('hero.chooseWorkspace')}
-      aria-haspopup="menu"
-      aria-expanded={menuOpen}
-      onClick={onClick}
-    >
-      {label === undefined
-        ? <IconFolderCloseRegular className={css.folder} size={16} />
-        : <IconFolderOpenRegular className={css.folder} size={16} />}
-      <span className={css.workspaceLabel}>{label ?? t('hero.chooseWorkspace')}</span>
-      <IconChevronDownOutlineRegular className={css.chevron} size={12} />
-    </button>
+    <Tooltip label={t('hero.chooseWorkspace')} shortcutKeys={macHeroKeys() ? ['⌃', 'D'] : ['Alt', 'Shift', 'D']}
+      side="top" portal disabled={menuOpen}>
+      <button
+        ref={buttonRef}
+        type="button"
+        className={css.workspace}
+        data-hero-workspace=""
+        aria-keyshortcuts={macHeroKeys() ? 'Control+D' : 'Alt+Shift+D'}
+        aria-label={t('hero.chooseWorkspace')}
+        aria-haspopup="menu"
+        aria-expanded={menuOpen}
+        onClick={onClick}
+      >
+        {label === undefined
+          ? <IconFolderCloseRegular className={css.folder} size={16} />
+          : <IconFolderOpenRegular className={css.folder} size={16} />}
+        <span className={css.workspaceLabel}>{label ?? t('hero.chooseWorkspace')}</span>
+        <IconChevronDownOutlineRegular className={css.chevron} size={12} />
+      </button>
+    </Tooltip>
   )
 }
 

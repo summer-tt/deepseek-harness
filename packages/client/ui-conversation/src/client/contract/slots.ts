@@ -78,6 +78,8 @@ export type DraftFileUploads = Readonly<Record<string, DraftFileUpload>>
 
 /** Input state handed to the optional attachment presentation plugin. */
 export interface ComposerAttachmentsOwnerProps {
+  /** Main Hero only. Capture the editor selection before opening an image and return its focus restorer. */
+  rememberHeroComposer?: () => () => void
   /** Browser-owned draft attachments in input order. */
   attachments: readonly ComposerAttachment[]
   /** Whether a document-level file drop may add attachments now. */
@@ -878,6 +880,7 @@ export interface HeroDraftTargetOwnerProps {
   readonly workspaceMenuOpen?: boolean
   /** Render a Host-scoped Workspace menu and keep the native Agent preset control. */
   readonly renderHostTarget?: (options: {
+    preview?: { workspace: WorkspaceId; title: string }
     directory: NonNullable<EmptyWorkspaceOwnerProps['hostDirectory']>
     allowAddWorkspace: boolean
     onPick?: (id: WorkspaceId) => void

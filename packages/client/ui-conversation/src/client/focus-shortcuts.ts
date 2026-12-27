@@ -104,6 +104,10 @@ export function installConversationFocusShortcuts(
       focusTargetOf(context), currentTargets, regionsOf(doc), sideOwnersOf(currentTargets),
     )
     if (target === undefined) return { status: 'pass' as const }
+    // The main Hero has no transcript. Leave Control+D to its Workspace selector.
+    if (direction === 'down' && target.variant === 'main' && target.content.querySelector('[data-hero-workspace]')) {
+      return { status: 'pass' as const }
+    }
     const scrollport = target.content.querySelector<HTMLElement>('[data-conversation-scroll]')
     if (scrollport === null) return { status: 'pass' as const }
     return {

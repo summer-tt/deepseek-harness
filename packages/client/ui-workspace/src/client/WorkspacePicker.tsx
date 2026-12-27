@@ -50,6 +50,8 @@ export interface WorkspacePickFlowProps {
   onBusyChange?: (busy: boolean) => void
   /** Only offer the add action, hide existing workspaces. */
   addOnly?: boolean
+  /** The Hero keeps keyboard focus in search while the target directory loads. */
+  hero?: boolean
   /** Menu opening direction relative to the anchor. */
   side?: 'bottom' | 'top' | 'right'
   /** Currently active workspace (trailing check in the picker list). */
@@ -82,6 +84,7 @@ export function WorkspacePickFlow({
   onPick,
   onClose,
   addOnly = false,
+  hero = false,
   onBusyChange,
   side = 'bottom',
   selectedId,
@@ -99,7 +102,7 @@ export function WorkspacePickFlow({
     const rows = hostDirectory ?? workspaceSnapshot.items
     return filterWorkspace === undefined ? rows : rows.filter(row => filterWorkspace(row.workspaceId))
   }, [workspaceSnapshot.items, hostDirectory, filterWorkspace])
-  const showSearch = !addOnly && workspaces.length > 1
+  const showSearch = !addOnly && (workspaces.length > 1 || (hero && (workspaces.length > 0 || hostDirectory === 'loading')))
   const [query, setQuery] = useState('')
   if ((!open || !showSearch) && query !== '') setQuery('')
   const [errorOpen, setErrorOpen] = useState(false)
@@ -247,6 +250,7 @@ export function WorkspacePickFlow({
         open={open && !addIsTheOnlyEntry && !menuIsEmpty}
         anchor={null}
         items={items}
+        listClassName={hero ? 'hero-picker' : undefined}
         {...pinAdd ? { footer: addEntries } : {}}
         search={showSearch ? {
           label: t('picker.search'),
@@ -254,6 +258,7 @@ export function WorkspacePickFlow({
           onChange: setQuery,
           emptyMessage: t('picker.noResults'),
           skipAutoFocusOnTouch: true,
+          navigateResults: hero,
         } : undefined}
         maxVisibleRows={pinAdd ? VISIBLE_WORKSPACE_ROWS : undefined}
         selectedId={selectedId}
@@ -300,10 +305,12 @@ function surfaceFlow(
   { t, open, anchorRef, useWorkspaces, createWorkspace, useDirectoryFlow, selectedId,
     onPick, onClose, filterWorkspace, workspaceTitle, allowAddWorkspace, onAddWorkspace, hostDirectory }: PickerSurfaceProps,
   renderDirectoryFlow: WorkspacePickFlowProps['renderDirectoryFlow'],
+  hero = false,
 ): ReactElement {
   return (
     <WorkspacePickFlow
       t={t}
+      hero={hero}
       open={open}
       anchorRef={anchorRef}
       useWorkspaces={useWorkspaces}
@@ -330,7 +337,7 @@ function surfaceFlow(
  */
 export function WorkspacePicker(props: WorkspacePickerProps) {
   const { renderSlot } = props
-  return surfaceFlow(props, owner => renderSlot('conversation.hero.workspace.directoryFlow', owner))
+  return surfaceFlow(props, owner => renderSlot('conversation.hero.workspace.directoryFlow', owner), true)
 }
 
 /**

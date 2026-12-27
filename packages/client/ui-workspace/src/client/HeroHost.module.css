@@ -26,15 +26,18 @@
   cursor: pointer;
 }
 
-.label, .workspace {
+.label {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.workspace {
-  font-size: 13px;
-  font-weight: 500;
+.failure {
+  padding: 6px 10px;
+  max-width: 300px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  color: var(--dsw-alias-label-primary);
 }
 
 .host > svg {
