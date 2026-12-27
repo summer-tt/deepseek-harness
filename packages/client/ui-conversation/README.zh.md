@@ -78,6 +78,10 @@ Queue 预览启用空白折叠和文档边缘 trim，保留 emoji，并使用 CS
 
 在主窗口的 Hero 页面上，Mac 用户按 Control+H 和 Control+D，其他平台用户按 Alt+Shift+H 和 Alt+Shift+D，分别打开 Host 和工作区菜单。按 Enter 确认或 Esc 取消后，焦点回到输入框。同一份草稿保留原有选区。切换 Host 后，共享草稿保留在原会话中。
 
+在已连接的新建或已有会话中，点击 **Stash** 可保存未发送的正文和按原顺序排列的附件，也可以只保存图片。按 `Ctrl+S` 收起当前输入，输入框为空时取回最近一份。输入框已有内容时，可按 `Ctrl+Shift+S` 取回最近一份。按 `Ctrl+Alt+S` 打开列表。跨 Host 传输前请核对目标。“全部”显示已授权且可访问的来源。“当前工作区”按绝对路径精确匹配，允许跨 Host 和 preset。
+
+在列表中选择 **Apply**（`Shift+Enter`）会保留原件，选择 **Unstash**（`Enter`）会在目标保存草稿后移除原件。两种操作都会将输入框中的原稿另存为一份 Stash，均不会发送消息。来源 Host 独立保存 Stash，断开连接或失去访问权限后可能无法取回。
+
 root 作用域的 hoc Slot `conversation.hero.frame` 在所有阶段都包裹滚动区，因此首页结束时各层不会让输入框重新挂载。它的所有者 props 提供 `hero`，仅在独立 Conversation 的空白首页时为 true。各层需让滚动区仍是 body 的直接 flex 子项，例如使用 `display: contents`。首页阶段，绘制背景的 Conversation 根元素隔离层叠上下文：层中负 `z-index` 的装饰画在该背景之上、所有 Conversation 内容之下，包括输入区的接管面板。其他阶段根元素不参与层叠隔离，未经 portal 的 Conversation 浮层仍能盖住悬浮在中栏上方的 AppFrame 元素。各层自行处理输入。没有占用者时，body 保持原样。
 
 宽度小于 768px 时，Web 的 View 标签与页头的 20px 左内边距对齐。桌面客户端和较宽的 Web 窗口保留标签额外的 8px 左内边距。

@@ -611,6 +611,88 @@ describe('ordinary blank allocation and shared drafts', () => {
       reconnect: () => { directory.set(discovery(2)) } }
   }
 
+  it('matches Stash sources across Hosts and presets by absolute Workspace path only', async () => {
+    const b = await multiHostBench()
+    const directory = b.ctx.stashDirectory
+    const signal = new AbortController().signal
+    const other = { ...workspace('peer-work', []), path: work.path, title: 'Renamed' }
+    const ref = { providerId: 'peer', hostId: 'cdev-b' }
+    const host = { ...b.ctx.sessionHosts.local, ref, readWorkspaces: async () => workspaceState([other]) }
+    const incomplete = vi.fn()
+    const first = directory.sources(sid('A'), false, signal, incomplete)
+    const unregister = b.ctx.sessionHosts.registerProvider({
+      id: ref.providerId, resolve: () => host, hostForWorkspace: id => id === other.workspaceId ? ref.hostId : undefined,
+      hosts: createSnapshotStore({ phase: 'ready' as const, hosts: [
+        { ref, label: 'cdev-b', generation: 1, phase: 'ready' as const, capabilities: { connectBlank: false } },
+      ] }),
+    })
+    onTestFinished(unregister)
+    await first
+    expect(incomplete).toHaveBeenCalledOnce()
+    expect(directory.target(sid('missing'))).toBeUndefined()
+    expect(directory.target(sid('A'))).toMatchObject({ host: 'cdev-a', workspaceId, path: work.path, preset: 'coder' })
+    expect(directory.target(sid('other-preset'))?.preset).toBe('other')
+    const all = await directory.sources(sid('C'), false, signal)
+    expect(all.map(row => row.workspaceId)).toEqual(['other-local', 'work', 'peer-work'])
+    expect((await directory.sources(sid('other-preset'), true, signal)).map(row => row.workspaceId)).toEqual(['work', 'peer-work'])
+    const invalidate = vi.fn()
+    directory.watch(all, signal, invalidate)
+    unregister()
+    expect(invalidate).toHaveBeenCalledOnce()
+    expect(all.filter(row => directory.current(row)).map(row => row.workspaceId)).toEqual(['other-local', 'work'])
+  })
+
+  it('marks a failed Stash directory read as partial without leaking denied workspaces', async () => {
+    const b = await multiHostBench()
+    const directory = b.ctx.stashDirectory
+    const signal = new AbortController().signal
+    const partial = vi.fn()
+    b.accessSource.mockImplementation((_kind, id) => id === 'other-local' ? createSnapshotStore(false) : ALLOWED)
+    expect((await directory.sources(sid('A'), false, signal, partial)).map(row => row.workspaceId)).toEqual(['work'])
+    expect(partial).not.toHaveBeenCalled()
+    b.readWorkspaces.mockRejectedValueOnce(new Error('disconnected'))
+    await expect(directory.sources(sid('A'), false, signal, partial)).resolves.toEqual([])
+    expect(partial).toHaveBeenCalledOnce()
+  })
+
+  it('invalidates displayed Stash targets on revocation and drops retired Host connections', async () => {
+    const b = await multiHostBench()
+    const grant = createSnapshotStore(true)
+    b.accessSource.mockImplementation((kind, id, action) => kind === 'workspace' && id === workspaceId
+      && action === 'session/draftStash' ? grant : ALLOWED)
+    const directory = b.ctx.stashDirectory
+    const target = directory.target(sid('A'))!
+    const invalidate = vi.fn()
+    const closed = new AbortController()
+    const stale = vi.fn()
+    directory.watch([target], closed.signal, stale)
+    closed.abort()
+    directory.watch([target], new AbortController().signal, invalidate)
+    grant.set(false)
+    expect(invalidate).toHaveBeenCalledOnce()
+    expect(stale).not.toHaveBeenCalled()
+    expect(directory.target(sid('A'))).toBeUndefined()
+    grant.set(true)
+    b.suspend()
+    expect(directory.target(sid('A'))).toBeUndefined()
+    b.reconnect()
+    expect(directory.current(target)).toBe(false)
+    expect(directory.target(sid('A'))).toBeDefined()
+  })
+
+  it('discards Stash reads after reconnect and releases cancelled waits even when a provider stalls', async () => {
+    const b = await multiHostBench()
+    const directory = b.ctx.stashDirectory
+    const controller = new AbortController()
+    b.readWorkspaces.mockImplementation(() => new Promise(() => {}))
+    const pending = directory.sources(sid('A'), false, controller.signal)
+    b.reconnect()
+    await expect(pending).resolves.toEqual([])
+    const cancelled = directory.sources(sid('A'), true, controller.signal)
+    controller.abort()
+    await expect(cancelled).rejects.toMatchObject({ name: 'AbortError' })
+  })
+
   it.each(['local', 'ambiguous'] as const)('does not query merged drafts for a remote picker with %s Workspace ownership', async (ownership) => {
     const b = await multiHostBench(ownership)
     const hosts = b.ctx.sessionHosts

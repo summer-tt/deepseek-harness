@@ -357,8 +357,110 @@ it('lists only the configured allocation when an explicit agent preset is suppli
 it('publishes the complete interactive allocation and shared draft API on the native Session controller', async () => {
   const { controller } = await harness()
   expect(remoteMethods(controller).map(marker => marker.method)).toEqual(expect.arrayContaining([
-    'allocateBlank', 'readDraft', 'writeDraft', 'listDrafts', 'followDraft', 'draftBlob',
+    'allocateBlank', 'readDraft', 'writeDraft', 'listDrafts', 'followDraft', 'draftBlob', 'draftStash',
   ]))
+})
+
+function imageDraft(keys: string[], text = '') {
+  const attachments = keys.map((key, i) => ({ key, blobId: key, type: 'image/png', name: `image-${i}.png`, size: 1, loaded: 1 }))
+  return { summary: text, document: JSON.stringify({ draft: { text, references: [] }, attachments }), attachmentCount: keys.length }
+}
+
+it('keeps ordered image-only stashes after draft cleanup, restart and an independent restore with prior input', async () => {
+  const { controller, workspaceId, signal, restart } = await harness()
+  const { sessionId } = await controller.create({ workspaceId })
+  const keys = [randomUUID(), randomUUID()]
+  for (const [i, blobId] of keys.entries()) {
+    await controller.draftBlob({ sessionId, blobId, offset: 0, total: 1, data: i ? 'Yg==' : 'YQ==' }, signal)
+  }
+  const input = imageDraft(keys)
+  const saved = await controller.writeDraft({ sessionId, version: 0, ...input }, signal)
+  const request = { action: 'stash', workspaceId, sessionId, version: saved.version, requestId: randomUUID(),
+    draftGeneration: saved.generation!, preset: 'model' } as const
+  await expect(controller.draftStash({ ...request, version: 0 }, signal)).rejects.toThrow()
+  const result = await controller.draftStash(request, signal)
+  expect(result.draft?.document).toBe('')
+  await expect(controller.draftBlob({ sessionId, blobId: keys[0]!, offset: 0 }, signal)).rejects.toThrow()
+  const cold = (await restart()).controller
+  expect(await cold.draftStash(request, signal)).toEqual(result)
+  const list = { workspaceId, action: 'list' } as const
+  const page = await cold.draftStash({ ...list, search: 'IMAGE-1' }, signal)
+  expect(page).toMatchObject({ total: 1, items: [{ imageCount: 2, preset: 'model' }] })
+  const id = page.items![0]!.id
+  expect((await cold.draftStash({ workspaceId, id, action: 'read' }, signal)).document).toBe(input.document)
+  const target = (await cold.create({ workspaceId })).sessionId
+  const before = await cold.writeDraft({ sessionId: target, version: 0, ...imageDraft([], 'original') }, signal)
+  const replacement = { workspaceId, sessionId: target, requestId: randomUUID(), version: before.version,
+    draftGeneration: before.generation! }
+  const ids = [randomUUID(), randomUUID()]
+  const restore = { action: 'restore', ...replacement, ...imageDraft(ids) } as const
+  for (const [i, blobId] of keys.entries()) {
+    const { blob } = await cold.draftStash({ workspaceId, action: 'blob', id, blobId, offset: 0 }, signal)
+    expect(blob?.data).toBe(i ? 'Yg==' : 'YQ==')
+    const upload = { ...replacement, action: 'upload', blobId: ids[i]!, offset: 0, data: blob!.data!, total: 1 } as const
+    await cold.draftStash(upload, signal)
+    await cold.draftStash(upload, signal)
+    if (!i) await expect(cold.draftStash(restore, signal)).rejects.toThrow()
+  }
+  const restored = await cold.draftStash(restore, signal)
+  expect(restored.draft?.document).toBe(restore.document)
+  expect(await cold.draftStash(restore, signal)).toEqual(restored)
+  expect(await cold.draftStash({ ...replacement, action: 'check' }, signal)).toEqual(restored)
+  expect(await cold.draftStash(list, signal)).toMatchObject({ total: 2, items: [{ summary: 'original' }, { id }] })
+  await cold.draftStash({ workspaceId, action: 'delete', id }, signal)
+  expect(await cold.draftBlob({ sessionId: target, blobId: ids[1]!, offset: 0 }, signal)).toMatchObject({ data: 'Yg==' })
+})
+
+it('cancels a staged upload without touching an existing native blob and rejects late chunks', async () => {
+  const { controller, workspaceId, signal, home } = await harness()
+  const { sessionId } = await controller.create({ workspaceId })
+  const blobId = randomUUID()
+  await controller.draftBlob({ sessionId, blobId, offset: 0, total: 1, data: 'YQ==' }, signal)
+  const frame = await controller.writeDraft({ sessionId, version: 0, ...imageDraft([blobId]) }, signal)
+  const target = { workspaceId, sessionId, version: frame.version, requestId: randomUUID(), draftGeneration: frame.generation! }
+  const upload = { ...target, action: 'upload', blobId, offset: 0, total: 1, data: 'Yg==' } as const
+  await controller.draftStash(upload, signal)
+  await expect(controller.draftStash({ ...target, action: 'restore', ...imageDraft([blobId]) }, signal)).rejects.toThrow()
+  expect(await controller.draftStash({ ...target, action: 'check' }, signal)).toEqual({})
+  await expect(controller.draftStash(upload, signal)).rejects.toThrow()
+  expect((await readdir(join(home, 'drafts', 'stash'))).filter(name => name.startsWith('upload-'))).toEqual([])
+  expect(await controller.draftBlob({ sessionId, blobId, offset: 0 }, signal)).toMatchObject({ data: 'YQ==' })
+  expect(await controller.readDraft({ sessionId }, signal)).toEqual(frame)
+})
+
+it('filters stash access by workspace and direct source share, serializes consumers and fences late requests', async () => {
+  const { controller, workspaceId, ctx, home, signal } = await harness()
+  const { sessionId } = await controller.create({ workspaceId })
+  const frame = await controller.writeDraft({ sessionId, version: 0, ...imageDraft([], 'sample') }, signal)
+  const request = { sessionId, workspaceId, version: frame.version, requestId: randomUUID(), draftGeneration: frame.generation! }
+  await mkdir(join(home, 'other'))
+  const other = await ctx.workspaceRegistry.create(join(home, 'other'))
+  await expect(controller.draftStash({ ...request, action: 'stash', workspaceId: other.id }, signal)).rejects.toThrow()
+  await expect(controller.draftStash({ ...request, action: 'stash', draftGeneration: 'old' }, signal)).rejects.toThrow()
+  expect(await controller.draftStash({ ...request, action: 'check' }, signal)).toEqual({})
+  await expect(controller.draftStash({ ...request, action: 'stash' }, signal)).rejects.toThrow()
+  await controller.draftStash({ ...request, action: 'stash', requestId: randomUUID() }, signal)
+  const list = { action: 'list', workspaceId } as const
+  const id = (await controller.draftStash(list, signal)).items![0]!.id
+  expect(await controller.draftStashAuthorized(list, signal, () => false)).toEqual({ items: [], total: 0 })
+  expect(await controller.draftStashAuthorized(list, signal, x => x === sessionId)).toMatchObject({ total: 1 })
+  for (const action of ['read', 'delete', 'rename', 'claim'] as const) {
+    const operation = { workspaceId, action, id, requestId: randomUUID(), title: 'title' }
+    await expect(controller.draftStashAuthorized(operation, signal, () => false)).rejects.toThrow()
+    await expect(controller.draftStash({ ...operation, workspaceId: other.id }, signal)).rejects.toThrow()
+  }
+  const claim = { action: 'claim', id, workspaceId, requestId: randomUUID() } as const
+  await controller.draftStash({ ...claim, action: 'release' }, signal)
+  await expect(controller.draftStash(claim, signal)).rejects.toThrow()
+  const claims = [randomUUID(), randomUUID()].map(requestId => ({ ...claim, requestId }))
+  const results = await Promise.allSettled(claims.map(value => controller.draftStash(value, signal)))
+  expect(results.filter(x => x.status === 'fulfilled')).toHaveLength(1)
+  const winner = claims[results.findIndex(x => x.status === 'fulfilled')]!
+  await expect(controller.draftStash({ ...winner, action: 'delete' }, signal)).rejects.toThrow()
+  await controller.draftStash({ ...winner, action: 'finish' }, signal)
+  expect(await controller.draftStash({ ...winner, action: 'finish' }, signal)).toEqual({})
+  expect(await controller.draftStash({ ...winner, action: 'release', requestId: randomUUID() }, signal)).toEqual({})
+  expect(await controller.draftStash(list, signal)).toEqual({ items: [], total: 0 })
 })
 
 it('allocates independent native agents before the first prompt and retries the original open', async () => {
@@ -604,6 +706,23 @@ it('does not return or modify orphaned draft data when a Session disappears betw
     await expect(cold.controller.writeDraft({ ...edit, sessionId: id, version }, signal)).rejects.toThrow()
   }
   expect((await cold.controller.listDrafts({ workspaceId }, signal)).items).toEqual([])
+})
+
+it('keeps stashes available locally when an ID is reused but excludes them from a new Session share', async () => {
+  const { controller, workspaceId, signal, restart } = await harness()
+  const { sessionId } = await controller.create({ workspaceId })
+  const saved = await controller.writeDraft({ sessionId, version: 0, ...imageDraft([], 'original owner') }, signal)
+  await controller.draftStash({ workspaceId, sessionId, action: 'stash', version: saved.version,
+    requestId: randomUUID(), draftGeneration: saved.generation! }, signal)
+  const cold = await restart('empty-sessions')
+  await cold.controller.create({ workspaceId, sessionId })
+  const list = { workspaceId, action: 'list' } as const
+  const local = await cold.controller.draftStash(list, signal)
+  expect(local.total).toBe(1)
+  const read = { workspaceId, action: 'read', id: local.items![0]!.id } as const
+  expect((await cold.controller.draftStash(read, signal)).document).toContain('original owner')
+  expect(await cold.controller.draftStashAuthorized(list, signal, () => true)).toEqual({ items: [], total: 0 })
+  await expect(cold.controller.draftStashAuthorized(read, signal, () => true)).rejects.toThrow()
 })
 
 it('does not expose a deleted Session draft to a new Session created with the same public ID', async () => {

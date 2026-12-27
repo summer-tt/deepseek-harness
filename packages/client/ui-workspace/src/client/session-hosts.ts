@@ -442,6 +442,18 @@ export class SessionHostRegistry implements SessionHosts {
     return this.resolveListedHost(ref)
   }
 
+  /**
+   * @param host - resolved implementation for a directory read.
+   * @returns the lifetime of this ready connection, excluding retained display-only entries.
+   */
+  readLifetime(host: SessionHost): AbortSignal | undefined {
+    const ref = host.ref
+    const info = this.hostInfoFor(ref)
+    const token = this.providerTokenFor(ref.providerId)
+    if (!token || info?.phase !== 'ready' || !this.isObservationReady(ref) || this.resolve(ref) !== host) return undefined
+    return this.acquireTargetRevision(ref, info, host, token).controller.signal
+  }
+
   /** Resolve a unique listed Host confirmed by one Provider's ownership callback. */
   forSession(sessionId: SessionId): SessionHost | undefined {
     return this.resolveUniqueOwner(

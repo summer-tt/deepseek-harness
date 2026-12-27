@@ -85,7 +85,8 @@ async function sizes(file: FileHandle) {
  * @param value - proposed draft or the accepted revision to submit.
  * @param sending - reject pending placeholders on submission.
  */
-export async function verifyBlobs(directory: string, value: SessionWriteDraftRequest, sending: boolean): Promise<void> {
+export async function verifyBlobs(directory: string,
+  value: Pick<SessionWriteDraftRequest, 'sessionId' | 'document' | 'attachmentCount'>, sending: boolean): Promise<void> {
   for (const row of attachmentsOf(value)) {
     if (row.blobId === '') {
       if (sending) invalid()

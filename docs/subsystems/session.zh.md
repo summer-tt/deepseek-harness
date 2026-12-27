@@ -1351,6 +1351,23 @@ resolveAgent(sessionId: SessionId): Promise<ApiSessionAgentResult>
 @Remote async draftBlob(request: SessionDraftBlobRequest, signal: AbortSignal): Promise<SessionDraftBlobValue>
 
 /**
+ * Manage complete portable drafts in one authorized Workspace.
+ * @param request - operation, Workspace and optional target Session revision.
+ * @param signal - abort when access is revoked or the client disconnects.
+ * @returns a filtered page, a snapshot, one blob chunk or a mutation receipt.
+ */
+@Remote draftStash(request: DraftStashRequest, signal: AbortSignal): Promise<DraftStashValue>
+
+/**
+ * Trusted relay entry point. Restrict even list counts to directly shared source Sessions.
+ * @param request - stash operation on local Workspace and Session identifiers.
+ * @param signal - cancellation of the authenticated relay connection.
+ * @param allows - current direct Session share check for this peer.
+ * @returns the result filtered by the current share policy.
+ */
+async draftStashAuthorized(request: DraftStashRequest, signal: AbortSignal, allows: (sessionId: string) => boolean): Promise<DraftStashValue>
+
+/**
  * Connect an ordinary blank on the serving Host. A named blank must still exist and be reusable;
  * refusal never creates a replacement or resets the named blank's configuration.
  * @param request - local Workspace, optional blank identity, and requested preset.

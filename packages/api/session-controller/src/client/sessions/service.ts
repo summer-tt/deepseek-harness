@@ -4,6 +4,7 @@ import type { SubagentAddress } from '@deepseek-ai/dsh-subagent/client'
 import { SessionSeq, type SessionId, type SessionOrigin } from '@deepseek-ai/dsh-session/types'
 import { workspaceTitleOf } from '@deepseek-ai/dsh-util-workspace-path'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
+import type { DraftStashRequest, DraftStashValue } from '../../types.ts'
 import { SESSION_SEARCH_RESULT_LIMIT, type SessionAllocateBlankRequest, type SessionLocalBlankRequest } from '../../types.ts'
 import type { SessionProjectionSummaryValues } from '@deepseek-ai/dsh-session-projection/types'
 import { createSnapshotStore, notifySubscribers, type ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
@@ -288,6 +289,15 @@ export class ClientSessions implements ISessions {
   }
   /** The object-layer instance cluster and frame dispatch entry. */
   private readonly manager: SessionManager
+  /**
+   * Forward stash calls through the same session namespace as draft synchronization.
+   * @param request - workspace-scoped operation and optional native draft identity.
+   * @param signal - cancel an outstanding transfer or catalog read.
+   * @returns the authenticated Host's stash result or transport failure.
+   */
+  draftStash(request: DraftStashRequest, signal?: AbortSignal): Promise<RemoteResult<DraftStashValue>> {
+    return this.remote.session.draftStash(request, signal)
+  }
   private readonly scopes = new Map<SessionId, ScopeRecord>()
   /** Stable per-id sources retained for the Client root lifetime, including across generation replacement. */
   private readonly retainObservers = new Map<SessionId, RetentionObserver>()
@@ -305,7 +315,7 @@ export class ClientSessions implements ISessions {
    */
   constructor(
     private readonly rootCtx: Context,
-    remote: SessionRemotes,
+    private readonly remote: SessionRemotes,
     restartControl?: () => void,
     historyAccess?: (sessionId: SessionId, action?: 'session/page') => ObservableSnapshot<boolean>,
     desktopHistory?: DesktopHistoryBridge,

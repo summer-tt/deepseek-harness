@@ -56,6 +56,7 @@ import { recentWorkspace, UiWorkspaceService } from './navigation.ts'
 import { createLocalSessionHost } from './local-session-host.ts'
 import { createSessionHostRegistry } from './session-hosts.ts'
 import { createDraftPicker } from './draft-picker.ts'
+import { createStashDirectory } from './stash-directory.ts'
 import { DraftPicker } from './DraftPicker.tsx'
 import { HeroHost, type HeroHostInjected } from './HeroHost.tsx'
 import { PendingComposer, type PendingComposerInjected } from './PendingComposer.tsx'
@@ -194,6 +195,7 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
   ], (scope) => {
     const hosts = createSessionHostRegistry({ ...createLocalSessionHost(scope, sessions), coordinator: uiWorkspace })
     scope.provide('sessionHosts', hosts)
+    scope.provide('stashDirectory', createStashDirectory(scope, hosts))
     const hero: HeroHostInjected = {
       hooks: { heroHosts: hosts.directory, openingHero: uiWorkspace.hero.view },
       owner: id => hosts.forSession(id)?.ref,

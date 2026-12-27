@@ -127,6 +127,7 @@ export const VIEWER_ENDPOINT_CLASSES = {
   'session/listDrafts': 'owner-only',
   'session/followDraft': 'owner-only',
   'session/draftBlob': 'owner-only',
+  'session/draftStash': 'owner-only',
   'session/connectLocalBlank': 'owner-only', // owner opens or creates a blank in a chosen Workspace
   'session/localList': 'owner-only', // explicit Host-local catalog is not the reader's scoped list
   'workspace/followLocal': 'owner-only', // explicit Host-local directory is not a share view

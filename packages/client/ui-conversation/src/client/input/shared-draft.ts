@@ -1,3 +1,4 @@
+import type { Context } from '@deepseek-ai/cordis'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
@@ -9,6 +10,8 @@ import { DraftRetry, temporaryDraftFailure } from './draft-retry.ts'
 import { additions, append, decode, encode, merge } from './shared-document.ts'
 import type { Document, DraftFrame, DraftRemote } from './shared-document.ts'
 import { readConversationDraft } from '../stores.ts'
+import type { StashRow, StashTarget } from '../stash.ts'
+import { recoverUnstash, restoreDraft, stashDraft, type StashTransfer } from './stash-transfer.ts'
 
 const SAVE_DELAY = 400
 const MAX_SAVE_DELAY = 2000
@@ -87,8 +90,11 @@ export class SharedDraft {
   /** True for native side conversations and Hosts without shared draft support. */
   legacy = false
 
+  private readonly stashRecovery = new DraftRetry()
+  private transferring = false
+
   constructor(private readonly sessionId: SessionId, private readonly shell: SessionInputShell, private readonly rpc: DraftRemote,
-    registry: () => AttachmentRegistry) {
+    registry: () => AttachmentRegistry, private readonly ctx?: Context) {
     this.files = new SharedFiles(sessionId, rpc, registry, () => { this.storageError = true; this.show('error') })
     this.unsubscribe = shell.state.subscribe(() => { this.change() })
   }
@@ -111,7 +117,8 @@ export class SharedDraft {
   }
   /** Whether a conflict, pending send, suspended connection or incomplete attachment prevents submission. */
   get blocked(): boolean {
-    return !!this.conflict || (!!this.sending && !this.retrying) || !this.controller || this.checkingLegacy || this.incomplete
+    return this.transferring || !!this.conflict || (!!this.sending && !this.retrying)
+      || !this.controller || this.checkingLegacy || this.incomplete
   }
   private get incomplete(): boolean {
     return this.downloading || this.local.attachments.some(row => (!this.legacy && !row.blobId) || !this.files.has(row))
@@ -238,6 +245,16 @@ export class SharedDraft {
     await this.receive(frame, signal)
     signal.throwIfAborted()
     void this.follow(signal)
+    this.recoverStash(signal)
+  }
+
+  private recoverStash(signal: AbortSignal): void {
+    if (!this.ctx || !this.scope || !this.files.generation || signal.aborted || this.stopped) return
+    void recoverUnstash(this.ctx, this.sessionId, this.scope, this.files.generation, signal).then(() => {
+      if (!signal.aborted) this.stashRecovery.clear()
+    }, () => {
+      if (!signal.aborted) this.stashRecovery.schedule(() => { this.recoverStash(signal) })
+    })
   }
 
   private async follow(signal: AbortSignal): Promise<void> {
@@ -295,6 +312,7 @@ export class SharedDraft {
   }
 
   private disconnect(): void {
+    this.stashRecovery.clear()
     this.nativeProbe?.abort()
     this.nativeProbe = undefined
     this.recovery.clear(false)
@@ -743,6 +761,92 @@ export class SharedDraft {
       if (!(error instanceof DraftPending)) this.saveFailed(signal, error)
       throw error
     })
+  }
+
+  /**
+   * Move the complete active input into its workspace's Stash.
+   * @param target - Authorized workspace and preset at invocation.
+   */
+  async stash(target: StashTarget): Promise<void> {
+    if (!this.shell.snapshot.draft && !this.shell.snapshot.attachmentIds.length) throw new Error('Empty draft')
+    await this.transfer(target, undefined, stashDraft)
+  }
+
+  /**
+   * Restore a snapshot to this session while protecting any existing draft.
+   * @param row - Selected Stash and original route.
+   * @param keep - Apply without consuming the source.
+   * @param target - Authorized destination at invocation.
+   * @param signal - Cancels the operation until commit dispatch.
+   * @param progress - Completed and total attachment counts.
+   */
+  async restoreStash(row: StashRow, keep: boolean, target: StashTarget, signal: AbortSignal,
+    progress: (done: number, total: number) => void): Promise<void> {
+    await this.transfer(target, signal, t => restoreDraft(t, row, keep, progress))
+  }
+
+  private async transfer(target: StashTarget, cancel: AbortSignal | undefined, run: (t: StashTransfer) => Promise<void>) {
+    const authorization = this.controller?.signal
+    const ctx = this.ctx
+    if (!ctx || !authorization || this.transferring || this.legacy) throw new Error('Stash unavailable')
+    const signal = cancel ? AbortSignal.any([cancel, authorization]) : authorization
+    const { draftRev, attachmentIds } = this.shell.snapshot
+    const checkEditor = () => {
+      signal.throwIfAborted()
+      const directory = ctx.get('stashDirectory')
+      const current = directory?.target(this.sessionId)
+      const state = this.shell.snapshot
+      if (!directory?.current(target) || current?.key !== target.key || current.preset !== target.preset
+        || this.legacy || this.stopped || this.busy || this.queue || this.conflict || this.sending || this.retrying
+        || this.hiddenImages.length || this.shell.adopting || this.applying || this.compositionTimer !== undefined
+        || draftRev !== state.draftRev || attachmentIds.length !== state.attachmentIds.length
+        || attachmentIds.some((id, i) => id !== state.attachmentIds[i])) throw new DraftPending('Draft changed')
+    }
+    checkEditor()
+    this.transferring = true
+    try {
+      await this.flush()
+      const version = this.base.version
+      const { scope } = this
+      const draftGeneration = this.files.generation
+      if (!scope || !draftGeneration) throw new DraftPending('Draft unavailable')
+      const confirmed = this.local
+      if (this.dirty || encode({ ...confirmed, draft: this.shell.draftSnapshot }) !== this.base.document
+        || confirmed.attachments.length !== attachmentIds.length
+        || this.files.ids(confirmed.attachments).some((id, i) => id !== attachmentIds[i])) {
+        throw new DraftPending('Draft not synchronized')
+      }
+      const check = () => {
+        checkEditor()
+        if (this.local !== confirmed || this.incomplete || this.storageError || this.base.version !== version
+          || this.latest?.version !== version || (this.streamed?.version ?? -1) > version
+          || (this.unconfirmedWriteVersion ?? -1) >= version) {
+          throw new DraftPending('Draft not synchronized')
+        }
+      }
+      check()
+      await run({ ctx, target, authorization, signal, sessionId: this.sessionId, version, scope, draftGeneration,
+        check, commit: (send, copies) => this.serial(async () => {
+          check()
+          const { draft } = await send()
+          authorization.throwIfAborted()
+          if (!draft || draft.version <= version) throw new Error('Invalid Stash receipt')
+          const frame = this.validate(draft)
+          // An explicit replacement must not silently merge keystrokes entered while the RPC was pending.
+          if (this.dirty && frame.document !== encode(this.local)) {
+            this.latest = this.conflict = frame
+            this.save()
+            this.show('conflict')
+            return
+          }
+          if (copies?.size && !this.stopped && !this.busy) this.files.adoptCopies(decode(frame.document).attachments, copies)
+          await this.receive(frame, authorization)
+          if (!this.dirty && !this.conflict && this.base.version === frame.version) this.files.trim(scope, this.local.attachments)
+        }) })
+    } catch (error) {
+      this.recoverStash(authorization)
+      throw error
+    } finally { this.transferring = false }
   }
 
   /**
