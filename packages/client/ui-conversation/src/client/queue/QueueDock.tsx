@@ -2,7 +2,9 @@ import type { Context } from '@deepseek-ai/cordis'
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import type { PointerEvent } from 'react'
 import type { FileAttachmentRef, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
-import type { InjectFace, PropsLocale, PropsRenderFactories, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
+import type {
+  ChildrenDecl, InjectFace, PropsLocale, PropsRenderFactories, PropsRenderSlots, PropsRuntime,
+} from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import {
   IconCheckOutlineRegular, IconChevronDownOutlineRegular, IconChevronUpOutlineRegular, IconCloseOutlineRegular,
@@ -22,6 +24,12 @@ import { canEditQueueRow, noQueueEdit, queueActionsAvailable, type QueueEditor }
 import css from './QueueDock.module.css'
 
 const EMPTY_QUEUE = [] as const
+const queueChildren = {
+  'conversation.input.queue.preview': { kind: 'chain', scope: 'session', inline: true },
+  'conversation.input.queue.summary': { kind: 'chain', scope: 'session', inline: true },
+  'conversation.input.queue.editor': { kind: 'chain', scope: 'session', inline: true },
+} as const satisfies ChildrenDecl
+
 const QUEUE_TEXT_FACTS: Readonly<Partial<UserTextFacts>> = {
   collapseWhitespace: true,
   trimWhitespace: true,
@@ -29,6 +37,17 @@ const QUEUE_TEXT_FACTS: Readonly<Partial<UserTextFacts>> = {
 
 function queueTextFacts({ quoteRanges }: SerializedPrompt): Readonly<Partial<UserTextFacts>> {
   return quoteRanges === undefined ? QUEUE_TEXT_FACTS : { ...QUEUE_TEXT_FACTS, quoteRanges }
+}
+
+/** Only invoke the text factory when the dock supplies the preview. */
+function QueuePreview({ prompt, renderFactorySlot }: PropsRenderFactories & { prompt: SerializedPrompt }) {
+  return (
+    <span className={css.preview}>{renderFactorySlot('conversation.user.text', {
+      text: prompt.text,
+      facts: queueTextFacts(prompt),
+      interactive: false, ellipsis: true,
+    })}</span>
+  )
 }
 
 /** Queue operations injected by the session-scoped registration. */
@@ -108,6 +127,7 @@ function QueueThumb({ attachment, loadImage, label }: {
 /** Full props of a dock entry: InputZone owner share + session standard kit + global seat + the locale seat. */
 export type QueueDockProps = PropsRuntime<'conversation.input.dock'> & InjectFace<QueueDockInjected> & PropsLocale<'conversation'>
   & PropsRenderFactories
+  & Pick<PropsRenderSlots<keyof typeof queueChildren>, 'renderSlotChain'>
 
 /**
  * Queue strip: one item renders directly; multiple items default to a
@@ -115,7 +135,8 @@ export type QueueDockProps = PropsRuntime<'conversation.input.dock'> & InjectFac
  * show sending status and disabled actions until their Host queue rows arrive.
  */
 export function QueueDock({
-  input, useSession, useProjection, useAccess, updateQueue, beginEdit, useQueueEdit, notify, loadImage, appendToDraft, renderFactorySlot, t,
+  input, useSession, useProjection, useAccess, updateQueue, beginEdit, useQueueEdit, notify, loadImage, appendToDraft,
+  renderFactorySlot, renderSlotChain, t,
 }: QueueDockProps) {
   const inbox = useProjection('inbox') as unknown as InboxState | undefined
   const pendingSubmissions = useSession(s => s.pendingSubmissions)
@@ -152,14 +173,22 @@ export function QueueDock({
   const drag = useRef<{ itemId: MessageId; revision: number; startY: number; startX: number; moved: boolean }>(undefined)
   const mutation = useRef(false)
   const suppressHandleClick = useRef(false)
-  const [editing, setEditing] = useState<{ id: MessageId; prompt: SerializedPrompt; original: string } | null>(null)
+  const [editing, setEditing] = useState<{
+    id: MessageId
+    prompt: SerializedPrompt
+    original: string
+    body?: string | undefined
+  } | null>(null)
   const [busy, setBusy] = useState<MessageId | null>(null)
   const [collapsed, setCollapsed] = useState(true)
   const listId = useId()
   const cancelEdit = useCallback((): void => { setEditing(null) }, [])
-  const changeEdit = useCallback((text: string, caret?: number, selection?: { start: number; end: number }): void => {
-    setEditing(current => current === null ? null : { ...current, prompt: editPrompt(current.prompt, text, caret, selection) })
+  const changeEdit = useCallback((text: string, body?: string, caret?: number, selection?: { start: number; end: number }): void => {
+    setEditing(current => current === null ? null : { ...current, body, prompt: editPrompt(current.prompt, text, caret, selection) })
   }, [])
+  const changeNativeEdit = useCallback((text: string, caret: number, selection?: { start: number; end: number }): void => {
+    changeEdit(text, undefined, caret, selection)
+  }, [changeEdit])
 
   useEffect(() => {
     if (rowCount === 0 && !collapsed) setCollapsed(true)
@@ -167,7 +196,8 @@ export function QueueDock({
     if (editing === null || busy === editing.id || (queueMutable && queue.some(row => row.id === editing.id))) return
     // The row left the queue unsaved: the agent took it, it was steered, or another
     // Client removed it. Changed text moves to the composer instead of being dropped.
-    if (queueMutable && editing.prompt.text.trim() !== '' && editing.prompt.text !== editing.original && !appendToDraft(editing.prompt.text)) {
+    const draft = editing.body ?? editing.prompt.text
+    if (queueMutable && draft.trim() !== '' && editing.prompt.text !== editing.original && !appendToDraft(draft)) {
       notify('error', t('queue.editFailed'))
     }
     setEditing(null)
@@ -194,15 +224,16 @@ export function QueueDock({
     }
   }, [notify, updateQueue])
 
+  const canSave = editing !== null && legacyAllowed && editing.prompt.text.trim() !== '' && editing.body?.trim() !== ''
   const saveEdit = useCallback(async (): Promise<void> => {
-    if (editing === null || !legacyAllowed || editing.prompt.text.trim() === '') return
+    if (!canSave) return
     await applyAction(
       editing.id,
       { kind: 'edit', content: [{ type: 'text', ...editing.prompt }] },
       t('queue.editFailed'),
       cancelEdit,
     )
-  }, [applyAction, cancelEdit, editing, legacyAllowed, t])
+  }, [applyAction, cancelEdit, canSave, editing, t])
   // Control clicks discard the reply, so the click handler itself returns nothing.
   const commitEdit = useCallback((): void => { void saveEdit() }, [saveEdit])
 
@@ -280,6 +311,7 @@ export function QueueDock({
           >
             <span className={css.lead} aria-hidden><IconQueueOutlineRegular /></span>
             <span className={css.count}>{t('queue.count', { n: rowCount })}</span>
+            {!listVisible && queue.length > 0 && renderSlotChain('conversation.input.queue.summary', { messages: queue }, { fallback: null })}
             {!listVisible && pendingQueue.length > 0 && (
               <span className={css.status} role="status">{t('queue.sending')}</span>
             )}
@@ -299,11 +331,11 @@ export function QueueDock({
             const editDisabled = !canEdit || (enhancedEdit ? beginBusy : busyQueue)
             const editTitle = canEdit ? undefined : t('queue.edit.unsupported')
             const steerTitle = running ? undefined : t('queue.steer.unavailable')
+            const single = rowCount === 1
+            const glyph = single && <span className={css.lead} aria-hidden><IconQueueOutlineRegular /></span>
             return (
               <li key={row.id} className={css.row} data-queue-move-row={canMove ? row.id : undefined}
                 data-queue-drop={drop?.itemId === row.id ? drop.position : undefined}>
-                {/* Single-item strip has no count header, so the row itself carries the queue glyph. */}
-                {rowCount === 1 && <span className={css.lead} aria-hidden><IconQueueOutlineRegular /></span>}
                 {canMove && revision !== undefined && (
                   <Tooltip portal label={t('queue.move')} side="bottom" delayMs={500}>
                     <button type="button" className={`${css.action} ${css.handle}`} aria-label={t('queue.move')}
@@ -361,15 +393,27 @@ export function QueueDock({
                     onSelect={selectMove} onClose={closeMenu} />
                 )}
                 {editing?.id === row.id
-                  ? (
-                    <InlineEditor
-                      value={editing.prompt.text}
-                      label={t('queue.edit')}
-                      onEdit={changeEdit}
-                      onSave={commitEdit}
-                      onCancel={cancelEdit}
-                    />
-                  )
+                  ? renderSlotChain('conversation.input.queue.editor', {
+                    message: row,
+                    value: editing.prompt.text,
+                    onEdit: changeEdit,
+                    renderEditor: (value, onEdit) => (
+                      <InlineEditor value={value} label={t('queue.edit')} onChange={onEdit} onSave={commitEdit} onCancel={cancelEdit} />
+                    ),
+                  }, {
+                    fallback: (
+                      <>
+                        {glyph}
+                        <InlineEditor
+                          value={editing.prompt.text}
+                          label={t('queue.edit')}
+                          onEdit={changeNativeEdit}
+                          onSave={commitEdit}
+                          onCancel={cancelEdit}
+                        />
+                      </>
+                    ),
+                  })
                   : (
                     <>
                       {attachments.length > 0 && (
@@ -392,11 +436,9 @@ export function QueueDock({
                             ))}
                         </span>
                       )}
-                      <span className={css.preview}>{renderFactorySlot('conversation.user.text', {
-                        text: prompt.text,
-                        facts: queueTextFacts(prompt),
-                        interactive: false, ellipsis: true,
-                      })}</span>
+                      {renderSlotChain('conversation.input.queue.preview', { message: row, single }, {
+                        fallback: <>{glyph}<QueuePreview prompt={prompt} renderFactorySlot={renderFactorySlot} /></>,
+                      })}
                     </>
                   )}
                 {queueMutable && <div className={css.actions}>
@@ -408,7 +450,7 @@ export function QueueDock({
                             type="button"
                             className={css.action}
                             aria-label={t('queue.save')}
-                            disabled={busyQueue || !legacyAllowed || editing.prompt.text.trim() === ''}
+                            disabled={busyQueue || !canSave}
                             onClick={() => { void saveEdit() }}
                           >
                             <IconCheckOutlineRegular size={14} />
@@ -509,11 +551,7 @@ export function QueueDock({
                       ))}
                   </span>
                 )}
-                <span className={css.preview}>{renderFactorySlot('conversation.user.text', {
-                  text: submission.text,
-                  facts: queueTextFacts(submission),
-                  interactive: false, ellipsis: true,
-                })}</span>
+                <QueuePreview prompt={submission} renderFactorySlot={renderFactorySlot} />
                 <span className={css.status} role="status">{t('queue.sending')}</span>
                 {queueMutable && <div className={css.actions}>
                   <button
@@ -566,6 +604,7 @@ export const queueDockEntry = (editorFor?: (id: SessionId) => QueueEditor) => ({
       name: 'conversation.input.dock',
       id: 'queue',
       order: 20,
+      children: queueChildren,
       locale: NS,
       inject: (sessionId: SessionId): QueueDockInjected => {
         const actx = ctx.sessions.scope(sessionId)

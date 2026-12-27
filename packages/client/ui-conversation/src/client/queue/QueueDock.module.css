@@ -87,14 +87,17 @@
 
 .lead {
   display: grid;
+  /* The single-row fallback glyph precedes the dock's separate attachment strip. */
+  order: -1;
   flex: none;
   place-items: center;
   color: var(--dsw-alias-label-tertiary);
 }
 
 .count {
-  flex: 1 1 auto;
-  min-width: 0;
+  flex: none;
+  margin-inline-end: auto;
+  white-space: nowrap;
   font-family: Inter, var(--dsw-font-family);
   font-size: 13px;
   font-weight: 500;

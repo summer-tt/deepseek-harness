@@ -6,8 +6,8 @@ import { contextMenuHook, responsiveHooks, themeHooks } from '@deepseek-ai/dsh-c
  */
 import type { GlobalStandardProps } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/react'
-import { useSyncExternalStore } from 'react'
+import { act, cleanup, fireEvent, render, waitFor, within } from '@testing-library/react'
+import { useSyncExternalStore, type ReactNode } from 'react'
 import type {
   SessionListState, SessionSnapshot, UseProjection,
 } from '@deepseek-ai/dsh-api-session-controller/client'
@@ -24,6 +24,9 @@ import type { SessionStatusSnapshot } from '@deepseek-ai/dsh-client-ui-session-s
 import { zh as commonZh } from '@deepseek-ai/dsh-client-locale/src/locales/zh.ts'
 import type { InputState } from '../src/client/contract/input.ts'
 import type { QueueEditView } from '../src/client/contract/queue-edit.ts'
+import type {
+  QueueEditorOwnerProps, QueuePreviewOwnerProps, QueueSummaryOwnerProps,
+} from '../src/client/contract/slots.ts'
 import { zh } from '../src/client/locales.ts'
 import { QueueDock, queueDockEntry, type QueueDockInjected, type QueueDockProps } from '../src/client/queue/QueueDock.tsx'
 import type { UserTextInput } from '../src/client/index.ts'
@@ -103,6 +106,8 @@ const usePanelInfo: GlobalStandardProps['usePanelInfo'] = selector => selector({
 
 function kitFor(snapshot: SessionSnapshot, injected: Partial<QueueDockProps> = {}) {
   const renderText = createUserTextFixture()
+  const defaultRenderSlotChain: QueueDockProps['renderSlotChain'] = (_key, _owner, options) => options?.fallback ?? null
+  const { renderSlotChain = defaultRenderSlotChain, ...rest } = injected
   const renderFactorySlot: QueueDockProps['renderFactorySlot'] = (name, owner) => {
     if (name !== 'conversation.user.text') throw new Error(`Unexpected queue Factory: ${name}`)
     return renderText(owner as UserTextInput)
@@ -137,7 +142,8 @@ function kitFor(snapshot: SessionSnapshot, injected: Partial<QueueDockProps> = {
     notify: vi.fn(),
     loadImage: vi.fn(() => Promise.resolve('blob:unused')),
     appendToDraft: vi.fn(() => true),
-    ...injected,
+    renderSlotChain,
+    ...rest,
   }
 }
 
@@ -1026,5 +1032,228 @@ describe('QueueDock', () => {
     sessions.binding.mockReturnValueOnce(undefined)
     expect(appendToDraft('kept edit')).toBe(false)
     expect(requestDraftInitialization).toHaveBeenCalledTimes(2)
+  })
+})
+
+interface QueueChainCall {
+  readonly key: string
+  readonly owner: object
+  readonly options: { readonly fallback?: ReactNode } | undefined
+}
+const isPreviewOwner = (owner: object): owner is QueuePreviewOwnerProps =>
+  'message' in owner && 'single' in owner && typeof owner.single === 'boolean'
+const isSummaryOwner = (owner: object): owner is QueueSummaryOwnerProps =>
+  'messages' in owner && Array.isArray(owner.messages)
+const isEditorOwner = (owner: object): owner is QueueEditorOwnerProps =>
+  'message' in owner && 'value' in owner && typeof owner.value === 'string'
+  && 'onEdit' in owner && typeof owner.onEdit === 'function'
+  && 'renderEditor' in owner && typeof owner.renderEditor === 'function'
+function queueChain(handler?: (key: string, owner: object, options?: { fallback?: ReactNode }) => ReactNode) {
+  const calls: QueueChainCall[] = []
+  const renderSlotChain = ((key: string, owner: object, options?: { fallback?: ReactNode }) => {
+    calls.push({ key, owner, options })
+    return handler === undefined ? options?.fallback ?? null : handler(key, owner, options)
+  }) as QueueDockProps['renderSlotChain']
+  return { calls, renderSlotChain }
+}
+function chainCall(chain: ReturnType<typeof queueChain>, key: string): QueueChainCall | undefined {
+  return chain.calls.find(call => call.key === key)
+}
+function mountQueue(snapshot: TestSnapshot, chain: ReturnType<typeof queueChain>, injected: Partial<QueueDockProps> = {}) {
+  const source = liveSession(snapshot)
+  const view = render(
+    <QueueDock {...kitFor(snapshot, { renderSlotChain: chain.renderSlotChain, ...injected })}
+      useSession={source.useSession} useProjection={source.useProjection} />,
+  )
+  return { view, source }
+}
+function claimedPreview(key: string, owner: object, options?: { fallback?: ReactNode }): ReactNode {
+  if (key === 'conversation.input.queue.preview' && isPreviewOwner(owner) && String(owner.message.id).startsWith('claimed-')) {
+    return <span data-claimed-preview={owner.message.id} data-single={String(owner.single)}>claimed</span>
+  }
+  return options?.fallback ?? null
+}
+function EnvelopedEditor({ message, value, onEdit }: Pick<QueueEditorOwnerProps, 'message' | 'value' | 'onEdit'>) {
+  const [head, ...tail] = value.split('\n\n')
+  const prefix = tail.length === 0 ? '' : `${head}\n\n`
+  const body = tail.length === 0 ? value : tail.join('\n\n')
+  return (
+    <div data-plugin-editor={message.id}>
+      <textarea aria-label="合成正文编辑" value={body}
+        onChange={(event) => { onEdit(prefix + event.target.value, event.target.value) }} />
+    </div>
+  )
+}
+function editorPlugin(Component: (props: QueueEditorOwnerProps) => ReactNode) {
+  return (key: string, owner: object, options?: { fallback?: ReactNode }): ReactNode =>
+    key === 'conversation.input.queue.editor' && isEditorOwner(owner) ? <Component {...owner} /> : options?.fallback ?? null
+}
+
+describe('QueueDock extension chains', () => {
+  it('declares the three inline session chain slots on the queue dock entry', () => {
+    const register = vi.fn((_options: unknown, _component: unknown) => () => undefined)
+    const inject = vi.fn((_name: string, callback: () => () => void) => callback())
+    queueDockEntry().apply({ slots: { inject, register } } as never)
+    expect(register.mock.calls[0]![0]).toMatchObject({
+      children: {
+        'conversation.input.queue.preview': { kind: 'chain', scope: 'session', inline: true },
+        'conversation.input.queue.summary': { kind: 'chain', scope: 'session', inline: true },
+        'conversation.input.queue.editor': { kind: 'chain', scope: 'session', inline: true },
+      },
+    })
+  })
+
+  it('routes previews through fallback and replaces a claimed single-row glyph and preview', async () => {
+    const native = row('native-single', '原生排队消息')
+    const fallbackChain = queueChain()
+    const fallback = mountQueue(snapshotWith([native]), fallbackChain)
+    expect(chainCall(fallbackChain, 'conversation.input.queue.preview')?.owner).toEqual({ message: native, single: true })
+    expect(Object.keys(chainCall(fallbackChain, 'conversation.input.queue.preview')?.options ?? {})).toEqual(['fallback'])
+    expect(fallback.view.container.querySelector('li')?.textContent).toBe('原生排队消息')
+    expect(fallback.view.container.querySelector('li svg[data-icon="dsw-icon-queue-outline-regular"]')).not.toBeNull()
+    expect(fallbackChain.calls.some(call => call.key === 'conversation.input.queue.summary')).toBe(false)
+    fallback.view.unmount()
+
+    const item = imageRow('claimed-image', 'img-ref', '带图消息')
+    const chain = queueChain(claimedPreview)
+    const texts: string[] = []
+    const renderText = createUserTextFixture()
+    const renderFactorySlot: QueueDockProps['renderFactorySlot'] = (name, owner) => {
+      if (name !== 'conversation.user.text') throw new Error(`Unexpected queue Factory: ${name}`)
+      texts.push((owner as UserTextInput).text)
+      return renderText(owner as UserTextInput)
+    }
+    const loadImage = vi.fn(() => Promise.resolve('blob:claimed'))
+    const updateQueue = vi.fn(() => Promise.resolve())
+    const { view } = mountQueue(snapshotWith([item]), chain, { renderFactorySlot, loadImage, updateQueue })
+    expect(chainCall(chain, 'conversation.input.queue.preview')?.owner).toEqual({ message: item, single: true })
+    expect(view.container.querySelector('[data-claimed-preview="claimed-image"]')).not.toBeNull()
+    expect(view.container.querySelector('svg[data-icon="dsw-icon-queue-outline-regular"]')).toBeNull()
+    expect(texts).toEqual([])
+    await waitFor(() => { expect(view.container.querySelector('img')?.getAttribute('src')).toBe('blob:claimed') })
+    fireEvent.click(view.getByLabelText('删除排队消息'))
+    await waitFor(() => { expect(updateQueue).toHaveBeenCalledWith(item.id, { kind: 'remove' }) })
+  })
+
+  it('dispatches mixed previews, keeps pending echoes native, and appends the summary inside the header button', () => {
+    const claimed = row('claimed-mixed', '合成来源消息')
+    const native = row('native-mixed', '原生排队消息')
+    const pending: TestSnapshot = {
+      ...snapshotWith([claimed, native]),
+      pendingSubmissions: [{ requestId: 'req-pending' as never, placement: 'queued', time: 1, text: '等待上传', attachments: [] }],
+    }
+    const chain = queueChain((key, owner, options) => key === 'conversation.input.queue.summary' && isSummaryOwner(owner)
+      ? <span data-summary="">摘要 {owner.messages.length}</span>
+      : claimedPreview(key, owner, options))
+    const { view } = mountQueue(pending, chain)
+    const summary = chainCall(chain, 'conversation.input.queue.summary')
+    expect(summary?.owner).toEqual({ messages: [claimed, native] })
+    expect(summary?.options).toEqual({ fallback: null })
+    const header = view.getByRole('button', { name: /3 条排队消息/ })
+    expect(header.querySelector('[data-summary]')?.textContent).toBe('摘要 2')
+    expect(header.querySelector('svg[data-icon="dsw-icon-queue-outline-regular"]')).not.toBeNull()
+    expect(header.querySelectorAll('svg')).toHaveLength(2)
+    expect(header.textContent).toContain('发送中…')
+    expect(view.container.querySelectorAll('[data-queue-dock] button')).toHaveLength(1)
+    fireEvent.click(header)
+    const owners = chain.calls.filter(call => call.key === 'conversation.input.queue.preview').map((call) => {
+      if (!isPreviewOwner(call.owner)) throw new Error('preview owner')
+      return call.owner
+    })
+    expect(new Set(owners.map(owner => owner.message.id))).toEqual(new Set([claimed.id, native.id]))
+    expect(owners.every(owner => !owner.single)).toBe(true)
+    expect(view.container.querySelector('[data-claimed-preview="claimed-mixed"]')).not.toBeNull()
+    const rows = [...view.container.querySelectorAll<HTMLLIElement>('[data-queue-dock] li')]
+    expect(rows).toHaveLength(3)
+    const nativeRow = rows.find(item => item.textContent?.includes('原生排队消息'))!
+    expect(nativeRow.textContent).toBe('原生排队消息')
+    expect(nativeRow.querySelector('svg[data-icon="dsw-icon-queue-outline-regular"]')).toBeNull()
+    const echo = view.container.querySelector('[data-submission-echo]') as HTMLElement
+    for (const name of ['编辑排队消息', '删除排队消息', '插话发送']) {
+      expect(within(echo).getByLabelText(name)).toHaveProperty('disabled', true)
+    }
+  })
+
+  it('runs legacy inline editing through the editor chain fallback and saves', async () => {
+    const item = row('native-edit', 'before')
+    const chain = queueChain()
+    const updateQueue = vi.fn(() => Promise.resolve())
+    const { view } = mountQueue(snapshotWith([item]), chain, { updateQueue })
+    expect(chain.calls.some(call => call.key === 'conversation.input.queue.editor')).toBe(false)
+    fireEvent.click(view.getByLabelText('编辑排队消息'))
+    const editorCall = chainCall(chain, 'conversation.input.queue.editor')
+    expect(editorCall?.owner).toMatchObject({ message: item, value: 'before' })
+    expect(editorCall?.options?.fallback).toBeDefined()
+    if (editorCall === undefined || !isEditorOwner(editorCall.owner)) throw new Error('editor owner')
+    expect(editorCall.owner.onEdit).toBeTypeOf('function')
+    expect(editorCall.owner.renderEditor).toBeTypeOf('function')
+    const editor = view.getByRole('textbox', { name: '编辑排队消息' }) as HTMLTextAreaElement
+    fireEvent.change(editor, { target: { value: 'after' } })
+    fireEvent.keyDown(editor, { key: 'Enter' })
+    await waitFor(() => { expect(updateQueue).toHaveBeenCalledWith(item.id, { kind: 'edit', content: [{ type: 'text', text: 'after' }] }) })
+  })
+
+  it('renders a claimed editor around renderEditor and saves the edited value', async () => {
+    const item = row('claimed-edit', 'before')
+    const chain = queueChain((key, owner, options) => key === 'conversation.input.queue.editor' && isEditorOwner(owner)
+      ? <div data-plugin-editor={owner.message.id}>{owner.renderEditor(owner.value, (next) => { owner.onEdit(next) })}</div>
+      : options?.fallback ?? null)
+    const updateQueue = vi.fn(() => Promise.resolve())
+    const { view } = mountQueue(snapshotWith([item]), chain, { updateQueue })
+    fireEvent.click(view.getByLabelText('编辑排队消息'))
+    expect(view.container.querySelector('[data-plugin-editor="claimed-edit"]')).not.toBeNull()
+    const editor = view.getByRole('textbox', { name: '编辑排队消息' }) as HTMLTextAreaElement
+    fireEvent.change(editor, { target: { value: 'after' } })
+    fireEvent.keyDown(editor, { key: 'Enter' })
+    await waitFor(() => { expect(updateQueue).toHaveBeenCalledWith(item.id, { kind: 'edit', content: [{ type: 'text', text: 'after' }] }) })
+  })
+
+  it('saves raw editor content while disallowing an empty plain body', async () => {
+    const item = row('claimed-body', 'head\n\nbefore')
+    const chain = queueChain(editorPlugin(EnvelopedEditor))
+    const updateQueue = vi.fn(() => Promise.resolve())
+    const { view } = mountQueue(snapshotWith([item]), chain, { updateQueue })
+    fireEvent.click(view.getByLabelText('编辑排队消息'))
+    const editor = view.getByRole('textbox', { name: '合成正文编辑' }) as HTMLTextAreaElement
+    expect(editor.value).toBe('before')
+    fireEvent.change(editor, { target: { value: '   ' } })
+    expect(view.getByLabelText('保存排队消息')).toHaveProperty('disabled', true)
+    fireEvent.click(view.getByLabelText('保存排队消息'))
+    expect(updateQueue).not.toHaveBeenCalled()
+    fireEvent.change(editor, { target: { value: 'after' } })
+    fireEvent.click(view.getByLabelText('保存排队消息'))
+    await waitFor(() => { expect(updateQueue).toHaveBeenCalledWith(item.id, { kind: 'edit', content: [{ type: 'text', text: 'head\n\nafter' }] }) })
+  })
+
+  it.each([['after\nline', true], ['   ', false]])(
+    'restores %j plain body to the draft on leave and drops empty bodies',
+    (value, restored) => {
+      const item = row('claimed-leave', 'head\n\nbefore')
+      const chain = queueChain(editorPlugin(EnvelopedEditor))
+      const appendToDraft = vi.fn(() => true)
+      const { view, source } = mountQueue(snapshotWith([item]), chain, { appendToDraft })
+      fireEvent.click(view.getByLabelText('编辑排队消息'))
+      fireEvent.change(view.getByRole('textbox', { name: '合成正文编辑' }), { target: { value } })
+      act(() => { source.push(snapshotWith([])) })
+      if (restored) expect(appendToDraft).toHaveBeenCalledExactlyOnceWith(value)
+      else expect(appendToDraft).not.toHaveBeenCalled()
+    },
+  )
+
+  it('does not consult the editor chain when advanced editing adopts the row into the composer', () => {
+    const item = row('advanced-edit', 'Editable')
+    const base = snapshotWith([item])
+    const snap: TestSnapshot = {
+      ...base, queueActionsAvailable: true, queueRouteIdentity: 'owner-and-session',
+      testInbox: { ...base.testInbox, queueRevision: 7 },
+    }
+    const beginEdit = vi.fn(async () => true)
+    const chain = queueChain(editorPlugin(EnvelopedEditor))
+    const { view } = mountQueue(snap, chain, { beginEdit })
+    expect(chain.calls.some(call => call.key === 'conversation.input.queue.preview')).toBe(true)
+    fireEvent.click(view.getByLabelText('编辑排队消息'))
+    expect(beginEdit).toHaveBeenCalledWith(item.id, 7)
+    expect(chain.calls.some(call => call.key === 'conversation.input.queue.editor')).toBe(false)
+    expect(view.queryByRole('textbox')).toBeNull()
   })
 })
