@@ -33,6 +33,9 @@ export interface ClientSessionContext {
 /** Trigger character a source binds to. */
 export type TriggerChar = '/' | '@'
 
+/** Candidate families selected in a reference menu. */
+export type ReferenceScope = 'all' | 'files' | 'sessions'
+
 /** Where the trigger token sits in the draft: leading (trimmed draft starts with it) or inline. */
 export type TriggerPosition = 'leading' | 'inline'
 
@@ -89,6 +92,7 @@ export interface InputTriggerCrumb {
 
 /** What a source needs to decide the header of the open menu. */
 export interface HeaderRequest {
+  readonly referenceScope?: ReferenceScope
   /** Text between the trigger char and the caret, live-filtered. */
   readonly query: string
   /** Whether the active @file token is an open quoted path. */
@@ -116,6 +120,7 @@ export interface SubmitEnvelope {
 
 /** Candidate request passed to a source. The signal is superseded on query change / menu close. */
 export interface CandidateRequest {
+  readonly referenceScope?: ReferenceScope
   readonly query: string
   /** Whether the active @file token is an open quoted path. */
   readonly quoted?: boolean
@@ -167,6 +172,8 @@ export interface ReferenceCodec {
  */
 export interface InputTriggerSource {
   readonly trigger: TriggerChar
+  /** Participate in Files and Sessions filters and honor the requested family. */
+  readonly supportsReferenceScope?: boolean
   /** Menu group label; unique per trigger — duplicate registration throws. */
   readonly name: string
   /** Menu group display order (lower = higher in the list; default 0). */

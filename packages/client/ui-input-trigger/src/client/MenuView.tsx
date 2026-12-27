@@ -12,8 +12,8 @@
  * (a localized title), then the description right-aligned. A source publishing crumbs gets a breadcrumb
  * header pinned above the scrolling list.
  */
-import { MenuSurface } from '@deepseek-ai/dsh-client-ui-primitives/client'
-import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { Button, MenuSurface } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { Fragment, type MouseEvent, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import clsx from 'clsx'
 import { IconChevronRightOutlineRegular, ReferenceIconRegular, useAnchoredMaxHeight } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
@@ -39,12 +39,50 @@ function optionId(source: string, index: number): string {
   return `dsh-slash-option-${source}-${index}`
 }
 
+/** Map compact query matches back to the displayed title, preserving its spaces and case. */
+function sessionTitle(title: string, terms: readonly string[]) {
+  if (!terms.length) return title
+  // String search uses UTF-16 offsets. Case folding can expand a single character.
+  const offsets: number[] = []
+  let compact = ''
+  let offset = 0
+  for (const char of title) {
+    if (!/\s/u.test(char)) {
+      compact += char.toLowerCase()
+      while (offsets.length < compact.length) offsets.push(offset)
+    }
+    offset += char.length
+  }
+  const marked = new Set<number>()
+  for (const term of terms) {
+    for (let i = compact.indexOf(term); i >= 0; i = compact.indexOf(term, i + 1)) {
+      for (const match of offsets.slice(i, i + term.length)) marked.add(match)
+    }
+  }
+  if (!marked.size) return title
+  const parts = []
+  let start = 0
+  offset = 0
+  for (const char of title) {
+    offset += char.length
+    if (offset < title.length && marked.has(start) === marked.has(offset)) continue
+    const text = title.slice(start, offset)
+    parts.push(marked.has(start) ? <mark key={start} className={css.match}>{text}</mark> : text)
+    start = offset
+  }
+  return parts
+}
+
+function keepComposerFocus(event: MouseEvent) {
+  event.preventDefault()
+}
+
 /**
  * Render the candidate menu overlay entry.
  * @param props - injected face (the menu store and the pick route); `t` rides the standard locale seat.
  * @returns the dropdown while open; null while closed.
  */
-export function MenuView({ menu, headers, onPick, onCrumb, onHover, onDismiss, t, composerId }: MenuViewProps) {
+export function MenuView({ menu, headers, onPick, onCrumb, onHover, onDismiss, onReferenceScope, t, composerId }: MenuViewProps) {
   const state = useSyncExternalStore(
     fn => menu.subscribe(fn),
     () => menu.getSnapshot(),
@@ -91,7 +129,16 @@ export function MenuView({ menu, headers, onPick, onCrumb, onHover, onDismiss, t
     document.addEventListener('pointerdown', onPointerDown, true)
     return () => { document.removeEventListener('pointerdown', onPointerDown, true) }
   }, [open, onDismiss])
+  const scope = state.hit?.referenceScope
+  const selectScope = useCallback((event: MouseEvent<HTMLButtonElement>) => {
+    const value = event.currentTarget.value
+    if (scope !== value && (value === 'all' || value === 'files' || value === 'sessions')) onReferenceScope(value)
+  }, [scope, onReferenceScope])
   if (!open) return null
+  const sessionsOnly = state.hit?.doubleAt || state.hit?.multiWord
+  const terms = scope ? state.hit.query.toLowerCase().match(/\S+/gu) ?? [] : []
+  const empty = (state.hit?.explicitSession || scope === 'files')
+    && state.groups.every(group => group.status === 'ready' && group.items.length === 0)
   return (
     // The listbox role sits on the scrolling viewport, not this shell: a
     // breadcrumb header is not an option, and a listbox may not carry one.
@@ -102,6 +149,25 @@ export function MenuView({ menu, headers, onPick, onCrumb, onHover, onDismiss, t
       data-trigger-menu=""
       data-overflow-below={hasOverflowBelow || undefined}
     >
+      {scope && (
+        <div className={css.scopes} role="group" aria-label={t('scope.aria')}>
+          {(['all', 'files', 'sessions'] as const).map(value => (
+            <Button
+              key={value}
+              value={value}
+              size="sm"
+              aria-pressed={scope === value}
+              disabled={sessionsOnly && value !== 'sessions'}
+              onMouseDown={keepComposerFocus}
+              onClick={selectScope}
+            >
+              {t(`scope.${value}`)}
+            </Button>
+          ))}
+          {sessionsOnly && <span className={css.scopeHint}>{t('scope.hint')}</span>}
+        </div>
+      )}
+      {empty && <div className={css.empty} role="status">{t(scope === 'files' ? 'empty.files' : 'empty.sessions')}</div>}
       {state.groups.map((group) => {
         const trail = crumbs.get(group.source)
         return trail === undefined ? null : (
@@ -189,7 +255,9 @@ export function MenuView({ menu, headers, onPick, onCrumb, onHover, onDismiss, t
                               : <item.icon size={14} />}
                           </span>
                         )}
-                        <span className={css.itemName}>{item.label ?? item.name}</span>
+                        <span className={clsx(css.itemName, item.icon === 'session' && css.sessionName)}>
+                          {item.icon === 'session' ? sessionTitle(item.label ?? item.name, terms) : item.label ?? item.name}
+                        </span>
                         {item.label !== undefined && item.label.toLowerCase() !== item.name.toLowerCase() && (
                           <span className={css.itemAlias}>{item.name}</span>
                         )}

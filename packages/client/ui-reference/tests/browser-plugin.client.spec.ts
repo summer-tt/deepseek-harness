@@ -329,7 +329,7 @@ describe('subagent mention discovery', () => {
     const archived = candidate(sid('archived'), title)
     const remote = sid('zr~01234567~peer')
     const address = 'zr~89abcdef~peer'
-    const summary = { title, displayTitle: title, cwd }
+    const summary = { title, displayTitle: title, cwd, updatedAt: UPDATED_AT }
     const unrelated = { ...candidate(sid('other'), '其他事项'), cwd: '/work/协调者' }
     const { source, ctx, workspaces } = await bench(noFiles, async () => ({ ok: true, value: [unrelated, archived, local] }), {
       local: summary, archived: summary, [remote]: summary,
@@ -360,7 +360,46 @@ describe('subagent mention discovery', () => {
     expect(await source.candidates(session, request('xiediao'))).toEqual([])
   })
 
-  it('searches the full peer catalog before truncation and keeps the Host order for local hits', async () => {
+  it('queries only the chosen domain and keeps the original file query', async () => {
+    const files = vi.fn(noFiles)
+    const lookup = vi.fn(noFiles)
+    const { source, ctx } = await bench(files, lookup)
+    const refresh = vi.fn(async () => {})
+    ctx.provide('zenSessionTargets', { locate: () => undefined, hostLabel: () => 'Peer', refresh })
+    await source.candidates(session, { ...request('a  b'), referenceScope: 'files' })
+    expect(files).toHaveBeenCalledWith(session.sessionId, 'a  b', expect.anything())
+    expect(lookup).not.toHaveBeenCalled()
+    expect(refresh).not.toHaveBeenCalled()
+    await source.candidates(session, { ...request(' DSH   agent  '), referenceScope: 'sessions' })
+    expect(files).toHaveBeenCalledOnce()
+    expect(lookup).toHaveBeenCalledExactlyOnceWith(session.sessionId, 'DSH agent', expect.anything())
+    expect(source.header?.(session, { query: 'a/b', drilled: true, referenceScope: 'sessions' })).toBeUndefined()
+  })
+
+  it('ranks matching titles across hosts and distinguishes equally named sessions without changing their mentions', async () => {
+    const peer = sid('zr~01234567~peer')
+    const native = [
+      candidate(sid('reverse'), 'Agent DSH'), candidate(sid('ordered'), 'DSH Core Agent'),
+      candidate(sid('phrase'), 'One DSH Agent'), candidate(sid('prefix'), 'DSH Agent Setup'),
+      candidate(sid('older'), 'DSH Agent'), candidate(sid('newer'), 'DSH Agent'),
+    ]
+    const { source } = await bench(noFiles, async () => ({ ok: true, value: native }), {
+      ...Object.fromEntries(native.map(item => [item.sessionId, { displayTitle: item.label, title: item.label, updatedAt: CREATED_AT }])),
+      newer: { displayTitle: 'DSH Agent', title: 'DSH Agent', updatedAt: UPDATED_AT },
+      [peer]: { displayTitle: 'DSH Agent', title: 'DSH Agent', updatedAt: NOW },
+    })
+    const publish = vi.fn<(items: readonly InputTriggerCandidate[]) => void>()
+    const final = await source.candidates(session, { ...request('dsh   AGENT '), referenceScope: 'sessions', publish })
+    const ids = [peer, 'newer', 'older', 'prefix', 'phrase', 'ordered', 'reverse'].map(id => `session:${id}`)
+    for (const items of [publish.mock.calls[0]![0], final]) expect(items.map(row => row.id)).toEqual(ids)
+    expect(final[1]?.description).toContain('newer')
+    expect(final[2]?.description).toContain('older')
+    expect(pick(source, final[1]!)).toMatchObject({ insert: { label: 'DSH Agent', ref: native[5]!.mention } })
+    const compact = await source.candidates(session, request('shagent'))
+    expect(compact.map(row => row.id).sort()).toEqual(ids.slice(0, 5).sort())
+  })
+
+  it('searches the full peer catalog before truncation and ranks literal titles above pinyin', async () => {
     const first = candidate(sid('first'), title)
     const second = candidate(sid('second'), 'xietiao')
     const peer = sid('zr~01234567~older')
@@ -373,12 +412,12 @@ describe('subagent mention discovery', () => {
     const publish = vi.fn<(items: readonly InputTriggerCandidate[]) => void>()
     const final = await source.candidates(session, { ...request('xietiao'), publish })
     expect(publish.mock.calls[0]?.[0]).toMatchObject([{ id: `session:${peer}` }])
-    expect(final.map(row => row.id)).toEqual(['session:first', 'session:second', `session:${peer}`])
+    expect(final.map(row => row.id)).toEqual(['session:second', 'session:first', `session:${peer}`])
   })
 
   it('keeps untitled local and peer directory labels searchable only by their original text', async () => {
     const peer = sid('zr~01234567~peer')
-    const summary = { displayTitle: '协调者', cwd: '/work/协调者' }
+    const summary = { displayTitle: '协调者', cwd: '/work/协调者', updatedAt: UPDATED_AT }
     const { source } = await bench(noFiles, () => Promise.reject(new Error('offline')), {
       local: summary, [peer]: summary, untitled: { displayTitle: '  ', title: '  ' },
     })

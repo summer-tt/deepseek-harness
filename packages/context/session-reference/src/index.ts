@@ -9,7 +9,7 @@ import { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent'
 import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
-import { pinyinSearch, TextSearchIndex, type SearchKeys } from '@deepseek-ai/dsh-util-text-search'
+import { createTitleRanker, pinyinSearch, TextSearchIndex, type SearchKeys } from '@deepseek-ai/dsh-util-text-search'
 import { createUserMessage, freezeMessage, LlmError } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, LlmCallConfig, LlmResolvedModelInfo, UserMessage } from '@deepseek-ai/dsh-llm'
 import type { SessionId } from '@deepseek-ai/dsh-session'
@@ -97,7 +97,7 @@ function candidateKeys({ record, displayTitle, child }: LabelledCandidate): Sear
   return {
     fuzzy: titles,
     pinyin: titles,
-    substring: child ? [record.header.id] : [record.header.id, record.header.cwd],
+    substring: [record.header.id, child ? undefined : record.header.cwd, titles[0]?.replace(/\s+/gu, '')],
   }
 }
 
@@ -191,7 +191,7 @@ export class SessionReferenceResolver extends TypertRemoteService {
   }
 
   /**
-   * List reference candidates, ranked by working-directory affinity.
+   * List reference candidates, ranking matching titles before truncation.
    *
    * Discovery runs at keystroke rate, so titles and subagent labels only ever
    * come from projection reads; sessions without either fall back to their id.
@@ -201,8 +201,8 @@ export class SessionReferenceResolver extends TypertRemoteService {
    * on the owner Host, and {@link prepare} does not check who cited a Session.
    * @param agent - target agent; self is excluded and its cwd drives ranking.
    * @param query - optional fuzzy search for ordinary titles or child tasks and names.
-   *   Session ids and ordinary working directories match as substrings. Directory
-   *   affinity ranks first, followed by search relevance.
+   *   Session ids and ordinary working directories match as substrings. Empty
+   *   queries prioritize directory affinity. Searches favor title relevance and recency.
    * @param limit - optional positive result cap.
    * @param signal - optional cancellation boundary for host autocomplete teardown.
    * @returns candidates with canonical mention labels and presentation titles.
@@ -225,9 +225,11 @@ export class SessionReferenceResolver extends TypertRemoteService {
     // index so unchanged titles, ids, and paths keep their preparation.
     const index = this.candidateIndex?.update(labelled, candidateKeys) ?? new TextSearchIndex(labelled, candidateKeys, pinyinSearch)
     this.candidateIndex = index
-    return index.search(query).map((match, rank) => ({ ...match, rank }))
-      .sort((a, b) => candidateRank(a.record.header.cwd, targetCwd) - candidateRank(b.record.header.cwd, targetCwd)
-        || a.rank - b.rank)
+    const rank = query.trim() ? createTitleRanker(query) : undefined
+    return index.search(query).map(match => ({ ...match, rank: rank?.(match.displayTitle) ?? 0 }))
+      .sort((a, b) => a.rank - b.rank
+        || (rank ? b.record.header.createdAt - a.record.header.createdAt : 0)
+        || candidateRank(a.record.header.cwd, targetCwd) - candidateRank(b.record.header.cwd, targetCwd))
       .slice(0, limit)
       .map(({ record, label, displayTitle }) => ({
         sessionId: record.header.id,

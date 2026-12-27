@@ -275,6 +275,47 @@ describe('sessionOf', () => {
 })
 
 describe('track', () => {
+  it('keeps explicit searches open when empty and closes implicit searches until edited', async () => {
+    const source = readySource('@', 'reference', []).source
+    const { controller } = controllerBench([{ ...source, supportsReferenceScope: true }])
+    const type = (text: string) => { controller.track(text, text.length, { tier: 'plain' }, text.length) }
+    type('@@no match')
+    await tick()
+    expect(controller.menu.getSnapshot().open).toBe(true)
+    expect(controller.arbitrate('enter', true)).toBe('pass')
+    expect(controller.arbitrate('enter', false)).toBe('consumed')
+    controller.arbitrate('escape', false)
+    type('@@no match more')
+    expect(controller.menu.getSnapshot().open).toBe(false)
+    type('@no match')
+    await tick()
+    expect(controller.menu.getSnapshot().open).toBe(false)
+    type('@no match prose')
+    expect(controller.menu.getSnapshot().open).toBe(false)
+    type('@no mat')
+    expect(controller.menu.getSnapshot().open).toBe(true)
+  })
+
+  it('cancels stale lookups across scope changes and preserves the latest pick span', async () => {
+    const source = readySource('@', 'reference', [{ name: 'one' }])
+    const candidates = vi.spyOn(source.source, 'candidates')
+    const plugins = readySource('@', 'plugin', [{ name: 'plugin' }]).source
+    const list = vi.spyOn(plugins, 'candidates')
+    const { controller } = controllerBench([{ ...source.source, supportsReferenceScope: true }, plugins])
+    controller.track('@ab', 3, { tier: 'plain' }, 1)
+    controller.setReferenceScope('files')
+    controller.setReferenceScope('sessions')
+    expect(candidates.mock.calls.map(([, req]) => req.referenceScope)).toEqual(['all', 'files', 'sessions'])
+    expect(candidates.mock.calls[0]![1].signal.aborted).toBe(true)
+    controller.track('@ab cd', 6, { tier: 'plain' }, 2)
+    controller.track('@ab cd', 6, { tier: 'plain' }, 3)
+    await vi.waitFor(() => { expect(controller.menu.getSnapshot().hit?.query).toBe('ab cd') })
+    expect(controller.menu.getSnapshot().hit?.explicitSession).toBe(true)
+    expect(list).toHaveBeenCalledOnce()
+    expect(controller.arbitrate('enter', false)).toBe('pick-highlighted')
+    expect(source.picks[0]?.span).toEqual({ start: 0, end: 6, draftRev: 3 })
+  })
+
   it('drives seed → pending → ready through the store', async () => {
     const cmd = deferredSource('/', 'command')
     const skill = deferredSource('/', 'skill')

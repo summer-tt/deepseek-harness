@@ -46,8 +46,28 @@ function boundaryOk(draft: string, index: number, char: TriggerChar): boolean {
  * live at the caret.
  */
 export const detectTrigger: DetectTrigger = (draft, caret, guard) => {
-  if (guard.tier === 'frozen') return null
+  if (guard.tier === 'frozen' || caret <= 0) return null
   const at = activeAtToken(draft, caret)
+  // Keep path grammar unchanged for the terminal, clipboard and submitted text.
+  // A query cannot consume a chip, a quoted path, a new trigger or another line.
+  const offset = draft.lastIndexOf('@', caret - 1)
+  const doubleAt = offset > 0 && draft[offset - 1] === '@'
+  const start = doubleAt ? offset - 1 : offset
+  if (!at?.quoted && start >= 0 && (start === 0 || WHITESPACE.test(draft.charAt(start - 1)))) {
+    const query = draft.slice(offset + 1, caret)
+    const multiWord = /\s/u.test(query)
+    if (!/["\r\n\t\u2028\u2029\ufffc]/u.test(query)
+      && (doubleAt || (!/[\\/]/u.test(query) && !/^~(?:\s|$)/u.test(query) && !/^\s/u.test(query)))) {
+      return {
+        trigger: '@', query, quoted: false,
+        referenceScope: doubleAt || multiWord ? 'sessions' : 'all',
+        ...(doubleAt ? { doubleAt: true, explicitSession: true } : {}),
+        ...(multiWord ? { multiWord: true } : {}),
+        position: draft.search(/\S/) === start ? 'leading' : 'inline',
+        span: { start, end: caret, draftRev: 0 },
+      }
+    }
+  }
   if (at !== undefined) {
     const start = caret - at.prefix.length
     return {

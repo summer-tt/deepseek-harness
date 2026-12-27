@@ -70,6 +70,7 @@ function mount(
   const onCrumb = vi.fn()
   const onHover = vi.fn()
   const onDismiss = vi.fn()
+  const onReferenceScope = vi.fn()
   const view = render(
     <MenuView
       {...composerId === undefined ? {} : { composerId }}
@@ -79,10 +80,11 @@ function mount(
       onCrumb={onCrumb}
       onHover={onHover}
       onDismiss={onDismiss}
+      onReferenceScope={onReferenceScope}
       t={t}
     />,
   )
-  return { menu, headers, onPick, onCrumb, onHover, onDismiss, view }
+  return { menu, headers, onPick, onCrumb, onHover, onDismiss, onReferenceScope, view }
 }
 
 /** The bounded menu shell: it owns the height clamp, the listbox scrolls inside it. */
@@ -99,6 +101,63 @@ function titles(container: HTMLElement): string[] {
 }
 
 describe('MenuView', () => {
+  const reference: TriggerHit = { ...hit, trigger: '@', query: 'dsh', referenceScope: 'all' }
+
+  it('switches reference scope outside the listbox while keeping pointer focus in the composer', () => {
+    const { menu, onReferenceScope, onPick } = mount(openState({ hit: reference }))
+    const sessions = screen.getByRole('button', { name: '会话', pressed: false })
+    expect(screen.getByRole('listbox').contains(sessions)).toBe(false)
+    fireEvent.click(screen.getByRole('button', { name: '全部', pressed: true }))
+    expect(onReferenceScope).not.toHaveBeenCalled()
+    expect(fireEvent.mouseDown(sessions)).toBe(false)
+    fireEvent.click(sessions)
+    expect(onReferenceScope).toHaveBeenCalledExactlyOnceWith('sessions')
+    act(() => { menu.set(openState({ hit: { ...reference, referenceScope: 'sessions', explicitSession: true } })) })
+    fireEvent.click(screen.getByRole('button', { name: '文件' }))
+    expect(onReferenceScope).toHaveBeenLastCalledWith('files')
+    expect(onPick).not.toHaveBeenCalled()
+    act(() => { menu.set(openState({ hit: { ...hit, trigger: '@', query: 'dir/', quoted: true } })) })
+    expect(screen.queryByRole('group', { name: '引用范围' })).toBeNull()
+  })
+
+  it.each([{ doubleAt: true }, { multiWord: true }])('explains locked session searches for %o', (mode) => {
+    const { onReferenceScope } = mount(openState({ hit: { ...reference, ...mode, referenceScope: 'sessions' } }))
+    for (const name of ['全部', '文件']) {
+      const button = screen.getByRole('button', { name })
+      expect(button.hasAttribute('disabled')).toBe(true)
+      fireEvent.click(button)
+    }
+    expect(onReferenceScope).not.toHaveBeenCalled()
+    expect(screen.getByText('使用 @@ 或空格时仅搜索会话')).toBeTruthy()
+  })
+
+  it('announces empty scopes only after every source has settled', () => {
+    const sessionHit: TriggerHit = { ...reference, referenceScope: 'sessions', explicitSession: true }
+    const { menu } = mount(openState({ hit: sessionHit, groups: [{ source: 'reference', items: [], status: 'pending' }] }))
+    expect(screen.queryByText('未找到匹配的会话')).toBeNull()
+    const empty = openState({ hit: sessionHit, groups: [{ source: 'reference', items: [], status: 'ready' }], highlight: null })
+    act(() => { menu.set(empty) })
+    expect(screen.getByRole('status').textContent).toBe('未找到匹配的会话')
+    expect(screen.queryByRole('option')).toBeNull()
+    act(() => { menu.set({ ...empty, hit: { ...reference, referenceScope: 'files' } }) })
+    expect(screen.getByRole('status').textContent).toBe('未找到匹配的文件')
+  })
+
+  it('marks every session title match across spaces, preserving Unicode and unrelated labels', () => {
+    const title = 'İ 🚀DSH  Agent 部署 DSH'
+    const state = openState({
+      hit: { ...reference, query: '部署 🚀dshagent DSH', multiWord: true, referenceScope: 'sessions' },
+      groups: [{ source: 'reference', status: 'ready', items: [
+        { name: title, icon: 'session' }, { name: 'DSH', icon: 'file' }, { name: '拼音', icon: 'session' },
+      ] }],
+    })
+    const { menu } = mount(state)
+    expect(screen.getAllByRole('option')[0]?.textContent).toBe(title)
+    expect([...menuShell().querySelectorAll('mark')].map(mark => mark.textContent)).toEqual(['🚀DSH', 'Agent', '部署', 'DSH'])
+    act(() => { menu.set({ ...state, hit: { ...reference, query: '' } }) })
+    expect(menuShell().querySelector('mark')).toBeNull()
+  })
+
   it('passes the originating composer on a pointer menu pick', () => {
     const composerId = 'composer-b' as ComposerOccurrenceId
     const { onPick } = mount(openState(), new Map(), composerId)
@@ -304,6 +363,7 @@ describe('MenuView', () => {
         <MenuView
           menu={menu}
           headers={createSnapshotStore<ReadonlyMap<string, readonly InputTriggerCrumb[]>>(new Map())}
+          onReferenceScope={vi.fn()}
           onPick={vi.fn()}
           onCrumb={vi.fn()}
           onHover={vi.fn()}

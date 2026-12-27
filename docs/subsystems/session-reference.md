@@ -168,7 +168,7 @@ Exact-read consumer that prepares immutable cross-session message context.
 
 ```ts cordis-catalog
 /**
- * List reference candidates, ranked by working-directory affinity.
+ * List reference candidates, ranking matching titles before truncation.
  *
  * Discovery runs at keystroke rate, so titles and subagent labels only ever
  * come from projection reads; sessions without either fall back to their id.
@@ -178,8 +178,8 @@ Exact-read consumer that prepares immutable cross-session message context.
  * on the owner Host, and {@link prepare} does not check who cited a Session.
  * @param agent - target agent; self is excluded and its cwd drives ranking.
  * @param query - optional fuzzy search for ordinary titles or child tasks and names.
- *   Session ids and ordinary working directories match as substrings. Directory
- *   affinity ranks first, followed by search relevance.
+ *   Session ids and ordinary working directories match as substrings. Empty
+ *   queries prioritize directory affinity. Searches favor title relevance and recency.
  * @param limit - optional positive result cap.
  * @param signal - optional cancellation boundary for host autocomplete teardown.
  * @returns candidates with canonical mention labels and presentation titles.
