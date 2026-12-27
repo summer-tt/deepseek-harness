@@ -249,6 +249,40 @@ describe('WorkspacePicker', () => {
     expect(b.probe.owner?.open).toBe(true)
   })
 
+  it('delegates the native add footer to the active Host even when search has no matches', async () => {
+    const remote: SessionHostInfo = { ref: { providerId: 'zen', hostId: 'remote' }, label: 'Peer', phase: 'ready', generation: 1,
+      capabilities: { connectBlank: true } }
+    const open = vi.fn()
+    const createOnHost = vi.fn(async () => {})
+    let added!: (id: WorkspaceId) => void
+    type Target = Parameters<NonNullable<Parameters<typeof HeroWorkspace>[0]['renderHostTarget']>>[0]
+    let target!: Target
+    render(<HeroWorkspace active={remote} workspaceMenuOpen reportFailure={vi.fn()} createOnHost={createOnHost}
+      readTargets={async () => workspaceState([workspace('old')])}
+      resolveHost={() => ({ renderWorkspaceAdder: (props) => { added = props.onAdded; return props.renderTarget(open) } })}
+      renderHostTarget={(options) => { target = options; return null }}>fallback</HeroWorkspace>)
+    await waitFor(() => { expect(target.directory).toEqual([workspace('old')]) })
+    const picker = mount([], vi.fn(), occupancySource(), undefined, target.onAddWorkspace, undefined,
+      target.directory, target.allowAddWorkspace)
+    fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'missing' } })
+    fireEvent.click(screen.getByRole('menuitem', { name: '添加工作区…' }))
+    expect(open).toHaveBeenCalledOnce()
+    expect(picker.probe.owner?.open).toBe(false)
+    added(wid('new'))
+    expect(createOnHost).toHaveBeenCalledWith(remote.ref, wid('new'))
+  })
+
+  it('accepts a newly added local workspace while the Hero is pending and the menu is closed', () => {
+    const local: SessionHostInfo = { ref: LOCAL_HOST_REF, label: 'local', phase: 'ready', generation: 1, capabilities: { connectBlank: true } }
+    const createOnHost = vi.fn(async () => {})
+    let pick: ((id: WorkspaceId) => void) | undefined
+    render(<HeroWorkspace active={local} workspaceMenuOpen={false} reportFailure={vi.fn()} createOnHost={createOnHost}
+      preview={{ workspace: wid('old'), title: 'old', failed: false, host: LOCAL_HOST_REF }} readTargets={vi.fn()}
+      renderHostTarget={(options) => { if (options.allowAddWorkspace) pick = options.onPick; return null }}>fallback</HeroWorkspace>)
+    pick?.(wid('new'))
+    expect(createOnHost).toHaveBeenCalledWith(LOCAL_HOST_REF, wid('new'))
+  })
+
   it('loads only the active Host on open, fences late reads and routes a pick to its provider', async () => {
     const local: SessionHostInfo = { ref: LOCAL_HOST_REF, label: 'local', phase: 'ready', generation: 1,
       capabilities: { connectBlank: true } }

@@ -1,12 +1,12 @@
 import { useEffect, useState, type ReactNode } from 'react'
-import type { WorkspaceBaseline } from '@deepseek-ai/dsh-api-remotes/client'
-import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
+import type { WorkspaceBaseline, WorkspaceId } from '@deepseek-ai/dsh-api-remotes/client'
+import type { PropsRenderFactories, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { HeroHostInjected } from './HeroHost.tsx'
 import type { PendingHero } from './pending-hero.ts'
 import { LOCAL_HOST_REF, type SessionHostInfo } from './session-hosts.ts'
 
 type Props = Pick<PropsRuntime<'conversation.hero.draftTarget'>, 'workspaceMenuOpen' | 'renderHostTarget'>
-  & Pick<HeroHostInjected, 'readTargets' | 'createOnHost' | 'reportFailure'>
+  & Pick<HeroHostInjected, 'readTargets' | 'createOnHost' | 'reportFailure' | 'resolveHost'> & Partial<PropsRenderFactories>
   & { active: SessionHostInfo | undefined; children: ReactNode; switching?: boolean; preview?: ReturnType<PendingHero['view']['getSnapshot']> }
 
 /**
@@ -16,6 +16,7 @@ type Props = Pick<PropsRuntime<'conversation.hero.draftTarget'>, 'workspaceMenuO
  */
 export function HeroWorkspace({
   active, workspaceMenuOpen, renderHostTarget, children, readTargets, createOnHost, reportFailure, switching, preview,
+  resolveHost, renderFactorySlot,
 }: Props) {
   const providerId = active?.ref.providerId
   const hostId = active?.ref.hostId
@@ -38,14 +39,20 @@ export function HeroWorkspace({
 
   if (!renderHostTarget) return children
   const directory = switching ? 'loading' : !available ? 'unavailable' : loaded?.request === request && loaded ? loaded.items : 'loading'
-  return renderHostTarget({
+  const openWorkspace = (id: WorkspaceId) => {
+    if (available && !switching) void createOnHost(active.ref, id).catch(reportFailure)
+  }
+  const renderTarget = (onAddWorkspace?: () => void) => renderHostTarget({
     directory,
     ...(preview && { preview: { workspace: preview.workspace, title: preview.title } }),
-    allowAddWorkspace: local && available && !preview && !switching,
+    allowAddWorkspace: local && available && !switching,
+    onAddWorkspace,
     ...((preview || !local) && { onPick: (id) => {
-      if (available && typeof directory !== 'string' && directory.some(row => row.workspaceId === id)) {
-        void createOnHost(active.ref, id).catch(reportFailure)
-      }
+      // A newly created local workspace is absent from the closed menu's snapshot.
+      if (local || (typeof directory !== 'string' && directory.some(row => row.workspaceId === id))) openWorkspace(id)
     } }),
   })
+  const host = !local && available && !switching ? resolveHost?.(active.ref) : undefined
+  if (!host?.renderWorkspaceAdder) return renderTarget()
+  return host.renderWorkspaceAdder({ renderFactorySlot, renderTarget, onAdded: openWorkspace })
 }

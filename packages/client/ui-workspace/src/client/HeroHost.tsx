@@ -2,18 +2,19 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import type { WorkspaceBaseline } from '@deepseek-ai/dsh-api-remotes/client'
 import { IconChevronDownOutlineRegular, Menu, Tooltip, type MenuEntry } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { TextSearchIndex } from '@deepseek-ai/dsh-util-text-search'
-import type { PropsHooks, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
+import type { PropsHooks, PropsLocale, PropsRenderFactories, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { hostKey } from './draft-picker.ts'
 import { HeroWorkspace } from './HeroWorkspace.tsx'
 import type { UiWorkspaceService } from './navigation.ts'
 import type { PendingHero } from './pending-hero.ts'
-import { LOCAL_HOST_REF, type SessionHostInfo, type SessionHostRef, type SessionHosts } from './session-hosts.ts'
+import { LOCAL_HOST_REF, type SessionHost, type SessionHostInfo, type SessionHostRef, type SessionHosts } from './session-hosts.ts'
 import css from './HeroHost.module.css'
 
 export interface HeroHostInjected {
   hooks: { heroHosts: SessionHosts['directory']; openingHero: PendingHero['view'] }
   owner: (id: SessionId) => SessionHostRef | undefined
+  resolveHost?: (ref: SessionHostRef) => Pick<SessionHost, 'renderWorkspaceAdder'> | undefined
   readTargets: (ref: SessionHostRef, signal: AbortSignal) => Promise<WorkspaceBaseline>
   switchHost: (ref: SessionHostRef, signal: AbortSignal) => Promise<void>
   createOnHost: UiWorkspaceService['createOnHost']
@@ -21,7 +22,7 @@ export interface HeroHostInjected {
 }
 
 type Props = PropsRuntime<'conversation.hero.draftTarget'> & PropsLocale<'workspace'> & { children: ReactNode }
-  & Omit<HeroHostInjected, 'hooks'> & PropsHooks<HeroHostInjected['hooks']>
+  & Omit<HeroHostInjected, 'hooks'> & PropsHooks<HeroHostInjected['hooks']> & Partial<PropsRenderFactories>
 
 /** Add one Host menu beside the original Workspace and preset controls. */
 export function HeroHost(props: Props) {

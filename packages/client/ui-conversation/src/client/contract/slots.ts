@@ -942,6 +942,7 @@ export interface HeroDraftTargetOwnerProps {
     preview?: { workspace: WorkspaceId; title: string }
     directory: NonNullable<EmptyWorkspaceOwnerProps['hostDirectory']>
     allowAddWorkspace: boolean
+    onAddWorkspace?: (() => void) | undefined
     onPick?: (id: WorkspaceId) => void
   }) => ReactNode
   readonly renderDraftPreset?: ((control: HeroDraftPresetControl, fallback: ReactNode) => ReactNode) | undefined

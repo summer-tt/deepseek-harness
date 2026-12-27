@@ -220,7 +220,9 @@ export function ConversationContent(props: ConversationContentProps) {
           anchorRef: options?.buttonRef ?? pickerAnchor,
           selectedId: options === undefined ? selectedId : options.selectedId,
           filterWorkspace,
-          ...(target && { hostDirectory: target.directory, allowAddWorkspace: target.allowAddWorkspace }),
+          ...(target && {
+            hostDirectory: target.directory, allowAddWorkspace: target.allowAddWorkspace, onAddWorkspace: target.onAddWorkspace,
+          }),
           ...(options === undefined ? {} : {
             workspaceTitle: options.workspaceTitle,
             allowAddWorkspace: options.allowAddWorkspace,
