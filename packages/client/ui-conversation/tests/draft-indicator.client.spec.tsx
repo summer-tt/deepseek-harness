@@ -30,29 +30,32 @@ function advance(ms: number) { act(() => { vi.advanceTimersByTime(ms) }) }
 
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.useRealTimers() })
 
-it('reports pending writes immediately and delays only the progress color for 500 ms', () => {
+it('keeps green for 500 ms across writes and uploads while reporting pending work immediately', () => {
   const { root, trigger, update } = mount()
   update('syncing')
-  expect(root.dataset.draftTone).toBe('neutral')
+  expect(root.dataset.draftTone).toBe('synced')
   expect(trigger.getAttribute('aria-label')).toBe(zh['shared.syncing'])
   advance(250)
   update('syncing', { viewers: 2 })
   advance(249)
-  expect(root.dataset.draftTone).toBe('neutral')
+  expect(root.dataset.draftTone).toBe('synced')
   update('uploading')
   advance(1)
   expect(root.dataset.draftTone).toBe('uploading')
   update('synced')
   expect(root.dataset.draftTone).toBe('synced')
-  update('syncing')
-  advance(499)
-  expect(root.dataset.draftTone).toBe('neutral')
-  update('synced')
+  for (let i = 0; i < 3; i++) {
+    update('syncing')
+    advance(499)
+    expect(root.dataset.draftTone).toBe('synced')
+    update('synced')
+    expect(root.dataset.draftTone).toBe('synced')
+  }
   advance(1000)
   expect(root.dataset.draftTone).toBe('synced')
 })
 
-it('keeps manually opened details live and lets the user retry even during the neutral interval', async () => {
+it('keeps manually opened details live and lets the user retry during the progress delay', async () => {
   const { root, trigger, update, draft } = mount()
   fireEvent.click(trigger)
   update('syncing', { recovering: true })
@@ -63,6 +66,7 @@ it('keeps manually opened details live and lets the user retry even during the n
   expect(root.dataset.draftTone).toBe('local')
   fireEvent.keyDown(document, { key: 'Escape' })
   update('syncing', { recovering: true })
+  expect(root.dataset.draftTone).toBe('neutral')
   update('local')
   expect(screen.queryByRole('status')).toBeNull()
   advance(1000)

@@ -121,13 +121,18 @@ export function SharedDraftIndicator({ draft, t, upload, retryUploads }: PropsLo
   const quiet = status === 'error' || status === 'local' || recovering || uploadRetry
   const attention = decision ? status : !quiet && missing ? `missing:${missing.key}` : undefined
   const progressing = !attention && (status === 'syncing' || status === 'uploading')
-  const [showProgress, setShowProgress] = useState(false)
+  const confirmed = status === 'synced' && !attention
+  // Hold green only after a confirmed sync. Initial loads and retries have no such guarantee.
+  const [progressTone, setProgressTone] = useState<'synced' | 'neutral' | 'active'>('neutral')
   useEffect(() => {
-    if (!progressing) { setShowProgress(false); return }
-    const timer = setTimeout(() => { setShowProgress(true) }, DRAFT_PROGRESS_DELAY_MS)
+    if (!progressing) {
+      setProgressTone(confirmed ? 'synced' : 'neutral')
+      return
+    }
+    const timer = setTimeout(() => { setProgressTone('active') }, DRAFT_PROGRESS_DELAY_MS)
     return () => { clearTimeout(timer) }
-  }, [progressing])
-  const tone = progressing && !showProgress ? 'neutral' : missing && !decision && !quiet ? 'local' : status
+  }, [progressing, confirmed])
+  const tone = progressing && progressTone !== 'active' ? progressTone : missing && !decision && !quiet ? 'local' : status
   const [mode, setMode] = useState<'manual' | 'auto'>()
   const lastAlert = useRef<string | undefined>(undefined)
   const open = mode !== undefined

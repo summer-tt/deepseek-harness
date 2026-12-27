@@ -131,7 +131,7 @@
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  /* Never linger on green once another write starts, or delay actionable errors. */
+  /* Ease only the return to green. Warnings and errors must appear immediately. */
   .draftStatus[data-draft-tone='synced'] .draftIndicator::before {
     transition: background-color 160ms, box-shadow 160ms;
   }
