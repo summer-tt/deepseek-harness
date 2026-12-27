@@ -916,6 +916,17 @@ export interface ComposerCommandTriggerProps {
 /** Native controls available to a plugin that supplies its own draft before Session creation. */
 export interface HeroDraftComposerOwnerProps {
   readonly draftAvailable: boolean
+  /** Resident composer styles and labels for the local editor before Session binding. */
+  readonly pendingLayout?: {
+    bar: string
+    card: string | undefined
+    editor: string | undefined
+    controls: string | undefined
+    attach: string | undefined
+    send: string | undefined
+    placeholder: string
+    addImages: string
+  }
   readonly renderDraftEditor?: ConversationInjected['renderDraftEditor']
   readonly renderCommandTrigger?: (props: ComposerCommandTriggerProps) => ReactNode
 }

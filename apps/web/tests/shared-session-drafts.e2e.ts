@@ -102,6 +102,8 @@ it('opens an editable Hero before allocation and adopts input once without chang
     await route.continue()
   })
   const field = page.locator('[data-pending-hero] textarea')
+  const pendingCard = page.locator('[data-pending-hero]')
+  let opening: Awaited<ReturnType<typeof pendingCard.boundingBox>> = null
   try {
     await page.evaluate(() => {
       window.addEventListener('keydown', (event) => {
@@ -114,6 +116,7 @@ it('opens an editable Hero before allocation and adopts input once without chang
     await page.keyboard.press('Meta+Alt+KeyN')
     await field.waitFor({ timeout: 3000 })
     expect(await field.evaluate(el => document.activeElement === el)).toBe(true)
+    opening = await pendingCard.boundingBox()
     await page.keyboard.insertText('abcd')
     await page.keyboard.press('ArrowLeft')
     await newButton(page).click()
@@ -130,12 +133,62 @@ it('opens an editable Hero before allocation and adopts input once without chang
     release.resolve(undefined)
   }
   await expectInput(page, 'abcd')
+  const ready = await editor(page).evaluate((el) => {
+    const card = el.closest('[data-composer-card]')
+    if (!card) throw new Error('Missing composer card')
+    const { x, y, width, height } = card.getBoundingClientRect()
+    return { x, y, width, height }
+  })
+  const output = process.env.DSH_UI_REVIEW_OUTPUT
+  if (output) {
+    const timings = await page.evaluate(() => {
+      const start = performance.getEntriesByName('new-key')[0]!.startTime
+      return performance.getEntriesByType('mark').filter(row => row.name.startsWith('dsh.newSession.') && row.startTime >= start)
+        .map(row => ({ phase: row.name, elapsedMs: row.startTime - start }))
+    })
+    await writeFile(join(output, 'geometry.json'), JSON.stringify({ opening, ready, timings }))
+    await page.screenshot({ path: join(output, 'ready.png') })
+  }
+  if (!opening) throw new Error('Missing pending composer card')
+  for (const key of ['x', 'y', 'width', 'height'] as const) expect(Math.abs(ready[key] - opening[key])).toBeLessThanOrEqual(2)
   expect(await selected(page)).not.toBe(original)
   await page.keyboard.insertText('!')
   await expectInput(page, 'abc!d')
   expect(allocations).toBe(1)
   await openDraft(other, original, scaffold)
   await expectInput(other, 'previous draft')
+  check()
+})
+
+it('cancels or delivers a pending plain message only in the newly selected Session', async () => {
+  const { pages: [page], scaffold, check } = await replay('New session response')
+  const original = await create(page)
+  await page.locator('[data-draft-status="synced"]').waitFor()
+  const release = Promise.withResolvers<undefined>()
+  await page.route('**/api/session/allocateBlank', async (route) => {
+    await release.promise
+    await route.continue()
+  })
+  const field = page.locator('[data-pending-hero] textarea')
+  const settled = scaffold.whenTurnSettled()
+  try {
+    await newButton(page).click()
+    await field.fill('Edit this')
+    await field.press('Enter')
+    await page.getByRole('button', { name: 'Cancel send', exact: true }).click({ timeout: 3000 })
+    await field.fill('Send this once')
+    await field.press('Enter')
+    expect(await field.isEditable()).toBe(false)
+    expect(await selected(page)).toBe(original)
+  } finally {
+    release.resolve(undefined)
+  }
+  const sent = await settled
+  expect(sent).not.toBe(original)
+  await expect.poll(() => selected(page)).toBe(sent)
+  await expectInput(page, '')
+  await expect.poll(() => page.getByText('Send this once', { exact: true }).count()).toBeGreaterThan(0)
+  expect(await page.getByText('Edit this', { exact: true }).count()).toBe(0)
   check()
 })
 

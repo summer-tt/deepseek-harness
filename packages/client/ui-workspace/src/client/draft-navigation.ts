@@ -5,7 +5,7 @@ import type { IWorkspaces, WorkspaceId } from '@deepseek-ai/dsh-api-workspace-co
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type { SessionHost, SessionHostRef } from './session-hosts.ts'
-import type { HeroAttempt } from './pending-hero.ts'
+import { markHero, type HeroAttempt } from './pending-hero.ts'
 
 /** Draft summary and revision information available before loading the document. */
 export interface DraftRow {
@@ -157,7 +157,10 @@ export class DraftNavigation {
         this.retry = { key: retryKey, id }
       }
       const openRequestId = this.retry.id
-      if (hero) hero.requestId = openRequestId
+      if (hero) {
+        hero.requestId = openRequestId
+        markHero('allocate')
+      }
       const hosts = this.ctx.get('sessionHosts')
       if (host !== undefined) {
         if (!hosts || hosts.forWorkspace(workspace) !== host || this.connection(host) !== connection

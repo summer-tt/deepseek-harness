@@ -5,6 +5,7 @@
  */
 
 const draftEn = {
+  'hero.queue': 'Send when connected using session defaults', 'hero.cancel': 'Cancel send', 'hero.queued': 'Waiting to send',
   'hero.staging': 'Type a message while connecting…', 'hero.retry': 'Retry', 'hero.return': 'Go back',
   'hero.paused': 'Not connected. Your input is kept in this window.',
   'draft.list': 'Drafts', 'draft.saveNew': 'Save draft and start new', 'draft.back': 'Return to previous draft',
@@ -24,6 +25,7 @@ const draftEn = {
 
 /** Simplified Chinese dictionary (the key-set source of truth). */
 export const zh = {
+  'hero.queue': '连接后按会话默认设置发送', 'hero.cancel': '取消发送', 'hero.queued': '等待连接后发送',
   'hero.staging': '连接期间可以先输入消息…', 'hero.retry': '重试', 'hero.return': '返回',
   'hero.paused': '暂时无法打开会话，输入内容保留在当前窗口。',
   'draft.list': '草稿', 'draft.saveNew': '保存草稿并新建', 'draft.back': '返回刚才的草稿',

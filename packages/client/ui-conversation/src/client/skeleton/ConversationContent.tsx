@@ -11,6 +11,12 @@ import type {
 import { HeroShell, WorkspaceChip, workspaceLabel } from './EmptyHero.tsx'
 import { installHeroKeys } from './hero-keys.ts'
 import css from './ConversationRoot.module.css'
+import barCss from './InputBar.module.css'
+
+const pendingClasses = {
+  bar: clsx(barCss.root, barCss.hero), card: barCss.card, editor: barCss.input,
+  controls: barCss.row, attach: barCss.add, send: barCss.primary,
+}
 
 function ConversationMainViews({ renderSlot }: ConversationViewsProps) {
   return renderSlot('conversation.session', { occurrence: 'main' })
@@ -278,7 +284,10 @@ export function ConversationContent(props: ConversationContentProps) {
         </div>
       )}
       <ConversationInputDock session={session} useInput={useInput} renderSlot={renderSlot} />
-      {renderSlot('conversation.hero.draftComposer', { draftAvailable: heroDraft, renderDraftEditor, renderCommandTrigger }, { children: inputBar })}
+      {renderSlot('conversation.hero.draftComposer', {
+        draftAvailable: heroDraft, renderDraftEditor, renderCommandTrigger,
+        ...(heroDraft && { pendingLayout: { ...pendingClasses, placeholder: t('placeholder.hero'), addImages: t('queue.addImages') } }),
+      }, { children: inputBar })}
     </div>
   )
 

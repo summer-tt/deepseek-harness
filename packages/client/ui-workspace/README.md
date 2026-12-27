@@ -99,7 +99,9 @@ Pass `{ revealInSidebar: true }` to expand the selected row’s ancestors and ce
 
 Interactive draft providers use `registerNewSessionDraft` and `openSessionDraft` only when both optional methods are present. The standard Workspace browser supplies sidebar reveal. A Session service without title synchronization retry keeps the failure label but has no retry action.
 
-New Session opens the original Hero in the current Workspace. With multiple Hosts, use the Host menu beside the Workspace control to choose another Host and then one of its Workspaces. Without a current Workspace, the Hero waits for an explicit choice. Select an Agent preset on the Hero before sending. Open Drafts separately to resume, rename or delete saved input.
+New Session opens the Hero in the current Workspace. With multiple Hosts, use the Host menu beside the Workspace control to choose another Host and then one of its Workspaces. Without a current Workspace, the Hero waits for an explicit choice. Open Drafts separately to resume, rename or delete saved input.
+
+While connecting to a known Workspace, type or add images in the window-local composer. Enter requests delivery of plain text with the new Session's defaults once the authorized editor opens. Cancel the request to resume editing. Changing targets or failing to connect cancels delivery and keeps the input in this window. Commands and attachments require submission in the connected editor. Wait for that editor to review or change the model and permissions before sending.
 
 Use `ctx.get('sessionHosts')` to discover explicit Host selection when available. Read the Host's own Workspace and preset catalogs from its adapter, then call `connectHostWorkspace({ host, workspaceId }, { openRequestId, signal })`. A successful call returns the selected Session after its native history binding is confirmed. If the target disconnects or the caller cancels, navigation does not open another Host. Retrying the same in-window operation uses the same request ID. The local adapter does not retain reservations across browser or Host restarts.
 

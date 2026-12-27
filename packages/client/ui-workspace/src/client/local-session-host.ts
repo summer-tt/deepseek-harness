@@ -47,14 +47,19 @@ function nativeBaseline(value: WorkspaceBaseline): WorkspaceBaseline {
     pinnedSessionIds: value.pinnedSessionIds.filter(id => members.has(id)) }
 }
 
-async function localWorkspaces(remote: ClientRemote, signal: AbortSignal): Promise<WorkspaceBaseline> {
+interface WorkspaceDirectory {
+  baseline: WorkspaceBaseline
+  localOnly: boolean
+}
+
+async function localWorkspaces(remote: ClientRemote, signal: AbortSignal): Promise<WorkspaceDirectory> {
   try {
     for await (const frame of remote.workspace.followLocal(signal)) {
       signal.throwIfAborted()
       if (frame.type !== 'baseline' || frame.value.deferredRelayServers !== undefined) {
         throw new Error('The local Workspace stream did not begin with a Host-only baseline')
       }
-      return frame.value
+      return { baseline: frame.value, localOnly: true }
     }
   } catch (error) {
     signal.throwIfAborted()
@@ -62,7 +67,7 @@ async function localWorkspaces(remote: ClientRemote, signal: AbortSignal): Promi
     for await (const frame of remote.workspace.follow(signal)) {
       signal.throwIfAborted()
       if (frame.type !== 'baseline') throw new Error('Missing Workspace baseline')
-      return nativeBaseline(frame.value)
+      return { baseline: nativeBaseline(frame.value), localOnly: false }
     }
   }
   signal.throwIfAborted()
@@ -70,13 +75,13 @@ async function localWorkspaces(remote: ClientRemote, signal: AbortSignal): Promi
 }
 
 async function localSessions(
-  remote: ClientRemote, signal: AbortSignal, baseline: Promise<WorkspaceBaseline>,
+  remote: ClientRemote, signal: AbortSignal, directory: Promise<Pick<WorkspaceDirectory, 'baseline'>>,
 ): Promise<readonly SessionSummary[]> {
   const result = await remote.session.localList(signal)
   signal.throwIfAborted()
   if (result.ok) return result.value.items
   if (!missingDirectory(result.error, 'session/localList')) throw result.error
-  const members = new Set((await baseline).items.flatMap(row => row.sessionIds))
+  const members = new Set((await directory).baseline.items.flatMap(row => row.sessionIds))
   signal.throwIfAborted()
   const rows = valueOf(await remote.session.list({ incrementalRelay: true }, signal)).items
   return rows.filter(row => members.has(row.sessionId) && !row.sessionId.startsWith('zr~')
@@ -110,7 +115,13 @@ export function createLocalSessionHost(ctx: Context, sessions: ISessions): {
   })
   let generation: number | undefined
   let workspaceIds: ReadonlySet<WorkspaceId> = new Set()
+  let localOnly = false
   let sessionIds: ReadonlySet<SessionId> = new Set()
+
+  const rememberWorkspaces = (directory: WorkspaceDirectory): void => {
+    workspaceIds = new Set(directory.baseline.items.map(row => row.workspaceId))
+    localOnly = directory.localOnly
+  }
 
   const currentGeneration = (signal: AbortSignal): number => {
     signal.throwIfAborted()
@@ -126,10 +137,10 @@ export function createLocalSessionHost(ctx: Context, sessions: ISessions): {
     ref: LOCAL_HOST_REF,
     async readWorkspaces(signal) {
       const id = currentGeneration(signal)
-      const baseline = await localWorkspaces(ctx.remote, signal)
+      const directory = await localWorkspaces(ctx.remote, signal)
       assertGeneration(id, signal)
-      workspaceIds = new Set(baseline.items.map(workspace => workspace.workspaceId))
-      return baseline
+      rememberWorkspaces(directory)
+      return directory.baseline
     },
     async readAgentPresets(signal) {
       const id = currentGeneration(signal)
@@ -170,19 +181,27 @@ export function createLocalSessionHost(ctx: Context, sessions: ISessions): {
     async connectBlank(request, signal) {
       const id = currentGeneration(signal)
       if (request.agentPreset?.startsWith('zr~')) throw new Error('The preset does not belong to the local Host')
-      const baseline = await host.readWorkspaces(signal)
-      assertGeneration(id, signal)
       const { workspaceId, resumeSessionId } = request
-      const workspace = baseline.items.find(item => item.workspaceId === workspaceId)
-      if (workspace === undefined) throw new Error('The Workspace does not belong to the local Host')
       if (resumeSessionId === undefined) {
+        // The native directory establishes routing only. Allocation checks live access and membership.
+        if (!localOnly || !workspaceIds.has(workspaceId)) {
+          const baseline = await host.readWorkspaces(signal)
+          assertGeneration(id, signal)
+          if (!baseline.items.some(item => item.workspaceId === workspaceId)) {
+            throw new Error('The Workspace does not belong to the local Host')
+          }
+        }
         if (!sessions.allocateBlank) throw new Error('This Host does not support independent Sessions')
         const sessionId = await sessions.allocateBlank(request, signal)
         assertGeneration(id, signal)
         sessionIds = new Set([...sessionIds, sessionId])
         return { sessionId }
       }
-      const rows = await localSessions(ctx.remote, signal, Promise.resolve(baseline))
+      const baseline = await host.readWorkspaces(signal)
+      assertGeneration(id, signal)
+      const workspace = baseline.items.find(item => item.workspaceId === workspaceId)
+      if (workspace === undefined) throw new Error('The Workspace does not belong to the local Host')
+      const rows = await localSessions(ctx.remote, signal, Promise.resolve({ baseline }))
       assertGeneration(id, signal)
       sessionIds = new Set(rows.map(row => row.sessionId))
       const archived = new Set(baseline.archivedSessionIds)
@@ -210,9 +229,9 @@ export function createLocalSessionHost(ctx: Context, sessions: ISessions): {
   const discover = async (id: number, signal: AbortSignal): Promise<void> => {
     const previous = sessionIds
     const workspaces = localWorkspaces(ctx.remote, signal)
-    const [baseline, local] = await Promise.all([workspaces, localSessions(ctx.remote, signal, workspaces)])
+    const [directory, local] = await Promise.all([workspaces, localSessions(ctx.remote, signal, workspaces)])
     assertGeneration(id, signal)
-    workspaceIds = new Set(baseline.items.map(row => row.workspaceId))
+    rememberWorkspaces(directory)
     const added = [...sessionIds].filter(key => !previous.has(key))
     sessionIds = new Set([...added, ...local.map(row => row.sessionId)])
     const info = localInfo.getSnapshot()
@@ -229,6 +248,7 @@ export function createLocalSessionHost(ctx: Context, sessions: ISessions): {
     const id = connection?.generation.getSnapshot()?.id
     if (generation !== id) {
       workspaceIds = new Set()
+      localOnly = false
       sessionIds = new Set()
       generation = id
       refreshOwnership()

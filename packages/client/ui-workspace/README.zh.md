@@ -99,7 +99,9 @@ Session 行渲染运行时的实时 `pendingInteraction` 分类：审批显示**
 
 交互式草稿 Provider 仅在 `registerNewSessionDraft` 和 `openSessionDraft` 两个可选方法均存在时使用它们。标准 Workspace 浏览器提供侧栏定位。如果 Session service 不支持重试标题同步，会话行仍显示失败提示，但不提供重试操作。
 
-点击“新会话”会在当前工作区打开原生 Hero 页面。连接多个 Host 时，可在工作区旁的 Host 菜单中选择另一台主机，再选择它的工作区。如果没有当前工作区，Hero 会等待用户选择。发送前可在 Hero 上切换 Agent 预设。需要继续、重命名或删除已保存的输入时，单独打开“草稿”。
+点击“新会话”会在当前工作区打开 Hero 页面。连接多个 Host 时，可在工作区旁的 Host 菜单中选择另一台主机，再选择它的工作区。如果没有当前工作区，Hero 会等待用户选择。需要继续、重命名或删除已保存的输入时，单独打开“草稿”。
+
+连接已知工作区时，可以在当前窗口输入文字或添加图片。按 Enter 可暂存纯文本发送请求。新会话的编辑器获得授权并打开后，会按该会话的默认设置发送。取消发送即可继续编辑。切换目标或连接失败会取消发送，并将输入保留在当前窗口。命令和带附件的消息需要在连接完成后手动发送。如需检查或更改模型和权限，请等连接完成后再发送。
 
 用 `ctx.get('sessionHosts')` 检查是否支持显式选择 Host。先通过目标适配器读取该 Host 的 Workspace 与 preset 目录，再调用 `connectHostWorkspace({ host, workspaceId }, { openRequestId, signal })`。原生历史 binding 确认后，调用返回已选中的 Session。目标断开或调用者取消时，不会改为打开其他 Host。同一窗口重试相同操作时沿用原请求 ID。本机适配器不提供跨浏览器或 Host 重启的持久预留。
 

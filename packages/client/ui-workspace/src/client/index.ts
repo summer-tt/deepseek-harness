@@ -253,6 +253,7 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
       hooks: { pendingHero: uiWorkspace.hero.view },
       readInput: () => uiWorkspace.hero.current?.input,
       composing: (active) => { uiWorkspace.hero.composing(active) },
+      picking: (input, active) => { uiWorkspace.hero.picking(input, active) },
       retry: () => { uiWorkspace.retryHero() },
       back: () => { uiWorkspace.returnFromHero() },
     }

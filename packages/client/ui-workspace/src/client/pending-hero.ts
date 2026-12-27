@@ -2,10 +2,21 @@ import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type { WorkspaceId } from '@deepseek-ai/dsh-api-workspace-controller/client'
 import type { SessionHost, SessionHostRef, SessionHosts } from './session-hosts.ts'
 
+/** Keep only the latest local timings, without identities or draft contents.
+ * @param phase - New Session lifecycle milestone in the browser performance timeline.
+ */
+export function markHero(phase: 'start' | 'preview' | 'focus' | 'allocate' | 'allocated' | 'bound' | 'selected'): void {
+  const name = `dsh.newSession.${phase}`
+  const timeline: Partial<Performance> = performance
+  timeline.clearMarks?.(name)
+  timeline.mark?.(name)
+}
+
 export interface HeroInput {
   text: string
   selection: [number, number]
   files: File[]
+  sendRequested?: boolean
 }
 
 export interface HeroAttempt {
@@ -16,6 +27,7 @@ export interface HeroAttempt {
   readonly input: HeroInput
   requestId?: string
   composition?: PromiseWithResolvers<void>
+  picker?: PromiseWithResolvers<void>
 }
 
 /** Per-window, unbound input. Only the exact destination and owner can resume it. */
@@ -30,10 +42,12 @@ export class PendingHero {
     const input = this.parked.get(key) ?? { text: '', selection: [0, 0], files: [] }
     this.parked.delete(key)
     this.current = { workspace, host: host.ref, scope: host.draftScope, key, input }
+    markHero('preview')
     this.view.set({ title, failed: false, host: host.ref, workspace })
   }
 
   setFailed(failed: boolean): void {
+    if (failed && this.current) delete this.current.input.sendRequested
     this.stopReconnect?.()
     this.stopReconnect = undefined
     const state = this.view.getSnapshot()
@@ -54,12 +68,24 @@ export class PendingHero {
     }
   }
 
+  picking(input: HeroInput, active: boolean): void {
+    const pending = this.current
+    if (!pending || pending.input !== input) return
+    if (active) pending.picker ??= Promise.withResolvers<void>()
+    else {
+      pending.picker?.resolve()
+      delete pending.picker
+    }
+  }
+
   finish(adopted = false): void {
     this.stopReconnect?.()
     this.stopReconnect = undefined
     const pending = this.current
     if (!pending) return
     this.composing(false)
+    this.picking(pending.input, false)
+    delete pending.input.sendRequested
     if (!adopted && (pending.input.text || pending.input.files.length)) this.parked.set(pending.key, pending.input)
     this.current = undefined
     this.view.set(null)

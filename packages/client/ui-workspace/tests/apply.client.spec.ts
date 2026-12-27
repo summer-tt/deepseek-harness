@@ -823,6 +823,27 @@ describe('ordinary blank allocation and shared drafts', () => {
     expect(b.writeDraft).not.toHaveBeenCalled()
   })
 
+  it('previews the current or explicit Workspace without looking up unrelated Session summaries', async () => {
+    const b = await multiHostBench()
+    const ui = b.ui as UiWorkspaceService
+    Object.assign(b.ctx.conversation.input, { adoptHero: () => true })
+    b.setWorkspaces(workspaceState([work, workspace('more-recent', ['latest'])]))
+    const state = sessionState([summary('A', 1), summary('latest', 100)])
+    const latest = state.byId[sid('latest')]
+    const readLatest = vi.fn(() => latest)
+    Object.defineProperty(state.byId, sid('latest'), { get: readLatest, enumerable: true })
+    b.setSessions(state)
+    ui.openSession(sid('A'))
+    readLatest.mockClear()
+    ui.startSession()
+    expect(ui.hero.view.getSnapshot()).toMatchObject({ host: b.ref, workspace: workspaceId })
+    ui.startSession(workspaceId)
+    expect(readLatest).not.toHaveBeenCalled()
+    ui.returnFromHero()
+    await settled()
+    expect(b.connectBlank).not.toHaveBeenCalled()
+  })
+
   it('previews the exact remote target before flush, retaining both editors through composition and repeated New', async () => {
     const b = await multiHostBench()
     const ui = b.ui as UiWorkspaceService
@@ -848,7 +869,11 @@ describe('ordinary blank allocation and shared drafts', () => {
     expect(b.scope('B')).toBeDefined()
     expect(adoptHero).not.toHaveBeenCalled()
     pending.input.text = 'first input'
+    ui.hero.picking(pending.input, true)
     ui.hero.composing(false)
+    await settled()
+    expect(adoptHero).not.toHaveBeenCalled()
+    ui.hero.picking(pending.input, false)
     await settled()
     expect(b.connectBlank).toHaveBeenCalledOnce()
     expect(adoptHero).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ sessionId: 'B' }), pending.input)
@@ -865,14 +890,17 @@ describe('ordinary blank allocation and shared drafts', () => {
     b.flushDraft.mockRejectedValueOnce(new Error('Draft unavailable'))
     ui.startSession()
     ui.hero.current!.input.text = 'pending'
+    ui.hero.current!.input.sendRequested = true
     await settled()
     expect(ui.hero.view.getSnapshot()?.failed).toBe(true)
+    expect(ui.hero.current?.input.sendRequested).toBeUndefined()
     expect(b.connectBlank).not.toHaveBeenCalled()
     const late = Promise.withResolvers<{ sessionId: SessionId }>()
     b.connectBlank.mockReturnValueOnce(late.promise)
     ui.retryHero()
     await settled()
     expect(b.connectBlank).toHaveBeenCalledOnce()
+    ui.hero.current!.input.sendRequested = true
     ui.returnFromHero()
     late.resolve({ sessionId: sid('B') })
     await settled()
@@ -881,6 +909,7 @@ describe('ordinary blank allocation and shared drafts', () => {
     expect(adoptHero).not.toHaveBeenCalled()
     ui.startSession()
     expect(ui.hero.current?.input.text).toBe('pending')
+    expect(ui.hero.current?.input.sendRequested).toBeUndefined()
     ui.returnFromHero()
   })
 
@@ -1439,6 +1468,22 @@ describe('ordinary blank allocation and shared drafts', () => {
     await expect(b.local.connectBlank(request, signal)).resolves.toEqual({ sessionId: 'B' })
     expect(b.allocateBlank).toHaveBeenCalledExactlyOnceWith(request, signal)
     expect(b.connectLocalBlank).not.toHaveBeenCalled()
+  })
+
+  it('reuses a known local route only for New and leaves authorization to the live allocator', async () => {
+    const b = await localHost()
+    const signal = new AbortController().signal
+    await b.local.readWorkspaces(signal)
+    const read = vi.spyOn(b.local, 'readWorkspaces')
+    b.allocateBlank.mockRejectedValueOnce(new Error('access revoked'))
+    await expect(b.local.connectBlank(request, signal)).rejects.toThrow('access revoked')
+    expect(read).not.toHaveBeenCalled()
+    expect(b.allocateBlank).toHaveBeenCalledOnce()
+    await expect(b.local.connectBlank({ ...request, resumeSessionId: sid('A') }, signal)).resolves.toEqual({ sessionId: 'A' })
+    expect(read).toHaveBeenCalledOnce()
+    await expect(b.local.connectBlank({ ...request, workspaceId: workspace('unknown', []).workspaceId }, signal)).rejects.toThrow()
+    expect(read).toHaveBeenCalledTimes(2)
+    expect(b.allocateBlank).toHaveBeenCalledOnce()
   })
 
   it('keeps explicit recovery exact and refuses a replacement ID', async () => {

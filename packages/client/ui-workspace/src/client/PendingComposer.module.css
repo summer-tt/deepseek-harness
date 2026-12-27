@@ -1,43 +1,51 @@
-.card {
-  box-sizing: border-box;
-  width: 100%;
-  padding: 12px;
-  border: 1px solid color-mix(in srgb, currentColor 12%, transparent);
-  border-radius: 20px;
-  box-shadow: 0 4px 20px rgb(0 0 0 / 5%);
-  color: var(--dsw-alias-label-primary);
-}
-.card textarea {
+.field {
   display: block;
   field-sizing: content;
-  box-sizing: border-box;
-  min-height: 3lh;
-  max-height: 35vh;
-  width: 100%;
-  padding: 2px;
-  font: inherit;
-  line-height: 1.6;
-  color: inherit;
+  max-height: var(--dsh-composer-text-max-height);
+  width: calc(100% - 4px);
   background: transparent;
   border: none;
-  outline: none;
   resize: none;
 }
-.actions {
-  display: flex;
-  gap: 6px;
-  align-items: center;
-  font-size: 13px;
+
+.field::placeholder {
   color: var(--dsw-alias-label-caption);
+  opacity: 1;
 }
-.actions span { flex: 1; }
-.card button {
+
+.actions {
+  font-size: 13px;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.actions span {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+
+.files {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 0 14px;
+  max-height: 25vh;
+  overflow-y: auto;
+}
+
+.action {
   border: none;
   border-radius: var(--dsw-radius-sm);
-  background: var(--dsw-alias-interactive-bg-hover);
-  padding: 5px 10px;
-  color: var(--dsw-alias-label-primary);
+  background: transparent;
+  padding: 4px;
+  color: inherit;
   cursor: pointer;
   max-width: 100%;
   overflow-wrap: anywhere;
+}
+
+@media (hover: hover) {
+  .action:hover { background: var(--dsw-alias-interactive-bg-hover); }
 }

@@ -29,7 +29,7 @@ import type { WorkspaceViewStoreActions } from './stores.ts'
 import { HostOpenAttempts, waitForHost } from './host-open-attempts.ts'
 import type { SessionHostConnectSignals, SessionHostNavigationAttempt, SessionHostRef } from './session-hosts.ts'
 import { DraftNavigation, type DraftRow } from './draft-navigation.ts'
-import { PendingHero } from './pending-hero.ts'
+import { markHero, PendingHero } from './pending-hero.ts'
 
 declare module '@deepseek-ai/dsh-api-session-controller/client' {
   interface SessionReferenceSourceMap {
@@ -354,6 +354,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
       navigation, this.lifetime.signal, signals.target, ...(signals.wait === undefined ? [] : [signals.wait]),
     ])
     const { sessionId } = await waitForHost(this.hostOpens.connect(attempt, signals.target), signal)
+    if (this.hero.current?.requestId === attempt.request.openRequestId) markHero('allocated')
     return this.bindAllocated(sessionId, signal, () => { signals.assertCurrent() }, attempt.request.openRequestId)
   }
 
@@ -379,9 +380,12 @@ class UiWorkspaceService extends Service implements UiWorkspace {
       const input = this.ctx.get('conversation')?.input
       if (adopting) {
         if (binding.sessionId !== sessionId || this.hero.current !== pending) throw new DOMException('Cancelled', 'AbortError')
-        if (pending.input.text || pending.input.files.length || pending.composition) {
+        markHero('bound')
+        if (pending.input.text || pending.input.files.length || pending.composition || pending.picker) {
           if (input?.prepareHero) await waitForHost(input.prepareHero(binding), valid)
-          while (pending.composition) await waitForHost(pending.composition.promise, valid)
+          while (pending.composition || pending.picker) {
+            await waitForHost(Promise.all([pending.composition?.promise, pending.picker?.promise]), valid)
+          }
         }
       }
       signal.throwIfAborted()
@@ -396,8 +400,17 @@ class UiWorkspaceService extends Service implements UiWorkspace {
       if (adopting) {
         if (this.hero.current !== pending) throw new DOMException('Cancelled', 'AbortError')
         if ((pending.input.text || pending.input.files.length) && !input?.adoptHero?.(binding, pending.input)) this.draftPreparationFailed()
+        const { sendRequested, text, files } = pending.input
         this.hero.finish(true)
         this.replaceMain(sessionId, signal, 'reveal')
+        markHero('selected')
+        if (sendRequested && input && text.trim() && !text.trimStart().startsWith('/') && files.length === 0
+          && !this.hero.view.getSnapshot() && this.mainReference?.sessionId === sessionId && canOpen.getSnapshot()
+          && this.sessions.binding(sessionId) === binding) {
+          const editor = input.for(binding.ctx)
+          const draft = editor.state.getSnapshot()
+          if (draft.phase === 'plain' && draft.draft === text && !draft.attachmentIds.length) editor.submit('queue', 'enter')
+        }
       } else this.commitMain(reference, sessionId, signal, 'reveal')
       // The layout aborts its own navigation token when selection succeeds.
       return sessionId
@@ -666,11 +679,11 @@ class UiWorkspaceService extends Service implements UiWorkspace {
   }
 
   /** Show the sessionless Hero while keeping the previous draft's binding available for flush and return. */
-  private previewHero(target: WorkspaceId): boolean {
+  private previewHero(workspace: WorkspaceView): boolean {
     const hosts = this.ctx.get('sessionHosts')
     const previous = this.mainReference
-    const workspace = this.workspaces.list.getSnapshot().items.find(item => item.workspaceId === target)
-    if (!hosts || !previous || !workspace || !this.ctx.get('conversation')?.input.adoptHero) return false
+    if (!hosts || !previous || !this.ctx.get('conversation')?.input.adoptHero) return false
+    const target = workspace.workspaceId
     const owner = hosts.forWorkspace(target)
       ?? (workspace.sessionIds.includes(previous.sessionId) ? hosts.forSession(previous.sessionId) : undefined)
     if (!owner) return false
@@ -722,6 +735,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
   }
 
   startSession(workspaceId?: WorkspaceId, options?: StartSessionOptions): void {
+    if (!this.hero.current) markHero('start')
     if (options === undefined && this.newSessionDraft?.(workspaceId) === true) return
     const independent = this.sessions.allocateBlank !== undefined && options?.prompt === undefined
       && options?.whenDraftExists === undefined && options?.clearPreviousDraft !== true
@@ -730,23 +744,26 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     const initializeDraft = draftOptions !== undefined && (draftOptions.prompt !== undefined
       || (draftOptions.whenDraftExists ?? (draftOptions.clearPreviousDraft === true ? 'replace' : 'keep')) === 'replace')
     const workspace = this.workspaces.list.getSnapshot()
-    const sessions = this.sessions.list.getSnapshot()
     const current = this.mainReference?.sessionId
-    const currentWorkspaceId = current === undefined
+    const currentWorkspace = workspaceId !== undefined || current === undefined
       ? undefined
-      : workspace.items.find(item => item.sessionIds.includes(current))?.workspaceId
-    if (independent && workspaceId === undefined && currentWorkspaceId === undefined && agentPreset === undefined && this.multipleHosts()) {
+      : workspace.items.find(item => item.sessionIds.includes(current))
+    let target = workspaceId ?? currentWorkspace?.workspaceId
+    if (independent && target === undefined && agentPreset === undefined && this.multipleHosts()) {
       // With no current target a recent Workspace could belong to another Host.
       void this.openUntargetedHero(current).catch((reason: unknown) => { this.reportDraftFailure(reason) })
       return
     }
-    const recent = workspace.phase === 'ready' && sessions.phase === 'ready'
-      ? recentWorkspace(workspace.items, sessions.byId)
-      : undefined
-    const target = workspaceId ?? currentWorkspaceId ?? recent
+    if (target === undefined && workspace.phase === 'ready') {
+      const sessions = this.sessions.list.getSnapshot()
+      if (sessions.phase === 'ready') target = recentWorkspace(workspace.items, sessions.byId)
+    }
     if (independent && target !== undefined) {
       this.explicitHostNavigationStarted = true
-      if (options === undefined && this.previewHero(target)) return
+      if (options === undefined) {
+        const selected = currentWorkspace ?? workspace.items.find(item => item.workspaceId === target)
+        if (selected && this.previewHero(selected)) return
+      }
       void this.drafts.create(target, undefined, agentPreset).catch((reason: unknown) => { this.reportDraftFailure(reason) })
       return
     }
