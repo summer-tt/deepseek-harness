@@ -5,6 +5,8 @@
  */
 
 const draftEn = {
+  'hero.staging': 'Type a message while connecting…', 'hero.retry': 'Retry', 'hero.return': 'Go back',
+  'hero.paused': 'Not connected. Your input is kept in this window.',
   'draft.list': 'Drafts', 'draft.saveNew': 'Save draft and start new', 'draft.back': 'Return to previous draft',
   'draft.unavailable': 'The draft or its workspace is no longer available. Check your connection and access.',
   'draft.conflict': 'This draft changed on another device. Refresh and try again.',
@@ -20,6 +22,8 @@ const draftEn = {
 
 /** Simplified Chinese dictionary (the key-set source of truth). */
 export const zh = {
+  'hero.staging': '连接期间可以先输入消息…', 'hero.retry': '重试', 'hero.return': '返回',
+  'hero.paused': '暂时无法打开会话，输入内容保留在当前窗口。',
   'draft.list': '草稿', 'draft.saveNew': '保存草稿并新建', 'draft.back': '返回刚才的草稿',
   'draft.unavailable': '草稿或工作区已不可用，请检查连接和访问权限。',
   'draft.conflict': '其他设备已修改草稿，请刷新后重试。',

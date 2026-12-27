@@ -108,6 +108,57 @@ describe('relay Session snapshots', () => {
     return manager
   }
 
+  it('reconstructs complete authorized rosters across reorder, local removal and a missed deletion', async ({ mock, remote }) => {
+    const manager = await subscribeSync(mock, remote)
+    manager.handleHistoryRoute(route)
+    const base = { ...delivery, relayReuseVersion: 1 as const }
+    const ack = () => remote.session.list.mock.calls.at(-1)?.[0].relaySyncAck
+    manager.handleRelaySnapshot(base)
+    expect(ack()).toMatchObject({ result: 'applied', relayReuseVersion: 1 })
+    const added = { ...delivery.items[0]!, sessionId: second }
+    manager.handleRelaySnapshot({ ...base, revision: 2, reuseRevision: 1, items: [added, 0] })
+    expect(rowFor(manager, second)?.title).toBe('verified')
+    manager.handleSessionRemoved(first)
+    expect(rowFor(manager)).toBeUndefined()
+    manager.handleRelaySnapshot({ ...base, revision: 3, reuseRevision: 2, items: [1, { ...added, running: true }] })
+    expect(rowFor(manager)?.title).toBe('verified')
+    expect(rowFor(manager, second)?.running).toBe(true)
+    for (const items of [[0, 0], [-1], [2], [0.5]]) {
+      manager.handleRelaySnapshot({ ...base, revision: 4, reuseRevision: 3, items })
+      expect(ack()?.result).toBe('invalid')
+      expect(rowFor(manager, second)?.running).toBe(true)
+    }
+    manager.handleRelaySnapshot({ ...base, revision: 4, reuseRevision: 3, items: [0] })
+    expect(ack()?.result).toBe('applied')
+    expect(rowFor(manager, second)).toBeUndefined()
+    manager.handleHistoryUnshared({ ...route, sessionId: first })
+    manager.handleRelaySnapshot({ ...base, revision: 5, reuseRevision: 4, items: [0] })
+    expect(ack()?.result).toBe('invalid')
+    expect(rowFor(manager)).toBeUndefined()
+  })
+
+  it('rejects references across missed revisions, reconnection, other windows and non-negotiated deliveries', async ({ mock, remote }) => {
+    const manager = await subscribeSync(mock, remote)
+    manager.handleHistoryRoute(route)
+    const ack = () => remote.session.list.mock.calls.at(-1)?.[0].relaySyncAck
+    const frame = { ...delivery, relayReuseVersion: 1 as const, revision: 3, reuseRevision: 1, items: [0] }
+    manager.handleRelaySnapshot(delivery)
+    manager.handleRelaySnapshot(frame)
+    expect(ack()?.result).toBe('invalid')
+    manager.handleRelaySnapshot({ ...delivery, revision: 2, relayReuseVersion: 1 })
+    manager.handleRelaySnapshot({ ...frame, relayEventClientId: 'other' })
+    expect(ack()?.revision).toBe(2)
+    manager.handleRelaySnapshot(frame)
+    expect(ack()?.result).toBe('invalid')
+    manager.handleHistoryRoute({ ...route, available: false, suspended: true })
+    manager.handleHistoryRoute(route)
+    manager.handleRelaySnapshot({ ...frame, reuseRevision: 2 })
+    expect(ack()?.result).toBe('invalid')
+    manager.handleRelaySnapshot({ ...delivery, revision: 4 })
+    expect(ack()?.result).toBe('applied')
+    expect(ack()?.relayReuseVersion).toBeUndefined()
+  })
+
   it('guards early additions and requires both the local owner and the offered remote route', async ({ mock, remote }) => {
     const manager = makeManager(mock, remote)
     onTestFinished(() => manager.dispose())

@@ -247,6 +247,11 @@ export interface SessionInput extends InputTarget {
 /** Session-addressed access to the per-session input facade. */
 export interface SessionInputResolver {
   flushDraft?(id: import('@deepseek-ai/dsh-session/types').SessionId): Promise<void>
+  flushForNavigation?(id: import('@deepseek-ai/dsh-session/types').SessionId): Promise<void>
+  /** Establish the target draft baseline before adopting locally composed Hero input. */
+  prepareHero?(binding: SessionBinding): Promise<void>
+  /** Adopt only into an empty, current binding. Files remain browser-owned until this step. */
+  adoptHero?(binding: SessionBinding, input: { text: string; selection: [number, number]; files: readonly File[] }): boolean
   hasDraftContent?(id: import('@deepseek-ai/dsh-session/types').SessionId): boolean
   /** Resolve the facade for one session-scope ctx. */
   for(actx: Context): SessionInput

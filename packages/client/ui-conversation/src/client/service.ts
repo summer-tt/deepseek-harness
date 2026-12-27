@@ -47,6 +47,8 @@ export interface IConversation {
    * @returns A promise that rejects if the input is unavailable or synchronization fails.
    */
   flushDraft?(id: SessionId): Promise<void>
+  /** Leave a verified clean draft untouched while its route is suspended. */
+  flushForNavigation?(id: SessionId): Promise<void>
   /**
    * Check for draft content without opening a session.
    * @param id - Session to inspect.
@@ -172,6 +174,11 @@ export class ConversationController extends Service implements IConversation {
   async flushDraft(id: SessionId): Promise<void> {
     if (!this.input.flushDraft) throw new Error('Draft storage unavailable')
     await this.input.flushDraft(id)
+  }
+
+  async flushForNavigation(id: SessionId): Promise<void> {
+    if (this.input.flushForNavigation) await this.input.flushForNavigation(id)
+    else await this.flushDraft(id)
   }
 
   hasDraftContent(id: SessionId): boolean { return this.input.hasDraftContent?.(id) === true }

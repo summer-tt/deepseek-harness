@@ -5,6 +5,7 @@ import type { IWorkspaces, WorkspaceId } from '@deepseek-ai/dsh-api-workspace-co
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type { SessionHost, SessionHostRef } from './session-hosts.ts'
+import type { HeroAttempt } from './pending-hero.ts'
 
 /** Draft summary and revision information available before loading the document. */
 export interface DraftRow {
@@ -79,8 +80,9 @@ export class DraftNavigation {
     return AbortSignal.any([this.active.signal, this.lifetime])
   }
 
-  private async flush(id: SessionId): Promise<void> {
+  private async flush(id: SessionId, leaving = false): Promise<void> {
     const conversation = this.ctx.get('conversation')
+    if (leaving && conversation?.flushForNavigation) return conversation.flushForNavigation(id)
     if (conversation?.flushDraft === undefined) throw this.unavailable()
     await conversation.flushDraft(id)
   }
@@ -130,7 +132,7 @@ export class DraftNavigation {
    * @param save - require a saved document or configuration and remember the interrupted Session.
    * @returns A promise that resolves once navigation succeeds and the picker closes.
    */
-  create(workspace = this.workspace(), ref?: SessionHostRef, preset?: string, save = false): Promise<void> {
+  create(workspace = this.workspace(), ref?: SessionHostRef, preset?: string, save = false, hero?: HeroAttempt): Promise<void> {
     const current = this.navigation.current()
     if (workspace === undefined || (save && !current)) return Promise.reject(this.unavailable())
     const key = JSON.stringify([ref?.providerId, ref?.hostId, workspace, current, preset, save])
@@ -143,7 +145,8 @@ export class DraftNavigation {
       const scope = this.scope(host)
       const connection = this.connection(host)
       const retryKey = JSON.stringify([key, scope])
-      if (current !== undefined && (save || this.ctx.get('conversation')?.flushDraft)) await this.flush(current)
+      if (hero && (!host || host.draftScope !== hero.scope)) throw this.unavailable()
+      if (current !== undefined && (save || this.ctx.get('conversation')?.flushDraft)) await this.flush(current, !save)
       before.throwIfAborted()
       const saved = save && current !== undefined ? await this.read(current, before) : undefined
       if (saved && !saved.document && !saved.configured) throw this.unavailable()
@@ -154,6 +157,7 @@ export class DraftNavigation {
         this.retry = { key: retryKey, id }
       }
       const openRequestId = this.retry.id
+      if (hero) hero.requestId = openRequestId
       const hosts = this.ctx.get('sessionHosts')
       if (host !== undefined) {
         if (!hosts || hosts.forWorkspace(workspace) !== host || this.connection(host) !== connection

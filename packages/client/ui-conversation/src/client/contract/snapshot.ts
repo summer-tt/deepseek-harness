@@ -44,8 +44,14 @@ export function conversationPhase(
   session: SessionSnapshot,
   conversation: ConversationSnapshot,
 ): ConversationPhase {
+  // A new Session already has durable setup events. Losing the live connection
+  // must not promote that complete blank window to a conversation transcript.
+  const firstSeq = conversation.history?.firstSeq
+  const cachedHistory = session.historyAvailability === 'cached' && firstSeq != null
+    && (firstSeq !== 0 || !session.blank || session.hasMore || session.historyWasPartial
+      || session.pendingSubmissions.length > 0 || session.promptAttempted)
   const active = conversation.activeTargets.size > 0
-    || (session.historyAvailability === 'cached' && conversation.history?.firstSeq != null)
+    || cachedHistory
     || (!session.blank && !session.awaitingFirstTurn)
     || session.running
   return active ? 'active' : session.promptAttempted ? 'engaging' : 'blank'

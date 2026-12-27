@@ -284,6 +284,8 @@ export interface SessionListValue {
 
 /** A window's outcome for one delivered snapshot. Carries no Session data. */
 export interface RelaySyncAck {
+  /** This window retained the exact ordered rows for this applied revision. */
+  readonly relayReuseVersion?: 1
   readonly serverId: SessionHistoryRoute['serverId']
   readonly revision: number
   readonly routeEpoch?: string
@@ -300,6 +302,8 @@ export interface RelaySyncState {
 
 /** Authorized primary Session rows from a single relay Host on the current connection. */
 export interface RelaySessionSnapshot {
+  /** Offer ordinal reuse on the next read only after an explicit receipt. */
+  readonly relayReuseVersion?: 1
   readonly serverId: SessionHistoryRoute['serverId']
   /** Present only after this client and relay have agreed to delivery receipts. */
   readonly relaySyncVersion?: 1
@@ -315,6 +319,12 @@ export interface RelaySessionSnapshot {
   /** Virtual identities with intervening events that override this read, including removals. */
   readonly changedSessionIds: readonly SessionId[]
 }
+
+/** Every item is present in wire order, either inline or by zero-based index into the acknowledged list. */
+export type RelaySnapshotFrame = RelaySessionSnapshot | (Omit<RelaySessionSnapshot, 'items'> & {
+  readonly reuseRevision: number
+  readonly items: readonly (SessionSummary | number)[]
+})
 
 /** Session search request. */
 export interface SessionSearchRequest {
@@ -1018,7 +1028,7 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
      * Reconcile the visible primary Sessions of a paired Host after the client opts in.
      * @param snapshot - relay-scoped list and identities protected by newer events.
      */
-    'api-session/relay-snapshot'(snapshot: RelaySessionSnapshot): void
+    'api-session/relay-snapshot'(snapshot: RelaySnapshotFrame): void
     /**
      * Report a pending, failed or revoked remote catalog on a negotiated event stream.
      * @param notice - the receiving window and the affected Host's route requirement.

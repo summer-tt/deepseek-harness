@@ -152,6 +152,12 @@ export class InputHub implements SessionInputResolver {
     else shell.persistCurrentDraft()
   }
 
+  async flushForNavigation(id: SessionId): Promise<void> {
+    const shared = this.mounted.get(id)?.shell.sharedDraft
+    if (shared && !this.parkedImages.has(id)) await shared.flushForNavigation()
+    else await this.flushDraft(id)
+  }
+
   hasDraftContent(id: SessionId): boolean {
     const shell = this.mounted.get(id)?.shell
     return !!shell && (!!shell.sharedDraft?.hasContent || !!shell.snapshot.draft || shell.snapshot.attachmentIds.length > 0)
@@ -459,6 +465,26 @@ export class InputHub implements SessionInputResolver {
       throw new Error('conversation.input.for requires a retained Session scope')
     }
     return this.shellFor(binding)
+  }
+
+  async prepareHero(binding: SessionBinding): Promise<void> {
+    if (this.sessions().binding(binding.sessionId) !== binding) throw new Error('Session is no longer open')
+    await this.shellFor(binding).sharedDraft?.prepareHero()
+  }
+
+  adoptHero(binding: SessionBinding, input: { text: string; selection: [number, number]; files: readonly File[] }): boolean {
+    const id = binding.sessionId
+    if (this.sessions().binding(id) !== binding || this.parkedImages.has(id)) return false
+    const shell = this.shellFor(binding)
+    if (shell.sharedDraft?.canAdoptHero === false || shell.editingQueue
+      || this.hasDraftContent(id) || shell.snapshot.phase !== 'plain') return false
+    const files = this.conversation().createDrafts(id, input.files, true)
+    if (files.length && !shell.addAttachments(files.map(file => file.id))) {
+      for (const file of files) this.conversation().releaseDraftAttachment(file.id)
+      return false
+    }
+    shell.setDraft(input.text, input.selection)
+    return true
   }
 
   requestDraftInitialization(binding: SessionBinding, options: DraftInitializationOptions): DraftInitializationResult {

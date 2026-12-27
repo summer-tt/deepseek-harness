@@ -58,6 +58,7 @@ import { createSessionHostRegistry } from './session-hosts.ts'
 import { createDraftPicker } from './draft-picker.ts'
 import { DraftPicker } from './DraftPicker.tsx'
 import { HeroHost, type HeroHostInjected } from './HeroHost.tsx'
+import { PendingComposer, type PendingComposerInjected } from './PendingComposer.tsx'
 import { createWorkspaceViewStore } from './stores.ts'
 import { WorkspaceBrowser } from './rows/WorkspaceBrowser.tsx'
 import { ArchiveSessionRowButton, SessionArchiveConfirmDialog } from './session-actions/ArchiveSession.tsx'
@@ -194,7 +195,7 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
     const hosts = createSessionHostRegistry({ ...createLocalSessionHost(scope, sessions), coordinator: uiWorkspace })
     scope.provide('sessionHosts', hosts)
     const hero: HeroHostInjected = {
-      hooks: { heroHosts: hosts.directory },
+      hooks: { heroHosts: hosts.directory, openingHero: uiWorkspace.hero.view },
       owner: id => hosts.forSession(id)?.ref,
       readTargets: async (ref, signal) => {
         const host = hosts.resolve(ref)
@@ -210,11 +211,23 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
         return { ...rows, items: rows.items.filter(row => hosts.forWorkspace(row.workspaceId) === host) }
       },
       switchHost: async (ref, lifetime) => {
+        const pending = uiWorkspace.hero.current
+        if (pending) uiWorkspace.drafts.cancel()
         const signal = AbortSignal.any([lifetime, ctx.layout.beginNavigation()])
         const { items } = await hero.readTargets(ref, signal)
         signal.throwIfAborted()
         const workspace = recentWorkspace(items, sessions.list.getSnapshot().byId)
         if (!workspace) throw new Error(ctx.locale.bind(NS)('hero.noWorkspaces'))
+        if (pending) {
+          if (pending !== uiWorkspace.hero.current) return
+          const owner = hosts.resolve(ref)
+          const row = items.find(item => item.workspaceId === workspace)
+          if (!owner || !row || hosts.forWorkspace(workspace) !== owner) throw new Error(ctx.locale.bind(NS)('draft.unavailable'))
+          uiWorkspace.hero.finish()
+          uiWorkspace.hero.begin(workspace, row.title, owner)
+          uiWorkspace.retryHero()
+          return
+        }
         await hero.createOnHost(ref, workspace)
       },
       createOnHost: (ref, workspace, preset) => uiWorkspace.createOnHost(ref, workspace, preset),
@@ -223,6 +236,16 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
     scope.slots.inject('conversation.hero.draftTarget', () => scope.slots.register({
       name: 'conversation.hero.draftTarget', id: 'workspace.hero-host', locale: NS, inject: () => hero,
     }, HeroHost))
+    const composer: PendingComposerInjected = {
+      hooks: { pendingHero: uiWorkspace.hero.view },
+      readInput: () => uiWorkspace.hero.current?.input,
+      composing: (active) => { uiWorkspace.hero.composing(active) },
+      retry: () => { uiWorkspace.retryHero() },
+      back: () => { uiWorkspace.returnFromHero() },
+    }
+    scope.slots.inject('conversation.hero.draftComposer', () => scope.slots.register({
+      name: 'conversation.hero.draftComposer', id: 'workspace.pending-hero', locale: NS, inject: () => composer,
+    }, PendingComposer))
     const picker = createDraftPicker(scope, hosts, uiWorkspace)
     scope.slots.inject('shell.overlay', () => scope.slots.register({
       name: 'shell.overlay', id: 'workspace.drafts', locale: NS, inject: () => picker,

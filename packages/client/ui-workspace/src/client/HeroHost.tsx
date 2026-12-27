@@ -6,11 +6,12 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { hostKey } from './draft-picker.ts'
 import { HeroWorkspace } from './HeroWorkspace.tsx'
 import type { UiWorkspaceService } from './navigation.ts'
+import type { PendingHero } from './pending-hero.ts'
 import { LOCAL_HOST_REF, type SessionHostInfo, type SessionHostRef, type SessionHosts } from './session-hosts.ts'
 import css from './HeroHost.module.css'
 
 export interface HeroHostInjected {
-  hooks: { heroHosts: SessionHosts['directory'] }
+  hooks: { heroHosts: SessionHosts['directory']; openingHero: PendingHero['view'] }
   owner: (id: SessionId) => SessionHostRef | undefined
   readTargets: (ref: SessionHostRef, signal: AbortSignal) => Promise<WorkspaceBaseline>
   switchHost: (ref: SessionHostRef, signal: AbortSignal) => Promise<void>
@@ -24,6 +25,13 @@ type Props = PropsRuntime<'conversation.hero.draftTarget'> & PropsLocale<'worksp
 /** Add one Host menu beside the original Workspace and preset controls. */
 export function HeroHost(props: Props) {
   const directory = props.useHeroHosts(value => value)
+  const preview = props.useOpeningHero(value => value)
+  if (preview && props.draftAvailable) {
+    return <>
+      <HostMenu {...props} hosts={directory.hosts} selected={hostKey(preview.host)} />
+      <span className={css.workspace} title={preview.title}>{preview.title}</span>
+    </>
+  }
   const current = props.targetSessionId ? props.owner(props.targetSessionId) : LOCAL_HOST_REF
   const selected = current ? hostKey(current) : undefined
   const show = directory.hosts.length > 1 || directory.pendingProviders.length > 0 || props.targetSessionId?.startsWith('zr~')

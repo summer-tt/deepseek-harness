@@ -1,7 +1,7 @@
 /** One window's negotiated relay event stream. Requests never migrate to its successor. */
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { isRemoteFailure } from '@deepseek-ai/dsh-api-gateway/client'
-import type { RelaySessionSnapshot, RelaySyncAck, SessionListRequest, SessionListValue } from '../../types.ts'
+import type { RelaySessionSnapshot, RelaySnapshotFrame, RelaySyncAck, SessionListRequest, SessionListValue, SessionSummary } from '../../types.ts'
 import type { SessionRemotes } from './remotes.ts'
 
 /** Retained across transport changes until the owner changes or this Host's list is rebuilt. */
@@ -20,6 +20,7 @@ export interface RelayHostSync {
 export class RelaySubscription {
   /** Highest valid revision seen per Host, including snapshots denied by the current route. */
   readonly revisions = new Map<string, number>()
+  private readonly bases = new Map<string, RelaySessionSnapshot>()
   private readonly lifetime = new AbortController()
   private readonly refreshes = new Map<string, AbortController>()
   private confirmation?: AbortController
@@ -50,6 +51,7 @@ export class RelaySubscription {
 
   /** Cancel confirmation and refreshes while preserving each Host's revision across negotiations. */
   renegotiate(): void {
+    this.bases.clear()
     this.confirmed()
     this.mode = 'opening'
     for (const request of this.refreshes.values()) request.abort()
@@ -100,6 +102,7 @@ export class RelaySubscription {
    * @param serverId - relay Host whose refresh is no longer needed.
    */
   cancel(serverId: string): void {
+    this.bases.delete(serverId)
     this.refreshes.get(serverId)?.abort()
     this.refreshes.delete(serverId)
   }
@@ -144,18 +147,45 @@ export class RelaySubscription {
     }
   }
 
+  /** Forget transport references immediately on withdrawal, without cancelling an outstanding refresh. */
+  forgetRows(serverId: string): void { this.bases.delete(serverId) }
+
+  /** Resolve wire references before the normal whole-list validation, authorization and reconciliation. */
+  expand(frame: RelaySnapshotFrame): RelaySessionSnapshot | undefined {
+    if (!('reuseRevision' in frame)) return frame
+    const base = this.bases.get(frame.serverId)
+    if (!this.sync || frame.relayReuseVersion !== 1 || !base || !frame.complete || !Array.isArray(frame.items)
+      || frame.reuseRevision !== base.revision || frame.routeEpoch !== base.routeEpoch
+      || frame.reuseRevision !== this.revisions.get(frame.serverId)) return
+    const items: SessionSummary[] = []
+    const encoded: readonly (SessionSummary | number)[] = frame.items
+    for (const item of encoded) {
+      if (typeof item === 'number' && (!Number.isSafeInteger(item) || item < 0)) return
+      const row = typeof item === 'number' ? base.items[item] : item
+      if (!row) return
+      items.push(row)
+    }
+    return { ...frame, items }
+  }
+
+  /** Retain only the most recent ordered wire rows, independent of subsequent local catalog mutations. */
+  rememberRows(snapshot: RelaySessionSnapshot): void {
+    if (this.sync && snapshot.relayReuseVersion === 1 && snapshot.items.length <= 8192) this.bases.set(snapshot.serverId, snapshot)
+  }
+
   /**
    * Send a best-effort receipt. Never echo a malformed receipt identity or a different window's delivery.
    * @param snapshot - delivery identifying the Host, revision and optional route epoch.
    * @param result - this window's outcome for the snapshot.
    */
-  async acknowledge(snapshot: RelaySessionSnapshot, result: RelaySyncAck['result']): Promise<void> {
+  async acknowledge(snapshot: RelaySnapshotFrame, result: RelaySyncAck['result']): Promise<void> {
     const { serverId, revision, routeEpoch } = snapshot
     if (!this.sync || snapshot.relaySyncVersion !== 1 || snapshot.relayEventClientId !== this.clientId
       || typeof serverId !== 'string' || !/^[0-9a-f]{8}$/u.test(serverId) || !Number.isSafeInteger(revision) || revision <= 0) return
     try {
       await this.remote.session.list({
-        ...this.headers, relaySyncAck: { serverId, revision, result, ...(typeof routeEpoch === 'string' ? { routeEpoch } : {}) },
+        ...this.headers, relaySyncAck: { serverId, revision, result, ...(typeof routeEpoch === 'string' ? { routeEpoch } : {}),
+          ...(result === 'applied' && this.bases.get(serverId) === snapshot ? { relayReuseVersion: 1 } : {}) },
       }, this.lifetime.signal)
     } catch {
       // The relay can redeliver on a lost receipt. Never undo an applied snapshot on transport failure.
