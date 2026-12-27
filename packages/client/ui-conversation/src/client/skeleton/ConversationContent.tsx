@@ -223,6 +223,7 @@ export function ConversationContent(props: ConversationContentProps) {
 
   // The resident editor stays mounted while the Workspace picker or a plugin blocks input.
   const bar: ComposerBarOwnerProps = { variant: hero ? 'hero' : 'composer', occurrence: props.variant }
+  if (props.consumeComposerFocus !== undefined) bar.consumeComposerFocus = props.consumeComposerFocus
   if (sessionId === undefined || (hero && chipTitle === undefined)) {
     bar.disabled = true
     bar.placeholder = t('placeholder.workspace')

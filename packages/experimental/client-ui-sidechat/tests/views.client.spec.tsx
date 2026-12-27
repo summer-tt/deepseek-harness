@@ -29,7 +29,7 @@ it('shows loading and failure feedback before binding the retained child around 
   let resource: { status: string; value: unknown } = { status: 'loading', value: undefined }
   const props: Partial<Parameters<typeof SidechatTab>[0]> = {
     t,
-    useTabInfo: () => ({ tab: { contentId: 'resource' } }) as never,
+    useTabInfo: () => ({ tab: { contentId: 'resource', visible: true, navigation: { revision: 0 } } }) as never,
     useResource: () => resource as never,
     SessionProvider: ({ session, children }) => { received(session); return <>{children}</> },
     renderSlot: () => <span>Child conversation</span>,
@@ -51,7 +51,57 @@ it('paints the base ground and isolates the tab stacking context so a floating p
   expect(rootRule).toContain('isolation: isolate;')
 })
 
+it('requests composer focus only once per visible open, never on layout restore or session return', () => {
+  let navigation = { revision: 0 }
+  let visible = true
+  let consume: (() => boolean) | undefined
+  const props: Partial<Parameters<typeof SidechatTab>[0]> = {
+    t,
+    useTabInfo: () => ({ tab: { contentId: 'resource', visible, navigation } }) as never,
+    useResource: () => ({ status: 'live', value: { id: CHILD } }) as never,
+    SessionProvider: ({ children }) => <>{children}</>,
+    renderSlot: (_name, owner) => {
+      const renderFactorySlot = (_key: string, input: ContentInput) => {
+        consume = input.consumeComposerFocus
+        return null
+      }
+      return <SidechatConversation {...{ ...owner, renderFactorySlot } as unknown as Parameters<typeof SidechatConversation>[0]} />
+    },
+  }
+  const mount = () => render(<SidechatTab {...props as Parameters<typeof SidechatTab>[0]} />)
+  const restored = mount()
+  expect(consume?.()).toBe(false)
+  restored.unmount()
+  navigation = { revision: 1 }
+  const opened = mount()
+  expect(consume?.()).toBe(true)
+  expect(consume?.()).toBe(false)
+  opened.unmount()
+  const returned = mount()
+  expect(consume?.()).toBe(false)
+  navigation = { revision: 2 }
+  returned.rerender(<SidechatTab {...props as Parameters<typeof SidechatTab>[0]} />)
+  expect(consume?.()).toBe(true)
+  returned.unmount()
+  visible = false
+  navigation = { revision: 3 }
+  const background = mount()
+  expect(consume?.()).toBe(false)
+  const refresh = () => { background.rerender(<SidechatTab {...props as Parameters<typeof SidechatTab>[0]} />) }
+  visible = true
+  refresh()
+  expect(consume?.()).toBe(false)
+  navigation = { revision: 4 }
+  refresh()
+  visible = false
+  refresh()
+  visible = true
+  refresh()
+  expect(consume?.()).toBe(false)
+})
+
 interface ContentInput {
+  consumeComposerFocus?: () => boolean
   variant: string
   phase: string
   hero: boolean

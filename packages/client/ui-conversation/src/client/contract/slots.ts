@@ -618,6 +618,8 @@ export interface ComposerBarOwnerProps {
   variant: 'hero' | 'composer'
   /** Conversation content occurrence rendering this composer; an unaddressed document paste reaches the main one. */
   occurrence: ConversationContentInputProps['variant']
+  /** Optional owner check for automatic focus once the editor becomes editable. */
+  consumeComposerFocus?: () => boolean
   /** A feature-owned reason that makes message input inert while leaving model selection live. */
   blocked?: ComposerBlock
   /** Lock all message actions while preserving the resident composer surface. */
@@ -791,6 +793,8 @@ export interface ConversationContentInputProps {
   variant: 'main' | 'embedded'
   phase: 'settling' | 'hero' | 'active'
   hero: boolean
+  /** An embedded owner can limit automatic focus to explicit opens, including a delayed unlock. */
+  consumeComposerFocus?: () => boolean
   /** What a Workspace picked in the Hero does in this occurrence; the main occurrence opens it as the main Session. */
   onWorkspaceSelected: WorkspaceSelectedHandler
   /** Text the blank-session Hero shows instead of its default headline and preview badge. */

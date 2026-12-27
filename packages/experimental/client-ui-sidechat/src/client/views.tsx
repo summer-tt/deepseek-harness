@@ -1,5 +1,5 @@
 /** The side tab: retained child reference, embedded Chat content, live title, notices and row dialogs. */
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import {
   IconCheckOutlineRegular, IconQueueOutlineRegular, IconQuoteOutlineRegular, StateDot, Toast, Tooltip,
 } from '@deepseek-ai/dsh-client-ui-primitives/client'
@@ -9,7 +9,7 @@ import type { ChatNode, ChatSnapshot } from '@deepseek-ai/dsh-client-ui-chat/cli
 import type {} from '@deepseek-ai/dsh-client-ui-session-status/client'
 import type { InjectFace, PropsLocale, PropsRenderFactories, PropsRenderSlots, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { ConversationViewsProps, WorkspaceSelectedHandler } from '@deepseek-ai/dsh-client-ui-conversation/client'
-import type {} from '@deepseek-ai/dsh-client-ui-sidebar-right/client'
+import type { SidebarRightTabNavigation } from '@deepseek-ai/dsh-client-ui-sidebar-right/client'
 import type {} from '@deepseek-ai/dsh-client-ui-workspace/client'
 import type {} from '@deepseek-ai/dsh-message-quotes/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
@@ -26,8 +26,8 @@ function SidechatChatView({ renderSlot }: ConversationViewsProps) {
 }
 declare module '@deepseek-ai/dsh-client-ui-slots/client' {
   interface SlotMap {
-    /** Replace the embedded child Conversation; receives its Session scope and no owner data. Absence leaves the tab body empty. */
-    'sidechat.conversation': { kind: 'single'; scope: 'session' }
+    /** Replace the embedded child Conversation. Absence leaves the tab body empty. */
+    'sidechat.conversation': { kind: 'single'; scope: 'session'; owner: { consumeComposerFocus: () => boolean } }
   }
 }
 
@@ -46,6 +46,10 @@ export interface SidechatNoticeInjected {
   readonly closeArchiveConfirm: () => void
 }
 
+// The sidebar retains a navigation across Session switches and replaces it on
+// each explicit open. A restored layout with no explicit open starts at revision 0.
+const seenNavigations = new WeakSet<SidebarRightTabNavigation>()
+
 /**
  * Bind a retained child reference around the shared Conversation, with loading and failure feedback.
  * @param props - tab info, resource hook, Session scope provider, child slot renderer, and translator.
@@ -55,10 +59,25 @@ export function SidechatTab({ useResource, useTabInfo, SessionProvider, renderSl
   PropsRuntime<'sidebar.right.pane.tab'> & PropsRenderSlots<'sidechat.conversation'> & PropsLocale<typeof NS>) {
   const { tab } = useTabInfo()
   const resource = useResource<'sidechat'>(tab.contentId)
+  const { navigation, visible } = tab
+  const pendingFocus = useRef<SidebarRightTabNavigation | undefined>(undefined)
+  // Reserve focus for this visible mount before the editor's passive effect.
+  // Loading can delay consumption, but hiding or remounting cancels it.
+  useLayoutEffect(() => {
+    if (!visible) pendingFocus.current = undefined
+    if (seenNavigations.has(navigation)) return
+    seenNavigations.add(navigation)
+    pendingFocus.current = visible && navigation.revision > 0 ? navigation : undefined
+  }, [navigation, visible])
+  const consumeComposerFocus = useCallback(() => {
+    if (!visible || pendingFocus.current !== navigation) return false
+    pendingFocus.current = undefined
+    return true
+  }, [navigation, visible])
   return <div className={css.root} data-sidechat="" data-sidebar-chat="">
     {resource.value === undefined
       ? <p className={css.notice} role={resource.status === 'failed' ? 'alert' : 'status'}>{t(resource.status === 'failed' ? 'openFailed' : 'loading')}</p>
-      : <SessionProvider session={resource.value}>{renderSlot('sidechat.conversation', {})}</SessionProvider>}
+      : <SessionProvider session={resource.value}>{renderSlot('sidechat.conversation', { consumeComposerFocus })}</SessionProvider>}
   </div>
 }
 
@@ -94,12 +113,14 @@ function finalizedReplyText(snapshot: ChatSnapshot, messageId: MessageId): strin
 /**
  * Render the shared Conversation content, Chat view and composer, with the child's Session scope.
  * A side conversation always carries inherited history, so it never shows the blank-Session hero and mounts
- * directly in the active phase so the visible composer receives initial focus.
+ * directly in the active phase. Only an explicit open requests composer focus.
  * @param props - shared Factory renderer.
  * @returns embedded Conversation tree.
  */
-export function SidechatConversation({ renderFactorySlot }: PropsRuntime<'sidechat.conversation'> & PropsRenderFactories) {
-  return renderFactorySlot('conversation.content', { variant: 'embedded', phase: 'active', hero: false, onWorkspaceSelected: ignoreWorkspacePick }, {
+export function SidechatConversation({ renderFactorySlot, consumeComposerFocus }: PropsRuntime<'sidechat.conversation'> & PropsRenderFactories) {
+  return renderFactorySlot('conversation.content', {
+    variant: 'embedded', phase: 'active', hero: false, onWorkspaceSelected: ignoreWorkspacePick, consumeComposerFocus,
+  }, {
     slots: { views: SidechatChatView },
   })
 }

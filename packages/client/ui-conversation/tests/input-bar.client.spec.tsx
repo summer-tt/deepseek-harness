@@ -102,6 +102,7 @@ interface BenchOptions {
   steerQueue?: () => void
   variant?: 'hero' | 'composer'
   occurrence?: 'main' | 'embedded'
+  consumeComposerFocus?: () => boolean
   registerFileIntake?: ComposerFileIntake
   placeholder?: string
   renderSlotChain?: InputBarProps['renderSlotChain']
@@ -258,6 +259,7 @@ function bench(over?: BenchOptions) {
     renderSlotChain: over?.renderSlotChain ?? ((_key, _owner, options) => options?.fallback),
     variant: over?.variant ?? 'composer',
     occurrence: over?.occurrence ?? 'main',
+    ...(over?.consumeComposerFocus && { consumeComposerFocus: over.consumeComposerFocus }),
     ...(over?.inert === true ? { disabled: true } : {}),
     ...(over?.blocked !== undefined ? { blocked: over.blocked } : {}),
     ...(over?.workspacePickerOpen !== undefined ? { workspacePickerOpen: over.workspacePickerOpen } : {}),
@@ -1976,6 +1978,58 @@ describe('running and lock semantics', () => {
     // carries the newlines.
     expect(textarea.textContent).toBe('line'.repeat(40))
     expect(bench({ draft: 'a\nb' }).shell.snapshot.draft).toBe('a\nb')
+  })
+
+  it.each([false, true])('keeps focus on the switched main composer when a side conversation returns (delayed unlock: %s)', (delayed) => {
+    const main = bench({ draft: 'main draft' })
+    main.view.rerender(<InputBar {...main.props} sessionId={'next-main' as SessionId} />)
+    expect(document.activeElement).toBe(main.textarea)
+
+    const side = bench({ occurrence: 'embedded', draft: 'side draft', inert: delayed, consumeComposerFocus: () => false })
+    if (delayed) side.view.rerender(<InputBar {...side.props} disabled={false} />)
+    expect(document.activeElement).toBe(main.textarea)
+
+    fireEvent.mouseDown(side.view.container.querySelector('[data-composer-card]')!, { button: 0 })
+    expect(document.activeElement).toBe(side.textarea)
+  })
+
+  it('does not send focusin from a restored side composer while the main session loads', () => {
+    const main = bench({ inert: true })
+    const moved = vi.fn()
+    document.addEventListener('focusin', moved)
+    onTestFinished(() => { document.removeEventListener('focusin', moved) })
+    bench({ occurrence: 'embedded', consumeComposerFocus: () => false })
+    expect(moved).not.toHaveBeenCalled()
+    main.view.rerender(<InputBar {...main.props} sessionId={'next-main' as SessionId} disabled={false} />)
+    expect(document.activeElement).toBe(main.textarea)
+  })
+
+  it('leaves focus on a control selected while a restored side composer was locked', () => {
+    const side = bench({ occurrence: 'embedded', inert: true, consumeComposerFocus: () => false })
+    const other = document.createElement('button')
+    document.body.append(other)
+    onTestFinished(() => { other.remove() })
+    act(() => { other.focus() })
+    side.view.rerender(<InputBar {...side.props} disabled={false} />)
+    expect(document.activeElement).toBe(other)
+  })
+
+  it('waits until editable to focus an explicitly opened side conversation once', () => {
+    const main = bench()
+    const consumeComposerFocus = vi.fn(() => false).mockReturnValueOnce(true)
+    const side = bench({ occurrence: 'embedded', inert: true, consumeComposerFocus })
+    expect(consumeComposerFocus).not.toHaveBeenCalled()
+    side.view.rerender(<InputBar {...side.props} disabled={false} />)
+    expect(document.activeElement).toBe(side.textarea)
+    side.view.rerender(<InputBar {...side.props} disabled />)
+    act(() => { main.textarea.focus() })
+    side.view.rerender(<InputBar {...side.props} disabled={false} />)
+    expect(document.activeElement).toBe(main.textarea)
+  })
+
+  it('preserves automatic focus for embedded editors without a side conversation focus policy', () => {
+    const embedded = bench({ occurrence: 'embedded' })
+    expect(document.activeElement).toBe(embedded.textarea)
   })
 
   it('a session switch refocuses the editable surface with preventScroll', () => {

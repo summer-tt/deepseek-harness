@@ -147,7 +147,7 @@ export const InputBar = memo(function InputBar({
   toggleCommandMenu, stop, retry, useOfflineStaging, useOnlineOutboxSend, t,
   renderSlot, renderSlotChain, useBusyEnter, useFileUploads, useNotices, useLexicon, useMenuLauncher, useStopShortcut,
   useAccess, useMobile, useDocumentPortal, queueEditor, useQueueEdit,
-  useProjection, sessionId, variant, occurrence, disabled: inert = false, blocked,
+  useProjection, sessionId, variant, occurrence, consumeComposerFocus, disabled: inert = false, blocked,
   workspacePickerOpen = false, onRequestWorkspace,
   placeholder, accessory,
 }: InputBarProps) {
@@ -318,9 +318,9 @@ export const InputBar = memo(function InputBar({
   // scrolling the conversation.
   useEffect(() => {
     if (locked || queueEditing || editor === null || editor.getRootElement() !== editorRef.current) return
-    if (mobile) return
+    if (mobile || consumeComposerFocus?.() === false) return
     focusDraftEditor(editor, revealSelection)
-  }, [locked, sessionId, editor, mobile])
+  }, [locked, sessionId, editor, mobile, consumeComposerFocus])
 
   // A read-only phase can move focus to the body. Restore the composer's
   // keyboard position without reopening the mobile keyboard or taking focus
