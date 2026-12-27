@@ -662,6 +662,8 @@ export interface ConversationSessionHeaderInjected {
 
 /** Owner share of the resident composer bar. */
 export interface ComposerBarOwnerProps {
+  /** Only render the local attachment rail when the sessionless editor owns the card. */
+  pendingFiles?: { files: readonly File[]; remove: (index: number) => void }
   /** Hero uses centered placement; composer uses the active bottom placement. */
   variant: 'hero' | 'composer'
   /** Conversation content occurrence rendering this composer; an unaddressed document paste reaches the main one. */
@@ -926,6 +928,14 @@ export interface HeroDraftComposerOwnerProps {
     send: string | undefined
     placeholder: string
     addImages: string
+    tools?: string | undefined
+    scroll?: string | undefined
+    trailing?: string | undefined
+    status?: string | undefined
+    indicator?: string | undefined
+    sendIcon?: ReactNode
+    renderStash?: (empty: boolean) => ReactNode
+    renderFiles?: (files: readonly File[], remove: (index: number) => void) => ReactNode
   }
   readonly renderDraftEditor?: ConversationInjected['renderDraftEditor']
   readonly renderCommandTrigger?: (props: ComposerCommandTriggerProps) => ReactNode

@@ -65,6 +65,19 @@
   margin-right: 40px;
 }
 
+/* The desktop Hero has a target row above the card. Keep the status at its
+   trailing edge so the entire native text measure remains available. */
+@media (min-width: 768px) and (not (any-pointer: coarse)) {
+  .hero .draftStatus {
+    position: absolute;
+    inset: -38px 0 auto;
+    margin: 0;
+  }
+
+  .hero .draftStatus > .draftIndicator { top: 0; }
+  .hero .draftStatus + .scroll { margin-right: 4px; }
+}
+
 .draftStatus:is([data-draft-tone='syncing'], [data-draft-tone='uploading']) {
   --draft-color: var(--dsw-alias-state-business-primary);
 }

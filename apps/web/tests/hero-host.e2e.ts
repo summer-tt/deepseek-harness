@@ -154,10 +154,14 @@ it.each([
   expect([frame, input]).toEqual(before)
   const button = (await indicator.boundingBox())!
   expect(Math.min(button.width, button.height)).toBeGreaterThanOrEqual(options.hasTouch ? 40 : 28)
-  expect(button.x).toBeGreaterThanOrEqual(input!.x + input!.width)
+  if (options.hasTouch) expect(button.x).toBeGreaterThanOrEqual(input!.x + input!.width)
+  else {
+    expect(input!.width).toBeCloseTo(frame!.width - 4, 0)
+    expect(button.y + button.height).toBeLessThanOrEqual(frame!.y)
+  }
   const right = frame!.x + frame!.width - button.x - button.width
   const top = button.y - frame!.y
-  for (const inset of [right, top]) {
+  for (const inset of [right, options.hasTouch ? top : -top - button.height]) {
     expect(inset).toBeGreaterThanOrEqual(0)
     expect(inset).toBeLessThanOrEqual(16)
   }
@@ -184,7 +188,12 @@ it.each([
   const [tallCard, longInput] = await layout()
   const marker = (await indicator.boundingBox())!
   expect(marker.y - tallCard!.y).toBe(top)
-  expect(marker.x).toBeGreaterThanOrEqual(longInput!.x + longInput!.width)
+  if (options.hasTouch) expect(marker.x).toBeGreaterThanOrEqual(longInput!.x + longInput!.width)
+  else {
+    // The scrolled text can extend above the card. Compare with its visible scrollport.
+    const visibleTop = await editor.evaluate(el => el.closest('[data-input-scroll]')!.getBoundingClientRect().top)
+    expect(marker.y + marker.height).toBeLessThanOrEqual(visibleTop)
+  }
   await indicator.focus()
   await page.keyboard.press('Enter')
   await expect.poll(() => indicator.getAttribute('aria-expanded')).toBe('true')

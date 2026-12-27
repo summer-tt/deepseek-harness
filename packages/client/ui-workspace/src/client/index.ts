@@ -60,6 +60,7 @@ import { createStashDirectory } from './stash-directory.ts'
 import { DraftPicker } from './DraftPicker.tsx'
 import { HeroHost, type HeroHostInjected } from './HeroHost.tsx'
 import { PendingComposer, type PendingComposerInjected } from './PendingComposer.tsx'
+import { toolbarPreview } from './hero-toolbar.ts'
 import { createWorkspaceViewStore } from './stores.ts'
 import { WorkspaceBrowser } from './rows/WorkspaceBrowser.tsx'
 import { ArchiveSessionRowButton, SessionArchiveConfirmDialog } from './session-actions/ArchiveSession.tsx'
@@ -249,8 +250,24 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
     scope.slots.inject('conversation.hero.draftTarget', () => scope.slots.register({
       name: 'conversation.hero.draftTarget', id: 'workspace.hero-host', locale: NS, inject: () => hero,
     }, HeroHost))
+    let preview: ReturnType<typeof toolbarPreview>
+    scope.effect(() => uiWorkspace.hero.view.subscribe(() => {
+      const target = uiWorkspace.hero.current
+      if (!target) { preview = undefined; return }
+      if (preview || typeof document === 'undefined') return
+      const main = document.querySelector<HTMLElement>('[data-conversation-variant="main"][data-conversation-session]')
+      const prior = main?.dataset.conversationSession as SessionId | undefined
+      const workspace = workspaces.list.getSnapshot().items.find(row => row.workspaceId === target.workspace)
+      if (!prior || !workspace?.sessionIds.includes(prior)) return
+      const owner = hosts.forSession(prior)
+      if (owner && owner.ref.providerId === target.host.providerId && owner.ref.hostId === target.host.hostId
+        && owner.draftScope === target.scope) {
+        preview = toolbarPreview(prior)
+      }
+    }), 'ui-workspace: temporary Hero toolbar')
     const composer: PendingComposerInjected = {
       hooks: { pendingHero: uiWorkspace.hero.view },
+      readToolbar: () => preview,
       readInput: () => uiWorkspace.hero.current?.input,
       composing: (active) => { uiWorkspace.hero.composing(active) },
       picking: (input, active) => { uiWorkspace.hero.picking(input, active) },

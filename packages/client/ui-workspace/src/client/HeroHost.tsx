@@ -30,11 +30,11 @@ export function HeroHost(props: Props) {
   const [switching, setSwitching] = useState(false)
   const current = preview?.host ?? (props.targetSessionId ? props.owner(props.targetSessionId) : LOCAL_HOST_REF)
   const selected = current ? hostKey(current) : undefined
-  const show = preview !== null || directory.hosts.length > 1 || directory.pendingProviders.length > 0 || props.targetSessionId?.startsWith('zr~')
+  const show = (preview && preview.host.providerId !== LOCAL_HOST_REF.providerId) || directory.hosts.length > 1 || directory.pendingProviders.length > 0 || props.targetSessionId?.startsWith('zr~')
   const active = directory.hosts.find(info => hostKey(info.ref) === selected)
   return <>
     {show && <HostMenu key={props.targetSessionId} {...props} hosts={directory.hosts} selected={selected} setSwitching={setSwitching} />}
-    {show ? <HeroWorkspace {...props} active={active} preview={preview} switching={switching} /> : props.children}
+    {show || preview ? <HeroWorkspace {...props} active={active} preview={preview} switching={switching} /> : props.children}
   </>
 }
 

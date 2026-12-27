@@ -12,10 +12,13 @@ import { HeroShell, WorkspaceChip, workspaceLabel } from './EmptyHero.tsx'
 import { installHeroKeys } from './hero-keys.ts'
 import css from './ConversationRoot.module.css'
 import barCss from './InputBar.module.css'
+import { SendIcon, StashPreview } from './HeroControls.tsx'
 
 const pendingClasses = {
   bar: clsx(barCss.root, barCss.hero), card: barCss.card, editor: barCss.input,
   controls: barCss.row, attach: barCss.add, send: barCss.primary,
+  tools: barCss.tools, trailing: barCss.trailing, status: barCss.draftStatus, indicator: barCss.draftIndicator, scroll: barCss.scroll,
+  sendIcon: <SendIcon />, renderStash: (empty: boolean) => <StashPreview empty={empty} />,
 }
 
 function ConversationMainViews({ renderSlot }: ConversationViewsProps) {
@@ -286,7 +289,10 @@ export function ConversationContent(props: ConversationContentProps) {
       <ConversationInputDock session={session} useInput={useInput} renderSlot={renderSlot} />
       {renderSlot('conversation.hero.draftComposer', {
         draftAvailable: heroDraft, renderDraftEditor, renderCommandTrigger,
-        ...(heroDraft && { pendingLayout: { ...pendingClasses, placeholder: t('placeholder.hero'), addImages: t('queue.addImages') } }),
+        ...(heroDraft && { pendingLayout: {
+          ...pendingClasses, placeholder: t('placeholder.hero'), addImages: t('queue.addImages'),
+          renderFiles: (files, remove) => renderSlot('conversation.composer.bar', { ...bar, pendingFiles: { files, remove } }),
+        } }),
       }, { children: inputBar })}
     </div>
   )

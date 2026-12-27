@@ -2,7 +2,7 @@
   display: block;
   field-sizing: content;
   max-height: var(--dsh-composer-text-max-height);
-  width: calc(100% - 4px);
+  width: 100%;
   background: transparent;
   border: none;
   resize: none;
@@ -13,9 +13,25 @@
   opacity: 1;
 }
 
+.preview { display: contents; }
+
 .actions {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 8px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: calc(100% - 16px);
   font-size: 13px;
   color: var(--dsw-alias-label-secondary);
+}
+
+.quiet {
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
 }
 
 .actions span {

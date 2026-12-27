@@ -7,6 +7,7 @@ import { zh as commonZh } from '@deepseek-ai/dsh-client-locale/src/locales/zh.ts
 import { zh } from '../src/client/locales.ts'
 import { LOCAL_HOST_REF } from '../src/client/session-hosts.ts'
 import { PendingComposer } from '../src/client/PendingComposer.tsx'
+import { toolbarPreview } from '../src/client/hero-toolbar.ts'
 import type { HeroInput } from '../src/client/pending-hero.ts'
 
 afterEach(cleanup)
@@ -51,6 +52,36 @@ it('focuses the local draft and lets the user cancel a queued message by keyboar
   expect(back).toHaveBeenCalledOnce()
   render(false)
   expect(screen.getByText('Ready')).toBeTruthy()
+})
+
+it('keeps connection details off the controls row while preserving the return action', () => {
+  const { button, back, field } = setup()
+  const dot = button(zh['hero.connecting'])
+  expect(dot.getAttribute('aria-expanded')).toBe('false')
+  fireEvent.click(dot)
+  expect(dot.getAttribute('aria-expanded')).toBe('true')
+  expect(screen.getByRole('textbox')).toBe(field)
+  fireEvent.click(button(zh['hero.return']))
+  expect(back).toHaveBeenCalledOnce()
+})
+
+it('only retains closed toolbar visuals without actions, session ids or draft text', () => {
+  const action = vi.fn()
+  const prior = render(<div data-conversation-variant="main" data-conversation-session="previous">
+    <div data-composer-card="">
+      <div data-composer-input="">private draft</div>
+      <div data-hero-modes=""><button type="button" onClick={action} id="old">Permission</button></div>
+      <div data-hero-controls=""><button type="button">Model</button><div role="menu">other models</div></div>
+    </div>
+  </div>)
+  expect(toolbarPreview('other')).toBeUndefined()
+  const preview = toolbarPreview('previous')!
+  prior.unmount()
+  const view = render(<div inert>{preview.modes}{preview.controls}</div>)
+  expect(view.container.textContent).toBe('PermissionModel')
+  expect(document.getElementById('old')).toBeNull()
+  fireEvent.click(screen.getByText('Permission'))
+  expect(action).not.toHaveBeenCalled()
 })
 
 it('leaves composition, modified Enter, blank text and commands for the editor', () => {

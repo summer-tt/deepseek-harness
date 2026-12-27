@@ -103,6 +103,15 @@ it('opens an editable Hero before allocation and adopts input once without chang
   })
   const field = page.locator('[data-pending-hero] textarea')
   const pendingCard = page.locator('[data-pending-hero]')
+  const heroGeometry = () => page.evaluate(() => {
+    const card = document.querySelector('[data-conversation-variant="main"] [data-composer-card]')!
+    const controls = [...card.querySelectorAll('button')].filter(el => !el.hidden && el.offsetWidth)
+    return [document.querySelector('[data-hero-workspace]')!, card.querySelector('[data-composer-input]')!, ...controls].map((el) => {
+      const { x, y, width, height } = el.getBoundingClientRect()
+      return [x, y, width, height].map(Math.round)
+    })
+  })
+  let pendingGeometry: number[][] = []
   let opening: Awaited<ReturnType<typeof pendingCard.boundingBox>> = null
   try {
     await page.evaluate(() => {
@@ -122,6 +131,9 @@ it('opens an editable Hero before allocation and adopts input once without chang
     await newButton(page).click()
     await expect.poll(() => allocations).toBe(1)
     expect(await field.inputValue()).toBe('abcd')
+    pendingGeometry = await heroGeometry()
+    expect(pendingGeometry[1]![2]).toBe(Math.round(opening!.width) - 4)
+    expect(pendingGeometry[1]![3]).toBe(52)
     expect(await selected(page)).toBe(original)
     const dir = process.env.DSH_UI_REVIEW_OUTPUT
     if (dir) {
@@ -150,6 +162,7 @@ it('opens an editable Hero before allocation and adopts input once without chang
     await page.screenshot({ path: join(output, 'ready.png') })
   }
   if (!opening) throw new Error('Missing pending composer card')
+  expect(await heroGeometry()).toEqual(pendingGeometry)
   for (const key of ['x', 'y', 'width', 'height'] as const) expect(Math.abs(ready[key] - opening[key])).toBeLessThanOrEqual(2)
   expect(await selected(page)).not.toBe(original)
   await page.keyboard.insertText('!')
@@ -157,6 +170,38 @@ it('opens an editable Hero before allocation and adopts input once without chang
   expect(allocations).toBe(1)
   await openDraft(other, original, scaffold)
   await expectInput(other, 'previous draft')
+  check()
+})
+
+it('keeps the native attachment rail and wrapped text in place across allocation', async () => {
+  const { pages: [page], check } = await windows()
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await create(page)
+  await page.locator('[data-draft-status="synced"]').waitFor()
+  const release = Promise.withResolvers<undefined>()
+  await page.route('**/api/session/allocateBlank', async (route) => {
+    await release.promise
+    await route.continue()
+  })
+  const rail = page.getByRole('group', { name: 'Pending attachments' })
+  const pending = page.locator('[data-pending-hero]')
+  const image = await readFile(new URL('../../../snapshots/session/read-image/workspace/red.png', import.meta.url))
+  const text = '连续输入中文，检查跨行换行位置。'.repeat(10)
+  const geometry = async () => {
+    await rail.locator('img').evaluate(async (img: HTMLImageElement) => { await img.decode() }, undefined, { timeout: 5000 })
+    return Promise.all([rail.boundingBox(), page.locator('[data-composer-card]').boundingBox()])
+  }
+  let opening
+  try {
+    await newButton(page).click()
+    await pending.locator('textarea').fill(text, { timeout: 5000 })
+    await pending.locator('input[type=file]').setInputFiles({ name: 'red.png', mimeType: 'image/png', buffer: image })
+    opening = await geometry()
+  } finally {
+    release.resolve(undefined)
+  }
+  await expectInput(page, text)
+  expect(await geometry()).toEqual(opening)
   check()
 })
 
