@@ -228,22 +228,22 @@ export function apply(ctx: ClientContext): void {
         // full catalog with a limited Host reply.
         const items = native === undefined ? choices : choices.concat(native)
         const index = (replyIndex ?? catalogIndex)?.update(items, keys) ?? new TextSearchIndex(items, keys, pinyinSearch)
-        const hits = index.search(sessionQuery)
+        const hits = index.searchTitles(sessionQuery)
         if (native === undefined) catalogIndex = index
         else replyIndex = index
         // Filter legacy inherited child titles. Only resolved native rows may
         // survive a successful Host reply, even if its list was empty.
         const resolved = new Map(native?.map(item => [item.sessionId, item]))
         if (!catalogQuery) {
-          const matched = new Set(hits)
+          const matched = new Set(hits.map(hit => hit.item))
           return rows(fileItems, [...resolved.values()].filter(item => matched.has(item)))
         }
-        const ranked = hits.map(item => ({
-          item,
+        const ranked = hits.map(({ item, skipped }) => ({
+          item, skipped,
           foreign: sessionRoute(item.sessionId) !== route,
           relevance: rank?.(item.displayTitle ?? item.label) ?? 0,
           updated: byId[item.sessionId]?.updatedAt ?? item.createdAt,
-        })).sort((a, b) => a.relevance - b.relevance || (rank ? b.updated - a.updated : 0)
+        })).sort((a, b) => Number(a.skipped) - Number(b.skipped) || a.relevance - b.relevance || (rank ? b.updated - a.updated : 0)
           || Number(a.foreign) - Number(b.foreign)
           || (native === undefined ? Number(b.item.sameWorkspace) - Number(a.item.sameWorkspace) : 0)
           || (!rank && (native === undefined || a.foreign) ? b.updated - a.updated : 0))

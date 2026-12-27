@@ -681,6 +681,24 @@ describe.skipIf(MODE === 'record')('web e2e: file and session references through
     await expect.poll(() => source.textContent()).toContain(title)
   }
 
+  it('finds compact titles and ordered spellings in the @@ menu', async () => {
+    const input = page.locator('[data-composer-input]').first()
+    const menu = page.getByRole('listbox', { name: 'Trigger suggestions' })
+    for (const [title, queries] of [
+      ['DSH 交付', ['DSH交付', 'dshjiaofu']],
+      ['fix tab issue', ['fixtabiss']],
+      ['排查 Mac 休眠后 DSH 会话重连异常', ['xiumiany', 'xiumianyich', 'xiumianyichang', 'dshchonglianyichang']],
+    ] as const) {
+      await renameSource(title)
+      for (const query of queries) {
+        await replaceReferenceQuery(page, input, `@@${query}`)
+        await menu.getByRole('option').filter({ hasText: title }).waitFor()
+        await page.keyboard.press('Escape')
+        await menu.waitFor({ state: 'hidden' })
+      }
+    }
+  })
+
   it('finds a renamed Session by pinyin and copies its original title and stable address', async () => {
     onTestFailed(() => saveFailureShot(page, 'web-e2e-reference-session-pinyin'))
     const title = 'DSH 修改协调者'
