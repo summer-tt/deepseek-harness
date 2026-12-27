@@ -1135,6 +1135,25 @@ interface SessionLogUploadRequest {
 type SessionLogUploadExclusion = (request: SessionLogUploadRequest) => boolean
 ```
 
+## Interactive model preferences
+
+The serving Host owns the selection. `agent-default-model` chooses the initial provider and model. A profile can specify per-model defaults on `session-controller`.
+
+```yaml
+- id: session-controller
+  config:
+    modelDefaults:
+      - provider: magpie
+        model: codex/gpt-6.3-astra
+        reasoningEffort: xhigh
+        speed: fast
+        contextWindow: 500000
+```
+
+Use one entry per native provider and model. A missing effort follows the existing `agent-default-model` effort on that route, then the provider default. The optional Host bridge `modelPreferenceControls` resolves supported speed and window values with `resolve`, snapshots the effective Session values with `read` and sets a blank's controls with `apply`. Providers without this bridge manage those controls themselves.
+
+Independent interactive opens restore the last confirmed route for the profile, Workspace ID and resolved preset. The Host stores each model's parameters separately in `session_model_preferences` after accepting an ordinary owner prompt. A draft edit, restoring a named blank, replaying a request, or sending through a child Agent does not update this history. An unavailable route stays visible for replacement. `session/modelPreferences` reads choices for an authorized Session. `session/resetModelPreferences` forgets parameters for the specified provider and model, or the whole target if both are omitted. Reset preserves the current Session.
+
 <!-- BEGIN GENERATED cordis-surface (gen-cordis-catalog.ts) — do not edit between markers -->
 
 <a id="cordis-surface"></a>
@@ -1281,7 +1300,7 @@ resolveAgent(sessionId: SessionId): Promise<ApiSessionAgentResult>
  * @param request - optional blank Session to reuse, location, Agent preset, and initial model.
  * @returns the created or reused Session identity and its preset when configured.
  */
-@Remote('create') create(request: SessionCreateRequest): Promise<SessionCreateValue>
+@Remote('create') async create(request: SessionCreateRequest): Promise<SessionCreateValue>
 
 /**
  * Allocate a Host-generated Session identity for one interactive open.
@@ -1338,7 +1357,7 @@ resolveAgent(sessionId: SessionId): Promise<ApiSessionAgentResult>
  * @param signal - cancel before entering the ordered creation step.
  * @returns the real Host Session identity.
  */
-@Remote('connectLocalBlank') connectLocalBlank(request: SessionLocalBlankRequest, signal: AbortSignal): Promise<SessionCreateValue>
+@Remote('connectLocalBlank') async connectLocalBlank(request: SessionLocalBlankRequest, signal: AbortSignal): Promise<SessionCreateValue>
 
 /**
  * Create under the exact identity and record the initial model before publishing a new Session.
@@ -1365,6 +1384,20 @@ async admitFirstPrompt(request: SessionFirstPromptRequest, hooks: SessionFirstPr
  * @throws RemoteError if the model or effort is unavailable.
  */
 validateInitialModelSelection(selection: ModelSelection): Promise<ModelSelection>
+
+/**
+ * Read picker choices for this Session's Workspace and actual Agent preset.
+ * @param request - interactive Session identity.
+ * @returns resolved defaults and remembered model configurations.
+ */
+@Remote('modelPreferences') modelPreferences(request: ModelPreferenceRequest): Promise<ModelPreferenceValue>
+
+/**
+ * Forget confirmed preferences without editing the active Session.
+ * @param request - interactive Session and optional model route.
+ * @returns updated picker choices.
+ */
+@Remote('resetModelPreferences') resetModelPreferences(request: ResetModelPreferenceRequest): Promise<ModelPreferenceValue>
 
 /**
  * Select one Session-local model after explicitly resuming the Session; save the default in the background.

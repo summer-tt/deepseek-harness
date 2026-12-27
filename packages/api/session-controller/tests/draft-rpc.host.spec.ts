@@ -8,7 +8,7 @@ import TypertGatewayService from '@deepseek-ai/dsh-api-gateway'
 import { LocalAttachmentStore } from '@deepseek-ai/dsh-attachment-local'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import LocalFileSystem from '@deepseek-ai/dsh-fs-local'
-import { LlmAdapter, type StreamChunk } from '@deepseek-ai/dsh-llm'
+import { LlmAdapter, type StreamChunk, type GenerateOptions, type ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import { SessionId, type Session } from '@deepseek-ai/dsh-session'
 import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import Storage from '@deepseek-ai/dsh-storage'
@@ -19,10 +19,11 @@ import TypertRegistry from '@deepseek-ai/dsh-typert-registry'
 import WorkspaceRegistry from '@deepseek-ai/dsh-workspace'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { configurationFixture } from '../../../settings/settings/tests/configuration-fixture.ts'
-import type { SessionRequestId } from '../src/types.ts'
+import type { ModelConfiguration, SessionRequestId } from '../src/types.ts'
 import { createSessionTestController } from './test-remote.ts'
 
 interface DraftOptions {
+  modelDefaults?: readonly ModelConfiguration[]
   directory?: string
   desktop?: boolean
 }
@@ -44,6 +45,7 @@ async function mount(root: Context, home: string, options: DraftOptions, session
   const workspace = await ctx.workspaceRegistry.create(home)
   const controller = await createSessionTestController(ctx, {
     defaultModelSelection: () => ({ provider: 'test', model: 'initial' }), cwd: home,
+    ...(options.modelDefaults === undefined ? {} : { modelDefaults: options.modelDefaults }),
     ...(options.desktop ? { historyCacheBudget: { historyCacheSessionMiB: 8, historyCachePageMiB: 64 } } : {}),
     ...(options.directory === undefined ? {} : { draftDirectory: options.directory && join(home, options.directory) }),
   })
@@ -61,6 +63,106 @@ async function harness(options: DraftOptions = { directory: 'drafts' }) {
     },
   }
 }
+
+function registerPicker(ctx: Context) {
+  vi.spyOn(ctx.agentDefaultModel, 'currentSelection').mockReturnValue({ provider: 'test', model: 'initial' })
+  const calls: GenerateOptions[] = []
+  const values = new Map<string, { speed: string; contextWindow: number }>()
+  ctx.provide('modelPreferenceControls', {
+    resolve: ({ speed, contextWindow }) => ({ speed: speed ?? 'standard', contextWindow: contextWindow ?? 272000 }),
+    read: ({ sessionId }) => values.get(sessionId) ?? {},
+    apply: ({ sessionId, speed, contextWindow }) => { values.set(sessionId, { speed: speed!, contextWindow: contextWindow! }) },
+  })
+  ctx.llm.registerAdapter(['test'], new class extends LlmAdapter {
+    override async listModels(provider: string) {
+      return ['alternate', 'initial'].map(id => ({ provider, id, name: id }))
+    }
+
+    override async resolveModel(provider: string, id: string) {
+      return { provider, id, name: id, reasoning: {
+        efforts: ['high', 'max'].map(name => ({ name, id: brandString<ReasoningEffortId>(name) })),
+        defaultEffort: brandString<ReasoningEffortId>('high'),
+      } }
+    }
+
+    override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+      calls.push(options)
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    }
+  }())
+  return { calls, values }
+}
+
+it('binds all controls on independent blanks, remembers only accepted input and isolates Workspace defaults', async () => {
+  const defaults = { provider: 'test', model: 'initial', reasoningEffort: 'max', speed: 'fast', contextWindow: 500000 }
+  const { ctx, controller, workspaceId, signal, home, restart } = await harness({ modelDefaults: [defaults] })
+  const { calls, values } = registerPicker(ctx)
+  const open = (openRequestId: string) => controller.allocateBlank({ workspaceId, openRequestId }, signal)
+  const { sessionId } = await open('preselect')
+  expect(ctx.agents.get(sessionId)?.model.current()).toMatchObject({ model: 'initial', reasoningEffort: 'max' })
+  expect(values.get(sessionId)).toEqual({ speed: 'fast', contextWindow: 500000 })
+  await controller.selectSessionModel({ sessionId, provider: 'test', model: 'initial', reasoningEffort: 'high' })
+  values.set(sessionId, { speed: 'standard', contextWindow: 872000 })
+  expect((await controller.modelPreferences({ sessionId })).selection).toEqual(defaults)
+  await open('preselect')
+  const request = { sessionId, mode: 'queue' as const, requestId: brandString<SessionRequestId>('send'),
+    content: [{ type: 'text' as const, text: 'first' }] }
+  await expect(controller.prompt({ ...request, content: [{ type: 'text', text: ' ' }] }, signal)).rejects.toThrow()
+  expect((await controller.modelPreferences({ sessionId })).selection).toEqual(defaults)
+  await controller.prompt(request, signal)
+  await expect.poll(() => calls[0]?.reasoningEffort).toBe('high')
+  const saved = { ...defaults, speed: 'standard', contextWindow: 872000, reasoningEffort: 'high' }
+  expect((await controller.modelPreferences({ sessionId })).selection).toEqual(saved)
+  const second = await open('second')
+  expect(values.get(second.sessionId)).toEqual({ speed: 'standard', contextWindow: 872000 })
+  await mkdir(join(home, 'other'))
+  const other = await ctx.workspaceRegistry.create(join(home, 'other'))
+  const fresh = await controller.allocateBlank({ workspaceId: other.id, openRequestId: 'separate' }, signal)
+  expect((await controller.modelPreferences(fresh)).selection).toEqual(defaults)
+  await controller.selectSessionModel({ sessionId: second.sessionId, provider: 'test', model: 'alternate', reasoningEffort: 'max' })
+  await controller.prompt({ ...request, sessionId: second.sessionId }, signal)
+  await controller.prompt(request, signal)
+  expect((await controller.modelPreferences(second)).selection.model).toBe('alternate')
+  await expect.poll(() => calls.length).toBe(2)
+  const cold = await restart()
+  registerPicker(cold.ctx)
+  const restored = await cold.controller.allocateBlank({ workspaceId, openRequestId: 'restart' }, signal)
+  const choices = await cold.controller.modelPreferences(restored)
+  expect(choices.selection.model).toBe('alternate')
+  expect(choices.models).toContainEqual({ ...saved, source: 'history' })
+  const reset = await cold.controller.resetModelPreferences({ sessionId: restored.sessionId, provider: 'test', model: 'initial' })
+  expect(reset.models).toContainEqual({ ...defaults, source: 'default' })
+  expect((await cold.controller.resetModelPreferences(restored)).selection).toEqual(defaults)
+  expect(cold.ctx.agents.get(restored.sessionId)?.model.current()?.model).toBe('alternate')
+})
+
+it('retries interrupted model initialization on the original allocation and leaves later edits untouched', async () => {
+  const { ctx, workspace, workspaceId, controller, signal } = await harness()
+  registerPicker(ctx)
+  const request = { workspaceId, openRequestId: 'interrupted' }
+  vi.spyOn(ctx.modelPreferenceControls, 'apply').mockImplementationOnce(() => { throw new Error('temporary outage') })
+  await expect(controller.allocateBlank(request, signal)).rejects.toThrow('temporary outage')
+  const restored = await controller.allocateBlank(request, signal)
+  expect(workspace.sessionIds).toEqual([restored.sessionId])
+  expect(ctx.agents.get(restored.sessionId)?.model.current()?.reasoningEffort).toBe('high')
+  await controller.selectSessionModel({ sessionId: restored.sessionId, provider: 'test', model: 'alternate' })
+  await controller.allocateBlank(request, signal)
+  expect(ctx.agents.get(restored.sessionId)?.model.current()?.model).toBe('alternate')
+})
+
+it('rejects an input when provider controls changed during admission, leaving preferences unchanged', async () => {
+  const { ctx, controller, workspaceId, signal } = await harness()
+  const { values } = registerPicker(ctx)
+  const { sessionId } = await controller.create({ workspaceId, useModelPreferences: true })
+  const admit = ctx.attachments.admitPromptContent.bind(ctx.attachments)
+  vi.spyOn(ctx.attachments, 'admitPromptContent').mockImplementationOnce(async (content) => {
+    values.set(sessionId, { speed: 'fast', contextWindow: 500000 })
+    return admit(content)
+  })
+  await expect(controller.prompt({ sessionId, requestId: brandString<SessionRequestId>('stale'), mode: 'queue',
+    content: [{ type: 'text', text: 'stale' }] }, signal)).rejects.toMatchObject({ code: 'session/reuse-conflict' })
+  expect((await controller.modelPreferences({ sessionId })).models.every(model => model.source === 'default')).toBe(true)
+})
 
 const changes = [
   ['model', (session: Session) => session.append('model/selection', { provider: 'test', model: 'alternate' })],
@@ -181,6 +283,60 @@ it('persists the configured marker without rewriting an existing draft document'
   expect(restored).toMatchObject({ configured: true, document })
   expect(restored.version).toBeGreaterThan(saved.version)
   expect((await cold.controller.listDrafts({ workspaceId }, signal)).items).toMatchObject([{ sessionId, configured: true }])
+})
+
+it('keeps per-preset drafts apart from confirmed preferences and ignores late preset replies', async () => {
+  const { ctx, controller, workspaceId, signal } = await harness({ directory: 'drafts' })
+  registerPicker(ctx)
+  await ctx.plugin(AgentPresets, { default: 'standard' })
+  await ctx.plugin({
+    inject: ['agentPresets'],
+    async *apply(owner: Context) {
+      for (const id of ['standard', 'other']) yield await owner.agentPresets.register({ id, plugins: [] })
+    },
+  })
+  const open = (openRequestId: string, agentPreset: string) => controller.allocateBlank({ workspaceId, openRequestId, agentPreset }, signal)
+  const first = await open('first', 'other')
+  await controller.selectSessionModel({ sessionId: first.sessionId, provider: 'test', model: 'alternate', reasoningEffort: 'max' })
+  await controller.prompt({ sessionId: first.sessionId, requestId: brandString<SessionRequestId>('preset'), mode: 'queue',
+    content: [{ type: 'text', text: 'remember' }] }, signal)
+  const { sessionId } = await open('switch', 'standard')
+  const agent = ctx.agents.get(sessionId)!
+  expect(agent.model.current()).toMatchObject({ model: 'initial', reasoningEffort: 'high' })
+  await controller.selectSessionModel({ sessionId, provider: 'test', model: 'initial', reasoningEffort: 'max' })
+  await ctx.agentPresets.select(agent, 'other')
+  expect((await controller.modelPreferences({ sessionId })).selection.model).toBe('alternate')
+  expect(agent.model.current()).toMatchObject({ model: 'alternate', reasoningEffort: 'max' })
+  await ctx.agentPresets.select(agent, 'standard')
+  expect((await controller.modelPreferences({ sessionId })).selection.reasoningEffort).toBe('high')
+  expect(agent.model.current()).toMatchObject({ model: 'initial', reasoningEffort: 'max' })
+  const delay = Promise.withResolvers<boolean>()
+  const catalog = vi.spyOn(ctx.llm, 'isModelInCatalog').mockImplementationOnce(() => delay.promise)
+  await ctx.agentPresets.select(agent, 'other')
+  await expect.poll(() => catalog.mock.calls.length).toBeGreaterThan(0)
+  await controller.selectSessionModel({ sessionId, provider: 'test', model: 'initial', reasoningEffort: 'high' })
+  delay.resolve(true)
+  await controller.modelPreferences({ sessionId })
+  expect(agent.model.current()).toMatchObject({ model: 'initial', reasoningEffort: 'high' })
+  const next = await open('rapid', 'standard')
+  const rapid = ctx.agents.get(next.sessionId)!
+  const late = Promise.withResolvers<boolean>()
+  catalog.mockImplementationOnce(() => late.promise)
+  await ctx.agentPresets.select(rapid, 'other')
+  await ctx.agentPresets.select(rapid, 'standard')
+  await controller.modelPreferences(next)
+  late.resolve(true)
+  await ctx.agentPresets.select(rapid, 'other')
+  await controller.modelPreferences(next)
+  expect(rapid.model.current()?.model).toBe('alternate')
+  vi.spyOn(ctx.modelPreferenceControls, 'apply').mockImplementationOnce(() => { throw new Error('interrupted preset') })
+  await ctx.agentPresets.select(rapid, 'standard')
+  await expect.poll(() => controller.modelPreferences(next).then(() => true, () => false)).toBe(true)
+  const retry = { sessionId: next.sessionId, requestId: brandString<SessionRequestId>('recover'), mode: 'queue' as const,
+    content: [{ type: 'text' as const, text: 'recover' }] }
+  await expect(controller.prompt(retry, signal)).rejects.toMatchObject({ code: 'session/reuse-conflict' })
+  await controller.selectSessionModel({ sessionId: next.sessionId, provider: 'test', model: 'alternate', reasoningEffort: 'max' })
+  await expect(controller.prompt(retry, signal)).resolves.toMatchObject({ accepted: true })
 })
 
 it('lists only the configured allocation when an explicit agent preset is supplied', async () => {
@@ -399,6 +555,8 @@ it.each([{ directory: 'drafts' }, { desktop: true }])('denies all draft operatio
   }
   const attempts = [
     async () => guest('allocateBlank').allocateBlank({ workspaceId, openRequestId: 'guest' }, signal),
+    async () => guest('modelPreferences').modelPreferences({ sessionId }),
+    async () => guest('resetModelPreferences').resetModelPreferences({ sessionId }),
     async () => guest('readDraft').readDraft({ sessionId }, signal),
     async () => guest('writeDraft').writeDraft({ sessionId, version: 0, document: '', summary: '', attachmentCount: 0 }, signal),
     async () => guest('listDrafts').listDrafts({ workspaceId }, signal),

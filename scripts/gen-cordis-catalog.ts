@@ -207,6 +207,7 @@ export const SERVICE_PAGE: Record<string, string> = {
  * subsystems page nor the model-visible runtime catalog publishes it.
  */
 export const SERVICE_WALK_EXEMPTIONS: Record<string, string> = {
+  modelPreferenceControls: 'optional external provider bridge documented in docs/subsystems/session.md under Interactive model preferences',
   cuaEnabled: 'profile activation for native providers and preview services — packages/computer-use/cua/README.md',
   cuaInputPreference: 'profile setting for native Computer Use — packages/computer-use/cua/README.md owns its storage and precedence',
   cuaPreviewPreference: 'profile setting for native Computer Use — packages/computer-use/cua/README.md owns its storage and the plugins it stops',
@@ -734,6 +735,9 @@ export const LINK_MAP: Readonly<Record<string, string>> = {
   SessionRespondReceipt: 'session.md',
   SessionRespondRequest: 'session.md',
   SessionSearchValue: 'session.md',
+  ModelPreferenceRequest: 'session.md',
+  ModelPreferenceValue: 'session.md',
+  ResetModelPreferenceRequest: 'session.md',
   SessionSelectModelRequest: 'session.md',
   SessionSelectModelValue: 'session.md',
   SessionProjectionHints: 'session.md',

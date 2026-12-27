@@ -19,6 +19,7 @@ import {
 } from './agent.ts'
 import { SessionCommandController, hasPromptContent } from './commands.ts'
 import { BlankAllocation } from './blank-allocation.ts'
+import { ModelPreferences } from './model-preferences.ts'
 import { SharedDraftStore } from './shared-drafts/index.ts'
 import type { SessionFirstPromptHooks, SessionFirstPromptRequest, SessionFirstPromptValue } from './first-prompt.ts'
 import { resolveSessionResource } from './session-resource.ts'
@@ -36,6 +37,7 @@ import type {
   DesktopHistoryVersionRange, HistoryChunkRequest,
   DesktopHistoryVersionReceipt,
   ModelSelection,
+  ModelConfiguration, ModelPreferenceRequest, ModelPreferenceValue, ResetModelPreferenceRequest,
   SessionAttachmentRequest,
   SessionAttachmentValue,
   SessionCancelRequest,
@@ -86,6 +88,8 @@ declare module '@deepseek-ai/cordis' {
 
 /** Session Controller deployment policy. */
 export interface Config {
+  /** Per-route defaults for interactive Sessions. */
+  readonly modelDefaults?: readonly ModelConfiguration[]
   /** Defaults to shared-drafts under the Host home when available. An empty string disables storage. */
   readonly draftDirectory?: string
   /** Moved to the `workspace-files` plugin; a value here fails configuration loading. */
@@ -101,6 +105,10 @@ export interface Config {
 }
 
 const fixedPolicy = {
+  modelDefaults: z.array(z.object({
+    provider: z.string().required(), model: z.string().required(), reasoningEffort: z.string(),
+    speed: z.string(), contextWindow: z.natural().min(1),
+  })),
   draftDirectory: z.string(),
   nativeOpen: z.never().description('Moved to the workspace-files plugin configuration.'),
   listWorkSliceMs: z.natural().min(1).default(16),
@@ -277,6 +285,9 @@ export class SessionController extends TypertRemoteService {
   private agents!: ApiSessionAgentController
   private commands!: SessionCommandController
   private allocation!: BlankAllocation
+  private readonly preferences: ModelPreferences
+  private readonly presets = new WeakMap<Session, string>()
+  private readonly switching = new WeakMap<Session, Promise<void>>()
   private readonly draftDirectory: string | undefined
   private readonly watchedDrafts = new Map<string, { store: SharedDraftStore; readers: number }>()
   private readonly draftSettings = new Map<string, Promise<void>>()
@@ -293,7 +304,9 @@ export class SessionController extends TypertRemoteService {
    */
   constructor(ctx: Context, config: Config) {
     super(ctx, 'sessionController', { namespace: 'session' })
-    const policy = resolveFixedPolicy(config)
+    const { modelDefaults, ...fixed } = config
+    const policy = resolveFixedPolicy(fixed)
+    this.preferences = new ModelPreferences(ctx, modelDefaults ?? [])
     // A profile that only customizes history budgets replaces the entire bundle config.
     // Resolve once per Host and never infer a home for standalone controllers.
     this.draftDirectory = config.draftDirectory === undefined ? ctx.get('dshHomePath')?.('shared-drafts') : policy.draftDirectory
@@ -306,7 +319,7 @@ export class SessionController extends TypertRemoteService {
     ctx.typert.resources.register('session', { resolve: resolveSessionResource })
     this.agents = new ApiSessionAgentController(ctx)
     this.agents.initialize()
-    this.commands = new SessionCommandController(ctx, this.agents, process.cwd())
+    this.commands = new SessionCommandController(ctx, this.agents, process.cwd(), this.preferences)
     this.allocation = new BlankAllocation(ctx, this.commands)
     ctx.effect(() => ctx.fileUploads.registerAgentResolver(async (sessionId) => {
       const result = await this.agents.resolveAgent(sessionId)
@@ -349,6 +362,8 @@ export class SessionController extends TypertRemoteService {
     }
     ctx.on('agent/created', publishAgentAvailability)
     ctx.on('agent/created', ({ agent, source }) => {
+      const preset = this.agents.presetForSession(agent.session)
+      if (preset !== undefined) this.presets.set(agent.session, preset)
       // A read-only draft snapshot may precede acquisition of the resumed Session writer.
       if (source === 'resume' && this.draftDirectory && agent.session.header.origin !== 'subagent'
         && agent.session.header.origin !== 'side') this.interactiveSessions.add(agent.session)
@@ -361,6 +376,23 @@ export class SessionController extends TypertRemoteService {
       ctx.emit('api-session/error', agent.id, errorChain(error))
     })
     ctx.on('session/event', (session, event) => {
+      if (event.type === 'model/selection' || event.type === 'agent-preset/selected') {
+        const agent = ctx.agents.get(session.id)
+        if (agent && agent.session === session) {
+          this.preferences.invalidate(agent)
+          if (event.type === 'agent-preset/selected') {
+            const previous = this.presets.get(session)
+            this.presets.set(session, event.data.agentPreset)
+            if (previous !== event.data.agentPreset && this.interactiveSessions.has(session)) {
+              const pending = this.preferences.initialize(agent, () => { ctx.fiber.assertActive() }, previous)
+              this.switching.set(session, pending)
+              void pending.catch(() => { ctx.logger.warn('Could not apply preset model preferences') }).finally(() => {
+                if (this.switching.get(session) === pending) this.switching.delete(session)
+              })
+            }
+          }
+        }
+      }
       if (this.interactiveSessions.has(session)
         && ['model/selection', 'permission/preset', 'agent-preset/selected'].includes(event.type)) {
         void this.recordConfiguration(session)
@@ -450,8 +482,22 @@ export class SessionController extends TypertRemoteService {
    * @returns the created or reused Session identity and its preset when configured.
    */
   @Remote('create')
-  create(request: SessionCreateRequest): Promise<SessionCreateValue> {
-    return this.commands.create(request)
+  async create(request: SessionCreateRequest): Promise<SessionCreateValue> {
+    const { workspaceId } = request
+    if (!request.useModelPreferences || !workspaceId || request.sessionId !== undefined || request.initialModelSelection !== undefined) {
+      return this.commands.create(request)
+    }
+    const check = (): void => {
+      if (principalOf(this.ctx.invocation) !== undefined || !this.ctx.remoteAccess.allows({ kind: 'workspace', id: workspaceId })) {
+        throw new RemoteError('remote-access/denied', 'Workspace access required.', { action: 'session/create', reason: 'no-allow' })
+      }
+    }
+    check()
+    const result = await this.commands.create(request)
+    await this.commands.initializePreferences(result.sessionId, check)
+    const live = this.ctx.sessions.get(result.sessionId)
+    if (live) this.interactiveSessions.add(live)
+    return result
   }
 
   /**
@@ -478,9 +524,9 @@ export class SessionController extends TypertRemoteService {
     authorize()
     const result = await this.allocation.allocate(request, authorize)
     const live = this.ctx.sessions.get(result.sessionId)
-    if (live && this.draftDirectory && !result.replayed) {
+    if (live) {
       this.interactiveSessions.add(live)
-      if (request.agentPreset !== undefined) await this.recordConfiguration(live)
+      if (!result.replayed && request.agentPreset !== undefined) await this.recordConfiguration(live)
     }
     authorize(result.sessionId)
     return result
@@ -648,9 +694,10 @@ export class SessionController extends TypertRemoteService {
    * @returns the real Host Session identity.
    */
   @Remote('connectLocalBlank')
-  connectLocalBlank(request: SessionLocalBlankRequest, signal: AbortSignal): Promise<SessionCreateValue> {
+  async connectLocalBlank(request: SessionLocalBlankRequest, signal: AbortSignal): Promise<SessionCreateValue> {
     const access = this.ctx.remoteAccess
     const authorize = (): void => {
+      signal.throwIfAborted()
       if (!access.allows({ kind: 'workspace', id: request.workspaceId })
         || (request.sessionId !== undefined && !access.allows({ kind: 'session', id: request.sessionId }))) {
         throw new RemoteError('remote-access/denied', 'This connection cannot open the selected blank.', {
@@ -658,7 +705,11 @@ export class SessionController extends TypertRemoteService {
         })
       }
     }
-    return this.commands.connectLocalBlank(request, signal, authorize)
+    const owner = principalOf(this.ctx.invocation) === undefined
+    const result = await this.commands.connectLocalBlank(request, signal, authorize, owner)
+    const live = this.ctx.sessions.get(result.sessionId)
+    if (owner && live) this.interactiveSessions.add(live)
+    return result
   }
 
   /**
@@ -706,6 +757,49 @@ export class SessionController extends TypertRemoteService {
    */
   validateInitialModelSelection(selection: ModelSelection): Promise<ModelSelection> {
     return this.commands.validateModelSelection(selection)
+  }
+
+  private async preferenceTarget(request: ModelPreferenceRequest, reset: boolean): Promise<ModelPreferenceValue> {
+    const { sessionId } = request
+    const check = (): void => {
+      const workspace = this.ctx.workspaceRegistry.list().find(item => item.sessionIds.includes(sessionId))
+      if (principalOf(this.ctx.invocation) !== undefined || !workspace
+        || !this.ctx.remoteAccess.allows({ kind: 'workspace', id: workspace.id })
+        || !this.ctx.remoteAccess.allows({ kind: 'session', id: sessionId })) {
+        throw new RemoteError('remote-access/denied', 'Model preferences require Workspace access.', {
+          action: reset ? 'session/resetModelPreferences' : 'session/modelPreferences', reason: 'no-allow',
+        })
+      }
+    }
+    check()
+    const result = await this.agents.resolveAgent(sessionId)
+    if ('error' in result) throw result.error
+    check()
+    await this.switching.get(result.agent.session)
+    check()
+    const value = await this.preferences.choices(result.agent, check, reset ? request : undefined)
+    check()
+    return value
+  }
+
+  /**
+   * Read picker choices for this Session's Workspace and actual Agent preset.
+   * @param request - interactive Session identity.
+   * @returns resolved defaults and remembered model configurations.
+   */
+  @Remote('modelPreferences')
+  modelPreferences(request: ModelPreferenceRequest): Promise<ModelPreferenceValue> {
+    return this.preferenceTarget(request, false)
+  }
+
+  /**
+   * Forget confirmed preferences without editing the active Session.
+   * @param request - interactive Session and optional model route.
+   * @returns updated picker choices.
+   */
+  @Remote('resetModelPreferences')
+  resetModelPreferences(request: ResetModelPreferenceRequest): Promise<ModelPreferenceValue> {
+    return this.preferenceTarget(request, true)
   }
 
   /**
@@ -797,6 +891,8 @@ export class SessionController extends TypertRemoteService {
       ...(principal === undefined ? {} : { principal }),
     }
     const { draftVersion } = request
+    const active = this.ctx.sessions.get(request.sessionId)
+    if (active && this.switching.has(active)) await this.switching.get(active)
     if (draftVersion === undefined) return this.commands.prompt(request, source)
     if (delivery !== undefined || !Number.isSafeInteger(draftVersion) || draftVersion < 1 || !request.content.length) {
       throw new RemoteError('gateway/bad-request', 'Invalid shared input submission.', {})

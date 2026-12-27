@@ -4,6 +4,7 @@ import type { ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
 import { continuationProjectionDefinition, type ContinuationState } from './continuation.ts'
 
 import { modelAvailable } from './catalog.ts'
+import type { ModelPreferences } from './model-preferences.ts'
 import { randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
@@ -110,6 +111,7 @@ export class SessionCommandController {
     private readonly ctx: Context,
     private readonly agents: ApiSessionAgentController,
     private readonly defaultCwd: string,
+    private readonly preferences?: ModelPreferences,
   ) {}
 
   /**
@@ -132,16 +134,41 @@ export class SessionCommandController {
    * @param request - local Workspace, optional blank Session identity and optional Agent preset.
    * @param signal - cancellation checked before creation and mutation.
    * @param authorize - recheck the caller's access before changing Session state.
+   * @param owner - only the Host owner may initialize from saved Workspace preferences.
    * @returns the created or restored Session identity and its preset when configured.
    */
-  async connectLocalBlank(request: SessionLocalBlankRequest, signal: AbortSignal, authorize: () => void): Promise<SessionCreateValue> {
+  async connectLocalBlank(request: SessionLocalBlankRequest, signal: AbortSignal, authorize: () => void,
+    owner = false): Promise<SessionCreateValue> {
     const { sessionId } = request
     const create = (): Promise<SessionCreateValue> => {
       signal.throwIfAborted()
       authorize()
-      return this.createAndAttach(request, true, { authorize, signal })
+      return this.createAndAttach(request, true, { authorize, signal }).then(async (result) => {
+        if (owner && sessionId === undefined) await this.initializePreferences(result.sessionId, authorize)
+        return result
+      })
     }
     return sessionId === undefined ? create() : this.agents.inOrder(sessionId, create)
+  }
+
+  /**
+   * Recover a partial allocation only while its original blank has no choice or input.
+   * @param id - allocated Session identity.
+   * @param authorize - recheck access before changing the blank.
+   * @param recovering - whether an interrupted allocation already attached the Session.
+   */
+  async initializePreferences(id: SessionId, authorize: () => void, recovering = false): Promise<void> {
+    if (!this.preferences) return
+    const agent = this.ctx.agents.get(id) ?? await this.resolveAgent(id)
+    authorize()
+    if (recovering) {
+      const view = this.ctx.sessionProjections.getProjections(agent.session, ['modelSelection'])
+      if ('error' in view) throw view.error
+      const boundary = this.ctx.agents.turnBoundaryOf(agent.session)
+      if (view.values.modelSelection?.next != null || boundary.openTurnStartSeq !== null || boundary.lastTurn !== 0
+        || agent.inbox.nextStep.length || agent.inbox.nextTurn.length) return
+    }
+    await this.preferences.initialize(agent, authorize)
   }
 
   private async createAndAttach(
@@ -225,6 +252,7 @@ export class SessionCommandController {
       const selected = await this.validateModelSelection(request)
       try {
         agent.model.select(selected)
+        this.preferences?.selected(agent)
       } catch (error) {
         this.rejectSelection(request, error)
       }
@@ -501,6 +529,8 @@ export class SessionCommandController {
     // Encoded images and image upload receipts both make an image prompt.
     const hasImage = admission.content.some(part => part.type === 'image')
     const admit = async (): Promise<SessionPromptValue> => {
+      const checkPreference = first === undefined && this.ctx.agents.turnBoundaryOf(agent.session).lastTurn === 0
+        ? this.preferences?.guard(agent) : undefined
       let checking = false
       try {
         if (first === undefined && this.hasPromptRequest(agent.session, request.requestId)) return { accepted: true }
@@ -531,6 +561,7 @@ export class SessionCommandController {
           )
         }
         beforeEnqueue?.()
+        checkPreference?.()
         using binding = this.ctx.fileUploads.bindPrompt(agent, admission.receiptIds, request.requestId)
         const expected = request.expectedTurn
         if (expected !== undefined) {
@@ -543,6 +574,9 @@ export class SessionCommandController {
         } else if (request.mode === 'steer') agent.steer(message)
         else agent.followup(message)
         binding.commit()
+        if (source.kind === 'user' && 'rpcId' in source && source.principal === undefined && first === undefined) {
+          await this.preferences?.confirm(agent).catch(() => { this.ctx.logger.warn('Could not remember the accepted model') })
+        }
       } catch (error) {
         if (checking) throw error
         if (this.hasPromptRequest(agent.session, request.requestId)) return { accepted: true }

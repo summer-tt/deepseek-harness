@@ -136,6 +136,8 @@ export const VIEWER_ENDPOINT_CLASSES = {
   'session/search': 'owner-only', // owner searches across Sessions
   'session/selectModel': 'owner-only', // legacy selection also changes the profile default
   'session/selectSessionModel': 'owner-only', // owner selects a Session model
+  'session/modelPreferences': 'owner-only', // preferences span Sessions in the Workspace
+  'session/resetModelPreferences': 'owner-only',
   'session/updateQueue': 'owner-only', // owner edits queued input
   'desktopFiles/applications': 'owner-only', // owner lists a Host file's desktop applications
   'sessionStatus/follow': 'owner-only', // owner reading reminders

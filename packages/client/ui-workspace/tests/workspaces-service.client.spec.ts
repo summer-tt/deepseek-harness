@@ -650,7 +650,7 @@ describe('UiWorkspaceService', () => {
       expect(b.sessions.retain).toHaveBeenCalledExactlyOnceWith(sid('created-default'), { source: 'mainView', facets: { conversation: true } })
     })
     expect(b.workspaces.initializeDefault).toHaveBeenCalledExactlyOnceWith(expect.any(AbortSignal))
-    expect(b.sessions.create).toHaveBeenCalledWith({ workspaceId: wid('default') })
+    expect(b.sessions.create).toHaveBeenCalledWith({ workspaceId: wid('default'), useModelPreferences: true })
     expect(b.notify).not.toHaveBeenCalled()
   })
 
@@ -1278,7 +1278,7 @@ describe('UiWorkspaceService', () => {
     expect(b.sessions.create.mock.calls).toEqual([
       [{ workspaceId: wid('a'), sessionId: sid('creator') }],
       [{ workspaceId: wid('a'), sessionId: sid('plain'), agentPreset: 'standard' }],
-      [{ workspaceId: wid('a'), agentPreset: 'ptc' }],
+      [{ workspaceId: wid('a'), agentPreset: 'ptc', useModelPreferences: true }],
     ])
   })
 
@@ -1366,7 +1366,7 @@ describe('UiWorkspaceService', () => {
     })
     missingMember.uiWorkspace.startSession()
     await vi.waitFor(() => {
-      expect(missingMember.sessions.create).toHaveBeenCalledWith({ workspaceId: wid('newer') })
+      expect(missingMember.sessions.create).toHaveBeenCalledWith({ workspaceId: wid('newer'), useModelPreferences: true })
     })
   })
 
@@ -1655,7 +1655,7 @@ describe('UiWorkspaceService', () => {
     await vi.waitFor(() => {
       expect(b.sessions.retain).toHaveBeenCalledExactlyOnceWith(sid('created-a'), { source: 'mainView', facets: { conversation: true } })
     })
-    expect(b.sessions.create).toHaveBeenCalledExactlyOnceWith({ workspaceId: wid('a') })
+    expect(b.sessions.create).toHaveBeenCalledExactlyOnceWith({ workspaceId: wid('a'), useModelPreferences: true })
   })
 
   it('restores a secondary window’s navigation without reading or overwriting the primary selection', () => {

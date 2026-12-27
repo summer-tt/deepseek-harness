@@ -119,10 +119,11 @@ export class BlankAllocation {
       if (result.sessionId !== sessionId) conflict(sessionId)
     }
     check(true)
-    const live = this.ctx.sessions.get(sessionId)
-    const header = existing ?? live?.header
+    const header = existing ?? this.ctx.sessions.get(sessionId)?.header
     if (!header || !this.matches(header, record, workspace)) conflict(sessionId)
     if (!record.created) {
+      await this.commands.initializePreferences(sessionId, () => { check(true) }, existing !== undefined)
+      const live = this.ctx.sessions.get(sessionId)
       if (live && !await this.ctx.sessions.flush(live)) {
         throw new RemoteError('gateway/internal', 'Could not confirm Session allocation persistence.', {})
       }

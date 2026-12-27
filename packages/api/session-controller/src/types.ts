@@ -82,9 +82,37 @@ export type PromptContentPart =
 
 /** Complete model selection for one Session. */
 export interface ModelSelection {
+  /** Provider identifier on the target Host. */
   readonly provider: string
+  /** Provider-local model identifier. */
   readonly model: string
+  /** Requested reasoning level when supported. */
   readonly reasoningEffort?: string
+}
+
+/** An effective model route and its supported provider controls. */
+export interface ModelConfiguration extends ModelSelection {
+  /** Provider-specific inference speed. */
+  readonly speed?: string
+  /** Provider-supported context size in tokens. */
+  readonly contextWindow?: number
+}
+
+/** The target is derived from the Session by the serving Host. */
+export interface ModelPreferenceRequest {
+  readonly sessionId: SessionId
+}
+
+/** Omit both route fields to forget the entire Workspace and preset preference. */
+export interface ResetModelPreferenceRequest extends ModelPreferenceRequest {
+  readonly provider?: string
+  readonly model?: string
+}
+
+/** Resolved choices for one interactive target. */
+export interface ModelPreferenceValue {
+  readonly selection: ModelConfiguration
+  readonly models: readonly (ModelConfiguration & { readonly source: 'history' | 'default' })[]
 }
 
 /** One client-requested mutation of a still-pending queue item. */
@@ -301,6 +329,8 @@ export interface SessionSearchValue {
 
 /** Request for a Session for a new conversation. */
 export interface SessionCreateRequest {
+  /** Opt in for an independent interactive Workspace creation. Named or explicitly seeded Sessions retain their choices. */
+  readonly useModelPreferences?: boolean
   /** Workspace the Session joins; exclusive with `cwd`. */
   readonly workspaceId?: WorkspaceId
   /** Directory the Session owns when no Workspace is named. */

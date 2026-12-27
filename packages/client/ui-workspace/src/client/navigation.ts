@@ -429,7 +429,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     readonly sessionId?: SessionId
     readonly agentPreset?: string
   }): Promise<SessionId> {
-    const sessionId = await this.sessions.create(request)
+    const sessionId = await this.sessions.create(request.sessionId === undefined ? { ...request, useModelPreferences: true } : request)
     const named = request.sessionId
     if (named !== undefined && named !== sessionId) {
       void this.sessions.refreshProjections(named).catch((reason: unknown) => {
