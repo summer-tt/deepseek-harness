@@ -4431,7 +4431,7 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'authorized bounded Session search results.',
       },
       {
-        signature: '@Remote(\'create\') create(request: SessionCreateRequest): Promise<SessionCreateValue>',
+        signature: '@Remote(\'create\') async create(request: SessionCreateRequest): Promise<SessionCreateValue>',
         description: 'Create one ordinary Session for a new conversation, reusing the named blank Session while it is reusable.',
         parameters: [{ name: 'request', description: 'optional blank Session to reuse, location, Agent preset, and initial model.' }],
         returns: 'the created or reused Session identity and its preset when configured.',
@@ -4473,7 +4473,7 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'the total size and either the next upload offset or base64 data at the requested offset.',
       },
       {
-        signature: '@Remote(\'connectLocalBlank\') connectLocalBlank(request: SessionLocalBlankRequest, signal: AbortSignal): Promise<SessionCreateValue>',
+        signature: '@Remote(\'connectLocalBlank\') async connectLocalBlank(request: SessionLocalBlankRequest, signal: AbortSignal): Promise<SessionCreateValue>',
         description: 'Connect an ordinary blank on the serving Host. A named blank must still exist and be reusable; refusal never creates a replacement or resets the named blank\'s configuration.',
         parameters: [{ name: 'request', description: 'local Workspace, optional blank identity, and requested preset.' }, { name: 'signal', description: 'cancel before entering the ordered creation step.' }],
         returns: 'the real Host Session identity.',
@@ -4498,6 +4498,18 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         parameters: [{ name: 'selection', description: 'requested model and optional explicit reasoning effort.' }],
         returns: 'the validated detached selection.',
         throws: ['RemoteError if the model or effort is unavailable.'],
+      },
+      {
+        signature: '@Remote(\'modelPreferences\') modelPreferences(request: ModelPreferenceRequest): Promise<ModelPreferenceValue>',
+        description: 'Read picker choices for this Session\'s Workspace and actual Agent preset.',
+        parameters: [{ name: 'request', description: 'interactive Session identity.' }],
+        returns: 'resolved defaults and remembered model configurations.',
+      },
+      {
+        signature: '@Remote(\'resetModelPreferences\') resetModelPreferences(request: ResetModelPreferenceRequest): Promise<ModelPreferenceValue>',
+        description: 'Forget confirmed preferences without editing the active Session.',
+        parameters: [{ name: 'request', description: 'interactive Session and optional model route.' }],
+        returns: 'updated picker choices.',
       },
       {
         signature: '@Remote(\'selectModel\') selectModel(request: SessionSelectModelRequest): Promise<SessionSelectModelValue>',
@@ -11021,6 +11033,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface ModelCatalogSelection {\n    readonly provider: string;\n    readonly model: string;\n    readonly reasoningEffort?: string;\n}',
   },
   {
+    name: 'ModelConfiguration',
+    declaration: 'export interface ModelConfiguration extends ModelSelection {\n    readonly speed?: string;\n    readonly contextWindow?: number;\n}',
+  },
+  {
     name: 'ModelMessageSource',
     declaration: 'export interface ModelMessageSource extends AssistantProviderMetadata {\n    kind: \'model\';\n}',
   },
@@ -11031,6 +11047,14 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'ModelModalityMap',
     declaration: 'export interface ModelModalityMap {\n    text: \'text\';\n    image: \'image\';\n}',
+  },
+  {
+    name: 'ModelPreferenceRequest',
+    declaration: 'export interface ModelPreferenceRequest {\n    readonly sessionId: SessionId;\n}',
+  },
+  {
+    name: 'ModelPreferenceValue',
+    declaration: 'export interface ModelPreferenceValue {\n    readonly selection: ModelConfiguration;\n    readonly models: readonly (ModelConfiguration & {\n        readonly source: \'history\' | \'default\';\n    })[];\n}',
   },
   {
     name: 'ModelProviderGroup',
@@ -11913,6 +11937,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface RequestUserInput {\n    readonly role: \'user\';\n    readonly content: UserMessage[\'content\'];\n    readonly id?: never;\n    readonly source?: never;\n}',
   },
   {
+    name: 'ResetModelPreferenceRequest',
+    declaration: 'export interface ResetModelPreferenceRequest extends ModelPreferenceRequest {\n    readonly provider?: string;\n    readonly model?: string;\n}',
+  },
+  {
     name: 'ResolvedAlwaysRetryPolicy',
     declaration: 'export interface ResolvedAlwaysRetryPolicy extends ResolvedRetryBackoff {\n    readonly mode: \'always\';\n}',
   },
@@ -12322,7 +12350,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SessionCreateRequest',
-    declaration: 'export interface SessionCreateRequest {\n    readonly workspaceId?: WorkspaceId;\n    readonly cwd?: string;\n    readonly sessionId?: SessionId;\n    readonly agentPreset?: string;\n    readonly initialModelSelection?: ModelSelection;\n}',
+    declaration: 'export interface SessionCreateRequest {\n    readonly useModelPreferences?: boolean;\n    readonly workspaceId?: WorkspaceId;\n    readonly cwd?: string;\n    readonly sessionId?: SessionId;\n    readonly agentPreset?: string;\n    readonly initialModelSelection?: ModelSelection;\n}',
   },
   {
     name: 'SessionCreateValue',

@@ -98,6 +98,7 @@ export interface TestSessionRemote {
 
 /** Dependencies and policy supplied by a Session Controller unit harness. */
 export interface TestSessionRemoteDefaults {
+  readonly modelDefaults?: readonly import('../src/types.ts').ModelConfiguration[]
   readonly defaultModelSelection: () => AgentModelSelection
   readonly cwd: string
   readonly historyCacheBudget?: SessionHistoryCacheBudget
@@ -405,6 +406,7 @@ async function installControllers(
       {
         ...defaults.listWorkSliceMs === undefined ? {} : { listWorkSliceMs: defaults.listWorkSliceMs },
         ...defaults.historyCacheBudget,
+        ...defaults.modelDefaults === undefined ? {} : { modelDefaults: defaults.modelDefaults },
         ...defaults.draftDirectory === undefined ? {} : { draftDirectory: defaults.draftDirectory },
       },
     )

@@ -278,6 +278,8 @@ export interface Config {
 ```ts config-catalog
 /** Session Controller deployment policy. */
 export interface Config {
+  /** Per-route defaults for interactive Sessions. */
+  readonly modelDefaults?: readonly ModelConfiguration[]
   /** Defaults to shared-drafts under the Host home when available. An empty string disables storage. */
   readonly draftDirectory?: string
   /** Moved to the `workspace-files` plugin; a value here fails configuration loading. */
@@ -290,6 +292,24 @@ export interface Config {
   readonly historyCacheSessionMiB?: number | Volatile<number>
   /** Maximum combined estimated inactive history and position weight per page, in MiB. */
   readonly historyCachePageMiB?: number | Volatile<number>
+}
+
+/** An effective model route and its supported provider controls. */
+export interface ModelConfiguration extends ModelSelection {
+  /** Provider-specific inference speed. */
+  readonly speed?: string
+  /** Provider-supported context size in tokens. */
+  readonly contextWindow?: number
+}
+
+/** Complete model selection for one Session. */
+export interface ModelSelection {
+  /** Provider identifier on the target Host. */
+  readonly provider: string
+  /** Provider-local model identifier. */
+  readonly model: string
+  /** Requested reasoning level when supported. */
+  readonly reasoningEffort?: string
 }
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-api-session-controller -->

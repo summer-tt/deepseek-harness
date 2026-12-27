@@ -582,6 +582,7 @@ export class ClientSessions implements ISessions {
    * @throws {SessionCreateError} with the requested id.
    */
   async create(opts: {
+    useModelPreferences?: boolean
     workspaceId?: WorkspaceId
     cwd?: string
     sessionId?: SessionId

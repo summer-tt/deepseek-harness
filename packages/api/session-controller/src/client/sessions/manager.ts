@@ -810,6 +810,7 @@ export class SessionManager {
   */
   async create(
     opts: {
+      useModelPreferences?: boolean
       workspaceId?: WorkspaceId
       cwd?: string
       sessionId?: SessionId
@@ -817,6 +818,7 @@ export class SessionManager {
     } = {},
   ): Promise<RemoteResult<{ sessionId: SessionId }>> {
     const shared = {
+      ...(opts.useModelPreferences ? { useModelPreferences: true } : {}),
       ...(opts.sessionId === undefined ? {} : { sessionId: opts.sessionId }),
       ...(opts.agentPreset === undefined ? {} : { agentPreset: opts.agentPreset }),
     }
