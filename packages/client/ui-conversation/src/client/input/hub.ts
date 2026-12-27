@@ -158,6 +158,10 @@ export class InputHub implements SessionInputResolver {
     else await this.flushDraft(id)
   }
 
+  draftReturnGeneration(id: SessionId): string | undefined {
+    return this.mounted.get(id)?.shell.sharedDraft?.returnGeneration
+  }
+
   hasDraftContent(id: SessionId): boolean {
     const shell = this.mounted.get(id)?.shell
     return !!shell && (!!shell.sharedDraft?.hasContent || !!shell.snapshot.draft || shell.snapshot.attachmentIds.length > 0)

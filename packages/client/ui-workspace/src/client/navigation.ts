@@ -1052,6 +1052,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     const previous = this.mainReference
     this.hero.finish()
     this.mainReference = reference
+    this.drafts.selected(reference.sessionId)
     // Both main references are held here, so the previous Session moves to the recent views without a gap.
     this.recentViews.show(reference.sessionId)
     previous?.release()

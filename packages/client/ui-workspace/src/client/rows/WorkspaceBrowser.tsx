@@ -21,7 +21,7 @@ import clsx from 'clsx'
 import { WorkspaceDialogs } from './WorkspaceDialogs.tsx'
 import {
   AnimatedRows, HoverCardGroup, IconArchiveCheckOutlineRegular, IconArchiveOffOutlineRegular, IconArchiveOutlineRegular,
-  IconChevronsUpDownOutlineRegular, IconClockOutlineRegular, IconCloseFillRegular,
+  IconChevronLeftOutlineRegular, IconChevronsUpDownOutlineRegular, IconClockOutlineRegular, IconCloseFillRegular, IconEditOutlineRegular,
   IconFlatListOutlineRegular, IconFolderCloseRegular, IconProjectAddOutlineRegular,
   IconQueueOutlineRegular, IconSearchOutlineRegular, IconSlidersTwoOutlineRegular,
   IconWorkspaceTreeOutlineRegular, Menu, Tooltip,
@@ -141,7 +141,8 @@ function useNativeDragAcceptance(active: boolean): void {
 }
 
 /** Grouping, ordering, and archived-filter menu; own open state so it resets with the wide chrome. */
-function ViewOptionsMenu({ groupBy, orderBy, archivedFilter, onGroupPick, onOrderPick, onArchivedFilterPick, t }: {
+function ViewOptionsMenu({ groupBy, orderBy, archivedFilter, onGroupPick, onOrderPick, onArchivedFilterPick, showDrafts, t }: {
+  showDrafts: WorkspaceBrowserProps['showDrafts']
   groupBy: SessionGroupBy
   orderBy: SessionOrderBy
   archivedFilter: ArchivedFilter
@@ -158,8 +159,9 @@ function ViewOptionsMenu({ groupBy, orderBy, archivedFilter, onGroupPick, onOrde
     else if (id === 'hide-archived') onArchivedFilterPick('default')
     else if (id === 'show-archived') onArchivedFilterPick('show')
     else if (id === 'only-archived') onArchivedFilterPick('only')
+    else if (id === 'drafts') showDrafts?.()
     setOpen(false)
-  }, [onArchivedFilterPick, onGroupPick, onOrderPick])
+  }, [onArchivedFilterPick, onGroupPick, onOrderPick, showDrafts])
   return (
     <Menu
       open={open}
@@ -178,6 +180,10 @@ function ViewOptionsMenu({ groupBy, orderBy, archivedFilter, onGroupPick, onOrde
         { id: 'hide-archived', label: t('viewOptions.hideArchived'), icon: <IconArchiveOffOutlineRegular /> },
         { id: 'show-archived', label: t('viewOptions.showArchived'), icon: <IconQueueOutlineRegular /> },
         { id: 'only-archived', label: t('viewOptions.onlyArchived'), icon: <IconArchiveCheckOutlineRegular /> },
+        ...showDrafts ? [
+          { type: 'separator' as const, id: 'drafts-separator' },
+          { id: 'drafts', label: t('draft.list'), icon: <IconEditOutlineRegular /> },
+        ] : [],
       ]}
       selectedIds={[
         groupBy,
@@ -1023,7 +1029,7 @@ export function WorkspaceBrowser({
   useStore,
   actions,
   startSession,
-  showDrafts, saveDraftAndStart, returnToDraft, useDraftReturn,
+  showDrafts, returnToDraft, useDraftReturn,
   open,
   retryTitleSync,
   requestSessionRename,
@@ -1450,8 +1456,17 @@ export function WorkspaceBrowser({
           </div>
         )}
         <div className={clsx(css.headerActions, wide && searchExpanded && css.headerActionsHidden)}>
+          {wide && canReturn && returnToDraft && !searchExpanded && (
+            <Tooltip label={t('draft.back')} side="bottom" delayMs={500} portal>
+              <button type="button" className={clsx(css.iconButton, css.wide)} data-testid="draft-back"
+                aria-label={t('draft.back')} onClick={returnToDraft}>
+                <IconChevronLeftOutlineRegular />
+              </button>
+            </Tooltip>
+          )}
           {wide && (
             <ViewOptionsMenu
+              showDrafts={showDrafts}
               groupBy={groupBy}
               orderBy={orderBy}
               archivedFilter={archivedFilter}
@@ -1498,13 +1513,6 @@ export function WorkspaceBrowser({
         />
       </div>
 
-      {wide && showDrafts && !searchExpanded && (
-        <div className={css.draftActions}>
-          <button type="button" data-testid="draft-list" onClick={showDrafts}>{t('draft.list')}</button>
-          {currentRowId && <button type="button" data-testid="draft-save-new" onClick={saveDraftAndStart}>{t('draft.saveNew')}</button>}
-          {canReturn && <button type="button" data-testid="draft-back" onClick={returnToDraft}>{t('draft.back')}</button>}
-        </div>
-      )}
       {/* The collapsed rail keeps search as its own 36px control. */}
       {!wide && <div className={css.search}>
         <Tooltip label={t('search')} shortcutKeys={searchShortcut?.keys} portal>
