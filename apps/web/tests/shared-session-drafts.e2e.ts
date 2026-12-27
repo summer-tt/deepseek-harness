@@ -102,37 +102,52 @@ it('opens an editable Hero before allocation and adopts input once without chang
     await release.promise
     await route.continue()
   })
-  const field = page.locator('[data-pending-hero] textarea')
+  const field = page.locator('[data-pending-hero] [data-composer-input]')
   const pendingCard = page.locator('[data-pending-hero]')
+  const heroGeometry = () => page.evaluate(() => {
+    const card = document.querySelector('[data-conversation-variant="main"] [data-composer-card]')!
+    const controls = [...card.querySelectorAll('button, [data-preview-control]')].filter(el => el.getBoundingClientRect().width)
+    return [document.querySelector('[data-hero-workspace]')!, card.querySelector('[data-composer-input]')!, ...controls].map((el) => {
+      const { x, y, width, height } = el.getBoundingClientRect()
+      return [x, y, width, height].map(Math.round)
+    })
+  })
+  let pendingGeometry: number[][] = []
+  let resident: Awaited<ReturnType<typeof field.elementHandle>>
   let opening: Awaited<ReturnType<typeof pendingCard.boundingBox>> = null
   try {
     await page.evaluate(() => {
       window.addEventListener('keydown', (event) => {
         if (event.code === 'KeyN') performance.mark('new-key')
       }, { capture: true })
-      window.addEventListener('focusin', (event) => {
-        if (event.target instanceof HTMLTextAreaElement && event.target.closest('[data-pending-hero]')) performance.mark('early-input')
-      })
     })
     await page.keyboard.press('Meta+Alt+KeyN')
     await field.waitFor({ timeout: 3000 })
-    expect(await field.evaluate(el => document.activeElement === el)).toBe(true)
+    resident = await field.elementHandle()
+    expect(await field.evaluate(el => el instanceof HTMLElement && el.isContentEditable && document.activeElement === el)).toBe(true)
     opening = await pendingCard.boundingBox()
     await page.keyboard.insertText('abcd')
     await page.keyboard.press('ArrowLeft')
     await newButton(page).click()
     await expect.poll(() => allocations).toBe(1)
-    expect(await field.inputValue()).toBe('abcd')
+    expect(await field.textContent()).toBe('abcd')
+    pendingGeometry = await heroGeometry()
+    expect(pendingGeometry[1]![2]).toBe(Math.round(opening!.width) - 4)
+    expect(pendingGeometry[1]![3]).toBe(52)
+    expect(await pendingCard.locator('[data-preview-control]').count()).toBeGreaterThan(0)
+    expect(await pendingCard.locator('[data-preview-control]').allTextContents()).toEqual(expect.arrayContaining(['']))
     expect(await selected(page)).toBe(original)
     const dir = process.env.DSH_UI_REVIEW_OUTPUT
     if (dir) {
-      const elapsed = await page.evaluate(() => performance.measure('focus', 'new-key', 'early-input').duration)
+      const elapsed = await page.evaluate(() => performance.measure('focus', 'new-key', 'dsh.newSession.focus').duration)
       await writeFile(join(dir, 'focus.json'), JSON.stringify({ keyToFocusMs: elapsed, allocationBlocked: true }))
       await page.screenshot({ path: join(dir, 'opening.png') })
     }
   } finally {
     release.resolve(undefined)
   }
+  await pendingCard.waitFor({ state: 'detached', timeout: 5000 })
+  expect(await editor(page).evaluate((el, before) => el === before, resident)).toBe(true)
   await expectInput(page, 'abcd')
   const ready = await editor(page).evaluate((el) => {
     const card = el.closest('[data-composer-card]')
@@ -151,6 +166,7 @@ it('opens an editable Hero before allocation and adopts input once without chang
     await page.screenshot({ path: join(output, 'ready.png') })
   }
   if (!opening) throw new Error('Missing pending composer card')
+  expect(await heroGeometry()).toEqual(pendingGeometry)
   for (const key of ['x', 'y', 'width', 'height'] as const) expect(Math.abs(ready[key] - opening[key])).toBeLessThanOrEqual(2)
   expect(await selected(page)).not.toBe(original)
   await page.keyboard.insertText('!')
@@ -158,6 +174,82 @@ it('opens an editable Hero before allocation and adopts input once without chang
   expect(allocations).toBe(1)
   await openDraft(other, original, scaffold)
   await expectInput(other, 'previous draft')
+  check()
+})
+
+it('keeps the native attachment rail, wrapped text and mixed paste caret in place across allocation', async () => {
+  const { pages: [page], check } = await windows()
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await create(page)
+  await page.locator('[data-draft-status="synced"]').waitFor()
+  const release = Promise.withResolvers<undefined>()
+  await page.route('**/api/session/allocateBlank', async (route) => {
+    await release.promise
+    await route.continue()
+  })
+  const rail = page.getByRole('group', { name: 'Pending attachments' })
+  const pending = page.locator('[data-pending-hero]')
+  const image = await readFile(new URL('../../../snapshots/session/read-image/workspace/red.png', import.meta.url))
+  const text = '连续输入中文，检查跨行换行位置。'.repeat(10)
+  const geometry = async () => {
+    await rail.locator('img').evaluate(async (img: HTMLImageElement) => { await img.decode() }, undefined, { timeout: 5000 })
+    return Promise.all([rail.boundingBox(), page.locator('[data-composer-card]').boundingBox()])
+  }
+  let opening
+  try {
+    await newButton(page).click()
+    const field = pending.locator('[data-composer-input]')
+    await field.waitFor({ timeout: 5000 })
+    await page.keyboard.insertText(`${text}xy`)
+    await page.keyboard.press('ArrowLeft')
+    await page.keyboard.press('Shift+ArrowLeft')
+    expect(await page.evaluate(() => window.getSelection()?.toString())).toBe('x')
+    await field.evaluate((el, bytes) => {
+      const clipboardData = new DataTransfer()
+      clipboardData.setData('text/plain', '粘贴')
+      clipboardData.items.add(new File([new Uint8Array(bytes)], 'red.png', { type: 'image/png' }))
+      el.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }))
+    }, [...image])
+    expect(await field.textContent()).toBe(`${text}粘贴y`)
+    opening = await geometry()
+    await page.keyboard.press('Enter')
+    expect(await field.getAttribute('aria-readonly')).not.toBe('true')
+  } finally {
+    release.resolve(undefined)
+  }
+  await pending.waitFor({ state: 'detached', timeout: 5000 })
+  await expectInput(page, `${text}粘贴y`)
+  expect(await geometry()).toEqual(opening)
+  await page.keyboard.insertText('!')
+  await expectInput(page, `${text}粘贴!y`)
+  check()
+})
+
+it('keeps the opening editor focused through IME confirmation after the Host is ready', async () => {
+  const { pages: [page], check } = await windows()
+  const previous = await create(page)
+  await page.locator('[data-draft-status="synced"]').waitFor()
+  const ime = await page.context().newCDPSession(page)
+  await page.evaluate(() => { performance.clearMarks('dsh.newSession.bound') })
+  const release = Promise.withResolvers<undefined>()
+  await page.route('**/api/session/allocateBlank', async (route) => {
+    await release.promise
+    await route.continue()
+  })
+  const pending = page.locator('[data-pending-hero] [data-composer-input]')
+  try {
+    await newButton(page).click()
+    await pending.waitFor({ timeout: 3000 })
+    await ime.send('Input.imeSetComposition', { text: 'zhong', selectionStart: 5, selectionEnd: 5 })
+  } finally { release.resolve(undefined) }
+  await page.waitForFunction(() => performance.getEntriesByName('dsh.newSession.bound').length > 0, undefined, { timeout: 5000 })
+  expect(await selected(page)).toBe(previous)
+  const field = await pending.elementHandle({ timeout: 3000 })
+  await ime.send('Input.insertText', { text: '中文' })
+  await pending.waitFor({ state: 'detached', timeout: 5000 })
+  expect(await editor(page).evaluate((el, before) => el === before && el === document.activeElement, field)).toBe(true)
+  await expectInput(page, '中文')
+  expect(await selected(page)).not.toBe(previous)
   check()
 })
 
@@ -170,10 +262,17 @@ it('cancels or delivers a pending plain message only in the newly selected Sessi
     await release.promise
     await route.continue()
   })
-  const field = page.locator('[data-pending-hero] textarea')
+  const field = page.locator('[data-pending-hero] [data-composer-input]')
   const settled = scaffold.whenTurnSettled()
   try {
     await newButton(page).click()
+    await field.fill('Edit this')
+    await field.press('Shift+Enter')
+    await page.keyboard.insertText('next')
+    expect(await field.innerText()).toBe('Edit this\nnext')
+    await field.press('Control+Enter')
+    await field.press('Meta+Enter')
+    expect(await field.isEditable()).toBe(true)
     await field.fill('Edit this')
     await field.press('Enter')
     await page.getByRole('button', { name: 'Cancel send', exact: true }).click({ timeout: 3000 })
@@ -201,7 +300,7 @@ it('keeps the editable Hero on failure and resumes the local draft after returni
   await page.locator('[data-draft-status="synced"]').waitFor()
   await page.route('**/api/session/allocateBlank', route => route.fulfill({ status: 422 }), { times: 1 })
   await newButton(page).click()
-  const field = page.locator('[data-pending-hero] textarea')
+  const field = page.locator('[data-pending-hero] [data-composer-input]')
   await field.fill('Not lost')
   await page.locator('[data-pending-hero]').getByRole('button', { name: 'Retry' }).waitFor({ timeout: 5000 })
   if (process.env.DSH_UI_REVIEW_OUTPUT) {

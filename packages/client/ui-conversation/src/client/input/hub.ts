@@ -152,6 +152,11 @@ export class InputHub implements SessionInputResolver {
     else shell.persistCurrentDraft()
   }
 
+  canLeaveImmediately(id: SessionId): boolean {
+    const shared = this.mounted.get(id)?.shell.sharedDraft
+    return !!shared && !this.parkedImages.has(id) && !shared.blocked && shared.confirmedEditor
+  }
+
   async flushForNavigation(id: SessionId): Promise<void> {
     const shared = this.mounted.get(id)?.shell.sharedDraft
     if (shared && !this.parkedImages.has(id)) await shared.flushForNavigation()

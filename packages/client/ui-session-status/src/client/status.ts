@@ -1,6 +1,6 @@
 /** Client Session status table: running state, the effective pending interaction, and shared reading reminders. */
 import { Service, type Context } from '@deepseek-ai/cordis'
-import type { ISessions, SessionBinding, SessionListState, SessionSummary } from '@deepseek-ai/dsh-api-session-controller/client'
+import type { ISessions, SessionBinding } from '@deepseek-ai/dsh-api-session-controller/client'
 import type {} from '@deepseek-ai/dsh-api-remotes/client'
 import { notifySubscribers } from '@deepseek-ai/dsh-client-store'
 import type { HostObservable, SnapshotSelectorHook } from '@deepseek-ai/dsh-client-ui-slots/client'
@@ -147,25 +147,28 @@ export class UiSessionStatus extends Service implements HostObservable<SessionSt
 
   private reconcileStatus(): void {
     const list = this.sessions.list.getSnapshot()
-    const present = new Map(Object.entries(list.byId) as [SessionId, SessionSummary][])
-    const listed = new Set(list.ids)
-    for (const [id, row] of present) {
+    const ids = Object.keys(list.byId) as SessionId[]
+    let main: SessionId | undefined
+    let listed: Set<SessionId> | undefined
+    for (const id of ids) {
+      const row = list.byId[id]
+      if (!row) continue
+      if (main === undefined && (row.retainedBy.mainView ?? 0) > 0) main = row.id
       // Subagent catalog rows and retained subagent fallback rows carry display fallbacks; only a
       // Host-confirmed availability establishes or replaces their running state.
-      if (!listed.has(id) && row.agentAvailable === undefined) continue
+      if (row.agentAvailable === undefined && !(listed ??= new Set(list.ids)).has(id)) continue
       this.running.set(id, row.running)
     }
     for (const id of this.running.keys()) {
-      if (present.has(id)) continue
+      if (Object.hasOwn(list.byId, id)) continue
       if (list.phase === 'ready' || isRelaySession(id)) this.running.delete(id)
     }
-    this.followMainView(list)
-    this.publishStatus()
+    this.followMainView(main)
+    this.publishStatus(ids)
   }
 
   /** Hide natural reminders only for the current history generation displayed by the main conversation. */
-  private followMainView(list: SessionListState): void {
-    const id = Object.values(list.byId).find(row => (row.retainedBy.mainView ?? 0) > 0)?.id
+  private followMainView(id: SessionId | undefined): void {
     const binding = id === undefined ? undefined : this.sessions.binding(id)
     if (binding === this.viewedBinding) return
     this.releaseViewed()
@@ -187,14 +190,13 @@ export class UiSessionStatus extends Service implements HostObservable<SessionSt
     this.releaseViewed = () => { releaseSession(); releaseWindow(); releaseView() }
   }
 
-  private publishStatus(): void {
+  private publishStatus(catalog = Object.keys(this.sessions.list.getSnapshot().byId) as SessionId[]): void {
     const pending = this.pendingInteractions.getSnapshot()
     const reading = this.reading.state.getSnapshot().items
-    const list = this.sessions.list.getSnapshot()
     // The visible, focused main view acknowledges its open Session's completions; hiding them meanwhile avoids a flash.
     const viewing = viewVisible() && this.displaying ? this.viewedBinding?.sessionId : undefined
     const ids = new Set<SessionId>([
-      ...(Object.keys(list.byId) as SessionId[]),
+      ...catalog,
       ...this.running.keys(),
       ...pending.keys(),
       ...(Object.keys(reading) as SessionId[]),

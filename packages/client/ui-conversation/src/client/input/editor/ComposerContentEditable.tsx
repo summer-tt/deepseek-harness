@@ -8,7 +8,7 @@
  */
 import { useLayoutEffect, useRef } from 'react'
 import type { HTMLAttributes, ReactNode, RefObject } from 'react'
-import type { LexicalEditor } from 'lexical'
+import { $getSelection, $setSelection, type LexicalEditor } from 'lexical'
 
 /** Host props: the editor binding plus the div passthroughs the bar owns. */
 export interface ComposerContentEditableProps extends HTMLAttributes<HTMLDivElement> {
@@ -37,7 +37,11 @@ export function ComposerContentEditable({
     if (editor === null || el === null) return
     if (editor.getRootElement() === null) {
       onEditorBinding?.(true)
+      // Replacing the document in an already focused div collapses its DOM range.
+      // Keep the incoming editor's selection through that replacement.
+      const selection = el.ownerDocument.activeElement === el ? editor.read($getSelection) : null
       editor.setRootElement(el)
+      if (selection) editor.update(() => { $setSelection(selection.clone()) }, { discrete: true })
     }
     return () => {
       if (editor.getRootElement() !== el) return

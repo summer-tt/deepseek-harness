@@ -424,6 +424,7 @@ export type RowToast =
   | { kind: 'createFailed'; message: string }
   | { kind: 'draftSent' }
   | { kind: 'draftKept' }
+  | { kind: 'sendCancelled' }
 
 /** The notice on display; `seq` keys remounts so a repeated notice restarts its hold. */
 export type RowToastState = RowToast & { seq: number }

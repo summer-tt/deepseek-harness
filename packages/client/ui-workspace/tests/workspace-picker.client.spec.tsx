@@ -155,19 +155,140 @@ function chooseAdd(): void {
 }
 
 describe('WorkspacePicker', () => {
-  it('searches Hosts and skips offline targets while keeping focus in the field', async () => {
+  it('displays a scoped directory immediately on reopen and refreshes it in the background', async () => {
+    const active: SessionHostInfo = { ref: { providerId: 'zen', hostId: 'remote' }, label: 'Peer', phase: 'ready', generation: 1,
+      capabilities: { connectBlank: true } }
+    const host = { draftScope: 'scope' }
+    const revision = [workspace('example')]
+    const next = Promise.withResolvers<WorkspaceSnapshot>()
+    const readTargets = vi.fn(async () => workspaceState(revision)).mockResolvedValueOnce(workspaceState(revision))
+      .mockReturnValueOnce(next.promise).mockRejectedValueOnce(new Error('revoked'))
+    const reportFailure = vi.fn()
+    function show(open: boolean) {
+      return <HeroWorkspace active={active} workspaceMenuOpen={open} reportFailure={reportFailure}
+        readTargets={readTargets} workspaceRevision={revision} resolveHost={() => host} createOnHost={vi.fn()}
+        renderHostTarget={({ directory }) => typeof directory === 'string' ? directory : directory[0]?.title}>fallback</HeroWorkspace>
+    }
+    const view = render(show(false))
+    view.rerender(show(true))
+    await screen.findByText('example')
+    view.rerender(show(false))
+    view.rerender(show(true))
+    expect(screen.getByText('example')).toBeTruthy()
+    expect(readTargets).toHaveBeenCalledTimes(2)
+    await act(async () => { next.resolve(workspaceState([workspace('latest')])) })
+    expect(screen.getByText('latest')).toBeTruthy()
+    view.rerender(show(false))
+    view.rerender(show(true))
+    expect(screen.getByText('latest')).toBeTruthy()
+    await screen.findByText('unavailable')
+    expect(reportFailure).toHaveBeenCalledOnce()
+    view.rerender(show(false))
+    view.rerender(show(true))
+    expect(screen.getByText('loading')).toBeTruthy()
+    await screen.findByText('example')
+  })
+
+  it.each(['scope', 'adapter', 'generation', 'ownership', 'directory', 'offline', 'denied', 'unscoped'])(
+    'does not reuse a directory after %s changes', async (reason) => {
+      const active: SessionHostInfo = { ref: { providerId: 'zen', hostId: 'remote' }, label: 'Peer', phase: 'ready', generation: 1,
+        capabilities: { connectBlank: true } }
+      let host = { draftScope: reason === 'unscoped' ? '' : 'scope' }
+      let revision = [workspace('example')]
+      const readTargets = vi.fn(async () => workspaceState(revision))
+      const reportFailure = vi.fn()
+      function show(open: boolean, current = active) {
+        return <HeroWorkspace active={current} workspaceMenuOpen={open} reportFailure={reportFailure}
+          readTargets={readTargets} workspaceRevision={revision} resolveHost={() => host} createOnHost={vi.fn()}
+          renderHostTarget={({ directory }) => typeof directory === 'string' ? directory : directory[0]?.title}>fallback</HeroWorkspace>
+      }
+      const view = render(show(true))
+      await screen.findByText('example')
+      view.rerender(show(false))
+      if (reason === 'scope') host.draftScope = 'new'
+      if (reason === 'adapter') host = { ...host }
+      if (reason === 'directory') revision = [workspace('replacement')]
+      if (reason === 'offline') view.rerender(show(false, { ...active, phase: 'offline' }))
+      if (reason === 'denied') view.rerender(show(false, { ...active, capabilities: { connectBlank: false } }))
+      view.rerender(show(true, { ...active, generation: reason === 'generation' ? 2 : 1,
+        ...(reason === 'ownership' && { ownershipRevision: 1 }) }))
+      expect(screen.getByText('loading')).toBeTruthy()
+      await screen.findByText(revision[0]!.title)
+      expect(readTargets).toHaveBeenCalledTimes(2)
+    })
+
+  it.each(['mouse', 'touch'])('omits search on %s open with a single workspace or loading directory', (pointerType) => {
+    const b = mount([workspace('one')])
+    b.setOpen(false)
+    fireEvent.pointerDown(b.anchor, { pointerType })
+    b.setOpen(true)
+    expect(screen.queryByRole('searchbox')).toBeNull()
+    b.setDirectory('loading')
+    expect(screen.queryByRole('searchbox')).toBeNull()
+    b.anchor.focus()
+    b.setDirectory([workspace('one'), workspace('two')])
+    const field = screen.getByRole('searchbox')
+    expect(document.activeElement).toBe(b.anchor)
+    field.focus()
+    fireEvent.change(field, { target: { value: 'two' } })
+    b.setDirectory([workspace('one')])
+    expect(document.activeElement).toBe(field)
+    expect(screen.getByRole<HTMLInputElement>('searchbox').value).toBe('two')
+    b.setOpen(false)
+    fireEvent.keyDown(b.anchor, { key: 'Enter' })
+    b.setOpen(true)
+    expect(screen.getByRole('searchbox')).toBe(document.activeElement)
+  })
+
+  function mountHostMenu(switchHost: Parameters<typeof HeroHost>[0]['switchHost']) {
     const local: SessionHostInfo = { ref: LOCAL_HOST_REF, label: 'Local Host', phase: 'ready', generation: 1,
       capabilities: { connectBlank: true } }
     const remote = { ...local, label: 'Edge', ref: { providerId: 'zen', hostId: 'edge' } }
     const hosts = [local, { ...remote, phase: 'offline' as const, ref: { ...remote.ref, hostId: 'down' } }, remote]
-    const switchHost = vi.fn(async () => {}).mockRejectedValueOnce(new Error('Connection failed'))
     render(<HeroHost draftAvailable={false} useHeroHosts={hook({ hosts, pendingProviders: [] })} useOpeningHero={hook(null)}
+      useEmptyHero={hook(null)} returnFromEmpty={vi.fn()}
       useSessions={hook(sessions)} useWorkspaces={hook(workspaceState([]))}
       useSessionStatus={hook(noPendingInteraction)} useSessionRetainInfo={() => undefined}
       usePanelInfo={usePanelInfo} useContextMenu={contextMenuHook()} useResource={useResource}
       {...allowAllAccess} {...responsiveHooks()} {...themeHooks()}
       owner={vi.fn()} readTargets={vi.fn()} createOnHost={vi.fn()} switchHost={switchHost} reportFailure={vi.fn()}
       renderWorkspace={() => null} t={t}>{null}</HeroHost>)
+    return remote
+  }
+
+  it('aborts a pending Host switch on Escape and ignores its late completion after reopening', async () => {
+    const first = Promise.withResolvers<undefined>()
+    const second = Promise.withResolvers<undefined>()
+    const switchHost = vi.fn<Parameters<typeof HeroHost>[0]['switchHost']>()
+      .mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise)
+    const remote = mountHostMenu(switchHost)
+    const trigger = screen.getByTestId<HTMLButtonElement>('hero-host')
+    const choose = () => {
+      fireEvent.click(trigger)
+      const field = screen.getByRole('searchbox', { name: '搜索 Host' })
+      fireEvent.keyDown(field, { key: 'ArrowDown' })
+      fireEvent.keyDown(field, { key: 'Enter' })
+      return field
+    }
+    const field = choose()
+    expect(switchHost).toHaveBeenCalledExactlyOnceWith(remote.ref, expect.any(AbortSignal))
+    expect(switchHost.mock.calls[0]![1].aborted).toBe(false)
+    fireEvent.keyDown(field, { key: 'Escape' })
+    expect(switchHost.mock.calls[0]![1].aborted).toBe(true)
+    expect(screen.queryByRole('searchbox')).toBeNull()
+    expect(trigger.disabled).toBe(false)
+    const reopened = choose()
+    expect(switchHost).toHaveBeenCalledTimes(2)
+    await act(async () => { first.resolve(undefined) })
+    expect(screen.getByRole('searchbox')).toBe(reopened)
+    expect(switchHost.mock.calls[1]![1].aborted).toBe(false)
+    await act(async () => { second.resolve(undefined) })
+    expect(screen.queryByRole('searchbox')).toBeNull()
+  })
+
+  it('searches Hosts and skips offline targets while keeping focus in the field', async () => {
+    const switchHost = vi.fn(async () => {}).mockRejectedValueOnce(new Error('Connection failed'))
+    const remote = mountHostMenu(switchHost)
     fireEvent.click(screen.getByTestId('hero-host'))
     const field = screen.getByRole('searchbox', { name: '搜索 Host' })
     const highlighted = () => document.getElementById(field.getAttribute('aria-activedescendant')!)
@@ -268,8 +389,43 @@ describe('WorkspacePicker', () => {
     fireEvent.click(screen.getByRole('menuitem', { name: '添加工作区…' }))
     expect(open).toHaveBeenCalledOnce()
     expect(picker.probe.owner?.open).toBe(false)
-    added(wid('new'))
+    await act(async () => { added(wid('new')) })
     expect(createOnHost).toHaveBeenCalledWith(remote.ref, wid('new'))
+  })
+
+  it('offers only the remote add action for an empty Host and removes it on lost access', async () => {
+    const remote: SessionHostInfo = { ref: { providerId: 'zen', hostId: 'remote' }, label: 'Peer', phase: 'ready', generation: 1,
+      capabilities: { connectBlank: true } }
+    const createOnHost = vi.fn(async () => {})
+    const readTargets = vi.fn(async () => workspaceState([]))
+    const reportFailure = vi.fn()
+    const open = vi.fn()
+    let added!: (id: WorkspaceId) => void
+    type Target = Parameters<NonNullable<Parameters<typeof HeroWorkspace>[0]['renderHostTarget']>>[0]
+    let target!: Target
+    function show(active: SessionHostInfo) {
+      return <HeroWorkspace active={active} workspaceMenuOpen reportFailure={reportFailure} createOnHost={createOnHost}
+        readTargets={readTargets} resolveHost={() => ({ renderWorkspaceAdder: (props) => {
+          added = props.onAdded
+          return props.renderTarget(open)
+        } })} renderHostTarget={(options) => { target = options; return null }}>fallback</HeroWorkspace>
+    }
+    const view = render(show(remote))
+    await waitFor(() => { expect(target.directory).toEqual([]) })
+    const picker = mount([workspace('local')], vi.fn(), occupancySource(), undefined, target.onAddWorkspace, undefined,
+      target.directory, target.allowAddWorkspace)
+    expect(screen.queryByText('local')).toBeNull()
+    expect(screen.queryByRole('searchbox')).toBeNull()
+    chooseAdd()
+    expect(open).toHaveBeenCalledOnce()
+    expect(picker.probe.owner?.open).toBe(false)
+    await act(async () => { added(wid('new')) })
+    expect(createOnHost).toHaveBeenCalledExactlyOnceWith(remote.ref, wid('new'))
+    expect(readTargets).toHaveBeenCalledTimes(2)
+    view.rerender(show({ ...remote, capabilities: { connectBlank: false } }))
+    expect(target.directory).toBe('unavailable')
+    expect(target.allowAddWorkspace).toBe(false)
+    expect(target.onAddWorkspace).toBeUndefined()
   })
 
   it('accepts a newly added local workspace while the Hero is pending and the menu is closed', () => {

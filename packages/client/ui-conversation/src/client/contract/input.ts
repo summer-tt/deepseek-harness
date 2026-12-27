@@ -248,6 +248,8 @@ export interface SessionInput extends InputTarget {
 export interface SessionInputResolver {
   flushDraft?(id: import('@deepseek-ai/dsh-session/types').SessionId): Promise<void>
   flushForNavigation?(id: import('@deepseek-ai/dsh-session/types').SessionId): Promise<void>
+  /** Whether the current editor is confirmed and needs no save before synchronous navigation. */
+  canLeaveImmediately?(id: import('@deepseek-ai/dsh-session/types').SessionId): boolean
   /** Establish the target draft baseline before adopting locally composed Hero input. */
   prepareHero?(binding: SessionBinding): Promise<void>
   /** Adopt only into an empty, current binding. Files remain browser-owned until this step. */

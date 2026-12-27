@@ -189,7 +189,7 @@ function MenuEntryRow({ entry, reserveIcon, selected, selection, submenu, onSele
  * @param props.footer - rows pinned below the scrolling items area, separated
  * by a hairline; contextual menus reuse an explicit leading separator. These rows stay visible while the items above scroll.
  * @param props.search - controlled field above the rows. It focuses on open unless
- * `skipAutoFocusOnTouch` is set and opened by touch. Enter activates the first available
+ * `skipAutoFocusOnTouch` is set and opened by touch, or `autoFocus` is false. Enter activates the first available
  * result in the scrolling rows or the highlighted result with `navigateResults`.
  * `clearLabel` enables a clear button that restores input focus.
  * The owner filters `items` and provides the labels and empty message.
@@ -232,6 +232,8 @@ export function Menu({ open, anchor, items = [], children, submenuBackLabel, sel
     value: string
     onChange: (value: string) => void
     emptyMessage?: string | undefined
+    /** Leave focus in place when a delayed result adds a search field. */
+    autoFocus?: boolean
     /** Leave the search field unfocused when touch opens the menu. */
     skipAutoFocusOnTouch?: boolean
     /** Keep focus in search while arrows highlight enabled data rows, starting at the selection. */
@@ -263,6 +265,7 @@ export function Menu({ open, anchor, items = [], children, submenuBackLabel, sel
   const searchFieldRef = useRef<HTMLDivElement>(null)
   const searchRef = useRef<HTMLInputElement>(null)
   const hasSearch = search !== undefined
+  const focusSearch = hasSearch && search.autoFocus !== false
   const hasSearchClear = search?.clearLabel !== undefined
   const skipAutoFocusOnTouch = search?.skipAutoFocusOnTouch === true
   const openedByTouch = useRef(false)
@@ -400,12 +403,12 @@ export function Menu({ open, anchor, items = [], children, submenuBackLabel, sel
   }, [open])
 
   useEffect(() => {
-    if (open && positioned && exiting === undefined && hasSearch
+    if (open && positioned && exiting === undefined && focusSearch
       && !(skipAutoFocusOnTouch && openedByTouch.current)
       && !isBehindModal(triggerRef.current ?? rootRef.current)) {
       searchRef.current?.focus({ preventScroll: true })
     }
-  }, [open, positioned, exiting, hasSearch, skipAutoFocusOnTouch])
+  }, [open, positioned, exiting, focusSearch, skipAutoFocusOnTouch])
 
   useEffect(() => {
     if (!open || !positioned || exiting !== undefined || !autoFocus || hasSearch

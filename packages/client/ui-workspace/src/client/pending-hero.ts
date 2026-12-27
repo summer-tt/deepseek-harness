@@ -21,6 +21,7 @@ export interface HeroInput {
 
 export interface HeroAttempt {
   readonly workspace: WorkspaceId
+  readonly preset?: string
   readonly host: SessionHostRef
   readonly scope: string | undefined
   readonly key: string
@@ -37,13 +38,21 @@ export class PendingHero {
   current: HeroAttempt | undefined
   private stopReconnect: (() => void) | undefined
 
-  begin(workspace: WorkspaceId, title: string, host: SessionHost): void {
+  begin(workspace: WorkspaceId, title: string, host: SessionHost, preset?: string): void {
     const key = JSON.stringify([host.ref.providerId, host.ref.hostId, host.draftScope, workspace])
     const input = this.parked.get(key) ?? { text: '', selection: [0, 0], files: [] }
     this.parked.delete(key)
-    this.current = { workspace, host: host.ref, scope: host.draftScope, key, input }
+    this.current = { workspace, host: host.ref, scope: host.draftScope, key, input, ...preset !== undefined && { preset } }
     markHero('preview')
     this.view.set({ title, failed: false, host: host.ref, workspace })
+  }
+
+  cancelSend(): boolean {
+    const view = this.view.getSnapshot()
+    if (!view || !this.current?.input.sendRequested) return false
+    delete this.current.input.sendRequested
+    this.view.set({ ...view })
+    return true
   }
 
   setFailed(failed: boolean): void {

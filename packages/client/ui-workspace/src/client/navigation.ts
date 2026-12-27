@@ -2,7 +2,7 @@
 
 import { Service, type Context } from '@deepseek-ai/cordis'
 import type { AccessEffect, RemoteEndpoint } from '@deepseek-ai/dsh-api-remote-access/client'
-import type { ClientRemote, DirectoryListing, RemoteFailure } from '@deepseek-ai/dsh-api-remotes/client'
+import type { ClientRemote, DirectoryListing, RemoteFailure, WorkspaceBaseline } from '@deepseek-ai/dsh-api-remotes/client'
 import type {
   ISessions,
   SessionCreateError,
@@ -280,6 +280,12 @@ class UiWorkspaceService extends Service implements UiWorkspace {
   /** Picker state, return targets and draft operations for this window. */
   readonly drafts: DraftNavigation
   readonly hero = new PendingHero()
+  /** A Host with no chosen Workspace cannot own an editor or a send request. */
+  readonly emptyHero = createSnapshotStore<{
+    host: SessionHostRef
+    previous?: { host: SessionHostRef; scope: string | undefined; workspace: WorkspaceId; title: string; preset: string | undefined }
+  } | null>(null)
+  private checkingTarget: AbortController | undefined
   private readonly recentViews: RecentSessionViews
   private newSessionDraft: ((workspaceId?: WorkspaceId) => boolean) | undefined
   private sessionDraftNavigation: AbortSignal | undefined
@@ -325,6 +331,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
         stop()
         this.lifetime.abort()
         this.hero.finish()
+        this.emptyHero.set(null)
         const reference = this.mainReference
         this.mainReference = undefined
         reference?.release()
@@ -549,6 +556,104 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     return this.drafts.update(id, version, undefined, generation)
   }
   /**
+   * Check a Host directory before replacing an in-progress blank Session.
+   * @param ref - Host selected in the menu.
+   * @param lifetime - menu lifetime.
+   * @param readTargets - read owned Workspaces from a verified Host connection.
+   * @param selected - explicit Workspace, otherwise use the most recent choice.
+   * @param preset - requested Agent preset, when present.
+   * @returns A promise that settles after selecting the destination or its first Workspace picker.
+   */
+  async switchHeroHost(ref: SessionHostRef, lifetime: AbortSignal,
+    readTargets: (ref: SessionHostRef, signal: AbortSignal) => Promise<WorkspaceBaseline>,
+    selected?: WorkspaceId, preset?: string): Promise<void> {
+    lifetime.throwIfAborted()
+    this.checkingTarget?.abort()
+    const pending = this.hero.current
+    const empty = this.emptyHero.getSnapshot()
+    const previous = this.mainReference
+    const hosts = this.ctx.get('sessionHosts')
+    const owner = hosts?.resolve(ref)
+    const scope = owner?.draftScope
+    const target = () => {
+      const directory = hosts?.directory.getSnapshot()
+      if (!directory || directory.pendingProviders.includes(ref.providerId)) return undefined
+      return directory.hosts.find(item => item.ref.providerId === ref.providerId && item.ref.hostId === ref.hostId
+        && item.phase === 'ready' && item.capabilities.connectBlank)
+    }
+    const generation = target()?.generation
+    const unavailable = () => new Error(this.ctx.locale.bind('workspace')('draft.unavailable'))
+    if (this.hero.cancelSend()) this.notify({ kind: 'sendCancelled' })
+    if (!hosts || !owner || generation === undefined) throw unavailable()
+    // Starting another navigation would abort the origin before we know if the destination is usable.
+    const check = new AbortController()
+    this.checkingTarget = check
+    const signal = AbortSignal.any([lifetime, this.lifetime.signal, check.signal, ...pending ? [] : [this.ctx.layout.beginNavigation()]])
+    const validate = () => {
+      if (pending !== this.hero.current || previous !== this.mainReference || empty !== this.emptyHero.getSnapshot()) check.abort()
+      else if (hosts.resolve(ref) !== owner || target()?.generation !== generation || owner.draftScope !== scope) check.abort(unavailable())
+    }
+    const stopHost = hosts.directory.subscribe(validate)
+    const stopPending = this.hero.view.subscribe(validate)
+    const stopEmpty = this.emptyHero.subscribe(validate)
+    let rows: WorkspaceBaseline
+    try {
+      rows = await waitForHost(readTargets(ref, signal), signal)
+      validate()
+      signal.throwIfAborted()
+      if (selected === undefined && rows.items.length === 0) {
+        if (owner !== hosts.local && !owner.renderWorkspaceAdder) throw new Error(this.ctx.locale.bind('workspace')('hero.noWorkspaces'))
+        if (previous && !pending && !empty) {
+          const conversation = this.ctx.get('conversation')
+          const flush = conversation?.flushForNavigation?.(previous.sessionId) ?? conversation?.flushDraft?.(previous.sessionId)
+          if (flush) await waitForHost(flush, signal)
+          validate()
+          signal.throwIfAborted()
+        }
+      }
+    } finally {
+      stopHost()
+      stopPending()
+      stopEmpty()
+      if (this.checkingTarget === check) this.checkingTarget = undefined
+    }
+    const workspace = selected ?? recentWorkspace(rows.items, this.sessions.list.getSnapshot().byId)
+    if (workspace === undefined) {
+      const origin = this.hero.view.getSnapshot()
+      const resume = pending && origin ? {
+        host: pending.host, scope: pending.scope, workspace: pending.workspace, title: origin.title, preset: pending.preset,
+      } : empty?.previous
+      this.explicitHostNavigationStarted = true
+      this.drafts.cancel()
+      this.hero.finish()
+      this.emptyHero.set({ host: ref, ...resume && { previous: resume } })
+      if (previous && !pending && !empty) this.keepPrevious(previous)
+      this.ctx.layout.selectPanel(null)
+      return
+    }
+    const row = rows.items.find(item => item.workspaceId === workspace)
+    if (!row || hosts.forWorkspace(workspace) !== owner) throw unavailable()
+    if (!pending) {
+      this.checkingTarget = check
+      const cancel = () => {
+        if (this.mainReference === previous && this.emptyHero.getSnapshot() === empty && !this.hero.current) this.drafts.cancel()
+      }
+      const switching = AbortSignal.any([lifetime, check.signal])
+      switching.addEventListener('abort', cancel, { once: true })
+      try { await this.changeHeroTarget(workspace, ref, preset) }
+      finally {
+        switching.removeEventListener('abort', cancel)
+        if (this.checkingTarget === check) this.checkingTarget = undefined
+      }
+      return
+    }
+    this.drafts.cancel()
+    this.hero.finish()
+    this.hero.begin(workspace, row.originalTitle ?? row.title, owner, preset)
+    this.retryHero()
+  }
+
+  /**
    * Open a blank Session on the Host selected in the Hero.
    * @param host - explicit destination Host.
    * @param workspace - Workspace on that Host.
@@ -556,6 +661,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
    * @returns A promise that resolves once the new binding is active.
    */
   createOnHost(host: SessionHostRef, workspace: WorkspaceId, preset?: string): Promise<void> {
+    this.checkingTarget?.abort()
     return this.changeHeroTarget(workspace, host, preset)
   }
 
@@ -693,20 +799,25 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     }
     this.drafts.cancel()
     this.hero.finish()
+    this.emptyHero.set(null)
     this.hero.begin(target, workspace.originalTitle ?? workspace.title, owner)
-    this.mainReference = this.sessions.retain(this.sessions.subagentAddress(previous.sessionId) ?? previous.sessionId,
-      { source: 'pendingHero', facets: { conversation: true } })
-    previous.release()
+    this.keepPrevious(previous)
     this.ctx.layout.selectPanel(null)
     this.retryHero()
     return true
+  }
+
+  private keepPrevious(previous: SessionReference): void {
+    this.mainReference = this.sessions.retain(this.sessions.subagentAddress(previous.sessionId) ?? previous.sessionId,
+      { source: 'pendingHero', facets: { conversation: true } })
+    previous.release()
   }
 
   retryHero(): void {
     const pending = this.hero.current
     if (!pending) return
     this.hero.setFailed(false)
-    void this.drafts.create(pending.workspace, pending.host, undefined, false, pending).catch((error: unknown) => {
+    void this.drafts.create(pending.workspace, pending.host, pending.preset, false, pending).catch((error: unknown) => {
       if (this.hero.current !== pending || this.lifetime.signal.aborted) return
       this.hero.setFailed(true)
       const hosts = this.ctx.get('sessionHosts')
@@ -731,7 +842,20 @@ class UiWorkspaceService extends Service implements UiWorkspace {
 
   returnFromHero(): void {
     const previous = this.mainReference
-    if (previous && this.hero.current) this.openSession(this.sessions.subagentAddress(previous.sessionId) ?? previous.sessionId)
+    const empty = this.emptyHero.getSnapshot()
+    if (empty) {
+      this.drafts.cancel()
+      this.emptyHero.set(null)
+      const target = empty.previous
+      const hosts = this.ctx.get('sessionHosts')
+      const owner = target && hosts?.resolve(target.host)
+      if (target && owner && owner.draftScope === target.scope && hosts?.forWorkspace(target.workspace) === owner) {
+        this.hero.begin(target.workspace, target.title, owner, target.preset)
+        this.retryHero()
+        return
+      }
+    }
+    if (previous && (empty || this.hero.current)) this.openSession(this.sessions.subagentAddress(previous.sessionId) ?? previous.sessionId)
   }
 
   startSession(workspaceId?: WorkspaceId, options?: StartSessionOptions): void {
@@ -998,6 +1122,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
   }
 
   private clearMain(): void {
+    this.emptyHero.set(null)
     if (this.hero.current) {
       this.drafts.cancel()
       this.hero.finish()
@@ -1051,6 +1176,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     }
     const previous = this.mainReference
     this.hero.finish()
+    this.emptyHero.set(null)
     this.mainReference = reference
     this.drafts.selected(reference.sessionId)
     // Both main references are held here, so the previous Session moves to the recent views without a gap.

@@ -12,9 +12,10 @@ import { LOCAL_HOST_REF, type SessionHost, type SessionHostInfo, type SessionHos
 import css from './HeroHost.module.css'
 
 export interface HeroHostInjected {
-  hooks: { heroHosts: SessionHosts['directory']; openingHero: PendingHero['view'] }
+  hooks: { heroHosts: SessionHosts['directory']; openingHero: PendingHero['view']; emptyHero: UiWorkspaceService['emptyHero'] }
+  returnFromEmpty: () => void
   owner: (id: SessionId) => SessionHostRef | undefined
-  resolveHost?: (ref: SessionHostRef) => Pick<SessionHost, 'renderWorkspaceAdder'> | undefined
+  resolveHost?: (ref: SessionHostRef) => Pick<SessionHost, 'renderWorkspaceAdder' | 'draftScope'> | undefined
   readTargets: (ref: SessionHostRef, signal: AbortSignal) => Promise<WorkspaceBaseline>
   switchHost: (ref: SessionHostRef, signal: AbortSignal) => Promise<void>
   createOnHost: UiWorkspaceService['createOnHost']
@@ -28,14 +29,20 @@ type Props = PropsRuntime<'conversation.hero.draftTarget'> & PropsLocale<'worksp
 export function HeroHost(props: Props) {
   const directory = props.useHeroHosts(value => value)
   const preview = props.useOpeningHero(value => props.draftAvailable ? value : null)
+  const empty = props.useEmptyHero(value => props.draftAvailable ? value : null)
+  const workspaceRevision = props.useWorkspaces(state => state.phase === 'ready' ? state.items : undefined)
   const [switching, setSwitching] = useState(false)
-  const current = preview?.host ?? (props.targetSessionId ? props.owner(props.targetSessionId) : LOCAL_HOST_REF)
+  const current = preview?.host ?? empty?.host ?? (props.targetSessionId ? props.owner(props.targetSessionId) : LOCAL_HOST_REF)
   const selected = current ? hostKey(current) : undefined
-  const show = preview !== null || directory.hosts.length > 1 || directory.pendingProviders.length > 0 || props.targetSessionId?.startsWith('zr~')
+  const show = empty !== null || (preview && preview.host.providerId !== LOCAL_HOST_REF.providerId)
+    || directory.hosts.length > 1 || directory.pendingProviders.length > 0 || props.targetSessionId?.startsWith('zr~')
   const active = directory.hosts.find(info => hostKey(info.ref) === selected)
   return <>
     {show && <HostMenu key={props.targetSessionId} {...props} hosts={directory.hosts} selected={selected} setSwitching={setSwitching} />}
-    {show ? <HeroWorkspace {...props} active={active} preview={preview} switching={switching} /> : props.children}
+    {show || preview
+      ? <HeroWorkspace {...props} active={active} preview={preview} switching={switching} workspaceRevision={workspaceRevision} />
+      : props.children}
+    {empty && <button type="button" className={css.host} onClick={props.returnFromEmpty}>{props.t('hero.return')}</button>}
   </>
 }
 
@@ -51,7 +58,7 @@ function HostIcon({ info }: { info: SessionHostInfo }) {
   </span>
 }
 
-function HostMenu({ hosts, selected, switchHost, reportFailure, setSwitching, t }: Props & {
+function HostMenu({ hosts, selected, switchHost, setSwitching, t }: Props & {
   setSwitching: (pending: boolean) => void
   hosts: readonly SessionHostInfo[]
   selected: string | undefined
@@ -62,13 +69,18 @@ function HostMenu({ hosts, selected, switchHost, reportFailure, setSwitching, t 
   const [pending, setPending] = useState(false)
   const request = useRef<AbortController | null>(null)
   const [failure, setFailure] = useState<string>()
-  const dismissed = useRef(false)
   const close = useCallback(() => {
-    dismissed.current = true
     setOpen(false)
     setQuery('')
     setFailure(undefined)
   }, [])
+  const dismiss = useCallback(() => {
+    request.current?.abort()
+    request.current = null
+    setPending(false)
+    setSwitching(false)
+    close()
+  }, [close, setSwitching])
   const active = hosts.find(info => hostKey(info.ref) === selected)
   useEffect(() => () => {
     request.current?.abort()
@@ -79,21 +91,24 @@ function HostMenu({ hosts, selected, switchHost, reportFailure, setSwitching, t 
     if (id === selected) { close(); return }
     const host = hosts.find(info => hostKey(info.ref) === id)
     if (request.current || host?.phase !== 'ready' || !host.capabilities.connectBlank) return
-    dismissed.current = false
     setFailure(undefined)
     const controller = new AbortController()
     request.current = controller
     setPending(true)
     setSwitching(true)
-    void switchHost(host.ref, controller.signal).then(close, (error: unknown) => {
+    void switchHost(host.ref, controller.signal).then(() => {
+      if (!controller.signal.aborted) close()
+    }, (error: unknown) => {
       if (controller.signal.aborted || (error instanceof Error && error.name === 'AbortError')) return
-      if (dismissed.current) reportFailure(error)
-      else setFailure(error instanceof Error ? error.message : t('draft.unavailable'))
+      setFailure(error instanceof Error ? error.message : t('draft.unavailable'))
     }).finally(() => {
-      request.current = null
-      if (!controller.signal.aborted) { setPending(false); setSwitching(false) }
+      if (request.current === controller && !controller.signal.aborted) {
+        request.current = null
+        setPending(false)
+        setSwitching(false)
+      }
     })
-  }, [hosts, selected, close, switchHost, reportFailure, setSwitching, t])
+  }, [hosts, selected, close, switchHost, setSwitching, t])
   const label = (info: SessionHostInfo) => {
     const name = info.ref.providerId === LOCAL_HOST_REF.providerId && info.label === 'Local Host' ? t('hero.local') : info.label
     if (info.phase === 'ready' && info.capabilities.connectBlank) return name
@@ -122,7 +137,7 @@ function HostMenu({ hosts, selected, switchHost, reportFailure, setSwitching, t 
     <Menu open={open} anchor={null} anchorRef={anchor} portal items={items} maxVisibleRows={6}
       listClassName="hero-picker" search={{ label: t('hero.searchHosts'), value: query, onChange: setQuery,
         emptyMessage: t('hero.noHosts'), skipAutoFocusOnTouch: true, navigateResults: true }}
-      selectedId={selected} onSelect={choose} onClose={close}>
+      selectedId={selected} onSelect={choose} onClose={dismiss}>
       {failure && <div role="alert" className={css.failure}>{failure}</div>}
     </Menu>
   </>

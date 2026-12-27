@@ -606,7 +606,7 @@ describe('ordinary blank allocation and shared drafts', () => {
     })
     onTestFinished(unregister)
     const overlay = faceOf(entry(b.slots, 'shell.overlay', 'workspace.drafts')) as ReturnType<typeof createDraftPicker>
-    return { ...b, overlay, ref, readWorkspaces, readAgentPresets, connectBlank, unregister,
+    return { ...b, overlay, ref, host, readWorkspaces, readAgentPresets, connectBlank, unregister,
       suspend: () => { directory.set({ phase: 'loading' }) },
       reconnect: () => { directory.set(discovery(2)) } }
   }
@@ -844,6 +844,22 @@ describe('ordinary blank allocation and shared drafts', () => {
     expect(b.connectBlank).not.toHaveBeenCalled()
   })
 
+  it('starts the verified Host request in the same event for a confirmed draft and coalesces repeated New', async () => {
+    const b = await multiHostBench()
+    const ui = b.ui as UiWorkspaceService
+    const canLeaveImmediately = vi.fn(() => true)
+    Object.assign(b.ctx.conversation.input, { adoptHero: () => true, canLeaveImmediately })
+    ui.openSession(sid('A'))
+    ui.startSession()
+    expect(canLeaveImmediately).toHaveBeenCalledExactlyOnceWith('A')
+    expect(b.connectBlank).toHaveBeenCalledOnce()
+    ui.startSession()
+    await settled()
+    expect(b.connectBlank).toHaveBeenCalledOnce()
+    expect(b.flushDraft).not.toHaveBeenCalled()
+    expect(ui.hero.current).toBeUndefined()
+  })
+
   it('previews the exact remote target before flush, retaining both editors through composition and repeated New', async () => {
     const b = await multiHostBench()
     const ui = b.ui as UiWorkspaceService
@@ -1045,6 +1061,177 @@ describe('ordinary blank allocation and shared drafts', () => {
     expect(b.allocateBlank).not.toHaveBeenCalled()
   })
 
+  async function pendingLocalHero() {
+    const b = await multiHostBench('local')
+    const ui = b.ui as UiWorkspaceService
+    const hero = faceOf(entry(b.slots, 'conversation.hero.draftTarget', 'workspace.hero-host')) as HeroHostInjected
+    const adoptHero = vi.fn(() => true)
+    const allocation = Promise.withResolvers<SessionId>()
+    b.allocateBlank.mockReturnValueOnce(allocation.promise)
+    Object.assign(b.ctx.conversation.input, { adoptHero })
+    await b.ctx.sessionHosts.local.readWorkspaces(new AbortController().signal)
+    ui.openSession(sid('A'))
+    ui.startSession()
+    const input = ui.hero.current!.input
+    input.text = 'local only'
+    input.selection = [1, 5]
+    input.sendRequested = true
+    await settled()
+    expect(b.allocateBlank).toHaveBeenCalledOnce()
+    return { ...b, ui, hero, input, adoptHero, allocation }
+  }
+
+  it.each(['offline', 'timeout', 'cancel', 'unavailable'])('keeps a pending local draft and cancels queued delivery on a %s Host switch', async (failure) => {
+    const b = await pendingLocalHero()
+    const controller = new AbortController()
+    if (failure === 'unavailable') b.suspend()
+    else if (failure === 'cancel') b.readWorkspaces.mockReturnValueOnce(new Promise(() => {}))
+    else b.readWorkspaces.mockRejectedValueOnce(new Error(failure))
+    const switching = b.hero.switchHost(b.ref, controller.signal)
+    if (failure === 'cancel') controller.abort()
+    await expect(switching).rejects.toThrow()
+    const toast = faceOf(entry(b.slots, 'shell.overlay', 'workspace.row-toast')) as RowToastInjected
+    expect(toast.hooks.toast.getSnapshot()?.kind).toBe('sendCancelled')
+    expect(b.ui.hero.current?.input).toBe(b.input)
+    expect(b.input.sendRequested).toBeUndefined()
+    expect(b.ui.hero.view.getSnapshot()?.failed).toBe(false)
+    b.allocation.resolve(sid('B'))
+    await settled()
+    expect(b.adoptHero).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ sessionId: 'B' }), b.input)
+    expect(b.input).toMatchObject({ text: 'local only', selection: [1, 5] })
+    expect(b.connectBlank).not.toHaveBeenCalled()
+    expect(b.allocateBlank).toHaveBeenCalledOnce()
+  })
+
+  it('ignores a late destination when the original allocation completes before the directory read', async () => {
+    const b = await pendingLocalHero()
+    Object.assign(b.host, { renderWorkspaceAdder: () => null })
+    const rows = Promise.withResolvers<Awaited<ReturnType<typeof b.readWorkspaces>>>()
+    b.readWorkspaces.mockReturnValueOnce(rows.promise)
+    const switching = b.hero.switchHost(b.ref, new AbortController().signal)
+    const cancelled = expect(switching).rejects.toMatchObject({ name: 'AbortError' })
+    expect(b.input.sendRequested).toBeUndefined()
+    b.allocation.resolve(sid('B'))
+    await settled()
+    rows.resolve({ items: [], archivedSessionIds: [], pinnedSessionIds: [] })
+    await cancelled
+    expect(b.adoptHero).toHaveBeenCalledOnce()
+    expect(b.ui.emptyHero.getSnapshot()).toBeNull()
+    expect(b.scope('B')).toBeDefined()
+    expect(b.connectBlank).not.toHaveBeenCalled()
+  })
+
+  it('keeps the original allocation alive if an explicit Workspace check on the same Host fails', async () => {
+    const b = await multiHostBench()
+    const ui = b.ui as UiWorkspaceService
+    const hero = faceOf(entry(b.slots, 'conversation.hero.draftTarget', 'workspace.hero-host')) as HeroHostInjected
+    const adoptHero = vi.fn(() => true)
+    const allocation = Promise.withResolvers<{ sessionId: SessionId }>()
+    b.connectBlank.mockReturnValueOnce(allocation.promise)
+    Object.assign(b.ctx.conversation.input, { adoptHero })
+    ui.openSession(sid('A'))
+    ui.startSession()
+    await settled()
+    const input = ui.hero.current!.input
+    input.text = 'stay here'
+    await expect(hero.createOnHost(b.ref, workspace('missing', []).workspaceId)).rejects.toThrow()
+    expect(ui.hero.current?.input).toBe(input)
+    allocation.resolve({ sessionId: sid('B') })
+    await settled()
+    expect(adoptHero).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ sessionId: 'B' }), input)
+    expect(b.connectBlank).toHaveBeenCalledOnce()
+  })
+
+  it('cancels a stale check on a subsequent selection or invalidated connection without waiting for a reply', async () => {
+    const b = await pendingLocalHero()
+    const never = new Promise<Awaited<ReturnType<typeof b.readWorkspaces>>>(() => {})
+    b.readWorkspaces.mockReturnValue(never)
+    const first = b.hero.switchHost(b.ref, new AbortController().signal)
+    const second = b.hero.createOnHost(b.ref, workspaceId)
+    await expect(first).rejects.toMatchObject({ name: 'AbortError' })
+    b.suspend()
+    await expect(second).rejects.toThrow()
+    expect(b.ui.hero.current?.input).toBe(b.input)
+    expect(b.connectBlank).not.toHaveBeenCalled()
+    b.ui.returnFromHero()
+    b.allocation.resolve(sid('B'))
+    await settled()
+    expect(b.adoptHero).not.toHaveBeenCalled()
+  })
+
+  it('keeps a first-workspace picker sessionless and resumes the original input without resending', async () => {
+    const b = await pendingLocalHero()
+    Object.assign(b.host, { renderWorkspaceAdder: () => null })
+    b.readWorkspaces.mockResolvedValueOnce({ items: [], archivedSessionIds: [], pinnedSessionIds: [] })
+    await b.hero.switchHost(b.ref, new AbortController().signal)
+    expect(b.hero.hooks.emptyHero.getSnapshot()?.host).toEqual(b.ref)
+    expect(b.ui.hero.current).toBeUndefined()
+    b.allocation.resolve(sid('B'))
+    await settled()
+    expect(b.adoptHero).not.toHaveBeenCalled()
+    b.hero.returnFromEmpty()
+    expect(b.ui.hero.current?.input).toBe(b.input)
+    expect(b.input.sendRequested).toBeUndefined()
+    expect(b.hero.hooks.emptyHero.getSnapshot()).toBeNull()
+    await settled()
+    expect(b.adoptHero).toHaveBeenCalledOnce()
+    expect(b.allocateBlank).toHaveBeenCalledOnce()
+    expect(b.connectBlank).not.toHaveBeenCalled()
+  })
+
+  it('keeps the current editor if its draft cannot be saved before opening an empty Host', async () => {
+    const b = await multiHostBench()
+    Object.assign(b.host, { renderWorkspaceAdder: () => null })
+    const hero = faceOf(entry(b.slots, 'conversation.hero.draftTarget', 'workspace.hero-host')) as HeroHostInjected
+    b.ui.openSession(sid('A'))
+    b.flushDraft.mockRejectedValueOnce(new Error('save failed'))
+    b.readWorkspaces.mockResolvedValueOnce({ items: [], archivedSessionIds: [], pinnedSessionIds: [] })
+    await expect(hero.switchHost(b.ref, new AbortController().signal)).rejects.toThrow('save failed')
+    expect(hero.hooks.emptyHero.getSnapshot()).toBeNull()
+    expect(b.scope('A')).toBeDefined()
+    expect(b.connectBlank).not.toHaveBeenCalled()
+  })
+
+  it('ignores an allocation reply when the Host menu is dismissed during creation', async () => {
+    const b = await multiHostBench()
+    const hero = faceOf(entry(b.slots, 'conversation.hero.draftTarget', 'workspace.hero-host')) as HeroHostInjected
+    const allocation = Promise.withResolvers<{ sessionId: SessionId }>()
+    b.connectBlank.mockReturnValueOnce(allocation.promise)
+    const lifetime = new AbortController()
+    const switching = hero.switchHost(b.ref, lifetime.signal)
+    await settled()
+    expect(b.connectBlank).toHaveBeenCalledOnce()
+    lifetime.abort()
+    await expect(switching).rejects.toMatchObject({ name: 'AbortError' })
+    allocation.resolve({ sessionId: sid('B') })
+    await settled()
+    expect(b.retain).not.toHaveBeenCalled()
+  })
+
+  it('requires an explicit first Workspace before creating a blank on an empty remote Host', async () => {
+    const b = await multiHostBench()
+    Object.assign(b.host, { renderWorkspaceAdder: () => null })
+    const hero = faceOf(entry(b.slots, 'conversation.hero.draftTarget', 'workspace.hero-host')) as HeroHostInjected
+    const signal = new AbortController().signal
+    b.ui.openSession(sid('A'))
+    for (let step = 0; step < 2; step++) {
+      b.readWorkspaces.mockResolvedValueOnce({ items: [], archivedSessionIds: [], pinnedSessionIds: [] })
+      await hero.switchHost(b.ref, signal)
+      expect(hero.hooks.emptyHero.getSnapshot()?.host).toEqual(b.ref)
+      expect(b.connectBlank).not.toHaveBeenCalled()
+      expect(b.allocateBlank).not.toHaveBeenCalled()
+      if (step === 0) {
+        hero.returnFromEmpty()
+        expect(hero.hooks.emptyHero.getSnapshot()).toBeNull()
+        expect(b.scope('A')).toBeDefined()
+      }
+    }
+    await hero.createOnHost(b.ref, workspaceId)
+    expect(b.connectBlank).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ workspaceId }), expect.any(AbortSignal))
+    expect(hero.hooks.emptyHero.getSnapshot()).toBeNull()
+    expect(b.scope('B')).toBeDefined()
+  })
+
   it('parks pending input on its original target before a workspace switch', async () => {
     const b = await multiHostBench()
     const ui = b.ui as UiWorkspaceService
@@ -1056,8 +1243,9 @@ describe('ordinary blank allocation and shared drafts', () => {
     input.text = 'pending draft'
     input.selection = [3, 5]
     const retry = vi.spyOn(ui, 'retryHero').mockImplementation(() => {})
-    await hero.createOnHost(b.ref, workspaceId)
+    await hero.createOnHost(b.ref, workspaceId, 'coder')
     expect(retry).toHaveBeenCalledOnce()
+    expect(ui.hero.current?.preset).toBe('coder')
     expect(ui.hero.current?.workspace).toBe(workspaceId)
     expect(ui.hero.current?.input.text).toBe('')
     ui.hero.finish()
@@ -1675,7 +1863,7 @@ describe('ui-workspace apply', () => {
     expect(b.slots.entries('workspace.toast').map(row => row.options.key)).toEqual([
       'readingFailed',
       'sessionIdCopied', 'sessionIdCopyFailed', 'pinFailed', 'unpinFailed', 'archivedNotOpenable',
-      'defaultWorkspaceFailed', 'shortcutForkFailed', 'createFailed', 'draftSent', 'draftKept', 'forkRequiresOpen', 'archived', 'stoppedAndArchived',
+      'defaultWorkspaceFailed', 'shortcutForkFailed', 'createFailed', 'draftSent', 'draftKept', 'sendCancelled', 'forkRequiresOpen', 'archived', 'stoppedAndArchived',
       'workspaceSessionsArchived', 'workspaceSessionsActive', 'workspaceSessionsArchiveFailed',
     ])
     for (const registration of b.slots.entries('workspace.toast')) {
