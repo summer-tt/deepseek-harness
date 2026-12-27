@@ -50,7 +50,9 @@ Build the index when the list changes and call `search` on every keystroke; a Re
 <a id="api"></a>
 ## API
 
-Session reference search uses `createTitleRanker` on matching rows. It ignores spaces when comparing titles and ranks exact matches, prefixes, contiguous phrases, ordered terms, unordered terms and remaining hits in that order. Other lists keep the index order.
+Session reference search calls `index.searchTitles(query)` with one pinyin key per title. For terms of at least four letters it also tries whole syllables and English words in order, allowing gaps and a partial final token. For example, `xiumianyich` matches `休眠后 DSH 会话重连异常` and `dshjiaofu` matches `DSH 交付`. Initials must remain consecutive.
+
+Callers place `skipped` hits last before limiting results. Within each group `createTitleRanker` ignores spaces and ranks exact matches, prefixes, contiguous phrases, ordered terms, unordered terms and remaining hits in that order. Other lists keep the index order.
 
 | Export | Role |
 |---|---|
