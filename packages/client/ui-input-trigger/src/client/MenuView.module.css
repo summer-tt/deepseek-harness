@@ -48,6 +48,40 @@
   overflow-y: auto;
 }
 
+.scopes {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 3px 5px;
+  border-bottom: 0.5px solid var(--dsw-alias-border-l1);
+}
+
+.scopes button[aria-pressed='true'] {
+  background: var(--dsw-alias-interactive-bg-active);
+  font-weight: 600;
+}
+
+@media (pointer: coarse) {
+  .scopes button {
+    min-height: 36px;
+    min-width: 44px;
+  }
+}
+
+.scopeHint,
+.empty {
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  line-height: 18px;
+  padding-inline: 5px;
+}
+
+.empty {
+  padding: 8px;
+}
+
 .item {
   display: flex;
   align-items: center;
@@ -106,6 +140,16 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.sessionName {
+  max-width: 65%;
+}
+
+.match {
+  color: var(--dsw-alias-state-business-primary);
+  background: transparent;
+  font-weight: 600;
 }
 
 /* The command name beside a localized title, in the description's ink so

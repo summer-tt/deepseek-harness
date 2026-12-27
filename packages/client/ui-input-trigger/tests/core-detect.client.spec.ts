@@ -49,10 +49,17 @@ describe('detectTrigger word boundaries', () => {
     expect(atEnd(':/go')).toMatchObject({ trigger: '/', query: 'go' })
   })
 
-  it('stops the backward scan at whitespace', () => {
-    // Space after the token: no trigger at the caret anymore.
+  it('keeps only session searches active across horizontal spaces', () => {
     expect(atEnd('/goal x')).toBeNull()
-    expect(atEnd('@worker done')).toBeNull()
+    expect(atEnd('@worker done')).toMatchObject({ query: 'worker done', referenceScope: 'sessions', multiWord: true })
+    expect(atEnd('ask @@a  b')).toMatchObject({ query: 'a  b', doubleAt: true, span: { start: 4, end: 10 } })
+    expect(atEnd('@@')).toMatchObject({ query: '', explicitSession: true })
+    expect(detectTrigger('@@alpha', 0, plain)).toBeNull()
+    expect(atEnd('@a @b')).toMatchObject({ query: 'b', referenceScope: 'all' })
+    expect(atEnd('@a /b')).toMatchObject({ trigger: '/', query: 'b' })
+    for (const text of ['@a\nb', '@a\ufffc b', '@src/a b', '@"a b" c', 'user@host b', '@ a', '@~/file ']) {
+      expect(atEnd(text)).toBeNull()
+    }
   })
 
   it('finds the nearest trigger left of the caret', () => {

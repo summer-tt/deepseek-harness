@@ -25,7 +25,7 @@ Use the `@` menu to mention files, folders, or Sessions. Files appear first, and
 <a id="use-this-package"></a>
 ## Use this package
 
-The source is active whenever the composition mounts this package and a Host `ctx.fileReferences` provider is available. Type `@` followed by an unquoted token to see files first, then sessions; open `@"…` to search files only. The candidate list is a completion menu, not a search result page: pick once and keep typing.
+With this package and a Host `ctx.fileReferences` provider, `@` lists files followed by sessions. Use `@@` or the Sessions filter to search sessions alone. `@release notes` finds both words in either order and `@releasenotes` matches across spaces. Use `@"…` or the Files filter for files alone. Each filter requests only its own candidates.
 
 Type at least two letters to search Chinese file names, folder names and Session titles by pinyin. For example, `@xietiao`, `@xiet` and `@xt` all match `协调`. Picking a result keeps its original name and target, including across Hosts.
 
@@ -69,7 +69,7 @@ The source keeps candidate encoding internal to the registration effect: the `/c
 
 ### Candidate flow
 
-For an unquoted Session query the browser publishes matches from its current catalog and runs `fileReferences/list` and `sessionReferenceResolver/candidates` in parallel. The menu groups files, direct subagents, then other Sessions. It excludes archived Sessions and uses the full Session id for identity. Direct subagents match by task, name or id. Ordinary Sessions also match by title and directory. A successful resolver reply replaces same-Host matches even when empty. Relative time uses the list’s `updatedAt` or the creation time of an unlisted candidate. Drilled directories provide breadcrumbs back to each parent.
+For a mixed query the browser publishes matches from its current catalog and runs `fileReferences/list` and `sessionReferenceResolver/candidates` in parallel. The menu groups files, direct subagents, then other Sessions. It excludes archived Sessions and uses the full Session id for identity. Direct subagents match by task, name or id. Ordinary Sessions also match by title and directory. A successful resolver reply replaces same-Host matches even when empty. Relative time uses the list’s `updatedAt` or the creation time of an unlisted candidate. Drilled directories provide breadcrumbs back to each parent.
 
 The optional `ctx.zenSessionTargets` service refreshes the Host list, supplies searchable names with `hostLabel`, and resolves a selected address relative to the composer with `locate`. Extending a token reuses the refresh while filtering the live catalog.
 

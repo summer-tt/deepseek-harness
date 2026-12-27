@@ -304,6 +304,7 @@ it('routes bare Enter, menu Enter, and a pointer menu pick to their composer in 
     if (key === 'conversation.input.overlay' && 'composerId' in owner && typeof owner.composerId === 'string') {
       return <MenuView composerId={owner.composerId as ComposerOccurrenceId}
         menu={b.controller.menu} headers={b.controller.headers} t={makeTranslate(menuZh, commonZh)}
+        onReferenceScope={(scope) => { b.controller.setReferenceScope(scope) }}
         onPick={(source, index, action, composerId) => { b.controller.pick(source, index, action, composerId) }}
         onCrumb={vi.fn()} onHover={vi.fn()} onDismiss={() => { b.controller.dismiss() }} />
     }

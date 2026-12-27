@@ -131,7 +131,8 @@ export const menuReduce: MenuReduce = (state, ev) => {
       const items: readonly InputTriggerCandidate[] = ev.items ?? []
       const status = ev.intermediate && items.length === 0 ? 'pending' as const : 'ready' as const
       const groups = state.groups.map((g, i) => i === idx ? { ...g, status, items } : g)
-      if (!ev.intermediate && allReadyEmpty(groups)) return closed(state)
+      if (!ev.intermediate && allReadyEmpty(groups) && !state.hit?.explicitSession
+        && state.hit?.referenceScope !== 'files') return closed(state)
       const previous = state.highlight
       const previousGroup = state.groups[idx]
       const picked = previous?.source === ev.source && previousGroup?.status === 'ready'
