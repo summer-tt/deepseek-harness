@@ -223,6 +223,7 @@ export class SessionInputShell implements SessionInput {
   private rev = 0
   private readonly unregister: () => void
   private noticeSeq = 0
+  private announcedErrorSeq = 0
   private compositionReconcilePending = false
   private compositionReconcileTimer: ReturnType<typeof setTimeout> | undefined
   private lastPublishedDraft: DraftSnapshot | undefined
@@ -818,6 +819,18 @@ export class SessionInputShell implements SessionInput {
     void keepCompleting
     if (span.draftRev !== this.rev) return false
     return this.draftEditor.replaceText(span, text)
+  }
+
+  /**
+   * Keep the notice available for attachment recovery after the toast disappears.
+   * @param seq - Sequence observed by the mounted composer.
+   * @returns True once while this error is still current.
+   */
+  claimErrorNotice(seq: number): boolean {
+    const current = this.notices.getSnapshot()
+    if (current?.level !== 'error' || current.seq !== seq || seq === this.announcedErrorSeq) return false
+    this.announcedErrorSeq = seq
+    return true
   }
 
   /**

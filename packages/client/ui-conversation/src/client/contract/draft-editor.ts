@@ -85,6 +85,11 @@ export interface ComposerKeyboard {
   readonly editor: LexicalEditor
   /** Set the occurrence that currently owns the shared editor root, or clear it when detached. */
   setEditorComposer?(composerId: ComposerOccurrenceId | undefined): void
+  /**
+   * @param seq - Error notice sequence within this Session input.
+   * @returns Whether this composer can announce the current notice for the first time.
+   */
+  claimErrorNotice?(seq: number): boolean
   /** Submit with an explicit delivery mode resolved by the submission policy (Enter gestures and the primary Send button). */
   submit(mode: InputSubmitMode, source?: 'click' | 'enter', composerId?: ComposerOccurrenceId): void
   /**
