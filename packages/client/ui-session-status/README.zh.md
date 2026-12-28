@@ -61,7 +61,7 @@ Web bundle 中唯一的 `ui-session-status` 行同时加载两个面：宿主阅
 
 前端提交 `throughTurn`，并在有完成标识时一并提交 `completionToken`。宿主忽略已经失效的标识。只提交轮次时，已读位置以宿主已知的完成轮次为上限。回退或复用轮次后，宿主要求使用完成标识。重做同一轮会产生新的未读提醒。自动确认保留 `manualUnread`。宿主按顺序写入文件，在原子替换成功后发布手动标记。即使之前的已读确认延迟返回，新完成的轮次仍保留提醒。
 
-只有有序订阅流更新前端记录。`ctx.remoteAccess` 允许 `sessionStatus/follow` 时，前端通过 `ctx.remote.$stream` 和 `RemoteSnapshotStream` 接收记录。每个基线都会替换整张表，包括远端宿主断开后中继更新的基线。`changed` 帧只替换一条记录。撤权会清空前端副本并取消正在等待的自动确认。LiveShare 查看者的 `readingReady` 保持 false。
+只有有序订阅流更新前端记录。`ctx.remoteAccess` 允许 `sessionStatus/follow` 时，前端通过 `ctx.remote.$stream` 和 `RemoteSnapshotStream` 接收记录。每个基线都会替换整张表，包括远端宿主断开后中继更新的基线。`changed` 帧只替换一条记录。前端合并发布连续到达的更新，每个会话只保留最新记录。收到新基线、断线或撤权时，前端丢弃尚未发布的更新。撤权会清空前端副本并取消正在等待的自动确认。LiveShare 查看者的 `readingReady` 保持 false。
 
 前端把列表基线、本地直接 `api-session/status` 事件、待交互请求和阅读记录汇总到 `ctx.uiSession.sessionStatus`。中继会话（以 `zr~` 开头的标识）不消费原始状态事件：Controller 通过列表发布已授权的中继状态，catalog-only 与已保留子会话行会携带宿主证实的 `agentAvailable`，撤权时移除其行。自动确认需要当前主视图的 binding、相同历史版本的会话与事件窗口，以及序号、时间和轮次都与完成记录相符的 `turn/end`。旧宿主没有完成标识时，前端按轮次判断位置。仅替换同一会话的 binding 会保留手动标记。
 

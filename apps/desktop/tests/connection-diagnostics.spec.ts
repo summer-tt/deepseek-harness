@@ -50,6 +50,7 @@ it('preserves Host stream counters and rejects untrusted endpoint names and rend
   log.host(report, 42)
   log.host({ ...report, event: 'ws.heartbeat_grace', stream: 'private', peakQueuedBytes: 2048 }, 42)
   log.renderer({ ...report, component: 'renderer', event: 'ws.closed' }, 7)
+  log.host({ ...report, stream: 'sessionStatus/follow', frames: 1419 }, 42)
   await log.drain()
   const events = read().trim().split('\n').map(line => JSON.parse(line) as Record<string, unknown>)
   expect(events[0]).toMatchObject(report)
@@ -57,6 +58,7 @@ it('preserves Host stream counters and rejects untrusted endpoint names and rend
   expect(events[1]).not.toHaveProperty('stream')
   expect(events[2]).not.toHaveProperty('streamNumber')
   expect(events[2]).not.toHaveProperty('stream')
+  expect(events[3]).toMatchObject({ stream: 'sessionStatus/follow', frames: 1419 })
 })
 
 it('keeps recovery observations separate from Host pressure and relay decisions', async () => {

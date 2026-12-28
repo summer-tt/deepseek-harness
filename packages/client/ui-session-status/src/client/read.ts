@@ -56,7 +56,7 @@ export function installReading(ctx: Context, status: UiSessionStatus): void {
       update: (frame) => {
         if (!current()) return
         if (frame.type === 'replace') reading.replace(frame.items)
-        else reading.accept(frame.state)
+        else reading.enqueue(frame.state)
       },
       failed: (error) => {
         if (!current()) return

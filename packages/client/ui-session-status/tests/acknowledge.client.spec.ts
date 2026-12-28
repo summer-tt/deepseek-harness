@@ -6,7 +6,8 @@ import { FixtureSession, type SessionFixtureSnapshot } from '@deepseek-ai/dsh-cl
 import { SessionId, SessionSeq } from '@deepseek-ai/dsh-session/types'
 import { afterEach, expect, it, vi } from 'vitest'
 import { installReadingAcknowledgements } from '../src/client/acknowledge.ts'
-import type { SessionReadSnapshot } from '../src/client/model.ts'
+import { SessionReadModel, type SessionReadSnapshot } from '../src/client/model.ts'
+import type { TypertClientRemote } from '@deepseek-ai/dsh-typert-protocol'
 import { ReadingView } from '../src/client/view.ts'
 import type { SessionReadState } from '../src/types.ts'
 
@@ -18,6 +19,8 @@ afterEach(async () => {
 })
 
 interface HarnessOptions {
+  /** Use the real model to exercise pending reading changes at paint time. */
+  readonly model?: SessionReadModel
   /** Manual reminder of the initial record. */
   readonly manual?: boolean
   /** Completed turn of the initial record, also delivered to the body. */
@@ -28,11 +31,11 @@ interface HarnessOptions {
   readonly ready?: boolean
 }
 
-function harness({ manual = false, completedTurn = 1, selected = true, ready = true }: HarnessOptions = {}) {
+function harness({ model, manual = false, completedTurn = 1, selected = true, ready = true }: HarnessOptions = {}) {
   const ctx = new Context()
   roots.push(ctx)
   const id = SessionId('viewed')
-  const state = createSnapshotStore<SessionReadSnapshot>({ ready, items: { [id]: {
+  const state = model?.state ?? createSnapshotStore<SessionReadSnapshot>({ ready, items: { [id]: {
     sessionId: id, completedTurn, failed: false, readTurn: 0, manualUnread: manual,
   } } }, { flush: 'sync' })
   const lifecycle = createSnapshotStore<SessionFixtureSnapshot>({
@@ -63,10 +66,11 @@ function harness({ manual = false, completedTurn = 1, selected = true, ready = t
   vi.stubGlobal('cancelAnimationFrame', () => { frame = undefined })
   const focus = vi.spyOn(document, 'hasFocus').mockReturnValue(true)
   const visible = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible')
-  const view = new ReadingView()
+  const view = model?.view ?? new ReadingView()
   const register = (epoch?: number, active = true) => view.set(binding, epoch, active)
   const release = register()
-  installReadingAcknowledgements(ctx, { list, binding: () => binding }, { state, view,
+  installReadingAcknowledgements(ctx, { list, binding: () => binding }, model ?? { state, view,
+    flush: () => {},
     acknowledge: (sessionId, turn, clear, signal) => {
       if (signal) signals.push(signal)
       return mark(sessionId, turn, clear)
@@ -133,6 +137,23 @@ it('requires an active rendered conversation matching the confirmed epoch and ev
   b.session.eventSource.replace(entries, false, 2)
   await b.paint()
   expect(b.mark).toHaveBeenCalledExactlyOnceWith(b.id, 1, false)
+})
+
+it('does not acknowledge a queued redo of the same turn until its own completion is visible', async () => {
+  const mark = vi.fn<TypertClientRemote['sessionStatus']['mark']>(async () => ({ ok: true, value: undefined }))
+  const model = new SessionReadModel({ mark })
+  const b = harness({ model })
+  const first = { sessionId: b.id, completedTurn: 1, failed: false, readTurn: 0, manualUnread: false,
+    completion: { token: 'first', seq: 1, time: 0 } }
+  model.replace([first])
+  model.enqueue({ ...first, completion: { token: 'redo', seq: 3, time: 10 } })
+  await b.paint()
+  expect(mark).not.toHaveBeenCalled()
+  b.session.eventSource.append({ type: 'event', event: {
+    type: 'turn/end', seq: SessionSeq(3), time: 10, data: { turn: 1, reason: { kind: 'completed' } },
+  } })
+  await b.paint()
+  expect(mark).toHaveBeenCalledExactlyOnceWith(b.id, { type: 'acknowledge', throughTurn: 1, completionToken: 'redo' }, expect.any(AbortSignal))
 })
 
 it('requires the actual turn/end for a token and acknowledges a redo of the same turn separately', async () => {

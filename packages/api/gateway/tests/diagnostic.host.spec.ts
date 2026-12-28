@@ -98,6 +98,8 @@ it('projects allowlisted stream labels and nonnegative downlink counters', () =>
   const record: unknown = JSON.parse(String(write.mock.calls[0]?.[0]))
   expect(record).toMatchObject({ stream: 'other', streamNumber: 2, frames: 8, maxWriteMs: 10 })
   expect(record).not.toHaveProperty('peakQueuedBytes')
+  emitDiagnostic({ event: 'ws.stream', level: 'info', stream: 'sessionStatus/follow', frames: 1419 })
+  expect(JSON.parse(String(write.mock.calls[1]?.[0]))).toMatchObject({ stream: 'sessionStatus/follow', frames: 1419 })
 })
 
 it('scopes output to the owning Cordis context and does not let exporter failures break the socket', async () => {

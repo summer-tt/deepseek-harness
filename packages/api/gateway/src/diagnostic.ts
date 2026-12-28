@@ -24,7 +24,7 @@ const counters = [
 ]
 const hostCounters = [...counters, 'streamNumber', 'frames', 'firstItemMs', 'maxWriteMs', 'peakQueuedBytes',
   'queuedBytes', 'bufferedBytes', 'waitingStreams', 'cumulativeBytes']
-const streams = new Set(['session/control', 'session/follow', 'workspace/follow', '$events'])
+const streams = new Set(['session/control', 'session/follow', 'sessionStatus/follow', 'workspace/follow', '$events'])
 
 /**
  * Bound stream labels before writing any diagnostic, including custom sinks.

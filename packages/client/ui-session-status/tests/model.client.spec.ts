@@ -1,4 +1,4 @@
-import { expect, it, vi } from 'vitest'
+import { expect, it, onTestFinished, vi } from 'vitest'
 import { RemoteError, type TypertClientRemote } from '@deepseek-ai/dsh-typert-protocol'
 import { SessionId } from '@deepseek-ai/dsh-session/types'
 import { SessionReadModel } from '../src/client/model.ts'
@@ -7,6 +7,86 @@ import type { SessionReadState } from '../src/types.ts'
 const id = SessionId('reading')
 const record = (completedTurn: number, manualUnread = false): SessionReadState => ({
   sessionId: id, completedTurn, failed: false, readTurn: 0, manualUnread,
+})
+
+function queuedModel() {
+  vi.useFakeTimers()
+  onTestFinished(() => { vi.useRealTimers() })
+  const mark = vi.fn<TypertClientRemote['sessionStatus']['mark']>(async () => ({ ok: true, value: undefined }))
+  const model = new SessionReadModel({ mark })
+  model.replace([record(1)])
+  const changed = vi.fn()
+  model.state.subscribe(changed)
+  return { model, mark, changed }
+}
+
+it.each(['replace', 'revoked', 'disconnected'] as const)('cancels queued changes on %s before a new baseline', (boundary) => {
+  const { model, changed } = queuedModel()
+  model.enqueue(record(2, true))
+  if (boundary === 'replace') model.replace([record(1)])
+  else model[boundary]()
+  vi.runAllTimers()
+  const items = boundary === 'revoked' ? {} : { [id]: record(1) }
+  expect(model.state.getSnapshot()).toEqual({ ready: boundary === 'replace', items })
+  model.replace([record(3)])
+  model.enqueue(record(4))
+  if (boundary !== 'replace') model[boundary]()
+  model.replace([record(5)])
+  changed.mockClear()
+  vi.runAllTimers()
+  expect(changed).not.toHaveBeenCalled()
+  expect(model.state.getSnapshot()).toEqual({ ready: true, items: { [id]: record(5) } })
+})
+
+it('uses the latest queued completion and token for an immediate read mark', async () => {
+  const { model, mark } = queuedModel()
+  model.enqueue({ ...record(2), completion: { token: 'latest', seq: 3, time: 9 } })
+  await model.mark(id, false)
+  expect(mark).toHaveBeenCalledExactlyOnceWith(id, { type: 'read', throughTurn: 2, completionToken: 'latest' })
+})
+
+it('publishes 1418 relay changes in one notification and keeps the original row', () => {
+  const { model, changed } = queuedModel()
+  const rows = Array.from({ length: 1418 }, (_, i) => ({ ...record(1), sessionId: SessionId(`relay-${String(i)}`) }))
+  for (const row of rows) model.enqueue(row)
+  expect(changed).not.toHaveBeenCalled()
+  vi.runAllTimers()
+  expect(changed).toHaveBeenCalledTimes(1)
+  const items = model.state.getSnapshot().items
+  expect(Object.keys(items)).toHaveLength(1419)
+  expect(items[id]).toEqual(record(1))
+  expect(rows.map(row => items[row.sessionId])).toEqual(rows)
+})
+
+it('skips equivalent baselines regardless of row order and restores readiness after disconnect', () => {
+  const model = new SessionReadModel({ mark: vi.fn<TypertClientRemote['sessionStatus']['mark']>() })
+  const first = { ...record(2), completion: { token: 'a', seq: 1, time: 9 } }
+  const second = { ...record(1), sessionId: SessionId('other') }
+  model.replace([first, second])
+  const changed = vi.fn()
+  model.state.subscribe(changed)
+  model.replace([{ ...second }, { ...first, completion: { ...first.completion } }])
+  expect(changed).not.toHaveBeenCalled()
+  model.disconnected()
+  expect(model.state.getSnapshot().ready).toBe(false)
+  model.replace([first, second])
+  expect(model.state.getSnapshot().ready).toBe(true)
+  expect(changed).toHaveBeenCalledTimes(2)
+})
+
+it('skips unchanged records but publishes a new completion token without losing other sessions', () => {
+  const model = new SessionReadModel({ mark: vi.fn<TypertClientRemote['sessionStatus']['mark']>() })
+  const first = { ...record(2), completion: { token: 'a', seq: 1, time: 9 } }
+  const second = { ...record(1), sessionId: SessionId('other') }
+  model.replace([first, second])
+  const changed = vi.fn()
+  model.state.subscribe(changed)
+  model.accept({ ...first, completion: { ...first.completion } })
+  expect(changed).not.toHaveBeenCalled()
+  const next = { ...first, completion: { ...first.completion, token: 'b' } }
+  model.accept(next)
+  expect(changed).toHaveBeenCalledTimes(1)
+  expect(model.state.getSnapshot().items).toEqual({ [id]: next, [second.sessionId]: second })
 })
 
 it('replaces reconnect baselines and rejects actions without a current baseline', async () => {

@@ -15,7 +15,7 @@ import type { SessionReadModel } from './model.ts'
  * @param sessions - Session catalog and binding owner.
  * @param reading - shared Host-confirmed reading state.
  */
-export function installReadingAcknowledgements(ctx: Context, sessions: Pick<ISessions, 'list' | 'binding'>, reading: Pick<SessionReadModel, 'state' | 'acknowledge' | 'view'>): void {
+export function installReadingAcknowledgements(ctx: Context, sessions: Pick<ISessions, 'list' | 'binding'>, reading: Pick<SessionReadModel, 'state' | 'acknowledge' | 'view' | 'flush'>): void {
   if (typeof document === 'undefined') return
   let selected: SessionId | undefined
   let binding: SessionBinding | undefined
@@ -44,6 +44,8 @@ export function installReadingAcknowledgements(ctx: Context, sessions: Pick<ISes
     })
   }
   const acknowledge = (): void => {
+    // Verify visibility against the same completion identity the mark will echo.
+    reading.flush()
     const snapshot = reading.state.getSnapshot()
     const record = selected === undefined ? undefined : snapshot.items[selected]
     if (!snapshot.ready || !binding || !record || pending !== undefined || !showing()) return

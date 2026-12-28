@@ -14,6 +14,50 @@ const it = createClientTest(plan)
 const parentId = 'status-parent' as SessionId
 const childId = 'status-child' as SessionId
 
+it('publishes one status snapshot for a burst of reading changes and keeps the latest state per session', async ({ mock, start }) => {
+  const endpoint = 'sessionStatus/follow'
+  const record = (sessionId: SessionId, readTurn: number) => ({
+    sessionId, completedTurn: 1, failed: false, readTurn, manualUnread: false,
+  })
+  mock.stream(endpoint, (_request, stream) => {
+    stream.push({ type: 'baseline', items: [record(parentId, 1)] })
+  })
+  const client = await start()
+  const status = client.ctx.uiSession.sessionStatus
+  await vi.waitFor(() => { expect(status.readingReady.getSnapshot()).toBe(true) })
+  const changed = vi.fn()
+  const unsubscribe = status.subscribe(changed)
+  onTestFinished(() => { unsubscribe() })
+  for (const state of [record(parentId, 0), record(childId, 0), record(parentId, 1)]) {
+    mock.streams.push(endpoint, { type: 'changed', state })
+  }
+  await mock.streams.drained(endpoint)
+  await vi.waitFor(() => {
+    expect(status.getSnapshot().get(parentId)?.completionUnread).toBe(false)
+    expect(status.getSnapshot().get(childId)?.completionUnread).toBe(true)
+  })
+  expect(changed).toHaveBeenCalledTimes(1)
+})
+
+it('drops pending reading changes superseded by a replacement baseline in the same burst', async ({ mock, start }) => {
+  const endpoint = 'sessionStatus/follow'
+  const stale = { sessionId: parentId, completedTurn: 1, failed: true, readTurn: 0, manualUnread: false }
+  mock.stream(endpoint, (_request, stream) => { stream.push({ type: 'baseline', items: [] }) })
+  const client = await start()
+  const status = client.ctx.uiSession.sessionStatus
+  await vi.waitFor(() => { expect(status.readingReady.getSnapshot()).toBe(true) })
+  const observed: boolean[] = []
+  const unsubscribe = status.subscribe(() => { observed.push(status.getSnapshot().has(parentId)) })
+  onTestFinished(() => { unsubscribe() })
+  mock.streams.push(endpoint, { type: 'changed', state: stale })
+  mock.streams.push(endpoint, { type: 'baseline', items: [{ ...stale, sessionId: childId }] })
+  mock.streams.push(endpoint, { type: 'changed', state: { ...stale, sessionId: childId, readTurn: 1 } })
+  await mock.streams.drained(endpoint)
+  await vi.waitFor(() => { expect(status.getSnapshot().get(childId)?.completionUnread).toBe(false) })
+  expect(status.getSnapshot().has(parentId)).toBe(false)
+  expect(observed).not.toContain(true)
+})
+
 it('reports a failed completion as an error reminder until it is read', async ({ mock, start }) => {
   const record = (turn: number, readTurn: number, failed = false) => ({
     sessionId: parentId, completedTurn: turn, failed, readTurn, manualUnread: false,
@@ -94,7 +138,9 @@ it('preserves unlisted child status through metadata updates and main view ackno
   } })
   await mock.streams.drained('sessionStatus/follow')
   await client.flush()
-  expect(status.getSnapshot().get(childId)).toMatchObject({ running: false, completionUnread: true })
+  await vi.waitFor(() => {
+    expect(status.getSnapshot().get(childId)).toMatchObject({ running: false, completionUnread: true })
+  })
 
   using reference = sessions.retain(childId, { source: 'mainView', facets: { conversation: true } })
   await reference.ready
@@ -155,8 +201,10 @@ it('converges two renderers on authoritative marks despite a delayed read of the
   }
   await publish({ type: 'changed', state: child })
   await publish({ type: 'changed', state: first })
-  expect(unread()).toEqual([true, true])
-  expect(unread(childId)).toEqual([true, true])
+  await vi.waitFor(() => {
+    expect(unread()).toEqual([true, true])
+    expect(unread(childId)).toEqual([true, true])
+  })
   const pending = left.ctx.uiSession.sessionStatus.mark(parentId, false)
   try {
     await vi.waitFor(() => { expect(mock.remote.sessionStatus.mark).toHaveBeenCalledWith(parentId,
@@ -175,7 +223,7 @@ it('converges two renderers on authoritative marks despite a delayed read of the
   expect(unread()).toEqual([false, false])
   expect(unread(childId)).toEqual([true, true])
   await publish({ type: 'changed', state: { sessionId: parentId, completedTurn: 0, failed: false, readTurn: 0, manualUnread: false } })
-  expect(unread()).toEqual([false, false])
+  await vi.waitFor(() => { expect(unread()).toEqual([false, false]) })
   await publish({ type: 'baseline', items: [] })
   expect(unread(childId)).toEqual([false, false])
   expect(clients.every(client => client.ctx.uiSession.sessionStatus.readingReady.getSnapshot())).toBe(true)

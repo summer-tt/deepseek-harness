@@ -12,9 +12,19 @@ export interface SessionReadSnapshot {
   readonly ready: boolean
 }
 
+function sameRecord(a: SessionReadState | undefined, b: SessionReadState): boolean {
+  return a !== undefined && a.sessionId === b.sessionId && a.completedTurn === b.completedTurn
+    && a.failed === b.failed && a.readTurn === b.readTurn && a.manualUnread === b.manualUnread
+    && a.completion?.seq === b.completion?.seq && a.completion?.time === b.completion?.time
+    && a.completion?.token === b.completion?.token
+}
+
 /** Projects the ordered Host stream; mutation responses never replace reading records. */
 export class SessionReadModel {
-  /** Current reading records and baseline readiness, published synchronously on every change. */
+  private readonly pending = new Map<SessionId, SessionReadState>()
+  private timer: ReturnType<typeof setTimeout> | undefined
+
+  /** Current reading records and baseline readiness, published synchronously per batch. */
   readonly state: SnapshotStore<SessionReadSnapshot> = createSnapshotStore<SessionReadSnapshot>(
     { items: {}, ready: false }, { flush: 'sync' },
   )
@@ -30,7 +40,38 @@ export class SessionReadModel {
    * @param items - complete authoritative baseline for the new stream generation.
    */
   replace(items: readonly SessionReadState[]): void {
-    this.state.set({ items: Object.fromEntries(items.map(item => [item.sessionId, item])), ready: true })
+    this.cancelPending()
+    const snapshot = this.state.getSnapshot()
+    const next = Object.fromEntries(items.map(item => [item.sessionId, item]))
+    if (snapshot.ready && Object.keys(snapshot.items).length === Object.keys(next).length
+      && Object.values(next).every(item => sameRecord(snapshot.items[item.sessionId], item))) return
+    this.state.set({ items: next, ready: true })
+  }
+
+  /**
+   * Coalesce complete replacements across the microtasks of one stream burst.
+   * @param item - Latest Host record for this Session.
+   */
+  enqueue(item: SessionReadState): void {
+    this.pending.set(item.sessionId, item)
+    this.timer ??= setTimeout(() => { this.flush() }, 0)
+  }
+
+  private cancelPending(): void {
+    if (this.timer !== undefined) clearTimeout(this.timer)
+    this.timer = undefined
+    this.pending.clear()
+  }
+
+  /** Publish pending changes before selecting a completion for a reading command. */
+  flush(): void {
+    if (!this.pending.size) return
+    const snapshot = this.state.getSnapshot()
+    const changes = [...this.pending.values()].filter(item => !sameRecord(snapshot.items[item.sessionId], item))
+    this.cancelPending()
+    if (!changes.length) return
+    const items = { ...snapshot.items, ...Object.fromEntries(changes.map(item => [item.sessionId, item])) }
+    this.state.set({ ...snapshot, items })
   }
 
   /**
@@ -38,17 +79,19 @@ export class SessionReadModel {
    * @param item - Committed whole-record change.
    */
   accept(item: SessionReadState): void {
-    const snapshot = this.state.getSnapshot()
-    this.state.set({ ...snapshot, items: { ...snapshot.items, [item.sessionId]: item } })
+    this.pending.set(item.sessionId, item)
+    this.flush()
   }
 
   /** Retain the last projection while disabling writes until a new baseline. */
   disconnected(): void {
+    this.cancelPending()
     this.state.set({ ...this.state.getSnapshot(), ready: false })
   }
 
   /** Forget the previous grant's records immediately on access revocation. */
   revoked(): void {
+    this.cancelPending()
     this.state.set({ items: {}, ready: false })
   }
 
@@ -59,6 +102,7 @@ export class SessionReadModel {
    * @throws when no current baseline exists or the Host or carrier rejects; reconnect to refresh an unknown outcome.
    */
   async mark(sessionId: SessionId, unread: boolean): Promise<void> {
+    this.flush()
     const throughTurn = this.state.getSnapshot().items[sessionId]?.completedTurn ?? 0
     await this.send(sessionId, unread ? { type: 'unread' } : { type: 'read', throughTurn })
   }

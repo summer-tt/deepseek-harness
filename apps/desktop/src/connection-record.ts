@@ -29,7 +29,7 @@ const numeric = ['code', 'attempt', 'attempts', 'generation', 'durationMs', 'del
   'lastAliveAgoMs', 'timeoutMs', 'affected', 'bytes', 'rttMs', 'lagMs', 'ts']
 const hostNumeric = [...numeric, 'streamNumber', 'frames', 'firstItemMs', 'maxWriteMs', 'peakQueuedBytes',
   'queuedBytes', 'bufferedBytes', 'waitingStreams', 'cumulativeBytes']
-const streams = new Set(['session/control', 'session/follow', 'workspace/follow', '$events', 'other'])
+const streams = new Set(['session/control', 'session/follow', 'sessionStatus/follow', 'workspace/follow', '$events', 'other'])
 
 /** Project only diagnostic fields. Renderer input cannot name another component or supply free text. */
 export function connectionRecord(input: unknown, origin: 'renderer' | 'host') {
