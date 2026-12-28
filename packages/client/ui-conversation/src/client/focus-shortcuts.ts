@@ -1,11 +1,11 @@
-/** Conversation-owned keyboard commands for composer focus and half-page scrolling. */
+/** Conversation-owned keyboard commands for composer focus and scrolling. */
 import type { ISessions } from '@deepseek-ai/dsh-api-session-controller/client'
 import type {
   ShortcutBinding, ShortcutCommand, ShortcutCommandId, Shortcuts,
 } from '@deepseek-ai/dsh-client-shortcuts/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import {
-  halfPageScrollTop, isVisibleTarget, resolveComposerFocusTarget, resolveConversationScrollTarget,
+  conversationScrollTop, isVisibleTarget, resolveComposerFocusTarget, resolveConversationScrollTarget,
   sideOwnersOf, type ConversationFocusTarget, type FocusRegions,
 } from './focus-targets.ts'
 
@@ -16,6 +16,8 @@ export interface ConversationFocusShortcutLabels {
   readonly focusComposer: () => string
   readonly scrollHalfPageUp: () => string
   readonly scrollHalfPageDown: () => string
+  readonly scrollSmallUp: () => string
+  readonly scrollSmallDown: () => string
   readonly composerUnavailable: () => string
   /** Optional cross-occurrence announcement hook for blocked composer commands. */
   readonly announceUnavailable?: (target: ConversationFocusTarget, message: string) => void
@@ -81,12 +83,12 @@ function ownsPageInput(context: Parameters<ShortcutCommand['resolve']>[0], allow
 }
 
 /**
- * Register the Conversation focus and half-page scroll commands.
+ * Register the Conversation focus and scroll commands.
  * @param shortcuts - effective command registry for this window.
  * @param sessions - live session scopes used to resolve each mounted composer.
  * @param targets - mounted Conversation occurrences.
  * @param labels - localized command labels and unavailable status.
- * @returns disposer releasing all three commands.
+ * @returns disposer releasing all commands.
  */
 export function installConversationFocusShortcuts(
   shortcuts: Pick<Shortcuts, 'register'>,
@@ -94,7 +96,8 @@ export function installConversationFocusShortcuts(
   targets: () => readonly ConversationFocusTarget[],
   labels: ConversationFocusShortcutLabels,
 ): () => void {
-  const resolveScroll = (context: Parameters<ShortcutCommand['resolve']>[0], direction: 'up' | 'down') => {
+  const resolveScroll = (context: Parameters<ShortcutCommand['resolve']>[0], direction: 'up' | 'down',
+    amount: 'half-page' | 'small') => {
     if (!ownsPageInput(context, true)) return { status: 'pass' as const }
     const doc = context.target?.ownerDocument
       ?? (typeof globalThis.document === 'undefined' ? undefined : globalThis.document)
@@ -116,8 +119,8 @@ export function installConversationFocusShortcuts(
         if (!scrollport.isConnected) return
         // The composer keeps focus. Release pending follow or paging before measuring the step.
         scrollport.dispatchEvent(new Event('dsh:conversation-scroll-intent'))
-        scrollport.scrollTop = halfPageScrollTop(
-          scrollport.scrollTop, scrollport.clientHeight, scrollport.scrollHeight, direction,
+        scrollport.scrollTop = conversationScrollTop(
+          scrollport.scrollTop, scrollport.clientHeight, scrollport.scrollHeight, direction, amount,
         )
       },
     }
@@ -171,30 +174,24 @@ export function installConversationFocusShortcuts(
       }
     },
   }
-  const scrollUpCommand: ShortcutCommand = {
-    id: 'conversation.scrollHalfPageUp' as ShortcutCommandId,
-    label: labels.scrollHalfPageUp,
-    aliases: ['向上翻页', 'half page up', 'scroll half page up'],
-    defaults: defaultsFor('KeyU', ['control'], ['primary', 'alt']),
+  const registerScroll = (name: 'scrollHalfPageUp' | 'scrollHalfPageDown' | 'scrollSmallUp' | 'scrollSmallDown',
+    code: string, direction: 'up' | 'down', amount: 'half-page' | 'small', aliases: string[]) => shortcuts.register({
+    id: `conversation.${name}` as ShortcutCommandId,
+    label: labels[name],
+    aliases,
+    defaults: defaultsFor(code, ['control'], ['primary', 'alt']),
     regions: ['page', 'editable'],
     modals: [],
     dispatch: 'local',
-    resolve: context => resolveScroll(context, 'up'),
-  }
-  const scrollDownCommand: ShortcutCommand = {
-    id: 'conversation.scrollHalfPageDown' as ShortcutCommandId,
-    label: labels.scrollHalfPageDown,
-    aliases: ['向下翻页', 'half page down', 'scroll half page down'],
-    defaults: defaultsFor('KeyD', ['control'], ['primary', 'alt']),
-    regions: ['page', 'editable'],
-    modals: [],
-    dispatch: 'local',
-    resolve: context => resolveScroll(context, 'down'),
-  }
+    allowRepeat: amount === 'small',
+    resolve: context => resolveScroll(context, direction, amount),
+  })
   const disposers = [
     shortcuts.register(focusComposerCommand),
-    shortcuts.register(scrollUpCommand),
-    shortcuts.register(scrollDownCommand),
+    registerScroll('scrollHalfPageUp', 'KeyU', 'up', 'half-page', ['向上翻页', 'half page up', 'scroll half page up']),
+    registerScroll('scrollHalfPageDown', 'KeyD', 'down', 'half-page', ['向下翻页', 'half page down', 'scroll half page down']),
+    registerScroll('scrollSmallUp', 'KeyY', 'up', 'small', ['向上小幅滚动', 'scroll up slightly']),
+    registerScroll('scrollSmallDown', 'KeyE', 'down', 'small', ['向下小幅滚动', 'scroll down slightly']),
   ]
   return () => {
     for (const dispose of disposers.reverse()) dispose()

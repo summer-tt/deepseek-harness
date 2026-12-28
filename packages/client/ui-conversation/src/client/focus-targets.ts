@@ -1,4 +1,4 @@
-/** Pure DOM target resolution for composer focus and half-page conversation scrolling. */
+/** Pure DOM target resolution for composer focus and conversation scrolling. */
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 
 /** Conversation content variants that own a composer and a scrollport. */
@@ -22,8 +22,10 @@ export interface FocusRegions {
   readonly rightbar?: Element | null
 }
 
-/** Direction of one half-page scroll step. */
-export type HalfPageDirection = 'up' | 'down'
+const SMALL_SCROLL_PX = 48
+
+/** Direction of one conversation scroll step. */
+export type ScrollDirection = 'up' | 'down'
 
 /** Controls and layers that retain input even when they contain an editor. */
 const PROTECTED_LAYER = [
@@ -211,21 +213,23 @@ export function resolveConversationScrollTarget<T extends ConversationFocusTarge
 }
 
 /**
- * Compute one clamped half-page scroll position.
+ * Compute one clamped conversation scroll position.
  * @param scrollTop - current scrollport offset.
  * @param clientHeight - visible scrollport height.
  * @param scrollHeight - full scrollport content height.
  * @param direction - step direction.
+ * @param amount - half the viewport or a fixed short step.
  * @returns the next offset, clamped to the scrollable range without wrapping.
  */
-export function halfPageScrollTop(
+export function conversationScrollTop(
   scrollTop: number,
   clientHeight: number,
   scrollHeight: number,
-  direction: HalfPageDirection,
+  direction: ScrollDirection,
+  amount: 'half-page' | 'small',
 ): number {
   const maximum = Math.max(0, scrollHeight - clientHeight)
-  const step = clientHeight / 2
+  const step = amount === 'small' ? SMALL_SCROLL_PX : clientHeight / 2
   const next = direction === 'down' ? scrollTop + step : scrollTop - step
   return Math.min(maximum, Math.max(0, next))
 }

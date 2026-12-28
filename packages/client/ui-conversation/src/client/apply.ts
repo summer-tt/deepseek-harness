@@ -321,6 +321,8 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
         focusComposer: () => t('shortcut.focusComposer'),
         scrollHalfPageUp: () => t('shortcut.scrollHalfPageUp'),
         scrollHalfPageDown: () => t('shortcut.scrollHalfPageDown'),
+        scrollSmallUp: () => t('shortcut.scrollSmallUp'),
+        scrollSmallDown: () => t('shortcut.scrollSmallDown'),
         composerUnavailable: () => t('shortcut.composerUnavailable'),
       },
     ), 'ui-conversation: focus shortcuts')

@@ -79,6 +79,12 @@
         - button "Edit shortcut for Scroll up half a page"
         - text: Scroll up half a page Ctrl + Alt + U
       - listitem:
+        - button "Edit shortcut for Scroll down slightly"
+        - text: Scroll down slightly Ctrl + Alt + E
+      - listitem:
+        - button "Edit shortcut for Scroll up slightly"
+        - text: Scroll up slightly Ctrl + Alt + Y
+      - listitem:
         - button "Edit shortcut for Focus left sidebar"
         - text: Focus left sidebar Ctrl + Alt + H
       - listitem:

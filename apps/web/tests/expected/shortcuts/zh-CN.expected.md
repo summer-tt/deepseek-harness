@@ -79,6 +79,12 @@
         - button "修改向上翻页快捷键"
         - text: 向上翻页 ⌥ ⌘ U
       - listitem:
+        - button "修改向下小幅滚动快捷键"
+        - text: 向下小幅滚动 ⌥ ⌘ E
+      - listitem:
+        - button "修改向上小幅滚动快捷键"
+        - text: 向上小幅滚动 ⌥ ⌘ Y
+      - listitem:
         - button "修改聚焦左侧栏快捷键"
         - text: 聚焦左侧栏 ⌥ ⌘ H
       - listitem:

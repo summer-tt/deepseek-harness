@@ -104,9 +104,9 @@ export function installKeyboard(window: Window, shortcuts: Pick<ShortcutRegistry
     const context = contextOf(event)
     const guarded = composing.has(event) || deadKey || event.getModifierState('AltGraph')
     const isDead = event.key === 'Dead'
-    // macOS can report Option+Command+N as Dead outside input-method composition.
+    // macOS can report Option+Command+N or E as Dead outside input-method composition.
     const commandDeadKey = isDead && shortcuts.runtime === 'web' && shortcuts.platform === 'macos'
-      && event.code === 'KeyN' && event.metaKey && event.altKey && !event.ctrlKey && !event.shiftKey
+      && (event.code === 'KeyN' || event.code === 'KeyE') && event.metaKey && event.altKey && !event.ctrlKey && !event.shiftKey
     deadKey = isDead
     const gesture = gestureOf(event, guarded || isDead)
     const consume = (): void => {

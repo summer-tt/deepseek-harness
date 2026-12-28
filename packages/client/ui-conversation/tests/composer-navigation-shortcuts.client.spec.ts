@@ -18,8 +18,10 @@ import { DraftEditorRuntime } from '../src/client/input/editor/runtime.ts'
 const labels = {
   focusComposer: () => 'Focus composer', scrollHalfPageUp: () => 'Half page up',
   scrollHalfPageDown: () => 'Half page down', composerUnavailable: () => 'Composer unavailable',
+  scrollSmallUp: () => 'Scroll up slightly', scrollSmallDown: () => 'Scroll down slightly',
 }
 const keySpecs = {
+  e: ['KeyE', 'e'], y: ['KeyY', 'y'],
   u: ['KeyU', 'u'], d: ['KeyD', 'd'], j: ['KeyJ', 'j'], k: ['KeyK', 'k'], i: ['KeyI', 'i'],
   up: ['ArrowUp', 'ArrowUp'], down: ['ArrowDown', 'ArrowDown'], home: ['Home', 'Home'], end: ['End', 'End'],
 } as const
@@ -133,6 +135,61 @@ function bench(runtime: 'desktop' | 'web' = 'desktop', platform: 'macos' | 'wind
 }
 
 describe('composer-focused navigation shortcuts', () => {
+  it.each(['macos', 'windows', 'linux'] as const)('repeats only small scrolls in the focused Desktop conversation on %s', (platform) => {
+    const { main, embedded } = bench('desktop', platform)
+    const selection = embedded.selection()
+    embedded.root.focus()
+    const intent = vi.fn()
+    embedded.scroll.addEventListener('dsh:conversation-scroll-intent', intent)
+    for (let i = 0; i < 5; i++) {
+      expect(press(embedded.root, 'e', { ctrlKey: true, repeat: i > 0 }).defaultPrevented).toBe(true)
+    }
+    expect(embedded.scroll.scrollTop).toBe(1040)
+    press(embedded.root, 'y', { ctrlKey: true })
+    press(embedded.root, 'y', { ctrlKey: true, repeat: true })
+    press(embedded.root, 'u', { ctrlKey: true, repeat: true })
+    press(embedded.root, 'd', { ctrlKey: true, repeat: true })
+    expect(intent).toHaveBeenCalledTimes(7)
+    expect([main.scroll.scrollTop, embedded.scroll.scrollTop]).toEqual([800, 944])
+    expect(document.activeElement).toBe(embedded.root)
+    expect([embedded.draft(), embedded.selection()]).toEqual(['keep draft', selection])
+  })
+
+  it.each(['macos', 'windows', 'linux'] as const)('scrolls with Mod+Alt+E/Y on Web %s', (platform) => {
+    const { main } = bench('web', platform)
+    const keys = platform === 'macos' ? { metaKey: true, altKey: true } : { ctrlKey: true, altKey: true }
+    main.root.focus()
+    expect(press(main.root, 'e', keys).defaultPrevented).toBe(true)
+    expect(main.scroll.scrollTop).toBe(848)
+    expect(press(main.root, 'y', keys).defaultPrevented).toBe(true)
+    expect(main.scroll.scrollTop).toBe(800)
+  })
+
+  it('handles macOS Web dead-key reports for the bound shortcut outside composition', () => {
+    const { main } = bench('web', 'macos')
+    const keys = { metaKey: true, altKey: true, key: 'Dead' }
+    expect(press(main.root, 'e', keys).defaultPrevented).toBe(true)
+    expect(main.scroll.scrollTop).toBe(848)
+    expect(press(main.root, 'y', { metaKey: true, altKey: true }).defaultPrevented).toBe(true)
+    expect(press(main.root, 'e', { ...keys, isComposing: true }).defaultPrevented).toBe(false)
+    expect(main.scroll.scrollTop).toBe(800)
+  })
+
+  it('respects remapping, unbinding and other input owners', () => {
+    const { main, configure } = bench()
+    const input = el('input')
+    const terminal = el('div', { class: 'xterm' })
+    main.content.append(input, terminal)
+    for (const target of [input, terminal]) {
+      expect(press(target, 'e', { ctrlKey: true }).defaultPrevented).toBe(false)
+      expect(press(target, 'y', { ctrlKey: true }).defaultPrevented).toBe(false)
+    }
+    configure({ 'conversation.scrollSmallDown': { code: 'KeyJ', modifiers: ['alt'] }, 'conversation.scrollSmallUp': null })
+    for (const key of ['e', 'y'] as const) expect(press(document.body, key, { ctrlKey: true }).defaultPrevented).toBe(false)
+    press(document.body, 'j', { altKey: true })
+    expect(main.scroll.scrollTop).toBe(848)
+  })
+
   it.each(['macos', 'windows', 'linux'] as const)(
     'runs composer scroll and turn navigation in the owning conversation on desktop %s', (platform) => {
       const b = bench('desktop', platform)

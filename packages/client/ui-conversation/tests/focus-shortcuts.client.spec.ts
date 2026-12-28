@@ -32,6 +32,7 @@ describe('conversation focus shortcuts', () => {
       focusComposer: () => 'Focus composer',
       scrollHalfPageUp: () => 'Half page up',
       scrollHalfPageDown: () => 'Half page down',
+      scrollSmallUp: () => 'Scroll up slightly', scrollSmallDown: () => 'Scroll down slightly',
       composerUnavailable: () => 'Composer unavailable',
     })
     try {
@@ -82,6 +83,7 @@ describe('conversation focus shortcuts', () => {
       focusComposer: () => 'Focus composer',
       scrollHalfPageUp: () => 'Half page up',
       scrollHalfPageDown: () => 'Half page down',
+      scrollSmallUp: () => 'Scroll up slightly', scrollSmallDown: () => 'Scroll down slightly',
       composerUnavailable: () => 'Composer unavailable',
     })
     try {

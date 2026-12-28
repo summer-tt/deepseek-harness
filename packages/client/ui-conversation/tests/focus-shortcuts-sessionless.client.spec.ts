@@ -12,6 +12,7 @@ const labels = {
   focusComposer: () => 'Focus composer',
   scrollHalfPageUp: () => 'Scroll half page up',
   scrollHalfPageDown: () => 'Scroll half page down',
+  scrollSmallUp: () => 'Scroll up slightly', scrollSmallDown: () => 'Scroll down slightly',
   composerUnavailable: () => 'Composer unavailable',
 }
 

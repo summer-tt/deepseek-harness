@@ -251,6 +251,28 @@ describe('web e2e: composer navigation scroll', () => {
     return input
   }
 
+  it('scrolls by 48 pixels per press or repeat while preserving the composer selection', async () => {
+    await withFixture('web-e2e-composer-small-scroll', async (page, tripwire) => {
+      await prepareComposer(page)
+      const up = await pressComposerKey(page, 'ControlOrMeta+Alt+KeyY')
+      expectMarkerShift(up.before, up.after, 48, 'small up')
+      const down = await pressComposerKey(page, 'ControlOrMeta+Alt+KeyE')
+      expectMarkerShift(down.before, down.after, -48, 'small down')
+      await page.keyboard.down('ControlOrMeta')
+      await page.keyboard.down('Alt')
+      for (let i = 0; i < 5; i++) await page.keyboard.down('KeyY')
+      await page.keyboard.up('KeyY')
+      await page.keyboard.up('Alt')
+      await page.keyboard.up('ControlOrMeta')
+      await settle(page)
+      const after = await snapshot(page)
+      expectMarkerShift(down.after, after, 240, 'repeated small up')
+      expectComposerPreserved(after, 'repeated small up')
+      expect(tripwire.pageErrors).toEqual([])
+      expect(tripwire.warnings).toEqual([])
+    })
+  }, 180_000)
+
   it('keeps composer focus, selection, draft, and half-page geometry across first and mid-transcript U/D round trips', async () => {
     await withFixture('web-e2e-composer-navigation-scroll', async (page, tripwire) => {
       await prepareComposer(page)
