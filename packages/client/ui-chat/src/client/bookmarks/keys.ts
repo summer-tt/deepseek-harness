@@ -158,12 +158,13 @@ export function installBookmarkKeys(ctx: { shortcuts: KeyboardService },
     if (!prefix && !temporary && shortcuts.describeBinding({ code: gesture.code, modifiers: [] }).conflicts.length) return
     if (gesture.repeat) { input.consume(); return }
     const command = prefix + key
+    // Keep dm pending so the existing dma sequence never deletes m. Use dmm for m.
     if (!prefix || command === 'dm') {
       input.consume()
       wait(target, temporary, command)
       return
     }
-    if (/^(?:d?m[a-zA-Z]|'[a-zA-Z']|m\?|[\[\]]m)$/u.test(command)) {
+    if (/^(?:(?:m|dm?)[a-zA-Z]|'[a-zA-Z']|m\?|[\[\]]m)$/u.test(command)) {
       input.consume()
       lastKey = { code: gesture.code, target }
       if (prefix !== 'm') reset()

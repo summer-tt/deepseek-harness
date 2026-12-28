@@ -68,7 +68,7 @@ function Hint({ state, t }: Pick<View, 'state' | 't'>) {
     {rows.length === 0 && <span>{t('empty')}</span>}
     <div className={css.shortcuts}>{rows.map(row =>
       <div key={row.id} className={css.bar}>
-        <kbd className={css.letter} data-global={isGlobal(row.letter)}>{row.letter}</kbd>
+        <kbd className={css.letter} data-global={isGlobal(row.letter)}>{prefix === 'd' && row.letter === 'm' ? 'mm' : row.letter}</kbd>
         <span className={css.truncate}>{row.status || row.note || row.title}</span>
       </div>)}</div>
   </aside>

@@ -265,3 +265,42 @@ it('temporarily accepts one command in a focused composer without moving focus o
   expect(document.getSelection()?.toString()).toBe('ra')
   expect(press('KeyM', {}, target)).toBe(false)
 })
+
+it('deletes each case-sensitive letter once and reserves dm for the longer sequence', () => {
+  const { run } = setup()
+  for (const letter of 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ') {
+    const code = 'Key' + letter.toUpperCase()
+    const shiftKey = letter === letter.toUpperCase()
+    expect(press('KeyD')).toBe(true)
+    expect(press('KeyD', { repeat: true })).toBe(true)
+    if (letter === 'm') {
+      expect(press('KeyM')).toBe(true)
+      expect(press('KeyM', { repeat: true })).toBe(true)
+      expect(run).not.toHaveBeenCalled()
+    }
+    expect(press(code, { shiftKey })).toBe(true)
+    expect(press(code, { shiftKey, repeat: true })).toBe(true)
+    expect(run).toHaveBeenCalledOnce()
+    expect(run).toHaveBeenCalledWith(letter === 'm' ? 'dmm' : `d${letter}`, document.body)
+    run.mockClear()
+  }
+})
+
+it('never deletes after cancellation, composition or a switch to text input', () => {
+  const { run } = setup()
+  for (const prefix of [['KeyD'], ['KeyD', 'KeyM']]) {
+    for (const cancel of ['Escape', 'IME', 'focus']) {
+      for (const key of prefix) expect(press(key)).toBe(true)
+      if (cancel === 'Escape') expect(press('Escape')).toBe(true)
+      if (cancel === 'IME') press('KeyA', { isComposing: true })
+      if (cancel === 'focus') {
+        const target = editor()
+        expect(press('KeyA', {}, target)).toBe(false)
+        expect(press('KeyD', {}, target)).toBe(false)
+        target.blur()
+      }
+      expect(press('KeyA')).toBe(false)
+    }
+  }
+  expect(run).not.toHaveBeenCalled()
+})

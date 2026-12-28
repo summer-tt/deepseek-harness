@@ -8,7 +8,7 @@ const alphabet = 'abcdefghijklmnopqrstuvwxyz'
 const ranges = { local: 'a–z', global: 'A–Z' }
 
 /** Literal sequences shown in both the quick hint and expanded reference. */
-export const shortcuts = { add: 'ma / mA', jump: "'a / 'A", remove: 'dma / dmA', previous: '[m', next: ']m', return: "''", manage: 'm?' }
+export const shortcuts = { add: 'ma / mA', jump: "'a / 'A", remove: 'da / dA / dmm', previous: '[m', next: ']m', return: "''", manage: 'm?' }
 
 /** @param letter - bookmark key.
  * @returns whether the key is shared between Sessions.

@@ -57,6 +57,18 @@ it.each([en, zh])('shows only a passive positioning hint on m without changing f
   expect(dispatch).not.toHaveBeenCalled()
 })
 
+it('shows the remaining keys for the lowercase m bookmark without changing jump hints', () => {
+  const rows = [{ id: 'm', sessionId: 'side', letter: 'm', title: 'Bookmark' }]
+  const view = (prefix: string) => <BookmarkOverlay t={t} dispatch={vi.fn()}
+    useBookmarks={select => select({ ...state, open: false, rows, prefix })} />
+  const { rerender } = render(view('d'))
+  expect(screen.getByText('mm')).toBeTruthy()
+  for (const prefix of ['dm', "'"]) {
+    rerender(view(prefix))
+    expect(screen.getByText('m')).toBeTruthy()
+  }
+})
+
 it('keeps jump and management actions scoped to the right panel, including an empty Session', () => {
   const dispatch = vi.fn()
   const panel = (id: string) => <BookmarkPanel t={t} dispatch={dispatch}
