@@ -32,6 +32,8 @@ export interface ShortcutCommand {
   readonly modals: readonly string[]
   /** Input dispatch owner; local commands are delivered by the DOM adapter instead of native interception. */
   readonly dispatch?: ShortcutDispatch
+  /** Run on held-key repeats as well as the initial press. Defaults to one invocation per press. */
+  readonly allowRepeat?: boolean
   /** Permit unmodified ordinary letter and digit bindings only while the page region owns input. */
   readonly unmodified?: ShortcutUnmodified
   resolve(context: ShortcutContext): ShortcutResolution

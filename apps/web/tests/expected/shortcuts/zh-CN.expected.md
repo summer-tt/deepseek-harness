@@ -85,8 +85,20 @@
         - button "修改聚焦右侧栏快捷键"
         - text: 聚焦右侧栏 ⌥ ⌘ L
       - listitem:
+        - button "修改调窄右侧边栏快捷键"
+        - text: 调窄右侧边栏 ⌃ ⌥ →
+      - listitem:
+        - button "修改调宽右侧边栏快捷键"
+        - text: 调宽右侧边栏 ⌃ ⌥ ←
+      - listitem:
         - button "修改切换已读/未读快捷键"
         - text: 切换已读/未读 ⇧ ⌘ U
+      - listitem:
+        - button "修改下一个标签页快捷键"
+        - text: 下一个标签页 暂无快捷键
+      - listitem:
+        - button "修改上一个标签页快捷键"
+        - text: 上一个标签页 暂无快捷键
   - region "消息输入":
     - heading "消息输入" [level=3]
     - list:

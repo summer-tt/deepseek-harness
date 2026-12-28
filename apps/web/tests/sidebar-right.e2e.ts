@@ -930,6 +930,13 @@ describe('web e2e: shipped right Sidebar', () => {
         expect(await width(panel)).toBeGreaterThanOrEqual(300)
         expect(await column.locator('[data-sidebar-right-open]').count()).toBe(1)
         expect(await grip.count()).toBe(1)
+        const editor = page.locator('[data-main-col] [data-composer-input]:visible').first()
+        await editor.focus()
+        await page.keyboard.press('Control+Alt+ArrowLeft')
+        await expect.poll(() => width(panel)).toBe(332)
+        await page.keyboard.press('Control+Alt+ArrowRight')
+        await expect.poll(() => width(panel)).toBe(300)
+        expect(await editor.evaluate(node => node === document.activeElement)).toBe(true)
         // Widen with overshoot to the far left: clamped by the frame's range.
         const back = await centre(grip)
         await page.mouse.move(back.x, back.y)

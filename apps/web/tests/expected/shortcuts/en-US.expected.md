@@ -85,8 +85,20 @@
         - button "Edit shortcut for Focus right sidebar"
         - text: Focus right sidebar Ctrl + Alt + L
       - listitem:
+        - button "Edit shortcut for Narrow right sidebar"
+        - text: Narrow right sidebar Ctrl + Alt + →
+      - listitem:
+        - button "Edit shortcut for Widen right sidebar"
+        - text: Widen right sidebar Ctrl + Alt + ←
+      - listitem:
         - button "Edit shortcut for Toggle read/unread"
         - text: Toggle read/unread Ctrl + Shift + U
+      - listitem:
+        - button "Edit shortcut for Next tab"
+        - text: Next tab No shortcut
+      - listitem:
+        - button "Edit shortcut for Previous tab"
+        - text: Previous tab No shortcut
   - region "Message input":
     - heading "Message input" [level=3]
     - list:

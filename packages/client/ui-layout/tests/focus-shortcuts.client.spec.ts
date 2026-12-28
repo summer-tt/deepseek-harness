@@ -5,6 +5,7 @@ import type { ShortcutCommand } from '@deepseek-ai/dsh-client-shortcuts/client'
 import { apply, inject } from '@deepseek-ai/dsh-client-ui-layout/client'
 import { ShortcutRegistry } from '../../shortcuts/src/client/registry.ts'
 import { bench, owners } from './bench.client.ts'
+import { type createLayoutStore, LAYOUT_WIDTHS_STORAGE_KEY } from '../src/client/stores.ts'
 
 const TEMPLATE = `
 <aside data-sidebar><div data-sidebar-item role="treeitem" aria-selected="true" tabindex="0"></div></aside>
@@ -62,7 +63,7 @@ async function setup(options: { expanded?: boolean; paneId?: string } = {}) {
     commandTarget: () => ({ paneId: state.paneId, tabId: state.paneId === 'pane-other' ? 'tab-other' : 'tab-active', host: 'dock' }),
     focusedTarget: () => undefined,
   }
-  const { ctx } = await bench()
+  const { ctx, slots } = await bench()
   ctx.provide('sidebarRight', face as never)
   const shortcuts = ctx.get('shortcuts')
   if (shortcuts === undefined) throw new Error('shortcuts service is unavailable')
@@ -75,14 +76,15 @@ async function setup(options: { expanded?: boolean; paneId?: string } = {}) {
     if (value === undefined) throw new Error(`${id} was not registered`)
     return value
   }
-  return { ...fixture, state, face, command }
+  const layout = (slots.entries('root')[0]!.store as ReturnType<typeof createLayoutStore>).create()
+  return { ...fixture, state, face, command, layout }
 }
 function registries(command: (id: string) => ShortcutCommand, runtime: 'desktop' | 'web' = 'desktop') {
   const registry = new ShortcutRegistry(runtime, 'macos')
   registry.register(command('layout.focusLeft')); registry.register(command('layout.focusRight'))
   return registry
 }
-interface Press { control?: boolean; meta?: boolean; alt?: boolean; composing?: boolean; region?: 'page' | 'editable'; modal?: string | null }
+interface Press { control?: boolean; meta?: boolean; alt?: boolean; composing?: boolean; repeat?: boolean; region?: 'page' | 'editable' | 'terminal'; modal?: string | null }
 function press(registry: ShortcutRegistry, target: Element, code: string, keys: Press = {}) {
   const { region = 'editable', modal = null, ...gesture } = keys
   return registry.dispatch({
@@ -99,6 +101,60 @@ function blocked(registry: ShortcutRegistry, target: HTMLElement, code: string, 
   expect(press(registry, target, code, keys).status).toBe('pass')
   expect(document.activeElement).toBe(target)
 }
+
+describe('right sidebar width shortcuts', () => {
+  const keys = { control: true, alt: true }
+  it.each(['desktop', 'web'] as const)('resizes from both composers on %s without moving focus', async (runtime) => {
+    const { mainInput, sideInput, command, layout } = await setup()
+    const widen = runtime === 'web' ? 'ArrowLeft' : 'KeyH'
+    const narrow = runtime === 'web' ? 'ArrowRight' : 'KeyL'
+    layout.actions.openRightbar(true, false)
+    for (const platform of ['macos', 'windows', 'linux'] as const) {
+      const registry = new ShortcutRegistry(runtime, platform)
+      registry.register(command('layout.focusLeft'))
+      registry.register(command('layout.focusRight'))
+      registry.register(command('layout.widenRightbar'))
+      registry.register(command('layout.narrowRightbar'))
+      layout.actions.setRightbar(600)
+      expect(handled(registry, mainInput, widen, keys)).toBe(mainInput)
+      expect(handled(registry, mainInput, widen, { ...keys, repeat: true })).toBe(mainInput)
+      expect(layout.getSnapshot().layoutInfo.rightbar).toBe(664)
+      expect(handled(registry, sideInput, narrow, keys)).toBe(sideInput)
+      expect(JSON.parse(localStorage.getItem(LAYOUT_WIDTHS_STORAGE_KEY)!)).toMatchObject({ rightbar: 632 })
+    }
+  })
+
+  it('respects visible limits, saved widths, input guards and custom bindings', async () => {
+    const { mainInput, command, layout } = await setup()
+    const registry = new ShortcutRegistry('web', 'macos')
+    const widen = command('layout.widenRightbar')
+    registry.register(widen)
+    registry.register(command('layout.narrowRightbar'))
+    const width = () => layout.getSnapshot().layoutInfo.rightbar
+    blocked(registry, mainInput, 'ArrowLeft', keys)
+    layout.actions.openRightbar(true, true)
+    blocked(registry, mainInput, 'ArrowLeft', keys)
+    layout.actions.openRightbar(true, false)
+    layout.actions.setRightbar(900)
+    layout.actions.setViewportWidth(1000)
+    blocked(registry, mainInput, 'ArrowRight', { ...keys, composing: true })
+    blocked(registry, mainInput, 'ArrowRight', { ...keys, modal: 'settings' })
+    blocked(registry, mainInput, 'ArrowRight', { ...keys, region: 'terminal' })
+    blocked(registry, document.querySelector('textarea')!, 'ArrowRight', keys)
+    handled(registry, mainInput, 'ArrowLeft', keys)
+    expect(width()).toBe(900)
+    handled(registry, mainInput, 'ArrowRight', keys)
+    expect(width()).toBe(568)
+    layout.actions.setRightbar(310)
+    handled(registry, mainInput, 'ArrowRight', keys)
+    expect(width()).toBe(300)
+    registry.configure({ ...registry.config.getSnapshot(), revision: 'resize' as never,
+      document: { schemaVersion: 1, profiles: { 'web:macos': { [widen.id]: { code: 'KeyI', modifiers: ['meta', 'alt'] } } } } })
+    blocked(registry, mainInput, 'ArrowLeft', keys)
+    handled(registry, document.body, 'KeyI', { meta: true, alt: true, region: 'page' })
+    expect(width()).toBe(332)
+  })
+})
 
 describe('layout.focusLeft/Right', () => {
   it('registers Desktop control and Web primary+alt defaults', async () => {

@@ -189,7 +189,7 @@ export class ShortcutRegistry {
     if (resolution.status === 'pass') return resolution
     consume()
     if (resolution.status === 'blocked') return { ...resolution, commandId: command.id }
-    if (!gesture.repeat) resolution.run()
+    if (!gesture.repeat || command.allowRepeat === true) resolution.run()
     return { status: 'handled', commandId: command.id }
   }
 }

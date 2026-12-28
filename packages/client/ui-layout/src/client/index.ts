@@ -16,7 +16,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-session/client'
 import type {} from '@deepseek-ai/dsh-client-ui-theme/client'
 import type { HostObservable, SnapshotSelectorHook } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { PanelInfo } from './service.ts'
-import { AppFrame } from './AppFrame.tsx'
+import { AppFrame, frameGeometry } from './AppFrame.tsx'
 import type { AppFrameInjected } from './AppFrame.tsx'
 import { createLayoutStore, LAYOUT_WIDTHS_STORAGE_KEY, saveLayoutWidths } from './stores.ts'
 import { adjacentFocusRegion, LayoutController, type FocusRegion } from './service.ts'
@@ -286,14 +286,48 @@ export function apply(ctx: ClientContext): void {
       }
       return ctx.shortcuts.register(command)
     }
-    const disposeFocusShortcuts = [
+    const registerResize = (key: 'widenRightbar' | 'narrowRightbar'): (() => void) => {
+      const widen = key === 'widenRightbar'
+      const web: ShortcutBinding = { code: widen ? 'ArrowLeft' : 'ArrowRight', modifiers: ['control', 'alt'] }
+      const desktop: ShortcutBinding = { code: widen ? 'KeyH' : 'KeyL', modifiers: ['control', 'alt'] }
+      return ctx.shortcuts.register({
+        id: `layout.${key}` as ShortcutCommandId,
+        label: () => t(key), aliases: ['resize right sidebar', '调整右侧边栏宽度'],
+        defaults: {
+          'web:macos': web, 'web:windows': web, 'web:linux': web,
+          'desktop:macos': desktop, 'desktop:windows': desktop, 'desktop:linux': desktop,
+        },
+        regions: ['page', 'editable'], modals: [], dispatch: 'local', allowRepeat: true,
+        resolve: ({ source, region, modal, target }) => {
+          if (typeof document === 'undefined' || source === 'iframe' || source === 'webview'
+            || region === 'terminal' || modal !== null) return { status: 'pass' }
+          const element = target ?? document.activeElement
+          if (element?.closest('iframe, webview, [inert], [aria-modal="true"], [data-menu-popup], [role="menu"]')
+            || (region === 'editable' && !element?.closest('[data-composer-input]'))) return { status: 'pass' }
+          const info = instance.getSnapshot().layoutInfo
+          if (!info.rightbarShown || info.rightbarFullscreen) return { status: 'pass' }
+          const occupied = sidebarOccupied.getSnapshot()
+          const folded = foldedLandscape.getSnapshot()
+          const width = frameGeometry(info, occupied, folded).normal.rightbar
+          if (width === 0) return { status: 'pass' }
+          return { status: 'handled', run: () => {
+            const rightbar = width + (widen ? 32 : -32)
+            const next = frameGeometry({ ...info, rightbar }, occupied, folded).normal.rightbar
+            if (next !== width) instance.actions.setRightbar(next)
+          } }
+        },
+      })
+    }
+    const disposeLayoutShortcuts = [
       registerFocusShortcut('left', 'layout.focusLeft', 'focusLeft'),
       registerFocusShortcut('right', 'layout.focusRight', 'focusRight'),
+      registerResize('widenRightbar'),
+      registerResize('narrowRightbar'),
     ]
     const disposePanels = ctx.slots.subscribe('main', retainMainPanels)
     retainMainPanels()
     return () => {
-      for (const dispose of disposeFocusShortcuts.reverse()) dispose()
+      for (const dispose of disposeLayoutShortcuts.reverse()) dispose()
       disposeShortcut()
       layout.dispose()
       disposePanels()

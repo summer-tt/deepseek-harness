@@ -26,7 +26,8 @@ type LayoutState = {
   layoutInfo: LayoutInfo
 }
 
-type LayoutInfo = {
+/** Current frame preferences and presentation used to compute column widths. */
+export type LayoutInfo = {
   sidebar: number
   /** Last positive frame measurement; window width bootstraps the first render. */
   viewportWidth: number
