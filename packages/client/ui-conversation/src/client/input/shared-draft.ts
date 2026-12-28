@@ -68,6 +68,10 @@ export class SharedDraft {
   private compositionTimer: ReturnType<typeof setTimeout> | undefined
   private saveDeadline: number | undefined
   private readonly recovery = new DraftRetry()
+  private readonly admission = new DraftRetry()
+  private reader: AbortController | undefined
+  private watching = true
+  private initialized = false
   private reconnectAllowed = false
   private applying = false
   private queue = false
@@ -94,7 +98,8 @@ export class SharedDraft {
   private transferring = false
 
   constructor(private readonly sessionId: SessionId, private readonly shell: SessionInputShell, private readonly rpc: DraftRemote,
-    registry: () => AttachmentRegistry, private readonly ctx?: Context) {
+    registry: () => AttachmentRegistry, private readonly ctx?: Context,
+    private readonly retryGate?: { host: string; pending: Set<string> }) {
     this.files = new SharedFiles(sessionId, rpc, registry, () => { this.storageError = true; this.show('error') })
     this.unsubscribe = shell.state.subscribe(() => { this.change() })
   }
@@ -249,8 +254,48 @@ export class SharedDraft {
     if (this.base.version < 0 && !this.dirty) this.recover(frame)
     await this.receive(frame, signal)
     signal.throwIfAborted()
-    void this.follow(signal)
+    this.initialized = true
+    this.startReader()
     this.recoverStash(signal)
+  }
+
+  /** Pause only the remote subscription. The writer keeps its own lifetime and version checks.
+   * @param active - Whether an editor still needs live peer changes.
+   */
+  watchChanges(active: boolean): void {
+    if (this.watching === active) return
+    this.watching = active
+    if (active) this.startReader()
+    else this.stopReader()
+  }
+
+  private stopReader(): void {
+    this.admission.clear()
+    this.reader?.abort()
+    this.reader = undefined
+  }
+
+  private startReader(retry = false): void {
+    if (!this.watching || !this.initialized || this.reader || this.stopped || !this.controller) return
+    const gate = retry ? this.retryGate : undefined
+    if (gate?.pending.has(gate.host)) {
+      this.admission.schedule(() => { this.startReader(true) }, true)
+      return
+    }
+    this.reader = new AbortController()
+    const signal = this.reader.signal
+    let waiting = !!gate
+    const release = () => {
+      if (!gate || !waiting) return
+      waiting = false
+      gate.pending.delete(gate.host)
+      signal.removeEventListener('abort', release)
+    }
+    if (gate) {
+      gate.pending.add(gate.host)
+      signal.addEventListener('abort', release, { once: true })
+    }
+    void this.follow(signal, this.controller.signal, release).finally(release)
   }
 
   private recoverStash(signal: AbortSignal): void {
@@ -262,15 +307,28 @@ export class SharedDraft {
     })
   }
 
-  private async follow(signal: AbortSignal): Promise<void> {
+  private async follow(signal: AbortSignal, owner: AbortSignal, admitted: () => void): Promise<void> {
     try {
       for await (const frame of this.rpc.followDraft({ sessionId: this.sessionId, ...this.files.identity }, signal)) {
         if (signal.aborted) return
         const valid = this.validate(frame)
+        admitted()
+        this.admission.clear()
         if (!this.streamed || valid.version >= this.streamed.version) this.streamed = valid
-        await this.serial(() => this.receive(valid, signal))
+        await this.serial(() => this.receive(valid, owner))
       }
-    } catch (error) { this.offline(signal, error); return }
+    } catch (error) {
+      if (signal.aborted) return
+      if (error && typeof error === 'object' && 'code' in error && error.code === 'too-many-streams') {
+        this.reader = undefined
+        this.admission.schedule(() => { this.startReader(true) }, true)
+        this.show('syncing')
+        if (!this.admission.prolonged) this.ctx?.emit('session/stream-pressure', this.sessionId)
+        return
+      }
+      this.offline(signal, error)
+      return
+    }
     this.offline(signal)
   }
 
@@ -317,6 +375,8 @@ export class SharedDraft {
   }
 
   private disconnect(): void {
+    this.initialized = false
+    this.stopReader()
     this.stashRecovery.clear()
     this.nativeProbe?.abort()
     this.nativeProbe = undefined
@@ -438,8 +498,8 @@ export class SharedDraft {
     if (status === 'synced' && this.dirty) status = 'syncing'
     if (status === 'synced' || this.conflict || this.sending) this.cancelSave()
     if (this.controller && (this.conflict || this.sending || (status === 'synced' && !this.incomplete && !this.dirty))) this.recovery.clear()
-    const recovering = this.recovery.pending && !this.storageError && !this.sending && !this.conflict
-    if (recovering) status = this.base.version < 0 || this.recovery.prolonged || !navigator.onLine ? 'local' : 'syncing'
+    const recovering = (this.recovery.pending || this.admission.pending) && !this.storageError && !this.sending && !this.conflict
+    if (recovering) status = this.base.version < 0 || this.recovery.prolonged || this.admission.prolonged || !navigator.onLine ? 'local' : 'syncing'
     const viewers = this.latest?.viewers ?? 0
     const pending = this.local.attachments.filter(row => (!this.legacy && !row.blobId) || !this.files.has(row))
       .map(row => ({ ...row, missing: !this.downloading && !this.files.has(row) }))

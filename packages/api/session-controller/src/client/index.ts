@@ -106,6 +106,13 @@ export interface SessionRetainFacetMap {}
 export type SessionRetainFacet = Extract<keyof SessionRetainFacetMap, string>
 
 declare module '@deepseek-ai/cordis' {
+  interface Events {
+    /** Ask background readers to yield capacity while an authorized foreground follow waits.
+     * @param id - Local address of the refused foreground Session.
+     * @mode emit
+     */
+    'session/stream-pressure'(id: import('@deepseek-ai/dsh-session/types').SessionId): void
+  }
   interface Context {
     /** Client Session object layer and Agent scope owner. */
     sessions: import('./contract/sessions.ts').ISessions

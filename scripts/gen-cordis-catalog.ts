@@ -348,6 +348,7 @@ export const EVENT_WALK_EXEMPTIONS: Record<string, string> = {
   'connection/authentication-rejected': 'client-face HTTP authentication signal — packages/client/connection/README.md owns the API',
   'connection/history-authorization-ended': 'client-face event stream signal — packages/client/connection/README.md owns the API',
   'connection/reset': 'client-face transport signal — packages/api/session-controller/README.md owns the API',
+  'session/stream-pressure': 'client-face relay admission notice — packages/api/session-controller/README.md owns the API',
   'locale/change': 'client-face locale switch signal — packages/client/locale/README.md owns the API',
   'slash/input-begin-command': 'client-face slash-input protocol — packages/client/ui-input-trigger/README.md owns the API',
   'slash/input-consume-token': 'client-face slash-input protocol — packages/client/ui-input-trigger/README.md owns the API',

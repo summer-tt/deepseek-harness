@@ -563,6 +563,23 @@ describe('Session Client stream adapters', () => {
     expect(remote.signals[0]?.aborted).toBe(true)
   })
 
+  it('keeps the first snapshot after relay pressure and signals once per physical attempt', async () => {
+    const notice = JSON.parse('{"type":"stream-pressure"}') as SessionFollowFrame
+    const remote = new ScriptedSessionRemote([{ frames: [notice, notice, snapshot(0, [entry(0)])], hold: true }], [])
+    const relieve = vi.fn()
+    const publish = vi.fn()
+    const stream = new SessionEventStream(sessionClient(remote), ADDRESS, {
+      publish, failed: vi.fn(), relayAdmission: { source: () => 'pendingHero', relieve },
+    })
+    try {
+      await stream.open({ maxMessages: 50 })
+      expect(remote.followRequests).toMatchObject([{ streamPressureVersion: 1, streamSource: 'pendingHero' }])
+      expect(relieve).toHaveBeenCalledOnce()
+      expect(publish).toHaveBeenCalledOnce()
+      expect(publish.mock.calls[0]?.[0]).toMatchObject({ type: 'replace' })
+    } finally { await stream.dispose() }
+  })
+
   it('replaces the retained window from each reconnect snapshot', async () => {
     const lost = new RemoteStreamCarrierError('lost')
     const remote = new ScriptedSessionRemote(

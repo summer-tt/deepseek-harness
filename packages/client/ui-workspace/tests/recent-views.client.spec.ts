@@ -16,7 +16,7 @@ function row(id: SessionId, overrides: Partial<SessionSummary> = {}): SessionSum
   return { id, displayTitle: id, running: false, blank: false, updatedAt: 0, retainedBy: {}, ...overrides }
 }
 
-function bench(ids: readonly SessionId[], limit = 10) {
+function bench(ids: readonly SessionId[], limit = 10, live = 4) {
   const list = createSnapshotStore<SessionListState>({
     ids: [...ids], byId: Object.fromEntries(ids.map(id => [id, row(id)])), phase: 'ready', projectionsBySession: {},
   })
@@ -44,7 +44,8 @@ function bench(ids: readonly SessionId[], limit = 10) {
   const workspaceController: Pick<IWorkspaces, 'list'> = { list: workspaces }
   const status = createSnapshotStore<SessionStatusSnapshot>(new Map())
   const recentViewLimit = createSnapshotStore<number | undefined>(limit)
-  const recent = new RecentSessionViews(sessions, workspaceController, status, recentViewLimit)
+  const liveLimit = createSnapshotStore<number | undefined>(live)
+  const recent = new RecentSessionViews(sessions, workspaceController, status, recentViewLimit, liveLimit)
   const stop = recent.start()
   const update = (id: SessionId, patch: Partial<SessionSummary>): void => {
     const state = list.getSnapshot()
@@ -69,6 +70,26 @@ function bench(ids: readonly SessionId[], limit = 10) {
 }
 
 describe('recently viewed Sessions', () => {
+  it('bounds running and unread relay histories independently per Host and yields only the refused Host', () => {
+    const ids = Array.from({ length: 100 }, (_, i) => sid(`zr~1234abcd~s${i}`))
+    const other = sid('zr~deadbeef~other')
+    const local = sid('local')
+    const b = bench([...ids, other, local])
+    for (const id of ids.slice(0, 20)) b.setStatus(id, { running: true })
+    b.visit([...ids, other, local])
+    const live = () => b.retained().filter(id => b.retain.mock.calls.findLast(([target]) => target === id)?.[1].connection !== false)
+    expect(b.retained()).toHaveLength(30)
+    expect(live()).toEqual([...ids.slice(-4), other, local])
+    b.recent.relieve('1234abcd')
+    expect(live()).toEqual([other, local])
+    b.recent.sync()
+    expect(live()).toEqual([other, local])
+    b.visit([ids[0]!])
+    expect(live()).toContain(ids[0])
+    b.stop()
+    expect(b.retained()).toEqual([])
+  })
+
   it('holds a left Session without facets and releases it when the main view returns to it', () => {
     const b = bench([sid('a'), sid('b')])
     b.visit([sid('a')], sid('b'))

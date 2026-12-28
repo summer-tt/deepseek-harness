@@ -1,7 +1,7 @@
 const delays = [1000, 2000, 4000, 8000, 16000, 30000]
 const temporary = new Set(['offline', 'remote-offline', 'network', 'network-error', 'timeout', 'request-timeout',
   'disconnected', 'connection-lost', 'gateway/timeout', 'gateway/service-unavailable', 'gateway/disconnected', 'gateway/carrier-lost',
-  'gateway/transport-error', 'gateway/unavailable', 'remote-unavailable', 'unavailable', 'busy', 'rate-limited'])
+  'gateway/transport-error', 'gateway/unavailable', 'remote-unavailable', 'unavailable', 'busy', 'rate-limited', 'too-many-streams'])
 
 /**
  * Only retry transport failures. Invalid content, permissions and unsupported methods need intervention.
@@ -39,8 +39,9 @@ export class DraftRetry {
 
   /** Schedule a single attempt, expediting it on network recovery or foreground restore.
    * @param attempt - Recheck current ownership before doing any work.
+   * @param stagger - Spread competing stream admissions across windows.
    */
-  schedule(attempt: () => void): void {
+  schedule(attempt: () => void, stagger = false): void {
     if (this.pending) return
     const wake = () => {
       if (this.cancel !== cancel || !navigator.onLine) return
@@ -48,7 +49,8 @@ export class DraftRetry {
       attempt()
     }
     const visible = () => { if (document.visibilityState === 'visible') wake() }
-    const timer = setTimeout(wake, delays[Math.min(this.failures++, delays.length - 1)])
+    const delay = delays[Math.min(this.failures++, delays.length - 1)] ?? 30000
+    const timer = setTimeout(wake, stagger ? Math.round(delay * (0.75 + Math.random() * 0.25)) : delay)
     const cancel = () => {
       clearTimeout(timer)
       window.removeEventListener('online', wake)

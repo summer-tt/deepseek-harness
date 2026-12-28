@@ -118,6 +118,8 @@ export interface SessionControlStreamOptions {
 
 /** Domain sinks used by one addressed Session event journal. */
 export interface SessionEventStreamOptions {
+  /** Renderer-only relay hints. Never use the reference source for access control. */
+  readonly relayAdmission?: { source(): string; relieve(): void }
   /** Wait for admission before reading a physical follow's grant. Abort withdraws the request. */
   readonly beforeFollow?: (signal: AbortSignal) => Promise<void> | undefined
   /** Resolve the current verified grant and the start of the visible durable window. */
@@ -316,8 +318,11 @@ export class SessionEventStream extends RemoteJournalStream<
     const end = (browserVersion || relayVersion) && this.sessionOptions.desktopHistory === undefined
       && !this.warmOpeningRefused && !history?.rewound && start !== undefined && known !== undefined
       ? heldEnd(this.sessionOptions.priorWindow?.(known, false), start) : undefined
+    const relay = this.sessionOptions.relayAdmission
+    let notified = false
     for await (const frame of this.remote.session.follow({
       address: this.address,
+      ...(relay && { streamPressureVersion: 1, streamSource: relay.source() }),
       activate: true,
       assistantStream: true,
       ...this.repairRequest(request),
@@ -333,6 +338,12 @@ export class SessionEventStream extends RemoteJournalStream<
       signal.throwIfAborted()
       if (authorization !== undefined && this.sessionOptions.history?.()?.authorization !== authorization) {
         throw new RemoteStreamCarrierError('session history authorization changed during follow')
+      }
+      // This local admission notice has no cursor and cannot acknowledge a staged opening.
+      if (relay && (frame.type as string) === 'stream-pressure') {
+        if (!notified) relay.relieve()
+        notified = true
+        continue
       }
       if (frame.type === 'snapshot') {
         // The acknowledgement is wire data, so it is read as unknown instead of being trusted
