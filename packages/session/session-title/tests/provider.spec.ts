@@ -56,6 +56,61 @@ function appendRoute(session: Session, reason: 'initial' | 'change' = 'initial')
 }
 
 describe('SessionTitleService Provider lifecycle', () => {
+  it('pins an explicit Agent title once and respects subsequent manual renames', async () => {
+    const ctx = new Context()
+    onTestFinished(() => ctx.fiber.dispose())
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(AgentRegistry)
+    await ctx.plugin(SessionTitleService, CONFIG)
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('agent-pin') })
+    const service = ctx.sessionTitle
+    expect(service.supportsInitialTitleInput()).toBe(false)
+    const generate = vi.fn(async () => ({ title: 'Unexpected', messageSeqs: [] }))
+    service.register({ id: brandString<SessionTitleProviderId>('all'), automatic: 'all-prompts', generate })
+    expect(service.supportsInitialTitleInput()).toBe(true)
+    for (const title of [' ', '\u200d', '任'.repeat(9)]) expect(() => service.validateInitialTitle(title)).toThrow()
+    const pin = service.setInitialTitle(session, '  Task  name ')
+    expect(pin).toMatchObject({ title: 'Task name', source: { kind: 'agent' } })
+    expect(service.setInitialTitle(session, 'Task name')).toEqual(pin)
+    session.append('turn/start', { turn: 1 })
+    appendHumanPrompt(session, 'Hello')
+    appendRoute(session)
+    await settle()
+    expect(generate).not.toHaveBeenCalled()
+    const manual = service.rename(session, 'Manual')
+    expect(service.setInitialTitle(session, 'Task name')).toEqual(manual)
+  })
+
+  it('selects the edited body once, rejects an unmatched prefix and retains a failed fallback', async () => {
+    const ctx = new Context()
+    onTestFinished(() => ctx.fiber.dispose())
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(AgentRegistry)
+    await ctx.plugin(SessionTitleService, CONFIG)
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('agent-body') })
+    const generate = vi.fn((_request: SessionTitleProviderRequest) => Promise.reject(new Error('offline')))
+    ctx.sessionTitle.register({ id: brandString<SessionTitleProviderId>('all'), automatic: 'all-prompts', generate })
+    session.append('turn/start', { turn: 1 })
+    const source = { kind: 'seed' as const, initialSessionTitleInput: { prefix: 'prefix\n\n' } }
+    const append = (text: string) => session.append('user/message', createUserMessage({
+      source, content: [{ type: 'text', text }],
+    }), { surfaceOp: 'append' })
+    append('wrong prefix')
+    const task = append('prefix\n\nEdited task')
+    append('prefix\n\nLater')
+    appendRoute(session)
+    await expect.poll(() => ctx.sessionTitle.get(session)?.source).toEqual({ kind: 'fallback', automaticFailed: true })
+    expect(generate).toHaveBeenCalledTimes(1)
+    expect(generate.mock.calls[0]?.[0].messages).toEqual([{ seq: task.seq, text: 'Edited task', initialTask: true }])
+    expect(ctx.sessionTitle.get(session)?.title).toBe('Edited task')
+    await expect(ctx.sessionTitle.refresh(session)).rejects.toThrow('offline')
+    expect(generate.mock.calls[1]?.[0].messages).toEqual(generate.mock.calls[0]?.[0].messages)
+  })
+
   it.each(['fork', 'subagent'] as const)('does not schedule first-prompt generation for an empty %s', async (kind) => {
     const ctx = new Context()
     onTestFinished(() => ctx.fiber.dispose())

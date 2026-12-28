@@ -5121,6 +5121,24 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'latest immutable title snapshot, or `undefined` before the first accepted title.',
       },
       {
+        signature: 'supportsInitialTitleInput(): boolean',
+        description: 'Check availability before advertising automatic naming to a peer.',
+        parameters: [],
+        returns: 'whether automatic task titles have a live provider.',
+      },
+      {
+        signature: 'validateInitialTitle(title: string): string',
+        description: 'Validate before reserving a Session identity.',
+        parameters: [{ name: 'title', description: 'explicit initial title supplied by the creating Agent.' }],
+        returns: 'normalized title without silent truncation.',
+      },
+      {
+        signature: 'setInitialTitle(session: Session, title: string): SessionTitleSnapshot',
+        description: 'Pin an Agent-supplied title without replacing an existing title on retry.',
+        parameters: [{ name: 'session', description: 'live destination Session.' }, { name: 'title', description: 'explicit initial title.' }],
+        returns: 'existing or newly accepted snapshot.',
+      },
+      {
         signature: 'rename(session: Session, title: string): SessionTitleSnapshot',
         description: 'Accept an explicit user title. Appends a `session/title` event with the `user` source, which pins the title: in-flight automatic generation is superseded and later user messages schedule none (an explicit SessionTitleService.refresh remains the deliberate unpin).',
         parameters: [{ name: 'session', description: 'exact live session to rename.' }, { name: 'title', description: 'raw user input; normalized before acceptance.' }],
@@ -12990,7 +13008,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SessionTitleEventData',
-    declaration: 'export interface SessionTitleEventData {\n    readonly title: string;\n    readonly messageSeqs: SessionSeq[];\n    readonly source: SessionTitleSource;\n}',
+    declaration: 'export interface SessionTitleEventData {\n    readonly title: string;\n    readonly messageSeqs: SessionSeq[];\n    readonly source: Exclude<SessionTitleSource, {\n        kind: \'agent\' | \'user\';\n    }> | {\n        readonly kind: \'user\';\n        readonly by?: \'agent\';\n    };\n}',
   },
   {
     name: 'SessionTitleModelIdentity',
@@ -13018,15 +13036,15 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SessionTitleSnapshot',
-    declaration: 'export interface SessionTitleSnapshot extends SessionTitleEventData {\n    readonly eventSeq: SessionSeq;\n    readonly updatedAt: number;\n}',
+    declaration: 'export interface SessionTitleSnapshot extends Omit<SessionTitleEventData, \'source\'> {\n    readonly source: SessionTitleSource;\n    readonly eventSeq: SessionSeq;\n    readonly updatedAt: number;\n}',
   },
   {
     name: 'SessionTitleSource',
-    declaration: 'export type SessionTitleSource = {\n    readonly kind: \'fallback\';\n} | {\n    readonly kind: \'provider\';\n    readonly provider: SessionTitleProviderId;\n    readonly model?: SessionTitleModelIdentity;\n} | {\n    readonly kind: \'user\';\n};',
+    declaration: 'export type SessionTitleSource = {\n    readonly kind: \'fallback\';\n    readonly automaticFailed?: true;\n} | {\n    readonly kind: \'agent\';\n} | {\n    readonly kind: \'provider\';\n    readonly provider: SessionTitleProviderId;\n    readonly model?: SessionTitleModelIdentity;\n} | {\n    readonly kind: \'user\';\n};',
   },
   {
     name: 'SessionTitleUserMessage',
-    declaration: 'export interface SessionTitleUserMessage {\n    readonly seq: SessionSeq;\n    readonly text: string;\n}',
+    declaration: 'export interface SessionTitleUserMessage {\n    readonly initialTask?: true;\n    readonly seq: SessionSeq;\n    readonly text: string;\n}',
   },
   {
     name: 'SessionUpdateQueueAdvancedRequest',

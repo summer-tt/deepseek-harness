@@ -108,6 +108,29 @@ function textOf(options: GenerateOptions | undefined): string {
 }
 
 describe('first-prompt LLM title provider', () => {
+  it('bounds only the initial task and keeps the existing oversized human prompt rejection', async () => {
+    const { ctx, adapter } = await harness()
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('first-task-budget') })
+    const prefix = 'Envelope\n\n'
+    const source = { kind: 'seed', initialSessionTitleInput: { prefix } } as const
+    const text = '审核😀"\\\n'.repeat(500)
+    const first = session.append('user/message', createUserMessage({
+      source, content: [{ type: 'text', text: prefix + text }],
+    }), { surfaceOp: 'append' })
+    await ctx.sessionTitle.refresh(session)
+    const input = textOf(adapter.requests[0])
+    expect(Buffer.byteLength(input)).toBeLessThanOrEqual(LLM_CONFIG.maxInputBytes)
+    expect(Buffer.byteLength(input)).toBeGreaterThan(LLM_CONFIG.maxInputBytes - 4)
+    const [task] = JSON.parse(input.split('\n')[1]!) as { seq: number; text: string }[]
+    expect(task).toEqual({ seq: first.seq, text: text.slice(0, task!.text.length) })
+    expect(first.data.content).toEqual([{ type: 'text', text: prefix + text }])
+
+    const human = await createLiveSession(ctx, { id: brandString<SessionId>('first-human-budget') })
+    appendHumanPrompt(human, text)
+    await expect(ctx.sessionTitle.refresh(human)).rejects.toThrow(/exceeding maxInputBytes/)
+    expect(adapter.requests).toHaveLength(1)
+  })
+
   it('registers itself and always selects only the first eligible human message, including refresh', async () => {
     const { ctx, adapter } = await harness()
     const session = await createLiveSession(ctx, { id: brandString<SessionId>('first-plugin') })

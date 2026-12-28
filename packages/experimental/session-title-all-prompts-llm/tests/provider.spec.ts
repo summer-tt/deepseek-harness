@@ -140,6 +140,26 @@ function revisionInput(currentTitle: string, messages: readonly SessionTitleUser
 }
 
 describe('all-messages LLM title provider', () => {
+  it('reserves the accepted title and later human prompts before clipping the initial task', async () => {
+    const { ctx, adapter } = await harness()
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('all-task-budget') })
+    const prefix = 'Envelope\n\n'
+    const source = { kind: 'seed', initialSessionTitleInput: { prefix } } as const
+    const first = session.append('user/message', createUserMessage({
+      source, content: [{ type: 'text', text: prefix + '😀'.repeat(500) }],
+    }), { surfaceOp: 'append' })
+    await ctx.sessionTitle.refresh(session)
+    const later = '请保持 "原格式"\n继续'
+    const human = appendHumanPrompt(session, later)
+    await ctx.sessionTitle.refresh(session)
+    const revision = (text: string) => revisionInput('All messages model title', [
+      { seq: first.seq, text }, { seq: human.seq, text: later },
+    ])
+    const remaining = LLM_CONFIG.maxInputBytes - Buffer.byteLength(revision(''))
+    expect(textOf(adapter.requests[1])).toBe(revision('😀'.repeat(Math.floor(remaining / 4))))
+    expect(ctx.sessionTitle.get(session)?.messageSeqs).toEqual([first.seq, human.seq])
+  })
+
   it('anchors currentTitle only for an accepted provider title and keeps initial generation otherwise', async () => {
     const { ctx, adapter } = await harness()
 

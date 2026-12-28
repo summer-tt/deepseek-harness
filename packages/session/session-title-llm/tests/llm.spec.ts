@@ -16,6 +16,7 @@ import type { SessionTitleProviderRequest } from '@deepseek-ai/dsh-session-title
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
 import {
   executeSessionTitleLlm,
+  frameSessionTitleInput,
   resolveSessionTitleLlmConfig,
   SESSION_TITLE_TIMEOUT_CODE,
 } from '@deepseek-ai/dsh-session-title-llm'
@@ -179,6 +180,31 @@ async function withScript(script: readonly StreamChunk[], reasoningEfforts?: rea
   ctx.llm.registerAdapter(['current-route'], adapter)
   return { ctx, adapter }
 }
+
+describe('frameSessionTitleInput', () => {
+  it('counts the JSON envelope and escaped UTF-8 without splitting code points or changing the task', async () => {
+    const { ctx } = await withScript(SCRIPT)
+    const { messages } = await request(ctx)
+    const seq = messages[0]!.seq
+    const text = '核对😀"\\\n\t\u0001末'
+    const task = Object.freeze({ seq, text, initialTask: true as const })
+    const frame = (items: readonly unknown[]) => `标题\n${JSON.stringify(items)}`
+    let prefix = ''
+    for (const point of text) {
+      const expected = frame([{ seq, text: prefix + point }])
+      const bytes = Buffer.byteLength(expected)
+      if (prefix) {
+        expect(frameSessionTitleInput([task], bytes - 1, frame)).toBe(frame([{ seq, text: prefix }]))
+      }
+      expect(frameSessionTitleInput([task], bytes, frame)).toBe(expected)
+      prefix += point
+    }
+    expect(() => frameSessionTitleInput([task], 1, frame)).toThrow(/maxInputBytes/)
+    expect(() => frameSessionTitleInput([task], Buffer.byteLength(frame([{ seq, text: '' }])) + 2, frame))
+      .toThrow(/maxInputBytes/)
+    expect(frameSessionTitleInput(messages, 1, frame)).toBe(frame(messages))
+  })
+})
 
 describe('executeSessionTitleLlm', () => {
   it('dispatches the prepared system and input, logs attribution, and forwards the provider reasoning selector', async () => {

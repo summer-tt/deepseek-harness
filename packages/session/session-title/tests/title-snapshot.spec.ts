@@ -121,7 +121,7 @@ describe('title snapshot projection', () => {
     const { ctx, session } = await setup()
     expect(ctx.sessionTitle.get(session)).toBeUndefined()
     const emptyRows = checkpointRowsOf(ctx, session)
-    expect(emptyRows.titleSnapshot).toEqual({ ver: 1, seq: -1, val: null })
+    expect(emptyRows.titleSnapshot).toEqual({ ver: 2, seq: -1, val: null })
     const emptyRestored = restoreCheckpoint(ctx, emptyRows, logOf(session))
     expect(emptyRestored.snapshot.values.title).toBeNull()
     expect(emptyRestored.checkpoint.titleSnapshot).toEqual(emptyRows.titleSnapshot)
@@ -136,7 +136,7 @@ describe('title snapshot projection', () => {
     const log = logOf(session)
     const rows = checkpointRowsOf(ctx, session)
     expect(rows.titleSnapshot).toMatchObject({
-      ver: 1,
+      ver: 2,
       seq: log.events.at(-1)?.seq,
       val: { title: 'Logged title', messageSeqs: [message.seq], source: { kind: 'user' } },
     })
@@ -156,7 +156,7 @@ describe('title snapshot projection', () => {
       updatedAt: 42,
     }
     const cached = restoreCheckpoint(ctx, {
-      titleSnapshot: { ver: 1, seq: row.seq, val: cachedSnapshot },
+      titleSnapshot: { ver: 2, seq: row.seq, val: cachedSnapshot },
     }, log)
     expect('titleSnapshot' in cached.snapshot.values).toBe(false)
     expect(cached.checkpoint.titleSnapshot?.val).toEqual(cachedSnapshot)
@@ -170,12 +170,12 @@ describe('title snapshot projection', () => {
       },
     }
     const cachedModelOmitted = restoreCheckpoint(ctx, {
-      titleSnapshot: { ver: 1, seq: row.seq, val: cachedWithoutModel },
+      titleSnapshot: { ver: 2, seq: row.seq, val: cachedWithoutModel },
     }, log)
     expect(cachedModelOmitted.checkpoint.titleSnapshot?.val).toEqual(cachedWithoutModel)
 
     const malformed = restoreCheckpoint(ctx, {
-      titleSnapshot: { ver: 1, seq: row.seq, val: { ...cachedSnapshot, title: '' } },
+      titleSnapshot: { ver: 2, seq: row.seq, val: { ...cachedSnapshot, title: '' } },
     }, log)
     expect(malformed.checkpoint.titleSnapshot?.val).toEqual(rows.titleSnapshot?.val)
   })

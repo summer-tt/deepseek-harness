@@ -1,0 +1,25 @@
+{
+  "formatVersion": 2,
+  "roots": [
+    {"key":"event:session/title","kind":"event","event":"session/title","surface":false,"digest":"eba2b9d274d95c9be2de9f7b94386f5efa75758338a93bc145ed5f3164f7b38d"}
+  ],
+  "types": [],
+  "nodes": {
+    "0657d3ca5ac4e7bf": {"kind":"primitive","type":"number"},
+    "07e1a58c58b593f5": {"kind":"object","properties":[{"name":"model","type":"4cd48f3e5108bd6e","optional":false},{"name":"provider","type":"4cd48f3e5108bd6e","optional":false}],"indices":[]},
+    "11a16c249ea17b6e": {"kind":"object","properties":[{"name":"messageSeqs","type":"5d03ba38734809bc","optional":false},{"name":"source","type":"b235a1c95b3a3800","optional":false},{"name":"title","type":"4cd48f3e5108bd6e","optional":false}],"indices":[]},
+    "33d73b60d1d1bfc7": {"kind":"literal","value":"agent"},
+    "4cd48f3e5108bd6e": {"kind":"primitive","type":"string"},
+    "5d03ba38734809bc": {"kind":"array","element":"0657d3ca5ac4e7bf"},
+    "68f44f59e91c4139": {"kind":"literal","value":"user"},
+    "7a651f3b672c52fb": {"kind":"literal","value":"session/title"},
+    "8e0eed5a576f10fe": {"kind":"object","properties":[{"name":"by","type":"33d73b60d1d1bfc7","optional":true},{"name":"kind","type":"68f44f59e91c4139","optional":false}],"indices":[]},
+    "b235a1c95b3a3800": {"kind":"union","types":["8e0eed5a576f10fe","b81e9de81a481b24","fc6cd00079983ac8"]},
+    "b81e9de81a481b24": {"kind":"object","properties":[{"name":"kind","type":"e31572180d6b28b7","optional":false},{"name":"model","type":"07e1a58c58b593f5","optional":true},{"name":"provider","type":"4cd48f3e5108bd6e","optional":false}],"indices":[]},
+    "d6e654b88b584fcd": {"kind":"literal","value":"fallback"},
+    "dacf3d5f3e4ff619": {"kind":"literal","value":true},
+    "e31572180d6b28b7": {"kind":"literal","value":"provider"},
+    "eba2b9d274d95c9b": {"kind":"object","properties":[{"name":"data","type":"11a16c249ea17b6e","optional":false},{"name":"ignorable","type":"dacf3d5f3e4ff619","optional":true},{"name":"seq","type":"0657d3ca5ac4e7bf","optional":false},{"name":"time","type":"0657d3ca5ac4e7bf","optional":false},{"name":"type","type":"7a651f3b672c52fb","optional":false}],"indices":[]},
+    "fc6cd00079983ac8": {"kind":"object","properties":[{"name":"automaticFailed","type":"dacf3d5f3e4ff619","optional":true},{"name":"kind","type":"d6e654b88b584fcd","optional":false}],"indices":[]}
+  }
+}

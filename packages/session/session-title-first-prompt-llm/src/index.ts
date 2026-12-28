@@ -14,6 +14,7 @@ import {
 } from '@deepseek-ai/dsh-session-title'
 import {
   executeSessionTitleLlm,
+  frameSessionTitleInput,
   resolveSessionTitleLlmConfig,
   SessionTitleLlmConfigFields,
   type ResolvedSessionTitleLlmConfig,
@@ -152,7 +153,7 @@ export function apply(ctx: Context, config: Config): void {
       if (first === undefined) throw new Error('first-prompt title provider requires one human message')
       const response = await executeSessionTitleLlm(ctx, resolved, request, titleProvider, {
         system: systemPrompt(resolved),
-        input: frameMessages([first]),
+        input: frameSessionTitleInput([first], resolved.maxInputBytes, frameMessages),
         messageSeqs: [first.seq],
         selectReasoningEffort,
       })

@@ -8,7 +8,7 @@ Sources: [`packages/session/session-title/src/index.ts`](../../packages/session/
 
 ## Durable title state
 
-`SessionTitleProviderId` is recorded for provider-produced revisions. `SessionTitleEventData` lists the exact human-message seqs used for the title, while `SessionTitleSnapshot` adds the durable event envelope facts returned by `ctx.sessionTitle.get()` and `foldSessionTitle()`. The `title` projection keeps its version-1 state and client view as only the title string or `null`, so existing persisted cache rows remain readable.
+`SessionTitleProviderId` identifies provider revisions. `SessionTitleEventData` cites the exact human or marked initial task messages used. `SessionTitleSnapshot` exposes the author and event coordinates. Upgrade readers before enabling initial tasks. Earlier V4 readers reject automatic titles and auxiliary requests citing non-human inputs. The client `title` view remains a string or `null`.
 
 ```ts type-equiv
 /** Identifies one session-title provider registration. */
@@ -26,9 +26,10 @@ interface SessionTitleModelIdentity {
 ```
 
 ```ts type-equiv
-/** Durable ownership record for an accepted session title. */
+/** Ownership exposed by the title service. */
 type SessionTitleSource =
-  | { readonly kind: 'fallback' }
+  | { readonly kind: 'fallback'; readonly automaticFailed?: true }
+  | { readonly kind: 'agent' }
   | {
     readonly kind: 'provider'
     readonly provider: SessionTitleProviderId
@@ -45,16 +46,18 @@ type SessionTitleSource =
 interface SessionTitleEventData {
   /** Normalized non-empty title text. */
   readonly title: string
-  /** Exact human `user/message` seqs used to derive this title; empty for an explicit user rename. */
+  /** Input seqs used to derive this title. Explicit titles have no input seqs. */
   readonly messageSeqs: SessionSeq[]
-  /** Whether the built-in fallback, a registered provider, or the user supplied the title. */
-  readonly source: SessionTitleSource
+  /** Older readers recognize the pinned discriminator and ignore its optional author. */
+  readonly source: Exclude<SessionTitleSource, { kind: 'agent' | 'user' }> | { readonly kind: 'user'; readonly by?: 'agent' }
 }
 ```
 
 ```ts type-equiv
 /** Latest folded title plus the title event's durable envelope facts. */
-interface SessionTitleSnapshot extends SessionTitleEventData {
+interface SessionTitleSnapshot extends Omit<SessionTitleEventData, 'source'> {
+  /** Author of the displayed title. */
+  readonly source: SessionTitleSource
   /** Seq of the latest `session/title` event. */
   readonly eventSeq: SessionSeq
   /** Timestamp of the latest `session/title` event. */
@@ -71,7 +74,7 @@ The shared execution module records each validated, dispatchable title request b
 interface SessionTitleLlmRequestEventData {
   /** Registered title-provider identity responsible for the request. */
   readonly titleProvider: SessionTitleProviderId
-  /** Exact human `user/message` seqs represented in `messages`. */
+  /** Exact eligible `user/message` seqs represented in `messages`. */
   readonly messageSeqs: SessionSeq[]
   /** Exact auxiliary LLM route. */
   readonly route: SessionTitleModelIdentity
@@ -91,8 +94,10 @@ interface SessionTitleLlmRequestEventData {
 The service snapshots eligible messages through one revision and, immediately before each provider call, the latest accepted title including the fallback it just ensured. A provider returns only seqs from that request; service-owned acceptance verifies ordering, normalizes the title, enforces the byte limit, and appends the title with its source-message seqs and source kind.
 
 ```ts type-equiv
-/** One eligible human text message exposed to title providers. */
+/** One eligible text message exposed to title providers. */
 interface SessionTitleUserMessage {
+  /** A Host-marked initial task, stripped of its exact transport prefix. */
+  readonly initialTask?: true
   /** Source `user/message` event seq. */
   readonly seq: SessionSeq
   /** Exact concatenated text-block content. */
@@ -110,7 +115,7 @@ type SessionTitleAutomaticMode = 'first-prompt' | 'all-prompts'
 interface SessionTitleProviderRequest {
   /** Live session being titled. */
   readonly session: Session
-  /** All eligible human messages through this generation revision. */
+  /** All eligible messages through this generation revision. */
   readonly messages: readonly SessionTitleUserMessage[]
   /** Exact current logged main-request route, when one has been recorded. */
   readonly route?: SessionTitleModelIdentity
@@ -175,6 +180,27 @@ Log-backed title fold plus asynchronous fallback generation.
  * @returns latest immutable title snapshot, or `undefined` before the first accepted title.
  */
 get(session: Session): SessionTitleSnapshot | undefined
+
+/**
+ * Check availability before advertising automatic naming to a peer.
+ * @returns whether automatic task titles have a live provider.
+ */
+supportsInitialTitleInput(): boolean
+
+/**
+ * Validate before reserving a Session identity.
+ * @param title - explicit initial title supplied by the creating Agent.
+ * @returns normalized title without silent truncation.
+ */
+validateInitialTitle(title: string): string
+
+/**
+ * Pin an Agent-supplied title without replacing an existing title on retry.
+ * @param session - live destination Session.
+ * @param title - explicit initial title.
+ * @returns existing or newly accepted snapshot.
+ */
+setInitialTitle(session: Session, title: string): SessionTitleSnapshot
 
 /**
  * Accept an explicit user title. Appends a `session/title` event with the

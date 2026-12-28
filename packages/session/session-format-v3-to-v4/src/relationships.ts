@@ -368,6 +368,18 @@ function notStartedRepair(
     && block['text'] === 'The tool call was interrupted before the Harness recorded it as started. Retry it if it is still needed.'
 }
 
+function eligibleTitleInput(event: SessionFormatEvent): boolean {
+  const input = record(event.data, 'title input')
+  const source = record(input['source'], 'title input source')
+  if (source['kind'] === 'user') return true
+  const marker = source['initialSessionTitleInput']
+  if (!isSessionFormatJsonObject(marker)) return false
+  const prefix = marker['prefix']
+  const first = array(input['content'], 'initial task content')[0]
+  return typeof prefix === 'string' && prefix.length > 0 && isSessionFormatJsonObject(first)
+    && first['type'] === 'text' && typeof first['text'] === 'string' && first['text'].startsWith(prefix)
+}
+
 function titleSources(
   events: readonly SessionFormatEvent[], event: SessionFormatEvent, data: SessionFormatJsonObject, knownEventTypes: ReadonlySet<string>,
 ): void {
@@ -379,8 +391,8 @@ function titleSources(
   for (const value of references) {
     const seq = earlier(value, event.seq, 'title messageSeqs')
     const source = events[seq]
-    if (seen.has(seq) || source?.type !== 'user/message' || !knownEventTypes.has(source.type) || record(record(source.data, 'title input')['source'], 'title input source')['kind'] !== 'user') {
-      throw new SessionFormatError(`${event.type} messageSeqs must cite distinct earlier human user/message events`)
+    if (seen.has(seq) || source?.type !== 'user/message' || !knownEventTypes.has(source.type) || !eligibleTitleInput(source)) {
+      throw new SessionFormatError(`${event.type} messageSeqs must cite distinct earlier human user/message events or marked initial tasks`)
     }
     seen.add(seq)
   }

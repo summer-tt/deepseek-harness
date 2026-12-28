@@ -14,6 +14,7 @@ import {
 } from '@deepseek-ai/dsh-session-title'
 import {
   executeSessionTitleLlm,
+  frameSessionTitleInput,
   resolveSessionTitleLlmConfig,
   SessionTitleLlmConfigFields,
   type ResolvedSessionTitleLlmConfig,
@@ -161,7 +162,7 @@ export function apply(ctx: Context, config: Config): void {
       const anchor = request.currentTitle?.source.kind === 'provider' ? request.currentTitle.title : undefined
       const response = await executeSessionTitleLlm(ctx, resolved, request, titleProvider, {
         system: systemPrompt(resolved, anchor !== undefined),
-        input: frameMessages(request.messages, anchor),
+        input: frameSessionTitleInput(request.messages, resolved.maxInputBytes, items => frameMessages(items, anchor)),
         messageSeqs,
         selectReasoningEffort,
       })

@@ -96,7 +96,7 @@ export type SessionTitleAutomaticMode = 'first-prompt' | 'all-prompts'
 export interface SessionTitleProviderRequest {
   /** Live session being titled. */
   readonly session: Session
-  /** All eligible human messages through this generation revision. */
+  /** All eligible messages through this generation revision. */
   readonly messages: readonly SessionTitleUserMessage[]
   /** Exact current logged main-request route, when one has been recorded. */
   readonly route?: SessionTitleModelIdentity
@@ -134,24 +134,41 @@ export interface SessionTitleProvider {
   generate(request: SessionTitleProviderRequest): Promise<SessionTitleProviderResult>
 }
 
-/** Extract one eligible human text message from a session event. */
+/** Read the accepted body so a queued edit and replay see the same input. */
 function sessionTitleUserMessageOf(event: SessionEvent): SessionTitleUserMessage | undefined {
-  if (event.type !== 'user/message' || event.data.source.kind !== 'user') return undefined
-  const content = event.data.content
-  const text = extractTextContent(content, { separator: '\n' })
+  if (event.type !== 'user/message') return undefined
+  const { content, source } = event.data
+  let text: string
+  if (source.kind === 'user') {
+    text = extractTextContent(content, { separator: '\n' })
+  } else {
+    if (!('initialSessionTitleInput' in source)) return undefined
+    const marker = source.initialSessionTitleInput
+    if (typeof marker !== 'object' || marker === null || !('prefix' in marker)
+      || typeof marker.prefix !== 'string' || !marker.prefix) return undefined
+    const first = content[0]
+    if (first?.type !== 'text' || !first.text.startsWith(marker.prefix)) return undefined
+    text = extractTextContent(content, { separator: '\n' }).slice(marker.prefix.length)
+  }
   if (normalizeSessionTitle(text, Number.MAX_SAFE_INTEGER).length === 0) return undefined
-  return { seq: event.seq, text }
+  return { seq: event.seq, text, ...source.kind === 'user' ? {} : { initialTask: true as const } }
 }
+
+function pinned(source?: SessionTitleSource): boolean {
+  return source?.kind === 'user' || source?.kind === 'agent'
+}
+
 /** Defensive copy of a logged title source (the snapshot must not alias log-owned objects). */
-function copySessionTitleSource(source: SessionTitleSource): SessionTitleSource {
+function copySessionTitleSource(source: SessionTitleSource | SessionTitleEventData['source']): SessionTitleSource {
   switch (source.kind) {
-    case 'fallback': return { kind: 'fallback' }
+    case 'fallback': return source.automaticFailed ? { kind: 'fallback', automaticFailed: true } : { kind: 'fallback' }
+    case 'agent': return { kind: 'agent' }
     case 'provider': return {
       kind: 'provider',
       provider: source.provider,
       ...(source.model === undefined ? {} : { model: { ...source.model } }),
     }
-    case 'user': return { kind: 'user' }
+    case 'user': return 'by' in source ? { kind: 'agent' } : { kind: 'user' }
     /* v8 ignore next -- closed-union exhaustiveness guard */
     default: return assertNever(source, 'SessionTitleSource')
   }
@@ -221,7 +238,8 @@ const sessionSeqSchema: ZodType<SessionSeq> = zod.number().int().nonnegative().m
 const sessionTitleUserMessageSchema: ZodType<SessionTitleUserMessage> = zod.object({
   seq: sessionSeqSchema,
   text: zod.string(),
-}).strict()
+  initialTask: zod.literal(true).optional(),
+}).strict().transform(({ seq, text, initialTask }) => initialTask ? { seq, text, initialTask } : { seq, text })
 
 const titleInputStateSchema: ZodType<TitleInputState> = zod.object({
   first: sessionTitleUserMessageSchema.nullable(),
@@ -258,7 +276,7 @@ function collectSessionTitleMessages(
   for (const event of events) {
     if (throughSeq !== undefined && event.seq > throughSeq) break
     const message = sessionTitleUserMessageOf(event)
-    if (message !== undefined) messages.push(message)
+    if (message !== undefined && (!message.initialTask || messages.length === 0)) messages.push(message)
   }
   return messages
 }
@@ -271,7 +289,9 @@ const sessionTitleModelIdentitySchema: ZodType<SessionTitleModelIdentity> = zod.
 }).strict()
 
 const sessionTitleSourceSchema: ZodType<SessionTitleSource> = zod.discriminatedUnion('kind', [
-  zod.object({ kind: zod.literal('fallback') }).strict(),
+  zod.object({ kind: zod.literal('fallback'), automaticFailed: zod.literal(true).optional() }).strict()
+    .transform(({ kind, automaticFailed }): SessionTitleSource => automaticFailed ? { kind, automaticFailed } : { kind }),
+  zod.object({ kind: zod.literal('agent') }).strict(),
   zod.object({
     kind: zod.literal('provider'),
     provider: zod.string().min(1).transform(SessionTitleProviderId),
@@ -310,7 +330,7 @@ export const titleProjectionDefinition = {
 /** Host-only latest title snapshot, kept current without rescanning the session log. */
 const titleSnapshotProjectionDefinition = {
   key: 'titleSnapshot',
-  stateVersion: 1,
+  stateVersion: 2,
   stateSchema: sessionTitleSnapshotSchema,
   init: () => null,
   apply: (state, event) => (event.type === 'session/title'
@@ -417,12 +437,12 @@ export class SessionTitleService extends Service {
 
     this.titleInputProjectionHandle = await ctx.sessionProjections.register<'titleInput', TitleInputState>({
       key: 'titleInput',
-      stateVersion: 3,
+      stateVersion: 4,
       stateSchema: titleInputStateSchema,
       init: () => EMPTY_TITLE_INPUT,
       apply: (state, event) => {
         const message = sessionTitleUserMessageOf(event)
-        if (message === undefined) return state
+        if (message === undefined || (message.initialTask && state.first !== null)) return state
         return {
           first: state.first ?? message,
           count: state.count + 1,
@@ -431,6 +451,9 @@ export class SessionTitleService extends Service {
       },
     })
     this.titleSnapshotProjectionHandle = await ctx.sessionProjections.register(titleSnapshotProjectionDefinition)
+    ctx.on('session/created', (session) => {
+      if (session.seq > 0) this.recoverInitialTask(session)
+    })
   }
 
   /**
@@ -441,6 +464,39 @@ export class SessionTitleService extends Service {
    */
   get(session: Session): SessionTitleSnapshot | undefined {
     return this.titleSnapshotProjectionHandle.stateOf(session) ?? undefined
+  }
+
+  /**
+   * Check availability before advertising automatic naming to a peer.
+   * @returns whether automatic task titles have a live provider.
+   */
+  supportsInitialTitleInput(): boolean {
+    return this.serviceActive() && this.registration?.closing === false
+  }
+
+  /**
+   * Validate before reserving a Session identity.
+   * @param title - explicit initial title supplied by the creating Agent.
+   * @returns normalized title without silent truncation.
+   */
+  validateInitialTitle(title: string): string {
+    this.assertServiceActive()
+    const normalized = normalizeSessionTitle(title, Number.MAX_SAFE_INTEGER)
+    if (!normalized || !/[^\p{C}\p{Z}\p{M}]/u.test(normalized) || Buffer.byteLength(normalized) > this.config.maxTitleBytes) {
+      throw new SessionTitleInvalidError(`initial title must be visible and fit ${this.config.maxTitleBytes} UTF-8 bytes`)
+    }
+    return normalized
+  }
+
+  /**
+   * Pin an Agent-supplied title without replacing an existing title on retry.
+   * @param session - live destination Session.
+   * @param title - explicit initial title.
+   * @returns existing or newly accepted snapshot.
+   */
+  setInitialTitle(session: Session, title: string): SessionTitleSnapshot {
+    const normalized = this.validateInitialTitle(title)
+    return this.get(session) ?? this.pinTitle(session, normalized, { kind: 'user', by: 'agent' })
   }
 
   /**
@@ -455,11 +511,14 @@ export class SessionTitleService extends Service {
    * @throws {Error} when the session is not live or the service is disposed.
    */
   rename(session: Session, title: string): SessionTitleSnapshot {
+    return this.pinTitle(session, normalizeSessionTitle(title, this.config.maxTitleBytes), { kind: 'user' })
+  }
+
+  private pinTitle(session: Session, normalized: string, source: Extract<SessionTitleEventData['source'], { kind: 'user' }>): SessionTitleSnapshot {
     this.assertServiceActive()
     if (this.ctx.sessions.get(session.id) !== session) {
       throw new Error(`session "${session.id}" is not live in this store`)
     }
-    const normalized = normalizeSessionTitle(title, this.config.maxTitleBytes)
     if (normalized.length === 0) {
       throw new SessionTitleInvalidError('session title must contain visible characters')
     }
@@ -468,7 +527,7 @@ export class SessionTitleService extends Service {
     session.append('session/title', {
       title: normalized,
       messageSeqs: [],
-      source: { kind: 'user' },
+      source,
     })
     const snapshot = this.get(session)
     /* v8 ignore next -- unreachable: the append above just committed a session/title event. */
@@ -497,7 +556,7 @@ export class SessionTitleService extends Service {
       // re-derive and append the fallback over it when one is derivable.
       const current = this.get(session)
       const first = input.first
-      if (current?.source.kind === 'user' && first !== null) {
+      if (pinned(current?.source) && first !== null) {
         this.appendFallback(session, first)
         signal?.throwIfAborted()
         return this.get(session)
@@ -537,6 +596,7 @@ export class SessionTitleService extends Service {
     }
     const dispose = this.ctx.effect(function* (this: SessionTitleService) {
       this.registration = registration
+      for (const session of this.ctx.sessions.list()) this.recoverInitialTask(session)
       yield async () => {
         registration.closing = true
         for (const state of this.work.values()) {
@@ -554,15 +614,16 @@ export class SessionTitleService extends Service {
 
   /** Schedule current-provider work; activation-time messages only request the fallback. */
   private async onUserMessage(session: Session, event: Extract<SessionEvent, { type: 'user/message' }>): Promise<void> {
-    if (event.data.source.kind !== 'user' || sessionTitleUserMessageOf(event) === undefined) return
+    const message = sessionTitleUserMessageOf(event)
+    if (message === undefined) return
     if (this.ownerFiber.state === FiberState.LOADING) {
       await this.ownerFiber.await()
       if (this.serviceActive() && this.ctx.sessions.get(session.id) === session) await this.ensureFallback(session)
       return
     }
     if (!this.serviceActive()) return
-    // A user rename pins the title: no automatic revision may override it.
-    if (this.get(session)?.source.kind === 'user') return
+    if (message.initialTask && this.titleInputOf(session).first?.seq !== event.seq) return
+    if (pinned(this.get(session)?.source)) return
     const registration = this.registration
     if (registration !== undefined && !registration.closing) {
       const count = this.titleInputOf(session).count
@@ -581,6 +642,28 @@ export class SessionTitleService extends Service {
         if (!this.serviceActive()) return
         this.ctx.logger.warn(`session "${session.id}": fallback title update failed: ${String(error)}`)
       }
+    })
+  }
+
+  /** Resume interrupted task naming only after publication, never during projection replay. */
+  private recoverInitialTask(session: Session): void {
+    if (session.header.isSeeded || session.header.origin === 'subagent') return
+    this.defer(async () => {
+      if (this.ctx.sessions.get(session.id) !== session) return
+      const first = this.titleInputOf(session).first
+      if (!first?.initialTask) return
+      const current = this.get(session)
+      if (current && (current.source.kind !== 'fallback' || current.source.automaticFailed)) return
+      const state = this.stateFor(session)
+      if (state.pending || state.active || state.revision > 0) return
+      const registration = this.registration
+      if (registration && !registration.closing) {
+        const pending = { registration, throughSeq: first.seq, revision: ++state.revision }
+        state.pending = pending
+        const config = session.requestHeader()?.config
+        if (config) this.startPending(session, state, pending, { provider: config.provider, model: config.model })
+      }
+      await this.ensureFallback(session)
     })
   }
 
@@ -631,6 +714,16 @@ export class SessionTitleService extends Service {
       } catch (error: unknown) {
         if (work.signal.aborted || !this.serviceActive()) return
         this.ctx.logger.warn(`session "${session.id}": automatic title generation failed: ${String(error)}`)
+        if (state.revision !== work.revision || this.ctx.sessions.get(session.id) !== session) return
+        const current = this.get(session)
+        const first = this.titleInputOf(session).first
+        if (first?.initialTask && first.seq === work.throughSeq && current?.source.kind === 'fallback') {
+          session.append('session/title', {
+            title: current.title,
+            messageSeqs: [first.seq],
+            source: { kind: 'fallback', automaticFailed: true },
+          })
+        }
       }
     })
   }

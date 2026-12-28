@@ -8,7 +8,7 @@
 
 ## 持久标题状态
 
-提供方生成修订时会记录 `SessionTitleProviderId`。`SessionTitleEventData` 列出生成标题时使用的精确人类消息 seq，`SessionTitleSnapshot` 则加入 `ctx.sessionTitle.get()` 与 `foldSessionTitle()` 返回的持久事件封装信息。`title` 投影的版本 1 状态与客户端视图都只保留标题字符串或 `null`，因此既有持久化缓存行仍可读取。
+`SessionTitleProviderId` 标识生成标题的提供方。`SessionTitleEventData` 引用真人消息或带标记的初始任务，`SessionTitleSnapshot` 提供作者和事件位置。启用初始任务命名前请先升级读取器。旧 V4 读取器会拒绝引用非真人输入的自动标题和辅助请求。客户端 `title` 视图仍为字符串或 `null`。
 
 ```ts type-equiv
 /** Identifies one session-title provider registration. */
@@ -26,9 +26,10 @@ interface SessionTitleModelIdentity {
 ```
 
 ```ts type-equiv
-/** Durable ownership record for an accepted session title. */
+/** Ownership exposed by the title service. */
 type SessionTitleSource =
-  | { readonly kind: 'fallback' }
+  | { readonly kind: 'fallback'; readonly automaticFailed?: true }
+  | { readonly kind: 'agent' }
   | {
     readonly kind: 'provider'
     readonly provider: SessionTitleProviderId
@@ -45,16 +46,18 @@ type SessionTitleSource =
 interface SessionTitleEventData {
   /** Normalized non-empty title text. */
   readonly title: string
-  /** Exact human `user/message` seqs used to derive this title; empty for an explicit user rename. */
+  /** Input seqs used to derive this title. Explicit titles have no input seqs. */
   readonly messageSeqs: SessionSeq[]
-  /** Whether the built-in fallback, a registered provider, or the user supplied the title. */
-  readonly source: SessionTitleSource
+  /** Older readers recognize the pinned discriminator and ignore its optional author. */
+  readonly source: Exclude<SessionTitleSource, { kind: 'agent' | 'user' }> | { readonly kind: 'user'; readonly by?: 'agent' }
 }
 ```
 
 ```ts type-equiv
 /** Latest folded title plus the title event's durable envelope facts. */
-interface SessionTitleSnapshot extends SessionTitleEventData {
+interface SessionTitleSnapshot extends Omit<SessionTitleEventData, 'source'> {
+  /** Author of the displayed title. */
+  readonly source: SessionTitleSource
   /** Seq of the latest `session/title` event. */
   readonly eventSeq: SessionSeq
   /** Timestamp of the latest `session/title` event. */
@@ -71,7 +74,7 @@ interface SessionTitleSnapshot extends SessionTitleEventData {
 interface SessionTitleLlmRequestEventData {
   /** Registered title-provider identity responsible for the request. */
   readonly titleProvider: SessionTitleProviderId
-  /** Exact human `user/message` seqs represented in `messages`. */
+  /** Exact eligible `user/message` seqs represented in `messages`. */
   readonly messageSeqs: SessionSeq[]
   /** Exact auxiliary LLM route. */
   readonly route: SessionTitleModelIdentity
@@ -91,8 +94,10 @@ interface SessionTitleLlmRequestEventData {
 服务会对截至某一修订的合格消息、以及在每次提供方调用前刚刚确保的回退和最新已接纳标题创建快照。提供方返回的 seq 仅可来自该请求；由服务负责的接纳流程会验证顺序、规范化标题、强制执行字节上限，并追加标题及其来源消息 seq 和来源类型。
 
 ```ts type-equiv
-/** One eligible human text message exposed to title providers. */
+/** One eligible text message exposed to title providers. */
 interface SessionTitleUserMessage {
+  /** A Host-marked initial task, stripped of its exact transport prefix. */
+  readonly initialTask?: true
   /** Source `user/message` event seq. */
   readonly seq: SessionSeq
   /** Exact concatenated text-block content. */
@@ -110,7 +115,7 @@ type SessionTitleAutomaticMode = 'first-prompt' | 'all-prompts'
 interface SessionTitleProviderRequest {
   /** Live session being titled. */
   readonly session: Session
-  /** All eligible human messages through this generation revision. */
+  /** All eligible messages through this generation revision. */
   readonly messages: readonly SessionTitleUserMessage[]
   /** Exact current logged main-request route, when one has been recorded. */
   readonly route?: SessionTitleModelIdentity
@@ -175,6 +180,27 @@ Log-backed title fold plus asynchronous fallback generation.
  * @returns latest immutable title snapshot, or `undefined` before the first accepted title.
  */
 get(session: Session): SessionTitleSnapshot | undefined
+
+/**
+ * Check availability before advertising automatic naming to a peer.
+ * @returns whether automatic task titles have a live provider.
+ */
+supportsInitialTitleInput(): boolean
+
+/**
+ * Validate before reserving a Session identity.
+ * @param title - explicit initial title supplied by the creating Agent.
+ * @returns normalized title without silent truncation.
+ */
+validateInitialTitle(title: string): string
+
+/**
+ * Pin an Agent-supplied title without replacing an existing title on retry.
+ * @param session - live destination Session.
+ * @param title - explicit initial title.
+ * @returns existing or newly accepted snapshot.
+ */
+setInitialTitle(session: Session, title: string): SessionTitleSnapshot
 
 /**
  * Accept an explicit user title. Appends a `session/title` event with the

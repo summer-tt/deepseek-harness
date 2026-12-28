@@ -207,10 +207,16 @@ describe('mandatory V4 dependent event restoration', () => {
     }
   })
 
-  it('requires titles and durable title requests to cite earlier human messages', () => {
+  it('requires titles and durable title requests to cite human messages or marked task bodies', () => {
     const title = row('session/title', { title: 'Example', source: { kind: 'generated' }, messageSeqs: [0] })
     const requestTitle = row('session/title-llm-request', { messageSeqs: [0], messages: [{ ...user('dsh-session-title-llm'), content: [{ type: 'text', text: 'historical frame with original coordinates' }] }] })
     expect(() => reopen(ctx, [input(), title, requestTitle, row('session/title', { title: 'Manual', source: { kind: 'user' }, messageSeqs: [] })])).not.toThrow()
+    const task = (prefix: string) => ({ ...input(), data: { ...user(), source: { kind: 'external', initialSessionTitleInput: { prefix } } } })
+    expect(() => reopen(ctx, [task('in'), title, requestTitle])).not.toThrow()
+    for (const prefix of ['', 'mismatch']) {
+      expect(() => reopen(ctx, [task(prefix), title])).toThrow(/marked initial tasks/)
+      expect(() => reopen(ctx, [task(prefix), requestTitle])).toThrow(/marked initial tasks/)
+    }
     for (const rows of [[input('external'), title], [input(), { ...title, data: { ...title.data, source: { kind: 'user' } } }], [input(), { ...title, data: { ...title.data, messageSeqs: [0, 0] } }], [input(), { ...title, data: { ...title.data, messageSeqs: [1] } }], [input(), { ...requestTitle, data: { ...requestTitle.data, messages: [user()] } }], [input(), { ...requestTitle, data: { ...requestTitle.data, messageSeqs: [] } }]]) {
       expect(() => reopen(ctx, rows)).toThrow()
     }

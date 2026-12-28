@@ -1,0 +1,28 @@
+# Bilingual-pair consistency record for 2026-12-28-initial-task-title.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write docs/persistence-changes/2026-12-28-initial-task-title.md
+/:
+  en: 3d5a424ae7d7e46b
+  zh: c22a8e4a62d8cc1a
+/2026-12-28-initial-task-title:
+  en: 835dee1c26bb1031
+  zh: 46262074e1f2553c
+/2026-12-28-initial-task-title/summary:
+  en: 0c7d3cb8252dde81
+  zh: 05657982765a78f8
+/2026-12-28-initial-task-title/table-of-contents:
+  en: 6cf314a069ceb451
+  zh: 9adff678e9ecab3b
+/2026-12-28-initial-task-title/declaration:
+  en: 6907136f28e48c90
+  zh: 02f8298485f3d8e7
+/2026-12-28-initial-task-title/compatibility:
+  en: 8230813ecebb4589
+  zh: ec7369c6589f7759
+/2026-12-28-initial-task-title/verification:
+  en: bd9ac471b972d650
+  zh: 3174d88eeaaa062a
+/2026-12-28-initial-task-title/dev-note:
+  en: b75c8458928b72b9
+  zh: 003ba4e17b4b5269

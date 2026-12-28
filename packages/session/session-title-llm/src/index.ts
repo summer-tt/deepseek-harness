@@ -37,13 +37,14 @@ import type { SessionTitleProviderId } from '@deepseek-ai/dsh-session-title/type
 import type {
   SessionTitleModelIdentity,
   SessionTitleProviderRequest,
+  SessionTitleUserMessage,
 } from '@deepseek-ai/dsh-session-title'
 
 /** Exact model-visible request recorded before one auxiliary title dispatch. */
 export interface SessionTitleLlmRequestEventData {
   /** Registered title-provider identity responsible for the request. */
   readonly titleProvider: SessionTitleProviderId
-  /** Exact human `user/message` seqs represented in `messages`. */
+  /** Exact eligible `user/message` seqs represented in `messages`. */
   readonly messageSeqs: SessionSeq[]
   /** Exact auxiliary LLM route. */
   readonly route: SessionTitleModelIdentity
@@ -145,6 +146,39 @@ export function resolveSessionTitleLlmConfig(
     throw new Error('session-title-llm: provider and model overrides must be non-empty strings')
   }
   return deepFreeze({ ...value })
+}
+
+/**
+ * Fit an initial task to the remaining bytes of a provider's JSON input.
+ * @param messages - selected messages in session order, without modifying the log.
+ * @param maxInputBytes - byte ceiling for the complete framed user input.
+ * @param frame - provider framing that JSON-encodes each message exactly once.
+ * @returns framed input, leaving ordinary prompts subject to the executor's existing hard limit.
+ */
+export function frameSessionTitleInput(
+  messages: readonly SessionTitleUserMessage[],
+  maxInputBytes: number,
+  frame: (items: readonly SessionTitleUserMessage[]) => string,
+): string {
+  const first = messages[0]
+  if (!first?.initialTask) return frame(messages)
+
+  // Reserve the exact envelope, any title anchor and all later human prompts.
+  // Keep the internal initialTask marker out of the model input.
+  const task = { seq: first.seq, text: '' }
+  const items = [task, ...messages.slice(1)]
+  let remaining = maxInputBytes - Buffer.byteLength(frame(items))
+  let end = 0
+  for (const point of first.text) {
+    // JSON string escaping is additive across code points, excluding the two quotes.
+    const bytes = Buffer.byteLength(JSON.stringify(point)) - 2
+    if (bytes > remaining) break
+    remaining -= bytes
+    end += point.length
+  }
+  task.text = first.text.slice(0, end)
+  if (!task.text.trim()) throw new Error(`session-title-llm: initial task cannot fit within maxInputBytes ${maxInputBytes}`)
+  return frame(items)
 }
 
 /**

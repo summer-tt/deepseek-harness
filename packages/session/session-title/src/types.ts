@@ -24,9 +24,10 @@ export interface SessionTitleModelIdentity {
   readonly model: string
 }
 
-/** Durable ownership record for an accepted session title. */
+/** Ownership exposed by the title service. */
 export type SessionTitleSource =
-  | { readonly kind: 'fallback' }
+  | { readonly kind: 'fallback'; readonly automaticFailed?: true }
+  | { readonly kind: 'agent' }
   | {
     readonly kind: 'provider'
     readonly provider: SessionTitleProviderId
@@ -41,14 +42,16 @@ export type SessionTitleSource =
 export interface SessionTitleEventData {
   /** Normalized non-empty title text. */
   readonly title: string
-  /** Exact human `user/message` seqs used to derive this title; empty for an explicit user rename. */
+  /** Input seqs used to derive this title. Explicit titles have no input seqs. */
   readonly messageSeqs: SessionSeq[]
-  /** Whether the built-in fallback, a registered provider, or the user supplied the title. */
-  readonly source: SessionTitleSource
+  /** Older readers recognize the pinned discriminator and ignore its optional author. */
+  readonly source: Exclude<SessionTitleSource, { kind: 'agent' | 'user' }> | { readonly kind: 'user'; readonly by?: 'agent' }
 }
 
 /** Latest folded title plus the title event's durable envelope facts. */
-export interface SessionTitleSnapshot extends SessionTitleEventData {
+export interface SessionTitleSnapshot extends Omit<SessionTitleEventData, 'source'> {
+  /** Author of the displayed title. */
+  readonly source: SessionTitleSource
   /** Seq of the latest `session/title` event. */
   readonly eventSeq: SessionSeq
   /** Timestamp of the latest `session/title` event. */
@@ -58,8 +61,10 @@ export interface SessionTitleSnapshot extends SessionTitleEventData {
 /** Host title projection value. */
 export type TitleProjection = SessionTitleSnapshot
 
-/** One eligible human text message exposed to title providers. */
+/** One eligible text message exposed to title providers. */
 export interface SessionTitleUserMessage {
+  /** A Host-marked initial task, stripped of its exact transport prefix. */
+  readonly initialTask?: true
   /** Source `user/message` event seq. */
   readonly seq: SessionSeq
   /** Exact concatenated text-block content. */

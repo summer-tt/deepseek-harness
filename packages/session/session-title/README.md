@@ -29,7 +29,9 @@ Mount the service to give sessions titles that clients can display and that neve
 
 ### Choosing a title source
 
-Titles come from three sources, newest wins. The built-in fallback derives from the first eligible human message's leading words within the configured caps; a registered provider generates a title over eligible messages; an explicit `rename()` accepts a user-supplied title. Only text blocks from human `user/message` events are eligible, and empty or non-text prompts wait for later eligible input. A user-sourced latest title pins the session — later user messages schedule no automatic revision, and an explicit `refresh()` remains the deliberate unpin.
+The fallback uses the leading words of the first eligible human message or Host-marked initial task. A registered provider can replace the fallback asynchronously. For an initial task, set `source.initialSessionTitleInput` to `{ prefix }` with the exact nonempty transport prefix. The service removes that prefix from the accepted text after queue edits. A mismatched prefix or a later marked task is ignored. When a Session becomes live again, an interrupted task can resume naming from its recorded route. A recorded failure keeps the fallback until explicit refresh.
+
+Use `validateInitialTitle(title)` before reserving an identity and `setInitialTitle(session, title)` to pin an Agent title only if no title exists. The service returns `source.kind === 'agent'`. Storage records `{ kind: 'user', by: 'agent' }` so older readers still honor the pin. `rename()` always gives the user precedence. Both pins suppress automatic revisions. `refresh()` can explicitly regenerate from eligible input.
 
 ### Minimal configuration
 
