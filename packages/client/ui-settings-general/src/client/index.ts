@@ -39,6 +39,8 @@ import { DesktopUpdateBadge } from './DesktopUpdateIndicator.tsx'
 import type { DesktopUpdateBridge } from '../types.ts'
 import { DesktopChannelSource, type DesktopChannelSnapshot } from './desktop-channel-source.ts'
 import { DesktopChannelRow, DesktopChannelToast } from './DesktopChannelRow.tsx'
+import { createRestoreSource, type RestoreBridge } from './restore-source.ts'
+import { WindowRestoreGroup } from './WindowRestoreGroup.tsx'
 import { DesktopUpdateSource } from './desktop-update-source.ts'
 import { CloseLabel, HeaderContent, TriggerContent } from './chrome.tsx'
 import { GeneralSection, type GeneralSectionInjected } from './GeneralSection.tsx'
@@ -119,7 +121,9 @@ export function apply(ctx: ClientContext): void {
   }, CurrentVersionRow))
   ctx.effect(() => ctx.locale.register(NS, { zh, en, ja, es, fr, de, ru, pt }), 'ui-settings-general: dictionaries')
   const connection = ctx.get('connection') as ConnectionHandle
-  const carrier = (globalThis as typeof globalThis & { dshDesktop?: { protocolVersion: number; updates?: DesktopUpdateBridge } }).dshDesktop
+  const carrier = (globalThis as typeof globalThis & {
+    dshDesktop?: { protocolVersion: number; updates?: DesktopUpdateBridge; windowRestore?: RestoreBridge }
+  }).dshDesktop
   const desktopUpdate = new DesktopUpdateSource(carrier?.protocolVersion === 1 ? carrier.updates : undefined)
   ctx.effect(() => () => { desktopUpdate.dispose() }, 'ui-settings-general: desktop update carrier')
   const channelBridge = carrier?.protocolVersion === 1 ? carrier.updates?.channels : undefined
@@ -147,6 +151,13 @@ export function apply(ctx: ClientContext): void {
   // seat, and the nav label is a thunk the owner resolves per render — no
   // locale/change re-registration wiring.
   const t = ctx.locale.bind(NS)
+  if (carrier?.protocolVersion === 1 && carrier.windowRestore !== undefined) {
+    const restore = createRestoreSource(carrier.windowRestore)
+    ctx.slots.inject('settings.general.group', () => ctx.slots.register({
+      name: 'settings.general.group', id: 'window-restore', order: 12, locale: NS,
+      label: () => t('restore.title'), inject: () => restore,
+    }, WindowRestoreGroup))
+  }
   ctx.slots.inject('settings.general.group', () => ctx.slots.register({
     name: 'settings.general.group', id: 'general', order: 10,
     label: () => t('general.group.general'),

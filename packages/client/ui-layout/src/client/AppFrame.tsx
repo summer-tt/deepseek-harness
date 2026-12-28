@@ -160,7 +160,7 @@ export function frameGeometry(layoutInfo: LayoutInfo, sidebarOccupied: boolean, 
   const sidebarCollapsed = !sidebarOccupied || (narrow ? !layoutInfo.narrowExpanded : layoutInfo.sidebar === 0)
   const sidebarPreference = sidebarCollapsed
     ? 0
-    : layoutInfo.sidebar === 0 ? SIDEBAR_DEFAULT : layoutInfo.sidebar
+    : layoutInfo.sidebar === 0 ? layoutInfo.expandedWidth ?? SIDEBAR_DEFAULT : layoutInfo.sidebar
   const rightbarPreference = layoutInfo.rightbar ?? viewport * RIGHTBAR_DEFAULT_RATIO
   // Desktop reopen controls occupy the frame's shell.leading seat (macOS) or
   // the Windows caption row; neither platform keeps an icon rail.
@@ -303,7 +303,7 @@ export function AppFrame({
   // the discrete decisions (track present, collapse state) and the drag base.
   const rightbarMax = cols.rightbar === 0 ? 0 : clampWidth(rightbarPreference, RIGHTBAR_MIN, viewport * RIGHTBAR_MAX_RATIO)
   const sidebarWidth = drawer
-    ? Math.min(layoutInfo.sidebar || SIDEBAR_DEFAULT, Math.max(0, viewport - 48))
+    ? Math.min(layoutInfo.sidebar || layoutInfo.expandedWidth || SIDEBAR_DEFAULT, Math.max(0, viewport - 48))
     : cols.sidebar
   const sidebarAnimating = animateTracks && !dragging
   const sidebar = useMemo(() => renderSlot('sidebar', {

@@ -25,7 +25,7 @@ import type { DraftInitializationOptions } from '@deepseek-ai/dsh-client-ui-conv
 import type { RowToast } from './contract/slots.ts'
 import { pinOrderAccounts, pinOrderSource } from './pin-order.ts'
 import { RecentSessionViews, relayHost } from './recent-views.ts'
-import type { WorkspaceViewStoreActions } from './stores.ts'
+import { windowRestorePolicy, type WorkspaceViewStoreActions } from './stores.ts'
 import { HostOpenAttempts, waitForHost } from './host-open-attempts.ts'
 import type { SessionHostConnectSignals, SessionHostNavigationAttempt, SessionHostRef } from './session-hosts.ts'
 import { DraftNavigation, type DraftRow } from './draft-navigation.ts'
@@ -41,6 +41,8 @@ declare module '@deepseek-ai/dsh-api-session-controller/client' {
 interface MainSelection {
   readonly sessionId?: SessionId
   readonly subagentAddress?: SubagentAddress
+  readonly host?: SessionHostRef
+  readonly workspaceId?: WorkspaceId
 }
 
 /** Content preparation and Agent preset for the Session a Workspace flow opens. */
@@ -272,6 +274,9 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     return true
   }
 
+  private readonly restoreWindow = windowRestorePolicy() !== undefined
+  /** Delayed Desktop restore notice, cleared on navigation, successful restoration or disposal. */
+  readonly waitingSession = createSnapshotStore<{ host?: SessionHostRef } | null>(null)
   private readonly selection = createSnapshotStore<MainSelection>(
     {}, { persist: { name: 'dsh.sessions.current', storage: windowViewStorage } },
   )
@@ -996,14 +1001,58 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     return access.whenResourceAccess('workspace', workspaceId, action, callback)
   }
 
+  // The Session may be selected before either the Host directory or Workspace list arrives.
+  // Enrich only the currently displayed target. A partial list on disconnect must not erase it.
+  private rememberLocation(selection: MainSelection): MainSelection {
+    const id = selection.sessionId
+    if (!this.restoreWindow || !id || selection.subagentAddress || (selection.host && selection.workspaceId)) return selection
+    const host = selection.host ?? this.ctx.get('sessionHosts')?.forSession(id)?.ref
+    const workspaceId = selection.workspaceId
+      ?? this.workspaces.list.getSnapshot().items.find(item => item.sessionIds.includes(id))?.workspaceId
+    if (host === selection.host && workspaceId === selection.workspaceId) return selection
+    return {
+      ...selection, ...(host && { host: { providerId: host.providerId, hostId: host.hostId } }), ...(workspaceId && { workspaceId }),
+    }
+  }
+
+  private locationReady(saved: MainSelection, workspace: WorkspaceSnapshot, id: SessionId): boolean {
+    if (saved.workspaceId && !workspace.items.some(item => item.workspaceId === saved.workspaceId && item.sessionIds.includes(id))) {
+      return false
+    }
+    const ref = saved.host
+    if (!ref) return true
+    const hosts = this.ctx.get('sessionHosts')
+    const directory = hosts?.directory.getSnapshot()
+    if (!hosts || !directory || directory.pendingProviders.includes(ref.providerId)) return false
+    const owner = hosts.forSession(id)
+    return owner?.ref.providerId === ref.providerId && owner.ref.hostId === ref.hostId
+      && directory.hosts.some(info => info.ref.providerId === ref.providerId && info.ref.hostId === ref.hostId && info.phase === 'ready')
+  }
+
   private watchNavigation(): () => void {
     let initial: 'waiting' | 'connecting' | 'done' = 'waiting'
+    const restored: unknown = this.selection.getSnapshot()
+    if (this.restoreWindow && (typeof restored !== 'object' || restored === null || Array.isArray(restored)
+      || ('sessionId' in restored && typeof restored.sessionId !== 'string')
+      || ('workspaceId' in restored && typeof restored.workspaceId !== 'string')
+      || ('host' in restored && (typeof restored.host !== 'object' || restored.host === null
+        || !('providerId' in restored.host) || typeof restored.host.providerId !== 'string'
+        || !('hostId' in restored.host) || typeof restored.host.hostId !== 'string')))) {
+      this.selection.set({})
+    }
     const saved = this.selection.getSnapshot()
-    const exact = this.sessions.allocateBlank && !saved.subagentAddress ? saved.sessionId : undefined
+    const exact = (this.restoreWindow || this.sessions.allocateBlank) && !saved.subagentAddress ? saved.sessionId : undefined
     let observed = false
     let stopGrant: (() => void) | undefined
+    const notice = this.restoreWindow && exact !== undefined ? setTimeout(() => {
+      this.waitingSession.set(saved.host ? { host: saved.host } : {})
+    }, 600) : undefined
     const finish = (): void => {
       initial = 'done'
+      if (notice !== undefined) {
+        clearTimeout(notice)
+        this.waitingSession.set(null)
+      }
       stopGrant?.()
       stopGrant = undefined
     }
@@ -1021,15 +1070,15 @@ class UiWorkspaceService extends Service implements UiWorkspace {
       }
       if (exact !== undefined) {
         // A relay summary and the access baseline can arrive independently after both local lists.
-        // Removal after observation ends this restore even if the same id is later created again.
+        // Desktop snapshots survive transient relay removals while a Host reconnects.
         const present = sessions.byId[exact] !== undefined
         if (this.selection.getSnapshot().sessionId !== exact || workspace.archivedSessionIds.includes(exact)
-          || (observed && !present)) {
+          || (!this.restoreWindow && observed && !present)) {
           finish()
           return
         }
         observed = present
-        if (!present) return
+        if (!present || (this.restoreWindow && !this.locationReady(saved, workspace, exact))) return
         const grant = this.ctx.remoteAccess.source('session', exact, 'session/follow')
         if (!grant.getSnapshot()) {
           stopGrant ??= grant.subscribe(reconcile)
@@ -1053,11 +1102,25 @@ class UiWorkspaceService extends Service implements UiWorkspace {
       )
     }
 
-    const disposeWorkspaces = this.workspaces.list.subscribe(reconcile)
+    const locationChanged = (): void => {
+      if (this.restoreWindow && this.mainReference) {
+        const current = this.selection.getSnapshot()
+        const updated = this.rememberLocation(current)
+        if (updated !== current) this.selection.set(updated)
+      }
+      reconcile()
+    }
+    const disposeWorkspaces = this.workspaces.list.subscribe(locationChanged)
     const disposeSessions = this.sessions.list.subscribe(reconcile)
-    if (exact !== undefined) {
+    if (exact !== undefined || (this.restoreWindow && saved.subagentAddress !== undefined)) {
       this.restorationNavigation = AbortSignal.any([this.ctx.layout.beginNavigation(), this.lifetime.signal])
       this.restorationNavigation.addEventListener('abort', finish, { once: true })
+    }
+    if (this.restoreWindow) {
+      this.ctx.inject(['sessionHosts'], (scope) => {
+        scope.effect(() => scope.sessionHosts.directory.subscribe(locationChanged), 'ui-workspace: Desktop Host restoration')
+        locationChanged()
+      })
     }
     reconcile()
     return () => {
@@ -1074,7 +1137,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
       return
     }
     const summary = saved.sessionId === undefined ? undefined : sessions.byId[saved.sessionId]
-    if (saved.sessionId !== undefined && this.sessions.allocateBlank !== undefined) {
+    if (saved.sessionId !== undefined && (this.restoreWindow || this.sessions.allocateBlank !== undefined)) {
       // watchNavigation just checked both membership and the current grant in this call stack.
       this.replaceMain(saved.sessionId, this.restorationNavigation ?? this.lifetime.signal, 'preserve')
       return
@@ -1185,10 +1248,10 @@ class UiWorkspaceService extends Service implements UiWorkspace {
       const subagentAddress = typeof target === 'string'
         ? this.sessions.subagentAddress(reference.sessionId)
         : target
-      this.selection.set({
+      this.selection.set(this.rememberLocation({
         sessionId: reference.sessionId,
         ...(subagentAddress === undefined ? {} : { subagentAddress }),
-      })
+      }))
     } catch (error: unknown) {
       reference.release()
       throw error

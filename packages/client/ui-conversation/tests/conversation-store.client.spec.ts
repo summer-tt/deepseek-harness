@@ -105,6 +105,28 @@ describe('createConversationStore', () => {
     expect(localStorage.getItem(key)).toBe(original)
   })
 
+  it('restores the Desktop tab without copying draft text or one-shot focus into the restart record', () => {
+    const sessionId = 'desktop-view' as SessionId
+    const key = `${KEY}.${sessionId}`
+    vi.stubGlobal('dshDesktop', { isSecondaryWindow: true, windowRestore: { id: 'reader', reading: true } })
+    const first = createConversationStore().create(sessionId)
+    first.actions.setDraft('local draft')
+    first.actions.openView('trajectory', { kind: 'tool-call', callId: 'call-1' })
+    sessionStorage.removeItem(key)
+    expect(readConversationViewPreference(sessionId)).toBe('trajectory')
+    const next = createConversationStore().create(sessionId)
+    expect(next.getSnapshot()).toEqual({ view: 'trajectory', draft: '', viewRequest: null })
+    expect(readConversationViewPreference('other' as SessionId)).toBeNull()
+    next.actions.setView('chat')
+    sessionStorage.removeItem(key)
+    expect(readConversationViewPreference(sessionId)).toBe('chat')
+    vi.stubGlobal('dshDesktop', { isSecondaryWindow: true, windowRestore: { id: 'reader', reading: false } })
+    expect(readConversationViewPreference(sessionId)).toBeNull()
+    vi.stubGlobal('dshDesktop', { isSecondaryWindow: true, windowRestore: { id: 'reader', reading: true } })
+    next.clearPersisted()
+    expect(readConversationViewPreference(sessionId)).toBeNull()
+  })
+
   it('creates independent live instances', () => {
     const handle = createConversationStore()
     const first = handle.create()

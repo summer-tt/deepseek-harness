@@ -5,7 +5,7 @@ import type { DesktopChannelState, DesktopChannelChangeResult } from '@deepseek-
 import type { DesktopShortcutInput, ShortcutConfigSnapshot, ShortcutSaveResult } from '@deepseek-ai/dsh-client-shortcuts/protocol'
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import { connectionRecord } from './connection-record.ts'
-import { DESKTOP_IPC, isDesktopDocument, SECONDARY_WINDOW_ARGUMENT, type DshDesktopProductApi, type DesktopUpdatePresentation } from './ipc.ts'
+import { DESKTOP_IPC, isDesktopDocument, RESTORE_ARGUMENT, SECONDARY_WINDOW_ARGUMENT, type DshDesktopProductApi, type DesktopUpdatePresentation, type RestoreStatus } from './ipc.ts'
 import { PLATFORM_IPC } from './platform-ipc.ts'
 import { markDocumentPlatform, syncWindowFullscreen } from './preload-platform.ts'
 import { syncNativeTheme } from './preload-theme.ts'
@@ -17,9 +17,21 @@ import type { FileDragHandle } from '@deepseek-ai/dsh-util-file-drag'
 import { createSharedTextureClientExport } from './shared-texture/preload.ts'
 
 function createProductApi(): DshDesktopProductApi {
+  const [id, migrate, layout, reading] = process.argv.findLast(arg => arg.startsWith(RESTORE_ARGUMENT))?.slice(RESTORE_ARGUMENT.length).split(':') ?? []
   return {
     protocolVersion: 1,
     isSecondaryWindow: process.argv.includes(SECONDARY_WINDOW_ARGUMENT),
+    windowRestore: {
+      id: id ?? '', migrate: migrate === 'true', layout: layout !== 'false', reading: reading !== 'false',
+      status: () => ipcRenderer.invoke(DESKTOP_IPC.windowRestore, 'status') as Promise<RestoreStatus>,
+      configure: value => ipcRenderer.invoke(DESKTOP_IPC.windowRestore, 'configure', value) as Promise<void>,
+      action: name => ipcRenderer.invoke(DESKTOP_IPC.windowRestore, 'action', name) as Promise<void>,
+      onDiscard(listener) {
+        const handler = (_event: Electron.IpcRendererEvent, ids: string[]): void => { listener(ids) }
+        ipcRenderer.on(DESKTOP_IPC.windowDiscard, handler)
+        return () => { ipcRenderer.off(DESKTOP_IPC.windowDiscard, handler) }
+      },
+    },
     historyCache: {
       request: <K extends keyof DesktopHistoryCommands>(command: K, ...args: DesktopHistoryCommands[K]['args']) =>
         ipcRenderer.invoke(DESKTOP_IPC.historyRequest, command, ...args) as Promise<DesktopHistoryCommands[K]['result']>,

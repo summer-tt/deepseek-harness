@@ -9,7 +9,7 @@
  * presenter, which projects ctx.theme snapshots onto document.body.
  */
 import type { Context as ClientContext } from '@deepseek-ai/cordis'
-import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
+import { createSnapshotStore, windowViewStorage } from '@deepseek-ai/dsh-client-store'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-session/client'
@@ -196,8 +196,12 @@ export function apply(ctx: ClientContext): void {
         return () => { query?.removeEventListener('change', listener) }
       },
     }
-    const savedWidths = createSnapshotStore<unknown>(null, { persist: { name: LAYOUT_WIDTHS_STORAGE_KEY } })
-    const handle = createLayoutStore(savedWidths.getSnapshot())
+    const desktop = (globalThis as typeof globalThis & { dshDesktop?: { windowRestore?: { id: string; layout: boolean } } }).dshDesktop
+    const restore = Boolean(desktop?.windowRestore?.id && desktop.windowRestore.layout)
+    const savedWidths = createSnapshotStore<unknown>(null, { persist: {
+      name: LAYOUT_WIDTHS_STORAGE_KEY, ...(restore ? { storage: windowViewStorage } : {}),
+    } })
+    const handle = createLayoutStore(savedWidths.getSnapshot(), restore)
     const instance = handle.create()
     const store: typeof handle = { ...handle, create: () => instance }
     const disposeWidths = saveLayoutWidths(instance, savedWidths)

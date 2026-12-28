@@ -194,6 +194,13 @@ export interface SidebarRightTabInfo {
     readonly isFloating: boolean
   }
   readonly tab: TabRecord & {
+    /** Optional Desktop view state scoped to the window, Session, tab and provider. Exclude secrets and task data. */
+    readonly viewState?: {
+      /** @returns Untrusted serialized UI preferences, or null when unavailable. */
+      read(): string | null
+      /** @param value - Serialized preferences up to 32 KiB, or null to forget. */
+      write(value: string | null): void
+    } | undefined
     /** Effective refresh binding for this page's controls. */
     readonly refreshShortcut?: ShortcutCatalogEntry | undefined
     /**

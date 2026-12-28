@@ -1,11 +1,29 @@
 /** Slot-owned tab information derived from framework-bound store and navigation hooks. */
 import type { ShortcutCatalogEntry } from '@deepseek-ai/dsh-client-shortcuts/client'
 import { useMemo } from 'react'
+import { windowViewStorage } from '@deepseek-ai/dsh-client-store'
 import { findTabPane } from '@deepseek-ai/dsh-client-ui-dockkit/client'
 import type { TabId } from '@deepseek-ai/dsh-client-ui-dockkit/client'
 import type { KeyedSnapshotSelectorHook, PropsStore, SlotHookFactory } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { SidebarRightTabActions, SidebarRightTabNavigation, UseSidebarRightTabInfo } from './contract/slots.ts'
 import type { createSidebarRightStore } from './stores.ts'
+
+function tabViewState(session: string, id: string, kind: string) {
+  const desktop = (globalThis as typeof globalThis & { dshDesktop?: { windowRestore?: { layout: boolean } } }).dshDesktop
+  if (!desktop?.windowRestore?.layout) return undefined
+  const key = `dsh.layout.tab.${JSON.stringify([session, id, kind])}`
+  return {
+    read() {
+      try { return windowViewStorage()?.getItem(key) ?? null } catch { return null }
+    },
+    write(value: string | null) {
+      try {
+        if (value === null) windowViewStorage()?.removeItem(key)
+        else if (value.length <= 16384) windowViewStorage()?.setItem(key, value)
+      } catch { /* Storage quota must not break the tab. */ }
+    },
+  }
+}
 
 /** Stable dispatch identity and framework hooks; never passed as tab component props. */
 export interface TabHookContext {
@@ -32,6 +50,8 @@ export const tabInfoFactory: SlotHookFactory<'sidebar.right.pane.tab', UseSideba
   return function useTabInfo() {
     const layout = useStore(state => state.bySession[sessionId]?.layout)
     const navigation = useTabNavigation(tabId)
+    const kind = layout?.tabs[tabId]?.kind
+    const viewState = useMemo(() => kind ? tabViewState(sessionId, tabId, kind) : undefined, [kind, sessionId, tabId])
     return useMemo(() => {
       const tab = layout?.tabs[tabId]
       if (layout === undefined || tab === undefined || navigation === undefined) {
@@ -43,6 +63,7 @@ export const tabInfoFactory: SlotHookFactory<'sidebar.right.pane.tab', UseSideba
         panel: { id: pane.id, isFloating: pane.host === 'float' },
         tab: {
           ...tab,
+          viewState,
           visible: active && (pane.host === 'float' || (layout.expanded && (title || pane.activeTabId === tabId))),
           navigation,
           signal,
@@ -50,7 +71,7 @@ export const tabInfoFactory: SlotHookFactory<'sidebar.right.pane.tab', UseSideba
           refreshShortcut: shortcuts.find(row => row.id === 'page.refresh'),
         },
       }
-    }, [layout, navigation, tabId, title, fullscreen, active, signal, actions, shortcuts])
+    }, [layout, navigation, tabId, title, fullscreen, active, signal, actions, shortcuts, viewState])
   }
 }
 

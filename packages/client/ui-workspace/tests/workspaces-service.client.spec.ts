@@ -1,6 +1,6 @@
 import { setImmediate } from 'node:timers/promises'
 import { Context } from '@deepseek-ai/cordis'
-import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
+import { createSnapshotStore, windowViewStorage } from '@deepseek-ai/dsh-client-store'
 import { afterEach, describe, expect, it, vi, type MockInstance } from 'vitest'
 import type {
   ISessions, SessionListState, SessionReference, SessionSummary,
@@ -520,6 +520,87 @@ describe('startup with interactive allocation', () => {
     expect(b.sessions.create).not.toHaveBeenCalled()
     expect(allocateBlank).not.toHaveBeenCalled()
     expect(b.requestDraftInitialization).not.toHaveBeenCalled()
+  })
+
+  it.each(['restore', 'manual', 'panel'])('waits for the Desktop Host, Workspace and grant across a disconnect (%s)', async (state) => {
+    persistSelection({})
+    vi.stubGlobal('dshDesktop', { windowRestore: { id: `window-${state}`, layout: true } })
+    const storage = windowViewStorage()!
+    const id = sid('zr~1234abcd~remote')
+    const manual = sid('local')
+    const remote = workspace('zr~1234abcd~work', [id])
+    const connectBlank = vi.fn()
+    const { host, info } = hostAttempt(connectBlank)
+    const saved = { sessionId: id, workspaceId: remote.workspaceId, host: host.ref }
+    storage.setItem('dsh.sessions.current', JSON.stringify(saved))
+    const b = bench()
+    b.workspaces.list.set(workspaceState([workspace('wrong', [id])]))
+    b.sessions.list.set(sessionState([summary(id), summary(manual)]))
+    const directory = createSnapshotStore({ pendingProviders: [] as string[], hosts: [info] })
+    const owner = vi.fn(() => host)
+    b.ctx.provide('sessionHosts', { directory, forSession: owner } as never)
+    await setImmediate()
+    expect(b.sessions.retain).not.toHaveBeenCalled()
+    directory.set({ pendingProviders: [], hosts: [{ ...info, phase: 'offline' }] })
+    b.workspaces.list.set(workspaceState([remote]))
+    expect(b.sessions.retain).not.toHaveBeenCalled()
+    b.sessions.list.set(sessionState([summary(manual)]))
+    expect(JSON.parse(storage.getItem('dsh.sessions.current')!)).toEqual(saved)
+    if (state === 'manual') b.uiWorkspace.openSession(manual)
+    if (state === 'panel') b.layout.selectPanel('other-panel' as MainPanelId)
+    b.authorized.set(false)
+    owner.mockReturnValue({ ...host, ref: LOCAL_HOST_REF })
+    b.sessions.list.set(sessionState([summary(id), summary(manual)]))
+    directory.set({ pendingProviders: [], hosts: [info] })
+    const expected = state === 'manual' ? [manual] : []
+    expect(b.sessions.retain.mock.calls.map(([target]) => target)).toEqual(expected)
+    owner.mockReturnValue(host)
+    directory.set({ pendingProviders: [], hosts: [{ ...info, generation: 5 }] })
+    expect(b.sessions.retain.mock.calls.map(([target]) => target)).toEqual(expected)
+    b.authorized.set(true)
+    await setImmediate()
+    expect(b.sessions.retain.mock.calls.map(([target]) => target)).toEqual(state === 'restore' ? [id] : expected)
+    expect(b.sessions.create).not.toHaveBeenCalled()
+    expect(connectBlank).not.toHaveBeenCalled()
+  })
+
+  it('delays the Desktop waiting notice and drops the saved target when the user cancels', () => {
+    persistSelection({})
+    vi.stubGlobal('dshDesktop', { windowRestore: { id: 'window-cancel', layout: true } })
+    const storage = windowViewStorage()!
+    const id = sid('waiting')
+    storage.setItem('dsh.sessions.current', JSON.stringify({ sessionId: id }))
+    vi.useFakeTimers()
+    try {
+      const b = bench()
+      expect(b.uiWorkspace.waitingSession.getSnapshot()).toBeNull()
+      vi.advanceTimersByTime(600)
+      expect(b.uiWorkspace.waitingSession.getSnapshot()).not.toBeNull()
+      b.uiWorkspace.openSessionDraft()
+      expect(b.uiWorkspace.waitingSession.getSnapshot()).toBeNull()
+      expect(JSON.parse(storage.getItem('dsh.sessions.current')!)).toEqual({})
+      b.workspaces.list.set(workspaceState([workspace('w1', [id])]))
+      b.sessions.list.set(sessionState([summary(id)]))
+      expect(b.sessions.retain).not.toHaveBeenCalled()
+    } finally { vi.useRealTimers() }
+  })
+
+  it('records a late Desktop location and keeps the window layout separate from legacy preferences', async () => {
+    const legacy = persistSelection({})
+    vi.stubGlobal('dshDesktop', { windowRestore: { id: 'window-a', layout: true } })
+    const storage = windowViewStorage()!
+    const b = bench()
+    const id = sid('early')
+    b.uiWorkspace.openSession(id)
+    const { host, info } = hostAttempt(vi.fn())
+    const directory = createSnapshotStore({ pendingProviders: [], hosts: [info] })
+    b.ctx.provide('sessionHosts', { directory, forSession: () => host } as never)
+    b.workspaces.list.set(workspaceState([workspace('w1', [id])]))
+    await setImmediate()
+    expect(JSON.parse(storage.getItem('dsh.sessions.current')!)).toEqual({ sessionId: id, workspaceId: 'w1', host: host.ref })
+    b.view.actions.setGroupExpanded('w1', false)
+    expect(createWorkspaceViewStore().create().getSnapshot().groupExpansion).toEqual({ w1: false })
+    expect(legacy.has('dsh.workspace.view.v5')).toBe(false)
   })
 
   it.each(['available', 'revoked', 'archived', 'missing'])('restores a saved blank only by exact identity when %s', async (state) => {

@@ -1,6 +1,10 @@
 /** Typed shell copy for every shipped language owned by the Electron shell. */
 
 export const en = {
+  restoreWindows: 'Restore Last Window Layout',
+  reopenWindow: 'Reopen Closed Window',
+  gatherWindows: 'Move All Windows to This Display',
+  restoreInterrupted: 'Window restoration was interrupted twice. Automatic restore is paused until you restore the layout or save a new one.',
   cliCommandMenu: 'Manage dsh Command…',
   cliCommandTitle: 'Manage dsh Command',
   cliCommandLocation: 'Desktop command: {path}',
@@ -198,6 +202,10 @@ export const en = {
 export type DesktopMessages = { readonly [Key in keyof typeof en]: string }
 
 export const zh = {
+  restoreWindows: '恢复上次的窗口布局',
+  reopenWindow: '重新打开已关闭的窗口',
+  gatherWindows: '将所有窗口移到当前显示器',
+  restoreInterrupted: '上两次恢复窗口时应用意外退出。已暂停自动恢复，请重试或保存新的窗口布局。',
   cliCommandMenu: '管理 dsh 命令…',
   cliCommandTitle: '管理 dsh 命令',
   cliCommandLocation: 'Desktop 命令：{path}',
@@ -393,6 +401,10 @@ export const zh = {
 
 /** Japanese copy, checked against the English keys. */
 export const ja = {
+  restoreWindows: en.restoreWindows,
+  reopenWindow: en.reopenWindow,
+  gatherWindows: en.gatherWindows,
+  restoreInterrupted: en.restoreInterrupted,
   cliCommandMenu: 'dsh コマンドを管理…',
   cliCommandTitle: 'dsh コマンドを管理',
   cliCommandLocation: 'デスクトップコマンド: {path}',
@@ -588,6 +600,10 @@ export const ja = {
 
 /** Spanish dictionary, checked against the English keys. */
 export const es = {
+  restoreWindows: 'Restaurar la última disposición de ventanas',
+  reopenWindow: 'Volver a abrir la ventana cerrada',
+  gatherWindows: 'Mover todas las ventanas a esta pantalla',
+  restoreInterrupted: 'La restauración se interrumpió dos veces. Se ha pausado hasta que restaures la disposición o guardes una nueva.',
   cliCommandMenu: 'Administrar el comando dsh…',
   cliCommandTitle: 'Administrar el comando dsh',
   cliCommandLocation: 'Comando de escritorio: {path}',
@@ -783,6 +799,10 @@ export const es = {
 
 /** French dictionary, checked against the English keys. */
 export const fr = {
+  restoreWindows: 'Restaurer la dernière disposition des fenêtres',
+  reopenWindow: 'Rouvrir la fenêtre fermée',
+  gatherWindows: 'Déplacer toutes les fenêtres vers cet écran',
+  restoreInterrupted: 'La restauration a été interrompue deux fois. Elle est suspendue. Restaurez la disposition ou enregistrez-en une nouvelle.',
   cliCommandMenu: 'Gérer la commande dsh…',
   cliCommandTitle: 'Gérer la commande dsh',
   cliCommandLocation: 'Commande de bureau : {path}',
@@ -978,6 +998,10 @@ export const fr = {
 
 /** German dictionary, checked against the English keys. */
 export const de = {
+  restoreWindows: 'Letzte Fensteranordnung wiederherstellen',
+  reopenWindow: 'Geschlossenes Fenster erneut öffnen',
+  gatherWindows: 'Alle Fenster auf diesen Bildschirm verschieben',
+  restoreInterrupted: 'Die Wiederherstellung wurde zweimal unterbrochen. Stellen Sie die Anordnung wieder her oder speichern Sie eine neue.',
   cliCommandMenu: 'dsh-Befehl verwalten…',
   cliCommandTitle: 'dsh-Befehl verwalten',
   cliCommandLocation: 'Desktop-Befehl: {path}',
@@ -1173,6 +1197,10 @@ export const de = {
 
 /** Russian dictionary, checked against the English keys. */
 export const ru = {
+  restoreWindows: 'Восстановить расположение окон',
+  reopenWindow: 'Открыть закрытое окно',
+  gatherWindows: 'Переместить все окна на этот экран',
+  restoreInterrupted: 'Восстановление дважды прервалось. Чтобы продолжить, восстановите расположение окон или сохраните новое.',
   cliCommandMenu: 'Управление командой dsh…',
   cliCommandTitle: 'Управление командой dsh',
   cliCommandLocation: 'Команда Desktop: {path}',
@@ -1368,6 +1396,10 @@ export const ru = {
 
 /** Portuguese dictionary, checked against the English keys. */
 export const pt = {
+  restoreWindows: 'Restaurar última disposição das janelas',
+  reopenWindow: 'Reabrir janela fechada',
+  gatherWindows: 'Mover todas as janelas para esta tela',
+  restoreInterrupted: 'A restauração foi interrompida duas vezes. Restaure a disposição ou salve uma nova para continuar.',
   cliCommandMenu: 'Gerenciar comando dsh…',
   cliCommandTitle: 'Gerenciar comando dsh',
   cliCommandLocation: 'Comando da área de trabalho: {path}',

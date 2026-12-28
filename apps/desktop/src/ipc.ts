@@ -10,6 +10,8 @@ import type { SharedTextureClientExport } from '@deepseek-ai/dsh-shared-texture/
 
 /** IPC channel names kept private to the desktop application bundle. */
 export const DESKTOP_IPC = {
+  windowRestore: 'dsh-desktop:window-restore',
+  windowDiscard: 'dsh-desktop:window-discard',
   connectionDiagnostic: 'dsh-desktop:connection-diagnostic',
   historyRequest: 'dsh-desktop:history-request',
   historyNotice: 'dsh-desktop:history-notice',
@@ -98,13 +100,38 @@ export interface DesktopUpdatePresentation {
   readonly configurationError?: DesktopChannelState['error']
 }
 
+/** Startup preferences shared by all product windows on this device. */
+export interface RestoreOptions {
+  mode: 'all' | 'last' | 'new'
+  geometry: boolean
+  layout: boolean
+  reading: boolean
+}
+
+/** Actions callable by a trusted product document. */
+export type RestoreAction = 'save' | 'restore' | 'clear' | 'reopen' | 'gather'
+/** Current settings and saved window metadata available to the Client. */
+export type RestoreStatus = RestoreOptions & { count: number; savedAt: number }
+/** Native argument for synchronous Client store initialization. */
+export const RESTORE_ARGUMENT = '--dsh-window-restore='
+
 /** Product documents cannot supply update versions, package URLs, or installation authorization. */
 export interface DshDesktopProductApi {
   readonly historyCache: DesktopHistoryBridge
   readonly fileActions: DesktopFileActions
   readonly protocolVersion: 1
-  /** Additional application windows keep their workspace state in sessionStorage. */
+  /** Additional native application window, independent of its persistent identity. */
   readonly isSecondaryWindow: boolean
+  readonly windowRestore: {
+    readonly id: string
+    readonly migrate: boolean
+    readonly layout: boolean
+    readonly reading: boolean
+    status(): Promise<RestoreStatus>
+    configure(value: Partial<RestoreOptions>): Promise<void>
+    action(name: RestoreAction): Promise<void>
+    onDiscard(listener: (ids: string[]) => void): () => void
+  }
   readonly browser: DesktopBrowserBridge
   readonly fileDrag: DesktopFileDrag
   readonly keyboard: DesktopKeyboardApi
