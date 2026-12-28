@@ -5,7 +5,7 @@ import type { SessionHost, SessionHostRef, SessionHosts } from './session-hosts.
 /** Keep only the latest local timings, without identities or draft contents.
  * @param phase - New Session lifecycle milestone in the browser performance timeline.
  */
-export function markHero(phase: 'start' | 'preview' | 'focus' | 'allocate' | 'allocated' | 'bound' | 'selected'): void {
+export function markHero(phase: 'start' | 'switch' | 'targets' | 'preview' | 'focus' | 'allocate' | 'allocated' | 'bound' | 'selected'): void {
   const name = `dsh.newSession.${phase}`
   const timeline: Partial<Performance> = performance
   timeline.clearMarks?.(name)
@@ -27,6 +27,7 @@ export interface HeroAttempt {
   readonly key: string
   readonly input: HeroInput
   requestId?: string
+  switching?: Promise<void>
   composition?: PromiseWithResolvers<void>
   picker?: PromiseWithResolvers<void>
 }

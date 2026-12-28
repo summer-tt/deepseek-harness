@@ -1061,6 +1061,65 @@ describe('ordinary blank allocation and shared drafts', () => {
     expect(b.allocateBlank).not.toHaveBeenCalled()
   })
 
+  it('shares speculative reads and previews an owned Host before allocation, preserving its input', async () => {
+    const b = await multiHostBench()
+    const ui = b.ui as UiWorkspaceService
+    const hero = faceOf(entry(b.slots, 'conversation.hero.draftTarget', 'workspace.hero-host')) as HeroHostInjected
+    const allocation = Promise.withResolvers<{ sessionId: SessionId }>()
+    b.connectBlank.mockReturnValueOnce(allocation.promise)
+    const adoptHero = vi.fn(() => true)
+    Object.assign(b.ctx.conversation.input, { adoptHero, canLeaveImmediately: () => true })
+    ui.openSession(sid('A'))
+    hero.prefetchHost!(b.ref)
+    hero.prefetchHost!(b.ref)
+    expect(b.connectBlank).not.toHaveBeenCalled()
+    await hero.switchHost(b.ref, new AbortController().signal)
+    expect(b.readWorkspaces).toHaveBeenCalledOnce()
+    expect(b.flushDraft).not.toHaveBeenCalled()
+    expect(ui.hero.current?.host).toEqual(b.ref)
+    const input = ui.hero.current!.input
+    input.text = 'peer only'
+    allocation.resolve({ sessionId: sid('B') })
+    await settled()
+    expect(adoptHero).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ sessionId: 'B' }), input)
+    expect(ui.hero.current).toBeUndefined()
+  })
+
+  it('reuses a completed read only for the same Host scope and generation', async () => {
+    const b = await multiHostBench()
+    const hero = faceOf(entry(b.slots, 'conversation.hero.draftTarget', 'workspace.hero-host')) as HeroHostInjected
+    Object.assign(b.host, { draftScope: 'one' })
+    hero.prefetchHost!(b.ref)
+    await settled()
+    hero.prefetchHost!(b.ref)
+    expect(b.readWorkspaces).toHaveBeenCalledOnce()
+    Object.assign(b.host, { draftScope: 'two' })
+    hero.prefetchHost!(b.ref)
+    await settled()
+    expect(b.readWorkspaces).toHaveBeenCalledTimes(2)
+    b.reconnect()
+    hero.prefetchHost!(b.ref)
+    await settled()
+    expect(b.readWorkspaces).toHaveBeenCalledTimes(3)
+    expect(b.connectBlank).not.toHaveBeenCalled()
+  })
+
+  it('discards warmed rows on reconnect and checks the outgoing draft concurrently', async () => {
+    const b = await multiHostBench()
+    const hero = faceOf(entry(b.slots, 'conversation.hero.draftTarget', 'workspace.hero-host')) as HeroHostInjected
+    Object.assign(b.ctx.conversation.input, { adoptHero: () => true })
+    b.ui.openSession(sid('A'))
+    hero.prefetchHost!(b.ref)
+    await settled()
+    b.reconnect()
+    b.readWorkspaces.mockReturnValueOnce(new Promise(() => {}))
+    b.flushDraft.mockRejectedValueOnce(new Error('save failed'))
+    await expect(hero.switchHost(b.ref, new AbortController().signal)).rejects.toThrow('save failed')
+    expect(b.readWorkspaces).toHaveBeenCalledTimes(2)
+    expect(b.connectBlank).not.toHaveBeenCalled()
+    expect(b.scope('A')).toBeDefined()
+  })
+
   async function pendingLocalHero() {
     const b = await multiHostBench('local')
     const ui = b.ui as UiWorkspaceService
@@ -1103,21 +1162,20 @@ describe('ordinary blank allocation and shared drafts', () => {
     expect(b.allocateBlank).toHaveBeenCalledOnce()
   })
 
-  it('ignores a late destination when the original allocation completes before the directory read', async () => {
+  it('prioritizes a newer selection when the original allocation completes during the directory read', async () => {
     const b = await pendingLocalHero()
     Object.assign(b.host, { renderWorkspaceAdder: () => null })
     const rows = Promise.withResolvers<Awaited<ReturnType<typeof b.readWorkspaces>>>()
     b.readWorkspaces.mockReturnValueOnce(rows.promise)
     const switching = b.hero.switchHost(b.ref, new AbortController().signal)
-    const cancelled = expect(switching).rejects.toMatchObject({ name: 'AbortError' })
     expect(b.input.sendRequested).toBeUndefined()
     b.allocation.resolve(sid('B'))
     await settled()
+    expect(b.adoptHero).not.toHaveBeenCalled()
     rows.resolve({ items: [], archivedSessionIds: [], pinnedSessionIds: [] })
-    await cancelled
-    expect(b.adoptHero).toHaveBeenCalledOnce()
-    expect(b.ui.emptyHero.getSnapshot()).toBeNull()
-    expect(b.scope('B')).toBeDefined()
+    await switching
+    expect(b.adoptHero).not.toHaveBeenCalled()
+    expect(b.ui.emptyHero.getSnapshot()?.host).toEqual(b.ref)
     expect(b.connectBlank).not.toHaveBeenCalled()
   })
 

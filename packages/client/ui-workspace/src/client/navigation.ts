@@ -411,11 +411,12 @@ class UiWorkspaceService extends Service implements UiWorkspace {
       if (adopting) {
         if (binding.sessionId !== sessionId || this.hero.current !== pending) throw new DOMException('Cancelled', 'AbortError')
         markHero('bound')
-        if (pending.input.text || pending.input.files.length || pending.composition || pending.picker) {
+        if (pending.input.text || pending.input.files.length || pending.composition || pending.picker || pending.switching) {
           if (input?.prepareHero) await waitForHost(input.prepareHero(binding), valid)
-          while (pending.composition || pending.picker) {
-            await waitForHost(Promise.all([pending.composition?.promise, pending.picker?.promise]), valid)
-          }
+        }
+        // A newer selection gets first choice. Resume this binding if its directory check fails.
+        while (pending.composition || pending.picker || pending.switching) {
+          await waitForHost(Promise.all([pending.composition?.promise, pending.picker?.promise, pending.switching]), valid)
         }
       }
       signal.throwIfAborted()
@@ -592,6 +593,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     readTargets: (ref: SessionHostRef, signal: AbortSignal) => Promise<WorkspaceBaseline>,
     selected?: WorkspaceId, preset?: string): Promise<void> {
     lifetime.throwIfAborted()
+    markHero('switch')
     this.checkingTarget?.abort()
     const pending = this.hero.current
     const empty = this.emptyHero.getSnapshot()
@@ -620,22 +622,37 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     const stopHost = hosts.directory.subscribe(validate)
     const stopPending = this.hero.view.subscribe(validate)
     const stopEmpty = this.emptyHero.subscribe(validate)
+    const decision = Promise.withResolvers<void>()
+    if (pending) pending.switching = decision.promise
+    const conversation = this.ctx.get('conversation')
+    const origin = previous && !pending && !empty ? previous.sessionId : undefined
+    const preview = origin !== undefined && !!conversation?.input.adoptHero && selected === undefined
+    const saveOrigin = () => origin === undefined ? undefined
+      : conversation?.flushForNavigation?.(origin) ?? conversation?.flushDraft?.(origin)
     let rows: WorkspaceBaseline
     try {
-      rows = await waitForHost(readTargets(ref, signal), signal)
+      const flush = preview && !conversation?.input.canLeaveImmediately?.(origin) ? saveOrigin() : undefined
+      const results = await waitForHost(Promise.all([readTargets(ref, signal), flush]), signal)
+      rows = results[0]
+      markHero('targets')
       validate()
       signal.throwIfAborted()
       if (selected === undefined && rows.items.length === 0) {
         if (owner !== hosts.local && !owner.renderWorkspaceAdder) throw new Error(this.ctx.locale.bind('workspace')('hero.noWorkspaces'))
-        if (previous && !pending && !empty) {
-          const conversation = this.ctx.get('conversation')
-          const flush = conversation?.flushForNavigation?.(previous.sessionId) ?? conversation?.flushDraft?.(previous.sessionId)
-          if (flush) await waitForHost(flush, signal)
-          validate()
-          signal.throwIfAborted()
-        }
       }
+      // The original editor may have changed during the directory read.
+      if (preview ? conversation?.input.canLeaveImmediately?.(origin) === false : rows.items.length === 0) {
+        const save = saveOrigin()
+        if (save) await waitForHost(save, signal)
+        validate()
+        signal.throwIfAborted()
+      }
+    } catch (error) {
+      check.abort()
+      throw error
     } finally {
+      if (pending?.switching === decision.promise) delete pending.switching
+      decision.resolve()
       stopHost()
       stopPending()
       stopEmpty()
@@ -657,6 +674,17 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     }
     const row = rows.items.find(item => item.workspaceId === workspace)
     if (!row || hosts.forWorkspace(workspace) !== owner) throw unavailable()
+    if (preview && previous) {
+      const kept = conversation?.hasDraftContent?.(previous.sessionId)
+      this.explicitHostNavigationStarted = true
+      this.drafts.cancel()
+      this.hero.begin(workspace, row.originalTitle ?? row.title, owner, preset)
+      this.keepPrevious(previous)
+      this.ctx.layout.selectPanel(null)
+      this.retryHero()
+      if (kept) this.notify({ kind: 'draftKept' })
+      return
+    }
     if (!pending) {
       this.checkingTarget = check
       const cancel = () => {

@@ -113,6 +113,8 @@ async function capture(page: Page, stage: string) {
   await page.screenshot({ path: join(dir, `${stage}.png`), animations: 'disabled' })
   await writeFile(join(dir, `${stage}.json`), JSON.stringify(await page.evaluate(() => ({
     title: document.title, width: innerWidth, height: innerHeight,
+    timings: performance.getEntriesByType('mark').filter(entry => entry.name.startsWith('dsh.newSession.'))
+      .map(({ name, startTime }) => ({ name, startTime })),
     viewport: { top: visualViewport?.offsetTop, height: visualViewport?.height },
     dark: document.body.hasAttribute('data-ds-dark-theme'),
     panel: document.getElementById(document.querySelector('[data-draft-indicator]')?.getAttribute('aria-controls') ?? '')?.getBoundingClientRect().toJSON() as DOMRectInit | undefined,
@@ -406,6 +408,33 @@ it('keeps a local allocation and cancels automatic delivery when peer discovery 
   expect(await editor.textContent()).toBe('只保留在本机')
   expect(allocations).toBe(1)
   expect(await calls()).toEqual([])
+  expect(check.pageErrors).toEqual([])
+})
+
+it('accepts input on the selected Host while allocation is blocked and adopts it once connected', async () => {
+  const { page, host, editor, calls, check } = await openHero()
+  await host.waitFor()
+  await page.locator('[data-draft-status="synced"]').waitFor({ state: 'attached' })
+  const release = Promise.withResolvers<undefined>()
+  await page.route('**/api/session/allocateBlank', async (route) => {
+    await release.promise
+    await route.continue()
+  })
+  const pending = page.locator('[data-pending-hero]')
+  try {
+    await host.click()
+    const menu = page.getByRole('menu')
+    await menu.getByText('远端主机', { exact: true }).click()
+    await menu.waitFor({ state: 'hidden' })
+    const input = pending.locator('[data-composer-input]')
+    await input.waitFor()
+    expect(await host.getByText('远端主机', { exact: true }).isVisible()).toBe(true)
+    await input.fill('远端输入')
+    await expect.poll(calls).toEqual(['fixture-peer-workspace'])
+    await capture(page, 'switch-before-allocation')
+  } finally { release.resolve(undefined) }
+  await pending.waitFor({ state: 'detached' })
+  await expect.poll(() => editor.textContent()).toBe('远端输入')
   expect(check.pageErrors).toEqual([])
 })
 

@@ -23,6 +23,8 @@ export interface HeroHostInjected {
   owner: (id: SessionId) => SessionHostRef | undefined
   resolveHost?: (ref: SessionHostRef) => Pick<SessionHost, 'renderWorkspaceAdder' | 'draftScope'> | undefined
   readTargets: (ref: SessionHostRef, signal: AbortSignal) => Promise<WorkspaceBaseline>
+  prefetchHost?: (ref: SessionHostRef) => void
+  prefetchRecent?: (selected: string | undefined) => void
   switchHost: (ref: SessionHostRef, signal: AbortSignal) => Promise<void>
   createOnHost: UiWorkspaceService['createOnHost']
   reportFailure: (reason: unknown) => void
@@ -77,7 +79,7 @@ function HostIcon({ info }: { info: SessionHostInfo }) {
   </span>
 }
 
-function HostMenu({ hosts, selected, switchHost, setSwitching, t, unavailable }: Props & {
+function HostMenu({ hosts, selected, switchHost, prefetchHost, prefetchRecent, setSwitching, t, unavailable }: Props & {
   unavailable: boolean
   setSwitching: (pending: boolean) => void
   hosts: readonly SessionHostInfo[]
@@ -86,7 +88,8 @@ function HostMenu({ hosts, selected, switchHost, setSwitching, t, unavailable }:
   const anchor = useRef<HTMLButtonElement>(null)
   const [open, setOpen] = useState(false)
   const [query, setQuery] = useState('')
-  const [pending, setPending] = useState(false)
+  const [destination, setDestination] = useState<SessionHostInfo>()
+  const pending = !!destination
   const request = useRef<AbortController | null>(null)
   const [failure, setFailure] = useState<string>()
   const close = useCallback(() => {
@@ -97,7 +100,7 @@ function HostMenu({ hosts, selected, switchHost, setSwitching, t, unavailable }:
   const dismiss = useCallback(() => {
     request.current?.abort()
     request.current = null
-    setPending(false)
+    setDestination(undefined)
     setSwitching(false)
     close()
   }, [close, setSwitching])
@@ -105,7 +108,7 @@ function HostMenu({ hosts, selected, switchHost, setSwitching, t, unavailable }:
   // The last label belongs to this target Session only. Never route a pick through a stale Host.
   const [last, setLast] = useState(active)
   if (active && active !== last) setLast(active)
-  const displayed = active ?? (last && (!selected || hostKey(last.ref) === selected) ? last : undefined)
+  const displayed = destination ?? active ?? (last && (!selected || hostKey(last.ref) === selected) ? last : undefined)
   useEffect(() => {
     if (unavailable) dismiss()
   }, [unavailable, dismiss])
@@ -116,27 +119,31 @@ function HostMenu({ hosts, selected, switchHost, setSwitching, t, unavailable }:
 
   const choose = useCallback((id: string) => {
     if (unavailable) return
-    if (id === selected) { close(); return }
+    if (id === selected) { dismiss(); return }
     const host = hosts.find(info => hostKey(info.ref) === id)
-    if (request.current || host?.phase !== 'ready' || !host.capabilities.connectBlank) return
+    if (host?.phase !== 'ready' || !host.capabilities.connectBlank) return
+    request.current?.abort()
+    setOpen(false)
+    anchor.current?.focus({ preventScroll: true })
     setFailure(undefined)
     const controller = new AbortController()
     request.current = controller
-    setPending(true)
+    setDestination(host)
     setSwitching(true)
     void switchHost(host.ref, controller.signal).then(() => {
-      if (!controller.signal.aborted) close()
+      if (!controller.signal.aborted) setQuery('')
     }, (error: unknown) => {
       if (controller.signal.aborted || (error instanceof Error && error.name === 'AbortError')) return
       setFailure(error instanceof Error ? error.message : t('draft.unavailable'))
+      setOpen(true)
     }).finally(() => {
       if (request.current === controller && !controller.signal.aborted) {
         request.current = null
-        setPending(false)
+        setDestination(undefined)
         setSwitching(false)
       }
     })
-  }, [hosts, selected, close, switchHost, setSwitching, t, unavailable])
+  }, [hosts, selected, dismiss, switchHost, setSwitching, t, unavailable])
   const label = (info: SessionHostInfo) => {
     const name = info.ref.providerId === LOCAL_HOST_REF.providerId && info.label === 'Local Host' ? t('hero.local') : info.label
     if (info.phase === 'ready' && info.capabilities.connectBlank) return name
@@ -144,20 +151,27 @@ function HostMenu({ hosts, selected, switchHost, setSwitching, t, unavailable }:
       : info.phase === 'connecting' ? t('hero.connecting') : t('hero.unavailable')
     return `${name} · ${status}`
   }
-  const title = pending ? t('hero.switching') : displayed ? label(displayed) : t('draft.host')
+  const title = destination ? `${label(destination)} · ${t('hero.switching')}` : displayed ? label(displayed) : t('draft.host')
   const mac = typeof document !== 'undefined' && /darwin|mac|iphone|ipad/iu.test(document.documentElement.dataset.platform ?? navigator.platform)
   const matching = query.trim() ? new TextSearchIndex(hosts, info => ({ fuzzy: [info.label, label(info)] })).search(query) : hosts
   const items: MenuEntry[] = matching.map(info => ({
     id: hostKey(info.ref), label: label(info),
     icon: <HostIcon info={info} />,
-    disabled: pending || info.phase !== 'ready' || !info.capabilities.connectBlank,
+    ...(hostKey(info.ref) !== selected && { onPreview: () => prefetchHost?.(info.ref) }),
+    disabled: info.phase !== 'ready' || !info.capabilities.connectBlank,
   }))
 
   return <>
     <Tooltip label={t('hero.switchHost')} shortcutKeys={mac ? ['⌃', 'H'] : ['Alt', 'Shift', 'H']} side="top" portal disabled={open || pending}>
       <button ref={anchor} type="button" className={css.host} data-testid="hero-host" data-hero-host="" aria-haspopup="menu" aria-expanded={open}
-        disabled={pending || unavailable} aria-busy={pending} aria-keyshortcuts={mac ? 'Control+H' : 'Alt+Shift+H'}
-        onClick={() => { if (open) close(); else setOpen(true) }}>
+        disabled={unavailable} aria-busy={pending} aria-keyshortcuts={mac ? 'Control+H' : 'Alt+Shift+H'}
+        onKeyDown={(event) => { if (pending && event.key === 'Escape') { event.stopPropagation(); dismiss() } }}
+        onClick={() => {
+          if (open) { dismiss(); return }
+          if (pending) dismiss()
+          setOpen(true)
+          prefetchRecent?.(selected)
+        }}>
         {displayed && <HostIcon info={displayed} />}
         <span className={css.label}>{title}</span><IconChevronDownOutlineRegular size={12} />
       </button>

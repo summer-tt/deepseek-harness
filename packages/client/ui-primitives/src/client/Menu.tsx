@@ -20,6 +20,8 @@ import css from './Menu.module.css'
 export interface MenuItem {
   id: string
   label: ReactNode
+  /** Warm read-only data on pointer hover or keyboard navigation. */
+  onPreview?: () => void
   disabled?: boolean
   /** Effective binding supplied by the command owner; omitted for unbound actions. */
   shortcut?: { keys: readonly string[]; aria?: string | undefined }
@@ -135,8 +137,10 @@ function MenuEntryRow({ entry, reserveIcon, selected, selection, submenu, onSele
       selected={selected} selection={selection}
       aria-haspopup={hasSub ? 'menu' : undefined}
       aria-expanded={hasSub ? submenu.entry?.id === entry.id && !submenu.hidden : undefined}
-      wrapperProps={hasSub ? { onPointerEnter: enter, onPointerLeave: leave } : undefined}
-      onFocus={hasSub ? focus : undefined}
+      wrapperProps={hasSub ? { onPointerEnter: enter, onPointerLeave: leave } : entry.onPreview ? {
+        onPointerEnter: (event) => { if (!entry.disabled && menuHoverAllowed(event)) entry.onPreview?.() },
+      } : undefined}
+      onFocus={hasSub ? focus : entry.disabled ? undefined : entry.onPreview}
       onClick={activate}>{entry.label}</MenuRow>
   )
 }
@@ -469,7 +473,9 @@ export function Menu({ open, anchor, items = [], children, submenuBackLabel, sel
         const { candidates, candidateIndex } = results.current
         if (candidates.length) {
           const step = e.key === 'ArrowDown' ? 1 : -1
-          setHighlight(candidates[(candidateIndex + step + candidates.length) % candidates.length]?.id)
+          const next = candidates[(candidateIndex + step + candidates.length) % candidates.length]
+          setHighlight(next?.id)
+          if (next && 'onPreview' in next) next.onPreview?.()
         }
         return
       }
