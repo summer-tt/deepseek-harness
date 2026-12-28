@@ -37,6 +37,18 @@ function composer(target: Element): boolean {
     && target.getAttribute('aria-disabled') !== 'true' && target.ownerDocument.activeElement === target
 }
 
+// Remote bookmark services can mount after other fixed input observers.
+const pendingTargets = new WeakSet<Element>()
+
+/**
+ * Check whether another Chat shortcut must yield to a bookmark suffix.
+ * @param target - Original focused keyboard target.
+ * @returns Whether this target is awaiting the next bookmark key.
+ */
+export function awaitingBookmarkKey(target: Element): boolean {
+  return pendingTargets.has(target)
+}
+
 interface Pending {
   readonly target: Element
   readonly temporary: boolean
@@ -61,6 +73,7 @@ export function installBookmarkKeys(ctx: { shortcuts: KeyboardService }, callbac
     const previous = pending
     if (!previous) return
     pending = undefined
+    pendingTargets.delete(previous.target)
     clearTimeout(previous.show)
     clearTimeout(previous.expire)
     previous.target.ownerDocument.removeEventListener('keydown', cancelEscape)
@@ -77,6 +90,7 @@ export function installBookmarkKeys(ctx: { shortcuts: KeyboardService }, callbac
 
   function wait(target: Element, temporary: boolean, prefix: string): void {
     reset()
+    pendingTargets.add(target)
     target.ownerDocument.addEventListener('keydown', cancelEscape)
     pending = {
       target, temporary, prefix, shown: false,

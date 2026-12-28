@@ -104,14 +104,20 @@ function focusedTranscript(element: Element | null, targets: readonly Conversati
   return resolveConversationScrollTarget(element, [target])
 }
 
+function scrollTranscript(port: HTMLElement, direction: 'up' | 'down', amount: 'half-page' | 'small'): void {
+  if (!port.isConnected) return
+  port.dispatchEvent(new Event('dsh:conversation-scroll-intent'))
+  port.scrollTop = conversationScrollTop(port.scrollTop, port.clientHeight, port.scrollHeight, direction, amount)
+}
+
 /**
- * Move focus only after local controls and composition have declined Escape.
+ * Handle Escape and the transcript-only Control+E/Y aliases after local controls.
  * @param shortcuts - keyboard service for this window.
  * @param targets - mounted conversation instances.
  * @param label - localized shortcut reference label.
  * @returns disposer for the reference and listener.
  */
-export function installTranscriptEscape(shortcuts: Pick<Shortcuts, 'registerFixed' | 'observeFixedInput'>,
+export function installTranscriptKeys(shortcuts: Pick<Shortcuts, 'registerFixed' | 'observeFixedInput' | 'describeBinding'>,
   targets: () => readonly ConversationFocusTarget[], label: () => string): () => void {
   const unregister = shortcuts.registerFixed({ id: 'conversation.focusTranscript' as ShortcutCommandId,
     label, keys: ['Esc'], bindings: [{ code: 'Escape', modifiers: [] }], group: 'input' })
@@ -119,8 +125,17 @@ export function installTranscriptEscape(shortcuts: Pick<Shortcuts, 'registerFixe
     if (input.type !== 'keydown') return
     const { gesture, context } = input
     const editor = context.target
-    if (gesture.code !== 'Escape' || gesture.defaultPrevented || gesture.repeat || gesture.composing
-      || gesture.control || gesture.alt || gesture.meta || gesture.shift || !ownsPageInput(context, true)
+    if (gesture.defaultPrevented || gesture.composing || gesture.alt || gesture.meta || gesture.shift) return
+    if (gesture.control) {
+      if ((gesture.code !== 'KeyE' && gesture.code !== 'KeyY') || !ownsPageInput(context)) return
+      const target = focusedTranscript(editor, targets())
+      const port = target && transcript(target)
+      if (!port || shortcuts.describeBinding(binding(gesture.code, ['control'])).conflicts.length) return
+      input.consume()
+      scrollTranscript(port, gesture.code === 'KeyE' ? 'down' : 'up', 'small')
+      return
+    }
+    if (gesture.code !== 'Escape' || gesture.repeat || !ownsPageInput(context, true)
       || !editor?.matches('[data-composer-input][contenteditable="true"]') || editor.ownerDocument.activeElement !== editor
       || editor.closest('[data-approval-key]')) return
     const target = resolveConversationScrollTarget(editor, targets())
@@ -166,14 +181,7 @@ export function installConversationFocusShortcuts(
     if (scrollport === null) return { status: 'pass' as const }
     return {
       status: 'handled' as const,
-      run: () => {
-        if (!scrollport.isConnected) return
-        // The composer keeps focus. Release pending follow or paging before measuring the step.
-        scrollport.dispatchEvent(new Event('dsh:conversation-scroll-intent'))
-        scrollport.scrollTop = conversationScrollTop(
-          scrollport.scrollTop, scrollport.clientHeight, scrollport.scrollHeight, direction, amount,
-        )
-      },
+      run: () => { scrollTranscript(scrollport, direction, amount) },
     }
   }
 

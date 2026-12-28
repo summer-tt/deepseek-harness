@@ -77,6 +77,16 @@ it.skipIf(webSnapshotMode() === 'record')('sets and visits private transcript bo
       await page.keyboard.press('m')
       await page.keyboard.press('j')
       await expect.poll(() => notice.allTextContents().then(values => values.join())).toContain('Bookmark deleted')
+      await page.locator('[data-conversation-scroll]').first().focus()
+      for (const letter of ['g', 'G']) {
+        await page.keyboard.press('m')
+        await page.keyboard.press(letter === 'G' ? 'Shift+g' : 'g')
+        await expect.poll(() => notice.allTextContents().then(values => values.join())).toContain(`Bookmark set ${letter}`)
+        await page.keyboard.press('d')
+        await page.keyboard.press('m')
+        await page.keyboard.press(letter === 'G' ? 'Shift+g' : 'g')
+        await expect.poll(() => notice.allTextContents().then(values => values.join())).toContain('Bookmark deleted')
+      }
       await read(page, fixture.markers.assistant(8))
       await page.keyboard.press('m')
       await page.keyboard.press('Shift+c')

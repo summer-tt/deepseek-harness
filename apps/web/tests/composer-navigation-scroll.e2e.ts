@@ -251,6 +251,28 @@ describe('web e2e: composer navigation scroll', () => {
     return input
   }
 
+  it('jumps to the start on gg and the live bottom on Shift+G without leaving the transcript', async () => {
+    await withFixture('web-e2e-transcript-jumps', async (page, tripwire) => {
+      await prepareComposer(page)
+      await page.keyboard.press('Escape')
+      const initial = await snapshot(page)
+      expect(initial.top).toBeGreaterThan(initial.height)
+      for (const key of ['g', 'Escape', 'g']) await page.keyboard.press(key)
+      expect((await snapshot(page)).top).toBe(initial.top)
+      await page.keyboard.press('g')
+      await settle(page)
+      expect(await snapshot(page)).toMatchObject({ top: 0, activeTranscript: true })
+      await page.keyboard.press('Shift+KeyG')
+      await settle(page)
+      const end = await snapshot(page)
+      expect(end.max - end.top).toBeLessThanOrEqual(1)
+      expect(end.activeTranscript).toBe(true)
+      await page.keyboard.press('i')
+      await expectComposerRestored(page, 'return after gg and G')
+      expect(tripwire.pageErrors).toEqual([])
+    })
+  }, 180_000)
+
   it('scrolls by 48 pixels per j/k press or repeat after Escape and restores the selection on i', async () => {
     await withFixture('web-e2e-composer-small-scroll', async (page, tripwire) => {
       await prepareComposer(page)
@@ -263,6 +285,12 @@ describe('web e2e: composer navigation scroll', () => {
       await settle(page)
       const up = await snapshot(page)
       expectMarkerShift(initial, up, 48, 'small up')
+      await page.keyboard.press('Control+KeyE')
+      await settle(page)
+      expectMarkerShift(up, await snapshot(page), -48, 'Control+E')
+      await page.keyboard.press('Control+KeyY')
+      await settle(page)
+      expectMarkerShift(initial, await snapshot(page), 48, 'Control+Y')
       for (const oldKey of ['ControlOrMeta+Alt+KeyE', 'ControlOrMeta+Alt+KeyY']) {
         await page.keyboard.press(oldKey)
         expect((await snapshot(page)).top, oldKey).toBe(up.top)

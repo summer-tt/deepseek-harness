@@ -59,7 +59,7 @@ import { ConversationSession, ConversationSessionHeader } from './skeleton/Conve
 import { InputBar } from './skeleton/InputBar.tsx'
 import { todoDockEntry } from './skeleton/TodoPanel.tsx'
 import { installStopShortcut } from './stop-shortcut.ts'
-import { installConversationFocusShortcuts, installTranscriptEscape, type TranscriptSidebar } from './focus-shortcuts.ts'
+import { installConversationFocusShortcuts, installTranscriptKeys, type TranscriptSidebar } from './focus-shortcuts.ts'
 import type { ConversationFocusTarget } from './focus-targets.ts'
 import { TRAJECTORY_VIEW_ID, resolveActiveView } from './view-selection.ts'
 import { createViewPins } from './view-pins.ts'
@@ -315,7 +315,7 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
       () => t('input.stop'), (keys) => { stopShortcut.set(keys) },
     ), 'ui-conversation: stop shortcut')
     const targets = () => [...conversationTargets]
-    scope.effect(() => installTranscriptEscape(
+    scope.effect(() => installTranscriptKeys(
       scope.shortcuts, targets, () => t('shortcut.focusTranscript'),
     ), 'ui-conversation: focus transcript')
     scope.effect(() => installConversationFocusShortcuts(
