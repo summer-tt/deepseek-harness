@@ -163,11 +163,13 @@ describe('SessionPanelToggle', () => {
     const pair = toggleProps(true, { pinned: false, overlay: null }, vi.fn(), [work('shell', '终端'), work('jobs', '后台任务', 2)])
     view.rerender(<SessionPanelToggle {...pair.props} />)
     expect(screen.getByRole('button', { name: '会话面板 终端，后台任务 2' })).toBe(button)
+    expect(button.dataset.headerActivity).toBe('终端，后台任务 2')
     expect(glyphs(button)).toEqual(['shell', 'jobs'])
     expect(shown(title)).toBe(false)
     // When either source stops, its count box stays empty instead of flashing a 0 while the part collapses.
     const ended = toggleProps(true, { pinned: false, overlay: null }, vi.fn(), [work('shell', '终端', 0), work('jobs', '后台任务', 0)])
     view.rerender(<SessionPanelToggle {...ended.props} />)
+    expect(button.dataset.headerActivity).toBe('')
     expect(glyphs(button)).toEqual([])
     const boxes = [...button.querySelectorAll<HTMLElement>('[style*="--digits"]')]
     expect(boxes.map(el => [el.textContent, el.style.getPropertyValue('--digits')])).toEqual([['', '0'], ['', '0']])

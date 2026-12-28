@@ -625,6 +625,10 @@ describe('ConversationRoot resident composer', () => {
     expect(b.slotCalls).toContain('conversation.session.header.actions')
     expect(b.slotCalls).toContain('conversation.session.header.utilities')
     expect(b.slotCalls).toContain('conversation.session.header.corner')
+    const row = header?.querySelector('[data-conversation-title-row]')
+    expect(row?.querySelector('[data-conversation-header-actions]')).toBeTruthy()
+    expect(row?.querySelector('[data-conversation-header-utilities]')).toBeTruthy()
+    expect(row?.querySelector('[data-conversation-header-corner]')).toBeTruthy()
     expect(b.headerFactory).toHaveBeenCalledWith('contextMenu.button', expect.objectContaining({
       target: { kind: 'sessionHeader', value: { sessionId: SID } }, label: zh['header.more'], size: 'sm',
     }))

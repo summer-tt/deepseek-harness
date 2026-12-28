@@ -65,9 +65,9 @@ export function AgentPresetLabel({
   const option = options.find(entry => entry.id === preset)
   const text = option === undefined ? undefined : presetDisplayText(option, t)
   return (
-    <span className={css.label} title={text?.description ?? t('headerHint')}>
+    <span className={css.label} data-header-preset="" title={text?.description ?? t('headerHint')}>
       <IconAgentPresetOutlineRegular size={14} className={css.icon} />
-      {option?.currentSessionName ?? text?.name ?? preset}
+      <span>{option?.currentSessionName ?? text?.name ?? preset}</span>
     </span>
   )
 }
