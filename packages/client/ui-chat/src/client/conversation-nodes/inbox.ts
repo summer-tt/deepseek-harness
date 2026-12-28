@@ -6,6 +6,7 @@ import type {
 interface InboxIdentity {
   readonly id: string
   readonly source: { readonly kind: string }
+  readonly content?: readonly { readonly type: string; readonly text?: string }[]
 }
 
 interface InboxSplice {
@@ -36,8 +37,8 @@ type PendingState = PendingSnapshot | PendingSplice
 export interface InboxState {
   /** Persistent splice chain materialized only when a batch is claimed. */
   readonly pending: PendingState
-  /** Message ids in the current claim, shared until the next claim. */
-  readonly currentClaimed: ReadonlySet<string>
+  /** Message ids and original reference spellings, shared until the next claim. */
+  readonly currentClaimed: ReadonlyMap<string, string | undefined>
   readonly claimSeq: number
   /**
    * First human message id of the current claim in Inbox order; undefined
@@ -48,7 +49,13 @@ export interface InboxState {
 }
 
 const EMPTY_PENDING: PendingState = { kind: 'snapshot', ids: [] }
-const EMPTY_CURRENT_CLAIMED: ReadonlySet<string> = new Set()
+const EMPTY_CURRENT_CLAIMED: InboxState['currentClaimed'] = new Map()
+
+function referenceDraft(message: InboxIdentity): string | undefined {
+  const blocks = message.content
+  if (message.source.kind !== 'user' || !blocks?.some(block => block.type === 'text' && block.text?.includes('dsh-session'))) return undefined
+  return blocks.flatMap(block => block.type === 'text' ? [block.text] : []).join('')
+}
 
 function materializePending(state: PendingState): InboxIdentity[] {
   const splices: PendingSplice[] = []
@@ -65,13 +72,13 @@ function materializePending(state: PendingState): InboxIdentity[] {
 }
 
 function withoutInserted(
-  claimed: ReadonlySet<string>,
+  claimed: InboxState['currentClaimed'],
   inserted: readonly InboxIdentity[],
-): ReadonlySet<string> {
-  let next: Set<string> | undefined
+): InboxState['currentClaimed'] {
+  let next: Map<string, string | undefined> | undefined
   for (const { id } of inserted) {
     if (!claimed.has(id)) continue
-    next ??= new Set(claimed)
+    next ??= new Map(claimed)
     next.delete(id)
   }
   return next ?? claimed
@@ -100,7 +107,7 @@ function applySplice(
     const claimed = removed.filter(message => !insertedIds.has(message.id))
     if (claimed.length > 0) return {
       pending: { kind: 'snapshot', ids: pending },
-      currentClaimed: new Set(claimed.map(message => message.id)),
+      currentClaimed: new Map(claimed.map(message => [message.id, referenceDraft(message)])),
       claimSeq: seq,
       firstClaimedHuman: claimed.find(message => message.source.kind === 'user')?.id,
     }

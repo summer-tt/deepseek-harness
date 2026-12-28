@@ -164,7 +164,7 @@ export function MenuView({ menu, headers, onPick, onCrumb, onHover, onDismiss, o
               {t(`scope.${value}`)}
             </Button>
           ))}
-          {sessionsOnly && <span className={css.scopeHint}>{t('scope.hint')}</span>}
+          {scope !== 'files' && <span className={css.scopeHint}>{t(state.hit.doubleAt ? 'scope.context' : 'scope.hint')}</span>}
         </div>
       )}
       {empty && <div className={css.empty} role="status">{t(scope === 'files' ? 'empty.files' : 'empty.sessions')}</div>}
@@ -222,7 +222,7 @@ export function MenuView({ menu, headers, onPick, onCrumb, onHover, onDismiss, o
                   const active = highlight !== null && highlight.source === group.source && highlight.index === index
                   const stillCurrent = () => {
                     const current = menu.getSnapshot()
-                    return current.generation === state.generation
+                    return !item.disabled && current.generation === state.generation
                       && current.groups.find(candidate => candidate.source === group.source)?.items[index] === item
                   }
                   return (
@@ -234,6 +234,7 @@ export function MenuView({ menu, headers, onPick, onCrumb, onHover, onDismiss, o
                         id={optionId(group.source, index)}
                         type="button"
                         role="option"
+                        disabled={item.disabled}
                         aria-selected={active}
                         className={clsx(css.item, active && css.active)}
                         // mousedown, not click: the textarea keeps focus (combobox

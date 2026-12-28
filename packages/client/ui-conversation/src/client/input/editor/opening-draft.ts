@@ -19,6 +19,7 @@ export function useOpeningEditor(opening: Opening | undefined) {
     if (!input) return null
     const lexicon = new Map()
     const local = new DraftEditorRuntime({
+      restoreSessionMentions: true,
       onUpdate: () => {
         local.refreshProjection()
         const owner = current.current

@@ -275,6 +275,25 @@ describe('sessionOf', () => {
 })
 
 describe('track', () => {
+  it('passes doubleAt separately from a multiword filter and skips disabled rows', async () => {
+    const source = readySource('@', 'reference', [{ name: 'Peer', disabled: true }, { name: 'Local' }])
+    const candidates = vi.spyOn(source.source, 'candidates')
+    const { controller } = controllerBench([{ ...source.source, supportsReferenceScope: true }])
+    controller.track('@@a b', 5, { tier: 'plain' }, 1)
+    await tick()
+    expect(candidates.mock.calls[0]![1]).toMatchObject({ referenceScope: 'sessions', doubleAt: true })
+    controller.pick('reference', 0)
+    controller.hover('reference', 0)
+    expect(controller.menu.getSnapshot().highlight?.index).toBe(1)
+    controller.arbitrate('down', false)
+    expect(controller.menu.getSnapshot().highlight?.index).toBe(1)
+    expect(source.picks).toHaveLength(0)
+    controller.track('@a b', 4, { tier: 'plain' }, 2)
+    await vi.waitFor(() => { expect(candidates).toHaveBeenCalledTimes(2) })
+    expect(candidates.mock.calls[1]![1].referenceScope).toBe('sessions')
+    expect(candidates.mock.calls[1]![1].doubleAt).toBeUndefined()
+  })
+
   it('keeps explicit searches open when empty and closes implicit searches until edited', async () => {
     const source = readySource('@', 'reference', []).source
     const { controller } = controllerBench([{ ...source, supportsReferenceScope: true }])

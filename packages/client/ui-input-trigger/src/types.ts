@@ -60,6 +60,8 @@ export interface InputTriggerCandidate {
    */
   readonly label?: string
   readonly description?: string
+  /** Visible for discovery, but excluded from navigation, matching and picks. */
+  readonly disabled?: boolean
   /** Stable identity within one source when a refresh can change row order or labels. */
   readonly id?: string
   /** Reference glyph token, or an icon component from the shared icon set. */
@@ -121,6 +123,8 @@ export interface SubmitEnvelope {
 /** Candidate request passed to a source. The signal is superseded on query change / menu close. */
 export interface CandidateRequest {
   readonly referenceScope?: ReferenceScope
+  /** Only a literal @@ asks for a snapshot. A sessions-only filter alone never does. */
+  readonly doubleAt?: boolean
   readonly query: string
   /** Whether the active @file token is an open quoted path. */
   readonly quoted?: boolean

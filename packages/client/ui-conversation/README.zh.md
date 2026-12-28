@@ -61,6 +61,8 @@ target package 通过 declaration merge 扩展 snapshot 与 Location data map，
 <a id="sent-user-text"></a>
 ## 已发送用户文本
 
+本地会话引用用 `@` 表示仅引用身份，用 `@@` 表示附带会话快照。点击输入框中的引用可以切换模式、打开会话或移除引用。草稿和剪贴板保留完整的引用格式。已有的 `dsh-session:` 仍然表示召回快照，`dsh-session-id:` 仅引用身份。
+
 `UiConversation.userText` 注册同步 `match(text, from, context)` 规则。每次调用提供一个业务或 Text 候选；计算器选择起点最早的候选，仅在同起点时使用 `order` 和稳定 ID。每个调用者拥有自己的查询缓存。`Context.read(key)` 只使变化 Facts 的读取者失效，未来候选和无匹配结果在已记录的搜索范围内复用。输入和输出使用 readonly 类型，不在运行时冻结。详见 [UserText 类型](src/client/contract/user-text.ts)。
 
 业务扩展本包 `/client` 入口的 `UserTextDataMap` 和 `UserTextFacts`，通过 `ctx.uiConversation.userText` 注册匹配器，并向 `conversation.user.text.node` 贡献 renderer。Session 作用域的 `conversation.user.text` Factory 拥有这个行内 keyed Slot。空白规则也通过同一调度器返回普通 Text 候选，trim 在同起点的边缘空白冲突中胜过 collapse。节点注册自行提供动作，`interactive` 和 CSS `ellipsis` 仍为 React Props。缺少 renderer 时显示原文片段，匹配失败时保留完整原文并报告规则错误。

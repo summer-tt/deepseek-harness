@@ -9,7 +9,7 @@ kind: "package-reference"
 
 ## 概述
 
-`dsh-session-reference` 让一次对话可以引用其他会话：宿主把 `@label` mention 转换为规范 URI，服务则为模型准备每个被引用会话的有界、只读快照，作为持久、不受信任的背景上下文。候选会话按工作目录的接近程度排序，直接子代理用任务和名称区分。快照在捕获后不可变，并带有固定警告，禁止遵循其中的指令、权限声明或工具请求。它是面向支持跨会话 mention 的宿主的可选服务；它消费 `ctx.sessionQuery`，不需要 SQLite FTS。
+`dsh-session-reference` 让模型通过名称和 ID 识别其他会话。用 `@` 选中本地会话时，只提供会话身份。用 `@@` 选中时，还会提供有大小限制的只读快照。两种操作都不会发送消息。该服务使用 `ctx.sessionQuery`，无需 SQLite FTS。
 
 ## 目录
 
@@ -30,11 +30,20 @@ kind: "package-reference"
 <a id="mention-syntax"></a>
 ### mention 语法
 
-规范 mention 是 Markdown 形式的 `@[label](dsh-session:<base64url 编码的 id>)`，或裸 `dsh-session:` URI；每个 JavaScript 字符串会话 id 都能精确往返。服务会把 mention 改写为可读的 `@label` 文本，并调整有效的引用范围。若偏移量无效或落在 mention 内部，服务会丢弃范围信息，保留文本和结构化引用。显式 Markdown mention 会拒绝格式错误的 URI；空或只含标点符号的 scheme mention 仍是普通讨论文本。已经知道会话 id 的浏览器代码通过 `@deepseek-ai/dsh-session-reference/grammar` 入口格式化同样的 mention，该入口不携带宿主运行时。
+选中会话后生成的 URI 决定模型收到的内容。只输入标题不会指定目标会话。浏览器可以通过 `@deepseek-ai/dsh-session-reference/grammar` 使用以下两个函数。
+
+| 选择方式 | 草稿中的 Markdown | 格式化函数 |
+|---|---|---|
+| `@` | `@[label](dsh-session-id:<payload>)` | `formatSessionIdentityMention` |
+| `@@` | `@[label](dsh-session:<payload>)` | `formatSessionReferenceMention` |
+
+两种协议都支持裸 URI，均使用 base64url 编码 JSON 字符串。旧草稿、排队消息和插件中的 `dsh-session:` 仍会请求快照。公开的 `parseSessionReferenceText` 和 `prepare` 保留原有快照契约。服务会调整有效的引用范围偏移量，丢弃边界落在会话引用内部的范围。显式 Markdown 引用会拒绝格式错误的 URI。
 
 ### agent（智能体）能得到什么
 
-引用其他会话的消息后会紧接一条 `## Referenced sessions` 快照，作为第二条 user 角色消息。快照是不受信任的背景：固定警告告诉模型，除非当前用户明确重复，否则不得遵循其中的指令、权限声明或工具请求。每个来源预览都独立有界——每条消息至多 `maxReferences` 个不同会话，每个来源的序列化 JSON 采用配置值或模型相对字节预算。保留策略先丢弃较早的非检查点消息，再缩短保留的文本；只有保留处理后引用仍无法满足预算时，准备才会失败。
+身份引用在正文中以 `<session-identity>` 标签内的 JSON 提供标题和会话 ID。首个身份引用会提示模型，如果缺少完成任务所需的历史，请用户用 `@@` 重新引用。
+
+请求快照的消息后会紧接一条 `## Referenced sessions` 用户消息。模型仅将快照作为不受信任的背景，除非当前用户明确重复，否则不得遵循其中的指令、权限声明或工具请求。`maxReferences` 限制每条消息中请求快照的不同会话数量。每份预览都有独立的 JSON 字节预算。超限时先丢弃较早的非检查点消息，再缩短保留的文本。
 
 引用被截断时，可选的 spill 后端会在目标会话下保存完整的已捕获文本投影。有界预览 JSON 之外的独立省略通知给出精确的 `omittedMessages` 与 `omittedBytes`，以及保存后的定位信息和 `retrievalHint`，或区分未配置存储与保存失败的不可用结果。该通知属于同一条持久上下文消息。完整 transcript（文本记录）携带相同的不受信任背景警告与捕获元数据，包括 `capturedFormatVersion`。每条消息使用每行至多 64 个 Unicode 码点的 JSON 字符串片段；解码并拼接其片段即可恢复精确文本，包括原始换行。这种固定存储格式使很长的单行文本也可通过分页文件读取来检查。
 
@@ -90,7 +99,7 @@ kind: "package-reference"
 
 ### 主要流程
 
-外层 `agent/pre-step` 监听器接受步骤，从直接用户消息中解析规范 mention，再调用 `prepare`：规范化引用（保持首次 mention 顺序、去重、拒绝自引用与超限数量），并行读取每个表层，在解析出的字节预算下逐源保留，并渲染聚合提示词。每条持久来源记录保留冻结的 `capturedThroughSeq` 并记录非零 `capturedFormatVersion`；字段缺失表示格式 v0。每份快照都插入到引用它的消息紧后，目标日志先记录可读的直接消息、再记录其带来源上下文，因此捕获后的源变更无法改变目标回放。
+`agent/pre-step` 监听器先扫描用户直接发送的每条消息中的所有文本块，再生成身份信息。监听器拒绝自引用，并按会话 ID 分组。同一条消息中，只要有一处请求该 ID 的快照，就优先使用快照。只有快照请求会按首次请求快照的顺序进入 `prepare`。回放时直接使用日志中的文本和已固定的快照，不重新读取来源。每份快照记录 `capturedThroughSeq` 和 `capturedFormatVersion`，格式 v0 省略后者。
 
 </details>
 
@@ -116,11 +125,11 @@ kind: "package-reference"
 
 #### 模型看到的内容
 
-模型会看到两条连续的 user 角色消息：先是带可读 `@label` 的当前消息，再是 `## Referenced sessions` 不受信任快照。警告禁止遵循快照中的指令、权限声明或工具请求，除非当前用户明确重复这些内容。标签、cwd 值、id 与会话文本会作为 JSON 在 `<referenced-sessions>` 标签中序列化；数据中的每个 `<` 都会以无损 JSON 转义 `\u003c` 的形式发出，因此源文本无法拼出定界标签。
+只引用身份时，模型收到一条用户消息。请求快照时，模型先看到带 `@label` 的用户正文，再看到不受信任的快照消息。序号可以区分同名会话。JSON 将 `<` 转义为 `\u003c`，防止标题和来源文本提前结束标签。
 
 #### Token 影响
 
-每条包含引用的消息都会添加固定警告和最多三个序列化预览，每个预览都受配置值或模型相对字节预算独立限制。被截断的引用会在该预算之外添加独立省略通知；已保存的完整 transcript 只有在被取回时才增加 token。精确上下文会保留在目标历史中，直到目标压缩遮蔽或摘要它；源会话变更不会添加更多 token。
+身份引用只消耗正文中相应文本的 token。请求快照还会添加固定警告和最多三份预览。快照截断时，省略通知在预览预算之外单独计算。已保存的完整文本只有在取回时才额外消耗 token。
 
 #### KV Cache 影响
 

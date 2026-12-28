@@ -269,7 +269,7 @@ export function SharedDraftIndicator({ draft, t, upload, retryUploads, offline =
 
 export const InputBar = memo(function InputBar({
   useSession, useInput, inputActions, keyboard, addFiles, removeAttachment, resolveDraftAttachments,
-  retryFileUpload, registerFileIntake,
+  retryFileUpload, registerFileIntake, openReferencedSession,
   toggleCommandMenu, stop, retry, useOfflineStaging, useOnlineOutboxSend, t,
   renderSlot, renderSlotChain, useBusyEnter, useFileUploads, useNotices, useLexicon, useMenuLauncher, useStopShortcut,
   useAccess, useMobile, useDocumentPortal, queueEditor, useQueueEdit,
@@ -804,6 +804,7 @@ export const InputBar = memo(function InputBar({
               surface, so wrapping, caret geometry, and scrolling are the
               browser's own. */}
           <DraftEditor
+            sessionActions={{ t, open: openReferencedSession }}
             opening={opening}
             classNames={css}
             editor={editor}

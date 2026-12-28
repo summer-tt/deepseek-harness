@@ -105,6 +105,16 @@
   background: var(--dsw-alias-interactive-bg-hover);
 }
 
+.item:disabled {
+  color: var(--dsw-alias-label-secondary);
+  cursor: not-allowed;
+}
+
+.item:disabled .itemDescription {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .sectionTitle {
   flex: none;
   min-height: 23px;

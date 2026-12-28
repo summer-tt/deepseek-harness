@@ -536,7 +536,10 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
     },
   }, ConversationRoot)
 
-  const renderDraftEditor: ConversationInjected['renderDraftEditor'] = props => createElement(SessionlessDraftEditor, props)
+  const openReferencedSession = (id: SessionId): void => { workspaceNavigation.openSession(id) }
+  const renderDraftEditor: ConversationInjected['renderDraftEditor'] = props => createElement(SessionlessDraftEditor, {
+    ...props, sessionActions: { t, open: openReferencedSession },
+  })
   const registerConversationContent = () => slots.registerFactory({
     name: 'conversation.content',
     scope: 'session-maybe',
@@ -683,6 +686,7 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
       if (sessionId === undefined) {
         return {
           registerFileIntake: fileIntake,
+          openReferencedSession,
           keyboard: undefined,
           addFiles: undefined,
           removeAttachment: undefined,
@@ -711,6 +715,7 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
       const queueEditor = queueEditorFor(sessionId)
       return {
         registerFileIntake: fileIntake,
+        openReferencedSession,
         keyboard: shell,
         getStashActions: () => getStashActions(ctx, sessionId, () => {
           if (!sessions.binding(sessionId) || inputHub.draftSuspended(sessionId) || shell.editingQueue

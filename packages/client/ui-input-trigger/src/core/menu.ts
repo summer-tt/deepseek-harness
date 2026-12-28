@@ -56,7 +56,8 @@ const closed = (state: MenuState): MenuState =>
 function firstHighlight(groups: MenuState['groups']): MenuState['highlight'] {
   for (const g of groups) {
     if (g.status === 'pending') return null
-    if (g.items.length > 0) return { source: g.source, index: 0 }
+    const index = g.items.findIndex(item => !item.disabled)
+    if (index >= 0) return { source: g.source, index }
   }
   return null
 }
@@ -65,7 +66,8 @@ function firstHighlight(groups: MenuState['groups']): MenuState['highlight'] {
 function validHighlight(highlight: MenuState['highlight'], groups: MenuState['groups']): MenuState['highlight'] {
   if (!highlight) return null
   const g = groups.find(x => x.source === highlight.source)
-  return g && g.status === 'ready' && highlight.index < g.items.length ? highlight : null
+  const item = g?.items[highlight.index]
+  return g?.status === 'ready' && item && !item.disabled ? highlight : null
 }
 
 /**
@@ -84,7 +86,9 @@ function positions(groups: MenuState['groups']): { source: string; index: number
   const out: { source: string; index: number }[] = []
   for (const g of groups) {
     if (g.status !== 'ready') continue
-    for (let i = 0; i < g.items.length; i++) out.push({ source: g.source, index: i })
+    for (const [index, item] of g.items.entries()) {
+      if (!item.disabled) out.push({ source: g.source, index })
+    }
   }
   return out
 }
@@ -137,7 +141,7 @@ export const menuReduce: MenuReduce = (state, ev) => {
       const previousGroup = state.groups[idx]
       const picked = previous?.source === ev.source && previousGroup?.status === 'ready'
         ? previousGroup.items[previous.index] : undefined
-      const newIndex = picked?.id === undefined ? undefined : items.findIndex(item => item.id === picked.id)
+      const newIndex = picked?.id === undefined ? undefined : items.findIndex(item => !item.disabled && item.id === picked.id)
       if (newIndex === -1 || state.highlightRemoved === true) {
         return { ...state, groups, highlight: null, highlightRemoved: true }
       }
@@ -194,5 +198,5 @@ export const menuReduce: MenuReduce = (state, ev) => {
 export const exactMatch: ExactMatch = (groups, source, name) => {
   const group = groups.find(g => g.source === source)
   if (!group || group.status !== 'ready') return null
-  return group.items.find(c => c.name === name) ?? null
+  return group.items.find(c => !c.disabled && c.name === name) ?? null
 }

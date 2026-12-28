@@ -4,7 +4,7 @@ import { brandString } from '@deepseek-ai/dsh-brand'
 import type { TextBlock } from '@deepseek-ai/dsh-llm'
 import type { SessionId as SessionIdType } from '@deepseek-ai/dsh-session'
 import { SessionReferenceError } from './config.ts'
-import { encodeSessionReferenceUri, SESSION_REFERENCE_SCHEME } from './grammar.ts'
+import { encodeSessionReferenceUri, SESSION_IDENTITY_SCHEME, SESSION_REFERENCE_SCHEME } from './grammar.ts'
 import type { SessionReferenceInput } from './types.ts'
 
 /**
@@ -47,27 +47,64 @@ export interface ParsedSessionReferenceText extends Pick<TextBlock, 'quoteRanges
  * @returns readable text, adjusted quote offsets and references in appearance order.
  */
 export function parseSessionReferenceText(text: string, quoteRanges?: TextBlock['quoteRanges']): ParsedSessionReferenceText {
-  const references: SessionReferenceInput[] = []
-  const replacements: { start: number; end: number; delta: number }[] = []
-  const pattern = /@\[((?:\\.|[^\\\]])*)\]\((dsh-session:[^\s)]*)\)|(dsh-session:[A-Za-z0-9_-]+)/gu
-  const rendered = text.replace(pattern, (
-    match: string,
-    rawLabel: string | undefined,
-    markdownUri: string | undefined,
-    bareUri: string | undefined,
-    offset: number,
-  ) => {
+  const mentions = scanSessionMentions(text, false)
+  return {
+    ...renderMentions(text, quoteRanges, mentions, mention => `@${mention.label}`),
+    references: mentions.map(({ sessionId, label }) => ({ sessionId, label })),
+  }
+}
+
+/** One decoded mention and its exclusive source range within the original text block. */
+export interface SessionMention extends Required<SessionReferenceInput> {
+  identity: boolean
+  start: number
+  end: number
+}
+
+/**
+ * Consume both kinds atomically so a title can never introduce a second reference.
+ * @param text - Original user text block.
+ * @param includeIdentities - Include addresses alongside snapshot references.
+ * @returns Decoded mentions in source order.
+ */
+export function scanSessionMentions(text: string, includeIdentities: boolean): SessionMention[] {
+  const mentions: SessionMention[] = []
+  const pattern = /@\[((?:\\.|[^\\\]])*)\]\((dsh-session(?:-id)?:[^\s)]*)\)|(dsh-session(?:-id)?:[A-Za-z0-9_-]+)/gu
+  for (const match of text.matchAll(pattern)) {
+    const [, rawLabel, markdownUri, bareUri] = match
     const uri = markdownUri ?? bareUri
     /* v8 ignore next -- the two-alternative regex always captures exactly one URI group. */
     if (uri === undefined) throw new SessionReferenceError('session reference URI is missing', 'SESSION_REFERENCE_INVALID_REFERENCE')
-    const sessionId = decodeSessionReferenceUri(uri)
+    const identity = uri.startsWith(SESSION_IDENTITY_SCHEME)
+    if (identity && !includeIdentities) continue
+    const sessionId = decodeSessionReferenceUri(uri.replace(SESSION_IDENTITY_SCHEME, SESSION_REFERENCE_SCHEME))
     const label = rawLabel === undefined ? sessionId : unescapeLabel(rawLabel)
-    references.push({ sessionId, label })
-    const replacement = `@${label}`
-    if (quoteRanges) replacements.push({ start: offset, end: offset + match.length, delta: replacement.length - match.length })
-    return replacement
-  })
-  const result = { text: rendered, references }
+    mentions.push({ sessionId, label, identity, start: match.index, end: match.index + match[0].length })
+  }
+  return mentions
+}
+
+/**
+ * Rewrite only the original spans, shifting quote offsets by their actual rendered lengths.
+ * @param text - Original user text block.
+ * @param quoteRanges - Original quote offsets, when present.
+ * @param mentions - Non-overlapping mentions in source order.
+ * @param render - Replacement text for each mention.
+ * @returns Admitted text and surviving quote offsets.
+ */
+export function renderMentions(text: string, quoteRanges: TextBlock['quoteRanges'], mentions: SessionMention[],
+  render: (mention: SessionMention) => string): Pick<TextBlock, 'text' | 'quoteRanges'> {
+  const replacements: { start: number; end: number; delta: number }[] = []
+  let rendered = ''
+  let last = 0
+  for (const mention of mentions) {
+    const { start, end } = mention
+    const replacement = render(mention)
+    rendered += text.slice(last, start) + replacement
+    last = end
+    if (quoteRanges) replacements.push({ start, end, delta: replacement.length - (end - start) })
+  }
+  const result = { text: rendered + text.slice(last) }
   // Restored messages may predate prompt admission. Never let bad display offsets block a mention.
   const offsets: (NonNullable<TextBlock['quoteRanges']>[number] | null)[] | undefined = quoteRanges
   if (!Array.isArray(offsets) || offsets.length === 0 || offsets.length > text.length) return result

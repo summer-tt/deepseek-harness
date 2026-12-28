@@ -8,6 +8,8 @@ const PLAN_NEXT_ACTION_ZH = '描述你的任务以生成计划'
 const PLAN_NEXT_ACTION_EN = 'describe your task to generate plan'
 
 const sharedDraftLabels = {
+  'sessionChip.identity': '@ Identity only', 'sessionChip.context': '@@ Include conversation snapshot',
+  'sessionChip.open': 'Open session', 'sessionChip.remove': 'Remove reference',
   'stash.name': 'Stash', 'stash.save': 'Stash this draft', 'stash.open': 'Browse Stash', 'stash.latest': 'Unstash latest',
   'stash.all': 'All', 'stash.current': 'Current workspace', 'stash.search': 'Search titles, text and file names',
   'stash.apply': 'Apply', 'stash.take': 'Unstash', 'stash.keep': 'Keep original', 'stash.consume': 'Remove after restore',
@@ -42,6 +44,8 @@ const sharedDraftLabels = {
 
 /** Simplified Chinese dictionary (the key-set source of truth). */
 export const zh = {
+  'sessionChip.identity': '@ 仅引用身份', 'sessionChip.context': '@@ 附带会话上下文',
+  'sessionChip.open': '打开会话', 'sessionChip.remove': '移除引用',
   'stash.name': 'Stash', 'stash.save': 'Stash 当前草稿', 'stash.open': '浏览 Stash', 'stash.latest': 'Unstash 最近一份',
   'stash.all': '全部', 'stash.current': '当前工作区', 'stash.search': '搜索标题、正文和文件名',
   'stash.apply': 'Apply', 'stash.take': 'Unstash', 'stash.keep': '保留原件', 'stash.consume': '恢复成功后移除原件',

@@ -13,6 +13,7 @@ import type { InboxState } from '@deepseek-ai/dsh-agent/types'
 import type { SessionEventLikeEntry, SessionEventSource, SessionSnapshot } from '@deepseek-ai/dsh-api-session-controller/client'
 import { cachedComposer } from './submission-policy.ts'
 import type { SessionSeq } from '@deepseek-ai/dsh-session/types'
+import { sessionIdentityDisplay } from '@deepseek-ai/dsh-session-reference/grammar'
 import {
   createSnapshotStore, type ObservableSnapshot, type SnapshotStore,
 } from '@deepseek-ai/dsh-client-store'
@@ -166,10 +167,22 @@ interface LoadedPrompt {
  */
 function loadedPrompts(entries: readonly SessionEventLikeEntry[]): readonly LoadedPrompt[] {
   const prompts: LoadedPrompt[] = []
+  // The admitted text can collapse both kinds of reference to the same label.
+  // Restore only the last submitted spelling for this exact message, never infer a mode from a title.
+  const drafts = new Map<string, string>()
+  for (const entry of entries) {
+    if (entry.type !== 'event' || entry.event.type !== 'agent/inbox/spliced') continue
+    for (const input of entry.event.data.inserted) {
+      if (input.source.kind !== 'user') continue
+      if (input.content.some(block => block.type === 'text' && block.text.includes('dsh-session'))) {
+        drafts.set(input.id, input.content.flatMap(block => block.type === 'text' ? [block.text] : []).join(''))
+      } else drafts.delete(input.id)
+    }
+  }
   for (let index = entries.length - 1; index >= 0; index -= 1) {
     const entry = entries[index]
     if (entry?.type !== 'event' || entry.event.type !== 'user/message' || entry.event.data.source.kind !== 'user') continue
-    const text = entry.event.data.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('')
+    const text = drafts.get(entry.event.data.id) ?? entry.event.data.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('')
     if (text.trim() === '') continue
     const last = prompts.at(-1)
     if (last?.text === text) last.oldest = entry.event.seq
@@ -254,6 +267,7 @@ export class SessionInputShell implements SessionInput {
 
   constructor(private readonly deps: SessionInputDeps) {
     this.draftEditor = new DraftEditorRuntime({
+      restoreSessionMentions: deps.inputTriggers !== undefined,
       onUpdate: () => { this.onEditorUpdate() },
       onCompositionEnd: () => { this.onCompositionEnd() },
       onCompositionMutation: () => { this.onCompositionMutation() },
@@ -710,7 +724,7 @@ export class SessionInputShell implements SessionInput {
     this.draftEditor.afterUpdate(() => {
       // An undoable edit: undo returns to the draft shown before the step.
       this.cancelCommandRestore()
-      this.draftEditor.setDraft(target?.text ?? '', true)
+      this.draftEditor.setDraft(sessionIdentityDisplay(target?.text ?? '').clipboardText, true)
       this.recallPosition = target === undefined ? undefined : { seq: target.newest, rev: this.rev }
     })
     return true

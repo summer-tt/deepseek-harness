@@ -8,11 +8,14 @@ import * as React from 'react'
 import { createPortal } from 'react-dom'
 import type { ReactNode } from 'react'
 import type { LexicalEditor, NodeKey } from 'lexical'
+import { SessionChip, type SessionChipActions } from './SessionChip.tsx'
+import { ReferenceChip, type ReferenceChipProps } from './ReferenceChip.tsx'
 
 /** Portal-loop props. */
 export interface DecoratorPortalsProps {
   /** The bound editor; null (no-session) renders nothing. */
   readonly editor: LexicalEditor | null
+  readonly sessionActions?: SessionChipActions | undefined
 }
 
 /**
@@ -20,7 +23,7 @@ export interface DecoratorPortalsProps {
  * @param props - the editor to observe.
  * @returns the live portal set.
  */
-export function DecoratorPortals({ editor }: DecoratorPortalsProps): ReactNode {
+export function DecoratorPortals({ editor, sessionActions }: DecoratorPortalsProps): ReactNode {
   const [decorators, setDecorators] = React.useState<Record<NodeKey, React.JSX.Element>>(
     () => editor === null ? {} : editor.getDecorators<React.JSX.Element>(),
   )
@@ -34,7 +37,12 @@ export function DecoratorPortals({ editor }: DecoratorPortalsProps): ReactNode {
     <>
       {Object.entries(decorators).map(([key, jsx]) => {
         const el = editor.getElementByKey(key)
-        return el === null ? null : createPortal(jsx, el, key)
+        if (!el) return null
+        if (sessionActions && jsx.type === ReferenceChip && React.isValidElement<ReferenceChipProps>(jsx) && jsx.props.sessionWire) {
+          return createPortal(<SessionChip editor={editor} nodeKey={key} actions={sessionActions}
+            wire={jsx.props.sessionWire} label={jsx.props.label} />, el, key)
+        }
+        return createPortal(jsx, el, key)
       })}
     </>
   )

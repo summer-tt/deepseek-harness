@@ -7,7 +7,7 @@ import {
   $getRoot, $getSelection, $getNodeByKey, $isRangeSelection, $setSelection,
   BLUR_COMMAND, CLEAR_HISTORY_COMMAND, COMMAND_PRIORITY_BEFORE_CRITICAL, COMMAND_PRIORITY_CRITICAL, createEditor,
   HISTORY_MERGE_TAG, PASTE_TAG,
-  RootNode, SELECTION_CHANGE_COMMAND, SKIP_DOM_SELECTION_TAG, KEY_BACKSPACE_COMMAND, KEY_DELETE_COMMAND, HISTORY_PUSH_TAG,
+  RootNode, TextNode, SELECTION_CHANGE_COMMAND, SKIP_DOM_SELECTION_TAG, KEY_BACKSPACE_COMMAND, KEY_DELETE_COMMAND, HISTORY_PUSH_TAG,
 } from 'lexical'
 import { registerPlainText } from '@lexical/plain-text'
 import { createEmptyHistoryState, registerHistory } from '@lexical/history'
@@ -19,6 +19,7 @@ import { QuoteNode, $createQuoteNode, $isQuoteNode, REMOVE_QUOTE_COMMAND } from 
 import type { QuoteNodeLabels } from './QuoteNode.tsx'
 import { registerReferenceActivation } from './reference-activation.ts'
 import { ReferenceChipNode, $createReferenceChipNode } from './chip-node.tsx'
+import { $restoreSessionMentions } from './session-wire.ts'
 import { CommandChipNode, $createCommandChipNode, registerCommandChipSeat } from './command-chip-node.tsx'
 import { registerCommandChipSelection } from './command-chip-selection.ts'
 import { registerTextRefDecoration, rescanTextRefs, TextRefNode } from './text-ref.ts'
@@ -31,6 +32,7 @@ type Lexicon = ReadonlyMap<'/' | '@', readonly string[]>
 
 /** Model callbacks read at the same editor registration and update points. */
 interface DraftEditorRuntimeDeps {
+  readonly restoreSessionMentions?: boolean
   readonly onUpdate: () => void
   /** Notify the owning input shell after native IME composition ends. */
   readonly onCompositionEnd?: () => void
@@ -168,6 +170,7 @@ export class DraftEditorRuntime {
       this.editor.registerUpdateListener(() => { this.deps.onUpdate() }),
       registerCommandChipSeat(this.editor),
       registerCommandChipSelection(this.editor),
+      this.deps.restoreSessionMentions ? this.editor.registerNodeTransform(TextNode, $restoreSessionMentions) : () => {},
       registerTextRefDecoration(this.editor, () => this.deps.lexicon()),
       () => {
         this.lexiconOff?.()

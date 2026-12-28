@@ -4,7 +4,7 @@ import type { SessionSummary } from '@deepseek-ai/dsh-api-session-controller/cli
 import { createSnapshotStore, type ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 import type { ReferenceInsert } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type { SessionDragType } from '@deepseek-ai/dsh-client-ui-workspace/client'
-import { formatSessionReferenceMention } from '@deepseek-ai/dsh-session-reference/grammar'
+import { formatSessionIdentityMention } from '@deepseek-ai/dsh-session-reference/grammar'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { NS, type ReferenceKey } from './locales.ts'
 import { crossHostReference, sessionRoute } from './session-target.ts'
@@ -105,7 +105,7 @@ export function trackSessionDrops(accepts: (composer: SessionId, dragged: Sessio
  */
 function sessionReference(summary: SessionSummary): ReferenceInsert {
   const label = summary.title ?? summary.id
-  const mention = formatSessionReferenceMention({ sessionId: summary.id, label })
+  const mention = formatSessionIdentityMention({ sessionId: summary.id, label })
   return { source: 'reference', ref: mention, label, appearance: 'session', clipboardText: mention }
 }
 

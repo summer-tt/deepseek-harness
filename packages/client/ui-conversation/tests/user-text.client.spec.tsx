@@ -84,6 +84,13 @@ describe('UserText projection', () => {
     expect(runs.map(r => r.textContent)).toEqual(['反反复复 ', ' '])
   })
 
+  it('recognizes admitted identity tags and escaped identity wires without recall facts', () => {
+    const tag = '<session-identity>{"label":"Team ] @ops","sessionId":"abc"}</session-identity>'
+    const host = project(`Notify ${tag} and @[Team \\] @ops](dsh-session-id:ImFiYyI)`, [])
+    expect(host.textContent).toBe('Notify Team ] @ops and Team ] @ops')
+    expect(host.querySelectorAll('[data-ref-chip="session"]')).toHaveLength(2)
+  })
+
   it('folds the wire session form to its label with the session glyph', () => {
     const host = project('看看 @[查看并分析图片](dsh-session:InNlc3Npb24tNDM0) 的结论')
     const chip = host.querySelector('[data-ref-chip="session"]')!

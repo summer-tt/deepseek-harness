@@ -1,13 +1,14 @@
 - banner:
   - navigation "Session hierarchy": Reference order target
   - button "Session panel"
+  - button "Manage bookmarks"
   - button "More actions"
   - button "Open right sidebar"
   - tablist:
     - tab "Chat" [selected]
     - tab "Trajectory"
   - button "More conversation views"
-- text: Research notes what changed? Referenced session · Research notes {{clock}}
+- text: "@@Research notes what changed? Referenced session · Research notes {{clock}}"
 - button "Copy"
 - status: Completed
 - button "Completed in {{duration}}"
@@ -17,3 +18,4 @@
 - 'button "Agent preset: Standard mode"': Standard mode
 - button "Select model, current DeepSeek-V4-Flash": DeepSeek-V4-Flash
 - button "Send message" [disabled]
+- status

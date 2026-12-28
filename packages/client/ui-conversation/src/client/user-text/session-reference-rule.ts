@@ -1,5 +1,6 @@
 /** Original-text Session candidates with explicit wire spelling and longest known labels. */
 import type { UserTextRule, UserTextNode } from '@deepseek-ai/dsh-client-ui-conversation/client'
+import { parseSessionIdentityTag, sessionWire } from '@deepseek-ai/dsh-session-reference/grammar'
 
 declare module '@deepseek-ai/dsh-client-ui-conversation/client' {
   interface UserTextDataMap {
@@ -17,16 +18,25 @@ export const sessionReferenceRule: UserTextRule<'session'> = {
   match(text, from, context) {
     let labels: readonly string[] | undefined
     let readLabels = false
-    const wire = /@\[([^\]\n]+)\]\(dsh-session:[^)\s]+\)/uy
+    const wire = sessionWire(text, from)
     // Remote targets carry a plain label so the owning Host can read the address.
     // Stop at another mention even when the Session is absent from the current list.
     const remote = /@(?!\s)([^@\[\]\p{Cc}\p{Bidi_Control}]+) \[DSH session target: zr~[a-f0-9]{8}~[A-Za-z0-9][A-Za-z0-9._-]{0,255}\]/uy
-    for (let start = text.indexOf('@', from); start >= 0; start = text.indexOf('@', start + 1)) {
-      wire.lastIndex = start
+    const token = /@|<session-identity>/gu
+    token.lastIndex = from
+    for (let match = token.exec(text); match; match = token.exec(text)) {
+      const start = match.index
+      if (match[0] !== '@') {
+        const identity = parseSessionIdentityTag(text, start)
+        if (identity) return { id: 'session', start, end: identity.end, data: { label: identity.label } }
+        continue
+      }
+      if (wire?.start === start) return { id: 'session', start, end: wire.end, data: { label: wire.label } }
       remote.lastIndex = start
-      const explicit = wire.exec(text) ?? remote.exec(text)
+      const explicit = remote.exec(text)
       if (explicit !== null) return {
-        id: 'session', start, end: start + explicit[0].length, data: { label: explicit[1] as string },
+        id: 'session', start, end: start + explicit[0].length,
+        data: { label: explicit[1] ?? '' },
       }
       if (!readLabels) {
         labels = context.read('sessionLabels')

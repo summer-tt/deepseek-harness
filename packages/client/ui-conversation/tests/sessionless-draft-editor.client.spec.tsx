@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, render } from '@testing-library/react'
+import { act, cleanup, fireEvent, render } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { $createTextNode, $getRoot, $isElementNode, getNearestEditorFromDOMNode } from 'lexical'
 import type { SessionlessDraftEditorHandle } from '../src/client/contract/draft-editor.ts'
@@ -7,6 +7,32 @@ import { SessionlessDraftEditor } from '../src/client/input/editor/SessionlessDr
 
 afterEach(cleanup)
 Range.prototype.getBoundingClientRect = () => new DOMRect()
+
+it('changes only one occurrence, opens by stable ID and removes a session without leaking its address', async () => {
+  const wire = '@[A session](dsh-session-id:ImFiYyI)'
+  const context = '@[A session](dsh-session:ImFiYyI)'
+  const text = `${wire} and ${wire}`
+  const handle: { current: SessionlessDraftEditorHandle | null } = { current: null }
+  const open = vi.fn()
+  const view = render(<SessionlessDraftEditor text={text} references={[0, wire.length + 5].map(offset => ({
+    offset, length: wire.length, label: 'A session', clipboardText: wire,
+  }))} handle={handle} editable placeholder="" onTextChange={() => {}} onSelectionChange={() => {}}
+  sessionActions={{ t: key => key, open }} />)
+  const click = async (action: string) => {
+    fireEvent.click(view.getAllByRole('button', { name: /A session/ })[1]!)
+    fireEvent.click(await view.findByText(`sessionChip.${action}`))
+  }
+  expect(view.getByRole('textbox').textContent).toBe('A session and A session')
+  await click('context')
+  expect(handle.current?.read().text).toBe(`${wire} and ${context}`)
+  expect(view.getByTitle('A session · sessionChip.context')).toBeTruthy()
+  await click('open')
+  expect(open).toHaveBeenCalledWith('abc')
+  await click('identity')
+  expect(handle.current?.read().text).toBe(text)
+  await click('remove')
+  expect(handle.current?.read().text).toBe(`${wire} and `)
+})
 
 it('restores an inline reference with serialized caret offsets and text', async () => {
   const clipboardText = '@[A session](dsh-session:ImFiYyI)'

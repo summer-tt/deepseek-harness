@@ -13,6 +13,7 @@ export const NS = 'reference'
  * bucketing they name is the one shared {@link relativeTime} in ui-primitives.
  */
 export const zh = {
+  'sessionTarget.noContext': '跨 Host 无法召回上下文，请用 @ 引用身份',
   'menu.addToChat': '添加到对话',
   'menu.addToChatFailed': '无法添加文件，请返回对话后重试',
   'drop.reference': '引用此对话',
@@ -47,6 +48,7 @@ declare module '@deepseek-ai/dsh-client-ui-slots/client' {
 
 /** English dictionary, checked complete against the zh key set. */
 export const en = {
+  'sessionTarget.noContext': 'No cross-host context. Use @ for identity only.',
   'menu.addToChat': 'Add to chat',
   'menu.addToChatFailed': 'Couldn’t add file. Return to the chat and try again.',
   'drop.reference': 'Reference this session',
@@ -71,6 +73,7 @@ export const en = {
 
 /** Japanese copy, checked against the English keys. */
 export const ja = {
+  'sessionTarget.noContext': en['sessionTarget.noContext'],
   'menu.addToChat': 'チャットに追加',
   'menu.addToChatFailed': 'ファイルを追加できませんでした。チャットに戻って再試行してください。',
   'drop.reference': 'このセッションを参照',
@@ -95,6 +98,7 @@ export const ja = {
 
 /** Spanish dictionary, checked against the English keys. */
 export const es = {
+  'sessionTarget.noContext': 'Sin contexto entre hosts. Usa @ solo para la identidad.',
   'menu.addToChat': 'Añadir al chat',
   'menu.addToChatFailed': 'No se pudo añadir el archivo. Vuelve al chat e inténtalo de nuevo.',
   'drop.reference': 'Referenciar esta sesión',
@@ -119,6 +123,7 @@ export const es = {
 
 /** French dictionary, checked against the English keys. */
 export const fr = {
+  'sessionTarget.noContext': 'Contexte indisponible entre hôtes. Utilisez @ pour l’identité seule.',
   'menu.addToChat': 'Ajouter au chat',
   'menu.addToChatFailed': 'Impossible d’ajouter le fichier. Revenez au chat et réessayez.',
   'drop.reference': 'Référencer cette séance',
@@ -143,6 +148,7 @@ export const fr = {
 
 /** German dictionary, checked against the English keys. */
 export const de = {
+  'sessionTarget.noContext': 'Kein Kontext von anderen Hosts. Mit @ nur die Identität angeben.',
   'menu.addToChat': 'Zum Chat hinzufügen',
   'menu.addToChatFailed': 'Datei konnte nicht hinzugefügt werden. Kehren Sie zum Chat zurück und versuchen Sie es erneut.',
   'drop.reference': 'Diese Sitzung referenzieren',
@@ -167,6 +173,7 @@ export const de = {
 
 /** Russian dictionary, checked against the English keys. */
 export const ru = {
+  'sessionTarget.noContext': 'Контекст с другого хоста недоступен. Для ссылки без контекста используйте @.',
   'menu.addToChat': 'Добавить в чат',
   'menu.addToChatFailed': 'Не удалось добавить файл. Вернитесь в чат и повторите попытку.',
   'drop.reference': 'Сослаться на эту сессию',
@@ -191,6 +198,7 @@ export const ru = {
 
 /** Portuguese dictionary, checked against the English keys. */
 export const pt = {
+  'sessionTarget.noContext': 'Sem contexto entre hosts. Use @ para citar apenas a identidade.',
   'menu.addToChat': 'Adicionar ao chat',
   'menu.addToChatFailed': 'Não foi possível adicionar o arquivo. Volte ao chat e tente novamente.',
   'drop.reference': 'Referenciar esta sessão',

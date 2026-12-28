@@ -183,10 +183,19 @@ export class ReferenceChipNode extends DecoratorNode<JSX.Element> {
     return this.getLatest().__appearance
   }
 
+  /** Update both projections of a local reference in a single undoable edit. */
+  setSessionMention(wire: string): void {
+    const writable = this.getWritable()
+    writable.__ref = wire
+    writable.__clipboardText = wire
+  }
+
   /** React face rendered into the host element by the decorator portal. */
   override decorate(): JSX.Element {
+    const session = this.__appearance === 'session' && !this.__invalid && (this.__source === 'reference' || this.__source === 'session')
     return (
       <ReferenceChip
+        sessionWire={session ? this.__ref : undefined}
         label={this.__label}
         appearance={this.__appearance}
         invalid={this.__invalid}

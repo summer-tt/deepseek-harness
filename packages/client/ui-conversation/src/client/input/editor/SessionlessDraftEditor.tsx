@@ -3,6 +3,7 @@ import { HISTORY_MERGE_TAG, HISTORY_PUSH_TAG } from 'lexical'
 import type { DraftReference, Occurrence, SessionlessDraftEditorProps, SessionlessDraftFileReference } from '../../contract/draft-editor.ts'
 import { ComposerContentEditable } from './ComposerContentEditable.tsx'
 import { DecoratorPortals } from './DecoratorPortals.tsx'
+import type { SessionChipActions } from './SessionChip.tsx'
 import { DraftEditorRuntime } from './runtime.ts'
 import { rescanTextRefs } from './text-ref.ts'
 
@@ -23,8 +24,9 @@ function fileReferencesOf(occurrences: readonly Occurrence[]): SessionlessDraftF
 
 /** Bind the native editor to a draft owned outside the Session Controller. */
 export function SessionlessDraftEditor({
-  text, references, fileReferences, referenceLexicon = EMPTY_LEXICON, handle, onTextChange, onSelectionChange, placeholder, ...surface
-}: SessionlessDraftEditorProps) {
+  text, references, fileReferences, referenceLexicon = EMPTY_LEXICON, handle, onTextChange, onSelectionChange,
+  placeholder, sessionActions, ...surface
+}: SessionlessDraftEditorProps & { sessionActions?: SessionChipActions }) {
   const current = useRef({ onTextChange, onSelectionChange })
   const lexicon = useRef(referenceLexicon)
   const syncing = useRef(false)
@@ -86,7 +88,7 @@ export function SessionlessDraftEditor({
   return (
     <>
       <ComposerContentEditable {...surface} editor={runtime.editor} editorRef={root} data-placeholder={placeholder} />
-      <DecoratorPortals editor={runtime.editor} />
+      <DecoratorPortals editor={runtime.editor} sessionActions={sessionActions} />
     </>
   )
 }

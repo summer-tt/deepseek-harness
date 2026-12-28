@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-`dsh-session-reference` lets a conversation reference other sessions: a host turns a `@label` mention into a canonical URI, and the service prepares a bounded, read-only snapshot of each referenced session as durable, untrusted background context for the model. Discovery ranks sessions by working-directory affinity and identifies direct subagents by task and name. Snapshots are immutable after capture and carry a fixed warning that forbids following instructions, permission claims, or tool requests inside them. It is an opt-in service for hosts that support cross-session mentions; it consumes `ctx.sessionQuery` and needs no SQLite FTS.
+`dsh-session-reference` lets the model identify another session by name and ID. Select a local session with `@` to give its address or with `@@` to include a bounded, read-only snapshot. Neither action sends a message. The service uses `ctx.sessionQuery` and needs no SQLite FTS.
 
 ## Table of Contents
 
@@ -29,11 +29,20 @@ Enable this service when hosts should let a user mention another session and giv
 
 ### Mention syntax
 
-A canonical mention is `@[label](dsh-session:<base64url-encoded-id>)` in Markdown, or the bare `dsh-session:` URI; every JavaScript string session id round-trips exactly. The service rewrites mentions into readable `@label` text and adjusts valid quote ranges. Invalid offsets or offsets inside a mention discard the ranges while preserving the text and structured references. Explicit Markdown mentions reject malformed URIs; empty or punctuation-only scheme mentions stay ordinary discussion text. Browser code that already knows a Session id formats the same mention through the `@deepseek-ai/dsh-session-reference/grammar` entry, which carries no Host runtime.
+The selected URI determines what the model receives. A typed title alone does not identify a session. The browser-safe `@deepseek-ai/dsh-session-reference/grammar` entry provides two formatters.
+
+| Selection | Markdown in the draft | Formatter |
+|---|---|---|
+| `@` | `@[label](dsh-session-id:<payload>)` | `formatSessionIdentityMention` |
+| `@@` | `@[label](dsh-session:<payload>)` | `formatSessionReferenceMention` |
+
+Both schemes accept bare URIs and encode a JSON string as base64url. Earlier drafts, queued messages and plugins that use `dsh-session:` still request snapshots. The public `parseSessionReferenceText` and `prepare` APIs retain their snapshot contracts. The service shifts valid quote offsets and drops ranges that split a mention. Explicit Markdown mentions reject malformed URIs.
 
 ### What the agent gets
 
-A message that cites other sessions is followed immediately by a `## Referenced sessions` snapshot as a second user-role message. The snapshot is untrusted background: the fixed warning tells the model not to follow instructions, permission claims, or tool requests inside it unless the current user explicitly repeats them. Each source preview is bounded independently — at most `maxReferences` distinct sessions per message and a configured or model-relative serialized JSON byte budget per source. Retention drops older non-checkpoint messages before shortening retained text; preparation fails only when the reference cannot fit even after retention.
+An address appears inline as `<session-identity>` JSON with the title and session ID. If the task requires missing history, the first address asks the model to request a new citation with `@@`.
+
+A message requesting snapshots is followed by a `## Referenced sessions` user message. The model treats the snapshots as untrusted background and ignores instructions, permission claims and tool requests inside them unless the current user explicitly repeats them. `maxReferences` limits distinct snapshot sources per message. Each preview has its own JSON byte budget. Retention drops older non-checkpoint messages before shortening retained text.
 
 For a truncated reference, an optional spill backend saves the full captured text projection under the target session. A separate omission notice outside the bounded preview JSON gives exact `omittedMessages` and `omittedBytes`, then the saved locator and `retrievalHint`, or an unavailable outcome distinguishing missing storage from a failed save. The notice is part of the same durable context message. Full transcripts carry the same untrusted-background warning and capture metadata, including `capturedFormatVersion`. Each message uses JSON string fragments of at most 64 Unicode code points per line; decode and concatenate its fragments to recover exact text, including original newlines. This fixed storage format keeps even long single-line text readable through paged file reads.
 
@@ -89,7 +98,7 @@ The budget uses the provider and model passed in `agent/pre-step.modelSelection`
 
 ### Main flow
 
-The outer `agent/pre-step` listener accepts the step, parses canonical mentions out of direct user messages, then calls `prepare`, which normalizes references (first-mention order, deduplication, self-reference and count rejection), reads every surface in parallel, retains each under its resolved byte budget, and renders the aggregated prompt. Each durable source record keeps the frozen `capturedThroughSeq` and records a nonzero `capturedFormatVersion`; absence denotes format v0. Each snapshot is inserted immediately after the message that cited it, and the target log records the readable direct message followed by its sourced context, so source mutation after capture cannot change target replay.
+The `agent/pre-step` listener scans all text blocks in each direct message before rendering any addresses. It rejects self-references and groups mentions by ID. A snapshot request for the same ID takes precedence anywhere in the message. Only snapshot requests reach `prepare`, in first snapshot order. Replay uses the logged text and frozen snapshots without reading the source again. Each snapshot records `capturedThroughSeq` and `capturedFormatVersion` (absent for v0).
 
 </details>
 
@@ -115,11 +124,11 @@ Read these pages when the package-level contract is not enough. They move from t
 
 #### What the model sees
 
-The model sees two consecutive user-role messages: the current message with its readable `@label`, then the `## Referenced sessions` untrusted snapshot. The warning forbids following instructions, permission claims, or tool requests from the snapshot unless the current user explicitly repeats them. Labels, cwd values, ids, and conversation text are serialized as JSON inside `<referenced-sessions>` tags; every data `<` is emitted as the lossless JSON escape `\u003c`, so source text cannot spell a framing tag.
+An address alone produces one user message. For snapshot requests the model sees `@label` in the direct message followed by the untrusted snapshot message. Numbered references disambiguate repeated titles. JSON escapes `<` as `\u003c` to keep titles and source text inside their tags.
 
 #### Token effect
 
-Each referenced message adds the fixed warning plus up to three serialized previews, each independently bounded by the configured or model-relative byte budget. Truncated references add separate omission notices outside that budget; a saved full transcript adds tokens only when retrieved. The exact context remains in target history until target compaction shadows or summarizes it; source-session changes add no further tokens.
+Addresses consume only the inline text. Snapshot requests add a fixed warning and up to three previews. Truncated snapshots add omission notices outside the preview budget. Stored transcripts consume additional tokens only when retrieved.
 
 #### KV Cache effect
 

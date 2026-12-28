@@ -27,6 +27,8 @@ When users type `/` or `@` at the caret in the Web GUI, this package opens a gro
 
 The `@` menu offers All, Files and Sessions. Within a line, `@release notes` switches to Sessions on the first space. `@@` and the Sessions button keep the menu open even with no matches. Escape preserves the draft. Selecting a result replaces the full query through the caret. A quoted path, a directory separator or a new trigger ends the ordinary multiword search.
 
+Only `@@` sets `CandidateRequest.doubleAt` to request session context. `referenceScope` controls which candidates to search. Rows marked `disabled` remain visible and cannot be selected by pointer or keyboard.
+
 Mount this plugin alongside `ui-conversation`; the menu then appears in the input overlay when the user types a trigger under the caret. Grouped candidates render under title rows, or under the section headings a source attaches to its own rows; a pick routes to the source, and the consuming surface applies the result — a slash command opens its popup or executes, a reference inserts its inline token. Menu icons and navigation chevrons use the `--dsw-alias-menu-icon` color. A row shows its icon, its title (the candidate `label`, or the `name` when no label is given), the `name` as a trailing alias when the label is not the name in another letter case, and the description right-aligned; a query matches either the name or the label.
 
 ### Keyboard and mouse

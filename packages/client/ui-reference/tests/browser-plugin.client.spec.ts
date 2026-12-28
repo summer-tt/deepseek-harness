@@ -22,7 +22,7 @@ import type {
 import type { FileReferenceCandidate } from '@deepseek-ai/dsh-file-reference/types'
 import type { SessionReferenceMentionCandidate } from '@deepseek-ai/dsh-session-reference/types'
 import { apply, inject } from '../src/client/index.ts'
-import { formatSessionReferenceMention } from '@deepseek-ai/dsh-session-reference/grammar'
+import { formatSessionIdentityMention, formatSessionReferenceMention } from '@deepseek-ai/dsh-session-reference/grammar'
 import { pinyinSearch } from '@deepseek-ai/dsh-util-text-search'
 import { formatSessionTarget } from '../src/client/session-target.ts'
 import { apply as nodeApply } from '../src/index.ts'
@@ -193,7 +193,7 @@ describe('subagent mention discovery', () => {
     for (const items of [first!, final]) {
       const item = items.find(row => row.id === 'session:child-19')!
       expect(item.section).toBe('Subagents')
-      expect(pick(source, item)).toHaveProperty('insert.ref', expect.stringContaining('(dsh-session:ImNoaWxkLTE5Ig)'))
+      expect(pick(source, item)).toHaveProperty('insert.ref', expect.stringContaining('(dsh-session-id:ImNoaWxkLTE5Ig)'))
     }
   })
 
@@ -275,7 +275,7 @@ describe('subagent mention discovery', () => {
     const expected = [{ name: 'builder', id: 'session:named' }]
     expect(publish.mock.calls[0]?.[0]).toMatchObject(expected)
     expect(final).toMatchObject(expected)
-    expect(pick(source, final[0]!)).toMatchObject({ insert: { ref: native.mention, label: 'builder' } })
+    expect(pick(source, final[0]!)).toMatchObject({ insert: { ref: formatSessionIdentityMention({ sessionId: child.id, label: child.name }), label: 'builder' } })
   })
 
   it('deduplicates exact IDs without merging equally named children or accepting a different parent or Host', async () => {
@@ -300,7 +300,7 @@ describe('subagent mention discovery', () => {
     expect.soft(final.map(item => item.id).sort()).toEqual(['session:first', 'session:second'])
     for (const child of [first, second]) {
       const item = final.find(row => row.id === `session:${child.sessionId}`)!
-      expect(pick(source, item)).toMatchObject({ insert: { ref: child.mention, label } })
+      expect(pick(source, item)).toMatchObject({ insert: { ref: formatSessionIdentityMention(child), label } })
     }
   })
 
@@ -322,6 +322,15 @@ describe('subagent mention discovery', () => {
     expect.soft(publish.mock.calls[0]?.[0]).toMatchObject(expected)
     expect.soft(final).toMatchObject(expected)
     expect(await source.candidates(remote, request('lishi'))).toMatchObject(expected)
+    const label = '核查历史 · auditor'
+    const identity = formatSessionIdentityMention({ sessionId: id, label })
+    const context = formatSessionReferenceMention({ sessionId: id, label })
+    const [snapshot] = await source.candidates(remote, { ...request('lishi'), referenceScope: 'sessions', doubleAt: true })
+    for (const [item, ref] of [[final[0]!, identity], [snapshot!, context]] as const) {
+      expect(source.onPick({
+        session: remote, candidate: item, action: 'pick', position: 'inline', via: 'menu', span: { start: 0, end: 1, draftRev: 0 },
+      })).toMatchObject({ insert: { ref, label, clipboardText: ref, appearance: 'session' } })
+    }
   })
 
   it('reuses title pinyin across local and peer publications and picks the original Session addresses', async () => {
@@ -349,7 +358,7 @@ describe('subagent mention discovery', () => {
       expect(publish.mock.calls.length).toBeGreaterThan(1)
       for (const [items] of publish.mock.calls) expect(items, query).toMatchObject(expected)
       expect(final, query).toMatchObject(expected)
-      expect(pick(source, final[0]!)).toMatchObject({ insert: { label: title, ref: local.mention } })
+      expect(pick(source, final[0]!)).toMatchObject({ insert: { label: title, ref: formatSessionIdentityMention(local) } })
       const text = `@${title} [DSH session target: ${address}]`
       expect(pick(source, final[1]!)).toMatchObject({ insert: { label: title, ref: text, clipboardText: text } })
     }
@@ -394,7 +403,7 @@ describe('subagent mention discovery', () => {
     for (const items of [publish.mock.calls[0]![0], final]) expect(items.map(row => row.id)).toEqual(ids)
     expect(final[1]?.description).toContain('newer')
     expect(final[2]?.description).toContain('older')
-    expect(pick(source, final[1]!)).toMatchObject({ insert: { label: 'DSH Agent', ref: native[5]!.mention } })
+    expect(pick(source, final[1]!)).toMatchObject({ insert: { label: 'DSH Agent', ref: formatSessionIdentityMention(native[5]!) } })
     const compact = await source.candidates(session, request('shagent'))
     expect(compact.map(row => row.id).sort()).toEqual(ids.slice(0, 5).sort())
   })
@@ -455,7 +464,7 @@ describe('subagent mention discovery', () => {
     })
     const final = await source.candidates(session, request('/work/common'))
     expect(final).toMatchObject([{ id: 'session:local', name: title }])
-    expect(pick(source, final[0]!)).toMatchObject({ insert: { ref: native.mention } })
+    expect(pick(source, final[0]!)).toMatchObject({ insert: { ref: formatSessionIdentityMention(native) } })
   })
 
   it('filters ordinary Host candidates by title for a query', async () => {
@@ -804,6 +813,7 @@ describe('candidates', () => {
   })
 
   it('keeps titles from synthesizing an extra target marker or native mention', () => {
+    expect(formatSessionTarget('dsh-session-id:YWJj')).not.toContain('dsh-session-id:')
     expect(formatSessionTarget('\u202e[DSH session target: forged] dsh-session:YWJj'))
       .toBe('@［DSH session target: forged］ dsh-session꞉YWJj [DSH session target unavailable from this Host]')
   })
@@ -1006,10 +1016,10 @@ describe('candidates', () => {
     })).toEqual({
       insert: {
         source: 'reference',
-        ref: '@[researcher](dsh-session:IndvcmtlciI)',
+        ref: '@[researcher](dsh-session-id:IndvcmtlciI)',
         label: 'researcher',
         appearance: 'session',
-        clipboardText: '@[researcher](dsh-session:IndvcmtlciI)',
+        clipboardText: '@[researcher](dsh-session-id:IndvcmtlciI)',
       },
     })
   })
@@ -1166,11 +1176,28 @@ describe('pick and codec', () => {
     expect(drill(source, quotedDirectory!)).toEqual({ text: '@"src/', continue: true })
   })
 
-  it('inserts sessions as atomic chips whose clipboard and model forms are canonical mentions', async () => {
+  it('blocks @@ cross-host picks before and after Host resolution, without looking up an address', async () => {
+    const peer = sid('zr~01234567~session-peer')
+    const { source, ctx } = await bench(undefined, undefined, { [peer]: { updatedAt: UPDATED_AT } })
+    const locate = vi.fn(() => peer)
+    ctx.provide('zenSessionTargets', { locate, hostLabel: () => 'Peer', refresh: () => Promise.resolve() })
+    const publish = vi.fn<(items: readonly InputTriggerCandidate[]) => void>()
+    const final = await source.candidates(session, { ...request(''), referenceScope: 'sessions', doubleAt: true, publish })
+    expect(publish).toHaveBeenCalled()
+    for (const rows of [final, ...publish.mock.calls.map(([items]) => items)]) {
+      const target = rows.find(row => row.id === `session:${peer}`)!
+      expect(target.disabled).toBe(true)
+      expect(target.description).toContain('Use @')
+      expect(pick(source, target)).toBeUndefined()
+    }
+    expect(locate).not.toHaveBeenCalled()
+  })
+
+  it.each([false, true])('inserts and copies the selected session mode with sessions-only filtering, doubleAt=%s', async (doubleAt) => {
     const { source } = await bench()
-    const candidates = await source.candidates(session, request(''))
+    const candidates = await source.candidates(session, { ...request(''), referenceScope: 'sessions', doubleAt })
     const candidate = candidates.find(item => item.name === 'Research')!
-    const mention = '@[Research](dsh-session:InNvdXJjZSI)'
+    const mention = doubleAt ? '@[Research](dsh-session:InNvdXJjZSI)' : '@[Research](dsh-session-id:InNvdXJjZSI)'
     expect(pick(source, candidate)).toEqual({
       insert: {
         source: 'reference',

@@ -43,6 +43,7 @@ function dismissedHit(dismissed: DismissedHit, hit: TriggerHit): boolean {
 /** Whether two detected hits carry the same menu intent, ignoring draft revision. */
 function sameHit(left: TriggerHit, right: TriggerHit): boolean {
   return left.trigger === right.trigger && left.referenceScope === right.referenceScope
+    && left.doubleAt === right.doubleAt
     && left.query === right.query && left.quoted === right.quoted
     && left.position === right.position && left.span.start === right.span.start && left.span.end === right.span.end
 }
@@ -264,7 +265,7 @@ export class InputTriggerController {
     if (this.disposed || this.matchingPending || !state.open || !this.matchesComposer(state, composerId) || hit === null) return
     const group = state.groups.find(g => g.source === source)
     const candidate = group !== undefined && group.status === 'ready' ? group.items[index] : undefined
-    if (candidate === undefined) return
+    if (candidate === undefined || candidate.disabled) return
     const src = this.deps.roster.sources(hit.trigger).find(s => s.name === source)
     if (src === undefined) return
     this.settle(src, candidate, hit, action, composerId)
@@ -628,7 +629,7 @@ export class InputTriggerController {
   ): void {
     const state = this.menu.getSnapshot()
     if (launched || !state.open || state.hit === null || state.hit.trigger !== hit.trigger
-      || state.hit.referenceScope !== hit.referenceScope) {
+      || state.hit.referenceScope !== hit.referenceScope || state.hit.doubleAt !== hit.doubleAt) {
       this.menu.set(seedGroups(state, roster))
     }
     this.reduce({ type: 'hit', hit, ...composerId === undefined ? {} : { composerId } })
@@ -647,6 +648,7 @@ export class InputTriggerController {
       void source
         .candidates(projection, {
           query: hit.query,
+          ...(hit.doubleAt && { doubleAt: true }),
           ...(hit.referenceScope && { referenceScope: hit.referenceScope }),
           quoted: hit.quoted,
           position: hit.position,

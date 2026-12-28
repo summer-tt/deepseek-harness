@@ -11,6 +11,7 @@ import { chatNode, contextLocation } from './common.ts'
 import { contextForm, contextProducer } from './event-projection.ts'
 
 interface ReferencedUserMessageNode extends UserMessageNode {
+  readonly referenceDraft?: string
   /** Labels cited by the immediately following session-reference context. */
   readonly referenceLabels?: readonly string[]
   /** Skill names the same step's `skill-invocation` injections loaded. */
@@ -18,6 +19,7 @@ interface ReferencedUserMessageNode extends UserMessageNode {
 }
 
 interface ReferencedSteeringMessageNode extends SteeringMessageNode {
+  readonly referenceDraft?: string
   /** Labels cited by the immediately following session-reference context. */
   readonly referenceLabels?: readonly string[]
   /** Skill names the same step's `skill-invocation` injections loaded. */
@@ -113,8 +115,12 @@ export const messageDefinition: ConversationNodeDefinition<MessageNode> = {
     }
     const id = String(event.data.id)
     const claim = reader.previous<InboxState>('inbox-next-step')?.state
+    const referenceDraft = claim?.currentClaimed.has(id) ? claim.currentClaimed.get(id)
+      : reader.previous<InboxState>('inbox-next-turn')?.state.currentClaimed.get(id)
+    const draft = referenceDraft === undefined ? {} : { referenceDraft }
     return claim?.currentClaimed.has(id) === true
       ? {
+        ...draft,
         kind: 'steering',
         messageId: event.data.id,
         seq: event.seq,
@@ -126,6 +132,7 @@ export const messageDefinition: ConversationNodeDefinition<MessageNode> = {
           : {},
       }
       : {
+        ...draft,
         kind: 'user',
         messageId: event.data.id,
         seq: event.seq,

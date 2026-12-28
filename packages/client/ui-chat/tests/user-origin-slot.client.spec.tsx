@@ -77,6 +77,15 @@ const steeringData: SteeringMessageNode = {
 }
 
 describe('official user renderer origin seat', () => {
+  it('lists inline identities alongside recalled titles without adding a recall row', () => {
+    const text = 'Notify <session-identity>{"sessionId":"target","label":"Release team"}</session-identity> about @Design'
+    const data = { ...userData, content: [{ type: 'text' as const, text }], referenceLabels: ['Design'] }
+    const props = viewProps(data)
+    const view = render(<UserMessageNodeView {...props} {...userSlots} />)
+    expect(view.getByText(/引用会话.*Release team.*Design/u)).toBeTruthy()
+    expect(view.container.querySelector('[data-context-recall-icon]')).toBeNull()
+  })
+
   it('renders the source chain above the bubble and passes the durable source', () => {
     const renderSlotChain = vi.fn(() => <span data-test-origin="">来自会话分享</span>)
     const view = render(<UserMessageNodeView {...viewProps(userData)} {...userSlots} renderSlotChain={renderSlotChain} />)

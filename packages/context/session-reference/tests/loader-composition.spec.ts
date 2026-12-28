@@ -6,13 +6,14 @@ import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import Include from '@deepseek-ai/cordis-plugin-include'
 import { agentEvents, type Agent } from '@deepseek-ai/dsh-agent'
 import { brandString } from '@deepseek-ai/dsh-brand'
-import { createUserMessage, type ToolCallId } from '@deepseek-ai/dsh-llm'
+import LlmRuntime, { createUserMessage, LlmAdapter, type GenerateOptions, type StreamChunk, type ToolCallId } from '@deepseek-ai/dsh-llm'
+import { formatSessionIdentityMention } from '@deepseek-ai/dsh-session-reference/grammar'
 import * as systemPromptPlugin from '@deepseek-ai/dsh-system-prompt'
 import * as toolsPlugin from '@deepseek-ai/dsh-tools'
 import * as fsPlugin from '@deepseek-ai/dsh-fs-local'
@@ -41,7 +42,7 @@ afterEach(async () => {
 })
 
 describe('session-reference real Loader composition', () => {
-  it('logs a bounded preview and reads the full immutable spill owned by the target', async () => {
+  async function setup() {
     root = await mkdtemp(join(tmpdir(), 'reference-loader-'))
     const spillRoot = join(root, 'spills')
     const sessionsRoot = join(root, 'sessions')
@@ -82,6 +83,47 @@ describe('session-reference real Loader composition', () => {
 
     const target = await createLiveSession(ctx, { id: brandString<SessionId>('reference-target') })
     const agent = { id: target.id, ctx, session: target } as Agent
+    return { ctx, target, agent, spillRoot }
+  }
+
+  it.each(['identity', 'snapshot', 'mixed'])('sends %s through the Loader and LLM adapter', async (mode) => {
+    const { ctx, target, agent } = await setup()
+    await ctx.plugin(LlmRuntime)
+    const requests: GenerateOptions[] = []
+    ctx.llm.registerAdapter(['mock'], new class extends LlmAdapter {
+      async * stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+        requests.push(options)
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      }
+    }())
+    const read = vi.spyOn(ctx.sessionQuery, 'readSurface')
+    const reference = { sessionId: brandString<SessionId>('reference-source'), label: 'DSH 交付' }
+    const address = formatSessionIdentityMention(reference)
+    const snapshot = referencePlugin.formatSessionReferenceMention(reference)
+    let text = address
+    if (mode === 'snapshot') text = snapshot
+    if (mode === 'mixed') text = `${address} ${snapshot} ${formatSessionIdentityMention({ ...reference, sessionId: brandString<SessionId>('address-only-target') })}`
+    const direct = createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } })
+    const route = { provider: 'mock', model: 'mock' }
+    const decision = await agentEvents(ctx, agent).waterfall('agent/pre-step', {
+      modelSelection: route, messages: [direct], turn: 1, step: 1, signal: new AbortController().signal,
+    }, () => Promise.resolve({ kind: 'enter' as const, messages: [direct] }))
+    if (decision.kind !== 'enter') throw new Error('Expected admitted reference')
+    for (const message of decision.messages) target.append('user/message', message, { surfaceOp: 'append' })
+    for await (const chunk of ctx.llm.stream({ ...route, messages: target.deriveMessages(), sessionId: target.id })) void chunk
+    expect(requests).toHaveLength(1)
+    const messages = requests[0]!.messages
+    expect(messages).toHaveLength(mode === 'identity' ? 1 : 2)
+    expect(read.mock.calls).toEqual(mode === 'identity' ? [] : [[reference.sessionId]])
+    const body = JSON.stringify(messages)
+    expect(body).toContain('reference-source')
+    expect(body.includes('LATEST_SOURCE_FACT')).toBe(mode !== 'identity')
+    expect(body.includes('<session-identity>')).toBe(mode !== 'snapshot')
+    expect(body.includes('address-only-target')).toBe(mode === 'mixed')
+  })
+
+  it('logs a bounded preview and reads the full immutable spill owned by the target', async () => {
+    const { ctx, target, agent, spillRoot } = await setup()
     const mention = referencePlugin.formatSessionReferenceMention({
       sessionId: brandString<SessionId>('reference-source'), label: 'Research',
     })

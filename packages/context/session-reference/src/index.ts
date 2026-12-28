@@ -35,7 +35,7 @@ import type {
   SessionReferenceMentionCandidate, SessionReferenceSource,
 } from './types.ts'
 import { formatSessionReferenceMention } from './grammar.ts'
-import { parseSessionReferenceText } from './uri.ts'
+import { renderMentions, scanSessionMentions, type SessionMention } from './uri.ts'
 
 export type * from './types.ts'
 export type { Config, SessionReferenceErrorCode } from './config.ts'
@@ -171,14 +171,15 @@ export class SessionReferenceResolver extends TypertRemoteService {
   ): Promise<UserMessage[]> {
     const prepared = await Promise.all(messages.map(async (message): Promise<UserMessage[]> => {
       if (message.source.kind !== 'user') return [message]
-      const references: SessionReferenceInput[] = []
-      const content = message.content.map((block): ContentBlock => {
+      const blocks = message.content.map(block => ({ block, spans: block.type === 'text' ? scanSessionMentions(block.text, true) : [] }))
+      const mentions = blocks.flatMap(item => item.spans)
+      if (!mentions.length) return [message]
+      const { references, render } = planMentions(agent.id, mentions)
+      const content = blocks.map(({ block, spans }): ContentBlock => {
         if (block.type !== 'text') return block
-        const { references: found, ...parsed } = parseSessionReferenceText(block.text, block.quoteRanges)
-        references.push(...found)
-        return { type: 'text', ...parsed }
+        return { type: 'text', ...renderMentions(block.text, block.quoteRanges, spans, render) }
       })
-      if (references.length === 0) return [message]
+      if (!references.length) return [freezeMessage({ ...message, content })]
       const resolved = await this.prepare(agent, content, references, route, signal)
       const direct = freezeMessage({ ...message, content: resolved.content })
       /* v8 ignore if -- a parsed canonical mention always leaves one normalized reference */
@@ -425,6 +426,43 @@ export class SessionReferenceResolver extends TypertRemoteService {
     }
     return rendered
   }
+}
+
+/** Resolve the whole message before rendering so a later snapshot also covers earlier addresses. */
+function planMentions(targetId: SessionId, mentions: SessionMention[]) {
+  const snapshots = new Map<SessionId, { label: string; number: number }>()
+  const references: Required<SessionReferenceInput>[] = []
+  const labels = new Map<string, SessionId>()
+  const ambiguous = new Set<string>()
+  for (const { sessionId, label, identity } of mentions) {
+    if (sessionId === targetId) {
+      throw new SessionReferenceError(`session ${JSON.stringify(targetId)} cannot reference itself`, 'SESSION_REFERENCE_SELF_REFERENCE')
+    }
+    if (labels.has(label) && labels.get(label) !== sessionId) ambiguous.add(label)
+    labels.set(label, sessionId)
+    if (!identity && !snapshots.has(sessionId)) {
+      snapshots.set(sessionId, { label, number: references.length + 1 })
+      references.push({ sessionId, label })
+    }
+  }
+  const identities = new Map<SessionId, { label: string; number: number }>()
+  const render = ({ sessionId, label }: SessionMention): string => {
+    const snapshot = snapshots.get(sessionId)
+    if (snapshot !== undefined) {
+      const title = snapshot.label
+      return ambiguous.has(title) ? `@${title} [snapshot #${snapshot.number}]` : `@${title}`
+    }
+    const previous = identities.get(sessionId)
+    if (previous !== undefined) {
+      if (ambiguous.has(previous.label) || /[<\r\n]|dsh-session(?:-id)?:/u.test(previous.label)) return `[identity #${previous.number}]`
+      return `@${previous.label}`
+    }
+    const hint = identities.size === 0 ? 'No snapshot. If history is needed, ask the user to cite with @@.' : undefined
+    identities.set(sessionId, { label, number: identities.size + 1 })
+    const data = stringifyTagSafeJson({ label, sessionId, hint }).replace(/dsh-session(?:-id)?:/gu, scheme => `${scheme.slice(0, -1)}\\u003a`)
+    return `<session-identity>${data}</session-identity>`
+  }
+  return { references, render }
 }
 
 function normalizeReferences(

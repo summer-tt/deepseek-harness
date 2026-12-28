@@ -196,7 +196,9 @@ describe.skipIf(MODE === 'record')('web e2e: file and session references through
     const menu = page.getByRole('listbox', { name: 'Trigger suggestions' })
 
     await writeComposerDraft(page, input, '@')
-    await expect.poll(() => menu.getByRole('option').count(), { timeout: 15_000 }).toBeGreaterThanOrEqual(2)
+    // Files and sessions arrive independently. Select the same row for either arrival order.
+    await menu.getByRole('option', { name: /reference-source-session/ }).waitFor()
+    await menu.getByRole('option', { name: /folderx/ }).hover()
     // Session rows are dated from the live Host list, so their age bucket
     // advances while the suite runs.
     const snapshot = await captureStableAria(
@@ -465,7 +467,16 @@ describe.skipIf(MODE === 'record')('web e2e: file and session references through
     expect(inputs.map(event => event.data.source.kind)).toEqual(['user', 'session-reference'])
     expect(inputs[0]?.seq).toBeLessThan(inputs[1]!.seq)
     expect(JSON.stringify(inputs[1]?.data)).toContain('<referenced-sessions>snapshot</referenced-sessions>')
+    const snapshot = (await captureStableAria(page, '[class*="centerCol"]', scaffold.workspaceCwd))
+      .split(TARGET_SESSION_ID).join('{{targetId}}')
+    await compareOrRefreshGolden(ORDER_EXPECTED, snapshot, MODE)
+    expect(snapshot).toContain('Research notes what changed?')
+    expect(snapshot).not.toContain('Session recall Research notes')
+    // The completed Turn mounts its process rows only when opened.
+    await page.getByRole('button', { name: /^Completed in / }).click()
+    await page.getByText('Injected context', { exact: true }).click()
     const recall = page.locator('[data-chat-flow-kind="context"]')
+    await recall.waitFor({ timeout: 5000 })
     expect(await recall.count()).toBe(1)
     expect(await recall.locator('[data-context-recall-icon]').count()).toBe(1)
     expect(await recall.locator('[aria-expanded]').getAttribute('aria-expanded')).toBe('false')
@@ -473,12 +484,6 @@ describe.skipIf(MODE === 'record')('web e2e: file and session references through
     expect(await page.locator('[data-chat-flow-kind="user"], [data-chat-flow-kind="context"]')
       .evaluateAll(rows => rows.map(row => row.getAttribute('data-chat-flow-kind')))).toEqual(['user', 'context'])
 
-    const snapshot = (await captureStableAria(page, '[class*="centerCol"]', scaffold.workspaceCwd))
-      .split(TARGET_SESSION_ID).join('{{targetId}}')
-    await compareOrRefreshGolden(ORDER_EXPECTED, snapshot, MODE)
-    expect(snapshot).toContain('Research notes what changed?')
-    // The recall row folds into the settled Turn process.
-    expect(snapshot).not.toContain('Session recall Research notes')
     expect(tripwire.pageErrors).toEqual([])
     expect(tripwire.warnings).toEqual([])
     await assertFixtureInventory(SNAPSHOT_DIR, ['menu.expected.md', 'order.expected.md'])
@@ -597,7 +602,7 @@ describe.skipIf(MODE === 'record')('web e2e: file and session references through
     await expect.poll(() => chip.textContent()).toBe(SOURCE_SESSION_ID)
     await page.keyboard.press('ControlOrMeta+A')
     const pickerClipboard = await copiedText(input)
-    expect(pickerClipboard).toMatch(/^@\[reference-source-session\]\(dsh-session:[\w-]+\) $/)
+    expect(pickerClipboard).toMatch(/^@\[reference-source-session\]\(dsh-session-id:[\w-]+\) $/)
 
     // A collapsed right Sidebar offers its own drop target over the area it would open in, which reaches over the composer.
     const collapse = page.getByRole('button', { name: 'Collapse right sidebar' })
@@ -705,12 +710,13 @@ describe.skipIf(MODE === 'record')('web e2e: file and session references through
     await renameSource(title)
     const input = page.locator('[data-composer-input]').first()
     const menu = page.getByRole('listbox', { name: 'Trigger suggestions' })
-    for (const query of ['@xietiao', '@xtz']) {
+    for (const query of ['@xietiao', '@xtz', '@@xietiao', '@@xtz']) {
       await replaceReferenceQuery(page, input, query)
       await menu.getByRole('option', { name: /DSH 修改协调者/ }).click()
       await expect.poll(() => input.locator('[data-composer-chip]').textContent()).toBe(title)
       await page.keyboard.press('ControlOrMeta+A')
-      expect(await copiedText(input)).toBe(`@[${title}](dsh-session:${Buffer.from(JSON.stringify(SOURCE_SESSION_ID)).toString('base64url')}) `)
+      const scheme = query.startsWith('@@') ? 'dsh-session' : 'dsh-session-id'
+      expect(await copiedText(input)).toBe(`@[${title}](${scheme}:${Buffer.from(JSON.stringify(SOURCE_SESSION_ID)).toString('base64url')}) `)
     }
     expect(tripwire.pageErrors).toEqual([])
     expect(tripwire.warnings).toEqual([])
@@ -749,9 +755,31 @@ describe.skipIf(MODE === 'record')('web e2e: file and session references through
     await page.keyboard.press('Enter')
     await expect.poll(() => chips.allTextContents()).toEqual([title])
     await page.keyboard.press('ControlOrMeta+A')
-    expect(await copiedText(input)).toBe(`Compare @[${title}](dsh-session:${Buffer.from(JSON.stringify(SOURCE_SESSION_ID)).toString('base64url')}) `)
+    expect(await copiedText(input)).toBe(`Compare @[${title}](dsh-session-id:${Buffer.from(JSON.stringify(SOURCE_SESSION_ID)).toString('base64url')}) `)
     expect(tripwire.pageErrors).toEqual([])
     expect(tripwire.warnings).toEqual([])
+  })
+
+  it('switches a filtered identity to a snapshot and back without changing its target', async () => {
+    onTestFailed(() => saveFailureShot(page, 'web-e2e-reference-switch'))
+    const title = 'Release notes'
+    await renameSource(title)
+    const input = page.locator('[data-composer-input]').first()
+    await replaceReferenceQuery(page, input, '@release')
+    await page.getByRole('button', { name: 'Sessions', exact: true }).click()
+    await page.getByRole('option').filter({ hasText: title }).click()
+    const payload = Buffer.from(JSON.stringify(SOURCE_SESSION_ID)).toString('base64url')
+    for (const [mode, next, scheme] of [
+      ['identity', 'Include conversation snapshot', 'dsh-session'],
+      ['context', 'Identity only', 'dsh-session-id'],
+    ]) {
+      await input.locator(`[data-session-mode="${mode}"]`).click()
+      await page.getByText(next!, { exact: false }).last().click()
+      await input.click()
+      await page.keyboard.press('ControlOrMeta+A')
+      expect(await copiedText(input)).toBe(`@[${title}](${scheme}:${payload}) `)
+    }
+    expect(tripwire.pageErrors).toEqual([])
   })
 
   it('restricts @@ and the Sessions filter to sessions and keeps a picked file separate from prose', async () => {

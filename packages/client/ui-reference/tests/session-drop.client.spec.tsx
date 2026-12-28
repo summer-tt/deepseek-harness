@@ -22,7 +22,7 @@ const Portal = createDocumentPortal(document)
 const MAIN = 'main' as SessionId
 const ASIDE = 'aside' as SessionId
 const OTHER = 'other' as SessionId
-const OTHER_MENTION = '@[Research](dsh-session:Im90aGVyIg)'
+const OTHER_MENTION = '@[Research](dsh-session-id:Im90aGVyIg)'
 
 afterEach(() => { cleanup() })
 
@@ -323,7 +323,7 @@ describe('Session drop registration', () => {
     offerMain(b)
     await b.runtime.sessions.add({ id: 'untitled', summary: { displayTitle: 'workspace' } })
     b.zone.reference(MAIN, 'untitled' as SessionId)
-    expect(b.shell.snapshot.occurrences).toMatchObject([{ label: 'untitled', ref: '@[untitled](dsh-session:InVudGl0bGVkIg)' }])
+    expect(b.shell.snapshot.occurrences).toMatchObject([{ label: 'untitled', ref: '@[untitled](dsh-session-id:InVudGl0bGVkIg)' }])
   })
 
   it('offers no target for a Session the list does not carry, a draft that cannot be edited, or one that is not shown', async () => {

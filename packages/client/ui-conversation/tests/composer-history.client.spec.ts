@@ -75,6 +75,28 @@ async function undo(shell: SessionInputShell): Promise<string> {
 }
 
 describe('loaded prompt recall', () => {
+  it('keeps both original reference modes when the same address was cited twice', () => {
+    const h = history()
+    const draft = 'Notify @[Team](dsh-session-id:ImFiYyI) about @[Team](dsh-session:ImFiYyI)'
+    const input = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: draft }] })
+    h.events.append({ type: 'event', event: {
+      type: 'agent/inbox/spliced', seq: SessionSeq(10), time: 0, data: { target: 'next-turn', start: 0, inserted: [input] },
+    } })
+    h.events.append({ type: 'event', event: {
+      type: 'user/message', seq: SessionSeq(11), time: 1, surfaceOp: 'append',
+      data: { ...input, content: [{ type: 'text', text: 'Notify @Team about @Team' }] },
+    } })
+    const shell = makeShell({ events: h.events })
+    expect(shell.recallHistory('older')).toBe(true)
+    expect(shell.snapshot.draft).toBe(draft)
+  })
+
+  it('restores admitted identities as clipboard references without upgrading them to snapshots', () => {
+    const { shell } = withPrompts('Notify <session-identity>{"label":"A session","sessionId":"abc"}</session-identity>')
+    expect(shell.recallHistory('older')).toBe(true)
+    expect(shell.snapshot.draft).toBe('Notify @[A session](dsh-session-id:ImFiYyI)')
+  })
+
   it('steps through loaded prompts from an empty draft and returns to it past the newest', () => {
     const { shell } = withPrompts('first', 'second')
     expect(shell.recallHistory('newer')).toBe(false)

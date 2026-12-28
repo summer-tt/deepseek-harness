@@ -128,7 +128,17 @@ describe('MenuView', () => {
       fireEvent.click(button)
     }
     expect(onReferenceScope).not.toHaveBeenCalled()
-    expect(screen.getByText('使用 @@ 或空格时仅搜索会话')).toBeTruthy()
+    expect(screen.getByText('doubleAt' in mode ? '@@ 发送时将读取会话历史，占用模型上下文' : '@ 仅引用会话身份，@@ 同时召回上下文')).toBeTruthy()
+  })
+
+  it('keeps disabled rows visible without forwarding picks', () => {
+    const { onPick } = mount(openState({ highlight: null, groups: [
+      { source: 'reference', status: 'ready', items: [{ name: 'Peer', disabled: true }] },
+    ] }))
+    const row = screen.getByRole('option', { name: 'Peer' })
+    expect(row.hasAttribute('disabled')).toBe(true)
+    fireEvent.mouseDown(row)
+    expect(onPick).not.toHaveBeenCalled()
   })
 
   it('announces empty scopes only after every source has settled', () => {

@@ -33,7 +33,7 @@ kind: "package-reference"
 
 选择文件会关闭补全，并显示为带文件图标与业务色文件名的原子行内引用。目录行携带两个动词：选定 pick（点击行主体或 Enter）把文件夹本身解析为同类原子引用——文件夹图标、带尾斜杠的标签、以规范 `@dir/` mention 为序列化形式；钻取动作（Tab 或行尾 chevron）则保持带文件夹图标的可编辑路径纯文本，并让菜单在尾部斜杠处保持活跃，用户可以继续进入下一层。选定的文件或文件夹引用携带绝对路径，即列表中的路径与 Session 当前工作目录拼接的结果，因此该目录变化后发出的文本仍指向同一个文件；钻取文本仍相对该目录。Session 的目录未知，或绝对路径无法写成 mention 时，引用保留列表中的写法。包含空白的路径使用 `@"path with spaces"`，用户显式打开的引号会继续保留。
 
-选择会话后，输入框会显示聊天气泡图标和会话标题。同一 Host 内复制和发送时使用规范的 `@[label](dsh-session:…)` 引用。session-reference 服务在 `agent/pre-step` 校验引用并提取模型上下文。
+同一 Host 内，使用 `@` 或拖入会话会插入 `@[label](dsh-session-id:…)`，仅引用会话身份。使用 `@@` 会插入 `@[label](dsh-session:…)`，由 session-reference 服务在 `agent/pre-step` 读取对话快照。复制时保留引用模式。选择“会话”分类或输入空格只会缩小搜索范围。使用 `@@` 时，跨 Host 候选仍然可见，但无法选中。
 
 跨 Host 选择或拖放会话时，若 Zen 提供可信的对端地址，复制和发送的文本为 `@title [DSH session target: …]`。没有可用地址时，标签显示“地址不可用”，文本带有 `[DSH session target unavailable from this Host]`。这两种写法都不会请求会话快照。
 

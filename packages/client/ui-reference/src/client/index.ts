@@ -36,7 +36,7 @@ import {
 import { createPathPresence, type MentionSessionId } from './path-presence.ts'
 import { fileReferenceRule, folderReferenceRule, mentionPath } from './user-text-rules.ts'
 import { crossHostReference, sessionRoute } from './session-target.ts'
-import { formatSessionReferenceMention } from '@deepseek-ai/dsh-session-reference/grammar'
+import { formatSessionIdentityMention, formatSessionReferenceMention } from '@deepseek-ai/dsh-session-reference/grammar'
 import { createTitleRanker, pinyinSearch, TextSearchIndex, type SearchKeys } from '@deepseek-ai/dsh-util-text-search'
 export type {} from './user-text-rules.ts'
 import type {
@@ -114,12 +114,13 @@ export function apply(ctx: ClientContext): void {
     name: 'reference',
     supportsReferenceScope: true,
     showGroupTitle: false,
-    async candidates(session: ClientSessionContext, { query, quoted, drilled, signal, publish, referenceScope }) {
+    async candidates(session: ClientSessionContext, { query, quoted, drilled, signal, publish, referenceScope, doubleAt }) {
       if (sessions.binding(session.sessionId) === undefined) {
         throw new Error(`reference candidates require a retained session "${session.sessionId}"`)
       }
       const filesOnly = quoted === true || referenceScope === 'files'
       const sessionsOnly = !filesOnly && referenceScope === 'sessions'
+      const formatMention = doubleAt ? formatSessionReferenceMention : formatSessionIdentityMention
       const catalogQuery = sessionsOnly || (!filesOnly && query !== '~' && !/[\\/]/u.test(query))
       const sessionQuery = query.trim().replace(/\s+/gu, ' ')
       const rank = catalogQuery && sessionQuery ? createTitleRanker(sessionQuery) : undefined
@@ -147,7 +148,7 @@ export function apply(ctx: ClientContext): void {
           const hint = titles.get(title) === 1 ? undefined : suffixes.get(suffix) === 1 ? suffix : candidate.sessionId
           return { child, row: sessionCandidate(candidate, title,
             summary?.updatedAt ?? candidate.createdAt, now, home,
-            t(child ? 'section.subagents' : 'section.sessions'), t, hint,
+            t(child ? 'section.subagents' : 'section.sessions'), t, hint, doubleAt === true,
             otherHost ? peerTargets?.hostLabel(candidate.sessionId) ?? sessionRoute(candidate.sessionId) ?? 'Local' : undefined) }
         })
         return [
@@ -206,9 +207,10 @@ export function apply(ctx: ClientContext): void {
           const row = byId[id]
           if (route !== undefined && !row) return []
           seen.add(id)
-          if (row?.origin !== 'subagent') return [candidate]
-          const displayTitle = childLabel(id, candidate)
-          const mention = formatSessionReferenceMention({ label: displayTitle, sessionId: id })
+          const child = row?.origin === 'subagent'
+          if (doubleAt && !child) return [candidate]
+          const displayTitle = child ? childLabel(id, candidate) : candidate.displayTitle ?? candidate.label
+          const mention = formatMention({ label: displayTitle, sessionId: id })
           return [{ ...candidate, displayTitle, mention }]
         })
         const choices: SessionReferenceCandidate[] = []
@@ -254,7 +256,7 @@ export function apply(ctx: ClientContext): void {
           const reply = resolved.get(item.sessionId)
           if (reply) results.push(reply)
           else if ((foreign ? peers++ : local++) < 50) {
-            results.push({ ...item, mention: foreign ? '' : formatSessionReferenceMention(item) })
+            results.push({ ...item, mention: foreign ? '' : formatMention(item) })
           }
         }
         return rows(fileItems, results)
@@ -308,6 +310,7 @@ export function apply(ctx: ClientContext): void {
       return crumbsFor(req.query, req.quoted === true, req.drilled, t)
     },
     onPick({ candidate, session, action }) {
+      if (candidate.disabled) return undefined
       const value = parseCandidate(candidate.value)
       if (value?.kind === 'session-target') {
         const address = ctx.get('zenSessionTargets')?.locate(session.sessionId, value.sessionId)
@@ -471,6 +474,7 @@ function sessionCandidate(
   section: string,
   t: Translate,
   hint: string | undefined,
+  withContext: boolean,
   foreignHost?: string,
 ) {
   const { unit, n } = relativeTime(updatedAt, now)
@@ -478,17 +482,18 @@ function sessionCandidate(
   const location = candidate.sameWorkspace && !hint
     ? undefined
     : candidate.cwd === undefined ? t('candidate.noCwd') : abbreviateHomePath(candidate.cwd, home)
+  const disabled = foreignHost !== undefined && withContext
   const value: ReferenceCandidateValue = foreignHost === undefined
     ? { kind: 'session', label, mention: candidate.mention }
     : { kind: 'session-target', label, sessionId: candidate.sessionId }
   return {
     id: `session:${candidate.sessionId}`,
     name: label,
-    description: [foreignHost, hint, location, age]
+    description: [foreignHost, hint, ...(disabled ? [t('sessionTarget.noContext')] : [location, age])]
       .filter(part => part !== undefined).join(' · '),
     icon: 'session' as const,
     section,
-    value: JSON.stringify(value),
+    ...(disabled ? { disabled: true } : { value: JSON.stringify(value) }),
   }
 }
 

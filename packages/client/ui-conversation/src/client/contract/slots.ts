@@ -713,6 +713,8 @@ export type ComposerFileIntake = (target: ComposerFileIntakeTarget) => () => voi
 
 /** Package-private operations injected into the resident composer bar. */
 export interface ComposerBarInjected {
+  /** Navigate to the exact local Session bound to an editor chip. */
+  openReferencedSession?: (id: SessionId) => void
   /** Document paste routing across mounted composers. */
   registerFileIntake: ComposerFileIntake
   /** Transferred queued-message edit the resident composer carries, for a bound Session. */

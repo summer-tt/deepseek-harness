@@ -2,6 +2,16 @@
   display: contents;
 }
 
+.identity::before,
+.snapshot::before {
+  content: '@';
+  color: var(--dsw-alias-state-business-primary);
+}
+
+.snapshot::before {
+  content: '@@';
+}
+
 .ellipsis {
   display: block;
   min-width: 0;

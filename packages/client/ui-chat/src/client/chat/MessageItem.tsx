@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useState } from 'react'
 import type { ReactNode } from 'react'
 import type { PendingSubmission } from '@deepseek-ai/dsh-api-session-controller/client'
+import { sessionIdentityDisplay } from '@deepseek-ai/dsh-session-reference/grammar'
 import type { InjectFace, PropsRenderFactories, PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { UserTextFacts } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import {
@@ -224,12 +225,16 @@ function UserStyleBubble({
   previewAttachments?: readonly UserContentAttachment[]
 } & Pick<ChatNodeOwnerProps, 'loadImage'> & Pick<UserContentInput, 'interactive'>): ReactNode {
   const parts = useMemo(() => contentParts(content), [content])
+  const identities = useMemo(() => sessionIdentityDisplay(parts.text), [parts.text])
+  // Only adjacent recalls can turn plain @labels into snapshot links.
+  const summary = useMemo(() => identities.labels.length === 0 ? referenceLabels
+    : [...new Set([...identities.labels, ...referenceLabels ?? []])], [identities, referenceLabels])
   const prepared = useMemo<UserContentData>(() => ({
     text: parts.text,
     attachments: previewAttachments ?? parts.attachments,
     extraBlocks: parts.rest,
-    ...(referenceLabels === undefined ? {} : { referenceLabels }),
-  }), [parts, previewAttachments, referenceLabels])
+    ...(summary === undefined ? {} : { referenceLabels: summary }),
+  }), [parts, previewAttachments, summary])
   const facts = useMemo<Readonly<Partial<UserTextFacts>>>(() => ({
     ...(parts.quoteRanges === undefined ? {} : { quoteRanges: parts.quoteRanges }),
     ...(referenceLabels === undefined ? {} : { sessionLabels: referenceLabels }),
@@ -249,7 +254,7 @@ function UserStyleBubble({
         facts,
         interactive,
       })}
-      {actions?.(prepared.text)}
+      {actions?.(identities.clipboardText)}
     </div>
   )
 }
@@ -366,14 +371,14 @@ export const UserMessageNodeView = memo(function UserMessageNodeView({
     : null
   const renderActions = useCallback((text: string) => (
     <MessageIconActions
-      text={text}
+      text={data.referenceDraft ?? text}
       time={data.time}
       clock="start"
       className={css.actions}
       extraActions={userActions}
       t={t}
     />
-  ), [data.time, t, userActions])
+  ), [data.referenceDraft, data.time, t, userActions])
   return (
     <UserStyleBubble
       node={node}

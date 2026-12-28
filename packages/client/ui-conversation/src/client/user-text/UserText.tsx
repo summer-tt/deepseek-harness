@@ -1,5 +1,6 @@
 /** User-text presentation delegates evaluation to its data-layer document and renders JSON business nodes. */
 import { Fragment, useEffect, useMemo } from 'react'
+import { sessionWire } from '@deepseek-ai/dsh-session-reference/grammar'
 import type { FactoryComponentPropsOf } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { HoverCardGroup, ReferenceChip, UserTextRun } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { UserTextNodeProps } from '../contract/slots.ts'
@@ -60,5 +61,9 @@ export function PlainUserText({ node }: UserTextNodeProps<'text'>) {
  * @returns the existing non-interactive Session chip.
  */
 export function SessionReference({ node, raw }: UserTextNodeProps<'session'>) {
-  return <ReferenceChip appearance="session" label={node.data.label} title={raw} />
+  const identity = raw.startsWith('<session-identity>') || raw.includes(' [DSH session target: ') || sessionWire(raw)?.mode === 'identity'
+  const title = raw.startsWith('<session-identity>') ? `@${node.data.label}` : raw
+  return <span className={identity ? css.identity : css.snapshot}>
+    <ReferenceChip appearance="session" label={node.data.label} title={title} />
+  </span>
 }

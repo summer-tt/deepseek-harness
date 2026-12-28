@@ -33,6 +33,26 @@ function chip(shell: SessionInputShell): void {
 }
 
 describe('reference submission', () => {
+  it('restores identity and snapshot chips from plain clipboard text without changing either wire', async () => {
+    const identity = '@[Research \\] notes](dsh-session-id:InNvdXJjZSI)'
+    const text = `Notify ${identity} after reading ${spacedMention}.`
+    const sink = vi.fn(() => Promise.resolve<SubmitOutcome>({ kind: 'success' }))
+    const inputTriggers = {
+      serializeReference: async (_source: string, ref: string) => ref,
+      track: vi.fn(),
+      lexicon: { getSnapshot: () => new Map(), subscribe: () => () => {} },
+    } as unknown as InputTriggerController
+    const shell = new SessionInputShell({ actx: {} as Context, defaultSink: sink, commandAttachments, inputTriggers: () => inputTriggers })
+    shell.setDraft('')
+    shell.paste(text)
+    expect(shell.snapshot.occurrences.map(row => [row.ref, row.label])).toEqual([
+      [identity, 'Research ] notes'], [spacedMention, 'Research notes'],
+    ])
+    expect(shell.snapshot.draft).toBe(text)
+    shell.submit()
+    await vi.waitFor(() => { expect(sink).toHaveBeenCalledWith(text, [], 'queue', expect.any(AbortSignal), expect.any(Function)) })
+  })
+
   it('mirrors canonical reference text so a persisted draft remains resolvable after remount', async () => {
     const mirror = vi.fn()
     const first = new SessionInputShell({

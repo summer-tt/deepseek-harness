@@ -24,6 +24,7 @@ import SessionReferenceResolver, {
   type Config,
   type SessionReferenceErrorCode,
 } from '@deepseek-ai/dsh-session-reference'
+import { formatSessionIdentityMention, parseSessionIdentityTag, sessionIdentityDisplay, sessionWire, sessionWireId } from '@deepseek-ai/dsh-session-reference/grammar'
 import { stringifyTagSafeJson } from '../src/serialization.ts'
 import { type SpillLocator, SpillStore, type SaveTextSpill, type SpillRef } from '@deepseek-ai/dsh-spill'
 import { brandString } from '@deepseek-ai/dsh-brand'
@@ -263,6 +264,22 @@ function promptData(text: string): unknown {
 }
 
 describe('session reference URI and inline mentions', () => {
+  it('scans both draft forms and checks opaque IDs separately from display', () => {
+    const reference = { sessionId: brandString<SessionId>('工作 / \ud800'), label: 'DSH ] \\ dsh-session:sample' }
+    const address = formatSessionIdentityMention(reference)
+    const snapshot = formatSessionReferenceMention(reference)
+    const text = `x${address}${snapshot}`
+    const first = sessionWire(text)!
+    expect(first).toMatchObject({ start: 1, end: 1 + address.length, label: reference.label, wire: address, mode: 'identity' })
+    const second = sessionWire(text, first.end)!
+    expect(second).toMatchObject({ start: first.end, end: text.length, label: reference.label, wire: snapshot, mode: 'context' })
+    expect(sessionWire(text, second.end)).toBeUndefined()
+    expect(first.payload).toBe(second.payload)
+    expect(sessionWireId(first.payload)).toBe(reference.sessionId)
+    expect(sessionWireId(`${first.payload}=`)).toBeUndefined()
+    expect(sessionWireId(sessionWire('@[old](dsh-session:x)')!.payload)).toBeUndefined()
+    expect(sessionWireId('MQ')).toBeUndefined()
+  })
   it.each([
     ['non-array', '{}'],
     ['null entry', '[null]'],
@@ -1039,6 +1056,88 @@ describe('session reference discovery and preparation', () => {
     )).resolves.toEqual([expect.objectContaining({
       mention: formatSessionReferenceMention({ sessionId: brandString<SessionId>('fallback'), label: 'Fallback title' }),
     })])
+  })
+
+  it('keeps opaque identities inline, preserves quote offsets and never expands nested labels', async () => {
+    const ctx = await harness({ maxReferences: 1 })
+    const target = await createLiveSession(ctx, { id: brandString<SessionId>('target') })
+    const read = vi.spyOn(ctx.sessionQuery, 'readSurface')
+    const prepare = vi.spyOn(ctx.sessionReferenceResolver, 'prepare')
+    const nested = formatSessionReferenceMention({ sessionId: brandString<SessionId>('hidden'), label: 'internal' })
+    const label = `DSH ]\\ 交付 </session-identity> ${nested} dsh-session-id:garbage`
+    const first = formatSessionIdentityMention({ sessionId: brandString<SessionId>('a'), label })
+    const second = formatSessionIdentityMention({ sessionId: brandString<SessionId>('b'), label })
+    const text = `send ${first} ${second} ${first}\n> quoted`
+    expect(parseSessionReferenceText(text)).toEqual({ text, references: [] })
+    const direct = createUserMessage({
+      source: { kind: 'user' },
+      content: [{ type: 'text', text, quoteRanges: [{ start: text.indexOf('> quoted'), end: text.length }] }],
+    })
+    const decision = await agentEvents(ctx, fakeAgent(target)).waterfall('agent/pre-step', {
+      modelSelection: { provider: 'mock', model: 'mock' }, messages: [direct], turn: 1, step: 1, signal: new AbortController().signal,
+    }, () => Promise.resolve({ kind: 'enter' as const, messages: [direct] }))
+    expect(prepare).not.toHaveBeenCalled()
+    expect(read).not.toHaveBeenCalled()
+    if (decision.kind !== 'enter') throw new Error('Expected admission')
+    expect(decision.messages).toHaveLength(1)
+    const block = decision.messages[0]!.content[0]!
+    if (block.type !== 'text') throw new Error('Expected direct text')
+    expect(block.text).not.toMatch(/dsh-session(?:-id)?:/u)
+    expect(block.text.match(/<\/session-identity>/gu)).toHaveLength(2)
+    expect(block.text).toContain('No snapshot. If history is needed, ask the user to cite with @@.')
+    expect(block.quoteRanges).toEqual([{ start: block.text.indexOf('> quoted'), end: block.text.length }])
+    expect(sessionIdentityDisplay(block.text)).toEqual({
+      labels: [label, label], clipboardText: `send ${first} ${second} [identity #1]\n> quoted`,
+    })
+    expect(parseSessionIdentityTag(block.text, 5)).toMatchObject({ sessionId: 'a', label })
+    expect(parseSessionIdentityTag(block.text, 0)).toBeUndefined()
+    expect(parseSessionIdentityTag('<session-identity>{}', 0)).toBeUndefined()
+    for (const invalid of ['{}', 'bad']) {
+      const malformed = `<session-identity>${invalid}</session-identity>`
+      expect(sessionIdentityDisplay(malformed)).toEqual({ labels: [], clipboardText: malformed })
+    }
+  })
+
+  it('resolves context precedence across blocks and disambiguates same-title snapshots', async () => {
+    const ctx = await harness()
+    const target = await createLiveSession(ctx, { id: brandString<SessionId>('target') })
+    const a = await createLiveSession(ctx, { id: brandString<SessionId>('a') })
+    const b = await createLiveSession(ctx, { id: brandString<SessionId>('b') })
+    const read = vi.spyOn(ctx.sessionQuery, 'readSurface')
+    const address = formatSessionIdentityMention({ sessionId: a.id, label: 'old title' })
+    const first = formatSessionReferenceMention({ sessionId: a.id, label: 'same' })
+    const second = formatSessionReferenceMention({ sessionId: b.id, label: 'same' })
+    const direct = createUserMessage({ source: { kind: 'user' }, content: [
+      { type: 'text', text: address }, { type: 'text', text: `${second} ${first} ${address} ${second}` },
+    ] })
+    const decision = await agentEvents(ctx, fakeAgent(target)).waterfall('agent/pre-step', {
+      modelSelection: { provider: 'mock', model: 'mock' }, messages: [direct], turn: 1, step: 1, signal: new AbortController().signal,
+    }, () => Promise.resolve({ kind: 'enter' as const, messages: [direct] }))
+    expect(read.mock.calls).toEqual([[b.id], [a.id]])
+    if (decision.kind !== 'enter') throw new Error('Expected admission')
+    expect(decision.messages[0]?.content).toEqual([
+      { type: 'text', text: '@same [snapshot #2]' },
+      { type: 'text', text: '@same [snapshot #1] @same [snapshot #2] @same [snapshot #2] @same [snapshot #1]' },
+    ])
+    expect(decision.messages[1]?.source).toMatchObject({ references: [{ sessionId: b.id }, { sessionId: a.id }] })
+  })
+
+  it('supports bare identity addresses and rejects malformed or self references before any history read', async () => {
+    const ctx = await harness()
+    const target = await createLiveSession(ctx, { id: brandString<SessionId>('target') })
+    const read = vi.spyOn(ctx.sessionQuery, 'readSurface')
+    const enter = (text: string) => {
+      const direct = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text }] })
+      return agentEvents(ctx, fakeAgent(target)).waterfall('agent/pre-step', {
+        modelSelection: { provider: 'mock', model: 'mock' }, messages: [direct], turn: 1, step: 1, signal: new AbortController().signal,
+      }, () => Promise.resolve({ kind: 'enter' as const, messages: [direct] }))
+    }
+    const uri = 'dsh-session-id:ImFiYyI'
+    const decision = await enter(`${uri}, ${uri}`)
+    expect(decision).toMatchObject({ messages: [{ content: [{ type: 'text', text: '<session-identity>{"label":"abc","sessionId":"abc","hint":"No snapshot. If history is needed, ask the user to cite with @@."}</session-identity>, @abc' }] }] })
+    await expect(enter('@[bad](dsh-session-id:%%%)')).rejects.toThrow(expectCode('SESSION_REFERENCE_INVALID_REFERENCE'))
+    await expect(enter(formatSessionIdentityMention({ sessionId: target.id }))).rejects.toThrow(expectCode('SESSION_REFERENCE_SELF_REFERENCE'))
+    expect(read).not.toHaveBeenCalled()
   })
 
   it('prepares direct mentions at pre-step and keeps ordinary and plugin messages unchanged', async () => {

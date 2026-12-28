@@ -12,6 +12,8 @@ import referenceCss from './composer-editor.module.css'
 
 /** Display inputs of one chip (the node's cached owner projections). */
 export interface ReferenceChipProps {
+  /** Local session wire used by the interactive decorator portal only. */
+  readonly sessionWire?: string | undefined
   readonly label: string
   /** Domain glyph; absent renders the trigger marker instead of an icon. */
   readonly appearance?: ReferenceIconKind | undefined

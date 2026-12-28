@@ -9,11 +9,13 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { InputState } from '../../contract/input.ts'
 import { ComposerContentEditable } from './ComposerContentEditable.tsx'
 import { DecoratorPortals } from './DecoratorPortals.tsx'
+import type { SessionChipActions } from './SessionChip.tsx'
 import type { ComposerBarOwnerProps } from '../../contract/slots.ts'
 import { useOpeningEditor } from './opening-draft.ts'
 
 /** Text-area values and the scrollport reference retained by InputBar. */
 export interface DraftEditorProps {
+  readonly sessionActions?: SessionChipActions
   readonly opening?: ComposerBarOwnerProps['openingDraft']
   readonly classNames: Readonly<Record<string, string>>
   readonly editor: LexicalEditor | null
@@ -44,7 +46,7 @@ export interface DraftEditorProps {
  */
 export function DraftEditor({
   classNames: css, editor: sessionEditor, editorRef, onEditorBinding, scrollRef, editable, editorDisabled, phase,
-  placeholderText, ariaLabel, opening,
+  placeholderText, ariaLabel, opening, sessionActions,
   workspaceTrigger, workspacePickerOpen, onWorkspaceKeyDown, hint, showPlaceholder, placeholderSessionId, renderSlotChain,
 }: DraftEditorProps): ReactNode {
   const placeholderId = useId()
@@ -79,7 +81,7 @@ export function DraftEditor({
               : renderSlotChain('conversation.input.placeholder', { sessionId: placeholderSessionId }, { fallback: placeholderText })}
           </div>
         )}
-        <DecoratorPortals editor={workspaceTrigger ? null : editor} />
+        <DecoratorPortals editor={workspaceTrigger ? null : editor} sessionActions={sessionActions} />
       </HoverCardGroup>
     </div>
   )

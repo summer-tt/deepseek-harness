@@ -2735,11 +2735,12 @@ describe('built-in conversation node Definitions', () => {
 
   it('associates a claimed steering message with its following recall', () => {
     const steering = textMessage('steering-reference', '@Research notes continue')
+    const draft = '@[Research notes](dsh-session:InNvdXJjZS1hIg) continue'
     const value = assembler([
       at(1, 'agent/inbox/spliced', {
         target: 'next-step',
         start: 0,
-        inserted: [steering],
+        inserted: [textMessage('steering-reference', draft)],
       }),
       at(2, 'agent/inbox/spliced', {
         target: 'next-step',
@@ -2761,6 +2762,7 @@ describe('built-in conversation node Definitions', () => {
 
     expect(node(snapshot(value), 'steering')?.data).toMatchObject({
       messageId: 'steering-reference',
+      referenceDraft: draft,
       referenceLabels: ['Research notes'],
     })
   })

@@ -64,6 +64,9 @@
       "path": "../../core/session"
     },
     {
+      "path": "../../context/session-reference"
+    },
+    {
       "path": "../../core/session-store"
     },
     {
