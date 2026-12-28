@@ -5,6 +5,10 @@ import { join } from 'node:path'
 import type { BrowserWindow, Display, Rectangle, Screen } from 'electron'
 import { z } from 'zod'
 import { DESKTOP_IPC, RESTORE_ARGUMENT, type RestoreStatus } from './ipc.ts'
+import {
+  allocatePositions, copyRect, mapRect, resolveGeometryGroup, sameRect, usableOnArea, usableOnAny,
+  type GeometryTriple, type MonitorArea,
+} from './window-geometry.ts'
 
 const preferences = z.strictObject({
   mode: z.enum(['all', 'last', 'new']), geometry: z.boolean(), layout: z.boolean(), reading: z.boolean(),
@@ -29,6 +33,9 @@ type Snapshot = z.infer<typeof snapshot>
 type Monitor = Pick<Display, 'id' | 'workArea'>
 type Screens = Pick<Screen, 'getDisplayMatching' | 'getAllDisplays' | 'getPrimaryDisplay'>
 
+const DEFAULT_NEW_WIDTH = 1280
+const DEFAULT_NEW_HEIGHT = 820
+
 /**
  * Map logical pixels only when the work area changes. Keep the title bar on the target display.
  * @param saved - Original window and display in device-independent pixels.
@@ -36,15 +43,7 @@ type Screens = Pick<Screen, 'getDisplayMatching' | 'getAllDisplays' | 'getPrimar
  * @returns Bounds clamped to the target work area.
  */
 export function mapBounds(saved: SavedWindow, target: Monitor): Rectangle {
-  const { area, bounds } = saved
-  const next = target.workArea
-  const ratioX = next.width / area.width
-  const ratioY = next.height / area.height
-  const width = Math.min(next.width, Math.max(520, Math.round(bounds.width * ratioX)))
-  const height = Math.min(next.height, Math.max(600, Math.round(bounds.height * ratioY)))
-  const x = Math.max(0, Math.min(next.width - width, Math.round((bounds.x - area.x) * ratioX)))
-  const y = Math.max(0, Math.min(next.height - height, Math.round((bounds.y - area.y) * ratioY)))
-  return { x: next.x + x, y: next.y + y, width, height }
+  return mapRect(saved.bounds, saved.area, target.workArea)
 }
 
 function readSnapshot(path: string): Snapshot | undefined {
@@ -54,6 +53,19 @@ function readSnapshot(path: string): Snapshot | undefined {
 
 function identities(value: Snapshot | undefined): string[] {
   return value ? [...value.windows, ...value.closed].map(item => item.id) : []
+}
+
+function withTriple(saved: SavedWindow, triple: GeometryTriple): SavedWindow {
+  return {
+    ...saved,
+    bounds: copyRect(triple.bounds),
+    display: triple.display,
+    area: copyRect(triple.area),
+  }
+}
+
+function tripleOf(saved: GeometryTriple): GeometryTriple {
+  return { bounds: copyRect(saved.bounds), display: saved.display, area: copyRect(saved.area) }
 }
 
 /** One writer per Desktop instance. Order is least to most recently focused. */
@@ -68,6 +80,10 @@ export class WindowRestore {
   private readonly owners = new Map<string, BrowserWindow>()
   private readonly secondary = new WeakSet<BrowserWindow>()
   private readonly screens: Screens
+  private readonly backupPool: SavedWindow[]
+  private readonly lastGood = new Map<string, GeometryTriple>()
+  private readonly resolvedForBind = new Map<string, SavedWindow>()
+  private readonly pendingFresh = new Map<string, GeometryTriple>()
   private pending: NodeJS.Timeout | undefined
   private healthy: NodeJS.Timeout | undefined
   private enabled = false
@@ -96,10 +112,19 @@ export class WindowRestore {
     const backup = readSnapshot(this.backup)
     this.firstLaunch = !existsSync(this.path) && !existsSync(this.backup)
     this.committed = primary ?? backup
+    this.backupPool = structuredClone(backup ? [...backup.windows, ...backup.closed] : [])
     this.data = structuredClone(this.committed ?? {
       version: 1, windows: [], closed: [], attempts: 0, savedAt: 0,
       options: { mode: 'all', geometry: true, layout: true, reading: true },
     })
+    if (this.data.options.geometry && this.data.windows.length > 0) {
+      const resolved = this.resolveGroup(this.data.windows, [])
+      this.data = {
+        ...this.data,
+        windows: this.data.windows.map((item, index) => withTriple(item, resolved[index] ?? tripleOf(item))),
+      }
+    }
+    for (const item of this.data.windows) this.lastGood.set(item.id, tripleOf(item))
     this.known = new Set([...identities(primary), ...identities(backup)])
     this.previous = this.data.windows
     this.protectedStartup = this.data.attempts >= 2 && this.data.options.mode !== 'new' && this.previous.length > 0
@@ -149,21 +174,160 @@ export class WindowRestore {
     const { layout, reading, geometry } = this.data.options
     const argument = `${RESTORE_ARGUMENT}${id}:${String(this.firstLaunch)}:${String(layout)}:${String(reading)}`
     this.firstLaunch = false
-    return { id, argument, ...(saved && geometry ? { bounds: this.bounds(saved) } : {}) }
+    if (!geometry) return { id, argument }
+    if (saved) {
+      const already = this.resolvedForBind.get(id)
+      const resolved = already ?? this.resolveGroup([saved], this.liveBounds(id))[0] ?? tripleOf(saved)
+      const item = withTriple(saved, resolved)
+      this.resolvedForBind.set(id, item)
+      return { id, argument, bounds: copyRect(item.bounds) }
+    }
+    const occupied = [...this.liveBounds(undefined), ...this.liveUnboundFresh()]
+    if (occupied.length === 0) return { id, argument }
+    const online = this.onlineMonitors()
+    const target = this.primaryMonitor(online)
+    const width = Math.min(target.workArea.width, DEFAULT_NEW_WIDTH)
+    const height = Math.min(target.workArea.height, DEFAULT_NEW_HEIGHT)
+    const allocated = allocatePositions([{
+      id, width, height, area: copyRect(target.workArea),
+      anchor: { x: target.workArea.x, y: target.workArea.y, width, height },
+    }], occupied)
+    const bounds = allocated.get(id) ?? { x: target.workArea.x, y: target.workArea.y, width, height }
+    this.pendingFresh.set(id, { bounds: copyRect(bounds), display: target.id, area: copyRect(target.workArea) })
+    return { id, argument, bounds: copyRect(bounds) }
   }
 
-  private bounds(saved: SavedWindow): Rectangle {
-    const target = this.screens.getAllDisplays().find(item => item.id === saved.display) ?? this.screens.getPrimaryDisplay()
-    return mapBounds(saved, target)
+  private onlineMonitors(): MonitorArea[] {
+    const raw = this.screens.getAllDisplays()
+    const online: MonitorArea[] = []
+    for (const item of raw) {
+      if (item.workArea.width > 0 && item.workArea.height > 0) online.push({ id: item.id, workArea: item.workArea })
+    }
+    return online
+  }
+
+  private primaryMonitor(online: readonly MonitorArea[]): MonitorArea {
+    const single = online.length === 1 ? online[0] : undefined
+    if (single) return single
+    const primaryDisplay = this.screens.getPrimaryDisplay()
+    const primary: MonitorArea = { id: primaryDisplay.id, workArea: primaryDisplay.workArea }
+    if (online.length === 0) return primary
+    return online.find(item => item.id === primary.id) ?? primary
+  }
+
+  private resolveGroup(entries: readonly SavedWindow[], occupied: readonly Rectangle[]): GeometryTriple[] {
+    const online = this.onlineMonitors()
+    const primary = this.primaryMonitor(online)
+    if (online.length === 0) online.push(primary)
+    return resolveGeometryGroup(entries, online, primary, {
+      backupPool: this.backupPool,
+      lastGood: this.lastGood,
+      occupied,
+    })
+  }
+
+  private matchedUsableArea(bounds: Rectangle): MonitorArea | undefined {
+    const matched = this.screens.getDisplayMatching(bounds)
+    if (matched.workArea.width > 0 && matched.workArea.height > 0 && usableOnArea(bounds, matched.workArea)) {
+      return { id: matched.id, workArea: matched.workArea }
+    }
+    const online = this.onlineMonitors()
+    for (const item of online) {
+      if (usableOnArea(bounds, item.workArea)) return item
+    }
+    return undefined
+  }
+
+  private collectLive(exclude: (id: string) => boolean): Rectangle[] {
+    const online = this.onlineMonitors()
+    const areas = online.map(item => item.workArea)
+    const result: Rectangle[] = []
+    for (const [id, owner] of this.owners) {
+      if (!exclude(id) || owner.isDestroyed()) continue
+      const queued = this.introducing.get(owner)
+      if (queued) {
+        result.push(queued.bounds)
+        continue
+      }
+      const native = owner.getNormalBounds()
+      if (usableOnAny(native, areas)) {
+        result.push(native)
+        continue
+      }
+      const known = this.lastGood.get(id)
+      if (known) result.push(known.bounds)
+    }
+    return result
+  }
+
+  private liveBounds(excludeId?: string): Rectangle[] {
+    return this.collectLive(id => id !== excludeId)
+  }
+
+  private liveUnboundFresh(): Rectangle[] {
+    const result: Rectangle[] = []
+    for (const [id, triple] of this.pendingFresh) {
+      if (!this.owners.has(id)) result.push(triple.bounds)
+    }
+    return result
+  }
+
+  private allocateAround(
+    target: MonitorArea, id: string, width: number, height: number, anchor: Rectangle, excludeId: string,
+  ): GeometryTriple {
+    const area = target.workArea
+    const others = this.liveBounds(excludeId)
+    const bounds = allocatePositions([{ id, width, height, area, anchor }], others).get(id)
+      ?? { x: area.x, y: area.y, width: Math.min(width, area.width), height: Math.min(height, area.height) }
+    return { bounds, display: target.id, area }
+  }
+
+  private rememberGood(id: string, bounds: Rectangle, area: MonitorArea): void {
+    const current = this.lastGood.get(id)
+    if (!current || current.display !== area.id || !sameRect(current.bounds, bounds) || !sameRect(current.area, area.workArea)) {
+      this.lastGood.set(id, { bounds: copyRect(bounds), display: area.id, area: copyRect(area.workArea) })
+    }
+    this.pendingFresh.delete(id)
   }
 
   private capture(id: string, window: BrowserWindow): SavedWindow {
     const queued = this.introducing.get(window)
     if (queued) return queued
+    const secondary = this.secondary.has(window)
+    const modes = {
+      fullscreen: window.isFullScreen(), maximized: window.isMaximized(), minimized: window.isMinimized(),
+    }
     const bounds = window.getNormalBounds()
-    const display = this.screens.getDisplayMatching(bounds)
-    return { id, secondary: this.secondary.has(window), bounds, display: display.id, area: display.workArea,
-      fullscreen: window.isFullScreen(), maximized: window.isMaximized(), minimized: window.isMinimized() }
+    const ownerArea = this.matchedUsableArea(bounds)
+    if (ownerArea) {
+      this.rememberGood(id, bounds, ownerArea)
+      return { id, secondary, bounds: copyRect(bounds), display: ownerArea.id, area: copyRect(ownerArea.workArea), ...modes }
+    }
+    const knownGood = this.lastGood.get(id)
+    if (knownGood) {
+      return {
+        id, secondary, bounds: copyRect(knownGood.bounds), display: knownGood.display, area: copyRect(knownGood.area), ...modes,
+      }
+    }
+    const matched = this.screens.getDisplayMatching(bounds)
+    const target: MonitorArea = matched.workArea.width > 0 && matched.workArea.height > 0
+      ? { id: matched.id, workArea: matched.workArea }
+      : this.primaryMonitor(this.onlineMonitors())
+    const allocated = this.allocateAround(target, id, bounds.width, bounds.height, bounds, id)
+    this.rememberGood(id, allocated.bounds, target)
+    return {
+      id, secondary, bounds: copyRect(allocated.bounds), display: allocated.display, area: copyRect(allocated.area), ...modes,
+    }
+  }
+
+  /** Track usable geometry on move/resize without reading mode flags, allocating or calling capture. */
+  private rememberGeometry(id: string, window: BrowserWindow): void {
+    if (window.isDestroyed() || this.introducing.has(window)) return
+    const bounds = window.getNormalBounds()
+    const known = this.lastGood.get(id)
+    if (known && sameRect(known.bounds, bounds) && usableOnArea(known.bounds, known.area)) return
+    const area = this.matchedUsableArea(bounds)
+    if (area) this.rememberGood(id, bounds, area)
   }
 
   /**
@@ -175,11 +339,26 @@ export class WindowRestore {
    */
   bind(id: string, window: BrowserWindow, saved?: SavedWindow, secondary = saved?.secondary ?? false): void {
     this.owners.set(id, window)
+    const preassigned = this.pendingFresh.get(id)
+    this.pendingFresh.delete(id)
     if (secondary) this.secondary.add(window)
-    if (saved) this.introducing.set(window, saved)
+    const geometry = this.data.options.geometry
+    const resolved = saved && geometry
+      ? this.resolvedForBind.get(id) ?? withTriple(saved, this.resolveGroup([saved], this.liveBounds(id))[0] ?? tripleOf(saved))
+      : undefined
+    this.resolvedForBind.delete(id)
+    if (resolved) {
+      this.introducing.set(window, resolved)
+      this.rememberGood(id, resolved.bounds, { id: resolved.display, workArea: resolved.area })
+    } else if (geometry && preassigned) {
+      this.lastGood.set(id, { bounds: copyRect(preassigned.bounds), display: preassigned.display, area: copyRect(preassigned.area) })
+    } else if (geometry) {
+      this.rememberGeometry(id, window)
+    }
     this.known.add(id)
     this.data.closed = this.data.closed.filter(item => item.id !== id)
     const schedule = (): void => {
+      this.rememberGeometry(id, window)
       if (!this.enabled || this.paused || this.suspended()) return
       clearTimeout(this.pending)
       this.pending = setTimeout(() => { this.save() }, 300)
@@ -191,7 +370,14 @@ export class WindowRestore {
     })
     window.on('move', schedule).on('resize', schedule).on('maximize', schedule).on('unmaximize', schedule)
       .on('minimize', schedule).on('restore', schedule).on('enter-full-screen', schedule).on('leave-full-screen', schedule)
-    window.once('closed', () => { this.owners.delete(id); this.introducing.delete(window) })
+    window.once('closed', () => {
+      if (this.owners.get(id) === window) this.owners.delete(id)
+      this.introducing.delete(window)
+      if (!this.data.windows.some(item => item.id === id) && !this.data.closed.some(item => item.id === id)) {
+        this.lastGood.delete(id)
+        this.resolvedForBind.delete(id)
+      }
+    })
     this.save()
   }
 
@@ -295,6 +481,11 @@ export class WindowRestore {
     this.previous = []
     this.committed = structuredClone(empty)
     this.data = empty
+    this.lastGood.clear()
+    this.resolvedForBind.clear()
+    this.pendingFresh.clear()
+    this.introducing.clear()
+    this.backupPool.length = 0
     this.discard([...this.known])
     for (const id of this.owners.keys()) this.known.add(id)
   }
@@ -307,7 +498,11 @@ export class WindowRestore {
     const display = this.screens.getDisplayMatching(owner.getBounds())
     for (const [id, window] of this.owners) {
       const saved = this.capture(id, window)
-      if (saved.display !== display.id) window.setBounds(mapBounds(saved, display))
+      if (saved.display !== display.id) {
+        const next = mapBounds(saved, display)
+        window.setBounds(next)
+        this.lastGood.set(id, { bounds: copyRect(next), display: display.id, area: copyRect(display.workArea) })
+      }
     }
     this.save()
   }
@@ -323,15 +518,29 @@ export class WindowRestore {
     if (!targets.length) return
     if (this.paused && reopen) return
     const wasPaused = this.paused
+    const geometry = this.data.options.geometry
+    let resolvedList = targets
+    if (geometry) {
+      const targetIds = new Set(targets.map(item => item.id))
+      const resolvedGeometry = this.resolveGroup(targets, this.collectLive(id => !targetIds.has(id)))
+      resolvedList = targets.map((item, index) => withTriple(item, resolvedGeometry[index] ?? tripleOf(item)))
+    }
     this.paused = true
     try {
-      for (const saved of targets) {
+      for (const saved of resolvedList) {
         const window = this.owners.get(saved.id)
-        if (!window) open(saved)
-        else if (this.data.options.geometry) {
+        if (!window) {
+          if (!geometry) {
+            open(saved)
+          } else {
+            this.resolvedForBind.set(saved.id, saved)
+            try { open(saved) } finally { this.resolvedForBind.delete(saved.id) }
+          }
+        } else if (geometry) {
+          this.rememberGood(saved.id, saved.bounds, { id: saved.display, workArea: saved.area })
           if (window.isMinimized()) window.restore()
           if (window.isMaximized()) window.unmaximize()
-          window.setBounds(this.bounds(saved))
+          window.setBounds(copyRect(saved.bounds))
           if (window.isFullScreen() && !saved.fullscreen) window.setFullScreen(false)
           this.showMode(window, saved)
         }
@@ -370,7 +579,12 @@ export class WindowRestore {
 
   private discard(ids: string[]): void {
     if (!ids.length) return
-    for (const id of ids) this.known.delete(id)
+    for (const id of ids) {
+      this.known.delete(id)
+      this.lastGood.delete(id)
+      this.resolvedForBind.delete(id)
+      this.pendingFresh.delete(id)
+    }
     for (const window of this.owners.values()) {
       if (!window.isDestroyed()) window.webContents.send(DESKTOP_IPC.windowDiscard, ids)
     }

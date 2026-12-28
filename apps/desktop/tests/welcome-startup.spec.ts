@@ -54,6 +54,17 @@ vi.mock('../src/crash-report.ts', async importOriginal => ({
   pruneCrashReports: vi.fn(async () => {}),
 }))
 vi.mock('electron', () => ({
+  screen: {
+    getPrimaryDisplay: () => ({ id: 1,
+      bounds: { x: 0, y: 0, width: 1920, height: 1080 },
+      workArea: { x: 0, y: 0, width: 1920, height: 1080 } }),
+    getDisplayMatching: () => ({ id: 1,
+      bounds: { x: 0, y: 0, width: 1920, height: 1080 },
+      workArea: { x: 0, y: 0, width: 1920, height: 1080 } }),
+    getAllDisplays: () => [{ id: 1,
+      bounds: { x: 0, y: 0, width: 1920, height: 1080 },
+      workArea: { x: 0, y: 0, width: 1920, height: 1080 } }],
+  },
   clipboard: { writeText: state.copy },
   app: {
     isPackaged: false,
@@ -83,6 +94,9 @@ vi.mock('electron', () => ({
     on() { return this }
     isDestroyed() { return false }
     isMinimized() { return false }
+    getNormalBounds() { return { x: 100, y: 100, width: 1280, height: 820 } }
+    isFullScreen() { return false }
+    isMaximized() { return false }
     isVisible() { return this.visible }
     isFocused() { return this.visible }
     private visible = false
