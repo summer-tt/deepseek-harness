@@ -55,6 +55,8 @@ export function SessionPanelToggle({
   const open = available && shown
   const running = island.filter(part => part.count !== 0)
   const hasRunning = running.length > 0
+  const activity = running.map(({ title, count }) => count === undefined ? title : t('island.part', { title, count }))
+    .join(t('island.separator'))
   const summarized = available && hasRunning && !open
   const label = available ? t(open ? 'toggle.hide' : 'toggle.show') : t('toggle.unavailable')
   const nameId = useId()
@@ -98,6 +100,7 @@ export function SessionPanelToggle({
         aria-disabled={available ? undefined : true}
         aria-labelledby={labelledBy}
         data-session-panel-toggle=""
+        data-header-activity={activity}
         data-running={hasRunning ? '' : undefined}
         onClick={onToggle}
       >
@@ -120,7 +123,7 @@ export function SessionPanelToggle({
         <span id={nameId} className={css.name}>{t('panel.name')}</span>
         {summarized && (
           <span id={islandId} className={css.name}>
-            {running.map(({ title, count }) => count === undefined ? title : t('island.part', { title, count })).join(t('island.separator'))}
+            {activity}
           </span>
         )}
         <span ref={glowRef} className={css.glow} aria-hidden="true">

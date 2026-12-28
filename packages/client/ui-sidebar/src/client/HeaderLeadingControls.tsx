@@ -46,6 +46,7 @@ export function HeaderLeadingControls({
       {desktop && canStartSession && (
         <Tooltip label={t('session.new.label')} shortcutKeys={newShortcut?.keys} delayMs={500}>
           <button
+            data-header-new-session=""
             type="button"
             className={css.iconButton}
             aria-label={t('session.new.label')}
