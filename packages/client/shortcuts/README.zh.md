@@ -27,7 +27,11 @@ Windows 在修饰键之间及第一个普通键之前使用 ` + `。Windows 和 
 <a id="use-this-package"></a>
 ## 使用此包
 
-Web 应用 bundle 自动挂载此包。功能插件在 `ctx.effect()` 中通过 `ctx.shortcuts` 注册命令。每个命令为 `desktop:macos`、`desktop:windows`、`desktop:linux`、`web:macos`、`web:windows` 和 `web:linux` 显式声明默认值；省略的配置不绑定按键。服务接收物理 `code`，按设备展开 `primary`，并拒绝重复 ID 和任一支持配置中重叠的默认键位。同一可观察目录提供名称、键帽、已修改标记和键位冲突。命令 owner 在执行操作前解析当前目标。
+Web 应用 bundle 自动挂载此包。功能插件在 `ctx.effect()` 中通过 `ctx.shortcuts` 注册命令。每个命令为 `desktop:macos`、`desktop:windows`、`desktop:linux`、`web:macos`、`web:windows` 和 `web:linux` 显式声明默认值。省略的配置不绑定按键。服务接收物理 `code`，按设备展开 `primary`，并拒绝重复 ID 和普通命令之间重叠的默认键位。同一可观察目录提供名称、键帽、已修改标记和键位冲突。命令所属插件在执行操作前解析当前目标。
+
+如果快捷键只在面板获得焦点时生效，先检查服务是否满足 `scopedVersion === 1` 且提供 `registerScoped()`。调用 `registerScoped()` 注册本地命令时，指定 `dispatch: 'local'`、带命名空间的 `scope`（例如 `example.menu`）和返回本地化名称的 `scopeLabel()`。在面板自身设置 `data-shortcut-scope="example.menu"`，通过 Portal 挂载的面板也一样。每条命令只注册一次，通过 `context.target` 找到获得焦点的面板实例。旧客户端跳过快捷键注册，保留面板控件。未注册命令的自定义绑定保留但不生效。作用域随命令注册，无需修改偏好设置的存储格式。
+
+每个元素最多声明一个作用域。服务从焦点所在的最内层作用域开始，逐层向外查找，最后尝试普通本地命令。只有 `pass` 允许继续查找。面板暂时无法执行操作时，可返回 `blocked` 阻止按键继续传递。作用域命令需要一个普通键和至少一个 Shift 以外的修饰键，也可额外按住 Shift。不同作用域的命令、作用域命令与普通本地命令可以共用同一组合。同一作用域内的命令、原生绑定、固定操作和重叠的双键组合仍按冲突处理。
 
 功能插件通过 `registerFixed()` 贡献只读序列，通过 `observeFixedInput()` 观察局部控件处理后的输入。固定操作行随所属注册和语言变化；owner 可使用 `application` 展示分组，操作仍不可编辑。每个操作至少声明一个物理按键组合，不保存覆盖配置。这些组合参与冲突校验，不能分配给可编辑命令。Host 的 `stopSequenceMs` 配置控制连续两次 Esc 的最大间隔，默认为 500 毫秒，只接受 1 至 2,147,483,646 的整数，确保过期计时不超过浏览器定时器上限。它是 Host 条目 Config 中的 volatile 字段，因此在 `cordis.yml` 中修改后，已打开页面上服务的 `stopSequenceMs` 无需重新挂载插件即返回最新值；Conversation 的停止快捷键在每次第一下 Escape 时读取，因此修改从下一次停止序列开始生效。
 

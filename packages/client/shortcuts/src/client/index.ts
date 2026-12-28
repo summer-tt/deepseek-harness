@@ -6,14 +6,14 @@ import type { SyncedConfig, SyncedConfigRef } from '@deepseek-ai/dsh-client-conf
 import type { ShortcutsConfig } from '../types.ts'
 import { ShortcutRegistry } from './registry.ts'
 import { detectEnvironment, installKeyboard } from './dom.ts'
-import { bindingIssue, initialShortcutConfig, normalizeBinding, overlappingBindings, presentBinding } from '../protocol.ts'
+import { bindingIssue, bindingsConflict, initialShortcutConfig, normalizeBinding, overlappingBindings, presentBinding } from '../protocol.ts'
 import type { DesktopKeyboardApi, DesktopShortcutsApi, ShortcutSaveResult } from '../protocol.ts'
 import { desktopShortcutStorage, webShortcutStorage } from './storage.ts'
-import type { Shortcuts } from './types.ts'
+import type { ScopedShortcutCommand, Shortcuts } from './types.ts'
 import type { ShortcutFixedInput } from './types.ts'
 import { installNativeKeyboard } from './native.ts'
 
-export type { ShortcutCatalogEntry, ShortcutCommand, ShortcutContext, ShortcutGesture, Shortcuts } from './types.ts'
+export type { ScopedShortcutCommand, ShortcutCatalogEntry, ShortcutCommand, ShortcutContext, ShortcutGesture, Shortcuts } from './types.ts'
 export type { ShortcutFixedInput, ShortcutFixedCommand, ShortcutFixedCatalogEntry } from './types.ts'
 export type { ShortcutBinding, ShortcutCommandId, ShortcutPlatform, ShortcutRuntime } from '../protocol.ts'
 
@@ -30,6 +30,7 @@ const ABSENT_STOP_SEQUENCE_MS = 500
 /** Cordis keyboard provider; Desktop startup requires its native keyboard bridge. */
 export default class ShortcutsService extends Service implements Shortcuts {
   static inject = ['locale']
+  readonly scopedVersion = 1
   readonly runtime: Shortcuts['runtime']
   readonly platform: Shortcuts['platform']
   readonly catalog: Shortcuts['catalog']
@@ -91,6 +92,12 @@ export default class ShortcutsService extends Service implements Shortcuts {
     return () => { off(); this.syncDefinitions() }
   }
 
+  registerScoped(command: ScopedShortcutCommand): () => void {
+    const off = this.registry.registerScoped(command)
+    this.syncDefinitions()
+    return () => { off(); this.syncDefinitions() }
+  }
+
   registerFixed(command: Parameters<Shortcuts['registerFixed']>[0]): () => void {
     const off = this.registry.registerFixed(command)
     this.syncDefinitions()
@@ -123,7 +130,7 @@ export default class ShortcutsService extends Service implements Shortcuts {
       keys: presentBinding(normalized, this.platform).keys,
       issue: normalized === null ? null : bindingIssue(normalized, this.runtime, this.platform, policy),
       conflicts: normalized === null ? [] : [...this.catalog.getSnapshot().filter(row => row.binding !== null
-        && overlappingBindings(row.binding, normalized)).map(row => row.id),
+        && bindingsConflict(row.binding, normalized, row, policy ?? {})).map(row => row.id),
       ...this.fixedCatalog.getSnapshot().filter(row => row.bindings.some(binding => overlappingBindings(binding, normalized)))
         .map(row => row.id)] }
   }

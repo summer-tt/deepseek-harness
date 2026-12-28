@@ -56,6 +56,8 @@ export function installKeyboard(window: Window, shortcuts: Pick<ShortcutRegistry
     attributes: true, attributeFilter: ['role', 'aria-modal', 'data-menu-popup'], attributeOldValue: true })
   // The composition guard consumes a closing keydown. Both phases must see the same answer.
   const composing = new WeakSet<KeyboardEvent>()
+  // A local pass during editor capture is final. Non-local commands still run after editor handling.
+  const localChecked = new WeakSet<KeyboardEvent>()
   const contextOf = (event: KeyboardEvent): ShortcutContext => {
     const target = event.composedPath().find(value => value instanceof Element)
     const element = target instanceof Element ? target : document.activeElement
@@ -72,6 +74,7 @@ export function installKeyboard(window: Window, shortcuts: Pick<ShortcutRegistry
       || composing.has(event) || deadKey || event.key === 'Dead' || event.getModifierState('AltGraph')) return false
     const context = contextOf(event)
     if (context.region !== 'editable' || context.modal !== null) return false
+    localChecked.add(event)
     return shortcuts.dispatch(gestureOf(event, false), context, () => {
       event.preventDefault()
       event.stopPropagation()
@@ -115,12 +118,13 @@ export function installKeyboard(window: Window, shortcuts: Pick<ShortcutRegistry
     }
     fixed?.({ type: 'keydown', gesture, context, consume })
     if (native) {
+      if (localChecked.has(event)) return
       shortcuts.dispatch({ ...gesture, composing: guarded || (isDead && !commandDeadKey),
         defaultPrevented: event.defaultPrevented }, context, consume, 'local')
       return
     }
     shortcuts.dispatch({ ...gesture, composing: guarded || (isDead && !commandDeadKey),
-      defaultPrevented: event.defaultPrevented }, context, consume)
+      localChecked: localChecked.has(event), defaultPrevented: event.defaultPrevented }, context, consume)
   }
   document.addEventListener('compositionstart', reset, true)
   document.addEventListener('compositionend', reset, true)

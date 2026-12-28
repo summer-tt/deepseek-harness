@@ -20,11 +20,13 @@ export interface ShortcutDefinition {
   readonly fixed?: readonly [ShortcutBinding, ...ShortcutBinding[]]
   /** Input dispatch owner; local commands are delivered by the DOM adapter instead of native interception. */
   readonly dispatch?: ShortcutDispatch
+  /** One focus owner per DOM element, selected through data-shortcut-scope. */
+  readonly scope?: string
   /** Permit unmodified ordinary letter and digit bindings only while the page region owns input. */
   readonly unmodified?: ShortcutUnmodified
 }
 /** Command metadata that constrains candidate binding validation. */
-export type ShortcutBindingPolicy = Pick<ShortcutDefinition, 'dispatch' | 'unmodified'>
+export type ShortcutBindingPolicy = Pick<ShortcutDefinition, 'dispatch' | 'unmodified' | 'scope'>
 /** Validation failures select localized copy in the UI. */
 export type BindingIssue = 'reserved' | 'unsupported-browser' | 'modifier-required' | 'unsupported-key'
 /** A conflicting row keeps its requested binding visible but cannot execute it. */
@@ -41,6 +43,15 @@ export type ShortcutEdit = { type: 'set'; id: ShortcutCommandId; binding: Shortc
 
 const record = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value)
 const commandPattern = /^[a-z][a-zA-Z0-9-]*(?:\.[a-zA-Z][a-zA-Z0-9-]*)+$/u
+
+/**
+ * Validate the same namespaced scope identifier in the renderer and Desktop main.
+ * @param value - scope from command registration or IPC.
+ * @returns whether the value is a single namespaced identifier.
+ */
+export function isShortcutScope(value: unknown): value is string {
+  return typeof value === 'string' && commandPattern.test(value)
+}
 
 /**
  * Validate JSON binding fields before normalization; unknown fields are rejected to prevent lossy rewrites.
@@ -107,6 +118,12 @@ export function parseShortcutDocument(raw: string | null): ShortcutDocument | 'i
 export function bindingIssue(binding: NormalizedBinding, runtime: ShortcutRuntime, platform: ShortcutPlatform,
   policy?: ShortcutBindingPolicy): BindingIssue | null {
   const { code, modifiers } = binding
+  if (policy?.scope !== undefined) {
+    if (policy.dispatch !== 'local' || policy.unmodified !== undefined || !isShortcutScope(policy.scope)) return 'reserved'
+    // The DOM adapter receives one physical key. Leave typing and selection to the focused editor.
+    if (binding.secondCode !== undefined) return 'unsupported-key'
+    if (modifiers.every(modifier => modifier === 'shift')) return 'modifier-required'
+  }
   if (policy?.unmodified === 'page-only' && modifiers.length === 0) {
     if (binding.secondCode === undefined && /^(Key[A-Z]|Digit[0-9])$/u.test(code)) return null
     return 'modifier-required'
@@ -158,15 +175,23 @@ export function effectiveShortcuts(definitions: readonly ShortcutDefinition[], d
     const modified = Object.hasOwn(overrides, id)
     const candidate = modified ? overrides[id] : resolveShortcutDefault({ id, defaults }, runtime, platform)
     const binding = candidate == null ? null : normalizeBinding(candidate, platform)
-    return { id, binding, modified, issue: binding === null ? null : bindingIssue(binding, runtime, platform, definition) }
+    return { definition, id, binding, modified, issue: binding === null ? null : bindingIssue(binding, runtime, platform, definition) }
   })
-  return rows.map((row) => {
+  return rows.map(({ definition, ...row }) => {
     const binding = row.binding
     return { ...row, conflicts: binding === null ? [] : [...new Set([...rows.filter(other => other.id !== row.id
-      && other.binding !== null && other.issue === null && overlappingBindings(other.binding, binding)
-      && (!row.modified || other.modified)).map(other => other.id),
+      && other.binding !== null && other.issue === null && bindingsConflict(other.binding, binding, other.definition, definition)
+      && losesTo(definition, row.modified, other.definition, other.modified)).map(other => other.id),
     ...fixed.filter(other => overlappingBindings(other.binding, binding)).map(other => other.id)])] }
   })
+}
+
+// A dormant panel override must never disable a newly installed native accelerator.
+// Preserve the existing explicit-over-default rule for ordinary commands.
+function losesTo(owner: ShortcutDefinition, modified: boolean, other: ShortcutDefinition, otherModified: boolean): boolean {
+  if (owner.scope !== undefined && other.dispatch !== 'local') return true
+  if (other.scope !== undefined && owner.dispatch !== 'local') return false
+  return !modified || otherModified
 }
 
 /**
@@ -179,6 +204,21 @@ export function overlappingBindings(left: NormalizedBinding, right: NormalizedBi
   if (left.modifiers.join('+') !== right.modifiers.join('+')) return false
   if (left.secondCode !== undefined && right.secondCode !== undefined) return bindingKey(left) === bindingKey(right)
   return [left.code, left.secondCode].some(code => code !== undefined && (code === right.code || code === right.secondCode))
+}
+
+/**
+ * Only single-key DOM commands can share a gesture. Each focused ancestor has one
+ * scope, so two distinct scopes on the same focus path always have a strict order.
+ * @param left - candidate binding.
+ * @param right - existing binding.
+ * @param a - candidate dispatch policy.
+ * @param b - existing dispatch policy.
+ * @returns whether the owners would compete for input at the same priority.
+ */
+export function bindingsConflict(left: NormalizedBinding, right: NormalizedBinding,
+  a: ShortcutBindingPolicy, b: ShortcutBindingPolicy): boolean {
+  return overlappingBindings(left, right) && (left.secondCode !== undefined || right.secondCode !== undefined
+    || a.dispatch !== 'local' || b.dispatch !== 'local' || a.scope === b.scope)
 }
 
 /**
@@ -233,7 +273,9 @@ export function parseShortcutDefinitions(value: unknown): readonly ShortcutDefin
   for (const entry of value) {
     if (!record(entry) || typeof entry.id !== 'string' || !commandPattern.test(entry.id) || ids.has(entry.id)
       || !record(entry.defaults) || Object.keys(entry).some(key => key !== 'id' && key !== 'defaults' && key !== 'fixed'
-        && key !== 'dispatch' && key !== 'unmodified')
+        && key !== 'dispatch' && key !== 'unmodified' && key !== 'scope')
+      || (Object.hasOwn(entry, 'scope') && (!isShortcutScope(entry.scope) || entry.dispatch !== 'local'
+        || Object.hasOwn(entry, 'fixed') || Object.hasOwn(entry, 'unmodified')))
       || (Object.hasOwn(entry, 'dispatch') && entry.dispatch !== 'native' && entry.dispatch !== 'local')
       || (Object.hasOwn(entry, 'unmodified') && entry.unmodified !== 'page-only')
       || (Object.hasOwn(entry, 'unmodified') && entry.dispatch !== 'local')) throw new Error('Invalid shortcut definition')
@@ -251,14 +293,14 @@ export function parseShortcutDefinitions(value: unknown): readonly ShortcutDefin
   const definitions = value as ShortcutDefinition[]
   for (const runtime of ['desktop', 'web'] as const) {
     for (const platform of ['macos', 'windows', 'linux'] as const) {
-      const bindings: NormalizedBinding[] = []
+      const bindings: { binding: NormalizedBinding; owner: ShortcutDefinition }[] = []
       for (const entry of definitions) {
         const binding = resolveShortcutDefault(entry, runtime, platform)
         if (binding === undefined) continue
         const normalized = normalizeBinding(binding, platform)
-        if (bindings.some(other => overlappingBindings(other, normalized))
+        if (bindings.some(other => bindingsConflict(other.binding, normalized, other.owner, entry))
           || bindingIssue(normalized, runtime, platform, entry) !== null) throw new Error('Conflicting or reserved shortcut default')
-        bindings.push(normalized)
+        bindings.push({ binding: normalized, owner: entry })
       }
     }
   }

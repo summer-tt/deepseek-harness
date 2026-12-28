@@ -44,6 +44,7 @@ EditorProps) {
   const desktopChords = runtime === 'desktop' && (platform === 'macos' || platform === 'windows')
   const targetId = target.id
   const targetPolicy = { ...(target.dispatch === undefined ? {} : { dispatch: target.dispatch }),
+    ...(target.scope === undefined ? {} : { scope: target.scope }),
     ...(target.unmodified === undefined ? {} : { unmodified: target.unmodified }) }
   const stale = revision !== config.revision
   const report = (text: string): void => { setMessage(text); onError(text) }
@@ -153,7 +154,7 @@ EditorProps) {
       document.removeEventListener('compositionstart', blur, true)
       void recording(false).catch(() => { /* The owning window may already be closed. */ })
     }
-  }, [describeBinding, recording, t, targetId, target.dispatch, target.unmodified, runtime, platform, desktopChords])
+  }, [describeBinding, recording, t, targetId, target.dispatch, target.scope, target.unmodified, runtime, platform, desktopChords])
   useEffect(() => {
     const element = recorder.current
     if (nativeReady && element !== null) focusWithoutRing(element)

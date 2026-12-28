@@ -1,9 +1,60 @@
 import { describe, expect, it } from 'vitest'
 import { bindingIssue, editShortcutDocument, effectiveShortcuts, normalizeBinding, overlappingBindings, parseBinding,
-  parseShortcutDefinitions, parseShortcutDocument, parseShortcutEdit } from '../src/protocol.ts'
+  parseShortcutDefinitions, parseShortcutDocument, parseShortcutEdit, ShortcutPersistence } from '../src/protocol.ts'
 import type { ShortcutCommandId, ShortcutDefinition, ShortcutDocument } from '../src/protocol.ts'
 
 const id = (value: string) => value as ShortcutCommandId
+describe('focus-scoped local shortcuts', () => {
+  const key = { code: 'KeyD', modifiers: ['control'] as const }
+  const page = { id: id('test.scroll'), defaults: { 'desktop:macos': key }, dispatch: 'local' } as const
+  const menu = { ...page, id: id('test.cycle'), scope: 'test.menu' }
+  const empty = { schemaVersion: 1, profiles: {} } as const
+
+  it('preserves local sharing through IPC, edit, restart, plugin removal and reset', async () => {
+    let stored: string | null = null
+    const catalog = parseShortcutDefinitions([page, menu, { ...menu, id: id('test.nested'), scope: 'test.inner' }])
+    const persistence = new ShortcutPersistence({ read: () => stored, write: (value) => { stored = value } },
+      'desktop', 'macos', false, () => {})
+    persistence.setDefinitions(catalog)
+    let state = await persistence.readCurrent()
+    for (const edit of [{ type: 'set', id: menu.id, binding: null }, { type: 'set', id: menu.id, binding: key },
+      { type: 'reset', id: menu.id }, { type: 'reset-all' }] as const) {
+      const result = await persistence.edit(edit, state.revision)
+      expect(result.status).toBe('saved')
+      state = result.snapshot
+      expect(parseShortcutDocument(stored)).toEqual(state.document)
+      expect(stored).not.toContain('test.menu')
+      const rows = effectiveShortcuts(catalog, state.document, 'desktop', 'macos')
+      expect(rows.map(row => row.conflicts)).toEqual([[], [], []])
+      expect(rows[1]?.binding).toEqual(edit.type === 'set' ? edit.binding : key)
+      expect(effectiveShortcuts([page], state.document, 'desktop', 'macos')[0]?.binding).toEqual(key)
+    }
+    persistence.dispose()
+  })
+
+  it('keeps native accelerators active when a dormant scoped override returns', () => {
+    const document = editShortcutDocument(empty, { type: 'set', id: menu.id, binding: key }, 'desktop', 'macos')
+    const catalog = parseShortcutDefinitions([{ ...menu, defaults: {} }, { ...page, dispatch: 'native' }])
+    expect(effectiveShortcuts(catalog, document, 'desktop', 'macos').map(row => row.conflicts)).toEqual([[page.id], []])
+  })
+
+  it('rejects ambiguous owners and keeps fixed actions reserved', () => {
+    for (const invalid of [{ ...menu, scope: 'bad scope' }, { ...menu, dispatch: 'native' },
+      { ...menu, unmodified: 'page-only' }, { ...menu, defaults: {}, fixed: [key] },
+      { ...menu, defaults: { 'desktop:macos': { ...key, secondCode: 'KeyF' } } },
+      { ...menu, defaults: { 'desktop:macos': { ...key, modifiers: ['shift'] } } }]) {
+      expect(() => parseShortcutDefinitions([invalid])).toThrow()
+    }
+    for (const other of [{ ...page, scope: menu.scope }, { ...page, dispatch: 'native' },
+      { ...page, defaults: { 'desktop:macos': { ...key, secondCode: 'KeyF' } } }]) {
+      expect(() => parseShortcutDefinitions([menu, other])).toThrow(/Conflicting/)
+    }
+    const fixed = { id: page.id, defaults: {}, fixed: [key] } as const
+    expect(effectiveShortcuts([menu, fixed], empty, 'desktop', 'macos')[0]?.conflicts).toEqual([page.id])
+    expect(effectiveShortcuts([menu], empty, 'web', 'macos')[0]?.binding).toBeNull()
+  })
+})
+
 it('distinguishes identical two-key chords from pairs sharing only one key', () => {
   const left = { code: 'KeyA', secondCode: 'KeyB', modifiers: [] }
   expect(overlappingBindings(left, { code: 'KeyB', secondCode: 'KeyA', modifiers: [] })).toBe(true)

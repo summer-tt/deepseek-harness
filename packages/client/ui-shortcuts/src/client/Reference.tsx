@@ -143,6 +143,7 @@ export function ShortcutReference({
   const entryIndex = useMemo(() => new TextSearchIndex([
     ...catalog.map(row => ({
       ...row,
+      label: row.scope === undefined ? row.label : `${row.label} · ${row.scopeLabel ?? row.scope}`,
       names: [...row.aliases, row.keys.filter(key => key !== '+').join('+'), row.keys.filter(key => key !== '+').join(''), row.aria ?? '', row.aria?.replace('Meta', 'Cmd') ?? ''],
       group: 'application' as const,
     })),

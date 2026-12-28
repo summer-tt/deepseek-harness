@@ -38,6 +38,13 @@ export interface ShortcutCommand {
   readonly unmodified?: ShortcutUnmodified
   resolve(context: ShortcutContext): ShortcutResolution
 }
+/** A modified local shortcut owned by a focused data-shortcut-scope subtree. */
+export interface ScopedShortcutCommand extends ShortcutCommand {
+  readonly dispatch: 'local'
+  readonly unmodified?: never
+  readonly scope: string
+  readonly scopeLabel: () => string
+}
 /** JSON-compatible catalog row, shared by reference, tooltips, and controls. */
 export interface ShortcutCatalogEntry {
   readonly id: ShortcutCommandId
@@ -49,6 +56,9 @@ export interface ShortcutCatalogEntry {
   readonly modified: boolean
   readonly conflicts: readonly ShortcutCommandId[]
   readonly issue: BindingIssue | null
+  /** Stable focus owner and its localized name, present only for scoped commands. */
+  readonly scope?: string
+  readonly scopeLabel?: string
   /** Input dispatch owner for controls that validate recording against the command policy. */
   readonly dispatch?: ShortcutDispatch
   /** Page-only unmodified-key policy for controls that validate recording against the command policy. */
@@ -152,4 +162,12 @@ export interface Shortcuts {
    * @returns disposer removing the binding and catalog entry.
    */
   register(command: ShortcutCommand): () => void
+  /** Version of the optional focus-scoped registration contract. */
+  readonly scopedVersion?: 1
+  /**
+   * Register a local command resolved from the innermost focused scope outward on pass.
+   * @param command - scoped action with a localized owner label.
+   * @returns disposer removing the binding and catalog entry.
+   */
+  registerScoped?(command: ScopedShortcutCommand): () => void
 }
