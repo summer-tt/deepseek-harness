@@ -37,6 +37,30 @@ export function owningGroupKey(
 export type SessionPendingInteractionStatus = 'approval' | 'plan-review' | 'question'
 type SessionStatuses = SessionStatusSnapshot
 
+/** Ignore transcript-only publications while retaining the inputs to ordering, search and row status. */
+export function sameBrowserSessions(a: SessionListState, b: SessionListState): boolean {
+  if (a === b) return true
+  if (a.phase !== b.phase || a.restoreRevision !== b.restoreRevision || a.ids.length !== b.ids.length
+    || a.ids.some((id, i) => id !== b.ids[i])) return false
+  // Retained children outside ids can own the current selection or contribute running state.
+  const ids = Object.keys(a.byId) as SessionId[]
+  if (ids.length !== Object.keys(b.byId).length) return false
+  for (const id of ids) {
+    const left = a.byId[id]
+    const right = b.byId[id]
+    if (!left || !right) return false
+    if (left !== right && (left.title !== right.title || left.titleState !== right.titleState
+      || left.blank !== right.blank || left.running !== right.running || left.updatedAt !== right.updatedAt
+      || left.cwd !== right.cwd || left.parentId !== right.parentId || left.origin !== right.origin
+      || left.retainedBy.mainView !== right.retainedBy.mainView)) return false
+    const before = a.projectionsBySession[id]?.values
+    const after = b.projectionsBySession[id]?.values
+    if (before === after && left.projectionValues === right.projectionValues) continue
+    if (before?.subagentCatalog !== after?.subagentCatalog || selectSessionDirectory(a, id) !== selectSessionDirectory(b, id)) return false
+  }
+  return true
+}
+
 /**
  * Resolve the browser row that represents the main view's Session.
  * @param list - sessions list snapshot; `mainView` retention marks the viewed Session.

@@ -248,32 +248,27 @@ export function AppFrame({
   // Steady-state viewport updates stay instant (AppFrame.module.css), and so
   // does a toggle arriving together with a viewport change — that is the
   // responsive auto-collapse firing mid window-resize, where easing would
-  // chase the live window edge. The counter restarts the settle window when a
-  // re-toggle interrupts a running transition.
-  const [animating, setAnimating] = useState(0)
-  const trackToggle = `${sidebarCollapsed}:${layoutInfo.rightbarTrack}:${centeredSidebar}`
-  const previousToggle = useRef(trackToggle)
-  const previousViewport = useRef(viewport)
+  // chase the live window edge. Each new transition restarts the settle timer.
+  const [animating, setAnimating] = useState<{ sidebarOnly: boolean } | null>(null)
+  const { rightbarTrack } = layoutInfo
+  const previous = useRef({ viewport, sidebarCollapsed, rightbarTrack, centeredSidebar })
+  const sidebarChanged = previous.current.sidebarCollapsed !== sidebarCollapsed
+  const otherChanged = previous.current.rightbarTrack !== rightbarTrack || previous.current.centeredSidebar !== centeredSidebar
   // Arm the transition before child layout effects measure the new column widths.
-  const animateTracks = previousViewport.current === viewport && (animating > 0 || previousToggle.current !== trackToggle)
+  const viewportChanged = previous.current.viewport !== viewport
+  const animateTracks = !viewportChanged && (animating !== null || sidebarChanged || otherChanged)
+  const sidebarOnly = !drawer && !otherChanged && (sidebarChanged || animating?.sidebarOnly)
   useLayoutEffect(() => {
-    const viewportChanged = previousViewport.current !== viewport
-    previousViewport.current = viewport
-    if (viewportChanged) {
-      previousToggle.current = trackToggle
-      setAnimating(0)
-      return
-    }
-    if (previousToggle.current === trackToggle) return
-    previousToggle.current = trackToggle
-    setAnimating(token => token + 1)
-  }, [trackToggle, viewport])
+    previous.current = { viewport, sidebarCollapsed, rightbarTrack, centeredSidebar }
+    if (viewportChanged) setAnimating(null)
+    else if (sidebarChanged || otherChanged) setAnimating({ sidebarOnly: !drawer && !otherChanged })
+  }, [viewport, sidebarCollapsed, rightbarTrack, centeredSidebar, viewportChanged, sidebarChanged, otherChanged, drawer])
   useEffect(() => {
-    if (animating === 0) return
+    if (animating === null) return
     const frame = frameRef.current
     /* v8 ignore next -- the ref is always attached by effect time: the frame div renders unconditionally. */
     if (frame === null) return
-    const settle = () => { setAnimating(0) }
+    const settle = () => { setAnimating(null) }
     const onTransitionEnd = (event: TransitionEvent) => {
       if (event.target === frame && event.propertyName === 'grid-template-columns') settle()
     }
@@ -340,6 +335,7 @@ export function AppFrame({
       data-rightbar-instant={layoutInfo.rightbarInstant || undefined}
       data-dragging={dragging || undefined}
       data-animating={animateTracks || undefined}
+      data-sidebar-only={animateTracks && sidebarOnly || undefined}
     >
       <DocumentTitle
         productTitle={productTitle}

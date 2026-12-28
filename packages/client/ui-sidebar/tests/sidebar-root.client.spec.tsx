@@ -421,15 +421,17 @@ describe('SidebarRoot shell', () => {
     const b = mountShell()
     b.rerender({ collapsed: true })
     // Wide content survives the crossfade window, then settles into the rail.
+    act(() => { vi.advanceTimersByTime(89) })
     expect(b.regionOwner().wide).toBe(true)
-    vi.advanceTimersByTime(200)
-    b.rerender({})
+    act(() => { vi.advanceTimersByTime(1) })
     expect(b.regionOwner().wide).toBe(false)
     expect(b.footerActionOwner().wide).toBe(false)
     expect(b.sessionActionOwner().wide).toBe(false)
     expect(screen.getByTestId('region')).toBeTruthy()
     b.regionOwner().expandSidebar()
     expect(b.toggleSidebar).toHaveBeenCalledOnce()
+    b.rerender({ collapsed: false })
+    expect(b.regionOwner().wide).toBe(true)
   })
 
   it('renders statically collapsed on a cold start (no crossfade classes)', () => {

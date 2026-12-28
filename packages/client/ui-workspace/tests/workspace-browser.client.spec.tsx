@@ -16,7 +16,8 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client'
 import { zh as commonZh } from '@deepseek-ai/dsh-client-locale/src/locales/zh.ts'
 import type {
-  DirectoryFlowOwnerProps, RegisteredWorkspaceBrowserProps as WorkspaceBrowserProps, WorkspaceActionRequest, WorkspaceRowIdentityOwnerProps,
+  DirectoryFlowOwnerProps, RegisteredWorkspaceBrowserProps as WorkspaceBrowserProps, SessionRowTrailingOwnerProps,
+  WorkspaceActionRequest, WorkspaceRowIdentityOwnerProps,
 } from '../src/client/contract/slots.ts'
 import { createWorkspaceShortcutControls } from '../src/client/shortcuts.ts'
 import { createWorkspaceViewStore, FLAT_SESSION_ORDER_KEY } from '../src/client/stores.ts'
@@ -184,6 +185,130 @@ function rerender(b: ReturnType<typeof mount>, overrides: Partial<WorkspaceBrows
   b.view.rerender(<WorkspaceBrowser {...b.props} />)
 }
 
+describe('WorkspaceBrowser session window', () => {
+  afterEach(() => { vi.unstubAllGlobals() })
+
+  const items = Array.from({ length: 335 }, (_, i) => summary(`row-${i}`, 335 - i))
+  const renderSlot: WorkspaceBrowserProps['renderSlot'] = (name: string, owner: object) => {
+    if (name !== 'sidebar.workspaces.session.row.action' || !('sessionId' in owner)) return null
+    return <span data-testid={`actions-${String(owner.sessionId)}`} />
+  }
+
+  // jsdom has no layout. Deliver the rows that intersect the simulated scrollport.
+  function observeRows() {
+    type Notify = (entries: Pick<IntersectionObserverEntry, 'target' | 'isIntersecting'>[]) => void
+    const targets = new Map<Element, Notify>()
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(private readonly notify: Notify) {}
+      observe(target: Element) { targets.set(target, this.notify) }
+      unobserve(target: Element) { targets.delete(target) }
+      disconnect() {
+        for (const [target, notify] of targets) if (notify === this.notify) targets.delete(target)
+      }
+    })
+    return {
+      targets,
+      show(id: string) {
+        const row = document.querySelector(`[data-row-key="session:${id}"]`)
+        expect(row).toBeTruthy()
+        act(() => {
+          for (const [target, notify] of targets) notify([{ target, isIntersecting: target.contains(row) }])
+        })
+      },
+    }
+  }
+
+  it('mounts only nearby sessions when scrolling to the end and reopening a large sidebar', () => {
+    const viewport = observeRows()
+    createWorkspaceViewStore().create().actions.setGroupBy('flat')
+    const b = mount({ useSessions: hook(sessionState(items)), renderSlot })
+    expect(screen.getByTestId('actions-row-0')).toBeTruthy()
+    expect(screen.queryByTestId('actions-row-334')).toBeNull()
+    expect(screen.getAllByTestId(/^actions-row-/).length).toBeLessThan(50)
+    viewport.show('row-334')
+    expect(screen.queryByTestId('actions-row-0')).toBeNull()
+    expect(screen.getByTestId('actions-row-334')).toBeTruthy()
+    fireEvent.click(screen.getByText('row-334'))
+    expect(b.props.open).toHaveBeenCalledWith(sid('row-334'))
+
+    rerender(b, { wide: false })
+    expect(viewport.targets.size).toBe(0)
+    rerender(b, { wide: true })
+    viewport.show('row-334')
+    expect(screen.getByTestId('actions-row-334')).toBeTruthy()
+    viewport.show('row-0')
+    expect(screen.queryByTestId('actions-row-334')).toBeNull()
+    expect(screen.getByTestId('actions-row-0')).toBeTruthy()
+  })
+
+  it('transfers keyboard focus from a placeholder and keeps the row interactive until blur', () => {
+    const viewport = observeRows()
+    createWorkspaceViewStore().create().actions.setGroupBy('flat')
+    const b = mount({ useSessions: hook(sessionState(items)), renderSlot })
+    viewport.show('row-0')
+    const placeholder = b.view.container.querySelector<HTMLElement>('[data-row-key="session:row-334"]')!
+    expect(placeholder.tabIndex).toBe(0)
+    expect(screen.queryByTestId('actions-row-334')).toBeNull()
+    act(() => { placeholder.focus() })
+    const row = screen.getByTestId('actions-row-334').closest<HTMLElement>('[role="treeitem"]')!
+    expect(document.activeElement).toBe(row)
+    fireEvent.keyDown(row, { key: 'Enter' })
+    expect(b.props.open).toHaveBeenCalledWith(sid('row-334'))
+    act(() => { row.blur() })
+    expect(screen.queryByTestId('actions-row-334')).toBeNull()
+  })
+
+  it.each(['flat', 'workspace'] as const)('reveals a real %s session row outside the initial window', (mode) => {
+    const viewport = observeRows()
+    const target = sid('row-334')
+    const revealRow = vi.fn((row: HTMLElement) => {
+      expect(row.getAttribute('role')).toBe('treeitem')
+      expect(within(row).getByTestId('actions-row-334')).toBeTruthy()
+    })
+    const prefs = createWorkspaceViewStore().create()
+    prefs.actions.setGroupBy(mode)
+    prefs.actions.setGroupExpanded('project', true)
+    const b = mount({
+      renderSlot,
+      useSessions: hook(sessionState(items, { main: target })),
+      useWorkspaces: hook(workspaceState([workspace('project', items.map(item => item.id))])),
+      useSectionScroller: () => ({ bindScrollerRef: () => {}, revealRow }),
+    })
+    viewport.show('row-0')
+    act(() => { b.sidebarReveal.set({ sessionId: target }) })
+    expect(revealRow).toHaveBeenCalledOnce()
+    expect(b.sidebarReveal.getSnapshot()).toBeUndefined()
+    viewport.show(target)
+    expect(screen.getByText(target)).toBeTruthy()
+    expect(screen.queryByTestId('actions-row-300')).toBeNull()
+  })
+
+  it.each(['flat', 'workspace'] as const)('updates %s row actions without re-running unrelated slots', (mode) => {
+    const rendered = vi.fn()
+    const stable = summary('stable', 2)
+    const source = createSnapshotStore(sessionState([stable, summary('other', 1)]))
+    const prefs = createWorkspaceViewStore().create()
+    prefs.actions.setGroupBy(mode)
+    prefs.actions.setGroupExpanded('project', true)
+    const b = mount({
+      useSessions: bindSnapshotSelector(source),
+      useWorkspaces: hook(workspaceState([workspace('project', ['stable', 'other'])])),
+      renderSlot: (name: string, owner: object) => {
+        if (name === 'sidebar.workspaces.session.row.action') rendered(owner)
+        return null
+      },
+    })
+    expect(rendered).toHaveBeenCalledWith({ sessionId: sid('stable'), displayTitle: 'stable' })
+    rendered.mockClear()
+    act(() => { source.set(sessionState([stable, summary('other', 1, { displayTitle: 'renamed' })])) })
+    expect(screen.getByText('renamed')).toBeTruthy()
+    expect(rendered).toHaveBeenCalledWith({ sessionId: sid('other'), displayTitle: 'renamed' })
+    expect(rendered).not.toHaveBeenCalledWith(expect.objectContaining({ sessionId: sid('stable') }))
+    fireEvent.click(screen.getByText('stable'))
+    expect(b.props.open).toHaveBeenCalledWith(sid('stable'))
+  })
+})
+
 describe('WorkspaceBrowser', () => {
   it('reports a failed title without offering retry when the Session service lacks it', () => {
     const remote = 'zr~abc12345~history'
@@ -260,7 +385,12 @@ describe('WorkspaceBrowser', () => {
     const preferences = createWorkspaceViewStore().create()
     preferences.actions.setGroupExpanded('alpha', true)
     preferences.actions.setGroupExpanded(UNGROUPED_KEY, true)
+    const trailingSeat = 'sidebar.session.row.trailing'
     const renderSlot = vi.fn((name: string, owner: object) => {
+      if (name === trailingSeat) {
+        const { sessionId, workspaceGroupId } = owner as SessionRowTrailingOwnerProps
+        return <span data-testid={`trailing-${sessionId}`} data-group={workspaceGroupId} />
+      }
       if (name !== 'sidebar.workspace.row.identity') return null
       const identity = owner as WorkspaceRowIdentityOwnerProps
       return <span data-workspace-row-custom-identity>{identity.statusLabel}</span>
@@ -275,14 +405,13 @@ describe('WorkspaceBrowser', () => {
       renderSlot,
     })
     const identitySeat = 'sidebar.workspace.row.identity'
-    const trailingSeat = 'sidebar.session.row.trailing'
     expect(renderSlot).toHaveBeenCalledWith(identitySeat, {
       workspaceId: wid('alpha'), title: t('workspace.defaultName'), originalTitle: t('workspace.defaultName'),
       statusLabel: 'Ready', expanded: true, active: true,
     })
     expect(screen.getAllByText('Ready')).toHaveLength(1)
-    expect(renderSlot).toHaveBeenCalledWith(trailingSeat, { sessionId: sid('member'), workspaceGroupId: wid('alpha') })
-    expect(renderSlot).toHaveBeenCalledWith(trailingSeat, { sessionId: sid('stray') })
+    expect(screen.getByTestId('trailing-member').dataset.group).toBe('alpha')
+    expect(screen.getByTestId('trailing-stray').dataset.group).toBeUndefined()
 
     const group = screen.getByText('Ready').closest<HTMLElement>('[role="treeitem"]')!
     group.focus()
@@ -304,15 +433,15 @@ describe('WorkspaceBrowser', () => {
       act(() => { browser.store.actions.setGroupBy(mode) })
       expect(renderSlot).not.toHaveBeenCalledWith(identitySeat, expect.anything())
       expect(screen.queryByText('Ready')).toBeNull()
-      expect(renderSlot).toHaveBeenCalledWith(trailingSeat, { sessionId: sid('member') })
-      expect(renderSlot).toHaveBeenCalledWith(trailingSeat, { sessionId: sid('stray') })
+      expect(screen.getByTestId('trailing-member').dataset.group).toBeUndefined()
+      expect(screen.getByTestId('trailing-stray').dataset.group).toBeUndefined()
     }
 
     act(() => { browser.store.actions.setGroupBy('workspace') })
     renderSlot.mockClear()
     fireEvent.change(screen.getByPlaceholderText('搜索会话名称'), { target: { value: 'member' } })
     expect(renderSlot).not.toHaveBeenCalledWith(identitySeat, expect.anything())
-    expect(renderSlot).not.toHaveBeenCalledWith(trailingSeat, expect.anything())
+    expect(screen.queryByTestId(/^trailing-/)).toBeNull()
   })
 
   it('shows the native title and group controls without an identity contribution', () => {

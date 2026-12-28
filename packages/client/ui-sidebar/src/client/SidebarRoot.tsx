@@ -35,8 +35,8 @@ import { FIXED_PANEL_ID } from './panel-pins.ts'
 import { createScrollHandoff } from './scroll-handoff.ts'
 import css from './SidebarRoot.module.css'
 
-/** Wide-content unmount delay; matches the 150ms wide-content fade-out. */
-const COLLAPSE_SETTLE_MS = 150
+/** Wide-content unmount delay; matches the first half of the sidebar transition. */
+const COLLAPSE_SETTLE_MS = 90
 
 /** Format complete-build metadata for the local brand badge. */
 function localBuildVersion(): string | undefined {

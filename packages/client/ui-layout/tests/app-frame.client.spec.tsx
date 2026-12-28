@@ -496,6 +496,25 @@ describe('AppFrame right panel presentation', () => {
     expect(frame.dataset.animating).toBeUndefined()
   })
 
+  it('shortens only left track toggles, including interruptions in either direction', () => {
+    const { frame, instance } = mountFrame()
+    act(() => { instance.actions.toggleSidebar() })
+    expect(frame.dataset.sidebarOnly).toBe('true')
+    act(() => { instance.actions.openRightbar(true, false) })
+    expect(frame.dataset.animating).toBe('true')
+    expect(frame.dataset.sidebarOnly).toBeUndefined()
+    act(() => { instance.actions.toggleSidebar() })
+    expect(frame.dataset.sidebarOnly).toBe('true')
+    act(() => {
+      frame.dispatchEvent(Object.assign(new Event('transitionend'), { propertyName: 'grid-template-columns' }))
+    })
+    expect(frame.dataset.sidebarOnly).toBeUndefined()
+    resize(767)
+    act(() => { instance.actions.toggleSidebar() })
+    expect(frame.dataset.animating).toBe('true')
+    expect(frame.dataset.sidebarOnly).toBeUndefined()
+  })
+
   it('lands the responsive auto-collapse instantly, keeping user toggles eased', () => {
     const { frame, instance } = mountFrame()
     // Shrinking across the breakpoint flips the collapse in the same update as

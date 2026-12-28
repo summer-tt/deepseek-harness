@@ -31,6 +31,16 @@ function atRule(prelude: string): string {
 }
 
 describe('AppFrame.module.css', () => {
+  it('keeps handles aligned with the 180ms sidebar track and respects reduced motion', () => {
+    expect(rule('.frame[data-sidebar-only]')).toBe('--dsh-track-duration: 180ms;')
+    const timing = 'var(--dsh-track-duration, var(--ds-transition-duration-slow)) var(--ds-ease-in-out)'
+    expect(rule('.frame[data-animating]')).toContain(`transition: grid-template-columns ${timing};`)
+    expect(rule('.frame[data-animating] .handle')).toContain(`transition: left ${timing};`)
+    const reduced = atRule('@media (prefers-reduced-motion: reduce)').replace(/\s+/g, ' ')
+    expect(reduced).toContain('.frame[data-animating] { transition: none; }')
+    expect(reduced).toContain('.frame[data-animating] .handle { transition: none; }')
+  })
+
   it('paints a transparent fill layer over the glass outside fullscreen and the Web sidebar fill inside it', () => {
     const material = rule(column, 'background:')
     expect(material).toContain('--dsh-sidebar-fullscreen-fill: transparent;')
