@@ -190,7 +190,9 @@ File chips and editable skill references share a whole-reference hover backgroun
 
 When another writer owns the Session, the send-error toast asks the user to quit other running DSH instances and retry.
 
-Two independent Escape presses in the focused Chat or Composer stop its current running turn and preserve queued messages. The interval comes from the shortcuts plugin’s `stopSequenceMs` configuration (500 ms by default). A menu, approval, modal, terminal, embedded webpage, composition, repeated key, changed input region, Session or turn breaks the sequence. The shortcut uses the same scoped cancellation as the Stop button. The plugin registers Stop as a fixed action in the `input` display group. Its registration reserves plain Escape against editable shortcuts and supplies the `Esc Esc` sequence shown in the Stop button’s hover and keyboard-focus tooltip.
+Press `Esc` to focus the transcript in the same Conversation as the composer. Input methods, menus and overlays handle Escape first. Pressing Escape twice does not stop the agent.
+
+With the composer or transcript focused, press `Ctrl+Shift+D` on Desktop or `Mod+Alt+X` on Web to stop the current turn. Mod is Command on macOS and Control elsewhere. The editable `response.stop` command uses the same cancellation as the Stop button, keeps focus in place and preserves queued messages. It ignores key repeats and leaves pending interactions to their controls.
 
 ### Control geometry
 

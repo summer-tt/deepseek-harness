@@ -58,6 +58,9 @@
         - button "Edit shortcut for Close current page or window"
         - text: Close current page or window Ctrl + Alt + W
       - listitem:
+        - button "Edit shortcut for Enter a bookmark command from the composer"
+        - text: Enter a bookmark command from the composer Ctrl + Alt + M
+      - listitem:
         - button "Edit shortcut for Jump to first turn"
         - text: Jump to first turn Ctrl + Shift + Home
       - listitem:
@@ -73,6 +76,12 @@
         - button "Edit shortcut for Focus composer"
         - text: Focus composer I
       - listitem:
+        - button "Edit shortcut for Focus main transcript"
+        - text: Focus main transcript H
+      - listitem:
+        - button "Edit shortcut for Focus right transcript"
+        - text: Focus right transcript L
+      - listitem:
         - button "Edit shortcut for Scroll down half a page"
         - text: Scroll down half a page Ctrl + Alt + D
       - listitem:
@@ -80,10 +89,10 @@
         - text: Scroll up half a page Ctrl + Alt + U
       - listitem:
         - button "Edit shortcut for Scroll down slightly"
-        - text: Scroll down slightly Ctrl + Alt + E
+        - text: Scroll down slightly J
       - listitem:
         - button "Edit shortcut for Scroll up slightly"
-        - text: Scroll up slightly Ctrl + Alt + Y
+        - text: Scroll up slightly K
       - listitem:
         - button "Edit shortcut for Focus left sidebar"
         - text: Focus left sidebar Ctrl + Alt + H
@@ -105,15 +114,18 @@
       - listitem:
         - button "Edit shortcut for Previous tab"
         - text: Previous tab No shortcut
+      - listitem:
+        - button "Edit shortcut for Stop generating"
+        - text: Stop generating Ctrl + Alt + X
   - region "Message input":
     - heading "Message input" [level=3]
     - list:
+      - listitem: Focus transcript Esc
       - listitem: Use the complementary Queue / Steer action Ctrl + Enter
       - listitem: Open reference menu @
       - listitem: New line Shift + Enter
       - listitem: Send message Enter
       - listitem: Open command menu /
-      - listitem: Stop generating Esc Esc
   - region "Menus and dialogs":
     - heading "Menus and dialogs" [level=3]
     - list:

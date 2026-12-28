@@ -308,12 +308,17 @@ describe('web e2e: queue row actions', () => {
 
     const stopButton = page.getByRole('button', { name: 'Stop generating' })
     await stopButton.hover()
-    await page.getByRole('tooltip', { name: 'Stop generating Esc Esc', exact: true }).waitFor()
+    await page.getByRole('tooltip', { name: /^Stop generating (?:Ctrl Alt X|Ctrl \+ Alt \+ X|⌥ ⌘ X)$/u }).waitFor()
     if (method === 'button') await stopButton.click()
     else {
       await input.focus()
       await page.keyboard.press('Escape')
       await page.keyboard.press('Escape')
+      const transcript = page.locator('[data-conversation-scroll]:focus')
+      expect(await transcript.count()).toBe(1)
+      expect(await stopButton.isVisible()).toBe(true)
+      await page.keyboard.press('ControlOrMeta+Alt+x')
+      expect(await transcript.count()).toBe(1)
     }
     await firstSettled
     await expect.poll(() => page.getByRole('button', { name: 'Stop generating' }).count())

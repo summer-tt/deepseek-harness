@@ -1,4 +1,4 @@
-/** Focus switch between the main and active side conversation composers. */
+/** Focus switch between the main and active side conversation transcripts and composers. */
 import { fileURLToPath } from 'node:url'
 import { chromium, type Browser, type Locator } from 'playwright'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
@@ -83,7 +83,7 @@ describe('web e2e: composer focus switch', () => {
         await page.goto(scaffold.authenticatedUrl)
         const main = page.locator('[data-composer-input][contenteditable="true"]:not([data-sidebar-chat] *)').first()
         await main.waitFor({ timeout: 15_000 })
-        await page.getByText(FIXTURE.markers.assistant(4), { exact: false }).last().waitFor({ timeout: 15_000 })
+        await page.getByText(FIXTURE.markers.assistant(FIXTURE.turns), { exact: false }).last().waitFor({ timeout: 15_000 })
         await main.fill('/side')
         await main.press('Enter')
         const side = page.locator('[data-sidechat] [data-composer-input][contenteditable="true"]').first()
@@ -99,13 +99,32 @@ describe('web e2e: composer focus switch', () => {
         const rightKey = runtime === 'desktop' ? 'Control+l' : 'Control+Alt+l'
         const leftKey = runtime === 'desktop' ? 'Control+h' : 'Control+Alt+h'
 
+        const mainHistory = page.locator('[data-conversation-variant="main"] [data-conversation-scroll]')
+        const sideHistory = page.locator('[data-sidechat] [data-conversation-scroll]')
+        await page.keyboard.press('Escape')
+        expect(await mainHistory.evaluate(element => element === document.activeElement)).toBe(true)
+        await page.keyboard.press('l')
+        expect(await sideHistory.evaluate(element => element === document.activeElement)).toBe(true)
+        await page.keyboard.press('i')
+        await waitFor(side, {
+          text: SIDE_DRAFT, focused: true, selected: SIDE_DRAFT.slice(...SIDE_RANGE), selection: SIDE_RANGE,
+        })
+        await page.keyboard.press('Escape')
+        expect(await sideHistory.evaluate(element => element === document.activeElement)).toBe(true)
+        await page.keyboard.press('h')
+        expect(await mainHistory.evaluate(element => element === document.activeElement)).toBe(true)
+        await page.keyboard.press('i')
+        await waitFor(main, {
+          text: MAIN_DRAFT, focused: true, selected: MAIN_DRAFT.slice(...MAIN_RANGE), selection: MAIN_RANGE,
+        })
+
         await page.keyboard.press(rightKey)
         await waitFor(side, {
           text: SIDE_DRAFT, focused: true, selected: SIDE_DRAFT.slice(...SIDE_RANGE), selection: SIDE_RANGE,
         })
         expect((await read(main)).text).toBe(MAIN_DRAFT)
-        await page.keyboard.type('x')
-        const sideExpected = `${SIDE_DRAFT.slice(0, SIDE_RANGE[0])}x${SIDE_DRAFT.slice(SIDE_RANGE[1])}`
+        await page.keyboard.type('hjkl')
+        const sideExpected = `${SIDE_DRAFT.slice(0, SIDE_RANGE[0])}hjkl${SIDE_DRAFT.slice(SIDE_RANGE[1])}`
         await expect.poll(async () => (await read(side)).text, { timeout: 5_000 }).toBe(sideExpected)
         expect((await read(main)).text).toBe(MAIN_DRAFT)
 

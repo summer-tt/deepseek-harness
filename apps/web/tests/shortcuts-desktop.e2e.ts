@@ -391,7 +391,7 @@ it.each([
         try {
           // A directory prevents atomic file replacement on every supported filesystem.
           await mkdir(preferencePath)
-          await page.keyboard.press('j')
+          await page.keyboard.press('v')
           await dialog.getByText('Could not save. Your previous shortcuts and current draft are preserved. Please retry.', { exact: true }).waitFor()
           expect(snapshot.document).toEqual(accepted)
           expect(await recorder.getAttribute('aria-invalid')).toBe('true')

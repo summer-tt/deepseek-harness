@@ -146,6 +146,35 @@ describe('web e2e: live-turn interactions (cancel / error / retry)', () => {
     await settled
   })
 
+  it.skipIf(MODE === 'record').each(['composer', 'transcript'])('stops from the %s without moving focus', async (area) => {
+    let marker = ''
+    await launch((home) => {
+      marker = join(home, '.hang-ready')
+      return { patches: [{ at: 0, entry: { kind: 'hang', readyFile: marker } }] }
+    })
+    const { settled } = await sendPrompt()
+    await expect.poll(() => existsSync(marker), { timeout: 15_000 }).toBe(true)
+    const button = page.getByRole('button', { name: 'Stop generating', exact: true })
+    await button.hover()
+    await page.getByRole('tooltip', { name: /^Stop generating (?:Ctrl Alt X|Ctrl \+ Alt \+ X|⌥ ⌘ X)$/u }).waitFor()
+    const editor = page.locator('[data-composer-input]').first()
+    await editor.focus()
+    if (area === 'transcript') {
+      await page.keyboard.press('Escape')
+      await page.keyboard.press('Escape')
+    } else {
+      await editor.fill(RUNNING_DRAFT)
+    }
+    const owner = area === 'transcript' ? page.locator('[data-conversation-scroll]') : editor
+    expect(await owner.evaluate(element => element === document.activeElement)).toBe(true)
+    expect(turnEndReasons(sessionEvents)).toEqual([])
+    await page.keyboard.press('ControlOrMeta+Alt+x')
+    await settled
+    expect(turnEndReasons(sessionEvents)).toEqual(['aborted'])
+    expect(await owner.evaluate(element => element === document.activeElement)).toBe(true)
+    if (area === 'composer') expect(await editor.textContent()).toBe(RUNNING_DRAFT)
+  })
+
   it.skipIf(MODE === 'record')('cancels a hung stream deterministically via the readyFile marker', async () => {
     expect(fixtureUserPrompts(await readFile(FIXTURE, 'utf8'))).toEqual([PROMPT])
     let marker = ''
@@ -188,7 +217,7 @@ describe('web e2e: live-turn interactions (cancel / error / retry)', () => {
 
     const stopButton = page.getByRole('button', { name: 'Stop generating' })
     await stopButton.hover()
-    await page.getByRole('tooltip', { name: 'Stop generating Esc Esc', exact: true }).waitFor()
+    await page.getByRole('tooltip', { name: /^Stop generating (?:Ctrl Alt X|Ctrl \+ Alt \+ X|⌥ ⌘ X)$/u }).waitFor()
     await stopButton.click()
     await settled
     expect(turnEndReasons(sessionEvents).at(-1)).toBe('aborted')

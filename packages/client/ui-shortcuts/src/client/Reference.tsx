@@ -139,7 +139,7 @@ export function ShortcutReference({
     const input = search.current
     if (open && input !== null && !isBehindModal(input)) focusWithoutRing(input)
   }, [open, focusRequest])
-  // Stop stays after the other fixed input actions.
+  // Keep Stop last within its group, including when it is reconfigured.
   const entryIndex = useMemo(() => new TextSearchIndex([
     ...catalog.map(row => ({
       ...row,

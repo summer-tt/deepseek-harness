@@ -3,7 +3,7 @@
     - heading "快捷键" [level=2]
     - button "关闭快捷键"
   - search "搜索快捷键":
-    - searchbox "搜索快捷键": abc
+    - searchbox "搜索快捷键": zzzz
     - button "清空搜索"
   - status: 没有匹配的快捷键
   - contentinfo:

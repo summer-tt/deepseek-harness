@@ -22,6 +22,14 @@ Start a session and send:
 
 The agent can read and edit workspace files, run commands, delegate work, and maintain a plan. The Web UI asks before operations that require approval under the active permission policy.
 
+## Read the transcript while drafting
+
+Press `Esc` in the composer to focus that conversation’s transcript. If a suggestion menu is open, the first `Esc` closes it. Press `j` to scroll down or `k` to scroll up. Hold either key to keep scrolling.
+
+Press `l` to move from the main transcript to the active conversation in the right sidebar, or `h` to return. Press `i` to edit the draft in the focused conversation.
+
+To stop the running agent in the focused conversation, press `Cmd+Alt+X` on macOS or `Ctrl+Alt+X` on Windows and Linux in the Web UI. The Desktop shortcut is `Ctrl+Shift+D`. You can change or clear the shortcut in Settings.
+
 ## Continue
 
 - [Configure models](./providers.md)

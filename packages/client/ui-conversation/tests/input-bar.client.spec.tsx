@@ -186,7 +186,7 @@ function bench(over?: BenchOptions) {
   const removeAttachment = vi.fn((id: DraftAttachmentId) => { shell.removeAttachment(id) })
   const menuLauncher = createSnapshotStore<InputTriggerLauncher | null>(over?.commandMenuOpen === true ? { source: 'command' } : null)
   const busyEnter = createSnapshotStore<'queue' | 'steer'>(over?.busyEnter ?? 'queue')
-  const stopShortcut = createSnapshotStore<readonly string[]>(['Esc', 'Esc'])
+  const stopShortcut = createSnapshotStore<readonly string[]>(['Ctrl', 'Shift', 'D'])
   const onlineOutboxSend = createSnapshotStore<SessionRequestId | undefined>(undefined)
   const slotCalls: { key: string; owner: unknown }[] = []
   const renderSlot = ((key: string, owner: object) => {
@@ -1540,7 +1540,7 @@ describe('running and lock semantics', () => {
   it.each([
     { messages: zh, label: '停止生成', trigger: 'hover' },
     { messages: en, label: 'Stop generating', trigger: 'focus' },
-  ])('shows the registered Stop sequence on $trigger and removes it when unavailable', ({ messages, label, trigger }) => {
+  ])('shows the current Stop shortcut on $trigger and updates it after rebinding', ({ messages, label, trigger }) => {
     vi.useFakeTimers()
     try {
       const { view, stopShortcut } = bench({
@@ -1552,7 +1552,9 @@ describe('running and lock semantics', () => {
       if (trigger === 'hover') fireEvent.pointerEnter(stop)
       else fireEvent.focus(stop)
       act(() => { vi.advanceTimersByTime(500) })
-      expect(view.getByRole('tooltip').getAttribute('aria-label')).toBe(`${label} Esc Esc`)
+      expect(view.getByRole('tooltip').getAttribute('aria-label')).toBe(`${label} Ctrl Shift D`)
+      act(() => { stopShortcut.set(['Alt', 'S']) })
+      expect(view.getByRole('tooltip').getAttribute('aria-label')).toBe(`${label} Alt S`)
       act(() => { stopShortcut.set([]) })
       expect(view.getByRole('tooltip').textContent).toBe(label)
     } finally {
@@ -1591,7 +1593,7 @@ describe('running and lock semantics', () => {
       const { button, view, session } = bench({ running: true })
       fireEvent.pointerEnter(button)
       act(() => { vi.advanceTimersByTime(500) })
-      expect(view.getByRole('tooltip').getAttribute('aria-label')).toBe('停止生成 Esc Esc')
+      expect(view.getByRole('tooltip').getAttribute('aria-label')).toBe('停止生成 Ctrl Shift D')
 
       act(() => { session.set(snapshotOf({ running: false })) })
       expect(view.queryByRole('button', { name: '停止生成' })).toBeNull()

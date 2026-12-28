@@ -251,23 +251,34 @@ describe('web e2e: composer navigation scroll', () => {
     return input
   }
 
-  it('scrolls by 48 pixels per press or repeat while preserving the composer selection', async () => {
+  it('scrolls by 48 pixels per j/k press or repeat after Escape and restores the selection on i', async () => {
     await withFixture('web-e2e-composer-small-scroll', async (page, tripwire) => {
       await prepareComposer(page)
-      const up = await pressComposerKey(page, 'ControlOrMeta+Alt+KeyY')
-      expectMarkerShift(up.before, up.after, 48, 'small up')
-      const down = await pressComposerKey(page, 'ControlOrMeta+Alt+KeyE')
-      expectMarkerShift(down.before, down.after, -48, 'small down')
-      await page.keyboard.down('ControlOrMeta')
-      await page.keyboard.down('Alt')
-      for (let i = 0; i < 5; i++) await page.keyboard.down('KeyY')
-      await page.keyboard.up('KeyY')
-      await page.keyboard.up('Alt')
-      await page.keyboard.up('ControlOrMeta')
+      const initial = await snapshot(page)
+      await page.keyboard.press('Escape')
+      const transcript = page.locator('[data-conversation-scroll]:focus')
+      expect(await transcript.count()).toBe(1)
+      expect((await snapshot(page)).top).toBe(initial.top)
+      await page.keyboard.press('k')
+      await settle(page)
+      const up = await snapshot(page)
+      expectMarkerShift(initial, up, 48, 'small up')
+      for (const oldKey of ['ControlOrMeta+Alt+KeyE', 'ControlOrMeta+Alt+KeyY']) {
+        await page.keyboard.press(oldKey)
+        expect((await snapshot(page)).top, oldKey).toBe(up.top)
+      }
+      await page.keyboard.press('j')
+      await settle(page)
+      const down = await snapshot(page)
+      expectMarkerShift(up, down, -48, 'small down')
+      for (let i = 0; i < 5; i++) await page.keyboard.down('KeyK')
+      await page.keyboard.up('KeyK')
       await settle(page)
       const after = await snapshot(page)
-      expectMarkerShift(down.after, after, 240, 'repeated small up')
-      expectComposerPreserved(after, 'repeated small up')
+      expectMarkerShift(down, after, 240, 'repeated small up')
+      expect(await transcript.count()).toBe(1)
+      await page.keyboard.press('i')
+      await expectComposerRestored(page, 'return from transcript')
       expect(tripwire.pageErrors).toEqual([])
       expect(tripwire.warnings).toEqual([])
     })

@@ -59,7 +59,7 @@ import { ConversationSession, ConversationSessionHeader } from './skeleton/Conve
 import { InputBar } from './skeleton/InputBar.tsx'
 import { todoDockEntry } from './skeleton/TodoPanel.tsx'
 import { installStopShortcut } from './stop-shortcut.ts'
-import { installConversationFocusShortcuts } from './focus-shortcuts.ts'
+import { installConversationFocusShortcuts, installTranscriptEscape, type TranscriptSidebar } from './focus-shortcuts.ts'
 import type { ConversationFocusTarget } from './focus-targets.ts'
 import { TRAJECTORY_VIEW_ID, resolveActiveView } from './view-selection.ts'
 import { createViewPins } from './view-pins.ts'
@@ -312,25 +312,25 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
     }
     scope.effect(() => installStopShortcut(
       scope.shortcuts, sessions, binding => uiConversation.binding(binding).openTurn, ctx.uiSession, stop,
-    ), 'ui-conversation: fixed stop input')
-    scope.effect(() => {
-      const command: ShortcutFixedCommand = {
-        id: 'response.stop' as ShortcutCommandId, label: () => t('input.stop'), keys: ['Esc', 'Esc'], bindings: [{ code: 'Escape', modifiers: [] }], group: 'input',
-      }
-      const dispose = scope.shortcuts.registerFixed(command)
-      stopShortcut.set(command.keys)
-      return () => { stopShortcut.set([]); dispose() }
-    }, 'ui-conversation: fixed stop reference')
+      () => t('input.stop'), (keys) => { stopShortcut.set(keys) },
+    ), 'ui-conversation: stop shortcut')
+    const targets = () => [...conversationTargets]
+    scope.effect(() => installTranscriptEscape(
+      scope.shortcuts, targets, () => t('shortcut.focusTranscript'),
+    ), 'ui-conversation: focus transcript')
     scope.effect(() => installConversationFocusShortcuts(
-      scope.shortcuts, sessions, () => [...conversationTargets],
+      scope.shortcuts, sessions, targets,
       {
         focusComposer: () => t('shortcut.focusComposer'),
+        focusTranscriptLeft: () => t('shortcut.focusTranscriptLeft'),
+        focusTranscriptRight: () => t('shortcut.focusTranscriptRight'),
         scrollHalfPageUp: () => t('shortcut.scrollHalfPageUp'),
         scrollHalfPageDown: () => t('shortcut.scrollHalfPageDown'),
         scrollSmallUp: () => t('shortcut.scrollSmallUp'),
         scrollSmallDown: () => t('shortcut.scrollSmallDown'),
         composerUnavailable: () => t('shortcut.composerUnavailable'),
       },
+      () => scope.get('sidebarRight') as TranscriptSidebar | undefined,
     ), 'ui-conversation: focus shortcuts')
   })
 

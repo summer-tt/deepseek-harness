@@ -615,6 +615,11 @@
   scrollbar-gutter: stable;
 }
 
+.scrollBody:focus-visible {
+  outline: 1px solid var(--dsw-focus-ring-color);
+  outline-offset: -1px;
+}
+
 /* While the Session panel plays its entrance or exit, the probe in the aside
    inside this scrollport carries the moving mark, and the scrollport pads
    its end over the same time and curve as the panel. The mark is read here,

@@ -55,11 +55,13 @@ describe('assembled shortcut command owners', () => {
     const ownedRows = () => shortcuts.catalog.getSnapshot().filter(row => ownerIds.includes(row.id))
     expect(ownedRows().map(row => row.id).sort()).toEqual(ownerIds)
     expect(ownedRows().filter(row => row.keys.length > 0).map(row => row.id)).toEqual(['shortcuts.open'])
-    const conversationIds = ['fixed.send', 'fixed.newline', 'fixed.complementary', 'fixed.slash', 'fixed.mention', 'response.stop']
+    const conversationIds = ['fixed.send', 'fixed.newline', 'fixed.complementary', 'fixed.slash', 'fixed.mention', 'conversation.focusTranscript']
     const fixedIds = () => shortcuts.fixedCatalog.getSnapshot().map(row => row.id)
     expect(fixedIds()).toEqual(expect.arrayContaining(conversationIds))
-    expect(shortcuts.fixedCatalog.getSnapshot().find(row => row.id === 'response.stop'))
-      .toMatchObject({ group: 'input', keys: ['Esc', 'Esc'] })
+    expect(shortcuts.fixedCatalog.getSnapshot().find(row => row.id === 'conversation.focusTranscript'))
+      .toMatchObject({ group: 'input', keys: ['Esc'] })
+    expect(shortcuts.catalog.getSnapshot().find(row => row.id === 'response.stop'))
+      .toMatchObject({ binding: { code: 'KeyX' }, issue: null, conflicts: [] })
     await client.unload('@deepseek-ai/dsh-client-ui-shortcuts')
     expect(fixedIds()).toEqual(expect.arrayContaining(conversationIds))
     expect(fixedIds()).not.toContain('fixed.move')

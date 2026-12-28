@@ -27,11 +27,13 @@ describe('conversation focus shortcuts', () => {
         return () => { commands.delete(command.id) }
       },
     } as Pick<Shortcuts, 'register'>
-    const sessions = { scope: vi.fn() } as unknown as ISessions
+    const scope = vi.fn()
+    const sessions = { scope } as unknown as ISessions
     const dispose = installConversationFocusShortcuts(shortcuts, sessions, () => [target], {
       focusComposer: () => 'Focus composer',
       scrollHalfPageUp: () => 'Half page up',
       scrollHalfPageDown: () => 'Half page down',
+      focusTranscriptLeft: () => 'Focus main transcript', focusTranscriptRight: () => 'Focus right transcript',
       scrollSmallUp: () => 'Scroll up slightly', scrollSmallDown: () => 'Scroll down slightly',
       composerUnavailable: () => 'Composer unavailable',
     })
@@ -42,7 +44,7 @@ describe('conversation focus shortcuts', () => {
       const resolution = command.resolve(context)
       expect(resolution.status).toBe('handled')
       if (resolution.status !== 'handled') throw new Error('sessionless target was blocked')
-      expect(sessions.scope).not.toHaveBeenCalled()
+      expect(scope).not.toHaveBeenCalled()
       resolution.run()
       expect(focusComposer).toHaveBeenCalledOnce()
     } finally {
@@ -83,6 +85,7 @@ describe('conversation focus shortcuts', () => {
       focusComposer: () => 'Focus composer',
       scrollHalfPageUp: () => 'Half page up',
       scrollHalfPageDown: () => 'Half page down',
+      focusTranscriptLeft: () => 'Focus main transcript', focusTranscriptRight: () => 'Focus right transcript',
       scrollSmallUp: () => 'Scroll up slightly', scrollSmallDown: () => 'Scroll down slightly',
       composerUnavailable: () => 'Composer unavailable',
     })

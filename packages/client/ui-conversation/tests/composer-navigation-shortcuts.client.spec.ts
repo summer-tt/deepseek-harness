@@ -10,7 +10,7 @@ import { ShortcutRegistry } from '../../shortcuts/src/client/registry.ts'
 import type { ShortcutBinding, ShortcutConfigSnapshot } from '../../shortcuts/src/protocol.ts'
 import type { ChatTurnTarget } from '../../ui-chat/src/client/contract/slots.ts'
 import { installTurnShortcuts } from '../../ui-chat/src/client/turn-shortcuts.ts'
-import { installConversationFocusShortcuts } from '../src/client/focus-shortcuts.ts'
+import { installConversationFocusShortcuts, installTranscriptEscape } from '../src/client/focus-shortcuts.ts'
 import type { ConversationFocusTarget } from '../src/client/focus-targets.ts'
 import { registerComposerKeymap } from '../src/client/input/editor/keymap.ts'
 import { DraftEditorRuntime } from '../src/client/input/editor/runtime.ts'
@@ -18,9 +18,11 @@ import { DraftEditorRuntime } from '../src/client/input/editor/runtime.ts'
 const labels = {
   focusComposer: () => 'Focus composer', scrollHalfPageUp: () => 'Half page up',
   scrollHalfPageDown: () => 'Half page down', composerUnavailable: () => 'Composer unavailable',
+  focusTranscriptLeft: () => 'Focus main transcript', focusTranscriptRight: () => 'Focus right transcript',
   scrollSmallUp: () => 'Scroll up slightly', scrollSmallDown: () => 'Scroll down slightly',
 }
 const keySpecs = {
+  escape: ['Escape', 'Escape'], h: ['KeyH', 'h'], l: ['KeyL', 'l'],
   e: ['KeyE', 'e'], y: ['KeyY', 'y'],
   u: ['KeyU', 'u'], d: ['KeyD', 'd'], j: ['KeyJ', 'j'], k: ['KeyK', 'k'], i: ['KeyI', 'i'],
   up: ['ArrowUp', 'ArrowUp'], down: ['ArrowDown', 'ArrowDown'], home: ['Home', 'Home'], end: ['End', 'End'],
@@ -119,60 +121,94 @@ function bench(runtime: 'desktop' | 'web' = 'desktop', platform: 'macos' | 'wind
     { element: embedded.frame, occurrence: 'embedded', navigate: (command) => { navigations.push(['embedded', command]) } },
   ])
   const registry = new ShortcutRegistry(runtime, platform)
+  const mounted = () => [main.target, embedded.target]
+  const sidebar = { isExpanded: () => true, commandTarget: () => ({ paneId: 'right', tabId: 'active' }) }
+  let fixed: Parameters<typeof installKeyboard>[2]
   const disposers = [
-    installConversationFocusShortcuts(registry, sessions, () => [main.target, embedded.target], labels),
+    installTranscriptEscape({
+      registerFixed: command => registry.registerFixed(command),
+      observeFixedInput: (callback) => { fixed = callback; return () => { fixed = undefined } },
+    }, mounted, () => 'Focus transcript'),
+    installConversationFocusShortcuts(registry, sessions, mounted, labels, () => sidebar),
     installTurnShortcuts(registry, targets, key => key),
   ]
   const early = beforeKeyboard?.(window)
-  const disposeKeyboard = installKeyboard(window, registry, undefined,
+  const disposeKeyboard = installKeyboard(window, registry, input => fixed?.(input),
     runtime === 'desktop' && (platform === 'macos' || platform === 'windows'))
   onTestFinished(() => { disposeKeyboard(); for (const dispose of disposers.reverse()) dispose(); early?.() })
   const configure = (bindings: Record<string, ShortcutBinding | null>) => {
     registry.configure({ ...registry.config.getSnapshot(), revision: `revision-${String(++revision)}` as ShortcutConfigSnapshot['revision'],
       document: { schemaVersion: 1, profiles: { [`${runtime}:${platform}`]: bindings } } })
   }
-  return { main, embedded, focus, embeddedFocus, navigations, configure }
+  return { main, embedded, focus, embeddedFocus, navigations, configure, sidebar }
 }
 
 describe('composer-focused navigation shortcuts', () => {
   it.each(['macos', 'windows', 'linux'] as const)('repeats only small scrolls in the focused Desktop conversation on %s', (platform) => {
     const { main, embedded } = bench('desktop', platform)
-    const selection = embedded.selection()
     embedded.root.focus()
+    expect(press(embedded.root, 'e', { ctrlKey: true }).defaultPrevented).toBe(false)
+    // Lexical may handle Control+Y as redo. Neither key may scroll the conversation.
+    press(embedded.root, 'y', { ctrlKey: true })
+    expect(embedded.scroll.scrollTop).toBe(800)
+    for (const key of ['j', 'k', 'h', 'l'] as const) expect(press(embedded.root, key).defaultPrevented).toBe(false)
     const intent = vi.fn()
     embedded.scroll.addEventListener('dsh:conversation-scroll-intent', intent)
-    for (let i = 0; i < 5; i++) {
-      expect(press(embedded.root, 'e', { ctrlKey: true, repeat: i > 0 }).defaultPrevented).toBe(true)
-    }
+    expect(press(embedded.root, 'escape').defaultPrevented).toBe(true)
+    expect(document.activeElement).toBe(embedded.scroll)
+    expect(intent).not.toHaveBeenCalled()
+    for (let i = 0; i < 5; i++) expect(press(embedded.scroll, 'j', { repeat: i > 0 }).defaultPrevented).toBe(true)
     expect(embedded.scroll.scrollTop).toBe(1040)
-    press(embedded.root, 'y', { ctrlKey: true })
-    press(embedded.root, 'y', { ctrlKey: true, repeat: true })
-    press(embedded.root, 'u', { ctrlKey: true, repeat: true })
-    press(embedded.root, 'd', { ctrlKey: true, repeat: true })
+    press(embedded.scroll, 'k')
+    press(embedded.scroll, 'k', { repeat: true })
+    press(embedded.scroll, 'u', { ctrlKey: true, repeat: true })
+    press(embedded.scroll, 'd', { ctrlKey: true, repeat: true })
     expect(intent).toHaveBeenCalledTimes(7)
     expect([main.scroll.scrollTop, embedded.scroll.scrollTop]).toEqual([800, 944])
-    expect(document.activeElement).toBe(embedded.root)
-    expect([embedded.draft(), embedded.selection()]).toEqual(['keep draft', selection])
+    expect(document.activeElement).toBe(embedded.scroll)
+    expect(embedded.draft()).toBe('keep draft')
   })
 
-  it.each(['macos', 'windows', 'linux'] as const)('scrolls with Mod+Alt+E/Y on Web %s', (platform) => {
-    const { main } = bench('web', platform)
+  it.each(['macos', 'windows', 'linux'] as const)('uses bare keys in the active Web transcript on %s', (platform) => {
+    const { main, embedded, embeddedFocus, sidebar } = bench('web', platform)
     const keys = platform === 'macos' ? { metaKey: true, altKey: true } : { ctrlKey: true, altKey: true }
     main.root.focus()
-    expect(press(main.root, 'e', keys).defaultPrevented).toBe(true)
+    expect(press(main.root, 'e', keys).defaultPrevented).toBe(false)
+    expect(press(main.root, 'y', keys).defaultPrevented).toBe(false)
+    press(main.root, 'escape')
+    expect(document.activeElement).toBe(main.scroll)
+    expect(press(main.scroll, 'j').defaultPrevented).toBe(true)
     expect(main.scroll.scrollTop).toBe(848)
-    expect(press(main.root, 'y', keys).defaultPrevented).toBe(true)
+    press(main.scroll, 'k')
     expect(main.scroll.scrollTop).toBe(800)
+    embedded.content.dataset.dockkitPane = 'right'
+    embedded.content.dataset.sidebarRightTab = 'other'
+    press(main.scroll, 'l')
+    expect(document.activeElement).toBe(main.scroll)
+    embedded.content.dataset.sidebarRightTab = 'active'
+    sidebar.isExpanded = () => false
+    press(main.scroll, 'l')
+    expect(document.activeElement).toBe(main.scroll)
+    sidebar.isExpanded = () => true
+    press(main.scroll, 'l')
+    expect(document.activeElement).toBe(embedded.scroll)
+    press(embedded.scroll, 'i')
+    expect(embeddedFocus).toHaveBeenCalledOnce()
+    press(embedded.scroll, 'h')
+    expect(document.activeElement).toBe(main.scroll)
   })
 
-  it('handles macOS Web dead-key reports for the bound shortcut outside composition', () => {
-    const { main } = bench('web', 'macos')
-    const keys = { metaKey: true, altKey: true, key: 'Dead' }
-    expect(press(main.root, 'e', keys).defaultPrevented).toBe(true)
-    expect(main.scroll.scrollTop).toBe(848)
-    expect(press(main.root, 'y', { metaKey: true, altKey: true }).defaultPrevented).toBe(true)
-    expect(press(main.root, 'e', { ...keys, isComposing: true }).defaultPrevented).toBe(false)
-    expect(main.scroll.scrollTop).toBe(800)
+  it('leaves Escape to composition, local controls and the Hero', () => {
+    const { main } = bench()
+    main.root.focus()
+    for (const options of [{ repeat: true }, { shiftKey: true }, { isComposing: true }]) press(main.root, 'escape', options)
+    expect(document.activeElement).toBe(main.root)
+    main.root.addEventListener('keydown', (event) => { event.preventDefault() }, { once: true })
+    press(main.root, 'escape')
+    expect(document.activeElement).toBe(main.root)
+    main.content.dataset.contentPhase = 'hero'
+    press(main.root, 'escape')
+    expect(document.activeElement).toBe(main.root)
   })
 
   it('respects remapping, unbinding and other input owners', () => {
@@ -186,7 +222,10 @@ describe('composer-focused navigation shortcuts', () => {
     }
     configure({ 'conversation.scrollSmallDown': { code: 'KeyJ', modifiers: ['alt'] }, 'conversation.scrollSmallUp': null })
     for (const key of ['e', 'y'] as const) expect(press(document.body, key, { ctrlKey: true }).defaultPrevented).toBe(false)
-    press(document.body, 'j', { altKey: true })
+    expect(press(document.body, 'j', { altKey: true }).defaultPrevented).toBe(false)
+    main.scroll.focus()
+    expect(press(main.scroll, 'k').defaultPrevented).toBe(false)
+    press(main.scroll, 'j', { altKey: true })
     expect(main.scroll.scrollTop).toBe(848)
   })
 

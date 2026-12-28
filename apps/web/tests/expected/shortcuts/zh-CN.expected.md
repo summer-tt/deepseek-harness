@@ -58,6 +58,9 @@
         - button "修改关闭当前页面／窗口快捷键"
         - text: 关闭当前页面／窗口 ⌥ ⌘ W
       - listitem:
+        - button "修改从输入框执行书签命令快捷键"
+        - text: 从输入框执行书签命令 ⌃ ⇧ ⌘ M
+      - listitem:
         - button "修改跳到第一轮快捷键"
         - text: 跳到第一轮 ⇧ ⌘ Home
       - listitem:
@@ -73,6 +76,12 @@
         - button "修改聚焦输入框快捷键"
         - text: 聚焦输入框 I
       - listitem:
+        - button "修改聚焦主会话历史快捷键"
+        - text: 聚焦主会话历史 H
+      - listitem:
+        - button "修改聚焦右侧会话历史快捷键"
+        - text: 聚焦右侧会话历史 L
+      - listitem:
         - button "修改向下翻页快捷键"
         - text: 向下翻页 ⌥ ⌘ D
       - listitem:
@@ -80,10 +89,10 @@
         - text: 向上翻页 ⌥ ⌘ U
       - listitem:
         - button "修改向下小幅滚动快捷键"
-        - text: 向下小幅滚动 ⌥ ⌘ E
+        - text: 向下小幅滚动 J
       - listitem:
         - button "修改向上小幅滚动快捷键"
-        - text: 向上小幅滚动 ⌥ ⌘ Y
+        - text: 向上小幅滚动 K
       - listitem:
         - button "修改聚焦左侧栏快捷键"
         - text: 聚焦左侧栏 ⌥ ⌘ H
@@ -105,15 +114,18 @@
       - listitem:
         - button "修改上一个标签页快捷键"
         - text: 上一个标签页 暂无快捷键
+      - listitem:
+        - button "修改停止生成快捷键"
+        - text: 停止生成 ⌥ ⌘ X
   - region "消息输入":
     - heading "消息输入" [level=3]
     - list:
+      - listitem: 聚焦会话历史 Esc
       - listitem: 使用互补的 Queue／Steer 方式 ⌘ Enter
       - listitem: 打开引用菜单 @
       - listitem: 换行 ⇧ Enter
       - listitem: 发送消息 Enter
       - listitem: 打开命令菜单 /
-      - listitem: 停止生成 Esc Esc
   - region "菜单与弹层":
     - heading "菜单与弹层" [level=3]
     - list:

@@ -48,11 +48,12 @@ describe('web e2e: shortcut reference', () => {
       expect(await dialog.boundingBox()).toMatchObject({ width: 480, height: 600 })
       expect(await dialog.getByRole('search').boundingBox()).toMatchObject({ width: 440, height: 36 })
       const rows = dialog.getByRole('listitem')
-      const stopRow = dialog.getByRole('region', { name: locale === 'zh-CN' ? '消息输入' : 'Message input', exact: true })
-        .getByRole('listitem').last()
-      await stopRow.getByText(locale === 'zh-CN' ? '停止生成' : 'Stop generating', { exact: true }).waitFor()
-      const stopButtons = stopRow.getByRole('button')
-      expect(await stopButtons.count()).toBe(0)
+      const escapeRow = dialog.getByRole('region', { name: locale === 'zh-CN' ? '消息输入' : 'Message input', exact: true })
+        .getByRole('listitem').filter({ has: page.getByText('Esc', { exact: true }) })
+      await escapeRow.waitFor()
+      expect(await escapeRow.getByRole('button').count()).toBe(0)
+      const editStop = locale === 'zh-CN' ? '修改停止生成快捷键' : 'Edit shortcut for Stop generating'
+      expect(await dialog.getByRole('button', { name: editStop, exact: true }).isEnabled()).toBe(true)
       expect(new Set(await rows.evaluateAll(items => items.map(row => row.getBoundingClientRect().height))))
         .toEqual(new Set([42]))
       expect(await rows.evaluateAll(items => items.every(row => row.getBoundingClientRect().height >= 42
@@ -71,9 +72,9 @@ describe('web e2e: shortcut reference', () => {
       const dialogShadow = await dialog.evaluate(element => getComputedStyle(element).boxShadow)
       await compareOrRefreshGolden(join(expected, `${locale}.expected.md`),
         await captureStableAria(page, '[data-shortcut-modal="shortcuts"]', scaffold.workspaceCwd), mode)
-      const fixedBackground = await stopRow.evaluate(element => getComputedStyle(element).backgroundColor)
-      await stopRow.hover()
-      expect(await stopRow.evaluate(element => getComputedStyle(element).backgroundColor)).toBe(fixedBackground)
+      const fixedBackground = await escapeRow.evaluate(element => getComputedStyle(element).backgroundColor)
+      await escapeRow.hover()
+      expect(await escapeRow.evaluate(element => getComputedStyle(element).backgroundColor)).toBe(fixedBackground)
       const editLabel = locale === 'zh-CN' ? '修改展开／收起左侧栏快捷键' : 'Edit shortcut for Toggle left sidebar'
       const row = dialog.getByRole('listitem').filter({ has: page.getByRole('button', { name: editLabel, exact: true }) })
       const editButton = page.getByRole('button', { name: editLabel, exact: true })
@@ -181,11 +182,11 @@ describe('web e2e: shortcut reference', () => {
       await dialog.getByRole('heading', { name: title, exact: true }).hover()
       expect(await row.getByRole('button').count()).toBe(1)
       expect(await page.getByRole('dialog').count()).toBe(2)
-      for (const query of ['abc', 'sendEnter']) {
+      for (const query of ['zzzz', 'sendEnter']) {
         await page.getByRole('searchbox').fill(query)
         expect(await dialog.getByRole('listitem').count()).toBe(0)
         expect(await dialog.getByRole('status').textContent()).toBe(locale === 'zh-CN' ? '没有匹配的快捷键' : 'No matching shortcuts')
-        if (query === 'abc') await compareOrRefreshGolden(join(expected, `${locale}-empty.expected.md`),
+        if (query === 'zzzz') await compareOrRefreshGolden(join(expected, `${locale}-empty.expected.md`),
           await captureStableAria(page, '[data-shortcut-modal="shortcuts"]', scaffold.workspaceCwd), mode)
       }
       const toggleLabel = locale === 'zh-CN' ? '展开／收起左侧栏' : 'Toggle left sidebar'
@@ -269,7 +270,7 @@ describe('web e2e: shortcut reference', () => {
       await viewButton.hover()
       expect(await page.getByRole('tooltip').getAttribute('aria-label')).toBe(viewHint)
       await viewButton.click()
-      await page.getByRole('searchbox').fill('abc')
+      await page.getByRole('searchbox').fill('zzzz')
       expect(await dialog.getByRole('listitem').count()).toBe(0)
       expect(await dialog.locator('footer').textContent()).toContain(locale === 'zh-CN' ? '1 项已自定义' : '1 customized')
       await resetAll.click()
