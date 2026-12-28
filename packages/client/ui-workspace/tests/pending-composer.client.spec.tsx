@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from 'vitest'
 import type { ComponentProps } from 'react'
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { makeTranslate } from '@deepseek-ai/dsh-client-test-runtime'
 import type { WorkspaceId } from '@deepseek-ai/dsh-api-workspace-controller/client'
 import { zh as commonZh } from '@deepseek-ai/dsh-client-locale/src/locales/zh.ts'
@@ -11,7 +11,7 @@ import { PendingComposer } from '../src/client/PendingComposer.tsx'
 import type { HeroInput } from '../src/client/pending-hero.ts'
 import { toolbarPreview } from '../src/client/hero-toolbar.ts'
 
-afterEach(cleanup)
+afterEach(() => { cleanup(); vi.useRealTimers() })
 
 const renderOpeningBar: ComponentProps<typeof PendingComposer>['renderOpeningBar'] = draft => !draft ? 'Ready' : (
   <div data-pending-hero="" data-composer-card="">
@@ -45,12 +45,12 @@ function setup() {
   return { ...props, field, input, type, enter, button, pending, render: (ready = true) => { view.rerender(component(ready)) } }
 }
 
-it('reveals the return action without replacing the opening editor', () => {
+it('offers return on slow connections without a dot or replacing the opening editor', () => {
+  vi.useFakeTimers()
   const { button, back, field } = setup()
-  const dot = button(zh['hero.connecting'])
-  expect(dot.getAttribute('aria-expanded')).toBe('false')
-  fireEvent.click(dot)
-  expect(dot.getAttribute('aria-expanded')).toBe('true')
+  expect(screen.queryByRole('button', { name: zh['hero.connecting'] })).toBeNull()
+  expect(screen.queryByRole('button', { name: zh['hero.return'] })).toBeNull()
+  act(() => { vi.advanceTimersByTime(5000) })
   expect(screen.getByRole('textbox')).toBe(field)
   fireEvent.click(button(zh['hero.return']))
   expect(back).toHaveBeenCalledOnce()

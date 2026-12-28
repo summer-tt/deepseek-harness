@@ -1,4 +1,4 @@
-import { useReducer, useRef } from 'react'
+import { useEffect, useReducer, useRef, useState } from 'react'
 import clsx from 'clsx'
 import { IconPlusOutlineMedium } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { PropsHooks, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
@@ -36,14 +36,19 @@ export function PendingComposer({
   const picker = useRef<HTMLInputElement>(null)
   const ime = useRef<HeroInput | undefined>(undefined)
   const modifiedEnter = useRef<HeroInput | undefined>(undefined)
-  const details = useRef<HeroInput | undefined>(undefined)
   const [, refresh] = useReducer(n => n + 1, 0)
-  if (!pending || !draftAvailable || !layout) return renderOpeningBar()
-  const input = readInput()
-  if (!input) return renderOpeningBar()
+  const input = pending && draftAvailable && layout ? readInput() : undefined
+  const [slow, setSlow] = useState<HeroInput>()
+  useEffect(() => {
+    setSlow(undefined)
+    if (!input) return
+    const timer = setTimeout(() => { setSlow(input) }, 5000)
+    return () => { clearTimeout(timer) }
+  }, [input])
+  if (!pending || !layout || !input) return renderOpeningBar()
   const { failed } = pending
   const toolbar = readToolbar?.()
-  const expanded = details.current === input || failed
+  const expanded = slow === input || failed
   const queued = input.sendRequested === true
   const needsConfirmation = () => input.files.length > 0 || input.text.trimStart().startsWith('/')
   const canQueue = () => !failed && ime.current !== input && !needsConfirmation() && !!input.text.trim()
@@ -77,10 +82,7 @@ export function PendingComposer({
     onFiles: (files) => { if (!queued) replace([...input.files, ...files]) },
     files: input.files,
     removeFile: (index) => { replace(input.files.filter((_, i) => i !== index)) },
-    renderStatus: () => <div data-hero-status="" className={layout.status} data-draft-tone={failed ? 'error' : 'syncing'}>
-      <button type="button" className={layout.indicator} aria-label={status} title={status} aria-expanded={expanded}
-        onClick={() => { details.current = expanded ? undefined : input; refresh() }} />
-    </div>,
+    renderStatus: () => null,
     onKey: (event) => {
       if (readInput() !== input || (event.key !== 'Enter' && event.key !== 'Escape')) return
       if (ime.current === input || event.nativeEvent.isComposing) return

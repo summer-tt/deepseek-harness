@@ -51,42 +51,9 @@
   line-height: 18px;
 }
 
-/* Keep the indicator alongside the first line, below any attachment rail and
-   outside the editor scrollport. Only reserve space when a marker is present. */
 .draftStatus {
   position: relative;
-  height: 32px;
-  margin-bottom: -32px;
-  pointer-events: none;
-  --draft-color: var(--dsw-alias-label-tertiary);
-}
-
-.draftStatus + .scroll {
-  margin-right: 40px;
-}
-
-/* The desktop Hero has a target row above the card. Keep the status at its
-   trailing edge so the entire native text measure remains available. */
-@media (min-width: 768px) and (not (any-pointer: coarse)) {
-  .hero .draftStatus {
-    position: absolute;
-    inset: -38px 0 auto;
-    margin: 0;
-  }
-
-  .hero .draftStatus > .draftIndicator { top: 0; }
-  .hero .draftStatus + .scroll { margin-right: 4px; }
-}
-
-.draftStatus:is([data-draft-tone='syncing'], [data-draft-tone='uploading']) {
-  --draft-color: var(--dsw-alias-state-business-primary);
-}
-
-.draftStatus[data-draft-tone='synced'] {
-  --draft-color: var(--dsw-alias-state-success-primary);
-}
-
-.draftStatus:is([data-draft-tone='local'], [data-draft-tone='unknown']) {
+  margin: 0 8px 4px;
   --draft-color: var(--dsw-alias-state-warn-primary);
 }
 
@@ -95,66 +62,29 @@
 }
 
 .draftIndicator {
-  position: absolute;
-  pointer-events: auto;
-  top: calc(var(--dsh-content-font-delta, 0px) / 2);
-  right: 8px;
   display: grid;
-  place-items: center;
-  width: 32px;
-  height: 32px;
-  padding: 0;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 32px;
+  padding: 6px 10px;
   border: 0;
-  border-radius: 50%;
-  corner-shape: round;
-  background: transparent;
-  -webkit-tap-highlight-color: transparent;
+  border-radius: var(--dsw-radius-lg);
+  background: color-mix(in srgb, var(--draft-color) 8%, transparent);
+  color: var(--dsw-alias-label-primary);
+  text-align: start;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+  line-height: 18px;
   cursor: pointer;
 }
 
-.draftIndicator::before {
-  content: '';
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  corner-shape: round;
-  background: var(--draft-color);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--draft-color) 10%, transparent);
-}
-
-.draftIndicator:is(:focus-visible, [aria-expanded='true']) {
-  background: color-mix(in srgb, var(--draft-color) 8%, transparent);
-}
+.draftIndicator svg { color: var(--draft-color); }
+.draftIndicator strong { font-weight: 500; text-decoration: underline; }
 
 @media (any-pointer: coarse) {
-  .draftIndicator {
-    width: 40px;
-    height: 40px;
-    right: 4px;
-    top: calc(var(--dsh-content-font-delta, 0px) / 2 - 4px);
-  }
-
-  .draftStatus + .scroll {
-    margin-right: 44px;
-  }
-
-  .draftPanel button {
-    min-height: 40px;
-  }
-}
-
-@media (prefers-reduced-motion: no-preference) {
-  /* Ease only the return to green. Warnings and errors must appear immediately. */
-  .draftStatus[data-draft-tone='synced'] .draftIndicator::before {
-    transition: background-color 160ms, box-shadow 160ms;
-  }
-}
-
-@media (forced-colors: active) {
-  .draftIndicator::before {
-    background: ButtonText;
-    forced-color-adjust: none;
-  }
+  .draftIndicator, .draftPanel button { min-height: 40px; }
 }
 
 .draftPanel {

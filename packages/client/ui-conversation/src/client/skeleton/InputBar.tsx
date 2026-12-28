@@ -99,12 +99,12 @@ function QueueEditNotice({ state, actions, canRecover, missingImages, t }: Props
 }
 
 const SEND_PROGRESS_DELAY_MS = 250
-const DRAFT_PROGRESS_DELAY_MS = 500
+const DRAFT_NOTICE_DELAY_MS = 5000
 
 /**
- * Show the current draft details immediately, delaying only the blue progress color.
+ * Show decisions immediately and keep transient connection failures quiet.
  * @param props - Shared draft, native file recovery state, retry callback and translations.
- * @returns A status button and its details, or nothing for a local-only legacy draft.
+ * @returns An inline warning with recovery details when the draft needs attention.
  */
 export function SharedDraftIndicator({ draft, t, upload, retryUploads }: PropsLocale<'conversation'> & {
   draft: Pick<SharedDraft, 'view' | 'legacy' | 'removeMissing' | 'resolve' | 'retry'>
@@ -122,24 +122,22 @@ export function SharedDraftIndicator({ draft, t, upload, retryUploads }: PropsLo
   const panelId = useId()
   const missing = pending?.find(file => file.missing)
   const decision = status === 'conflict' || status === 'unknown'
-  const quiet = status === 'error' || status === 'local' || recovering || uploadRetry
-  const attention = decision ? status : !quiet && missing ? `missing:${missing.key}` : undefined
-  const progressing = !attention && (status === 'syncing' || status === 'uploading')
-  const confirmed = status === 'synced' && !attention
-  // Hold green only after a confirmed sync. Initial loads and retries have no such guarantee.
-  const [progressTone, setProgressTone] = useState<'synced' | 'neutral' | 'active'>('neutral')
+  const attention = decision ? status : missing ? `missing:${missing.key}` : undefined
+  // Recovery can alternate between local and syncing. Time the whole incident.
+  const interrupted = !!(recovering || uploadRetry || status === 'error' || status === 'local')
+  const [prolonged, setProlonged] = useState(false)
   useEffect(() => {
-    if (!progressing) {
-      setProgressTone(confirmed ? 'synced' : 'neutral')
+    if (!interrupted) {
+      setProlonged(false)
       return
     }
-    const timer = setTimeout(() => { setProgressTone('active') }, DRAFT_PROGRESS_DELAY_MS)
+    const timer = setTimeout(() => { setProlonged(true) }, DRAFT_NOTICE_DELAY_MS)
     return () => { clearTimeout(timer) }
-  }, [progressing, confirmed])
-  const tone = progressing && progressTone !== 'active' ? progressTone : missing && !decision && !quiet ? 'local' : status
+  }, [interrupted])
+  const visible = !!attention || (interrupted && prolonged)
   const [mode, setMode] = useState<'manual' | 'auto'>()
   const lastAlert = useRef<string | undefined>(undefined)
-  const open = mode !== undefined
+  const open = visible && mode !== undefined
   const close = useCallback(() => { setMode(undefined) }, [])
   const [feedback, setFeedback] = useState('')
   useDismissOnOutsidePointer(root, open, close)
@@ -148,13 +146,13 @@ export function SharedDraftIndicator({ draft, t, upload, retryUploads }: PropsLo
     // Keep user-opened details live and only announce each incident once.
     if (!attention) {
       if (status === 'synced') lastAlert.current = undefined
-      setMode(current => current === 'auto' ? undefined : current)
+      setMode(current => !visible || current === 'auto' ? undefined : current)
     } else if (attention !== lastAlert.current) {
       lastAlert.current = attention
       setMode(current => current ?? 'auto')
     }
     setFeedback('')
-  }, [attention, status])
+  }, [attention, status, visible])
   useLayoutEffect(() => {
     const surface = panel.current
     const anchor = root.current
@@ -229,14 +227,18 @@ export function SharedDraftIndicator({ draft, t, upload, retryUploads }: PropsLo
   }, [draft, run, upload, uploadRetry, retryUploads])
   // Legacy Hosts use the composer's native upload progress and retry controls.
   if (draft.legacy && status === 'local' && !pending?.length && !uploadRetry) return null
-  const message = t(conflict?.sent ? 'shared.sent' : uploadRetry ? 'shared.uploadRetry' : recovering ? 'shared.recovering' : `shared.${status}`)
+  const message = t(conflict?.sent ? 'shared.sent' : decision ? `shared.${status}` : missing ? 'shared.missing'
+    : uploadRetry ? 'shared.uploadRetry' : recovering ? 'shared.recovering' : `shared.${status}`)
   const label = viewers > 1 ? `${message} · ${t('shared.others')} ${viewers - 1}` : message
-  return <div ref={root} className={css.draftStatus} data-hero-status="" data-draft-status={status} data-draft-tone={tone} data-composer-overlay>
-    <Tooltip label={label} side="top" align="end" delayMs={300} disabled={open || !!quiet} portal>
-      <button ref={trigger} type="button" className={css.draftIndicator} data-draft-indicator
-        aria-label={label} aria-expanded={open} aria-controls={open ? panelId : undefined}
-        onMouseDown={(event) => { event.preventDefault() }} onClick={() => { setMode(open ? undefined : 'manual') }} />
-    </Tooltip>
+  return <div ref={root} className={css.draftStatus} hidden={!visible} data-draft-status={status}
+    data-draft-tone={missing && !decision ? 'local' : status} data-composer-overlay>
+    {visible && <button ref={trigger} type="button" className={css.draftIndicator} data-draft-indicator
+      aria-expanded={open} aria-controls={open ? panelId : undefined}
+      onMouseDown={(event) => { event.preventDefault() }} onClick={() => { setMode(open ? undefined : 'manual') }}>
+      <IconWarningOutlineRegular size={16} />
+      <span aria-live="polite">{message}</span>
+      <strong>{t('shared.details')}</strong>
+    </button>}
     {open && <div ref={panel} id={panelId} className={css.draftPanel}>
       <div role="status">{label}{feedback && <span> · {feedback}</span>}</div>
       {pending?.map(file => <div key={file.key} className={css.draftActions}>

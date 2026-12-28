@@ -31,7 +31,7 @@ async function openSession() {
   }, id)
   await page.goto(scaffold.authenticatedUrl)
   await page.locator(`[data-conversation-session="${id}"]`).waitFor({ timeout: 30_000 })
-  await page.locator('[data-draft-status="synced"]').waitFor({ timeout })
+  await page.locator('[data-draft-status="synced"]').waitFor({ state: 'attached', timeout })
   return { page, id, scaffold, consoleLog }
 }
 
@@ -73,7 +73,7 @@ async function checkLayout(page: Page, panel: Locator, width: number, colorSchem
 async function expectDraft(page: Page, text: string, widths: number[]) {
   await expect.poll(() => editor(page).textContent({ timeout }), { timeout }).toBe(text)
   await expectImages(images(page), widths)
-  await page.locator('[data-draft-status="synced"]').waitFor({ timeout })
+  await page.locator('[data-draft-status="synced"]').waitFor({ state: 'attached', timeout })
 }
 
 async function uploadPair(page: Page) {

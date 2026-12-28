@@ -134,7 +134,7 @@ it('opens the native Hero from global New with multiple hosts and reserves the d
   await page.getByRole('button', { name: '选择工作区' }).waitFor()
   await page.getByRole('button', { name: '标准模式' }).waitFor()
   await editor.fill('保留这条草稿')
-  await page.locator('[data-draft-status="synced"]').waitFor()
+  await page.locator('[data-draft-status="synced"]').waitFor({ state: 'attached' })
   expect(await page.getByRole('button', { name: '草稿', exact: true }).count()).toBe(0)
   expect(await page.getByRole('button', { name: '保存草稿并新建' }).count()).toBe(0)
   expect(await page.getByTestId('draft-back').count()).toBe(0)
@@ -150,7 +150,7 @@ it('opens the native Hero from global New with multiple hosts and reserves the d
 it.each([
   { viewport: { width: 390, height: 844 }, hasTouch: true },
   { viewport: { width: 1280, height: 720 }, hasTouch: false },
-])('shows draft sync inside the composer without moving it at $viewport.width px', async (options) => {
+])('keeps the full Hero editor width without a sync button at $viewport.width px', async (options) => {
   const { page, editor, host, check } = await openHero(false, options)
   await host.waitFor()
   await editor.click({ trial: true })
@@ -158,63 +158,20 @@ it.each([
   const layout = () => Promise.all([card.boundingBox(), editor.boundingBox()])
   const before = await layout()
   await editor.fill('保留这条草稿')
-  await page.locator('[data-draft-status="synced"]').waitFor()
+  await page.locator('[data-draft-status="synced"]').waitFor({ state: 'attached' })
   const stage = `draft-${options.viewport.width}`
   await capture(page, stage)
-  const indicator = card.locator('[data-draft-status="synced"] button[data-draft-indicator]')
-  expect(await indicator.count()).toBe(1)
-  expect(await indicator.getAttribute('aria-label')).toContain('已同步')
-  expect(await indicator.getAttribute('aria-expanded')).toBe('false')
+  expect(await card.locator('[data-draft-status="synced"]').isHidden()).toBe(true)
+  expect(await page.locator('[data-draft-indicator]').count()).toBe(0)
   await page.getByText(/已同步/).waitFor({ state: 'hidden' })
   const [frame, input] = await layout()
   expect([frame, input]).toEqual(before)
-  const button = (await indicator.boundingBox())!
-  expect(Math.min(button.width, button.height)).toBeGreaterThanOrEqual(options.hasTouch ? 40 : 28)
-  if (options.hasTouch) expect(button.x).toBeGreaterThanOrEqual(input!.x + input!.width)
-  else {
-    expect(input!.width).toBeCloseTo(frame!.width - 4, 0)
-    expect(button.y + button.height).toBeLessThanOrEqual(frame!.y)
-  }
-  const right = frame!.x + frame!.width - button.x - button.width
-  const top = button.y - frame!.y
-  for (const inset of [right, options.hasTouch ? top : -top - button.height]) {
-    expect(inset).toBeGreaterThanOrEqual(0)
-    expect(inset).toBeLessThanOrEqual(16)
-  }
-  expect(await indicator.evaluate((node) => {
-    const dot = getComputedStyle(node, '::before')
-    return [dot.width, dot.height]
-  })).toEqual(['7px', '7px'])
-
-  if (options.hasTouch) await indicator.tap()
-  else await indicator.click()
-  const description = page.locator(`[id="${await indicator.getAttribute('aria-controls')}"]`)
-  await description.waitFor()
-  expect(await description.textContent()).toContain('已同步')
-  expect(await indicator.getAttribute('aria-expanded')).toBe('true')
-  await capture(page, `${stage}-open`)
-  expect(await layout()).toEqual(before)
-  if (options.hasTouch) await editor.tap()
-  else await editor.click()
-  await description.waitFor({ state: 'hidden' })
-  expect(await indicator.getAttribute('aria-expanded')).toBe('false')
-  expect(await layout()).toEqual(before)
+  expect(input!.width).toBeCloseTo(frame!.width - 4, 0)
   await editor.fill('长文本与草稿状态不重叠。'.repeat(120))
-  await indicator.waitFor()
-  const [tallCard, longInput] = await layout()
-  const marker = (await indicator.boundingBox())!
-  expect(marker.y - tallCard!.y).toBe(top)
-  if (options.hasTouch) expect(marker.x).toBeGreaterThanOrEqual(longInput!.x + longInput!.width)
-  else {
-    // The scrolled text can extend above the card. Compare with its visible scrollport.
-    const visibleTop = await editor.evaluate(el => el.closest('[data-input-scroll]')!.getBoundingClientRect().top)
-    expect(marker.y + marker.height).toBeLessThanOrEqual(visibleTop)
-  }
-  await indicator.focus()
-  await page.keyboard.press('Enter')
-  await expect.poll(() => indicator.getAttribute('aria-expanded')).toBe('true')
-  await page.keyboard.press('Escape')
-  await expect.poll(() => indicator.getAttribute('aria-expanded')).toBe('false')
+  await card.locator('[data-draft-status="synced"]').waitFor({ state: 'attached' })
+  const scroll = (await card.locator('[data-input-scroll]').boundingBox())!
+  expect(scroll.width).toBeCloseTo(frame!.width - 4, 0)
+  expect(await page.locator('[data-draft-indicator]').count()).toBe(0)
   expect(check.pageErrors).toEqual([])
 })
 
@@ -225,10 +182,12 @@ it('keeps the draft panel inside the visual viewport across touch layouts', asyn
   await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'reduce' })
   await page.locator('body[data-ds-dark-theme]').waitFor()
   const card = page.locator('[data-composer-card]').filter({ has: editor })
-  const indicator = card.locator('[data-draft-status="synced"] button[data-draft-indicator]')
+  await card.locator('[data-draft-status="synced"]').waitFor({ state: 'attached' })
+  await page.route('**/api/session/writeDraft', route => route.fulfill({ status: 422 }))
+  const indicator = card.locator('[data-draft-tone="error"] button[data-draft-indicator]')
   const draft = '请保留这条草稿，点按状态时不要发送。'
   await editor.fill(draft)
-  await indicator.waitFor()
+  await indicator.waitFor({ timeout: 10_000 })
   for (const size of [phone, { width: 768, height: 1024 }, { width: 844, height: 390 }, { width: 1440, height: 900 }]) {
     await page.setViewportSize(size)
     if (size.width === 1440) {
@@ -241,10 +200,10 @@ it('keeps the draft panel inside the visual viewport across touch layouts', asyn
     const stage = `touch-${size.width}`
     await capture(page, stage)
     const button = (await indicator.boundingBox())!
-    const input = (await editor.boundingBox())!
+    const input = (await card.locator('[data-input-scroll]').boundingBox())!
     expect.soft(Math.min(button.width, button.height), stage).toBeGreaterThanOrEqual(40)
-    expect(button.x).toBeGreaterThanOrEqual(input.x + input.width)
-    expect(await panel.textContent()).toContain('已同步')
+    expect(button.y + button.height <= input.y || button.y >= input.y + input.height).toBe(true)
+    expect(await panel.textContent()).toContain('草稿保存或读取失败')
     const fits = () => panel.evaluate((node) => {
       const rect = node.getBoundingClientRect()
       const view = window.visualViewport!
@@ -399,7 +358,7 @@ it('keeps workspace choices under their own button and preserves the current dra
   await capture(page, 'workspaces')
   await current.click()
   await menu.waitFor({ state: 'hidden' })
-  await page.locator('[data-draft-status="synced"]').waitFor()
+  await page.locator('[data-draft-status="synced"]').waitFor({ state: 'attached' })
   await page.getByRole('button', { name: '标准模式', exact: true }).click()
   await menu.getByText('聊天模式', { exact: true }).waitFor()
   await capture(page, 'presets')
@@ -414,7 +373,7 @@ it('keeps workspace choices under their own button and preserves the current dra
 it('keeps a local allocation and cancels automatic delivery when peer discovery fails', async () => {
   const { page, host, calls, editor, check } = await openHero()
   await host.waitFor()
-  await page.locator('[data-draft-status="synced"]').waitFor()
+  await page.locator('[data-draft-status="synced"]').waitFor({ state: 'attached' })
   await page.evaluate(() => { Object.assign(window, { failPeer: true }) })
   const release = Promise.withResolvers<undefined>()
   let allocations = 0

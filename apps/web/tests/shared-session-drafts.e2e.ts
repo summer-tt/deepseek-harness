@@ -93,7 +93,7 @@ it('opens an editable Hero before allocation and adopts input once without chang
     await first.addInitScript(() => { Object.defineProperty(navigator, 'platform', { value: 'MacIntel' }) })
   })
   const original = await create(page)
-  await page.locator('[data-draft-status="synced"]').waitFor()
+  await page.locator('[data-draft-status="synced"]').waitFor({ state: 'attached' })
   await editor(page).fill('previous draft')
   const release = Promise.withResolvers<undefined>()
   let allocations = 0
@@ -181,7 +181,7 @@ it('keeps the native attachment rail, wrapped text and mixed paste caret in plac
   const { pages: [page], check } = await windows()
   await page.setViewportSize({ width: 1440, height: 900 })
   await create(page)
-  await page.locator('[data-draft-status="synced"]').waitFor()
+  await page.locator('[data-draft-status="synced"]').waitFor({ state: 'attached' })
   const release = Promise.withResolvers<undefined>()
   await page.route('**/api/session/allocateBlank', async (route) => {
     await release.promise
@@ -228,7 +228,7 @@ it('keeps the native attachment rail, wrapped text and mixed paste caret in plac
 it('keeps the opening editor focused through IME confirmation after the Host is ready', async () => {
   const { pages: [page], check } = await windows()
   const previous = await create(page)
-  await page.locator('[data-draft-status="synced"]').waitFor()
+  await page.locator('[data-draft-status="synced"]').waitFor({ state: 'attached' })
   const ime = await page.context().newCDPSession(page)
   await page.evaluate(() => { performance.clearMarks('dsh.newSession.bound') })
   const release = Promise.withResolvers<undefined>()
@@ -256,7 +256,7 @@ it('keeps the opening editor focused through IME confirmation after the Host is 
 it('cancels or delivers a pending plain message only in the newly selected Session', async () => {
   const { pages: [page], scaffold, check } = await replay('New session response')
   const original = await create(page)
-  await page.locator('[data-draft-status="synced"]').waitFor()
+  await page.locator('[data-draft-status="synced"]').waitFor({ state: 'attached' })
   const release = Promise.withResolvers<undefined>()
   await page.route('**/api/session/allocateBlank', async (route) => {
     await release.promise
@@ -297,7 +297,7 @@ it('keeps the editable Hero on failure and resumes the local draft after returni
     await first.addInitScript(() => { Object.defineProperty(navigator, 'platform', { value: 'MacIntel' }) })
   })
   const id = await create(page)
-  await page.locator('[data-draft-status="synced"]').waitFor()
+  await page.locator('[data-draft-status="synced"]').waitFor({ state: 'attached' })
   await page.route('**/api/session/allocateBlank', route => route.fulfill({ status: 422 }), { times: 1 })
   await newButton(page).click()
   const field = page.locator('[data-pending-hero] [data-composer-input]')
@@ -322,7 +322,7 @@ it('keeps the editable Hero on failure and resumes the local draft after returni
 it('saves confirmed words after cancelling a long composition without advertising an error', async () => {
   const { scaffold, pages: [first, other], check } = await windows()
   const id = await create(first)
-  await first.locator('[data-draft-status="synced"]').waitFor()
+  await first.locator('[data-draft-status="synced"]').waitFor({ state: 'attached' })
   const ime = await first.context().newCDPSession(first)
   const compose = (text: string) => ime.send('Input.imeSetComposition', { text, selectionStart: text.length, selectionEnd: text.length })
   const writes: string[] = []
@@ -361,20 +361,30 @@ it('saves confirmed words after cancelling a long composition without advertisin
   check()
 })
 
-it('shows a failed save by color only until the user opens the indicator to retry', async () => {
+it('delays the save failure notice and clears it after a manual retry', async () => {
   const { scaffold, pages: [first, other], check } = await windows()
   const id = await create(first)
-  await first.locator('[data-draft-status="synced"]').waitFor()
+  await first.locator('[data-draft-status="synced"]').waitFor({ state: 'attached' })
   await first.route('**/api/session/writeDraft', route => route.fulfill({ status: 422 }), { times: 1 })
+  const start = await first.evaluate(() => performance.now())
   await editor(first).fill('主动重试')
+  await first.locator('[data-draft-status="error"]').waitFor({ state: 'attached', timeout: 5000 })
   const indicator = first.locator('[data-draft-tone="error"] [data-draft-indicator]')
-  await indicator.hover({ timeout: 5000 })
-  await first.evaluate(() => new Promise<void>(resolve => setTimeout(resolve, 500)))
+  expect(await indicator.isVisible()).toBe(false)
+  await indicator.waitFor({ timeout: 10_000 })
+  expect(await first.evaluate(() => performance.now()) - start).toBeGreaterThanOrEqual(5000)
+  expect((await indicator.innerText()).trim()).not.toBe('')
   expect(await indicator.getAttribute('aria-expanded')).toBe('false')
-  expect(await first.getByText(/Draft could not be saved/).count()).toBe(0)
+  await indicator.focus()
+  await first.keyboard.press('Enter')
+  await expect.poll(() => indicator.getAttribute('aria-expanded')).toBe('true')
+  await first.keyboard.press('Escape')
+  await expect.poll(() => indicator.getAttribute('aria-expanded')).toBe('false')
   await indicator.click()
+  await first.locator('[data-draft-status="error"] [role="status"]').filter({ hasText: 'Draft could not be saved' }).waitFor({ timeout: 5000 })
   await first.getByRole('button', { name: 'Retry', exact: true }).click({ timeout: 5000 })
-  await first.locator('[data-draft-status="synced"]').waitFor({ timeout: 5000 })
+  await first.locator('[data-draft-status="synced"]').waitFor({ state: 'attached', timeout: 5000 })
+  expect(await first.locator('[data-draft-indicator]').count()).toBe(0)
   await openDraft(other, id, scaffold)
   await expectInput(other, '主动重试')
   check()
@@ -383,7 +393,7 @@ it('shows a failed save by color only until the user opens the indicator to retr
 it.each([false, true])('recovers a transient draft write without duplicating an acknowledged revision, persisted: %s', async (persisted) => {
   const { scaffold, pages: [first, other], check } = await windows()
   const id = await create(first)
-  await first.locator('[data-draft-status="synced"]').waitFor()
+  await first.locator('[data-draft-status="synced"]').waitFor({ state: 'attached' })
   let writes = 0
   await first.route('**/api/session/writeDraft', async (route) => {
     if (++writes > 1) return route.continue()
@@ -391,11 +401,23 @@ it.each([false, true])('recovers a transient draft write without duplicating an 
     await route.fulfill({ status: 503, body: 'temporarily unavailable' })
   })
   const failure = first.waitForResponse(response => response.url().endsWith('/api/session/writeDraft') && response.status() === 503)
+  const notices = await first.evaluateHandle(() => {
+    let shown = false
+    const observer = new MutationObserver((changes) => {
+      for (const change of changes) {
+        for (const node of Array.from(change.addedNodes)) {
+          if (node instanceof Element && (node.matches('[data-draft-indicator]') || node.querySelector('[data-draft-indicator]'))) shown = true
+        }
+      }
+    })
+    observer.observe(document.body, { subtree: true, childList: true })
+    return () => { observer.disconnect(); return shown }
+  })
   await editor(first).fill('跨设备恢复草稿')
   await failure
-  // The follow stream can confirm a committed write before the failed response reaches the editor.
-  if (!persisted) await first.getByRole('button', { name: /Retrying automatically/ }).waitFor({ timeout: 5000 })
-  await first.locator('[data-draft-status="synced"]').waitFor({ timeout: 5000 })
+  await first.locator('[data-draft-status="synced"]').waitFor({ state: 'attached', timeout: 5000 })
+  expect(await notices.evaluate(stop => stop())).toBe(false)
+  await notices.dispose()
   await openDraft(other, id, scaffold)
   await expectInput(other, '跨设备恢复草稿')
   expect(writes).toBe(persisted ? 1 : 2)
@@ -407,7 +429,7 @@ it('preserves Chinese text and UTF-16 cursor offsets across edits from either br
   const id = await create(first)
   await editor(first).click()
   await first.keyboard.insertText('中文🌱草稿')
-  await first.locator('[data-draft-status="synced"]').waitFor({ timeout: 5_000 })
+  await first.locator('[data-draft-status="synced"]').waitFor({ state: 'attached', timeout: 5_000 })
   await openDraft(other, id, scaffold)
   await expectInput(other, '中文🌱草稿')
   await editor(other).press('End')
@@ -432,7 +454,7 @@ it('restores pending files and decodes the uploaded image in both independent br
     { name: 'red.png', mimeType: 'image/png', buffer: image },
   ])
   await rail(first).getByTitle('first.txt').waitFor({ timeout: 10_000 })
-  await first.locator('[data-draft-status="synced"]').waitFor({ timeout: 15_000 })
+  await first.locator('[data-draft-status="synced"]').waitFor({ state: 'attached', timeout: 15_000 })
   await openDraft(other, id, scaffold)
   await rail(other).getByTitle('first.txt').waitFor({ timeout: 10_000 })
   await rail(other).locator('img').evaluate(async (img: HTMLImageElement) => { await img.decode() }, undefined, { timeout: 10_000 })
@@ -487,7 +509,7 @@ it('opens a writable fresh composer on the first and subsequent workspace clicks
     seen.add(id)
     await editor(page).fill(`draft ${i}`)
     await expectInput(page, `draft ${i}`)
-    await page.locator('[data-draft-status="synced"]').waitFor({ timeout: 10_000 })
+    await page.locator('[data-draft-status="synced"]').waitFor({ state: 'attached', timeout: 10_000 })
     console.log('draft-open', { index: i, ms, before: count, after, synced: scaffold.ctx.agents.list().length })
   }
   expect(check.pageErrors).toEqual([])
@@ -560,14 +582,14 @@ it.each([false, true])('protects offline edits after the other browser sends, re
   const base = '分析项目'
   const addition = '，只分析，不改代码'
   await editor(first).fill(base)
-  await first.locator('[data-draft-status="synced"]').waitFor({ timeout: 5_000 })
+  await first.locator('[data-draft-status="synced"]').waitFor({ state: 'attached', timeout: 5_000 })
   await openDraft(other, id, scaffold)
   await expectInput(other, base)
   expect(await selected(first)).toBe(id)
   expect(sockets).toHaveLength(2)
   offline = true
   await Promise.all(sockets.map(socket => socket.close({ code: 1012, reason: 'offline draft scenario' })))
-  await first.locator('[data-draft-status="local"]').waitFor({ timeout: 10_000 })
+  await first.locator('[data-draft-status="local"]').waitFor({ state: 'attached', timeout: 10_000 })
   await editor(first).fill(base + addition, { timeout: 5_000 })
   await expectInput(first, base + addition)
   expect(await selected(first)).toBe(id)
@@ -577,7 +599,8 @@ it.each([false, true])('protects offline edits after the other browser sends, re
   if (reload) await first.reload({ waitUntil: 'commit' })
   offline = false
   const conflict = first.locator('[data-draft-status="conflict"]')
-  await conflict.waitFor({ timeout: 20_000 })
+  await conflict.waitFor({ state: 'attached', timeout: 20_000 })
+  await conflict.locator('[data-draft-indicator][aria-expanded="true"]').waitFor({ timeout: 2000 })
   expect(await conflict.innerText()).toContain('Another device sent the previous version. Your changes were not sent.')
   expect(await conflict.innerText()).toContain(base + addition)
   expect(await selected(first)).toBe(id)
@@ -604,7 +627,7 @@ it('sends B while another viewer edits A and returns to the latest version of A'
   const { scaffold, pages: [first, other], check } = await replay('Answer in B')
   const original = await create(first)
   await editor(first).fill('保留草稿 A')
-  await first.locator('[data-draft-status="synced"]').waitFor({ timeout: 5_000 })
+  await first.locator('[data-draft-status="synced"]').waitFor({ state: 'attached', timeout: 5_000 })
   await openDraft(other, original, scaffold)
   await expectInput(other, '保留草稿 A')
   await newButton(first).click()
@@ -613,7 +636,7 @@ it('sends B while another viewer edits A and returns to the latest version of A'
   await expectInput(first, '')
   expect(await selected(other)).toBe(original)
   await editor(other).fill('另一窗口更新了草稿 A')
-  await other.locator('[data-draft-status="synced"]').waitFor({ timeout: 5_000 })
+  await other.locator('[data-draft-status="synced"]').waitFor({ state: 'attached', timeout: 5_000 })
   await editor(first).fill('仅发送 B')
   await send(scaffold, first, next)
   await first.getByText('Answer in B', { exact: true }).first().waitFor({ timeout: 10_000 })
@@ -647,7 +670,7 @@ it('shares the same composer between isolated browsers before and after the firs
   const { scaffold, pages: [first, other], check } = await replay('First answer', 'Second answer')
   const original = await create(first)
   await editor(first).fill('第一条消息')
-  await first.locator('[data-draft-status="synced"]').waitFor({ timeout: 5_000 })
+  await first.locator('[data-draft-status="synced"]').waitFor({ state: 'attached', timeout: 5_000 })
   await openDraft(other, original, scaffold)
   await expectInput(other, '第一条消息')
   await editor(other).fill('第一条消息，已修改')
@@ -657,6 +680,10 @@ it('shares the same composer between isolated browsers before and after the firs
   await other.getByText('First answer', { exact: true }).first().waitFor()
   await editor(first).fill('继续追问')
   await expectInput(other, '继续追问')
+  await first.locator('[data-draft-status="synced"]').waitFor({ state: 'attached', timeout: 5000 })
+  expect(await first.locator('[data-draft-indicator]').count()).toBe(0)
+  const cardWidth = await editor(first).evaluate(node => node.closest('[data-composer-card]')!.getBoundingClientRect().width)
+  expect((await editor(first).boundingBox())!.width).toBeCloseTo(cardWidth - 4, 0)
   await send(scaffold, other, original)
   await expectInput(first, '')
   await first.getByText('Second answer', { exact: true }).first().waitFor()
