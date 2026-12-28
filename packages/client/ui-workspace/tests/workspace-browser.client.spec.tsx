@@ -241,6 +241,111 @@ describe('WorkspaceBrowser session window', () => {
     expect(screen.getByTestId('actions-row-0')).toBeTruthy()
   })
 
+  it('opts out of native anchoring only while the list uses placeholders', () => {
+    const viewport = observeRows()
+    createWorkspaceViewStore().create().actions.setGroupBy('flat')
+    const small = hook(sessionState(items.slice(0, 5)))
+    const b = mount({ useSessions: small, renderSlot })
+    const windowed = () => b.view.container.querySelectorAll('[data-rows-scrollport] [data-session-window]')
+    expect(windowed()).toHaveLength(0)
+    rerender(b, { useSessions: hook(sessionState(items)) })
+    expect(windowed()).toHaveLength(items.length)
+    viewport.show('row-50')
+    expect(windowed()).toHaveLength(items.length)
+    rerender(b, { wide: false })
+    expect(windowed()).toHaveLength(0)
+    rerender(b, { wide: true })
+    expect(windowed()).toHaveLength(items.length)
+    rerender(b, { useSessions: small })
+    expect(windowed()).toHaveLength(0)
+    expect(viewport.targets.size).toBe(0)
+  })
+
+  it('keeps the visible key and offset when a session arrives above a windowed list', () => {
+    const viewport = observeRows()
+    createWorkspaceViewStore().create().actions.setGroupBy('flat')
+    const b = mount({ useSessions: hook(sessionState(items)), renderSlot })
+    viewport.show('row-50')
+    const port = b.view.container.querySelector<HTMLElement>('[data-rows-scrollport]')!
+    const row = screen.getByTestId('actions-row-50').closest<HTMLElement>('[data-row-key]')!
+    port.scrollTop = 1704
+    port.getBoundingClientRect = () => new DOMRect(0, 20, 200, 560)
+    row.getBoundingClientRect = () => {
+      const index = Array.from(port.querySelectorAll('[data-row-key]')).indexOf(row)
+      return new DOMRect(0, 20 + 34 * index - port.scrollTop, 200, 44)
+    }
+    const original = Object.getOwnPropertyDescriptor(document, 'elementsFromPoint')
+    Object.defineProperty(document, 'elementsFromPoint', { configurable: true, value: () => [row] })
+    try {
+      const incoming = summary('above', 999)
+      rerender(b, { useSessions: hook(sessionState([incoming, ...items])) })
+      expect(port.scrollTop).toBe(1738)
+      expect(row.getBoundingClientRect().top).toBe(16)
+      rerender(b, { useSessions: hook(sessionState(items)) })
+      expect(port.scrollTop).toBe(1704)
+      expect(row.getBoundingClientRect().top).toBe(16)
+    } finally {
+      if (original) Object.defineProperty(document, 'elementsFromPoint', original)
+      else Reflect.deleteProperty(document, 'elementsFromPoint')
+    }
+  })
+
+  it('follows the last row through delayed growth until upward scrolling selects a different anchor', () => {
+    observeRows()
+    const sizes = new Map<Element, () => void>()
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(private readonly notify: () => void) {}
+      observe(target: Element) { sizes.set(target, this.notify) }
+      unobserve(target: Element) { sizes.delete(target) }
+      disconnect() {
+        for (const [element, notify] of sizes) if (notify === this.notify) sizes.delete(element)
+      }
+    })
+    createWorkspaceViewStore().create().actions.setGroupBy('flat')
+    const b = mount({ useSessions: hook(sessionState(items)), renderSlot })
+    const port = b.view.container.querySelector<HTMLElement>('[data-rows-scrollport]')!
+    const tree = within(port).getByRole('tree')
+    const resize = sizes.get(tree)!
+    let height = 10944
+    Object.defineProperties(port, {
+      scrollHeight: { get: () => height }, clientHeight: { value: 560 },
+    })
+    let top = 0
+    Object.defineProperty(port, 'scrollTop', { get: () => top, set: (value: number) => { top = Math.min(value, height - 560) } })
+    port.scrollTop = height
+    fireEvent.scroll(port)
+    // Removing the previous window clamps the offset. Its scroll event can arrive after new labels mount.
+    height = 10656
+    port.scrollTop = height
+    resize()
+    height = 10872
+    fireEvent.scroll(port)
+    resize()
+    expect(top).toBe(height - 560)
+
+    const row = port.querySelector<HTMLElement>('[data-row-key="session:row-288"]')!
+    const wrapper = row.closest<HTMLElement>('[data-session-window]')!
+    let y = top - 280 - 24
+    port.getBoundingClientRect = () => new DOMRect(0, 0, 200, 560)
+    wrapper.getBoundingClientRect = () => new DOMRect(0, y - top, 200, 44)
+    const original = Object.getOwnPropertyDescriptor(document, 'elementFromPoint')
+    Object.defineProperty(document, 'elementFromPoint', { configurable: true, value: () => row })
+    try {
+      port.scrollTop -= 280
+      fireEvent.scroll(port)
+      height += 216
+      y += 72
+      resize()
+      expect(wrapper.getBoundingClientRect().top).toBe(-24)
+      expect(top).toBeLessThan(height - 560)
+      rerender(b, { wide: false })
+      expect(sizes.has(tree)).toBe(false)
+    } finally {
+      if (original) Object.defineProperty(document, 'elementFromPoint', original)
+      else Reflect.deleteProperty(document, 'elementFromPoint')
+    }
+  })
+
   it('transfers keyboard focus from a placeholder and keeps the row interactive until blur', () => {
     const viewport = observeRows()
     createWorkspaceViewStore().create().actions.setGroupBy('flat')

@@ -358,6 +358,12 @@
   scrollbar-gutter: stable;
 }
 
+/* A slot can add a second line after the visible rows mount. Anchoring to
+   those temporary height changes shifts the saved offset on every reopen. */
+.listArea:has([data-session-window]) {
+  overflow-anchor: none;
+}
+
 /* While the sidebar viewport can still scroll down, the seat does not take user
    scrolling, so touch and native scrolling move the navigation away first. */
 @container scroll-state(scrollable: bottom) {

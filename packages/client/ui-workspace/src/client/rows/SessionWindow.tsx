@@ -6,15 +6,77 @@ import css from './Rows.module.css'
 // Seed the first screen before the browser delivers its first intersection batch.
 const INITIAL_ROWS = 32
 
-/** One observer per mounted list. React ref cleanup also covers interrupted reorders. */
+// A scrollbar jump can reach the end before trailing slots add a second line.
+// Follow that growth only while the same last row is still the user's target.
+function followEnd(port: HTMLElement, tree: HTMLElement) {
+  let target: Element | null = null
+  let anchor: { row: HTMLElement; offset: number } | undefined
+  let top = 0
+  const atEnd = () => port.scrollHeight - port.clientHeight - port.scrollTop < 1
+  // Once the user leaves the end, keep the row they landed on through late
+  // size changes. Its wrapper survives swapping the placeholder for live slots.
+  const visibleRow = () => {
+    const bounds = port.getBoundingClientRect()
+    const x = (bounds.left + bounds.right) / 2
+    for (const inset of [0, 2, 4]) {
+      const hit = port.ownerDocument.elementFromPoint(x, bounds.top + inset)
+      const row = hit?.closest<HTMLElement>('[data-session-window]')
+      if (row && tree.contains(row)) return { row, offset: row.getBoundingClientRect().top - bounds.top }
+    }
+  }
+  const remember = () => {
+    // A clamp during shrink queues a scroll event that can arrive after slots grow again.
+    if (port.scrollTop === top) return
+    // A jump to a disjoint viewport chooses a new absolute scroll position.
+    const upward = top - port.scrollTop
+    const keepRow = (target || anchor) && upward > 0 && upward < port.clientHeight && port.scrollTop > 0 && !atEnd()
+    anchor = keepRow ? visibleRow() : undefined
+    top = port.scrollTop
+    target = top > 0 && atEnd() ? tree.lastElementChild : null
+  }
+  const resize = new ResizeObserver(() => {
+    if (anchor) {
+      if (top !== port.scrollTop || !tree.contains(anchor.row)) {
+        anchor = undefined
+        return
+      }
+      const delta = anchor.row.getBoundingClientRect().top - port.getBoundingClientRect().top - anchor.offset
+      if (delta) port.scrollTop += delta
+      top = port.scrollTop
+      return
+    }
+    if (!target) return
+    // A scroll can precede its event. Do not undo an upward gesture or follow an append.
+    if (target !== tree.lastElementChild || (port.scrollTop < top && !atEnd())) {
+      target = null
+      return
+    }
+    if (!atEnd()) port.scrollTop = port.scrollHeight
+    top = port.scrollTop
+  })
+  port.addEventListener('scroll', remember, { passive: true })
+  resize.observe(tree)
+  return () => {
+    port.removeEventListener('scroll', remember)
+    resize.disconnect()
+  }
+}
+
+/** Share observers across a mounted list. React ref cleanup also covers interrupted reorders. */
 export function useSessionWindow(count: number) {
   const [observe] = useState(() => {
     const listeners = new Map<Element, (visible: boolean) => void>()
     let observer: IntersectionObserver | undefined
+    let releaseEnd: (() => void) | undefined
     return (element: HTMLElement, notify: (visible: boolean) => void) => {
-      observer ??= new IntersectionObserver((entries) => {
-        for (const entry of entries) listeners.get(entry.target)?.(entry.isIntersecting)
-      }, { root: element.closest('[data-rows-scrollport]'), rootMargin: '256px 0px' })
+      if (!observer) {
+        const root = element.closest<HTMLElement>('[data-rows-scrollport]')
+        const tree = element.closest<HTMLElement>('[role="tree"]')
+        if (root && tree && typeof ResizeObserver !== 'undefined') releaseEnd = followEnd(root, tree)
+        observer = new IntersectionObserver((entries) => {
+          for (const entry of entries) listeners.get(entry.target)?.(entry.isIntersecting)
+        }, { root, rootMargin: '256px 0px' })
+      }
       listeners.set(element, notify)
       observer.observe(element)
       return () => {
@@ -23,6 +85,8 @@ export function useSessionWindow(count: number) {
         if (!listeners.size) {
           observer?.disconnect()
           observer = undefined
+          releaseEnd?.()
+          releaseEnd = undefined
         }
       }
     }
@@ -59,7 +123,7 @@ function sameRow(a: Props, b: Props): boolean {
   return true
 }
 
-/** Keep one fixed-height keyboard target per session, with live slots only near the scrollport. */
+/** Keep one keyboard target per session, with live slots only near the scrollport. */
 export const SessionWindowRow = memo(function SessionWindowRow({ observe, index, accountKey: _accountKey, dragSource, ...row }: Props) {
   const [visible, setVisible] = useState(index < INITIAL_ROWS)
   const [focused, setFocused] = useState(false)
@@ -77,7 +141,7 @@ export const SessionWindowRow = memo(function SessionWindowRow({ observe, index,
   const mounted = !observe || visible || focused || row.onReveal !== undefined
     || row.node.id === row.currentId || row.node.id === dragSource
   return (
-    <div data-session-window="" ref={ref}
+    <div data-session-window={observe ? '' : undefined} ref={ref}
       onFocusCapture={() => { setFocused(true) }}
       onBlurCapture={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setFocused(false) }}>
       {mounted ? <SessionNodeItem {...row} /> : (

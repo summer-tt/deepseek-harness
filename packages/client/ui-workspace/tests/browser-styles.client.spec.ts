@@ -69,6 +69,12 @@ describe('WorkspaceBrowser.module.css list', () => {
     expect(declarations('.list::-webkit-scrollbar')).toBeUndefined()
   })
 
+  it('disables native scroll anchoring only when windowed rows can change height on mount', () => {
+    expect(declarations('.listArea:has([data-session-window])')?.get('overflow-anchor')).toBe('none')
+    expect(listArea?.get('overflow-anchor')).toBeUndefined()
+    expect(expandedListArea?.get('overflow-anchor')).toBeUndefined()
+  })
+
   it('leaves user scrolling to the sidebar viewport until it reaches its end', () => {
     const block = /^ \{([\s\S]*?)\n\}/.exec(scrollStateCss)?.[1] ?? ''
     expect(declarationsFrom(block, '.root:not(.rail) .listArea')?.get('overflow-y')).toBe('hidden')

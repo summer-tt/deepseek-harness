@@ -765,6 +765,8 @@ function SessionTree({
   }
 
   const groupRows = rootGroups.map(group => renderGroup(group, 0))
+  // Windowed rows opt out of native anchoring. Preserve a visible key on insert/remove instead.
+  const anchorKey = observe ? JSON.stringify([restoreKey, rowKeys.length]) : restoreKey
   return (
     <HoverCardGroup className={clsx(css.treeBody, css.wide)}>
       {workspaceDropAtListStart && <span className={css.listTopDropIndicator} aria-hidden="true" />}
@@ -775,7 +777,7 @@ function SessionTree({
         rowKeys={rowKeys}
         ready={list.phase === 'ready' && workspaceReady && !nativeDragActive}
         resetKey={JSON.stringify([animationResetKey, watermarkMotionKey])}
-        restoreKey={nativeDragActive || revealSessionId !== undefined ? undefined : restoreKey}
+        restoreKey={nativeDragActive || revealSessionId !== undefined ? undefined : anchorKey}
       >
         {groups.length === 0 && (
           <EmptySessions rowState={rowState} onLeaveArchivedOnly={onLeaveArchivedOnly} t={t} />
@@ -824,6 +826,7 @@ function FlatList({
   const [drag, setDrag] = useState<DragState | null>(null)
   const dropCommitted = useRef(false)
   const observe = useSessionWindow(rows.length)
+  const anchorKey = observe ? JSON.stringify([restoreKey, rows.length]) : restoreKey
   useNativeDragAcceptance(drag !== null)
   const currentId = panelActive
     ? undefined
@@ -845,7 +848,7 @@ function FlatList({
         rowKeys={rows.length === 0 ? ['empty'] : rows.map(row => `session:${row.id}`)}
         ready={list.phase === 'ready' && workspaceReady && drag === null}
         resetKey={animationResetKey}
-        restoreKey={drag !== null || revealSessionId !== undefined ? undefined : restoreKey}
+        restoreKey={drag !== null || revealSessionId !== undefined ? undefined : anchorKey}
       >
         {rows.length === 0 && (
           <EmptySessions rowState={rowState} onLeaveArchivedOnly={onLeaveArchivedOnly} t={t} />
