@@ -1,23 +1,22 @@
 /** Gutter buttons for mounted bookmark targets in one Chat occurrence. */
 import type { Bookmark } from '../../bookmark-types.ts'
-import { addBookmarkGlyph } from './glyph.ts'
 import { resolveCharacter } from './position.ts'
 import css from './markers.module.css'
 
 type Mark = Pick<Bookmark, 'letter' | 'position'>
-const PARAGRAPH = 'pre .line,p,li,h1,h2,h3,h4,h5,h6,blockquote,td,pre,[data-message-bubble],[data-terminal-output]'
 const ROW = '[data-chat-node-key]'
 
 /**
  * Bind a gutter to one occurrence. Virtual rows can be replaced without changing the bookmark set.
+ * Only existing letter marks render; setting a bookmark stays on keyboard commands.
  * @param root - Chat root containing the rendered rows.
  * @param scrollport - outer viewport owning this Chat.
- * @param onOpen - open an existing mark, or choose a letter for an explicit paragraph.
- * @param addLabel - localized accessible name for the paragraph action.
+ * @param onOpen - open an existing mark's letter and anchor.
+ * @param _addLabel - retained call compatibility; paragraph add buttons are not rendered.
  * @returns Update and teardown methods for the view owner.
  */
 export function mountMarkers(root: HTMLElement, scrollport: HTMLElement,
-  onOpen: (letter: string, anchor: HTMLElement, target?: Element) => void, addLabel?: string): {
+  onOpen: (letter: string, anchor: HTMLElement, target?: Element) => void, _addLabel?: string): {
   update(marks: readonly Mark[]): void
   dispose(): void
 } {
@@ -28,7 +27,6 @@ export function mountMarkers(root: HTMLElement, scrollport: HTMLElement,
   layer.dataset.bookmarkLayer = ''
   root.append(layer)
   let marks: readonly Mark[] = []
-  let paragraph: Element | undefined
   let frame: number | undefined
   const buttons = new Map<string, HTMLButtonElement>()
   const observed = new Set<HTMLElement>()
@@ -41,18 +39,8 @@ export function mountMarkers(root: HTMLElement, scrollport: HTMLElement,
     button.type = 'button'
     button.dataset.bookmarkLetter = letter
     button.className = css.marker ?? ''
-    if (letter) button.textContent = letter
-    else {
-      button.append(addBookmarkGlyph(doc))
-      if (addLabel) {
-        button.setAttribute('aria-label', addLabel)
-        button.title = addLabel
-      }
-    }
-    button.onclick = () => {
-      if (letter) onOpen(letter, button)
-      else if (paragraph && root.contains(paragraph)) onOpen('', button, paragraph)
-    }
+    button.textContent = letter
+    button.onclick = () => { onOpen(letter, button) }
     layer.append(button)
     buttons.set(letter, button)
     return button
@@ -74,8 +62,6 @@ export function mountMarkers(root: HTMLElement, scrollport: HTMLElement,
       if (group && (rect.top >= group.bottom || rect.bottom <= group.top)) return
       const x = Math.max(viewport.left, box.left, bounds.left - 24)
       const y = rect.top - box.top
-      const near = Array.from(positions.values()).filter(other => Math.abs(other.y - y) < 22)
-      if (!letter && near.length) return
       const left = Math.max(viewport.left, box.left)
       let nextX = x
       let nextY = y
@@ -90,6 +76,7 @@ export function mountMarkers(root: HTMLElement, scrollport: HTMLElement,
       positions.set(letter, { x: nextX - box.left, y: nextY })
     }
     for (const { letter, position } of marks) {
+      if (!letter) continue
       let target = ranges.get(letter)
       if (!target) {
         seats ??= Array.from(root.querySelectorAll<HTMLElement>(ROW))
@@ -103,10 +90,6 @@ export function mountMarkers(root: HTMLElement, scrollport: HTMLElement,
       }
       tracked.add(target.row)
       place(letter, target.row, target.range.getBoundingClientRect())
-    }
-    if (paragraph && root.contains(paragraph)) {
-      const row = paragraph.closest<HTMLElement>(ROW)
-      if (row) place('', row, paragraph.getBoundingClientRect())
     }
     for (const row of observed) {
       if (tracked.has(row)) continue
@@ -130,18 +113,7 @@ export function mountMarkers(root: HTMLElement, scrollport: HTMLElement,
   }
 
   function schedule() {
-    if (frame === undefined && (marks.length || paragraph || buttons.size)) frame = win.requestAnimationFrame(draw)
-  }
-  function point(event: PointerEvent) {
-    if (!(event.target instanceof win.Element) || layer.contains(event.target)) return
-    const next = event.target.closest(PARAGRAPH)
-    if (!next?.closest(ROW) || next.closest('[data-secret],[hidden],[aria-hidden="true"]') || paragraph === next) return
-    paragraph = next
-    schedule()
-  }
-  function leave() {
-    paragraph = undefined
-    schedule()
+    if (frame === undefined && (marks.length || buttons.size)) frame = win.requestAnimationFrame(draw)
   }
   const resize = typeof win.ResizeObserver === 'function' ? new win.ResizeObserver(schedule) : undefined
   resize?.observe(root)
@@ -157,8 +129,6 @@ export function mountMarkers(root: HTMLElement, scrollport: HTMLElement,
     attributeFilter: ['data-chat-reading-seq', 'data-chat-anchor-seq', 'data-chat-node-key', 'data-chat-group-part',
       'data-turn-process-hidden', 'hidden', 'aria-hidden', 'open', 'inert', 'data-secret'] })
   scrollport.addEventListener('scroll', schedule, true)
-  root.addEventListener('pointerover', point)
-  root.addEventListener('pointerleave', leave)
   return {
     update(next: readonly Mark[]) {
       ranges.clear()
@@ -169,14 +139,11 @@ export function mountMarkers(root: HTMLElement, scrollport: HTMLElement,
       mutations.disconnect()
       resize?.disconnect()
       scrollport.removeEventListener('scroll', schedule, true)
-      root.removeEventListener('pointerover', point)
-      root.removeEventListener('pointerleave', leave)
       if (frame !== undefined) win.cancelAnimationFrame(frame)
       layer.remove()
       buttons.clear()
       ranges.clear()
       observed.clear()
-      paragraph = undefined
       marks = []
     },
   }

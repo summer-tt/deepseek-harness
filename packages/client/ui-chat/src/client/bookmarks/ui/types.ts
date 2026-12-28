@@ -1,4 +1,5 @@
 /** Presentation only. The controller resolves access and target identity before publishing data. */
+import type { BookmarkStatus } from '../../../bookmark-types.ts'
 import type { HostObservable, InjectFace, PropsLocale } from '@deepseek-ai/dsh-client-ui-slots/client'
 
 /** Pre-authorized labels for a bookmark or a jump-history entry. */
@@ -11,6 +12,8 @@ export interface BookmarkRow {
   readonly preview?: string
   readonly note?: string
   readonly status?: string
+  /** Machine-readable validity code; absent means not yet confirmed valid. */
+  readonly code?: BookmarkStatus
   readonly order?: number
   readonly restore?: boolean
 }
@@ -39,7 +42,7 @@ export interface BookmarkAction {
   readonly note?: string
 }
 
-/** Stable snapshot source shared by the manager and all mounted Session panels. */
+/** Stable snapshot source shared by the manager. */
 export interface BookmarkUI extends HostObservable<BookmarkSnapshot> {
   /** @param action - user intent with a row id or an explicit Session. */
   dispatch(action: BookmarkAction): void

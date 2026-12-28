@@ -1,4 +1,4 @@
-/** Shared bookmark wire data. Never store a transcript excerpt or a draft here. */
+/** Shared bookmark wire data. Excerpts persist in a side table, never inside the position payload. */
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 
 /** Current accessibility, evaluated independently of persistence. */
@@ -27,4 +27,6 @@ export interface Bookmark {
   readonly position: BookmarkPosition
   readonly updatedAt: number
   readonly note?: string
+  /** At most 200 Unicode code points of readable text starting at the anchor character. */
+  readonly excerpt?: string
 }

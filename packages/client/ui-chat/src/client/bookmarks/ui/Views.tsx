@@ -1,47 +1,8 @@
-/** Session-scoped entry points and window-scoped keyboard feedback. */
-import { useCallback } from 'react'
-import { Button } from '@deepseek-ai/dsh-client-ui-primitives/client'
-import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
+/** Window-scoped keyboard feedback and the independent bookmark manager. */
 import { BookmarkManager } from './Manager.tsx'
-import { ribbon } from '../glyph.ts'
 import { currentRows, isGlobal, Notice, shortcuts } from './shared.tsx'
 import type { BookmarkProps, View } from './types.ts'
 import css from './Bookmarks.module.css'
-
-/** @param props - guide artwork size and optional class.
- * @returns A ribbon in the right sidebar guide.
- */
-export function BookmarkIcon({ size, className }: { size?: number | undefined; className?: string | undefined }) {
-  return <svg width={size} height={size} viewBox="0 0 24 24" aria-hidden="true" className={className}>
-    <path d={ribbon} className={css.ribbon} />
-  </svg>
-}
-
-/** @param props - session owning the sidebar tab and the window's bookmark controller.
- * @returns A persistent list of destinations for this session.
- */
-export function BookmarkPanel({ sessionId, useBookmarks, dispatch, t }:
-  Pick<PropsRuntime<'sidebar.right.pane.tab'>, 'sessionId'> & BookmarkProps) {
-  const rows = currentRows(useBookmarks(value => value.rows), sessionId)
-  const manage = useCallback(() => { dispatch({ type: 'open', sessionId }) }, [dispatch, sessionId])
-  return <section className={css.panel} data-bookmark-ui="sidebar" aria-label={t('title')}>
-    <div className={css.heading}>
-      <strong>{t('local')} ({rows.length})</strong>
-      <Button size="sm" onClick={manage} aria-haspopup="dialog">
-        {t('manage')} <kbd aria-hidden="true">{shortcuts.manage}</kbd>
-      </Button>
-    </div>
-    <div className={css.scroll}>
-      {!rows.length && <div className={css.empty}><strong>{t('empty')}</strong><span>{t('howTo')}</span></div>}
-      {rows.map(row => <button type="button" key={row.id} className={css.panelRow} onClick={() => {
-        dispatch({ type: 'jump', id: row.id, sessionId })
-      }}>
-        <kbd className={css.letter} data-global={isGlobal(row.letter)}>{row.letter}</kbd>
-        <span className={css.excerpt}>{row.status || row.note || row.preview || row.title}</span>
-      </button>)}
-    </div>
-  </section>
-}
 
 const cursorKeys = { line: 'Shift + ↑↓', save: 'a–z / A–Z', cancel: 'Esc' }
 
@@ -57,12 +18,15 @@ function Hint({ state, t }: Pick<View, 'state' | 't'>) {
     <span><kbd>{cursorKeys.cancel}</kbd> {t('cancel')}</span>
   </aside>
   if (!prefix) return <aside role="status" className={css.hint} data-bookmark-ui="hint">
-    <div className={css.shortcuts}>{(['add', 'jump', 'remove', 'manage'] as const).map(key =>
-      <div key={key} className={css.bar}><kbd>{shortcuts[key]}</kbd>{t(key)}</div>)}</div>
+    <div className={css.shortcuts}>{([
+      ['keySet', shortcuts.add], ['keyJump', shortcuts.jump], ['keyRemove', shortcuts.remove], ['keyManage', shortcuts.manage],
+    ] as const).map(([label, key]) => <div key={label} className={css.bar}><kbd>{key}</kbd>{t(label)}</div>)}</div>
     <span className={css.secondary}>{t('scopes')}</span>
   </aside>
   const deleting = prefix === 'd' || prefix === 'dm'
-  const rows = state.rows.filter(row => row.sessionId === state.sessionId || isGlobal(row.letter))
+  const local = currentRows(state.rows, state.sessionId)
+  const globals = state.rows.filter(row => isGlobal(row.letter) && row.sessionId !== state.sessionId)
+  const rows = local.concat(globals)
   return <aside role="status" className={css.hint} data-bookmark-ui="hint" aria-label={t('title')}>
     <div className={css.bar}><kbd>{prefix}</kbd><strong>{deleting ? t('deleteHint') : t('jumpHint')}</strong></div>
     {rows.length === 0 && <span>{t('empty')}</span>}

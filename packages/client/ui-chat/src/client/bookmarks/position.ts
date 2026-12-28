@@ -36,7 +36,12 @@ function matches(row: HTMLElement, p: BookmarkPosition) {
   return row.dataset.chatNodeKey === p.key && row.dataset.chatGroupPart === p.part && !row.closest(HIDDEN)
 }
 
-function textOf(row: HTMLElement) {
+/**
+ * Collect readable text runs of one row in document order, excluding controls, secrets and hidden subtrees.
+ * @param row - Chat row element whose readable text is collected.
+ * @returns the readable text nodes and their concatenated text.
+ */
+export function textOf(row: HTMLElement): { readonly nodes: Text[]; readonly text: string } {
   const walker = row.ownerDocument.createTreeWalker(row, NodeFilter.SHOW_TEXT)
   const nodes: Text[] = []
   const parts: string[] = []

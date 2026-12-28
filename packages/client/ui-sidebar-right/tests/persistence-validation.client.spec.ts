@@ -110,3 +110,30 @@ it('does not persist a scope until the live store has a surface for it', () => {
   instance.actions.setExpanded(session, true)
   expect(readSidebarLayout(session)?.layout.expanded).toBe(true)
 })
+
+it('validates saved references before removing legacy bookmarks pages and preserves collapsed empty layouts', () => {
+  const orphanLayout = {
+    ...empty.layout,
+    tabs: { tab2: { id: 'tab2', kind: 'bookmarks', contentId: 'sidebar://bookmarks', title: 'Bookmarks' } },
+  }
+  localStorage.setItem(key, JSON.stringify({ bySession: { [session]: { layout: orphanLayout, minted: 2 } } }))
+  expect(readSidebarLayout(session)).toBeUndefined()
+  expect(localStorage.getItem(key)).toBeNull()
+
+  localStorage.setItem(key, JSON.stringify({ bySession: { [session]: empty } }))
+  expect(readSidebarLayout(session)).toEqual(empty)
+})
+
+it('keeps dormant bookmark page tabs out of startup inventory before any Session store mounts', () => {
+  const bookmark = { id: 'tab3', kind: 'bookmarks', contentId: 'sidebar://bookmarks', title: 'Bookmarks' }
+  const unknown = { id: 'tab4', kind: 'third-party.bookmarks', contentId: 'sidebar://third-party.bookmarks', title: 'Plugin bookmarks' }
+  const savedLayout = {
+    ...empty.layout,
+    nodes: { pane1: { id: 'pane1', kind: 'pane', host: 'dock', tabs: ['tab3', 'tab4'], activeTabId: 'tab3' } },
+    tabs: { tab3: bookmark, tab4: unknown },
+  }
+  localStorage.setItem(key, JSON.stringify({ bySession: { [session]: { layout: savedLayout, minted: 4 } } }))
+  expect(new SidebarTabInventory().source.getSnapshot()).toEqual([
+    { sessionId: session, tabId: 'tab4', kind: unknown.kind, contentId: unknown.contentId },
+  ])
+})

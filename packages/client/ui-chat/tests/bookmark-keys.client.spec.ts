@@ -62,8 +62,10 @@ it('immediately previews only mark and manager commands, keeping other fast sequ
   for (const code of ['BracketLeft', 'BracketRight']) { press(code); press('KeyM') }
   press('Quote'); press('Quote')
   press('KeyM'); press('Slash', { shiftKey: true })
+  press('KeyD'); press('KeyG')
+  press('KeyD'); press('ShiftLeft', { shiftKey: true }); press('KeyG', { shiftKey: true })
   expect(run.mock.calls.map(([command]) => command)).toEqual([
-    'mi', 'mA', "'i", "'A", 'dmi', 'dmA', '[m', ']m', "''", 'm?',
+    'mi', 'mA', "'i", "'A", 'dmi', 'dmA', '[m', ']m', "''", 'm?', 'dg', 'dG',
   ])
   expect(hint.mock.calls.map(([prefix]) => prefix)).toEqual(['m', null, 'm', null, 'm', null])
 })

@@ -38,10 +38,6 @@
   .cursor[data-committed] { animation: none; }
 }
 
-.layer:has(> .cursor) .marker[data-bookmark-letter=""] {
-  visibility: hidden;
-}
-
 .marker {
   position: absolute;
   top: 0;
@@ -60,12 +56,6 @@
   pointer-events: auto;
   cursor: pointer;
   user-select: none;
-}
-
-.marker[data-bookmark-letter=""] {
-  color: var(--dsw-alias-label-secondary);
-  border-color: transparent;
-  background: transparent;
 }
 
 .marker:focus-visible {

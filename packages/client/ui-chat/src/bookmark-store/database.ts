@@ -7,9 +7,14 @@ import { z } from 'zod'
 import type { Bookmark } from '../bookmark-types.ts'
 import { bookmarkKey, type BookmarkEdit, type BookmarkResult, type BookmarkSnapshot } from './wire.ts'
 
+const EXCERPT_CODE_POINTS = 200
 const identifier = z.string().min(1).max(1024).regex(/^[^\u0000-\u001f]+$/)
 const coordinate = z.int().nonnegative()
-const bookmark = z.strictObject({
+const excerptText = z.string().min(1).max(EXCERPT_CODE_POINTS * 2)
+  .refine(value => Array.from(value).length <= EXCERPT_CODE_POINTS && !value.includes('\u0000'))
+
+// Persisted position payloads stay strictly on the legacy field set so an older build's strict parser reads every row.
+const storedBookmark = z.strictObject({
   letter: z.string().regex(/^[a-zA-Z]$/),
   updatedAt: coordinate,
   note: z.string().max(1024).optional(),
@@ -28,6 +33,7 @@ const bookmark = z.strictObject({
     disclosures: z.array(identifier).max(64).optional(),
   }),
 })
+const bookmark = storedBookmark.extend({ excerpt: excerptText.optional() })
 const edit = z.strictObject({
   changes: z.array(z.strictObject({
     key: z.string().regex(/^(?:[A-Z]|[a-z]:[^\u0000-\u001f]{1,1024})$/),
@@ -52,14 +58,24 @@ export function validEdit(request: BookmarkEdit): boolean {
 
 function snapshot(db: DatabaseSync): BookmarkSnapshot {
   let revision = 0
-  const slots = db.prepare('SELECT slot, revision, payload FROM bookmarks ORDER BY slot').all().map((row) => {
+  const rows = db.prepare(`SELECT b.slot, b.revision, b.payload, e.revision AS excerpt_revision, e.excerpt AS excerpt_text
+    FROM bookmarks b LEFT JOIN bookmark_excerpts e ON e.slot = b.slot ORDER BY b.slot`).all()
+  const slots = rows.map((row) => {
     const version = Number(row.revision)
     revision = Math.max(revision, version)
     const value = row.payload === null ? null : JSON.parse(String(row.payload)) as Bookmark
-    if (value !== null && (!bookmark.safeParse(value).success || bookmarkKey(value) !== row.slot)) {
+    if (value !== null && (!storedBookmark.safeParse(value).success || bookmarkKey(value) !== row.slot)) {
       throw new HarnessError('Invalid bookmark data', 'BOOKMARK_INVALID_DATA')
     }
-    return { key: String(row.slot), revision: version, bookmark: value }
+    // Only an excerpt written in the same committed revision of a live slot belongs to that bookmark.
+    let excerpt: string | undefined
+    if (row.excerpt_revision !== null && Number(row.excerpt_revision) === version
+      && typeof row.excerpt_text === 'string' && excerptText.safeParse(row.excerpt_text).success) {
+      excerpt = row.excerpt_text
+    }
+    let merged: Bookmark | null = null
+    if (value !== null) merged = excerpt !== undefined ? { ...value, excerpt } : { ...value }
+    return { key: String(row.slot), revision: version, bookmark: merged }
   })
   return { revision, slots }
 }
@@ -77,6 +93,9 @@ export function bookmarkTransaction(root: string, request?: BookmarkEdit): Bookm
     db.exec(`CREATE TABLE IF NOT EXISTS bookmarks (
       slot TEXT PRIMARY KEY, revision INTEGER NOT NULL, payload TEXT
     ) STRICT`)
+    db.exec(`CREATE TABLE IF NOT EXISTS bookmark_excerpts (
+      slot TEXT PRIMARY KEY, revision INTEGER NOT NULL, excerpt TEXT NOT NULL
+    ) STRICT`)
     if (!request) return { conflict: false, snapshot: snapshot(db) }
     db.exec('BEGIN IMMEDIATE')
     const original = snapshot(db)
@@ -87,9 +106,23 @@ export function bookmarkTransaction(root: string, request?: BookmarkEdit): Bookm
     }
     // Deleting a slot erases the payload but retains its version to reject stale undo/recreate operations.
     const put = db.prepare('INSERT OR REPLACE INTO bookmarks(slot,revision,payload) VALUES (?,?,?)')
+    const putExcerpt = db.prepare('INSERT OR REPLACE INTO bookmark_excerpts(slot,revision,excerpt) VALUES (?,?,?)')
+    const dropExcerpt = db.prepare('DELETE FROM bookmark_excerpts WHERE slot = ?')
     for (const { key, bookmark: value } of request.changes) {
-      put.run(key, original.revision + 1, value === null ? null : JSON.stringify(value))
+      if (value === null) {
+        put.run(key, original.revision + 1, null)
+      } else {
+        const { excerpt: _excerpt, ...rest } = value
+        const stored = storedBookmark.parse(rest)
+        put.run(key, original.revision + 1, JSON.stringify(stored))
+      }
+      if (value?.excerpt !== undefined) putExcerpt.run(key, original.revision + 1, value.excerpt)
+      else dropExcerpt.run(key)
     }
+    // A write from an older binary only touches `bookmarks`; drop its orphaned side rows in the same transaction.
+    db.exec(`DELETE FROM bookmark_excerpts WHERE NOT EXISTS (
+      SELECT 1 FROM bookmarks b WHERE b.slot = bookmark_excerpts.slot AND b.revision = bookmark_excerpts.revision
+    )`)
     const result = snapshot(db)
     db.exec('COMMIT')
     return { conflict: false, snapshot: result }

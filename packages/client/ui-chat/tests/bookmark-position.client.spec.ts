@@ -4,6 +4,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import {
   capturePosition, getPositionPreview, movePosition, resolveCharacter, restorePosition, settlePosition, viewport,
 } from '../src/client/bookmarks/position.ts'
+import { readExcerpt } from '../src/client/bookmarks/excerpt.ts'
 import { mountMarkers } from '../src/client/bookmarks/markers.ts'
 
 const source = { sessionId: 'test' as SessionId, variant: 'main' as const }
@@ -227,7 +228,7 @@ it('promotes a live offset only on matching text and anchor, including after an 
   expect(settlePosition(root, live)).toBe('invalid')
 })
 
-it('provides letter and explicit paragraph actions without including their labels in the text', () => {
+it('renders only existing letter markers and never an add-plus button on hover', () => {
   vi.useFakeTimers()
   const { root, p, row } = fixture()
   const next = document.createElement('p')
@@ -241,18 +242,126 @@ it('provides letter and explicit paragraph actions without including their label
   markers.update([{ letter: 'a', position }, { letter: 'D', position }])
   next.dispatchEvent(new Event('pointerover', { bubbles: true }))
   vi.advanceTimersToNextFrame()
+  expect(root.querySelector('[data-bookmark-letter=""]')).toBeNull()
+  expect(root.querySelector('[aria-label="Add"]')).toBeNull()
   const button = root.querySelector<HTMLButtonElement>('[data-bookmark-letter="D"]')
   button?.click()
   expect(open).toHaveBeenCalledWith('D', button)
-  const add = root.querySelector<HTMLButtonElement>('[aria-label="Add"]')
-  add?.click()
-  expect(open).toHaveBeenCalledWith('', add, next)
+  expect(open).not.toHaveBeenCalledWith('', expect.anything(), expect.anything())
   expect(getPositionPreview(root, position)).toBe('abcdefsecond')
   markers.update([])
   vi.advanceTimersToNextFrame()
   expect(root.contains(button)).toBe(false)
   markers.dispose()
   expect(root.querySelector('button')).toBeNull()
+})
+
+function excerptRow(key: string, seq: number, html: string): HTMLElement {
+  const row = document.createElement('div')
+  Object.assign(row.dataset, { chatNodeKey: key, chatReadingSeq: String(seq), chatAnchorSeq: String(seq) })
+  row.innerHTML = html
+  return row
+}
+
+it('reads up to 200 code points from the anchor across blocks and mounted rows without UI text, hidden text, or foreign sessions', () => {
+  document.body.innerHTML = ''
+  const host = document.createElement('div')
+  host.dataset.conversationContent = ''
+  host.dataset.conversationVariant = 'main'
+  host.dataset.conversationSession = 'test'
+  host.getBoundingClientRect = () => box(0, 1000)
+  document.body.append(host)
+  const first = excerptRow('a1', 10, '<p>ignored-head</p><p><span id="anchor-span">alpha beta</span></p><p>gamma</p>' +
+    '<button>COPY_BUTTON</button><span data-secret="1">SECRET_TOKEN</span><span hidden>HIDDEN_TEXT</span>' +
+    '<details><summary>Summary</summary><span>SECRET_DETAILS</span></details>')
+  const second = excerptRow('a2', 11, '<p>delta epsilon</p>')
+  host.append(first, second)
+  const span = first.querySelector<HTMLElement>('#anchor-span')!
+  const pos = capturePosition(host, host, source, span)
+  if (!pos) throw new Error('no position')
+  expect(pos.offset).toBe(12)
+  const excerpt = readExcerpt(host, pos)!
+  expect(excerpt.startsWith('alpha beta\ngamma')).toBe(true)
+  expect(excerpt).not.toContain('ignored-head')
+  expect(excerpt).not.toContain('COPY_BUTTON')
+  expect(excerpt).not.toContain('SECRET_TOKEN')
+  expect(excerpt).not.toContain('HIDDEN_TEXT')
+  expect(excerpt).not.toContain('SECRET_DETAILS')
+  expect(excerpt).not.toContain('Summary')
+  expect(excerpt).toContain('delta epsilon')
+
+  // A zero-height virtual spacer (present when no rows are omitted, or inside an expanded group with 0 omitted rows)
+  // does NOT represent a gap and must not stop the excerpt.
+  const zeroSpacer = document.createElement('div')
+  zeroSpacer.dataset.chatVirtualSpacer = 'after'
+  zeroSpacer.style.height = '0px'
+  host.insertBefore(zeroSpacer, second)
+  expect(readExcerpt(host, pos)!).toContain('delta epsilon')
+  zeroSpacer.remove()
+
+  // A real virtual-scroll spacer with non-zero reserved height between two mounted rows stops the excerpt.
+  const spacer = document.createElement('div')
+  spacer.dataset.chatVirtualSpacer = 'before'
+  spacer.style.height = '120px'
+  host.insertBefore(spacer, second)
+  const bounded = readExcerpt(host, pos)!
+  expect(bounded).not.toContain('delta epsilon')
+  spacer.remove()
+
+  // Nested data-chat-flow inside ChatGroupSeat (or even another row with data-chat-node-key) of the SAME Session:
+  // process-group member rows are ordinary continuation text when visible, and only stop at the anchor row's own flow.
+  const group = document.createElement('div')
+  group.dataset.chatGroupKey = 'group-1'
+  group.dataset.chatFlow = ''
+  const member = excerptRow('member-1', 13, '<p>group-member-body</p>')
+  group.append(member)
+  second.after(group)
+  expect(readExcerpt(host, pos)!).toContain('group-member-body')
+  group.remove()
+
+  // A nested flow belonging to another Session (data-chat-history-session != position.sessionId) is never included.
+  const foreignFlow = document.createElement('div')
+  foreignFlow.dataset.chatFlow = ''
+  foreignFlow.dataset.chatHistorySession = 'other-session'
+  const foreignFlowRow = excerptRow('f1', 14, '<p>OTHER_SESSION_TEXT</p>')
+  foreignFlow.append(foreignFlowRow)
+  second.after(foreignFlow)
+  expect(readExcerpt(host, pos)!).not.toContain('OTHER_SESSION_TEXT')
+  foreignFlow.remove()
+
+  // Another ConversationContent (for example an embedded side chat) is never part of this Session's excerpt.
+  const side = document.createElement('div')
+  side.dataset.conversationContent = ''
+  side.dataset.conversationVariant = 'embedded'
+  side.dataset.conversationSession = 'side-session'
+  const sideRow = excerptRow('side', 12, '<p>SIDE_CHAT_SECRET</p>')
+  side.append(sideRow)
+  second.after(side)
+  expect(readExcerpt(host, pos)!).not.toContain('SIDE_CHAT_SECRET')
+  side.remove()
+
+  // Unresolvable fingerprint returns undefined rather than guessing text.
+  expect(readExcerpt(host, { ...pos, offset: pos.offset + 1 })).toBeUndefined()
+})
+
+it('counts Unicode code points for the 200-character boundary including emoji', () => {
+  document.body.innerHTML = ''
+  const host = document.createElement('div')
+  host.getBoundingClientRect = () => box(0, 1000)
+  document.body.append(host)
+  const tail = Array.from({ length: 198 }, (_, i) => String.fromCodePoint(0x4e00 + i)).join('')
+  const row = excerptRow('emoji', 20, `<p>😀😀<span id="start">🚀${tail}最后</span></p>`)
+  host.append(row)
+  const span = row.querySelector<HTMLElement>('#start')!
+  const pos = capturePosition(host, host, source, span)
+  if (!pos) throw new Error('no position')
+  expect(pos.offset).toBe(4)
+  const excerpt = Array.from(readExcerpt(host, pos)!)
+  // 1 emoji (🚀) + 198 CJK + 1st boundary char ('最') = 200 code points; '后' (201st) must be excluded.
+  expect(excerpt[0]).toBe('🚀')
+  expect(excerpt).toHaveLength(200)
+  expect(excerpt.at(-1)).toBe('最')
+  expect(excerpt.join('')).not.toContain('后')
 })
 
 it('ignores the hidden live list and clipped rows when browsing detached history', () => {
@@ -291,4 +400,63 @@ it('invalidates cached ranges when a seat is reused, and cancels scheduled updat
   markers.dispose()
   vi.advanceTimersToNextFrame()
   expect(root.querySelector('[data-bookmark-layer]')).toBeNull()
+})
+
+it('excludes action-bar [data-clock] timestamps from excerpts while keeping original offsets, fingerprints and body times', () => {
+  document.body.innerHTML = ''
+  const host = document.createElement('div')
+  host.getBoundingClientRect = () => box(0, 1000)
+  document.body.append(host)
+  // Action bar before body (header time), body with its own legitimate time 03:58, inline clock label after first <p>,
+  // then a second row with a leading clock label before body text.
+  const row1 = excerptRow('clock-r1', 30,
+    '<div data-clock="end"><span>03:57</span></div>' +
+    '<p><span id="body-start">请在 03:58 开会讨论方案</span><span data-clock="end">03:58</span></p>' +
+    '<p>第二段继续说明</p>')
+  const row2 = excerptRow('clock-r2', 31,
+    '<div data-clock="end">04:01</div><p>第三行结论</p>')
+  host.append(row1, row2)
+  const span = row1.querySelector<HTMLElement>('#body-start')!
+  const pos = capturePosition(host, host, source, span)
+  if (!pos) throw new Error('no position')
+  // Offset must still count the preceding action-bar clock text ('03:57' = 5 UTF-16 units): we do not touch textOf.
+  expect(pos.offset).toBe(5)
+  // The anchor itself (and subsequent rows) still resolve via original fingerprints/offset unchanged.
+  const resolved = resolveCharacter(row1, pos)
+  expect(resolved?.range.toString()).toBe('请')
+
+  const excerpt = readExcerpt(host, pos)!
+  // Action-bar labels '03:57' (before), '03:58' (action bar after first <p>), '04:01' (before second row) all excluded.
+  expect(excerpt.startsWith('请在 03:58 开会讨论方案\n第二段继续说明\n第三行结论')).toBe(true)
+  expect(excerpt).not.toContain('03:57')
+  expect(excerpt).not.toContain('04:01')
+  // Body's own legitimate '03:58' appears exactly once (not the action-bar copy).
+  expect(excerpt.match(/03:58/gu)).toHaveLength(1)
+  expect(excerpt).toBe('请在 03:58 开会讨论方案\n第二段继续说明\n第三行结论')
+
+  // Legacy coordinate captured before clock exclusion still verifies fingerprint & offset and yields clock-free excerpt:
+  const legacy = { ...pos, ratio: 0.25 }
+  expect(resolveCharacter(row1, legacy)?.range.toString()).toBe('请')
+  expect(restorePosition(row1, host, legacy)).toBe(true)
+  expect(readExcerpt(host, legacy)).toBe('请在 03:58 开会讨论方案\n第二段继续说明\n第三行结论')
+})
+
+it('keeps the 200 code point budget exact when [data-clock] nodes sit between text nodes', () => {
+  document.body.innerHTML = ''
+  const host = document.createElement('div')
+  host.getBoundingClientRect = () => box(0, 1000)
+  document.body.append(host)
+  const tail = Array.from({ length: 198 }, (_, i) => String.fromCodePoint(0x4e00 + i)).join('')
+  const row = excerptRow('clock-budget', 40,
+    `<div data-clock="end">11:11</div><p><span id="b">😀</span><span data-clock="end">22:22</span>${tail}最后</p>`)
+  host.append(row)
+  const span = row.querySelector<HTMLElement>('#b')!
+  const pos = capturePosition(host, host, source, span)
+  if (!pos) throw new Error('no position')
+  const points = Array.from(readExcerpt(host, pos)!)
+  expect(points[0]).toBe('😀')
+  expect(points).toHaveLength(200)
+  expect(points.at(-1)).toBe('最')
+  expect(points.join('')).not.toContain('22:22')
+  expect(points.join('')).not.toContain('11:11')
 })

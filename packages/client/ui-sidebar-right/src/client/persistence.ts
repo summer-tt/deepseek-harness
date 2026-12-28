@@ -2,7 +2,7 @@
 import { z } from 'zod'
 import { windowViewStorage } from '@deepseek-ai/dsh-client-store'
 import { applyOp, createIdMinter, EMPTY_HISTORY, planSettle, replay, type LayoutState } from '@deepseek-ai/dsh-client-ui-dockkit/client'
-import { isContentTab } from './contract/seed.ts'
+import { isContentTab, pageAddress } from './contract/seed.ts'
 import type { SurfaceState } from './stores.ts'
 
 /** Persistence namespace shared by scoped stores and startup discovery. */
@@ -25,6 +25,7 @@ const layout = z.object({
 })
 const surface = z.object({ layout, minted: z.int().nonnegative() })
 const envelope = z.object({ bySession: z.record(z.string(), z.unknown()) })
+const LEGACY_BOOKMARKS_KIND = 'bookmarks'
 
 function validateReferences(value: z.infer<typeof surface>): void {
   const { layout, minted } = value
@@ -58,10 +59,11 @@ function validateReferences(value: z.infer<typeof surface>): void {
 }
 
 function restoredLayout(layout: LayoutState, minted: number): LayoutState {
-  const transient = Object.values(layout.tabs).filter(isContentTab)
-  if (transient.length === 0) return layout
+  const obsolete = Object.values(layout.tabs).filter(tab =>
+    isContentTab(tab) || (tab.kind === LEGACY_BOOKMARKS_KIND && tab.contentId === pageAddress(LEGACY_BOOKMARKS_KIND)))
+  if (obsolete.length === 0) return layout
   let restored = layout
-  for (const tab of transient) restored = applyOp(restored, { type: 'closeTab', tabId: tab.id }).state
+  for (const tab of obsolete) restored = applyOp(restored, { type: 'closeTab', tabId: tab.id }).state
   restored = replay(restored, planSettle(restored, createIdMinter(minted).next))
   const root = restored.nodes[restored.rootId]
   if (root?.kind === 'pane' && root.tabs.length === 0) {

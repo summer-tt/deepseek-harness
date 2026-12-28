@@ -1,7 +1,6 @@
 - banner:
   - navigation "Session hierarchy": Reference order target
   - button "Session panel"
-  - button "Manage bookmarks"
   - button "More actions"
   - button "Open right sidebar"
   - tablist:
