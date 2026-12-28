@@ -41,7 +41,7 @@ export function capture(view: BookmarkViewport, router: ReturnType<typeof create
   const position = capturePosition(root, scrollport, { sessionId, variant, ...(ownerId && { ownerId }) }, target)
   if (!position) return undefined
   const focus = root.closest('[data-conversation-content]')?.querySelector('[data-composer-input]:focus')
-  return { position, ratio: 0.25, focus: focus ? 'composer' : undefined }
+  return { position, ratio: position.ratio ?? 0.5, focus: focus ? 'composer' : undefined }
 }
 
 /** Wait for the actual target to mount. Never substitute another open conversation. */

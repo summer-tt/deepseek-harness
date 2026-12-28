@@ -1,11 +1,13 @@
 /** Per-occurrence text coordinates in the rendered Chat. Only the caller authorizes history access. */
 import type { BookmarkPosition } from '../../bookmark-types.ts'
+import { adjacentOffset, character, visibleLine } from './lines.ts'
 
 type Source = Pick<BookmarkPosition, 'sessionId' | 'variant' | 'ownerId'>
 const ROW = '[data-chat-node-key]'
 const HIDDEN = '[hidden],[inert],[aria-hidden="true"],[data-turn-process-hidden="true"],details:not([open])'
 const EXCLUDED = `${HIDDEN},button,[role="button"],input,textarea,select,svg,script,style,[data-secret],` +
-  '[data-code-block-banner],[data-terminal-banner],[data-text-interaction-exclude],[data-bookmark-letter]'
+  '[data-code-block-banner],[data-terminal-banner],[data-text-interaction-exclude],[data-bookmark-letter],' +
+  '[role="status"][aria-live]:has(+ [data-turn-process])'
 
 function seqOf(value: string | undefined) {
   if (!value) return undefined
@@ -61,18 +63,15 @@ function fingerprint(text: string, offset: number, count = Math.min(32, text.len
     + (second >>> 8).toString(16).padStart(6, '0')
 }
 
-function character(node: Text, offset: number) {
-  const range = node.ownerDocument.createRange()
-  range.setStart(node, offset)
-  range.setEnd(node, offset + 1)
-  return range
-}
-
-function viewport(scrollport: HTMLElement) {
+/** Measure the unobscured reading area.
+ * @param scrollport - Chat scroll owner.
+ * @returns Visible bounds and their vertical midpoint in window coordinates.
+ */
+export function viewport(scrollport: HTMLElement): { top: number; bottom: number; line: number } {
   const rect = scrollport.getBoundingClientRect()
   const composer = scrollport.querySelector('[data-composer-seat]')?.getBoundingClientRect()
   const bottom = composer && composer.top > rect.top ? Math.min(rect.bottom, composer.top) : rect.bottom
-  return { top: rect.top, bottom, line: rect.top + (bottom - rect.top) / 4 }
+  return { top: rect.top, bottom, line: (rect.top + bottom) / 2 }
 }
 
 function selectedOffset(nodes: Text[], range: Range) {
@@ -85,60 +84,41 @@ function selectedOffset(nodes: Text[], range: Range) {
   return undefined
 }
 
-// Inspect only the chosen row. Binary search inside long code / terminal text runs by painted line.
-function readingOffset(nodes: Text[], line: number) {
-  let start = 0
-  let best: number | undefined
-  let distance = Infinity
-  for (const node of nodes) {
-    const range = node.ownerDocument.createRange()
-    range.selectNodeContents(node)
-    const rect = range.getBoundingClientRect()
-    const gap = Math.max(rect.top - line, line - rect.bottom, 0)
-    if (rect.height > 0 && gap < distance) {
-      let low = 0
-      let high = node.length - 1
-      const y = Math.min(rect.bottom - 0.5, line)
-      while (low < high) {
-        const middle = (low + high) >>> 1
-        if (character(node, middle).getBoundingClientRect().bottom <= y) low = middle + 1
-        else high = middle
-      }
-      best = start + low
-      if (gap === 0) break
-      distance = gap
-    }
-    start += node.length
-  }
-  return best
-}
-
-function nearestRow(root: HTMLElement, view: ReturnType<typeof viewport>) {
-  const visible: { row: HTMLElement; gap: number }[] = []
+function nearest(root: HTMLElement, scrollport: HTMLElement, source: Source, view: ReturnType<typeof viewport>) {
+  let best: BookmarkPosition | undefined
+  let gap = Infinity
   for (const row of rows(root)) {
     const rect = row.getBoundingClientRect()
     const group = row.closest('[data-step-process-body]')?.getBoundingClientRect()
     const top = Math.max(rect.top, view.top, group?.top ?? view.top)
     const bottom = Math.min(rect.bottom, view.bottom, group?.bottom ?? view.bottom)
-    if (bottom <= top) continue
-    visible.push({ row, gap: Math.max(top - view.line, view.line - bottom, 0) })
+    if (bottom <= top || top - view.line >= gap || view.line - bottom >= gap) continue
+    const content = textOf(row)
+    const hit = visibleLine(content.nodes, scrollport, view)
+    if (!hit || hit.gap >= gap) continue
+    const position = coordinate(row, scrollport, source, content, hit.offset)
+    if (!position) continue
+    best = position
+    gap = hit.gap
   }
-  return visible.sort((a, b) => a.gap - b.gap).find(item => textOf(item.row).nodes.length)?.row
+  return best
 }
 
 /**
- * Capture an explicit target, normalized selection start, keyboard target or viewport reading line.
+ * Capture an explicit target, normalized selection start or the nearest visible line to the center.
  * @param root - active Chat occurrence.
  * @param scrollport - outer reading area containing this occurrence.
  * @param source - Session and presentation selected by the caller.
  * @param target - explicit paragraph or code line from a menu.
+ * @param centerOnly - ignore a previous selection after paging the cursor.
  * @returns A row-relative UTF-16 offset or undefined for an unavailable target.
  */
 export function capturePosition(
-  root: HTMLElement, scrollport: HTMLElement, source: Source, target?: Element,
+  root: HTMLElement, scrollport: HTMLElement, source: Source, target?: Element, centerOnly = false,
 ): BookmarkPosition | undefined {
   const doc = root.ownerDocument
   const view = viewport(scrollport)
+  if (centerOnly) return nearest(root, scrollport, source, view)
   const selection = doc.getSelection()
   let range: Range | undefined
   if (!target && selection?.rangeCount && !selection.isCollapsed) {
@@ -148,32 +128,89 @@ export function capturePosition(
       if (!rect || (rect.bottom > view.top && rect.top < view.bottom)) range = selected
     }
   }
-  const focus = doc.activeElement
-  if (!target && !range && focus && root.contains(focus) && focus.closest(ROW) && !focus.closest(EXCLUDED)) target = focus
   const start = range?.startContainer
   const element = start?.nodeType === Node.ELEMENT_NODE ? start as Element : start?.parentElement
   const requested = target ?? element
-  const row = requested ? requested.closest<HTMLElement>(ROW) : nearestRow(root, view)
-  if (!row || !root.contains(row) || row.closest(HIDDEN)) return undefined
-  const { chatNodeKey: key, chatGroupPart: part, chatReadingSeq, chatAnchorSeq, chatTurnStartSeq } = row.dataset
-  const durable = seqOf(chatReadingSeq)
-  const seq = durable ?? seqOf(chatAnchorSeq)
-  if (!key || seq === undefined) return undefined
-  const { text, nodes } = textOf(row)
+  if (!requested) return nearest(root, scrollport, source, view)
+  const row = requested.closest<HTMLElement>(ROW)
+  if (!row || !root.contains(row) || requested.closest(EXCLUDED)) return undefined
   if (target) {
     range = doc.createRange()
     range.selectNodeContents(target)
   }
-  const offset = range ? selectedOffset(nodes, range) : readingOffset(nodes, view.line)
-  if (offset === undefined || offset >= text.length) return undefined
+  const content = textOf(row)
+  const offset = range && selectedOffset(content.nodes, range)
+  if (offset === undefined) return undefined
+  return coordinate(row, scrollport, source, content, offset)
+}
+
+function coordinate(row: HTMLElement, scrollport: HTMLElement, source: Source,
+  content: ReturnType<typeof textOf>, offset: number, move?: (range: Range) => void): BookmarkPosition | undefined {
+  const { chatNodeKey: key, chatGroupPart: part, chatReadingSeq, chatAnchorSeq, chatTurnStartSeq } = row.dataset
+  const durable = seqOf(chatReadingSeq)
+  const seq = durable ?? seqOf(chatAnchorSeq)
+  if (!key || seq === undefined) return undefined
+  const { text, nodes } = content
+  const range = characterAt(nodes, offset)
+  if (!range) return undefined
+  move?.(range)
+  const rect = range.getBoundingClientRect()
+  const { top, bottom } = viewport(scrollport)
+  const ratio = Math.min(1, Math.max(0, (rect.top - top) / (bottom - top)))
   const turnSeq = seqOf(chatTurnStartSeq)
   const disclosures = disclosuresOf(row.dataset.chatDisclosures)
   return {
     sessionId: source.sessionId, variant: source.variant, ...(source.ownerId && { ownerId: source.ownerId }),
     seq, key, ...(turnSeq !== undefined && { turnSeq }), ...(part && { part }),
     offset, fingerprint: fingerprint(text, offset), ...(durable === undefined && { pending: true }),
+    ...(rect.height && bottom > top && { ratio }),
     ...(disclosures && { disclosures }),
   }
+}
+
+type Direction = 'up' | 'down' | 'lineUp' | 'lineDown' | 'headingUp' | 'headingDown' | 'home' | 'end'
+
+/** Move a verified reading cursor among mounted rows without changing the DOM selection.
+ * @param root - active Chat occurrence.
+ * @param scrollport - outer reading area.
+ * @param position - last verified cursor.
+ * @param direction - requested block, line, heading or viewport movement.
+ * @param remember - record the initial displacement of a nested scrollport before moving it.
+ * @returns A coordinate after minimal scrolling, or undefined at a boundary or stale anchor.
+ */
+export function movePosition(root: HTMLElement, scrollport: HTMLElement, position: BookmarkPosition,
+  direction: Direction, remember?: (port: HTMLElement) => void): BookmarkPosition | undefined {
+  if (direction === 'home' || direction === 'end') {
+    const view = viewport(scrollport)
+    view.line = direction === 'home' ? view.top : view.bottom
+    return nearest(root, scrollport, position, view)
+  }
+  const mounted = rows(root)
+  const index = mounted.findIndex(row => matches(row, position))
+  const origin = mounted[index]
+  const from = origin && resolveCharacter(origin, position)
+  if (!from) return undefined
+  const step = direction === 'up' || direction.endsWith('Up') ? -1 : 1
+  for (let i = index; i >= 0 && i < mounted.length; i += step) {
+    const row = mounted[i]
+    if (!row) continue
+    const content = textOf(row)
+    const offset = adjacentOffset(content.nodes, from.range, direction)
+    if (offset === undefined) continue
+    const result = coordinate(row, scrollport, position, content, offset, (range) => {
+      reveal(range, scrollport, undefined, remember)
+    })
+    if (result) return result
+  }
+  return undefined
+}
+
+function characterAt(nodes: Text[], offset: number) {
+  for (const node of nodes) {
+    if (offset < node.length) return character(node, offset)
+    offset -= node.length
+  }
+  return undefined
 }
 
 /**
@@ -191,12 +228,8 @@ export function resolveCharacter(row: HTMLElement, position: BookmarkPosition): 
   const count = Number.parseInt(position.fingerprint.slice(0, 2), 16)
   if (offset < 0 || count < 1 || count > 32 || offset + count > text.length
     || fingerprint(text, offset, count) !== position.fingerprint) return undefined
-  let local = offset
-  for (const node of nodes) {
-    if (local < node.length) return { range: character(node, local), text }
-    local -= node.length
-  }
-  return undefined
+  const range = characterAt(nodes, offset)
+  return range && { range, text }
 }
 
 /**
@@ -228,7 +261,11 @@ export function getPositionPreview(root: HTMLElement, position: BookmarkPosition
   const row = rows(root).find(candidate => matches(candidate, position))
   const resolved = row && resolveCharacter(row, position)
   if (!resolved) return undefined
-  return resolved.text.slice(Math.max(0, position.offset - 24), position.offset + 96).replace(/\s+/g, ' ').trim() || undefined
+  const start = Math.max(0, position.offset - 24)
+  const end = position.offset + 96
+  const excerpt = resolved.text.slice(start, end).replace(/\s+/g, ' ').trim()
+  if (!excerpt) return undefined
+  return `${start ? '…' : ''}${excerpt}${end < resolved.text.length ? '…' : ''}`
 }
 
 /**
@@ -243,18 +280,33 @@ export function restorePosition(row: HTMLElement, scrollport: HTMLElement, posit
   if (!resolved || !scrollport.contains(row)) return false
   const { range } = resolved
   if (!range.getBoundingClientRect().height) return false
+  reveal(range, scrollport, position.ratio ?? 0.25)
+  return true
+}
+
+function delta(start: number, end: number, min: number, max: number) {
+  if (start < min) return start - min
+  return Math.max(0, end - max)
+}
+
+function reveal(range: Range, scrollport: HTMLElement, ratio?: number, remember?: (port: HTMLElement) => void) {
   for (let parent = range.startContainer.parentElement; parent && parent !== scrollport; parent = parent.parentElement) {
     if (parent.scrollHeight <= parent.clientHeight && parent.scrollWidth <= parent.clientWidth) continue
     const style = parent.ownerDocument.defaultView?.getComputedStyle(parent)
     const box = parent.getBoundingClientRect()
     const rect = range.getBoundingClientRect()
     if (style && /auto|scroll/.test(style.overflowY) && parent.scrollHeight > parent.clientHeight) {
-      parent.scrollTop += rect.top - box.top - parent.clientHeight / 4
+      remember?.(parent)
+      parent.scrollTop += ratio === undefined ? delta(rect.top, rect.bottom, box.top, box.bottom)
+        : rect.top - box.top - parent.clientHeight / 4
     }
     if (style && /auto|scroll/.test(style.overflowX) && (rect.left < box.left || rect.right > box.right)) {
-      parent.scrollLeft += rect.left - box.left - parent.clientWidth / 4
+      remember?.(parent)
+      parent.scrollLeft += delta(rect.left, rect.right, box.left, box.right)
     }
   }
-  scrollport.scrollTop += range.getBoundingClientRect().top - viewport(scrollport).line
-  return true
+  const { top, bottom } = viewport(scrollport)
+  const rect = range.getBoundingClientRect()
+  const offset = ratio === undefined ? delta(rect.top, rect.bottom, top, bottom) : rect.top - top - (bottom - top) * ratio
+  if (offset) scrollport.scrollTop += offset
 }

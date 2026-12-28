@@ -10,6 +10,8 @@ export interface BookmarkViewport {
   readonly variant: BookmarkPosition['variant']
   readonly root: HTMLElement
   readonly scrollport: HTMLElement
+  /** Pause automatic scrolling and return a callback to restore the original follow policy. */
+  pauseForBookmark?(): () => void
   /** Mount the authorized row, or return null when cancelled or unavailable. */
   seek(position: BookmarkPosition, signal: AbortSignal): Promise<HTMLElement | null>
 }

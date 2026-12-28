@@ -16,7 +16,7 @@ import type {} from '@deepseek-ai/dsh-client-connection/client'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import { SessionPanelActivityHub, type SessionPanelActivities } from './activities.ts'
-import { BookmarkSection, EnvironmentSection } from './EnvironmentSection.tsx'
+import { EnvironmentSection } from './EnvironmentSection.tsx'
 import { islandSource } from './island.ts'
 import { PanelDetails } from './PanelDetails.tsx'
 import { PanelFold } from './PanelFold.tsx'
@@ -134,16 +134,6 @@ export function apply(ctx: ClientContext): void {
       'conversation.session.panel.environment.row': { kind: 'list', scope: 'session' },
     },
   }, EnvironmentSection))
-
-  // Only the Chat view provides the reading position and bookmark controls.
-  ctx.slots.inject('conversation.chat.flow', () => {
-    const bookmarks = ctx.locale.bind('chatBookmarks')
-    return ctx.slots.inject('conversation.session.panel.section', () => ctx.slots.register({
-      name: 'conversation.session.panel.section', id: 'chat.bookmarks', order: 150,
-      label: () => bookmarks('title'),
-      children: { 'conversation.chat.bookmarks': { kind: 'single', scope: 'session' } },
-    }, BookmarkSection))
-  })
 
   ctx.slots.inject('conversation.session.panel.environment.row', () => ctx.slots.register({
     name: 'conversation.session.panel.environment.row',

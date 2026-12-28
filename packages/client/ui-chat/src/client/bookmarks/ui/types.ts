@@ -56,10 +56,3 @@ export type BookmarkProps = InjectFace<BookmarkInjected> & PropsLocale<'chatBook
 
 /** Shared local component values for a single render. */
 export type View = Pick<BookmarkProps, 't' | 'dispatch'> & { state: BookmarkSnapshot }
-
-declare module '@deepseek-ai/dsh-client-ui-slots/client' {
-  interface SlotMap {
-    /** The Session panel declares this outlet and Chat supplies its scoped content. */
-    'conversation.chat.bookmarks': { kind: 'single'; scope: 'session'; owner: { dismissOverlay: () => void } }
-  }
-}

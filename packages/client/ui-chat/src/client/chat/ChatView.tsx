@@ -449,6 +449,7 @@ export function ChatView({
   }, {
     nodes: nodeStore, current: liveRegion, firstSeq: liveStart, canLoad: canPage && !inheritedFolded,
     readRange, createHistoryAssembler, loadThrough, holds: holdsAuthority, pause: scroll.pauseForReveal,
+    following: scroll.followingTail, resume: scroll.returnToBottom,
     show(page) { setPendingAction(undefined); setRegion(page) },
   })
   const historyView = useRef<ReturnType<NonNullable<ChatViewSlotProps['registerHistoryView']>>>(undefined)
