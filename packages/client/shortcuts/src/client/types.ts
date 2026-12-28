@@ -34,6 +34,8 @@ export interface ShortcutCommand {
   readonly dispatch?: ShortcutDispatch
   /** Permit unmodified ordinary letter and digit bindings only while the page region owns input. */
   readonly unmodified?: ShortcutUnmodified
+  /** Run on keyboard auto-repeat as well as the initial press. */
+  readonly repeatable?: boolean
   resolve(context: ShortcutContext): ShortcutResolution
 }
 /** JSON-compatible catalog row, shared by reference, tooltips, and controls. */
