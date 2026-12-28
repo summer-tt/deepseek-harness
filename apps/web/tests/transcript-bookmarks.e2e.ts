@@ -25,6 +25,8 @@ it.skipIf(webSnapshotMode() === 'record')('sets and visits private transcript bo
   try {
     await seedSession(host, fixture.log, 'bookmarks-assembled')
     await seedSession(host, other.log, 'bookmarks-departure')
+    const long = await createChatScrollFixture({ markerPrefix: 'HISTORY', title: 'Paged destination', turns: 120 })
+    await seedSession(host, long.log, 'bookmarks-history')
     const browser = await chromium.launch()
     try {
       const page = await newEnglishPage(browser, 900)
@@ -147,18 +149,29 @@ it.skipIf(webSnapshotMode() === 'record')('sets and visits private transcript bo
         await page.keyboard.press(letter === 'G' ? 'Shift+g' : 'g')
         await expect.poll(() => notice.allTextContents().then(values => values.join())).toContain('Bookmark deleted')
       }
-      await read(page, fixture.markers.assistant(8))
-      await page.keyboard.press('m')
-      await page.keyboard.press('Shift+c')
-      await expect.poll(() => notice.allTextContents().then(values => values.join()), { timeout: 5000 }).toContain('Bookmark set C')
-      await page.reload({ waitUntil: 'load' })
       if (await search.getAttribute('aria-expanded') !== 'true') await search.click()
-      await page.getByRole('textbox', { name: 'Search session names', exact: true }).fill(other.markers.user(1))
+      await page.getByRole('textbox', { name: 'Search session names', exact: true }).fill(long.markers.user(1))
       await page.getByRole('tree', { name: 'Search results' }).getByRole('treeitem').first().click({ timeout: 12000 })
-      await read(page, other.markers.assistant(3))
-      await page.keyboard.press("'")
-      await page.keyboard.press('Shift+c')
-      await expect.poll(() => page.locator(':focus [data-bookmark-letter="C"]').count(), { timeout: 8000 }).toBe(1)
+      const rail = page.getByRole('navigation', { name: 'Turn navigation' })
+      await page.getByText(long.markers.assistant(120), { exact: false }).last().waitFor({ timeout: 12000 })
+      await rail.locator('[class*="scroller"]').hover({ timeout: 5000 })
+      await page.mouse.wheel(0, -long.turns * 10)
+      await rail.getByRole('button', { name: 'Load and jump to turn 1', exact: true }).click({ timeout: 5000 })
+      await read(page, long.markers.assistant(1))
+      await page.keyboard.press('m')
+      await page.keyboard.press('Shift+x')
+      await expect.poll(() => notice.allTextContents().then(values => values.join()), { timeout: 5000 }).toContain('Bookmark set X')
+      // Exercise both returning to a cached conversation and opening it after reload.
+      for (const reload of [false, true]) {
+        if (reload) await page.reload({ waitUntil: 'load' })
+        if (await search.getAttribute('aria-expanded') !== 'true') await search.click()
+        await page.getByRole('textbox', { name: 'Search session names', exact: true }).fill(other.markers.user(1))
+        await page.getByRole('tree', { name: 'Search results' }).getByRole('treeitem').first().click({ timeout: 12000 })
+        await read(page, other.markers.assistant(3))
+        await page.keyboard.press("'")
+        await page.keyboard.press('Shift+x')
+        await expect.poll(() => page.locator(':focus [data-bookmark-letter="X"]').count(), { timeout: 8000 }).toBe(1)
+      }
       await page.keyboard.press("'")
       await page.keyboard.press("'")
       await expect.poll(() => page.locator(':focus [data-chat-node-key]').allTextContents().then(values => values.join()),

@@ -45,6 +45,7 @@ interface ChatScrollState extends ChatReadingState {
   readonly historyInputHeld: boolean
   readonly historyProcessing: boolean
   readonly restoring: boolean
+  readonly cancelRestoration: () => void
   readonly historyPending: boolean
   readonly historyEdgeRef: (element: HTMLDivElement | null) => void
   readonly returnToBottom: () => void
@@ -281,6 +282,7 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
     historyInputHeld,
     historyEdgeRef: viewport.setHistoryEdge,
     restorePosition: (position) => { navigation.restorePosition(position) },
+    cancelRestoration: () => { navigation.cancelRestoration() },
     returnToBottom, pauseForReveal,
   }
 }

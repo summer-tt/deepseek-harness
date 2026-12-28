@@ -444,12 +444,14 @@ export function ChatView({
   }, [occurrence, setReadingView, historyEpoch, bindingId, readingActive])
   const frameRef = useRef<HTMLDivElement>(null)
   useBookmarkSeek({
-    register: committedHistory ? registerBookmarkViewport : undefined, sessionId, variant: occurrence,
+    // Cached rows can already be visible while the target cannot yet read older pages.
+    // Let cross-session jumps wait for the confirmed binding via the viewport registry.
+    register: committedHistory && canPage ? registerBookmarkViewport : undefined, sessionId, variant: occurrence,
     bindingId, historyEpoch, revision: seekRevision, frame: frameRef, live: liveListRef, history: regionListRef,
   }, {
     nodes: nodeStore, current: liveRegion, firstSeq: liveStart, canLoad: canPage && !inheritedFolded,
     readRange, createHistoryAssembler, loadThrough, holds: holdsAuthority, pause: scroll.pauseForReveal,
-    following: scroll.followingTail, resume: scroll.returnToBottom,
+    cancelRestoration: scroll.cancelRestoration, following: scroll.followingTail, resume: scroll.returnToBottom,
     show(page) { setPendingAction(undefined); setRegion(page) },
   })
   const historyView = useRef<ReturnType<NonNullable<ChatViewSlotProps['registerHistoryView']>>>(undefined)

@@ -24,6 +24,7 @@ interface SeekState extends Pick<ChatViewSlotProps, 'readRange' | 'createHistory
   readonly canLoad: boolean
   readonly current: HistoryMount | undefined
   readonly holds: NonNullable<ChatViewSlotProps['holdsHistoryAuthority']>
+  readonly cancelRestoration: () => void
   readonly pause: () => void
   readonly following: boolean
   readonly resume: () => void
@@ -126,6 +127,9 @@ async function seekRow(read: () => SeekState, refs: ViewRefs, position: Bookmark
       if (!state.canLoad || position.pending) return null
       if (state.firstSeq !== null && position.seq >= state.firstSeq
         && (position.turnSeq === undefined || position.turnSeq >= state.firstSeq || state.nodes.get(position.key))) return null
+      // Cancel automatic reading-position restoration before yielding to history I/O.
+      // Otherwise it can install its own region and invalidate this explicit jump.
+      state.cancelRestoration()
       if (state.readRange) {
         target = await bookmarkPage(state, position, signal)
         if (!target) return null
