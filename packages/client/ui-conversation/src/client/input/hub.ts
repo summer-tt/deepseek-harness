@@ -134,6 +134,7 @@ export class InputHub implements SessionInputResolver {
   }>()
   private readonly routes = new Map<string, SessionHistoryRoute>()
   private readonly finishing = new Map<SharedDraft, SessionId>()
+  private readonly retryingReaders = new Set<string>()
   private ownerEpoch: string | undefined
   private connected = false
   private readonly nativeChecks = new Map<SharedDraft, () => void>()
@@ -638,11 +639,22 @@ export class InputHub implements SessionInputResolver {
     })
     const rpc = this.rootCtx.get('remote.session') as DraftRemote | undefined
     if (session.getSnapshot().subagent === null && typeof rpc?.readDraft === 'function' && typeof rpc.followDraft === 'function') {
-      const shared = shell.sharedDraft = new SharedDraft(sessionId, shell, rpc, () => this.conversation(), this.rootCtx)
+      const host = remoteHost(sessionId)
+      const retry = host ? { host, pending: this.retryingReaders } : undefined
+      const shared = shell.sharedDraft = new SharedDraft(sessionId, shell, rpc, () => this.conversation(), this.rootCtx, retry)
       // A retained binding can precede its catalog row. Never infer a side
       // conversation from the placement of a composer or a failed RPC.
       const list = this.sessions().list
       let previousRow = list.getSnapshot().byId[sessionId]
+      if (host) actx.effect(() => {
+        const references = this.sessions().retainInfo(sessionId)
+        const update = () => {
+          const owners = Object.keys(references.getSnapshot().retainedBy)
+          shared.watchChanges(owners.some(key => key !== 'recentViews' && key !== 'draft'))
+        }
+        update()
+        return references.subscribe(update)
+      }, 'conversation.input: remote draft reader ownership')
       actx.effect(() => list.subscribe(() => {
         if (this.mounted.get(sessionId)?.shell !== shell) return
         const current = list.getSnapshot().byId[sessionId]

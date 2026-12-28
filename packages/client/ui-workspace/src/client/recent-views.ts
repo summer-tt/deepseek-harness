@@ -1,4 +1,4 @@
-/** Recently viewed Sessions that keep their history stream after leaving the main view. */
+/** Recent Session data and the subset that keeps a live history connection. */
 import type {
   ISessions, SessionListState, SessionReference,
 } from '@deepseek-ai/dsh-api-session-controller/client'
@@ -25,6 +25,8 @@ export class RecentSessionViews {
   private order: SessionId[] = []
   private current: SessionId | undefined
   private readonly held = new Map<SessionId, SessionReference>()
+  private readonly parked = new Set<SessionId>()
+  private readonly pressure = new Set<string>()
   private syncing = false
   /** Incremented by every sync request, so a running pass repeats while requests arrive during it. */
   private requests = 0
@@ -35,12 +37,14 @@ export class RecentSessionViews {
    * @param status - unified Session UI status deciding which Sessions need attention.
    * @param limit - Host-synced count of Sessions needing no attention kept besides the main-view Session;
    * absent until a value arrives.
+   * @param liveLimit - Live background histories allowed per remote Host in this window.
    */
   constructor(
     private readonly sessions: Pick<ISessions, 'list' | 'retain' | 'subagentAddress'>,
     private readonly workspaces: Pick<IWorkspaces, 'list'>,
     private readonly status: ObservableSnapshot<SessionStatusSnapshot>,
     private readonly limit: ObservableSnapshot<number | undefined>,
+    private readonly liveLimit?: ObservableSnapshot<number | undefined>,
   ) {}
 
   /**
@@ -69,6 +73,7 @@ export class RecentSessionViews {
       this.workspaces.list.subscribe(sync),
       this.status.subscribe(sync),
       this.limit.subscribe(sync),
+      ...(this.liveLimit ? [this.liveLimit.subscribe(sync)] : []),
     ]
     return () => {
       for (const stop of stops) stop()
@@ -92,12 +97,23 @@ export class RecentSessionViews {
         handled = this.requests
         this.order = this.selected()
         const wanted = new Set(this.order)
+        const remaining = new Map<string, number>()
+        for (const host of this.pressure) remaining.set(host, 0)
+        this.pressure.clear()
         for (const sessionId of this.order) {
-          if (!this.held.has(sessionId)) this.acquire(sessionId)
+          if (this.parked.has(sessionId)) continue
+          const host = relayHost(sessionId)
+          if (host) {
+            const slots = remaining.get(host) ?? this.liveLimit?.getSnapshot() ?? this.limit.getSnapshot() ?? 0
+            if (slots === 0) this.parked.add(sessionId)
+            else remaining.set(host, slots - 1)
+          }
+          if (!this.held.has(sessionId) || this.parked.has(sessionId)) this.acquire(sessionId)
         }
         for (const [sessionId, reference] of [...this.held]) {
           if (wanted.has(sessionId)) continue
           this.held.delete(sessionId)
+          this.parked.delete(sessionId)
           reference.release()
         }
       } while (this.requests !== handled)
@@ -128,17 +144,37 @@ export class RecentSessionViews {
     return eligible.filter(id => kept.has(id) || !countedIds.has(id))
   }
 
+  /** Release background connections without reopening them until another visit.
+   * @param host - Relay identity that refused a foreground request.
+   */
+  relieve(host: string): void {
+    this.pressure.add(host)
+    this.sync()
+  }
+
   private acquire(sessionId: SessionId): void {
     const target = this.sessions.subagentAddress(sessionId) ?? sessionId
     try {
-      this.held.set(sessionId, this.sessions.retain(target, { source: 'recentViews' }))
+      const previous = this.held.get(sessionId)
+      this.held.set(sessionId, this.sessions.retain(target, { source: 'recentViews',
+        ...(this.parked.has(sessionId) && { connection: false }),
+      }))
+      previous?.release()
     } catch (error: unknown) {
+      this.parked.delete(sessionId)
       // Without the reference the Session is released with its main-view reference; navigation continues.
       console.warn('recent Session view retention failed:', error)
       this.order = this.order.filter(id => id !== sessionId)
       this.requests++
     }
   }
+}
+
+/** @param id - Renderer Session identity.
+ * @returns The paired Host identifier for a virtual Session.
+ */
+export function relayHost(id: SessionId): string | undefined {
+  return /^zr~([0-9a-f]{8})~/u.exec(id)?.[1]
 }
 
 /** Whether a left Session may be kept: it is listed, not blank, and not archived. */

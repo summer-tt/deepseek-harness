@@ -44,6 +44,24 @@ function baselines(accept: MockInstance): number {
 }
 
 describe('Session Controller Client apply', () => {
+  it('routes a refused relay opening to the foreground owner without publishing a journal frame', async ({ mock, start }) => {
+    const id = sid('zr~11223344~incoming')
+    mock.stream('session/follow', (_args, stream) => {
+      stream.push({ type: 'stream-pressure' })
+      stream.push({ type: 'stream-pressure' })
+    })
+    const { client, sessions } = await bench(start)
+    const relieved = vi.fn()
+    const off = client.ctx.on('session/stream-pressure', relieved)
+    try {
+      await emit(mock, 'api-session/added', { agentAvailable: true, sessionId: id, updatedAt: 1, running: false, blank: true })
+      await vi.waitFor(() => { expect(sessions.list.getSnapshot().ids).toContain(id) })
+      using ref = sessions.retain(id, { source: 'mainView' })
+      await vi.waitFor(() => { expect(relieved).toHaveBeenCalledExactlyOnceWith(id) })
+      expect(ref.binding.session.getSnapshot().openState).toBe('loading')
+    } finally { off() }
+  }, COLD_BOOT_TIMEOUT_MS)
+
   it('routes Remote events from the $events stream into the object layer and runs handleConnected once per generation', async ({ mock, start }) => {
     const connected = vi.spyOn(ClientSessions.prototype, 'handleConnected')
     const error = vi.spyOn(ClientSessions.prototype, 'handleSessionError')

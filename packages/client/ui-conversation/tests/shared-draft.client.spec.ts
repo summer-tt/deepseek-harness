@@ -478,6 +478,41 @@ describe('automatic draft recovery', () => {
 
   const delays = [1000, 2000, 4000, 8000, 16000, 30000, 30000]
 
+  it('retries a refused reader without disconnecting the draft writer or repeating the initial read', async () => {
+    const peer = host('before')
+    const refused = Promise.withResolvers<undefined>()
+    peer.rpc.followDraft.mockImplementationOnce(async function* () {
+      yield peer.current
+      await refused.promise
+      throw Object.assign(new Error('HTTP 429'), { code: 'too-many-streams' })
+    })
+    const { shell } = await client(peer)
+    await vi.waitFor(() => { expect(shell.snapshot.draft).toBe('before') })
+    vi.useFakeTimers()
+    refused.resolve(undefined)
+    await vi.advanceTimersByTimeAsync(500)
+    expect(peer.rpc.followDraft).toHaveBeenCalledOnce()
+    peer.advance({ document: documentOf('after') })
+    await vi.advanceTimersByTimeAsync(500)
+    expect(peer.rpc.readDraft).toHaveBeenCalledOnce()
+    expect(peer.readers).toBe(1)
+    expect(shell.snapshot.draft).toBe('after')
+  })
+
+  it('pauses a background reader and takes a fresh version when the editor returns', async () => {
+    const peer = host('before')
+    const { shell } = await connected(peer)
+    shell.sharedDraft!.watchChanges(false)
+    await vi.advanceTimersByTimeAsync(10)
+    expect(peer.readers).toBe(0)
+    peer.advance({ document: documentOf('while away') })
+    shell.sharedDraft!.watchChanges(true)
+    shell.sharedDraft!.watchChanges(true)
+    await vi.advanceTimersByTimeAsync(10)
+    expect(peer.readers).toBe(1)
+    expect(shell.snapshot.draft).toBe('while away')
+  })
+
   it('reopens an interrupted follow stream after one second and picks up peer edits', async () => {
     const peer = host('原文')
     const closed = Promise.withResolvers<undefined>()
@@ -568,6 +603,17 @@ describe('automatic draft recovery', () => {
       expect(peer.rpc.readDraft).toHaveBeenCalledOnce()
       expect(peer.current.document).toBe('')
     }
+  })
+
+  it('saves a pending edit even after its background subscription is released', async () => {
+    const peer = host()
+    const { shell, id, hub } = await connected(peer)
+    shell.setDraft('still pending')
+    shell.sharedDraft!.watchChanges(false)
+    await hub.flushDraft(id)
+    expect(peer.readers).toBe(0)
+    expect(contents(peer.current).draft.text).toBe('still pending')
+    expect(peer.rpc.writeDraft).toHaveBeenCalledOnce()
   })
 
   it('saves the latest edits once without shortening backoff when typing continues', async () => {

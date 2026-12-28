@@ -1485,7 +1485,19 @@ export class Session implements SessionFace {
     const recovery = this.options.history?.recovery
     let opening: AbortSignal | undefined
     // The opening callback closes over this stream, so its type is fixed before it is built.
+    const source = (): string => {
+      const owners = this.actx?.get('sessions')?.retainInfo(this.sessionId).getSnapshot().retainedBy
+      return ['mainView', 'pendingHero', 'sidebarView', 'recentViews'].find(key => owners && Object.hasOwn(owners, key)) ?? 'other'
+    }
     const events: SessionEventStream = new SessionEventStream(this.remote, this.sessionAddress(), {
+      ...(/^zr~[0-9a-f]{8}~/u.test(this.sessionId) && this.actx && { relayAdmission: {
+        source,
+        relieve: () => {
+          if (generation === this.openGeneration && this.events === events && ['mainView', 'pendingHero', 'sidebarView'].includes(source())) {
+            this.actx?.emit('session/stream-pressure', this.sessionId)
+          }
+        },
+      } }),
       beforeFollow: (signal) => {
         this.options.history?.assertFollow?.()
         // The Gateway can retry a physical follow without going through Session.open again.

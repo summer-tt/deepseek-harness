@@ -24,7 +24,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import type { DraftInitializationOptions } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type { RowToast } from './contract/slots.ts'
 import { pinOrderAccounts, pinOrderSource } from './pin-order.ts'
-import { RecentSessionViews } from './recent-views.ts'
+import { RecentSessionViews, relayHost } from './recent-views.ts'
 import type { WorkspaceViewStoreActions } from './stores.ts'
 import { HostOpenAttempts, waitForHost } from './host-open-attempts.ts'
 import type { SessionHostConnectSignals, SessionHostNavigationAttempt, SessionHostRef } from './session-hosts.ts'
@@ -301,6 +301,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
    * @param notify - show one notice through the Workspace notice channel.
    * @param recentViewLimit - Host-synced count of recently viewed Sessions needing no attention kept
    * besides the main-view Session; absent until a value arrives, and followed while it changes.
+   * @param remoteLiveViewLimit - Per-Host budget for live background history subscriptions.
    */
   constructor(
     ctx: Context,
@@ -310,6 +311,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     private readonly view: Pick<WorkspaceViewStoreActions, 'pinSessionOrder' | 'placeForkOrder'>,
     private readonly notify: (toast: RowToast) => void,
     recentViewLimit: ObservableSnapshot<number | undefined>,
+    remoteLiveViewLimit?: ObservableSnapshot<number | undefined>,
   ) {
     super(ctx, 'uiWorkspace')
     this.drafts = new DraftNavigation(ctx, workspaces, this.lifetime.signal, {
@@ -323,7 +325,20 @@ class UiWorkspaceService extends Service implements UiWorkspace {
         await this.bindAllocated(id, signal, () => { signal.throwIfAborted() })
       },
     })
-    this.recentViews = new RecentSessionViews(sessions, workspaces, ctx.uiSession.sessionStatus, recentViewLimit)
+    this.recentViews = new RecentSessionViews(sessions, workspaces, ctx.uiSession.sessionStatus, recentViewLimit, remoteLiveViewLimit)
+    ctx.effect(() => {
+      const channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel('dsh.relay.history-pressure.v1') : undefined
+      if (channel) channel.onmessage = ({ data }) => {
+        if (typeof data === 'string' && /^[a-f0-9]{8}$/u.test(data)) this.recentViews.relieve(data)
+      }
+      const off = ctx.on('session/stream-pressure', (id) => {
+        const host = relayHost(id)
+        if (!host) return
+        this.recentViews.relieve(host)
+        channel?.postMessage(host)
+      })
+      return () => { off(); channel?.close() }
+    }, 'ui-workspace: release idle histories across windows')
     ctx.effect(() => {
       const stop = this.watchNavigation()
       const stopRecentViews = this.recentViews.start()
