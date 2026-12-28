@@ -28,7 +28,12 @@
   min-height: calc(22px + var(--dsh-content-font-delta-secondary, 0px));
 }
 
-.hero .dock:empty {
+.readings {
+  display: contents;
+}
+
+.hero .dock:empty,
+.hero .dock:has(> .readings:empty) {
   display: none;
 }
 
@@ -81,6 +86,7 @@
 }
 
 .draftIndicator svg { color: var(--draft-color); }
+.draftIndicator:not(button) { cursor: default; }
 .draftIndicator strong { font-weight: 500; text-decoration: underline; }
 
 @media (any-pointer: coarse) {

@@ -419,7 +419,7 @@ describe('history arrow routing', () => {
       const recallHistory = vi.spyOn(shell, 'recallHistory')
       onTestFinished(installDraftKeymap(editor, shell, {
         current: {
-          ...gate, queueEditing, staging: false, queueCanSteer: false, canSteerQueue: false, running: false, steeringAvailable: false, busyEnter: 'queue',
+          ...gate, queueEditing, offline: false, queueCanSteer: false, canSteerQueue: false, running: false, steeringAvailable: false, busyEnter: 'queue',
           intakeFiles: () => {}, uploadsPending: false, uploadsHeldText: '', showToast: () => {}, canAcceptDrop: false,
         },
       }, 'test' as ComposerOccurrenceId, { current: ownsRoot ? root : document.createElement('div') }))

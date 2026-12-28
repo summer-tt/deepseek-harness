@@ -1,9 +1,9 @@
 import type { SnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 
-/** Why one session's composer is inert. */
+/** Why one session's composer cannot submit. */
 export interface ComposerBlock {
-  /** Let a verified cached Session stage text during this transient block. */
+  /** Legacy relay flag for a temporary disconnect. Keep local editing available without scheduling delivery. */
   readonly allowOfflineStaging?: true
   /** Localized reason owned by the plugin that raised the block. */
   readonly reason: string

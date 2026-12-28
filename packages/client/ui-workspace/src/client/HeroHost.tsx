@@ -37,10 +37,14 @@ export function HeroHost(props: Props) {
   const show = empty !== null || (preview && preview.host.providerId !== LOCAL_HOST_REF.providerId)
     || directory.hosts.length > 1 || directory.pendingProviders.length > 0 || props.targetSessionId?.startsWith('zr~')
   const active = directory.hosts.find(info => hostKey(info.ref) === selected)
+  const pending = current !== undefined && directory.pendingProviders.includes(current.providerId)
+  const hasTarget = !!preview || !!empty || props.targetSessionId !== undefined
   return <>
-    {show && <HostMenu key={props.targetSessionId} {...props} hosts={directory.hosts} selected={selected} setSwitching={setSwitching} />}
+    {show && <HostMenu key={props.targetSessionId} {...props} hosts={directory.hosts} selected={selected} setSwitching={setSwitching}
+      unavailable={hasTarget && (pending || !active || active.phase === 'offline' || active.phase === 'connecting')} />}
     {show || preview
-      ? <HeroWorkspace {...props} active={active} preview={preview} switching={switching} workspaceRevision={workspaceRevision} />
+      ? <HeroWorkspace {...props} active={pending ? undefined : active} preview={preview}
+        switching={switching} workspaceRevision={workspaceRevision} />
       : props.children}
     {empty && <button type="button" className={css.host} onClick={props.returnFromEmpty}>{props.t('hero.return')}</button>}
   </>
@@ -58,7 +62,8 @@ function HostIcon({ info }: { info: SessionHostInfo }) {
   </span>
 }
 
-function HostMenu({ hosts, selected, switchHost, setSwitching, t }: Props & {
+function HostMenu({ hosts, selected, switchHost, setSwitching, t, unavailable }: Props & {
+  unavailable: boolean
   setSwitching: (pending: boolean) => void
   hosts: readonly SessionHostInfo[]
   selected: string | undefined
@@ -82,12 +87,20 @@ function HostMenu({ hosts, selected, switchHost, setSwitching, t }: Props & {
     close()
   }, [close, setSwitching])
   const active = hosts.find(info => hostKey(info.ref) === selected)
+  // The last label belongs to this target Session only. Never route a pick through a stale Host.
+  const [last, setLast] = useState(active)
+  if (active && active !== last) setLast(active)
+  const displayed = active ?? (last && (!selected || hostKey(last.ref) === selected) ? last : undefined)
+  useEffect(() => {
+    if (unavailable) dismiss()
+  }, [unavailable, dismiss])
   useEffect(() => () => {
     request.current?.abort()
     if (request.current) setSwitching(false)
   }, [setSwitching])
 
   const choose = useCallback((id: string) => {
+    if (unavailable) return
     if (id === selected) { close(); return }
     const host = hosts.find(info => hostKey(info.ref) === id)
     if (request.current || host?.phase !== 'ready' || !host.capabilities.connectBlank) return
@@ -108,7 +121,7 @@ function HostMenu({ hosts, selected, switchHost, setSwitching, t }: Props & {
         setSwitching(false)
       }
     })
-  }, [hosts, selected, close, switchHost, setSwitching, t])
+  }, [hosts, selected, close, switchHost, setSwitching, t, unavailable])
   const label = (info: SessionHostInfo) => {
     const name = info.ref.providerId === LOCAL_HOST_REF.providerId && info.label === 'Local Host' ? t('hero.local') : info.label
     if (info.phase === 'ready' && info.capabilities.connectBlank) return name
@@ -116,7 +129,7 @@ function HostMenu({ hosts, selected, switchHost, setSwitching, t }: Props & {
       : info.phase === 'connecting' ? t('hero.connecting') : t('hero.unavailable')
     return `${name} · ${status}`
   }
-  const title = pending ? t('hero.switching') : active ? label(active) : t('draft.host')
+  const title = pending ? t('hero.switching') : displayed ? label(displayed) : t('draft.host')
   const mac = typeof document !== 'undefined' && /darwin|mac|iphone|ipad/iu.test(document.documentElement.dataset.platform ?? navigator.platform)
   const matching = query.trim() ? new TextSearchIndex(hosts, info => ({ fuzzy: [info.label, label(info)] })).search(query) : hosts
   const items: MenuEntry[] = matching.map(info => ({
@@ -128,13 +141,13 @@ function HostMenu({ hosts, selected, switchHost, setSwitching, t }: Props & {
   return <>
     <Tooltip label={t('hero.switchHost')} shortcutKeys={mac ? ['⌃', 'H'] : ['Alt', 'Shift', 'H']} side="top" portal disabled={open || pending}>
       <button ref={anchor} type="button" className={css.host} data-testid="hero-host" data-hero-host="" aria-haspopup="menu" aria-expanded={open}
-        disabled={pending} aria-busy={pending} aria-keyshortcuts={mac ? 'Control+H' : 'Alt+Shift+H'}
+        disabled={pending || unavailable} aria-busy={pending} aria-keyshortcuts={mac ? 'Control+H' : 'Alt+Shift+H'}
         onClick={() => { if (open) close(); else setOpen(true) }}>
-        {active && <HostIcon info={active} />}
+        {displayed && <HostIcon info={displayed} />}
         <span className={css.label}>{title}</span><IconChevronDownOutlineRegular size={12} />
       </button>
     </Tooltip>
-    <Menu open={open} anchor={null} anchorRef={anchor} portal items={items} maxVisibleRows={6}
+    <Menu open={open && !unavailable} anchor={null} anchorRef={anchor} portal items={items} maxVisibleRows={6}
       listClassName="hero-picker" search={{ label: t('hero.searchHosts'), value: query, onChange: setQuery,
         emptyMessage: t('hero.noHosts'), skipAutoFocusOnTouch: true, navigateResults: true }}
       selectedId={selected} onSelect={choose} onClose={dismiss}>

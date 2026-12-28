@@ -1253,6 +1253,46 @@ describe('ChatView', () => {
     expect(uncapped(body)).toBe(false)
   })
 
+  it('shows an offline cache miss instead of waiting indefinitely, then renders the resumed history', () => {
+    const h = makeHarness({ nodes: [] }, {
+      openState: 'loading', historyAvailability: 'unavailable', historyEpoch: 1, historyOffline: true,
+    })
+    const view = render(<h.ChatView {...h.props} />)
+    expect(view.queryByText(zh['chat.loadingHistory'])).toBeNull()
+    expect(view.getByText(zh['chat.offlineNoHistory'])).toBeTruthy()
+    act(() => {
+      h.setChat({ nodes: [userInTurn(1, 'reconnected prompt', 1)] })
+      h.setSession({ openState: 'open', historyAvailability: 'confirmed' })
+    })
+    expect(view.queryByText(zh['chat.offlineNoHistory'])).toBeNull()
+    expect(view.getByText('reconnected prompt')).toBeTruthy()
+  })
+
+  it('uses a static offline boundary for partial history without paging the Host', () => {
+    const h = makeHarness({ nodes: [user(5, 'cached question'), assistant(6, 'cached reply')] }, {
+      historyAvailability: 'cached', historyEpoch: 1, openState: 'loading', hasMore: true, historyOffline: true,
+    })
+    h.setHistory({ firstSeq: 5, reconciliation: 1 })
+    const view = render(<h.ChatView {...h.props} />)
+    expect(view.getByText('cached reply')).toBeTruthy()
+    expect(view.queryByRole('button', { name: '加载更早' })).toBeNull()
+    const hint = view.getByText(zh['chat.offlineOlder'])
+    expect(hint.closest('button, [role="button"]')).toBeNull()
+    fireEvent.click(hint)
+    expect(h.loadOlder).not.toHaveBeenCalled()
+  })
+
+  it('keeps settled messages visible offline even when the running turn has an incomplete cached tail', () => {
+    const h = makeHarness({ nodes: [userInTurn(1, 'active prompt', 1), assistant(2, 'last settled step', 1, 1)] }, {
+      running: true, openState: 'loading', historyAvailability: 'cached', historyEpoch: 1, historyOffline: true,
+    })
+    h.setHistory({ firstSeq: 1, reconciliation: 1 })
+    const view = render(<h.ChatView {...h.props} />)
+    expect(view.queryByText(zh['chat.loadingHistory'])).toBeNull()
+    expect(view.getByText('last settled step')).toBeTruthy()
+    expect(view.queryByText(zh['chat.offlineNoHistory'])).toBeNull()
+  })
+
   it.each([true, false])('shows a cached running tail before follow only with a complete preview (%s)', (complete) => {
     const preview = {
       running: true, openState: 'loading', historyAvailability: 'cached', historyEpoch: 1,

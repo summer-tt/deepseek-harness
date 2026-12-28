@@ -9,7 +9,7 @@ import {
 } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { MenuEntry } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type {
-  HostObservable, InjectFace, PropsLocale, PropsRuntime,
+  ComposerReadingMap, HostObservable, InjectFace, PropsLocale, PropsRuntime,
 } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { PresetOption } from '@deepseek-ai/dsh-permission-presets/client'
 // Type-only: pulls the conversation-owned permission slot declaration and
@@ -76,9 +76,16 @@ export type PermissionSelectProps =
   & InjectFace<PermissionSelectInjected>
   & PropsLocale<typeof PERMISSION_ACCESS_NS>
 
+declare module '@deepseek-ai/dsh-client-ui-slots/client' {
+  interface ComposerReadingMap {
+    permission: { value: string; option: PresetOption | undefined }
+  }
+}
+
 export function PermissionSelect({
-  locked, select, usePermissionCatalog, useProjection, t,
+  locked: ownerLocked, offline = false, readings, select, usePermissionCatalog, useProjection, t,
 }: PermissionSelectProps) {
+  const locked = ownerLocked || offline
   const selection = useProjection('permissions')
   const catalog = usePermissionCatalog(state => state.value)
   const [pick, setPick] = useState<string | null>(null)
@@ -127,17 +134,28 @@ export function PermissionSelect({
     }
     submit(id)
   }, [selection, submit])
-  if (selection === undefined || catalog === null) return null
-
-  const currentValue = pick !== null && catalog.options.some(option => option.value === pick)
-    ? pick : selection.currentValue
-  const current = catalog.options.find(option => option.value === currentValue)
+  // Only the confirmed option can survive an invalidation. Do not retain
+  // optimistic picks or grant any menu actions from a previous catalog.
+  const [last, setLast] = useState<ComposerReadingMap['permission']>()
+  const confirmed = catalog?.options.find(option => option.value === selection?.currentValue)
+  const confirmedValue = catalog === null ? undefined : selection?.currentValue
+  useEffect(() => {
+    if (offline || confirmedValue === undefined) return
+    const caption = { value: confirmedValue, option: confirmed }
+    if (readings === undefined) setLast(caption)
+    else readings?.remember('permission', caption)
+  }, [offline, readings, confirmedValue, confirmed])
+  const retained = offline ? readings === undefined ? last : readings?.read('permission') : undefined
+  const currentValue = retained?.value ?? (catalog === null ? undefined
+    : !offline && pick !== null && catalog.options.some(option => option.value === pick) ? pick : selection?.currentValue)
+  if (currentValue === undefined || (!offline && selection === undefined)) return null
+  const current = retained ? retained.option : catalog?.options.find(option => option.value === currentValue)
   const currentLabel = current === undefined
     ? permissionLabel(currentValue, currentValue, t)
     : permissionLabel(current.value, current.name, t)
   const busy = pick !== null || confirmation !== null
 
-  const items: MenuEntry[] = catalog.options.map((option) => {
+  const items: MenuEntry[] = (offline ? [] : catalog?.options ?? []).map((option) => {
     const icon = permissionGlyph(option.value, 'menu')
     const label = permissionLabel(option.value, option.name, t)
     const badge = optionBadge(option.value, t)
@@ -172,7 +190,7 @@ export function PermissionSelect({
   return (
     <>
       <Menu
-        open={open}
+        open={open && !offline}
         items={items}
         selectedId={currentValue}
         onSelect={choose}
@@ -198,7 +216,7 @@ export function PermissionSelect({
           </button>
         }
       />
-      {confirmation !== null && (
+      {!offline && confirmation !== null && (
         <RiskConfirmation
           open
           title={confirmationTitle}

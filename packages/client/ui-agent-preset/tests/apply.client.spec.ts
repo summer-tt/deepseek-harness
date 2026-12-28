@@ -579,6 +579,49 @@ describe('ui-agent-preset apply', () => {
     conversation()
   })
 
+  it('retains the selected Hero preset without a live binding and refreshes it on recovery', async () => {
+    const { ctx, slots, calls } = await bench()
+    try {
+      declareRoot(slots)
+      declareConversation(slots)
+      ctx.provide('conversation', {} as never)
+      const id = brandString<SessionId>('zr~edge~blank')
+      const row = { id, blank: true, projectionValues: { agentPreset: 'minimal' } }
+      const state = { current: id, byId: { [id]: row } as Record<string, typeof row & { titleState?: 'offline' }> }
+      const sessions = sessionsDouble(ctx, state)
+      const binding = sessions.binding
+      ctx.provide('sessions', sessions as never)
+      ctx.provide('uiWorkspace', uiWorkspaceDouble() as never)
+      await ctx.plugin({ inject: [...inject, 'conversation', 'sessions', 'uiWorkspace'], apply }).await()
+      const injectSeat = slots.entries('conversation.hero.agentPreset')[0]!
+        .inject as (sessionId: SessionId) => AgentPresetSeatInjected & Record<string, unknown>
+      const online = injectSeat(id)
+      await online.load()
+      const snapshot = online.hooks.agentPresetSeat.getSnapshot()
+      expect(snapshot.current).toBe('minimal')
+      sessions.binding = () => undefined
+      state.byId = { [id]: { ...row, titleState: 'offline' } }
+      sessions.notify()
+      const before = calls.length
+      const offline = injectSeat(id)
+      await offline.load()
+      expect.soft(offline.hooks.agentPresetSeat.getSnapshot()).toMatchObject({ current: 'minimal', options: snapshot.options, busy: true })
+      await offline.select('standard')
+      expect.soft(offline.hooks.agentPresetSeat.getSnapshot().current).toBe('minimal')
+      expect.soft(calls).toHaveLength(before)
+      sessions.binding = binding
+      state.byId = { [id]: row }
+      sessions.notify()
+      const recovered = injectSeat(id)
+      await recovered.load()
+      expect(recovered.hooks.agentPresetSeat.getSnapshot().current).toBe('minimal')
+      await recovered.select('standard')
+      expect(calls).toContain('select:standard')
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('keys bound seats by Provider generation and refreshes every live seat', async () => {
     const { ctx, slots, calls, remote } = await bench()
     declareRoot(slots)

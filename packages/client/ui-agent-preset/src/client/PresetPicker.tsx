@@ -98,7 +98,7 @@ export function PresetPicker({
 
   useEffect(() => {
     setOpen(false)
-  }, [developerTools, options.length])
+  }, [developerTools, options.length, state.busy, state.offline])
 
   const closeMenu = useCallback((): void => { setOpen(false) }, [])
   const selectPreset = useCallback((id: string): void => {
@@ -107,7 +107,8 @@ export function PresetPicker({
   }, [select])
 
   const ready = draft === true || state.options.length > 0 && state.current !== ''
-  const menuOpen = open && options.length > 0
+  const disabled = state.busy || state.offline === true || options.length === 0
+  const menuOpen = open && !disabled
 
   return (
     <>
@@ -142,7 +143,7 @@ export function PresetPicker({
               aria-expanded={menuOpen}
               {...triggerLabel === undefined ? {} : { 'aria-label': triggerLabel }}
               title={(typeof state.error === 'object' ? state.error?.reason : state.error) ?? hint}
-              disabled={state.busy || options.length === 0}
+              disabled={disabled}
               onClick={() => { setOpen(value => !value) }}
             >
               <IconAgentPresetOutlineRegular className={classes.icon} />

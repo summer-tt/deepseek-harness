@@ -11,7 +11,7 @@ import type {
   MaybeSnapshotSelectorHook, ObservableSnapshot, SnapshotSelectorHook,
 } from '@deepseek-ai/dsh-client-store'
 import type {
-  ChildrenDecl, FactoryComponentPropsOf, FactoryLocalComponentPropsOf,
+  ChildrenDecl, ComposerReadingMap, FactoryComponentPropsOf, FactoryLocalComponentPropsOf,
   InjectFace, PropsLocale, PropsRenderFactories, PropsRenderSlots, PropsRuntime, PropsStore,
 } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { SessionPendingInteraction } from '@deepseek-ai/dsh-client-ui-session/client'
@@ -355,7 +355,7 @@ declare module '@deepseek-ai/dsh-client-ui-slots/client' {
      * Ambient entries below the composer card; fixed overlays must portal to the document body
      * because the docked composer contains them.
      */
-    'conversation.composer.dock': { kind: 'list'; scope: 'session' }
+    'conversation.composer.dock': { kind: 'list'; scope: 'session'; owner: ComposerConnectionProps }
     /**
      * Compact controls at the left of the composer tool row; fixed overlays must portal to the
      * document body because the docked composer contains them.
@@ -673,8 +673,10 @@ export interface ComposerBarOwnerProps {
   occurrence: ConversationContentInputProps['variant']
   /** Optional owner check for automatic focus once the editor becomes editable. */
   consumeComposerFocus?: () => boolean
-  /** A feature-owned reason that makes message input inert while leaving model selection live. */
+  /** A feature-owned block. Transient relay loss permits local edits only. */
   blocked?: ComposerBlock
+  /** The selected Hero target is disconnected. */
+  offline?: boolean
   /** Lock all message actions while preserving the resident composer surface. */
   disabled?: boolean
   /** Whether the shared Workspace picker is expanded. */
@@ -771,8 +773,31 @@ export interface ComposerOverlayOwnerProps extends ComposerOccurrenceOwnerProps 
   readonly focusComposer?: () => void
 }
 
+declare module '@deepseek-ai/dsh-client-ui-slots/client' {
+  /** Display-only values contributed by composer controls for a retained Session. */
+  interface ComposerReadingMap {
+    context: number
+    stash: boolean
+  }
+}
+
+/** Last confirmed composer values scoped to a Session and its authorization. */
+export interface ComposerReadings {
+  /** Read a previously confirmed display value for this authorized Session. */
+  read<K extends keyof ComposerReadingMap>(key: K): ComposerReadingMap[K] | undefined
+  /** Remember a display value without affecting command availability. */
+  remember<K extends keyof ComposerReadingMap>(key: K, value: ComposerReadingMap[K]): void
+}
+
+/** The connection state and cached readings available to a composer control. */
+export interface ComposerConnectionProps {
+  readonly readings?: ComposerReadings | null
+  /** Only display previously confirmed readings while the owning Host is unavailable. */
+  readonly offline?: boolean
+}
+
 /** Owner share of the named plan, permission, and model controls. */
-export interface InputControlOwnerProps {
+export interface InputControlOwnerProps extends ComposerConnectionProps {
   /** Whether the composer currently refuses interaction. */
   locked: boolean
 }
@@ -974,6 +999,8 @@ export interface HeroDraftTargetOwnerProps {
   /** Render a Host-scoped Workspace menu and keep the native Agent preset control. */
   readonly renderHostTarget?: (options: {
     preview?: { workspace: WorkspaceId; title: string }
+    /** Lock the picker only while the Host itself cannot serve this target. */
+    hostUnavailable?: boolean
     directory: NonNullable<EmptyWorkspaceOwnerProps['hostDirectory']>
     allowAddWorkspace: boolean
     onAddWorkspace?: (() => void) | undefined

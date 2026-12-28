@@ -301,7 +301,7 @@ describe('Conversation inject API', () => {
     { name: 'preserve the middle quote', ...surroundingEdits, ranges: quoteRanges },
     { name: 'replace the quote then restore its text', first: 'a\n\n> bar\n\nb', caret: 8, text: original, ranges: [] },
     { name: 'leave plain text unquoted', ...surroundingEdits, ranges: undefined },
-  ])('saves two offline edits that $name', async ({ first, caret, text, ranges }) => {
+  ])('saves two offline edits to an online queue entry that $name', async ({ first, caret, text, ranges }) => {
     const b = await bench()
     onTestFinished(() => b.runtime.dispose())
     b.runtime.ctx.provide('connection', { generation: createSnapshotStore({ id: 1 }) } as never)
@@ -310,10 +310,19 @@ describe('Conversation inject API', () => {
     const owner: SessionHistoryOwner = { ownerEpoch, supportsHistoryWindowStart: true, supportsExpectedPromptTurn: true }
     b.runtime.remote.emit('api-session/history-owner', [owner])
     await b.runtime.sessions.updateSessionSnapshot(ROOT, (state) => {
-      state.parkedHistoryOwner = ownerEpoch
+      state.mutationAuthority = ownerEpoch
       state.promptHistoryOwner = ownerEpoch
     })
     const shell = b.inputApi(ROOT).actions as SessionInputShell
+    // Only the unsent tail is editable. Hold the first online delivery open until disconnection.
+    const pending = Promise.withResolvers<never>()
+    b.sessionFake.prompt.mockImplementationOnce(() => pending.promise)
+    shell.setDraft('Awaiting acknowledgement')
+    shell.submit('queue', 'click')
+    await vi.waitFor(() => {
+      expect(b.sessionFake.prompt).toHaveBeenCalledOnce()
+      expect(shell.snapshot.phase).toBe('plain')
+    })
     const quoted = { text: 'a> foob', references: [], quotes: [{ offset: 1, length: 5, text: 'foo' }] }
     shell.setDraft(ranges === undefined ? original : quoted)
     shell.submit('queue', 'click')
@@ -322,8 +331,13 @@ describe('Conversation inject API', () => {
       hooks: { offlineEntries: ObservableSnapshot<OfflineRowsProps['entries']> }
     })(ROOT)
     const entries = () => hooks.offlineEntries.getSnapshot()
-    await vi.waitFor(() => { expect(entries()).toHaveLength(1) })
-    const { id, payload } = entries()[0]!
+    await vi.waitFor(() => { expect(entries()).toHaveLength(2) })
+    await b.runtime.sessions.updateSessionSnapshot(ROOT, (state) => {
+      delete state.mutationAuthority
+      state.parkedHistoryOwner = ownerEpoch
+    })
+    pending.reject(new Error('connection lost'))
+    const { id, payload } = entries()[1]!
     expect(payload).toStrictEqual({ text: original, mode: 'queue', ...ranges === undefined ? {} : { quoteRanges } })
     const edit = vi.fn(props.edit)
     const view = render(<OfflineRows {...props} entries={entries()} edit={edit} />)
@@ -335,7 +349,8 @@ describe('Conversation inject API', () => {
     fireEvent.change(editor, { target: { value: text, selectionStart: end, selectionEnd: end } })
     fireEvent.keyDown(editor, { key: 'Enter' })
     expect.soft(edit.mock.calls).toStrictEqual([[id, text, 'queue', ...ranges === undefined ? [] : [ranges]]])
-    expect(entries()[0]!.payload).toStrictEqual({ text, mode: 'queue', ...ranges?.length ? { quoteRanges: ranges } : {} })
+    expect(entries()[1]!.payload).toStrictEqual({ text, mode: 'queue', ...ranges?.length ? { quoteRanges: ranges } : {} })
+    expect(b.sessionFake.prompt).toHaveBeenCalledOnce()
   })
 
   it('renders literal quote text through the actual Factory and keyed node registration', async () => {

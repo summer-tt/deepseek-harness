@@ -267,6 +267,11 @@ export class SessionHistoryCache {
     const current = this.routes.get(serverId)
     if (!route.available) {
       if (current?.continuityEpoch !== continuityEpoch || current.routeEpoch !== route.routeEpoch) return
+      if ((route.cacheEpoch !== undefined && current.cacheEpoch !== route.cacheEpoch)
+        || (route.cacheRevision !== undefined && current.cacheRevision !== route.cacheRevision)) {
+        this.endRoute(serverId)
+        return
+      }
       if (route.suspended === true) this.suspendRoute(serverId)
       else this.endRoute(serverId)
       return
@@ -287,6 +292,10 @@ export class SessionHistoryCache {
   suspendRoute(serverId: string): void {
     const route = this.routes.get(serverId)
     if (route?.available !== true) return
+    // Main can hold a verified Desktop preview even before this document opens a Session.
+    if (this.authorizedOwner && route.continuityEpoch && route.cacheEpoch && !this.retainedRoutes.has(serverId)) {
+      this.retainedRoutes.set(serverId, { ownerEpoch: this.authorizedOwner.ownerEpoch, route })
+    }
     if (this.rendererAllocation()?.serverId === serverId) this.clearRendererAllocation()
     this.routes.set(serverId, { ...route, available: false, suspended: true })
     this.routeGrants.delete(serverId)
@@ -645,11 +654,11 @@ export class SessionHistoryCache {
 
   private freeze(): void {
     this.clearRendererAllocation()
-    this.authorizedOwner = undefined
     for (const serverId of this.routes.keys()) {
-      if (this.retainedRoutes.has(serverId)) this.suspendRoute(serverId)
-      else this.endRoute(serverId)
+      this.suspendRoute(serverId)
+      if (!this.retainedRoutes.has(serverId)) this.endRoute(serverId)
     }
+    this.authorizedOwner = undefined
   }
 
   private invalidateRoute(serverId: string): void {

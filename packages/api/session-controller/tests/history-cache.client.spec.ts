@@ -2176,6 +2176,48 @@ it('restores cached relay history across a Web carrier change only for matching 
   await vi.waitFor(() => { expect(session.getSnapshot().historyAvailability).toBe('confirmed') })
 })
 
+it('switches between cached and uncached relay sessions offline and resumes the selected history', async ({ mock, start }) => {
+  const unseen = SessionId(`zr~${SERVER}~unseen`)
+  catalog(mock, PARENT, unseen)
+  const route = { ...ROUTE, continuityEpoch: 'stable-pairing' }
+  const requests: SessionFollowRequest[] = []
+  mock.stream(FOLLOW, ([value], stream) => {
+    const request = followRequest(value)
+    requests.push(request)
+    stream.push(followSnapshot(page(2, request.historyRouteEpoch === 'resumed' ? 5 : 4), request))
+  })
+  const { ctx } = await start()
+  await ctx.sessions.refresh()
+  await emit(mock, 'api-session/history-owner', OWNER)
+  await emit(mock, 'api-session/history-route', route)
+  using first = ctx.sessions.retain(PARENT, { source: 'mainView' })
+  await first.ready
+  const previous = first.binding.eventSource.getSnapshot().entries
+  expect(previous).toHaveLength(3)
+  first.binding.session.readingPosition?.('chat')?.write({ seq: 3 })
+  await emit(mock, 'api-session/history-route', { ...route, available: false, suspended: true })
+  expect(ctx.sessions.binding(PARENT)).toBe(first.binding)
+  first.release()
+  using missing = ctx.sessions.retain(unseen, { source: 'mainView' })
+  expect.soft(missing.binding.session.getSnapshot()).toMatchObject({ historyAvailability: 'unavailable', historyOffline: true })
+  expect(missing.binding.eventSource.getSnapshot().entries).toEqual([])
+  missing.release()
+  using restored = ctx.sessions.retain(PARENT, { source: 'mainView' })
+  const { session, eventSource } = restored.binding
+  expect.soft(session.getSnapshot()).toMatchObject({ historyAvailability: 'cached', historyOffline: true })
+  expect(eventSource.getSnapshot().entries).toEqual(previous)
+  expect(session.readingPosition?.('chat')?.read()).toEqual({ seq: 3 })
+  expect(requests).toHaveLength(1)
+  await emit(mock, 'api-session/history-route', { ...route, routeEpoch: 'resumed' })
+  await restored.ready
+  expect(requests).toHaveLength(2)
+  expect(requests.at(-1)).toMatchObject({ historyRouteEpoch: 'resumed', historyWindowStart: 2 })
+  expect(session.getSnapshot().historyAvailability).toBe('confirmed')
+  expect(session.getSnapshot()).not.toMatchObject({ historyOffline: true })
+  expect(eventSource.getSnapshot().entries).toHaveLength(4)
+  expect(eventSource.getSnapshot().entries.slice(0, 3)).toEqual(previous)
+})
+
 it('retains suspended relay history until an explicit terminal notice', async ({ mock, start }) => {
   catalog(mock, PARENT, A)
   const route = { ...ROUTE, continuityEpoch: 'current-pairing' }

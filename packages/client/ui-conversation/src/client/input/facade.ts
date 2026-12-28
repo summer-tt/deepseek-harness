@@ -11,6 +11,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { InboxState } from '@deepseek-ai/dsh-agent/types'
 import type { SessionEventLikeEntry, SessionEventSource, SessionSnapshot } from '@deepseek-ai/dsh-api-session-controller/client'
+import { cachedComposer } from './submission-policy.ts'
 import type { SessionSeq } from '@deepseek-ai/dsh-session/types'
 import {
   createSnapshotStore, type ObservableSnapshot, type SnapshotStore,
@@ -91,8 +92,8 @@ export interface SessionInputDeps {
     accept: () => void,
     quoteRanges?: SerializedPrompt['quoteRanges'],
   ): Promise<SubmitOutcome>
-  /** Read the Session facts whose removal and subagent mode gate quote and reference insertion; absent permits both. */
-  session?: (() => Pick<SessionSnapshot, 'removed' | 'subagent'>) | undefined
+  /** Session facts guarding local insertion and remote delivery. */
+  session?: (() => Pick<SessionSnapshot, 'removed' | 'subagent'> & Parameters<typeof cachedComposer>[0]) | undefined
   /** Read the Session's current composer block; absent means never blocked. */
   composerBlock?: (() => ComposerBlock | undefined) | undefined
   /** Current localized quote removal copy. */
@@ -583,6 +584,11 @@ export class SessionInputShell implements SessionInput {
     this.draftEditor.paste(text)
   }
 
+  private offline(): boolean {
+    const session = this.deps.session?.()
+    return this.deps.composerBlock?.()?.allowOfflineStaging === true || (session !== undefined && cachedComposer(session))
+  }
+
   /**
    * Enter adjudication + submit transaction + default sink with the draft, its
    * reference chips, and its attachments as the user sent them. Effects fan
@@ -595,7 +601,7 @@ export class SessionInputShell implements SessionInput {
    * @param allowEmpty - explicitly admit empty continuation input through the default sink.
    */
   submit(mode: InputSubmitMode = 'queue', source?: 'click' | 'enter', composerId?: ComposerOccurrenceId, allowEmpty = false): void {
-    if (this.disposed) return
+    if (this.disposed || this.offline()) return
     // One submission handler: while a queue row occupies the composer, the
     // gesture delivers that row and never runs the ordinary submit machine.
     if (this.editingQueue) { this.deps.queueEditorSubmit?.(mode); return }
@@ -665,7 +671,7 @@ export class SessionInputShell implements SessionInput {
    * empty-draft no-op.
    */
   steerQueue(): void {
-    this.deps.steerQueue?.()
+    if (!this.offline()) this.deps.steerQueue?.()
   }
 
   /**

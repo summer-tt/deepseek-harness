@@ -17,7 +17,7 @@ import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, 
 import type { ChangeEvent, KeyboardEvent, MouseEvent } from 'react'
 import clsx from 'clsx'
 import { ComposerCommandTrigger } from './ComposerCommandTrigger.tsx'
-import { StashControl } from './StashControl.tsx'
+import { OfflineStashControl, StashControl } from './StashControl.tsx'
 import { PendingFiles, SendIcon } from './HeroControls.tsx'
 import {
   Button, focusWithoutRing, IconTriangleRightFillRegular, IconWarningOutlineRegular, modalSelector,
@@ -43,11 +43,12 @@ import {
   focusDraftEditor, installDraftFilePicker, installDraftKeyboardDismissal, installDraftKeymap, installDraftWheel,
   revealDraftSelection,
 } from '../input/editor/view-binding.ts'
-import { resolveSubmitMode } from '../input/submission-policy.ts'
+import { cachedComposer, resolveSubmitMode } from '../input/submission-policy.ts'
 import { attachmentErrorText, imageSizeText, promptErrorText } from '../image-labels.ts'
 import { rememberHeroComposer } from './hero-keys.ts'
 import { IMAGE_MEDIA_TYPES, isImageMediaType } from '../service.ts'
 import { ContextMeter } from './ContextMeter.tsx'
+import { useComposerReadings } from './composer-readings.ts'
 import { observeControlRow } from './control-row-layout.ts'
 import css from './InputBar.module.css'
 
@@ -106,7 +107,8 @@ const DRAFT_NOTICE_DELAY_MS = 5000
  * @param props - Shared draft, native file recovery state, retry callback and translations.
  * @returns An inline warning with recovery details when the draft needs attention.
  */
-export function SharedDraftIndicator({ draft, t, upload, retryUploads }: PropsLocale<'conversation'> & {
+export function SharedDraftIndicator({ draft, t, upload, retryUploads, offline = false }: PropsLocale<'conversation'> & {
+  offline?: boolean
   draft: Pick<SharedDraft, 'view' | 'legacy' | 'removeMissing' | 'resolve' | 'retry'>
   upload: 'syncing' | 'local' | undefined
   retryUploads: () => void
@@ -124,7 +126,7 @@ export function SharedDraftIndicator({ draft, t, upload, retryUploads }: PropsLo
   const decision = status === 'conflict' || status === 'unknown'
   const attention = decision ? status : missing ? `missing:${missing.key}` : undefined
   // Recovery can alternate between local and syncing. Time the whole incident.
-  const interrupted = !!(recovering || uploadRetry || status === 'error' || status === 'local')
+  const interrupted = recovering || uploadRetry || status === 'error' || status === 'local'
   const [prolonged, setProlonged] = useState(false)
   useEffect(() => {
     if (!interrupted) {
@@ -134,7 +136,7 @@ export function SharedDraftIndicator({ draft, t, upload, retryUploads }: PropsLo
     const timer = setTimeout(() => { setProlonged(true) }, DRAFT_NOTICE_DELAY_MS)
     return () => { clearTimeout(timer) }
   }, [interrupted])
-  const visible = !!attention || (interrupted && prolonged)
+  const visible = offline || !!attention || (interrupted && prolonged)
   const [mode, setMode] = useState<'manual' | 'auto'>()
   const lastAlert = useRef<string | undefined>(undefined)
   const open = visible && mode !== undefined
@@ -226,12 +228,13 @@ export function SharedDraftIndicator({ draft, t, upload, retryUploads }: PropsLo
     if (!uploadRetry) run(() => draft.retry())
   }, [draft, run, upload, uploadRetry, retryUploads])
   // Legacy Hosts use the composer's native upload progress and retry controls.
-  if (draft.legacy && status === 'local' && !pending?.length && !uploadRetry) return null
+  if (!offline && draft.legacy && status === 'local' && !pending?.length && !uploadRetry) return null
   const message = t(conflict?.sent ? 'shared.sent' : decision ? `shared.${status}` : missing ? 'shared.missing'
-    : uploadRetry ? 'shared.uploadRetry' : recovering ? 'shared.recovering' : `shared.${status}`)
+    : offline ? status === 'error' ? 'shared.error' : 'shared.offline'
+      : uploadRetry ? 'shared.uploadRetry' : recovering ? 'shared.recovering' : `shared.${status}`)
   const label = viewers > 1 ? `${message} · ${t('shared.others')} ${viewers - 1}` : message
   return <div ref={root} className={css.draftStatus} hidden={!visible} data-draft-status={status}
-    data-draft-tone={missing && !decision ? 'local' : status} data-composer-overlay>
+    data-draft-tone={(offline || missing) && !decision && status !== 'error' ? 'local' : status} data-composer-overlay>
     {visible && <button ref={trigger} type="button" className={css.draftIndicator} data-draft-indicator
       aria-expanded={open} aria-controls={open ? panelId : undefined}
       onMouseDown={(event) => { event.preventDefault() }} onClick={() => { setMode(open ? undefined : 'manual') }}>
@@ -257,7 +260,7 @@ export function SharedDraftIndicator({ draft, t, upload, retryUploads }: PropsLo
           <Button size="sm" value="remote" onClick={choose}>{t('shared.discard')}</Button>
         </div>
       </div>}
-      {(uploadRetry || recovering || ['local', 'unknown', 'uploading', 'error'].includes(status)) && <Button size="sm" onClick={retry}>
+      {!offline && (uploadRetry || recovering || ['local', 'unknown', 'uploading', 'error'].includes(status)) && <Button size="sm" onClick={retry}>
         {t(status === 'unknown' ? 'shared.retrySend' : 'shared.retry')}
       </Button>}
     </div>}
@@ -272,7 +275,7 @@ export const InputBar = memo(function InputBar({
   useAccess, useMobile, useDocumentPortal, queueEditor, useQueueEdit,
   useProjection, sessionId, variant, occurrence, consumeComposerFocus, disabled: inert = false, blocked,
   workspacePickerOpen = false, onRequestWorkspace, getStashActions,
-  placeholder, accessory, openingDraft,
+  placeholder, accessory, openingDraft, offline: targetOffline = false,
 }: InputBarProps) {
   const opening = sessionId === undefined && occurrence === 'main' && variant === 'hero' ? openingDraft : undefined
   const composerId = useId() as ComposerOccurrenceId
@@ -315,12 +318,15 @@ export const InputBar = memo(function InputBar({
       && typeof message.source === 'object' && message.source !== null && 'kind' in message.source
       && message.source.kind === 'user') ?? false)
   const historyOpen = useSession(s => s.openState === 'open') ?? false
-  const parked = useSession(s => s.parkedHistoryOwner)
+  const parked = useSession(cachedComposer)
   const staging = useOfflineStaging(value => value)
-  const canStageSteer = staging && parked !== undefined && running
+  const authorized = useSession(s => s.mutationAuthority !== undefined)
+  const transient = blocked?.allowOfflineStaging === true
+  const offline = targetOffline || transient || !!parked || (staging && !authorized)
   const submissionPending = useSession(s => s.pendingSubmissions.length > 0) ?? false
   const subagent = useSession(s => s.subagent) ?? null
   const removed = useSession(s => s.removed) ?? false
+  const readings = useComposerReadings(useSession, sessionId)
   // Plan mode swaps the composer placeholder (the projection is the folded
   // host value; owner-prop placeholders — hero, session-unavailable — win).
   const planActive = useProjection('plan', plan => plan !== undefined && (plan.pending ? !plan.active : plan.active))
@@ -351,7 +357,7 @@ export const InputBar = memo(function InputBar({
   // Send waits for every picked file and every uploading image: uploading and
   // failed drafts both hold the gate (a failed upload is retried or removed,
   // never silently dropped). An image draft without an upload sends inline.
-  const uploadsPending = attachments.some(attachment => attachment.kind === 'file'
+  const uploadsPending = (staging && attachments.length > 0) || attachments.some(attachment => attachment.kind === 'file'
     ? uploads[attachment.id]?.status !== 'ready'
     : uploads[attachment.id] !== undefined && uploads[attachment.id]?.status !== 'ready')
   // Transient error banner (machine notices, image-intake rejections, and
@@ -369,7 +375,7 @@ export const InputBar = memo(function InputBar({
   const imageLimits = useProjection('imageLimits')
   // Enter while uploads hold the send explains the first failed draft; a Host refusal names its reason.
   const failedUpload = attachments.map(attachment => uploads[attachment.id]).find(upload => upload?.status === 'error')
-  const uploadsHeldText = failedUpload?.status !== 'error'
+  const uploadsHeldText = staging ? t('offline.attachmentsUnsupported') : failedUpload?.status !== 'error'
     ? t('file.stillUploading')
     : failedUpload.reason === undefined ? t('file.uploadFailed') : attachmentErrorText(t, failedUpload.reason, imageLimits)
   // Prompt failures are ordinary failures (no create/attach transaction exists
@@ -401,13 +407,10 @@ export const InputBar = memo(function InputBar({
   const scrollRef = useRef<HTMLDivElement | null>(null)
 
   const continuable = subagent?.address.mode === 'continuable'
-  const disabled = removed || inert || !live || (blocked !== undefined && !(staging && blocked.allowOfflineStaging === true))
+  const disabled = removed || inert || !live || (blocked !== undefined && !transient)
   const locked = disabled
-  // The model seat is the ONE control a block leaves live: every block this
-  // contract has is cleared by choosing a model, so locking it too would leave
-  // the composer asking for the only thing it prevents. The other reasons to
-  // be disabled do lock it — there is no session to choose a model for.
-  const modelSeatLocked = removed || inert || !live
+  // Model selection can clear a model block but cannot restore connectivity.
+  const modelSeatLocked = removed || inert || !live || offline
   // A queue edit freezes the composer only while it holds the document; a
   // recovery still resolving in the background leaves the ordinary draft free.
   const machineBusy = (queueEditing && queueEdit.busy) || input?.phase === 'adjudicating'
@@ -421,7 +424,7 @@ export const InputBar = memo(function InputBar({
     const timer = setTimeout(() => { setProgress({ sessionId, key: sendKey }) }, SEND_PROGRESS_DELAY_MS)
     return () => { clearTimeout(timer) }
   }, [sessionId, sendKey])
-  const bannerReason = blocked?.presentation === 'banner' ? blocked.reason : undefined
+  const bannerReason = !transient && blocked?.presentation === 'banner' ? blocked.reason : undefined
   // The no-workspace surface remains the resident DOM node but acts as the
   // existing picker trigger. Message controls stay locked until a Session
   // exists; the trigger itself is read-only rather than disabled so pointer
@@ -429,17 +432,27 @@ export const InputBar = memo(function InputBar({
   const workspaceTrigger = !opening && inert && !removed && onRequestWorkspace !== undefined
   const editorDisabled = removed || (locked && !workspaceTrigger)
   const editable = live && !locked && !machineBusy
-  const stash = !queueEditing && !promptDenied && !staging && !activity && editable ? getStashActions?.() : undefined
+  const showStash = !queueEditing && !promptDenied && !activity && editable
+  const stash = showStash ? getStashActions?.() : undefined
+  const stashEmpty = !draft && !input?.attachmentIds.length
+  const [stashEditor, setStashEditor] = useState<typeof editor>(null)
+  const stashAvailable = stash !== undefined
+  const retainedStash = readings.readings?.read('stash') ?? (editor !== null && editor === stashEditor)
+  useEffect(() => {
+    if (offline || !showStash) return
+    readings.readings?.remember('stash', stashAvailable)
+    setStashEditor(!readings.readings && stashAvailable ? editor : null)
+  }, [offline, showStash, stashAvailable, editor, readings.readings])
   const steeringAvailable = subagent === null || subagent.address.mode === 'continuable'
-  const canSteerQueue = !staging && !locked && !machineBusy && !queueEditing && !commandMenuOpen && empty && running
+  const canSteerQueue = !offline && !locked && !machineBusy && !queueEditing && !commandMenuOpen && empty && running
     && steeringAvailable && input.queue.length > 0
 
   useEffect(() => {
-    if (input === undefined || inputActions === undefined) return
+    if (offline || input === undefined || inputActions === undefined) return
     if (attachments.length !== input.attachmentIds.length) {
       inputActions.pruneAttachments(attachments.map(attachment => attachment.id))
     }
-  }, [attachments, input?.attachmentIds, inputActions])
+  }, [offline, attachments, input?.attachmentIds, inputActions])
 
   // Scroll the draft scrollport the minimum that brings the selection focus
   // into view — the browser's own behavior for typing, performed for the
@@ -512,7 +525,7 @@ export const InputBar = memo(function InputBar({
   // The host enforces the same image limits at submit for callers that bypass
   // this composer.
   const intakeFiles = useCallback((files: readonly File[], directories?: ReadonlySet<File>): void => {
-    if (staging || uploadDenied || locked || machineBusy || (subagent !== null && !continuable)
+    if (offline || staging || uploadDenied || locked || machineBusy || (subagent !== null && !continuable)
       || addFiles === undefined || files.length === 0) return
     const rejected = ((): string | null => {
       // Child prompts support images, but not generic file receipts or the
@@ -539,9 +552,10 @@ export const InputBar = memo(function InputBar({
       return addFiles(files, directories)
     })()
     if (rejected !== null) showToast(rejected)
-  }, [staging, uploadDenied, locked, machineBusy, subagent, continuable, addFiles, attachments, imageLimits, showToast, t])
+  }, [offline, staging, uploadDenied, locked, machineBusy, subagent, continuable, addFiles, attachments, imageLimits, showToast, t])
 
-  const canAcceptDrop = !staging && !uploadDenied && (subagent === null || continuable) && !locked && !machineBusy && addFiles !== undefined
+  const canAcceptDrop = !offline && !staging && !uploadDenied && (subagent === null || continuable)
+    && !locked && !machineBusy && addFiles !== undefined
 
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const onPickFiles = (e: ChangeEvent<HTMLInputElement>): void => {
@@ -555,12 +569,12 @@ export const InputBar = memo(function InputBar({
   // registration survives re-renders without re-arming per keystroke.
   const gate = useRef({
     locked, machineBusy, queueEditing, queueCanSteer: queueEdit.canSteer, canSteerQueue, running, steeringAvailable,
-    busyEnter, staging,
+    busyEnter, offline,
     intakeFiles, uploadsPending, uploadsHeldText, showToast, canAcceptDrop,
   })
   gate.current = {
     locked, machineBusy, queueEditing, queueCanSteer: queueEdit.canSteer, canSteerQueue, running, steeringAvailable,
-    busyEnter, staging, intakeFiles, uploadsPending, uploadsHeldText, showToast, canAcceptDrop,
+    busyEnter, offline, intakeFiles, uploadsPending, uploadsHeldText, showToast, canAcceptDrop,
   }
 
   useEffect(() => {
@@ -657,9 +671,9 @@ export const InputBar = memo(function InputBar({
   const waitingOnSendButton = sending || (onlineOutboxSend !== undefined && empty && !disabled && !promptDenied)
   const showSendProgress = waitingOnSendButton && sendKey !== undefined
     && progress?.key === sendKey && progress.sessionId === sessionId && !disabled && !promptDenied
-  const primaryStops = !queueEditing && !waitingOnSendButton && !staging && running && steeringAvailable
+  const primaryStops = !queueEditing && !waitingOnSendButton && !offline && running && steeringAvailable
     && (empty || blocked !== undefined)
-  const primaryRetries = !queueEditing && !waitingOnSendButton && !staging && !running && subagent === null && empty
+  const primaryRetries = !queueEditing && !waitingOnSendButton && !offline && !running && subagent === null && empty
     && retryableFailure !== undefined
     && !pendingHumanInput && historyOpen && !submissionPending && !disabled && input.queue.length === 0
     && input.phase === 'plain' && retry !== undefined
@@ -667,10 +681,10 @@ export const InputBar = memo(function InputBar({
   // reload left the picked images unrestorable.
   const queueEditingSendDisabled = !queueEdit.canSend || queueEdit.lostImages || promptDenied
   // Disabled native buttons may omit mouseleave, so their tooltip must close from state.
-  const primaryDisabled = disabled || machineBusy || uploadsPending || (!primaryRetries && empty)
+  const primaryDisabled = offline || disabled || machineBusy || uploadsPending || (!primaryRetries && empty)
     || (queueEditing ? queueEditingSendDisabled : waitingOnSendButton)
-  const showStop = !queueEditing && running && steeringAvailable && (primaryStops || waitingOnSendButton)
-  const primarySubmitMode = staging ? 'queue' : resolveSubmitMode(busyEnter, running, 'enter', steeringAvailable)
+  const showStop = !offline && !queueEditing && running && steeringAvailable && (primaryStops || waitingOnSendButton)
+  const primarySubmitMode = resolveSubmitMode(busyEnter, running, 'enter', steeringAvailable)
   const plainMessageDraft = !empty && input?.phase === 'plain' && !draft.trimStart().startsWith('/')
   let primaryLabel: string
   if (queueEditing) primaryLabel = t(queueEdit.delivery !== undefined ? 'queue.retrySend' : 'input.send.queue')
@@ -680,6 +694,7 @@ export const InputBar = memo(function InputBar({
     primaryLabel = t(primarySubmitMode === 'steer' ? 'input.send.steer' : 'input.send.queue')
   } else primaryLabel = t('input.send')
   const onPrimary = (): void => {
+    if (offline) return
     if (primaryRetries) {
       retry(retryableFailure)
       return
@@ -756,10 +771,10 @@ export const InputBar = memo(function InputBar({
         )}
         {queueEditor !== undefined && queueNotice && (
           <QueueEditNotice state={queueEdit} actions={queueEditor} t={t}
-            missingImages={queueEditing} canRecover={!queueEditDenied && !promptDenied} />
+            missingImages={queueEditing} canRecover={!offline && !queueEditDenied && !promptDenied} />
         )}
         <div className={css.ordinaryDraft}>
-          {sessionId !== undefined && (
+          {!offline && sessionId !== undefined && (
             <div className={css.overlayAnchor} data-composer-overlay>{renderSlot('conversation.input.overlay', { composerId, focusComposer })}</div>
           )}
           {accessory !== undefined && <div className={css.accessory}>{accessory}</div>}
@@ -771,15 +786,18 @@ export const InputBar = memo(function InputBar({
               onAddFiles: intakeFiles,
               onRemoveAttachment: (id) => { removeAttachment?.(id) },
               uploads,
-              onRetryFile: (id) => { retryFileUpload?.(id) },
+              onRetryFile: (id) => { if (!offline) retryFileUpload?.(id) },
               uploadFailureText: reason => attachmentErrorText(t, reason, imageLimits),
               dropLimits: imageLimits === undefined ? undefined : {
                 count: imageLimits.maxImagesPerMessage,
                 size: imageSizeText(imageLimits.maxImageBytes),
               },
             })}
-          {opening ? opening.renderStatus() : shared && !queueEditing && <SharedDraftIndicator key={sessionId}
-            draft={shared} t={t} upload={uploadRetry} retryUploads={retryUploads} />}
+          {opening ? opening.renderStatus() : shared && !queueEditing ? <SharedDraftIndicator key={sessionId}
+            draft={shared} t={t} upload={uploadRetry} retryUploads={retryUploads} offline={offline} />
+            : offline && !disabled && <div role="status" className={css.draftStatus} data-draft-tone="local">
+              <div className={css.draftIndicator}><IconWarningOutlineRegular size={16} />{t('shared.offline')}</div>
+            </div>}
           {/* One scrollport, one text surface: the contenteditable grows with
               its content and .scroll — capped at 14 lines in CSS — is the only
               thing that scrolls. Chips are decorator portals inside the same
@@ -805,13 +823,14 @@ export const InputBar = memo(function InputBar({
             hint={hint}
             showPlaceholder={opening ? !opening.input.text && !opening.files.length : draft === '' && attachments.length === 0 && !claimActive}
           />
-          {opening ? opening.renderControls(onCommandPress) : <div ref={rowRef} className={css.row}>
+          {opening ? opening.renderControls(onCommandPress) : <div ref={rowRef} className={css.row} inert={offline}>
             <div className={css.tools} hidden={activity}>
               <ComposerCommandTrigger label={t('input.commands')} open={commandMenuOpen}
-                disabled={staging || locked || toggleCommandMenu === undefined} onToggle={onToggleCommandMenu}
+                disabled={offline || locked || toggleCommandMenu === undefined} onToggle={onToggleCommandMenu}
                 onPress={onCommandPress} />
-              {stash && <StashControl key={JSON.stringify([sessionId, stash.target.key, stash.target.preset])}
-                actions={stash} editorRef={editorRef} empty={!draft && !input?.attachmentIds.length} t={t} />}
+              {stash ? <StashControl key={JSON.stringify([sessionId, stash.target.key, stash.target.preset])}
+                actions={stash} offline={offline} editorRef={editorRef} empty={stashEmpty} t={t} />
+                : offline && showStash && retainedStash && <OfflineStashControl empty={stashEmpty} t={t} />}
               <input
                 ref={fileInputRef}
                 type="file"
@@ -822,8 +841,8 @@ export const InputBar = memo(function InputBar({
                 onChange={onPickFiles}
               />
               <div className={css.modes} data-hero-modes="">
-                {sessionId === undefined ? null : renderSlot('conversation.input.permission', { locked })}
-                {sessionId === undefined ? null : renderSlot('conversation.input.plan', { locked })}
+                {sessionId === undefined ? null : renderSlot('conversation.input.permission', { locked: locked || offline, offline, ...readings })}
+                {sessionId === undefined ? null : renderSlot('conversation.input.plan', { locked: locked || offline })}
               </div>
               {input === undefined || sessionId === undefined
                 ? null
@@ -834,10 +853,10 @@ export const InputBar = memo(function InputBar({
                 {input === undefined || sessionId === undefined
                   ? null
                   : renderSlot('conversation.input.right', { composerId })}
-                {sessionId === undefined ? null : renderSlot('conversation.input.model', { locked: modelSeatLocked, composerId })}
+                {sessionId === undefined ? null : renderSlot('conversation.input.model', { locked: modelSeatLocked, composerId, offline, ...readings })}
               </div>
               {input === undefined || sessionId === undefined ? null : <div className={activity ? css.activityExpanded : css.activity}>
-                {renderSlot('conversation.input.activity', { locked, onActiveChange: setActivity })}
+                {renderSlot('conversation.input.activity', { locked: locked || offline, onActiveChange: setActivity })}
               </div>}
               {showStop && !cancelDenied && (
                 <Tooltip label={t('input.stop')} shortcutKeys={stopKeys} side="top" delayMs={500} disabled={stopAction === undefined} portal>
@@ -855,12 +874,6 @@ export const InputBar = memo(function InputBar({
                     </svg>
                   </button>
                 </Tooltip>
-              )}
-              {!queueEditing && canStageSteer && !empty && !disabled && !machineBusy && !uploadsPending && !promptDenied && (
-                <button type="button" className={css.add} title={t('offline.stageSteer')} aria-label={t('offline.stageSteer')}
-                  onMouseDown={keepFocus} onClick={() => { keyboard.submit('steer', 'click', composerId) }}>
-                  <IconTriangleRightFillRegular size={14} />
-                </button>
               )}
               {!primaryStops && !promptDenied && (
                 <Tooltip label={primaryLabel} side="top" delayMs={500} disabled={primaryDisabled} portal>
@@ -890,11 +903,14 @@ export const InputBar = memo(function InputBar({
           </div>}
         </div>
       </div>
-      <div className={css.dock} data-composer-dock>
-        {variant === 'composer' && input !== undefined && sessionId !== undefined
-          ? renderSlot('conversation.composer.dock', {})
-          : null}
-        {activity ? null : <ContextMeter useProjection={useProjection} t={t} Portal={Portal} />}
+      <div className={css.dock} data-composer-dock title={offline ? t('shared.offlineStats') : undefined}>
+        <div className={css.readings} inert={offline}>
+          {variant === 'composer' && input !== undefined && sessionId !== undefined
+            ? renderSlot('conversation.composer.dock', { offline, ...readings })
+            : null}
+          {activity ? null : <ContextMeter key={sessionId} offline={offline} {...readings}
+            useProjection={useProjection} t={t} Portal={Portal} />}
+        </div>
       </div>
     </div>
   )

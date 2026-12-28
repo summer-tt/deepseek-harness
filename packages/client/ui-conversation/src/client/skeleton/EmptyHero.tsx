@@ -26,7 +26,7 @@ export function workspaceLabel(cwd: string): string {
 }
 
 /**
- * The workspace chip (folder + label + chevron), always interactive: before
+ * The workspace chip (folder + label + chevron), interactive while connected: before
  * the first message the workspace stays switchable — picking another one
  * moves the New Session flow to that workspace's blank session. Without a
  * label the chip renders its placeholder state: closed folder + the
@@ -36,8 +36,9 @@ export function workspaceLabel(cwd: string): string {
  * @param props.onClick - menu toggle.
  * @returns the chip button element.
  */
-export function WorkspaceChip({ buttonRef, label, menuOpen = false, onClick, t }: {
+export function WorkspaceChip({ buttonRef, label, menuOpen = false, onClick, disabled, t }: {
   buttonRef?: Ref<HTMLButtonElement>
+  disabled?: boolean
   label?: string | undefined
   menuOpen?: boolean
   onClick?: () => void
@@ -50,6 +51,7 @@ export function WorkspaceChip({ buttonRef, label, menuOpen = false, onClick, t }
         ref={buttonRef}
         type="button"
         className={css.workspace}
+        disabled={disabled}
         data-hero-workspace=""
         aria-keyshortcuts={macHeroKeys() ? 'Control+D' : 'Alt+Shift+D'}
         aria-label={t('hero.chooseWorkspace')}

@@ -2,10 +2,14 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render } from '@testing-library/react'
+import type { SessionSnapshot } from '@deepseek-ai/dsh-api-session-controller/client'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { makeTranslate } from '@deepseek-ai/dsh-client-test-runtime'
 import { createDocumentPortal } from '@deepseek-ai/dsh-client-ui-renderer/src/client/document-portal.tsx'
 import { en as commonEn, zh as commonZh } from '@deepseek-ai/dsh-client-locale/src/locales/index.ts'
 import { ContextMeter, type ContextMeterProps } from '../src/client/skeleton/ContextMeter.tsx'
+import { useComposerReadings } from '../src/client/skeleton/composer-readings.ts'
 import { contextOccupancy } from '../src/client/context-occupancy.ts'
 import css from '../src/client/skeleton/ContextMeter.module.css'
 import { en, zh } from '../src/client/locales.ts'
@@ -139,6 +143,42 @@ describe('ContextMeter', () => {
     expect(panel.textContent).not.toContain('对话消息')
     // Without composition shares, the bar falls back to one plain segment.
     expect(panel.getElementsByClassName(segmentClass)).toHaveLength(1)
+  })
+
+  it.each([false, true])('keeps the last context reading offline without an interactive portal (projection cleared first: %s)', (clearedFirst) => {
+    const values = { contextPressure: { pressureTokens: 32_000, contextWindow: 128_000 }, contextBreakdown: BREAKDOWN }
+    const view = meter(values)
+    const reading = () => view.getByRole('button', { name: '上下文已用 25%' })
+    fireEvent.click(reading())
+    expect(view.getByRole('dialog')).toBeTruthy()
+    const disconnected = { offline: true, t, Portal }
+    if (clearedFirst) view.rerender(<ContextMeter useProjection={projections({})} t={t} Portal={Portal} />)
+    else view.rerender(<ContextMeter {...disconnected} useProjection={projections(values)} />)
+    expect(view.queryByRole('dialog')).toBeNull()
+    view.rerender(<ContextMeter {...disconnected} useProjection={projections({})} />)
+    expect(reading().hasAttribute('disabled')).toBe(true)
+    fireEvent.click(reading())
+    expect(view.queryByRole('dialog')).toBeNull()
+    const fresh = { contextPressure: { pressureTokens: 64_000, contextWindow: 128_000 } }
+    view.rerender(<ContextMeter useProjection={projections(fresh)} t={t} Portal={Portal} />)
+    expect(view.queryByRole('dialog')).toBeNull()
+    fireEvent.click(view.getByRole('button', { name: '上下文已用 50%' }))
+    expect(view.getByRole('dialog').textContent).toContain('~64K / 128K')
+  })
+
+  it('restores a remounted offline meter from the resident composer only for the same session', () => {
+    const snapshot = { removed: false, promptHistoryOwner: 'owner-a', promptRouteIdentity: 'route-a' } as SessionSnapshot
+    function Composer({ id, offline = false }: { id: string; offline?: boolean }) {
+      const { readings } = useComposerReadings(select => select(snapshot), brandString<SessionId>(id))
+      const values = offline ? {} : { contextPressure: { pressureTokens: 32_000, contextWindow: 128_000 } }
+      return <ContextMeter key={id} readings={readings} offline={offline} useProjection={projections(values)} t={t} Portal={Portal} />
+    }
+    const view = render(<Composer id="session-a" />)
+    expect(view.getByRole('button', { name: '上下文已用 25%' }).hasAttribute('disabled')).toBe(false)
+    view.rerender(<Composer id="session-b" offline />)
+    expect(view.queryByRole('button')).toBeNull()
+    view.rerender(<Composer id="session-a" offline />)
+    expect(view.getByRole('button', { name: '上下文已用 25%' }).hasAttribute('disabled')).toBe(true)
   })
 
   it('closes when capacity disappears and stays closed when it returns', () => {

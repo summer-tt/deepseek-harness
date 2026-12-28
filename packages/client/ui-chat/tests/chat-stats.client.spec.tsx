@@ -161,6 +161,29 @@ describe('composer stats pills', () => {
     return { usePerformanceUsage: selector => selector('detailed'), useChat: bindSnapshotSelector(source), useProjection: projections(values), t: tEn }
   }
 
+  it.each([false, true])('keeps whole-session readings offline and resumes updates (projections cleared first: %s)', (clearedFirst) => {
+    const { source } = makeSource({ nodes: [assistant(1, 1)] })
+    const live = (turns: number) => props(source, {
+      sessionStats: sessionStats({ turns, steps: 43, decodeMs: 3000, decodeTokens: 60 }), tokenUsage: USAGE,
+    })
+    const view = render(<StatsPills {...live(12)} />)
+    const readings = view.container.textContent
+    expect(readings).toContain('12 turns 43 steps·20 tok/s')
+    expect(readings).toContain('Cache hit 90%')
+    fireEvent.click(view.getByRole('button', { name: /Cache hit/ }))
+    expect(view.getByRole('dialog')).toBeTruthy()
+    if (clearedFirst) view.rerender(<StatsPills {...props(source, {})} />)
+    const disconnected = { ...props(source, {}), offline: true }
+    view.rerender(<StatsPills {...disconnected} />)
+    expect(view.container.textContent).toBe(readings)
+    expect(view.queryByRole('dialog')).toBeNull()
+    for (const button of view.queryAllByRole('button')) fireEvent.click(button)
+    expect(view.queryByRole('dialog')).toBeNull()
+    view.rerender(<StatsPills {...live(13)} />)
+    fireEvent.click(view.getByRole('button', { name: /13 turns/ }))
+    expect(view.getByRole('dialog')).toBeTruthy()
+  })
+
   function tokenUsage(cacheReadTokens: number, uncachedInputTokens: number) {
     return { uncachedInputTokens, outputTokens: 1, cacheReadTokens, cacheWriteTokens: 0 }
   }

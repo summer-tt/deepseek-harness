@@ -83,6 +83,8 @@ Withdrawing access to a child or its direct parent hides the affected child row 
 
 When the relay also offers `relaySyncVersion: 1`, the Client echoes it on the same window's subscription. Each Host in `relaySyncServers` needs an authorized `routeEpoch`. The window rejects deliveries for other streams and requests a fresh snapshot after authorization resumes. `api-session/relay-sync-state` reports pending work, failure or revocation. The window sends `relaySyncAck` on `session.list` only for its own deliveries and reports `applied` only after reconciling a complete roster and its titles. A successful list RPC alone leaves that work pending.
 
+While `historyOffline` is true, opening a Session can show an authorized in-memory history window or a Desktop cache preview. A cache miss leaves history unavailable until follow resumes. The retained authorization permits local reading only. Revocation invalidates the preview.
+
 Remote list rows expose `titleState`. A projected title or explicit null is `ready`. A title awaiting verification is `syncing`. A suspended route with continuous authorization can retain an `offline` title. Revocation clears it. For a `failed` row, offer a retry only if `ctx.sessions.retryTitleSync` is available. Calling it with the Session ID requests the Host's list again. A relay without the additional offer uses the ordinary list refresh and receives no receipts.
 
 Background-job rows and observation streams belong to [`dsh-api-job-controller`](../job-controller/README.md); the control stream carries projections only.

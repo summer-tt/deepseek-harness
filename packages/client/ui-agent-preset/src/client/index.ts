@@ -26,6 +26,7 @@
 import type { SessionBinding } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { WeakMapWithValues } from '@deepseek-ai/dsh-util-values'
+import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 // Type-only: pulls the locale plugin's Context merge (ctx.locale).
 import type {} from '@deepseek-ai/dsh-client-locale/client'
 // Type-only: pulls the ctx.remote merge and the forwarded-event key face
@@ -48,7 +49,7 @@ import { AgentPresetSeat } from './AgentPresetSeat.tsx'
 import type { AgentPresetSeatInjected } from './AgentPresetSeat.tsx'
 import { AgentPresetSection } from './AgentPresetSection.tsx'
 import type { AgentPresetSectionInjected } from './AgentPresetSection.tsx'
-import { AgentPresetSeatController, type AgentPresetStage } from './seat-store.ts'
+import { AgentPresetSeatController, type AgentPresetStage, type AgentPresetSeatState } from './seat-store.ts'
 import { AgentPresetSectionController } from './section-store.ts'
 import { en, ja, es, fr, de, ru, pt, zh, type AgentPresetSettingsKey } from './locales.ts'
 import { AGENT_PRESET_SETTINGS_NS, AgentPresetSettingsController } from './settings-store.ts'
@@ -93,6 +94,8 @@ export function apply(ctx: ClientContext): void {
     await Promise.all([...boundSeatDisposers].map(dispose => dispose()))
   }, 'ui-agent-preset: bound selections')
   const unboundSeat = new AgentPresetSeatController(ctx, () => undefined, staged)
+  // A disconnected blank still has an identity. Never use the next local draft's stage for it.
+  const displays = new Map<SessionId, AgentPresetSeatController['store']>()
   const seatFor = (binding: SessionBinding): AgentPresetSeatController => {
     const existing = seats.get(binding)
     if (existing !== undefined) return existing
@@ -105,11 +108,15 @@ export function apply(ctx: ClientContext): void {
         : undefined
     }, staged)
     seats.set(binding, seat)
+    displays.set(binding.sessionId, seat.store)
     const dispose = binding.ctx.effect(() => {
-      const stop = ctx.sessions.list.subscribe(() => { void seat.apply() })
+      const stop = ctx.sessions.list.subscribe(() => {
+        if (ctx.sessions.binding(binding.sessionId) === binding) void seat.apply()
+      })
       const stopHost = seat.watchHost()
       return () => {
         stopHost()
+        if (displays.get(binding.sessionId) === seat.store) displays.delete(binding.sessionId)
         stop()
         seats.delete(binding)
         boundSeatDisposers.delete(dispose)
@@ -197,6 +204,17 @@ export function apply(ctx: ClientContext): void {
   ctx.inject(['slots', 'conversation', 'sessions', 'uiWorkspace'], (scope: ClientContext) => {
     const seatInjected = (sessionId: SessionId | undefined): AgentPresetSeatInjected => {
       const binding = sessionId === undefined ? undefined : ctx.sessions.binding(sessionId)
+      if (binding === undefined && sessionId !== undefined) {
+        const row = ctx.sessions.list.getSnapshot().byId[sessionId]
+        const display = row?.blank && row.titleState === 'offline' ? displays.get(sessionId)?.getSnapshot() : undefined
+        const agentPresetSeat = createSnapshotStore<AgentPresetSeatState>({
+          current: display?.current ?? '', options: display?.options ?? [], error: null, busy: true, introduce: false,
+        })
+        return {
+          hooks: { agentPresetSeat, developerTools: ctx.configForms.developerTools.enabled },
+          load: () => Promise.resolve(), select: () => Promise.resolve(undefined), dismissRefusal: () => {}, introduced: () => {},
+        }
+      }
       const seat = binding === undefined ? unboundSeat : seatFor(binding)
       return {
         hooks: { agentPresetSeat: seat.store, developerTools: ctx.configForms.developerTools.enabled },

@@ -463,7 +463,9 @@ export class SessionManager {
             || (address.kind === 'subagent' && this.relayRowRevoked(address.parentSessionId))) throw historyUnavailable()
         },
         authorization: candidate => this.history.authorization(candidate),
-        presentation: candidate => this.history.presentation(candidate),
+        presentation: candidate => this.relayRowRevoked(sessionId)
+          || (candidate.kind === 'subagent' && this.relayRowRevoked(candidate.parentSessionId))
+          ? undefined : this.history.presentation(candidate),
         read: (candidate, grant) => this.history.read(candidate, grant),
         seekCache: () => this.desktopHistory === undefined && this.sessions.get(sessionId) === session ? this.history : undefined,
         displayedStart: candidate => this.history.displayedStart(candidate),

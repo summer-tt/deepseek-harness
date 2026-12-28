@@ -25,6 +25,9 @@ export * from './renderer.ts'
 /** Slot contract table. Owners extend via declaration merging; entries are {@link SlotEntryDef}. */
 export interface SlotMap {}
 
+/** Display-only readings contributed by composer slots through declaration merging. */
+export interface ComposerReadingMap {}
+
 /** Reusable Component Factory contract table, extended through declaration merging. */
 export interface SlotFactoryMap {}
 

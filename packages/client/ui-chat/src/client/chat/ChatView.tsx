@@ -168,6 +168,7 @@ export function ChatView({
     return () => { clearTimeout(timer) }
   }, [running, deferCompletedTurns])
   const openState = useSession(s => s.openState)
+  const historyOffline = useSession(s => s.historyOffline === true)
   const availability = useSession(s => s.historyAvailability ?? (s.openState === 'open' ? 'confirmed' : 'unavailable'))
   const historyEpoch = useSession(s => s.historyEpoch)
   const seekRevision = useSession(s => s.seekRevision)
@@ -281,7 +282,7 @@ export function ChatView({
   // A running tool can have a complete durable tail. Wait for follow only when
   // the cache cannot prove that the last visible step survived intact.
   const cachedTailComplete = useSession(s => s.cachedTailComplete)
-  const awaitingStream = running && !cachedTailComplete && openState === 'loading' && availability === 'cached' && initialPosition === null
+  const awaitingStream = !historyOffline && running && !cachedTailComplete && openState === 'loading' && availability === 'cached' && initialPosition === null
   const regionListRef = useRef<HTMLDivElement>(null)
   const bindingId = historyWindow?.bindingId
   useLayoutEffect(() => {
@@ -569,7 +570,7 @@ export function ChatView({
           </MarkdownDelegateProvider>
         )}
         <div ref={liveListRef} className={css.scroll} tabIndex={-1}
-          style={liveRegion === undefined && initialPosition?.historyPage !== undefined && scroll.restoring && historyLoadStatus !== 'error'
+          style={!historyOffline && liveRegion === undefined && initialPosition?.historyPage !== undefined && scroll.restoring && historyLoadStatus !== 'error'
             ? { visibility: 'hidden' } : undefined}
           {...(liveRegion === undefined ? {} : { hidden: true, 'aria-hidden': true })}>
           <div ref={scroll.columnRef} className={css.column} data-chat-flow=""
@@ -578,13 +579,18 @@ export function ChatView({
             data-chat-history-epoch={committedHistory ? historyEpoch : undefined}
             data-chat-motion={deferCompletedTurns && scroll.initialized
               && (running || motionTail || pendingInputs.length > 0) ? '' : undefined}>
-            {openState === 'loading' && availability === 'unavailable' && <div className={css.hint}>{t('chat.loadingHistory')}</div>}
+            {openState === 'loading' && availability === 'unavailable' && (
+              <div className={css.hint}>{historyOffline ? t('chat.offlineNoHistory') : t('chat.loadingHistory')}</div>
+            )}
             {openState === 'error' && openError !== null && (
               <div className={css.openError}>
                 {t('chat.loadError', { message: openError.message, code: openError.code })}
               </div>
             )}
-            {!inheritedFolded && (hasMore || historyWasPartial) && (
+            {!inheritedFolded && historyOffline && historyVisible && (hasMore || historyWasPartial) && (
+              <div className={css.hint}>{hasMore ? t('chat.offlineOlder') : t('chat.historyStart')}</div>
+            )}
+            {!inheritedFolded && !historyOffline && (hasMore || historyWasPartial) && (
               <div className={css.older} ref={scroll.historyEdgeRef} data-chat-history={historyLoadStatus}>
                 <button type="button" disabled={!hasMore || !canPage}
                   onClick={scroll.loadEarlier}>

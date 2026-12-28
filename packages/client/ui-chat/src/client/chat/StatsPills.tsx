@@ -4,11 +4,11 @@
 // token totals, and click-open dialogs. Settled-node identity prevents
 // stream-delta updates from rerendering the pills.
 
-import { memo, useMemo, type ReactNode } from 'react'
+import { memo, useEffect, useMemo, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { IconDatabaseOutlineRegular, IconGaugeOutlineRegular, Tooltip } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { UseProjection } from '@deepseek-ai/dsh-api-session-controller/client'
-import type { InjectFace, SnapshotSelectorHook } from '@deepseek-ai/dsh-client-ui-slots/client'
+import type { ComposerReadingMap, InjectFace, PropsRuntime, SnapshotSelectorHook } from '@deepseek-ai/dsh-client-ui-slots/client'
 // Type-only: merges the sessionStats key into SessionProjectionMap for useProjection.
 import type {} from '@deepseek-ai/dsh-session-stats/client'
 import type { TokenUsageProjection } from '@deepseek-ai/dsh-token-meter/client'
@@ -122,7 +122,8 @@ export function billedInputTokens(usage: TokenUsageProjection): number {
 type Translate = ChatViewSlotProps['t']
 
 /** Props shared by every composer stats pill: the conversation-snapshot selector plus the projection read seat. */
-export interface StatPillProps extends InjectFace<PerformanceUsageInjected> {
+export interface StatPillProps extends InjectFace<PerformanceUsageInjected>,
+  Pick<PropsRuntime<'conversation.composer.dock'>, 'offline' | 'readings'> {
   useChat: SnapshotSelectorHook<ChatSnapshot>
   useProjection: UseProjection
   /** The owning dock's locale seat. */
@@ -159,13 +160,32 @@ function reading(first: string, second: string | null): Pick<PillContent, 'label
   }
 }
 
-// Every figure rides the durable sessionStats projection, so paging and
-// compaction cannot change any of them; an assembly without the unit falls
-// back to the window-scoped fold wholesale (same field names), paid only
-// while no projection value is served.
-function useSessionStats(useChat: StatPillProps['useChat'], useProjection: UseProjection): WindowStats {
+declare module '@deepseek-ai/dsh-client-ui-slots/client' {
+  interface ComposerReadingMap {
+    activity: WindowStats
+    usage: TokenUsageProjection
+  }
+}
+
+function useOfflineReading<K extends StatId>(
+  key: K, value: ComposerReadingMap[K] | undefined, offline: boolean, readings: StatPillProps['readings'],
+): ComposerReadingMap[K] | undefined {
+  // Never replace a full reading with the window fallback when projection
+  // teardown precedes the offline signal. Standalone seats retain only locally.
+  const [local, setLocal] = useState(value)
+  useEffect(() => {
+    if (offline || value === undefined) return
+    if (readings === undefined) setLocal(value)
+    else readings?.remember(key, value)
+  }, [offline, key, readings, value])
+  return offline ? (readings === undefined ? local : readings?.read(key)) ?? value : value
+}
+
+function useSessionStats(
+  useChat: StatPillProps['useChat'], useProjection: UseProjection, offline: boolean, readings: StatPillProps['readings'],
+): WindowStats {
   const settledNodes = useChat(s => s.legacy.nodes)
-  const projected = useProjection('sessionStats')
+  const projected = useOfflineReading('activity', useProjection('sessionStats'), offline, readings)
   return useMemo(() => projected ?? deriveStats(settledNodes), [projected, settledNodes])
 }
 
@@ -179,11 +199,11 @@ function decodeSpeed(stats: WindowStats, t: Translate): string {
 const FULL_READING_TOOLTIP = { side: 'top', portal: true, delayMs: 200, onlyWhenClipped: true } as const
 
 /** A static reading: used when the pill has no dialog rows or the mode is Compact. */
-function PlainPill({ stat, icon, label, text }: PillContent) {
+function PlainPill({ stat, icon, label, text, offline = false }: PillContent & { offline?: boolean }) {
   return (
     <span className={css.anchor} data-composer-stat={stat}>
       {/* No dialog carries a static reading, so a tap also pins the full text. */}
-      <Tooltip label={text} {...FULL_READING_TOOLTIP} openOnClick>
+      <Tooltip label={text} {...FULL_READING_TOOLTIP} disabled={offline} openOnClick>
         <span className={css.pill}>
           {icon}
           <span className={css.label}>{label}</span>
@@ -248,18 +268,22 @@ function DialogPill({ stat, icon, label, text, title, titleValue, children }: Pi
  * Turn and step counts with whole-session speed, opening the time and speed
  * dialog; Compact keeps only the speed reading.
  */
-export const ActivityPill = memo(function ActivityPill({ useChat, useProjection, usePerformanceUsage, t }: StatPillProps) {
+export const ActivityPill = memo(function ActivityPill({
+  useChat, useProjection, usePerformanceUsage, t, offline = false, readings,
+}: StatPillProps) {
   const mode = usePerformanceUsage(value => value)
-  const stats = useSessionStats(useChat, useProjection)
+  const stats = useSessionStats(useChat, useProjection, offline, readings)
   const speed = stats.decodeMs > 0 ? decodeSpeed(stats, t) : null
   const icon = <IconGaugeOutlineRegular />
-  if (mode === 'compact') return speed === null ? null : <PlainPill stat="activity" icon={icon} {...reading(speed, null)} />
+  if (mode === 'compact') return speed === null ? null : <PlainPill stat="activity" offline={offline} icon={icon} {...reading(speed, null)} />
   if (stats.steps === 0) return null
   const counts = t('stats.counts', { turns: stats.turns, steps: stats.steps })
   const content: PillContent = { stat: 'activity', icon, ...reading(counts, speed) }
   // A window without one timed figure has no dialog rows to show, so the pill
   // stays a plain reading instead of a button opening an empty dialog.
-  if (stats.llmMs <= 0 && stats.toolMs <= 0 && stats.ttftSteps <= 0 && speed === null) return <PlainPill {...content} />
+  if (offline || (stats.llmMs <= 0 && stats.toolMs <= 0 && stats.ttftSteps <= 0 && speed === null)) {
+    return <PlainPill {...content} offline={offline} />
+  }
   return (
     // The counts head the dialog, so a cut-off reading stays complete once the dialog opens.
     <DialogPill {...content} title={t('stats.dialog.title')} titleValue={counts}>
@@ -294,9 +318,11 @@ export const ActivityPill = memo(function ActivityPill({ useChat, useProjection,
 })
 
 /** Whole-log token total and cache hit; Compact keeps only the cache hit. */
-export const UsagePill = memo(function UsagePill({ useProjection, usePerformanceUsage, t }: StatPillProps) {
+export const UsagePill = memo(function UsagePill({
+  useProjection, usePerformanceUsage, t, offline = false, readings,
+}: StatPillProps) {
   const mode = usePerformanceUsage(value => value)
-  const usage = useProjection('tokenUsage')
+  const usage = useOfflineReading('usage', useProjection('tokenUsage'), offline, readings)
   // Gated on actual token activity: a session whose steps all settled without
   // billing (e.g. every request failed) shows no usage pill.
   if (usage === undefined || (billedInputTokens(usage) === 0 && usage.outputTokens === 0)) return null
@@ -304,11 +330,12 @@ export const UsagePill = memo(function UsagePill({ useProjection, usePerformance
   const cacheHitText = cacheHit !== null ? t('stats.cacheHit', { percent: cacheHit }) : null
   const icon = <IconDatabaseOutlineRegular />
   if (mode === 'compact') {
-    return cacheHitText === null ? null : <PlainPill stat="usage" icon={icon} {...reading(cacheHitText, null)} />
+    return cacheHitText === null ? null : <PlainPill stat="usage" offline={offline} icon={icon} {...reading(cacheHitText, null)} />
   }
   // Same aggregate as the Turn pill's totalTokens: every prompt-side billing bucket plus output.
   const total = billedInputTokens(usage) + usage.outputTokens
   const totalText = t('message.turnUsage.count', { count: formatTokens(total, t) })
+  if (offline) return <PlainPill stat="usage" offline icon={icon} {...reading(totalText, cacheHitText)} />
   return (
     <DialogPill
       stat="usage"

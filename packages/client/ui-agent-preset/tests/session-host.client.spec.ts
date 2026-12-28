@@ -66,6 +66,36 @@ describe('Session Host preset choices', () => {
     expect(update).not.toHaveBeenCalled()
   })
 
+  it('keeps the watched Host preset visible and rejects selection until the refreshed roster arrives', async () => {
+    const { seat, select, directory, peer, draft } = setup()
+    const stop = seat.watchHost()
+    try {
+      await seat.load()
+      const { options, current } = seat.store.getSnapshot()
+      expect(current).toBe('review')
+      const before = directory.getSnapshot()
+      directory.set({ ...before, hosts: before.hosts.map(host => host.ref === peer.ref
+        ? { ...host, phase: 'offline', generation: 2 } : host) })
+      expect(seat.store.getSnapshot()).toMatchObject({ current, options })
+      await seat.select('edit')
+      expect(select).not.toHaveBeenCalled()
+      const refresh = Promise.withResolvers<Awaited<ReturnType<typeof peer.readAgentPresets>>>()
+      const roster = await peer.readAgentPresets()
+      peer.readAgentPresets = () => refresh.promise
+      directory.set({ ...before, hosts: before.hosts.map(host => host.ref === peer.ref
+        ? { ...host, generation: 3 } : host) })
+      expect(seat.store.getSnapshot()).toMatchObject({ current, options })
+      await seat.select('edit')
+      expect(select).not.toHaveBeenCalled()
+      refresh.resolve({ presets: [...roster.presets, { id: 'new' }] })
+      await vi.waitFor(() => { expect(seat.store.getSnapshot().options.map(row => row.id)).toContain('new') })
+      await seat.select('edit')
+      expect(select).toHaveBeenCalledExactlyOnceWith(draft.id, 'edit')
+    } finally {
+      stop()
+    }
+  })
+
   it('does not send a displayed preset to a disconnected Host', async () => {
     const { seat, select, directory, peer } = setup()
     await seat.load()

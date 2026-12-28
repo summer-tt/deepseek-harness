@@ -29,9 +29,11 @@ export function ConversationMainPanel(props: ConversationSlotProps) {
   // The exemption is deliberately open-state-wide, not loading-only: a
   // summary-blank session is the hero before its open starts (`cold`) and
   // after one fails (`error`) for the same reason — there is no history.
-  const settling = sessionId !== undefined && shellPhase === 'blank' && openState === 'loading' && summaryBlank !== true
+  // An already open blank may outlive its Host's directory row during reconnect.
+  const knownBlank = summaryBlank === true || (summaryBlank === undefined && session?.blank && session.historyAvailability === 'cached')
+  const settling = sessionId !== undefined && shellPhase === 'blank' && openState === 'loading' && !knownBlank
   const hero = sessionId === undefined
-    || (shellPhase === 'blank' && (openState === 'open' || summaryBlank === true))
+    || (shellPhase === 'blank' && (openState === 'open' || knownBlank === true))
   const phase = settling ? 'settling' : hero ? 'hero' : 'active'
 
   return (

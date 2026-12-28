@@ -246,7 +246,7 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
       }
     }), 'ui-workspace: temporary Hero toolbar')
     const composer: PendingComposerInjected = {
-      hooks: { pendingHero: uiWorkspace.hero.view },
+      hooks: { pendingHero: uiWorkspace.hero.view, heroHosts: hosts.directory },
       readToolbar: () => uiWorkspace.hero.current === measured ? preview : undefined,
       readInput: () => uiWorkspace.hero.current?.input,
       composing: (active) => { uiWorkspace.hero.composing(active) },

@@ -36,6 +36,8 @@ export interface AgentPresetSeatState {
   /** An error message; explicit selection failures also carry the preset for a Toast. */
   error: string | { readonly preset: AgentPresetOption; readonly reason: string } | null
   busy: boolean
+  /** Cached display only, until the same Session's Host supplies a fresh roster. */
+  offline?: boolean
   /**
    * One-shot cue that the chip should introduce itself (the creator-draft
    * entry staged the pick from another screen, so the user never touched the
@@ -150,7 +152,7 @@ export class AgentPresetSeatController {
     const hosts = this.hosts()
     const stop = hosts?.directory.subscribe(() => {
       const session = this.currentSession()
-      if (session && !sameTarget(this.target(session), this.loadedTarget)) void this.load()
+      if (!sameTarget(this.target(session), this.loadedTarget)) void this.load()
     })
     return () => {
       stop?.()
@@ -178,14 +180,15 @@ export class AgentPresetSeatController {
     const initial = this.currentSession()
     const target = this.target(initial)
     if (initial && this.hosts()) this.bound = true
+    if (this.bound && !target) {
+      this.loadedTarget = undefined
+      this.set({ offline: true, error: null, introduce: false })
+      return
+    }
     if (!sameTarget(this.loadedTarget, target)) {
       this.loadedTarget = target
       this.composed = undefined
-      this.set({ options: [], current: '', error: null, introduce: false })
-    }
-    if (initial && this.hosts() && !target) {
-      this.set({ options: [], current: '', error: 'Session Host is unavailable' })
-      return
+      if (!this.store.getSnapshot().offline) this.set({ options: [], current: '', error: null, introduce: false })
     }
     const valid = () => generation === this.loadGeneration && sameTarget(target, this.target(this.currentSession()))
     const roster = target ? await this.roster(target, this.loading.signal) : await readRoster(this.ctx)
@@ -211,6 +214,7 @@ export class AgentPresetSeatController {
     const unavailable = target && current !== '' && !options.some(option => option.id === current)
     this.set({
       options,
+      offline: false,
       // Staged pick first, then the composition the current session
       // already carries, then the Host-effective default. The middle term is
       // what keeps a late-landing load from regressing the display after
@@ -261,7 +265,8 @@ export class AgentPresetSeatController {
    * @returns how the pick settled; a refusal carries its text.
    */
   async select(id: string): Promise<AgentPresetApplyOutcome> {
-    if (this.store.getSnapshot().busy) return UNCHANGED
+    const state = this.store.getSnapshot()
+    if (state.busy || state.offline) return UNCHANGED
     const session = this.currentSession()
     // A detached Session chip must never turn a stale click into a local hero pick.
     if (!session && this.bound) return UNCHANGED
@@ -350,9 +355,15 @@ export class AgentPresetSeatController {
    * @returns how this attempt settled; only a Host commit of the staged preset is applied.
    */
   async apply(): Promise<AgentPresetApplyOutcome> {
-    if (this.store.getSnapshot().busy) return UNCHANGED
+    const state = this.store.getSnapshot()
+    if (state.busy) return UNCHANGED
     const staged = this.staged.id
     const session = this.currentSession()
+    if (state.offline) {
+      if (session && this.target(session) && !this.loadedTarget) await this.load()
+      return UNCHANGED
+    }
+    if (this.bound && !session) return UNCHANGED
     if (staged === undefined || !this.local(session)) {
       const current = this.shown(session)
       const shown = this.store.getSnapshot()

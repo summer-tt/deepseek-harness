@@ -5,6 +5,7 @@ import type { PropsHooks, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-cli
 import { markHero, type HeroInput, type PendingHero } from './pending-hero.ts'
 import css from './PendingComposer.module.css'
 import type { toolbarPreview } from './hero-toolbar.ts'
+import type { SessionHosts } from './session-hosts.ts'
 
 type Toolbar = NonNullable<ReturnType<typeof toolbarPreview>>
 
@@ -15,7 +16,7 @@ function preview(group?: Toolbar['controls']) {
 }
 
 export interface PendingComposerInjected {
-  hooks: { pendingHero: PendingHero['view'] }
+  hooks: { pendingHero: PendingHero['view']; heroHosts: SessionHosts['directory'] }
   readInput(): HeroInput | undefined
   readToolbar?(): Toolbar | undefined
   composing(active: boolean): void
@@ -30,9 +31,13 @@ type Props = Pick<PropsRuntime<'conversation.hero.openingBar'>, 'draftAvailable'
 
 /** No session actions are mounted until the target owns an authorized editor. */
 export function PendingComposer({
-  composing, picking, readInput, readToolbar, retry, back, t, pendingLayout: layout, renderOpeningBar, usePendingHero, draftAvailable,
+  composing, picking, readInput, readToolbar, retry, back, t, pendingLayout: layout,
+  renderOpeningBar, usePendingHero, useHeroHosts, draftAvailable,
 }: Props) {
   const pending = usePendingHero(value => draftAvailable ? value : null)
+  const ready = useHeroHosts(directory => !!pending && !directory.pendingProviders.includes(pending.host.providerId)
+    && directory.hosts.some(info => info.ref.providerId === pending.host.providerId && info.ref.hostId === pending.host.hostId
+      && info.phase === 'ready' && info.capabilities.connectBlank))
   const picker = useRef<HTMLInputElement>(null)
   const ime = useRef<HeroInput | undefined>(undefined)
   const modifiedEnter = useRef<HeroInput | undefined>(undefined)
@@ -51,7 +56,7 @@ export function PendingComposer({
   const expanded = slow === input || failed
   const queued = input.sendRequested === true
   const needsConfirmation = () => input.files.length > 0 || input.text.trimStart().startsWith('/')
-  const canQueue = () => !failed && ime.current !== input && !needsConfirmation() && !!input.text.trim()
+  const canQueue = () => ready && !failed && ime.current !== input && !needsConfirmation() && !!input.text.trim()
   const edited = () => {
     modifiedEnter.current = undefined
     refresh()
@@ -73,7 +78,7 @@ export function PendingComposer({
     refresh()
   }
   const label = queued ? t('hero.cancel') : t('hero.queue')
-  const status = failed ? t('hero.paused') : queued ? t('hero.queued')
+  const status = failed || !ready ? t('hero.paused') : queued ? t('hero.queued')
     : needsConfirmation() ? t('hero.confirmWhenReady')
       : modifiedEnter.current === input ? t('hero.plainEnter') : t('hero.connecting')
   return renderOpeningBar({

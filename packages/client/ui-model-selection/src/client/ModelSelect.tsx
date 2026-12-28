@@ -39,13 +39,19 @@ import {
   IconCheckOutlineRegular, IconChevronDownOutlineRegular, IconChevronRightOutlineRegular, IconCloseFillRegular,
   IconDataOutlineRegular, IconWarningOutlineRegular, Input, StateDot, Tag, Toast,
 } from '@deepseek-ai/dsh-client-ui-primitives/client'
-import type { PropsLocale, PropsRenderSlots, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
+import type { ComposerReadingMap, PropsLocale, PropsRenderSlots, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 // Type-only: the `useMobile` standard prop merge.
 import type {} from '@deepseek-ai/dsh-client-ui-responsive/client'
 import type { ModelLabelOwner, ModelMenuControls, ModelMenuPaneRef, ModelSelectInjected } from './slots.ts'
 import css from './ModelSelect.module.css'
 import { TextSearchIndex } from '@deepseek-ai/dsh-util-text-search'
 import { orderModelProviders } from './provider-order.ts'
+
+declare module '@deepseek-ai/dsh-client-ui-slots/client' {
+  interface ComposerReadingMap {
+    model: Pick<ModelLabelOwner, 'provider' | 'model'> & { effort: string | undefined }
+  }
+}
 
 /** Which pane the dropdown shows: the root menu, one drilled-in list, or a plugin-owned detail pane. */
 type Pane =
@@ -79,8 +85,12 @@ interface EffortChoice {
  * @returns the trigger and, while open, the two-level menu.
  */
 export function ModelSelect(
-  { locked, composerId, openPicker, available, directory, load, select, resolveText, t, renderSlot, useMobile, useDocumentPortal }:
-  ModelSelectInjected & Pick<PropsRuntime<'conversation.input.model'>, 'locked' | 'composerId' | 'useMobile' | 'useDocumentPortal'> & PropsLocale<'model'>
+  {
+    locked, offline = false, readings, composerId, openPicker, available, directory, load, select, resolveText, t, renderSlot,
+    useMobile, useDocumentPortal,
+  }: ModelSelectInjected
+    & Pick<PropsRuntime<'conversation.input.model'>, 'locked' | 'offline' | 'readings' | 'composerId' | 'useMobile' | 'useDocumentPortal'>
+    & PropsLocale<'model'>
     & Omit<PropsRenderSlots<'conversation.input.model.label' | 'conversation.input.model.options' | 'conversation.input.model.pane'>, 'SessionProvider'>,
 ) {
   const state = useSyncExternalStore(
@@ -90,6 +100,7 @@ export function ModelSelect(
   const mobile = useMobile()
   const Portal = useDocumentPortal()
   const [open, setOpen] = useState(false)
+  if (offline && open) setOpen(false)
   const [pane, setPane] = useState<Pane>(ROOT_PANE)
   const [query, setQuery] = useState('')
   const [highlightedIndex, setHighlightedIndex] = useState<number | null>(null)
@@ -151,13 +162,25 @@ export function ModelSelect(
   const currentChoice = choices[selectedIndex]
   const reasoning = currentChoice?.model.reasoning
   const effectiveEffort = state.current?.reasoningEffort ?? reasoning?.defaultEffort
-  const effortLabel = currentChoice === undefined
+  const currentEffortLabel = currentChoice === undefined
     ? undefined
     : reasoning === undefined
       ? state.retainedEffort
       : effectiveEffort === undefined
         ? t('effort.providerDefault')
         : reasoning.efforts.find(level => level.id === effectiveEffort)?.name ?? effectiveEffort
+  // Retain only the trigger data, never the menu's selectable directory.
+  const provider = currentChoice?.group.provider
+  const model = currentChoice?.model
+  const [caption, setCaption] = useState<ComposerReadingMap['model']>()
+  useEffect(() => {
+    if (offline || !available || !provider || !model || state.routable === false) return
+    const next = { provider, model, effort: currentEffortLabel }
+    if (readings === undefined) setCaption(next)
+    else readings?.remember('model', next)
+  }, [offline, available, provider, model, state.routable, currentEffortLabel, readings])
+  const retained = offline ? readings === undefined ? caption : readings?.read('model') : undefined
+  const effortLabel = retained ? retained.effort : currentEffortLabel
   const hidesOff = currentChoice !== undefined && OFF_HIDDEN_PROVIDERS.has(currentChoice.selection.provider)
   const effortChoices = useMemo<readonly EffortChoice[]>(() => {
     if (reasoning === undefined) return []
@@ -176,7 +199,7 @@ export function ModelSelect(
     ]
   }, [reasoning, hidesOff, t])
   const { pending } = state
-  const busy = pending !== null
+  const busy = !offline && pending !== null
 
   const reload = (): void => {
     lastActionRef.current = 'load'
@@ -454,13 +477,13 @@ export function ModelSelect(
     submit(selection)
   }
 
-  const waiting = currentChoice === undefined && state.status === 'loading'
-  const modelLabel = waiting ? t('trigger.loading')
-    : state.routable === false ? t('trigger.fallback') : currentChoice?.model.name ?? t('trigger.fallback')
+  const triggerChoice = retained ?? (provider && model && state.routable !== false ? { provider, model } : undefined)
+  const waiting = !offline && currentChoice === undefined && state.status === 'loading'
+  const modelLabel = waiting ? t('trigger.loading') : triggerChoice?.model.name ?? t('trigger.fallback')
   const triggerLabel = effortLabel === undefined ? modelLabel : `${modelLabel} · ${effortLabel}`
   const triggerAria = waiting
     ? t('trigger.loading')
-    : currentChoice === undefined || state.routable === false
+    : triggerChoice === undefined
       ? t('trigger.selectAria')
       : effortLabel === undefined
         ? t('trigger.aria', { model: modelLabel })
@@ -524,7 +547,7 @@ export function ModelSelect(
         aria-busy={busy}
         data-selection-focus={selectionFocus ? '' : undefined}
         onBlur={() => { setSelectionFocus(false) }}
-        disabled={locked}
+        disabled={locked || offline}
         onClick={() => {
           if (open) {
             close(true)
@@ -535,7 +558,7 @@ export function ModelSelect(
       >
         <IconDataOutlineRegular className={css.triggerIcon} size={16} />
         <span className={css.triggerLabel}>
-          {currentChoice === undefined || state.routable === false ? modelLabel : renderModelLabel(currentChoice.group.provider, currentChoice.model, 'trigger', true)}
+          {triggerChoice === undefined ? modelLabel : renderModelLabel(triggerChoice.provider, triggerChoice.model, 'trigger', true)}
         </span>
         {effortLabel !== undefined && <span className={css.triggerEffort}>{effortLabel}</span>}
         {busy

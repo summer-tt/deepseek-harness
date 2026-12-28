@@ -7,6 +7,7 @@ import {
   createSnapshotStore, type SnapshotStore,
 } from '@deepseek-ai/dsh-client-store'
 import type { ConfigForm } from '@deepseek-ai/dsh-client-ui-settings/client'
+import type { SessionSnapshot } from '@deepseek-ai/dsh-api-session-controller/client'
 import type {
   BusyEnterBehavior, ComposerSubmitGesture, InputSubmitMode,
 } from '../contract/composer-submission.ts'
@@ -14,6 +15,16 @@ import { BUSY_ENTER_FIELD, DEFAULT_BUSY_ENTER_BEHAVIOR } from '../../submission-
 import type { ConversationSettings } from '../../submission-settings.ts'
 
 export { DEFAULT_BUSY_ENTER_BEHAVIOR } from '../../submission-settings.ts'
+
+/** Whether the session is waiting for its history route to recover.
+ * @param session - The current binding's history and authorization facts.
+ * @returns True while a parked session is waiting for revalidation.
+ */
+export function cachedComposer(session: Partial<Pick<SessionSnapshot,
+  'historyAvailability' | 'parkedHistoryOwner' | 'mutationAuthority' | 'historyOffline'>>): boolean {
+  return session.historyOffline === true || (session.mutationAuthority === undefined
+    && (session.historyAvailability === 'cached' || session.parkedHistoryOwner !== undefined))
+}
 
 /**
  * Resolve one submission gesture against the busy-Enter preference. Plain

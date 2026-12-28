@@ -123,9 +123,11 @@ function sameDraftRoute(previous: SessionHistoryRoute, next: SessionHistoryRoute
 /** Session-addressed input facade registry (SessionInputResolver face + composer-layer extras). */
 export class InputHub implements SessionInputResolver {
   private readonly shells = new WeakMap<SessionBinding, SessionInputShell>()
-  private readonly mounted = new Map<SessionId, { session: SessionFace; shell: SessionInputShell }>()
+  private readonly mounted = new Map<SessionId, { session: SessionFace; shell: SessionInputShell; syncHold?: () => void }>()
   private readonly parkedImages = new Map<SessionId, DraftAuthorization & {
     readonly ids: readonly DraftAttachmentId[]
+    /** Only the grant is parked while the mounted editor still owns its previews. */
+    readonly visible?: boolean
     readonly originalOrder?: readonly DraftAttachmentId[]
     readonly queueEdit?: boolean
     readonly failure?: string
@@ -208,7 +210,7 @@ export class InputHub implements SessionInputResolver {
     }
   }
 
-  /** Hide drafts across a carrier interruption until the new connection confirms both grants. */
+  /** Suspend transfers until the new connection confirms both grants. */
   suspendDraftAuthorization(): void {
     this.connected = false
     for (const shared of this.finishing.keys()) shared.suspend()
@@ -305,6 +307,7 @@ export class InputHub implements SessionInputResolver {
   private suspendImages(id: SessionId): void {
     const mounted = this.mounted.get(id)
     if (!mounted) return
+    if (this.parkedImages.has(id) && !mounted.session.getSnapshot().removed) return
     const ids = this.mountedImages(id)
     if (!ids.length) return
     // Without an owner there is no safe parking key. Keep the image in its
@@ -315,7 +318,13 @@ export class InputHub implements SessionInputResolver {
       this.releaseDraftSession(id)
       return
     }
-    this.parkedImages.set(id, { ids, ...grant, queueEdit: mounted.shell.editingQueue, originalOrder: mounted.shell.snapshot.attachmentIds })
+    if (!mounted.shell.editingQueue) {
+      // Keep the live attachment list authoritative, including offline removals.
+      this.parkedImages.set(id, { ids: [], ...grant, visible: true })
+      mounted.syncHold?.()
+      return
+    }
+    this.parkedImages.set(id, { ids, ...grant, queueEdit: true, originalOrder: mounted.shell.snapshot.attachmentIds })
     mounted.shell.sharedDraft?.hideImages(ids)
     mounted.shell.discardAttachments(ids)
   }
@@ -328,6 +337,11 @@ export class InputHub implements SessionInputResolver {
     if (mounted.session.getSnapshot().removed || images.ownerEpoch !== grant.ownerEpoch || !!images.queueEdit !== mounted.shell.editingQueue
       || (images.route && (!grant.route || !sameDraftRoute(images.route, grant.route)))) {
       this.releaseDraftSession(id)
+      return
+    }
+    if (images.visible) {
+      this.parkedImages.delete(id)
+      mounted.syncHold?.()
       return
     }
     const present = this.conversation().resolveDraftAttachments(images.ids)
@@ -365,8 +379,14 @@ export class InputHub implements SessionInputResolver {
       void shared.dispose().finally(() => { this.finishing.delete(shared) })
     }
     const drafts = shell.dispose()
+    let suspended: DraftAuthorization | undefined
     if (this.mounted.get(id)?.shell === shell) {
       this.mounted.delete(id)
+      const parked = this.parkedImages.get(id)
+      if (parked?.visible) {
+        suspended = { ownerEpoch: parked.ownerEpoch, ...(parked.route && { route: parked.route }) }
+        this.parkedImages.delete(id)
+      }
       // A later binding recovers an edited row explicitly from the queue editor's saved record.
       if (this.parkedImages.get(id)?.queueEdit) this.releaseDraftSession(id)
     }
@@ -374,7 +394,7 @@ export class InputHub implements SessionInputResolver {
     const conversation = this.rootCtx.get('conversation') as ConversationAttachmentFace | undefined
     if (conversation === undefined) return
     const attachments = conversation.resolveDraftAttachments(drafts)
-    const grant = session.getSnapshot().removed || shell.editingQueue ? undefined : this.authorization(id)
+    const grant = session.getSnapshot().removed || shell.editingQueue ? undefined : suspended ?? this.authorization(id)
     const images: DraftAttachmentId[] = []
     for (const attachment of attachments) {
       if (grant && attachment.kind === 'image') images.push(attachment.id)
@@ -521,7 +541,8 @@ export class InputHub implements SessionInputResolver {
       actx,
       retainImageSubmission: ids => this.retainImageSubmission(binding, ids),
       draftGuard: () => this.parkedImages.has(sessionId) ? this.t('offline.attachmentsUnsupported')
-        : shell.sharedDraft?.blocked ? this.t('shared.blocked') : undefined,
+        : this.draftSuspended(sessionId) ? this.t('placeholder.unavailable')
+          : shell.sharedDraft?.blocked ? this.t('shared.blocked') : undefined,
       submissionState: () => {
         const state = session.getSnapshot()
         const model = session.projections.faceOf('modelSelection').getSnapshot() as ModelSelectionProjection | undefined
@@ -676,7 +697,8 @@ export class InputHub implements SessionInputResolver {
     const sync = (): void => {
       // Local images stay in the authorized shell. Remote images need a route check on rebind,
       // and a transferred queue row can only be recovered through its own saved edit.
-      const localDraft = this.ownerEpoch !== undefined && remoteHost(binding.sessionId) === undefined && !shell.editingQueue
+      const localDraft = this.ownerEpoch !== undefined && remoteHost(binding.sessionId) === undefined
+        && !shell.editingQueue && !this.parkedImages.get(binding.sessionId)?.visible
       const needed = draftNeedsHold(shell.snapshot, binding.session.getSnapshot())
         && (localDraft || this.conversation().resolveDraftAttachments(shell.snapshot.attachmentIds).some(file => file.kind === 'file'))
       if (needed === (reference !== undefined)) return
@@ -688,8 +710,11 @@ export class InputHub implements SessionInputResolver {
       reference = sessions.retain(target, { source: 'draft', connection: false })
     }
     const stops = [shell.state.subscribe(sync), binding.session.subscribe(sync)]
+    const mounted = this.mounted.get(binding.sessionId)
+    if (mounted?.shell === shell) mounted.syncHold = sync
     sync()
     return () => {
+      if (mounted?.syncHold === sync) delete mounted.syncHold
       for (const stop of stops) stop()
       release()
     }

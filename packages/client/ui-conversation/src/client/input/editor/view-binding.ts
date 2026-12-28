@@ -40,7 +40,7 @@ interface DraftViewGate {
   /** Whether that row's target turn is still open to Steer. */
   queueCanSteer: boolean
   canSteerQueue: boolean
-  staging: boolean
+  offline?: boolean
   running: boolean
   steeringAvailable: boolean
   busyEnter: BusyEnterBehavior
@@ -146,9 +146,9 @@ export function installDraftKeymap(
 ): () => void {
   return registerComposerKeymap(editor, {
     ownsEditorRoot: () => editorRef.current !== null && editorRef.current === editor.getRootElement(),
-    arbitrate: (key, composing) => keyboard.arbitrate(key, composing, composerId),
+    arbitrate: (key, composing) => gate.current.offline ? 'pass' : keyboard.arbitrate(key, composing, composerId),
     space: () => {
-      if (gate.current.machineBusy || gate.current.locked) return false
+      if (gate.current.offline || gate.current.machineBusy || gate.current.locked) return false
       return keyboard.space()
     },
     dismissPopup: () => { keyboard.dismissPopup() },
@@ -156,7 +156,7 @@ export function installDraftKeymap(
       if (gate.current.machineBusy || gate.current.locked || gate.current.queueEditing) return false
       return keyboard.recallHistory(direction)
     },
-    canSubmit: () => !gate.current.locked && !gate.current.machineBusy,
+    canSubmit: () => !gate.current.offline && !gate.current.locked && !gate.current.machineBusy,
     submit: (accelerated) => {
       const g = gate.current
       // Empty-draft accelerated Enter acts on the queue instead of the
@@ -170,11 +170,10 @@ export function installDraftKeymap(
         g.showToast(g.uploadsHeldText)
         return
       }
-      const preference = g.staging ? 'queue' : g.busyEnter
       const gesture = accelerated ? 'accelerated' : 'enter'
       const mode = g.queueEditing
         ? resolveQueueEditMode(accelerated, g.steeringAvailable, g.queueCanSteer)
-        : resolveSubmitMode(preference, g.running, gesture, g.steeringAvailable)
+        : resolveSubmitMode(g.busyEnter, g.running, gesture, g.steeringAvailable)
       keyboard.submit(mode, 'enter', composerId)
     },
     intakeFiles: (files, directories) => { gate.current.intakeFiles(files, directories) },

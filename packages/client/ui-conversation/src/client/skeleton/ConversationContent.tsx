@@ -195,6 +195,15 @@ export function ConversationContent(props: ConversationContentProps) {
     ? undefined
     : workspaceDisplayTitle(storedChipTitle, t('workspace.defaultName'))
 
+  const offlineHero = hero && sessionId !== undefined && session?.historyAvailability === 'cached'
+  const [lastWorkspace, setLastWorkspace] = useState<{ sessionId: typeof sessionId; title: string }>()
+  const currentTitle = sessionWorkspace?.originalTitle ?? sessionWorkspace?.title
+  if (lastWorkspace && (!hero || lastWorkspace.sessionId !== sessionId)) setLastWorkspace(undefined)
+  else if (hero && currentTitle !== undefined && lastWorkspace?.title !== currentTitle) {
+    setLastWorkspace({ sessionId, title: currentTitle })
+  }
+  if (offlineHero && pickerOpen) setPickerOpen(false)
+
   const toggleWorkspacePicker = useCallback((): void => { setPickerOpen(open => !open) }, [])
   const heroDraft = hero && sessionId === undefined && props.variant === 'main'
   const renderWorkspace = (
@@ -203,23 +212,27 @@ export function ConversationContent(props: ConversationContentProps) {
     target?: Parameters<NonNullable<HeroDraftTargetOwnerProps['renderHostTarget']>>[0],
   ) => {
     const rows = target?.directory
+    const disabled = offlineHero || target?.hostUnavailable === true
+    const open = pickerOpen && !disabled
     const selected = typeof rows !== 'string' && sessionId !== undefined
       ? rows?.find(row => row.sessionIds.includes(sessionId)) : undefined
-    const title = target?.preview?.title ?? pendingWorkspace?.originalTitle ?? pendingWorkspace?.title
+    const title = (disabled && lastWorkspace?.sessionId === sessionId ? lastWorkspace?.title : undefined)
+      ?? target?.preview?.title ?? pendingWorkspace?.originalTitle ?? pendingWorkspace?.title
       ?? selected?.originalTitle ?? selected?.title ?? sessionWorkspace?.originalTitle ?? storedChipTitle
-    const label = target && title !== undefined ? workspaceDisplayTitle(title, t('workspace.defaultName')) : chipTitle
+    const label = (target || disabled) && title !== undefined ? workspaceDisplayTitle(title, t('workspace.defaultName')) : chipTitle
     const selectedId = target?.preview?.workspace ?? pendingWorkspaceId ?? selected?.workspaceId ?? sessionWorkspace?.workspaceId
     return (
       <>
         <WorkspaceChip
           buttonRef={options?.buttonRef ?? pickerAnchor}
           label={options === undefined ? label : options.label}
-          menuOpen={pickerOpen}
+          menuOpen={open}
+          disabled={disabled}
           onClick={toggleWorkspacePicker}
           t={t}
         />
         {renderSlot('conversation.hero.workspace', {
-          open: pickerOpen,
+          open,
           anchorRef: options?.buttonRef ?? pickerAnchor,
           selectedId: options === undefined ? selectedId : options.selectedId,
           filterWorkspace,
@@ -233,6 +246,7 @@ export function ConversationContent(props: ConversationContentProps) {
           }),
           onPick: (workspaceId) => {
             setPickerOpen(false)
+            if (disabled) return
             if (target && workspaceId === selectedId) return
             if (target?.onPick) {
               target.onPick(workspaceId)
@@ -256,7 +270,7 @@ export function ConversationContent(props: ConversationContentProps) {
   // The resident editor stays mounted while the Workspace picker or a plugin blocks input.
   const bar: ComposerBarOwnerProps = { variant: hero ? 'hero' : 'composer', occurrence: props.variant }
   if (props.consumeComposerFocus !== undefined) bar.consumeComposerFocus = props.consumeComposerFocus
-  if (sessionId === undefined || (hero && chipTitle === undefined)) {
+  if (sessionId === undefined || (hero && chipTitle === undefined && !offlineHero)) {
     bar.disabled = true
     bar.placeholder = t('placeholder.workspace')
     bar.workspacePickerOpen = pickerOpen

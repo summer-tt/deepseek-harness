@@ -59,6 +59,7 @@ export function HeroWorkspace({
   }
   const renderTarget = (onAddWorkspace?: () => void) => renderHostTarget({
     directory,
+    ...(!available && !switching && { hostUnavailable: true }),
     ...(preview && { preview: { workspace: preview.workspace, title: preview.title } }),
     allowAddWorkspace: local && available && !switching,
     onAddWorkspace,

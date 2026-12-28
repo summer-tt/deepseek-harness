@@ -174,6 +174,13 @@ export class DesktopHistoryClient {
    * @param route Current authenticated relay advertisement.
    */
   route(route: SessionHistoryRoute): void {
+    // Main interprets an unavailable route as a withdrawal of local cache access.
+    // Keep that access only for a temporary suspension of this verified pairing.
+    const prior = this.routes.get(route.serverId)
+    if (!route.available && route.suspended && route.revokedCacheEpoch === undefined
+      && prior?.continuityEpoch && prior.continuityEpoch === route.continuityEpoch && prior.routeEpoch === route.routeEpoch
+      && (route.cacheEpoch === undefined || route.cacheEpoch === prior.cacheEpoch)
+      && (route.cacheRevision === undefined || route.cacheRevision === prior.cacheRevision)) return
     if (route.revokedCacheEpoch === undefined && route.available && desktopHistoryScope(route) !== undefined
       && (this.routes.get(route.serverId)?.cacheRevision ?? -1) <= (route.cacheRevision ?? -1)) {
       this.routes.set(route.serverId, route)

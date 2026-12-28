@@ -113,7 +113,7 @@ describe('draft attachments across a Session switch', () => {
     }
   })
 
-  it('restores suspended images among the surviving files in selection order without reviving removed files', async () => {
+  it('keeps images and files in order through repeated suspension without reviving offline removals', async () => {
     const b = await bench()
     try {
       b.behavior().uploadFile = vi.fn(() => Promise.resolve({ ok: true, value: uploadValue('notes.txt') }))
@@ -122,14 +122,20 @@ describe('draft attachments across a Session switch', () => {
       const ids = drafts.map(draft => draft.id)
       expect(b.shell.addAttachments(ids)).toBe(true)
       b.hub.suspendDraftAuthorization()
-      expect(b.shell.snapshot.attachmentIds).toEqual([ids[1], ids[3]])
+      expect(b.shell.snapshot.attachmentIds).toEqual(ids)
+      b.hub.suspendDraftAuthorization()
+      expect(b.root.resolveDraftAttachments(b.shell.snapshot.attachmentIds)).toEqual(drafts)
+      b.shell.removeAttachment(ids[2]!)
+      b.root.releaseDraftAttachment(ids[2]!)
       b.shell.removeAttachment(ids[3]!)
       b.root.releaseDraftAttachment(ids[3]!)
+      expect(b.shell.snapshot.attachmentIds).toEqual(ids.slice(0, 2))
       await b.switchAway()
       b.hub.authorizeDraftOwner('local-owner')
       const back = await b.switchBack()
-      expect(back.snapshot.attachmentIds).toEqual(ids.slice(0, 3))
-      expect(b.root.resolveDraftAttachments(back.snapshot.attachmentIds)).toEqual(drafts.slice(0, 3))
+      expect(back.snapshot.attachmentIds).toEqual(ids.slice(0, 2))
+      expect(b.root.resolveDraftAttachments(back.snapshot.attachmentIds)).toEqual(drafts.slice(0, 2))
+      expect(b.root.resolveDraftAttachments(ids.slice(2))).toEqual([])
     } finally {
       await b.runtime.dispose()
     }

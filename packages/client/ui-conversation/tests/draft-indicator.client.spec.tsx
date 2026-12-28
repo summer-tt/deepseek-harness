@@ -10,13 +10,13 @@ import { SharedDraftIndicator } from '../src/client/skeleton/InputBar.tsx'
 
 type View = ReturnType<SharedDraft['view']['getSnapshot']>
 
-function mount(upload?: 'syncing' | 'local') {
+function mount(upload?: 'syncing' | 'local', offline?: boolean) {
   vi.useFakeTimers()
   const view = createSnapshotStore<View>({ status: 'synced', viewers: 1 })
   const draft = { view, legacy: false, retry: vi.fn(async () => {}), resolve: vi.fn(async () => {}), removeMissing: vi.fn() }
   const retryUploads = vi.fn()
   const { container, unmount } = render(<SharedDraftIndicator draft={draft} t={makeTranslate(zh, {})}
-    upload={upload} retryUploads={retryUploads} />)
+    upload={upload} retryUploads={retryUploads} {...(offline === undefined ? {} : { offline })} />)
   const root = container.querySelector<HTMLElement>('[data-draft-status]')!
   const trigger = () => root.querySelector<HTMLButtonElement>('[data-draft-indicator]')!
   const update = (status: View['status'], rest: Partial<View> = {}) => {
@@ -29,6 +29,17 @@ function mount(upload?: 'syncing' | 'local') {
 function advance(ms: number) { act(() => { vi.advanceTimersByTime(ms) }) }
 
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.useRealTimers() })
+
+it.each([
+  { offline: true, label: '已离线，草稿仅保存在本机' },
+  { offline: undefined, label: '草稿仅保存在本机' },
+])('distinguishes local draft storage from disconnection (offline $offline)', ({ offline, label }) => {
+  const { update, trigger } = mount(undefined, offline)
+  update('local')
+  advance(5000)
+  expect(screen.getByText(label)).toBeTruthy()
+  expect(trigger().textContent).toContain('查看详情')
+})
 
 it('reserves no space for normal sync, uploads or transient failures', () => {
   const { root, trigger, update } = mount()

@@ -39,7 +39,7 @@ import type { ComposerBlock } from './contract/composer-blocks.ts'
 import { InputHub } from './input/hub.ts'
 import { getStashActions } from './stash.ts'
 import { createComposerFileIntake } from './input/file-intake.ts'
-import { ComposerSubmissionPolicy } from './input/submission-policy.ts'
+import { cachedComposer, ComposerSubmissionPolicy } from './input/submission-policy.ts'
 import { SessionOutbox, showOutboxRow, type OfflinePrompt } from './outbox/session-outbox.ts'
 import type { OutboxEntry } from './outbox/store.ts'
 import { OfflineRows, outboxLabels } from './outbox/OfflineRows.tsx'
@@ -275,7 +275,13 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
     }
   }, 'ui-conversation: View selection')
 
+  const composerBlocks = new ComposerBlockRegistry()
+  const offline = (id: SessionId): boolean => {
+    const state = sessions.binding(id)?.session.getSnapshot()
+    return state === undefined || cachedComposer(state) || composerBlocks.storeFor(id).getSnapshot()?.allowOfflineStaging === true
+  }
   const stop = (sessionId: SessionId): void => {
+    if (offline(sessionId)) return
     scopedConversation(sessions, sessionId).cancel().catch((_error: unknown) => {
       // Stop failure is published through Session promptError.
     })
@@ -337,15 +343,17 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
     queueEditors.clear()
   }, 'conversation: release queue editors')
   const inputHub = new InputHub(ctx, t, (id, text, attachments, mode, quoteRanges) => {
-    const staged = outbox.available(id)
-    const state = sessions.binding(id)?.session.getSnapshot()
-    if (staged && attachments.length > 0) {
-      throw new ConversationError(t('offline.attachmentsUnsupported'), 'CONVERSATION_ATTACHMENTS_BLOCKED')
-    }
-    if (!staged && state?.historyAvailability === 'cached' && state.mutationAuthority === undefined) {
+    // A live queue may already contain a send awaiting its receipt. Never add
+    // a new draft when the route drops between the gesture and this sink.
+    const live = outbox.canTrack(id)
+    const pending = outbox.available(id)
+    if (offline(id) || (!live && pending)) {
       return Promise.resolve({ kind: 'error', text: t('offline.reasonUnknown') })
     }
-    if (attachments.length > 0 || text.trim() === '' || (!staged && !outbox.canTrack(id))) return undefined
+    if (pending && attachments.length > 0) {
+      throw new ConversationError(t('offline.attachmentsUnsupported'), 'CONVERSATION_ATTACHMENTS_BLOCKED')
+    }
+    if (attachments.length > 0 || text.trim() === '' || !live) return undefined
     return Promise.resolve(outbox.stage(id, text, mode, quoteRanges)
       ? { kind: 'success' } : { kind: 'error', text: t('offline.stageUnavailable') })
   }, id => sessions.binding(id)?.session.getSnapshot().historyAvailability === 'cached',
@@ -370,7 +378,7 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
         return (phase === 'plain' || phase === 'claimed') && composerBlocks.storeFor(id).getSnapshot() === undefined
       },
       canTransfer: () => transferAllowed,
-      canPrompt: () => promptAllowed && !inputHub.draftSuspended(id),
+      canPrompt: () => promptAllowed && !offline(id) && !inputHub.draftSuspended(id),
       activeTurn: () => {
         if (turnSource.getSnapshot() === undefined) return undefined
         const events = binding.eventSource.getSnapshot().entries
@@ -484,7 +492,6 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
     })
     scope.effect(() => () => { inputHub.resetDraftAuthorization(); outbox.clear() }, 'conversation: draft authorization')
   })
-  const composerBlocks = new ComposerBlockRegistry()
 
   ctx.inject(['commandUi'], (scope) => {
     const commands = scope.get('commandUi') as FileCommandRegistry

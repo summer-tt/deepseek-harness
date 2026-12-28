@@ -560,6 +560,9 @@ export class Session implements SessionFace {
       this.historyFollowPaused ??= presentation?.route === undefined ? 'local' : 'continuous-relay'
       this.openState = 'loading'
       this.notifier.markDirty()
+      if (this.suspendedOpening === undefined && this.historyAvailability === 'unavailable' && presentation !== undefined) {
+        void this.checkoutDesktopHistory(this.openGeneration)
+      }
       return (this.suspendedOpening ??= Promise.withResolvers<void>()).promise
     }
     const promise = this.doOpen(this.openGeneration).finally(() => {
@@ -1072,11 +1075,13 @@ export class Session implements SessionFace {
     const address = this.sessionAddress()
     const live = history.authorization(address)
     const grant = history.presentation(address)
-    if (live === undefined || grant === undefined) return
-    const result = await desktop.open(address, live)
+    if (grant === undefined) return
+    // A retained grant can authorize a local preview, never a follow or remote seek.
+    const checkout = live ?? grant
+    const result = await desktop.open(address, checkout)
     if (result === undefined) return
     const binding: DesktopHistoryBinding = {
-      ticket: result.ticket, address, scope: desktopHistoryScope(live.route), ...(result.paged === true ? { paged: true } : {}),
+      ticket: result.ticket, address, scope: desktopHistoryScope(checkout.route), ...(result.paged === true ? { paged: true } : {}),
       ...(result.paged && result.preview ? { preview: true } : {}),
     }
     if (generation !== this.openGeneration || history.authorization(address) !== live || history.presentation(address) !== grant) {
@@ -1306,10 +1311,10 @@ export class Session implements SessionFace {
     const address = this.sessionAddress()
     const grant = this.options.history?.presentation(address)
     const current = this.options.history?.authorization(address)
-    const interruptedPreview = current === undefined && this.options.history?.desktop !== undefined
-      && this.historyAvailability === 'cached' && !this.historyConfirmed && this.desktopHistoryVersion !== undefined
-    if (this.historyGrant !== undefined && (this.historyGrant !== grant || interruptedPreview)) this.discardHistory()
-    if (this.historyGrant === undefined || current === undefined) this.releaseDesktopHistory(false)
+    if (this.historyGrant !== undefined && this.historyGrant !== grant) this.discardHistory()
+    if (this.historyGrant === undefined || current === undefined || this.historyFollowPaused !== undefined) {
+      this.releaseDesktopHistory(false)
+    }
     if (this.openState === 'cold') return
     if (grant !== undefined && this.historyAvailability === 'unavailable') {
       const seed = this.options.history?.read(address, grant)
@@ -1989,6 +1994,7 @@ export class Session implements SessionFace {
       openState: this.openState,
       openError: this.openError,
       historyAvailability: this.historyAvailability,
+      ...(this.historyFollowPaused === undefined ? {} : { historyOffline: true as const }),
       ...(this.historyAvailability === 'cached' && this.cachedTailComplete ? { cachedTailComplete: true as const } : {}),
       historyEpoch: this.historyEpoch,
       ...(this.seekRevision === 0 ? {} : { seekRevision: this.seekRevision }),

@@ -12,7 +12,7 @@ it.each([false, true])('retains the mounted application across WebSocket recover
   })
   onTestFinished(() => scaffold.close())
   const title = 'Connection recovery session'
-  const draft = 'Unsent draft retained across connection recovery'
+  let draft = 'Unsent draft retained across connection recovery'
   if (activeSession) {
     const workspace = await scaffold.ctx.workspaceRegistry.create(scaffold.workspaceCwd)
     const seed = fileURLToPath(new URL('../../../snapshots/web/seeded-history/session.v3.jsonl', import.meta.url))
@@ -51,10 +51,22 @@ it.each([false, true])('retains the mounted application across WebSocket recover
   })
   await page.goto(scaffold.authenticatedUrl, { waitUntil: 'load' })
   const composer = page.locator('[data-composer-input][contenteditable="true"]')
+  const send = page.getByRole('button', { name: 'Send message', exact: true })
+  const synced = page.locator('[data-draft-status="synced"]')
+  const prompts: string[] = []
+  page.on('request', (request) => {
+    if (new URL(request.url()).pathname.endsWith('/api/session/prompt')) prompts.push(request.method())
+  })
+  const selection = () => page.evaluate(() => ({
+    focused: document.activeElement?.matches('[data-composer-input]'),
+    selected: window.getSelection()?.toString(),
+  }))
   if (activeSession) {
     await page.getByRole('treeitem').filter({ has: page.getByText(title, { exact: true }) }).click({ timeout: 20_000 })
     await writeComposerDraft(page, composer, draft)
     await expect.poll(() => sessionBaselines).toBeGreaterThan(0)
+    await synced.waitFor({ state: 'attached', timeout: 10_000 })
+    expect(await send.isEnabled()).toBe(true)
   } else {
     await page.getByText('Into the Unknown', { exact: true }).waitFor({ timeout: 20_000 })
   }
@@ -64,17 +76,43 @@ it.each([false, true])('retains the mounted application across WebSocket recover
   let navigations = 0
   page.on('framenavigated', () => { navigations++ })
 
-  for (let attempt = 0; attempt < 3; attempt++) {
+  // Exercise the browser's offline transition before the three socket-only interruptions.
+  const interruptions = activeSession ? ['offline', 'socket', 'socket', 'socket'] : ['socket', 'socket', 'socket']
+  for (const interruption of interruptions) {
     const previousReady = readyFrames
     const previousBaseline = sessionBaselines
     const active = sockets.at(-1)!
-    await Promise.all([
-      active.client.close({ code: 1012, reason: 'test connection loss' }),
-      active.server.close({ code: 1012, reason: 'test connection loss' }),
-    ])
+    const offlineEdit = interruption === 'offline'
+    if (offlineEdit) {
+      await page.keyboard.press('Shift+ArrowLeft')
+      expect(await selection()).toEqual({ focused: true, selected: 'y' })
+      await page.context().setOffline(true)
+      await page.getByRole('button', { name: 'Disconnected, reconnect now', exact: true }).waitFor({ timeout: 5000 })
+      await page.locator('[data-draft-status="local"]').waitFor({ state: 'attached', timeout: 5000 })
+      expect(await selection()).toEqual({ focused: true, selected: 'y' })
+      expect(await composer.isVisible()).toBe(true)
+      await page.keyboard.insertText('y 离线')
+      draft += ' 离线'
+      expect.soft(await send.isDisabled()).toBe(true)
+      await page.keyboard.press('Enter')
+      expect(await composer.innerText()).toBe(draft)
+      expect(prompts).toEqual([])
+      await page.keyboard.press('Shift+ArrowLeft')
+      expect(await selection()).toEqual({ focused: true, selected: '线' })
+      await page.context().setOffline(false)
+    } else {
+      await Promise.all([
+        active.client.close({ code: 1012, reason: 'test connection loss' }),
+        active.server.close({ code: 1012, reason: 'test connection loss' }),
+      ])
+    }
     await expect.poll(() => readyFrames, { timeout: 20_000 }).toBeGreaterThan(previousReady)
     if (activeSession) {
       await expect.poll(() => sessionBaselines, { timeout: 20_000 }).toBeGreaterThan(previousBaseline)
+      await synced.waitFor({ state: 'attached', timeout: 10_000 })
+      if (offlineEdit) expect(await selection()).toEqual({ focused: true, selected: '线' })
+      await expect.poll(() => send.isEnabled()).toBe(true)
+      expect(prompts).toEqual([])
     }
     await page.evaluate(() => new Promise<void>((resolve) => {
       requestAnimationFrame(() => { requestAnimationFrame(() => { resolve() }) })

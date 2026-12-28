@@ -2064,21 +2064,30 @@ it.each(['unchanged', 'newer'])('clears only the successful slash command revisi
   expect(prompt).not.toHaveBeenCalled()
 })
 
-it('keeps the original shared image identity through temporary authorization suspension', async () => {
+it.each(['unchanged', 'edited'] as const)('keeps the original shared image with an %s offline caption across reconnect', async (mode) => {
   const image = attachment('pic.png', 'image/png')
-  const peer = host('', [image])
+  const peer = host('original', [image])
   vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:resume')
-  const { hub, shell, root, id } = await client(peer)
+  const { hub, shell, root, id, prompt } = await client(peer)
   await vi.waitFor(() => { expect(shell.snapshot.attachmentIds).toHaveLength(1) })
+  const ids = [...shell.snapshot.attachmentIds]
+  const original = root.resolveDraftAttachments(ids)[0]!
   hub.suspendDraftAuthorization()
   await vi.waitFor(() => { expect(peer.readers).toBe(0) })
-  expect(shell.snapshot.attachmentIds).toHaveLength(0)
+  if (mode === 'edited') shell.setDraft('edited offline')
+  const caption = mode === 'edited' ? 'edited offline' : 'original'
+  expect.soft(shell.snapshot).toMatchObject({ draft: caption, attachmentIds: ids })
+  expect.soft(root.resolveDraftAttachments(shell.snapshot.attachmentIds)[0]?.file).toBe(original.file)
+  expect(peer.rpc.writeDraft).not.toHaveBeenCalled()
   hub.authorizeDraftOwner('local-owner')
   await vi.waitFor(() => { expect(peer.readers).toBe(1) })
   await hub.flushDraft(id)
+  expect(shell.snapshot).toMatchObject({ draft: caption, attachmentIds: ids })
   expect(root.resolveDraftAttachments(shell.snapshot.attachmentIds).map(entry => entry.file.name)).toEqual(['pic.png'])
   expect.soft(contents(peer.current).attachments).toEqual([image])
-  expect(peer.rpc.writeDraft).not.toHaveBeenCalled()
+  expect(contents(peer.current).draft.text).toBe(caption)
+  expect(peer.rpc.writeDraft).toHaveBeenCalledTimes(mode === 'edited' ? 1 : 0)
+  expect(prompt).not.toHaveBeenCalled()
 })
 
 it('saves online edits to the Host when the binding is released before debounce', async () => {

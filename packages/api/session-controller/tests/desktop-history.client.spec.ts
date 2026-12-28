@@ -9,7 +9,7 @@ import { afterEach, expect, vi } from 'vitest'
 import type {
   DesktopHistoryCommands, DesktopHistoryNotice, DesktopHistoryScope, DesktopHistoryWindow,
 } from '../src/desktop-history-cache.ts'
-import type { SessionAddress, SessionFollowRequest, SessionPageRequest } from '../src/types.ts'
+import type { SessionAddress, SessionFollowRequest, SessionHistoryRoute, SessionPageRequest } from '../src/types.ts'
 import { paginate, pageRecords } from '../src/history.ts'
 import type { Session } from '../src/client/sessions/session.ts'
 import { DesktopHistoryPool } from '../../../../apps/desktop/src/history-cache.ts'
@@ -156,6 +156,65 @@ it('keeps consumed relay pages across a same-version reconnect and remembers the
   await next.ready
   expect(requests.at(-1)?.historyWindowStart).toBe(256)
   expect(mock.remote.session.page).not.toHaveBeenCalled()
+})
+
+it('reads a Desktop-only relay preview while offline without following and clears it on revocation', async ({ mock, start }) => {
+  const desktop = cache()
+  const id = SessionId('zr~1234abcd~desktop-only')
+  const scope = { serverId: '1234abcd', cacheEpoch: 'paired', cacheRevision: 1 }
+  const route = { ...scope, routeEpoch: 'verified', available: true, continuityEpoch: 'same-owner', historyPageVersion: 4 }
+  const header = { ...followSnapshot(opening, { address: { kind: 'session', sessionId: id } }).header, id }
+  const base = desktop.request.getMockImplementation()!
+  const client = {}
+  const pool = new DesktopHistoryPool(() => {})
+  pool.reset(OWNER.ownerEpoch)
+  let accepted = false
+  let previewTicket: number | undefined
+  desktop.request.mockImplementation((command, ...args) => {
+    if (command === 'owner') {
+      accepted = pool.authorize(client, String(args[0]))
+      return accepted
+    }
+    if (command === 'route') {
+      pool.route(client, args[0] as SessionHistoryRoute)
+      return undefined
+    }
+    if (command === 'release') {
+      pool.release(client, Number(args[0]), undefined, false)
+      return undefined
+    }
+    if (command === 'open') {
+      const checkout = pool.open(client, args[0] as SessionAddress, args[1] as DesktopHistoryScope | undefined)
+      if (!checkout?.paged) return undefined
+      previewTicket = checkout.ticket
+      return { ...checkout, preview: true }
+    }
+    if (command === 'preview' && previewTicket !== undefined && args[0] === previewTicket) {
+      return { header, historyVersion: 'saved', entries: opening.records, hasMore: false }
+    }
+    return base(command, ...args)
+  })
+  mock.remote.session.list.mockResolvedValue(ok({ items: [{
+    sessionId: id, agentAvailable: true, blank: false, running: false, updatedAt: 1,
+  }] }))
+  mock.stream(FOLLOW, ([value]) => { requests.push(value as SessionFollowRequest) })
+  const { ctx } = await start()
+  await ctx.sessions.refresh()
+  await authorize(mock)
+  expect(accepted).toBe(true)
+  for (const current of [route, { ...route, available: false, suspended: true }]) {
+    mock.streams.push('$events', { type: 'emit', event: 'api-session/history-route', args: [current] })
+    await mock.streams.drained('$events')
+  }
+  using ref = ctx.sessions.retain(id, { source: 'mainView' })
+  const { session, eventSource } = ref.binding
+  await vi.waitFor(() => { expect(desktop.request).toHaveBeenCalledWith('preview', expect.any(Number)) })
+  await vi.waitFor(() => { expect(session.getSnapshot().historyAvailability).toBe('cached') })
+  expect(eventSource.getSnapshot().entries).toHaveLength(2)
+  expect(requests).toHaveLength(0)
+  desktop.notify({ type: 'revoked', sessionId: id, scope })
+  expect(session.getSnapshot().historyAvailability).toBe('unavailable')
+  expect(eventSource.getSnapshot().entries).toEqual([])
 })
 
 for (const relay of [false, true]) {

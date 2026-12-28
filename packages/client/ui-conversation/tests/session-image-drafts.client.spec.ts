@@ -511,12 +511,13 @@ describe('Session image drafts: verified relay continuity', () => {
     expect(b.revoked).not.toHaveBeenCalled()
   })
 
-  it('withholds the mounted draft from submission while its relay route is suspended', async () => {
+  it('keeps the mounted preview visible without allowing submission while its relay route is suspended', async () => {
     const b = await verified()
     const { shell } = await shellFor(b, VIRTUAL)
     const image = await b.addImage(VIRTUAL, imageFile('mounted.png'))
     b.runtime.remote.emit('api-session/history-route', [suspended])
-    expect(shell.snapshot.attachmentIds).toEqual([])
+    expect(shell.snapshot.attachmentIds).toEqual([image.id])
+    expect(b.previewsOf(VIRTUAL)).toEqual([image.previewUrl])
     shell.submit('queue', 'click')
     await b.runtime.flush()
     expect(b.echoes).toHaveLength(0)
@@ -554,20 +555,24 @@ describe('Session image drafts: verified relay continuity', () => {
   )
 
   describe('connection reauthorization', () => {
-    it.each(['owner first', 'route first'] as const)('waits for both grants after reconnect, %s', async (order) => {
+    it.each(['owner first', 'route first'] as const)('keeps previews visible but waits for both grants to send after reconnect, %s', async (order) => {
       const b = await verified()
       const { shell } = await shellFor(b, VIRTUAL)
       const image = await b.addImage(VIRTUAL, imageFile('reconnect.png'))
       b.generation.set(undefined)
       await b.runtime.flush()
-      expect(shell.snapshot.attachmentIds).toEqual([])
+      expect(b.previewsOf(VIRTUAL)).toEqual([image.previewUrl])
       b.generation.set({ id: 8 })
       await b.runtime.flush()
       const owner = () => { b.runtime.remote.emit('api-session/history-owner', [OWNER]) }
       const grant = () => { b.runtime.remote.emit('api-session/history-route', [resumed]) }
       const [first, second] = order === 'owner first' ? [owner, grant] as const : [grant, owner] as const
       first()
-      expect(shell.snapshot.attachmentIds).toEqual([])
+      expect(b.previewsOf(VIRTUAL)).toEqual([image.previewUrl])
+      shell.submit('queue', 'click')
+      await b.runtime.flush()
+      expect(b.prompt).not.toHaveBeenCalled()
+      expect(b.echoes).toHaveLength(0)
       second()
       expect(shell.snapshot.attachmentIds).toEqual([image.id])
       expect(b.previewsOf(VIRTUAL)).toEqual([image.previewUrl])
@@ -611,18 +616,22 @@ describe('Session image drafts: verified relay continuity', () => {
       expect(b.live(image.id)).toBe(0)
     })
 
-    it('does not send the text alone while its image is hidden', async () => {
+    it('keeps the image and offline edits together across suspension without auto-sending', async () => {
       const b = await verified()
       const { shell } = await shellFor(b, VIRTUAL)
       const image = await b.addImage(VIRTUAL, imageFile('with-caption.png'))
       shell.setDraft('caption')
       b.runtime.remote.emit('api-session/history-route', [suspended])
+      shell.setDraft('edited offline')
+      expect(b.previewsOf(VIRTUAL)).toEqual([image.previewUrl])
       shell.submit('queue', 'click')
       await b.runtime.flush()
       expect(b.echoes).toHaveLength(0)
       expect(b.prompt).not.toHaveBeenCalled()
       b.runtime.remote.emit('api-session/history-route', [resumed])
-      expect(shell.snapshot).toMatchObject({ draft: 'caption', attachmentIds: [image.id] })
+      await b.runtime.flush()
+      expect(shell.snapshot).toMatchObject({ draft: 'edited offline', attachmentIds: [image.id] })
+      expect(b.prompt).not.toHaveBeenCalled()
     })
 
     it('defers a failed image retry until its relay authorization resumes', async () => {
@@ -1112,7 +1121,7 @@ describe('Session image drafts: removal, revocation, and invalidation', () => {
     expect(b.revoked).toHaveBeenCalledTimes(3)
   })
 
-  it('stages text through the production composer while the replacement follow is pending', async () => {
+  it('keeps offline submissions in the composer without automatic delivery after revalidation', async () => {
     const b = await bench({ remote: true })
     const { shell } = await shellFor(b, LOCAL)
     const owner = { ...OWNER, supportsExpectedPromptTurn: true }
@@ -1122,14 +1131,16 @@ describe('Session image drafts: removal, revocation, and invalidation', () => {
     await b.runtime.sessions.updateSessionSnapshot(LOCAL, (state) => { Object.assign(state, parked) })
     shell.setDraft('first offline prompt')
     shell.submit('queue', 'click')
-    await vi.waitFor(() => { expect(shell.snapshot.draft).toBe('') })
+    await b.runtime.flush()
+    expect.soft(shell.snapshot.draft).toBe('first offline prompt')
     expect(b.prompt).not.toHaveBeenCalled()
 
     b.generation.set({ id: 8 })
     b.runtime.remote.emit('api-session/history-owner', [owner])
     shell.setDraft('second during revalidation')
     shell.submit('queue', 'click')
-    await vi.waitFor(() => { expect(shell.snapshot.draft).toBe('') })
+    await b.runtime.flush()
+    expect.soft(shell.snapshot.draft).toBe('second during revalidation')
     expect(b.prompt).not.toHaveBeenCalled()
 
     await b.runtime.sessions.updateSessionSnapshot(LOCAL, (state) => {
@@ -1137,11 +1148,12 @@ describe('Session image drafts: removal, revocation, and invalidation', () => {
       delete state.parkedHistoryOwner
       state.mutationAuthority = OWNER.ownerEpoch
     })
-    await vi.waitFor(() => { expect(b.prompt).toHaveBeenCalledTimes(2) })
-    expect(b.prompt.mock.calls.map(call => [call[0], call[1]])).toEqual([
-      [[{ type: 'text', text: 'first offline prompt' }], 'queue'],
-      [[{ type: 'text', text: 'second during revalidation' }], 'queue'],
-    ])
+    await b.runtime.flush()
+    expect(b.prompt).not.toHaveBeenCalled()
+    expect(shell.snapshot.draft).toBe('second during revalidation')
+    shell.submit('queue', 'click')
+    await vi.waitFor(() => { expect(b.prompt).toHaveBeenCalledOnce() })
+    expect(b.prompt.mock.calls[0]![0]).toEqual([{ type: 'text', text: 'second during revalidation' }])
   })
 
   it('releases every remaining image and URL when the Conversation plugin is disposed', async () => {

@@ -85,6 +85,8 @@ export interface SessionSnapshot {
   readonly openError: RemoteFailure | null
   /** Cached history is visible while its authorized follow opening is pending. Omitted by older sources. */
   readonly historyAvailability?: HistoryAvailability
+  /** Follow is suspended. Only locally authorized history can be displayed. */
+  readonly historyOffline?: true
   /** The cached feed contains every row shown at release, with no omitted streaming output. */
   readonly cachedTailComplete?: true
   /** Binding-local generation of the history and its associated reading position handles. */

@@ -83,6 +83,8 @@ Client 列表刷新保留未变化的行对象，并在顺序和值均相同时�
 
 当中继还支持 `relaySyncVersion: 1` 时，Client 会在同一窗口的订阅请求中带上该字段。`relaySyncServers` 中的每台 Host 都需要有效的授权路由 `routeEpoch`。窗口会拒绝来自其他事件流的快照，并在恢复授权后请求新快照。`api-session/relay-sync-state` 通知窗口还有待同步的数据、同步失败或授权已撤销。窗口只为自己的快照通过 `session.list` 发送 `relaySyncAck` 回执，应用完整列表和标题后才回报 `applied`。仅完成列表 RPC 时，同步仍未完成。
 
+当 `historyOffline` 为 true 时，打开 Session 可以查看授权范围内的内存历史或 Desktop 缓存预览。没有缓存时，需等到恢复订阅后才能加载历史。保留的授权仅允许本地读取。撤权后，预览立即失效。
+
 远端列表行通过 `titleState` 表示标题状态。投影提供了标题或明确返回 null 时为 `ready`，等待核验时为 `syncing`。路由暂停且授权连续时，窗口可以保留标题并标记为 `offline`。撤权后，窗口会清除标题。对于状态为 `failed` 的行，只有在 `ctx.sessions.retryTitleSync` 可用时才提供重试操作。调用该方法并传入会话 ID 即可重新请求所属 Host 的会话列表。旧版中继沿用原有的列表刷新方式，Client 不发送回执。
 
 后台 job 的名册行与观测流属于 [`dsh-api-job-controller`](../job-controller/README.zh.md)；控制流只承载投影。

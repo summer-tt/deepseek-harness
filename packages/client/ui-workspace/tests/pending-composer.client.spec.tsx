@@ -6,7 +6,7 @@ import { makeTranslate } from '@deepseek-ai/dsh-client-test-runtime'
 import type { WorkspaceId } from '@deepseek-ai/dsh-api-workspace-controller/client'
 import { zh as commonZh } from '@deepseek-ai/dsh-client-locale/src/locales/zh.ts'
 import { zh } from '../src/client/locales.ts'
-import { LOCAL_HOST_REF } from '../src/client/session-hosts.ts'
+import { LOCAL_HOST_REF, type SessionHostDirectory, type SessionHostInfo } from '../src/client/session-hosts.ts'
 import { PendingComposer } from '../src/client/PendingComposer.tsx'
 import type { HeroInput } from '../src/client/pending-hero.ts'
 import { toolbarPreview } from '../src/client/hero-toolbar.ts'
@@ -26,14 +26,17 @@ const renderOpeningBar: ComponentProps<typeof PendingComposer>['renderOpeningBar
   </div>
 )
 
-function setup() {
+function setup(host = LOCAL_HOST_REF) {
   const input: HeroInput = { text: '', files: [], selection: [0, 0] }
   const readInput = vi.fn(() => input)
-  const pending = { title: 'Project', workspace: 'main' as WorkspaceId, host: LOCAL_HOST_REF, failed: false }
+  const pending = { title: 'Project', workspace: 'main' as WorkspaceId, host, failed: false }
+  const target: SessionHostInfo = { ref: host, label: 'Project Host', phase: 'ready', generation: 1, capabilities: { connectBlank: true } }
+  let directory: SessionHostDirectory = { hosts: [target], pendingProviders: [] }
   const props = {
     renderOpeningBar,
     readInput, composing: vi.fn(), picking: vi.fn(), retry: vi.fn(), back: vi.fn(), t: makeTranslate(zh, commonZh),
     usePendingHero: <S,>(selector: (state: typeof pending) => S) => selector(pending),
+    useHeroHosts: <S,>(selector: (state: SessionHostDirectory) => S) => selector(directory),
     pendingLayout: { bar: '', card: '', editor: '', controls: '', attach: '', send: '', placeholder: 'Write', addImages: 'Images' },
   }
   const component = (draftAvailable = true) => <PendingComposer {...props} draftAvailable={draftAvailable} />
@@ -42,8 +45,35 @@ function setup() {
   const type = (value: string) => fireEvent.change(field, { target: { value } })
   const enter = (options = {}) => fireEvent.keyDown(field, { key: 'Enter', ...options })
   const button = (name: string) => screen.getByRole('button', { name })
-  return { ...props, field, input, type, enter, button, pending, render: (ready = true) => { view.rerender(component(ready)) } }
+  const setHostPhase = (phase: SessionHostInfo['phase']) => {
+    directory = { hosts: [{ ...target, phase }], pendingProviders: [] }
+    view.rerender(component())
+  }
+  return {
+    ...props, field, input, type, enter, button, pending, setHostPhase,
+    render: (ready = true) => { view.rerender(component(ready)) },
+  }
 }
+
+it.each(['keyboard', 'button'])('blocks pending Hero queue by %s before the disconnected Host reports failure', (method) => {
+  const { field, input, type, enter, button, pending, setHostPhase } = setup({ providerId: 'zen', hostId: 'edge' })
+  type('original')
+  const queue = () => button(zh['hero.queue'])
+  expect(queue().hasAttribute('disabled')).toBe(false)
+  setHostPhase('offline')
+  expect(pending.failed).toBe(false)
+  type('offline edits')
+  expect.soft(queue().hasAttribute('disabled')).toBe(true)
+  if (method === 'keyboard') enter()
+  else fireEvent.click(queue())
+  expect(input.sendRequested).toBeFalsy()
+  expect(field.hasAttribute('readonly')).toBe(false)
+  setHostPhase('ready')
+  expect(screen.getByDisplayValue('offline edits')).toBe(field)
+  expect(input.sendRequested).toBeFalsy()
+  enter()
+  expect(input.sendRequested).toBe(true)
+})
 
 it('offers return on slow connections without a dot or replacing the opening editor', () => {
   vi.useFakeTimers()

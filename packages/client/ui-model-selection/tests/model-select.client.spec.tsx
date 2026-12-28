@@ -146,6 +146,34 @@ describe('ModelSelect label slot', () => {
     expect(screen.getAllByRole('menuitemradio').map(row => row.textContent)).toEqual(['Same model', 'Same model'])
   })
 
+  it.each([false, true])('keeps the model label offline and closes the picker (directory cleared first: %s)', (clearedFirst) => {
+    const directory = createSnapshotStore(state())
+    const select = vi.fn()
+    const picker = (offline: boolean) => {
+      const status = { offline, locked: offline }
+      return <ModelSelect {...responsiveHooks()} {...status} available directory={directory} load={vi.fn()}
+        resolveText={resolveText} select={select} t={t} renderSlot={renderLabel} />
+    }
+    const view = render(picker(false))
+    const trigger = () => screen.getByRole('button', { name: '选择模型，当前 DeepSeek-V4-Flash，推理等级 High' })
+    fireEvent.click(trigger())
+    expect(screen.getByRole('menuitem', { name: /^模型/ })).toBeTruthy()
+    const clearDirectory = () => {
+      act(() => { directory.set(state({ groups: [], current: null, status: 'idle', routable: null })) })
+    }
+    if (clearedFirst) clearDirectory()
+    view.rerender(picker(true))
+    if (!clearedFirst) clearDirectory()
+    expect(trigger().hasAttribute('disabled')).toBe(true)
+    fireEvent.click(trigger())
+    expect(screen.queryByRole('menuitem')).toBeNull()
+    expect(select).not.toHaveBeenCalled()
+    act(() => { directory.set(state()) })
+    view.rerender(picker(false))
+    fireEvent.click(trigger())
+    expect(screen.getByRole('menuitem', { name: /^模型/ })).toBeTruthy()
+  })
+
   it('does not decorate loading or missing selections with a stale provider', () => {
     const directory = createSnapshotStore(state({ groups: [], status: 'loading' }))
     const renderSlot = vi.fn(() => null)

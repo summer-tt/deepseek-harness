@@ -11,6 +11,7 @@ import css from './Stash.module.css'
 
 type Props = PropsLocale<'conversation'> & {
   actions: StashActions
+  offline?: boolean
   editorRef: RefObject<HTMLDivElement | null>
   empty: boolean
 }
@@ -18,11 +19,24 @@ type Props = PropsLocale<'conversation'> & {
 type Page = Awaited<ReturnType<StashActions['list']>>
 type Mode = 'recent' | 'browse' | 'latest'
 
+/** Keep the split control in place without retaining any remote actions.
+ * @param props - Draft presence and localized labels.
+ * @returns Disabled Stash controls while the target directory is unavailable.
+ */
+export function OfflineStashControl({ empty, t }: Pick<Props, 'empty' | 't'>) {
+  return <div className={css.control} data-composer-overlay>
+    <button type="button" disabled aria-label={empty ? t('stash.latest') : t('stash.save')}>
+      {empty ? <IconArchiveOffOutlineRegular size={16} /> : <IconArchiveOutlineRegular size={16} />}
+    </button>
+    <button type="button" disabled aria-label={t('stash.open')}><IconChevronUpOutlineRegular size={12} /></button>
+  </div>
+}
+
 /** Bind hotkeys only to the active editable and cancel outstanding reads on target change.
  * @param props - Localized labels, target-bound actions and the owning editor.
  * @returns Split command button and optional Stash dialog.
  */
-export function StashControl({ actions, editorRef, empty, t }: Props) {
+export function StashControl({ actions, editorRef, empty, t, offline = false }: Props) {
   const [mode, setMode] = useState<Mode>()
   const [page, setPage] = useState<Page>()
   const [count, setCount] = useState<number>()
@@ -45,6 +59,8 @@ export function StashControl({ actions, editorRef, empty, t }: Props) {
     setMode(undefined)
     setError(undefined)
   }, [])
+
+  useEffect(() => { if (offline) close() }, [offline, close])
 
   const fail = useCallback((reason: unknown) => {
     setError(reason instanceof Error ? `${t('stash.failure')} ${reason.message}` : t('stash.failure'))
@@ -124,7 +140,7 @@ export function StashControl({ actions, editorRef, empty, t }: Props) {
 
   useEffect(() => {
     const editor = editorRef.current
-    if (!editor || mode) return
+    if (!editor || mode || offline) return
     const handle = (event: KeyboardEvent) => {
       if (!event.ctrlKey || event.metaKey || event.defaultPrevented || event.isComposing || event.getModifierState('AltGraph')
         || (event.altKey && event.shiftKey) || (event.code !== 'KeyS' && event.key.toLowerCase() !== 's')) return
@@ -137,10 +153,10 @@ export function StashControl({ actions, editorRef, empty, t }: Props) {
     }
     editor.addEventListener('keydown', handle, true)
     return () => { editor.removeEventListener('keydown', handle, true) }
-  }, [editorRef, mode, load, quick])
+  }, [editorRef, mode, load, quick, offline])
 
   const command = empty ? t('stash.latest') : t('stash.save')
-  const busy = working !== undefined
+  const busy = offline || working !== undefined
   return <div className={css.control} data-composer-overlay>
     <Tooltip label={command} shortcutKeys={['Ctrl', 'S']} side="top" portal>
       <button type="button" disabled={busy} aria-label={command} onMouseDown={(event) => { event.preventDefault() }} onClick={quick}>
@@ -155,8 +171,8 @@ export function StashControl({ actions, editorRef, empty, t }: Props) {
     </Tooltip>
     {saved && <Toast text={t('stash.saved')} tone="success" onDone={dismissSaved} />}
     {!mode && error && <Toast text={error} onDone={dismissError} />}
-    {!mode && busy && <Toast text={working} onDone={dismissSaved} />}
-    {mode && <Modal open title={t('stash.name')} closeLabel={t('stash.close')} onClose={close}
+    {!mode && working !== undefined && <Toast text={working} onDone={dismissSaved} />}
+    {!offline && mode && <Modal open title={t('stash.name')} closeLabel={t('stash.close')} onClose={close}
       className={clsx(mode === 'recent' ? css.recent : css.dialog)} contentClassName={clsx(css.content)}>
       <StashPanel t={t} page={page} recent={mode === 'recent'} actions={actions} empty={empty}
         working={working} error={error} load={load} restore={restore} close={close} run={run} />

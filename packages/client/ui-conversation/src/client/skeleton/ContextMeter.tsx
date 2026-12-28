@@ -9,7 +9,7 @@ import type { UseProjection } from '@deepseek-ai/dsh-api-session-controller/clie
 // Type-only: the `contextPressure` / `contextBreakdown` projection key merges.
 import type {} from '@deepseek-ai/dsh-token-meter/client'
 import { Tooltip, useDismissOnOutsidePointer } from '@deepseek-ai/dsh-client-ui-primitives/client'
-import type { ComposerBarProps } from '../contract/slots.ts'
+import type { ComposerBarProps, ComposerReadings } from '../contract/slots.ts'
 import { contextOccupancy } from '../context-occupancy.ts'
 import css from './ContextMeter.module.css'
 
@@ -47,6 +47,8 @@ function formatTokens(value: number, t: ComposerBarProps['t']): string {
 }
 
 export interface ContextMeterProps {
+  offline?: boolean
+  readings?: ComposerReadings | null
   useProjection: UseProjection
   /** The owning bar's locale seat, passed down as a plain prop. */
   t: ComposerBarProps['t']
@@ -54,14 +56,21 @@ export interface ContextMeterProps {
   Portal: ReturnType<ComposerBarProps['useDocumentPortal']>
 }
 
-export function ContextMeter({ useProjection, t, Portal }: ContextMeterProps) {
+export function ContextMeter({ useProjection, t, Portal, readings, offline = false }: ContextMeterProps) {
   const pressure = useProjection('contextPressure')
   const breakdown = useProjection('contextBreakdown')
   const [open, setOpen] = useState(false)
   const rootRef = useRef<HTMLSpanElement | null>(null)
   const panelRef = useRef<HTMLDivElement | null>(null)
   const context = contextOccupancy(pressure)
-  const available = context !== null
+  const current = context?.percent
+  const [last, setLast] = useState(current)
+  useEffect(() => {
+    if (offline || current === undefined) return
+    if (readings === undefined) setLast(current)
+    else readings?.remember('context', current)
+  }, [offline, readings, current])
+  const available = !offline && context !== null
   const anchorName = `--dsh-context-${useId().replace(/[^\w-]/g, '')}`
   useDismissOnOutsidePointer(rootRef, open && available, setOpen, panelRef)
 
@@ -75,8 +84,8 @@ export function ContextMeter({ useProjection, t, Portal }: ContextMeterProps) {
     if (e.key === 'Escape') setOpen(false)
   }, [])
 
-  if (context === null) return null
-  const percent = context.percent
+  const percent = offline ? (readings === undefined ? last : readings?.read('context')) ?? current : current
+  if (percent === undefined) return null
   const reading = `${percent}%`
   const [headBefore = '', headAfter = ''] = t('context.aria', { percent: READING_SLOT })
     .split(READING_SLOT)
@@ -96,9 +105,10 @@ export function ContextMeter({ useProjection, t, Portal }: ContextMeterProps) {
 
   return (
     <span ref={rootRef} style={{ anchorName }} className={css.root}>
-      <Tooltip label={t('context.aria', { percent: reading })} side="top" delayMs={200} disabled={open} portal>
+      <Tooltip label={t('context.aria', { percent: reading })} side="top" delayMs={200} disabled={offline || open} portal>
         <button
           type="button"
+          disabled={offline}
           className={css.trigger}
           aria-label={t('context.aria', { percent: reading })}
           aria-haspopup="dialog"
@@ -120,7 +130,7 @@ export function ContextMeter({ useProjection, t, Portal }: ContextMeterProps) {
         </button>
       </Tooltip>
       {/* Escape anywhere closes the panel. */}
-      {open && <Portal onKeyDown={closeOnEscape}>
+      {available && open && <Portal onKeyDown={closeOnEscape}>
         <div
           ref={panelRef}
           className={css.panel}

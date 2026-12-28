@@ -457,7 +457,47 @@ for (const { reason, update } of routeChanges) {
   })
 }
 
-for (const { reason, update } of [...routeChanges, { reason: 'route suspension', update: { ...route, available: false, suspended: true } }]) {
+const suspended = { ...route, available: false, suspended: true }
+
+it('keeps the displayed Desktop preview across a temporary suspension while Main.open is pending', async ({ mock, start }) => {
+  const f = await setup(mock, start)
+  const { sessions } = f.ctx
+  using first = sessions.retain(REMOTE, main)
+  await first.ready
+  const original = f.chat(first)
+  expect(original).toHaveLength(2)
+  using second = sessions.retain(B, main)
+  first.release()
+  await second.ready
+  f.pause()
+  using back = sessions.retain(REMOTE, main)
+  second.release()
+  const { session, eventSource } = back.binding
+  const preview = eventSource.getSnapshot()
+  const epoch = session.getSnapshot().historyEpoch
+  try {
+    expect(f.chat(back)[0]).toBe(original[0])
+    await emit(mock, 'api-session/history-route', suspended)
+    expect(session.getSnapshot()).toMatchObject({ historyAvailability: 'cached', historyOffline: true, historyEpoch: epoch })
+    expect(eventSource.getSnapshot()).toBe(preview)
+    expect(f.chat(back)).toEqual(original)
+    expect(f.requests).toHaveLength(2)
+  } finally {
+    f.resume()
+    await emit(mock, 'api-session/history-route', { ...route, routeEpoch: 'restored' })
+  }
+  await vi.waitFor(() => { expect(session.getSnapshot().historyAvailability).toBe('confirmed') })
+  expect(session.getSnapshot().historyOffline).toBeFalsy()
+  expect(f.requests.at(-1)?.historyRouteEpoch).toBe('restored')
+  expect(eventSource.getSnapshot().entries).toEqual(preview.entries)
+  expect(f.chat(back)).toHaveLength(original.length)
+})
+
+for (const { reason, update } of [
+  ...routeChanges,
+  { reason: 'cache epoch change during suspension', update: { ...suspended, cacheEpoch: 'new-cache' } },
+  { reason: 'cache revision change during suspension', update: { ...suspended, cacheRevision: 2 } },
+]) {
   it(`withdraws the Desktop preview on ${reason} while Main.open is pending`, async ({ mock, start }) => {
     const f = await setup(mock, start)
     const { sessions, uiConversation } = f.ctx
@@ -482,6 +522,10 @@ for (const { reason, update } of [...routeChanges, { reason: 'route suspension',
       expect(preview?.bindingId).not.toBe(oldId)
       expect(preview?.historyEpoch).toBe(session.getSnapshot().historyEpoch)
       expect(() => uiConversation.binding(oldBinding)).toThrow('inactive session')
+      if (!update.available) {
+        await emit(mock, 'api-session/history-route', suspended)
+        expect(f.chat(back)).toHaveLength(2)
+      }
       await emit(mock, 'api-session/history-route', update)
       expect(eventSource.getSnapshot().entries.length).toBe(0)
       expect(f.chat(back)).toHaveLength(0)
@@ -490,7 +534,10 @@ for (const { reason, update } of [...routeChanges, { reason: 'route suspension',
       expect(view.snapshot.getSnapshot().history?.historyEpoch).not.toBe(preview?.historyEpoch)
     } finally {
       f.resume()
-      if (reason === 'route suspension') await emit(mock, 'api-session/history-route', { ...route, routeEpoch: 'restored' })
+      if (!update.available) {
+        await emit(mock, 'api-session/history-route', { ...route, cacheEpoch: update.cacheEpoch,
+          cacheRevision: update.cacheRevision, routeEpoch: 'restored' })
+      }
       await back.ready
     }
   })

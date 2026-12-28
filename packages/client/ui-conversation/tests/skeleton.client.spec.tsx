@@ -435,7 +435,7 @@ function mount(
   return {
     view, store, wiring, sink, retargetWorkspace, moveDraft, session, conversation, slotCalls, headerFactory, lineageOwners, seatOwners,
     open,
-    pickerOwner: () => pickerOwner,
+    workspaces, sessions, pickerOwner: () => pickerOwner,
     frameOwner: () => frameOwners.at(-1),
     setPinned,
     actionsOwner: () => {
@@ -730,6 +730,30 @@ describe('ConversationRoot resident composer', () => {
     expect(root?.getAttribute('data-phase')).toBe('settling')
   })
 
+  it('keeps a previously open blank Hero when the disconnected Host drops its summary', () => {
+    const online = sessionSnapshotOf({ blank: true, openState: 'open' })
+    const b = mount(online, undefined, undefined, { summaryBlank: true })
+    const directory = b.sessions.getSnapshot()
+    const field = b.view.getByRole('textbox')
+    const phase = () => b.view.container.querySelector('[data-phase]')?.getAttribute('data-phase')
+    expect(phase()).toBe('hero')
+    act(() => {
+      b.wiring.setDraft('draft across disconnect')
+      b.sessions.set({ ...directory, ids: [], byId: {} })
+      b.session.set({ ...online, historyAvailability: 'cached', openState: 'loading' })
+    })
+    expect(phase()).toBe('hero')
+    expect(b.view.getByRole('textbox')).toBe(field)
+    expect(b.wiring.snapshot.draft).toBe('draft across disconnect')
+    act(() => {
+      b.sessions.set(directory)
+      b.session.set(online)
+    })
+    expect(phase()).toBe('hero')
+    expect(b.view.getByRole('textbox')).toBe(field)
+    expect(b.wiring.snapshot.draft).toBe('draft across disconnect')
+  })
+
   it('startup auto-selection: a summary-proven blank session opens straight into the hero', () => {
     const b = mount(
       sessionSnapshotOf({ blank: true, openState: 'loading' }),
@@ -984,6 +1008,40 @@ describe('ConversationRoot resident composer', () => {
     expect(selectWorkspace).toHaveBeenCalledWith(wid('second'), b.moveDraft)
     expect(b.view.queryByText('Selected Folder')).toBeNull()
     expect(b.view.getByText('one')).toBeTruthy()
+  })
+
+  it('retains the selected Workspace while its Host is unavailable and refreshes it after recovery', () => {
+    const online = sessionSnapshotOf({ blank: true })
+    let row = { ...workspace('edge'), title: 'Edge workspace', sessionIds: [SID] }
+    let unavailable = false
+    const b = mount(online, [row], undefined, {
+      summaryBlank: true,
+      renderDraftTarget: owner => owner.renderHostTarget?.({ directory: unavailable ? 'unavailable' : [row], allowAddWorkspace: false }),
+    })
+    const chip = () => b.view.getByRole('button', { name: '选择工作区' })
+    expect(chip().textContent).toContain(row.title)
+    fireEvent.click(chip())
+    expect(b.pickerOwner()).toMatchObject({ open: true })
+    unavailable = true
+    act(() => {
+      b.session.set({ ...online, historyAvailability: 'cached', openState: 'loading' })
+      b.workspaces.set(workspaceState([]))
+    })
+    expect.soft(chip().textContent).toContain(row.title)
+    expect.soft(chip().hasAttribute('disabled')).toBe(true)
+    expect.soft(b.pickerOwner()).toMatchObject({ open: false })
+    fireEvent.click(chip())
+    expect(b.pickerOwner()).toMatchObject({ open: false })
+    unavailable = false
+    row = { ...row, title: 'Reconnected workspace' }
+    act(() => {
+      b.workspaces.set(workspaceState([row]))
+      b.session.set(online)
+    })
+    expect(chip().textContent).toContain(row.title)
+    expect(chip().hasAttribute('disabled')).toBe(false)
+    fireEvent.click(chip())
+    expect(b.pickerOwner()).toMatchObject({ open: true })
   })
 
   it('blank session keeps the interactive picker chip (workspace switchable until the first message)', () => {

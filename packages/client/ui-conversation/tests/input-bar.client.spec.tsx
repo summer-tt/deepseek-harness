@@ -305,18 +305,151 @@ function bench(over?: BenchOptions) {
   }
 }
 
-it('allows Queue and Steer under a verified transient relay block, and still honors other blocks', async () => {
-  const b = bench({ offlineStaging: true, running: true, draft: 'keep composing', blocked: { reason: 'Offline', allowOfflineStaging: true } })
-  const queue = b.view.getByRole('button', { name: zh['input.send.queue'] }) as HTMLButtonElement
-  const steer = b.view.getByRole('button', { name: zh['offline.stageSteer'] }) as HTMLButtonElement
-  expect(queue.disabled).toBe(false)
-  expect(steer.disabled).toBe(false)
-  expect(b.inputDisabled).toBe(false)
-  fireEvent.click(steer)
-  await vi.waitFor(() => { expect(b.sink.mock.calls[0]?.[2]).toBe('steer') })
+describe('offline session composer', () => {
+  const blocked = { reason: 'Offline', allowOfflineStaging: true, presentation: 'banner' } as const
 
-  b.view.rerender(<InputBar {...b.props} blocked={{ reason: 'Access ended' }} />)
-  expect(b.inputDisabled).toBe(true)
+  it.each(['transient block', 'cached history', 'uncached offline history'] as const)('rejects direct shell submission during %s', (cause) => {
+    const sink = vi.fn(async (): Promise<SubmitOutcome> => ({ kind: 'success' }))
+    const shell = new SessionInputShell({
+      actx: SCTX,
+      defaultSink: sink,
+      session: () => cause === 'uncached offline history'
+        ? { ...snapshotOf({ historyAvailability: 'unavailable' }), historyOffline: true }
+        : snapshotOf({ historyAvailability: cause === 'cached history' ? 'cached' : 'confirmed' }),
+      composerBlock: () => cause === 'transient block' ? blocked : undefined,
+      commandAttachments: { serialize: async () => [], release: () => {}, unsupportedNotice: token => token },
+    })
+    onTestFinished(() => { shell.dispose() })
+    shell.setDraft('local text')
+    shell.submit()
+    expect(sink).not.toHaveBeenCalled()
+    expect(shell.snapshot.draft).toBe('local text')
+  })
+
+  it.each([false, true])('shows only the local draft notice for an empty disconnected editor (staging %s)', (offlineStaging) => {
+    vi.useFakeTimers()
+    onTestFinished(() => { vi.useRealTimers() })
+    const b = bench({ offlineStaging })
+    Object.assign(b.shell, { sharedDraft: {
+      view: createSnapshotStore({ status: 'local', viewers: 1 }),
+      retry: vi.fn(), resolve: vi.fn(), removeMissing: vi.fn(),
+    } })
+    b.view.rerender(<InputBar {...b.props} blocked={blocked} />)
+    act(() => { vi.advanceTimersByTime(5000) })
+    expect(b.view.getAllByText('已离线，草稿仅保存在本机')).toHaveLength(1)
+    expect(b.view.getAllByText(zh['shared.details'])).toHaveLength(1)
+    expect(b.view.queryByText(blocked.reason)).toBeNull()
+    b.view.rerender(<InputBar {...b.props} blocked={{ reason: 'Access ended', presentation: 'banner' }} />)
+    expect(b.view.getByText('Access ended')).toBeTruthy()
+  })
+
+  it.each([false, true])('keeps the focused draft editable through relay loss and recovery (staging %s)', (offlineStaging) => {
+    const b = bench({ draft: 'before' })
+    b.textarea.focus()
+    const useOfflineStaging = bindSnapshotSelector(createSnapshotStore(offlineStaging))
+    b.view.rerender(<InputBar {...b.props} blocked={blocked} useOfflineStaging={useOfflineStaging} />)
+    expect(document.activeElement).toBe(b.textarea)
+    expect(b.inputDisabled).toBe(false)
+    expect(editableOf(b.textarea)).toBe(true)
+    act(() => {
+      b.shell.editor.update(() => {
+        $getRoot().selectEnd().insertText(' edited offline')
+      }, { discrete: true })
+    })
+    expect(b.shell.snapshot.draft).toBe('before edited offline')
+    expect(b.button.disabled).toBe(true)
+    fireEvent.keyDown(b.textarea, { key: 'Enter' })
+    b.view.rerender(<InputBar {...b.props} />)
+    expect(b.view.getByRole('textbox')).toBe(b.textarea)
+    expect(b.shell.snapshot.draft).toBe('before edited offline')
+    expect(b.sink).not.toHaveBeenCalled()
+    expect(b.button.disabled).toBe(false)
+    b.view.rerender(<InputBar {...b.props} blocked={{ reason: 'Access ended' }} />)
+    expect(b.inputDisabled).toBe(true)
+  })
+
+  it.each([{}, { metaKey: true }, { ctrlKey: true }])('never queues or steers offline with Enter %j', (modifiers) => {
+    const b = bench({ offlineStaging: true, running: true, draft: 'keep composing', blocked })
+    expect(editableOf(b.textarea)).toBe(true)
+    fireEvent.keyDown(b.textarea, { key: 'Enter', ...modifiers })
+    expect(b.sink).not.toHaveBeenCalled()
+    expect(b.shell.snapshot.draft).toBe('keep composing')
+    expect(b.queueSubmit).not.toHaveBeenCalled()
+  })
+
+  it('keeps Send disabled for an idle session', () => {
+    const b = bench({ offlineStaging: true, draft: 'keep composing', blocked })
+    expect(b.button.disabled).toBe(true)
+    fireEvent.click(b.button)
+    expect(b.sink).not.toHaveBeenCalled()
+  })
+
+  it('offers no offline steer action in a running session', () => {
+    const b = bench({ offlineStaging: true, running: true, draft: 'keep composing', blocked })
+    expect(b.view.queryByRole('button', { name: zh['offline.stageSteer'] })).toBeNull()
+  })
+
+  it('retains the permission and model labels and locks the toolbar controls', () => {
+    const b = bench({ offlineStaging: true, blocked, draft: 'keep composing',
+      permissionEntry: <span>Permission</span>, modelEntry: <span>Model</span>,
+    })
+    for (const label of ['Permission', 'Model']) expect(b.view.getByText(label)).toBeTruthy()
+    for (const name of ['permission', 'plan', 'model', 'activity']) {
+      expect.soft(b.slotCalls.findLast(c => c.key === `conversation.input.${name}`)?.owner).toMatchObject({ locked: true })
+    }
+    expect((b.view.getByLabelText(zh['input.commands']) as HTMLButtonElement).disabled).toBe(true)
+  })
+
+  it('disables custom controls and footer actions only during disconnection', () => {
+    const b = bench({ leftItems: <button>Custom action</button>, rightItems: <button>Custom picker</button>,
+      footer: <button>Context limit</button> })
+    const labels = ['Custom action', 'Custom picker', 'Context limit']
+    b.view.rerender(<InputBar {...b.props} blocked={blocked} />)
+    for (const label of labels) expect.soft(b.view.getByText(label).closest('[inert], :disabled')).not.toBeNull()
+    expect(b.textarea.closest('[inert]')).toBeNull()
+    b.view.rerender(<InputBar {...b.props} />)
+    for (const label of labels) expect(b.view.getByText(label).closest('[inert], :disabled')).toBeNull()
+  })
+
+  it('does not send or stage an offline draft with no cached history', () => {
+    const b = bench({ draft: 'offline text' })
+    const offline = { ...b.session.getSnapshot(), historyAvailability: 'unavailable', historyOffline: true } as const
+    act(() => { b.session.set(offline) })
+    expect(editableOf(b.textarea)).toBe(true)
+    expect.soft(b.button.disabled).toBe(true)
+    fireEvent.keyDown(b.textarea, { key: 'Enter' })
+    expect(b.sink).not.toHaveBeenCalled()
+    expect(b.queueSubmit).not.toHaveBeenCalled()
+    expect(b.shell.snapshot.draft).toBe('offline text')
+  })
+
+  it('retains disabled stash controls when the remote actions disappear and ignores Ctrl+S', () => {
+    const b = bench({ draft: 'unsent' })
+    const actions = {
+      target: { key: 'a', workspaceId: 'repo' as never, path: '/repo', host: 'Remote', preset: 'Code' },
+      list: vi.fn(), watch: vi.fn(), preview: vi.fn(), stash: vi.fn(), restore: vi.fn(), remove: vi.fn(), rename: vi.fn(),
+    }
+    b.view.rerender(<InputBar {...b.props} getStashActions={() => actions} />)
+    const button = (label: string) => b.view.getByLabelText(label) as HTMLButtonElement
+    expect(button(zh['stash.save']).disabled).toBe(false)
+    expect(button(zh['stash.open']).disabled).toBe(false)
+    b.view.rerender(<InputBar {...b.props} blocked={blocked} getStashActions={() => undefined} />)
+    fireEvent.keyDown(b.textarea, { key: 's', ctrlKey: true })
+    expect(actions.stash).not.toHaveBeenCalled()
+    expect(actions.list).not.toHaveBeenCalled()
+    expect(b.shell.snapshot.draft).toBe('unsent')
+    expect(button(zh['stash.save']).disabled).toBe(true)
+    expect(button(zh['stash.open']).disabled).toBe(true)
+  })
+
+  it('keeps the stash menu visible but disabled while disconnected', () => {
+    const b = bench({ offlineStaging: true, blocked, draft: 'keep composing' })
+    b.view.rerender(<InputBar {...b.props} getStashActions={() => ({
+      target: { key: 'a', workspaceId: 'repo' as never, path: '/repo', host: 'Remote', preset: 'Code' },
+      list: vi.fn(), watch: vi.fn(), preview: vi.fn(), stash: vi.fn(), restore: vi.fn(), remove: vi.fn(), rename: vi.fn(),
+    })} />)
+    expect(b.view.getByLabelText(zh['stash.open']).closest('[inert], :disabled')).not.toBeNull()
+  })
 })
 
 it('waits for slow Outbox confirmation and leaves Send usable for a new draft', () => {

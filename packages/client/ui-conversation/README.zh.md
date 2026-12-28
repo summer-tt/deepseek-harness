@@ -118,7 +118,7 @@ root 作用域的 `conversation.session.header.views.actions` list 有注册项�
 
 草稿中的普通文字及文件、目录、Session 引用胶囊在切换 Session 和刷新后保留。公开输入方法接受文本及结构化文件引用。`SessionInput.addReferences` 在保留选区之后插入引用，形成一个撤销步骤且不替换选中文字。`SessionInput.canInsertReferences()` 读取当前的前置条件，不通知变化：输入模型释放后、提交期间、Session 已移除或为不可继续的子智能体、存在输入框阻塞时为 false，`addReferences` 执行时会再次检查。引文（quote）插入共用其中的 Session 和阻塞条件。内部恢复和工作区携带保留结构化引用。输入模型在首次对外读取前导入保存内容；React 只挂载同一编辑器并绑定现有 Conversation store 写入回调。原存储 key 兼容旧字符串，新写入保存不含运行时节点 ID 的语义快照。等待 skill 目录不会阻塞编辑：斜杠名称保持普通文字，直到匹配的目录项到达。目录到达只重匹配当前文字，不改变胶囊、选区或 Undo 历史。每个 Desktop 辅助窗口独立保存草稿和视图选择，直到窗口关闭。
 
-普通文件和已验证的本地图片草稿通过 `draft` 引用保留 Session，设置 `connection: false`，无需保持事件连接。仅含图片的远程草稿可以在绑定释放后留在页面内存中。恢复图片需要确认原用户身份和原共享授权。重新授权期间，输入框隐藏等待验证的图片，并阻止单独发送图片说明。验证通过后，图片和仍在草稿中的文件按原选择顺序显示。发送已验证的图片时会保留绑定，直到 Host 返回结果。图片凭证过期后，可以从缩略图重试上传。撤销访问权、移除图片或删除 Session 都会释放对应图片。
+普通文件和已验证的本地图片草稿通过 `draft` 引用保留 Session，设置 `connection: false`，无需保持事件连接。仅含图片的远程草稿可以在绑定释放后留在页面内存中。临时断线时，已挂载的输入框保留图片预览，文字仍可编辑。上传和发送前需要确认原用户身份和原共享授权。发送已验证的图片时会保留绑定，直到 Host 返回结果。图片凭证过期后，可以从缩略图重试上传。撤销访问权、移除图片或删除 Session 都会释放对应图片。
 
 已认领的命令是草稿开头的一个原子 chip，认领与该 chip 同生共灭。删除参数和分隔空格不影响认领。光标到达 chip 边缘时，第一次 Backspace 或 Delete 选中整个 chip，再按一次才删除它并释放认领，参数保留为普通文字；按其他键、点击或移动光标会取消选中。在 chip 前插入文字或换行会把它还原为字面 token 并释放认领，撤销会连同认领一起恢复被删除的 chip。持久化的草稿记录 chip 的 token，刷新后命令目录解析出认领即重建 chip；在此之前先编辑了草稿则保留字面 token，Enter 仍会把它作为命令提交。所有命令和语言使用相同规则，包括 `/goal`、`/目标`、`/plan` 和 `/计划`。输入法组合输入期间，命令提示和普通占位文字持续隐藏，直到编辑器提交最终文字且对应输入为空时才重新显示。
 
@@ -152,7 +152,7 @@ View 在自己的某个元素上标记 `data-conversation-overscroll="none"` 可
 
 内置输入栏通过 `conversation.input.placeholder` 为可编辑会话的空输入框提供占位提示。插件通过 chain 的选择器匹配拥有者传入的 `sessionId`。匹配的组件可渲染本地化文字或不参与交互的行内 JSX，例如 `<kbd>/</kbd>`。提示可见时，其文字用作输入框的无障碍名称。所有选择器均返回 `null` 时，输入栏按当前状态显示首页、Plan 或默认提示。选择工作区、输入受阻、会话不可用或可将排队消息送入当前轮次时，输入栏显示相应的内置提示。
 
-插件可以通过 `ctx.conversation.blocks` 限制特定 Session 的输入。若 `supportsBanner` 为 true，设置 `presentation: 'banner'` 可在输入卡片顶部显示本地化原因。省略 `presentation` 时使用占位提示。两种展示方式使用相同的输入和暂存规则。
+插件可以通过 `ctx.conversation.blocks` 限制特定 Session 的输入。若 `supportsBanner` 为 true，设置 `presentation: 'banner'` 可在输入卡片顶部显示本地化原因。省略 `presentation` 时使用占位提示。对于带有 `allowOfflineStaging` 标记的临时断线，草稿状态栏统一显示一条提示。输入框仍可编辑，发送功能暂时禁用。Hero 页面保留已选的 Host、工作区和 preset，并禁用对应控件。
 
 替换 `conversation.composer.bar` 的插件可以直接使用 `ComposerBarProps`。它默认使用一组固定的子插槽，内置输入栏新增插槽时，现有插件的类型仍然兼容。替换组件也可以使用 `ComposerBarProps<keyof typeof children>`，从传给 `slots.register` 的 `children` 声明中推导自己可以渲染的键。
 
@@ -174,7 +174,7 @@ View 在自己的某个元素上标记 `data-conversation-overscroll="none"` 可
 
 每次输入框提交都携带原始发生时间、操作来源、投递意图以及会话模型和运行状态快照，贯穿异步命令裁决。快照还记录会话是否仍为空白，以及会话记录的 Agent preset id。普通消息通知在引用序列化前发出一次，纯附件提交也遵循这一规则；已处理或认领的命令不发出通知。快照读取与通知消费异常不能阻断发送。在桌面端，该通知报告 `send_button_click`，携带 `is_new_session`（会话为空白时为 true）和表示 preset 类别的 `agent_preset`：`cordis` 记为 `creator`；`ptc`、`minimal` 与 `standard` 沿用各自的 id；其他 preset 记为 `other`。会话未记录 preset 时省略 `agent_preset`。不发送自定义 preset 的 id。
 
-普通 Session 通过验证后，页面可以先将纯文本暂存到发件箱，在 Host 确认前清空输入框。临时断线期间，可以编辑、移除待发消息，或切换排队和插话模式。同一 Session 重新确认历史后，发件箱按顺序继续投递。暂存的插话要求原轮次仍在进行。发送中断时，发件箱会等待 Inbox 或 Session 日志确认。关闭未确认的消息只会移除当前页面的副本。刷新页面或失去授权会清空暂存文字。命令和上传需要在线执行。
+普通 Session 通过验证后，页面可以先将纯文本暂存到发件箱，在 Host 确认前清空输入框。临时断线期间，按 Enter 或点击发送都会保留草稿，重连后不会自动发送这些修改。同一 Session 重新确认历史后，发件箱按顺序继续投递此前已接收的消息。暂存的插话要求原轮次仍在进行。发送中断时，发件箱会等待 Inbox 或 Session 日志确认。关闭未确认的消息只会移除当前页面的副本。刷新页面或失去授权会清空暂存文字。命令和上传需要在线执行。
 
 直接发送的消息不经过发件箱，需要等待 Host 接收。Enter 把草稿文字、引用胶囊和附件一起记入本次 attempt，composer 进入 `sending`，编辑器和附件栏只读，直到 Host 接收该提示词（以回执或带有该请求 id 的 Inbox 行为准，先到者生效）。之后才在回显渲染之前、在同一事务里清空草稿、其附件、occurrence 表和撤销历史；被拒绝或失败时 composer 回到 `plain`，草稿和附件保持不变，因此同一时刻只有一条消息在途。只读输入阶段结束时，如果焦点停在页面 body 上，桌面端将焦点恢复到编辑器，移动端则将焦点移到输入卡片，避免重新弹出键盘。用户在此期间聚焦的其他控件会保留焦点。`sendSession` 在序列化之前用投递模式注册 Session 提交回显（`session.beginSubmission`），保留图片与文件的选择顺序；Host 接收提示词后，Session 才在 `pendingSubmissions` 中公开它，并按注册时的模式与运行状态推导位置，因此空闲发送进入 transcript（文本记录），繁忙时 Queue 进入 QueueDock，繁忙时 Steer 进入 pending-steering 区域。随后让出一帧，文件和已上传的图片引用已暂存凭证；没有上传的图片（例如 continuable 子代理草稿里的图片）经浏览器原生 `FileReader` data-URL 路径编码。命令提交也用同一凭证表示通用文件，因此发送 `/goal` 或 `/plan` 时不会再次读取这些浏览器文件。提示词复用提交 `requestId`；Session 按同一 `rpcId` 关联展示接管，并仅退休回显一次。命令提交保持冻结的 `submitting` 阶段。回显以 observed 退休时，durable 图片缓存立即公开每个预览 URL，读取 admitted 附件后用规范化 URL 替换预览，并在各 URL 停止使用后撤销，同时释放文件卡；已被接收但回显未被观察到就退休的提示词会释放其附件，Session scope 销毁时会释放尚未被 Host 接收的消息的附件。选中的通用文件以及普通 Session 草稿里的图片在加入时就进入同一个先进先出的后台上传队列，发送会等到每一项都取得凭证；`maxConcurrentFileUploads` 是 Host 条目 Config 中的 volatile 字段，默认允许两个 Worker transport 同时运行，调高后立即启动排队中的传输，Conversation 服务在切换 Session 时继续持有排队和运行中的传输操作及字节进度，移除草稿会跳过排队中的传输或中止正在运行的传输。浏览器 shell 暴露 `__DSH_HOST_PATHS__` 时（桌面应用），拖入或粘贴的文件夹以及拖入、选择或粘贴的带真实路径的非图片文件会成为 `@路径` chip，chip 携带 shell 报告的绝对路径，文件位于 Session 目录内时也是如此；图片仍然上传。拖放和粘贴通过浏览器 entry API 识别目录；该 API 不可用或没有返回 entry 时，粘贴项沿用普通文件处理。文件选择器不能选择目录。引用需要启用 `ui-reference` 插件，原路径也必须仍可由模型的文件工具读取。整批文件先校验再插入，保留来源顺序和已选中的文字，引用之间有空白分隔，含空格的路径使用闭合引号。没有该桥的浏览器会拒绝拖入或粘贴的文件夹，桌面端无法获取文件夹路径时单独报错。continuable 子代理允许粘贴、拖入以及通过文件选择器选择 PNG、JPEG、WebP、GIF 图片，沿用相同的投影限制并以内联方式发送，因为 Host 只为普通 Session 暂存上传；包含通用文件、不支持的图片格式或目录的批次会在进入草稿前整批拒绝。它们的发送同样注册本地回显；continuation 请求携带回显的 `requestId`，Host 把它记录为子会话消息的 `rpcId`。
 

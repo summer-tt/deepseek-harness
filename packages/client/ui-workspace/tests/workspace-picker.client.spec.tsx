@@ -240,6 +240,40 @@ describe('WorkspacePicker', () => {
     expect(screen.getByRole('searchbox')).toBe(document.activeElement)
   })
 
+  it.each(['missing', 'offline', 'connecting'] as const)('retains the selected Host while %s and unlocks it on recovery', (phase) => {
+    const local: SessionHostInfo = { ref: LOCAL_HOST_REF, label: 'Local Host', phase: 'ready', generation: 1,
+      capabilities: { connectBlank: true } }
+    const remote = { ...local, label: 'Edge', ref: { providerId: 'zen', hostId: 'edge' } }
+    const switchHost = vi.fn()
+    function show(hosts: SessionHostInfo[]) {
+      return <HeroHost draftAvailable={false} targetSessionId={'zr~edge~blank' as SessionListState['ids'][number]}
+        useHeroHosts={hook({ hosts, pendingProviders: [] })} useOpeningHero={hook(null)} useEmptyHero={hook(null)} returnFromEmpty={vi.fn()}
+        useSessions={hook(sessions)} useWorkspaces={hook(workspaceState([]))}
+        useSessionStatus={hook(noPendingInteraction)} useSessionRetainInfo={() => undefined}
+        usePanelInfo={usePanelInfo} useContextMenu={contextMenuHook()} useResource={useResource}
+        {...allowAllAccess} {...responsiveHooks()} {...themeHooks()}
+        owner={() => hosts.find(host => host.ref === remote.ref)?.ref} readTargets={vi.fn()} createOnHost={vi.fn()}
+        switchHost={switchHost} reportFailure={vi.fn()} renderWorkspace={() => null} t={t}>{null}</HeroHost>
+    }
+    const view = render(show([local, remote]))
+    const trigger = () => screen.getByTestId<HTMLButtonElement>('hero-host')
+    expect(trigger().textContent).toContain('Edge')
+    fireEvent.click(trigger())
+    expect(screen.getByRole('searchbox')).toBeTruthy()
+    view.rerender(show(phase === 'missing' ? [local] : [local, { ...remote, phase }]))
+    expect.soft(trigger().textContent).toContain('Edge')
+    expect.soft(trigger().disabled).toBe(true)
+    expect.soft(screen.queryByRole('searchbox')).toBeNull()
+    fireEvent.click(trigger())
+    expect(screen.queryByRole('searchbox')).toBeNull()
+    expect(switchHost).not.toHaveBeenCalled()
+    view.rerender(show([local, remote]))
+    expect(trigger().textContent).toContain('Edge')
+    expect(trigger().disabled).toBe(false)
+    fireEvent.click(trigger())
+    expect(screen.getByRole('searchbox')).toBeTruthy()
+  })
+
   function mountHostMenu(switchHost: Parameters<typeof HeroHost>[0]['switchHost']) {
     const local: SessionHostInfo = { ref: LOCAL_HOST_REF, label: 'Local Host', phase: 'ready', generation: 1,
       capabilities: { connectBlank: true } }

@@ -165,6 +165,29 @@ describe('PermissionSelect', () => {
     expect(trigger().getAttribute('title')).toBe('无沙箱运行；每次原生工具调用和 PTC 内层调用前由同一模型进行实验性审查。')
   })
 
+  it.each([false, true])('keeps the permission label offline without allowing changes (catalog cleared first: %s)', (clearedFirst) => {
+    const { catalog, props, select, selection, view } = setup()
+    const label = trigger().textContent
+    fireEvent.click(trigger())
+    expect(screen.getByRole('menuitem', { name: '完全权限' })).toBeTruthy()
+    const disconnected = { ...props, locked: true, offline: true }
+    if (clearedFirst) act(() => { catalog.set({ value: null }) })
+    view.rerender(<PermissionSelect {...disconnected} />)
+    if (!clearedFirst) act(() => { catalog.set({ value: null }) })
+    expect(trigger().textContent).toBe(label)
+    expect(trigger().disabled).toBe(true)
+    fireEvent.click(trigger())
+    expect(screen.queryByRole('menuitem')).toBeNull()
+    expect(select).not.toHaveBeenCalled()
+    act(() => {
+      selection.set({ value: { currentValue: 'read-only' } })
+      catalog.set({ value: CATALOG })
+    })
+    view.rerender(<PermissionSelect {...props} />)
+    expect(trigger().textContent).not.toBe(label)
+    expect(trigger().disabled).toBe(false)
+  })
+
   it('revokes open UI when locked or either source disappears', () => {
     const locked = setup()
     fireEvent.click(trigger())
