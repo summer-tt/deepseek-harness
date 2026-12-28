@@ -14,6 +14,8 @@ export interface BookmarkPosition {
   readonly key: string
   readonly part?: string
   readonly offset: number
+  /** Line top relative to the unobscured reading area. Older bookmarks omit it. */
+  readonly ratio?: number
   readonly fingerprint: string
   readonly pending?: boolean
   readonly disclosures?: readonly string[]

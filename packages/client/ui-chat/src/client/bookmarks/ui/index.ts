@@ -1,6 +1,6 @@
 /** Wire bookmark views to the current window and each Session panel. */
 import type { Context } from '@deepseek-ai/cordis'
-import { BookmarkEntry, BookmarkOverlay, BookmarkPanel } from './Views.tsx'
+import { BookmarkOverlay, BookmarkPanel } from './Views.tsx'
 import { en, NS, zh } from './locale.ts'
 import type { BookmarkInjected, BookmarkUI } from './types.ts'
 
@@ -17,10 +17,6 @@ export function registerBookmarkUI(ctx: Context, ui: BookmarkUI): void {
   ctx.slots.inject('shell.overlay', () => ctx.slots.register({
     name: 'shell.overlay', id: 'chat.bookmarks', locale: NS, inject,
   }, BookmarkOverlay))
-  ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
-    name: 'conversation.session.header.utilities', id: 'chat.bookmarks', order: -5, locale: NS,
-    inject: () => ({ dispatch }),
-  }, BookmarkEntry))
   ctx.slots.inject('conversation.chat.bookmarks', () => ctx.slots.register({
     name: 'conversation.chat.bookmarks', locale: NS, inject,
   }, BookmarkPanel))

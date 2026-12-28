@@ -25,6 +25,17 @@ beforeEach(() => { root = mkdtempSync(join(tmpdir(), 'chat-bookmarks-')) })
 afterEach(() => { rmSync(root, { recursive: true, force: true }) })
 
 describe('private transcript bookmarks', () => {
+  it('round-trips viewport fractions alongside legacy slots and rejects invalid ratios atomically', () => {
+    const original = mark('a')
+    bookmarkTransaction(root, insert(original))
+    const at = (ratio: number) => insert({ ...original, letter: 'b', position: { ...original.position, ratio } })
+    for (const fraction of [-0.1, 1.1, NaN, Infinity]) expect(() => bookmarkTransaction(root, at(fraction))).toThrow()
+    bookmarkTransaction(root, at(0.43))
+    const { slots, revision } = bookmarkTransaction(root).snapshot
+    expect(revision).toBe(2)
+    expect(slots.map(s => s.bookmark?.position.ratio)).toEqual([undefined, 0.43])
+  })
+
   it('keeps local slots independent across sessions and a single uppercase slot across the Host', () => {
     for (const value of [mark('a'), mark('a', 'child'), mark('A')]) {
       expect(bookmarkTransaction(root, insert(value)).conflict).toBe(false)

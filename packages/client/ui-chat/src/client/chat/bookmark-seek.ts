@@ -25,6 +25,8 @@ interface SeekState extends Pick<ChatViewSlotProps, 'readRange' | 'createHistory
   readonly current: HistoryMount | undefined
   readonly holds: NonNullable<ChatViewSlotProps['holdsHistoryAuthority']>
   readonly pause: () => void
+  readonly following: boolean
+  readonly resume: () => void
   readonly show: (page: HistoryMount | undefined) => void
 }
 
@@ -199,6 +201,13 @@ export function useBookmarkSeek(identity: ViewIdentity, state: SeekState): void 
     const unregister = register({
       sessionId, variant, root,
       get scrollport() { return scrollport(history.current ?? list) },
+      pauseForBookmark() {
+        const follow = latest.current.following && !history.current
+        latest.current.pause()
+        return () => {
+          if (!disposed && follow && !history.current) latest.current.resume()
+        }
+      },
       async seek(position, external) {
         if (disposed || !root.isConnected || position.sessionId !== sessionId || external.aborted) return null
         active?.abort()

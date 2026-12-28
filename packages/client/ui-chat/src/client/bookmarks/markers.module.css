@@ -6,6 +6,42 @@
   z-index: 1;
 }
 
+.cursor {
+  position: absolute;
+  pointer-events: none;
+  color: var(--dsw-alias-state-business-primary);
+  background: color-mix(in srgb, currentColor 12%, transparent);
+  border-inline-start: 3px solid currentColor;
+  border-radius: var(--dsw-radius-sm);
+  box-sizing: border-box;
+  z-index: 2;
+}
+
+.cursor svg {
+  position: absolute;
+  top: 50%;
+  left: -22px;
+  transform: translateY(-50%);
+  fill: currentColor;
+}
+
+.cursor[data-committed] {
+  animation: bookmarkFade 900ms ease-out forwards;
+}
+
+@keyframes bookmarkFade {
+  0%, 35% { opacity: 1; }
+  100% { opacity: 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cursor[data-committed] { animation: none; }
+}
+
+.layer:has(> .cursor) .marker[data-bookmark-letter=""] {
+  visibility: hidden;
+}
+
 .marker {
   position: absolute;
   top: 0;

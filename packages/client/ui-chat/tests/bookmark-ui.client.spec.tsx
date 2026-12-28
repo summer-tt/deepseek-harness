@@ -1,9 +1,11 @@
 // @vitest-environment jsdom
 /** Touch-accessible actions and scope isolation in the bookmark manager. */
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { afterEach, expect, it, vi } from 'vitest'
 import { BookmarkManager } from '../src/client/bookmarks/ui/Manager.tsx'
-import { en } from '../src/client/bookmarks/ui/locale.ts'
+import { BookmarkOverlay, BookmarkPanel } from '../src/client/bookmarks/ui/Views.tsx'
+import { en, zh } from '../src/client/bookmarks/ui/locale.ts'
 import type { BookmarkAction, BookmarkSnapshot, View } from '../src/client/bookmarks/ui/types.ts'
 
 afterEach(cleanup)
@@ -30,6 +32,46 @@ function click(name: string | RegExp) {
   fireEvent.pointerDown(button)
   fireEvent.click(button)
 }
+
+it.each([en, zh])('shows only a passive positioning hint on m without changing focus', (copy) => {
+  const dispatch = vi.fn()
+  const translate: View['t'] = key => copy[key as keyof typeof en] ?? key
+  function view(prefix?: string) {
+    return <><button type="button">Transcript</button><BookmarkOverlay t={translate} dispatch={dispatch}
+      useBookmarks={select => select({ ...state, open: false, ...(prefix && { prefix }) })} /></>
+  }
+  const { rerender } = render(view())
+  const target = screen.getByRole('button')
+  target.focus()
+  rerender(view('m'))
+  const hint = screen.getByRole('status', { name: copy.position })
+  expect(document.activeElement).toBe(target)
+  expect(hint.querySelector('button, input, [tabindex]')).toBeNull()
+  expect(Array.from(hint.querySelectorAll('kbd'), key => key.textContent)).toEqual(['↑↓', '←→', 'Shift + ↑↓', 'a–z / A–Z', 'Esc'])
+  for (const word of [copy.block, copy.heading, copy.line, copy.confirm, copy.cancel]) expect(hint.textContent).toContain(word)
+  rerender(view('dm'))
+  expect(screen.queryByRole('status', { name: copy.position })).toBeNull()
+  expect(screen.getByText(copy.deleteHint)).toBeTruthy()
+  rerender(view())
+  expect(screen.queryByRole('status')).toBeNull()
+  expect(dispatch).not.toHaveBeenCalled()
+})
+
+it('keeps jump and management actions scoped to the right panel, including an empty Session', () => {
+  const dispatch = vi.fn()
+  const dismissOverlay = vi.fn()
+  const panel = (id: string) => <BookmarkPanel t={t} dispatch={dispatch} dismissOverlay={dismissOverlay}
+    sessionId={id as SessionId} useBookmarks={select => select(state)} />
+  const { rerender } = render(panel('side'))
+  expect(screen.queryByText('Main plan')).toBeNull()
+  click(/Side plan/u)
+  expect(dispatch).toHaveBeenCalledWith({ type: 'jump', id: 'a2', sessionId: 'side' })
+  rerender(panel('empty'))
+  expect(screen.getByText(en.empty)).toBeTruthy()
+  click(en.manage)
+  expect(dispatch).toHaveBeenLastCalledWith({ type: 'open', sessionId: 'empty' })
+  expect(dismissOverlay).toHaveBeenCalledTimes(2)
+})
 
 it('scopes local letters, sorts by reading order and navigates a concrete history entry', () => {
   const dispatch = mount()

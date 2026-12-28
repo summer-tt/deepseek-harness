@@ -5,6 +5,7 @@ import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type { Bookmark, BookmarkPosition, BookmarkStatus } from '../../bookmark-types.ts'
 import { adjacent, changeSet, compare, idOf, ReadingHistory, slot, type Visit } from './history.ts'
 import { installBookmarkKeys } from './keys.ts'
+import { BookmarkCursor } from './cursor.ts'
 import { en, zh, type Notice } from './locale.ts'
 import { mountMarkers } from './markers.ts'
 import { capture, containing, createNavigation, visible, type Views } from './navigation.ts'
@@ -29,6 +30,8 @@ export function installBookmarks(ctx: Context, views: Views): void {
   const nav = createNavigation(ctx, views)
   const repository = createBookmarkRepository(ctx)
   const history = new ReadingHistory()
+  const cursor = new BookmarkCursor()
+  let keys: ReturnType<typeof installBookmarkKeys> | undefined
   const status = new WeakMap<BookmarkPosition, BookmarkStatus>()
   const markers = new Map<BookmarkViewport, ReturnType<typeof mountMarkers>>()
   const lifetime = new AbortController()
@@ -83,7 +86,7 @@ export function installBookmarks(ctx: Context, views: Views): void {
       if (parent) path.unshift(parent.displayTitle)
     }
     const view = validity === 'ok' ? current(null, p.sessionId) : undefined
-    const preview = view && manager ? getPositionPreview(view.root, p) : undefined
+    const preview = view && (manager || letter) ? getPositionPreview(view.root, p) : undefined
     return {
       id, letter, sessionId: p.sessionId, title: summary?.displayTitle ?? letter,
       ...(path.length && { path: path.join(' › ') }), ...(preview && { preview }), ...(!hidden && note && { note }),
@@ -124,9 +127,10 @@ export function installBookmarks(ctx: Context, views: Views): void {
     publish()
   }
 
-  function open(view: BookmarkViewport | undefined, selected?: string, target?: Element): void {
+  function open(view: BookmarkViewport | undefined, selected?: string, target?: Element, chosen?: BookmarkPosition): void {
     const opener = document.activeElement
-    manager = { visit: view && capture(view, nav.router, target), opener, selected, baseline: repository.getSnapshot() }
+    const visit = chosen ? { position: chosen, ratio: chosen.ratio ?? 0.5 } : view && capture(view, nav.router, target)
+    manager = { visit, opener, selected, baseline: repository.getSnapshot() }
     publish()
     refreshStatus()
   }
@@ -166,6 +170,7 @@ export function installBookmarks(ctx: Context, views: Views): void {
 
   function updateViews(): void {
     const list = views.bookmarkViewports()
+    if (cursor.view && !list.includes(cursor.view)) { cursor.cancel(false); keys?.cancel() }
     for (const [v, layer] of markers) if (!list.includes(v)) { layer.dispose(); markers.delete(v) }
     for (const v of list) if (!markers.has(v)) {
       markers.set(v, mountMarkers(v.root, v.scrollport, (letter, _anchor, target?: Element) => {
@@ -219,7 +224,7 @@ export function installBookmarks(ctx: Context, views: Views): void {
     finally { saving = false; publish() }
   }
 
-  async function edit(action: BookmarkAction, mark?: Bookmark): Promise<void> {
+  async function edit(action: BookmarkAction, mark?: Bookmark, chosen?: BookmarkPosition): Promise<void> {
     if (action.type === 'undo') { await repository.undo(); notify('undone'); return }
     if (action.type === 'delete') {
       if (!mark) {  notify('empty'); return }
@@ -229,7 +234,7 @@ export function installBookmarks(ctx: Context, views: Views): void {
     }
     const letter = action.letter ?? mark?.letter
     if (!letter || !/^[a-zA-Z]$/u.test(letter)) {  notify('invalid'); return }
-    const position = action.type === 'set' || action.type === 'move' ? origin(null, action.sessionId)?.position : mark?.position
+    const position = chosen ?? (action.type === 'set' || action.type === 'move' ? origin(null, action.sessionId)?.position : mark?.position)
     if (!position) {  notify('choose'); return }
     const marks = manager?.baseline ?? repository.getSnapshot()
     const old = mark ?? marks.find(m => idOf(m) === slot(letter, position.sessionId))
@@ -237,12 +242,17 @@ export function installBookmarks(ctx: Context, views: Views): void {
       const result = await nav.check(position, lifetime.signal)
       if (result !== 'ok' && result !== 'pending') {  notify(result); return }
       if (old && old.position.sessionId === position.sessionId && compare(old.position, position) === 0
-        && old.position.fingerprint === position.fingerprint) return
+        && old.position.fingerprint === position.fingerprint && old.position.ratio === position.ratio) {
+        notify('saved', letter)
+        return
+      }
     }
     const note = action.type === 'note' ? action.note?.trim() : old?.note
     const after: Bookmark = { position, letter, updatedAt: Date.now(), ...(note && { note }) }
     if (lifetime.signal.aborted) return
     await repository.apply(changeSet(marks, old, after))
+    const view = current(null, position.sessionId)
+    if (view && !cursor.view && (action.type === 'set' || action.type === 'move')) cursor.remember(view, position)
     if (manager) manager.selected = idOf(after)
     notify(old ? 'moved' : 'saved', letter)
   }
@@ -256,13 +266,13 @@ export function installBookmarks(ctx: Context, views: Views): void {
     const candidates: Visit[] = []
     if (trail) candidates.push(...[...trail].reverse())
     else if (from && (type === 'previous' || type === 'next')) {
-      candidates.push(...adjacent(repository.getSnapshot(), from.position, type === 'next' ? 1 : -1).map(position => ({ position, ratio: 0.25 })))
+      candidates.push(...adjacent(repository.getSnapshot(), from.position, type === 'next' ? 1 : -1).map(position => ({ position, ratio: position.ratio ?? 0.25 })))
     } else if (type === 'return' && history.previous) candidates.push(history.previous)
     else if (type === 'history' && action.id) {
       const entry = visits.get(action.id)
       if (entry) candidates.push(entry)
     }
-    else if (mark) candidates.push({ position: mark.position, ratio: 0.25 })
+    else if (mark) candidates.push({ position: mark.position, ratio: mark.position.ratio ?? 0.25 })
     if (!candidates.length) {  notify(type === 'jump' ? 'empty' : 'end'); return }
     navigation?.abort()
     const request = new AbortController()
@@ -285,6 +295,7 @@ export function installBookmarks(ctx: Context, views: Views): void {
           status.set(to.position, to.position.pending ? 'pending' : 'ok')
           active = view
           manager = undefined
+          cursor.remember(view, to.position)
           if (from) history.record(from, to, trail)
           notice = undefined
           publish()
@@ -337,11 +348,17 @@ export function installBookmarks(ctx: Context, views: Views): void {
     active = current(element)
     const sessionId = departure?.position.sessionId ?? active?.sessionId
     if (!sessionId) {  notify('choose'); return }
-    if (sequence === 'm?') {  dispatch({ type: 'open', sessionId }); return }
+    if (sequence === 'm?') { open(active, undefined, undefined, cursor.take()); return }
     if (sequence === "''") {  dispatch({ type: 'return' }); return }
     if (sequence === '[m' || sequence === ']m') {  dispatch({ type: sequence === '[m' ? 'previous' : 'next' }); return }
     const letter = sequence.slice(-1)
-    if (sequence.startsWith('m')) {  dispatch({ type: 'set', letter, sessionId }); return }
+    if (sequence.startsWith('m') && prefix === 'm') {
+      const position = cursor.take()
+      if (!position || position.sessionId !== sessionId) { notify('choose'); return }
+      void write(() => edit({ type: 'set', letter, sessionId }, undefined, position))
+      return
+    }
+    if (sequence.startsWith('m')) { dispatch({ type: 'set', letter, sessionId }); return }
     dispatch({ type: sequence.startsWith('d') ? 'delete' : 'jump', id: slot(letter, sessionId) })
   }
 
@@ -350,6 +367,7 @@ export function installBookmarks(ctx: Context, views: Views): void {
     const input = (event: Event) => {
       const target = event.target
       if (!(target instanceof Element) || target.closest('[data-bookmark-ui]')) return
+      if (cursor.view && event.type !== 'focusin') keys?.cancel()
       if (event.type !== 'focusin') navigation?.abort()
       const view = containing(views, target)
       if (view && active !== view) { active = view; schedule() }
@@ -357,6 +375,13 @@ export function installBookmarks(ctx: Context, views: Views): void {
     for (const name of ['wheel', 'pointerdown', 'touchstart', 'focusin']) {
       document.addEventListener(name, input, { capture: true, signal: lifetime.signal, passive: true })
     }
+    document.addEventListener('dsh:chat-search-landed', (event) => {
+      if (!(event.target instanceof Element)) return
+      const view = containing(views, event.target)
+      if (!view) return
+      const hit = capture(view, nav.router, event.target)
+      if (hit) cursor.remember(view, hit.position, false)
+    }, { signal: lifetime.signal })
     const off = [views.subscribeBookmarkViewports(updateViews), repository.subscribe(() => {
       watchPending(); schedule(); refreshStatus()
     }), ctx.workspaces.list.subscribe(schedule), ctx.sessions.list.subscribe(schedule), ctx.locale.subscribe(schedule)]
@@ -364,15 +389,30 @@ export function installBookmarks(ctx: Context, views: Views): void {
     refreshStatus()
     return () => {
       lifetime.abort(); navigation?.abort(); validating?.abort(); pendingObserver?.disconnect()
+      cursor.dispose()
       clearTimeout(timer); cancelAnimationFrame(frame)
       for (const stop of off) stop()
       for (const layer of markers.values()) layer.dispose()
       return repository.dispose()
     }
   }, 'chat: bookmark navigation')
-  ctx.effect(() => installBookmarkKeys(ctx, {
-    label: () => t('sequence'), enabled: target => !manager && !!current(target), run: command,
-    hint: (value) => { prefix = value ?? undefined; publish() },
-  }), 'chat: bookmark keys')
+  ctx.effect(() => {
+    keys = installBookmarkKeys(ctx, {
+      label: () => t('sequence'), enabled: target => !manager && !!current(target), run: command,
+      move: (direction) => { cursor.move(direction) },
+      hint: (value, target) => {
+        if (value === 'm') {
+          navigation?.abort()
+          notice = undefined
+          active = current(target)
+          const initial = active && capture(active, nav.router)
+          if (active && initial) cursor.start(active, initial.position)
+        } else cursor.cancel()
+        prefix = value ?? undefined
+        publish()
+      },
+    })
+    return keys
+  }, 'chat: bookmark keys')
   registerBookmarkUI(ctx, { getSnapshot: () => state.getSnapshot(), subscribe: fn => state.subscribe(fn), dispatch })
 }

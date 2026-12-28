@@ -22,6 +22,7 @@ const bookmark = z.strictObject({
     key: identifier,
     part: identifier.optional(),
     offset: coordinate,
+    ratio: z.number().min(0).max(1).optional(),
     fingerprint: z.string().regex(/^[0-9a-f]{16}$/),
     pending: z.boolean().optional(),
     disclosures: z.array(identifier).max(64).optional(),
