@@ -153,7 +153,7 @@ export function ConversationSessionHeader({
   const currentInMore = moreTabs.some(tab => tab.id === active?.id)
   return (
     <>
-      <div className={css.titleRow}>
+      <div className={css.titleRow} data-conversation-title-row="">
         {!hideChrome && (
           <>
             <div className={css.titleCluster}>
@@ -166,7 +166,7 @@ export function ConversationSessionHeader({
                   // base.css) and leave the title inert for dragging too.
                   const title = last
                     ? (
-                      <span className={clsx(css.crumb, css.crumbCurrent)}>
+                      <span className={clsx(css.crumb, css.crumbCurrent)} title={summary.displayTitle}>
                         {summary.displayTitle}
                       </span>
                     )
@@ -211,11 +211,11 @@ export function ConversationSessionHeader({
                 })}
                 {ancestry.length === 0 && <span className={css.crumbCurrent}>{sessionId}</span>}
               </nav>
-              <div className={css.headerActions}>
+              <div className={css.headerActions} data-conversation-header-actions="">
                 {renderSlot('conversation.session.header.actions', {})}
               </div>
             </div>
-            <div className={css.headerUtilities}>
+            <div className={css.headerUtilities} data-conversation-header-utilities="">
               {renderSlot('conversation.session.header.utilities', {})}
               {renderFactorySlot('contextMenu.button', {
                 target: { kind: 'sessionHeader', value: { sessionId } },

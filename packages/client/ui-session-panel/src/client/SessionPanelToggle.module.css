@@ -153,6 +153,16 @@
   margin-inline-start: 0;
 }
 
+@container (max-width: 680px) {
+  .title {
+    display: none;
+  }
+
+  .part > * {
+    padding-inline: 6px;
+  }
+}
+
 /* A title on show shares its count's baseline: centered apart, their two type
    sizes round to baselines up to a pixel apart. Its line then carries no
    leading, which places the pair above where the count's own line would put

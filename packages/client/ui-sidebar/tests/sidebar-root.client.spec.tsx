@@ -513,6 +513,7 @@ it('wires the shell.leading controls to the shared sidebar actions', () => {
   fireEvent.click(screen.getByRole('button', { name: en['toggle.open'] }))
   expect(toggleSidebar).toHaveBeenCalledOnce()
   expect(trackEntryClick).not.toHaveBeenCalled()
+  expect(screen.getByRole('button', { name: en['session.new.label'] }).hasAttribute('data-header-new-session')).toBe(true)
   fireEvent.click(screen.getByRole('button', { name: en['session.new.label'] }))
   expect(startSession).toHaveBeenCalledOnce()
   // The window-chrome New Session control reports a titlebar click before starting the Session.
