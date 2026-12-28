@@ -348,8 +348,8 @@ describe('web e2e: composer navigation scroll', () => {
     })
   }, 180_000)
 
-  it('jumps to the bottom of the only turn from the top, middle and bottom and follows new content', async () => {
-    await withFixture('web-e2e-composer-only-turn', async (page, tripwire) => {
+  it.each([SINGLE, MULTIPLE])('jumps to the bottom from the top, middle and bottom and follows new content ($turns turns)', async (fixture) => {
+    await withFixture(`web-e2e-composer-long-reply-${fixture.turns}`, async (page, tripwire) => {
       await prepareComposer(page)
       const { after: first } = await pressComposerKey(page, TURN_FIRST)
       expect(first.top).toBeLessThanOrEqual(TOLERANCE)
@@ -370,8 +370,7 @@ describe('web e2e: composer navigation scroll', () => {
       await jumpToBottom('middle')
       const bottom = await jumpToBottom('bottom')
 
-      // Grow the same rendered response without starting a second turn.
-      await page.locator('[data-conversation-scroll]').getByText(SINGLE.markers.assistant(1)).evaluate((element) => {
+      await page.locator('[data-conversation-scroll]').getByText(fixture.markers.assistant(fixture.turns)).evaluate((element) => {
         element.append(' Additional response text.'.repeat(100))
       })
       await settle(page)
@@ -381,24 +380,7 @@ describe('web e2e: composer navigation scroll', () => {
       expectComposerPreserved(grown, 'growing response')
       expect(tripwire.pageErrors).toEqual([])
       expect(tripwire.warnings).toEqual([])
-    }, SINGLE)
-  }, 180_000)
-
-  it('lands at the final prompt when a multi-turn chat ends with a long reply', async () => {
-    await withFixture('web-e2e-composer-long-last-turn', async (page, tripwire) => {
-      await prepareComposer(page)
-      await pressComposerKey(page, TURN_FIRST)
-      const { after } = await pressComposerKey(page, TURN_LAST)
-      const port = page.locator('[data-conversation-scroll]')
-      const prompt = port.getByText(MULTIPLE.markers.user(2))
-      const y = await prompt.evaluate(element => element.getBoundingClientRect().top
-        - element.closest('[data-conversation-scroll]')!.getBoundingClientRect().top)
-      expect(y).toBeGreaterThanOrEqual(0)
-      expect(y).toBeLessThanOrEqual(160)
-      expect(after.max - after.top).toBeGreaterThan(after.height)
-      expect(tripwire.pageErrors).toEqual([])
-      expect(tripwire.warnings).toEqual([])
-    }, MULTIPLE)
+    }, fixture)
   }, 180_000)
 
   it.each(['transcript', 'body'] as const)(

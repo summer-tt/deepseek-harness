@@ -22,7 +22,7 @@ const PROTECTED_SELECTOR = [
  * @returns the disposer for all four commands.
  */
 export function installTurnShortcuts(shortcuts: Pick<Shortcuts, 'register'>, turnTargets: ReadonlySet<ChatTurnTarget>,
-  t: (key: `chat.turn.${TurnRailCommand}`) => string): () => void {
+  t: (key: `chat.turn.${TurnRailCommand}` | 'chat.toBottom') => string): () => void {
   const resolveTurnTarget = (element: Element | null, editable: boolean): ChatTurnTarget | undefined => {
     const mounted = [...turnTargets].filter(target => target.element.isConnected)
     if (editable) {
@@ -69,7 +69,7 @@ export function installTurnShortcuts(shortcuts: Pick<Shortcuts, 'register'>, tur
       const id = `chat.turn.${entry.command}` as const
       const command: ShortcutCommand = {
         id: id as ShortcutCommandId,
-        label: () => t(id),
+        label: () => t(entry.command === 'last' ? 'chat.toBottom' : id),
         aliases: entry.aliases,
         defaults: {
           'desktop:macos': { code: entry.code, modifiers: ['control'] },
