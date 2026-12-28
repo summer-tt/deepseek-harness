@@ -1,7 +1,9 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import { capturePosition, getPositionPreview, resolveCharacter, restorePosition, settlePosition } from '../src/client/bookmarks/position.ts'
+import {
+  capturePosition, getPositionPreview, movePosition, resolveCharacter, restorePosition, settlePosition, viewport,
+} from '../src/client/bookmarks/position.ts'
 import { mountMarkers } from '../src/client/bookmarks/markers.ts'
 
 const source = { sessionId: 'test' as SessionId, variant: 'main' as const }
@@ -60,25 +62,66 @@ it('uses the normalized selection start across inline spans and honors a clicked
   expect(restorePosition(row, root, selected)).toBe(false)
 })
 
-it('places the reading line above the composer and resolves the character after code highlighting', () => {
+it('skips screen reader announcements beside turn process buttons even when their ranges have height', () => {
+  const { root, row } = fixture()
+  const announcement = document.createElement('span')
+  announcement.setAttribute('role', 'status')
+  announcement.setAttribute('aria-live', 'polite')
+  announcement.textContent = 'Turn finished'
+  const control = document.createElement('button')
+  control.dataset.turnProcess = '3'
+  control.textContent = 'Completed in 1s'
+  row.replaceChildren(announcement, control)
+  expect(capturePosition(root, root, source)).toBeUndefined()
+})
+
+it('centers above the composer, restores relative height, and supports legacy quarter-height positions', () => {
   const { root, row, p } = fixture()
   const composer = document.createElement('div')
   composer.dataset.composerSeat = ''
   composer.getBoundingClientRect = () => box(300, 100)
   root.append(composer)
   const code = document.createElement('pre')
-  code.textContent = 'ab\ncd\nef'
+  code.textContent = 'ab\ncd\nef\nghi'
   p.replaceWith(code)
+  expect(viewport(root)).toEqual({ top: 0, bottom: 300, line: 150 })
   const position = capturePosition(root, root, source)
   if (!position) throw new Error('code missing')
-  expect(position.offset).toBe(3)
+  expect(position.offset).toBe(7)
+  expect(position.ratio).toBe(0.5)
   const token = document.createElement('span')
-  token.textContent = 'cd\nef'
+  token.textContent = 'cd\nef\nghi'
   code.replaceChildren('ab\n', token)
-  expect(resolveCharacter(row, position)?.range.toString()).toBe('c')
+  expect(resolveCharacter(row, position)?.range.toString()).toBe('f')
   Range.prototype.getBoundingClientRect = () => box(300)
   expect(restorePosition(row, root, position)).toBe(true)
+  expect(root.scrollTop).toBe(150)
+  root.scrollTop = 0
+  const { ratio: _ratio, ...legacy } = position
+  expect(restorePosition(row, root, legacy)).toBe(true)
   expect(root.scrollTop).toBe(225)
+})
+
+it('honors a selection before paging but ignores it when explicitly recentering', () => {
+  const { root, row, p } = fixture()
+  const text = document.createTextNode('center')
+  const block = document.createElement('h3')
+  block.append(text)
+  row.append(block)
+  Range.prototype.getBoundingClientRect = function () {
+    return box(this.startContainer === text ? 190 : 80)
+  }
+  const selected = document.getSelection()
+  selected?.setBaseAndExtent(p.firstChild!, 2, p.firstChild!, 4)
+  expect(capturePosition(root, root, source)).toMatchObject({ offset: 2, ratio: 0.2 })
+  const cursor = capturePosition(root, root, source, undefined, true)
+  expect(cursor).toMatchObject({ offset: 6, ratio: 190 / 400 })
+  expect(selected?.toString()).toBe('cd')
+  expect(root.scrollTop).toBe(0)
+  if (!cursor) throw new Error('No recentered position')
+  root.getBoundingClientRect = () => box(30, 200)
+  expect(restorePosition(row, root, cursor)).toBe(true)
+  expect(root.scrollTop).toBe(65)
 })
 
 it('aligns a nested output before moving the outer scrollport and excludes secrets and banners', () => {
@@ -97,6 +140,7 @@ it('aligns a nested output before moving the outer scrollport and excludes secre
   p.style.overflowY = 'auto'
   p.getBoundingClientRect = () => box(150, 80)
   Object.defineProperties(p, { clientHeight: { value: 80 }, scrollHeight: { value: 400 } })
+  Range.prototype.getBoundingClientRect = () => box(100)
   const position = capturePosition(root, root, source, p)
   if (!position) throw new Error('output missing')
   expect(position.disclosures).toEqual(['result', 'subcall'])
@@ -107,6 +151,60 @@ it('aligns a nested output before moving the outer scrollport and excludes secre
   expect(root.scrollTop).toBe(70)
   row.hidden = true
   expect(getPositionPreview(root, position)).toBeUndefined()
+})
+
+it('moves by block, visual line, heading and visible edge without marking controls', () => {
+  const { root, row } = fixture()
+  row.innerHTML = '<h2>First</h2><p>one <strong>two three</strong></p><button>copy</button><p>last</p><h2>Next</h2>'
+  const top = new Map([['First', 10], ['one ', 160], ['two three', 160], ['last', 300], ['Next', 415]])
+  Range.prototype.getBoundingClientRect = function () {
+    const start = (top.get(this.startContainer.textContent ?? '') ?? 0) - root.scrollTop
+    if (this.startContainer.textContent !== 'two three') return box(start)
+    if (this.startOffset >= 4) return box(start + 30)
+    return box(start, this.endOffset > 4 ? 50 : 20)
+  }
+  const current = capturePosition(root, root, source)
+  if (!current) throw new Error('No visible position')
+  expect(current).toMatchObject({ offset: 13, ratio: 190 / 400 })
+  const move = (direction: Parameters<typeof movePosition>[3]) => movePosition(root, root, current, direction)
+  for (const direction of ['home', 'up', 'headingUp'] as const) expect(move(direction)?.offset).toBe(0)
+  for (const direction of ['down', 'lineDown', 'end'] as const) expect(move(direction)?.offset).toBe(18)
+  const previous = move('lineUp')
+  if (!previous) throw new Error('Missing previous line')
+  expect(previous.offset).toBe(5)
+  expect(movePosition(root, root, previous, 'lineDown')?.offset).toBe(13)
+  expect(root.scrollTop).toBe(0)
+  const next = move('headingDown')
+  if (!next) throw new Error('Missing next heading')
+  expect(next).toMatchObject({ offset: 22, ratio: 380 / 400 })
+  expect(root.scrollTop).toBe(35)
+  expect(movePosition(root, root, next, 'down')).toBeUndefined()
+  expect(movePosition(root, root, next, 'headingDown')).toBeUndefined()
+})
+
+it('crosses mounted rows, skips invalid anchors and scrolls inner output only as far as needed', () => {
+  const { root, row, p } = fixture()
+  p.style.overflowY = 'auto'
+  p.getBoundingClientRect = () => box(150, 60)
+  Object.defineProperties(p, { clientHeight: { value: 60 }, scrollHeight: { value: 120 } })
+  const other = document.createElement('div')
+  other.dataset.chatNodeKey = 'other'
+  other.innerHTML = '<p>Other</p>'
+  root.append(other.cloneNode(true), other)
+  other.dataset.chatReadingSeq = '27'
+  Range.prototype.getBoundingClientRect = function () {
+    if (!row.contains(this.startContainer)) return box(340)
+    return box(150 + this.startOffset * 20 - p.scrollTop, (this.endOffset - this.startOffset) * 20)
+  }
+  const current = capturePosition(root, root, source)
+  if (!current) throw new Error('No visible position')
+  expect(current.offset).toBe(2)
+  expect(movePosition(root, root, current, 'lineDown')).toMatchObject({ offset: 3, ratio: 190 / 400 })
+  expect(p.scrollTop).toBe(20)
+  expect(root.scrollTop).toBe(0)
+  expect(movePosition(root, root, current, 'down')).toMatchObject({ key: 'other', seq: 27, offset: 0 })
+  row.dataset.chatReadingSeq = '30'
+  expect(movePosition(root, root, current, 'down')).toBeUndefined()
 })
 
 it('promotes a live offset only on matching text and anchor, including after an append', () => {

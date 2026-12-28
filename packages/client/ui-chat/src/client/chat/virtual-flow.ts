@@ -448,6 +448,7 @@ export function useVirtualFlow(entries: readonly RenderEntry[], nodes: ChatNodeS
           if (request.ready) request.ready(row)
           else if (history) scroller.scrollTop += row.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 24
           else column[VIRTUAL_SCROLL]?.found(row)
+          if (request.search && !request.ready) row.dispatchEvent(new Event('dsh:chat-search-landed', { bubbles: true }))
         }
         const hidden = mounted() ?? root.querySelector<HTMLElement>('[data-step-process-body]')
         // Keep the window pinned across disclosure commits, even if the member has no box yet.
