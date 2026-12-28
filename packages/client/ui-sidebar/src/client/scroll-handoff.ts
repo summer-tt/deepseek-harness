@@ -12,6 +12,7 @@
  * WebKit and Firefox do not autoscroll a section scroller nested in the viewport.
  */
 import type { RefCallback } from 'react'
+import { windowViewStorage } from '@deepseek-ai/dsh-client-store'
 import type { SectionScroller, UseSectionScroller } from './contract/slots.ts'
 
 /** Sidebar-owned state of one hand-off. */
@@ -101,6 +102,63 @@ function atEnd(viewport: HTMLElement): boolean {
   return viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop < 1
 }
 
+/** Restore both halves of the scroll gesture only while the wide list is mounted. */
+function rememberPosition(viewport: HTMLElement, list: HTMLElement) {
+  const desktop = (globalThis as typeof globalThis & { dshDesktop?: { windowRestore?: { id: string; layout: boolean } } }).dshDesktop
+  if (!desktop?.windowRestore?.id || !desktop.windowRestore.layout) return
+  const storage = windowViewStorage()
+  if (!storage) return
+  const key = 'dsh.layout.sidebar.scroll'
+  let saved: unknown
+  try { saved = JSON.parse(storage.getItem(key) ?? 'null') } catch { /* Ignore damaged snapshots. */ }
+  const positions = Array.isArray(saved) && saved.length === 2 && saved.every(n => Number.isFinite(n) && n >= 0)
+    ? saved as [number, number] : undefined
+  let observer: MutationObserver | undefined
+  const cancel = () => {
+    observer?.disconnect()
+    observer = undefined
+  }
+  if (positions) {
+    // Workspace rows can arrive after the remote Host connects. Avoid replacing
+    // the saved position with the clamped offset of an empty or partial list.
+    const restore = () => {
+      viewport.scrollTop = positions[0]
+      list.scrollTop = positions[1]
+      if (Math.abs(viewport.scrollTop - positions[0]) < 1 && Math.abs(list.scrollTop - positions[1]) < 1) cancel()
+    }
+    observer = new MutationObserver(restore)
+    observer.observe(viewport, { childList: true, subtree: true })
+    restore()
+  }
+  let timer: number | undefined
+  let pending: string | undefined
+  const flush = () => {
+    window.clearTimeout(timer)
+    if (pending === undefined) return
+    try { storage.setItem(key, pending) } catch { /* Scrolling must survive quota errors. */ }
+    pending = undefined
+  }
+  const record = () => {
+    if (observer) return
+    pending = JSON.stringify([viewport.scrollTop, list.scrollTop])
+    window.clearTimeout(timer)
+    timer = window.setTimeout(flush, 150)
+  }
+  const gestures = ['wheel', 'pointerdown', 'keydown', 'dragover']
+  for (const type of gestures) viewport.addEventListener(type, cancel, true)
+  viewport.addEventListener('scroll', record)
+  list.addEventListener('scroll', record)
+  window.addEventListener('pagehide', flush)
+  return { cancel, release() {
+    cancel()
+    flush()
+    for (const type of gestures) viewport.removeEventListener(type, cancel, true)
+    viewport.removeEventListener('scroll', record)
+    list.removeEventListener('scroll', record)
+    window.removeEventListener('pagehide', flush)
+  } }
+}
+
 /**
  * Create the hand-off for one sidebar render tree.
  * @returns The viewport ref callback and the occupant hook; both keep their identity.
@@ -108,6 +166,11 @@ function atEnd(viewport: HTMLElement): boolean {
 export function createScrollHandoff(): ScrollHandoff {
   let scroller: HTMLElement | null = null
   let viewport: HTMLElement | null = null
+  let position: ReturnType<typeof rememberPosition>
+  const bindPosition = () => {
+    position?.release()
+    position = viewport && scroller ? rememberPosition(viewport, scroller) : undefined
+  }
   let releaseViewport: (() => void) | undefined
   let lastSplit = Number.NEGATIVE_INFINITY
   const handle = (viewport: HTMLElement, event: WheelEvent): void => {
@@ -159,9 +222,10 @@ export function createScrollHandoff(): ScrollHandoff {
     frame = requestAnimationFrame((time) => { step(viewport, time) })
   }
   const sectionScroller: SectionScroller = {
-    bindScrollerRef: (element) => { scroller = element },
+    bindScrollerRef: (element) => { scroller = element; bindPosition() },
     revealRow: (row) => {
       if (viewport === null || scroller === null || !scroller.contains(row)) return
+      position?.cancel()
       const outer = viewport.getBoundingClientRect()
       const inner = scroller.getBoundingClientRect()
       const outerTop = outer.top + viewport.clientTop
@@ -179,6 +243,7 @@ export function createScrollHandoff(): ScrollHandoff {
       releaseViewport?.()
       releaseViewport = undefined
       viewport = element
+      bindPosition()
       if (element === null) return
       const onWheel = (event: WheelEvent): void => { handle(element, event) }
       const onDragOver = (event: DragEvent): void => { dragOver(element, event) }

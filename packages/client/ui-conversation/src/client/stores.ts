@@ -7,6 +7,51 @@ import { parseStoredDraft } from './draft.ts'
 
 const CONVERSATION_STORE_KEY = 'dsh.conversation'
 
+function initialConversation(): ConversationStoreState {
+  return { draft: '', view: null, viewRequest: null }
+}
+
+// Only the selected tab is a restart preference. Keep drafts and one-shot
+// requests in their original storage and use the same read path before mount.
+function conversationStorage(): Storage | undefined {
+  const storage = windowViewStorage()
+  const desktop = (globalThis as typeof globalThis & { dshDesktop?: { windowRestore?: { id: string; reading: boolean } } }).dshDesktop
+  if (!storage || !desktop?.windowRestore?.id || !desktop.windowRestore.reading) return storage
+  const viewKey = (key: string) => `dsh.reading.view.v1.${key.slice(CONVERSATION_STORE_KEY.length + 1)}`
+  let lastView: string | null = null
+  return {
+    get length() { return storage.length },
+    key: index => storage.key(index),
+    clear: () => { storage.clear() },
+    getItem: (key) => {
+      const raw = storage.getItem(key)
+      try {
+        const saved = storage.getItem(viewKey(key))
+        if (saved === null) return raw
+        const view: unknown = JSON.parse(saved)
+        if (typeof view !== 'string' || !view) return raw
+        lastView = view
+        const state: unknown = raw === null ? initialConversation() : JSON.parse(raw)
+        if (typeof state !== 'object' || state === null) return raw
+        return JSON.stringify({ ...state, view })
+      } catch { return raw }
+    },
+    setItem: (key, raw) => {
+      storage.setItem(key, raw)
+      const { view } = JSON.parse(raw) as ConversationStoreState
+      if (view === lastView) return
+      if (view === null) storage.removeItem(viewKey(key))
+      else storage.setItem(viewKey(key), JSON.stringify(view))
+      lastView = view
+    },
+    removeItem: (key) => {
+      storage.removeItem(key)
+      storage.removeItem(viewKey(key))
+      lastView = null
+    },
+  }
+}
+
 /** Declared write set for the Conversation shell. */
 type ConversationActions = {
   setDraft: (draft: ConversationStoreState, text: DraftInput) => void
@@ -21,7 +66,7 @@ type ConversationActions = {
  */
 export function createConversationStore(): EngineStoreHandle<ConversationStoreState, ConversationActions> {
   return defineStore({
-    init: (): ConversationStoreState => ({ draft: '', view: null, viewRequest: null }),
+    init: initialConversation,
     persist: CONVERSATION_STORE_KEY,
     actions: {
       setDraft: (d, text: DraftInput) => { d.draft = text },
@@ -32,7 +77,7 @@ export function createConversationStore(): EngineStoreHandle<ConversationStoreSt
       },
       completeViewRequest: (d) => { d.viewRequest = null },
     },
-  }, windowViewStorage)
+  }, conversationStorage)
 }
 
 /**
@@ -77,7 +122,7 @@ export function readConversationDraft(sessionId: SessionId): DraftSnapshot {
  */
 export function readConversationViewPreference(sessionId: SessionId): string | null {
   try {
-    const raw = windowViewStorage()?.getItem(`${CONVERSATION_STORE_KEY}.${sessionId}`)
+    const raw = conversationStorage()?.getItem(`${CONVERSATION_STORE_KEY}.${sessionId}`)
     if (raw == null) return null
     const stored: unknown = JSON.parse(raw)
     if (typeof stored !== 'object' || stored === null || !('view' in stored)) return null

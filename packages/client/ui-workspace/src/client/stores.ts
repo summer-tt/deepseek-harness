@@ -5,7 +5,7 @@
  * register() receives the factory and the browser derives its PropsStore
  * share from the return type.
  */
-import { defineStore, type EngineStoreHandle } from '@deepseek-ai/dsh-client-store'
+import { defineStore, windowViewStorage, type EngineStoreHandle } from '@deepseek-ai/dsh-client-store'
 import type { SessionListState } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { reconcileManualOrder, type ArchivedFilter, type SessionRowState } from './tree.ts'
@@ -88,11 +88,20 @@ function retainAccounts<T>(records: Record<string, T>, retained: ReadonlySet<str
   return Object.fromEntries(Object.entries(records).filter(([key]) => retained.has(key)))
 }
 
+/** Resolve the current window's startup options.
+ * @returns The Desktop window's restore policy, absent for Web and older shells.
+ */
+export function windowRestorePolicy(): { id: string; layout?: boolean } | undefined {
+  const desktop = (globalThis as typeof globalThis & { dshDesktop?: { windowRestore?: { id: string; layout?: boolean } } }).dshDesktop
+  return desktop?.windowRestore?.id ? desktop.windowRestore : undefined
+}
+
 /**
  * Create the workspace browser viewing store handle.
  * @returns the store handle (spec + type + identity + factory in one).
  */
 export function createWorkspaceViewStore(): EngineStoreHandle<WorkspaceViewState, WorkspaceViewActions> {
+  const scoped = windowRestorePolicy()?.layout === true
   return defineStore({
     init: (): WorkspaceViewState => ({
       groupBy: 'workspace',
@@ -101,7 +110,7 @@ export function createWorkspaceViewStore(): EngineStoreHandle<WorkspaceViewState
       sessionOrderByAccount: {},
       archivedFilter: 'default',
     }),
-    persist: 'dsh.workspace.view.v5',
+    persist: scoped ? 'dsh.layout.workspace.view.v5' : 'dsh.workspace.view.v5',
     actions: {
       setGroupBy: (d, mode: SessionGroupBy) => { d.groupBy = mode },
       setOrderBy: (d, mode: SessionOrderBy, initialOrders) => {
@@ -147,7 +156,7 @@ export function createWorkspaceViewStore(): EngineStoreHandle<WorkspaceViewState
       },
       setArchivedFilter: (d, filter: ArchivedFilter) => { d.archivedFilter = filter },
     },
-  })
+  }, scoped ? windowViewStorage : undefined)
 }
 
 /** The bound write set of one viewing-store instance (what the UiWorkspace service drives). */

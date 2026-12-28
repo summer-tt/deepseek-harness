@@ -413,7 +413,9 @@ export function apply(ctx: Context): void {
             if (session.getSnapshot().historyEpoch !== epoch) return EMPTY_CHAT_SCROLL
             const existing = positions.get(occurrence)
             if (existing !== undefined && existing.epoch === epoch) return existing.memory
-            const memory = chatReadingPosition(session, epoch, occurrence)
+            const memory = chatReadingPosition(session, epoch, occurrence, {
+              sessionId, current: () => ctx.sessions.binding(sessionId) === binding,
+            })
             positions.set(occurrence, { epoch, memory })
             return memory
           },

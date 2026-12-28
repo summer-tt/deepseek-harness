@@ -200,7 +200,11 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
     const targetLifetime = new AbortController()
     scope.effect(() => () => { targetLifetime.abort() }, 'ui-workspace: Hero destination')
     const hero: HeroHostInjected = {
-      hooks: { heroHosts: hosts.directory, openingHero: uiWorkspace.hero.view, emptyHero: uiWorkspace.emptyHero },
+      hooks: {
+        heroHosts: hosts.directory, openingHero: uiWorkspace.hero.view, emptyHero: uiWorkspace.emptyHero,
+        waitingSession: uiWorkspace.waitingSession,
+      },
+      cancelRestore: () => { uiWorkspace.openSessionDraft() },
       owner: id => hosts.forSession(id)?.ref,
       resolveHost: ref => hosts.resolve(ref),
       readTargets: async (ref, signal) => {

@@ -3,7 +3,8 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type { PropsRenderSlots, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { act, fireEvent, screen, within } from '@testing-library/react'
-import { afterAll, beforeAll, expect, vi } from 'vitest'
+import { afterAll, beforeAll, expect, onTestFinished, vi } from 'vitest'
+import type { RestoreBridge } from '../src/client/restore-source.ts'
 import {
   ClientRoster, createClientTest, webApp, type TestClient,
 } from '@deepseek-ai/dsh-client-test-runtime/src/assembly/index.ts'
@@ -97,6 +98,62 @@ function groupsOf(client: TestClient) {
   if (face?.hooks === undefined) throw new Error('General section did not inject its group source')
   return face.hooks.groups
 }
+
+it('controls Desktop window recovery through the local bridge and confirms clearing', async ({ mock, start }) => {
+  const status: Awaited<ReturnType<RestoreBridge['status']>> = {
+    mode: 'all', geometry: true, layout: true, reading: true, count: 3, savedAt: 1234000,
+  }
+  const bridge = {
+    status: vi.fn<RestoreBridge['status']>().mockImplementation(async () => ({ ...status })),
+    configure: vi.fn<RestoreBridge['configure']>().mockImplementation(async (patch) => { Object.assign(status, patch) }),
+    action: vi.fn<RestoreBridge['action']>().mockImplementation(async (name) => {
+      if (name === 'clear') Object.assign(status, { count: 0, savedAt: 0 })
+    }),
+  }
+  vi.stubGlobal('dshDesktop', { protocolVersion: 1, windowRestore: bridge })
+  onTestFinished(() => { vi.unstubAllGlobals() })
+  mock.remote.settings.describe.mockResolvedValue(ok({
+    writable: true, hasDocument: false, namespaces: [localeView('zh'), {
+      ns: WELCOME_NOTICE_SETTINGS_NAMESPACE, schema: {}, value: { [WELCOME_NOTICE_ACK_FIELD]: WELCOME_NOTICE_VERSION },
+      autoGenerate: true, applies: 'live', secrets: [], revision: 0,
+    }],
+  }))
+  const client = await start()
+  await client.ctx.configForms.describe().ensure()
+  expect(bridge.status).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole('button', { name: '账号菜单' }))
+  fireEvent.click(screen.getByRole('menuitem', { name: '设置' }))
+  const card = within(screen.getByRole('region', { name: '启动与恢复' }))
+  await card.findByText(/共 3 个窗口/u)
+  const click = async (name: string) => {
+    fireEvent.click(card.getByText(name))
+    await client.flush()
+  }
+  await click('打开新窗口')
+  expect(card.getByRole('switch', { name: '恢复窗口位置和大小' }).hasAttribute('disabled')).toBe(true)
+  await click('仅恢复上次活动的窗口')
+  for (const toggle of card.getAllByRole('switch')) {
+    fireEvent.click(toggle)
+    await client.flush()
+  }
+  expect(bridge.configure.mock.calls).toEqual([[{ mode: 'new' }], [{ mode: 'last' }], [{ geometry: false }], [{ layout: false }], [{ reading: false }]])
+  await click('立即保存')
+  await click('恢复上次布局')
+  await click('清除恢复记录')
+  await click('取消')
+  expect(bridge.action.mock.calls).toEqual([['save'], ['restore']])
+  await click('清除恢复记录')
+  await click('确认清除')
+  expect(bridge.action).toHaveBeenLastCalledWith('clear')
+  expect(card.getByText('暂无窗口恢复记录')).toBeTruthy()
+  expect(card.getByRole('button', { name: '恢复上次布局' }).hasAttribute('disabled')).toBe(true)
+  bridge.status.mockRejectedValueOnce(new Error('unavailable'))
+  fireEvent.focus(window)
+  await card.findByRole('alert')
+  status.mode = 'all'
+  await click('重新读取')
+  expect(card.getByRole('radio', { name: '恢复上次的所有窗口', checked: true })).toBeTruthy()
+}, 60_000)
 
 it('assembles ordered localized groups, legacy and targeted rows, and restores children after owner reload', async ({ mock, start }) => {
   const welcome: SettingsNamespaceView = {

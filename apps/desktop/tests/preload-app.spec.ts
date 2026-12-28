@@ -31,6 +31,27 @@ it.each([false, true])('exposes the immutable window role to the application doc
   expect(electron.contextBridge.exposeInMainWorld).toHaveBeenCalledWith('dshDesktop', expect.objectContaining({ isSecondaryWindow: secondary }))
 })
 
+it('provides the native restore identity synchronously and limits commands to the restore channel', async () => {
+  vi.stubGlobal('location', new URL('dsh-app://app/'))
+  vi.stubGlobal('process', { ...process, argv: ['--dsh-window-restore=id1:false:true:false'] })
+  await import('../src/preload-app.ts')
+  const api = electron.contextBridge.exposeInMainWorld.mock.calls.find(([name]) => name === 'dshDesktop')![1] as DshDesktopProductApi
+  expect(api.windowRestore).toMatchObject({ id: 'id1', migrate: false, layout: true, reading: false })
+  await api.windowRestore.status()
+  await api.windowRestore.configure({ geometry: false })
+  await api.windowRestore.action('save')
+  expect(electron.ipcRenderer.invoke.mock.calls).toContainEqual([DESKTOP_IPC.windowRestore, 'status'])
+  expect(electron.ipcRenderer.invoke.mock.calls).toContainEqual([DESKTOP_IPC.windowRestore, 'configure', { geometry: false }])
+  expect(electron.ipcRenderer.invoke.mock.calls).toContainEqual([DESKTOP_IPC.windowRestore, 'action', 'save'])
+  const listener = vi.fn()
+  const dispose = api.windowRestore.onDiscard(listener)
+  const handler = electron.ipcRenderer.on.mock.lastCall![1] as (event: unknown, ids: string[]) => void
+  handler({}, ['id1'])
+  expect(listener).toHaveBeenCalledExactlyOnceWith(['id1'])
+  dispose()
+  expect(electron.ipcRenderer.off).toHaveBeenCalledWith(DESKTOP_IPC.windowDiscard, handler)
+})
+
 it.each(['darwin', 'win32', 'linux'].flatMap(platform => [false, true].map(secondary => ({ platform, secondary }))))(
   'exposes the first paint notification on Mac only ($platform, secondary=$secondary)', async ({ platform, secondary }) => {
     vi.stubGlobal('location', new URL('dsh-app://app/'))

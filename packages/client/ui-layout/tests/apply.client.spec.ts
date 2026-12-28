@@ -140,6 +140,50 @@ describe('ui-layout client apply', () => {
     expect(restored.getSnapshot().layoutInfo).toMatchObject({ sidebar: 280, rightbar: 820 })
   })
 
+  it('restores a closed Desktop sidebar, its previous drag width, and a late registered panel', async () => {
+    vi.stubGlobal('dshDesktop', { windowRestore: { id: 'desktop-layout', layout: true } })
+    const { ctx, slots } = await bench()
+    const open = async () => {
+      const fiber = ctx.plugin({ inject: [...inject], apply })
+      await fiber.await()
+      const store = (slots.entries('root')[0]!.store as ReturnType<typeof createLayoutStore>).create()
+      return { fiber, store }
+    }
+    const first = await open()
+    const id = 'plugin-panel' as MainPanelId
+    first.store.actions.setSidebar(368)
+    first.store.actions.toggleSidebar()
+    first.store.actions.setRightbar(612)
+    first.store.actions.selectPanel(id)
+    await first.fiber.dispose()
+    const second = await open()
+    expect(second.store.getSnapshot().layoutInfo).toMatchObject({ sidebar: 0, rightbar: 612 })
+    expect(second.store.getSnapshot().panelInfo.activePanelId).toBeNull()
+    second.store.actions.toggleSidebar()
+    expect(second.store.getSnapshot().layoutInfo.sidebar).toBe(368)
+    const disposePanel = slots.register({ name: 'main', key: id }, () => null)
+    await vi.waitFor(() => { expect(second.store.getSnapshot().panelInfo.activePanelId).toBe(id) })
+    disposePanel()
+  })
+
+  it('retains the narrow Desktop override and lets navigation supersede pending panel restoration', async () => {
+    vi.stubGlobal('innerWidth', 760)
+    vi.stubGlobal('dshDesktop', { windowRestore: { id: 'desktop-narrow', layout: true } })
+    const { ctx, slots } = await bench()
+    const fiber = ctx.plugin({ inject: [...inject], apply })
+    await fiber.await()
+    const instance = () => (slots.entries('root')[0]!.store as ReturnType<typeof createLayoutStore>).create()
+    const id = 'late-panel' as MainPanelId
+    instance().actions.selectPanel(id)
+    instance().actions.toggleSidebar()
+    await fiber.dispose()
+    await ctx.plugin({ inject: [...inject], apply }).await()
+    expect(instance().getSnapshot().layoutInfo.narrowExpanded).toBe(true)
+    instance().actions.selectPanel(null)
+    instance().actions.retainMainPanels([id])
+    expect(instance().getSnapshot().panelInfo.activePanelId).toBeNull()
+  })
+
   it('theme presenter applies the initial snapshot, follows theme/change, and unwinds on dispose', async () => {
     const { ctx } = await bench()
     const fiber = ctx.plugin({ inject: [...inject], apply })
