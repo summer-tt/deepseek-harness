@@ -54,6 +54,7 @@ import {
 import { createWorkspaceShortcutControls, installWorkspaceShortcuts } from './shortcuts.ts'
 import { UiWorkspaceService } from './navigation.ts'
 import { createLocalSessionHost } from './local-session-host.ts'
+import { createHeroTargets } from './hero-targets.ts'
 import { createSessionHostRegistry } from './session-hosts.ts'
 import { createDraftPicker } from './draft-picker.ts'
 import { createStashDirectory } from './stash-directory.ts'
@@ -220,7 +221,10 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
         }
         return { ...rows, items: rows.items.filter(row => hosts.forWorkspace(row.workspaceId) === host) }
       },
-      switchHost: (ref, lifetime) => uiWorkspace.switchHeroHost(ref, lifetime, hero.readTargets),
+      prefetchRecent: selected => targets.open(selected),
+      holdHostMenu: () => uiWorkspace.hero.holdHostMenu(),
+      prefetchHost: ref => targets.prefetch(ref),
+      switchHost: (ref, lifetime) => uiWorkspace.switchHeroHost(ref, lifetime, targets.select),
       returnFromEmpty: () => { uiWorkspace.returnFromHero() },
       createOnHost: async (ref, workspace, preset) => {
         if (!uiWorkspace.hero.current) return uiWorkspace.createOnHost(ref, workspace, preset)
@@ -228,6 +232,7 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
       },
       reportFailure: (reason) => { uiWorkspace.reportDraftFailure(reason) },
     }
+    const targets = createHeroTargets(hosts, () => workspaces.list.getSnapshot(), hero.readTargets, targetLifetime.signal)
     scope.slots.inject('conversation.hero.draftTarget', () => scope.slots.register({
       name: 'conversation.hero.draftTarget', id: 'workspace.hero-host', locale: NS, inject: () => hero,
     }, HeroHost))

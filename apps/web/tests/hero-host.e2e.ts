@@ -113,6 +113,8 @@ async function capture(page: Page, stage: string) {
   await page.screenshot({ path: join(dir, `${stage}.png`), animations: 'disabled' })
   await writeFile(join(dir, `${stage}.json`), JSON.stringify(await page.evaluate(() => ({
     title: document.title, width: innerWidth, height: innerHeight,
+    timings: performance.getEntriesByType('mark').filter(entry => entry.name.startsWith('dsh.newSession.'))
+      .map(({ name, startTime }) => ({ name, startTime })),
     viewport: { top: visualViewport?.offsetTop, height: visualViewport?.height },
     dark: document.body.hasAttribute('data-ds-dark-theme'),
     panel: document.getElementById(document.querySelector('[data-draft-indicator]')?.getAttribute('aria-controls') ?? '')?.getBoundingClientRect().toJSON() as DOMRectInit | undefined,
@@ -407,6 +409,83 @@ it('keeps a local allocation and cancels automatic delivery when peer discovery 
   expect(allocations).toBe(1)
   expect(await calls()).toEqual([])
   expect(check.pageErrors).toEqual([])
+})
+
+it('accepts input on the selected Host while allocation is blocked and adopts it once connected', async () => {
+  const { page, host, editor, calls, check } = await openHero()
+  await host.waitFor()
+  await page.locator('[data-draft-status="synced"]').waitFor({ state: 'attached' })
+  const release = Promise.withResolvers<undefined>()
+  await page.route('**/api/session/allocateBlank', async (route) => {
+    await release.promise
+    await route.continue()
+  })
+  const pending = page.locator('[data-pending-hero]')
+  try {
+    await host.click()
+    const menu = page.getByRole('menu')
+    await menu.getByText('远端主机', { exact: true }).click()
+    await menu.waitFor({ state: 'hidden' })
+    const input = pending.locator('[data-composer-input]')
+    await input.waitFor()
+    expect(await host.getByText('远端主机', { exact: true }).isVisible()).toBe(true)
+    await input.fill('远端输入')
+    await expect.poll(calls).toEqual(['fixture-peer-workspace'])
+    await capture(page, 'switch-before-allocation')
+  } finally { release.resolve(undefined) }
+  await pending.waitFor({ state: 'detached' })
+  await expect.poll(() => editor.textContent()).toBe('远端输入')
+  expect(check.pageErrors).toEqual([])
+})
+
+it.each(['Escape', 'Enter', 'click'])('keeps a reopened Host search focused through binding until %s', async (key) => {
+  const { page, host, editor, calls, check } = await openHero()
+  await host.waitFor()
+  await page.locator('[data-draft-status="synced"]').waitFor({ state: 'attached' })
+  const release = Promise.withResolvers<undefined>()
+  await page.route('**/api/session/allocateBlank', async (route) => {
+    await release.promise
+    await route.continue()
+  })
+  const pending = page.locator('[data-pending-hero]')
+  const menu = page.getByRole('menu')
+  try {
+    await host.click()
+    await menu.getByText('远端主机', { exact: true }).click()
+    await pending.locator('[data-composer-input]').fill('仅远端')
+    await page.evaluate(() => performance.clearMarks('dsh.newSession.bound'))
+    await host.click()
+    const search = page.locator('.hero-picker input:focus')
+    await search.fill('机')
+    await search.press('ArrowDown')
+    const original = await search.elementHandle()
+    if (!original) throw new Error('Missing focused Host search')
+    const active = await search.getAttribute('aria-activedescendant')
+    expect(active).toBeTruthy()
+    if (key === 'click') {
+      await menu.getByText('本机', { exact: true }).hover()
+      await page.mouse.down()
+    }
+    release.resolve(undefined)
+    await page.waitForFunction(() => performance.getEntriesByName('dsh.newSession.bound').length > 0)
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    expect(await menu.isVisible()).toBe(true)
+    if (key === 'click') {
+      await page.mouse.up()
+    } else {
+      expect(await original.evaluate(node => node === document.activeElement)).toBe(true)
+      expect(await search.inputValue()).toBe('机')
+      expect(await search.getAttribute('aria-activedescendant')).toBe(active)
+      await capture(page, `reopened-host-${key}`)
+      if (key === 'Enter') await search.fill('本机')
+      await search.press(key)
+    }
+    await menu.waitFor({ state: 'hidden' })
+    await pending.waitFor({ state: 'detached' })
+    await expect.poll(() => editor.textContent()).toBe(key === 'Escape' ? '仅远端' : '')
+    expect(await calls()).toEqual(['fixture-peer-workspace'])
+    expect(check.pageErrors).toEqual([])
+  } finally { release.resolve(undefined) }
 })
 
 it('switches Hosts before choosing a Workspace', async () => {

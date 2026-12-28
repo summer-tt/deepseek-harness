@@ -5,7 +5,7 @@ import type { SessionHost, SessionHostRef, SessionHosts } from './session-hosts.
 /** Keep only the latest local timings, without identities or draft contents.
  * @param phase - New Session lifecycle milestone in the browser performance timeline.
  */
-export function markHero(phase: 'start' | 'preview' | 'focus' | 'allocate' | 'allocated' | 'bound' | 'selected'): void {
+export function markHero(phase: 'start' | 'switch' | 'targets' | 'preview' | 'focus' | 'allocate' | 'allocated' | 'bound' | 'selected'): void {
   const name = `dsh.newSession.${phase}`
   const timeline: Partial<Performance> = performance
   timeline.clearMarks?.(name)
@@ -27,6 +27,8 @@ export interface HeroAttempt {
   readonly key: string
   readonly input: HeroInput
   requestId?: string
+  switching?: Promise<void>
+  hostMenu?: PromiseWithResolvers<void>
   composition?: PromiseWithResolvers<void>
   picker?: PromiseWithResolvers<void>
 }
@@ -37,6 +39,21 @@ export class PendingHero {
   private readonly parked = new Map<string, HeroInput>()
   current: HeroAttempt | undefined
   private stopReconnect: (() => void) | undefined
+
+  /** Keep the preview mounted while the user is choosing a Host.
+   * @returns A release callback scoped to this menu and this pending attempt.
+   */
+  holdHostMenu(): (() => void) | undefined {
+    const pending = this.current
+    if (!pending) return undefined
+    pending.hostMenu?.resolve()
+    const menu = Promise.withResolvers<void>()
+    pending.hostMenu = menu
+    return () => {
+      if (pending.hostMenu === menu) delete pending.hostMenu
+      menu.resolve()
+    }
+  }
 
   begin(workspace: WorkspaceId, title: string, host: SessionHost, preset?: string): void {
     const key = JSON.stringify([host.ref.providerId, host.ref.hostId, host.draftScope, workspace])
@@ -94,6 +111,8 @@ export class PendingHero {
     if (!pending) return
     this.composing(false)
     this.picking(pending.input, false)
+    pending.hostMenu?.resolve()
+    delete pending.hostMenu
     delete pending.input.sendRequested
     if (!adopted && (pending.input.text || pending.input.files.length)) this.parked.set(pending.key, pending.input)
     this.current = undefined
