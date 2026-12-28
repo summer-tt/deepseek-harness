@@ -1,8 +1,9 @@
 /** Command registration, normalized default bindings, and synchronous dispatch. */
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
-import { bindingIssue, bindingKey, effectiveShortcuts, initialShortcutConfig, isWebBindingAllowed, normalizeBinding, overlappingBindings, presentBinding, resolveShortcutDefault } from '../protocol.ts'
+import { bindingIssue, bindingKey, bindingsConflict, effectiveShortcuts, initialShortcutConfig, isShortcutScope,
+  isWebBindingAllowed, normalizeBinding, presentBinding, resolveShortcutDefault } from '../protocol.ts'
 import type { ShortcutCommandId, ShortcutConfigSnapshot, ShortcutDefinition, ShortcutPlatform, ShortcutRuntime } from '../protocol.ts'
-import type { ShortcutCatalogEntry, ShortcutCommand, ShortcutContext, ShortcutGesture,
+import type { ScopedShortcutCommand, ShortcutCatalogEntry, ShortcutCommand, ShortcutContext, ShortcutGesture,
   ShortcutFixedCommand, ShortcutFixedCatalogEntry } from './types.ts'
 
 /** Dispatch consumption is independent of later business-operation success. */
@@ -10,9 +11,16 @@ type ShortcutDispatch = { status: 'handled'; commandId: ShortcutCommandId }
   | { status: 'blocked'; commandId: ShortcutCommandId; reason: string }
   | { status: 'pass' }
 
+type FocusOwner = Pick<ScopedShortcutCommand, 'scope' | 'scopeLabel'>
+
 /** Application command registry; adapters own event listeners, feature plugins own actions. */
 export class ShortcutRegistry {
-  private readonly commands = new Map<ShortcutCommandId, ShortcutCommand>()
+  private readonly commands = new Map<ShortcutCommandId, {
+    command: ShortcutCommand
+    definition: ShortcutDefinition
+    scoped?: FocusOwner
+  }>()
+  private readonly scopedBindings = new Map<string, Map<string, ShortcutCommand>>()
   private readonly fixedCommands = new Map<ShortcutCommandId, ShortcutFixedCommand>()
   private readonly conflicts = new Map<string, ShortcutCommand>()
   private readonly bindings = new Map<string, ShortcutCommand>()
@@ -38,10 +46,8 @@ export class ShortcutRegistry {
    * @returns definitions without callbacks or localized labels.
    */
   definitions(): readonly ShortcutDefinition[] {
-    return [...[...this.commands.values()].map(({ id, defaults, dispatch, unmodified }) => ({ id, defaults,
-      ...(dispatch === undefined ? {} : { dispatch }),
-      ...(unmodified === undefined ? {} : { unmodified }) })),
-    ...[...this.fixedCommands.values()].map(({ id, bindings }) => ({ id, defaults: {}, fixed: bindings }))]
+    return [...[...this.commands.values()].map(({ definition }) => ({ ...definition })),
+      ...[...this.fixedCommands.values()].map(({ id, bindings }) => ({ id, defaults: {}, fixed: bindings }))]
   }
 
   /**
@@ -84,30 +90,51 @@ export class ShortcutRegistry {
    * @returns idempotent disposer removing both matching and catalog entries.
    */
   register(command: ShortcutCommand): () => void {
+    return this.add(command)
+  }
+
+  /**
+   * Register an explicitly scoped local action. Ordinary registration ignores plugin-specific fields.
+   * @param command - focus owner and action to register.
+   * @returns idempotent disposer for this registration only.
+   */
+  registerScoped(command: ScopedShortcutCommand): () => void {
+    return this.add(command, { scope: command.scope, scopeLabel: command.scopeLabel })
+  }
+
+  private add(command: ShortcutCommand, scoped?: FocusOwner): () => void {
     if (this.commands.has(command.id) || this.fixedCommands.has(command.id)) throw new Error(`Duplicate shortcut command: ${command.id}`)
+    const { id, defaults, dispatch, unmodified } = command
+    if (scoped !== undefined && (dispatch !== 'local' || unmodified !== undefined || !isShortcutScope(scoped.scope)
+      || typeof scoped.scopeLabel !== 'function')) throw new Error(`Invalid scoped shortcut: ${id}`)
+    const definition: ShortcutDefinition = { id, defaults,
+      ...(dispatch === undefined ? {} : { dispatch }),
+      ...(unmodified === undefined ? {} : { unmodified }),
+      ...(scoped === undefined ? {} : { scope: scoped.scope }) }
     for (const runtime of ['desktop', 'web'] as const) {
       for (const platform of ['macos', 'windows', 'linux'] as const) {
-        const candidate = resolveShortcutDefault(command, runtime, platform)
+        const candidate = resolveShortcutDefault(definition, runtime, platform)
         if (candidate === undefined) continue
         const binding = normalizeBinding(candidate, platform)
-        const issue = bindingIssue(binding, runtime, platform, command)
+        const issue = bindingIssue(binding, runtime, platform, definition)
         if (runtime === 'web' && !isWebBindingAllowed(binding, platform) && issue !== null) {
           throw new Error(`Unsupported Web shortcut: ${command.id}`)
         }
         if (issue !== null) throw new Error(`Reserved shortcut default: ${command.id}`)
-        for (const existing of this.commands.values()) {
+        for (const { definition: existing } of this.commands.values()) {
           const other = resolveShortcutDefault(existing, runtime, platform)
-          if (other !== undefined && overlappingBindings(binding, normalizeBinding(other, platform))) {
+          if (other !== undefined && bindingsConflict(binding, normalizeBinding(other, platform), definition, existing)) {
             throw new Error(`Conflicting shortcut defaults: ${command.id} and ${existing.id} (${runtime}:${platform})`)
           }
         }
       }
     }
-    this.commands.set(command.id, command)
+    const registration = { command, definition, ...(scoped === undefined ? {} : { scoped }) }
+    this.commands.set(id, registration)
     this.refreshLabels()
     return () => {
-      if (this.commands.get(command.id) !== command) return
-      this.commands.delete(command.id)
+      if (this.commands.get(id) !== registration) return
+      this.commands.delete(id)
       this.refreshLabels()
     }
   }
@@ -118,16 +145,26 @@ export class ShortcutRegistry {
    */
   refreshLabels(config: ShortcutConfigSnapshot = this.config.getSnapshot()): void {
     this.bindings.clear()
+    this.scopedBindings.clear()
     this.conflicts.clear()
     const rows = effectiveShortcuts(this.definitions(), config.document, this.runtime, this.platform)
     const catalog = rows.map((row) => {
-      const command = this.commands.get(row.id) as ShortcutCommand
+      const registration = this.commands.get(row.id)
+      if (registration === undefined) throw new Error(`Unknown shortcut: ${row.id}`)
+      const { command, scoped } = registration
       const enabled = config.status !== 'loading' && row.issue === null && row.conflicts.length === 0
-      if (enabled && row.binding !== null) this.bindings.set(bindingKey(row.binding), command)
-      if (config.status !== 'loading' && row.issue === null && row.conflicts.length > 0 && row.binding !== null) {
-        this.conflicts.set(bindingKey(row.binding), command)
+      if (row.binding !== null && config.status !== 'loading' && row.issue === null) {
+        const key = bindingKey(row.binding)
+        if (scoped === undefined) {
+          (enabled ? this.bindings : this.conflicts).set(key, command)
+        } else if (enabled) {
+          const owners = this.scopedBindings.get(key) ?? new Map<string, ShortcutCommand>()
+          owners.set(scoped.scope, command)
+          this.scopedBindings.set(key, owners)
+        }
       }
       return { ...row, label: command.label(), aliases: command.aliases,
+        ...(scoped === undefined ? {} : { scope: scoped.scope, scopeLabel: scoped.scopeLabel.call(command) }),
         ...(command.dispatch === undefined ? {} : { dispatch: command.dispatch }),
         ...(command.unmodified === undefined ? {} : { unmodified: command.unmodified }),
         ...presentBinding(row.binding, this.platform),
@@ -143,10 +180,42 @@ export class ShortcutRegistry {
    * @param context - live input owner and modal state.
    */
   invoke(id: ShortcutCommandId, context: ShortcutContext): void {
-    const command = this.commands.get(id)
-    if (command === undefined || (context.modal !== null && !command.modals.includes(context.modal))) return
+    const registration = this.commands.get(id)
+    if (registration === undefined || registration.scoped !== undefined) return
+    const { command } = registration
+    if (context.modal !== null && !command.modals.includes(context.modal)) return
     const result = command.resolve({ ...context, source: 'menu' })
     if (result.status === 'handled') result.run()
+  }
+
+  private resolveCommand(command: ShortcutCommand, context: ShortcutContext, gesture: ShortcutGesture,
+    consume: () => void): ShortcutDispatch {
+    const resolution = command.resolve(context)
+    if (resolution.status === 'pass') return resolution
+    consume()
+    if (resolution.status === 'blocked') return { ...resolution, commandId: command.id }
+    if (!gesture.repeat || command.allowRepeat === true) resolution.run()
+    return { status: 'handled', commandId: command.id }
+  }
+
+  private dispatchScoped(owners: ReadonlyMap<string, ShortcutCommand>, gesture: ShortcutGesture,
+    context: ShortcutContext, consume: () => void): ShortcutDispatch {
+    const { target, region, modal, source } = context
+    if (modal !== null || region === 'terminal' || (source !== undefined && source !== 'keyboard')
+      || !target?.isConnected || target.ownerDocument.activeElement !== target
+      || target.closest('.xterm, iframe, webview, [inert]')) return { status: 'pass' }
+    // A scope may appear more than once, but its resolver only runs for the nearest owner.
+    const seen = new Set<string>()
+    for (let element: Element | null = target; element !== null; element = element.parentElement) {
+      const name = element.getAttribute('data-shortcut-scope')
+      if (name === null || seen.has(name)) continue
+      seen.add(name)
+      const command = owners.get(name)
+      if (!command?.regions.includes(region)) continue
+      const result = this.resolveCommand(command, context, gesture, consume)
+      if (result.status !== 'pass') return result
+    }
+    return { status: 'pass' }
   }
 
   /**
@@ -157,17 +226,22 @@ export class ShortcutRegistry {
    * @param scope - restrict matching to local or native commands; all commands match by default.
    * @returns handled, blocked with a reason, or pass for local/system input.
    */
-  dispatch(gesture: ShortcutGesture, context: ShortcutContext, consume: () => void,
+  dispatch(gesture: ShortcutGesture & { localChecked?: boolean }, context: ShortcutContext, consume: () => void,
     scope: 'all' | 'local' | 'native' = 'all'): ShortcutDispatch {
     if (gesture.defaultPrevented || gesture.composing) return { status: 'pass' }
     const modifiers = (['control', 'alt', 'shift', 'meta'] as const).filter(value => gesture[value])
     const pairKey = bindingKey({ code: gesture.code, modifiers,
       ...(gesture.secondCode === undefined ? {} : { secondCode: gesture.secondCode }) })
     const key = this.bindings.has(pairKey) || this.conflicts.has(pairKey) ? pairKey : bindingKey({ code: gesture.code, modifiers })
+    const owners = this.scopedBindings.get(key)
+    if (owners && scope !== 'native' && !gesture.localChecked && gesture.secondCode === undefined) {
+      const result = this.dispatchScoped(owners, gesture, context, consume)
+      if (result.status !== 'pass') return result
+    }
     const command = this.bindings.get(key) ?? this.conflicts.get(key)
     if (command === undefined) return { status: 'pass' }
     const local = command.dispatch === 'local'
-    if ((scope === 'local' && !local) || (scope === 'native' && local)) return { status: 'pass' }
+    if ((scope === 'local' && !local) || ((scope === 'native' || gesture.localChecked) && local)) return { status: 'pass' }
     const priority = !local && this.runtime === 'desktop' && (this.platform === 'windows' || this.platform === 'macos')
     if (!priority && !command.regions.includes(context.region)) return { status: 'pass' }
     // A local binding must never steal typing, Shift selection or input in a modal editor.
@@ -185,11 +259,6 @@ export class ShortcutRegistry {
       consume()
       return { status: 'blocked', commandId: command.id, reason: 'modal' }
     }
-    const resolution = command.resolve(context)
-    if (resolution.status === 'pass') return resolution
-    consume()
-    if (resolution.status === 'blocked') return { ...resolution, commandId: command.id }
-    if (!gesture.repeat || command.allowRepeat === true) resolution.run()
-    return { status: 'handled', commandId: command.id }
+    return this.resolveCommand(command, context, gesture, consume)
   }
 }

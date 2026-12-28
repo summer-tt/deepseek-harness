@@ -154,7 +154,11 @@ it('saves individual edits and disables changes when configuration cannot be rea
   expect(screen.getByRole('button', { name: 'Edit shortcut for Open shortcuts' }).hasAttribute('disabled')).toBe(true)
 })
 
-function referenceFixture({ runtime = 'web', dictionary = en }: { runtime?: 'web' | 'desktop'; dictionary?: typeof en } = {}) {
+function referenceFixture({ runtime = 'web', dictionary = en, describe = describeBinding }: {
+  runtime?: 'web' | 'desktop'
+  dictionary?: typeof en
+  describe?: typeof describeBinding
+} = {}) {
   const store = createShortcutsStore().create()
   const catalog = createSnapshotStore<readonly ShortcutCatalogEntry[]>([
     { id: 'settings.open' as ShortcutCommandId, label: 'Open settings', aliases: [],
@@ -167,10 +171,33 @@ function referenceFixture({ runtime = 'web', dictionary = en }: { runtime?: 'web
   store.actions.open()
   const props = { actions: store.actions, useStore: bindSnapshotSelector(store), useCatalog: bindSnapshotSelector(catalog),
     useConfig: bindSnapshotSelector(config), useFixedCatalog: bindSnapshotSelector(fixedCatalog), runtime, platform: 'macos', edit,
-    recording: async () => {}, describeBinding, t: makeTranslate(dictionary) } as Parameters<typeof ShortcutReference>[0]
+    recording: async () => {}, describeBinding: describe, t: makeTranslate(dictionary) } as Parameters<typeof ShortcutReference>[0]
   const view = render(<ShortcutReference {...props} />)
   return { store, catalog, fixedCatalog, config, edit, view }
 }
+
+it('shows and searches the scope and forwards it through recorder preview and save', async () => {
+  const scope = 'model.menu'
+  const id = 'model.speed' as ShortcutCommandId
+  const describe = vi.fn<typeof describeBinding>((binding, policy) => ({ ...describeBinding(binding), issue: null,
+    conflicts: policy?.scope === scope ? [id] : ['conversation.scrollHalfPageDown' as ShortcutCommandId] }))
+  const { catalog, store, edit } = referenceFixture({ runtime: 'desktop', describe })
+  act(() => {
+    catalog.set([...catalog.getSnapshot(), { id, label: 'Cycle speed', aliases: [], dispatch: 'local', scope,
+      scopeLabel: 'Model picker', binding: null, modified: false, conflicts: [], issue: null, keys: [], aria: undefined }])
+    store.actions.search('Model picker')
+  })
+  expect(screen.queryByText('Open settings')).toBeNull()
+  expect(screen.getByText('Cycle speed · Model picker')).toBeTruthy()
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Edit shortcut for Cycle speed · Model picker' })) })
+  const recorder = screen.getByRole('button', { name: en.record })
+  const key = { code: 'KeyD', key: 'd', ctrlKey: true }
+  fireEvent.keyDown(recorder, key)
+  await act(async () => { fireEvent.keyUp(recorder, key) })
+  expect(describe.mock.calls.length).toBeGreaterThan(1)
+  for (const [, policy] of describe.mock.calls) expect(policy).toEqual({ dispatch: 'local', scope })
+  expect(edit).toHaveBeenCalledExactlyOnceWith({ type: 'set', id, binding: { code: 'KeyD', modifiers: ['control'] } }, expect.anything())
+})
 
 it('keeps core actions in product order across registration, remount and label changes', () => {
   const { catalog, fixedCatalog, store } = referenceFixture({ runtime: 'desktop' })

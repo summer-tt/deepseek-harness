@@ -977,6 +977,42 @@ it('shares shortcut preferences but leaves catalog, recording and navigation sta
   expect(f.contents.send).not.toHaveBeenCalled()
 })
 
+it.each(['macos', 'windows', 'linux'] as const)('validates scoped edits on %s without intercepting shared keys', async (platform) => {
+  const f = await fixture(platform)
+  const id = 'model.speed' as ShortcutCommandId
+  const scope = 'model.menu'
+  const shared: ShortcutBinding = { code: 'KeyD', modifiers: ['control'] }
+  const occupied: ShortcutBinding = { code: 'KeyJ', modifiers: ['control'] }
+  const definitions: readonly ShortcutDefinition[] = [
+    ...f.definitions,
+    { id: 'conversation.scrollHalfPageDown' as ShortcutCommandId, defaults: desktopDefaults(shared), dispatch: 'local' },
+    { id, defaults: desktopDefaults(shared), dispatch: 'local', scope },
+    { id: 'model.next' as ShortcutCommandId, defaults: desktopDefaults(occupied), dispatch: 'local', scope },
+  ]
+  let snapshot = await f.call<ShortcutConfigSnapshot>(DESKTOP_IPC.shortcutsGet, definitions)
+  expect(snapshot.status).toBe('ready')
+  const save = async (binding: ShortcutBinding | null | undefined) => {
+    const operation = binding === undefined ? { type: 'reset', id } : { type: 'set', id, binding }
+    const result = await f.call<ShortcutSaveResult>(DESKTOP_IPC.shortcutsEdit, operation, snapshot.revision)
+    snapshot = result.snapshot
+    return result
+  }
+  expect(await save(occupied)).toMatchObject({ status: 'conflict', conflicts: ['model.next'] })
+  expect(await save({ code: 'KeyB', modifiers: ['primary'] })).toMatchObject({ status: 'conflict', conflicts: ['sidebar.left.toggle'] })
+  expect(await save(null)).toMatchObject({ status: 'saved' })
+  expect(snapshot.document.profiles[`desktop:${platform}`]?.[id]).toBeNull()
+  expect(await save(shared)).toMatchObject({ status: 'saved' })
+  expect(await save({ code: 'KeyG', modifiers: ['control'] })).toMatchObject({ status: 'saved' })
+  expect(await save(undefined)).toMatchObject({ status: 'saved' })
+  expect(snapshot.document.profiles[`desktop:${platform}`]?.[id]).toBeUndefined()
+  f.contents.send.mockClear()
+  const preventDefault = vi.fn()
+  f.contents.emit('before-input-event', { preventDefault }, { type: 'keyDown', code: 'KeyD', key: 'd', modifiers: ['control'],
+    control: true, meta: false, alt: false, shift: false, isAutoRepeat: false, isComposing: false })
+  expect(preventDefault).not.toHaveBeenCalled()
+  expect(f.contents.send).not.toHaveBeenCalled()
+})
+
 it.each(['macos', 'windows', 'linux'] as const)('leaves local-dispatch %s bindings to DOM without native interception or loss of customization', async (platform) => {
   const f = await fixture(platform)
   const definitions: readonly ShortcutDefinition[] = [
