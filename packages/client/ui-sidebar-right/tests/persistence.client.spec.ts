@@ -55,6 +55,19 @@ it('restores current layout independently by Session with a fresh undo history',
   expect(createSidebarRightStore(seed).create('second').getSnapshot()).toEqual(second.getSnapshot())
 })
 
+it('keeps a fullscreen ledger page active before its plugin registers, without restoring transient content', () => {
+  storage()
+  const first = createSidebarRightStore(seed).create(sessionId)
+  first.actions.openContent(sessionId, { kind: 'preview', contentId: 'sidebar://preview/content/tmp', title: 'Transient' }, () => {})
+  let ledger!: TabId
+  first.actions.openContent(sessionId, { kind: 'dsh-ledger', contentId: 'sidebar://dsh-ledger', title: '任务台账' }, (id) => { ledger = id })
+  first.actions.setMode(sessionId, 'fullscreen')
+  const layout = createSidebarRightStore(seed).create(sessionId).getSnapshot().bySession[sessionId]!.layout
+  expect(layout).toMatchObject({ expanded: true, mode: 'fullscreen' })
+  expect(layout.nodes[layout.activePaneId]).toMatchObject({ activeTabId: ledger, tabs: [ledger] })
+  expect(layout.tabs[ledger]).toMatchObject({ kind: 'dsh-ledger', contentId: 'sidebar://dsh-ledger' })
+})
+
 it('removes transient occurrences from docked and floating layouts before restoring a Session', () => {
   storage()
   const first = createSidebarRightStore(seed).create(sessionId)

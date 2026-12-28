@@ -139,6 +139,9 @@ const harness = await vi.hoisted(async () => {
     readonly restore = vi.fn()
     readonly setSize = vi.fn()
     readonly getBounds = vi.fn(() => ({ x: 0, y: 0, width: 800, height: 700 }))
+    getNormalBounds() { return this.getBounds() }
+    isMaximized() { return false }
+    minimize() { this.minimized = true }
     readonly setMinimumSize = vi.fn()
     readonly setTitleBarOverlay = vi.fn()
     readonly setVibrancy = vi.fn()
@@ -359,6 +362,10 @@ vi.mock('../src/policy-test-auth.ts', () => ({ DesktopPolicyTestAuth: class {
 
 vi.mock('electron', () => ({
   app: harness.app,
+  screen: {
+    getDisplayMatching: () => ({ id: 1, workArea: { x: 0, y: 0, width: 1920, height: 1080 } }),
+    getAllDisplays: () => [{ id: 1, workArea: { x: 0, y: 0, width: 1920, height: 1080 } }],
+  },
   BrowserWindow: harness.FakeWindow,
   WebContentsView: harness.FakeView,
   dialog: harness.dialog,
@@ -962,7 +969,9 @@ describe('desktop main startup', () => {
     const visible = menu.filter(item => item.visible !== false)
     expect(visible.map(item => item.role === 'quit' ? 'quit' : item.label ?? item.type)).toEqual([
       messages.aboutMenu, 'separator', messages.settingsMenu, 'separator',
-      ...platform === 'win32' ? [messages.newWindow, 'separator'] : [], messages.checkUpdatesMenu,
+      ...platform === 'win32' ? [messages.newWindow, 'separator'] : [],
+      ...platform === 'darwin' ? [] : [messages.restoreWindows, messages.reopenWindow, messages.gatherWindows, 'separator'],
+      messages.checkUpdatesMenu,
       ...platform === 'linux' ? [] : [messages.cliCommandMenu],
       'separator', ...packaged ? [] : [messages.reloadPageMenu, messages.restartAppHostMenu],
       messages.toggleDevToolsMenu, 'separator',
@@ -1533,7 +1542,8 @@ describe('desktop main startup', () => {
     expect(() => handler(event, 'application', NaN, 34)).toThrow('invalid popup request')
     const application = handler(event, 'application', 48, 34)
     expect(harness.menu.buildFromTemplate.mock.lastCall![0].map(item => item.label ?? item.type)).toEqual([
-      '关于 DeepSeek Harness', 'separator', '设置…', 'separator', zh.newWindow, 'separator', '检查更新…', '管理 dsh 命令…', 'separator', zh.toggleDevToolsMenu, 'separator', '退出',
+      '关于 DeepSeek Harness', 'separator', '设置…', 'separator', zh.newWindow, 'separator', zh.restoreWindows, zh.reopenWindow,
+      zh.gatherWindows, 'separator', '检查更新…', '管理 dsh 命令…', 'separator', zh.toggleDevToolsMenu, 'separator', '退出',
     ])
     expect(harness.popup.mock.lastCall![0]).toMatchObject({ window, x: 48, y: 34 })
     expect(harness.popup.mock.lastCall![0].callback).toBeTypeOf('function')
@@ -1582,7 +1592,8 @@ describe('desktop main startup', () => {
     const application = template[0]!.submenu as MenuItemConstructorOptions[]
     expect(application.filter(item => item.visible !== false).map(describeItem)).toEqual(platform === 'darwin'
       ? ['about', 'separator', en.settingsMenu, 'separator', en.checkUpdatesMenu, en.cliCommandMenu, 'separator', 'toggleDevTools', 'separator', 'hide', 'hideOthers', 'unhide', 'separator', 'quit']
-      : ['about', 'separator', en.settingsMenu, 'separator', en.checkUpdatesMenu, 'separator', 'toggleDevTools', 'separator', 'quit'])
+      : ['about', 'separator', en.settingsMenu, 'separator', en.restoreWindows, en.reopenWindow, en.gatherWindows, 'separator',
+        en.checkUpdatesMenu, 'separator', 'toggleDevTools', 'separator', 'quit'])
     expect(harness.menu.setApplicationMenu).toHaveBeenCalledOnce()
   })
 
@@ -2129,6 +2140,46 @@ describe('desktop main startup', () => {
     expect(closed.show).not.toHaveBeenCalled()
   })
 
+  it('reopens the saved windows only once without giving a background window focus', async () => {
+    const ids = [1, 2, 3].map(index => `884f70c6-fd42-4260-a5cf-d4c20662345${index}`)
+    const windows = ids.map((id, index) => ({
+      id, secondary: index !== 0, display: 1, area: { x: 0, y: 0, width: 1920, height: 1080 },
+      bounds: { x: index * 640, y: 30, width: 630, height: 960 }, fullscreen: false, maximized: false, minimized: index === 0,
+    }))
+    writeFileSync(join(harness.app.getPath('userData'), 'window-restore.json'), JSON.stringify({
+      version: 1, windows, attempts: 0, savedAt: 10, closed: [], options: { mode: 'all', layout: false, reading: true, geometry: true },
+    }))
+    await readyWorkspace()
+    const [active, left, middle] = harness.windows
+    await Promise.all([left!.shown.promise, middle!.shown.promise])
+    expect(active!.options).toMatchObject(windows[2]!.bounds)
+    expect(active!.options.webPreferences?.additionalArguments).toContain(SECONDARY_WINDOW_ARGUMENT)
+    expect(left!.options.webPreferences?.additionalArguments).not.toContain(SECONDARY_WINDOW_ARGUMENT)
+    expect(active!.isFocused()).toBe(true)
+    expect(left!.minimized).toBe(true)
+    expect(middle!.show).not.toHaveBeenCalled()
+    expect(middle!.options.webPreferences?.additionalArguments).toContain(`--dsh-window-restore=${ids[1]}:false:false:true`)
+    const sender = active!.webContents
+    const event = { sender, senderFrame: sender.mainFrame }
+    const handler = harness.handlers.get(DESKTOP_IPC.windowRestore)!
+    expect(() => handler({ sender, senderFrame: { ...sender.mainFrame } }, 'action', 'clear')).toThrow('unowned')
+    expect(() => handler(event, 'configure', { mode: 'other' })).toThrow()
+    expect(() => handler(event, 'action', 'bad')).toThrow()
+    handler(event, 'configure', { reading: false })
+    expect(handler(event, 'status')).toMatchObject({ count: 3, reading: false })
+    handler(event, 'action', 'restore')
+    expect(harness.windows).toHaveLength(3)
+    middle!.close()
+    expect(handler(event, 'status')).toMatchObject({ count: 2 })
+    handler(event, 'action', 'reopen')
+    expect(harness.windows[3]!.options.webPreferences?.additionalArguments).toContain(`--dsh-window-restore=${ids[1]}:false:false:false`)
+    handler(event, 'action', 'clear')
+    expect(handler(event, 'status')).toMatchObject({ count: 0, savedAt: 0 })
+    expect(sender.send).toHaveBeenCalledWith(DESKTOP_IPC.windowDiscard, expect.arrayContaining(ids))
+    handler(event, 'action', 'save')
+    expect(handler(event, 'status')).toMatchObject({ count: 3 })
+  })
+
   it.each(['darwin', 'win32'] as const)('opens a full application document from the %s menu and keeps the final window in the background', async (platform) => {
     vi.spyOn(process, 'platform', 'get').mockReturnValue(platform)
     const host = await readyWorkspace()
@@ -2145,9 +2196,12 @@ describe('desktop main startup', () => {
     expect(second.urls).toEqual(first.urls)
     expect(second.options.webPreferences?.preload).toContain('preload-app.cjs')
     expect(second.options).toMatchObject({ webPreferences: {
-      sandbox: true, contextIsolation: true, webviewTag: true, additionalArguments: [SECONDARY_WINDOW_ARGUMENT],
+      sandbox: true, contextIsolation: true, webviewTag: true,
+      additionalArguments: [SECONDARY_WINDOW_ARGUMENT, expect.stringMatching(/^--dsh-window-restore=[\da-f-]+:false:true:true$/u)],
     } })
-    expect(first.options).not.toHaveProperty('webPreferences.additionalArguments')
+    expect(first.options.webPreferences?.additionalArguments).toEqual([
+      expect.stringMatching(/^--dsh-window-restore=[\da-f-]+:true:true:true$/u),
+    ])
     expect(harness.hosts).toEqual([host])
     const sender = second.webContents
     const event = { sender, senderFrame: sender.mainFrame }
@@ -2447,6 +2501,13 @@ describe('desktop main startup', () => {
     expect(window.hide).not.toHaveBeenCalled()
     expect(host.stop).not.toHaveBeenCalled()
     expect(harness.trays[0]!.destroy).not.toHaveBeenCalled()
+    const sender = window.webContents
+    const status = () => harness.handlers.get(DESKTOP_IPC.windowRestore)!(
+      { sender, senderFrame: sender.mainFrame }, 'status') as { savedAt: number }
+    const beforeMove = status().savedAt
+    window.emit('move')
+    await vi.advanceTimersByTimeAsync(301)
+    expect(status().savedAt).toBeGreaterThan(beforeMove)
     // A second request while the box is open joins it instead of stacking another.
     const pending = Promise.withResolvers<Electron.MessageBoxReturnValue>()
     harness.dialog.showMessageBox.mockReturnValue(pending.promise)

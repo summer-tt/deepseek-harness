@@ -9,6 +9,7 @@ import { act, cleanup, fireEvent, render } from '@testing-library/react'
 import { useLayoutEffect, useRef, useState } from 'react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { ChatFlow } from '../src/client/chat/ChatFlow.tsx'
+import { desktopMemory, EMPTY_CHAT_SCROLL } from '../src/client/chat/reading-position.ts'
 import { mergeTurnRailItems } from '../src/client/chat/turn-rail-items.ts'
 import { CHAT_REVEAL_READING_ANCHOR, useSearchableHidden } from '../src/client/chat/searchable-hidden.ts'
 import { useVirtualFlow } from '../src/client/chat/virtual-flow.ts'
@@ -164,7 +165,7 @@ function delayedGroup(nodes: ReturnType<typeof transcript>['nodes']) {
   }
 }
 
-function mount(saved: ChatScrollPosition | null = null, start = 1, group?: 'live' | 'history') {
+function mount(saved: ChatScrollPosition | null = null, start = 1, group?: 'live' | 'history', overrides?: Partial<ChatScrollInput>) {
   vi.useFakeTimers()
   const page = layout()
   const store = createChatStore().create()
@@ -177,6 +178,7 @@ function mount(saved: ChatScrollPosition | null = null, start = 1, group?: 'live
     transcriptView: 'detailed', hasMore: false, loadingOlder: false, historyLoadStatus: 'idle',
     consumeOlder: vi.fn(() => false), loadOlder: vi.fn(), loadThrough: vi.fn(async () => {}),
     chatScroll: { read: () => saved, save: vi.fn() },
+    ...overrides,
   }
   const GroupFlow = delayedGroup(initial.nodes)
   const identity = { 'data-chat-history-session': 'session', 'data-chat-history-binding': 'binding', 'data-chat-history-epoch': '4' }
@@ -506,4 +508,60 @@ it('恢复已经加载的离屏锚点时保留行内偏移', () => {
   expect(page.row(40)?.getBoundingClientRect().top).toBeCloseTo(-35)
   expect(page.input.loadThrough).not.toHaveBeenCalled()
   expect(page.rows().length).toBeLessThan(60)
+})
+
+const desktopKey = 'dsh.reading.chat.v1.main.virtual-session'
+function restartMemory(current = () => true) {
+  vi.stubGlobal('dshDesktop', { windowRestore: { id: 'reader', reading: true } })
+  return desktopMemory(EMPTY_CHAT_SCROLL, desktopKey, current)
+}
+
+it('桌面重启后重新挂载离屏行，读者返回末尾后下次启动跟随新回复', () => {
+  const saved = { anchorKey: 'fixture:user:80', seq: 80, anchorTop: -35, scrollTop: 999 }
+  restartMemory().save(saved)
+  const page = mount(null, 1, undefined, { chatScroll: restartMemory() })
+  expect(page.row(40)?.getBoundingClientRect().top).toBeCloseTo(-35)
+  expect(page.rows().length).toBeLessThan(60)
+  expect(page.input.loadThrough).not.toHaveBeenCalled()
+  const { turn, top } = page.readMiddle()
+  page.view.unmount()
+  const restored = mount(null, 1, undefined, { chatScroll: restartMemory() })
+  expect(restored.row(turn)?.getBoundingClientRect().top).toBeCloseTo(top)
+  fireEvent.click(restored.view.getByText('返回底部'))
+  restored.settle()
+  restored.view.unmount()
+  expect(restartMemory().read()).toBeNull()
+  const tail = mount(null, 1, undefined, { chatScroll: restartMemory() })
+  tail.update(count + 1)
+  expect(tail.row(count + 1)?.getBoundingClientRect().bottom).toBeCloseTo(height)
+})
+
+it('桌面恢复等待历史分页时，用户滚动取消迟到的定位', async () => {
+  const pageRead = Promise.withResolvers<undefined>()
+  const restoreWindow = vi.fn(() => pageRead.promise)
+  restartMemory().save({ anchorKey: 'fixture:user:20', seq: 20, anchorTop: 0, scrollTop: 0 })
+  const page = mount(null, 20, undefined, { chatScroll: restartMemory(), hasMore: true, restoreWindow })
+  expect(restoreWindow).toHaveBeenCalledOnce()
+  const { turn, top } = page.readMiddle()
+  await act(async () => { pageRead.resolve(undefined); await pageRead.promise })
+  page.settle()
+  expect(page.input.loadThrough).not.toHaveBeenCalled()
+  expect(page.row(turn)?.getBoundingClientRect().top).toBeCloseTo(top)
+  expect(restartMemory().read()?.seq).not.toBe(20)
+  restartMemory().save(null)
+})
+
+it('禁用恢复、损坏的历史范围和已失效的会话不能覆盖有效的阅读位置', () => {
+  vi.stubGlobal('dshDesktop', { windowRestore: { id: 'reader', reading: false } })
+  expect(desktopMemory(EMPTY_CHAT_SCROLL, desktopKey, () => true)).toBe(EMPTY_CHAT_SCROLL)
+  const position = { anchorKey: 'row', anchorTop: -1, scrollTop: 3, seq: 20, groupTop: 8 }
+  restartMemory().save({ ...position, historyPage: { start: 21, end: 42, turn: 4 } })
+  expect(restartMemory().read()).toBeNull()
+  const saved = { ...position, historyPage: { start: 15, end: 42, turn: 4 } }
+  restartMemory().save(saved)
+  const stale = restartMemory(() => false)
+  expect(stale.read()).toBeNull()
+  stale.save(null)
+  expect(restartMemory().read()).toEqual(saved)
+  restartMemory().save(null)
 })

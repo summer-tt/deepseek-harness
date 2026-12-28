@@ -247,6 +247,7 @@ describe('WorkspacePicker', () => {
     const switchHost = vi.fn()
     function show(hosts: SessionHostInfo[]) {
       return <HeroHost draftAvailable={false} targetSessionId={'zr~edge~blank' as SessionListState['ids'][number]}
+        useWaitingSession={hook(null)} cancelRestore={vi.fn()}
         useHeroHosts={hook({ hosts, pendingProviders: [] })} useOpeningHero={hook(null)} useEmptyHero={hook(null)} returnFromEmpty={vi.fn()}
         useSessions={hook(sessions)} useWorkspaces={hook(workspaceState([]))}
         useSessionStatus={hook(noPendingInteraction)} useSessionRetainInfo={() => undefined}
@@ -274,12 +275,13 @@ describe('WorkspacePicker', () => {
     expect(screen.getByRole('searchbox')).toBeTruthy()
   })
 
-  function mountHostMenu(switchHost: Parameters<typeof HeroHost>[0]['switchHost']) {
+  function mountHostMenu(switchHost: Parameters<typeof HeroHost>[0]['switchHost'], cancelRestore?: () => void) {
     const local: SessionHostInfo = { ref: LOCAL_HOST_REF, label: 'Local Host', phase: 'ready', generation: 1,
       capabilities: { connectBlank: true } }
     const remote = { ...local, label: 'Edge', ref: { providerId: 'zen', hostId: 'edge' } }
     const hosts = [local, { ...remote, phase: 'offline' as const, ref: { ...remote.ref, hostId: 'down' } }, remote]
     render(<HeroHost draftAvailable={false} useHeroHosts={hook({ hosts, pendingProviders: [] })} useOpeningHero={hook(null)}
+      useWaitingSession={hook(cancelRestore ? { host: remote.ref } : null)} cancelRestore={cancelRestore ?? vi.fn()}
       useEmptyHero={hook(null)} returnFromEmpty={vi.fn()}
       useSessions={hook(sessions)} useWorkspaces={hook(workspaceState([]))}
       useSessionStatus={hook(noPendingInteraction)} useSessionRetainInfo={() => undefined}
@@ -289,6 +291,15 @@ describe('WorkspacePicker', () => {
       renderWorkspace={() => null} t={t}>{null}</HeroHost>)
     return remote
   }
+
+  it('lets the user cancel a waiting Desktop session instead of silently targeting a local Workspace', () => {
+    const cancel = vi.fn()
+    mountHostMenu(vi.fn(), cancel)
+    expect(screen.getByRole('status').textContent).toContain('Edge')
+    expect(screen.queryByTestId('hero-host')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '取消恢复' }))
+    expect(cancel).toHaveBeenCalledOnce()
+  })
 
   it('aborts a pending Host switch on Escape and ignores its late completion after reopening', async () => {
     const first = Promise.withResolvers<undefined>()

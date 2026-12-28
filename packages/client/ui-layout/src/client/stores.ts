@@ -14,11 +14,12 @@ import {
 export const LAYOUT_WIDTHS_STORAGE_KEY = 'dsh.layout.widths'
 
 /**
- * Layout preferences. Only the sidebar and right panel widths survive a
- * reload; responsive concessions never rewrite widths, and the right panel's
- * expanded state belongs to its occupant.
+ * Responsive concessions never rewrite widths. The right panel's expanded
+ * state belongs to its occupant. Desktop may also restore a main panel once
+ * its plugin registers, unless an explicit navigation supersedes it.
  */
 type LayoutState = {
+  pendingPanelId?: MainPanelId
   panelInfo: {
     /** Null selects the Conversation; global panels keep the current Session intact. */
     activePanelId: MainPanelId | null
@@ -29,6 +30,8 @@ type LayoutState = {
 /** Current frame preferences and presentation used to compute column widths. */
 export type LayoutInfo = {
   sidebar: number
+  /** Retain the last open width when the restored Desktop window hides its sidebar. */
+  expandedWidth?: number
   /** Last positive frame measurement; window width bootstraps the first render. */
   viewportWidth: number
   narrowExpanded: boolean
@@ -98,24 +101,30 @@ function restoreWidths(saved: unknown): LayoutWidths {
 }
 
 /**
- * Create the layout panel store handle. For the sidebar the preference IS the
- * width, so closing it forgets its drag width — reopening restores the contract
- * default. The right panel initializes at 45% of the frame on first opening
+ * Create the layout panel store handle. Outside Desktop restoration, reopening
+ * resets the sidebar width. The right panel initializes at 45% on first opening
  * and keeps that px preference across resizes and close. Drag writes clamp to
  * the current frame's range. Narrow sidebar toggles change only the expansion
  * override; opening the right panel clears that override.
  * @param saved - widths previously written by {@link saveLayoutWidths}, unvalidated; omitted starts from the defaults.
+ * @param restore - enable window-local Desktop preferences.
  * @returns the store handle (spec + type + identity + factory in one).
  */
-export function createLayoutStore(saved?: unknown): EngineStoreHandle<LayoutState, LayoutActions>  {
+export function createLayoutStore(saved?: unknown, restore = false): EngineStoreHandle<LayoutState, LayoutActions> {
   const widths = restoreWidths(saved)
+  const view = restore && typeof saved === 'object' && saved !== null ? saved as Record<string, unknown> : {}
+  const closed = view.sidebar === 0
+  const expandedWidth = closed ? restoreWidths({ sidebar: view.expandedWidth }).sidebar : widths.sidebar
+  const panel = view.activePanelId
   const handle = defineStore({
     init: (): LayoutState => ({
+      ...(typeof panel === 'string' && panel.length > 0 ? { pendingPanelId: panel as MainPanelId } : {}),
       panelInfo: { activePanelId: null },
       layoutInfo: {
-        sidebar: widths.sidebar,
+        sidebar: closed ? 0 : widths.sidebar,
+        ...(restore ? { expandedWidth } : {}),
         viewportWidth: window.innerWidth,
-        narrowExpanded: false,
+        narrowExpanded: window.innerWidth < SIDEBAR_AUTO_COLLAPSE && view.narrowExpanded === true,
         rightbar: widths.rightbar,
         rightbarShown: false,
         rightbarTrack: false,
@@ -125,10 +134,15 @@ export function createLayoutStore(saved?: unknown): EngineStoreHandle<LayoutStat
     }),
     actions: {
       selectPanel: (d, panelId: MainPanelId | null) => {
+        delete d.pendingPanelId
         d.panelInfo.activePanelId = panelId
         if (d.layoutInfo.viewportWidth < SIDEBAR_DRAWER_BREAKPOINT) d.layoutInfo.narrowExpanded = false
       },
       retainMainPanels: (d, panelIds: readonly string[]) => {
+        if (d.pendingPanelId !== undefined && panelIds.includes(d.pendingPanelId)) {
+          d.panelInfo.activePanelId = d.pendingPanelId
+          delete d.pendingPanelId
+        }
         if (d.panelInfo.activePanelId !== null && !panelIds.includes(d.panelInfo.activePanelId)) {
           d.panelInfo.activePanelId = null
         }
@@ -136,13 +150,14 @@ export function createLayoutStore(saved?: unknown): EngineStoreHandle<LayoutStat
       setSidebar: (d, px: number) => {
         d.layoutInfo.rightbarInstant = false
         d.layoutInfo.sidebar = clampWidth(px, SIDEBAR_MIN, SIDEBAR_MAX)
+        if (restore) d.layoutInfo.expandedWidth = d.layoutInfo.sidebar
       },
       // Narrow toggles flip only the override: the width preference survives
       // untouched, so re-widening restores the pre-squeeze layout.
       toggleSidebar: (d) => {
         d.layoutInfo.rightbarInstant = false
         if (d.layoutInfo.viewportWidth < SIDEBAR_AUTO_COLLAPSE) d.layoutInfo.narrowExpanded = !d.layoutInfo.narrowExpanded
-        else d.layoutInfo.sidebar = d.layoutInfo.sidebar === 0 ? SIDEBAR_DEFAULT : 0
+        else d.layoutInfo.sidebar = d.layoutInfo.sidebar === 0 ? d.layoutInfo.expandedWidth ?? SIDEBAR_DEFAULT : 0
       },
       // Crossing the breakpoint in either direction drops the override: the
       // narrow default is auto-collapsed, the wide state is the preference.
@@ -191,6 +206,22 @@ export function createLayoutStore(saved?: unknown): EngineStoreHandle<LayoutStat
  */
 export function saveLayoutWidths(instance: ObservableSnapshot<LayoutState>, target: SnapshotStore<unknown>): () => void {
   const initial = instance.getSnapshot().layoutInfo
+  if (initial.expandedWidth !== undefined) {
+    const snapshot = () => {
+      const { layoutInfo, panelInfo, pendingPanelId } = instance.getSnapshot()
+      const { sidebar, expandedWidth, narrowExpanded, rightbar } = layoutInfo
+      return { sidebar, expandedWidth, narrowExpanded, rightbar, activePanelId: pendingPanelId ?? panelInfo.activePanelId }
+    }
+    let previous = snapshot()
+    return instance.subscribe(() => {
+      const next = snapshot()
+      if (next.sidebar === previous.sidebar && next.expandedWidth === previous.expandedWidth
+        && next.narrowExpanded === previous.narrowExpanded && next.rightbar === previous.rightbar
+        && next.activePanelId === previous.activePanelId) return
+      previous = next
+      target.set(next)
+    })
+  }
   // The in-memory right panel width before the current change; null until the first opening.
   let rightbar = initial.rightbar
   let saved: LayoutWidths = { sidebar: initial.sidebar, rightbar: initial.rightbar }

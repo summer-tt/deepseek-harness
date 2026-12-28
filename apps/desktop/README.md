@@ -31,6 +31,10 @@ Desktop runs the Harness workspace in a native application. This reference cover
 
 ## Application overview
 
+Desktop normally reopens the workspace windows that were open when you quit. Close a window before quitting to leave it out. In Settings → General, choose all windows, the last active window or a fresh window. You can control placement, panel layout and reading position separately. When a display is unavailable, Desktop fits the windows to an available work area. macOS controls Spaces and fullscreen placement.
+
+Window records stay on the device. The first launch after upgrading can reuse the old primary window's Session and sidebar tabs. Arrange additional windows once to start saving them. Clearing recovery records leaves Sessions and drafts intact and pauses automatic saving until you save manually or restart.
+
 Desktop reads the effective application theme from the Host startup settings response before showing the welcome or workspace window. Missing or invalid optional theme settings use system appearance; invalid values are logged. Windows workspace backgrounds remain opaque and follow the effective light/dark theme, including runtime changes; custom palettes use the built-in light/dark background approximation. macOS windows use a transparent background with sidebar vibrancy; in fullscreen the sidebar paints the opaque Web fill instead. A click on an inactive macOS workspace window reaches the page, so one click both activates the window and acts, such as switching Sessions from the sidebar.
 
 Electron caches the last confirmed UI language in `userData/desktop/locale-cache` so startup recovery dialogs can use it before Host settings are available. Missing, invalid, or unreadable caches fall back to the system language; cache write failures do not block startup. A successful Host startup or a UI language change refreshes the cache. Until then, a changed system language may differ from the cached language.

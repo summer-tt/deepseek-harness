@@ -22,6 +22,7 @@ import {
   nativeImage,
   nativeTheme,
   protocol,
+  screen,
   session,
   shell,
   type IpcMainInvokeEvent,
@@ -38,6 +39,7 @@ import { installMicrophonePermissions } from './microphone-permissions.ts'
 import { DesktopBackendController } from './backend-controller.ts'
 import { DESKTOP_IPC, SCHEME, SECONDARY_WINDOW_ARGUMENT, isDesktopDocument, type DesktopUpdateState } from './ipc.ts'
 import { DesktopProductWindows } from './product-windows.ts'
+import { WindowRestore, restoreAction, type SavedWindow } from './window-restore.ts'
 import { installDesktopHistoryCache } from './history-cache-ipc.ts'
 import { HistoryCacheRetirement } from './history-cache-retirement.ts'
 import { readDeviceInfo } from './device-info.ts'
@@ -269,11 +271,12 @@ function platformLoginUrl(authorizeUrl: string): string {
   return url.href
 }
 
-function createWindow(preload: string, secondary: boolean): BrowserWindow {
+function createWindow(preload: string, secondary: boolean, restore: ReturnType<WindowRestore['prepare']>): BrowserWindow {
   const symbolColor = nativeTheme.shouldUseDarkColors ? '#f9fafb' : '#0f1115'
   const window = new BrowserWindow({
     width: 1280,
     height: 820,
+    ...restore.bounds,
     minWidth: 520,
     minHeight: 600,
     show: false,
@@ -303,7 +306,7 @@ function createWindow(preload: string, secondary: boolean): BrowserWindow {
       sandbox: true,
       webSecurity: true,
       webviewTag: true,
-      ...(secondary ? { additionalArguments: [SECONDARY_WINDOW_ARGUMENT] } : {}),
+      additionalArguments: secondary ? [SECONDARY_WINDOW_ARGUMENT, restore.argument] : [restore.argument],
       devTools: true,
     },
   })
@@ -483,6 +486,8 @@ async function main(): Promise<void> {
    * another application can still cancel, so the next focus or show of the main window clears it.
    */
   let sessionEnding = false
+  const windows = new WindowRestore(app.getPath('userData'), screen,
+    () => quitting || shuttingDown || sessionEnding || shellInstallerOwnsQuit || recovery.active)
   const isQuitting = (): boolean => quitting
   const ordinaryDialogs = new Set<AbortController>()
   const currentDialogWindow = (): BrowserWindow | undefined => welcomeWindow ?? policyWindow ?? productWindows.preferred()
@@ -773,6 +778,7 @@ async function main(): Promise<void> {
 
   const reconcileBackend = (window: BrowserWindow): Promise<void> => {
     startup ??= (async () => {
+      windows.starting()
       await loadApplication(window)
       await backend.start(async () => {
         await Promise.all([manager.applyRelease(), prepareHostEnvironment()])
@@ -814,6 +820,7 @@ async function main(): Promise<void> {
       if (host === undefined) throw new DesktopUpdatePreparationError('tasks-unavailable', locale.messages.updateTasksUnavailable)
       const active = await host.updateTasks('inspect')
       const parent = currentDialogWindow()
+      const fullscreenOwner = parent?.isFullScreen() ? parent : undefined
       if (parent === undefined || !await prepareDesktopUpdateWindow(parent, locale.messages.updateFullscreenTimeout)) return false
       const ready = desktopUpdateReadyConfirmation(locale.messages, updates.state.version ?? '', process.platform)
       const confirmation: Electron.MessageBoxOptions = {
@@ -848,6 +855,7 @@ async function main(): Promise<void> {
         if (stopFailure !== undefined) throw new DesktopUpdatePreparationError('stop-failed', locale.messages.updateStopFailed, stopFailure.message)
         await Promise.all([operationJournal?.drain(500), diagnostics.drain()])
         updateJournal?.action('install-confirmed')
+        windows.finish(fullscreenOwner)
         shellInstallerOwnsQuit = true
       } catch (error) {
         operationReportsStopping = shuttingDown
@@ -1352,8 +1360,34 @@ async function main(): Promise<void> {
     enabled: enteredWorkspace && !isMandatory() && workspaceRecovery === undefined && updateState.phase !== 'installing',
     click: () => { if (canOpenWindow()) openAdditionalWindow(owner ?? productWindows.preferred()) },
   })
+  function runWindowAction(owner: BrowserWindow, name: unknown): void {
+    if (!canOpenWindow() || owner.isDestroyed() || !owner.isEnabled() || updateOverlays.input(owner).blocked) return
+    switch (restoreAction.parse(name)) {
+      case 'save': windows.save(true); break
+      case 'clear': windows.clear(); break
+      case 'gather': windows.gather(owner); break
+      case 'restore': case 'reopen': windows.restore(name === 'reopen', (saved) => { openAdditionalWindow(owner, saved) }); break
+    }
+  }
+  ipcMain.handle(DESKTOP_IPC.windowRestore, (event, command: unknown, value: unknown) => {
+    const owner = assertWorkspaceSender(event)
+    if (command === 'status') return windows.status()
+    if (command === 'configure') { windows.configure(value); return undefined }
+    if (command === 'action') { runWindowAction(owner, value); return undefined }
+    throw new Error('Unknown window command')
+  })
+  const windowItems = (owner?: BrowserWindow): MenuItemConstructorOptions[] => {
+    const messages = currentDesktopLocale().messages
+    return ([['restore', messages.restoreWindows], ['reopen', messages.reopenWindow], ['gather', messages.gatherWindows]] as const)
+      .map(([action, label]) => ({ label, enabled: enteredWorkspace && !isMandatory(), click: () => {
+        const selected = owner ?? productWindows.preferred()
+        if (selected) runWindowAction(selected, action)
+      } }))
+  }
   const platformMenus = (): MenuItemConstructorOptions[] => darwin
-    ? [shortcuts.fileMenu(currentDesktopLocale().messages, newWindowItem()), macEditMenu(currentDesktopLocale().messages), { role: 'windowMenu' }]
+    ? [shortcuts.fileMenu(currentDesktopLocale().messages, newWindowItem()), macEditMenu(currentDesktopLocale().messages),
+      { role: 'windowMenu', submenu: [{ role: 'minimize' }, { role: 'zoom' }, { type: 'separator' }, ...windowItems(),
+        { type: 'separator' }, { role: 'front' }, { type: 'separator' }, { role: 'window' }] }]
     : [{ role: 'editMenu' }]
   const hideCommands: MenuItemConstructorOptions[] = darwin
     ? [{ role: 'hide', label: currentDesktopLocale().messages.hideApplication },
@@ -1372,6 +1406,7 @@ async function main(): Promise<void> {
       enteredWorkspace && !isMandatory(), () => { focusDesktopWindow() }),
     { type: 'separator' },
     ...(owner === undefined ? [] : [newWindowItem(owner), { type: 'separator' as const }]),
+    ...darwin ? [] : [...windowItems(owner), { type: 'separator' as const }],
     { label: currentDesktopLocale().messages.checkUpdatesMenu, click: () => { void openUpdatePrompt(true, owner) } },
     ...process.platform === 'darwin' || process.platform === 'win32'
       ? [{ label: currentDesktopLocale().messages.cliCommandMenu, click: () => { void commandManager.show() } }] : [],
@@ -1508,10 +1543,13 @@ async function main(): Promise<void> {
     }
     return { boot: boot.promise, rendered: introduction.resolve, wait }
   }
-  const createApplicationWindow = (secondary = false): BrowserWindow => {
-    const window = createWindow(appPreload, secondary)
+  const createApplicationWindow = (additional = false, saved = additional ? undefined : windows.initial): BrowserWindow => {
+    const secondary = saved?.secondary ?? (additional || windows.blankSecondary)
+    const restore = windows.prepare(saved)
+    const window = createWindow(appPreload, secondary, restore)
     if (process.platform === 'darwin') pendingIntroductions.set(window, watchFirstPaint(window))
     productWindows.add(window)
+    windows.bind(restore.id, window, saved, secondary)
     browserGuests.bind(window, (guest, name) => shortcuts.attachGuest(window, guest, name))
     shortcuts.attach(window)
     const windowId = window.id
@@ -1529,7 +1567,10 @@ async function main(): Promise<void> {
       }
       const hide = (): void => {
         if (quitting || shellInstallerOwnsQuit || sessionEnding || window.isDestroyed()) return
-        if (productWindows.all().some(other => other !== window && other.isVisible())) window.destroy()
+        if (productWindows.all().some(other => other !== window && other.isVisible())) {
+          windows.close(window)
+          window.destroy()
+        }
         else hideApplicationWindow(window)
       }
       if (backgroundNotice === undefined || productWindows.all().some(other => other !== window && other.isVisible())) hide()
@@ -1538,7 +1579,7 @@ async function main(): Promise<void> {
     if (process.platform === 'win32') {
       // Shutdown, restart, and log-off must not wait on a confirmation. query-session-end is only a
       // question that another application can veto without any follow-up message, so it does not count.
-      window.on('session-end', () => { sessionEnding = true })
+      window.on('session-end', () => { windows.finish(); sessionEnding = true })
     } else {
       // The macOS power-off notification arrives before the terminate request; a cancelled shutdown
       // leaves the process running, and user attention on the window shows the session continues.
@@ -1582,6 +1623,7 @@ async function main(): Promise<void> {
     })
     return window
   }
+  let introducedStartupWindows = false
   const enterWorkspace = async ({ activate = true }: { activate?: boolean } = {}): Promise<void> => {
     if (quitting) return
     const window = policyWindow ?? productWindows.preferred() ?? createApplicationWindow()
@@ -1606,6 +1648,22 @@ async function main(): Promise<void> {
     }
     welcomeSuspended.clear()
     if (!wasInWorkspace) refreshApplicationMenu()
+    if (!introducedStartupWindows) {
+      introducedStartupWindows = true
+      windows.showMode(window, windows.initial)
+      for (const saved of windows.remaining) openAdditionalWindow(undefined, saved, true)
+      windows.ready(window)
+      if (windows.protectedStartup && !isMandatory()) {
+        void ordinaryMessageBox({ type: 'warning', title: locale.messages.restoreWindows, message: locale.messages.restoreInterrupted,
+          buttons: [locale.messages.welcomeAuthCancel, locale.messages.restoreWindows], cancelId: 0 }, window)
+          .then(({ response }) => {
+            if (response === 1 && canOpenWindow() && !window.isDestroyed()) {
+              windows.restore(false, (saved) => { openAdditionalWindow(window, saved, true) }, window)
+            }
+          })
+          .catch((error: unknown) => { console.error(error) })
+      }
+    }
     if (welcomeWindow !== undefined) {
       welcomeWindow.close()
       window.webContents.send(DESKTOP_IPC.enterWorkspace)
@@ -1620,21 +1678,36 @@ async function main(): Promise<void> {
       window.webContents.openDevTools({ mode: 'detach' })
     }
   }
-  const openAdditionalWindow = (owner: BrowserWindow | undefined): void => {
+  // Allocate native windows immediately so a quit while loading still records the complete set.
+  // Limit background renderer startup to two documents. User-created windows bypass the queue.
+  const restoreLanes: [Promise<void>, Promise<void>] = [Promise.resolve(), Promise.resolve()]
+  let nextLane: 0 | 1 = 0
+  const openAdditionalWindow = (owner: BrowserWindow | undefined, saved?: SavedWindow, background = false): void => {
     if (owner !== undefined && (owner.isDestroyed() || !owner.isEnabled() || updateOverlays.input(owner).blocked)) return
     try {
-      const window = createApplicationWindow(true)
-      void loadApplication(window).then(async () => {
+      const window = createApplicationWindow(true, saved)
+      const abandoned = (): boolean => quitting || shuttingDown || recovery.active || window.isDestroyed()
+      const introduce = async (): Promise<void> => {
+        if (abandoned()) return
+        await loadApplication(window)
         const pending = pendingIntroductions.get(window)
         if (pending) await pending.wait()
-        if (quitting || shuttingDown || recovery.active || window.isDestroyed()) return
+        if (abandoned()) return
         if (!enteredWorkspace || isMandatory()) {
+          window.once('show', () => { windows.showMode(window, saved) })
           if (!enteredWorkspace) welcomeSuspended.add(window)
           if (isMandatory() && window !== policyWindow) policySuspended.add(window)
           return
         }
-        window.show()
-      }).catch((error: unknown) => { if (!window.isDestroyed()) window.destroy(); reportFatal(error, 'main') })
+        if (background) window.showInactive()
+        else window.show()
+        windows.showMode(window, saved)
+      }
+      const failed = (error: unknown): void => { if (!window.isDestroyed()) window.destroy(); reportFatal(error, 'main') }
+      if (saved) {
+        restoreLanes[nextLane] = restoreLanes[nextLane].then(introduce).catch(failed)
+        nextLane = nextLane === 0 ? 1 : 0
+      } else void introduce().catch(failed)
     } catch (error) { reportFatal(error, 'main') }
   }
   let openingWelcome: Promise<void> | undefined
@@ -1757,8 +1830,9 @@ async function main(): Promise<void> {
   app.on('window-all-closed', () => {
     if (process.platform !== 'darwin' && !enteredWorkspace) app.quit()
   })
-  if (process.platform !== 'win32') powerMonitor.on('shutdown', () => { sessionEnding = true })
+  if (process.platform !== 'win32') powerMonitor.on('shutdown', () => { windows.finish(); sessionEnding = true })
   const finishQuit = (): void => {
+    windows.finish()
     quitting = true
     shuttingDown = true
     updateJournal?.action('quit-requested')

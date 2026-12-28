@@ -169,18 +169,7 @@ function originStorage(): Storage | undefined {
   return globalThis.localStorage
 }
 
-/**
- * Resolve storage for view state that needs isolation in secondary Desktop windows.
- * @returns sessionStorage in secondary Desktop windows, or localStorage elsewhere, when accessible.
- */
-export function windowViewStorage(): Storage | undefined {
-  const desktop = (globalThis as typeof globalThis & { dshDesktop?: { isSecondaryWindow?: boolean } }).dshDesktop
-  try {
-    return desktop?.isSecondaryWindow === true ? globalThis.sessionStorage : originStorage()
-  } catch (_storageUnavailable) {
-    return undefined
-  }
-}
+export { windowViewStorage } from './window-storage.ts'
 
 /**
  * Whole-value JSON persistence to browser storage. Hand-rolled instead of the

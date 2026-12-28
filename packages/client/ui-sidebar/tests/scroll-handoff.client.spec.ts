@@ -35,9 +35,42 @@ function bound() {
   return { handoff, viewport, scroller }
 }
 
-afterEach(() => { document.body.replaceChildren() })
+afterEach(() => { document.body.replaceChildren(); localStorage.clear(); vi.unstubAllGlobals() })
 
 describe('createScrollHandoff', () => {
+  it('restores the Desktop viewport and list independently, waiting for workspace rows without overriding a gesture', async () => {
+    vi.stubGlobal('dshDesktop', { windowRestore: { id: 'desktop-scroll', layout: true } })
+    const first = bound()
+    first.viewport.scrollTop = 130
+    first.scroller.scrollTop = 260
+    first.scroller.dispatchEvent(new Event('scroll'))
+    first.handoff.bindViewportRef(null)
+    const second = bound()
+    expect([second.viewport.scrollTop, second.scroller.scrollTop]).toEqual([130, 260])
+    second.handoff.bindViewportRef(null)
+    const pending = createScrollHandoff()
+    const viewport = scrollable(130)
+    const list = scrollable(0)
+    viewport.append(list)
+    pending.bindViewportRef(viewport)
+    pending.useSectionScroller().bindScrollerRef(list)
+    Object.defineProperty(list, 'scrollTop', { configurable: true, writable: true, value: 0 })
+    list.append(document.createElement('div'))
+    await Promise.resolve()
+    expect(list.scrollTop).toBe(260)
+    pending.bindViewportRef(null)
+    const late = scrollable(0)
+    viewport.append(late)
+    pending.useSectionScroller().bindScrollerRef(late)
+    pending.bindViewportRef(viewport)
+    wheel(late, { deltaY: -10 })
+    Object.defineProperty(late, 'scrollTop', { configurable: true, writable: true, value: 0 })
+    late.append(document.createElement('div'))
+    await Promise.resolve()
+    expect(late.scrollTop).toBe(0)
+    pending.bindViewportRef(null)
+  })
+
   it('moves the navigation away before the section scroller in one downward event', () => {
     const { viewport, scroller } = bound()
     expect(wheel(scroller, { deltaY: 200 }).defaultPrevented).toBe(true)
