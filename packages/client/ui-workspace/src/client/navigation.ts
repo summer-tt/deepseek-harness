@@ -375,7 +375,10 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     if (!canOpen.getSnapshot()) throw new Error('The Session history is not authorized for this connection')
     const pending = this.hero.current
     const adopting = pending && requestId !== undefined && requestId === pending.requestId
-    const reference = this.sessions.retain(sessionId, { source: adopting ? 'pendingHero' : 'mainView', facets: { conversation: true } })
+    // Publishing a main view unmounts the sessionless Hero and cancels its Host menu request.
+    // Keep the binding private until it is ready to replace the Hero.
+    const staged = adopting || (this.checkingTarget !== undefined && (!this.mainReference || this.emptyHero.getSnapshot() !== null))
+    const reference = this.sessions.retain(sessionId, { source: staged ? 'pendingHero' : 'mainView', facets: { conversation: true } })
     const revoked = new AbortController()
     let stopAccess: (() => void) | undefined
     try {
@@ -418,7 +421,8 @@ class UiWorkspaceService extends Service implements UiWorkspace {
           const draft = editor.state.getSnapshot()
           if (draft.phase === 'plain' && draft.draft === text && !draft.attachmentIds.length) editor.submit('queue', 'enter')
         }
-      } else this.commitMain(reference, sessionId, signal, 'reveal')
+      } else if (staged) this.replaceMain(sessionId, signal, 'reveal')
+      else this.commitMain(reference, sessionId, signal, 'reveal')
       // The layout aborts its own navigation token when selection succeeds.
       return sessionId
     } finally {

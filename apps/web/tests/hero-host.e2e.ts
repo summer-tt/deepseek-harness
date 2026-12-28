@@ -13,7 +13,7 @@ const answer = '已收到首条消息'
 const client = `window.__ModuleLoader__.load({
   id: '${name}',
   factory() {
-    return { inject: ['sessionHosts'], apply(ctx) {
+    return { inject: ['sessionHosts', 'uiWorkspace'], apply(ctx) {
       const { local } = ctx.sessionHosts
       const ref = { providerId: 'fixture', hostId: 'peer' }
       const workspaceId = 'fixture-peer-workspace'
@@ -53,7 +53,13 @@ const client = `window.__ModuleLoader__.load({
           hostForWorkspace: id => id === workspaceId ? ref.hostId : undefined,
         })
         window.heroHostCalls = calls
-        return () => { delete window.heroHostCalls; dispose() }
+        const openDraft = () => { ctx.uiWorkspace.openSessionDraft() }
+        window.addEventListener('fixture-open-draft', openDraft)
+        return () => {
+          window.removeEventListener('fixture-open-draft', openDraft)
+          delete window.heroHostCalls
+          dispose()
+        }
       })
     } }
   },
@@ -399,6 +405,31 @@ it('keeps a local allocation and cancels automatic delivery when peer discovery 
   await pending.waitFor({ state: 'detached' })
   expect(await editor.textContent()).toBe('只保留在本机')
   expect(allocations).toBe(1)
+  expect(await calls()).toEqual([])
+  expect(check.pageErrors).toEqual([])
+})
+
+it('switches Hosts before choosing a Workspace', async () => {
+  const { page, host, editor, calls, check } = await openHero()
+  await page.evaluate(() => window.dispatchEvent(new Event('fixture-open-draft')))
+  await page.getByRole('button', { name: '选择工作区', exact: true }).waitFor()
+  await host.click()
+  await page.getByRole('menu').getByText('远端主机', { exact: true }).click()
+  await editor.waitFor()
+  expect(await calls()).toEqual(['fixture-peer-workspace'])
+  expect(check.pageErrors).toEqual([])
+})
+
+it('switches back from an empty Host without adding a Workspace', async () => {
+  const { page, host, editor, calls, check } = await openHero(false, undefined, true)
+  const menu = page.getByRole('menu')
+  await host.click()
+  await menu.getByText('远端主机', { exact: true }).click()
+  await host.getByText('远端主机', { exact: true }).waitFor()
+  await host.click()
+  await menu.getByText('本机', { exact: true }).click()
+  await host.getByText('本机', { exact: true }).waitFor()
+  await editor.waitFor()
   expect(await calls()).toEqual([])
   expect(check.pageErrors).toEqual([])
 })
