@@ -37,9 +37,10 @@ import type { DirectoryFlowOwnerProps, RegisteredWorkspaceBrowserProps, Workspac
 import type { ArchivedFilter, GroupNode, SessionNode, SessionOrderBy, SessionRowState } from '../tree.ts'
 import {
   currentRowSessionId, deriveFlat, deriveGroups, deriveSearchResults, orderByRecency, sessionSearchIndex, owningGroupKey,
-  owningParentFolder, pinCurrentBlank, reconcileManualOrder, sessionMemberIds, UNGROUPED_KEY,
+  owningParentFolder, pinCurrentBlank, reconcileManualOrder, sameBrowserSessions, sessionMemberIds, UNGROUPED_KEY,
 } from '../tree.ts'
-import { ProjectRowItem, SearchResultItem, SessionNodeItem } from './Rows.tsx'
+import { ProjectRowItem, SearchResultItem } from './Rows.tsx'
+import { SessionWindowRow, useSessionWindow } from './SessionWindow.tsx'
 import { FLAT_SESSION_ORDER_KEY, type SessionGroupBy } from '../stores.ts'
 import { WorkspacePickFlow } from '../WorkspacePicker.tsx'
 import css from './WorkspaceBrowser.module.css'
@@ -578,6 +579,7 @@ function SessionTree({
     && workspaceDrag.over.half === 'before'
 
   const rowKeys: string[] = groups.length === 0 ? ['empty'] : []
+  const observe = useSessionWindow(list.ids.length)
   const renderGroup = (group: GroupNode, depth: number): ReactNode => {
     const workspaceId = group.workspaceId
     const workspaceGroupId = nestWorkspaces ? undefined : workspaceId
@@ -590,6 +592,7 @@ function SessionTree({
     rowKeys.push(`workspace:${group.key}`)
     const childRows = group.expanded ? children.map(child => renderGroup(child, depth + 1)) : []
     const sessions = visible.rows
+    const firstRow = rowKeys.length
     for (const node of sessions) rowKeys.push(`session:${node.id}`)
     if (collapsed.hiddenCount > 0) rowKeys.push(`overflow:${group.key}`)
     const workspaceMarker = workspaceId !== undefined && workspaceDrag?.over?.id === workspaceId
@@ -681,7 +684,7 @@ function SessionTree({
             {childRows}
           </div>
         )}
-        {sessions.map((node) => {
+        {sessions.map((node, index) => {
         // Session drag never leaves its browser-local account, and pinned
         // rows reorder only within their leading pinned block.
           const sameGroupDrag = drag !== null && drag.accountKey === group.key
@@ -713,7 +716,8 @@ function SessionTree({
             },
           }
           return (
-            <SessionNodeItem
+            <SessionWindowRow
+              index={firstRow + index} observe={observe} accountKey={group.key} dragSource={drag?.sessionId}
               key={node.id}
               node={node}
               workspaceGroupId={workspaceGroupId}
@@ -819,6 +823,7 @@ function FlatList({
   )
   const [drag, setDrag] = useState<DragState | null>(null)
   const dropCommitted = useRef(false)
+  const observe = useSessionWindow(rows.length)
   useNativeDragAcceptance(drag !== null)
   const currentId = panelActive
     ? undefined
@@ -845,12 +850,13 @@ function FlatList({
         {rows.length === 0 && (
           <EmptySessions rowState={rowState} onLeaveArchivedOnly={onLeaveArchivedOnly} t={t} />
         )}
-        {rows.map((node) => {
+        {rows.map((node, index) => {
           const active = drag !== null && drag.pinned === node.pinned
           const normalizeHalf = (half: 'before' | 'after'): 'before' | 'after' =>
             node.blank ? 'after' : half
           return (
-            <SessionNodeItem
+            <SessionWindowRow
+              index={index} observe={observe} accountKey={FLAT_SESSION_ORDER_KEY} dragSource={drag?.sessionId}
               key={node.id}
               node={node}
               currentId={currentId}
@@ -1061,7 +1067,7 @@ export function WorkspaceBrowser({
   const addShortcut = shortcuts.find(row => row.id === 'workspace.add')
   const shortcutState = useWorkspaceShortcuts(state => state)
   // Ordering remains live while the rail or search replaces the list body.
-  const source = useSessions(state => state)
+  const source = useSessions(state => state, sameBrowserSessions)
   const storedWorkspaces = useWorkspaces(state => state.items)
   // The resolved name, not `t`, is the memo dependency: the bound seat keeps
   // its identity across a language switch.

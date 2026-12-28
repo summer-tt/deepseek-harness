@@ -54,7 +54,7 @@ type RowRenderSlots = PropsRenderSlots<
 >['renderSlot']
 
 /** A missing title is unnamed only after synchronization, or for local history. */
-function displayTitle(node: SessionNode | SearchResultNode, t: RowTranslate): string {
+export function displayTitle(node: SessionNode | SearchResultNode, t: RowTranslate): string {
   if ('blank' in node && node.blank) return t('session.new')
   switch (node.titleState) {
     case 'syncing': return t('session.titleSyncing')

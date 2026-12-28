@@ -150,12 +150,16 @@ describe('SidebarRoot.module.css', () => {
   })
 
   it('moves the upper controls while the settings seat only fades', () => {
-    const animation = 'rail-in 150ms var(--ds-ease-in-out) backwards'
+    expect(declarations('.fading > *')?.get('transition')).toBe('opacity 90ms var(--ds-ease-in-out)')
+    expect(declarations('.root[data-sidebar-animating]')?.get('transition')).toBe(
+      'width var(--dsh-track-duration, var(--ds-transition-duration-slow)) var(--ds-ease-in-out)',
+    )
+    const animation = 'rail-in 90ms var(--ds-ease-in-out) backwards'
     for (const selector of ['.railIn .iconButton', '.railIn .regionArea']) {
       expect(declarations(selector)?.get('animation')).toBe(animation)
     }
     expect(declarations('.railIn .footArea')?.get('animation')).toBe(
-      'rail-fade-in 150ms var(--ds-ease-in-out) backwards',
+      'rail-fade-in 90ms var(--ds-ease-in-out) backwards',
     )
     expect(css).toMatch(
       /@keyframes rail-in\s*\{\s*from\s*\{\s*opacity: 0;\s*transform: translateX\(49px\);\s*}\s*}/,

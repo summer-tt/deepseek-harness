@@ -11,7 +11,8 @@ import type { SessionProjectionSnapshot } from '@deepseek-ai/dsh-api-session-con
 import {
   type ArchivedFilter,
   currentRowSessionId, deriveFlat, deriveGroups, deriveSearchResults, orderByRecency, sessionSearchIndex, owningGroupKey,
-  owningParentFolder, pinCurrentBlank, reconcileManualOrder, sessionMemberIds, visibleSessionIds, workspaceLabel, UNGROUPED_KEY,
+  owningParentFolder, pinCurrentBlank, reconcileManualOrder, sameBrowserSessions, sessionMemberIds,
+  visibleSessionIds, workspaceLabel, UNGROUPED_KEY,
 } from '../src/client/tree.ts'
 import { createWorkspaceViewStore } from '../src/client/stores.ts'
 
@@ -57,6 +58,25 @@ const withMain = (state: SessionListState, id: SessionId): SessionListState => (
  * space the wire allows.
  */
 const projectionValues = (values: Record<string, JsonValue>): Readonly<Partial<SessionProjectionMap>> => values
+
+describe('workspace browser session publications', () => {
+  it('ignores unrelated projection updates while tracking row metadata, order and recovery', () => {
+    const row = summary('a', 1)
+    const other = summary('b', 2)
+    const initial = list(row, other)
+    const project = (value: SessionProjectionSnapshot) => ({ ...initial, projectionsBySession: { [row.id]: value } })
+    expect(sameBrowserSessions(initial, project({ ...catalog(), values: projectionValues({ unrelated: 1 }) }))).toBe(true)
+    expect(sameBrowserSessions(initial, project({ ...catalog(), values: projectionValues({ workingDirectory: '/new' }) }))).toBe(false)
+    expect(sameBrowserSessions(initial, project(catalog('child')))).toBe(false)
+    expect(sameBrowserSessions(initial, list(other, row))).toBe(false)
+    expect(sameBrowserSessions(initial, list({ ...row, title: 'renamed' }, other))).toBe(false)
+    expect(sameBrowserSessions(initial, { ...initial, restoreRevision: 2 })).toBe(false)
+    const child = { ...summary('child', 3), parentId: row.id, origin: 'side' as const }
+    const retained = { ...initial, byId: { ...initial.byId, [child.id]: child } }
+    expect(sameBrowserSessions(initial, retained)).toBe(false)
+    expect(sameBrowserSessions(retained, withMain(retained, child.id))).toBe(false)
+  })
+})
 /**
  * One list where the named Session carries the branch facts the Host publishes for this reader.
  * @param items - list rows.

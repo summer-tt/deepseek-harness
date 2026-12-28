@@ -143,27 +143,27 @@
 
 /* The width follows the frame's track easing, which its owner props report. */
 .root[data-sidebar-animating] {
-  transition: width var(--ds-transition-duration-slow) var(--ds-ease-in-out);
+  transition: width var(--dsh-track-duration, var(--ds-transition-duration-slow)) var(--ds-ease-in-out);
 }
 
 /* Collapse phase 1: the whole frozen-width content fades out in place over
-   150ms; at settle the children unmount/snap to the rail layout. */
+   90ms; at settle the children unmount/snap to the rail layout. */
 .fading > * {
   opacity: 0;
-  transition: opacity 150ms var(--ds-ease-in-out);
+  transition: opacity 90ms var(--ds-ease-in-out);
 }
 
 /* Wide-only content fades back in on expand remount. */
 .wide {
-  animation: wide-in 200ms var(--ds-ease-in-out);
+  animation: wide-in var(--dsh-track-duration, 200ms) var(--ds-ease-in-out);
 }
 
 @keyframes wide-in {
   from { opacity: 0; }
 }
 
-/* At the 150ms rail settle, the upper controls enter from the former
-   rail right edge over the remaining 150ms of the AppFrame track transition.
+/* At the 90ms rail settle, the upper controls enter from the former
+   rail right edge over the remaining 90ms of the sidebar transition.
    The bottom-pinned settings seat shares their opacity timeline but stays
    horizontally fixed. Only a live collapse gets .railIn; a cold collapsed
    render stays static. The New Session row animates each direct output of its
@@ -181,7 +181,7 @@
 )) > *,
 .railIn .panelList,
 .railIn .regionArea {
-  animation: rail-in 150ms var(--ds-ease-in-out) backwards;
+  animation: rail-in 90ms var(--ds-ease-in-out) backwards;
 }
 
 .railIn .newSessionRow [data-slot-children='sidebar.session.action']:where(:scope, *) {
@@ -189,7 +189,7 @@
 }
 
 .railIn .footArea {
-  animation: rail-fade-in 150ms var(--ds-ease-in-out) backwards;
+  animation: rail-fade-in 90ms var(--ds-ease-in-out) backwards;
 }
 
 @keyframes rail-in {
