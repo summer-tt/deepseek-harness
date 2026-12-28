@@ -1,5 +1,6 @@
 /** Gutter buttons for mounted bookmark targets in one Chat occurrence. */
 import type { Bookmark } from '../../bookmark-types.ts'
+import { addBookmarkGlyph } from './glyph.ts'
 import { resolveCharacter } from './position.ts'
 import css from './markers.module.css'
 
@@ -40,8 +41,14 @@ export function mountMarkers(root: HTMLElement, scrollport: HTMLElement,
     button.type = 'button'
     button.dataset.bookmarkLetter = letter
     button.className = css.marker ?? ''
-    button.textContent = letter || '+'
-    if (!letter && addLabel) button.setAttribute('aria-label', addLabel)
+    if (letter) button.textContent = letter
+    else {
+      button.append(addBookmarkGlyph(doc))
+      if (addLabel) {
+        button.setAttribute('aria-label', addLabel)
+        button.title = addLabel
+      }
+    }
     button.onclick = () => {
       if (letter) onOpen(letter, button)
       else if (paragraph && root.contains(paragraph)) onOpen('', button, paragraph)

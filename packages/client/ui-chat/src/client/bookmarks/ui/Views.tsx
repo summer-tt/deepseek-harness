@@ -1,7 +1,8 @@
 /** Session-scoped entry points and window-scoped keyboard feedback. */
 import { useCallback, useState } from 'react'
-import { Button, IconPinOutlineRegular, Tooltip } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { Button, Tooltip } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
+import { ribbon } from '../glyph.ts'
 import { BookmarkManager } from './Manager.tsx'
 import { currentRows, isGlobal, Notice, shortcuts } from './shared.tsx'
 import type { BookmarkProps, View } from './types.ts'
@@ -15,7 +16,12 @@ export function BookmarkEntry({ sessionId, dispatch, t }: PropsRuntime<'conversa
   const open = useCallback(() => { dispatch({ type: 'open', sessionId }) }, [dispatch, sessionId])
   return <Tooltip label={t('manage')} side="bottom" delayMs={500}>
     <Button size="sm" variant="toolbar" data-bookmark-ui="open" aria-label={t('manage')} aria-haspopup="dialog"
-      onClick={open}><IconPinOutlineRegular size={16} /></Button>
+      onClick={open}>
+      <svg aria-hidden="true" viewBox="0 0 24 24" width={18} height={18} fill="none"
+        stroke="currentColor" strokeWidth={1.8} strokeLinejoin="round">
+        <path d={ribbon} />
+      </svg>
+    </Button>
   </Tooltip>
 }
 

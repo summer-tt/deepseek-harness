@@ -27,8 +27,9 @@
 }
 
 .marker[data-bookmark-letter=""] {
-  color: var(--dsw-alias-label-tertiary);
-  border-style: dashed;
+  color: var(--dsw-alias-label-secondary);
+  border-color: transparent;
+  background: transparent;
 }
 
 .marker:focus-visible {
