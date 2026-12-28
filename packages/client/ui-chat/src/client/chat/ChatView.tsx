@@ -21,7 +21,8 @@ import { mergeTurnRailItems, resolveTurnRailCommand, type TurnRailCommand } from
 import { useTextInteraction } from './text-interaction.ts'
 import { useChatScroll } from './use-chat-scroll.ts'
 import type { ChatReadingWindow } from './use-chat-navigation.ts'
-import { createHistoryRegion, rendersTurn, type HistoryRegion } from './history-region.ts'
+import { createHistoryRegion, rendersTurn } from './history-region.ts'
+import { useBookmarkSeek, type HistoryMount } from './bookmark-seek.ts'
 import { alignPage, pagePosition, restorePage, scrollport, watchPageEdges } from './history-position.ts'
 import { HistoryRows } from './history-rows.tsx'
 import type { TurnRailItem } from './turn-rail-items.ts'
@@ -42,11 +43,6 @@ type PendingExit =
     readonly item: TurnRailItem | undefined
     readonly authority: ChatReadingWindow['authority']
   }
-
-interface HistoryMount {
-  readonly window: ChatReadingWindow
-  readonly region: HistoryRegion
-}
 
 /** Host/OS refusal text for the file-open dialog; empty throws keep a locale fallback. */
 function openFailureMessage(error: unknown, fallback: string): string {
@@ -92,7 +88,7 @@ export function ChatView({
   loadOlder, consumeOlder, loadThrough, readWindow, readRange, loadImage, inspectCall, inspectRequest, chatScroll, chatReadingPosition,
   occurrence = 'main', forkAt, createHistoryAssembler, holdsHistoryAuthority, registerHistoryView,
   usePresentation, useProjection, useInteractionIds, dispatchInteraction, t, fileDrag,
-  registerTurnTarget,
+  registerTurnTarget, registerBookmarkViewport,
   setReadingView,
 }: ChatViewSlotProps) {
   const { getTriggerProps } = useContextMenu()
@@ -313,7 +309,7 @@ export function ChatView({
     const list = regionListRef.current
     if (list === null || liveRegion === undefined) return
     const page = liveRegion.window
-    const target = alignPage(list, page)
+    const target = liveRegion.bookmark ? undefined : alignPage(list, page)
     if (target === null) {
       setPendingAction({ kind: 'legacy', item: page.anchorItem, authority: page.authority })
       setRegion(undefined)
@@ -328,7 +324,7 @@ export function ChatView({
       setVisibleTurn(saved.historyPage?.turn)
     }
     setVisibleTurn(page.anchorTurn)
-    save(target)
+    if (target) save(target)
     let frame: number | undefined
     const flush = () => {
       if (frame === undefined) return
@@ -445,6 +441,14 @@ export function ChatView({
     if (occurrence === 'main') return setReadingView(historyEpoch, readingActive)
   }, [occurrence, setReadingView, historyEpoch, bindingId, readingActive])
   const frameRef = useRef<HTMLDivElement>(null)
+  useBookmarkSeek({
+    register: committedHistory ? registerBookmarkViewport : undefined, sessionId, variant: occurrence,
+    bindingId, historyEpoch, revision: seekRevision, frame: frameRef, live: liveListRef, history: regionListRef,
+  }, {
+    nodes: nodeStore, current: liveRegion, firstSeq: liveStart, canLoad: canPage && !inheritedFolded,
+    readRange, createHistoryAssembler, loadThrough, holds: holdsAuthority, pause: scroll.pauseForReveal,
+    show(page) { setPendingAction(undefined); setRegion(page) },
+  })
   const historyView = useRef<ReturnType<NonNullable<ChatViewSlotProps['registerHistoryView']>>>(undefined)
   const clearedEpoch = useRef<number | undefined>(undefined)
   useLayoutEffect(() => {

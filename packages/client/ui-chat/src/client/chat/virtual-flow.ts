@@ -3,6 +3,7 @@ import { useLayoutEffect, useRef, useState } from 'react'
 import type { ConversationGroupedView, RenderEntry } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type { ProcessGroupData } from '../contract/process-groups.ts'
 import type { ChatNodeStore } from '../contract/snapshot.ts'
+import type { ChatFlowSlotProps } from '../contract/slots.ts'
 import { CHAT_REVEAL_READING_ANCHOR } from './searchable-hidden.ts'
 import { VirtualLayout, virtualKey } from './virtual-layout.ts'
 import { ScrollFollow, scrollMetrics } from './use-scroll-follow.ts'
@@ -16,7 +17,8 @@ export const VIRTUAL_SCROLL = Symbol('Chat scroll')
 /** The DOM column owns these links for exactly the lifetime of its attached controls. */
 export interface VirtualColumn extends HTMLElement {
   [VIRTUAL_FLOW]?: {
-    reveal(key: string, ready?: () => void): number | undefined
+    reveal(key: string, ready?: (row: HTMLElement) => void, search?: SearchTarget, onCancel?: () => void): number | undefined
+    setDisclosureOpen?: ChatFlowSlotProps['actions']['setDisclosureOpen'] | undefined
     update(): void
     cancel(): void
     flush(): void
@@ -56,7 +58,8 @@ function authorized(column: HTMLElement, target: SearchTarget): boolean {
 
 interface Request {
   readonly key: string
-  readonly ready?: (() => void) | undefined
+  readonly onCancel?: (() => void) | undefined
+  readonly ready?: ((row: HTMLElement) => void) | undefined
   readonly search?: SearchTarget | undefined
 }
 
@@ -221,10 +224,12 @@ export function revealHidden(element: HTMLElement, column: HTMLElement): boolean
  * @param grouped - live groups for resolving offscreen member keys at request time.
  * @param targetTurn - initial historical Turn to mount before parent layout effects run.
  * @param targetKey - preferred reading anchor within that Turn.
+ * @param setDisclosureOpen - restore named details after mounting their containing row.
  * @returns the mounted interval and spacers for the omitted rows.
  */
 export function useVirtualFlow(entries: readonly RenderEntry[], nodes: ChatNodeStore,
-  grouped: ConversationGroupedView<ProcessGroupData> | undefined, targetTurn?: number, targetKey?: string): {
+  grouped: ConversationGroupedView<ProcessGroupData> | undefined, targetTurn?: number, targetKey?: string,
+  setDisclosureOpen?: ChatFlowSlotProps['actions']['setDisclosureOpen']): {
   marker: React.RefObject<HTMLDivElement | null>
   start: number
   end: number
@@ -313,15 +318,17 @@ export function useVirtualFlow(entries: readonly RenderEntry[], nodes: ChatNodeS
       settle = undefined
     }
     const cancel = () => {
+      const previousRequest = pending.current
       release()
       pending.current = null
+      previousRequest?.onCancel?.()
     }
-    const reveal = (key: string, ready?: () => void, search?: SearchTarget) => {
+    const reveal = (key: string, ready?: (row: HTMLElement) => void, search?: SearchTarget, onCancel?: () => void) => {
       const index = layout.locate(key, grouped)
       if (index === undefined) return undefined
       momentum.current?.flush()
       cancel()
-      pending.current = { key, ready, search }
+      pending.current = { key, ready, search, onCancel }
       mount({ ...large ? around(layout, index) : range, memberTarget: { key } })
       return origin() + layout.offset(index)
     }
@@ -393,7 +400,7 @@ export function useVirtualFlow(entries: readonly RenderEntry[], nodes: ChatNodeS
       measure()
     }
     column[VIRTUAL_FLOW] = {
-      reveal, update, cancel, large,
+      reveal, update, cancel, large, setDisclosureOpen,
       get revealing() { return pending.current !== null },
       get draggingOrCoasting() { return momentum.current?.active ?? false },
       flush() { momentum.current?.flush() },
@@ -436,8 +443,9 @@ export function useVirtualFlow(entries: readonly RenderEntry[], nodes: ChatNodeS
               } else body.scrollTop = top
             }
           }
-          cancel()
-          if (request.ready) request.ready()
+          pending.current = null
+          release()
+          if (request.ready) request.ready(row)
           else if (history) scroller.scrollTop += row.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 24
           else column[VIRTUAL_SCROLL]?.found(row)
         }
@@ -462,6 +470,6 @@ export function useVirtualFlow(entries: readonly RenderEntry[], nodes: ChatNodeS
       delete source.dataset.chatVirtual
       column[VIRTUAL_FLOW] = undefined
     }
-  }, [range, grouped, entries, layout, start, end, before, large])
+  }, [range, grouped, entries, layout, start, end, before, large, setDisclosureOpen])
   return { marker, start, end, before, after, memberTarget: range.memberTarget }
 }

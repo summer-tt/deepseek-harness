@@ -9,8 +9,15 @@
     "src"
   ],
   "references": [
+    { "path": "../../util/error" },
+    {
+      "path": "../../typert/protocol"
+    },
     {
       "path": "../../util/brand"
+    },
+    {
+      "path": "../../util/text-search"
     },
     {
       "path": "../../util/values"
@@ -134,6 +141,10 @@
     }
   ],
   "exclude": [
-    "src/index.ts"
+    "src/index.ts",
+    "src/bookmark-valid/index.ts",
+    "src/bookmark-valid/projection.ts",
+    "src/bookmark-store/index.ts",
+    "src/bookmark-store/database.ts"
   ]
 }

@@ -84,6 +84,14 @@ export const ChatNodeSeat = memo(function ChatNodeSeat({
     && hasAssistantReplyContent(routedNode.data.blocks)
   const replyRow = keepReplies && hasReply
   const inProcess = routedNode !== undefined && !isAtOrOutside(routedNode, 'turn')
+  const ownerKey = inProcess && turn !== undefined ? turn : 'standalone'
+  const disclosures = useStore((state) => {
+    const open = state.expandedDisclosures[ownerKey]
+    if (!open) return undefined
+    const prefix = JSON.stringify(nodeKey) + '/'
+    const keys = Object.keys(open).filter(key => key.startsWith(prefix)).map(key => key.slice(prefix.length))
+    return keys.length ? JSON.stringify(keys) : undefined
+  })
   const processMember = inProcess
     && processWindowReady
     && !replyRow
@@ -126,8 +134,8 @@ export const ChatNodeSeat = memo(function ChatNodeSeat({
   const turnData = turnDataOf(routedNode)
   const hookContext = useMemo<ChatNodeHookContext>(() => ({
     turnData, disclosureReset, useGroupAction, usePresentation,
-    disclosureScope: { owner: inProcess && turn !== undefined ? turn : 'standalone', nodeKey, useStore, actions },
-  }), [turnData, disclosureReset, useGroupAction, usePresentation, inProcess, turn, nodeKey, useStore, actions])
+    disclosureScope: { owner: ownerKey, nodeKey, useStore, actions },
+  }), [turnData, disclosureReset, useGroupAction, usePresentation, ownerKey, nodeKey, useStore, actions])
   // Automatic folds bypass setTurnProcessOpen. Focus protection can still veto the hide.
   const reset = useStore(state => processMember && processHidden && turn !== undefined
     && state.expandedDisclosures[turn] !== undefined)
@@ -174,6 +182,10 @@ export const ChatNodeSeat = memo(function ChatNodeSeat({
       data-chat-flow-key={flowKey}
       data-chat-paging-anchor={routedNode.kind !== 'turn-process' || undefined}
       data-chat-node-key={routedNode.key}
+      data-chat-anchor-seq={routedNode.anchorSeq}
+      data-chat-disclosures={disclosures}
+      data-chat-disclosure-turn={ownerKey === 'standalone' ? undefined : ownerKey}
+      data-chat-turn-start-seq={renderedTurn?.start?.seq}
       data-chat-reading-seq={routedNode.readingSeq === undefined && Number.isSafeInteger(routedNode.anchorSeq)
         ? routedNode.anchorSeq : routedNode.readingSeq ?? undefined}
       data-chat-group-part={groupPart}

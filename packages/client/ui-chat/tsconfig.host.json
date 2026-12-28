@@ -6,10 +6,37 @@
     "tsBuildInfoFile": "lib/tsconfig.host.tsbuildinfo"
   },
   "files": [
+    "src/types.ts",
+    "src/bookmark-types.ts",
+    "src/bookmark-store/wire.ts",
+    "src/bookmark-store/database.ts",
+    "src/bookmark-store/index.ts",
+    "src/bookmark-valid/types.ts",
+    "src/bookmark-valid/index.ts",
+    "src/bookmark-valid/projection.ts",
     "src/chat-settings.ts",
     "src/index.ts"
   ],
   "references": [
+    { "path": "../../util/error" },
+    {
+      "path": "../../api/remote-access/tsconfig.host.json"
+    },
+    {
+      "path": "../../boot/app-boot"
+    },
+    {
+      "path": "../../core/session"
+    },
+    {
+      "path": "../../session/session-projection"
+    },
+    {
+      "path": "../../session-query/session-query"
+    },
+    {
+      "path": "../../typert/protocol"
+    },
     {
       "path": "../../../vendor/cordis"
     },

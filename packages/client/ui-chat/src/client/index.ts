@@ -1,6 +1,20 @@
 import type {} from '@deepseek-ai/dsh-client-ui-context-menu/client'
+import type { Context } from '@deepseek-ai/cordis'
+import remote from '@deepseek-ai/dsh-client-ui-chat/remote'
+import { apply as applyChat } from './apply.ts'
+
 /** Browser Chat target plugin. */
-export { apply, inject } from './apply.ts'
+export { inject } from './apply.ts'
+export type {} from './bookmarks/ui/types.ts'
+export type {} from './bookmarks/ui/locale.ts'
+
+/** Register Chat independently of optional bookmark endpoint readiness. */
+export function apply(ctx: Context): void {
+  applyChat(ctx)
+  if (typeof ctx.remote.$mount === 'function') {
+    ctx.effect(() => ctx.remote.$mount(remote), 'chat: bookmark remote methods')
+  }
+}
 export type {} from './conversation-nodes/assistant.ts'
 export type {} from './conversation-nodes/command.ts'
 export type {} from './conversation-nodes/compaction.ts'

@@ -10,6 +10,7 @@ import type { CommandId } from '@deepseek-ai/dsh-commands/types'
 import type { MessageId } from '@deepseek-ai/dsh-llm/types'
 import type { GlobalStandardProps, PropsRenderFactories, PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
+import { createBookmarkViewports } from '../src/client/bookmarks/viewport.ts'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { Profiler, useEffect, useMemo } from 'react'
 import { useMarkdownDelegate, type MarkdownDelegateFenceInfo, type MarkdownMenuTarget } from '@deepseek-ai/dsh-client-ui-primitives/client'
@@ -1356,7 +1357,8 @@ describe('ChatView', () => {
       for (let sibling = this.previousElementSibling; sibling; sibling = sibling.previousElementSibling) y += size(sibling)
       return new DOMRect(0, y, 640, size(this))
     })
-    render(<h.ChatView {...h.props} />, { container: host })
+    const views = createBookmarkViewports()
+    render(<h.ChatView {...h.props} registerBookmarkViewport={views.register} />, { container: host })
     expect(host.querySelectorAll('[data-chat-group-key]')).toHaveLength(sizes.length)
     const body = host.querySelector<HTMLElement>('[data-step-process-body]')!
     if (capped) {
@@ -1386,8 +1388,25 @@ describe('ChatView', () => {
       fireEvent(host.querySelector('[data-chat-history-session]')!, new CustomEvent('dsh:chat-reveal', { detail }))
       await settle()
     }
-    return { h, count, port, member, mounted, visible, limit, settle, reveal, append, host }
+    return { h, count, port, member, mounted, visible, limit, settle, reveal, append, host, views }
   }
+
+  it('seeks a virtualized tool and opens only its bookmarked disclosure', async () => {
+    const { views, member, visible, settle, mounted, limit } = await runningTools('standard', [300], true)
+    const viewport = views.bookmarkViewports()[0]!
+    expect(member(150)).toBeNull()
+    await act(async () => {
+      const row = await viewport.seek({ sessionId: SID, variant: 'main', key: 'fixture:tool:work-150',
+        seq: 152, offset: 0, fingerprint: '', disclosures: ['"tool-detail"'] }, new AbortController().signal)
+      expect(row).toBeTruthy()
+      expect(row?.dataset.chatDisclosures).toBe(JSON.stringify(['"tool-detail"']))
+    })
+    await settle()
+    visible(150)
+    expect(member(150)?.querySelector('[aria-expanded="true"]')).toBeTruthy()
+    expect(member(151)?.querySelector('[aria-expanded="false"]')).toBeTruthy()
+    expect(mounted()).toBeLessThan(limit)
+  })
 
   it.each([
     { mode: 'standard', sizes: [300] }, { mode: 'detailed', sizes: [300] },
@@ -6293,6 +6312,7 @@ describe('historical region mount', () => {
   })
 
   async function mountAuthorizedRegion() {
+    const views = createBookmarkViewports()
     const entries: SessionLiveEventEntry[] = [
       { type: 'event', event: { type: 'turn/start', seq: SessionSeq(3), time: 4, data: { turn: 2 } } },
       { type: 'event', event: { type: 'user/message', seq: SessionSeq(4), time: 5, surfaceOp: 'append',
@@ -6307,14 +6327,79 @@ describe('historical region mount', () => {
     const bindingId = 'region-binding' as NonNullable<NonNullable<ConversationSnapshot['history']>['bindingId']>
     h.setHistory({ firstSeq: 8, reconciliation: 1, historyEpoch: 1, bindingId })
     h.setOutline([{ turn: 2, seq: 3, prompt: 'older turn', response: '' }, { turn: 3, seq: 8, prompt: 'latest turn', response: '' }])
-    const view = render(<h.ChatView {...h.props} />)
+    const view = render(<h.ChatView {...h.props} registerBookmarkViewport={views.register} readRange={readWindow} />)
     fireEvent.click(await view.findByRole('button', { name: '加载并跳转到第 2 轮' }))
     const prompt = await view.findByText('authorized prompt')
     const region = prompt.closest<HTMLElement & {
       getChatHistoryRegion?: () => { sessionId: string; bindingId: string; historyEpoch: number; chat: ChatSnapshot } | undefined
     }>('[data-chat-history-region]')!
-    return { h, view, region, prompt, holdsHistoryAuthority, bindingId }
+    return { h, view, region, prompt, holdsHistoryAuthority, bindingId, views, readWindow }
   }
+
+  it('mounts an exact bookmark across live and detached rows and rejects stale history', async () => {
+    const { views, view, prompt, holdsHistoryAuthority, readWindow, h } = await mountAuthorizedRegion()
+    const viewport = views.bookmarkViewports()[0]!
+    const key = prompt.closest<HTMLElement>('[data-chat-node-key]')!.dataset.chatNodeKey!
+    const saved = { sessionId: SID, variant: 'main' as const, seq: 4, turnSeq: 3, key, offset: 0, fingerprint: '' }
+    const live = { ...saved, seq: 8, key: 'fixture:user:8' }
+    const signal = new AbortController().signal
+    await act(async () => {
+      expect((await viewport.seek(live, signal))?.textContent).toContain('live prompt')
+      expect(await viewport.seek({ ...live, seq: 99 }, signal)).toBeNull()
+      holdsHistoryAuthority.mockReturnValue(false)
+      expect(await viewport.seek(saved, signal)).toBeNull()
+      holdsHistoryAuthority.mockReturnValue(true)
+      const cancelled = new AbortController()
+      const stale = viewport.seek(saved, cancelled.signal)
+      cancelled.abort()
+      expect(await stale).toBeNull()
+      expect(view.queryByText('authorized prompt')).toBeNull()
+      const row = await viewport.seek(saved, signal)
+      expect(row?.textContent).toContain('authorized prompt')
+      expect(row?.dataset.chatTurnStartSeq).toBe('3')
+      expect(row?.dataset.chatAnchorSeq).toBeDefined()
+    })
+    expect(readWindow).toHaveBeenLastCalledWith(3, 259, false)
+    expect(h.loadThrough).not.toHaveBeenCalled()
+    view.unmount()
+    expect(views.bookmarkViewports()).toEqual([])
+    expect(await viewport.seek(saved, signal)).toBeNull()
+  })
+
+  it('seeks past the first 256 events of a Turn without reading from the live tail', async () => {
+    const createHistoryAssembler = await historyAssemblerFactory()
+    const entries: SessionLiveEventEntry[] = [
+      { type: 'event', event: { type: 'turn/start', seq: SessionSeq(0), time: 0, data: { turn: 1 } } },
+    ]
+    for (let i = 1; i < 301; i++) {
+      const data = { turn: 1, step: Math.ceil(i / 2) }
+      entries.push({ type: 'event', event: { type: i % 2 ? 'step/start' : 'step/end', seq: SessionSeq(i), time: i, data } })
+    }
+    entries.push({ type: 'event', event: { type: 'user/message', seq: SessionSeq(301), time: 301, surfaceOp: 'append',
+      data: { id: brandString<MessageId>('late'), role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'late prompt' }] } } })
+    const original = createHistoryAssembler()
+    original.replaceWindow(entries, false)
+    original.activateTarget('chat')
+    original.flush()
+    const key = original.get('chat')!.order.at(-1)!
+    const views = createBookmarkViewports()
+    const h = makeHarness({ nodes: [userInTurn(10000, 'latest', 2)], createHistoryAssembler,
+      holdsHistoryAuthority: token => token === authority }, { hasMore: true, historyEpoch: 1 })
+    const bindingId = 'deep-bookmark' as NonNullable<NonNullable<ConversationSnapshot['history']>['bindingId']>
+    h.setHistory({ firstSeq: 10000, reconciliation: 1, historyEpoch: 1, bindingId })
+    const readRange = vi.fn((start: number, end: number) => ({ entries: entries.slice(start, end),
+      startSeq: start, endSeq: Math.min(end, entries.length), historyVersion: 'v1', authority }))
+    render(<h.ChatView {...h.props} occurrence="embedded" registerBookmarkViewport={views.register} readRange={readRange} />)
+    const viewport = views.bookmarkViewports()[0]!
+    expect(viewport.variant).toBe('embedded')
+    await act(async () => {
+      const row = await viewport.seek({ sessionId: SID, variant: 'embedded', key, seq: 301, turnSeq: 0,
+        offset: 0, fingerprint: '' }, new AbortController().signal)
+      expect(row?.textContent).toContain('late prompt')
+    })
+    expect(readRange).toHaveBeenNthCalledWith(1, 173, 429, false)
+    expect(h.loadThrough).not.toHaveBeenCalled()
+  })
 
   it('withholds reading acknowledgement while a detached history page covers the live transcript', async () => {
     const { h, view } = await mountAuthorizedRegion()

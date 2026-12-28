@@ -7,6 +7,11 @@ import z from '@deepseek-ai/schemastery'
 import { TRANSCRIPT_VIEW_FIELD } from './chat-settings.ts'
 
 import { ChatSettingsFields } from './chat-settings.ts'
+import { BookmarkService } from './bookmark-store/index.ts'
+import { registerBookmarkValidity } from './bookmark-valid/index.ts'
+
+export type { BookmarkService } from './bookmark-store/index.ts'
+export type { BookmarkValidity } from './bookmark-valid/index.ts'
 
 export {
   CHAT_SETTINGS_NAMESPACE, DEFAULT_TRANSCRIPT_VIEW_MODE, LEGACY_TRANSCRIPT_VIEW_MODE,
@@ -41,5 +46,7 @@ export const Config = z.object({
  * @param ctx Plugin context used for optional settings presentation.
  */
 export function apply(ctx: Context): void {
+  ctx.plugin(BookmarkService)
+  registerBookmarkValidity(ctx)
   ctx.inject(['settings'], (child) => { child.effect(() => child.settings.configure({ auto: false }, ctx.fiber)) })
 }

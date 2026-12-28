@@ -60,7 +60,7 @@ export const ChatFlow = memo(function ChatFlow(props: ChatFlowSlotProps) {
   const liveGroups = props.useConversation(snapshot => live ? snapshot.views.grouped('chat') : undefined)
   const groups = scope === undefined ? liveGroups : scope.grouped
   const { marker, start, end, before, after, memberTarget } = useVirtualFlow(
-    entries, nodeStore, groups, props.targetTurn, props.targetKey,
+    entries, nodeStore, groups, props.targetTurn, props.targetKey, actions.setDisclosureOpen,
   )
   const rows = entries.slice(start, end).map((entry) => {
     switch (entry.kind) {

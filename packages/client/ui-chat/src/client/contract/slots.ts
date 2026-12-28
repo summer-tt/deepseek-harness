@@ -2,6 +2,17 @@
 import type { RefObject } from 'react'
 import type { MessageId } from '@deepseek-ai/dsh-llm/types'
 import type { SessionId, SessionSeq } from '@deepseek-ai/dsh-session/types'
+import type { BookmarkPosition } from '../../bookmark-types.ts'
+
+/** A mounted Chat occurrence with an independently scrollable live or detached page. */
+export interface BookmarkViewport {
+  readonly sessionId: SessionId
+  readonly variant: BookmarkPosition['variant']
+  readonly root: HTMLElement
+  readonly scrollport: HTMLElement
+  /** Mount the authorized row, or return null when cancelled or unavailable. */
+  seek(position: BookmarkPosition, signal: AbortSignal): Promise<HTMLElement | null>
+}
 import type { PendingSubmission, SessionFace } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { FileAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type { InboxState } from '@deepseek-ai/dsh-agent/types'
@@ -445,6 +456,8 @@ export interface ChatViewInjected {
   setReadingView: (epoch: number | undefined, active: boolean) => () => void
   /** Register this mounted Chat frame for root-owned turn commands; absent for standalone views. */
   readonly registerTurnTarget?: ((target: ChatTurnTarget) => () => void) | undefined
+  /** Register the local Chat occurrence while mounted. */
+  readonly registerBookmarkViewport?: ((view: BookmarkViewport) => () => void) | undefined
   /** Request a branch after the live Session validates the rendered Turn end. */
   forkAt: (seq: number, turn?: TurnLocation) => void
 }
