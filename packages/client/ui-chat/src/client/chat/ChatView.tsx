@@ -12,7 +12,8 @@ import {
   type MarkdownDelegateFenceInfo, type MarkdownMenuTarget,
 } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { isAtOrOutside } from '../contract/group-tree.ts'
-import type { ChatFlowHookContext, ChatViewSlotProps, OpenFileOptions } from '../contract/slots.ts'
+import { SessionSeq } from '@deepseek-ai/dsh-session/types'
+import type { ChatFlowHookContext, ChatTurnTarget, ChatViewSlotProps, OpenFileOptions } from '../contract/slots.ts'
 import type { ChatSnapshot } from '../contract/snapshot.ts'
 import { markdownLabels } from '../markdown-labels.ts'
 import { TurnNavigator } from './TurnNavigator.tsx'
@@ -502,8 +503,27 @@ export function ChatView({
     })
   }, [liveRegion, railItems])
   const turnCommand = useRef<(command: TurnRailCommand) => void>(() => {})
+  const jumpToEdge = useRef<ChatTurnTarget['jumpToEdge']>(() => {})
   const regionTurn = visibleTurn ?? liveRegion?.window.anchorTurn ?? null
   useLayoutEffect(() => {
+    jumpToEdge.current = (edge) => {
+      if (edge === 'end') { closeRegion(); return }
+      // A loaded first turn may contain only the tail of a long answer.
+      if (hasMore) {
+        const first = mergeTurnRailItems([], turnOutline)[0] ?? {
+          turn: 1, prompt: '', response: '', anchor: { kind: 'unloaded' as const, seq: SessionSeq(0) },
+        }
+        if (liveRegion) {
+          setPendingAction({ kind: 'navigate', item: first })
+          setRegion(undefined)
+        } else navigateToTurn(first)
+        return
+      }
+      const list = regionListRef.current ?? liveListRef.current
+      if (!list) return
+      scroll.pauseForReveal()
+      scrollport(list).scrollTop = 0
+    }
     turnCommand.current = (command) => {
       if (command === 'last') {
         closeRegion()
@@ -524,6 +544,7 @@ export function ChatView({
       element,
       occurrence,
       navigate: (command) => { turnCommand.current(command) },
+      jumpToEdge: (edge) => { jumpToEdge.current(edge) },
     })
   }, [registerTurnTarget, occurrence])
   return (

@@ -38,7 +38,7 @@ import { PAGE_LENGTH } from './chat/history-position.ts'
 import { HistoryViewRetirement } from './chat/history-view-retirement.ts'
 import { ChatView } from './chat/ChatView.tsx'
 import { ChatFlow } from './chat/ChatFlow.tsx'
-import { installTurnShortcuts } from './turn-shortcuts.ts'
+import { installTranscriptJumps, installTurnShortcuts } from './turn-shortcuts.ts'
 import { createBookmarkViewports } from './bookmarks/viewport.ts'
 import { installBookmarks } from './bookmarks/controller.ts'
 import { chatReadingPosition, EMPTY_CHAT_SCROLL } from './chat/reading-position.ts'
@@ -247,6 +247,7 @@ export function apply(ctx: Context): void {
   ctx.inject(['shortcuts', 'workspaces', 'remote.bookmarks', 'remote.bookmarkValidity'], (scope) => { installBookmarks(scope, views) })
   ctx.inject(['shortcuts'], (scope) => {
     scope.effect(() => installTurnShortcuts(scope.shortcuts, turnTargets, t), 'ui-chat: turn shortcuts')
+    scope.effect(() => installTranscriptJumps(scope.shortcuts, turnTargets), 'ui-chat: transcript jumps')
   })
   const chatStore = createChatStore()
   const chatSettings = ctx.configForms.get<ChatSettings>(CHAT_SETTINGS_NAMESPACE)

@@ -2,6 +2,7 @@
 import type { ShortcutCommand, ShortcutCommandId, Shortcuts } from '@deepseek-ai/dsh-client-shortcuts/client'
 import type { ChatTurnTarget } from './contract/slots.ts'
 import type { TurnRailCommand } from './chat/turn-rail-items.ts'
+import { awaitingBookmarkKey } from './bookmarks/keys.ts'
 
 const PROTECTED_LAYER = [
   '.xterm', 'iframe', 'webview', '[data-composer-overlay]', '[hidden]', '[aria-hidden="true"]',
@@ -13,6 +14,39 @@ const PROTECTED_SELECTOR = [
   '[data-composer-input]', '[data-composer-seat]', '[data-composer-card]',
   '[data-composer-region="composer"]', '[data-conversation-region="composer"]',
 ].join(', ')
+
+/**
+ * Handle consecutive presses only while the same transcript retains focus.
+ * @param shortcuts - Window keyboard service.
+ * @param targets - Mounted Chat views.
+ * @returns Disposer for the input observer.
+ */
+export function installTranscriptJumps(shortcuts: Pick<Shortcuts, 'observeFixedInput' | 'describeBinding'>,
+  targets: ReadonlySet<ChatTurnTarget>): () => void {
+  let pending: { view: ChatTurnTarget; target: Element; until: number } | undefined
+  return shortcuts.observeFixedInput((input) => {
+    const previous = pending
+    pending = undefined
+    if (input.type === 'reset') return
+    const { context, gesture } = input
+    const { target } = context
+    if (gesture.code !== 'KeyG' || gesture.repeat || gesture.defaultPrevented || gesture.composing
+      || gesture.alt || gesture.control || gesture.meta || context.modal !== null || context.region !== 'page'
+      || context.source === 'iframe' || context.source === 'webview' || !target?.isConnected
+      || target.ownerDocument.activeElement !== target || awaitingBookmarkKey(target) || target.closest(PROTECTED_SELECTOR)
+      || target.closest('button, a, [role="button"], [role="textbox"], [data-approval-key], .monaco-editor, .cm-editor')) return
+    const port = target.closest('[data-conversation-scroll]')
+    if (!port || shortcuts.describeBinding({ code: 'KeyG', modifiers: gesture.shift ? ['shift'] : [] }).conflicts.length) return
+    const view = [...targets].find(({ element }) => element.closest('[data-conversation-scroll]') === port
+      && !element.closest(PROTECTED_LAYER))
+    if (!view) return
+    input.consume()
+    const now = performance.now()
+    if (gesture.shift) view.jumpToEdge('end')
+    else if (previous?.view === view && previous.target === target && now < previous.until) view.jumpToEdge('start')
+    else pending = { view, target, until: now + 2000 }
+  })
+}
 
 /**
  * Register Turn navigation for the mounted Chat views.

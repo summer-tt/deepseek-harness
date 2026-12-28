@@ -392,6 +392,8 @@ export interface ChatTurnTarget {
    * @param command - relative or boundary navigation command.
    */
   navigate(command: TurnRailCommand): void
+  /** Jump to the beginning of history or resume following the live transcript. */
+  jumpToEdge(edge: 'start' | 'end'): void
 }
 
 /** Business callbacks injected into the Chat view. */

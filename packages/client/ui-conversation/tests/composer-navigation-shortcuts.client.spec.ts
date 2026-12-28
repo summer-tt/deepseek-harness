@@ -9,8 +9,8 @@ import { installKeyboard } from '../../shortcuts/src/client/dom.ts'
 import { ShortcutRegistry } from '../../shortcuts/src/client/registry.ts'
 import type { ShortcutBinding, ShortcutConfigSnapshot } from '../../shortcuts/src/protocol.ts'
 import type { ChatTurnTarget } from '../../ui-chat/src/client/contract/slots.ts'
-import { installTurnShortcuts } from '../../ui-chat/src/client/turn-shortcuts.ts'
-import { installConversationFocusShortcuts, installTranscriptEscape } from '../src/client/focus-shortcuts.ts'
+import { installTranscriptJumps, installTurnShortcuts } from '../../ui-chat/src/client/turn-shortcuts.ts'
+import { installConversationFocusShortcuts, installTranscriptKeys } from '../src/client/focus-shortcuts.ts'
 import type { ConversationFocusTarget } from '../src/client/focus-targets.ts'
 import { registerComposerKeymap } from '../src/client/input/editor/keymap.ts'
 import { DraftEditorRuntime } from '../src/client/input/editor/runtime.ts'
@@ -23,7 +23,7 @@ const labels = {
 }
 const keySpecs = {
   escape: ['Escape', 'Escape'], h: ['KeyH', 'h'], l: ['KeyL', 'l'],
-  e: ['KeyE', 'e'], y: ['KeyY', 'y'],
+  e: ['KeyE', 'e'], y: ['KeyY', 'y'], g: ['KeyG', 'g'],
   u: ['KeyU', 'u'], d: ['KeyD', 'd'], j: ['KeyJ', 'j'], k: ['KeyK', 'k'], i: ['KeyI', 'i'],
   up: ['ArrowUp', 'ArrowUp'], down: ['ArrowDown', 'ArrowDown'], home: ['Home', 'Home'], end: ['End', 'End'],
 } as const
@@ -64,7 +64,7 @@ function occurrence(variant: 'main' | 'embedded', sessionId: string, parent: Ele
   const root = el('div', { 'data-composer-input': '', contenteditable: 'true' })
   root.tabIndex = 0
   const card = el('div', { 'data-composer-card': '', tabindex: '-1' })
-  card.append(root); seat.append(card); scroll.append(seat); content.append(frame, scroll); parent.append(content)
+  card.append(root); seat.append(card); scroll.append(frame, seat); content.append(scroll); parent.append(content)
   const runtime: DraftEditorRuntime = new DraftEditorRuntime({ onUpdate: () => { runtime.refreshProjection() },
     quoteLabels: () => ({ remove: 'Remove quote' }), openReference: () => false, lexicon: () => new Map(), resolveLexicon: () => undefined })
   const dispose = runtime.register()
@@ -117,23 +117,33 @@ function bench(runtime: 'desktop' | 'web' = 'desktop', platform: 'macos' | 'wind
   } as unknown as ISessions
   const navigations: [string, string][] = []
   const targets = new Set<ChatTurnTarget>([
-    { element: main.frame, occurrence: 'main', navigate: (command) => { navigations.push(['main', command]) } },
-    { element: embedded.frame, occurrence: 'embedded', navigate: (command) => { navigations.push(['embedded', command]) } },
+    { element: main.frame, occurrence: 'main', navigate: (command) => { navigations.push(['main', command]) },
+      jumpToEdge: (edge) => { navigations.push(['main', edge]) } },
+    { element: embedded.frame, occurrence: 'embedded', navigate: (command) => { navigations.push(['embedded', command]) },
+      jumpToEdge: (edge) => { navigations.push(['embedded', edge]) } },
   ])
   const registry = new ShortcutRegistry(runtime, platform)
   const mounted = () => [main.target, embedded.target]
   const sidebar = { isExpanded: () => true, commandTarget: () => ({ paneId: 'right', tabId: 'active' }) }
-  let fixed: Parameters<typeof installKeyboard>[2]
+  const fixed = new Set<NonNullable<Parameters<typeof installKeyboard>[2]>>()
+  const keys = {
+    observeFixedInput(callback: NonNullable<Parameters<typeof installKeyboard>[2]>) {
+      fixed.add(callback)
+      return () => { fixed.delete(callback) }
+    },
+    describeBinding: () => ({ binding: null, issue: null, keys: [], conflicts: [] }),
+  }
   const disposers = [
-    installTranscriptEscape({
+    installTranscriptJumps(keys, targets),
+    installTranscriptKeys({
+      ...keys,
       registerFixed: command => registry.registerFixed(command),
-      observeFixedInput: (callback) => { fixed = callback; return () => { fixed = undefined } },
     }, mounted, () => 'Focus transcript'),
     installConversationFocusShortcuts(registry, sessions, mounted, labels, () => sidebar),
     installTurnShortcuts(registry, targets, key => key),
   ]
   const early = beforeKeyboard?.(window)
-  const disposeKeyboard = installKeyboard(window, registry, input => fixed?.(input),
+  const disposeKeyboard = installKeyboard(window, registry, (input) => { for (const callback of fixed) callback(input) },
     runtime === 'desktop' && (platform === 'macos' || platform === 'windows'))
   onTestFinished(() => { disposeKeyboard(); for (const dispose of disposers.reverse()) dispose(); early?.() })
   const configure = (bindings: Record<string, ShortcutBinding | null>) => {
@@ -144,6 +154,25 @@ function bench(runtime: 'desktop' | 'web' = 'desktop', platform: 'macos' | 'wind
 }
 
 describe('composer-focused navigation shortcuts', () => {
+  it('requires two distinct g presses in one focused transcript and cancels on timeout or focus change', () => {
+    const { main, embedded, navigations } = bench()
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(10)
+    main.root.focus()
+    expect(press(main.root, 'g', { shiftKey: true }).defaultPrevented).toBe(false)
+    main.scroll.focus()
+    press(main.scroll, 'g')
+    press(main.scroll, 'g', { repeat: true })
+    press(main.scroll, 'g')
+    clock.mockReturnValue(3010)
+    press(main.scroll, 'g')
+    embedded.scroll.focus()
+    press(embedded.scroll, 'g')
+    expect(navigations).toEqual([])
+    press(embedded.scroll, 'g')
+    press(embedded.scroll, 'g', { shiftKey: true })
+    expect(navigations).toEqual([['embedded', 'start'], ['embedded', 'end']])
+  })
+
   it.each(['macos', 'windows', 'linux'] as const)('repeats only small scrolls in the focused Desktop conversation on %s', (platform) => {
     const { main, embedded } = bench('desktop', platform)
     embedded.root.focus()
@@ -165,6 +194,11 @@ describe('composer-focused navigation shortcuts', () => {
     press(embedded.scroll, 'd', { ctrlKey: true, repeat: true })
     expect(intent).toHaveBeenCalledTimes(7)
     expect([main.scroll.scrollTop, embedded.scroll.scrollTop]).toEqual([800, 944])
+    press(embedded.scroll, 'e', { ctrlKey: true })
+    press(embedded.scroll, 'e', { ctrlKey: true, repeat: true })
+    expect(embedded.scroll.scrollTop).toBe(1040)
+    press(embedded.scroll, 'y', { ctrlKey: true })
+    expect([main.scroll.scrollTop, embedded.scroll.scrollTop]).toEqual([800, 992])
     expect(document.activeElement).toBe(embedded.scroll)
     expect(embedded.draft()).toBe('keep draft')
   })

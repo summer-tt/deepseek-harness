@@ -24,7 +24,7 @@ The agent can read and edit workspace files, run commands, delegate work, and ma
 
 ## Read the transcript while drafting
 
-Press `Esc` in the composer to focus that conversation’s transcript. If a suggestion menu is open, the first `Esc` closes it. Press `j` to scroll down or `k` to scroll up. Hold either key to keep scrolling.
+Press `Esc` in the composer to focus that conversation’s transcript. If a suggestion menu is open, the first `Esc` closes it. Press `j` or `Ctrl+E` to scroll down 48 pixels, or `k` or `Ctrl+Y` to scroll up by the same amount. Hold the keys to keep scrolling. Press `g` twice within two seconds to jump to the beginning, or `Shift+G` to jump to the bottom and follow new replies.
 
 Press `l` to move from the main transcript to the active conversation in the right sidebar, or `h` to return. Press `i` to edit the draft in the focused conversation.
 
