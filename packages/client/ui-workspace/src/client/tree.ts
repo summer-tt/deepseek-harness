@@ -37,7 +37,12 @@ export function owningGroupKey(
 export type SessionPendingInteractionStatus = 'approval' | 'plan-review' | 'question'
 type SessionStatuses = SessionStatusSnapshot
 
-/** Ignore transcript-only publications while retaining the inputs to ordering, search and row status. */
+/**
+ * Ignore transcript-only publications while retaining the inputs to ordering, search and row status.
+ * @param a - Previous session list snapshot.
+ * @param b - Incoming session list snapshot.
+ * @returns Whether the workspace browser can reuse the previous snapshot.
+ */
 export function sameBrowserSessions(a: SessionListState, b: SessionListState): boolean {
   if (a === b) return true
   if (a.phase !== b.phase || a.restoreRevision !== b.restoreRevision || a.ids.length !== b.ids.length
