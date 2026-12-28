@@ -1268,6 +1268,20 @@ describe('ChatView', () => {
     expect(view.getByText('reconnected prompt')).toBeTruthy()
   })
 
+  it('waits for confirmed history before offering a cached destination to bookmark navigation', () => {
+    const h = makeHarness({ nodes: [user(5, 'cached question'), assistant(6, 'cached reply')] }, {
+      historyAvailability: 'cached', historyEpoch: 1, openState: 'loading', hasMore: true,
+    })
+    const bindingId = 'destination' as NonNullable<NonNullable<ConversationSnapshot['history']>['bindingId']>
+    h.setHistory({ bindingId, historyEpoch: 1, firstSeq: 5, reconciliation: 1 })
+    const views = createBookmarkViewports()
+    const view = render(<h.ChatView {...h.props} registerBookmarkViewport={views.register} />)
+    expect(view.getByText('cached reply')).toBeTruthy()
+    expect(views.bookmarkViewports()).toHaveLength(0)
+    act(() => { h.setSession({ openState: 'open', historyAvailability: 'confirmed' }) })
+    expect(views.bookmarkViewports()).toHaveLength(1)
+  })
+
   it('uses a static offline boundary for partial history without paging the Host', () => {
     const h = makeHarness({ nodes: [user(5, 'cached question'), assistant(6, 'cached reply')] }, {
       historyAvailability: 'cached', historyEpoch: 1, openState: 'loading', hasMore: true, historyOffline: true,
@@ -6349,6 +6363,42 @@ describe('historical region mount', () => {
     expect(landed.getBoundingClientRect().top).toBeCloseTo(-25)
     expect(readRange).not.toHaveBeenCalled()
     expect(h.loadThrough).not.toHaveBeenCalled()
+  })
+
+  it('keeps a bookmark jump when automatic history restoration resolves during its page read', async () => {
+    const entries: SessionLiveEventEntry[] = [
+      { type: 'event', event: { type: 'turn/start', seq: SessionSeq(3), time: 4, data: { turn: 2 } } },
+      { type: 'event', event: { type: 'user/message', seq: SessionSeq(4), time: 5, surfaceOp: 'append',
+        data: { id: brandString<MessageId>('old'), role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'marked prompt' }] } } },
+    ]
+    const page = { entries, startSeq: 3, endSeq: 5, historyVersion: 'v1', authority }
+    const automatic = Promise.withResolvers<typeof page>()
+    const explicit = Promise.withResolvers<typeof page>()
+    const readRange = vi.fn(() => explicit.promise).mockReturnValueOnce(automatic.promise)
+    const h = makeHarness({
+      nodes: [userInTurn(8, 'live prompt', 3)], readWindow: async () => page,
+      createHistoryAssembler: await historyAssemblerFactory(), holdsHistoryAuthority: token => token === authority,
+    }, { hasMore: true, historyEpoch: 1 })
+    const bindingId = 'restoring' as NonNullable<NonNullable<ConversationSnapshot['history']>['bindingId']>
+    h.setHistory({ firstSeq: 8, reconciliation: 1, historyEpoch: 1, bindingId })
+    h.setOutline([{ turn: 2, seq: 3, prompt: 'older turn', response: '' }, { turn: 3, seq: 8, prompt: 'latest turn', response: '' }])
+    const { createHistoryRegion } = await import('../src/client/chat/history-region.ts')
+    const region = createHistoryRegion((await historyAssemblerFactory())())
+    region.replace(entries, 3)
+    const key = region.getSnapshot()!.order[0]!
+    h.chatScroll.save({ anchorKey: key, seq: 4, anchorTop: 24, scrollTop: 0, historyPage: { start: 3, end: 5, turn: 2 } })
+    const views = createBookmarkViewports()
+    const view = render(<h.ChatView {...h.props} registerBookmarkViewport={views.register} readRange={readRange} />)
+    expect(readRange).toHaveBeenCalledOnce()
+    const jump = views.bookmarkViewports()[0]!.seek({ sessionId: SID, variant: 'main', seq: 4, turnSeq: 3,
+      key, offset: 0, fingerprint: '' }, new AbortController().signal)
+    expect(readRange).toHaveBeenCalledTimes(2)
+    await act(async () => { automatic.resolve(page) })
+    expect(view.queryByText('marked prompt')).toBeNull()
+    await act(async () => {
+      explicit.resolve(page)
+      expect((await jump)?.textContent).toContain('marked prompt')
+    })
   })
 
   async function mountAuthorizedRegion() {
