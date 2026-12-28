@@ -1900,12 +1900,12 @@ describe('ChatView', () => {
   })
 
   it.each([
-    { history: 'one complete turn', turns: [1], hasMore: false, outline: undefined, follow: true },
-    { history: 'one turn spanning pages', turns: [1], hasMore: true, outline: [1], follow: true },
-    { history: 'two loaded turns', turns: [1, 2], hasMore: false, outline: undefined, follow: false },
-    { history: 'one loaded turn without an outline', turns: [2], hasMore: true, outline: undefined, follow: false },
-    { history: 'an older turn in the outline', turns: [2], hasMore: true, outline: [1, 2], follow: false },
-  ])('routes Desktop Ctrl+End to the tail only for a known single turn: $history', ({ turns, hasMore, outline, follow }) => {
+    { history: 'one complete turn', turns: [1], hasMore: false, outline: undefined },
+    { history: 'one turn spanning pages', turns: [1], hasMore: true, outline: [1] },
+    { history: 'two loaded turns', turns: [1, 2], hasMore: false, outline: undefined },
+    { history: 'one loaded turn without an outline', turns: [2], hasMore: true, outline: undefined },
+    { history: 'an older turn in the outline', turns: [2], hasMore: true, outline: [1, 2] },
+  ])('follows the live tail on Desktop Ctrl+End: $history', ({ turns, hasMore, outline }) => {
     const nodes = turns.flatMap(turn => [userInTurn(2 * turn, `prompt ${turn}`, turn), assistant(2 * turn + 1, 'answer', turn)])
     const h = makeHarness({ nodes }, { hasMore })
     h.setOutline(outline?.map(turn => ({ turn, seq: 2 * turn, prompt: `prompt ${turn}`, response: 'answer' })))
@@ -1919,16 +1919,16 @@ describe('ChatView', () => {
     }
     readerScroll(scroller, 600)
     const press = (code: string) => { expect(fireEvent.keyDown(scroller, { code, ctrlKey: true })).toBe(false) }
-    if (follow) {
+    if (turns[0] === 1) {
       press('Home')
       expect(scroller.scrollTop).toBe(0)
     }
     press('End')
-    expect(scroller.scrollTop).toBe(follow ? 1_200 : 200)
-    expect(view.container.querySelector('[data-chat-following-tail]') !== null).toBe(follow)
+    expect(scroller.scrollTop).toBe(1_200)
+    expect(view.container.querySelector('[data-chat-following-tail]')).not.toBeNull()
     metrics.setHeight(1_800)
     act(() => { h.setSession({ running: true }) })
-    expect(scroller.scrollTop).toBe(follow ? 1_500 : 200)
+    expect(scroller.scrollTop).toBe(1_500)
   })
 
   it('jumps to a turn anchor and reflows stable marks after an older page arrives', async () => {
