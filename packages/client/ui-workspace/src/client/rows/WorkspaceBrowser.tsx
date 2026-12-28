@@ -859,6 +859,7 @@ function FlatList({
             node.blank ? 'after' : half
           return (
             <SessionWindowRow
+              sample={!!observe && index > 0 && index <= 5 && !node.blank}
               index={index} observe={observe} accountKey={FLAT_SESSION_ORDER_KEY} dragSource={drag?.sessionId}
               key={node.id}
               node={node}

@@ -75,6 +75,11 @@ describe('WorkspaceBrowser.module.css list', () => {
     expect(expandedListArea?.get('overflow-anchor')).toBeUndefined()
   })
 
+  it('reserves the measured height for both placeholders and live flat rows', () => {
+    expect(declarations('.flatList > [data-session-sized] [data-row-key]')?.get('min-height'))
+      .toBe('var(--dsh-flat-session-height, 0px)')
+  })
+
   it('leaves user scrolling to the sidebar viewport until it reaches its end', () => {
     const block = /^ \{([\s\S]*?)\n\}/.exec(scrollStateCss)?.[1] ?? ''
     expect(declarationsFrom(block, '.root:not(.rail) .listArea')?.get('overflow-y')).toBe('hidden')

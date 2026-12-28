@@ -6,6 +6,62 @@ import css from './Rows.module.css'
 // Seed the first screen before the browser delivers its first intersection batch.
 const INITIAL_ROWS = 32
 
+// Flat-list slots can add a second line after mounting. Reserve the common live
+// height before swapping rows, even if the scroll event has not arrived yet.
+// Measure five persistent rows without constraining their inner height. The
+// scrollport survives collapse and retains the estimate for the next expansion.
+function flatRowSizes(port: HTMLElement) {
+  const property = '--dsh-flat-session-height'
+  const heights = new Map<Element, number>()
+  let common: number | undefined
+  let frame: number | undefined
+  let shrink: number | undefined
+  const cancel = () => {
+    if (frame !== undefined) cancelAnimationFrame(frame)
+    if (shrink !== undefined) window.clearTimeout(shrink)
+    frame = shrink = undefined
+  }
+  const observer = new ResizeObserver((entries) => {
+    for (const entry of entries) {
+      const height = entry.borderBoxSize[0]?.blockSize
+      if (height && heights.has(entry.target)) heights.set(entry.target, height)
+    }
+    const measured = [...heights.values()].sort((a, b) => a - b)
+    if (measured.length < 5 || !measured[0]) return
+    const median = measured[2]
+    if (!median || median === common) return
+    cancel()
+    const previous = Number.parseFloat(port.style.getPropertyValue(property))
+    common = median
+    if (previous === median) return
+    const apply = () => { port.style.setProperty(property, `${median}px`) }
+    // Keep the previous height through the expansion animation while slots
+    // mount. If labels were disabled, no further resize notification will come.
+    if (previous > median) {
+      shrink = window.setTimeout(apply, 200)
+      return
+    }
+    // The tree is itself observed. Do not resize an ancestor in this delivery.
+    frame = requestAnimationFrame(apply)
+  })
+  return {
+    add(row: Element) {
+      heights.set(row, 0)
+      observer.observe(row, { box: 'border-box' })
+      return () => {
+        cancel()
+        common = undefined
+        heights.delete(row)
+        observer.unobserve(row)
+      }
+    },
+    disconnect() {
+      cancel()
+      observer.disconnect()
+    },
+  }
+}
+
 // A scrollbar jump can reach the end before trailing slots add a second line.
 // Follow that growth only while the same last row is still the user's target.
 function followEnd(port: HTMLElement, tree: HTMLElement) {
@@ -68,7 +124,8 @@ export function useSessionWindow(count: number) {
     const listeners = new Map<Element, (visible: boolean) => void>()
     let observer: IntersectionObserver | undefined
     let releaseEnd: (() => void) | undefined
-    return (element: HTMLElement, notify: (visible: boolean) => void) => {
+    let sizes: ReturnType<typeof flatRowSizes> | undefined
+    return (element: HTMLElement, notify: (visible: boolean) => void, sample: boolean) => {
       if (!observer) {
         const root = element.closest<HTMLElement>('[data-rows-scrollport]')
         const tree = element.closest<HTMLElement>('[role="tree"]')
@@ -79,7 +136,14 @@ export function useSessionWindow(count: number) {
       }
       listeners.set(element, notify)
       observer.observe(element)
+      if (sample && !sizes && typeof ResizeObserver !== 'undefined') {
+        const port = element.closest<HTMLElement>('[data-rows-scrollport]')
+        if (port) sizes = flatRowSizes(port)
+      }
+      const row = sample && element.querySelector('[data-row-key]')
+      const unmeasure = row ? sizes?.add(row) : undefined
       return () => {
+        unmeasure?.()
         listeners.delete(element)
         observer?.unobserve(element)
         if (!listeners.size) {
@@ -87,6 +151,8 @@ export function useSessionWindow(count: number) {
           observer = undefined
           releaseEnd?.()
           releaseEnd = undefined
+          sizes?.disconnect()
+          sizes = undefined
         }
       }
     }
@@ -96,6 +162,7 @@ export function useSessionWindow(count: number) {
 
 type Props = ComponentProps<typeof SessionNodeItem> & {
   observe: ReturnType<typeof useSessionWindow>
+  sample?: boolean
   index: number
   accountKey: string
   dragSource: string | undefined
@@ -124,24 +191,28 @@ function sameRow(a: Props, b: Props): boolean {
 }
 
 /** Keep one keyboard target per session, with live slots only near the scrollport. */
-export const SessionWindowRow = memo(function SessionWindowRow({ observe, index, accountKey: _accountKey, dragSource, ...row }: Props) {
+export const SessionWindowRow = memo(function SessionWindowRow({
+  observe, index, accountKey: _accountKey, dragSource, sample = false, ...row
+}: Props) {
   const [visible, setVisible] = useState(index < INITIAL_ROWS)
   const [focused, setFocused] = useState(false)
   const transfer = useRef(false)
   const container = useRef<HTMLDivElement | null>(null)
+  const mounted = !observe || sample || visible || focused || row.onReveal !== undefined
+    || row.node.id === row.currentId || row.node.id === dragSource
   const ref = useCallback((element: HTMLDivElement | null) => {
     container.current = element
-    if (element && observe) return observe(element, setVisible)
-  }, [observe])
+    if (element && observe) return observe(element, setVisible, sample)
+  }, [observe, sample])
   useEffect(() => {
     if (!focused || !transfer.current) return
     transfer.current = false
     container.current?.querySelector<HTMLElement>('[role="treeitem"]')?.focus({ preventScroll: true })
   }, [focused])
-  const mounted = !observe || visible || focused || row.onReveal !== undefined
-    || row.node.id === row.currentId || row.node.id === dragSource
   return (
     <div data-session-window={observe ? '' : undefined} ref={ref}
+      data-session-sample={sample || undefined}
+      data-session-sized={observe && !row.node.blank && !sample || undefined}
       onFocusCapture={() => { setFocused(true) }}
       onBlurCapture={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setFocused(false) }}>
       {mounted ? <SessionNodeItem {...row} /> : (

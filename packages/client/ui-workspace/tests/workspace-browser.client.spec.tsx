@@ -290,6 +290,64 @@ describe('WorkspaceBrowser session window', () => {
     }
   })
 
+  it('reserves live row height across disjoint windows, late labels and reopen', () => {
+    const viewport = observeRows()
+    type Notify = (entries: { target: Element; borderBoxSize: { blockSize: number }[] }[]) => void
+    const samples = new Map<Element, Notify>()
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(private readonly notify: Notify) {}
+      observe(target: Element) { if (target.hasAttribute('data-row-key')) samples.set(target, this.notify) }
+      unobserve(target: Element) { samples.delete(target) }
+      disconnect() {
+        for (const [element, notify] of samples) if (notify === this.notify) samples.delete(element)
+      }
+    })
+    const frames = new Map<number, FrameRequestCallback>()
+    let id = 0
+    vi.stubGlobal('requestAnimationFrame', (fn: FrameRequestCallback) => { frames.set(++id, fn); return id })
+    vi.stubGlobal('cancelAnimationFrame', (key: number) => frames.delete(key))
+    const measure = (values: number[]) => {
+      expect(samples.size).toBe(5)
+      const entries = [...samples.keys()].map((target, i) => ({ target, borderBoxSize: [{ blockSize: values[i]! }] }))
+      const [notify] = samples.values()
+      notify!(entries)
+      act(() => { for (const callback of [...frames.values()]) callback(0) })
+      frames.clear()
+    }
+    createWorkspaceViewStore().create().actions.setGroupBy('flat')
+    const b = mount({ useSessions: hook(sessionState(items)), renderSlot })
+    const port = b.view.container.querySelector<HTMLElement>('[data-rows-scrollport]')!
+    const height = () => port.style.getPropertyValue('--dsh-flat-session-height')
+    measure([32, 32, 44, 44, 44])
+    expect(height()).toBe('44px')
+    const probes = [...samples.keys()]
+    viewport.show('row-334')
+    viewport.show('row-307')
+    expect([...samples.keys()]).toEqual(probes)
+    expect(probes.every(row => !row.closest('[data-session-sized]'))).toBe(true)
+    expect(screen.getByTestId('actions-row-307').closest('[data-session-sized]')).toBeTruthy()
+    expect(height()).toBe('44px')
+    rerender(b, { wide: false })
+    expect(samples.size).toBe(0)
+    rerender(b, { wide: true })
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      measure([32, 32, 32, 32, 32])
+      vi.advanceTimersByTime(120)
+      expect(height()).toBe('44px')
+      measure([32, 32, 44, 44, 44])
+      vi.advanceTimersByTime(250)
+      expect(height()).toBe('44px')
+      rerender(b, { wide: false })
+      rerender(b, { wide: true })
+      measure([32, 32, 32, 32, 32])
+      vi.advanceTimersByTime(250)
+      expect(height()).toBe('32px')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('follows the last row through delayed growth until upward scrolling selects a different anchor', () => {
     observeRows()
     const sizes = new Map<Element, () => void>()

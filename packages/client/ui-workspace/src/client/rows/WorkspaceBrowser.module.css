@@ -399,6 +399,12 @@
   padding-bottom: 16px;
 }
 
+/* Keep the sample wrappers stable while their inner rows report natural height. */
+.flatList > [data-session-sample],
+.flatList > [data-session-sized] [data-row-key] {
+  min-height: var(--dsh-flat-session-height, 0px);
+}
+
 .flatList > * + *,
 .searchTree > [role='treeitem'] + [role='treeitem'],
 .groupSection > * + * {
