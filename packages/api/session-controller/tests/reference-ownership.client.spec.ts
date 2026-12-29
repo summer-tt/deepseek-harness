@@ -82,6 +82,7 @@ describe('Client reference sources', () => {
     expect(binding).toBeDefined()
     expect(source.getSnapshot()).toEqual({
       referenceCount: 2, retainedBy: { referenceTestView: 1, referenceTestWork: 1 }, connectionCount: 2,
+      connectedBy: { referenceTestView: 1, referenceTestWork: 1 },
     })
     expect(b.svc.list.getSnapshot().byId[ID]?.retainedBy).toBe(source.getSnapshot().retainedBy)
     await entered.promise
@@ -95,7 +96,9 @@ describe('Client reference sources', () => {
     expect(a.binding.session.getSnapshot().openState).toBe('open')
     a.release()
     a[Symbol.dispose]()
-    expect(source.getSnapshot()).toEqual({ referenceCount: 1, retainedBy: { referenceTestWork: 1 }, connectionCount: 1 })
+    expect(source.getSnapshot()).toEqual({
+      referenceCount: 1, retainedBy: { referenceTestWork: 1 }, connectionCount: 1, connectedBy: { referenceTestWork: 1 },
+    })
     expect(() => a.binding).toThrow('is released')
     c.release()
     expect(source.getSnapshot()).toEqual({ referenceCount: 0, retainedBy: {} })
@@ -108,7 +111,9 @@ describe('Client reference sources', () => {
     using second = b.svc.retain(ID, { source: workSource })
     await Promise.all([first.ready, second.ready])
     const source = b.svc.retainInfo(ID)
-    expect(source.getSnapshot()).toEqual({ referenceCount: 2, retainedBy: { referenceTestWork: 2 }, connectionCount: 2 })
+    expect(source.getSnapshot()).toEqual({
+      referenceCount: 2, retainedBy: { referenceTestWork: 2 }, connectionCount: 2, connectedBy: { referenceTestWork: 2 },
+    })
     first.release()
     expect(source.getSnapshot().retainedBy.referenceTestWork).toBe(1)
     second.release()
@@ -165,6 +170,7 @@ describe('Client reference sources', () => {
     await expect(failed.ready).resolves.toBe(binding)
     expect(b.svc.retainInfo(ID).getSnapshot()).toEqual({
       referenceCount: 2, retainedBy: { gateway: 1, referenceTestView: 1 }, connectionCount: 1,
+      connectedBy: { referenceTestView: 1 },
     })
     expect(binding.session.getSnapshot().openState).toBe('error')
     failed.release()
@@ -189,9 +195,12 @@ describe('Client reference sources', () => {
     await rejected
     expect(b.svc.retainInfo(ID).getSnapshot()).toEqual({
       referenceCount: 2, retainedBy: { referenceTestView: 1, referenceTestWork: 1 }, connectionCount: 2,
+      connectedBy: { referenceTestView: 1, referenceTestWork: 1 },
     })
     cancelled.release()
-    expect(b.svc.retainInfo(ID).getSnapshot()).toEqual({ referenceCount: 1, retainedBy: { referenceTestWork: 1 }, connectionCount: 1 })
+    expect(b.svc.retainInfo(ID).getSnapshot()).toEqual({
+      referenceCount: 1, retainedBy: { referenceTestWork: 1 }, connectionCount: 1, connectedBy: { referenceTestWork: 1 },
+    })
     opening.resolve(EMPTY_HISTORY)
     using reference = survivor
     await reference.ready
@@ -300,7 +309,9 @@ describe('Client retained facets', () => {
     const b = await bench(mock, start)
     const info = b.svc.retainInfo(ID)
     using plain = b.svc.retain(ID, { source: workSource })
-    expect(info.getSnapshot()).toEqual({ referenceCount: 1, retainedBy: { referenceTestWork: 1 }, connectionCount: 1 })
+    expect(info.getSnapshot()).toEqual({
+      referenceCount: 1, retainedBy: { referenceTestWork: 1 }, connectionCount: 1, connectedBy: { referenceTestWork: 1 },
+    })
     expect('retainedFacets' in info.getSnapshot()).toBe(false)
     const first = b.svc.retain(ID, { source: viewSource, facets: { referenceTestFacet: true } })
     const second = b.svc.retain(ID, { source: viewSource, facets: { referenceTestFacet: true } })

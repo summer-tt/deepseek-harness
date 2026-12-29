@@ -39,6 +39,7 @@ async function bench(options: { withAccess?: boolean; provideSession?: boolean }
   let revokeKill: (() => void) | undefined
   if (options.provideSession !== false) {
     ctx.provide('uiSession', {
+      watchDisplayed: (_sessionId: SessionId, watch: () => () => void) => watch(),
       whenAccess: (_sessionId: SessionId, _action: string, callback: () => () => void) => {
         grantKill = callback
         if (options.withAccess === true) revokeKill = callback()

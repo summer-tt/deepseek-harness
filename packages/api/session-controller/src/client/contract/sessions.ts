@@ -62,6 +62,8 @@ export interface SessionRetainInfo {
   readonly retainedFacets?: Readonly<Partial<Record<SessionRetainFacet, number>>>
   /** Positive count of references keeping the event connection; absent while none does. */
   readonly connectionCount?: number
+  /** Positive live history counts by source. Cache-only references are excluded. */
+  readonly connectedBy?: Readonly<Partial<Record<SessionReferenceSource, number>>>
 }
 
 /** The sessions-service face injected as `ctx.sessions`. */

@@ -44,6 +44,28 @@ function baselines(accept: MockInstance): number {
 }
 
 describe('Session Controller Client apply', () => {
+  for (const visible of [true, false]) it(`checks live sidechat ownership at refusal (visible=${visible})`, async ({ mock, start }) => {
+    const id = sid('zr~11223344~side')
+    const { client, sessions } = await bench(start)
+    const relieved = vi.fn()
+    const off = client.ctx.on('session/stream-pressure', relieved)
+    try {
+      await emit(mock, 'api-session/added', { agentAvailable: true, sessionId: id, updatedAt: 1, running: false, blank: false })
+      await vi.waitFor(() => { expect(sessions.list.getSnapshot().ids).toContain(id) })
+      using cached = sessions.retain(id, { source: 'sidechat', connection: false })
+      expect(mock.log.requests('session/follow')).toHaveLength(0)
+      mock.stream('session/follow', (_args, stream) => { stream.push({ type: 'stream-pressure' }) })
+      using background = sessions.retain(id, { source: 'recentViews', connection: !visible })
+      using tab = sessions.retain(id, { source: 'sidechat', connection: visible })
+      expect(sessions.retainInfo(id).getSnapshot().connectedBy).toEqual(visible ? { sidechat: 1 } : { recentViews: 1 })
+      await vi.waitFor(() => { expect(mock.log.requests('session/follow')).toHaveLength(1) })
+      await mock.streams.drained('session/follow')
+      expect(relieved).toHaveBeenCalledTimes(visible ? 1 : 0)
+      expect(cached.binding).toBe(tab.binding)
+      expect(background.binding).toBe(tab.binding)
+    } finally { off() }
+  }, COLD_BOOT_TIMEOUT_MS)
+
   it('routes a refused relay opening to the foreground owner without publishing a journal frame', async ({ mock, start }) => {
     const id = sid('zr~11223344~incoming')
     mock.stream('session/follow', (_args, stream) => {

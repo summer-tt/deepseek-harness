@@ -59,6 +59,8 @@ Host 一半还注册 `sideConversations` [投影](src/projection.ts)，并在侧
 
 [控制器](src/client/control.ts)带当前界面语言的 `title` 前缀调用 `sidechat.fork`（转发来自 [`SidechatGuideEntry`](src/client/guide.tsx) 的开始页 tab 替换选项，并在 `forkFromTarget` 子对话准备打开时重新核对停靠窗格目标是否有效），等待子对话出现在客户端 Session 列表，携带选区初始引用时短暂持有 `connection: false` 引用把引用块写入子对话草稿并在 `sidebarRight.openResourceIn` 同步建立 tab 引用后立即释放，按需将主区域切回来源主对话以将已定稿回复引用到其输入框草稿并退出右侧栏全屏，通过 `session.rename` 执行重命名、复制 Session ID，以微任务监听 `workspaces.list` 与 `sidebarRight.openTabs` 自动关闭已归档子对话的侧栏 tab，在侧边对话于当前窗口最后一个可见 tab 关闭时请求 `sidechat.archiveUnused` 静默归档未使用的侧边对话，并通过 `uiWorkspace` 执行显式行归档或恢复（遇到 `workspace/session-active` 时打开停止并归档确认框，归档后提供重新打开已关闭 tab 的撤销通知且不带侧栏筛选按钮）。[资源提供者](src/client/resource.ts)在子对话已归档时跳过保留并以微任务关闭该 tab，其余情况在 tab 生命周期内带 `conversation` facet 保留子 Session，通过 [Conversation 绑定](../../client/ui-conversation/README.zh.md#inherited-history-fold)折叠继承历史直到释放，并对非法地址或获取失败产生失败帧。[tab 正文](src/client/views.tsx)通过 `SessionProvider` 绑定保留的引用，以 `embedded` 活动态、固定 Chat 视图且不显示 Hero 渲染 [`ui-conversation`](../../client/ui-conversation/README.zh.md) 的 `conversation.content` Factory，贡献回复引用与选区胶囊按钮，并铺上输入框遮罩渐隐到的 base 背景、隔离自身层叠上下文以使浮动面板的缩放角柄保持在输入框之上。
 
+子对话位于配对 Host 时，标签页用 `connection: false` 保留绑定。同一窗口中显示该子对话的标签页共享一条独立的 `sidechat` 历史订阅。隐藏最后一个可见标签页时，侧边对话释放这条连接，保留标签页、输入框和继承历史的折叠状态。再次显示时，侧边对话通过原绑定重新订阅历史。
+
 </details>
 
 -----

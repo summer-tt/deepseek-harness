@@ -361,6 +361,32 @@ export class UiSession extends Service {
   }
 
   /**
+   * Keep auxiliary remote subscriptions only while a view needs live history.
+   * @param sessionId - Session displayed by the subscribing component.
+   * @param watch - Starts a reader and returns its synchronous disposer.
+   * @returns Stops observing ownership and releases the remaining reader.
+   */
+  watchDisplayed(sessionId: SessionId, watch: () => () => void): () => void {
+    if (!/^zr~[0-9a-f]{8}~/u.test(sessionId)) return watch()
+    const info = this.sessions.retainInfo(sessionId)
+    let stop: (() => void) | undefined
+    let active = false
+    const sync = () => {
+      const owners = info.getSnapshot().connectedBy
+      const displayed = !!owners && ['mainView', 'pendingHero', 'sidechat', 'sidebarView'].some(key => Object.hasOwn(owners, key))
+      if (active === displayed) return
+      active = displayed
+      const release = stop
+      stop = undefined
+      if (displayed) stop = watch()
+      else release?.()
+    }
+    sync()
+    const off = info.subscribe(sync)
+    return () => { off(); stop?.(); stop = undefined }
+  }
+
+  /**
    * Register one Session-scoped standard-source contribution.
    * @param descriptor - static member roster and per-binding resolver.
    * @returns disposer owned by the caller's Cordis fiber.

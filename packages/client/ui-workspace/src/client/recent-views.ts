@@ -7,6 +7,30 @@ import type { SessionStatusSnapshot } from '@deepseek-ai/dsh-client-ui-session-s
 import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 
+/** Try once per slot. Waiting for capacity could restart a parked history during a foreground retry. */
+async function reserveHistory(
+  locks: LockManager, host: string, count: number, signal: AbortSignal, granted: (slot: number) => void,
+): Promise<void> {
+  for (let slot = 0; slot < count && !signal.aborted; slot++) {
+    const held = await locks.request(`dsh.relay.background.${host}.${slot}`, { ifAvailable: true }, async (lock) => {
+      if (!lock || signal.aborted) return false
+      const released = new Promise<void>((resolve) => { signal.addEventListener('abort', () => { resolve() }, { once: true }) })
+      granted(slot)
+      await released
+      return true
+    })
+    if (held) return
+  }
+}
+
+function windowLocks(): LockManager | null | undefined {
+  if (typeof window === 'undefined') return undefined
+  try { return 'locks' in window.navigator ? window.navigator.locks : null } catch (error) {
+    console.warn('Cannot share background history slots:', error)
+    return null
+  }
+}
+
 /**
  * Attention-ordered retention of non-blank Sessions left by the main view.
  *
@@ -26,6 +50,7 @@ export class RecentSessionViews {
   private current: SessionId | undefined
   private readonly held = new Map<SessionId, SessionReference>()
   private readonly parked = new Set<SessionId>()
+  private readonly reservations = new Map<SessionId, { controller: AbortController; slot?: number; limit: number; denied?: boolean }>()
   private readonly pressure = new Set<string>()
   private syncing = false
   /** Incremented by every sync request, so a running pass repeats while requests arrive during it. */
@@ -37,7 +62,8 @@ export class RecentSessionViews {
    * @param status - unified Session UI status deciding which Sessions need attention.
    * @param limit - Host-synced count of Sessions needing no attention kept besides the main-view Session;
    * absent until a value arrives.
-   * @param liveLimit - Live background histories allowed per remote Host in this window.
+   * @param liveLimit - Live background histories allowed per remote Host across windows.
+   * @param locks - Origin-wide locks. Null disables remote background streams when locks are unavailable.
    */
   constructor(
     private readonly sessions: Pick<ISessions, 'list' | 'retain' | 'subagentAddress'>,
@@ -45,6 +71,7 @@ export class RecentSessionViews {
     private readonly status: ObservableSnapshot<SessionStatusSnapshot>,
     private readonly limit: ObservableSnapshot<number | undefined>,
     private readonly liveLimit?: ObservableSnapshot<number | undefined>,
+    private readonly locks: LockManager | null | undefined = windowLocks(),
   ) {}
 
   /**
@@ -103,10 +130,22 @@ export class RecentSessionViews {
         for (const sessionId of this.order) {
           if (this.parked.has(sessionId)) continue
           const host = relayHost(sessionId)
+          const lease = this.reservations.get(sessionId)
           if (host) {
             const slots = remaining.get(host) ?? this.liveLimit?.getSnapshot() ?? this.limit.getSnapshot() ?? 0
-            if (slots === 0) this.parked.add(sessionId)
+            const invalid = lease && (lease.denied || (lease.slot ?? lease.limit - 1) >= (this.liveLimit?.getSnapshot() ?? 0))
+            if (slots === 0 || invalid) this.parked.add(sessionId)
             else remaining.set(host, slots - 1)
+          }
+          if (host && this.locks !== undefined) {
+            const limit = this.liveLimit?.getSnapshot() ?? 0
+            if (this.parked.has(sessionId) || !this.locks || !limit) {
+              this.parked.add(sessionId)
+              this.releaseSlot(sessionId)
+            } else if (!lease) {
+              this.reserve(sessionId, host, limit, this.locks)
+              continue
+            }
           }
           if (!this.held.has(sessionId) || this.parked.has(sessionId)) this.acquire(sessionId)
         }
@@ -114,6 +153,7 @@ export class RecentSessionViews {
           if (wanted.has(sessionId)) continue
           this.held.delete(sessionId)
           this.parked.delete(sessionId)
+          this.releaseSlot(sessionId)
           reference.release()
         }
       } while (this.requests !== handled)
@@ -152,6 +192,29 @@ export class RecentSessionViews {
     this.sync()
   }
 
+  private releaseSlot(id: SessionId): void {
+    this.reservations.get(id)?.controller.abort()
+    this.reservations.delete(id)
+  }
+
+  private reserve(id: SessionId, host: string, limit: number, locks: LockManager): void {
+    const controller = new AbortController()
+    const lease = { controller, limit }
+    this.reservations.set(id, lease)
+    // The main view still owns this connection. Transfer it without a cold reopen while the browser decides.
+    this.acquire(id)
+    void reserveHistory(locks, host, limit, controller.signal, (slot) => {
+      this.reservations.set(id, { ...lease, slot })
+    }).catch((error: unknown) => {
+      console.warn('Background history lock unavailable:', error)
+    }).finally(() => {
+      if (controller.signal.aborted) return
+      // Reconcile under the same reentrancy guard as list updates.
+      this.reservations.set(id, { ...lease, denied: true })
+      this.sync()
+    })
+  }
+
   private acquire(sessionId: SessionId): void {
     const target = this.sessions.subagentAddress(sessionId) ?? sessionId
     try {
@@ -161,6 +224,7 @@ export class RecentSessionViews {
       }))
       previous?.release()
     } catch (error: unknown) {
+      this.releaseSlot(sessionId)
       this.parked.delete(sessionId)
       // Without the reference the Session is released with its main-view reference; navigation continues.
       console.warn('recent Session view retention failed:', error)

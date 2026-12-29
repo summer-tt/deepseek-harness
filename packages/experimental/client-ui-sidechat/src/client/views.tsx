@@ -15,7 +15,7 @@ import type {} from '@deepseek-ai/dsh-message-quotes/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { SidechatArchiveConfirm, SidechatNotice, SidechatRenameTarget } from './control.ts'
 import { SidechatArchiveModal, SidechatRenameModal } from './dialogs.tsx'
-import { parseSidechatAddress } from './resource.ts'
+import { parseSidechatAddress, sidechatHistoryAddress } from './resource.ts'
 import { sidechatDotState } from './section.tsx'
 import type { NS } from './locales.ts'
 import css from './views.module.css'
@@ -50,6 +50,12 @@ export interface SidechatNoticeInjected {
 // each explicit open. A restored layout with no explicit open starts at revision 0.
 const seenNavigations = new WeakSet<SidebarRightTabNavigation>()
 
+function VisibleHistory({ address, useResource, t }:
+  { address: string } & Pick<PropsRuntime<'sidebar.right.pane.tab'>, 'useResource'> & PropsLocale<typeof NS>) {
+  const history = useResource<'sidechat'>(address)
+  return history.status === 'failed' ? <p className={css.notice} role="alert">{t('openFailed')}</p> : null
+}
+
 /**
  * Bind a retained child reference around the shared Conversation, with loading and failure feedback.
  * @param props - tab info, resource hook, Session scope provider, child slot renderer, and translator.
@@ -60,6 +66,7 @@ export function SidechatTab({ useResource, useTabInfo, SessionProvider, renderSl
   const { tab } = useTabInfo()
   const resource = useResource<'sidechat'>(tab.contentId)
   const { navigation, visible } = tab
+  const history = visible && resource.value ? sidechatHistoryAddress(resource.value.sessionId) : undefined
   const pendingFocus = useRef<SidebarRightTabNavigation | undefined>(undefined)
   // Reserve focus for this visible mount before the editor's passive effect.
   // Loading can delay consumption, but hiding or remounting cancels it.
@@ -75,6 +82,7 @@ export function SidechatTab({ useResource, useTabInfo, SessionProvider, renderSl
     return true
   }, [navigation, visible])
   return <div className={css.root} data-sidechat="" data-sidebar-chat="">
+    {history && <VisibleHistory address={history} useResource={useResource} t={t} />}
     {resource.value === undefined
       ? <p className={css.notice} role={resource.status === 'failed' ? 'alert' : 'status'}>{t(resource.status === 'failed' ? 'openFailed' : 'loading')}</p>
       : <SessionProvider session={resource.value}>{renderSlot('sidechat.conversation', { consumeComposerFocus })}</SessionProvider>}
