@@ -42,6 +42,29 @@ function mergedRail(): readonly TurnRailItem[] {
 }
 
 describe('resolveTurnRailCommand', () => {
+  it('returns to a fully hidden prompt before stepping back, even in a single turn', () => {
+    const list = document.createElement('div')
+    const prompt = document.createElement('div')
+    const answer = document.createElement('div')
+    list.append(prompt, answer)
+    prompt.dataset.chatTurn = answer.dataset.chatTurn = '5'
+    prompt.dataset.chatNodeKey = 'anchor-5'
+    vi.spyOn(list, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 100, 500, 600))
+    vi.spyOn(answer, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 100, 500, 3000))
+    const box = vi.spyOn(prompt, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 60, 500, 40))
+    const rail = mergedRail()
+    const single = mergeTurnRailItems([loaded(5)], [])
+    expect(resolveTurnRailCommand(single, 5, 'previous', list)?.turn).toBe(5)
+    expect(resolveTurnRailCommand(rail, 5, 'previous', list)?.turn).toBe(5)
+    expect(resolveTurnRailCommand(rail, 5, 'next', list)?.turn).toBe(9)
+    box.mockReturnValue(new DOMRect(0, 61, 500, 40))
+    expect(resolveTurnRailCommand(rail, 5, 'previous', list)?.turn).toBe(3)
+    box.mockReturnValue(new DOMRect(0, 124, 500, 40))
+    expect(resolveTurnRailCommand(single, 5, 'previous', list)).toBeUndefined()
+    prompt.remove()
+    expect(resolveTurnRailCommand(rail, 5, 'previous', list)?.turn).toBe(5)
+  })
+
   it('walks adjacent merged rail items across loaded/unloaded turns and number gaps', () => {
     const rail = mergedRail()
     expect(rail.map(item => item.turn)).toEqual([1, 3, 5, 9])
