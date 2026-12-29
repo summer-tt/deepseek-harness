@@ -33,6 +33,8 @@ Web 和 Desktop 默认将未发送的输入保存在 Harness 主目录下的 `sh
 
 所有者客户端使用 `readDraft` 和 `followDraft` 获取完整快照，使用 `listDrafts` 查看工作区草稿摘要，通过 `draftBlob` 分块传输附件。写入、传输和发送时，将快照的 `generation` 作为 `draftGeneration` 传入。`writeDraft` 校验版本，冲突时返回当前快照。空文档只清除未发送的输入，保留对话历史。
 
+当 `readDraft` 返回 `imageReceiptReuse` 能力时，上传图片的客户端可以在同一 Host、同一会话和同一 `generation` 下向 `draftBlob` 传入 `imageReceipt`。Host 核对已上传图片和草稿附件的媒体类型、字节数及 SHA-256 摘要，保存独立副本。草稿不保存上传凭据。如果 Host 未声明该能力或返回 `reuseUnavailable`，客户端仍按原方式分块上传。禁止将凭据转发给其他 Host。
+
 发送首条消息或追问时，调用 `prompt` 并携带已确认的 `draftVersion`。同一版本只接受一次提交。结果不确定时，使用原请求 ID 和原内容重试。未指定草稿版本的消息不会清除共享输入。查看人数只统计当前控制器上的订阅。
 
 fork 保留包含截点的 `atSeq` 请求字段，并默认选择已完成轮次的截点。命令用 `data.fork()` 在截点处 fork 观察的 Session 数据，并以 `create` 模式把子数据交给 `ctx.agents.createFromData()`。子会话 log 依次包含截至截点的父事件、子会话的标记和修复事件。存储共享截至截点的父前缀；冷观察的 `persistedEventCount` 更小时则截至该值，因此冷读取修复事件留在子会话后缀中。共享前缀的后端在引用前先排空父写者；父会话已存储历史短于截点时不会创建子会话。创建参数见 [fork 升级指南](../../../docs/upgrade-guide/v0.2.2-rc.3/session-fork-source/guide.zh.md)。

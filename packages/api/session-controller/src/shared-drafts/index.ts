@@ -10,7 +10,7 @@ import type {
   SessionDraftBlobRequest, SessionDraftBlobValue, SessionDraftRequest, SessionDraftSummary,
   SessionDraftValue, SessionPromptRequest, SessionPromptValue, SessionRequestId, SessionWriteDraftRequest,
 } from '../types.ts'
-import { attachmentsOf, removeUnusedBlobs, transferBlob, verifyBlobs } from './blobs.ts'
+import { attachmentsOf, removeUnusedBlobs, reuseImage, transferBlob, verifyBlobs, type ResolveDraftImage } from './blobs.ts'
 import { draftPath, loadRecord, saveRecord, type DraftRecord } from './storage.ts'
 
 type Submission = Pick<SessionPromptRequest, 'sessionId' | 'draftVersion' | 'requestId' | 'content'>
@@ -229,12 +229,19 @@ export class SharedDraftStore {
 
   /**
    * Serialize attachment transfers with edits and restrict downloads to the current draft.
-   * @param request - upload bytes or read a chunk of a completed attachment.
+   * @param request - upload bytes, copy a staged image or read a chunk of a completed attachment.
    * @param signal - optional revocation signal checked before each write.
+   * @param resolve - call-local image lookup under the draft lock. Without it receipt requests fail.
    * @returns the accepted offset or downloaded chunk.
    */
-  draftBlob(request: SessionDraftBlobRequest, signal?: AbortSignal): Promise<SessionDraftBlobValue> {
+  draftBlob(request: SessionDraftBlobRequest, signal?: AbortSignal, resolve?: ResolveDraftImage): Promise<SessionDraftBlobValue> {
     return this.locked(request.sessionId, async () => {
+      if (request.imageReceipt !== undefined) {
+        const record = await this.recover(request.sessionId)
+        const row = attachmentsOf(record).find(item => item.key === request.blobId)
+        if (!row || row.blobId !== '' || !resolve) conflict(request.sessionId)
+        return reuseImage(this.directory, request, row, resolve)
+      }
       if (request.data === undefined) {
         const record = await this.recover(request.sessionId)
         if (!attachmentsOf(record).some(row => row.blobId === request.blobId)) conflict(request.sessionId)

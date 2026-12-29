@@ -25,6 +25,8 @@ kind: "package-reference"
 <a id="use-this-package"></a>
 ## 使用本包
 
+如果规范化处理改变了上传的图片，Host 可以在内存中保留原图，供[共享草稿恢复](../../api/session-controller/README.zh.md#use-this-package)使用，最长保留 60 秒。所有缓存原图的总字节数不超过配置中单条消息的图片总字节上限。只有当前会话实例的有效凭据可以访问原图。保存草稿副本、凭据失效、释放会话或卸载服务时，Host 会释放对应缓存。消息仍使用规范化后的图片。
+
 在注入 `fileUpload` 的消费方之前挂载本包，再调用 `ctx.fileUpload.upload(sessionId, body, name, signal, onProgress)`；prompt 图片则调用 `ctx.fileUpload.uploadImage(sessionId, blob, mediaType, name, signal, onProgress)`。Session 标识同时用于寻址原始路由和生成的 Remote 兜底；调用方不组装这两种请求。
 
 ```yaml
