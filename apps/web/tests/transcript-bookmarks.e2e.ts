@@ -8,7 +8,7 @@ import { expect, it } from 'vitest'
 import { cacheHistoryFixture } from './history-cache-fixture.ts'
 import { createChatScrollFixture } from './chat-scroll-fixture.ts'
 import { launchWebScaffold, seedSession, watchConsole, webSnapshotMode, type WebScaffold } from './scaffold.ts'
-import { newEnglishPage } from './support.ts'
+import { newEnglishPage, openSettings } from './support.ts'
 
 const SEARCH_LABEL = 'Search excerpts and notes'
 const FILTER_LABEL = 'Filter by status'
@@ -499,6 +499,76 @@ it.skipIf(webSnapshotMode() === 'record')('removes GUI add and sidebar entry whi
       await saveEvidenceShot(page, 'narrow-manager-320-expanded')
       await page.emulateMedia({ colorScheme: 'light' })
       await closeManagerWithEscape(page)
+      expect(tripwire.pageErrors).toEqual([])
+    } finally {
+      await browser.close()
+    }
+  } finally {
+    await host.close()
+  }
+}, 120_000)
+
+it.skipIf(webSnapshotMode() === 'record')('opens bookmark search with fixed Alt+B from page and composer and preserves m? and focus return', async () => {
+  const fixture = await createChatScrollFixture({ markerPrefix: 'ALTB', title: 'Alt+B bookmarks', turns: 8 })
+  const host = await launchWebScaffold()
+  try {
+    await seedSession(host, fixture.log, 'bookmarks-altb')
+    const browser = await launchBrowser()
+    try {
+      const page = await newEnglishPage(browser, 900)
+      const tripwire = watchConsole(page)
+      await page.goto(host.authenticatedUrl, { waitUntil: 'load' })
+      await page.getByText('Ungrouped', { exact: true }).waitFor({ timeout: 30_000 })
+      await openSession(page, fixture.markers.user(1))
+      const paragraph = page.getByText(fixture.markers.assistant(8), { exact: false }).last()
+      await paragraph.waitFor({ timeout: 15_000 })
+      await paragraph.evaluate((el) => { el.scrollIntoView({ block: 'center' }) })
+      await page.evaluate(() => { if (document.activeElement instanceof HTMLElement) document.activeElement.blur() })
+
+      await page.keyboard.press('Alt+KeyB')
+      await managerOf(page).waitFor({ timeout: 10_000 })
+      await expect.poll(() => managerSearch(page).evaluate(el => document.activeElement === el)).toBe(true)
+
+      // Neither holding Alt+B nor pressing it again inside the manager inserts Option+B's character (∫).
+      await managerSearch(page).fill('query')
+      await page.keyboard.press('Alt+KeyB')
+      await page.keyboard.down('Alt')
+      await page.keyboard.down('KeyB')
+      await page.keyboard.down('KeyB')
+      await page.waitForTimeout(200)
+      await page.keyboard.up('KeyB')
+      await page.keyboard.up('Alt')
+      expect(await managerSearch(page).inputValue()).toBe('query')
+      expect(await managerSearch(page).evaluate(el => document.activeElement === el)).toBe(true)
+
+      // Esc restores focus to the composer opener after Alt+B opened from the composer.
+      await managerSearch(page).fill('')
+      await page.keyboard.press('Escape')
+      await managerOf(page).waitFor({ state: 'hidden', timeout: 10_000 })
+      const composer = page.locator('[data-composer-input][contenteditable="true"]').first()
+      await composer.focus()
+      await page.keyboard.insertText('keep this draft')
+      await page.keyboard.press('Alt+KeyB')
+      await managerOf(page).waitFor({ timeout: 10_000 })
+      expect(await composer.innerText()).toBe('keep this draft')
+      await page.keyboard.press('Escape')
+      await managerOf(page).waitFor({ state: 'hidden', timeout: 10_000 })
+      await expect.poll(() => composer.evaluate(el => document.activeElement === el)).toBe(true)
+      expect(await composer.innerText()).toBe('keep this draft')
+
+      await page.evaluate(() => { if (document.activeElement instanceof HTMLElement) document.activeElement.blur() })
+      await openManagerWithMQuestion(page)
+      await closeManagerWithEscape(page)
+
+      await openSettings(page, 'en')
+      await page.getByRole('dialog', { name: 'Settings', exact: true }).waitFor({ timeout: 15_000 })
+      await page.getByRole('button', { name: 'Edit shortcuts', exact: true }).click()
+      const reference = page.getByRole('dialog', { name: 'Keyboard shortcuts', exact: true })
+      await reference.waitFor({ timeout: 10_000 })
+      const fixedRow = reference.getByRole('listitem').filter({ hasText: 'Search bookmarks' })
+      await expect.poll(() => fixedRow.count()).toBe(1)
+      expect(await fixedRow.getByRole('button').count()).toBe(0)
+      expect(await fixedRow.innerText()).toMatch(/Alt/)
       expect(tripwire.pageErrors).toEqual([])
     } finally {
       await browser.close()

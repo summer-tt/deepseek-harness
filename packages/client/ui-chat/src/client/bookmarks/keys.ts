@@ -7,6 +7,8 @@ export type BookmarkMove = 'up' | 'down' | 'lineUp' | 'lineDown' | 'headingUp' |
 /** The Chat owner resolves the reading occurrence from the original input target. */
 export interface BookmarkKeyCallbacks {
   label(): string
+  /** Localized label for the fixed Alt+B bookmark search reference. */
+  openLabel(): string
   enabled(target: Element | null): boolean
   run(command: string, target: Element | null): void
   move?(direction: BookmarkMove): void
@@ -14,7 +16,7 @@ export interface BookmarkKeyCallbacks {
   hint(prefix: string | null, target: Element | null): void
 }
 
-type KeyboardService = Pick<Shortcuts, 'register' | 'observeFixedInput' | 'describeBinding'>
+type KeyboardService = Pick<Shortcuts, 'register' | 'registerFixed' | 'observeFixedInput' | 'describeBinding'>
 const protectedLayer = [
   '.xterm', '.monaco-editor', '.cm-editor', 'iframe', 'webview', '[data-composer-overlay]', '[hidden]',
   '[aria-hidden="true"]', '[inert]', '[data-approval-key]', '[role="dialog"]', '[role="menu"]', '[data-menu-popup]',
@@ -26,6 +28,7 @@ const controls = [
 ].join(', ')
 const standard = { code: 'KeyM', modifiers: ['control', 'alt'] } as const
 const mac = { code: 'KeyM', modifiers: ['control', 'meta', 'shift'] } as const
+const openBinding = { code: 'KeyB', modifiers: ['alt'] } as const
 
 function character({ code, shift }: ShortcutGesture): string {
   if (/^Key[A-Z]$/u.test(code)) return shift ? code.slice(3) : code.slice(3).toLowerCase()
@@ -78,10 +81,10 @@ interface Pending {
 }
 
 /**
- * Register the configurable composer command and interpret one sequence per reading gesture.
+ * Register the configurable composer command, the fixed Alt+B bookmark search reference, and sequence input.
  * @param ctx - Client scope with the keyboard service injected.
- * @param callbacks - localized command label, target check, execution and non-focusing hints.
- * @returns disposer for the command, pending sequence and listeners.
+ * @param callbacks - localized command labels, target check, execution and non-focusing hints.
+ * @returns disposer for the commands, pending sequence and listeners.
  */
 export function installBookmarkKeys(ctx: { shortcuts: KeyboardService },
   callbacks: BookmarkKeyCallbacks): (() => void) & { cancel(): void } {
@@ -134,6 +137,27 @@ export function installBookmarkKeys(ctx: { shortcuts: KeyboardService },
     const { context, gesture } = input
     const { target } = context
     if (!gesture.repeat) lastKey = undefined
+    if (gesture.alt && !gesture.control && !gesture.meta && !gesture.shift && gesture.code === 'KeyB'
+      && !gesture.defaultPrevented && !gesture.composing
+      && context.source !== 'iframe' && context.source !== 'webview') {
+      // A closer above us can unmount the original target before window bubble; use live focus then.
+      const focus = target !== null && target.isConnected ? target : document.activeElement
+      if (focus !== null) {
+        const textInput = focus.matches('input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="textbox"]')
+        const canOpen = context.modal === null && context.region !== 'terminal'
+          && !focus.closest(protectedLayer) && (!textInput || composer(focus)) && callbacks.enabled(focus)
+        if (canOpen || focus.closest('[data-bookmark-ui="manager"]') !== null) {
+          // Consume every exact Alt+B on owned surfaces so Option+B never types into search; open once per press.
+          input.consume()
+          if (gesture.repeat) return
+          if (canOpen) {
+            cancel()
+            callbacks.run('m?', focus)
+          }
+          return
+        }
+      }
+    }
     if (gesture.defaultPrevented || gesture.composing || gesture.control || gesture.alt || gesture.meta
       || context.modal !== null || context.region === 'terminal' || !target?.isConnected
       || context.source === 'iframe' || context.source === 'webview' || (pending && pending.target !== target)) {
@@ -193,6 +217,11 @@ export function installBookmarkKeys(ctx: { shortcuts: KeyboardService },
       } }
     },
   })
+  const unregisterOpen = shortcuts.registerFixed({
+    id: 'chat.bookmarks.open' as ShortcutCommandId,
+    label: () => callbacks.openLabel(), keys: shortcuts.describeBinding(openBinding).keys,
+    bindings: [openBinding], group: 'application',
+  })
   const unobserve = shortcuts.observeFixedInput(observe)
   function cancel(): void {
     activation++
@@ -203,6 +232,7 @@ export function installBookmarkKeys(ctx: { shortcuts: KeyboardService },
     disposed = true
     unobserve()
     unregister()
+    unregisterOpen()
     cancel()
   }, { cancel })
 }

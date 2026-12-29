@@ -57,6 +57,7 @@
       - listitem:
         - button "Edit shortcut for Close current page or window"
         - text: Close current page or window Ctrl + Alt + W
+      - listitem: Search bookmarks Alt + B
       - listitem:
         - button "Edit shortcut for Enter a bookmark command from the composer"
         - text: Enter a bookmark command from the composer Ctrl + Alt + M
@@ -64,8 +65,8 @@
         - button "Edit shortcut for Jump to first turn"
         - text: Jump to first turn Ctrl + Shift + Home
       - listitem:
-        - button "Edit shortcut for Jump to last turn"
-        - text: Jump to last turn Ctrl + Shift + End
+        - button "Edit shortcut for Back to bottom"
+        - text: Back to bottom Ctrl + Shift + End
       - listitem:
         - button "Edit shortcut for Jump to next turn"
         - text: Jump to next turn Ctrl + Shift + ↓

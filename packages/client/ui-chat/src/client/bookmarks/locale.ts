@@ -1,6 +1,7 @@
 /** Bookmark navigation notices, independent of the management surface. */
 export const zh = {
   add: '添加书签',
+  search: '搜索书签',
   sequence: '从输入框执行书签命令', archived: '会话已归档', ancestor: '上级会话已归档',
   rewound: '内容已回退，请重新设置书签', unavailable: '暂时无法验证书签，请重试', denied: '没有访问权限',
   missing: '目标不存在', changed: '原位置无法确认，请重新定位', pending: '正在生成',
@@ -12,6 +13,7 @@ export const zh = {
 /** English bookmark notices. */
 export const en: Record<keyof typeof zh, string> = {
   add: 'Add bookmark',
+  search: 'Search bookmarks',
   sequence: 'Enter a bookmark command from the composer', archived: 'Conversation archived', ancestor: 'Parent conversation archived',
   rewound: 'Content withdrawn. Set the bookmark again.', unavailable: 'Cannot verify this bookmark. Try again.', denied: 'Access denied',
   missing: 'Target no longer exists', changed: 'Position changed. Set the bookmark again.', pending: 'Streaming',

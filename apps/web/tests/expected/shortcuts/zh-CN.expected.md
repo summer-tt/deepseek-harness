@@ -57,6 +57,7 @@
       - listitem:
         - button "修改关闭当前页面／窗口快捷键"
         - text: 关闭当前页面／窗口 ⌥ ⌘ W
+      - listitem: 搜索书签 ⌥ B
       - listitem:
         - button "修改从输入框执行书签命令快捷键"
         - text: 从输入框执行书签命令 ⌃ ⇧ ⌘ M
@@ -64,8 +65,8 @@
         - button "修改跳到第一轮快捷键"
         - text: 跳到第一轮 ⇧ ⌘ Home
       - listitem:
-        - button "修改跳到最后一轮快捷键"
-        - text: 跳到最后一轮 ⇧ ⌘ End
+        - button "修改回到底部快捷键"
+        - text: 回到底部 ⇧ ⌘ End
       - listitem:
         - button "修改跳到下一轮快捷键"
         - text: 跳到下一轮 ⇧ ⌘ ↓

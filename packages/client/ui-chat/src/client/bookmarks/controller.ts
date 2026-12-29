@@ -619,7 +619,7 @@ export function installBookmarks(ctx: Context, views: Views): void {
   }, 'chat: bookmark navigation')
   ctx.effect(() => {
     keys = installBookmarkKeys(ctx, {
-      label: () => t('sequence'), enabled: target => !manager && !!current(target), run: command,
+      label: () => t('sequence'), openLabel: () => t('search'), enabled: target => !manager && !!current(target), run: command,
       move: (direction) => { cursor.move(direction) },
       hint: (value, target) => {
         if (value === 'm') {

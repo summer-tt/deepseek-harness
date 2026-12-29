@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, onTestFinished, vi } from 'vitest'
 import type { ShortcutCommandId, ShortcutFixedInput } from '@deepseek-ai/dsh-client-shortcuts/client'
+import { normalizeBinding, presentBinding } from '../../shortcuts/src/binding.ts'
+import { bindingIssue, bindingsConflict, overlappingBindings } from '../../shortcuts/src/configuration.ts'
 import { installKeyboard } from '../../shortcuts/src/client/dom.ts'
 import { ShortcutRegistry } from '../../shortcuts/src/client/registry.ts'
 import { installBookmarkKeys, type BookmarkMove } from '../src/client/bookmarks/keys.ts'
@@ -11,26 +13,43 @@ function press(code: string, options: KeyboardEventInit = {}, target: Element = 
   return event.defaultPrevented
 }
 
-function setup() {
-  const registry = new ShortcutRegistry('web', 'linux')
+function setup(options: { runtime?: 'web' | 'desktop'; platform?: 'macos' | 'windows' | 'linux' } = {}) {
+  const registry = new ShortcutRegistry(options.runtime ?? 'web', options.platform ?? 'linux')
   const hint = vi.fn<(prefix: string | null, target: Element | null) => void>()
   const move = vi.fn<(direction: BookmarkMove) => void>()
   const run = vi.fn<(command: string, target: Element | null) => void>()
   const enabled = vi.fn(() => true)
   const escape = vi.fn()
   const conflicts: ShortcutCommandId[] = []
+  const listeners = new Set<(input: ShortcutFixedInput) => void>()
+  const describeBinding: Parameters<typeof installBookmarkKeys>[0]['shortcuts']['describeBinding'] = (binding) => {
+    if (binding === null) return { binding: null, keys: [], issue: null, conflicts: [] }
+    const normalized = normalizeBinding(binding, registry.platform)
+    const editableConflicts = registry.catalog.getSnapshot()
+      .filter(row => row.binding !== null && bindingsConflict(row.binding, normalized, row, {})).map(row => row.id)
+    const fixedConflicts = registry.fixedCatalog.getSnapshot()
+      .filter(row => row.bindings.some(item => overlappingBindings(item, normalized))).map(row => row.id)
+    return {
+      binding: normalized, keys: presentBinding(normalized, registry.platform).keys,
+      issue: bindingIssue(normalized, registry.runtime, registry.platform),
+      conflicts: [...editableConflicts, ...fixedConflicts, ...conflicts],
+    }
+  }
   const dispose = installBookmarkKeys({ shortcuts: {
     register: command => registry.register(command),
-    describeBinding: () => ({ conflicts, keys: [], issue: null, binding: null }),
+    registerFixed: command => registry.registerFixed(command),
+    describeBinding,
     observeFixedInput(listener) {
-      return installKeyboard(window, registry, (input: ShortcutFixedInput) => {
+      listeners.add(listener)
+      const off = installKeyboard(window, registry, (input: ShortcutFixedInput) => {
         if (input.type === 'keydown' && input.gesture.code === 'Escape' && !input.gesture.defaultPrevented) escape()
-        listener(input)
+        for (const fn of [...listeners]) if (listeners.has(fn)) fn(input)
       })
+      return () => { listeners.delete(listener); off() }
     },
-  } }, { label: () => 'Bookmarks', enabled, hint, run, move })
+  } }, { label: () => 'Bookmarks', openLabel: () => 'Search bookmarks', enabled, hint, run, move })
   onTestFinished(dispose)
-  return { hint, move, run, enabled, conflicts, escape, dispose, registry }
+  return { hint, move, run, enabled, conflicts, escape, dispose, registry, listeners, describeBinding }
 }
 
 function editor() {
@@ -304,5 +323,146 @@ it('never deletes after cancellation, composition or a switch to text input', ()
       expect(press('KeyA')).toBe(false)
     }
   }
+  expect(run).not.toHaveBeenCalled()
+})
+
+it('publishes and disposes the fixed Alt+B application reservation across all runtime profiles', () => {
+  const keysByProfile = { macos: ['⌥', 'B'], windows: ['Alt', '+', 'B'], linux: ['Alt', 'B'] } as const
+  for (const runtime of ['web', 'desktop'] as const) {
+    for (const platform of ['macos', 'windows', 'linux'] as const) {
+      const { registry, dispose, run, describeBinding } = setup({ runtime, platform })
+      expect(registry.fixedCatalog.getSnapshot()).toEqual([{
+        id: 'chat.bookmarks.open', label: 'Search bookmarks', group: 'application',
+        keys: keysByProfile[platform], bindings: [{ code: 'KeyB', modifiers: ['alt'] }],
+      }])
+      expect(registry.catalog.getSnapshot().some(row => row.id === ('chat.bookmarks.open' as ShortcutCommandId))).toBe(false)
+      expect(describeBinding({ code: 'KeyB', modifiers: ['alt'] }).conflicts).toContain('chat.bookmarks.open')
+      dispose()
+      expect(registry.fixedCatalog.getSnapshot()).toEqual([])
+      expect(press('KeyB', { altKey: true })).toBe(false)
+      expect(run).not.toHaveBeenCalled()
+    }
+  }
+})
+
+it('opens on exact Alt+KeyB from page and composer, clears pending prefixes and preserves drafts', () => {
+  const { run, hint } = setup()
+  expect(press('KeyB', { altKey: true, key: '∫' })).toBe(true)
+  expect(run).toHaveBeenLastCalledWith('m?', document.body)
+  press('KeyM')
+  expect(hint).toHaveBeenLastCalledWith('m', document.body)
+  const target = editor()
+  target.textContent = 'draft'
+  expect(press('KeyB', { altKey: true, key: '∫' }, target)).toBe(true)
+  expect(hint).toHaveBeenLastCalledWith(null, document.body)
+  expect(run).toHaveBeenLastCalledWith('m?', target)
+  expect(target.textContent).toBe('draft')
+  expect(run).toHaveBeenCalledTimes(2)
+})
+
+it('consumes Alt+B on owned surfaces without reopening and passes unrelated or modified input through', () => {
+  const { run } = setup()
+  expect(press('KeyB', { altKey: true, repeat: true })).toBe(true)
+  for (const extra of [
+    { isComposing: true }, { keyCode: 229 }, { shiftKey: true }, { ctrlKey: true }, { metaKey: true },
+  ]) expect(press('KeyB', { altKey: true, ...extra })).toBe(false)
+  expect(press('KeyB')).toBe(false)
+  expect(press('KeyA', { altKey: true })).toBe(false)
+
+  document.body.innerHTML = '<div role="dialog" aria-modal="true" data-shortcut-modal="other"><input></div>'
+  const dialog = document.querySelector('div') as HTMLElement
+  const input = dialog.querySelector('input') as HTMLInputElement
+  expect(press('KeyB', { altKey: true, repeat: true }, input)).toBe(false)
+  expect(press('KeyB', { altKey: true }, input)).toBe(false)
+
+  document.body.replaceChildren()
+  const manager = document.createElement('div')
+  manager.setAttribute('data-bookmark-ui', 'manager')
+  const search = document.createElement('input')
+  manager.append(search)
+  document.body.append(manager)
+  search.focus()
+  expect(press('KeyB', { altKey: true, repeat: true }, search)).toBe(true)
+  expect(press('KeyB', { altKey: true, repeat: false }, search)).toBe(true)
+  expect(press('KeyB', { altKey: true, repeat: false, key: 'b' }, search)).toBe(true)
+  expect(run).not.toHaveBeenCalled()
+
+  run.mockClear()
+  const consumed = document.createElement('div')
+  consumed.addEventListener('keydown', (event) => { event.preventDefault() })
+  document.body.append(consumed)
+  expect(press('KeyB', { altKey: true }, consumed)).toBe(true)
+  expect(run).not.toHaveBeenCalled()
+})
+
+it('yields Alt+B to non-composer text inputs, terminals, protected UI, embedded sources and modals', () => {
+  const { run, enabled, listeners } = setup()
+  document.body.innerHTML = [
+    '<input id="plain">', '<textarea></textarea>',
+    '<div class="xterm"><span></span></div>',
+    '<iframe></iframe>', '<webview></webview>',
+    '<div class="monaco-editor"></div>', '<div class="cm-editor"></div>',
+    '<div data-composer-overlay=""></div>', '<div hidden></div>',
+    '<div aria-hidden="true"></div>', '<div inert></div>',
+    '<div data-approval-key=""></div>',
+    '<div role="dialog"></div>', '<div role="menu"></div>', '<div data-menu-popup=""></div>',
+  ].join('')
+  for (const target of document.body.children) {
+    const node = target.querySelector('span') ?? target
+    expect(press('KeyB', { altKey: true }, node), target.outerHTML).toBe(false)
+    expect(press('KeyB', { altKey: true, repeat: true }, node)).toBe(false)
+  }
+  enabled.mockReturnValue(false)
+  expect(press('KeyB', { altKey: true })).toBe(false)
+  expect(press('KeyB', { altKey: true, repeat: true })).toBe(false)
+  enabled.mockReturnValue(true)
+
+  const base = { code: 'KeyB', control: false, alt: true, shift: false, meta: false, repeat: false, composing: false, defaultPrevented: false }
+  for (const source of ['iframe', 'webview'] as const) {
+    const consume = vi.fn()
+    for (const listener of [...listeners]) listener({
+      type: 'keydown', gesture: base, consume,
+      context: { source, modal: null, region: 'page', target: document.body },
+    })
+    expect(consume).not.toHaveBeenCalled()
+  }
+  expect(run).not.toHaveBeenCalled()
+})
+
+it('falls back to live focus for detached targets while leaving surviving context.modal authoritative', () => {
+  const { run } = setup()
+  const modal = document.createElement('div')
+  modal.setAttribute('role', 'dialog')
+  modal.setAttribute('aria-modal', 'true')
+  const input = document.createElement('input')
+  modal.append(input)
+  document.body.append(modal)
+  input.focus()
+  const closer = () => { modal.remove(); document.body.focus() }
+  input.addEventListener('keydown', closer, { once: true })
+  expect(press('KeyB', { altKey: true }, input)).toBe(true)
+  expect(run).toHaveBeenLastCalledWith('m?', document.body)
+
+  run.mockClear()
+  document.body.append(modal)
+  document.body.append(input)
+  const survivor = document.createElement('div')
+  survivor.setAttribute('role', 'dialog')
+  survivor.setAttribute('aria-modal', 'true')
+  document.body.append(survivor)
+  input.addEventListener('keydown', closer, { once: true })
+  expect(press('KeyB', { altKey: true }, input)).toBe(false)
+  expect(run).not.toHaveBeenCalled()
+  survivor.remove()
+
+  // Live focus moved into a terminal by a closer also blocks the fallback path.
+  document.body.append(modal)
+  modal.append(input)
+  const terminal = document.createElement('div')
+  terminal.className = 'xterm'
+  terminal.tabIndex = -1
+  document.body.append(terminal)
+  input.addEventListener('keydown', () => { modal.remove(); terminal.focus() }, { once: true })
+  expect(press('KeyB', { altKey: true }, input)).toBe(false)
   expect(run).not.toHaveBeenCalled()
 })
