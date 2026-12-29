@@ -367,7 +367,8 @@ export class ConversationController extends Service implements IConversation {
       if (!delivery) return session.prompt(content, mode, signal, submission.requestId)
       try { delivery.begin(submission.requestId) } catch (error) { submission.abandon(); throw error }
       try {
-        return await session.prompt(content, mode, signal, submission.requestId, undefined, undefined, undefined,
+        const expected = delivery.turn === undefined ? undefined : { startSeq: delivery.turn }
+        return await session.prompt(content, mode, signal, submission.requestId, expected, undefined, undefined,
           delivery.version, delivery.draftGeneration)
       } catch (error) {
         if (!ownership.accepted) { delivery.failed(true); submission.abandon() }
