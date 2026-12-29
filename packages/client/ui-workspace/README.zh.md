@@ -107,6 +107,8 @@ Session 行渲染运行时的实时 `pendingInteraction` 分类：审批显示**
 
 目录独立使用本机适配器和导航协调器，Hero 和草稿选择器各自订阅目录。通过 `ctx.effect(() => ctx.sessionHosts.registerProvider(provider))` 注册 Provider。使用 `readLifetime(host)` 将目录读取和缓存结果限定在本次有效注册内。即使发现服务不可用时界面仍保留 Host 名称，也不能继续使用旧连接。
 
+用户只选择 Host 时，Hero 可调用适配器的同步方法 `selectWorkspace(rows, sessions)`。输入仅包含候选工作区的 ID、创建时间及属于该 Host 的相关会话 ID 和更新时间。用户明确选择的工作区优先。适配器未提供此方法时，沿用最近使用的工作区。若返回的 ID 不在候选范围内，或目标已失去授权，Hero 取消选择，不分配会话。
+
 用 `ctx.get('sessionHosts')` 检查是否支持显式选择 Host。先通过目标适配器读取该 Host 的 Workspace 与 preset 目录，再调用 `connectHostWorkspace({ host, workspaceId }, { openRequestId, signal })`。原生历史 binding 确认后，调用返回已选中的 Session。目标断开或调用者取消时，不会改为打开其他 Host。同一窗口重试相同操作时沿用原请求 ID。本机适配器不提供跨浏览器或 Host 重启的持久预留。
 
 `mainView` 引用保留 `conversation` 子要素。主视图离开一个非空白、未归档的 Session 时，导航先以不带子要素的 `recentViews` 引用保留它，在重新显示前停止组装 Conversation。每个窗口对每个配对 Host 最多保留 `remoteLiveViewLimit` 条最近访问的实时历史流（默认 4），其中也包括需要关注的会话。前台流遇到配额不足时，共用广播通道的窗口会释放该 Host 的最近访问历史连接。会话数据引用保留至淘汰，下次访问时重新打开历史。运行中、等待用户或完成未读的最近访问会话始终保留且不计数；其余最近访问会话最多保留 `recentViewLimit` 个（默认 10），不含主视图 Session。`recentViewLimit` 是插件 Host `Config` 的 volatile 字段，在其 `cordis.yml` 行中设置，并经 [Client Modules](../modules/README.zh.md#synced-plugin-configuration) 同步到浏览器；修改后无需刷新页面即生效，按新上限释放或保留最近访问会话，已释放的 Session 不会回来。浏览器收到值之前，所有计数的最近访问会话都会保留。超出时先释放最早离开的未置顶会话，再释放最早离开的置顶会话；被释放的最近访问会话只有在主视图再次离开该 Session 时才会回来。Session 回到主视图、被移除或归档，或插件卸载时，会释放其最近访问引用。

@@ -109,6 +109,16 @@ export interface SessionHost {
     onAdded: (workspace: WorkspaceId) => void
   }): ReactNode
   readWorkspaces(signal: AbortSignal): Promise<WorkspaceBaseline>
+  /**
+   * Choose a default only when the user selected a Host without naming a Workspace.
+   * @param rows - candidate identities and creation times in directory order.
+   * @param sessions - update times for known Sessions owned by this Host among those candidates.
+   * @returns one of the supplied Workspace IDs, or undefined for an empty directory.
+   */
+  selectWorkspace?(
+    rows: readonly Pick<WorkspaceBaseline['items'][number], 'workspaceId' | 'createdAt' | 'sessionIds'>[],
+    sessions: Readonly<Partial<Record<SessionId, { readonly updatedAt: number }>>>,
+  ): WorkspaceId | undefined
   readAgentPresets(signal: AbortSignal): Promise<AgentPresetRoster>
   readModels(signal: AbortSignal): Promise<SessionHostModelCatalog>
   readPermissions(workspaceId: WorkspaceId, signal: AbortSignal): Promise<SessionHostPermissionCatalog>
