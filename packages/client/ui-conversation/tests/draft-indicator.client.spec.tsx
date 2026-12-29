@@ -38,7 +38,10 @@ it.each([
   update('local')
   advance(5000)
   expect(screen.getByText(label)).toBeTruthy()
-  expect(trigger().textContent).toContain('查看详情')
+  if (offline) {
+    expect(screen.queryByText(zh['shared.details'])).toBeNull()
+    expect(screen.queryByRole('button')).toBeNull()
+  } else expect(trigger().textContent).toContain(zh['shared.details'])
 })
 
 it('reserves no space for normal sync, uploads or transient failures', () => {

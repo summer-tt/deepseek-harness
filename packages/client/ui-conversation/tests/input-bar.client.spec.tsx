@@ -337,7 +337,7 @@ describe('offline session composer', () => {
     b.view.rerender(<InputBar {...b.props} blocked={blocked} />)
     act(() => { vi.advanceTimersByTime(5000) })
     expect(b.view.getAllByText('已离线，草稿仅保存在本机')).toHaveLength(1)
-    expect(b.view.getAllByText(zh['shared.details'])).toHaveLength(1)
+    expect(b.view.queryByText(zh['shared.details'])).toBeNull()
     expect(b.view.queryByText(blocked.reason)).toBeNull()
     b.view.rerender(<InputBar {...b.props} blocked={{ reason: 'Access ended', presentation: 'banner' }} />)
     expect(b.view.getByText('Access ended')).toBeTruthy()

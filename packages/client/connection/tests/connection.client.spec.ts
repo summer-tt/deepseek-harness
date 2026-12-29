@@ -92,6 +92,65 @@ describe('connection lifecycle', () => {
     }
   })
 
+  it('bounds retries for the first minute after losing a ready Host, then backs off again', async () => {
+    vi.useFakeTimers()
+    const random = vi.spyOn(Math, 'random').mockReturnValue(0.9999)
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const lost = Promise.withResolvers<undefined>()
+    const attempts: number[] = []
+    const controller = new ConnectionController((_signal, ready) => {
+      attempts.push(performance.now())
+      if (attempts.length > 1) return Promise.reject(new Error('offline'))
+      ready({ home: '/h' })
+      return lost.promise
+    })
+    controller.start()
+    try {
+      await vi.advanceTimersByTimeAsync(90_000)
+      const loss = performance.now()
+      lost.resolve(undefined)
+      await vi.advanceTimersByTimeAsync(90_000)
+      let previous = loss
+      const later: number[] = []
+      for (const time of attempts.slice(1)) {
+        if (previous - loss < 60_000) expect(time - previous).toBeLessThanOrEqual(1_000)
+        else later.push(time - previous)
+        previous = time
+      }
+      expect(Math.max(...later)).toBeGreaterThan(1_000)
+    } finally {
+      controller.stop()
+      random.mockRestore()
+      warn.mockRestore()
+      vi.useRealTimers()
+    }
+  })
+
+  it('honors an explicitly configured slow retry after a ready Host disconnects', async () => {
+    vi.useFakeTimers()
+    const random = vi.spyOn(Math, 'random').mockReturnValue(0)
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const source = new FakeGenerationSource()
+    const connected = vi.fn()
+    const controller = new ConnectionController(source.source, { onConnected: connected }, {
+      backoffBaseMs: 4_000, backoffMaxMs: 4_000,
+    })
+    controller.start()
+    try {
+      await vi.advanceTimersByTimeAsync(0)
+      source.fail(new Error('offline'))
+      await vi.advanceTimersByTimeAsync(1_999)
+      expect(connected).toHaveBeenCalledOnce()
+      await vi.advanceTimersByTimeAsync(1)
+      expect(connected).toHaveBeenCalledTimes(2)
+    } finally {
+      controller.stop()
+      random.mockRestore()
+      warn.mockRestore()
+      vi.useRealTimers()
+    }
+  })
+
   it('continues retrying at a fixed cap when the growth factor is one', async () => {
     vi.useFakeTimers()
     const randomSpy = vi.spyOn(Math, 'random').mockReturnValue(0)

@@ -137,9 +137,10 @@ export function SharedDraftIndicator({ draft, t, upload, retryUploads, offline =
     return () => { clearTimeout(timer) }
   }, [interrupted])
   const visible = offline || !!attention || (interrupted && prolonged)
+  const noticeOnly = offline && !attention && !pending?.length && !uploadRetry && status !== 'error'
   const [mode, setMode] = useState<'manual' | 'auto'>()
   const lastAlert = useRef<string | undefined>(undefined)
-  const open = visible && mode !== undefined
+  const open = visible && !noticeOnly && mode !== undefined
   const close = useCallback(() => { setMode(undefined) }, [])
   const [feedback, setFeedback] = useState('')
   useDismissOnOutsidePointer(root, open, close)
@@ -148,13 +149,13 @@ export function SharedDraftIndicator({ draft, t, upload, retryUploads, offline =
     // Keep user-opened details live and only announce each incident once.
     if (!attention) {
       if (status === 'synced') lastAlert.current = undefined
-      setMode(current => !visible || current === 'auto' ? undefined : current)
+      setMode(current => !visible || noticeOnly || current === 'auto' ? undefined : current)
     } else if (attention !== lastAlert.current) {
       lastAlert.current = attention
       setMode(current => current ?? 'auto')
     }
     setFeedback('')
-  }, [attention, status, visible])
+  }, [attention, status, visible, noticeOnly])
   useLayoutEffect(() => {
     const surface = panel.current
     const anchor = root.current
@@ -235,7 +236,8 @@ export function SharedDraftIndicator({ draft, t, upload, retryUploads, offline =
   const label = viewers > 1 ? `${message} · ${t('shared.others')} ${viewers - 1}` : message
   return <div ref={root} className={css.draftStatus} hidden={!visible} data-draft-status={status}
     data-draft-tone={(offline || missing) && !decision && status !== 'error' ? 'local' : status} data-composer-overlay>
-    {visible && <button ref={trigger} type="button" className={css.draftIndicator} data-draft-indicator
+    {noticeOnly && <div className={css.draftIndicator} role="status"><IconWarningOutlineRegular size={16} />{message}</div>}
+    {visible && !noticeOnly && <button ref={trigger} type="button" className={css.draftIndicator} data-draft-indicator
       aria-expanded={open} aria-controls={open ? panelId : undefined}
       onMouseDown={(event) => { event.preventDefault() }} onClick={() => { setMode(open ? undefined : 'manual') }}>
       <IconWarningOutlineRegular size={16} />

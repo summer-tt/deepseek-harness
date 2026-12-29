@@ -61,7 +61,7 @@ Token 插件拥有供 API 调用方使用的 `GET /connect?token=...&interaction
 
 `$events` 结束、Remote 流报错、收到非 ready 首项或畸形事件项，都会使当前 generation 失效。默认情况下，挂起的握手在 3 秒后记录 Host 响应缓慢告警，在 15 秒后记录就绪超时并中止，包含等待物理 socket 的时间。取消后，source 必须停止投递、释放资源并结束，替换 source 才能启动；已取消 source 迟到的 ready 不能发布 generation。浏览器报告网络可用时，Controller 发布 `connecting`，并在 500ms、1s、2s、4s、8s 与 10s 上限内采用 50%–100% 抖动重试，达到终档后继续尝试直到恢复。每次重试都要求 Gateway 替换一次物理 WebSocket，再重开 `$events`。
 
-控制器收到 `ready` 后立即发布 `connected`。同一代连接持续就绪满 `recovery.backoffResetAfterMs`（默认 30 秒）后，自动重试才会从第一档延迟重新开始。握手失败或提前断开都会让下一次重试沿用当前退避序列，握手耗时不计入这段时间。恢复诊断中的 `attempt` 表示建立这一代连接的重试序号，`attempts` 记录本次中断期间实际重试的次数。
+控制器收到 `ready` 后立即发布 `connected`。首次失去已就绪的连接后，一分钟内每次重试的等待时间不超过 1 秒和配置的首档上限中的较大值。同一代连接持续就绪满 `recovery.backoffResetAfterMs`（默认 30 秒）后，下次断线时从首档重新开始，并重新计算这一分钟。短暂连通和握手失败都不会延长这段时间。握手耗时不计入持续就绪时间。恢复诊断中的 `attempt` 表示建立这一代连接的重试序号，`attempts` 记录本次中断期间实际重试的次数。
 
 `connection.events_ended` 在清理监听器前记录 `$events` 流结束的原因。`outcome` 区分流正常结束（`ended`）、流或解码错误（`error`）、结果回传失败（`delivery-failed`）和当前连接取消（`cancelled`）。`connection.history_recovery` 统计正在恢复和排队等候的历史订阅数，每条连接每秒最多采样一次。每个订阅只计入 `mainView`、`sidechat`、`recentViews` 或 `other` 中的一类。两种记录都不包含会话标识、事件内容或错误原文。
 
