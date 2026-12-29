@@ -26,6 +26,7 @@ export interface HeroAttempt {
   readonly scope: string | undefined
   readonly key: string
   readonly input: HeroInput
+  readonly automatic: boolean
   requestId?: string
   switching?: Promise<void>
   hostMenu?: PromiseWithResolvers<void>
@@ -55,11 +56,13 @@ export class PendingHero {
     }
   }
 
-  begin(workspace: WorkspaceId, title: string, host: SessionHost, preset?: string): void {
-    const key = JSON.stringify([host.ref.providerId, host.ref.hostId, host.draftScope, workspace])
+  begin(workspace: WorkspaceId, title: string, host: SessionHost, preset?: string, automatic = false): void {
+    const key = JSON.stringify([host.ref.providerId, host.ref.hostId, host.draftScope, workspace, preset])
     const input = this.parked.get(key) ?? { text: '', selection: [0, 0], files: [] }
     this.parked.delete(key)
-    this.current = { workspace, host: host.ref, scope: host.draftScope, key, input, ...preset !== undefined && { preset } }
+    this.current = {
+      workspace, host: host.ref, scope: host.draftScope, key, input, automatic, ...preset !== undefined && { preset },
+    }
     markHero('preview')
     this.view.set({ title, failed: false, host: host.ref, workspace })
   }

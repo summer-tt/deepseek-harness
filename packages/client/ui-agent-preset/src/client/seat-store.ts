@@ -56,6 +56,8 @@ export interface AgentPresetStage {
   id: string | undefined
   /** Whether the receiving chip should announce the applied choice once. */
   introduce: boolean
+  /** A manual pick may precede the Workspace choice that supplies its blank. */
+  onApplied?: (sessionId: SessionSummary['id']) => void
 }
 
 /**
@@ -122,6 +124,7 @@ export class AgentPresetSeatController {
   private clearStage(): void {
     this.staged.id = undefined
     this.staged.introduce = false
+    delete this.staged.onApplied
   }
 
   private hosts() {
@@ -262,9 +265,10 @@ export class AgentPresetSeatController {
    * The refusal is stored for the chip's announcement and returned to callers
    * such as Settings that also report the result of their own write.
    * @param id - the preset to stage or select.
+   * @param onApplied - remember a manual pick once its blank Session accepts it.
    * @returns how the pick settled; a refusal carries its text.
    */
-  async select(id: string): Promise<AgentPresetApplyOutcome> {
+  async select(id: string, onApplied?: AgentPresetStage['onApplied']): Promise<AgentPresetApplyOutcome> {
     const state = this.store.getSnapshot()
     if (state.busy || state.offline) return UNCHANGED
     const session = this.currentSession()
@@ -275,13 +279,13 @@ export class AgentPresetSeatController {
       if (!target || !sameTarget(target, this.loadedTarget) || !this.store.getSnapshot().options.some(option => option.id === id)) {
         return { kind: 'refused', reason: 'Preset unavailable on the current Session Host' }
       }
-      if (session.blank && !target.local) return this.presetOfSession(session) === id ? UNCHANGED : this.commit(session, id)
+      if (session.blank && !target.local) return this.presetOfSession(session) === id ? UNCHANGED : this.commitBlank(session, id, onApplied)
     }
     if (session !== undefined && !session.blank) {
       if (session.projectionValues?.agentPresetSelectable !== true || this.presetOfSession(session) === id) return UNCHANGED
       return await this.commit(session, id)
     }
-    this.stage(id)
+    this.stage(id, false, onApplied)
     return await this.apply()
   }
 
@@ -295,10 +299,13 @@ export class AgentPresetSeatController {
    * @param id - the preset to stage.
    * @param introduce - true when the stage came from another screen and the
    * chip should announce itself on the session it lands on.
+   * @param onApplied - optional notification for a manual pick.
    */
-  stage(id: string, introduce = false): void {
+  stage(id: string, introduce = false, onApplied?: AgentPresetStage['onApplied']): void {
     this.staged.id = id
     this.staged.introduce = introduce
+    if (onApplied) this.staged.onApplied = onApplied
+    else delete this.staged.onApplied
     this.set({ current: id, error: null, introduce })
   }
 
@@ -376,8 +383,18 @@ export class AgentPresetSeatController {
       this.clearStage()
       return UNCHANGED
     }
+    const { onApplied } = this.staged
     this.clearStage()
-    return await this.commit(session, staged)
+    return await this.commitBlank(session, staged, onApplied)
+  }
+
+  private async commitBlank(session: SeatSession, id: string, onApplied: AgentPresetStage['onApplied']): Promise<AgentPresetApplyOutcome> {
+    const outcome = await this.commit(session, id)
+    if (onApplied && outcome.kind === 'applied') {
+      const current = this.currentSession()
+      if (current?.blank && current.id === session.id) onApplied(session.id)
+    }
+    return outcome
   }
 
   /**

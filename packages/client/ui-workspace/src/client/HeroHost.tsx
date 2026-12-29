@@ -17,10 +17,12 @@ export interface HeroHostInjected {
     openingHero: PendingHero['view']
     emptyHero: UiWorkspaceService['emptyHero']
     waitingSession: UiWorkspaceService['waitingSession']
+    fallbackHost: UiWorkspaceService['fallbackHost']
   }
   cancelRestore: () => void
   returnFromEmpty: () => void
   owner: (id: SessionId) => SessionHostRef | undefined
+  retryDefault: () => void
   resolveHost?: (ref: SessionHostRef) => Pick<SessionHost, 'renderWorkspaceAdder' | 'draftScope'> | undefined
   readTargets: (ref: SessionHostRef, signal: AbortSignal) => Promise<WorkspaceBaseline>
   prefetchHost?: (ref: SessionHostRef) => void
@@ -41,6 +43,7 @@ export function HeroHost(props: Props) {
   const empty = props.useEmptyHero(value => props.draftAvailable ? value : null)
   const waiting = props.useWaitingSession(value => value)
   const workspaceRevision = props.useWorkspaces(state => state.phase === 'ready' ? state.items : undefined)
+  const fallback = props.useFallbackHost(value => !preview && !empty && !props.targetSessionId ? value : undefined)
   const [switching, setSwitching] = useState(false)
   if (waiting && !props.targetSessionId && !preview && !empty) {
     const ref = waiting.host
@@ -50,20 +53,33 @@ export function HeroHost(props: Props) {
       <button type="button" className={css.host} onClick={props.cancelRestore}>{props.t('hero.cancelRestore')}</button>
     </>
   }
-  const current = preview?.host ?? empty?.host ?? (props.targetSessionId ? props.owner(props.targetSessionId) : LOCAL_HOST_REF)
+  const current = preview?.host ?? empty?.host
+    ?? (props.targetSessionId ? props.owner(props.targetSessionId) : fallback?.host ?? LOCAL_HOST_REF)
   const selected = current ? hostKey(current) : undefined
-  const show = empty !== null || (preview && preview.host.providerId !== LOCAL_HOST_REF.providerId)
+  const show = empty !== null || !!fallback?.retry || (preview && preview.host.providerId !== LOCAL_HOST_REF.providerId)
     || directory.hosts.length > 1 || directory.pendingProviders.length > 0 || props.targetSessionId?.startsWith('zr~')
   const active = directory.hosts.find(info => hostKey(info.ref) === selected)
   const pending = current !== undefined && directory.pendingProviders.includes(current.providerId)
-  const hasTarget = !!preview || !!empty || props.targetSessionId !== undefined
+  const hasTarget = !!preview || !!empty || !!fallback || props.targetSessionId !== undefined
   return <>
     {show && <HostMenu key={props.targetSessionId} {...props} hosts={directory.hosts} selected={selected} setSwitching={setSwitching}
       unavailable={hasTarget && (pending || !active || active.phase === 'offline' || active.phase === 'connecting')} />}
-    {show || preview
+    {fallback?.retry && <button type="button" className={css.host} onClick={props.retryDefault}>{props.t('hero.retry')}</button>}
+    {fallback?.choice && <label className={css.host}>{fallback.choice.title}
+      <select value="" disabled={switching} onChange={(event) => {
+        if (!fallback.choice || !event.target.value) return
+        setSwitching(true)
+        void props.createOnHost(fallback.host, fallback.choice.workspace, event.target.value)
+          .catch(props.reportFailure).finally(() => { setSwitching(false) })
+      }}>
+        <option value="" disabled>{props.t('hero.pickPreset')}</option>
+        {fallback.choice.presets.map(item => <option key={item.id} value={item.id}>{item.name ?? item.id}</option>)}
+      </select>
+    </label>}
+    {!fallback?.choice && (show || preview
       ? <HeroWorkspace {...props} active={pending ? undefined : active} preview={preview}
         switching={switching} workspaceRevision={workspaceRevision} />
-      : props.children}
+      : props.children)}
     {empty && <button type="button" className={css.host} onClick={props.returnFromEmpty}>{props.t('hero.return')}</button>}
   </>
 }

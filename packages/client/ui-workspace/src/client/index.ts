@@ -203,10 +203,11 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
     const hero: HeroHostInjected = {
       hooks: {
         heroHosts: hosts.directory, openingHero: uiWorkspace.hero.view, emptyHero: uiWorkspace.emptyHero,
-        waitingSession: uiWorkspace.waitingSession,
+        waitingSession: uiWorkspace.waitingSession, fallbackHost: uiWorkspace.fallbackHost,
       },
       cancelRestore: () => { uiWorkspace.openSessionDraft() },
       owner: id => hosts.forSession(id)?.ref,
+      retryDefault: () => { uiWorkspace.startSession() },
       resolveHost: ref => hosts.resolve(ref),
       readTargets: async (ref, signal) => {
         const host = hosts.resolve(ref)
@@ -221,10 +222,10 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
         }
         return { ...rows, items: rows.items.filter(row => hosts.forWorkspace(row.workspaceId) === host) }
       },
-      prefetchRecent: selected => targets.open(selected),
+      prefetchRecent: (selected) => { targets.open(selected) },
       holdHostMenu: () => uiWorkspace.hero.holdHostMenu(),
-      prefetchHost: ref => targets.prefetch(ref),
-      switchHost: (ref, lifetime) => uiWorkspace.switchHeroHost(ref, lifetime, targets.select),
+      prefetchHost: (ref) => { targets.prefetch(ref) },
+      switchHost: (ref, lifetime) => uiWorkspace.switchHeroHost(ref, lifetime, (host, signal) => targets.select(host, signal)),
       returnFromEmpty: () => { uiWorkspace.returnFromHero() },
       createOnHost: async (ref, workspace, preset) => {
         if (!uiWorkspace.hero.current) return uiWorkspace.createOnHost(ref, workspace, preset)

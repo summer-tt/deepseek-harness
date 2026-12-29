@@ -361,8 +361,8 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
       },
       {
         signature: 'startSession(workspaceId?: WorkspaceId, options?: StartSessionOptions): void',
-        description: 'Interactive New allocates a separate blank. Explicit draft initialization keeps the Workspace candidate and initialization policy of connectWorkspace.',
-        parameters: [{ name: 'workspaceId', description: 'explicit target; absent inherits the current or most recent Workspace.' }, { name: 'options', description: 'initial content, the blank\'s preset, and `whenDraftExists`, which decides whether existing text or attachments are kept, replaced, or followed by the prompt.' }],
+        description: 'Untargeted New resumes an active draft or restores the last chosen target. Explicit draft initialization keeps the Workspace candidate and initialization policy of connectWorkspace.',
+        parameters: [{ name: 'workspaceId', description: 'explicit target, bypassing automatic recovery.' }, { name: 'options', description: 'initial content, the blank\'s preset, and `whenDraftExists`, which decides whether existing text or attachments are kept, replaced, or followed by the prompt.' }],
       },
       {
         signature: 'archiveSession(sessionId: SessionId, options?: { readonly stopActivity?: boolean }): Promise<void>',

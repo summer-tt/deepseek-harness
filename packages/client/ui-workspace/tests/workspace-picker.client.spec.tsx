@@ -249,6 +249,7 @@ describe('WorkspacePicker', () => {
       return <HeroHost draftAvailable={false} targetSessionId={'zr~edge~blank' as SessionListState['ids'][number]}
         useWaitingSession={hook(null)} cancelRestore={vi.fn()}
         useHeroHosts={hook({ hosts, pendingProviders: [] })} useOpeningHero={hook(null)} useEmptyHero={hook(null)} returnFromEmpty={vi.fn()}
+        useFallbackHost={hook(undefined)} retryDefault={vi.fn()}
         useSessions={hook(sessions)} useWorkspaces={hook(workspaceState([]))}
         useSessionStatus={hook(noPendingInteraction)} useSessionRetainInfo={() => undefined}
         usePanelInfo={usePanelInfo} useContextMenu={contextMenuHook()} useResource={useResource}
@@ -275,22 +276,72 @@ describe('WorkspacePicker', () => {
     expect(screen.getByRole('searchbox')).toBeTruthy()
   })
 
-  function mountHostMenu(switchHost: Parameters<typeof HeroHost>[0]['switchHost'], cancelRestore?: () => void) {
+  function mountHostMenu(
+    switchHost: Parameters<typeof HeroHost>[0]['switchHost'],
+    cancelRestore?: () => void,
+    options: {
+      fallback?: {
+        host: { providerId: string; hostId: string }
+        retry?: boolean
+        choice?: { workspace: WorkspaceId; title: string; presets: readonly { id: string; name?: string }[] }
+      }
+      createOnHost?: Parameters<typeof HeroHost>[0]['createOnHost']
+      reportFailure?: Parameters<typeof HeroHost>[0]['reportFailure']
+      retryDefault?: () => void
+      remoteOffline?: boolean
+    } = {},
+  ) {
     const local: SessionHostInfo = { ref: LOCAL_HOST_REF, label: 'Local Host', phase: 'ready', generation: 1,
       capabilities: { connectBlank: true } }
-    const remote = { ...local, label: 'Edge', ref: { providerId: 'zen', hostId: 'edge' } }
+    const remote = { ...local, ...(options.remoteOffline ? { phase: 'offline' as const } : {}), label: 'Edge',
+      ref: { providerId: 'zen', hostId: 'edge' } }
     const hosts = [local, { ...remote, phase: 'offline' as const, ref: { ...remote.ref, hostId: 'down' } }, remote]
     render(<HeroHost draftAvailable={false} useHeroHosts={hook({ hosts, pendingProviders: [] })} useOpeningHero={hook(null)}
       useWaitingSession={hook(cancelRestore ? { host: remote.ref } : null)} cancelRestore={cancelRestore ?? vi.fn()}
       useEmptyHero={hook(null)} returnFromEmpty={vi.fn()}
+      useFallbackHost={hook(options.fallback)} retryDefault={options.retryDefault ?? vi.fn()}
       useSessions={hook(sessions)} useWorkspaces={hook(workspaceState([]))}
       useSessionStatus={hook(noPendingInteraction)} useSessionRetainInfo={() => undefined}
       usePanelInfo={usePanelInfo} useContextMenu={contextMenuHook()} useResource={useResource}
       {...allowAllAccess} {...responsiveHooks()} {...themeHooks()}
-      owner={vi.fn()} readTargets={vi.fn()} createOnHost={vi.fn()} switchHost={switchHost} reportFailure={vi.fn()}
+      owner={vi.fn()} readTargets={vi.fn()} createOnHost={options.createOnHost ?? vi.fn()} switchHost={switchHost}
+      reportFailure={options.reportFailure ?? vi.fn()}
       renderWorkspace={() => null} t={t}>{null}</HeroHost>)
     return remote
   }
+
+  it('retains a remembered offline Host on the Hero and retries it from the Retry button', () => {
+    const retryDefault = vi.fn()
+    const remoteRef = { providerId: 'zen', hostId: 'edge' }
+    const remote = mountHostMenu(vi.fn(), undefined, { remoteOffline: true, retryDefault, fallback: { host: remoteRef, retry: true } })
+    expect(screen.getByTestId('hero-host').textContent).toContain('Edge')
+    fireEvent.click(screen.getByRole('button', { name: '重试' }))
+    expect(retryDefault).toHaveBeenCalledOnce()
+    expect(remote.ref).toEqual(remoteRef)
+  })
+
+  it('lets the user pick a replacement preset when the remembered preset is unavailable and reports refusals', async () => {
+    const remoteRef = { providerId: 'zen', hostId: 'edge' }
+    const createOnHost = vi.fn(async () => { throw new Error('Preset refused') })
+    const reportFailure = vi.fn()
+    mountHostMenu(vi.fn(), undefined, {
+      createOnHost, reportFailure,
+      fallback: {
+        host: remoteRef,
+        choice: {
+          workspace: wid('edge-work'), title: 'Edge · work',
+          presets: [{ id: 'coder', name: 'Coder' }, { id: 'minimal' }],
+        },
+      },
+    })
+    expect(screen.getByText('Edge · work')).toBeTruthy()
+    const select = screen.getByRole('combobox') as HTMLSelectElement
+    expect(Array.from(select.options).map(option => option.textContent)).toEqual(['原预设不可用，请重新选择预设。', 'Coder', 'minimal'])
+    await act(async () => { fireEvent.change(select, { target: { value: 'coder' } }) })
+    expect(createOnHost).toHaveBeenCalledExactlyOnceWith(remoteRef, wid('edge-work'), 'coder')
+    expect(reportFailure).toHaveBeenCalledOnce()
+    expect((reportFailure.mock.calls[0]?.[0] as Error).message).toBe('Preset refused')
+  })
 
   it('lets the user cancel a waiting Desktop session instead of silently targeting a local Workspace', () => {
     const cancel = vi.fn()

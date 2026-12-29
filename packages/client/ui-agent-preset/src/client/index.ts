@@ -134,6 +134,7 @@ export function apply(ctx: ClientContext): void {
     if (developerTools.getSnapshot()) return
     staged.id = undefined
     staged.introduce = false
+    delete staged.onApplied
     void unboundSeat.apply()
     for (const seat of seats.values) void seat.apply()
   }), 'ui-agent-preset: Developer tools gate')
@@ -224,7 +225,9 @@ export function apply(ctx: ClientContext): void {
           const from = analyticsMode(state.current)
           const to = analyticsMode(id)
           const enabled = toolsSettings.getSnapshot().value?.enabled
-          const outcome = await seat.select(id)
+          const outcome = await seat.select(id, (blankId) => {
+            scope.uiWorkspace.rememberHeroPreset?.(blankId, id)
+          })
           // A bound pick counts once the Host applies it; an unbound pick counts when staged for the next Session.
           const accepted = outcome.kind === 'applied' || (outcome.kind === 'staged' && sessionId === undefined)
           if (accepted && from !== undefined && to !== undefined && to !== 'other' && from !== to && enabled !== undefined) {

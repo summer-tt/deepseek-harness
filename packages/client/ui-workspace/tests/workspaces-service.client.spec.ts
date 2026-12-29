@@ -1,7 +1,7 @@
 import { setImmediate } from 'node:timers/promises'
 import { Context } from '@deepseek-ai/cordis'
 import { createSnapshotStore, windowViewStorage } from '@deepseek-ai/dsh-client-store'
-import { afterEach, describe, expect, it, vi, type MockInstance } from 'vitest'
+import { afterEach, describe, expect, it, onTestFinished, vi, type MockInstance } from 'vitest'
 import type {
   ISessions, SessionListState, SessionReference, SessionSummary,
 } from '@deepseek-ai/dsh-api-session-controller/client'
@@ -21,6 +21,7 @@ import type { DraftInitializationOptions, SessionInputResolver } from '@deepseek
 import type { SessionStatusSnapshot } from '@deepseek-ai/dsh-client-ui-session-status/client'
 import type { RowToast } from '../src/client/contract/slots.ts'
 import { DirectoryBrowseError, UiWorkspaceService } from '../src/client/navigation.ts'
+import { NavigationHistory } from '../src/client/navigation-history.ts'
 import { createSessionHostRegistry, LOCAL_HOST_REF, type SessionHost, type SessionHostNavigationAttempt } from '../src/client/session-hosts.ts'
 import { en, zh } from '../src/client/locales.ts'
 import { createWorkspaceViewStore, FLAT_SESSION_ORDER_KEY } from '../src/client/stores.ts'
@@ -367,6 +368,7 @@ describe('startup with interactive allocation', () => {
     const b = bench({ configureSessions: (sessions) => { Object.assign(sessions, { allocateBlank: vi.fn() }) } })
     const original = workspace('original')
     const added = workspace('work-new', [], '2026-01-02T00:00:00.000Z')
+    vi.spyOn(NavigationHistory.prototype, 'last').mockReturnValue({ host: LOCAL_HOST_REF, workspaceId: original.workspaceId })
     const directory = Promise.withResolvers<WorkspaceSnapshot>()
     const readWorkspaces = vi.fn(() => directory.promise)
     const connectBlank = vi.fn<SessionHost['connectBlank']>(async () => ({ sessionId: sid('A') }))
@@ -396,6 +398,57 @@ describe('startup with interactive allocation', () => {
     expect(b.connectBlank).toHaveBeenCalledOnce()
     expect(b.connectBlank.mock.calls[0]?.[0].workspaceId).toBe(b.added.workspaceId)
     expect(b.sessions.retain.mock.calls.map(([target]) => target)).toEqual(['A'])
+  })
+
+  it.each(['Web', 'Desktop'])('leaves the Workspace unselected on %s startup without a remembered target', async (platform) => {
+    persistSelection({})
+    if (platform === 'Desktop') vi.stubGlobal('dshDesktop', { windowRestore: { id: 'window-empty', layout: true } })
+    const allocateBlank = vi.fn(async () => sid('unexpected'))
+    const b = bench({ configureSessions: (sessions) => { Object.assign(sessions, { allocateBlank }) } })
+    const remote = hostAttempt(vi.fn()).host
+    const local = { ...remote, ref: LOCAL_HOST_REF }
+    const connectHostWorkspace = vi.fn(async () => sid('selected'))
+    b.ctx.provide('sessionHosts', {
+      local, connectHostWorkspace,
+      directory: createSnapshotStore({ pendingProviders: [], hosts: [local, remote].map(({ ref }) => ({
+        ref, label: ref.hostId, phase: 'ready', generation: 1, capabilities: { connectBlank: true },
+      })) }),
+      forWorkspace: (id: WorkspaceId) => id === wid('local') ? local : id === wid('remote') ? remote : undefined,
+      resolve: (ref: SessionHost['ref']) => ref.providerId === 'core' ? local : remote,
+    } as never)
+    b.workspaces.list.set(workspaceState([workspace('remote', [sid('recent')]), workspace('local', [sid('older')])]))
+    b.sessions.list.set(sessionState([summary('recent', { updatedAt: 10 }), summary('older', { updatedAt: 1 })]))
+    await setImmediate()
+    expect(connectHostWorkspace).not.toHaveBeenCalled()
+    expect(b.sessions.retain).not.toHaveBeenCalled()
+    expect(b.sessions.create).not.toHaveBeenCalled()
+    expect(allocateBlank).not.toHaveBeenCalled()
+  })
+
+  it('restores the remembered local target on startup instead of an unrelated recent local Workspace', async () => {
+    persistSelection({})
+    const allocateBlank = vi.fn(async () => sid('unexpected'))
+    const b = bench({ configureSessions: (sessions) => { Object.assign(sessions, { allocateBlank }) } })
+    const target = workspace('remembered')
+    const newer = workspace('newer', [], '2026-02-02T00:00:00.000Z')
+    const connectBlank = vi.fn<SessionHost['connectBlank']>(async () => ({ sessionId: sid('remembered-blank') }))
+    const local = { ...hostAttempt(connectBlank).host, ref: LOCAL_HOST_REF, readWorkspaces: vi.fn(async () => workspaceState([target])) }
+    const last = vi.spyOn(NavigationHistory.prototype, 'last').mockReturnValue({ host: LOCAL_HOST_REF, workspaceId: target.workspaceId })
+    onTestFinished(() => { last.mockRestore() })
+    const hosts = createSessionHostRegistry({
+      local, localOwnership: { hostForWorkspace: id => id === target.workspaceId || id === newer.workspaceId }, coordinator: b.uiWorkspace,
+    })
+    b.ctx.provide('sessionHosts', hosts)
+    b.ctx.effect(() => () => { hosts.dispose() })
+    b.sessions.retain.mockImplementation((target) => {
+      const id = typeof target === 'string' ? target : target.childSessionId
+      return heldHostSession(id, Promise.resolve(confirmedHostSession(id)))
+    })
+    b.workspaces.list.set(workspaceState([newer, { ...target, createdAt: '2026-01-02T00:00:00.000Z' }]))
+    b.sessions.list.set(sessionState([]))
+    await vi.waitFor(() => { expect(connectBlank).toHaveBeenCalledOnce() })
+    expect(connectBlank.mock.calls[0]?.[0].workspaceId).toBe(target.workspaceId)
+    expect(connectBlank.mock.calls[0]?.[0].workspaceId).not.toBe(newer.workspaceId)
   })
 
   it('does not choose a newly added Workspace from a delayed startup directory', async () => {
@@ -488,10 +541,16 @@ describe('startup with interactive allocation', () => {
     expect(b.requestDraftInitialization).not.toHaveBeenCalled()
   })
 
-  it.each(['immediate-grant', 'late-grant', 'manual', 'panel'])('restores a late Zen summary after the local baseline only while startup still owns navigation (%s)', async (state) => {
+  it.each(['immediate-grant', 'late-grant', 'manual', 'panel', 'active-draft', 'last-target'])('restores a late Zen blank on Web reload while startup owns navigation (%s)', async (state) => {
     const saved = sid('zr~1234abcd~session-saved')
     const manual = sid('local-session')
     persistSelection({ sessionId: saved })
+    if (state === 'active-draft') {
+      vi.spyOn(NavigationHistory.prototype, 'drafts').mockReturnValue([{ id: manual, host: LOCAL_HOST_REF, workspaceId: wid('work') }])
+    }
+    if (state === 'last-target') {
+      vi.spyOn(NavigationHistory.prototype, 'last').mockReturnValue({ host: LOCAL_HOST_REF, workspaceId: wid('work') })
+    }
     const allocateBlank = vi.fn(async () => sid('unexpected'))
     const b = bench({ configureSessions: (sessions) => { Object.assign(sessions, { allocateBlank }) } })
     const local = workspace('work', [manual])
@@ -640,8 +699,7 @@ describe('startup with interactive allocation', () => {
     b.workspaces.list.set(workspaceState([workspace('remote', [sid('recent')]), ...localWorkspaces]))
     b.sessions.list.set(sessionState([summary('recent', { updatedAt: 10 }), summary('older', { updatedAt: 1 })]))
     await setImmediate()
-    expect(connectHostWorkspace).toHaveBeenCalledTimes(hasLocal ? 1 : 0)
-    if (hasLocal) expect(connectHostWorkspace).toHaveBeenCalledWith({ host: local.ref, workspaceId: 'local' }, expect.anything())
+    expect(connectHostWorkspace).not.toHaveBeenCalled()
     expect(b.sessions.create).not.toHaveBeenCalled()
     expect(allocateBlank).not.toHaveBeenCalled()
   })
@@ -2193,6 +2251,146 @@ describe('UiWorkspaceService', () => {
     expect(b.sessions.retain).toHaveBeenCalledTimes(2)
     expect(b.sessions.retained).toHaveLength(1)
     expect(b.sessions.retained[0]!.reference.sessionId).toBe(sid('saved'))
+  })
+
+  it('returns through visited conversations across Workspaces, skipping blanks, archived, offline and denied rows', async () => {
+    const offline = sid('offline-session')
+    const b = bench()
+    Object.assign(b.ctx.remoteAccess, {
+      source: (_kind: string, id: SessionId) => id === sid('denied') ? createSnapshotStore(false) : b.authorized,
+    })
+    b.sessions.list.set(sessionState([
+      summary('old'), summary('recent'), summary('current'), summary('draft', { blank: true }),
+      summary('offline-session'), summary('denied'), summary('side'), summary('archived-early'),
+    ]))
+    const rows = [workspace('a', [sid('old'), sid('recent'), sid('archived-early'), sid('denied')]),
+      workspace('b', [sid('draft'), sid('current'), offline, sid('side')])]
+    b.workspaces.list.set(workspaceState(rows, [sid('archived-early')]))
+    const local = { ...hostAttempt(vi.fn()).host, ref: { providerId: 'fixture', hostId: 'up' } }
+    const down = { ...hostAttempt(vi.fn()).host, ref: { providerId: 'fixture', hostId: 'down' } }
+    const directory = createSnapshotStore({
+      pendingProviders: [] as string[],
+      hosts: [
+        { ref: local.ref, label: 'up', phase: 'ready' as const, generation: 3, capabilities: { connectBlank: true } },
+        { ref: down.ref, label: 'down', phase: 'offline' as const, generation: 3, capabilities: { connectBlank: true } },
+      ],
+    })
+    b.ctx.provide('sessionHosts', {
+      directory,
+      forSession: (id: SessionId) => id === offline ? down : local,
+    } as never)
+    for (const id of ['old', 'recent', 'offline-session', 'denied', 'draft', 'current']) {
+      b.uiWorkspace.openSession(sid(id))
+    }
+    b.workspaces.list.set(workspaceState(rows, [sid('recent'), sid('archived-early')]))
+    b.workspaces.onArchive = async () => { b.workspaces.list.set(workspaceState(rows, [sid('recent'), sid('current'), sid('archived-early')])) }
+    await b.uiWorkspace.archiveSession(sid('current'))
+    expect(b.sessions.retain.mock.calls.filter(([, options]) => options.source === 'mainView').map(([id]) => id))
+      .toEqual(['old', 'recent', 'offline-session', 'denied', 'draft', 'current', 'old'])
+
+    // Archiving another conversation keeps the current page.
+    await b.uiWorkspace.archiveSession(sid('side'))
+    expect(b.sessions.retain.mock.calls.filter(([, options]) => options.source === 'mainView').at(-1)?.[0]).toBe(sid('old'))
+    expect(b.sessions.retained.findLast(item => item.reference.sessionId === sid('old'))?.release).not.toHaveBeenCalled()
+  })
+
+  it('returns across Hosts to the most recent accessible conversation in visit order', async () => {
+    const localConversation = sid('local-conversation')
+    const peerConversation = sid('zr~1234abcd~peer-conversation')
+    const current = sid('zr~1234abcd~current')
+    const local = { ...hostAttempt(vi.fn()).host, ref: LOCAL_HOST_REF }
+    const peerRef = { providerId: 'zen', hostId: 'peer' }
+    const peer = { ...local, ref: peerRef }
+    const directory = createSnapshotStore({
+      pendingProviders: [] as string[],
+      hosts: [
+        { ref: LOCAL_HOST_REF, label: 'Local', phase: 'ready' as const, generation: 1, capabilities: { connectBlank: true } },
+        { ref: peerRef, label: 'Peer', phase: 'ready' as const, generation: 1, capabilities: { connectBlank: true } },
+      ],
+    })
+    const b = bench()
+    b.ctx.provide('sessionHosts', {
+      directory,
+      forSession: (id: SessionId) => id === localConversation || id === sid('subagent') ? local : peer,
+    } as never)
+    const localWorkspace = { ...workspace('local-work', [localConversation, sid('subagent')]), path: '/w/local-work' }
+    const peerWorkspace = { ...workspace('zr~1234abcd~peer-work', [peerConversation, current]), path: '/w/peer-work' }
+    b.workspaces.list.set(workspaceState([localWorkspace, peerWorkspace]))
+    b.sessions.list.set(sessionState([
+      summary(localConversation), summary(peerConversation), summary(current), summary('subagent', { origin: 'subagent' }),
+    ]))
+    for (const id of [peerConversation, localConversation, peerConversation, sid('subagent'), current]) b.uiWorkspace.openSession(id)
+    await b.uiWorkspace.archiveSession(current)
+    expect(b.sessions.retain.mock.calls.filter(([, options]) => options.source === 'mainView').at(-1)?.[0]).toBe(peerConversation)
+
+    // Archiving the peer conversation falls back across to the local Host's conversation.
+    await b.uiWorkspace.archiveSession(peerConversation)
+    expect(b.sessions.retain.mock.calls.filter(([, options]) => options.source === 'mainView').at(-1)?.[0]).toBe(localConversation)
+  })
+
+  it('opens the remembered target after archiving the last accessible conversation when a target exists', async () => {
+    persistSelection({ sessionId: sid('current') })
+    const allocateBlank = vi.fn(async () => sid('allocated'))
+    const b = bench({ configureSessions: (sessions) => { Object.assign(sessions, { allocateBlank }) } })
+    const target = workspace('remembered')
+    const connectBlank = vi.fn<SessionHost['connectBlank']>(async () => ({ sessionId: sid('remembered-blank') }))
+    const local = { ...hostAttempt(connectBlank).host, ref: LOCAL_HOST_REF, readWorkspaces: vi.fn(async () => workspaceState([target])) }
+    const last = vi.spyOn(NavigationHistory.prototype, 'last').mockReturnValue({ host: LOCAL_HOST_REF, workspaceId: target.workspaceId })
+    onTestFinished(() => { last.mockRestore() })
+    const hosts = createSessionHostRegistry({
+      local, localOwnership: { hostForWorkspace: id => id === target.workspaceId }, coordinator: b.uiWorkspace,
+    })
+    b.ctx.provide('sessionHosts', hosts)
+    b.ctx.effect(() => () => { hosts.dispose() })
+    b.sessions.retain.mockImplementation((target) => {
+      const id = typeof target === 'string' ? target : target.childSessionId
+      return heldHostSession(id, Promise.resolve(confirmedHostSession(id)))
+    })
+    const listedTarget = workspace('remembered', [sid('current')])
+    b.workspaces.list.set(workspaceState([listedTarget]))
+    b.sessions.list.set(sessionState([summary('current', { cwd: target.path })]))
+    await setImmediate()
+    expect(b.sessions.retain.mock.calls[0]?.[0]).toBe(sid('current'))
+    expect(connectBlank).not.toHaveBeenCalled()
+    await b.uiWorkspace.archiveSession(sid('current'))
+    await vi.waitFor(() => { expect(connectBlank).toHaveBeenCalledOnce() })
+    expect(connectBlank.mock.calls[0]?.[0]).toMatchObject({ workspaceId: target.workspaceId })
+  })
+
+  it('leaves the Hero without auto-resuming after archiving the last accessible conversation with no history', async () => {
+    persistSelection({})
+    const allocateBlank = vi.fn(async () => sid('allocated'))
+    const b = bench({ configureSessions: (sessions) => { Object.assign(sessions, { allocateBlank }) } })
+    b.workspaces.list.set(workspaceState([workspace('w1', [sid('current')])]))
+    b.sessions.list.set(sessionState([summary('current')]))
+    b.uiWorkspace.openSession(sid('current'))
+    b.sessions.create.mockClear()
+    b.sessions.retain.mockClear()
+    await b.uiWorkspace.archiveSession(sid('current'))
+    await setImmediate()
+    expect(b.sessions.retain).not.toHaveBeenCalledWith(sid('current'), expect.anything())
+    expect(b.sessions.create).not.toHaveBeenCalled()
+    expect(allocateBlank).not.toHaveBeenCalled()
+    expect(b.sessions.retained.some(item => item.reference.sessionId === sid('current') && item.release.mock.calls.length === 0)).toBe(false)
+  })
+
+  it('prioritizes exact Desktop restoreWindow recovery of a saved blank over cross-window drafts and last target', async () => {
+    persistSelection({})
+    vi.stubGlobal('dshDesktop', { windowRestore: { id: 'window-exact', layout: true } })
+    const storage = windowViewStorage()!
+    const saved = sid('saved-blank')
+    const draft = sid('active-draft')
+    storage.setItem('dsh.sessions.current', JSON.stringify({ sessionId: saved }))
+    vi.spyOn(NavigationHistory.prototype, 'drafts').mockReturnValue([{ id: draft, host: LOCAL_HOST_REF, workspaceId: wid('w1') }])
+    vi.spyOn(NavigationHistory.prototype, 'last').mockReturnValue({ host: LOCAL_HOST_REF, workspaceId: wid('w2') })
+    const allocateBlank = vi.fn(async () => sid('unexpected'))
+    const b = bench({ configureSessions: (sessions) => { Object.assign(sessions, { allocateBlank }) } })
+    b.workspaces.list.set(workspaceState([workspace('w1', [saved, draft]), workspace('w2')]))
+    b.sessions.list.set(sessionState([summary('saved-blank', { blank: true, cwd: '/w/w1' }), summary('active-draft', { blank: true, cwd: '/w/w1' })]))
+    await setImmediate()
+    expect(b.sessions.retain).toHaveBeenCalledExactlyOnceWith(saved, { source: 'mainView', facets: { conversation: true } })
+    expect(b.sessions.create).not.toHaveBeenCalled()
+    expect(allocateBlank).not.toHaveBeenCalled()
   })
 
   it('clears a selected Session when an external archive snapshot arrives', () => {

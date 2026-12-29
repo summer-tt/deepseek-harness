@@ -21,10 +21,12 @@ import type {
 } from '@deepseek-ai/dsh-api-workspace-controller/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
-import type { DraftInitializationOptions } from '@deepseek-ai/dsh-client-ui-conversation/client'
+import type { DraftInitializationOptions, SessionInputResolver } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type { RowToast } from './contract/slots.ts'
 import { pinOrderAccounts, pinOrderSource } from './pin-order.ts'
 import { RecentSessionViews, relayHost } from './recent-views.ts'
+import { NavigationHistory, type HeroTarget, type DraftVisit } from './navigation-history.ts'
+import { LOCAL_HOST_REF } from './session-hosts.ts'
 import { windowRestorePolicy, type WorkspaceViewStoreActions } from './stores.ts'
 import { HostOpenAttempts, waitForHost } from './host-open-attempts.ts'
 import type { SessionHostConnectSignals, SessionHostNavigationAttempt, SessionHostRef } from './session-hosts.ts'
@@ -150,13 +152,19 @@ export interface UiWorkspace {
    */
   connectWorkspace(workspaceId: WorkspaceId, options?: Pick<StartSessionOptions, 'agentPreset'>): Promise<SessionId>
   /**
-   * Interactive New allocates a separate blank. Explicit draft initialization keeps the
+   * Untargeted New resumes an active draft or restores the last chosen target. Explicit draft initialization keeps the
    * Workspace candidate and initialization policy of connectWorkspace.
-   * @param workspaceId - explicit target; absent inherits the current or most recent Workspace.
+   * @param workspaceId - explicit target, bypassing automatic recovery.
    * @param options - initial content, the blank's preset, and `whenDraftExists`, which decides
    * whether existing text or attachments are kept, replaced, or followed by the prompt.
    */
   startSession(workspaceId?: WorkspaceId, options?: StartSessionOptions): void
+  /**
+   * Record an explicitly applied preset on the current blank Session.
+   * @param sessionId - Blank Session that received the preset.
+   * @param preset - Identifier of the preset accepted by the Host.
+   */
+  rememberHeroPreset?(sessionId: SessionId, preset: string): void
   /**
    * Register the optional draft opener used by interactive New Session actions.
    * @param open - return true to handle the action in the requested workspace.
@@ -292,6 +300,16 @@ class UiWorkspaceService extends Service implements UiWorkspace {
   } | null>(null)
   private checkingTarget: AbortController | undefined
   private readonly recentViews: RecentSessionViews
+  private readonly history = new NavigationHistory()
+  private restoringDefault: AbortSignal | undefined
+  private cancelRestoreController: AbortController | undefined
+  private stopTracking: (() => void) | undefined
+  /** Host and recovery options shown when the remembered target cannot open automatically. */
+  readonly fallbackHost = createSnapshotStore<{
+    host: SessionHostRef
+    retry?: boolean
+    choice?: { workspace: WorkspaceId; title: string; presets: readonly { id: string; name?: string }[] }
+  } | undefined>(undefined)
   private newSessionDraft: ((workspaceId?: WorkspaceId) => boolean) | undefined
   private sessionDraftNavigation: AbortSignal | undefined
   private explicitHostNavigationStarted = false
@@ -349,6 +367,8 @@ class UiWorkspaceService extends Service implements UiWorkspace {
       const stopRecentViews = this.recentViews.start()
       return () => {
         stop()
+        this.stopTracking?.()
+        this.cancelRestoreController?.abort()
         this.lifetime.abort()
         this.hero.finish()
         this.emptyHero.set(null)
@@ -438,6 +458,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
         this.hero.finish(true)
         this.replaceMain(sessionId, signal, 'reveal')
         markHero('selected')
+        if (!pending.automatic) this.rememberCreated(pending.workspace, pending.preset)
         if (sendRequested && input && text.trim() && !text.trimStart().startsWith('/') && files.length === 0
           && !this.hero.view.getSnapshot() && this.mainReference?.sessionId === sessionId && canOpen.getSnapshot()
           && this.sessions.binding(sessionId) === binding) {
@@ -536,26 +557,46 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     }
   }
 
+  private cancelDefaultRestore(): void {
+    this.restoringDefault = undefined
+    this.cancelRestoreController?.abort()
+    this.cancelRestoreController = undefined
+  }
+
   openSession(target: SessionTarget, options?: OpenSessionOptions): void {
+    this.cancelDefaultRestore()
+    this.fallbackHost.set(undefined)
     this.drafts.cancel()
     this.hero.finish()
     this.replaceMain(target, this.lifetime.signal, 'reveal', undefined, options?.revealInSidebar)
   }
 
   showDrafts(): void {
+    this.cancelDefaultRestore()
     this.explicitHostNavigationStarted = true
     this.ctx.layout.beginNavigation()
     this.drafts.show()
   }
-  saveDraftAndStart(): Promise<void> { return this.drafts.create(undefined, undefined, undefined, true) }
-  returnToDraft(): Promise<void> { return this.drafts.back() }
+  async saveDraftAndStart(): Promise<void> {
+    this.cancelDefaultRestore()
+    const current = this.mainReference?.sessionId
+    await this.drafts.create(undefined, undefined, undefined, true)
+    if (current) this.history.forget(current)
+  }
+  async returnToDraft(): Promise<void> {
+    this.cancelDefaultRestore()
+    await this.drafts.back()
+  }
   /**
    * Open a draft from the selected Workspace.
    * @param id - Session to open.
    * @param workspace - expected Workspace of the Session.
    * @returns A promise that resolves after the Session opens.
    */
-  openDraft(id: SessionId, workspace: WorkspaceId): Promise<void> { return this.drafts.open(id, workspace) }
+  openDraft(id: SessionId, workspace: WorkspaceId): Promise<void> {
+    this.cancelDefaultRestore()
+    return this.drafts.open(id, workspace)
+  }
   /**
    * Read the draft picker rows.
    * @param workspace - Workspace to search.
@@ -581,7 +622,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
    * @returns A promise that resolves after verifying the cleared draft.
    */
   deleteDraft(id: SessionId, version: number, generation?: string): Promise<void> {
-    return this.drafts.update(id, version, undefined, generation)
+    return this.drafts.update(id, version, undefined, generation).then(() => { this.history.forget(id) })
   }
   /**
    * Check a Host directory before replacing an in-progress blank Session.
@@ -596,6 +637,8 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     readTargets: (ref: SessionHostRef, signal: AbortSignal) => Promise<WorkspaceBaseline>,
     selected?: WorkspaceId, preset?: string): Promise<void> {
     lifetime.throwIfAborted()
+    this.cancelDefaultRestore()
+    this.fallbackHost.set(undefined)
     markHero('switch')
     this.checkingTarget?.abort()
     const pending = this.hero.current
@@ -634,7 +677,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
       : conversation?.flushForNavigation?.(origin) ?? conversation?.flushDraft?.(origin)
     let rows: WorkspaceBaseline
     try {
-      const flush = preview && !conversation?.input.canLeaveImmediately?.(origin) ? saveOrigin() : undefined
+      const flush = preview && !conversation.input.canLeaveImmediately?.(origin) ? saveOrigin() : undefined
       const results = await waitForHost(Promise.all([readTargets(ref, signal), flush]), signal)
       rows = results[0]
       markHero('targets')
@@ -644,7 +687,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
         if (owner !== hosts.local && !owner.renderWorkspaceAdder) throw new Error(this.ctx.locale.bind('workspace')('hero.noWorkspaces'))
       }
       // The original editor may have changed during the directory read.
-      if (preview ? conversation?.input.canLeaveImmediately?.(origin) === false : rows.items.length === 0) {
+      if (preview ? conversation.input.canLeaveImmediately?.(origin) === false : rows.items.length === 0) {
         const save = saveOrigin()
         if (save) await waitForHost(save, signal)
         validate()
@@ -678,7 +721,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     const row = rows.items.find(item => item.workspaceId === workspace)
     if (!row || hosts.forWorkspace(workspace) !== owner) throw unavailable()
     if (preview && previous) {
-      const kept = conversation?.hasDraftContent?.(previous.sessionId)
+      const kept = conversation.hasDraftContent?.(previous.sessionId)
       this.explicitHostNavigationStarted = true
       this.drafts.cancel()
       this.hero.begin(workspace, row.originalTitle ?? row.title, owner, preset)
@@ -716,14 +759,18 @@ class UiWorkspaceService extends Service implements UiWorkspace {
    * @returns A promise that resolves once the new binding is active.
    */
   createOnHost(host: SessionHostRef, workspace: WorkspaceId, preset?: string): Promise<void> {
+    this.cancelDefaultRestore()
     this.checkingTarget?.abort()
     return this.changeHeroTarget(workspace, host, preset)
   }
 
   private async changeHeroTarget(workspace: WorkspaceId, host?: SessionHostRef, preset?: string): Promise<void> {
+    this.cancelDefaultRestore()
+    this.fallbackHost.set(undefined)
     const current = this.mainReference?.sessionId
     const kept = current !== undefined && !this.hero.current && this.ctx.get('conversation')?.hasDraftContent?.(current)
     await this.drafts.create(workspace, host, preset)
+    this.rememberCreated(workspace, preset)
     if (kept && this.mainReference?.sessionId !== current) this.notify({ kind: 'draftKept' })
   }
 
@@ -781,6 +828,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     }
     if (navigation.aborted) return
     this.replaceMain(sessionId, navigation, 'reveal', beforeOpen)
+    this.rememberCreated(workspaceId, reuse.agentPreset)
   }
 
   async forkSession(
@@ -822,25 +870,27 @@ class UiWorkspaceService extends Service implements UiWorkspace {
   }
 
   openSessionDraft(): AbortSignal {
+    this.cancelDefaultRestore()
     this.clearMain()
     const navigation = this.ctx.layout.beginNavigation()
     this.sessionDraftNavigation = navigation
     return navigation
   }
 
-  private async openUntargetedHero(current: SessionId | undefined): Promise<void> {
+  private async openUntargetedHero(current: SessionId | undefined, valid?: () => boolean): Promise<void> {
     this.explicitHostNavigationStarted = true
     this.drafts.cancel()
     if (current !== undefined) {
-      const navigation = this.ctx.layout.beginNavigation()
+      const navigation = valid ? undefined : this.ctx.layout.beginNavigation()
       await this.ctx.get('conversation')?.flushDraft?.(current)
-      if (navigation.aborted || this.lifetime.signal.aborted || this.mainReference?.sessionId !== current) return
+      if (navigation?.aborted || valid?.() === false || this.lifetime.signal.aborted || this.mainReference?.sessionId !== current) return
     }
+    if (valid?.() === false || this.lifetime.signal.aborted) return
     this.openSessionDraft()
   }
 
   /** Show the sessionless Hero while keeping the previous draft's binding available for flush and return. */
-  private previewHero(workspace: WorkspaceView): boolean {
+  private previewHero(workspace: WorkspaceView, preset?: string, automatic = false): boolean {
     const hosts = this.ctx.get('sessionHosts')
     const previous = this.mainReference
     if (!hosts || !previous || !this.ctx.get('conversation')?.input.adoptHero) return false
@@ -848,14 +898,17 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     const owner = hosts.forWorkspace(target)
       ?? (workspace.sessionIds.includes(previous.sessionId) ? hosts.forSession(previous.sessionId) : undefined)
     if (!owner) return false
-    if (this.hero.current?.workspace === target) {
+    if (this.hero.current?.workspace === target
+      && this.hero.current.host.providerId === owner.ref.providerId
+      && this.hero.current.host.hostId === owner.ref.hostId
+      && this.hero.current.preset === preset) {
       if (this.hero.view.getSnapshot()?.failed) this.retryHero()
       return true
     }
     this.drafts.cancel()
     this.hero.finish()
     this.emptyHero.set(null)
-    this.hero.begin(target, workspace.originalTitle ?? workspace.title, owner)
+    this.hero.begin(target, workspace.originalTitle ?? workspace.title, owner, preset, automatic)
     this.keepPrevious(previous)
     this.ctx.layout.selectPanel(null)
     this.retryHero()
@@ -913,9 +966,230 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     if (previous && (empty || this.hero.current)) this.openSession(this.sessions.subagentAddress(previous.sessionId) ?? previous.sessionId)
   }
 
+  private targetOf(id: SessionId, preset?: string, confirmed?: WorkspaceId): HeroTarget | undefined {
+    const workspaceId = this.workspaces.list.getSnapshot().items.find(item => item.sessionIds.includes(id))?.workspaceId ?? confirmed
+    if (!workspaceId) return undefined
+    const hosts = this.ctx.get('sessionHosts')
+    const owner = hosts?.forSession(id) ?? hosts?.forWorkspace(workspaceId)
+    if (hosts && !owner) return undefined
+    const selected = preset ?? this.sessions.list.getSnapshot().byId[id]?.projectionValues?.agentPreset
+    return { host: owner?.ref ?? LOCAL_HOST_REF, workspaceId,
+      ...(typeof selected === 'string' ? { preset: selected } : {}),
+      ...(owner?.draftScope === undefined ? {} : { scope: owner.draftScope }) }
+  }
+
+  private rememberCreated(workspace: WorkspaceId, preset?: string): void {
+    const id = this.mainReference?.sessionId
+    const target = id && this.targetOf(id, preset, workspace)
+    if (target && target.workspaceId === workspace) this.history.remember(target)
+  }
+
+  /**
+   * Update the remembered target and any active draft while the blank is still selected.
+   * @param id - Session that received the manual choice.
+   * @param preset - Identifier of the applied preset.
+   */
+  rememberHeroPreset(id: SessionId, preset: string): void {
+    if (this.mainReference?.sessionId !== id || !this.sessions.list.getSnapshot().byId[id]?.blank) return
+    const target = this.targetOf(id, preset)
+    if (!target) return
+    this.history.remember(target)
+    if (this.history.drafts().some(row => row.id === id)) this.history.activate({ ...target, id })
+  }
+
+  // Observe only the displayed editor. A background save must never promote an old visit.
+  private track(reference: SessionReference): void {
+    this.stopTracking?.()
+    const id = reference.sessionId
+    const summary = () => this.sessions.list.getSnapshot().byId[id]
+    if (summary()?.origin === 'subagent' || this.sessions.subagentAddress(id)) return
+    if (summary()?.blank === false) { this.history.visit(id); return }
+    void reference.ready.then((binding) => {
+      if (this.mainReference !== reference || this.lifetime.signal.aborted) return
+      const input: Partial<SessionInputResolver> | undefined = this.ctx.get('conversation')?.input
+      const editor = input?.for?.(binding.ctx)
+      let nonempty = false
+      let sent = false
+      let wasBlank = summary()?.blank === true
+      const sync = () => {
+        if (sent || this.mainReference !== reference || this.hero.current) return
+        const row = summary()
+        if (!row || row.origin === 'subagent') return
+        if (!row.blank) {
+          sent = true
+          const target = this.targetOf(id)
+          if (wasBlank && target) this.history.remember(target)
+          this.history.visit(id)
+          return
+        }
+        wasBlank = true
+        const state = editor?.state.getSnapshot()
+        const content = !!state && (!!state.draft.trim() || state.attachmentIds.length > 0)
+        if (content === nonempty) return
+        if (content) {
+          const target = this.targetOf(id)
+          if (!target) return
+          this.history.activate({ ...target, id })
+        } else this.history.forget(id)
+        nonempty = content
+      }
+      const stops = [editor?.state.subscribe(sync), this.sessions.list.subscribe(sync), this.workspaces.list.subscribe(sync),
+        this.ctx.get('sessionHosts')?.directory.subscribe(sync)]
+      this.stopTracking = () => { for (const stop of stops) stop?.() }
+      sync()
+    }, () => { /* A failed open is not a visit. */ })
+  }
+
+  private accessible(id: SessionId, blank: boolean): boolean {
+    const row = this.sessions.list.getSnapshot().byId[id]
+    const list = this.workspaces.list.getSnapshot()
+    if (!row || row.blank !== blank || row.origin === 'subagent' || list.archivedSessionIds.includes(id)
+      || !list.items.some(item => item.sessionIds.includes(id))
+      || !this.ctx.remoteAccess.source('session', id, 'session/follow').getSnapshot()) return false
+    const hosts = this.ctx.get('sessionHosts')
+    if (!hosts) return true
+    const owner = hosts.forSession(id)
+    const directory = hosts.directory.getSnapshot()
+    return !!owner && !directory.pendingProviders.includes(owner.ref.providerId)
+      && directory.hosts.some(info => info.ref.providerId === owner.ref.providerId && info.ref.hostId === owner.ref.hostId
+        && info.phase === 'ready')
+  }
+
+  private matches(target: HeroTarget): boolean {
+    const hosts = this.ctx.get('sessionHosts')
+    if (!hosts) return target.host.providerId === LOCAL_HOST_REF.providerId && target.host.hostId === LOCAL_HOST_REF.hostId
+    const host = hosts.resolve(target.host)
+    return !!host && host.draftScope === target.scope && hosts.forWorkspace(target.workspaceId) === host
+  }
+
+  private async resumable(row: DraftVisit, signal: AbortSignal): Promise<boolean> {
+    const hosts = this.ctx.get('sessionHosts')
+    const generation = () => hosts?.directory.getSnapshot().hosts.find(info => info.ref.providerId === row.host.providerId
+      && info.ref.hostId === row.host.hostId)?.generation
+    const initial = generation()
+    const valid = () => this.accessible(row.id, true) && this.matches(row) && generation() === initial
+      && (!hosts || hosts.forSession(row.id) === hosts.resolve(row.host))
+      && this.workspaces.list.getSnapshot().items.some(w => w.workspaceId === row.workspaceId && w.sessionIds.includes(row.id))
+    if (!valid()) return false
+    const read = AbortSignal.any([signal, AbortSignal.timeout(1500)])
+    const value = await waitForHost(this.drafts.read(row.id, read), read)
+    if (!valid() || !value.document) return false
+    const doc = JSON.parse(value.document) as { draft?: { text?: string }; attachments?: unknown[] }
+    return !!doc.draft?.text?.trim() || !!doc.attachments?.length
+  }
+
+  private defaultHero(): void {
+    if (this.hero.current) {
+      if (this.hero.view.getSnapshot()?.failed) this.retryHero()
+      return
+    }
+    if (this.restoringDefault) return
+    this.cancelRestoreController = undefined
+    this.fallbackHost.set(undefined)
+    this.explicitHostNavigationStarted = true
+    const current = this.mainReference?.sessionId
+    const input: Partial<SessionInputResolver> | undefined = this.ctx.get('conversation')?.input
+    const binding = current && this.sessions.binding(current)
+    const editor = binding ? input?.for?.(binding.ctx) : undefined
+    const state = editor?.state.getSnapshot()
+    if (current && this.sessions.list.getSnapshot().byId[current]?.blank && state
+      && (state.draft.trim() || state.attachmentIds.length)) { editor?.focus(); return }
+    const controller = new AbortController()
+    const signal = AbortSignal.any([this.lifetime.signal, this.ctx.layout.beginNavigation(), controller.signal])
+    const unchanged = () => {
+      const now = editor?.state.getSnapshot()
+      return !signal.aborted && !controller.signal.aborted && this.mainReference?.sessionId === current && !this.hero.current
+        && state?.draftRev === now?.draftRev && state?.attachmentIds.join() === now?.attachmentIds.join()
+    }
+    this.cancelRestoreController = controller
+    const restore = async () => {
+      const drafts = this.history.drafts()
+      const hosts = this.ctx.get('sessionHosts')
+      const preferred = drafts[0]?.host ?? this.history.last()?.host
+      if (preferred && hosts?.directory.getSnapshot().pendingProviders.includes(preferred.providerId)) {
+        const ready = Promise.withResolvers<void>()
+        const stop = hosts.directory.subscribe(() => {
+          if (!hosts.directory.getSnapshot().pendingProviders.includes(preferred.providerId)) ready.resolve()
+        })
+        try { await waitForHost(ready.promise, AbortSignal.any([signal, AbortSignal.timeout(500)])) }
+        catch { /* A provider still loading is skipped for this navigation. */ }
+        finally { stop() }
+        if (!unchanged()) return
+      }
+      for (const row of drafts) {
+        if (row.id === current) continue
+        try {
+          if (!await this.resumable(row, signal)) continue
+        } catch { if (!unchanged()) return; continue }
+        if (!unchanged()) return
+        try { if (current) await this.ctx.get('conversation')?.flushDraft?.(current) }
+        catch (reason: unknown) { if (unchanged()) throw reason; return }
+        if (!unchanged()) return
+        if (!this.accessible(row.id, true) || !this.matches(row) || !this.history.drafts().some(active => active.id === row.id)) continue
+        this.openSession(row.id)
+        return
+      }
+      if (!unchanged()) return
+      const target = this.history.last()
+      const owner = target && hosts?.resolve(target.host)
+      const workspace = this.workspaces.list.getSnapshot().items.find(w => w.workspaceId === target?.workspaceId)
+      const info = target && hosts?.directory.getSnapshot().hosts.find(item => item.ref.providerId === target.host.providerId
+        && item.ref.hostId === target.host.hostId)
+      const offline = target && (info
+        ? info.phase !== 'ready' || !!hosts?.directory.getSnapshot().pendingProviders.includes(target.host.providerId)
+        : !!hosts && target.host.providerId !== LOCAL_HOST_REF.providerId)
+      if (target && offline) {
+        this.fallbackHost.set({ host: info?.ref ?? target.host, retry: true })
+        await this.openUntargetedHero(current, unchanged)
+        return
+      }
+      if (target && owner && workspace && !this.matches(target)) {
+        throw new Error(this.ctx.locale.bind('workspace')('draft.unavailable'))
+      }
+      if (!target || !workspace || !this.matches(target)) {
+        this.fallbackHost.set(owner ? { host: owner.ref } : undefined)
+        await this.openUntargetedHero(current, unchanged)
+        return
+      }
+      if (owner && target.preset) {
+        const timeout = AbortSignal.any([signal, AbortSignal.timeout(3000)])
+        const roster = await waitForHost(owner.readAgentPresets(timeout), timeout)
+        if (!unchanged()) return
+        if (!roster.presets.some(item => item.id === target.preset && !item.broken)) {
+          this.notify({ kind: 'createFailed', message: `${target.preset}: ${this.ctx.locale.bind('workspace')('hero.pickPreset')}` })
+          this.fallbackHost.set({ host: owner.ref, choice: { workspace: target.workspaceId, title: workspace.title,
+            presets: roster.presets.filter(item => !item.broken) } })
+          await this.openUntargetedHero(current, unchanged)
+          return
+        }
+      }
+      if (!this.matches(target) || !unchanged()) return
+      if (this.previewHero(workspace, target.preset, true)) return
+      await this.drafts.create(target.workspaceId, undefined, target.preset)
+    }
+    this.restoringDefault = signal
+    void restore().catch((reason: unknown) => {
+      if (!controller.signal.aborted && !this.lifetime.signal.aborted) this.reportDraftFailure(reason)
+    }).finally(() => {
+      if (this.restoringDefault === signal) {
+        this.restoringDefault = undefined
+        this.cancelRestoreController = undefined
+      }
+    })
+  }
+
   startSession(workspaceId?: WorkspaceId, options?: StartSessionOptions): void {
     if (!this.hero.current) markHero('start')
-    if (options === undefined && this.newSessionDraft?.(workspaceId) === true) return
+    if (options === undefined && this.newSessionDraft?.(workspaceId) === true) {
+      this.cancelDefaultRestore()
+      return
+    }
+    if (this.sessions.allocateBlank && workspaceId === undefined && options === undefined) {
+      this.defaultHero()
+      return
+    }
+    this.cancelDefaultRestore()
+    this.fallbackHost.set(undefined)
     const independent = this.sessions.allocateBlank !== undefined && options?.prompt === undefined
       && options?.whenDraftExists === undefined && options?.clearPreviousDraft !== true
     const { agentPreset, ...draft } = options ?? {}
@@ -943,7 +1217,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
         const selected = currentWorkspace ?? workspace.items.find(item => item.workspaceId === target)
         if (selected && this.previewHero(selected)) return
       }
-      void this.drafts.create(target, undefined, agentPreset).catch((reason: unknown) => { this.reportDraftFailure(reason) })
+      void this.changeHeroTarget(target, undefined, agentPreset).catch((reason: unknown) => { this.reportDraftFailure(reason) })
       return
     }
     if (target === undefined) {
@@ -978,7 +1252,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
 
   async archiveSession(sessionId: SessionId, options: { readonly stopActivity?: boolean } = {}): Promise<void> {
     await this.workspaces.archiveSession(sessionId, options)
-    if (this.mainReference?.sessionId === sessionId) this.clearMain()
+    if (this.mainReference?.sessionId === sessionId) this.afterArchive(sessionId)
   }
 
   async unarchiveSession(sessionId: SessionId): Promise<void> {
@@ -988,7 +1262,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
   async archiveAllSessions(workspaceId: WorkspaceId): Promise<readonly SessionId[]> {
     const archived = await this.workspaces.archiveAllSessions(workspaceId)
     const current = this.mainReference?.sessionId
-    if (current !== undefined && archived.includes(current)) this.clearMain()
+    if (current !== undefined && archived.includes(current)) this.afterArchive(current, archived)
     return archived
   }
 
@@ -1167,12 +1441,12 @@ class UiWorkspaceService extends Service implements UiWorkspace {
       this.replaceMain(saved.subagentAddress, this.lifetime.signal, 'preserve')
       return
     }
-    const summary = saved.sessionId === undefined ? undefined : sessions.byId[saved.sessionId]
     if (saved.sessionId !== undefined && (this.restoreWindow || this.sessions.allocateBlank !== undefined)) {
       // watchNavigation just checked both membership and the current grant in this call stack.
       this.replaceMain(saved.sessionId, this.restorationNavigation ?? this.lifetime.signal, 'preserve')
       return
     }
+    const summary = saved.sessionId === undefined ? undefined : sessions.byId[saved.sessionId]
     const workspace = summary === undefined ? undefined
       : workspaces.items.find(item => item.sessionIds.includes(summary.id))
     if (summary !== undefined && (!summary.blank || workspace === undefined)) {
@@ -1181,34 +1455,31 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     }
     const navigation = AbortSignal.any([this.ctx.layout.beginNavigation(), this.lifetime.signal])
     this.restorationNavigation = navigation
+    if (this.sessions.allocateBlank) {
+      const hosts = this.ctx.get('sessionHosts')
+      const last = this.history.last()
+      if (hosts && (last?.host.providerId === LOCAL_HOST_REF.providerId || this.history.drafts().length)) {
+        try {
+          await hosts.local.readWorkspaces(navigation)
+        } catch (reason: unknown) {
+          if (navigation.aborted || this.lifetime.signal.aborted) return
+          console.warn('startup local Workspace directory read failed:', reason)
+        }
+        if (navigation.aborted || this.restorationNavigation !== navigation) return
+      }
+      this.defaultHero()
+      return
+    }
     let sessionId: SessionId | undefined
     if (summary !== undefined && workspace !== undefined && summary.cwd === workspace.path
       && !workspaces.archivedSessionIds.includes(summary.id)) {
       sessionId = await this.restoreBlank(workspace.workspaceId, summary.id)
     }
-    let candidates = workspaces.items
-    let target = workspace?.workspaceId ?? recentWorkspace(candidates, sessions.byId)
+    let target = workspace?.workspaceId ?? recentWorkspace(workspaces.items, sessions.byId)
     if (target === undefined && workspaces.items.length === 0 && sessions.ids.length === 0) {
       const prepared = await this.initializeDefaultWorkspace(navigation)
       if (navigation.aborted) return
-      if (prepared) candidates = [prepared]
       target = prepared?.workspaceId
-    }
-    if (sessionId === undefined && target !== undefined && this.sessions.allocateBlank !== undefined) {
-      const hosts = this.ctx.get('sessionHosts')
-      if (hosts) {
-        const local = await hosts.local.readWorkspaces(navigation)
-        navigation.throwIfAborted()
-        // The second read only confirms ownership. A concurrently added Workspace must
-        // not enter this window's original choice set or change the order of equal rows.
-        const paths = new Map(local.items.map(item => [item.workspaceId, item.path]))
-        target = recentWorkspace(candidates.filter(item => paths.get(item.workspaceId) === item.path), sessions.byId)
-        if (target === undefined || hosts.forWorkspace(target) !== hosts.local) return
-      }
-      navigation.throwIfAborted()
-      // Use the same verified Workspace routing as interactive New so a pending click joins it.
-      await this.drafts.create(target)
-      return
     }
     if (sessionId === undefined && target !== undefined) sessionId = await this.connectWorkspace(target)
     if (sessionId !== undefined && !navigation.aborted) {
@@ -1225,17 +1496,31 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     }
   }
 
+  private afterArchive(current: SessionId, archived: readonly SessionId[] = [current]): void {
+    this.cancelDefaultRestore()
+    this.fallbackHost.set(undefined)
+    for (const id of archived) this.history.forget(id)
+    this.explicitHostNavigationStarted = true
+    const previous = this.history.previous().find(id => !archived.includes(id) && this.accessible(id, false))
+    // Retaining another Session can synchronously publish the archive snapshot again.
+    this.clearMain()
+    if (previous) this.openSession(previous)
+    else if (this.sessions.allocateBlank) this.defaultHero()
+  }
+
   /** @returns true when an archived current selection was cleared. */
   private clearArchivedCurrent(): boolean {
     const current = this.mainReference?.sessionId
     if (current === undefined
       || !this.workspaces.list.getSnapshot().archivedSessionIds.includes(current)) return false
-    this.clearMain()
+    this.afterArchive(current)
     return true
   }
 
   private clearMain(): void {
     this.emptyHero.set(null)
+    this.stopTracking?.()
+    this.stopTracking = undefined
     if (this.hero.current) {
       this.drafts.cancel()
       this.hero.finish()
@@ -1292,6 +1577,8 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     this.emptyHero.set(null)
     this.mainReference = reference
     this.drafts.selected(reference.sessionId)
+    this.fallbackHost.set(undefined)
+    this.track(reference)
     // Both main references are held here, so the previous Session moves to the recent views without a gap.
     this.recentViews.show(reference.sessionId)
     previous?.release()

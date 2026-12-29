@@ -802,7 +802,8 @@ describe('ui-agent-preset apply', () => {
     } = { byId: {} }
     const sessions = sessionsDouble(ctx, state)
     ctx.provide('sessions', sessions as never)
-    ctx.provide('uiWorkspace', uiWorkspaceDouble() as never)
+    const rememberHeroPreset = vi.fn()
+    ctx.provide('uiWorkspace', { ...uiWorkspaceDouble(), rememberHeroPreset } as never)
     await ctx.plugin({ inject: [...inject, 'conversation', 'sessions', 'uiWorkspace'], apply }).await()
     const injectSeat = slots.entries('conversation.hero.agentPreset')[0]!
       .inject as unknown as (sessionId?: SessionId) => AgentPresetSeatInjected
@@ -812,6 +813,7 @@ describe('ui-agent-preset apply', () => {
     // Picked on the hero screen, where there is no session yet.
     await chip.select('minimal')
     expect(calls).not.toContain('select:minimal')
+    expect(rememberHeroPreset).not.toHaveBeenCalled()
 
     state.current = 's1'
     state.byId['s1'] = {
@@ -822,7 +824,8 @@ describe('ui-agent-preset apply', () => {
     await bound.load()
 
     // Connecting a workspace produced the session; the stage reaches it there.
-    await vi.waitFor(() => { expect(calls).toContain('select:minimal') })
+    await vi.waitFor(() => { expect(rememberHeroPreset).toHaveBeenCalledExactlyOnceWith('s1', 'minimal') })
+    expect(calls).toContain('select:minimal')
   })
 
   it('applies the stage to a session that records no preset of its own', async () => {
@@ -1358,7 +1361,8 @@ async function analyticsBench(
     } },
   })
   b.ctx.provide('sessions', sessions as never)
-  b.ctx.provide('uiWorkspace', uiWorkspaceDouble() as never)
+  const rememberHeroPreset = vi.fn()
+  b.ctx.provide('uiWorkspace', { ...uiWorkspaceDouble(), rememberHeroPreset } as never)
   const track = vi.fn()
   b.ctx.provide('productAnalytics', { enabled: true, track } as never)
   await b.ctx.plugin({ inject: [...inject], apply }).await()
@@ -1366,8 +1370,34 @@ async function analyticsBench(
     (sessionId?: SessionId) => AgentPresetSeatInjected & Record<string, unknown>)(
     bound === undefined ? undefined : brandString<SessionId>('blank'))
   await seat.load()
-  return { ...b, seat, sessions, track }
+  return { ...b, seat, sessions, track, rememberHeroPreset }
 }
+
+describe('remembering the Hero preset', () => {
+  it('remembers a custom preset only after the Host accepts it on the current blank', async () => {
+    const gate = Promise.withResolvers<undefined>()
+    const b = await analyticsBench({ selectGate: gate.promise }, { preset: 'standard', blank: true })
+    try {
+      const selecting = b.seat.select('private-id')
+      expect(b.rememberHeroPreset).not.toHaveBeenCalled()
+      gate.resolve(undefined)
+      await selecting
+      expect(b.rememberHeroPreset).toHaveBeenCalledExactlyOnceWith('blank', 'private-id')
+    } finally { gate.resolve(undefined); await b.ctx.fiber.dispose() }
+  })
+
+  it.each([
+    { name: 'an unbound stage', options: {}, bound: undefined },
+    { name: 'a refused pick', options: { selectRefused: true }, bound: { preset: 'standard', blank: true } },
+    { name: 'a different applied preset', options: { selectResult: 'standard' }, bound: { preset: 'standard', blank: true } },
+  ])('ignores $name', async ({ options, bound }) => {
+    const b = await analyticsBench(options, bound)
+    try {
+      await b.seat.select('cordis')
+      expect(b.rememberHeroPreset).not.toHaveBeenCalled()
+    } finally { await b.ctx.fiber.dispose() }
+  })
+})
 
 describe('agent preset switch analytics', () => {
   it('reports unbound picks staged for the next Session, except equal modes and custom targets', async () => {
@@ -1474,6 +1504,7 @@ describe('agent preset switch analytics', () => {
       await section.makeDefault('minimal')
       expect(b.calls).toContain('select:minimal')
       expect(b.track).not.toHaveBeenCalled()
+      expect(b.rememberHeroPreset).not.toHaveBeenCalled()
     } finally { await b.ctx.fiber.dispose() }
   })
 })
@@ -1568,13 +1599,15 @@ describe('AgentPresetSeatController reconciliation', () => {
     const select = vi.fn(() => reply.promise)
     let current = { id: brandString<SessionId>('first'), blank: true, projectionValues: { agentPreset: 'standard' } }
     const controller = new AgentPresetSeatController({ ...developerTools(), remote: { agentPresets: { select } } } as never, () => current)
-    const first = controller.select('minimal')
+    const remember = vi.fn()
+    const first = controller.select('minimal', remember)
     const settings = controller.syncBlankSession(current.id, 'cordis')
     current = { ...current, id: brandString<SessionId>('replacement') }
     reply.resolve({ ok: true, value: 'minimal' })
     await Promise.all([first, settings])
     await controller.apply()
     expect(select).toHaveBeenCalledExactlyOnceWith(brandString<SessionId>('first'), 'minimal')
+    expect(remember).not.toHaveBeenCalled()
   })
 
   it('does not capture a non-blank Session', () => {

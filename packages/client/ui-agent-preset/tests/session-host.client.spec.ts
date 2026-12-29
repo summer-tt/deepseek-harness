@@ -25,7 +25,7 @@ function setup(initial = 'review') {
   const stage = { id: undefined, introduce: false }
   const seat = new AgentPresetSeatController(ctx as never, () => current, stage)
   const sibling = new AgentPresetSeatController(ctx as never, () => other, stage)
-  return { seat, sibling, select, update, draft, directory, peer,
+  return { seat, sibling, select, update, draft, directory, peer, stage,
     switchToLocal: () => { current = other }, detach: () => { current = undefined } }
 }
 
@@ -115,6 +115,57 @@ describe('Session Host preset choices', () => {
     await seat.apply()
     expect(select).not.toHaveBeenCalled()
     expect(seat.store.getSnapshot().current).toBe('review')
+  })
+
+  it('notifies a manual remote blank pick only after that Host accepts it, without touching the local stage', async () => {
+    const { seat, sibling, select, stage } = setup()
+    await Promise.all([seat.load(), sibling.load()])
+    const remember = vi.fn()
+
+    await expect(seat.select('edit', remember)).resolves.toEqual({ kind: 'applied' })
+    expect(select).toHaveBeenCalledExactlyOnceWith('draft', 'edit')
+    expect(remember).toHaveBeenCalledExactlyOnceWith('draft')
+    expect(stage.id).toBeUndefined()
+    expect(sibling.store.getSnapshot().current).toBe('standard')
+
+    remember.mockClear()
+    select.mockClear()
+    await expect(seat.select('review', remember)).resolves.toEqual({ kind: 'unchanged' })
+    await seat.select('zr~ab112233~chat', remember)
+    select.mockRejectedValueOnce(new Error('transport down'))
+    await expect(seat.select('edit', remember)).resolves.toEqual({ kind: 'refused', reason: 'transport down' })
+    select.mockResolvedValueOnce({ ok: true, value: 'review' })
+    await expect(seat.select('edit', remember)).resolves.toEqual({ kind: 'unchanged' })
+    expect(remember).not.toHaveBeenCalled()
+    expect(stage.id).toBeUndefined()
+  })
+
+  it('ignores a manual pick while the seat is offline without notifying or staging it', async () => {
+    const { seat, select, stage, directory, peer } = setup()
+    await seat.load()
+    const before = directory.getSnapshot()
+    directory.set({ ...before, hosts: before.hosts.map(host => host.ref === peer.ref
+      ? { ...host, phase: 'offline', generation: 2 } : host) })
+    await seat.load()
+    expect(seat.store.getSnapshot().offline).toBe(true)
+
+    const remember = vi.fn()
+    await expect(seat.select('edit', remember)).resolves.toEqual({ kind: 'unchanged' })
+    await expect(seat.apply()).resolves.toEqual({ kind: 'unchanged' })
+    expect(remember).not.toHaveBeenCalled()
+    expect(select).not.toHaveBeenCalled()
+    expect(stage.id).toBeUndefined()
+  })
+
+  it('does not carry an earlier manual stage callback into a Settings default synchronization', async () => {
+    const { sibling, select, stage } = setup()
+    await sibling.load()
+    const remember = vi.fn()
+    sibling.stage('minimal', false, remember)
+    await expect(sibling.syncBlankSession('other' as SessionId, 'minimal')).resolves.toBeUndefined()
+    expect(remember).not.toHaveBeenCalled()
+    expect(select).toHaveBeenCalledExactlyOnceWith('other', 'minimal')
+    expect(stage.id).toBeUndefined()
   })
 
   it('does not stage a stale remote click for the next local blank after its seat detaches', async () => {
