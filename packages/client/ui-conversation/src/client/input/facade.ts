@@ -29,6 +29,7 @@ import type {
 } from '../contract/draft-editor.ts'
 import type { InputSubmitMode, MessageSubmission, MessageSubmissionState, SerializedPrompt } from '../contract/composer-submission.ts'
 import type { ComposerBlock } from '../contract/composer-blocks.ts'
+import type { DraftFileUploads } from '../contract/slots.ts'
 import { serializeDraftPrompt } from './prompt.ts'
 import { SubmitMachine } from './machine.ts'
 import { resolveDraftInput, snapshotDraft } from '../draft.ts'
@@ -51,6 +52,10 @@ export interface SessionInputDeps {
   actx: Context
   /** Explain why a suspended image draft must not submit its text alone. */
   draftGuard?: () => string | undefined
+  /** Current native attachment uploads, including their Host receipts. */
+  fileUploads?: () => ObservableSnapshot<DraftFileUploads>
+  /** Explain an interrupted wait before the message was submitted. */
+  attachmentFailure?: (reason: 'sendCancelled' | 'disconnected' | 'turnChanged') => string
   /** Keep the Session binding alive while an authorized image send settles. */
   retainImageSubmission?: (ids: readonly DraftAttachmentId[]) => { release(): void } | undefined
   /** Snapshot the Session facts before asynchronous command arbitration. */
@@ -92,6 +97,7 @@ export interface SessionInputDeps {
     signal: AbortSignal,
     accept: () => void,
     quoteRanges?: SerializedPrompt['quoteRanges'],
+    turn?: SessionSeq,
   ): Promise<SubmitOutcome>
   /** Session facts guarding local insertion and remote delivery. */
   session?: (() => Pick<SessionSnapshot, 'removed' | 'subagent'> & Parameters<typeof cachedComposer>[0]) | undefined
@@ -243,6 +249,13 @@ export class SessionInputShell implements SessionInput {
   private lastPublishedDraft: DraftSnapshot | undefined
   private draftSnapshotCache: { revision: number; value: DraftSnapshot } | undefined
   private attachmentIds: readonly DraftAttachmentId[] = []
+  private pendingSend: {
+    readonly owner: ComposerOccurrenceId | undefined
+    readonly revision: number
+    ids: readonly DraftAttachmentId[]
+    readonly restoring: boolean
+    readonly release: () => void
+  } | undefined
   private submissionReference: { release(): void } | undefined
   private disposed = false
   /** Conversation store writer for the current semantic document. */
@@ -353,6 +366,7 @@ export class SessionInputShell implements SessionInput {
    * @param composerId - owner of the editor root, or undefined on detach.
    */
   setEditorComposer(composerId: ComposerOccurrenceId | undefined): void {
+    if (this.editorComposerId !== composerId) this.cancelPendingSend(this.editorComposerId)
     this.editorComposerId = composerId
   }
 
@@ -381,11 +395,19 @@ export class SessionInputShell implements SessionInput {
    * persisted draft records only the adoption.
    * @param text - the adopted text or document with explicit quotes.
    * @param attachments - images to seat in the draft rail, replacing the ones there.
+   * @param restored - Whether these IDs complete the current document's download.
    * @returns the draft attachment ids the adoption displaced, or undefined when the composer refused it.
    */
-  adoptDraft(text: DraftInput, attachments: readonly DraftAttachmentId[]): readonly DraftAttachmentId[] | undefined {
+  adoptDraft(text: DraftInput, attachments: readonly DraftAttachmentId[], restored = false): readonly DraftAttachmentId[] | undefined {
     if (this.disposed || frozen(this.snapshot.phase)) return undefined
     const displaced = this.attachmentIds
+    const pending = this.pendingSend
+    if (restored && pending?.restoring && pending.revision === this.rev && pending.ids === displaced) {
+      pending.ids = attachments
+      this.attachmentIds = attachments
+      this.publish()
+      return displaced
+    }
     this.cancelCommandRestore()
     this.adopting = true
     try {
@@ -604,6 +626,94 @@ export class SessionInputShell implements SessionInput {
   }
 
   /**
+   * Cancel only the pre-submit wait. Uploads still belong to the editable draft.
+   * @param composerId - Restrict cleanup to the view that initiated the wait.
+   */
+  cancelPendingSend(composerId?: ComposerOccurrenceId): void {
+    const pending = this.pendingSend
+    if (!pending || (composerId !== undefined && pending.owner !== composerId)) return
+    pending.release()
+    this.publish()
+  }
+
+  private activeTurn(): SessionSeq | undefined {
+    const entries = this.deps.events?.getSnapshot().entries
+    const event = entries?.findLast(({ event }) => event.type === 'turn/start' || event.type === 'turn/end')?.event
+    return event?.type === 'turn/start' ? event.seq : undefined
+  }
+
+  private waitForAttachments(mode: InputSubmitMode, source: 'click' | 'enter', owner?: ComposerOccurrenceId): boolean {
+    const shared = this.sharedDraft
+    const reason = shared?.blockReason
+    const restoring = reason === 'downloading'
+    if (reason && reason !== 'uploading' && !restoring) return false
+    const uploads = this.deps.fileUploads?.()
+    const ids = this.attachmentIds
+    const tracked = new Set(ids.filter(id => uploads?.getSnapshot()[id] !== undefined))
+    const statuses = () => this.attachmentIds.filter(id => restoring || tracked.has(id)).map(id => uploads?.getSnapshot()[id]?.status)
+    if (!reason && !statuses().includes('uploading')) return false
+
+    const turn = mode === 'steer' ? this.activeTurn() : undefined
+    const authorization = shared?.authorizationSignal
+    const cleanups: (() => void)[] = []
+    const pending = {
+      owner, revision: this.rev, ids, restoring,
+      release: () => {
+        this.pendingSend = undefined
+        for (const off of cleanups) off()
+      },
+    }
+    const fail = (cause: 'sendCancelled' | 'disconnected' | 'turnChanged') => {
+      if (this.pendingSend !== pending) return
+      this.cancelPendingSend()
+      shared?.revealFailure()
+      const message = shared?.blockReason === 'missing' || shared?.blockReason === 'conflict'
+        ? this.deps.draftGuard?.() : this.deps.attachmentFailure?.(cause)
+      if (message) this.notify('error', message)
+    }
+    const disconnected = () => { fail('disconnected') }
+    let flushed = !shared || shared.legacy
+    const check = () => {
+      if (this.pendingSend !== pending) return
+      const view = shared?.view.getSnapshot()
+      const states = statuses()
+      if (mode === 'steer' && this.deps.events && (turn === undefined || this.activeTurn() !== turn)) {
+        fail('turnChanged')
+        return
+      }
+      if (authorization?.aborted || this.offline() || !navigator.onLine) { disconnected(); return }
+      if (this.deps.composerBlock?.() || this.editingQueue || this.deps.session?.().removed
+        || view?.recovering || view?.status === 'error' || view?.status === 'conflict' || view?.status === 'unknown'
+        || states.some(status => status === 'error' || status === undefined)) {
+        fail('sendCancelled')
+        return
+      }
+      if (!flushed || states.includes('uploading')) return
+      if (shared?.blocked || this.editor.isComposing() || this.compositionReconcilePending) { fail('sendCancelled'); return }
+      pending.release()
+      // Do not publish an editable idle state between the final check and the submit transaction.
+      this.submit(mode, source, owner)
+      if (this.snapshot.waitingForAttachments) this.publish()
+    }
+    this.pendingSend = pending
+    if (uploads) cleanups.push(uploads.subscribe(check))
+    if (shared) cleanups.push(shared.view.subscribe(check))
+    if (mode === 'steer' && this.deps.events) cleanups.push(this.deps.events.subscribe(check))
+    authorization?.addEventListener('abort', disconnected)
+    window.addEventListener('offline', disconnected)
+    cleanups.push(() => {
+      authorization?.removeEventListener('abort', disconnected)
+      window.removeEventListener('offline', disconnected)
+    })
+    this.publish()
+    check()
+    if (this.pendingSend === pending && shared && !flushed) {
+      void shared.flush().then(() => { flushed = true; check() }, () => { fail('sendCancelled') })
+    }
+    return true
+  }
+
+  /**
    * Enter adjudication + submit transaction + default sink with the draft, its
    * reference chips, and its attachments as the user sent them. Effects fan
    * out from the machine; this method only feeds the event. Lock entry
@@ -615,12 +725,19 @@ export class SessionInputShell implements SessionInput {
    * @param allowEmpty - explicitly admit empty continuation input through the default sink.
    */
   submit(mode: InputSubmitMode = 'queue', source?: 'click' | 'enter', composerId?: ComposerOccurrenceId, allowEmpty = false): void {
-    if (this.disposed || this.offline()) return
+    if (this.disposed || this.offline() || this.pendingSend) return
     // One submission handler: while a queue row occupies the composer, the
     // gesture delivers that row and never runs the ordinary submit machine.
     if (this.editingQueue) { this.deps.queueEditorSubmit?.(mode); return }
+    if (source && (this.attachmentIds.length || this.sharedDraft?.blockReason === 'downloading')
+      && this.snapshot.phase === 'plain' && !this.snapshot.draft.trimStart().startsWith('/')
+      && this.waitForAttachments(mode, source, composerId)) return
     const blocked = this.deps.draftGuard?.()
-    if (blocked !== undefined) { this.notify('error', blocked); return }
+    if (blocked !== undefined) {
+      if (this.sharedDraft?.blockReason === 'conflict') this.sharedDraft.revealConflict()
+      this.notify('error', blocked)
+      return
+    }
     const timestamp = Date.now()
     let state: MessageSubmissionState | undefined
     if (this.snapshot.phase === 'plain' && (this.snapshot.draft.trim() !== '' || this.attachmentIds.length > 0)) {
@@ -881,6 +998,7 @@ export class SessionInputShell implements SessionInput {
    */
   dispose(): readonly DraftAttachmentId[] {
     if (this.disposed) return []
+    this.pendingSend?.release()
     const retained = this.attachmentIds
     this.attachmentIds = []
     this.disposed = true
@@ -1016,6 +1134,7 @@ export class SessionInputShell implements SessionInput {
   ): void {
     this.notifySubmission(attempt.submission)
     const { occurrences, quotes, attachmentIds } = attempt
+    const turn = mode === 'steer' && attachmentIds.length ? this.activeTurn() : undefined
     const inputTriggers = this.deps.inputTriggers?.()
     const prompt = serializeDraftPrompt(snapshotDraft(draft, occurrences, undefined, quotes), async (source, ref) => {
       if (inputTriggers === undefined) throw new Error(`no serializer for reference source "${source}"`)
@@ -1027,9 +1146,11 @@ export class SessionInputShell implements SessionInput {
         this.settleSink(attempt, Promise.resolve({ kind: 'success' }))
         return
       }
+      const options: [SerializedPrompt['quoteRanges']?, SessionSeq?] = []
+      if (quoteRanges !== undefined) options[0] = quoteRanges
+      if (turn !== undefined) options[1] = turn
       this.settleSink(attempt, this.deps.defaultSink(
-        text, attachmentIds, mode, attempt.signal, () => { this.acceptSink(attempt) },
-        ...quoteRanges === undefined ? [] : [quoteRanges],
+        text, attachmentIds, mode, attempt.signal, () => { this.acceptSink(attempt) }, ...options,
       ))
     }
     if (!(prompt instanceof Promise)) { send(prompt); return }
@@ -1160,6 +1281,7 @@ export class SessionInputShell implements SessionInput {
       attachmentIds: this.attachmentIds,
       draftRev: this.rev,
       phase: core.phase,
+      ...(this.pendingSend ? { waitingForAttachments: true } : {}),
       ...(sendingAttempt === undefined ? {} : { sendingAttempt }),
       ...(core.claim !== undefined ? { claim: core.claim } : {}),
       occurrences: this.projection.occurrences,
@@ -1168,6 +1290,9 @@ export class SessionInputShell implements SessionInput {
   }
 
   private publish(): void {
+    const pending = this.pendingSend
+    if (pending && (this.rev !== pending.revision || this.attachmentIds !== pending.ids
+      || this.core.state.phase !== 'plain' || this.editingQueue)) pending.release()
     const next = this.compose()
     this.state.set(next)
     const draft = this.draftSnapshot

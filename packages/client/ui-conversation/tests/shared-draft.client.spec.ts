@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { randomUUID } from 'node:crypto'
+import type { MutableSessionEventSource } from '@deepseek-ai/dsh-api-session-controller/client'
 import type {
   SessionDraftBlobRequest as BlobRequest, SessionDraftValue as Frame, SessionWriteDraftRequest as Write,
 } from '@deepseek-ai/dsh-api-session-controller/types'
@@ -9,7 +10,7 @@ import type { FileUploadValue } from '@deepseek-ai/dsh-client-file-upload/client
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { makeTranslate, RemoteError, SlotTestRuntime, StaticRemoteAccess } from '@deepseek-ai/dsh-client-test-runtime'
 import { InputTriggerService } from '@deepseek-ai/dsh-client-ui-input-trigger/client'
-import type { SessionId } from '@deepseek-ai/dsh-session/types'
+import { SessionSeq, type SessionId } from '@deepseek-ai/dsh-session/types'
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import type { DraftSnapshot } from '../src/client/contract/draft-editor.ts'
 import { ComposerBlockRegistry } from '../src/client/input/blocks.ts'
@@ -865,14 +866,19 @@ it('accepts peer edits without echo, ignoring old and repeated snapshots', async
 
 it('keeps both conflicting replacements until the user chooses the peer version', async () => {
   const peer = host('初稿')
-  const { shell, hub, id } = await client(peer)
+  const { shell, hub, id, prompt } = await client(peer)
   await vi.waitFor(() => { expect(shell.snapshot.draft).toBe('初稿') })
   shell.setDraft('甲替换全文')
   peer.advance({ document: documentOf('乙替换全文') })
   await hub.flushDraft(id).catch(() => {})
   expect(shell.sharedDraft?.view.getSnapshot()).toMatchObject({ status: 'conflict',
     conflict: { local: '甲替换全文', remote: '乙替换全文', sent: false } })
+  const previousReveal = shell.sharedDraft!.view.getSnapshot().reveal ?? 0
+  shell.submit('queue', 'click')
+  expect(shell.sharedDraft!.view.getSnapshot().reveal).toBeGreaterThan(previousReveal)
+  expect(shell.notices.getSnapshot()?.text).toBe(zh['shared.conflict'])
   await shell.sharedDraft!.resolve('remote')
+  expect(prompt).not.toHaveBeenCalled()
   expect(shell.snapshot.draft).toBe('乙替换全文')
   expect(contents(peer.current).draft.text).toBe('乙替换全文')
 })
@@ -964,12 +970,206 @@ it('rehydrates a remote image and file in order with local previews and fresh up
   expect(prompt.mock.calls[0]![7]).toBe(4)
 })
 
+describe('pending image send', () => {
+  async function imageDraft(slower: 'draft' | 'message', count = 1) {
+    const peer = host('带图')
+    vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:pending')
+    const c = await client(peer)
+    await vi.waitFor(() => { expect(c.shell.snapshot.draft).toBe('带图') })
+    const gate = Promise.withResolvers<undefined>()
+    onTestFinished(() => { gate.resolve(undefined) })
+    if (slower === 'draft') {
+      const send = peer.rpc.draftBlob.getMockImplementation()!
+      peer.rpc.draftBlob.mockImplementationOnce(async (request) => { await gate.promise; return send(request) })
+    } else {
+      const upload = vi.mocked(c.runtime.fileUpload.uploadImage)
+      const send = upload.getMockImplementation()!
+      upload.mockImplementationOnce(async (...args) => { await gate.promise; return send(...args) })
+    }
+    const files = Array.from({ length: count }, (_, index) => new File(['abc'], `pic${index}.png`, { type: 'image/png' }))
+    const images = c.root.createDrafts(c.id, files, true)
+    const image = images[0]!
+    expect(c.shell.addAttachments(images.map(item => item.id))).toBe(true)
+    const flush = c.hub.flushDraft(c.id).then(() => ({ ok: true as const }), (error: unknown) => ({ ok: false as const, error }))
+    await vi.waitFor(() => {
+      expect(peer.rpc.draftBlob).toHaveBeenCalledOnce()
+      expect(c.root.fileUploads.getSnapshot()[image.id]?.status).toBe(slower === 'draft' ? 'ready' : 'uploading')
+      expect(contents(peer.current).attachments[0]?.loaded).toBe(slower === 'draft' ? 0 : 3)
+    })
+    if (slower === 'draft') expect(c.shell.sharedDraft?.view.getSnapshot().pending).toMatchObject(images.map(({ id }) => ({ id })))
+    const finish = async (failure?: Error) => {
+      if (failure) gate.reject(failure)
+      else gate.resolve(undefined)
+      const result = await flush
+      if (!result.ok) throw result.error
+      await c.runtime.flush()
+    }
+    return { ...c, peer, images, finish }
+  }
+
+  it.each([['draft', 'click'], ['message', 'enter'], ['draft', 'enter'], ['message', 'click']] as const)(
+    'waits for the %s upload after %s and sends the confirmed revision once', async (slower, gesture) => {
+      const { shell, prompt, peer, finish } = await imageDraft(slower)
+      vi.useFakeTimers()
+      try {
+        shell.submit('queue', gesture)
+        shell.submit('queue', 'enter')
+        await vi.advanceTimersByTimeAsync(15_000)
+      } finally { vi.useRealTimers() }
+      expect(shell.notices.getSnapshot()?.level).not.toBe('error')
+      expect(shell.snapshot.waitingForAttachments).toBe(true)
+      expect(prompt).not.toHaveBeenCalled()
+      await finish()
+      await vi.waitFor(() => { expect(shell.snapshot.draft).toBe('') })
+      expect(prompt).toHaveBeenCalledOnce()
+      expect(prompt.mock.calls[0]![0]).toEqual([{ type: 'file', receiptId: 'local-image' }, { type: 'text', text: '带图' }])
+      expect(prompt.mock.calls[0]![7]).toBe(peer.current.version)
+      expect(prompt.mock.calls[0]![8]).toBe(peer.generation)
+    },
+  )
+
+  it.each(['cancel', 'edit', 'disconnect'])('drops the original request on %s while a message receipt is pending', async (action) => {
+    const { shell, hub, prompt, finish } = await imageDraft('message')
+    shell.submit('queue', 'click')
+    expect(shell.snapshot.waitingForAttachments).toBe(true)
+    if (action === 'cancel') shell.cancelPendingSend()
+    else if (action === 'edit') shell.setDraft('不要发送')
+    else hub.suspendDraftAuthorization()
+    await finish()
+    expect(shell.snapshot.waitingForAttachments).not.toBe(true)
+    expect(prompt).not.toHaveBeenCalled()
+    expect(shell.snapshot.draft).toBe(action === 'edit' ? '不要发送' : '带图')
+  })
+
+  it('does not send a remote replacement which arrives during a pending image send', async () => {
+    const { shell, peer, prompt, finish } = await imageDraft('message')
+    shell.submit('queue', 'enter')
+    expect(shell.snapshot.waitingForAttachments).toBe(true)
+    peer.emit(peer.advance({ document: documentOf('另一端的正文', contents(peer.current).attachments) }))
+    await vi.waitFor(() => { expect(shell.snapshot.draft).toBe('另一端的正文') })
+    await finish()
+    expect(shell.snapshot.waitingForAttachments).not.toBe(true)
+    expect(prompt).not.toHaveBeenCalled()
+    expect(shell.snapshot.draft).toBe('另一端的正文')
+  })
+
+  async function pendingSteer() {
+    const draft = await imageDraft('message')
+    const { runtime, shell, id } = draft
+    const events = runtime.sessions.binding(id)!.eventSource as MutableSessionEventSource
+    events.append({ type: 'event', event: { type: 'turn/start', seq: SessionSeq(1), time: 1, data: { turn: 1 } } })
+    await runtime.sessions.updateSessionSnapshot(id, (state) => { state.blank = false; state.running = true })
+    shell.submit('steer', 'click')
+    expect(shell.snapshot.waitingForAttachments).toBe(true)
+    return { ...draft, events }
+  }
+
+  it('binds a delayed image steer to the original turn even with repeated queue gestures', async () => {
+    const { shell, prompt, finish } = await pendingSteer()
+    shell.submit('queue', 'enter')
+    await finish()
+    await vi.waitFor(() => { expect(prompt).toHaveBeenCalledOnce() })
+    expect(prompt.mock.calls[0]![1]).toBe('steer')
+    expect(prompt.mock.calls[0]![4]).toEqual({ startSeq: SessionSeq(1) })
+  })
+
+  it('never steers a pending image into the next turn even if running stays true', async () => {
+    const { events, shell, prompt, finish } = await pendingSteer()
+    events.append({ type: 'event', event: {
+      type: 'turn/end', seq: SessionSeq(2), time: 2, data: { turn: 1, reason: { kind: 'completed' } },
+    } })
+    events.append({ type: 'event', event: { type: 'turn/start', seq: SessionSeq(3), time: 3, data: { turn: 2 } } })
+    await finish()
+    await vi.waitFor(() => { expect(shell.notices.getSnapshot() || prompt.mock.calls.length).toBeTruthy() })
+    expect(prompt).not.toHaveBeenCalled()
+    expect(shell.notices.getSnapshot()?.text).toBe(zh['shared.turnChanged'])
+    expect(shell.snapshot.waitingForAttachments).not.toBe(true)
+    expect(shell.snapshot.draft).toBe('带图')
+  })
+
+  it.each(['send', 'cancel', 'edit'])('waits for a remote image download and its local receipt before delivery (%s)', async (action) => {
+    const peer = host('远端图片', [attachment('remote.png', 'image/png')])
+    vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:remote')
+    const gate = Promise.withResolvers<undefined>()
+    const download = peer.rpc.draftBlob.getMockImplementation()!
+    peer.rpc.draftBlob.mockImplementationOnce(async (request) => { await gate.promise; return download(request) })
+    const { shell, prompt, runtime } = await client(peer)
+    const receipt = Promise.withResolvers<undefined>()
+    onTestFinished(() => { gate.resolve(undefined); receipt.resolve(undefined) })
+    await vi.waitFor(() => { expect(peer.rpc.draftBlob).toHaveBeenCalledOnce() })
+    const upload = vi.mocked(runtime.fileUpload.uploadImage)
+    const send = upload.getMockImplementation()!
+    upload.mockImplementationOnce(async (...args) => { await receipt.promise; return send(...args) })
+    expect(shell.snapshot.draft).toBe('远端图片')
+    expect(shell.snapshot.attachmentIds).toEqual([])
+    shell.submit('queue', 'click')
+    expect(prompt).not.toHaveBeenCalled()
+    expect(shell.snapshot.waitingForAttachments).toBe(true)
+    if (action === 'cancel') shell.cancelPendingSend()
+    if (action === 'edit') shell.setDraft('新文字')
+    gate.resolve(undefined)
+    await vi.waitFor(() => { expect(upload).toHaveBeenCalledOnce() })
+    expect(shell.snapshot.waitingForAttachments === true).toBe(action === 'send')
+    expect(prompt).not.toHaveBeenCalled()
+    receipt.resolve(undefined)
+    if (action !== 'send') {
+      await runtime.flush()
+      expect(prompt).not.toHaveBeenCalled()
+      expect(shell.snapshot.draft).toBe(action === 'edit' ? '新文字' : '远端图片')
+      return
+    }
+    await vi.waitFor(() => { expect(shell.snapshot.draft).toBe('') })
+    expect(prompt).toHaveBeenCalledOnce()
+    expect(prompt.mock.calls[0]![0]).toEqual([{ type: 'file', receiptId: 'local-image' }, { type: 'text', text: '远端图片' }])
+  })
+
+  it('does not send a revised caption even when a delayed shared upload finishes normally', async () => {
+    const { shell, peer, prompt, finish } = await imageDraft('draft')
+    shell.submit('queue', 'click')
+    expect(shell.snapshot.waitingForAttachments).toBe(true)
+    shell.setDraft('新文字')
+    await finish()
+    expect(shell.snapshot.waitingForAttachments).not.toBe(true)
+    expect(prompt).not.toHaveBeenCalled()
+    expect(contents(peer.current)).toMatchObject({ draft: { text: '新文字' }, attachments: [{ loaded: 3 }] })
+  })
+
+  it('cancels on shared upload failure and keeps a successful retry separate from sending', async () => {
+    const { shell, peer, prompt, finish, runtime } = await imageDraft('draft')
+    shell.submit('queue', 'enter')
+    expect(shell.snapshot.waitingForAttachments).toBe(true)
+    await expect(finish(new Error('shared upload failed'))).rejects.toThrow('shared upload failed')
+    await runtime.flush()
+    expect(shell.snapshot.waitingForAttachments).not.toBe(true)
+    expect(shell.notices.getSnapshot()?.text).toBe(zh['shared.sendCancelled'])
+    await shell.sharedDraft!.retry()
+    await runtime.flush()
+    expect(contents(peer.current).attachments[0]?.loaded).toBe(3)
+    expect(shell.snapshot.draft).toBe('带图')
+    expect(prompt).not.toHaveBeenCalled()
+  })
+
+  it('ignores a late completion after removing one of two images while waiting', async () => {
+    const { shell, peer, prompt, finish, root, images } = await imageDraft('draft', 2)
+    shell.submit('queue', 'click')
+    expect(shell.snapshot.waitingForAttachments).toBe(true)
+    expect(shell.removeAttachment(images[0]!.id)).toBe(true)
+    root.releaseDraftAttachment(images[0]!.id)
+    await finish()
+    expect(shell.snapshot.waitingForAttachments).not.toBe(true)
+    expect(shell.snapshot.attachmentIds).toEqual([images[1]!.id])
+    expect(contents(peer.current).attachments).toMatchObject([{ name: 'pic1.png', loaded: 3 }])
+    expect(prompt).not.toHaveBeenCalled()
+  })
+})
+
 it('blocks partial sends while the peer only has an upload placeholder', async () => {
   const peer = host('不能漏发', [attachment('notes.txt', 'text/plain', false)])
   const { shell, prompt, hub, id } = await client(peer)
-  await vi.waitFor(() => { expect(shell.sharedDraft?.view.getSnapshot().status).toBe('uploading') })
+  await vi.waitFor(() => { expect(shell.sharedDraft?.view.getSnapshot().pending?.[0]?.missing).toBe(true) })
   expect(hub.hasDraftContent(id)).toBe(true)
   shell.submit('queue')
+  expect(shell.notices.getSnapshot()?.text).toBe(zh['shared.missing'])
   await hub.flushDraft(id).catch(() => {})
   expect(prompt).not.toHaveBeenCalled()
   expect(shell.snapshot.draft).toBe('不能漏发')

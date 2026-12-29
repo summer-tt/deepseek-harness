@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { chromium, type Page, type WebSocketRoute } from 'playwright'
 import { expect, it, onTestFinished } from 'vitest'
 import { brandString } from '@deepseek-ai/dsh-brand'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { launchWebScaffold, watchConsole, type LaunchOptions, type WebScaffold } from './scaffold.ts'
 import { newEnglishPage } from './support.ts'
@@ -47,7 +48,7 @@ async function windows(options: LaunchOptions = {}, prepare?: (page: Page) => Pr
     await page.getByText(title, { exact: true }).first().hover({ timeout: 15_000 })
     expect(await selected(page)).toBeUndefined()
   }))
-  return { scaffold, workspace, pages, check: (disconnected = false) => {
+  return { scaffold, workspace, pages, seed, check: (disconnected = false) => {
     for (const check of checks) {
       expect(check.pageErrors).toEqual([])
       expect(check.warnings.filter(message => !disconnected || !/^\[connection\] connection lost, retry #\d+$/.test(message))).toEqual([])
@@ -441,6 +442,87 @@ it('preserves Chinese text and UTF-16 cursor offsets across edits from either br
   await editor(first).press('End')
   await first.keyboard.insertText('，继续')
   await expectInput(other, '中文🌱共享草稿，继续')
+  check()
+})
+
+async function pasteRedImage(page: Page) {
+  const image = await readFile(new URL('../../../snapshots/session/read-image/workspace/red.png', import.meta.url))
+  await editor(page).evaluate((el, bytes) => {
+    const clipboardData = new DataTransfer()
+    clipboardData.items.add(new File([new Uint8Array(bytes)], 'red.png', { type: 'image/png' }))
+    el.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }))
+  }, [...image])
+}
+
+it.each(['draftBlob', 'uploadFileBinary'] as const)('waits for a pasted image when %s finishes last', async (last) => {
+  const { scaffold, pages: [page], seed, check } = await replay('Initial answer', 'Image received')
+  const source = seed.agent.session
+  source.append('turn/start', { turn: 1 })
+  source.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'Source' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
+  source.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  await scaffold.ctx.sessionController.rename({ sessionId: seed.agent.id, title: 'DraftSource' })
+  const id = await create(page)
+  await editor(page).fill('Initial message')
+  await send(scaffold, page, id)
+  const input = editor(page)
+  await input.click()
+  await page.keyboard.insertText('Compare @DraftSource')
+  await page.getByRole('option', { name: /DraftSource/ }).click({ timeout: 10_000 })
+  const reference = input.locator('[data-composer-chip]')
+  await expect.poll(() => reference.allTextContents()).toEqual(['DraftSource'])
+  await page.setViewportSize({ width: 390, height: 844 })
+
+  const release = Promise.withResolvers<undefined>()
+  const thumb = page.locator('button', { has: page.getByRole('img', { name: 'red.png' }) })
+  const sendButton = page.getByRole('button', { name: 'Send message', exact: true })
+  const cancel = page.getByRole('button', { name: 'Cancel send', exact: true })
+  const prompts: string[] = []
+  page.on('request', (request) => {
+    if (new URL(request.url()).pathname.endsWith('/api/session/prompt')) prompts.push(request.postData() ?? '')
+  })
+  let held = false
+  await page.route(url => url.pathname.endsWith(`/api/session/${last}`), async (route) => {
+    held = true
+    await release.promise
+    await route.continue()
+  })
+  try {
+    const first = last === 'draftBlob' ? 'uploadFileBinary' : 'draftBlob'
+    const completed = page.waitForResponse(response => new URL(response.url()).pathname.endsWith(`/api/session/${first}`), { timeout: 10_000 })
+    await pasteRedImage(page)
+    expect((await completed).ok()).toBe(true)
+    await expect.poll(() => held, { timeout: 10_000 }).toBe(true)
+    if (last === 'uploadFileBinary') await page.locator('[data-draft-status="synced"]').waitFor({ state: 'attached', timeout: 10_000 })
+    expect.soft(await thumb.getAttribute('aria-busy', { timeout: 5000 })).toBe('true')
+    if (last === 'draftBlob') await sendButton.click({ timeout: 5000 })
+    else await input.press('Enter')
+    const output = process.env.DSH_UI_REVIEW_OUTPUT
+    if (output && last === 'draftBlob') await page.screenshot({ path: join(output, 'image-wait.png') })
+    await cancel.waitFor({ timeout: 5000 })
+    await input.press('Enter')
+    expect(await cancel.isVisible()).toBe(true)
+    expect(await reference.allTextContents()).toEqual(['DraftSource'])
+    expect(prompts).toHaveLength(0)
+    if (last === 'uploadFileBinary') {
+      await cancel.click()
+      await sendButton.waitFor({ timeout: 5000 })
+    }
+  } finally {
+    release.resolve(undefined)
+  }
+  if (last === 'uploadFileBinary') {
+    await expect.poll(() => thumb.getAttribute('aria-busy', { timeout: 5000 })).toBe('false')
+    expect(await reference.allTextContents()).toEqual(['DraftSource'])
+    expect(prompts).toHaveLength(0)
+    await sendButton.click()
+  }
+  await page.getByText('Image received', { exact: true }).first().waitFor({ timeout: 15_000 })
+  await expectInput(page, '')
+  expect(prompts).toHaveLength(1)
+  expect(prompts[0]).toContain(id)
+  expect(prompts[0]).toContain('Compare')
+  expect(prompts[0]).toContain('DraftSource')
+  expect(prompts[0]).toContain('receiptId')
   check()
 })
 
