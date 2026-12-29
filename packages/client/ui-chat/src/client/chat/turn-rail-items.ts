@@ -9,6 +9,7 @@
 import type {} from '@deepseek-ai/dsh-session-turn-outline/client'
 import { SessionSeq } from '@deepseek-ai/dsh-session/types'
 import type { TurnNavigationItem } from '../contract/snapshot.ts'
+import { scrollport } from './history-position.ts'
 
 /** One rail mark: a loaded Turn scrolls to its row; an unloaded one pages history through its seq first. */
 export interface TurnRailItem {
@@ -91,6 +92,22 @@ export function mergeTurnRailItems(
   return [...byTurn.values()].sort((left, right) => left.turn - right.turn)
 }
 
+/** A virtualized prompt can be absent while later rows of its Turn are visible. */
+function promptAbove(list: HTMLElement, item: TurnRailItem): boolean {
+  const port = scrollport(list)
+  const bounds = port.getBoundingClientRect()
+  const rows = list.querySelectorAll<HTMLElement>(`[data-chat-turn="${String(item.turn)}"]:not([hidden]):not([hidden] *)`)
+  let visible = false
+  for (const row of rows) {
+    const box = row.getBoundingClientRect()
+    if (item.anchor.kind === 'loaded' && (row.dataset.chatNodeKey === item.anchor.key || row.dataset.chatAnchorKey === item.anchor.key)) {
+      return box.height > 0 && box.bottom <= bounds.top
+    }
+    if (box.bottom > bounds.top && box.top < bounds.bottom && box.height > 0) visible = true
+  }
+  return visible
+}
+
 /**
  * Resolve one keyboard turn command against the ordered rail.
  * Adjacent commands follow array order so turn-number gaps stay navigable;
@@ -99,18 +116,22 @@ export function mergeTurnRailItems(
  * @param items - merged rail items in ascending turn order.
  * @param activeTurn - current reading turn, or null when not yet established.
  * @param command - relative or boundary navigation command.
+ * @param list - current transcript, omitted while stepping from a pending destination.
  * @returns the target rail item, or undefined when no turn is reachable.
  */
 export function resolveTurnRailCommand(
   items: readonly TurnRailItem[],
   activeTurn: number | null,
   command: TurnRailCommand,
+  list?: HTMLElement | null,
 ): TurnRailItem | undefined {
   if (items.length === 0) return undefined
   if (command === 'first') return items[0]
   if (command === 'last') return items.at(-1)
   if (activeTurn === null) return undefined
   const exact = items.findIndex(item => item.turn === activeTurn)
+  const current = items[exact]
+  if (command === 'previous' && current && list && promptAbove(list, current)) return current
   if (exact !== -1) return items[exact + (command === 'previous' ? -1 : 1)]
   if (command === 'next') return items.find(item => item.turn > activeTurn)
   for (let index = items.length - 1; index >= 0; index -= 1) {

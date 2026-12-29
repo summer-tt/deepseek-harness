@@ -205,6 +205,8 @@ Fold coordination is viewport-local: fold batches, bottom space, and idle callba
 
 The turn rail mounts only visible marks, overscan, and the focused mark's neighbors. Its fixed pitch and observed viewport size determine scroll offsets without reading the DOM scroll extent. Initial placement waits for the body's restored active Turn and the rail's first usable viewport size. The ref controls activate a Turn or scroll the rail independently.
 
+When the current prompt has scrolled entirely above the transcript, the previous-turn shortcut returns to that prompt first. If any part of the prompt remains visible, the shortcut moves to the preceding Turn. The next-turn shortcut always advances to the next available Turn.
+
 While the pointer is outside the rail, automatic follow keeps the rail still when the active mark's center is inside the fade-free band and centers it after it leaves that band. Previews follow pointer movement or focus; marks scrolling under a stationary pointer do not select another preview.
 
 <details>

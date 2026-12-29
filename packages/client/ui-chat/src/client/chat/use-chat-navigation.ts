@@ -258,15 +258,17 @@ export class ChatNavigation {
    * inert; repeating the pending target does not issue another request.
    * @param rail - merged rail items in ascending turn order.
    * @param activeTurn - reading turn reported by the committed view.
-   * @param command - relative or boundary navigation command.
+    * @param command - relative or boundary navigation command.
+    * @param list - live transcript for checking whether the current prompt has scrolled out of view.
    */
   readonly navigateTurn = (
     rail: readonly TurnRailItem[],
     activeTurn: number | null,
     command: TurnRailCommand,
+    list?: HTMLElement | null,
   ): void => {
     const pendingTurn = this.jump?.turn ?? this.previewJump?.turn ?? null
-    const item = resolveTurnRailCommand(rail, pendingTurn ?? activeTurn, command)
+    const item = resolveTurnRailCommand(rail, pendingTurn ?? activeTurn, command, pendingTurn === null ? list : null)
     if (item === undefined || item.turn === pendingTurn) return
     this.navigateToTurn(item)
   }

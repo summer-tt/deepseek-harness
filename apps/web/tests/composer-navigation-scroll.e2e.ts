@@ -398,6 +398,13 @@ describe('web e2e: composer navigation scroll', () => {
       await jumpToBottom('middle')
       const bottom = await jumpToBottom('bottom')
 
+      const { after: prompt } = await pressComposerKey(page, TURN_PREVIOUS)
+      expect(prompt.marks.find(mark => mark.y >= 0)?.turn).toBe(String(fixture.turns))
+      expect(prompt.top).toBeLessThan(bottom.top - bottom.height)
+      const { after: previous } = await pressComposerKey(page, TURN_PREVIOUS)
+      expect(previous.top).toBeLessThanOrEqual(TOLERANCE)
+      await jumpToBottom('previous prompt')
+
       await page.locator('[data-conversation-scroll]').getByText(fixture.markers.assistant(fixture.turns)).evaluate((element) => {
         element.append(' Additional response text.'.repeat(100))
       })

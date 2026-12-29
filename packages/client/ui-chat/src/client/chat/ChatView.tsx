@@ -533,10 +533,12 @@ export function ChatView({
         return
       }
       if (liveRegion === undefined) {
-        scroll.navigateTurn(displayedItems, scroll.activeTurn, command)
+        scroll.navigateTurn(displayedItems, scroll.activeTurn, command, liveListRef.current)
         return
       }
-      const item = resolveTurnRailCommand(displayedItems, regionTurn, command)
+      const list = regionListRef.current
+      const turn = command === 'previous' && list ? pagePosition(list, liveRegion.window)?.historyPage?.turn ?? regionTurn : regionTurn
+      const item = resolveTurnRailCommand(displayedItems, turn, command, list)
       if (item !== undefined) navigate(item)
     }
   })
