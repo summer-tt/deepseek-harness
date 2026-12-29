@@ -139,21 +139,69 @@ function launch(
   const spawnSync = vi.fn(() => ({ status: 0, stdout: '', stderr: '' }))
   const systemctlQuery = overrides.systemctlQuery ?? query
   const result = launchLinuxScope(request, { TARGET: 'yes' }, ['--expand-environment=no'], {
+    ...overrides,
     spawn: overrides.spawn ?? spawn as never,
     spawnSync: overrides.spawnSync ?? spawnSync as never,
     ...systemctlQuery === undefined ? {} : { systemctlQuery },
     systemdRun: overrides.systemdRun ?? '/bin/systemd-run',
     systemctl: overrides.systemctl ?? '/bin/systemctl',
     runnerInvocation: overrides.runnerInvocation ?? ['/usr/bin/node', '/runner.js'],
-    ...overrides.runnerAvailable === undefined ? {} : { runnerAvailable: overrides.runnerAvailable },
-    ...overrides.loadLinuxExecve === undefined ? {} : { loadLinuxExecve: overrides.loadLinuxExecve },
-    ...overrides.sleep === undefined ? {} : { sleep: overrides.sleep },
   })
   const requestPath = options?.env?.[SUBPROCESS_RUNNER_ENV]
   if (requestPath === undefined) throw new Error('launch did not publish a request locator')
   directories.push(linuxLaunchFilesFromLocator(requestPath).directory)
   return { child, result, requestPath, spawn, spawnSync, options }
 }
+
+describe.skipIf(process.platform !== 'linux')('systemd 239 scope after ordinary process exit', () => {
+  it.each([
+    ['empty', true], ['empty subtree', true], ['populated', false], ['nested PID', false],
+    ['missing descendant file', false], ['missing path', false], ['wrong unit', false],
+    ['parent traversal', false], ['linked directory', false], ['linked process file', false],
+    ['malformed process file', false], ['positive task count', false], ['launcher running', false],
+  ] as const)('%s', async (scenario, release) => {
+    const cgroupRoot = mkdtempSync(join(tmpdir(), 'dsh-cgroup-'))
+    directories.push(cgroupRoot)
+    const manager = '/user.slice/user-1000.slice/user@1000.service'
+    const runSync = recordingSystemctl()
+    let polls = 0
+    let group = ''
+    const launched = launch(async (_command, args) => {
+      if (++polls === 4) return unitState('loaded', 'inactive')
+      const response = activeUnitWithTasks(scenario === 'positive task count' ? '1' : '[not set]')
+      if (args.includes('--property=ControlGroup')) response.stdout += `ControlGroup=${group}\n`
+      return response
+    }, { cgroupRoot, spawnSync: runSync as never, sleep: async () => {} })
+    const flag = launched.spawn.mock.calls[0]?.[1].find(arg => arg.startsWith('--unit='))
+    if (!flag) throw new Error('missing scope unit')
+    const unit = `${flag.slice('--unit='.length)}.scope`
+    group = `${manager}/${unit}`
+    if (scenario === 'wrong unit') group += '.other.scope'
+    if (scenario === 'parent traversal') group = `${manager}/../${unit}`
+    const directory = join(cgroupRoot, group)
+    const nested = join(directory, 'child', 'grandchild')
+    mkdirSync(scenario === 'empty' ? directory : nested, { recursive: true })
+    const members = join(directory, 'cgroup.procs')
+    if (scenario === 'linked process file') symlinkSync(join(nested, 'cgroup.procs'), members)
+    else if (scenario === 'malformed process file') writeFileSync(members, 'unknown\n')
+    else writeFileSync(members, scenario === 'populated' ? '42\n' : '')
+    if (scenario !== 'empty') {
+      writeFileSync(join(directory, 'child', 'cgroup.procs'), '')
+      if (scenario !== 'missing descendant file') writeFileSync(join(nested, 'cgroup.procs'), scenario === 'nested PID' ? '42\n' : '')
+    }
+    if (scenario === 'linked directory') symlinkSync(nested, join(directory, 'alias'))
+    if (scenario === 'missing path') group = ''
+    consumeLinuxLaunchRequest(launched.requestPath)
+    if (scenario !== 'launcher running') launched.child.exit(0, null)
+    await launched.result.owner.waitForExit()
+    if (scenario === 'launcher running') launched.child.exit(0, null)
+    await launched.result.direct
+    launched.result.owner.terminateForHostExit()
+    expect(runSync.mock.calls.map(([, args]) => args)).toEqual(release ? [['--user', 'stop', unit]] : [])
+    if (release) expect(polls).toBeLessThan(4)
+    else expect(polls).toBe(4)
+  })
+})
 
 describe('Linux native capability selection', () => {
   it.each([
