@@ -773,7 +773,11 @@ describe.skipIf(MODE === 'record')('web e2e: file and session references through
       ['identity', 'Include conversation snapshot', 'dsh-session'],
       ['context', 'Identity only', 'dsh-session-id'],
     ]) {
-      await input.locator(`[data-session-mode="${mode}"]`).click()
+      const chip = input.locator(`[data-session-mode="${mode}"]`)
+      expect(await chip.textContent()).toBe(title)
+      expect(await chip.locator('span').evaluate(label => getComputedStyle(label, '::before').content)).toBe('none')
+      expect(await chip.locator('svg').evaluate(icon => getComputedStyle(icon).fill !== 'none')).toBe(mode === 'context')
+      await chip.click()
       await page.getByText(next!, { exact: false }).last().click()
       await input.click()
       await page.keyboard.press('ControlOrMeta+A')
