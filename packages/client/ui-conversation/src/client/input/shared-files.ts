@@ -44,6 +44,7 @@ export class SharedFiles {
   /** Request fields that restrict draft operations to the known generation. */
   get identity() { return this.generation ? { draftGeneration: this.generation } : {} }
   private readonly live = new Map<string, ComposerAttachment>()
+  private readonly staged = new Set<string>()
   private readonly cached = new Set<string>()
   constructor(private readonly sessionId: SessionId, private readonly rpc: DraftRemote,
     private readonly registry: () => AttachmentRegistry, private readonly storageFailure: () => void) {}
@@ -59,7 +60,8 @@ export class SharedFiles {
     const selected = new Set(ids)
     const next = previous.filter((row) => {
       const entry = this.live.get(row.key)
-      return !entry || selected.has(entry.id)
+      // A download can finish before the editor has adopted the restored batch.
+      return !entry || this.staged.has(row.key) || selected.has(entry.id)
     })
     const known = new Set(next.map(row => this.live.get(row.key)?.id))
     for (const item of this.registry().resolveDraftAttachments(ids.filter(id => !known.has(id)))) {
@@ -90,6 +92,23 @@ export class SharedFiles {
    * @returns Whether the row has a local composer attachment.
    */
   has(row: SharedFile): boolean { return this.live.has(row.key) }
+
+  /** Only files presented to the editor can be removed by a changed selection.
+   * @param rows - Attachment rows adopted by the editor.
+   */
+  presented(rows: SharedFile[]): void {
+    for (const row of rows) this.staged.delete(row.key)
+  }
+
+  /** Restore the original upload keys for previews retained by the same page.
+   * @param keys - Shared draft keys indexed by browser attachment ID.
+   */
+  restoreBindings(keys: ReadonlyMap<DraftAttachmentId, string>): void {
+    for (const item of this.registry().resolveDraftAttachments([...keys.keys()])) {
+      const key = keys.get(item.id)
+      if (key) this.live.set(key, item)
+    }
+  }
 
   /**
    * Restage files whose browser IDs were released during queue adoption.
@@ -152,8 +171,18 @@ export class SharedFiles {
     }
   }
 
-  /** Forget local bindings and cache bookkeeping without deleting persisted files. */
-  clear(): void { this.live.clear(); this.cached.clear() }
+  private releaseStaged(key: string): void {
+    if (!this.staged.delete(key)) return
+    const item = this.live.get(key)
+    if (item) this.registry().releaseDraftAttachment(item.id)
+  }
+
+  /** Release downloads the shell never adopted, keeping persisted files intact. */
+  clear(): void {
+    for (const key of this.staged) this.releaseStaged(key)
+    this.live.clear()
+    this.cached.clear()
+  }
 
   /**
    * Remove obsolete live bindings and request deletion of their recovery copies.
@@ -163,6 +192,7 @@ export class SharedFiles {
   trim(scope: string, rows: SharedFile[]): void {
     for (const key of this.live.keys()) {
       if (rows.some(row => row.key === key)) continue
+      this.releaseStaged(key)
       this.live.delete(key)
       this.cached.delete(key)
       void files.clear(`${scope}.${key}`).catch(() => {})
@@ -205,6 +235,7 @@ export class SharedFiles {
     const [item] = this.registry().createDrafts(this.sessionId, [file], true)
     if (!item) throw new Error('Cannot stage draft attachment')
     this.live.set(row.key, item)
+    this.staged.add(row.key)
   }
 
   private async reuse(row: SharedFile, attachment: ComposerAttachment, signal: AbortSignal, current: () => boolean,

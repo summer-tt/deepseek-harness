@@ -37,6 +37,16 @@ interface Journal {
   sending?: Pending
 }
 interface Pending { requestId: SessionRequestId; mode: 'queue' | 'steer'; version: number; turn?: SessionSeq }
+/** A suspended writer handed to a replacement binding in the same page. */
+export interface ParkedDraft {
+  owner: string
+  scope: string
+  generation: string
+  writer: string
+  base: Pick<DraftFrame, 'version' | 'document'>
+  document: string
+  keys: ReadonlyMap<DraftAttachmentId, string>
+}
 /** Binds one submission to a synchronized revision and records its request ID and outcome. */
 export interface DraftDelivery {
   version: number
@@ -58,7 +68,7 @@ export class SharedDraft {
   private latest: DraftFrame | undefined
   private conflict: DraftFrame | undefined
   private scope: string | undefined
-  private readonly writer = randomUUID()
+  private writer: string = randomUUID()
   private recovered: { key: string; raw: string } | undefined
   private owner: string | undefined
   private controller: AbortController | undefined
@@ -161,6 +171,37 @@ export class SharedDraft {
   private get dirty(): boolean { return encode(this.local) !== this.base.document }
   private get busy(): boolean {
     return this.shell.editingQueue || this.shell.editor.isComposing() || !['plain', 'claimed'].includes(this.shell.snapshot.phase)
+  }
+
+  /** Retain a verified writer only while synchronization is suspended. */
+  park(): ParkedDraft | undefined {
+    const generation = this.files.generation
+    if (this.controller || !this.owner || !generation || !this.scope || this.legacy || this.base.version < 0
+      || this.sending || this.conflict || this.busy || !this.local.draft.text) return undefined
+    const keys = new Map<DraftAttachmentId, string>()
+    for (const row of this.local.attachments) {
+      const [id] = this.files.ids([row])
+      if (id) keys.set(id, row.key)
+    }
+    return { owner: this.owner, scope: this.scope, generation, writer: this.writer, base: this.base, document: encode(this.local), keys }
+  }
+
+  /** Resume local editing without enabling RPC or starting a new reader.
+   * @param parked - Writer from the same retained route and Session.
+   * @returns Whether the replacement shell adopted the writer.
+   */
+  restoreParked(parked: ParkedDraft): boolean {
+    if (this.owner || this.stopped || this.busy || this.hasContent) return false
+    this.owner = parked.owner
+    this.writer = parked.writer
+    this.files.generation = parked.generation
+    this.files.restoreBindings(parked.keys)
+    this.scope = parked.scope
+    this.base = parked.base
+    this.local = decode(parked.document)
+    this.display(this.local)
+    this.show('local')
+    return true
   }
 
   /**
@@ -453,7 +494,10 @@ export class SharedDraft {
       // Detach the DOM immediately, but let the current owner finish its pending save.
       if (this.controller && !this.sending && !this.conflict && (this.dirty || this.incomplete)) await this.flush()
     } catch { /* The journal already holds the unsynchronized content. */ }
-    finally { this.suspend() }
+    finally {
+      this.suspend()
+      this.files.clear()
+    }
   }
 
   /**
@@ -526,7 +570,8 @@ export class SharedDraft {
     if (status === 'synced' || this.conflict || this.sending) this.cancelSave()
     if (this.controller && (this.conflict || this.sending || (status === 'synced' && !this.incomplete && !this.dirty))) this.recovery.clear()
     const recovering = (this.recovery.pending || this.admission.pending) && !this.storageError && !this.sending && !this.conflict
-    if (recovering) status = this.base.version < 0 || this.recovery.prolonged || this.admission.prolonged || !navigator.onLine ? 'local' : 'syncing'
+    if (recovering) status = !this.latest || this.base.version < 0 || this.recovery.prolonged
+      || this.admission.prolonged || !navigator.onLine ? 'local' : 'syncing'
     const viewers = this.latest?.viewers ?? 0
     const pending = this.local.attachments.filter(row => (!this.legacy && !row.blobId) || !this.files.has(row))
       .map((row) => {
@@ -552,6 +597,7 @@ export class SharedDraft {
     try {
       const ids = this.files.ids(doc.attachments)
       const displaced = this.shell.adoptDraft(doc.draft, ids, this.downloading && ids.length === doc.attachments.length)
+      if (displaced) this.files.presented(doc.attachments)
       if (displaced?.length) this.files.release(displaced.filter(id => !ids.includes(id)))
     } finally { this.applying = false }
   }

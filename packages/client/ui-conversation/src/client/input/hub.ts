@@ -33,7 +33,7 @@ import { promptErrorText } from '../image-labels.ts'
 import { readConversationDraft } from '../stores.ts'
 import { SharedDraft } from './shared-draft.ts'
 import type { DraftRemote } from './shared-document.ts'
-import type { DraftDelivery } from './shared-draft.ts'
+import type { DraftDelivery, ParkedDraft } from './shared-draft.ts'
 import type { AttachmentRegistry } from './shared-files.ts'
 
 /** Structural command face for per-session popup resolution. */
@@ -132,9 +132,11 @@ export class InputHub implements SessionInputResolver {
     readonly failure?: string
   }>()
   private readonly routes = new Map<string, SessionHistoryRoute>()
+  private readonly parkedDrafts = new Map<SessionId, ParkedDraft>()
   private readonly finishing = new Map<SharedDraft, SessionId>()
   private readonly retryingReaders = new Set<string>()
   private ownerEpoch: string | undefined
+  private suspendedOwner: string | undefined
   private connected = false
   private readonly nativeChecks = new Map<SharedDraft, () => void>()
 
@@ -187,16 +189,28 @@ export class InputHub implements SessionInputResolver {
     const binding = this.mounted.get(id)
     const shared = binding?.shell.sharedDraft
     const grant = this.authorization(id)
-    if (!grant || !shared) return
+    const parked = this.parkedDrafts.get(id)
+    if (!shared || (!grant && !parked)) return
     const row = this.sessions().list.getSnapshot().byId[id]
-    if (!row || row.origin === 'subagent' || binding.session.getSnapshot().removed) return
-    const side = row.origin === 'side'
-    const route = grant.route
+    if (row?.origin === 'subagent' || binding.session.getSnapshot().removed) {
+      this.parkedDrafts.delete(id)
+      return
+    }
+    const side = row?.origin === 'side'
+    const route = grant?.route ?? this.routes.get(remoteHost(id) ?? '')
     const hosts = this.rootCtx.get('sessionHosts') as { forSession(id: SessionId): { draftScope?: string } | undefined } | undefined
     const host = route && hosts?.forSession(id)
-    shared.authorize(JSON.stringify([grant.ownerEpoch, route?.serverId,
+    const owner = JSON.stringify([grant?.ownerEpoch ?? this.suspendedOwner ?? this.ownerEpoch, route?.serverId,
       host?.draftScope ?? route?.cacheEpoch ?? route?.continuityEpoch ?? route?.routeEpoch,
-      ...(side ? ['side', row.parentId] : [])]), side)
+      ...(side ? ['side', row.parentId] : [])])
+    if (parked && route?.continuityEpoch && (grant || route.suspended)) {
+      this.parkedDrafts.delete(id)
+      if (parked.owner === owner && shared.restoreParked(parked)) {
+        const images = this.parkedImages.get(id)
+        if (images && images.ids.every(key => parked.keys.has(key))) this.parkedImages.set(id, { ...images, ids: [], visible: true })
+      }
+    }
+    if (grant && row) shared.authorize(owner, side)
   }
 
   /**
@@ -206,11 +220,13 @@ export class InputHub implements SessionInputResolver {
   authorizeDraftOwner(ownerEpoch: string): void {
     if (this.ownerEpoch === ownerEpoch) return
     // Zen can publish an already-online route before the local owner frame.
-    if (this.ownerEpoch !== undefined) {
+    if (this.ownerEpoch !== undefined || (this.suspendedOwner !== undefined && this.suspendedOwner !== ownerEpoch)) {
+      this.parkedDrafts.clear()
       for (const shared of this.finishing.keys()) shared.suspend()
       for (const { shell } of this.mounted.values()) shell.sharedDraft?.revoke()
-      this.routes.clear()
+      if (this.ownerEpoch !== undefined) this.routes.clear()
     }
+    this.suspendedOwner = undefined
     this.ownerEpoch = ownerEpoch
     for (const id of this.draftSessions()) {
       this.authorizeShared(id)
@@ -229,6 +245,7 @@ export class InputHub implements SessionInputResolver {
       if (host !== undefined && !this.routes.get(host)?.continuityEpoch) this.releaseDraftSession(id)
       else this.suspendImages(id)
     }
+    this.suspendedOwner ??= this.ownerEpoch
     this.ownerEpoch = undefined
     for (const [host, route] of this.routes) {
       if (route.continuityEpoch) this.routes.set(host, { ...route, available: false, suspended: true })
@@ -265,7 +282,10 @@ export class InputHub implements SessionInputResolver {
     for (const id of this.draftSessions()) {
       if (remoteHost(id) !== route.serverId) continue
       const shared = this.mounted.get(id)?.shell.sharedDraft
-      if (!route.available || (previous && !sameDraftRoute(previous, route))) shared?.revoke()
+      if (!route.available || (previous && !sameDraftRoute(previous, route))) {
+        this.parkedDrafts.delete(id)
+        shared?.revoke()
+      }
       if (route.available) this.authorizeShared(id)
       if (route.available && previous !== undefined && sameDraftRoute(previous, route)) this.restoreImages(id)
       else this.releaseDraftSession(id)
@@ -287,6 +307,7 @@ export class InputHub implements SessionInputResolver {
   resetDraftAuthorization(): void {
     this.connected = false
     for (const shared of this.finishing.keys()) shared.suspend()
+    this.suspendedOwner = undefined
     this.ownerEpoch = undefined
     this.routes.clear()
     for (const id of this.draftSessions()) this.removed(id)
@@ -297,6 +318,7 @@ export class InputHub implements SessionInputResolver {
    * @param id - Session that was removed or is no longer authorized.
    */
   removed(id: SessionId): void {
+    this.parkedDrafts.delete(id)
     for (const [shared, sessionId] of this.finishing) if (sessionId === id) shared.suspend()
     const shared = this.mounted.get(id)?.shell.sharedDraft
     if (shared) {
@@ -376,12 +398,17 @@ export class InputHub implements SessionInputResolver {
   }
 
   private draftSessions(): Set<SessionId> {
-    return new Set([...this.mounted.keys(), ...this.parkedImages.keys()])
+    return new Set([...this.mounted.keys(), ...this.parkedImages.keys(), ...this.parkedDrafts.keys()])
   }
 
   private detachShell(session: SessionFace, shell: SessionInputShell): void {
     const id = session.sessionId
     const shared = shell.sharedDraft
+    const host = remoteHost(id)
+    if (host && this.routes.get(host)?.suspended && this.mounted.get(id)?.shell === shell && !session.getSnapshot().removed) {
+      const parked = shared?.park()
+      if (parked) this.parkedDrafts.set(id, parked)
+    }
     if (shared && !this.finishing.has(shared)) {
       this.nativeChecks.delete(shared)
       this.finishing.set(shared, id)
@@ -676,7 +703,9 @@ export class InputHub implements SessionInputResolver {
         previousRow = current
         if (current === previous) return
         if (!current || current.origin === 'subagent') {
-          if (previous) shared.revoke()
+          if (!current && host && this.routes.get(host)?.suspended && !session.getSnapshot().removed) return
+          this.parkedDrafts.delete(sessionId)
+          shared.revoke()
         } else if (!previous || current.origin !== previous.origin || current.parentId !== previous.parentId) {
           this.authorizeShared(sessionId)
         }

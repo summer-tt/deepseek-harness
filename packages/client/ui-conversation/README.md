@@ -82,6 +82,8 @@ On the main Hero, Control+H and Control+D on Mac or Alt+Shift+H and Alt+Shift+D 
 
 Remote editors pause the draft subscription when only recent-view or draft references remain. Pending saves keep their version checks. On return, the subscription starts with the current Host revision. A `too-many-streams` refusal retries the reader with randomized backoff without canceling writes.
 
+During a temporary interruption, a verified remote Session can reopen its editable draft text in the same page before the Host answers. The offline notice has no details button unless there is additional information or an action. Changing the owner or losing sharing authorization discards the retained view. While attachments are downloading, typing cannot remove a file that the editor has yet to display.
+
 Use **Stash** in a connected new or existing composer to save unsent text and ordered attachments, including images without text. Press `Ctrl+S` to stash the current input or recall the latest entry when empty. `Ctrl+Shift+S` recalls the latest entry even with input present. `Ctrl+Alt+S` opens the picker. Check the destination before transferring to another Host. **All** includes available authorized sources. **Current workspace** matches the exact absolute path across Hosts and presets.
 
 **Apply** (`Shift+Enter` in the picker) keeps the original. **Unstash** (`Enter`) removes it after the destination saves the draft. Both protect existing input as another entry and leave the message unsent. Source Hosts store the entries independently of the active draft. A disconnected or unauthorized source may be unavailable.

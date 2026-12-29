@@ -2010,6 +2010,52 @@ it('keeps verified relay history on suspension and reopens it only on the new tr
   expect(position?.read()).toBeUndefined()
 })
 
+it('keeps the verified page through a server restart during the first resumed follow', async ({ mock, start }) => {
+  catalog(mock, PARENT)
+  const route = { ...ROUTE, continuityEpoch: 'stable-pairing' }
+  const retry = { ...route, routeEpoch: 'restarting' }
+  const resumed = { ...route, routeEpoch: 'resumed' }
+  const requests: SessionFollowRequest[] = []
+  mock.stream(FOLLOW, ([value], stream) => {
+    const request = followRequest(value)
+    requests.push(request)
+    if (request.historyRouteEpoch === retry.routeEpoch) {
+      stream.fail(Object.assign(new RemoteError('gateway/internal', 'restarting', {}), { code: 'server-restart' }))
+      return
+    }
+    stream.push(followSnapshot(page(2, request.historyRouteEpoch === resumed.routeEpoch ? 5 : 4), request))
+  })
+  const { ctx } = await start()
+  await ctx.sessions.refresh()
+  await emit(mock, 'api-session/history-owner', OWNER)
+  await emit(mock, 'api-session/history-route', route)
+  using ref = ctx.sessions.retain(PARENT, { source: 'mainView' })
+  await ref.ready
+  const { session, eventSource } = ref.binding
+  const original = eventSource.getSnapshot().entries
+  const sizes: number[] = []
+  const off = eventSource.subscribe(() => { sizes.push(eventSource.getSnapshot().entries.length) })
+  try {
+    await emit(mock, 'api-session/history-route', { ...route, available: false, suspended: true })
+    await emit(mock, 'api-session/history-route', retry)
+    await vi.waitFor(() => {
+      expect(requests.at(-1)?.historyRouteEpoch).toBe(retry.routeEpoch)
+      expect(session.getSnapshot()).toMatchObject({ historyAvailability: 'cached', historyOffline: true })
+    })
+    expect(eventSource.getSnapshot().entries).toEqual(original)
+    await emit(mock, 'api-session/history-route', resumed)
+    await emit(mock, 'api-session/history-route', { ...retry, available: false })
+    await vi.waitFor(() => { expect(session.getSnapshot().historyAvailability).toBe('confirmed') })
+    expect(requests.at(-1)).toMatchObject({ historyRouteEpoch: resumed.routeEpoch, historyWindowStart: 2 })
+    expect(eventSource.getSnapshot().entries).toHaveLength(4)
+    expect(sizes).not.toContain(0)
+  } finally {
+    off()
+  }
+  await emit(mock, 'api-session/history-route', { ...resumed, available: false })
+  expect(eventSource.getSnapshot().entries).toEqual([])
+})
+
 it('exposes prompt authority only after a negotiated ordinary relay opening and pins each dispatch to the live leg', async ({ mock, start }) => {
   catalog(mock, PARENT)
   const owner = { ownerEpoch: 'relay-only-owner', supportsHistoryWindowStart: true }

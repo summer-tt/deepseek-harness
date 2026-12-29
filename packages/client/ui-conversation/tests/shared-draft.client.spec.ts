@@ -1533,6 +1533,201 @@ it('submits the generation alongside the saved version and request identity', as
   expect(prompt.mock.calls[0]!.slice(7, 9)).toEqual([4, peer.generation])
 })
 
+describe('verified relay draft during a restart', () => {
+  const route = { serverId: '1234abcd', routeEpoch: 'verified', available: true, continuityEpoch: 'same-share' }
+  const suspended = { ...route, available: false, suspended: true as const }
+  const resumed = { ...route, routeEpoch: 'resumed' }
+
+  async function opened(attachments: Attachment[] = []) {
+    const peer = host('saved', attachments, `zr~1234abcd~${randomUUID()}` as SessionId)
+    const c = await client(peer, false)
+    c.hub.authorizeDraftRoute(route)
+    await vi.waitFor(() => { expect(c.shell.snapshot.draft).toBe('saved') })
+    const reopen = async (change?: 'revocation' | 'new continuity' | 'still suspended') => {
+      c.release()
+      await c.runtime.flush()
+      if (change === 'revocation') c.hub.authorizeDraftRoute({ ...route, available: false })
+      if (change !== 'still suspended') {
+        c.hub.authorizeDraftRoute(change === 'new continuity' ? { ...resumed, continuityEpoch: 'other-share' } : resumed)
+      }
+      const reference = c.runtime.sessions.retain(c.id)
+      onTestFinished(() => { reference.release() })
+      await reference.ready
+      const next = c.hub.shellFor(reference.binding)
+      expect(next).not.toBe(c.shell)
+      await c.runtime.flush()
+      return next
+    }
+    return { ...c, peer, reopen }
+  }
+
+  it('keeps offline edits while the catalog is temporarily absent and clears them on explicit revocation', async () => {
+    const { hub, shell, runtime, peer } = await opened()
+    hub.authorizeDraftRoute(suspended)
+    shell.setDraft('offline edits')
+    runtime.sessions.list.update((list) => { list.ids = []; list.byId = {} })
+    await runtime.flush()
+    expect(shell.snapshot.draft).toBe('offline edits')
+    expect(peer.rpc.writeDraft).not.toHaveBeenCalled()
+    hub.authorizeDraftRoute({ ...route, available: false })
+    expect(shell.snapshot.draft).toBe('')
+  })
+
+  it.each(['subagent', 'new owner'])('drops the suspended draft on %s after a catalog gap', async (change) => {
+    const { hub, shell, runtime, peer, id } = await opened()
+    const row = runtime.sessions.list.getSnapshot().byId[id]!
+    if (change === 'new owner') hub.suspendDraftAuthorization()
+    else hub.authorizeDraftRoute(suspended)
+    shell.setDraft('private edit')
+    runtime.sessions.list.update((list) => { list.ids = []; list.byId = {} })
+    await runtime.flush()
+    expect(shell.snapshot.draft).toBe('private edit')
+    if (change === 'new owner') hub.authorizeDraftOwner('another-owner')
+    else runtime.sessions.list.update((list) => {
+      list.ids.push(id)
+      list.byId[id] = { ...row, origin: 'subagent', parentId: brandString<SessionId>('zr~1234abcd~parent') }
+    })
+    await runtime.flush()
+    expect(shell.snapshot.draft).toBe('')
+    expect(peer.rpc.writeDraft).not.toHaveBeenCalled()
+  })
+
+  it.each(['revocation', 'new continuity'] as const)('discards detached text on %s before rebinding', async (change) => {
+    const { hub, shell, peer, reopen } = await opened()
+    hub.authorizeDraftRoute(suspended)
+    shell.setDraft('private edit')
+    peer.rpc.readDraft.mockClear().mockResolvedValue({ ok: false, error: { code: 'offline' } })
+    const next = await reopen(change)
+    expect(peer.rpc.readDraft).toHaveBeenCalled()
+    expect(next.snapshot.draft).toBe('')
+    expect(peer.rpc.writeDraft).not.toHaveBeenCalled()
+  })
+
+  it.each(['typing', 'disconnect', 'revocation'])('protects both files during partial draft restoration on %s', async (action) => {
+    const rows = [attachment('note.txt', 'text/plain'), attachment('return.txt', 'text/plain')]
+    const peer = host('saved', rows, `zr~1234abcd~${randomUUID()}` as SessionId)
+    peer.advance({ version: 7 })
+    const { draftBlob, writeDraft } = peer.rpc
+    const download = draftBlob.getMockImplementation()!
+    const delayed = Promise.withResolvers<undefined>()
+    draftBlob.mockImplementationOnce(download).mockImplementationOnce(async (request) => {
+      await delayed.promise
+      return download(request)
+    })
+    const { shell, hub, runtime, root } = await client(peer, false)
+    hub.authorizeDraftRoute(route)
+    await vi.waitFor(() => { expect(draftBlob).toHaveBeenCalledTimes(2) })
+    expect(draftBlob.mock.calls.map(([request]) => request.blobId)).toEqual(rows.map(row => row.blobId))
+    expect(shell.snapshot.draft).toBe('saved')
+    if (action === 'revocation') {
+      hub.authorizeDraftRoute({ ...route, available: false })
+      delayed.resolve(undefined)
+      await runtime.flush()
+      expect(shell.snapshot).toMatchObject({ draft: '', attachmentIds: [] })
+      expect(writeDraft).not.toHaveBeenCalled()
+      return
+    }
+    if (action === 'disconnect') hub.authorizeDraftRoute(suspended)
+    shell.setDraft('saved and appended')
+    expect(writeDraft).not.toHaveBeenCalled()
+    if (action === 'disconnect') hub.authorizeDraftRoute(resumed)
+    delayed.resolve(undefined)
+    await vi.waitFor(() => { expect(peer.readers).toBe(1) })
+    await shell.sharedDraft!.flush()
+    const first = writeDraft.mock.calls[0]![0]
+    expect(first).toMatchObject({ version: 7, draftGeneration: peer.generation })
+    expect(contents(first).draft.text).toBe('saved and appended')
+    expect(contents(first).attachments).toEqual(rows)
+    const files = root.resolveDraftAttachments(shell.snapshot.attachmentIds)
+    expect(files.map(file => file.file.name)).toEqual(['note.txt', 'return.txt'])
+    expect(shell.removeAttachment(files[0]!.id)).toBe(true)
+    await shell.sharedDraft!.flush()
+    expect(contents(peer.current).attachments).toEqual([rows[1]])
+  })
+
+  it.each([false, true])('allows editing a remounted draft before relay recovery (image %s)', async (withImage) => {
+    vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:preview')
+    const attachments = withImage ? [attachment('pic.png', 'image/png')] : []
+    const { hub, shell, peer, reopen, runtime, root } = await opened(attachments)
+    if (withImage) await vi.waitFor(() => {
+      expect(shell.snapshot.attachmentIds).toHaveLength(1)
+      expect(root.fileUploads.getSnapshot()[shell.snapshot.attachmentIds[0]!]?.status).toBe('ready')
+    })
+    hub.authorizeDraftRoute(suspended)
+    shell.setDraft('before remount')
+    for (const rpc of Object.values(peer.rpc)) rpc.mockClear()
+    const next = await reopen('still suspended')
+    expect(next.snapshot.draft).toBe('before remount')
+    next.setDraft('edited before reconnect')
+    await runtime.flush()
+    expect(next.snapshot.draft).toBe('edited before reconnect')
+    for (const rpc of Object.values(peer.rpc)) expect(rpc).not.toHaveBeenCalled()
+    hub.authorizeDraftRoute(resumed)
+    await next.sharedDraft!.flush()
+    expect(contents(peer.current).draft.text).toBe('edited before reconnect')
+    expect(contents(peer.current).attachments).toEqual(attachments)
+    expect(next.snapshot.attachmentIds).toHaveLength(attachments.length)
+    if (withImage) {
+      expect(runtime.fileUpload.uploadImage).toHaveBeenCalledOnce()
+      expect(peer.rpc.draftBlob.mock.calls.some(([request]) => request.data !== undefined)).toBe(false)
+    }
+  })
+
+  it.each(['saved', 'offline edits'])('shows %s through a failed read and a delayed retry after remount', async (text) => {
+    const { hub, shell, peer, reopen, runtime } = await opened()
+    hub.authorizeDraftRoute(suspended)
+    if (text !== 'saved') shell.setDraft(text)
+    peer.rpc.readDraft.mockClear().mockResolvedValueOnce({ ok: false, error: { code: 'offline' } })
+    const pending = Promise.withResolvers<Awaited<ReturnType<typeof peer.rpc.readDraft>>>()
+    peer.rpc.readDraft.mockReturnValueOnce(pending.promise)
+    const next = await reopen()
+    expect(peer.rpc.readDraft).toHaveBeenCalled()
+    expect(next.snapshot.draft).toBe(text)
+    expect(next.sharedDraft!.view.getSnapshot().status).toBe('local')
+    next.setDraft(`${text} continued`)
+    expect(peer.rpc.writeDraft).not.toHaveBeenCalled()
+    const retry = next.sharedDraft!.retry()
+    await runtime.flush()
+    expect(peer.rpc.readDraft).toHaveBeenCalledTimes(2)
+    expect(next.snapshot.draft).toBe(`${text} continued`)
+    pending.resolve({ ok: true, value: peer.current })
+    await retry
+    await next.sharedDraft!.flush()
+    expect(next.snapshot.draft).toBe(`${text} continued`)
+    expect(contents(peer.current).draft.text).toBe(`${text} continued`)
+  })
+
+  it('discards a parked edit if the delayed read identifies a different generation', async () => {
+    const { hub, shell, peer, reopen, runtime } = await opened()
+    hub.authorizeDraftRoute(suspended)
+    shell.setDraft('private edit')
+    const pending = Promise.withResolvers<Awaited<ReturnType<typeof peer.rpc.readDraft>>>()
+    peer.rpc.readDraft.mockClear().mockReturnValueOnce(pending.promise)
+    const next = await reopen()
+    expect(peer.rpc.readDraft).toHaveBeenCalledOnce()
+    expect(peer.rpc.writeDraft).not.toHaveBeenCalled()
+    pending.resolve({ ok: true, value: peer.advance({ generation: randomUUID(), document: '', summary: '' }) })
+    await runtime.flush()
+    expect(next.snapshot.draft).toBe('')
+    expect(peer.rpc.writeDraft).not.toHaveBeenCalled()
+  })
+
+  it.each(['sent', 'cleared', 'revoked', 'owner changed'])('does not restore %s text when remounted offline', async (action) => {
+    const { hub, shell, peer, reopen, prompt } = await opened()
+    if (action === 'sent') {
+      shell.submit('steer')
+      await vi.waitFor(() => { expect(prompt).toHaveBeenCalledOnce(); expect(shell.snapshot.draft).toBe('') })
+    } else if (action === 'cleared') {
+      shell.setDraft('')
+      await shell.sharedDraft!.flush()
+    } else if (action === 'owner changed') hub.authorizeDraftOwner('different-owner')
+    else hub.authorizeDraftRoute({ ...route, available: false })
+    peer.rpc.readDraft.mockResolvedValue({ ok: false, error: { code: 'offline' } })
+    const next = await reopen()
+    expect(next.snapshot.draft).toBe('')
+  })
+})
+
 it('isolates unsaved local edits when the same session ID and revision return under another generation', async () => {
   const original = host()
   const old = await client(original)

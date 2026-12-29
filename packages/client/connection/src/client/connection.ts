@@ -22,6 +22,8 @@ export interface ConnectionGeneration {
 
 const MANUAL_RECONNECT = new Error('connection: manual reconnect requested')
 const NETWORK_STATE_CHANGED = new Error('connection: browser network state changed')
+const RECOVERY_WINDOW_MS = 60_000
+const RECOVERY_CAP_MS = 1_000
 
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
@@ -83,6 +85,7 @@ export type ConnectionNetworkProbe = (signal: AbortSignal) => Promise<boolean>
 export class ConnectionController {
   private generation = 0
   private attempt = 0
+  private recoveryUntil = 0
   private current: AbortController | null = null
   private retryDelay: AbortController | null = null
   private networkProbeAbort: AbortController | null = null
@@ -160,7 +163,9 @@ export class ConnectionController {
 
   private backoffCap(attempt: number): number {
     const { backoffBaseMs, backoffFactor, backoffMaxMs } = this.config
-    return Math.min(backoffMaxMs, backoffBaseMs * backoffFactor ** Math.max(0, attempt - 1))
+    const cap = Math.min(backoffMaxMs, backoffBaseMs * backoffFactor ** Math.max(0, attempt - 1))
+    if (performance.now() >= this.recoveryUntil) return cap
+    return Math.min(cap, Math.max(backoffBaseMs, RECOVERY_CAP_MS))
   }
 
   private backoffDelay(attempt: number): number {
@@ -319,7 +324,12 @@ export class ConnectionController {
       if (!this.isRunning()) return
       if (ac.signal.reason !== MANUAL_RECONNECT && ac.signal.reason !== NETWORK_STATE_CHANGED) {
         const ended = performance.now()
-        if (readyAt !== undefined && ended - readyAt >= this.config.backoffResetAfterMs) this.attempt = 0
+        if (readyAt !== undefined) {
+          const stable = ended - readyAt >= this.config.backoffResetAfterMs
+          if (stable) this.attempt = 0
+          // Brief successful handshakes must not extend rapid retries indefinitely.
+          if (stable || !this.recoveryUntil) this.recoveryUntil = ended + RECOVERY_WINDOW_MS
+        }
         this.diagnostics?.interrupt()
         this.diagnostics?.emit(readyAt !== undefined ? 'connection.lost' : 'connection.retry_failed', 'warn', {
           attempt, durationMs: Math.round(ended - started),
