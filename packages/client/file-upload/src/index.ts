@@ -1,6 +1,6 @@
 /** Host file-upload service: streamed intake and Session-owned staged receipts. */
 
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
@@ -25,8 +25,65 @@ declare module '@deepseek-ai/cordis' {
 
 interface StagedFileUpload {
   readonly attachment: StagedAttachment
+  readonly original?: { sha256: string; mediaType: string }
   /** Prompt that accepted this receipt; absent until successful admission. */
   requestId?: string
+}
+
+const DRAFT_IMAGE_TTL_MS = 60_000
+
+interface DraftImage {
+  readonly data: Uint8Array
+  readonly mediaType: string
+  readonly expires: number
+  readonly timer: ReturnType<typeof setTimeout>
+  borrowers: number
+}
+
+/** All Sessions share one budget. Retired bytes still in use count until the last writer settles. */
+class DraftImages {
+  private readonly images = new Map<StagedAttachment, DraftImage>()
+  private bytes = 0
+  private disposed = false
+
+  retain(staged: StagedAttachment, data: Uint8Array, mediaType: string, budget: number): void {
+    if (this.disposed || this.bytes + data.byteLength > budget) return
+    const timer = setTimeout(() => { this.retire(staged) }, DRAFT_IMAGE_TTL_MS)
+    timer.unref()
+    this.images.set(staged, { data, mediaType, timer, expires: Date.now() + DRAFT_IMAGE_TTL_MS, borrowers: 0 })
+    this.bytes += data.byteLength
+  }
+
+  borrow(staged: StagedAttachment) {
+    const image = this.images.get(staged)
+    if (!image) return undefined
+    if (Date.now() >= image.expires) {
+      this.retire(staged)
+      return undefined
+    }
+    image.borrowers++
+    let released = false
+    return { data: image.data, mediaType: image.mediaType, release: (saved = true) => {
+      if (released) return
+      released = true
+      if (saved) this.retire(staged)
+      image.borrowers--
+      if (!image.borrowers && !this.images.has(staged)) this.bytes -= image.data.byteLength
+    } }
+  }
+
+  retire(staged: StagedAttachment): void {
+    const image = this.images.get(staged)
+    if (!image) return
+    clearTimeout(image.timer)
+    this.images.delete(staged)
+    if (!image.borrowers) this.bytes -= image.data.byteLength
+  }
+
+  dispose(): void {
+    this.disposed = true
+    for (const staged of this.images.keys()) this.retire(staged)
+  }
 }
 
 /** Resolve or resume the ordinary Agent that owns one Session identity. */
@@ -59,6 +116,7 @@ export class FileUploads extends TypertRemoteService {
   static inject = ['agents', 'attachments', 'commands', 'connection']
 
   private readonly stagedFiles = new WeakMap<Session, Map<FileUploadReceiptId, StagedFileUpload>>()
+  private readonly draftImages = new DraftImages()
   // Inside a method called through `ctx.fileUploads`, Cordis returns a new proxy
   // for every function-valued property read from `this`, so `===` against the
   // registered resolver would always be false; a plain object is returned as is.
@@ -86,7 +144,11 @@ export class FileUploads extends TypertRemoteService {
       'file-upload: streaming route',
     )
     ctx.on('session/event', (session, event) => { this.observeSessionEvent(session, event) })
-    ctx.on('session/disposed', (session) => { this.stagedFiles.delete(session) })
+    ctx.on('session/disposed', (session) => {
+      for (const upload of this.stagedFiles.get(session)?.values() ?? []) this.draftImages.retire(upload.attachment)
+      this.stagedFiles.delete(session)
+    })
+    ctx.effect(() => () => { this.draftImages.dispose() }, 'file-upload: release original images')
   }
 
   /**
@@ -168,7 +230,7 @@ export class FileUploads extends TypertRemoteService {
         { reason: 'UNSUPPORTED_IMAGE_TYPE' } as never,
       )
     }
-    const staged = await this.store(agent, async () => {
+    const { image, data } = await this.store(agent, async () => {
       // One image must also fit a whole message; stop at the smaller bound, as read-image does.
       const data = await readAtMost(request.data, Math.min(limits.maxImageBytes, limits.maxMessageImageBytes), request.signal)
       // readAtMost checks cancellation per chunk; an abort after the last chunk still stops here.
@@ -180,19 +242,48 @@ export class FileUploads extends TypertRemoteService {
       }])
       request.signal?.throwIfAborted()
       // saveImages returns one reference per input, in input order.
-      return { type: 'image' as const, attachment: refs[0] as ImageAttachmentRef, encodedBytes: data.byteLength }
+      return { image: refs[0] as ImageAttachmentRef, data }
     })
-    return { receiptId: this.stage(agent, staged), image: staged.attachment }
+    const staged: StagedAttachment = { type: 'image', attachment: image, encodedBytes: data.byteLength }
+    const sha256 = createHash('sha256').update(data).digest('hex')
+    const receiptId = this.stage(agent, staged, { sha256, mediaType })
+    // Equal lengths alone cannot distinguish re-encoding from a verbatim upload.
+    if (image.bytes !== data.byteLength || image.mediaType !== mediaType
+      || (/^sha256:[0-9a-f]{64}$/.test(image.attachmentId) && image.attachmentId !== `sha256:${sha256}`)) {
+      this.draftImages.retain(staged, data, mediaType, limits.maxMessageImageBytes)
+    }
+    return { receiptId, image }
+  }
+
+  /**
+   * Borrow an original image changed by normalization for one local draft write.
+   * @param agent - live receiving Agent.
+   * @param receiptId - receipt from this Agent's exact Session.
+   * @returns Original bytes if retained. Always release after use, passing false if the write failed.
+   */
+  resolveDraftImage(agent: Agent, receiptId: FileUploadReceiptId): {
+    data: Uint8Array
+    mediaType: string
+    release: (saved?: boolean) => void
+  } | undefined {
+    if (this.ctx.agents.get(agent.id) !== agent) return undefined
+    const staged = this.resolve(agent, receiptId)
+    return staged && this.draftImages.borrow(staged)
   }
 
   /**
    * Resolve one staged receipt for the receiving Agent's exact Session.
    * @param agent - receiving Agent.
    * @param receiptId - opaque receipt minted for one completed upload.
-   * @returns the staged file or image, or `undefined` for an unknown or foreign receipt.
+   * @param original - require the uploaded image's digest and MIME type. Omit for ordinary prompt admission.
+   * @returns the staged file or image, or `undefined` for an unknown, foreign or mismatched receipt.
    */
-  resolve(agent: Agent, receiptId: FileUploadReceiptId): StagedAttachment | undefined {
-    return this.stagedFiles.get(agent.session)?.get(receiptId)?.attachment
+  resolve(agent: Agent, receiptId: FileUploadReceiptId, original?: { sha256: string; mediaType: string }): StagedAttachment | undefined {
+    const upload = this.stagedFiles.get(agent.session)?.get(receiptId)
+    if (original && (upload?.original?.sha256 !== original.sha256 || upload.original.mediaType !== original.mediaType)) {
+      return undefined
+    }
+    return upload?.attachment
   }
 
   /**
@@ -252,7 +343,7 @@ export class FileUploads extends TypertRemoteService {
   }
 
   /** Stage one stored upload under a new receipt for the Agent's exact Session. */
-  private stage(agent: Agent, attachment: StagedAttachment): FileUploadReceiptId {
+  private stage(agent: Agent, attachment: StagedAttachment, original?: StagedFileUpload['original']): FileUploadReceiptId {
     if (this.ctx.agents.get(agent.id) !== agent) {
       throw new RemoteError(
         'session/not-found',
@@ -266,7 +357,7 @@ export class FileUploads extends TypertRemoteService {
       this.stagedFiles.set(agent.session, staged)
     }
     const receiptId = randomUUID() as FileUploadReceiptId
-    staged.set(receiptId, { attachment })
+    staged.set(receiptId, { attachment, ...original === undefined ? {} : { original } })
     return receiptId
   }
 
@@ -300,7 +391,9 @@ export class FileUploads extends TypertRemoteService {
     const staged = this.stagedFiles.get(session)
     if (staged === undefined) return
     for (const [receiptId, upload] of staged) {
-      if (upload.requestId === requestId) staged.delete(receiptId)
+      if (upload.requestId !== requestId) continue
+      this.draftImages.retire(upload.attachment)
+      staged.delete(receiptId)
     }
     if (staged.size === 0) this.stagedFiles.delete(session)
   }

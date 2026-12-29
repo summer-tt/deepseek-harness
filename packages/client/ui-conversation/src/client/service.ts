@@ -28,6 +28,7 @@ import type { PromptContentPart, QueueAction } from '@deepseek-ai/dsh-api-sessio
 import type { MessageId } from '@deepseek-ai/dsh-llm/types'
 import { ConversationError } from './error.ts'
 import type { DraftDelivery } from './input/shared-draft.ts'
+import type { ImageUpload } from './input/shared-files.ts'
 import { DraftRetry, temporaryDraftFailure } from './input/draft-retry.ts'
 import type { ComposerBlocks } from './contract/composer-blocks.ts'
 import type {
@@ -187,12 +188,16 @@ export class ConversationController extends Service implements IConversation {
   hasDraftContent(id: SessionId): boolean { return this.input.hasDraftContent?.(id) === true }
 
   /** The per-session input machine registry (SessionInputResolver face). */
-  readonly input: SessionInputResolver
+  readonly input: SessionInputResolver & { draftAuthorization?(id: SessionId): AbortSignal | undefined }
   /** The per-session composer-block registry. */
   readonly blocks: ComposerBlocks
   /** Live upload state per draft that uploads when added: every file draft and every uploaded image draft. */
   readonly fileUploads: SnapshotStore<Record<string, DraftFileUpload>> = createSnapshotStore<Record<string, DraftFileUpload>>({})
-  private readonly draftAttachments = new Map<DraftAttachmentId, { sessionId: SessionId; attachment: ComposerAttachment }>()
+  private readonly draftAttachments = new Map<DraftAttachmentId, {
+    sessionId: SessionId
+    attachment: ComposerAttachment
+    upload?: { sessionId: SessionId; file: File; authority: AbortSignal | undefined }
+  }>()
   private readonly fileUploadOperations = new Map<DraftAttachmentId, {
     readonly controller: AbortController
     readonly done: Promise<void>
@@ -462,11 +467,37 @@ export class ConversationController extends Service implements IConversation {
     }
   }
 
+  /**
+   * Resolve a native upload only within the authority that staged the same File.
+   * @param sessionId - Exact routed Session.
+   * @param attachment - Original browser attachment.
+   * @param signal - Current authorized draft binding.
+   * @returns The live image upload, or undefined for byte-only transfers.
+   */
+  imageUpload(sessionId: SessionId, attachment: ComposerAttachment, signal: AbortSignal): ImageUpload | undefined {
+    const draft = this.draftAttachments.get(attachment.id)
+    if (attachment.kind !== 'image' || draft?.attachment !== attachment || draft.sessionId !== sessionId
+      || draft.upload?.sessionId !== sessionId || draft.upload.file !== attachment.file || draft.upload.authority !== signal
+      || signal.aborted || this.input.draftAuthorization?.(sessionId) !== signal || this.draftBlock?.(sessionId)) return undefined
+    const upload = this.fileUploads.getSnapshot()[attachment.id]
+    if (upload?.status === 'ready') {
+      return { status: 'ready', receiptId: upload.receiptId, mediaType: imageMediaType(attachment.file.type) }
+    }
+    const operation = this.fileUploadOperations.get(attachment.id)
+    if (upload?.status === 'uploading' && operation) return { status: 'uploading', done: operation.done }
+    return { status: 'error' }
+  }
+
   private beginFileUpload(sessionId: SessionId, attachment: ComposerAttachment, retry = new DraftRetry()): void {
     this.uploadRetries.get(attachment.id)?.clear(false)
     this.uploadRetries.delete(attachment.id)
     this.fileUploadOperations.get(attachment.id)?.controller.abort()
     const controller = new AbortController()
+    const entry = this.draftAttachments.get(attachment.id)
+    const retrying = this.fileUploads.getSnapshot()[attachment.id]?.status === 'error'
+    if (entry && attachment.kind === 'image') {
+      entry.upload = { sessionId, file: attachment.file, authority: this.input.draftAuthorization?.(sessionId) }
+    }
     this.fileUploads.update((draft) => {
       draft[attachment.id] = { status: 'uploading', loaded: 0 }
     })
@@ -533,6 +564,11 @@ export class ConversationController extends Service implements IConversation {
             ? { status: 'error', message: error.message, reason: error.details.reason }
             : { status: 'error', message: error.message, ...recovery }
         })
+        // A failed native upload ended the previous save. Retry persistence, never the send.
+        const authority = entry?.upload?.authority
+        if (retrying && result.ok && authority && this.imageUpload(sessionId, attachment, authority)?.status === 'ready') {
+          void this.input.flushDraft?.(sessionId).catch(() => { /* SharedDraft publishes the save failure. */ })
+        }
       } catch (error) {
         if (this.fileUploadOperations.get(attachment.id)?.controller !== controller) return
         const recovery = defer(error)

@@ -1,4 +1,5 @@
 /** Immutable, Session-scoped draft uploads. Byte offsets exclude the size header. */
+import { createHash } from 'node:crypto'
 import { open, unlink } from 'node:fs/promises'
 import type { FileHandle } from 'node:fs/promises'
 import { z } from 'zod'
@@ -100,24 +101,21 @@ export async function verifyBlobs(directory: string,
   }
 }
 
-async function upload(path: string, offset: number, total: number, data: string, signal?: AbortSignal): Promise<number> {
-  if (!Number.isSafeInteger(total) || total < 0 || data.length > CHUNK / 3 * 4) invalid()
-  const bytes = Buffer.from(data, 'base64')
-  if (bytes.toString('base64') !== data || offset + bytes.length > total || (total > 0 && bytes.length === 0)) invalid()
+async function upload(path: string, offset: number, total: number, bytes: Uint8Array, authorize: () => void): Promise<number> {
   let file: FileHandle
   try {
     file = await open(path, 'r+')
   } catch (error) {
     if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT') || offset !== 0) throw error
-    signal?.throwIfAborted()
+    authorize()
     file = await open(path, 'wx+', 0o600)
   }
   try {
-    signal?.throwIfAborted()
+    authorize()
     if ((await file.stat()).size === 0 && offset === 0) {
       const header = Buffer.alloc(HEADER)
       header.writeBigUInt64BE(BigInt(total))
-      signal?.throwIfAborted()
+      authorize()
       await file.writeFile(header)
     }
     const existing = await sizes(file)
@@ -127,7 +125,7 @@ async function upload(path: string, offset: number, total: number, data: string,
     if (overlap > 0 && !(await readBytes(file, HEADER + offset, overlap)).equals(bytes.subarray(0, overlap))) invalid()
     let written = overlap
     while (written < bytes.length) {
-      signal?.throwIfAborted()
+      authorize()
       const result = await file.write(bytes, written, bytes.length - written, HEADER + offset + written)
       if (result.bytesWritten === 0) invalid()
       written += result.bytesWritten
@@ -136,6 +134,65 @@ async function upload(path: string, offset: number, total: number, data: string,
     if (offset === 0) await syncParent(path)
     return offset + bytes.length
   } finally { await file.close() }
+}
+
+/** Resolve a receipt for this call only. Recheck authorization before each draft write. */
+export type ResolveDraftImage = () => Promise<
+  | { data: Uint8Array; authorize: () => void; release?: (saved: boolean) => void }
+  | { retry: true }
+  | undefined
+>
+
+/** A lost acknowledgement may outlive the in-memory original. Verify the independent copy before replay. */
+async function matchesCopy(path: string, total: number, sha256: string): Promise<boolean> {
+  let file: FileHandle
+  try {
+    file = await open(path, 'r')
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return false
+    throw error
+  }
+  try {
+    const existing = await sizes(file)
+    if (existing.total !== total || existing.size !== total) return false
+    const hash = createHash('sha256')
+    for (let offset = 0; offset < total; offset += CHUNK) {
+      hash.update(await readBytes(file, HEADER + offset, Math.min(CHUNK, total - offset)))
+    }
+    return hash.digest('hex') === sha256
+  } finally { await file.close() }
+}
+
+/**
+ * Copy only a byte-for-byte match of the original file. Normalized images may need a separate upload.
+ * @param directory - generation-specific draft directory.
+ * @param request - same-Host receipt without inline data.
+ * @param row - pending attachment selected under the Session lock.
+ * @param resolve - read the staged image for the authorized Session.
+ * @returns The completed byte count or an explicit instruction to upload chunks.
+ */
+export async function reuseImage(directory: string, request: SessionDraftBlobRequest,
+  row: z.infer<typeof attachment>, resolve: ResolveDraftImage): Promise<SessionDraftBlobValue> {
+  const { sessionId, blobId, offset, total, imageReceipt } = request
+  if (!request.draftGeneration || request.data !== undefined || offset !== 0 || total !== row.size || total <= 0
+    || !imageReceipt?.receiptId || !/^[0-9a-f]{64}$/.test(imageReceipt.sha256) || imageReceipt.mediaType !== row.type) invalid()
+  const path = `${draftPath(directory, sessionId)}.${blobId}.blob`
+  const unavailable = { blobId, total, offset: 0, reuseUnavailable: true } as const
+  const image = await resolve()
+  if (!image) return unavailable
+  if ('retry' in image) {
+    if (!await matchesCopy(path, total, imageReceipt.sha256)) return unavailable
+    return { blobId, total, offset: total }
+  }
+  let saved = false
+  try {
+    if (image.data.byteLength !== total || createHash('sha256').update(image.data).digest('hex') !== imageReceipt.sha256) {
+      return unavailable
+    }
+    const next = await upload(path, 0, total, image.data, image.authorize)
+    saved = true
+    return { blobId, total, offset: next }
+  } finally { image.release?.(saved) }
 }
 
 /**
@@ -152,8 +209,10 @@ export async function transferBlob(
   if (!key.safeParse(blobId).success || !Number.isSafeInteger(offset) || offset < 0) invalid()
   const path = `${draftPath(directory, sessionId)}.${blobId}.blob`
   if (data !== undefined) {
-    if (total === undefined) invalid()
-    return { blobId, total, offset: await upload(path, offset, total, data, signal) }
+    if (total === undefined || !Number.isSafeInteger(total) || total < 0 || data.length > CHUNK / 3 * 4) invalid()
+    const bytes = Buffer.from(data, 'base64')
+    if (bytes.toString('base64') !== data || offset + bytes.length > total || (total > 0 && bytes.length === 0)) invalid()
+    return { blobId, total, offset: await upload(path, offset, total, bytes, () => signal?.throwIfAborted()) }
   }
   if (total !== undefined) invalid()
   const file = await open(path, 'r')
