@@ -6,6 +6,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { WorkspaceId } from '@deepseek-ai/dsh-api-remotes/client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createHeroTargets } from '../src/client/hero-targets.ts'
+import { chooseHeroWorkspace } from '../src/client/navigation.ts'
 import {
   LOCAL_HOST_ID,
   LOCAL_HOST_REF,
@@ -67,6 +68,61 @@ function fakeHost(ref: SessionHostRef): SessionHost {
     connectBlank: vi.fn(async () => ({ sessionId: sid('created') })),
   }
 }
+
+describe('Hero Workspace policy', () => {
+  const rows = ['first', 'second', 'foreign'].map((name, index) => ({
+    workspaceId: wid(name), title: name, path: `/project/${name}`, sessionIds: [sid(name), sid('unrelated')],
+    createdAt: `2026-01-0${index + 1}`, updatedAt: '2026-01-04',
+  }))
+  const sessions = {
+    [sid('first')]: { updatedAt: Date.parse('2026-01-10'), title: 'private' },
+    [sid('unrelated')]: { updatedAt: Date.parse('2026-01-11') },
+    [sid('foreign')]: { updatedAt: Date.parse('2026-01-15') },
+  }
+  function setup(selectWorkspace?: SessionHost['selectWorkspace']) {
+    const owner = { ...fakeHost(info('p', 'h').ref), ...(selectWorkspace && { selectWorkspace }) }
+    const revision = new AbortController()
+    const hosts = {
+      forWorkspace: (id: WorkspaceId) => id === wid('foreign') ? undefined : owner,
+      forSession: (id: SessionId) => id === sid('unrelated') ? undefined : owner,
+      readLifetime: () => revision.signal,
+    }
+    return { revision, owner, hosts }
+  }
+
+  it('passes only matching candidate IDs and timestamps, with no live Session objects', () => {
+    const select = vi.fn(() => wid('second'))
+    const { hosts, owner } = setup(select)
+    expect(chooseHeroWorkspace(hosts, owner, rows, sessions)).toBe(wid('second'))
+    expect(select).toHaveBeenCalledWith([
+      { workspaceId: 'first', createdAt: '2026-01-01', sessionIds: ['first'] },
+      { workspaceId: 'second', createdAt: '2026-01-02', sessionIds: [] },
+    ], { first: { updatedAt: Date.parse('2026-01-10') } })
+  })
+
+  it('keeps explicit choice ahead of the policy, and keeps the default on older adapters', () => {
+    const select = vi.fn(() => wid('first'))
+    const { hosts, owner } = setup(select)
+    expect(chooseHeroWorkspace(hosts, owner, rows, sessions, wid('second'))).toBe(wid('second'))
+    expect(select).not.toHaveBeenCalled()
+    const old = setup()
+    expect(chooseHeroWorkspace(old.hosts, old.owner, rows.slice(0, 2), {})).toBe(wid('second'))
+  })
+
+  it.each([undefined, wid('missing'), wid('foreign')])('rejects an unavailable policy result %s', (id) => {
+    const { hosts, owner } = setup(() => id)
+    expect(chooseHeroWorkspace(hosts, owner, rows, sessions)).toBeUndefined()
+  })
+
+  it('does not commit a result after synchronous revocation or retry a failed policy', () => {
+    const revoked = setup(() => { revoked.revision.abort(); return wid('first') })
+    expect(chooseHeroWorkspace(revoked.hosts, revoked.owner, rows, sessions)).toBeUndefined()
+    const select = vi.fn(() => { throw new Error('unavailable') })
+    const { hosts, owner } = setup(select)
+    expect(() => chooseHeroWorkspace(hosts, owner, rows, sessions)).toThrow('unavailable')
+    expect(select).toHaveBeenCalledTimes(1)
+  })
+})
 
 function info(
   providerId: string,

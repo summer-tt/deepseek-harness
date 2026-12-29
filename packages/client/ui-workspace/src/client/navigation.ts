@@ -29,7 +29,7 @@ import { NavigationHistory, type HeroTarget, type DraftVisit } from './navigatio
 import { LOCAL_HOST_REF } from './session-hosts.ts'
 import { windowRestorePolicy, type WorkspaceViewStoreActions } from './stores.ts'
 import { HostOpenAttempts, waitForHost } from './host-open-attempts.ts'
-import type { SessionHostConnectSignals, SessionHostNavigationAttempt, SessionHostRef } from './session-hosts.ts'
+import type { SessionHost, SessionHostConnectSignals, SessionHostNavigationAttempt, SessionHostRef, SessionHosts } from './session-hosts.ts'
 import { DraftNavigation, type DraftRow } from './draft-navigation.ts'
 import { markHero, PendingHero } from './pending-hero.ts'
 
@@ -676,6 +676,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     const saveOrigin = () => origin === undefined ? undefined
       : conversation?.flushForNavigation?.(origin) ?? conversation?.flushDraft?.(origin)
     let rows: WorkspaceBaseline
+    let workspace = selected
     try {
       const flush = preview && !conversation.input.canLeaveImmediately?.(origin) ? saveOrigin() : undefined
       const results = await waitForHost(Promise.all([readTargets(ref, signal), flush]), signal)
@@ -693,6 +694,12 @@ class UiWorkspaceService extends Service implements UiWorkspace {
         validate()
         signal.throwIfAborted()
       }
+      if (rows.items.length > 0) {
+        workspace = chooseHeroWorkspace(hosts, owner, rows.items, this.sessions.list.getSnapshot().byId, selected)
+        validate()
+        signal.throwIfAborted()
+        if (workspace === undefined) throw unavailable()
+      }
     } catch (error) {
       check.abort()
       throw error
@@ -704,7 +711,6 @@ class UiWorkspaceService extends Service implements UiWorkspace {
       stopEmpty()
       if (this.checkingTarget === check) this.checkingTarget = undefined
     }
-    const workspace = selected ?? recentWorkspace(rows.items, this.sessions.list.getSnapshot().byId)
     if (workspace === undefined) {
       const origin = this.hero.view.getSnapshot()
       const resume = pending && origin ? {
@@ -1608,6 +1614,48 @@ function creationFailureMessage(error: unknown): string {
 }
 
 /**
+ * Project only candidate timestamps to the optional Host policy. The caller validates the
+ * navigation and selected row again after the synchronous callback.
+ * @param hosts - current registry verifying ownership and the registration lifetime.
+ * @param owner - selected Host adapter.
+ * @param rows - directory returned for the current navigation.
+ * @param sessions - current per-window Session index.
+ * @param selected - explicit user choice, which bypasses the default policy.
+ * @returns an owned candidate, or undefined if the policy declined or lost its target.
+ */
+export function chooseHeroWorkspace(
+  hosts: Pick<SessionHosts, 'readLifetime' | 'forSession' | 'forWorkspace'>,
+  owner: SessionHost,
+  rows: readonly WorkspaceView[],
+  sessions: Readonly<Partial<Record<SessionId, { readonly updatedAt: number }>>>,
+  selected?: WorkspaceId,
+): WorkspaceId | undefined {
+  if (selected !== undefined) return selected
+  if (owner.selectWorkspace === undefined) return recentWorkspace(rows, sessions)
+  const lifetime = hosts.readLifetime(owner)
+  if (!lifetime || lifetime.aborted) return undefined
+  const current = () => !lifetime.aborted && hosts.readLifetime(owner) === lifetime
+  const times = Object.create(null) as Partial<Record<SessionId, { updatedAt: number }>>
+  const candidates = []
+  for (const row of rows) {
+    if (hosts.forWorkspace(row.workspaceId) !== owner) continue
+    const sessionIds: SessionId[] = []
+    for (const id of row.sessionIds) {
+      const summary = sessions[id]
+      if (!summary || hosts.forSession(id) !== owner) continue
+      sessionIds.push(id)
+      times[id] = { updatedAt: summary.updatedAt }
+    }
+    candidates.push({ workspaceId: row.workspaceId, createdAt: row.createdAt, sessionIds })
+  }
+  if (!candidates.length || !current()) return undefined
+  const ids = new Set(candidates.map(row => row.workspaceId))
+  const result = owner.selectWorkspace(candidates, times)
+  if (!result || !ids.has(result) || hosts.forWorkspace(result) !== owner || !current()) return undefined
+  return result
+}
+
+/**
  * Choose the most recently used workspace, preserving Host order on ties.
  * @param workspaces - Available choices for this navigation.
  * @param sessions - Session summaries indexed by public ID.
@@ -1615,7 +1663,7 @@ function creationFailureMessage(error: unknown): string {
  */
 export function recentWorkspace(
   workspaces: readonly WorkspaceView[],
-  sessions: SessionListState['byId'],
+  sessions: Readonly<Partial<Record<SessionId, { readonly updatedAt: number }>>>,
 ): WorkspaceId | undefined {
   let selected: WorkspaceId | undefined
   let selectedTime = Number.NEGATIVE_INFINITY
