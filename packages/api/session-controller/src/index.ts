@@ -3,10 +3,12 @@
 import { createHash } from 'node:crypto'
 import { basename, join } from 'node:path'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import { AttachmentError } from '@deepseek-ai/dsh-attachment'
 import { Context, Service, type Volatile } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { errorChain, type MessageSource } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-client-file-upload'
+import type { StagedAttachment } from '@deepseek-ai/dsh-client-file-upload/types'
 import { SessionSeq, type Session, type SessionHeader, type SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionObservation } from '@deepseek-ai/dsh-session-query'
 import { Remote, RemoteError, TypertRemoteService, principalOf, type PeerScope } from '@deepseek-ai/dsh-typert-protocol'
@@ -293,6 +295,7 @@ export class SessionController extends TypertRemoteService {
   private readonly draftDirectory: string | undefined
   private readonly watchedDrafts = new Map<string, { store: SharedDraftStore; readers: number }>()
   private readonly draftSettings = new Map<string, Promise<void>>()
+  private readonly copiedImages = new WeakMap<StagedAttachment, string>()
   private readonly interactiveSessions = new WeakSet<Session>()
   private controlState!: SessionControlController
   private listState!: ApiSessionList
@@ -603,7 +606,7 @@ export class SessionController extends TypertRemoteService {
   @Remote
   async readDraft(request: SessionDraftRequest, signal: AbortSignal): Promise<SessionDraftValue> {
     const scope = await this.draftSession('session/readDraft', signal, request)
-    return { ...await this.storeFor(scope).readDraft(request), generation: basename(scope) }
+    return { ...await this.storeFor(scope).readDraft(request), generation: basename(scope), imageReceiptReuse: true }
   }
 
   /**
@@ -621,7 +624,7 @@ export class SessionController extends TypertRemoteService {
     if (live && request.version === 0 && !await this.ctx.sessions.flush(live)) {
       throw new RemoteError('gateway/internal', 'Could not persist the draft Session.', {})
     }
-    return { ...await this.storeFor(scope).writeDraft(request, signal), generation: basename(scope) }
+    return { ...await this.storeFor(scope).writeDraft(request, signal), generation: basename(scope), imageReceiptReuse: true }
   }
 
   /**
@@ -669,7 +672,7 @@ export class SessionController extends TypertRemoteService {
     try {
       for await (const value of active.store.followDraft(request, signal)) {
         this.draftRoot('session/followDraft', signal, request.sessionId)
-        yield { ...value, generation: basename(scope) }
+        yield { ...value, generation: basename(scope), imageReceiptReuse: true }
       }
     } finally {
       if (--active.readers === 0) this.watchedDrafts.delete(scope)
@@ -677,15 +680,66 @@ export class SessionController extends TypertRemoteService {
   }
 
   /**
-   * Upload a draft attachment chunk or download a chunk referenced by the current draft.
-   * @param request - Session, blob ID and byte offset, plus base64 data and total size for uploads.
+   * Transfer a draft chunk or copy a staged image into an independent draft blob.
+   * @param request - Session, blob ID and offset. Uploads carry a total and either data or a same-generation receipt.
    * @param signal - cancellation checked before writes and before returning downloaded data.
-   * @returns the total size and either the next upload offset or base64 data at the requested offset.
+   * @returns Transfer progress, download data or an explicit request to upload the original bytes instead.
    */
   @Remote
   async draftBlob(request: SessionDraftBlobRequest, signal: AbortSignal): Promise<SessionDraftBlobValue> {
-    const store = this.storeFor(await this.draftSession('session/draftBlob', signal, request))
-    return store.draftBlob(request, signal)
+    const action = 'session/draftBlob'
+    const scope = await this.draftSession(action, signal, request)
+    const store = this.storeFor(scope)
+    const { imageReceipt, sessionId } = request
+    if (imageReceipt === undefined) return store.draftBlob(request, signal)
+    const agent = this.ctx.agents.get(sessionId)
+    let source: StagedAttachment | undefined
+    const authorize = (): void => {
+      const root = this.draftRoot(action, signal, sessionId)
+      if (this.ctx.agents.get(sessionId) !== agent || (agent && (this.ctx.sessions.get(sessionId) !== agent.session
+        || this.draftScope(root, agent.session.header) !== scope
+        || (source && this.ctx.fileUploads.resolve(agent, imageReceipt.receiptId) !== source)))) {
+        throw new RemoteError('session/reuse-conflict', 'The original Session is no longer available.', { sessionId })
+      }
+    }
+    const result = await store.draftBlob(request, signal, async () => {
+      authorize()
+      if (!agent) return undefined
+      const staged = this.ctx.fileUploads.resolve(agent, imageReceipt.receiptId, imageReceipt)
+      if (staged?.type !== 'image' || staged.encodedBytes !== request.total) return undefined
+      source = staged
+      const prior = this.copiedImages.get(staged)
+      if (prior !== undefined) {
+        if (prior !== request.blobId) return undefined
+        return { retry: true as const }
+      }
+      const original = this.ctx.fileUploads.resolveDraftImage(agent, imageReceipt.receiptId)
+      if (original) {
+        if (original.mediaType !== imageReceipt.mediaType) {
+          original.release(false)
+          return undefined
+        }
+        return { data: original.data, authorize, release: (saved: boolean) => {
+          if (saved) this.copiedImages.set(staged, request.blobId)
+          original.release(saved)
+        } }
+      }
+      const ref = staged.attachment
+      if (ref.bytes !== request.total || ref.mediaType !== imageReceipt.mediaType) return undefined
+      try {
+        const { data } = await this.ctx.attachments.readImage(ref, signal)
+        authorize()
+        return { data, authorize }
+      } catch (error) {
+        if (error instanceof AttachmentError && (error.code === 'ATTACHMENT_NOT_FOUND' || error.code === 'ATTACHMENT_CORRUPT')) {
+          return undefined
+        }
+        throw error
+      }
+    })
+    if (!agent) await this.draftSession(action, signal, request)
+    authorize()
+    return result
   }
 
   /**

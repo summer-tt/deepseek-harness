@@ -1,13 +1,21 @@
 import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
+import type { SessionDraftBlobRequest } from '@deepseek-ai/dsh-api-session-controller/types'
 import type { DraftAttachmentId } from '../contract/input.ts'
 import type { ComposerAttachment } from '../contract/slots.ts'
 import { queueEditImages as files } from '../queue/edit-images.ts'
 import type { DraftRemote, SharedFile } from './shared-document.ts'
 
 const CHUNK = 192 * 1024
+/** In-memory ownership check result for the current message image. */
+export type ImageUpload =
+  | { status: 'uploading'; done: Promise<void> }
+  | { status: 'error' }
+  | ({ status: 'ready' } & Omit<NonNullable<SessionDraftBlobRequest['imageReceipt']>, 'sha256'>)
+
 /** Browser attachment operations needed to stage, look up and release composer files. */
 export interface AttachmentRegistry {
+  imageUpload?(id: SessionId, attachment: ComposerAttachment, signal: AbortSignal): ImageUpload | undefined
   createDrafts(id: SessionId, files: readonly File[], uploadImages: boolean): readonly ComposerAttachment[]
   resolveDraftAttachments(ids: readonly DraftAttachmentId[]): readonly ComposerAttachment[]
   releaseDraftAttachment(id: DraftAttachmentId): void
@@ -31,6 +39,8 @@ export function encodeChunk(blob: Blob): Promise<string> {
 export class SharedFiles {
   /** Host generation associated with this session's draft, when supplied. */
   generation: string | undefined
+  /** Advertised by the authorized Host when the shared draft is opened. */
+  imageReceiptReuse = false
   /** Request fields that restrict draft operations to the known generation. */
   get identity() { return this.generation ? { draftGeneration: this.generation } : {} }
   private readonly live = new Map<string, ComposerAttachment>()
@@ -228,17 +238,58 @@ export class SharedFiles {
     this.staged.add(row.key)
   }
 
+  private async reuse(row: SharedFile, attachment: ComposerAttachment, signal: AbortSignal, current: () => boolean,
+    progress: (loaded: number) => Promise<void>): Promise<boolean | { done: Promise<void> }> {
+    const draftGeneration = this.generation
+    if (!this.imageReceiptReuse || !draftGeneration || row.loaded !== 0 || attachment.kind !== 'image' || !('subtle' in crypto)) return false
+    const upload = this.registry().imageUpload?.(this.sessionId, attachment, signal)
+    if (!upload) return false
+    if (upload.status === 'uploading') return upload
+    // Leave the placeholder incomplete. A native retry can later supply the receipt.
+    if (upload.status === 'error') return true
+    const file = attachment.file
+    if (row.size !== file.size || row.type !== upload.mediaType || !upload.receiptId) throw new Error('Image upload changed')
+    const digest = await crypto.subtle.digest('SHA-256', await file.arrayBuffer())
+    const sha256 = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')
+    const check = () => {
+      signal.throwIfAborted()
+      if (!current()) return false
+      const live = this.registry().imageUpload?.(this.sessionId, attachment, signal)
+      if (this.live.get(row.key) !== attachment || this.generation !== draftGeneration
+        || live?.status !== 'ready' || live.receiptId !== upload.receiptId || attachment.file !== file) {
+        throw new Error('Image authorization changed')
+      }
+      return true
+    }
+    if (!check()) return true
+    const response = await this.rpc.draftBlob({ sessionId: this.sessionId, draftGeneration, blobId: row.key,
+      offset: 0, total: file.size, imageReceipt: { receiptId: upload.receiptId, mediaType: upload.mediaType, sha256 } }, signal)
+    if (!check()) return true
+    if (!response.ok) throw Object.assign(new Error('Draft image reuse failed'), response.error)
+    const result = response.value
+    if (result.blobId !== row.key || result.total !== file.size || result.data !== undefined
+      || result.offset !== (result.reuseUnavailable === true ? 0 : file.size)) throw new Error('Image reuse was not confirmed')
+    if (result.reuseUnavailable === true) return false
+    await progress(file.size)
+    return true
+  }
+
   /**
-   * Resume chunked upload at the last confirmed byte offset.
+   * Reuse an authorized message image or resume chunked upload at the last confirmed byte offset.
    * @param row - Attachment key and upload progress.
    * @param signal - Cancels the transfer when synchronization stops.
    * @param current - Checks whether the attachment is still needed before and after each request.
    * @param progress - Persists the confirmed byte count before the next chunk.
-   * @returns A promise that resolves after upload or when the file is missing or no longer needed.
+   * @returns A native upload to await outside the draft writer, or nothing after transfer or removal.
    */
-  async upload(row: SharedFile, signal: AbortSignal, current: () => boolean, progress: (loaded: number) => Promise<void>): Promise<void> {
-    const file = this.live.get(row.key)?.file
-    if (!file) return
+  async upload(row: SharedFile, signal: AbortSignal, current: () => boolean,
+    progress: (loaded: number) => Promise<void>): Promise<{ done: Promise<void> } | undefined> {
+    const attachment = this.live.get(row.key)
+    if (!attachment || !current()) return
+    const reuse = await this.reuse(row, attachment, signal, current, progress)
+    if (typeof reuse !== 'boolean') return reuse
+    if (reuse) return
+    const file = attachment.file
     let offset = row.loaded
     do {
       const end = Math.min(file.size, offset + CHUNK)
@@ -251,7 +302,8 @@ export class SharedFiles {
       signal.throwIfAborted()
       if (!current()) return
       if (!response.ok) throw Object.assign(new Error('Draft attachment upload failed'), response.error)
-      if (response.value.blobId !== row.key || response.value.offset !== end || response.value.total !== file.size) {
+      if (response.value.blobId !== row.key || response.value.offset !== end || response.value.total !== file.size
+        || response.value.reuseUnavailable !== undefined) {
         throw new Error('Attachment upload was not confirmed')
       }
       offset = end

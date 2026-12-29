@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -452,10 +453,66 @@ async function pasteRedImage(page: Page) {
     clipboardData.items.add(new File([new Uint8Array(bytes)], 'red.png', { type: 'image/png' }))
     el.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }))
   }, [...image])
+  return image
 }
 
-it.each(['draftBlob', 'uploadFileBinary'] as const)('waits for a pasted image when %s finishes last', async (last) => {
+it('reuses a pasted image receipt and restores the shared draft in an independent browser', async () => {
+  const { scaffold, pages: [first, other], check } = await replay('Image received')
+  const id = await create(first)
+  const read = () => scaffold.ctx.sessionController.readDraft({ sessionId: brandString<SessionId>(id) }, new AbortController().signal)
+  await first.locator('[data-draft-status="synced"]').waitFor({ state: 'attached', timeout: 10_000 })
+  const blobs: unknown[] = []
+  let uploads = 0
+  first.on('request', (request) => {
+    const path = new URL(request.url()).pathname
+    if (path.endsWith('/api/session/uploadFileBinary')) uploads++
+    if (path.endsWith('/api/session/draftBlob')) {
+      const envelope = request.postDataJSON() as { payload: { args: { request: unknown } } }
+      blobs.push(envelope.payload.args.request)
+    }
+  })
+  await editor(first).fill('Review image')
+  const image = await pasteRedImage(first)
+  await first.locator('button[aria-busy="false"]', { has: first.getByRole('img', { name: 'red.png' }) }).waitFor({ timeout: 10_000 })
+  await first.locator('[data-draft-status="synced"]').waitFor({ state: 'attached', timeout: 10_000 })
+  const saved = await read()
+  expect(saved.attachmentCount).toBe(1)
+  expect(saved.generation).toBeTypeOf('string')
+  const document = JSON.parse(saved.document) as { attachments: { blobId: string }[] }
+  await openDraft(other, id, scaffold)
+  await expectInput(other, 'Review image')
+  const rail = other.getByRole('group', { name: 'Pending attachments' })
+  const restored = await rail.locator('img').evaluate(async (img: HTMLImageElement) => {
+    await img.decode()
+    return [...new Uint8Array(await (await fetch(img.src)).arrayBuffer())]
+  }, undefined, { timeout: 10_000 })
+  expect(restored).toEqual([...image])
+  const [prompt] = await Promise.all([first.waitForRequest('**/api/session/prompt'), send(scaffold, first, id)])
+  const { payload } = prompt.postDataJSON() as { payload: { args: { request: { content: { type: string; receiptId?: string }[] } } } }
+  const receiptId = payload.args.request.content.find(part => part.type === 'file')?.receiptId
+  if (!receiptId) throw new Error('Sent image has no receipt')
+  expect(saved.document).not.toContain(receiptId)
+  await expectInput(other, '')
+  await expect.poll(() => rail.locator('img').count()).toBe(0)
+  await expect.poll(read).toMatchObject({ document: '', attachmentCount: 0 })
+  expect(uploads).toBe(1)
+  expect(blobs).toHaveLength(1)
+  expect.soft(blobs[0]).not.toHaveProperty('data')
+  expect(blobs[0]).toMatchObject({
+    sessionId: id, draftGeneration: saved.generation, blobId: document.attachments[0]!.blobId, offset: 0, total: image.length,
+    imageReceipt: { receiptId, sha256: createHash('sha256').update(image).digest('hex'), mediaType: 'image/png' },
+  })
+  check()
+})
+
+it.each(['draftBlob', 'uploadFileBinary'] as const)('waits for a pasted image when %s finishes last on an older Host', async (last) => {
   const { scaffold, pages: [page], seed, check } = await replay('Initial answer', 'Image received')
+  await page.route('**/api/session/readDraft', async (route) => {
+    const response = await route.fetch()
+    const json = await response.json() as { result: { value?: { imageReceiptReuse?: boolean } } }
+    if (json.result.value) delete json.result.value.imageReceiptReuse
+    await route.fulfill({ response, json })
+  })
   const source = seed.agent.session
   source.append('turn/start', { turn: 1 })
   source.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'Source' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
@@ -477,8 +534,10 @@ it.each(['draftBlob', 'uploadFileBinary'] as const)('waits for a pasted image wh
   const sendButton = page.getByRole('button', { name: 'Send message', exact: true })
   const cancel = page.getByRole('button', { name: 'Cancel send', exact: true })
   const prompts: string[] = []
+  const chunks: unknown[] = []
   page.on('request', (request) => {
     if (new URL(request.url()).pathname.endsWith('/api/session/prompt')) prompts.push(request.postData() ?? '')
+    if (new URL(request.url()).pathname.endsWith('/api/session/draftBlob')) chunks.push(request.postDataJSON())
   })
   let held = false
   await page.route(url => url.pathname.endsWith(`/api/session/${last}`), async (route) => {
@@ -523,6 +582,8 @@ it.each(['draftBlob', 'uploadFileBinary'] as const)('waits for a pasted image wh
   expect(prompts[0]).toContain('Compare')
   expect(prompts[0]).toContain('DraftSource')
   expect(prompts[0]).toContain('receiptId')
+  expect(chunks[0]).toHaveProperty('payload.args.request.data', expect.any(String))
+  expect(chunks[0]).not.toHaveProperty('payload.args.request.imageReceipt')
   check()
 })
 

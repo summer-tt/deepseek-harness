@@ -1343,10 +1343,10 @@ resolveAgent(sessionId: SessionId): Promise<ApiSessionAgentResult>
 @Remote({ mode: 'stream' }) async *followDraft(request: SessionDraftRequest, signal: AbortSignal): AsyncIterable<SessionDraftValue>
 
 /**
- * Upload a draft attachment chunk or download a chunk referenced by the current draft.
- * @param request - Session, blob ID and byte offset, plus base64 data and total size for uploads.
+ * Transfer a draft chunk or copy a staged image into an independent draft blob.
+ * @param request - Session, blob ID and offset. Uploads carry a total and either data or a same-generation receipt.
  * @param signal - cancellation checked before writes and before returning downloaded data.
- * @returns the total size and either the next upload offset or base64 data at the requested offset.
+ * @returns Transfer progress, download data or an explicit request to upload the original bytes instead.
  */
 @Remote async draftBlob(request: SessionDraftBlobRequest, signal: AbortSignal): Promise<SessionDraftBlobValue>
 

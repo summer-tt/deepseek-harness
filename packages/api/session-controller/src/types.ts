@@ -412,6 +412,8 @@ export interface SessionDraftSummary {
 export interface SessionDraftValue extends SessionDraftSummary {
   readonly document: string
   readonly sentVersion?: number
+  /** With a generation, permits same-Session image receipts. Otherwise upload draft chunks. */
+  readonly imageReceiptReuse?: true
 }
 
 /** Select the Workspace whose accessible Session drafts to list. */
@@ -424,12 +426,18 @@ export interface SessionDraftListValue {
   readonly items: readonly SessionDraftSummary[]
 }
 
-/** Transfer a chunk at a byte offset. Supply base64 data and total bytes only for uploads. */
+/** Download a chunk, upload base64 data with a total, or copy an image from this Host. */
 export interface SessionDraftBlobRequest extends SessionDraftRequest {
   readonly blobId: string
   readonly offset: number
   readonly data?: string
   readonly total?: number
+  /** Replaces data at offset zero. Requires draftGeneration, total and the original file's lowercase SHA-256 hex. */
+  readonly imageReceipt?: {
+    readonly receiptId: Branded<'file-upload-receipt-id'>
+    readonly sha256: string
+    readonly mediaType: ImageMediaType
+  }
 }
 
 /** Upload acknowledgement with the next byte offset, or base64 download data at the requested offset. */
@@ -438,6 +446,8 @@ export interface SessionDraftBlobValue {
   readonly offset: number
   readonly total: number
   readonly data?: string
+  /** At offset zero, retry with original file chunks. Absent on successful transfers. */
+  readonly reuseUnavailable?: true
 }
 
 /** Workspace-scoped stash operations. Only stash, upload, restore and check address a live draft. */
