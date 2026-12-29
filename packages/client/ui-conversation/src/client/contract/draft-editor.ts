@@ -92,6 +92,8 @@ export interface ComposerKeyboard {
   claimErrorNotice?(seq: number): boolean
   /** Submit with an explicit delivery mode resolved by the submission policy (Enter gestures and the primary Send button). */
   submit(mode: InputSubmitMode, source?: 'click' | 'enter', composerId?: ComposerOccurrenceId): void
+  /** Cancel a pending upload wait owned by this mounted composer. */
+  cancelPendingSend?(composerId?: ComposerOccurrenceId): void
   /**
    * Steer every still-pending queued message into the running turn (the
    * empty-draft accelerated-Enter gesture; the queue dock's per-row steer

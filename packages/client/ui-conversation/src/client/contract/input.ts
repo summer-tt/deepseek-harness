@@ -348,6 +348,8 @@ export interface InputState {
    * attachments are read-only in all three.
    */
   readonly phase: 'plain' | 'adjudicating' | 'claimed' | 'submitting' | 'sending'
+  /** A cancellable send before submission. Edits discard this intent. */
+  readonly waitingForAttachments?: boolean
   /** Session-local attempt sequence while an ordinary message is being submitted. */
   readonly sendingAttempt?: number
   /** Present exactly while claimed/submitting (claim snapshot during flight; submit closure withheld). */
