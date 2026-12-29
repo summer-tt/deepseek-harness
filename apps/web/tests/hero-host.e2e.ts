@@ -107,6 +107,31 @@ async function openHero(send = false, options?: { viewport: { width: number; hei
   return { page, editor, host, calls, workspace, check, scaffold }
 }
 
+it('replaces the new session home while Desktop waits and restores its controls on keyboard cancellation', async () => {
+  const scaffold = await launchWebScaffold({})
+  onTestFinished(() => scaffold.close())
+  const executablePath = process.env.DSH_PLAYWRIGHT_EXECUTABLE_PATH
+  const browser = await chromium.launch(executablePath ? { executablePath } : {})
+  onTestFinished(() => browser.close())
+  const page = await browser.newPage({ locale: 'zh-CN' })
+  page.setDefaultTimeout(8000)
+  await page.addInitScript(() => {
+    localStorage.setItem('dsh.locale', 'zh')
+    localStorage.setItem('dsh.sessions.current', JSON.stringify({ sessionId: 'waiting', host: { providerId: 'core', hostId: 'local' } }))
+    Object.assign(window, { dshDesktop: { windowRestore: { id: 'restore-test', migrate: true } } })
+  })
+  await page.goto(scaffold.authenticatedUrl)
+  const cancel = page.getByRole('button', { name: '取消恢复' })
+  await cancel.waitFor()
+  const headline = page.getByText('探索未至之境', { exact: true })
+  expect(await headline.isVisible()).toBe(false)
+  expect(await page.locator('[data-composer-input]:visible').count()).toBe(0)
+  await capture(page, 'restoring')
+  await cancel.press('Enter')
+  await headline.waitFor()
+  expect(await cancel.count()).toBe(0)
+})
+
 async function capture(page: Page, stage: string) {
   const dir = process.env.DSH_UI_REVIEW_OUTPUT
   if (!dir) return

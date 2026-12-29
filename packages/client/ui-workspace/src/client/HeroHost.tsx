@@ -16,9 +16,7 @@ export interface HeroHostInjected {
     heroHosts: SessionHosts['directory']
     openingHero: PendingHero['view']
     emptyHero: UiWorkspaceService['emptyHero']
-    waitingSession: UiWorkspaceService['waitingSession']
   }
-  cancelRestore: () => void
   returnFromEmpty: () => void
   owner: (id: SessionId) => SessionHostRef | undefined
   resolveHost?: (ref: SessionHostRef) => Pick<SessionHost, 'renderWorkspaceAdder' | 'draftScope'> | undefined
@@ -39,17 +37,8 @@ export function HeroHost(props: Props) {
   const directory = props.useHeroHosts(value => value)
   const preview = props.useOpeningHero(value => props.draftAvailable ? value : null)
   const empty = props.useEmptyHero(value => props.draftAvailable ? value : null)
-  const waiting = props.useWaitingSession(value => value)
   const workspaceRevision = props.useWorkspaces(state => state.phase === 'ready' ? state.items : undefined)
   const [switching, setSwitching] = useState(false)
-  if (waiting && !props.targetSessionId && !preview && !empty) {
-    const ref = waiting.host
-    const host = ref && directory.hosts.find(info => hostKey(info.ref) === hostKey(ref))
-    return <>
-      <span role="status">{host && `${host.label} · `}{props.t('hero.waitingSession')}</span>
-      <button type="button" className={css.host} onClick={props.cancelRestore}>{props.t('hero.cancelRestore')}</button>
-    </>
-  }
   const current = preview?.host ?? empty?.host ?? (props.targetSessionId ? props.owner(props.targetSessionId) : LOCAL_HOST_REF)
   const selected = current ? hostKey(current) : undefined
   const show = empty !== null || (preview && preview.host.providerId !== LOCAL_HOST_REF.providerId)
