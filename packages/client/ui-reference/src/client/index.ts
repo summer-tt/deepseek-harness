@@ -146,10 +146,14 @@ export function apply(ctx: ClientContext): void {
           const title = candidate.displayTitle ?? candidate.label
           const suffix = candidate.sessionId.slice(-8)
           const hint = titles.get(title) === 1 ? undefined : suffixes.get(suffix) === 1 ? suffix : candidate.sessionId
-          return { child, row: sessionCandidate(candidate, title,
+          const side = summary?.origin === 'side'
+          const parentTitle = side && summary.parentId ? listed[summary.parentId]?.title?.trim() : undefined
+          const row = sessionCandidate(candidate, title,
             summary?.updatedAt ?? candidate.createdAt, now, home,
             t(child ? 'section.subagents' : 'section.sessions'), t, hint, doubleAt === true,
-            otherHost ? peerTargets?.hostLabel(candidate.sessionId) ?? sessionRoute(candidate.sessionId) ?? 'Local' : undefined) }
+            side ? t('candidate.side') : undefined, parentTitle || undefined,
+            otherHost ? peerTargets?.hostLabel(candidate.sessionId) ?? sessionRoute(candidate.sessionId) ?? 'Local' : undefined)
+          return { child, row }
         })
         return [
           ...fileItems.flatMap(candidate => fileCandidate(candidate, quoted === true, withLocation, t)),
@@ -475,6 +479,8 @@ function sessionCandidate(
   t: Translate,
   hint: string | undefined,
   withContext: boolean,
+  sideLabel: string | undefined,
+  parentTitle: string | undefined,
   foreignHost?: string,
 ) {
   const { unit, n } = relativeTime(updatedAt, now)
@@ -489,7 +495,7 @@ function sessionCandidate(
   return {
     id: `session:${candidate.sessionId}`,
     name: label,
-    description: [foreignHost, hint, ...(disabled ? [t('sessionTarget.noContext')] : [location, age])]
+    description: [foreignHost, sideLabel, hint, ...(disabled ? [t('sessionTarget.noContext'), parentTitle] : [parentTitle, location, age])]
       .filter(part => part !== undefined).join(' · '),
     icon: 'session' as const,
     section,

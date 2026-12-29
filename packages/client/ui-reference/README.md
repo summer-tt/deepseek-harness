@@ -29,6 +29,8 @@ With this package and a Host `ctx.fileReferences` provider, `@` lists files foll
 
 Type at least two letters to search Chinese file names, folder names and Session titles by pinyin. For example, `@xietiao`, `@xiet` and `@xt` all match `协调`. Picking a result keeps its original name and target, including across Hosts.
 
+The `@` and `@@` menus identify side chats and show the parent Session title when available. These details appear only in the menu.
+
 ### What a pick inserts
 
 A file closes completion as an atomic inline reference displayed with a file glyph and business-color filename. A directory row carries two verbs: the settling pick (row click or Enter) resolves the folder itself as the same kind of atomic reference — folder glyph, trailing-slash label, canonical `@dir/` mention as its serialized form — while the drill action (Tab or the row's chevron) keeps plain editable path text with a folder glyph and the menu active at its trailing slash, so you can descend another level. A settled file or folder reference carries the absolute path, the listed path joined to the Session's current working directory, so the sent text names the same file after that directory changes; drill text stays relative to it. The reference keeps the listed spelling when the Session's directory is unknown or the absolute path cannot be written as a mention. Paths containing whitespace use `@"path with spaces"`, and a quote the user opened explicitly remains quoted.

@@ -156,7 +156,7 @@ function injectedPresence(ctx: Context, key: 'file' | 'folder'): (id: SessionId)
   return entry.inject as NonNullable<typeof entry.inject> & ((id: SessionId) => PathPresenceInjected)
 }
 
-describe('subagent mention discovery', () => {
+describe('session mention discovery', () => {
   const title = 'DSH 修改协调者'
   const cwd = '/work/common-project'
   const children = Array.from({ length: 20 }, (_, index) => ({
@@ -175,6 +175,24 @@ describe('subagent mention discovery', () => {
   })
   const pick = (source: InputTriggerSource, item: InputTriggerCandidate) => source.onPick({
     candidate: item, session, action: 'pick', position: 'inline', via: 'menu', span: { start: 0, end: 1, draftRev: 0 },
+  })
+
+  it.each([false, true])('distinguishes side chats without changing the selected mention, doubleAt=%s', async (doubleAt) => {
+    const items = ['ordinary', 'branch', 'orphan'].map(id => candidate(sid(id), 'Research'))
+    const shared = { title: 'Research', displayTitle: 'Research', cwd }
+    const { source } = await bench(noFiles, async () => ({ ok: true, value: items }), {
+      target: { title: 'Project notes' },
+      ordinary: shared,
+      branch: { ...shared, origin: 'side', parentId: session.sessionId },
+      orphan: { ...shared, origin: 'side', parentId: sid('missing') },
+    })
+    const rows = await source.candidates(session, { ...request('Research'), doubleAt })
+    const branch = rows.find(row => row.id === 'session:branch')!
+    expect(branch.description).toContain('Side chat · branch · Project notes')
+    expect(rows.find(row => row.id === 'session:ordinary')?.description).toMatch(/^ordinary · /u)
+    expect(rows.find(row => row.id === 'session:orphan')?.description).toMatch(/^Side chat · orphan · /u)
+    const ref = doubleAt ? '@[Research](dsh-session:ImJyYW5jaCI)' : '@[Research](dsh-session-id:ImJyYW5jaCI)'
+    expect(pick(source, branch)).toMatchObject({ insert: { label: 'Research', ref, clipboardText: ref } })
   })
 
   it('publishes twenty distinct tasks on the first keystroke and keeps the same names after a legacy Host reply', async () => {
