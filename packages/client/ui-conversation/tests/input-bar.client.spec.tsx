@@ -117,6 +117,7 @@ interface BenchOptions {
   attachments?: readonly ComposerAttachment[]
   /** Upload states served for file-kind drafts (absent = every file is ready). */
   fileUploads?: DraftFileUploads
+  draftGuard?: () => string | undefined
   /** Endpoints the Session's access snapshot excludes (absent = every endpoint is allowed). */
   deniedEndpoints?: readonly string[]
   addFiles?: (files: readonly File[], directories?: ReadonlySet<File>) => string | null
@@ -157,8 +158,11 @@ function bench(over?: BenchOptions) {
     promptError: over?.promptError ?? null,
   }))
   type ShellDeps = ConstructorParameters<typeof SessionInputShell>[0]
+  const uploads = createSnapshotStore<DraftFileUploads>(over?.fileUploads ?? {})
   const shell = new SessionInputShell({
     actx: SCTX,
+    fileUploads: () => uploads,
+    ...(over?.draftGuard ? { draftGuard: over.draftGuard } : {}),
     defaultSink: sink,
     queueEditorBusy: () => queueEdit.getSnapshot().active,
     queueEditorSubmit: (mode) => { queueSubmit(mode) },
@@ -237,7 +241,7 @@ function bench(over?: BenchOptions) {
     useQueueEdit: bindSnapshotSelector(queueEdit),
     ...(over?.queueEditor === undefined ? {} : { queueEditor: over.queueEditor }),
     addFiles: over?.addFiles ?? (() => null),
-    useFileUploads: bindSnapshotSelector(createSnapshotStore<DraftFileUploads>(over?.fileUploads ?? {})),
+    useFileUploads: bindSnapshotSelector(uploads),
     retryFileUpload: undefined,
     registerFileIntake: over?.registerFileIntake ?? createComposerFileIntake(),
     removeAttachment,
@@ -277,14 +281,14 @@ function bench(over?: BenchOptions) {
     && (!sendableDraft || over.blocked !== undefined)
   // A running steer-capable composer (ordinary session or continuable child)
   // labels Send by the delivery mode it performs over a plain message draft;
-  // idle sessions, one-shot children, locked composers, drafts with a pending
-  // upload, and `/` command lines keep plain Send. The mirror models
+  // idle sessions, one-shot children, locked composers, failed images,
+  // unready files and `/` command lines keep plain Send. The mirror models
   // plain-phase drafts only: cases that claim a command or freeze the machine
   // query the DOM directly.
   const composerLocked = over?.disabled === true || over?.inert === true || over?.blocked !== undefined
   const uploadsPending = (over?.attachments ?? []).some(attachment => attachment.kind === 'file'
     ? over?.fileUploads?.[attachment.id]?.status !== 'ready'
-    : over?.fileUploads?.[attachment.id] !== undefined && over.fileUploads[attachment.id]?.status !== 'ready')
+    : over?.fileUploads?.[attachment.id]?.status === 'error')
   const plainMessageDraft = sendableDraft && !uploadsPending && !(over?.draft?.trimStart().startsWith('/') ?? false)
   const primaryLabel = primaryStops
     ? '停止生成'
@@ -298,7 +302,7 @@ function bench(over?: BenchOptions) {
   const interruptButton = view.container.querySelector<HTMLButtonElement>('button[aria-label="停止生成"]')
   return {
     view, textarea, button, interruptButton, props, sink, shell, wiring: shell, session, stop, removeAttachment, slotCalls,
-    menuLauncher, busyEnter, stopShortcut, retry, onlineOutboxSend, queueEdit, queueSubmit,
+    menuLauncher, busyEnter, stopShortcut, retry, onlineOutboxSend, queueEdit, queueSubmit, uploads,
     steerQueue: over?.steerQueue,
     get placeholder() { return placeholderOf(view.container) },
     get inputDisabled() { return textarea.getAttribute('aria-disabled') === 'true' },
@@ -1755,7 +1759,113 @@ describe('running and lock semantics', () => {
     expect(ready.button.disabled).toBe(false)
   })
 
-  it('running Send waits for an uploading image and treats an image without an upload as ready', () => {
+  it('reopens a dismissed conflict comparison on Send without submitting either version', () => {
+    const b = bench({ draft: '我的版本', draftGuard: () => zh['shared.conflict'] })
+    const conflict = { local: '我的版本', remote: '其他版本', localFiles: [], remoteFiles: [], sent: false }
+    const view = createSnapshotStore({ status: 'conflict', viewers: 1, conflict, reveal: 0 })
+    const revealConflict = () => { view.update((state) => { state.reveal++ }) }
+    Object.assign(b.shell, { sharedDraft: { view, legacy: false, blockReason: 'conflict', revealConflict } })
+    b.view.rerender(<InputBar key="conflict" {...b.props} />)
+    const choice = () => b.view.queryByRole('button', { name: zh['shared.discard'] })
+    expect(choice()).toBeTruthy()
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(choice()).toBeNull()
+    fireEvent.click(b.view.getByRole('button', { name: '发送消息' }))
+    expect(choice()).toBeTruthy()
+    expect(b.sink).not.toHaveBeenCalled()
+  })
+
+  function pendingImage() {
+    const image = {
+      kind: 'image' as const, id: 'image-await' as DraftAttachmentId, previewUrl: 'blob:shot',
+      file: new File(['x'], 'shot.png', { type: 'image/png' }),
+    }
+    const b = bench({
+      draft: '发送原文', attachments: [image],
+      fileUploads: { [image.id]: { status: 'uploading', loaded: 0 } },
+    })
+    const finish = async () => {
+      await act(async () => { b.uploads.set({ [image.id]: { status: 'ready', receiptId: 'image-ready' as never } }) })
+    }
+    return { ...b, image, finish }
+  }
+
+  it('keeps progress only on the thumbnail whose shared upload still lacks acknowledgement', () => {
+    const images = ['a', 'b'].map(id => ({
+      kind: 'image' as const, id: id as DraftAttachmentId, previewUrl: `blob:${id}`,
+      file: new File(['abc'], 'same.png', { type: 'image/png' }),
+    }))
+    const ready = { status: 'ready' as const, receiptId: 'uploaded' as never }
+    const b = bench({ attachments: images, fileUploads: { a: ready, b: ready } })
+    const pending = { id: images[1]!.id, name: 'same.png', key: 'blob-b', size: 3, loaded: 0, missing: false }
+    const view = createSnapshotStore({ status: 'syncing', viewers: 1, pending: [pending] })
+    Object.assign(b.shell, { sharedDraft: { view, legacy: false } })
+    b.view.rerender(<InputBar key="shared" {...b.props} />)
+    const progress = () => attachmentOwner(b.slotCalls).uploads
+    expect(progress().a).toEqual(ready)
+    expect(progress().b).toMatchObject({ status: 'uploading', loaded: 0 })
+    expect(progress().b).not.toHaveProperty('total')
+    expect(b.uploads.getSnapshot().b).toEqual(ready)
+    act(() => { view.set({ status: 'syncing', viewers: 1, pending: [{ ...pending, loaded: 1 }] }) })
+    expect(progress().b).toMatchObject({ status: 'uploading', loaded: 1, total: 3 })
+    act(() => { view.set({ status: 'synced', viewers: 1, pending: [] }) })
+    expect(progress().b).toEqual(ready)
+  })
+
+  it.each(['click', 'enter'])('sends once after a pending image upload on %s, even with repeated Enter', async (gesture) => {
+    const b = pendingImage()
+    if (gesture === 'click') fireEvent.click(b.button)
+    else fireEvent.keyDown(b.textarea, { key: 'Enter' })
+    expect(b.view.queryByRole('button', { name: '取消发送' })).toBeTruthy()
+    fireEvent.keyDown(b.textarea, { key: 'Enter' })
+    expect(b.sink).not.toHaveBeenCalled()
+    expect(b.view.queryByRole('alert')).toBeNull()
+    await b.finish()
+    expect(b.sink).toHaveBeenCalledOnce()
+    expect(b.sink.mock.calls[0]?.slice(0, 3)).toEqual(['发送原文', [b.image.id], 'queue'])
+  })
+
+  it.each(['cancel', 'edit', 'remove'])('abandons a pending image send on %s without clearing the new draft', async (action) => {
+    const b = pendingImage()
+    fireEvent.keyDown(b.textarea, { key: 'Enter' })
+    const cancel = b.view.queryByRole('button', { name: '取消发送' })
+    expect(cancel).toBeTruthy()
+    if (action === 'cancel') fireEvent.click(cancel!)
+    else if (action === 'edit') act(() => { b.shell.setDraft('新的正文') })
+    else act(() => { b.removeAttachment(b.image.id) })
+    expect(b.view.queryByRole('button', { name: '取消发送' })).toBeNull()
+    await b.finish()
+    expect(b.sink).not.toHaveBeenCalled()
+    expect(b.shell.snapshot.draft).toBe(action === 'edit' ? '新的正文' : '发送原文')
+    expect(b.shell.snapshot.attachmentIds).toEqual(action === 'remove' ? [] : [b.image.id])
+  })
+
+  it('requires a new gesture after a pending image upload failed and later recovered', async () => {
+    const b = pendingImage()
+    fireEvent.click(b.button)
+    expect(b.view.queryByRole('button', { name: '取消发送' })).toBeTruthy()
+    await act(async () => { b.uploads.set({ [b.image.id]: { status: 'error', message: 'failed' } }) })
+    expect(b.view.queryByRole('button', { name: '取消发送' })).toBeNull()
+    await b.finish()
+    expect(b.sink).not.toHaveBeenCalled()
+    expect(b.shell.snapshot.draft).toBe('发送原文')
+    await act(async () => { fireEvent.keyDown(b.textarea, { key: 'Enter' }) })
+    expect(b.sink).toHaveBeenCalledOnce()
+  })
+
+  it.each(['switch', 'unmount'])('cancels a pending image send when the destination changes on %s', async (event) => {
+    const b = pendingImage()
+    fireEvent.keyDown(b.textarea, { key: 'Enter' })
+    expect(b.view.queryByRole('button', { name: '取消发送' })).toBeTruthy()
+    if (event === 'switch') b.view.rerender(<InputBar {...b.props} sessionId={'s2' as SessionId} />)
+    else b.view.unmount()
+    await b.finish()
+    expect(b.shell.snapshot.waitingForAttachments).not.toBe(true)
+    expect(b.sink).not.toHaveBeenCalled()
+    expect(b.shell.snapshot.draft).toBe('发送原文')
+  })
+
+  it('labels the running image send by its delivery mode during upload and for inline images', () => {
     const image = {
       kind: 'image' as const,
       id: 'image-1' as DraftAttachmentId,
@@ -1766,8 +1876,8 @@ describe('running and lock semantics', () => {
       running: true, busyEnter: 'steer', draft: '带图', attachments: [image],
       fileUploads: { [image.id]: { status: 'uploading', loaded: 0 } },
     })
-    expect(uploading.button.getAttribute('aria-label')).toBe('发送消息')
-    expect(uploading.button.disabled).toBe(true)
+    expect(uploading.view.queryByRole('button', { name: '插话发送' })).toBeTruthy()
+    expect(uploading.button.disabled).toBe(false)
 
     // A subagent continuation's image has no upload and travels inline.
     const inline = bench({ running: true, busyEnter: 'steer', draft: '带图', attachments: [image] })
@@ -1798,7 +1908,6 @@ describe('running and lock semantics', () => {
       cleanup()
       return text
     }
-    expect(enterWith({ status: 'uploading', loaded: 0 })).toContain('文件还在上传，请等待上传完成后发送')
     expect(enterWith({ status: 'error', message: 'offline' })).toContain('上传失败，点击重试')
     const refusal = '图片宽高不能超过 2000px，请缩小后重试'
     expect(enterWith({ status: 'error', message: 'too wide', reason: 'IMAGE_DIMENSION_TOO_LARGE' })).toContain(refusal)

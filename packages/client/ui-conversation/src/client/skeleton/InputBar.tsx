@@ -20,7 +20,7 @@ import { ComposerCommandTrigger } from './ComposerCommandTrigger.tsx'
 import { OfflineStashControl, StashControl } from './StashControl.tsx'
 import { PendingFiles, SendIcon } from './HeroControls.tsx'
 import {
-  Button, focusWithoutRing, IconTriangleRightFillRegular, IconWarningOutlineRegular, modalSelector,
+  Button, focusWithoutRing, IconCloseOutlineRegular, IconTriangleRightFillRegular, IconWarningOutlineRegular, modalSelector,
   Toast, Tooltip, useDismissOnOutsidePointer,
 } from '@deepseek-ai/dsh-client-ui-primitives/client'
 // Type-only: the `useMobile` standard prop merge.
@@ -35,7 +35,7 @@ import type {} from '@deepseek-ai/dsh-goal/client'
 // api-remotes import already places it in every client program.
 import type { PropsLocale, Translate } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { ComposerOccurrenceId } from '../contract/draft-editor.ts'
-import type { ComposerBarProps, inputBarChildren } from '../contract/slots.ts'
+import type { ComposerBarProps, DraftFileUpload, inputBarChildren } from '../contract/slots.ts'
 import type { QueueEditorActions, QueueEditView } from '../contract/queue-edit.ts'
 import { DraftEditor } from '../input/editor/DraftEditor.tsx'
 import type { SharedDraft } from '../input/shared-draft.ts'
@@ -125,7 +125,7 @@ export function SharedDraftIndicator({ draft, t, upload, retryUploads, offline =
   const panelId = useId()
   const missing = pending?.find(file => file.missing)
   const decision = status === 'conflict' || status === 'unknown'
-  const attention = decision ? status : missing ? `missing:${missing.key}` : undefined
+  const attention = decision || view.reveal ? `${status}:${view.reveal ?? 0}` : missing ? `missing:${missing.key}` : undefined
   // Recovery can alternate between local and syncing. Time the whole incident.
   const interrupted = recovering || uploadRetry || status === 'error' || status === 'local'
   const [prolonged, setProlonged] = useState(false)
@@ -346,8 +346,32 @@ export const InputBar = memo(function InputBar({
     () => input === undefined || resolveDraftAttachments === undefined ? [] : resolveDraftAttachments(input.attachmentIds),
     [resolveDraftAttachments, input?.attachmentIds],
   )
-  const empty = draft.trim() === '' && attachments.length === 0
   const uploads = useFileUploads(snapshot => snapshot)
+  const subscribePending = useCallback((listener: () => void) => shared?.view.subscribe(listener) ?? (() => {}), [shared])
+  const pendingFiles = useSyncExternalStore(subscribePending, () => shared?.view.getSnapshot().pending)
+  const restoring = !queueEditing && !opening && pendingFiles?.some(file => !file.id && !file.missing)
+  const empty = draft.trim() === '' && attachments.length === 0 && !restoring
+  const displayedUploads = useMemo(() => {
+    if (queueEditing || shared?.legacy || !attachments.length) return uploads
+    let merged: Record<string, DraftFileUpload> | undefined
+    for (const { id, kind } of attachments) {
+      if (kind !== 'image') continue
+      const native = uploads[id]
+      if (native?.status === 'error') continue
+      const file = pendingFiles?.find(item => item.id === id && !item.missing)
+      // Only show a percentage when it describes bytes still being transferred.
+      // An empty bar or a full bar would hide a pending Host acknowledgement.
+      if (file) {
+        merged ??= { ...uploads }
+        const partial = file.loaded > 0 && file.loaded < file.size && native?.status === 'ready'
+        merged[id] = { status: 'uploading', loaded: file.loaded, ...(partial ? { total: file.size } : {}) }
+      } else if (native?.status === 'uploading' && native.total !== undefined && (!native.loaded || native.loaded >= native.total)) {
+        merged ??= { ...uploads }
+        merged[id] = { status: 'uploading', loaded: native.loaded }
+      }
+    }
+    return merged ?? uploads
+  }, [attachments, queueEditing, pendingFiles, shared, uploads])
   const retryable = useMemo(() => attachments.filter(({ id }) => {
     const upload = uploads[id]
     return upload?.status === 'error' && upload.autoRetry !== undefined
@@ -359,12 +383,14 @@ export const InputBar = memo(function InputBar({
     const upload = uploads[id]
     return upload?.status === 'error' && upload.autoRetry === 'local'
   }) ? 'local' : retryable.length ? 'syncing' : undefined
-  // Send waits for every picked file and every uploading image: uploading and
-  // failed drafts both hold the gate (a failed upload is retried or removed,
-  // never silently dropped). An image draft without an upload sends inline.
-  const uploadsPending = (staging && attachments.length > 0) || attachments.some(attachment => attachment.kind === 'file'
-    ? uploads[attachment.id]?.status !== 'ready'
-    : uploads[attachment.id] !== undefined && uploads[attachment.id]?.status !== 'ready')
+  const plainMessageDraft = !empty && input?.phase === 'plain' && !draft.trimStart().startsWith('/')
+  const waiting = input?.waitingForAttachments === true
+  const canWait = plainMessageDraft && !queueEditing && !opening && !promptDenied
+  const uploadsPending = (staging && attachments.length > 0) || attachments.some(({ id, kind }) => {
+    const status = uploads[id]?.status
+    if (kind === 'file') return status !== 'ready'
+    return status === 'error' || (status === 'uploading' && !canWait)
+  })
   // Transient error banner (machine notices, image-intake rejections, and
   // prompt failures): the seq keys the Toast so an identical repeated message
   // restarts the hold-then-fade cycle instead of reusing the faded one.
@@ -413,6 +439,10 @@ export const InputBar = memo(function InputBar({
 
   const continuable = subagent?.address.mode === 'continuable'
   const disabled = removed || inert || !live || (blocked !== undefined && !transient)
+  useLayoutEffect(() => {
+    if (disabled || offline || promptDenied || queueEditing) keyboard?.cancelPendingSend?.(composerId)
+    return () => { keyboard?.cancelPendingSend?.(composerId) }
+  }, [keyboard, composerId, sessionId, disabled, offline, promptDenied, queueEditing])
   const locked = disabled
   // Model selection can clear a model block but cannot restore connectivity.
   const modelSeatLocked = removed || inert || !live || offline
@@ -690,15 +720,16 @@ export const InputBar = memo(function InputBar({
     || (queueEditing ? queueEditingSendDisabled : waitingOnSendButton)
   const showStop = !offline && !queueEditing && running && steeringAvailable && (primaryStops || waitingOnSendButton)
   const primarySubmitMode = resolveSubmitMode(busyEnter, running, 'enter', steeringAvailable)
-  const plainMessageDraft = !empty && input?.phase === 'plain' && !draft.trimStart().startsWith('/')
   let primaryLabel: string
-  if (queueEditing) primaryLabel = t(queueEdit.delivery !== undefined ? 'queue.retrySend' : 'input.send.queue')
+  if (waiting) primaryLabel = t('shared.cancelSend')
+  else if (queueEditing) primaryLabel = t(queueEdit.delivery !== undefined ? 'queue.retrySend' : 'input.send.queue')
   else if (showSendProgress) primaryLabel = t('input.sending')
   else if (primaryRetries) primaryLabel = t('input.continue')
   else if (running && steeringAvailable && !disabled && !uploadsPending && plainMessageDraft) {
     primaryLabel = t(primarySubmitMode === 'steer' ? 'input.send.steer' : 'input.send.queue')
   } else primaryLabel = t('input.send')
   const onPrimary = (): void => {
+    if (waiting) { keyboard?.cancelPendingSend?.(); return }
     if (offline) return
     if (primaryRetries) {
       retry(retryableFailure)
@@ -790,7 +821,7 @@ export const InputBar = memo(function InputBar({
               canAcceptDrop,
               onAddFiles: intakeFiles,
               onRemoveAttachment: (id) => { removeAttachment?.(id) },
-              uploads,
+              uploads: displayedUploads,
               onRetryFile: (id) => { if (!offline) retryFileUpload?.(id) },
               uploadFailureText: reason => attachmentErrorText(t, reason, imageLimits),
               dropLimits: imageLimits === undefined ? undefined : {
@@ -882,7 +913,7 @@ export const InputBar = memo(function InputBar({
                 </Tooltip>
               )}
               {!primaryStops && !promptDenied && (
-                <Tooltip label={primaryLabel} side="top" delayMs={500} disabled={primaryDisabled} portal>
+                <Tooltip label={waiting ? t('shared.waiting') : primaryLabel} side="top" delayMs={500} disabled={primaryDisabled} portal>
                   <button
                     type="button"
                     className={css.primary}
@@ -894,7 +925,7 @@ export const InputBar = memo(function InputBar({
                     onMouseDown={keepFocus}
                     onClick={onPrimary}
                   >
-                    {showSendProgress ? (
+                    {waiting ? <IconCloseOutlineRegular size={16} /> : showSendProgress ? (
                       <svg className={css.sendingSpinner} viewBox="0 0 16 16" width="16" height="16" aria-hidden>
                         <circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" strokeOpacity="0.35" strokeWidth="2" />
                         <path d="M8 2a6 6 0 0 1 6 6" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />

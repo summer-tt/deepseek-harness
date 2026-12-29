@@ -23,7 +23,7 @@ import type {
   InputTriggerController, SessionInputResolver, SessionInput, SubmitOutcome,
 } from '../contract/input.ts'
 import type { ComposerKeyboard } from '../contract/draft-editor.ts'
-import type { ComposerAttachment } from '../contract/slots.ts'
+import type { ComposerAttachment, DraftFileUploads } from '../contract/slots.ts'
 import type { ComposerBlocks } from '../contract/composer-blocks.ts'
 import type { InputSubmitMode, SerializedPrompt } from '../contract/composer-submission.ts'
 import type { PopupDismissFace } from './facade.ts'
@@ -49,6 +49,7 @@ interface InputTriggerServiceFace {
 /** Attachment-send face resolved lazily to keep hub/service construction acyclic. */
 interface ConversationAttachmentFace {
   readonly blocks: ComposerBlocks
+  readonly fileUploads: ObservableSnapshot<DraftFileUploads>
   sendSession(
     session: SessionFace,
     text: string,
@@ -541,9 +542,15 @@ export class InputHub implements SessionInputResolver {
     const shell: SessionInputShell = new SessionInputShell({
       actx,
       retainImageSubmission: ids => this.retainImageSubmission(binding, ids),
-      draftGuard: () => this.parkedImages.has(sessionId) ? this.t('offline.attachmentsUnsupported')
-        : this.draftSuspended(sessionId) ? this.t('placeholder.unavailable')
-          : shell.sharedDraft?.blocked ? this.t('shared.blocked') : undefined,
+      fileUploads: () => this.conversation().fileUploads,
+      attachmentFailure: reason => this.t(`shared.${reason}`),
+      draftGuard: () => {
+        if (this.parkedImages.has(sessionId)) return this.t('offline.attachmentsUnsupported')
+        if (this.draftSuspended(sessionId)) return this.t('placeholder.unavailable')
+        const reason = shell.sharedDraft?.blockReason
+        if (reason) return this.t(`shared.${reason}`)
+        return undefined
+      },
       submissionState: () => {
         const state = session.getSnapshot()
         const model = session.projections.faceOf('modelSelection').getSnapshot() as ModelSelectionProjection | undefined
@@ -570,12 +577,12 @@ export class InputHub implements SessionInputResolver {
       queueEditorSubmit: (mode) => { this.queueEditorSubmit?.(binding, mode) },
       inbox: session.projections.faceOf('inbox') as ObservableSnapshot<InboxState | undefined>,
       events: binding.eventSource,
-      defaultSink: async (text, attachmentIds, mode, signal, accept, quoteRanges) => {
+      defaultSink: async (text, attachmentIds, mode, signal, accept, quoteRanges, turn) => {
         const shared = shell.sharedDraft
         if (shared && (text !== '' || attachmentIds.length)) {
           const authorization = shared.authorizationSignal
           if (!authorization) throw new Error('Draft unavailable')
-          const delivery = await shared.prepare(mode)
+          const delivery = await shared.prepare(mode, turn)
           signal.throwIfAborted()
           authorization.throwIfAborted()
           if (delivery) return this.conversation().sendSession(session, text, attachmentIds, mode, signal, accept, quoteRanges, delivery)

@@ -1,7 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
-import type { SessionId } from '@deepseek-ai/dsh-session/types'
+import type { SessionId, SessionSeq } from '@deepseek-ai/dsh-session/types'
 import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/types'
 import type { SessionInputShell } from './facade.ts'
 import type { DraftAttachmentId } from '../contract/input.ts'
@@ -21,8 +21,9 @@ class DraftPending extends Error {}
 
 interface Conflict { local: string; remote: string; sent: boolean; addition?: string; localFiles: string[]; remoteFiles: string[] }
 interface View {
+  reveal?: number
   recovering?: boolean
-  pending?: { name: string; key: string; loaded: number; size: number; missing: boolean }[]
+  pending?: { id?: DraftAttachmentId; name: string; key: string; loaded: number; size: number; missing: boolean }[]
   status: 'synced' | 'syncing' | 'local' | 'conflict' | 'uploading' | 'unknown' | 'error'
   viewers: number
   conflict?: Conflict
@@ -35,10 +36,11 @@ interface Journal {
   document: string
   sending?: Pending
 }
-interface Pending { requestId: SessionRequestId; mode: 'queue' | 'steer'; version: number }
+interface Pending { requestId: SessionRequestId; mode: 'queue' | 'steer'; version: number; turn?: SessionSeq }
 /** Binds one submission to a synchronized revision and records its request ID and outcome. */
 export interface DraftDelivery {
   version: number
+  turn?: SessionSeq
   draftGeneration?: string
   requestId?: SessionRequestId
   begin(id: SessionRequestId): void
@@ -96,6 +98,7 @@ export class SharedDraft {
 
   private readonly stashRecovery = new DraftRetry()
   private transferring = false
+  private reveal = 0
 
   constructor(private readonly sessionId: SessionId, private readonly shell: SessionInputShell, private readonly rpc: DraftRemote,
     registry: () => AttachmentRegistry, private readonly ctx?: Context,
@@ -127,8 +130,29 @@ export class SharedDraft {
   }
   /** Whether a conflict, pending send, suspended connection or incomplete attachment prevents submission. */
   get blocked(): boolean {
-    return this.transferring || !!this.conflict || (!!this.sending && !this.retrying)
-      || !this.controller || this.checkingLegacy || this.incomplete
+    return this.blockReason !== undefined
+  }
+  /** Reopen a dismissed comparison after an explicit submission gesture. */
+  revealConflict(): void {
+    if (!this.conflict) return
+    this.reveal += 1
+    this.show('conflict')
+  }
+  /** Make retry immediately accessible after an explicit send failed to synchronize. */
+  revealFailure(): void {
+    const view = this.view.getSnapshot()
+    if (view.recovering || view.status === 'error') this.view.set({ ...view, reveal: ++this.reveal })
+  }
+  /** Only locally available, unconfirmed bytes can be flushed on behalf of a send. */
+  get blockReason() {
+    if (this.conflict) return 'conflict'
+    if (this.sending && !this.retrying) return 'unknown'
+    if (this.transferring) return 'transferring'
+    if (!this.controller || this.checkingLegacy) return 'connecting'
+    if (this.downloading) return 'downloading'
+    if (this.local.attachments.some(row => !this.files.has(row))) return 'missing'
+    if (this.incomplete) return 'uploading'
+    return undefined
   }
   private get incomplete(): boolean {
     return this.downloading || this.local.attachments.some(row => (!this.legacy && !row.blobId) || !this.files.has(row))
@@ -502,12 +526,15 @@ export class SharedDraft {
     if (recovering) status = this.base.version < 0 || this.recovery.prolonged || this.admission.prolonged || !navigator.onLine ? 'local' : 'syncing'
     const viewers = this.latest?.viewers ?? 0
     const pending = this.local.attachments.filter(row => (!this.legacy && !row.blobId) || !this.files.has(row))
-      .map(row => ({ ...row, missing: !this.downloading && !this.files.has(row) }))
+      .map((row) => {
+        const [id] = this.files.ids([row])
+        return { ...row, ...(id ? { id } : {}), missing: !this.downloading && !id }
+      })
     if (this.conflict) {
       const sent = (this.conflict.sentVersion ?? -1) >= Math.max(0, this.base.version)
       const extra = additions(decode(this.base.document), this.local)
       const remote = decode(this.conflict.document)
-      this.view.set({ status: 'conflict', viewers, conflict: {
+      this.view.set({ status: 'conflict', viewers, reveal: this.reveal, conflict: {
         local: this.local.draft.text, remote: remote.draft.text, sent,
         localFiles: this.local.attachments.map(f => f.name), remoteFiles: remote.attachments.map(f => f.name),
         ...(extra ? { addition: extra.draft.text } : {}),
@@ -521,7 +548,7 @@ export class SharedDraft {
     this.applying = true
     try {
       const ids = this.files.ids(doc.attachments)
-      const displaced = this.shell.adoptDraft(doc.draft, ids)
+      const displaced = this.shell.adoptDraft(doc.draft, ids, this.downloading && ids.length === doc.attachments.length)
       if (displaced?.length) this.files.release(displaced.filter(id => !ids.includes(id)))
     } finally { this.applying = false }
   }
@@ -544,6 +571,7 @@ export class SharedDraft {
 
   private change(): void {
     if (this.applying || this.stopped || this.shell.adopting) return
+    if (this.downloading && this.shell.snapshot.waitingForAttachments) return
     if (this.shell.editingQueue) { this.queue = true; return }
     if (this.busy) return
     if (this.queue) {
@@ -818,6 +846,7 @@ export class SharedDraft {
             ? { ...item, loaded, blobId: loaded === item.size ? item.key : '' } : item) }
           this.save()
           await write()
+          this.show('syncing')
         })
       }
       if (this.scope) this.files.trim(this.scope, this.local.attachments)
@@ -918,9 +947,10 @@ export class SharedDraft {
   /**
    * Flush and verify the draft revision before handing it to the submission path.
    * @param mode - Requested delivery mode, which must match the original mode on retry.
+   * @param target - Active turn captured before an image steer was serialized.
    * @returns Revision and outcome callbacks, or undefined for an authorized legacy binding.
    */
-  async prepare(mode: 'queue' | 'steer'): Promise<DraftDelivery | undefined> {
+  async prepare(mode: 'queue' | 'steer', target?: SessionSeq): Promise<DraftDelivery | undefined> {
     const authorization = this.controller?.signal
     if (!authorization || this.checkingLegacy) throw new Error('Draft unavailable')
     await this.ready
@@ -931,15 +961,16 @@ export class SharedDraft {
     const signal = this.controller?.signal
     const version = this.base.version
     const retry = this.retrying ? this.sending : undefined
+    const turn = retry ? retry.turn : target
     this.retrying = false
     if (!signal || (this.latest?.version ?? -1) > version || !this.base.document || this.dirty || this.incomplete
       || (retry && (retry.version !== version || retry.mode !== mode))) throw new Error('Draft changed before submission')
     return {
-      version, ...this.files.identity, ...(retry ? { requestId: retry.requestId } : {}),
+      version, ...this.files.identity, ...(retry ? { requestId: retry.requestId } : {}), ...(turn === undefined ? {} : { turn }),
       begin: (requestId) => {
         signal.throwIfAborted()
         if (this.dirty || this.base.version !== version || this.latest?.version !== version) throw new Error('Draft changed before submission')
-        this.sending = { requestId, version, mode }
+        this.sending = { requestId, version, mode, ...(turn === undefined ? {} : { turn }) }
         this.save()
       },
       accepted: () => {
