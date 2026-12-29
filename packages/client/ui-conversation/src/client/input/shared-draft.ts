@@ -63,6 +63,7 @@ export class SharedDraft {
   private owner: string | undefined
   private controller: AbortController | undefined
   private writing: Promise<void> = Promise.resolve()
+  private readonly receipts = new Map<Promise<void>, Promise<void>>()
   // A local undo can match the base while a write against that base is still unacknowledged.
   private unconfirmedWriteVersion: number | undefined
   private ready: Promise<void> | undefined
@@ -274,6 +275,7 @@ export class SharedDraft {
     }
     const frame = this.validate(result.value)
     this.files.generation = frame.generation
+    this.files.imageReceiptReuse = frame.imageReceiptReuse === true
     this.scope = `dsh.shared-draft.${JSON.stringify([this.owner, this.sessionId, frame.generation])}`
     if (this.base.version < 0 && !this.dirty) this.recover(frame)
     await this.receive(frame, signal)
@@ -400,6 +402,7 @@ export class SharedDraft {
 
   private disconnect(): void {
     this.initialized = false
+    this.files.imageReceiptReuse = false
     this.stopReader()
     this.stashRecovery.clear()
     this.nativeProbe?.abort()
@@ -783,8 +786,34 @@ export class SharedDraft {
    * @returns The strict save unless a confirmed revision still covers the entire editor.
    */
   async flushForNavigation(): Promise<void> {
+    this.shell.cancelPendingSend()
     if (!this.controller && this.confirmedEditor) return
     await this.flush()
+  }
+
+  /** Re-enter the writer only after native upload settles. Edits and deletion can commit meanwhile. */
+  private resumeAfterUpload(done: Promise<void>, key: string, signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted()
+    const existing = this.receipts.get(done)
+    if (existing) return existing
+    const wake = Promise.withResolvers<void>()
+    const changed = () => {
+      if (this.stopped || this.conflict || !this.local.attachments.some(row => row.key === key && !row.blobId)) wake.resolve()
+    }
+    const unsubscribe = this.view.subscribe(changed)
+    const aborted = () => { wake.resolve() }
+    signal.addEventListener('abort', aborted)
+    changed()
+    const next = Promise.race([done, wake.promise]).then(() => {
+      unsubscribe()
+      signal.removeEventListener('abort', aborted)
+      this.receipts.delete(done)
+      signal.throwIfAborted()
+      if (this.stopped) throw new DraftPending('Draft closed')
+      return this.flush()
+    })
+    this.receipts.set(done, next)
+    return next
   }
 
   /**
@@ -800,6 +829,7 @@ export class SharedDraft {
       if (this.storageError || this.incomplete) throw new Error('Local draft incomplete')
       return
     }
+    const waiting: { done: Promise<void>; key: string }[] = []
     await this.serial(async () => {
       signal.throwIfAborted()
       if (this.conflict || this.base.version < 0 || this.shell.editor.isComposing() || this.compositionTimer !== undefined
@@ -841,21 +871,25 @@ export class SharedDraft {
         const current = () => this.local.attachments.some(item => item.key === row.key)
           && (!this.streamed || this.streamed.version <= this.base.version
             || decode(this.streamed.document).attachments.some(item => item.key === row.key))
-        await this.files.upload(row, signal, current, async (loaded) => {
+        const upload = await this.files.upload(row, signal, current, async (loaded) => {
           this.local = { ...this.local, attachments: this.local.attachments.map(item => item.key === row.key
             ? { ...item, loaded, blobId: loaded === item.size ? item.key : '' } : item) }
           this.save()
           await write()
           this.show('syncing')
         })
+        if (upload) waiting.push({ done: upload.done, key: row.key })
       }
       if (this.scope) this.files.trim(this.scope, this.local.attachments)
       this.show('synced')
+      if (waiting.length && !this.stopped) return
       if (this.incomplete || (this.sending && !this.retrying)) throw new DraftPending('Draft is pending')
     }).catch((error: unknown) => {
       if (!(error instanceof DraftPending)) this.saveFailed(signal, error)
       throw error
     })
+    signal.throwIfAborted()
+    if (waiting.length) await Promise.all(waiting.map(({ done, key }) => this.resumeAfterUpload(done, key, signal)))
   }
 
   /**

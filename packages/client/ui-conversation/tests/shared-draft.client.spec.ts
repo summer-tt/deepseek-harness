@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
-import { randomUUID } from 'node:crypto'
+import { randomUUID, webcrypto } from 'node:crypto'
 import type { MutableSessionEventSource } from '@deepseek-ai/dsh-api-session-controller/client'
 import type {
-  SessionDraftBlobRequest as BlobRequest, SessionDraftValue as Frame, SessionWriteDraftRequest as Write,
+  SessionDraftBlobRequest as BlobRequest, SessionDraftBlobValue, SessionDraftValue as Frame, SessionWriteDraftRequest as Write,
 } from '@deepseek-ai/dsh-api-session-controller/types'
 import { AttachmentId } from '@deepseek-ai/dsh-attachment'
 import { brandString } from '@deepseek-ai/dsh-brand'
@@ -37,10 +37,12 @@ function contents(frame: Write): StoredDocument {
 }
 
 /** Independent peer snapshots, including delayed and duplicated frames. No local echo from the fixture. */
-function host(text = '', attachments: Attachment[] = [], sessionId = `shared-${randomUUID()}` as SessionId) {
+function host(text = '', attachments: Attachment[] = [], sessionId = `shared-${randomUUID()}` as SessionId, omitGeneration = false) {
   const generation = randomUUID()
-  let current: Frame = { sessionId, generation, version: 4, document: documentOf(text, attachments), summary: text,
-    attachmentCount: attachments.length, updatedAt: 1000, viewers: 2 }
+  let current: Frame = {
+    sessionId, ...(omitGeneration ? {} : { generation }), version: 4, document: documentOf(text, attachments),
+    summary: text, attachmentCount: attachments.length, updatedAt: 1000, viewers: 2,
+  }
   const listeners = new Set<(value: Frame) => void>()
   const emit = (frame: Frame) => { for (const listener of listeners) listener(frame) }
   const advance = (patch: Partial<Frame>) => {
@@ -75,7 +77,8 @@ function host(text = '', attachments: Attachment[] = [], sessionId = `shared-${r
       signal.removeEventListener('abort', stop)
     }
   })
-  const draftBlob = vi.fn(async (request: BlobRequest) => ({ ok: true as const, value: {
+  type BlobResult = { ok: true; value: SessionDraftBlobValue } | { ok: false; error: { code: string } }
+  const draftBlob = vi.fn(async (request: BlobRequest): Promise<BlobResult> => ({ ok: true as const, value: {
     blobId: request.blobId, offset: request.offset + atob(request.data ?? '').length, total: request.total ?? 3,
     ...(request.data === undefined ? { data: 'AQID' } : {}),
   } }))
@@ -968,6 +971,203 @@ it('rehydrates a remote image and file in order with local previews and fresh up
     { type: 'file', receiptId: 'local-image' }, { type: 'file', receiptId: 'local-file' }, { type: 'text', text: '带附件' },
   ])
   expect(prompt.mock.calls[0]![7]).toBe(4)
+})
+
+describe('draft image receipt reuse', () => {
+  const receipt = {
+    receiptId: 'local-image', mediaType: 'image/png',
+    sha256: 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad',
+  }
+  async function setup({ capable = true, generation = true, remote = false } = {}) {
+    vi.stubGlobal('crypto', webcrypto)
+    onTestFinished(() => { vi.unstubAllGlobals() })
+    vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:local')
+    // jsdom has no IndexedDB. Keep local persistence independent of the delayed Host upload.
+    vi.spyOn(queueEditImages, 'write').mockResolvedValue(undefined)
+    const peer = host('带图', [], remote ? brandString<SessionId>('zr~1234abcd~same-host') : undefined, !generation)
+    if (capable) peer.rpc.readDraft.mockImplementation(async () => ({ ok: true, value: { ...peer.current, imageReceiptReuse: true } }))
+    const blob = peer.rpc.draftBlob
+    const fallback = blob.getMockImplementation()!
+    blob.mockImplementation(async request => request.imageReceipt
+      ? { ok: true, value: { blobId: request.blobId, offset: 3, total: 3 } } : fallback(request))
+    const c = await client(peer)
+    await vi.waitFor(() => { expect(c.shell.snapshot.draft).toBe('带图') })
+    const add = (sessionId = c.id) => {
+      const [image] = c.root.createDrafts(sessionId, [new File(['abc'], 'pic.png', { type: 'image/png' })], true)
+      expect(c.shell.addAttachments([image!.id])).toBe(true)
+      return image!.id
+    }
+    return { ...c, peer, add, blob, fallback, upload: vi.mocked(c.runtime.fileUpload.uploadImage) }
+  }
+
+  it.each([false, true])('reuses the fresh image without copying draft bytes or persisting receipts (remote=%s)', async (remote) => {
+    const { peer, add, blob, id, hub, upload } = await setup({ remote })
+    add()
+    await hub.flushDraft(id)
+    const row = contents(peer.current).attachments[0]!
+    expect(upload).toHaveBeenCalledOnce()
+    expect(blob.mock.calls.map(([request]) => request)).toEqual([{
+      sessionId: id, draftGeneration: peer.generation, blobId: row.key, offset: 0, total: 3, imageReceipt: receipt,
+    }])
+    expect(row).toMatchObject({ loaded: 3, blobId: row.key })
+    expect(JSON.stringify(peer.rpc.writeDraft.mock.calls)).not.toContain(receipt.receiptId)
+    expect(JSON.stringify(localStorage)).not.toContain(receipt.receiptId)
+  })
+
+  it.each(['capability', 'generation'])('sends only chunks to a Host without a confirmed %s', async (missing) => {
+    const { add, blob, id, hub } = await setup({ capable: missing !== 'capability', generation: missing !== 'generation' })
+    add()
+    await hub.flushDraft(id)
+    expect(blob).toHaveBeenCalledOnce()
+    expect(blob.mock.calls[0]![0]).toMatchObject({ offset: 0, total: 3, data: 'YWJj' })
+    expect(blob.mock.calls[0]![0]).not.toHaveProperty('imageReceipt')
+  })
+
+  it.each(['other-session', 'zr~1234abcd~other'])('never forwards an upload receipt issued for %s', async (source) => {
+    const { root, upload, add, blob, id, hub } = await setup()
+    const image = add(brandString<SessionId>(source))
+    await vi.waitFor(() => { expect(root.fileUploads.getSnapshot()[image]?.status).toBe('ready') })
+    expect(upload.mock.calls[0]![0]).toBe(source)
+    await hub.flushDraft(id)
+    expect(blob).toHaveBeenCalledOnce()
+    expect(blob.mock.calls[0]![0]).toMatchObject({ sessionId: id, data: 'YWJj' })
+    expect(blob.mock.calls[0]![0]).not.toHaveProperty('imageReceipt')
+  })
+
+  it.each(['send', 'cancel', 'edit'])('waits for a receipt without sending duplicate bytes or blocking edits (%s)', async (action) => {
+    const { peer, shell, prompt, upload, add, blob, runtime } = await setup()
+    const gate = Promise.withResolvers<undefined>()
+    onTestFinished(() => { gate.resolve(undefined) })
+    const native = upload.getMockImplementation()!
+    upload.mockImplementationOnce(async (...args) => { await gate.promise; return native(...args) })
+    add()
+    shell.submit('queue', 'click')
+    expect(shell.snapshot.waitingForAttachments).toBe(true)
+    await vi.waitFor(() => { expect(contents(peer.current).attachments[0]?.loaded).toBe(0) })
+    if (action === 'cancel') shell.cancelPendingSend()
+    if (action === 'edit') {
+      shell.setDraft('编辑后')
+      await vi.waitFor(() => { expect(contents(peer.current).draft.text).toBe('编辑后') }, { timeout: 3000 })
+    }
+    expect(blob).not.toHaveBeenCalled()
+    expect(prompt).not.toHaveBeenCalled()
+    gate.resolve(undefined)
+    await vi.waitFor(() => { expect(contents(peer.current).attachments[0]?.loaded).toBe(3) }, { timeout: 3000 })
+    await runtime.flush()
+    expect(blob).toHaveBeenCalledOnce()
+    expect(blob.mock.calls[0]![0].imageReceipt).toEqual(receipt)
+    expect(blob.mock.calls[0]![0]).not.toHaveProperty('data')
+    if (action === 'send') {
+      await vi.waitFor(() => { expect(shell.snapshot.draft).toBe('') })
+      expect(shell.notices.getSnapshot()?.level).not.toBe('error')
+      expect(prompt).toHaveBeenCalledOnce()
+      expect(prompt.mock.calls[0]![0]).toEqual([{ type: 'file', receiptId: 'local-image' }, { type: 'text', text: '带图' }])
+    } else {
+      expect(prompt).not.toHaveBeenCalled()
+      expect(shell.snapshot.draft).toBe(action === 'edit' ? '编辑后' : '带图')
+    }
+  })
+
+  it('does not bypass a failed native image upload by writing draft bytes', async () => {
+    const { root, add, blob, upload, id, hub, shell, prompt } = await setup()
+    upload.mockRejectedValueOnce(new Error('upload failed'))
+    const image = add()
+    await vi.waitFor(() => { expect(root.fileUploads.getSnapshot()[image]?.status).toBe('error') })
+    await expect(hub.flushDraft(id)).rejects.toThrow()
+    expect(blob).not.toHaveBeenCalled()
+    expect(shell.snapshot.attachmentIds).toEqual([image])
+    expect(prompt).not.toHaveBeenCalled()
+  })
+
+  it('synchronizes a retried native upload but waits for another gesture before sending', async () => {
+    const { root, add, blob, upload, id, shell, prompt, peer } = await setup()
+    const gate = Promise.withResolvers<undefined>()
+    onTestFinished(() => { gate.resolve(undefined) })
+    upload.mockImplementationOnce(async () => { await gate.promise; throw new Error('upload failed') })
+    const image = add()
+    shell.submit('queue', 'enter')
+    await vi.waitFor(() => { expect(contents(peer.current).attachments[0]?.loaded).toBe(0) })
+    gate.resolve(undefined)
+    await vi.waitFor(() => { expect(root.fileUploads.getSnapshot()[image]?.status).toBe('error') })
+    expect(shell.snapshot.waitingForAttachments).not.toBe(true)
+    expect(blob).not.toHaveBeenCalled()
+    root.retryFileUpload(id, image)
+    await vi.waitFor(() => { expect(root.fileUploads.getSnapshot()[image]?.status).toBe('ready') })
+    await vi.waitFor(() => { expect(contents(peer.current).attachments[0]?.loaded).toBe(3) }, { timeout: 2000 })
+    expect(blob).toHaveBeenCalledOnce()
+    expect(blob.mock.calls[0]![0].imageReceipt).toEqual(receipt)
+    expect(prompt).not.toHaveBeenCalled()
+    shell.submit('queue', 'click')
+    await vi.waitFor(() => { expect(shell.snapshot.draft).toBe('') })
+    expect(prompt).toHaveBeenCalledOnce()
+    expect(prompt.mock.calls[0]![0]).toEqual([{ type: 'file', receiptId: 'local-image' }, { type: 'text', text: '带图' }])
+  })
+
+  it.each(['remove', 'disconnect'])('ignores a late reuse acknowledgement after %s', async (action) => {
+    const { peer, root, add, blob, shell, prompt, hub, runtime } = await setup()
+    const gate = Promise.withResolvers<undefined>()
+    onTestFinished(() => { gate.resolve(undefined) })
+    const respond = blob.getMockImplementation()!
+    blob.mockImplementationOnce(async (request) => { await gate.promise; return respond(request) })
+    const image = add()
+    shell.submit('queue', 'enter')
+    await vi.waitFor(() => { expect(blob).toHaveBeenCalledOnce() })
+    expect(blob.mock.calls[0]![0].imageReceipt).toEqual(receipt)
+    expect(contents(peer.current).attachments[0]).toMatchObject({ loaded: 0, blobId: '' })
+    if (action === 'remove') {
+      expect(shell.removeAttachment(image)).toBe(true)
+      root.releaseDraftAttachment(image)
+    } else hub.suspendDraftAuthorization()
+    gate.resolve(undefined)
+    if (action === 'remove') {
+      await hub.flushDraft(peer.sessionId)
+      expect(contents(peer.current).attachments).toEqual([])
+    }
+    await runtime.flush()
+    expect(shell.snapshot.waitingForAttachments).not.toBe(true)
+    expect(prompt).not.toHaveBeenCalled()
+    expect(blob).toHaveBeenCalledOnce()
+    expect(peer.rpc.writeDraft.mock.calls.some(([request]) => contents(request).attachments.some(row => row.blobId))).toBe(false)
+  })
+
+  it.each(['remote-access/denied', 'session/reuse-conflict', 'session/attachment-invalid'])(
+    'does not retry with bytes after %s', async (code) => {
+      const { peer, add, blob, id, hub } = await setup()
+      blob.mockResolvedValueOnce({ ok: false, error: { code } })
+      add()
+      await expect(hub.flushDraft(id)).rejects.toMatchObject({ code })
+      expect(blob).toHaveBeenCalledOnce()
+      expect(blob.mock.calls[0]![0].imageReceipt).toEqual(receipt)
+      expect(contents(peer.current).attachments[0]).toMatchObject({ loaded: 0, blobId: '' })
+    },
+  )
+
+  it.each([
+    { offset: 2, total: 3 },
+    { offset: 0, total: 4, reuseUnavailable: true as const },
+    { offset: 3, total: 3, data: 'YWJj' },
+    { offset: 3, total: 3, blobId: 'different' },
+  ])('rejects an ambiguous acknowledgement without fallback %j', async (reply) => {
+    const { peer, add, blob, id, hub } = await setup()
+    blob.mockImplementationOnce(async ({ blobId }) => ({ ok: true, value: { blobId, ...reply } }))
+    add()
+    await expect(hub.flushDraft(id)).rejects.toThrow()
+    expect(blob).toHaveBeenCalledOnce()
+    expect(blob.mock.calls[0]![0].imageReceipt).toEqual(receipt)
+    expect(contents(peer.current).attachments[0]).toMatchObject({ loaded: 0, blobId: '' })
+  })
+
+  it('falls back to original bytes only when the Host explicitly reports an expired receipt', async () => {
+    const { peer, add, blob, id, hub, fallback } = await setup()
+    blob.mockImplementationOnce(async request => request.imageReceipt
+      ? { ok: true, value: { blobId: request.blobId, offset: 0, total: 3, reuseUnavailable: true } } : fallback(request))
+    add()
+    await hub.flushDraft(id)
+    const row = contents(peer.current).attachments[0]!
+    const base = { sessionId: id, draftGeneration: peer.generation, blobId: row.key, offset: 0, total: 3 }
+    expect(blob.mock.calls.map(([request]) => request)).toEqual([{ ...base, imageReceipt: receipt }, { ...base, data: 'YWJj' }])
+    expect(row).toMatchObject({ loaded: 3, blobId: row.key })
+  })
 })
 
 describe('pending image send', () => {

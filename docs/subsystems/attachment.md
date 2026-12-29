@@ -372,12 +372,21 @@ async uploadStream(request: { readonly sessionId: SessionId readonly data: Async
 async uploadImageStream(request: { readonly sessionId: SessionId readonly data: AsyncIterable<Uint8Array> readonly mediaType: string readonly signal?: AbortSignal readonly name?: string }): Promise<ImageUploadValue>
 
 /**
+ * Borrow an original image changed by normalization for one local draft write.
+ * @param agent - live receiving Agent.
+ * @param receiptId - receipt from this Agent's exact Session.
+ * @returns Original bytes if retained. Always release after use, passing false if the write failed.
+ */
+resolveDraftImage(agent: Agent, receiptId: FileUploadReceiptId): { data: Uint8Array mediaType: string release: (saved?: boolean) => void } | undefined
+
+/**
  * Resolve one staged receipt for the receiving Agent's exact Session.
  * @param agent - receiving Agent.
  * @param receiptId - opaque receipt minted for one completed upload.
- * @returns the staged file or image, or `undefined` for an unknown or foreign receipt.
+ * @param original - require the uploaded image's digest and MIME type. Omit for ordinary prompt admission.
+ * @returns the staged file or image, or `undefined` for an unknown, foreign or mismatched receipt.
  */
-resolve(agent: Agent, receiptId: FileUploadReceiptId): StagedAttachment | undefined
+resolve(agent: Agent, receiptId: FileUploadReceiptId, original?: { sha256: string; mediaType: string }): StagedAttachment | undefined
 
 /**
  * Bind receipts while one prompt enters an Agent inbox.

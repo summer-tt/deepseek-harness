@@ -23,7 +23,7 @@ import type {
   InputTriggerController, SessionInputResolver, SessionInput, SubmitOutcome,
 } from '../contract/input.ts'
 import type { ComposerKeyboard } from '../contract/draft-editor.ts'
-import type { ComposerAttachment, DraftFileUploads } from '../contract/slots.ts'
+import type { DraftFileUploads } from '../contract/slots.ts'
 import type { ComposerBlocks } from '../contract/composer-blocks.ts'
 import type { InputSubmitMode, SerializedPrompt } from '../contract/composer-submission.ts'
 import type { PopupDismissFace } from './facade.ts'
@@ -34,6 +34,7 @@ import { readConversationDraft } from '../stores.ts'
 import { SharedDraft } from './shared-draft.ts'
 import type { DraftRemote } from './shared-document.ts'
 import type { DraftDelivery } from './shared-draft.ts'
+import type { AttachmentRegistry } from './shared-files.ts'
 
 /** Structural command face for per-session popup resolution. */
 interface CommandFace {
@@ -47,7 +48,7 @@ interface InputTriggerServiceFace {
 }
 
 /** Attachment-send face resolved lazily to keep hub/service construction acyclic. */
-interface ConversationAttachmentFace {
+interface ConversationAttachmentFace extends AttachmentRegistry {
   readonly blocks: ComposerBlocks
   readonly fileUploads: ObservableSnapshot<DraftFileUploads>
   sendSession(
@@ -60,10 +61,7 @@ interface ConversationAttachmentFace {
     quoteRanges?: SerializedPrompt['quoteRanges'],
     delivery?: DraftDelivery,
   ): Promise<SubmitOutcome>
-  createDrafts(id: SessionId, files: readonly File[], uploadImages: boolean): readonly ComposerAttachment[]
   serializeDraftAttachments(attachmentIds: readonly DraftAttachmentId[]): Promise<DraftAttachmentSerializationResult>
-  resolveDraftAttachments(ids: readonly DraftAttachmentId[]): readonly ComposerAttachment[]
-  releaseDraftAttachment(id: DraftAttachmentId): void
 }
 
 declare module '@deepseek-ai/dsh-api-session-controller/client' {
@@ -139,6 +137,15 @@ export class InputHub implements SessionInputResolver {
   private ownerEpoch: string | undefined
   private connected = false
   private readonly nativeChecks = new Map<SharedDraft, () => void>()
+
+  /**
+   * Look up draft authority without mounting an editor.
+   * @param id - Exact routed Session target.
+   * @returns The signal revoked when the mounted draft loses authorization.
+   */
+  draftAuthorization(id: SessionId): AbortSignal | undefined {
+    return this.mounted.get(id)?.shell.sharedDraft?.authorizationSignal
+  }
 
   /** Start a fresh authenticated carrier generation before any owner frame. */
   beginDraftConnection(): void {

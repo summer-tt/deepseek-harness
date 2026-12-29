@@ -1741,10 +1741,16 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'the staged receipt and durable normalized image reference.',
       },
       {
-        signature: 'resolve(agent: Agent, receiptId: FileUploadReceiptId): StagedAttachment | undefined',
+        signature: 'resolveDraftImage(agent: Agent, receiptId: FileUploadReceiptId): { data: Uint8Array mediaType: string release: (saved?: boolean) => void } | undefined',
+        description: 'Borrow an original image changed by normalization for one local draft write.',
+        parameters: [{ name: 'agent', description: 'live receiving Agent.' }, { name: 'receiptId', description: 'receipt from this Agent\'s exact Session.' }],
+        returns: 'Original bytes if retained. Always release after use, passing false if the write failed.',
+      },
+      {
+        signature: 'resolve(agent: Agent, receiptId: FileUploadReceiptId, original?: { sha256: string; mediaType: string }): StagedAttachment | undefined',
         description: 'Resolve one staged receipt for the receiving Agent\'s exact Session.',
-        parameters: [{ name: 'agent', description: 'receiving Agent.' }, { name: 'receiptId', description: 'opaque receipt minted for one completed upload.' }],
-        returns: 'the staged file or image, or `undefined` for an unknown or foreign receipt.',
+        parameters: [{ name: 'agent', description: 'receiving Agent.' }, { name: 'receiptId', description: 'opaque receipt minted for one completed upload.' }, { name: 'original', description: 'require the uploaded image\'s digest and MIME type. Omit for ordinary prompt admission.' }],
+        returns: 'the staged file or image, or `undefined` for an unknown, foreign or mismatched receipt.',
       },
       {
         signature: 'bindPrompt( agent: Agent, receiptIds: readonly FileUploadReceiptId[], requestId: string, ): PromptFileBinding',
@@ -4468,9 +4474,9 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
       },
       {
         signature: '@Remote async draftBlob(request: SessionDraftBlobRequest, signal: AbortSignal): Promise<SessionDraftBlobValue>',
-        description: 'Upload a draft attachment chunk or download a chunk referenced by the current draft.',
-        parameters: [{ name: 'request', description: 'Session, blob ID and byte offset, plus base64 data and total size for uploads.' }, { name: 'signal', description: 'cancellation checked before writes and before returning downloaded data.' }],
-        returns: 'the total size and either the next upload offset or base64 data at the requested offset.',
+        description: 'Transfer a draft chunk or copy a staged image into an independent draft blob.',
+        parameters: [{ name: 'request', description: 'Session, blob ID and offset. Uploads carry a total and either data or a same-generation receipt.' }, { name: 'signal', description: 'cancellation checked before writes and before returning downloaded data.' }],
+        returns: 'Transfer progress, download data or an explicit request to upload the original bytes instead.',
       },
       {
         signature: '@Remote draftStash(request: DraftStashRequest, signal: AbortSignal): Promise<DraftStashValue>',
@@ -12420,11 +12426,11 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SessionDraftBlobRequest',
-    declaration: 'export interface SessionDraftBlobRequest extends SessionDraftRequest {\n    readonly blobId: string;\n    readonly offset: number;\n    readonly data?: string;\n    readonly total?: number;\n}',
+    declaration: 'export interface SessionDraftBlobRequest extends SessionDraftRequest {\n    readonly blobId: string;\n    readonly offset: number;\n    readonly data?: string;\n    readonly total?: number;\n    readonly imageReceipt?: {\n        readonly receiptId: Branded<\'file-upload-receipt-id\'>;\n        readonly sha256: string;\n        readonly mediaType: ImageMediaType;\n    };\n}',
   },
   {
     name: 'SessionDraftBlobValue',
-    declaration: 'export interface SessionDraftBlobValue {\n    readonly blobId: string;\n    readonly offset: number;\n    readonly total: number;\n    readonly data?: string;\n}',
+    declaration: 'export interface SessionDraftBlobValue {\n    readonly blobId: string;\n    readonly offset: number;\n    readonly total: number;\n    readonly data?: string;\n    readonly reuseUnavailable?: true;\n}',
   },
   {
     name: 'SessionDraftListRequest',
@@ -12444,7 +12450,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SessionDraftValue',
-    declaration: 'export interface SessionDraftValue extends SessionDraftSummary {\n    readonly document: string;\n    readonly sentVersion?: number;\n}',
+    declaration: 'export interface SessionDraftValue extends SessionDraftSummary {\n    readonly document: string;\n    readonly sentVersion?: number;\n    readonly imageReceiptReuse?: true;\n}',
   },
   {
     name: 'SessionEndInput',

@@ -25,6 +25,8 @@ This package lets browser features store a `Blob`, exact bytes, or a `ReadableSt
 <a id="use-this-package"></a>
 ## Use this package
 
+When normalization changes an uploaded image, the Host may keep the original bytes in memory for up to 60 seconds for [shared draft recovery](../../api/session-controller/README.md#use-this-package). All retained originals together fit within the configured per-message image byte limit. The original is available only through the live receipt for that Session instance. Saving the draft copy, retiring the receipt, disposing the Session or unloading the service releases the cached bytes. The message still uses the normalized image.
+
 Mount the package before a consumer that injects `fileUpload`, then call `ctx.fileUpload.upload(sessionId, body, name, signal, onProgress)`, or `ctx.fileUpload.uploadImage(sessionId, blob, mediaType, name, signal, onProgress)` for a prompt image. The Session identity addresses both the raw route and generated Remote fallback; callers do not assemble either request.
 
 ```yaml

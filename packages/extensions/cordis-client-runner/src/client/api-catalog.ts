@@ -1061,7 +1061,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SessionDraftBlobValue',
-    declaration: 'export interface SessionDraftBlobValue {\n    readonly blobId: string;\n    readonly offset: number;\n    readonly total: number;\n    readonly data?: string;\n}',
+    declaration: 'export interface SessionDraftBlobValue {\n    readonly blobId: string;\n    readonly offset: number;\n    readonly total: number;\n    readonly data?: string;\n    readonly reuseUnavailable?: true;\n}',
   },
   {
     name: 'SessionDraftSummary',
@@ -1069,7 +1069,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SessionDraftValue',
-    declaration: 'export interface SessionDraftValue extends SessionDraftSummary {\n    readonly document: string;\n    readonly sentVersion?: number;\n}',
+    declaration: 'export interface SessionDraftValue extends SessionDraftSummary {\n    readonly document: string;\n    readonly sentVersion?: number;\n    readonly imageReceiptReuse?: true;\n}',
   },
   {
     name: 'SessionEventChange',
