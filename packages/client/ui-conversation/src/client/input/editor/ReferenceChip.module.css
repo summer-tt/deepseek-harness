@@ -20,14 +20,6 @@
   cursor: pointer;
 }
 
-.session .label::before {
-  content: '@';
-}
-
-.session[data-session-mode='context'] .label::before {
-  content: '@@';
-}
-
 .icon {
   flex: none;
   align-self: center;
