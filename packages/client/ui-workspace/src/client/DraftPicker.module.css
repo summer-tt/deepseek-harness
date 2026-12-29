@@ -22,7 +22,7 @@
   padding: 8px;
   background: transparent;
   color: var(--dsw-alias-label-primary);
-  border: 1px solid var(--dsw-alias-border-l4);
+  border: 0.5px solid var(--dsw-alias-border-l4);
   border-radius: var(--dsw-radius-sm);
   font-size: 14px;
   line-height: 20px;
@@ -37,7 +37,7 @@
 
 .row {
   padding-block: 12px 4px;
-  border-top: 1px solid var(--dsw-alias-border-l4);
+  border-top: 0.5px solid var(--dsw-alias-border-l4);
 }
 
 .open {
@@ -70,7 +70,13 @@
   display: block;
 }
 
-.open:is(:hover, :focus-visible) strong {
+@media (hover: hover) {
+  .open:hover strong {
+    color: var(--dsw-alias-link);
+  }
+}
+
+.open:focus-visible strong {
   color: var(--dsw-alias-link);
 }
 

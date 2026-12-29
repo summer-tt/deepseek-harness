@@ -1,11 +1,7 @@
 .icon {
   display: inline-flex;
   flex: none;
-  color: #606875;
-}
-
-[data-ds-dark-theme] .icon {
-  color: #a9b0bc;
+  color: var(--dsw-alias-label-secondary);
 }
 
 .host {
@@ -45,7 +41,12 @@
   color: var(--dsw-alias-label-caption);
 }
 
-.host:hover,
+@media (hover: hover) {
+  .host:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
+}
+
 .host[aria-expanded='true'] {
   background: var(--dsw-alias-interactive-bg-hover);
 }

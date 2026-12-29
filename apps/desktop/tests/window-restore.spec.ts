@@ -479,7 +479,7 @@ function assertUsableOnScreen(bounds: Rectangle, areas: Rectangle[]): void {
     `expected usable top strip for ${JSON.stringify(bounds)} on ${JSON.stringify(areas)}`).toBe(true)
 }
 
-// Archived Mac work area (project-title-93eb/rev-3e3d8085); IDs below are synthesized because the archive had none.
+// The Mac archive had no IDs, so these fixtures use synthetic IDs.
 const macArea: Rectangle = { x: 0, y: 31, width: 2560, height: 1409 }
 const macMonitor = { id: 1, workArea: macArea }
 const g1Ids = {

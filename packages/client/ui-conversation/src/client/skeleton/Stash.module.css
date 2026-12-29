@@ -4,6 +4,7 @@
   align-items: center;
   background: var(--dsw-specific-selector);
   border-radius: 999px;
+  corner-shape: round;
   color: var(--dsw-alias-label-primary);
 }
 
@@ -29,13 +30,19 @@
   padding: 0 8px;
   font: var(--dsw-font-xxs-12);
   border-radius: 999px;
+  corner-shape: round;
 }
 
 .control button:disabled,
 .body button:disabled { opacity: .5; cursor: default; }
 
 .recent.recent,
-.dialog.dialog { width: min(800px, 100%); max-height: 100%; }
+.dialog.dialog {
+  width: min(800px, 100%);
+  max-height: 100%;
+  --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2);
+  --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2);
+}
 .recent.recent { width: min(460px, 100%); }
 .content.content { min-height: 0; overflow: auto; overscroll-behavior: contain; }
 
@@ -67,7 +74,7 @@
   flex: 1 1 180px;
   padding: 8px 10px;
   border-radius: var(--dsw-radius-md);
-  border: 1px solid var(--dsw-alias-border-l2);
+  border: 0.5px solid var(--dsw-alias-border-l2);
   font: inherit;
   background: var(--dsw-specific-input-major);
   color: inherit;
