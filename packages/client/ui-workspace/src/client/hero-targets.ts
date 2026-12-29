@@ -5,6 +5,7 @@ import { waitForHost } from './host-open-attempts.ts'
 import { hostKey } from './draft-picker.ts'
 
 interface Read {
+  lifetime: AbortSignal
   revision: WorkspaceSnapshot['items'] | undefined
   identity: string
   controller: AbortController
@@ -14,7 +15,7 @@ interface Read {
 interface HeroTargets {
   open(selected: string | undefined): void
   prefetch(ref: SessionHostRef): void
-  select(ref: SessionHostRef, signal: AbortSignal): Promise<WorkspaceBaseline>
+  select(this: void, ref: SessionHostRef, signal: AbortSignal): Promise<WorkspaceBaseline>
 }
 
 /** Share one speculative directory read with a selection in the same window.
@@ -34,26 +35,30 @@ export function createHeroTargets(hosts: SessionHosts, snapshot: () => Workspace
     const info = directory.hosts.find(item => item.ref.providerId === ref.providerId && item.ref.hostId === ref.hostId)
     const owner = hosts.resolve(ref)
     if (!owner || !info?.capabilities.connectBlank || info.phase !== 'ready' || directory.pendingProviders.includes(ref.providerId)) return
+    const target = hosts.readLifetime(owner)
+    if (!target || target.aborted || lifetime.aborted) return
     const state = snapshot()
     const revision = state.phase === 'ready' ? state.items : undefined
     const identity = JSON.stringify([ref.providerId, ref.hostId, info.generation, info.ownershipRevision, owner.draftScope])
     const prior = cache.get(owner)
-    if (prior && prior.identity === identity && prior.revision === revision && !prior.controller.signal.aborted) {
+    if (prior && prior.lifetime === target && prior.identity === identity
+      && prior.revision === revision && !prior.controller.signal.aborted) {
       if (signal && speculative === prior) speculative = undefined
       return prior
     }
     if (!signal) speculative?.controller.abort()
     const controller = new AbortController()
-    const request: Read = { identity, revision, controller,
-      rows: read(ref, AbortSignal.any([controller.signal, lifetime])) }
+    const request: Read = { identity, revision, controller, lifetime: target,
+      rows: read(ref, AbortSignal.any([controller.signal, lifetime, target])) }
     cache.set(owner, request)
     if (!signal) speculative = request
     const finish = (keep: boolean) => {
       if (speculative === request) speculative = undefined
       if (!keep && cache.get(owner) === request) cache.delete(owner)
     }
-    void request.rows.then(rows => finish(!!revision && (owner === hosts.local || !!owner.draftScope) && rows.items.length > 0),
-      () => finish(false))
+    void request.rows.then((rows) => {
+      finish(!!revision && (owner === hosts.local || !!owner.draftScope) && rows.items.length > 0)
+    }, () => { finish(false) })
     return request
   }
   return {
@@ -72,7 +77,9 @@ export function createHeroTargets(hosts: SessionHosts, snapshot: () => Workspace
       if (!request) return read(ref, signal)
       const abort = () => { request.controller.abort() }
       signal.addEventListener('abort', abort, { once: true })
-      const rows = await waitForHost(request.rows, signal).finally(() => signal.removeEventListener('abort', abort))
+      const active = AbortSignal.any([signal, lifetime, request.lifetime])
+      const rows = await waitForHost(request.rows, active).finally(() => { signal.removeEventListener('abort', abort) })
+      active.throwIfAborted()
       const owner = hosts.resolve(ref)
       return { ...rows, items: rows.items.filter(row => owner && hosts.forWorkspace(row.workspaceId) === owner) }
     },

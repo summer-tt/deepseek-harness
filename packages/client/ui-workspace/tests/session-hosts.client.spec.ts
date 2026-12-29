@@ -5,6 +5,7 @@ import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { WorkspaceId } from '@deepseek-ai/dsh-api-remotes/client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { createHeroTargets } from '../src/client/hero-targets.ts'
 import {
   LOCAL_HOST_ID,
   LOCAL_HOST_REF,
@@ -12,6 +13,7 @@ import {
   SessionHostRegistry,
   SessionHostRegistryError,
   createSessionHostRegistry,
+  provideSessionHosts,
   type SessionHost,
   type SessionHostConnectOptions,
   type SessionHostConnectSignals,
@@ -235,6 +237,31 @@ describe('SessionHostRegistry directory and Providers', () => {
       { host: LOCAL_HOST_REF, workspaceId: wid('w1') },
       { openRequestId: 'req-unavailable' },
     )).rejects.toMatchObject({ code: 'session-host/unavailable' })
+  })
+
+  it('retires a pending Hero read when the same adapter and generation are registered again', async () => {
+    const { registry } = createRegistry()
+    const peer = info('remote', 'peer')
+    const bundle = createProvider('remote', { phase: 'ready', hosts: [peer] })
+    const remove = registry.registerProvider(bundle.provider)
+    const rows = { items: [], archivedSessionIds: [], pinnedSessionIds: [] }
+    const pending = deferred<typeof rows>()
+    const read = vi.fn((_ref: SessionHostRef, _signal: AbortSignal) => Promise.resolve(rows))
+    read.mockReturnValueOnce(pending.promise)
+    const window = new AbortController()
+    const targets = createHeroTargets(registry, () => ({ ...rows, phase: 'ready', state: 'idle', error: null }), read, window.signal)
+    targets.prefetch(peer.ref)
+    const selection = targets.select(peer.ref, window.signal)
+    expect(read).toHaveBeenCalledTimes(1)
+    remove()
+    expect(read.mock.calls[0]?.[1].aborted).toBe(true)
+    cleanups.push(registry.registerProvider(bundle.provider))
+    await expect(selection).rejects.toMatchObject({ code: 'session-host/target-changed' })
+    await expect(targets.select(peer.ref, window.signal)).resolves.toEqual(rows)
+    expect(read).toHaveBeenCalledTimes(2)
+    pending.resolve(rows)
+    await flush()
+    expect(registry.resolve(peer.ref)).toBe(bundle.implementations.get('peer'))
   })
 
   it('tracks pending Providers and retains the last valid host list on loading or error', () => {
@@ -909,6 +936,31 @@ describe('SessionHostRegistry connectHostWorkspace', () => {
     })
     expect(secondSignal?.aborted).toBe(true)
     await expect(second).rejects.toMatchObject({ code: 'session-host/target-changed' })
+  })
+
+  it('withdraws the directory with its Cordis owner and restores local navigation on remount', async () => {
+    const root = new Context()
+    const { coordinator, calls } = createCoordinator()
+    const local = fakeHost(LOCAL_HOST_REF)
+    const mount = () => root.plugin({ apply: (scope: Context) => { provideSessionHosts(scope, { local, coordinator }) } })
+    try {
+      const owner = mount()
+      await owner.await()
+      const first = root.get('sessionHosts')!
+      const lifetime = first.readLifetime(local)
+      expect(lifetime?.aborted).toBe(false)
+      await owner.dispose()
+      expect(lifetime?.aborted).toBe(true)
+      expect(root.get('sessionHosts')).toBeUndefined()
+      await mount().await()
+      const second = root.get('sessionHosts')!
+      expect(second).not.toBe(first)
+      expect(second.readLifetime(local)?.aborted).toBe(false)
+      await second.connectHostWorkspace({ host: LOCAL_HOST_REF, workspaceId: wid('w') }, { openRequestId: 'remount' })
+      expect(calls).toHaveLength(1)
+    } finally {
+      await root.fiber.dispose()
+    }
   })
 
   it('exposes the Registry as a Cordis-discoverable capability without navigation wiring', async () => {

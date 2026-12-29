@@ -4,7 +4,7 @@ import type { StashDirectory, StashTarget } from '@deepseek-ai/dsh-client-ui-con
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { isAbsoluteWorkspacePath } from '@deepseek-ai/dsh-util-workspace-path'
 import { waitForHost } from './host-open-attempts.ts'
-import type { SessionHost, SessionHostRegistry } from './session-hosts.ts'
+import type { SessionHost, SessionHosts } from './session-hosts.ts'
 
 interface Binding {
   host: SessionHost
@@ -19,7 +19,7 @@ interface Binding {
  * @param hosts - Local and plugin-provided Host connections.
  * @returns Routes for one composer and authorized source Workspaces.
  */
-export function createStashDirectory(ctx: Context, hosts: SessionHostRegistry): StashDirectory {
+export function createStashDirectory(ctx: Context, hosts: SessionHosts): StashDirectory {
   const bindings = new WeakMap<StashTarget, Binding>()
   const access = (row: StashTarget) => ctx.remoteAccess.source('workspace', row.workspaceId, 'session/draftStash')
   const follow = (id: SessionId) => ctx.remoteAccess.source('session', id, 'session/follow')
