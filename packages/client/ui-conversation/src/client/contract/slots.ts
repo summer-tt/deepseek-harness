@@ -856,6 +856,8 @@ export interface ComposerChainProps {
 export interface HeroFrameOwnerProps {
   /** Whether the body shows the blank home of a standalone, non-embedded Conversation. */
   hero: boolean
+  /** Only the main home without a bound Session can host a pending draft. */
+  draftAvailable?: boolean
 }
 
 /** Brand-mark presentation selected by the blank home. */

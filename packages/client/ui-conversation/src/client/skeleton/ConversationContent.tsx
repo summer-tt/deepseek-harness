@@ -343,7 +343,7 @@ export function ConversationContent(props: ConversationContentProps) {
       data-content-phase={phase}
     >
       {/* The frame wraps the scroll body in every phase, so leaving the home keeps the composer mounted. */}
-      {renderSlot('conversation.hero.frame', { hero: hero && props.variant !== 'embedded' }, {
+      {renderSlot('conversation.hero.frame', { hero: hero && props.variant !== 'embedded', draftAvailable: heroDraft }, {
         children: (
           <div className={css.scrollBody} data-conversation-scroll="" tabIndex={-1}>
             {sessionId === undefined ? null : <Views />}
