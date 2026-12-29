@@ -8,7 +8,7 @@ import type {
   WorkspaceId,
 } from '@deepseek-ai/dsh-api-remotes/client'
 // Type-only: pulls the `sessionHosts` Context augmentation into this program.
-import type {} from '@deepseek-ai/cordis'
+import type { Context } from '@deepseek-ai/cordis'
 import { createSnapshotStore, type ObservableSnapshot, type SnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { ReactNode } from 'react'
@@ -212,6 +212,12 @@ export interface SessionHosts {
    * @returns a disposer that unregisters the Provider and retires its targets.
    */
   registerProvider(provider: SessionHostProvider): () => void
+  /**
+   * Limit directory reads to the currently ready registration.
+   * @param host - adapter resolved from the current directory.
+   * @returns a signal retired on disconnect, replacement or unload, absent for display-only targets.
+   */
+  readLifetime(host: SessionHost): AbortSignal | undefined
   /**
    * Resolve a Host implementation that is still listed. Offline entries and entries
    * retained while discovery is loading/error still resolve for display; this is not
@@ -837,6 +843,17 @@ export class SessionHostRegistry implements SessionHosts {
  */
 export function createSessionHostRegistry(options: SessionHostRegistryOptions): SessionHostRegistry {
   return new SessionHostRegistry(options)
+}
+
+/**
+ * Bind a directory to a connection scope independently of its UI consumers.
+ * @param scope - Cordis scope owning the local connection.
+ * @param options - local catalogs, ownership and history-aware navigation.
+ */
+export function provideSessionHosts(scope: Context, options: SessionHostRegistryOptions): void {
+  const hosts = createSessionHostRegistry(options)
+  scope.effect(() => () => { hosts.dispose() }, 'ui-workspace: Session Host Registry')
+  scope.provide('sessionHosts', hosts)
 }
 
 declare module '@deepseek-ai/cordis' {

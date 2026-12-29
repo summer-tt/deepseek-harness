@@ -55,7 +55,7 @@ import { createWorkspaceShortcutControls, installWorkspaceShortcuts } from './sh
 import { UiWorkspaceService } from './navigation.ts'
 import { createLocalSessionHost } from './local-session-host.ts'
 import { createHeroTargets } from './hero-targets.ts'
-import { createSessionHostRegistry } from './session-hosts.ts'
+import { provideSessionHosts } from './session-hosts.ts'
 import { createDraftPicker } from './draft-picker.ts'
 import { createStashDirectory } from './stash-directory.ts'
 import { DraftPicker } from './DraftPicker.tsx'
@@ -195,9 +195,16 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
   ctx.inject([
     'connection', 'remote.workspace', 'remote.session', 'remote.agentPresets', 'remote.models', 'remote.permissionPresets',
   ], (scope) => {
-    const hosts = createSessionHostRegistry({ ...createLocalSessionHost(scope, sessions), coordinator: uiWorkspace })
-    scope.provide('sessionHosts', hosts)
-    scope.provide('stashDirectory', createStashDirectory(scope, hosts))
+    provideSessionHosts(scope, {
+      ...createLocalSessionHost(scope, sessions),
+      coordinator: { connectHostWorkspace: (attempt, signals) => uiWorkspace.connectHostWorkspace(attempt, signals) },
+    })
+  })
+  ctx.inject(['sessionHosts'], (scope) => {
+    scope.provide('stashDirectory', createStashDirectory(scope, scope.sessionHosts))
+  })
+  ctx.inject(['sessionHosts'], (scope) => {
+    const hosts = scope.sessionHosts
     const targetLifetime = new AbortController()
     scope.effect(() => () => { targetLifetime.abort() }, 'ui-workspace: Hero destination')
     const hero: HeroHostInjected = {
@@ -214,9 +221,12 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
         const current = () => hosts.directory.getSnapshot().hosts.find(info => info.ref.providerId === ref.providerId
           && info.ref.hostId === ref.hostId && info.phase === 'ready' && info.capabilities.connectBlank)
         const target = current()
-        if (!host || !target) throw new Error(ctx.locale.bind(NS)('draft.unavailable'))
-        const rows = await host.readWorkspaces(signal)
-        signal.throwIfAborted()
+        const lifetime = host && hosts.readLifetime(host)
+        if (!host || !target || !lifetime) throw new Error(ctx.locale.bind(NS)('draft.unavailable'))
+        const readSignal = AbortSignal.any([signal, lifetime, targetLifetime.signal])
+        readSignal.throwIfAborted()
+        const rows = await host.readWorkspaces(readSignal)
+        readSignal.throwIfAborted()
         if (hosts.resolve(ref) !== host || current()?.generation !== target.generation) {
           throw new Error(ctx.locale.bind(NS)('draft.unavailable'))
         }
@@ -271,7 +281,6 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
     scope.slots.inject('shell.overlay', () => scope.slots.register({
       name: 'shell.overlay', id: 'workspace.drafts', locale: NS, inject: () => picker,
     }, DraftPicker))
-    scope.effect(() => () => { hosts.dispose() }, 'ui-workspace: Session Host Registry')
   })
   ctx.slots.provideRoot({
     hooks: { workspaces: workspaces.list },

@@ -96,16 +96,43 @@ async function openHero(send = false, options?: { viewport: { width: number; hei
   const workspace = await scaffold.ctx.workspaceRegistry.create(scaffold.workspaceCwd, '本地项目')
   await page.addInitScript(() => { localStorage.setItem('dsh.locale', 'zh') })
   if (emptyPeer) await page.addInitScript(() => { Object.assign(window, { emptyPeer: true }) })
+  // Start with a remembered local target and no preset so New allocates an unconfigured blank.
+  await page.addInitScript((workspaceId) => {
+    const key = `dsh.navigation.v1.choice:${new URL('.', document.baseURI).pathname}`
+    localStorage.setItem(key, JSON.stringify([{ host: { providerId: 'core', hostId: 'local' }, workspaceId }]))
+  }, workspace.id)
   await page.goto(scaffold.authenticatedUrl)
   const editor = page.locator('[data-composer-input][contenteditable="true"]').last()
   await editor.waitFor()
   const host = page.getByTestId('hero-host')
   expect(await host.count()).toBe(0)
-  await scaffold.ctx.loader.create({ name })
+  const entryId = await scaffold.ctx.loader.create({ name })
   const calls = () => page.evaluate(() => (window as Window & { heroHostCalls?: string[] }).heroHostCalls)
   await expect.poll(calls, { timeout: 10_000 }).toEqual([])
-  return { page, editor, host, calls, workspace, check, scaffold }
+  return { page, editor, host, calls, workspace, check, scaffold, entryId }
 }
+
+it('keeps the local editor and its draft when the Host provider unloads and returns', async () => {
+  const { page, editor, host, calls, workspace, check, scaffold, entryId } = await openHero()
+  await host.waitFor()
+  await editor.fill('本机草稿')
+  await page.locator('[data-draft-status="synced"]').waitFor({ state: 'attached' })
+  const before = [...workspace.sessionIds]
+  const original = await editor.elementHandle()
+  scaffold.ctx.loader.remove(entryId)
+  await host.waitFor({ state: 'detached' })
+  await expect.poll(calls).toBeUndefined()
+  await page.keyboard.press('End')
+  await page.keyboard.type('local')
+  await expect.poll(() => editor.textContent()).toBe('本机草稿local')
+  await scaffold.ctx.loader.create({ name })
+  await host.waitFor()
+  expect(await editor.evaluate((node, first) => node === first && document.activeElement === node, original)).toBe(true)
+  expect(await editor.textContent()).toBe('本机草稿local')
+  expect(await calls()).toEqual([])
+  expect(workspace.sessionIds).toEqual(before)
+  expect(check.pageErrors).toEqual([])
+})
 
 async function capture(page: Page, stage: string) {
   const dir = process.env.DSH_UI_REVIEW_OUTPUT
@@ -453,7 +480,7 @@ it.each(['Escape', 'Enter', 'click'])('keeps a reopened Host search focused thro
     await host.click()
     await menu.getByText('远端主机', { exact: true }).click()
     await pending.locator('[data-composer-input]').fill('仅远端')
-    await page.evaluate(() => performance.clearMarks('dsh.newSession.bound'))
+    await page.evaluate(() => { performance.clearMarks('dsh.newSession.bound') })
     await host.click()
     const search = page.locator('.hero-picker input:focus')
     await search.fill('机')
