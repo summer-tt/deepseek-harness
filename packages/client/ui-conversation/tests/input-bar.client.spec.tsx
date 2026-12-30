@@ -308,6 +308,36 @@ function bench(over?: BenchOptions) {
 describe('offline session composer', () => {
   const blocked = { reason: 'Offline', allowOfflineStaging: true, presentation: 'banner' } as const
 
+  it.each(['', 'saved text'])('keeps cached session previews quiet and blocks sending for draft %j', (draft) => {
+    const b = bench({ draft })
+    const preview = { ...b.session.getSnapshot(), openState: 'loading', historyAvailability: 'cached' } as const
+    const notice = () => b.view.queryByText(zh['shared.offline'])
+    act(() => { b.session.set(preview) })
+    expect(notice()).toBeNull()
+    expect(b.button.disabled).toBe(true)
+    const staging = createSnapshotStore(true)
+    const useOfflineStaging = bindSnapshotSelector(staging)
+    Object.assign(b.shell, { sharedDraft: {
+      view: createSnapshotStore({ status: 'local', viewers: 1 }),
+      retry: vi.fn(), resolve: vi.fn(), removeMissing: vi.fn(),
+    } })
+    for (const sessionId of ['first', 'second', 'first'] as SessionId[]) {
+      b.view.rerender(<InputBar {...b.props} sessionId={sessionId} useOfflineStaging={useOfflineStaging} />)
+      expect(notice()).toBeNull()
+      expect(b.button.disabled).toBe(true)
+    }
+    act(() => { b.session.set({ ...preview, historyOffline: true }) })
+    expect(notice()).toBeTruthy()
+    act(() => {
+      staging.set(false)
+      b.session.set(snapshotOf({ openState: 'open', historyAvailability: 'confirmed' }))
+    })
+    expect(notice()).toBeNull()
+    expect(b.button.disabled).toBe(!draft)
+    expect(b.shell.snapshot.draft).toBe(draft)
+    expect(b.sink).not.toHaveBeenCalled()
+  })
+
   it.each(['transient block', 'cached history', 'uncached offline history'] as const)('rejects direct shell submission during %s', (cause) => {
     const sink = vi.fn(async (): Promise<SubmitOutcome> => ({ kind: 'success' }))
     const shell = new SessionInputShell({
