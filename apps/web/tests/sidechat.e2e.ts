@@ -36,13 +36,9 @@ describe('web e2e: side conversations', () => {
     page = await newEnglishPage(browser)
     await page.setViewportSize({ width: 1600, height: 900 })
     tripwire = watchConsole(page)
-    // Linux Web leaves `sidechat.new` unbound so browser menu mnemonics win; pin non-macOS hosts to `Win32`
-    // so `ControlOrMeta+Alt+KeyS` matches `web:macos` (`Meta+Alt+KeyS`) on macOS and `web:windows` (`Control+Alt+KeyS`) elsewhere.
-    const navigatorPlatform = process.platform === 'darwin' ? 'MacIntel' : 'Win32'
-    await page.addInitScript(({ sessionId, platform }) => {
-      Object.defineProperty(navigator, 'platform', { value: platform })
+    await page.addInitScript((sessionId) => {
       localStorage.setItem('dsh.sessions.current', JSON.stringify({ sessionId }))
-    }, { sessionId: id, platform: navigatorPlatform })
+    }, id)
     await page.goto(scaffold.authenticatedUrl, { waitUntil: 'load' })
   })
 
@@ -144,7 +140,7 @@ describe('web e2e: side conversations', () => {
     expect(await page.getByRole('tab', { name: 'Start' }).count()).toBe(0)
 
     await mainEditable.focus()
-    await page.keyboard.press('ControlOrMeta+Alt+KeyS')
+    await page.keyboard.press('Alt+KeyS')
     await page.getByRole('tab', { name: `${SIDE_TITLE} (2)` }).waitFor()
 
     // Selecting text in a main conversation message shows `[ Quote text | Side conversation ]`, and clicking
