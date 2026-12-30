@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { chromium, type Page, type WebSocketRoute } from 'playwright'
+import { chromium, type Page, type Request, type WebSocketRoute } from 'playwright'
 import { expect, it, onTestFinished } from 'vitest'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
@@ -18,14 +18,22 @@ async function selected(page: Page): Promise<string | undefined> {
 }
 
 async function openEmptyHost(page: Page, scaffold: WebScaffold) {
-  // The sidebar can render before startup checks the default workspace. Let the Host answer
-  // while the directory is still empty, so startup cannot allocate a second blank in the fixture.
-  const [startup] = await Promise.all([
-    page.waitForResponse('**/api/workspace/initializeDefault', { timeout: 30_000 }),
-    page.goto(scaffold.authenticatedUrl),
-  ])
-  expect(await startup.json()).toMatchObject({ result: { ok: true } })
+  const unexpected: string[] = []
+  const observe = (request: Request) => {
+    const path = new URL(request.url()).pathname
+    if (path === '/api/workspace/initializeDefault' || path === '/api/session/allocateBlank') unexpected.push(path)
+  }
+  page.on('request', observe)
+  await page.goto(scaffold.authenticatedUrl)
   await page.getByRole('button', { name: 'Add workspace', exact: true }).waitFor({ timeout: 30_000 })
+  // Until a workspace is chosen the sessionless Hero cannot accept input.
+  await page.locator('[data-hero-workspace]:enabled').waitFor()
+  await page.locator('[data-composer-input][contenteditable="false"]').waitFor()
+  expect(await selected(page)).toBeUndefined()
+  return () => {
+    page.off('request', observe)
+    expect(unexpected).toEqual([])
+  }
 }
 
 async function windows(options: LaunchOptions = {}, prepare?: (page: Page) => Promise<void>) {
@@ -36,7 +44,7 @@ async function windows(options: LaunchOptions = {}, prepare?: (page: Page) => Pr
   const pages = await Promise.all([newEnglishPage(browser), newEnglishPage(browser)] as const)
   await prepare?.(pages[0])
   const checks = pages.map(page => watchConsole(page))
-  await Promise.all(pages.map(page => openEmptyHost(page, scaffold)))
+  const checkStartup = await Promise.all(pages.map(page => openEmptyHost(page, scaffold)))
   // Add the test workspace only after startup, so automatic navigation cannot satisfy the assertions.
   const workspace = await scaffold.ctx.workspaceRegistry.create(scaffold.workspaceCwd, title)
   const seed = await scaffold.ctx.agents.create({
@@ -49,6 +57,7 @@ async function windows(options: LaunchOptions = {}, prepare?: (page: Page) => Pr
     await page.getByText(title, { exact: true }).first().hover({ timeout: 15_000 })
     expect(await selected(page)).toBeUndefined()
   }))
+  for (const verify of checkStartup) verify()
   return { scaffold, workspace, pages, seed, check: (disconnected = false) => {
     for (const check of checks) {
       expect(check.pageErrors).toEqual([])
@@ -57,10 +66,14 @@ async function windows(options: LaunchOptions = {}, prepare?: (page: Page) => Pr
   } }
 }
 
-async function create(page: Page) {
+function create(page: Page) {
+  return waitForAllocation(page, () => newButton(page).click({ timeout: 10_000 }))
+}
+
+async function waitForAllocation(page: Page, trigger: () => Promise<void>) {
   const [response] = await Promise.all([
     page.waitForResponse('**/api/session/allocateBlank', { timeout: 15_000 }),
-    newButton(page).click({ timeout: 10_000 }),
+    trigger(),
   ])
   const body = await response.json() as { result: { value: { sessionId: string } } }
   expect(body).toMatchObject({ result: { ok: true } })
@@ -118,12 +131,25 @@ it('opens an editable Hero before allocation and adopts input once without chang
   let resident: Awaited<ReturnType<typeof field.elementHandle>>
   let opening: Awaited<ReturnType<typeof pendingCard.boundingBox>> = null
   try {
-    await page.evaluate(() => {
+    await editor(page).blur()
+    await editor(page).evaluate((el) => {
+      el.addEventListener('focus', () => { performance.mark('draft-refocus') }, { once: true })
       window.addEventListener('keydown', (event) => {
         if (event.code === 'KeyN') performance.mark('new-key')
       }, { capture: true })
     })
     await page.keyboard.press('Meta+Alt+KeyN')
+    await expect.poll(() => editor(page).evaluate(el => document.activeElement === el)).toBe(true)
+    await expectInput(page, 'previous draft')
+    expect(await selected(page)).toBe(original)
+    expect(allocations).toBe(0)
+    expect(await pendingCard.count()).toBe(0)
+    await page.getByText(title, { exact: true }).first().hover({ timeout: 3000 })
+    await newButton(page).evaluate((button) => {
+      performance.clearMarks('dsh.newSession.focus')
+      button.addEventListener('click', () => { performance.mark('draft-new-click') }, { once: true, capture: true })
+    })
+    await newButton(page).click()
     await field.waitFor({ timeout: 3000 })
     resident = await field.elementHandle()
     expect(await field.evaluate(el => el instanceof HTMLElement && el.isContentEditable && document.activeElement === el)).toBe(true)
@@ -141,8 +167,11 @@ it('opens an editable Hero before allocation and adopts input once without chang
     expect(await selected(page)).toBe(original)
     const dir = process.env.DSH_UI_REVIEW_OUTPUT
     if (dir) {
-      const elapsed = await page.evaluate(() => performance.measure('focus', 'new-key', 'dsh.newSession.focus').duration)
-      await writeFile(join(dir, 'focus.json'), JSON.stringify({ keyToFocusMs: elapsed, allocationBlocked: true }))
+      const timings = await page.evaluate(() => ({
+        keyToFocusMs: performance.measure('refocus', 'new-key', 'draft-refocus').duration,
+        clickToFocusMs: performance.measure('focus', 'draft-new-click', 'dsh.newSession.focus').duration,
+      }))
+      await writeFile(join(dir, 'focus.json'), JSON.stringify({ ...timings, allocationBlocked: true }))
       await page.screenshot({ path: join(dir, 'opening.png') })
     }
   } finally {
@@ -160,7 +189,7 @@ it('opens an editable Hero before allocation and adopts input once without chang
   const output = process.env.DSH_UI_REVIEW_OUTPUT
   if (output) {
     const timings = await page.evaluate(() => {
-      const start = performance.getEntriesByName('new-key')[0]!.startTime
+      const start = performance.getEntriesByName('draft-new-click')[0]!.startTime
       return performance.getEntriesByType('mark').filter(row => row.name.startsWith('dsh.newSession.') && row.startTime >= start)
         .map(row => ({ phase: row.name, elapsedMs: row.startTime - start }))
     })
@@ -317,7 +346,13 @@ it('keeps the editable Hero on failure and resumes the local draft after returni
   await editor(page).waitFor()
   expect(await selected(page)).toBe(id)
   await expectInput(page, '')
-  await page.keyboard.press('Meta+Alt+KeyN')
+  // Global New restores the remembered preset. Only the explicit workspace target owns the parked input.
+  const remembered = await waitForAllocation(page, () => page.keyboard.press('Meta+Alt+KeyN'))
+  expect(remembered).not.toBe(id)
+  await expectInput(page, '')
+  await page.getByText(title, { exact: true }).first().hover({ timeout: 3000 })
+  const restored = await create(page)
+  expect([id, remembered]).not.toContain(restored)
   await expectInput(page, 'Not lost')
 })
 
@@ -625,13 +660,17 @@ it('opens a writable fresh composer on the first and subsequent workspace clicks
   onTestFinished(() => browser.close())
   const page = await newEnglishPage(browser)
   const check = watchConsole(page)
-  await openEmptyHost(page, scaffold)
+  const checkStartup = await openEmptyHost(page, scaffold)
   const workspace = await scaffold.ctx.workspaceRegistry.create(scaffold.workspaceCwd, title)
   const seen = new Set<string>()
   for (let i = 0; i < 4; i++) {
     await page.getByText(title, { exact: true }).first().hover({ timeout: 15_000 })
     const previous = await selected(page)
     const count = scaffold.ctx.agents.list().length
+    if (i === 0) {
+      checkStartup()
+      expect(previous).toBeUndefined()
+    }
     // Measure from the actual click, excluding Playwright's pointer travel and actionability waits.
     await newButton(page).evaluate((button) => {
       button.addEventListener('click', () => { performance.mark('draft-new-click') }, { once: true, capture: true })
@@ -663,9 +702,20 @@ it('keeps a saved draft bound to its exact session across new and back navigatio
   const { scaffold, pages: [first, other], workspace, check } = await windows()
   const original = await create(first)
   await editor(first).fill('草稿 A')
+  let allocations = 0
+  first.on('request', (request) => {
+    if (new URL(request.url()).pathname === '/api/session/allocateBlank') allocations++
+  })
+  await editor(first).blur()
   await first.getByRole('button', { name: 'New session', exact: true }).filter({ hasText: 'New Session' }).click({ timeout: 5_000 })
-  await expect.poll(() => selected(first), { timeout: 5_000 }).toSatisfy(id => !!id && id !== original)
-  const next = await selected(first)
+  await expect.poll(() => editor(first).evaluate(el => document.activeElement === el)).toBe(true)
+  await expectInput(first, '草稿 A')
+  expect(await selected(first)).toBe(original)
+  expect(allocations).toBe(0)
+  await first.getByText(title, { exact: true }).first().hover({ timeout: 3000 })
+  const next = await create(first)
+  expect(next).not.toBe(original)
+  expect(allocations).toBe(1)
   expect(workspace.sessionIds).toContain(next)
   await expectInput(first, '')
   await editor(first).fill('草稿 B')
@@ -674,10 +724,11 @@ it('keeps a saved draft bound to its exact session across new and back navigatio
   await expect.poll(() => first.getByTestId('draft-back').count()).toBe(0)
   await expectInput(first, '草稿 A')
   expect(await selected(other)).toBeUndefined()
-  await openDraft(other, next!, scaffold)
+  await openDraft(other, next, scaffold)
   await expectInput(other, '草稿 B')
   expect(await selected(other)).toBe(next)
   expect(await selected(first)).toBe(original)
+  expect(allocations).toBe(1)
   check()
 })
 
