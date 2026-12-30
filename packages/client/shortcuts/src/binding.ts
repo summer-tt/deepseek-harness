@@ -107,6 +107,9 @@ export function isWebBindingAllowed(binding: NormalizedBinding, platform: Shortc
   if (binding.modifiers.length === 2 && binding.modifiers.includes(primary)
     && (binding.modifiers.includes('alt') || binding.modifiers.includes('shift'))) return true
   return [
+    { code: 'KeyL', modifiers: ['alt'] as const },
+    { code: 'KeyS', modifiers: ['alt'] as const },
+    { code: 'KeyS', modifiers: ['alt', 'shift'] as const },
     { code: 'ArrowLeft', modifiers: ['control', 'alt'] as const },
     { code: 'ArrowRight', modifiers: ['control', 'alt'] as const },
     { code: 'Slash', modifiers: ['primary'] as const },
