@@ -3,7 +3,7 @@
 import { controlPipe } from './control-spawn.ts'
 import { execFile, spawn, spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { existsSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { setTimeout as sleepMs } from 'node:timers/promises'
 import type {
@@ -45,6 +45,8 @@ export interface LinuxScopeInternals {
   sleep?: (delayMs: number, signal?: AbortSignal) => Promise<void>
   /** Kernel unix socket table read by the user-manager confirmation; defaults to /proc/net/unix. */
   unixSocketTable?: string
+  /** Mount of the legacy name=systemd cgroup hierarchy. */
+  cgroupRoot?: string
 }
 
 interface SystemctlResult {
@@ -283,6 +285,31 @@ class LinuxScopeStartup {
   }
 }
 
+/** A v1 cgroup.procs lists only direct members. Require an empty file in every descendant. */
+function emptyScopeTree(root: string, group: string, unit: string, requestPath: string): boolean {
+  const segments = group.split('/')
+  if (segments.shift() !== '' || segments.at(-1) !== unit
+    || segments.some(part => !part || part === '.' || part === '..')) return false
+  try {
+    if (lstatSync(requestPath, { throwIfNoEntry: false }) !== undefined) return false
+    const directory = join(root, group)
+    if (realpathSync.native(directory) !== directory) return false
+    const pending = [directory]
+    for (const current of pending) {
+      const members = join(current, 'cgroup.procs')
+      if (!lstatSync(members).isFile() || readFileSync(members).length !== 0) return false
+      for (const entry of readdirSync(current, { withFileTypes: true })) {
+        if (entry.isDirectory()) pending.push(join(current, entry.name))
+        else if (!entry.isFile()) return false
+      }
+    }
+    return true
+  } catch (_unverifiedScope) {
+    // Missing or inaccessible evidence leaves systemd in charge of completion.
+    return false
+  }
+}
+
 class SystemdScopeOwner implements BoundProcessOwner {
   private establishment: 'pending' | 'established' = 'pending'
   private stopped = false
@@ -304,6 +331,7 @@ class SystemdScopeOwner implements BoundProcessOwner {
     private readonly query: (command: string, args: readonly string[]) => Promise<SystemctlResult>,
     private readonly sleep: (delayMs: number, signal?: AbortSignal) => Promise<void>,
     private readonly queryScheduler: LinuxScopeQueryScheduler | undefined,
+    private readonly cgroupRoot = '/sys/fs/cgroup/systemd',
   ) {}
 
   inspectTaskCount(): number | undefined {
@@ -417,7 +445,12 @@ class SystemdScopeOwner implements BoundProcessOwner {
     }
   }
 
-  private parseUnitState(stdout: string): { loadState: string; activeState: string; tasksCurrent: number | undefined } {
+  private parseUnitState(stdout: string): {
+    loadState: string
+    activeState: string
+    tasksCurrent: number | undefined
+    controlGroup: string | undefined
+  } {
     const values = new Map<string, string>()
     for (const line of stdout.split(/\r?\n/u)) {
       if (line === '') continue
@@ -433,6 +466,8 @@ class SystemdScopeOwner implements BoundProcessOwner {
     }
     const loadState = values.get('LoadState')
     const activeState = values.get('ActiveState')
+    const controlGroup = values.get('ControlGroup')
+    values.delete('ControlGroup')
     // The manager prints this sentinel for a property the unit does not carry.
     const reportedTasks = values.get('TasksCurrent')
     const tasksCurrent = reportedTasks === '[not set]' ? undefined : reportedTasks
@@ -446,6 +481,7 @@ class SystemdScopeOwner implements BoundProcessOwner {
     return {
       loadState,
       activeState,
+      controlGroup,
       tasksCurrent: tasksCurrent === undefined ? undefined : Number(tasksCurrent),
     }
   }
@@ -466,6 +502,7 @@ class SystemdScopeOwner implements BoundProcessOwner {
         '--property=LoadState',
         '--property=ActiveState',
         '--property=TasksCurrent',
+        ...dispatched.directRunning ? [] : ['--property=ControlGroup'],
       ])
     }
     const scheduler = this.queryScheduler
@@ -485,7 +522,7 @@ class SystemdScopeOwner implements BoundProcessOwner {
     if (result === undefined || generation !== this.wakeGeneration) return true
     const output = `${result.stdout}\n${result.stderr}`
     if (result.status === 0) {
-      const { loadState, activeState, tasksCurrent } = this.parseUnitState(result.stdout)
+      const { loadState, activeState, tasksCurrent, controlGroup } = this.parseUnitState(result.stdout)
       if (loadState === 'not-found' && activeState === 'inactive') return this.absentUnit()
       if (loadState !== 'loaded') {
         throw new Error(
@@ -497,7 +534,9 @@ class SystemdScopeOwner implements BoundProcessOwner {
       if (!['active', 'activating', 'reloading', 'deactivating'].includes(activeState)) {
         throw new Error(`systemctl returned unknown ActiveState for ${this.unit}: ${JSON.stringify(activeState)}`)
       }
-      if (this.emptyRange(tasksCurrent)) {
+      if (this.emptyRange(tasksCurrent) || (activeState === 'active' && tasksCurrent === undefined
+        && !dispatched.directRunning && controlGroup !== undefined
+        && emptyScopeTree(this.cgroupRoot, controlGroup, this.unit, this.startup.files.requestPath))) {
         this.releaseEmptyRange()
         return false
       }
@@ -685,6 +724,7 @@ export function prepareLinuxTerminalScope(
       internals.systemctlQuery ?? querySystemctl,
       internals.sleep ?? sleepWithAbort,
       internals.queryScheduler,
+      internals.cgroupRoot,
     ),
     resolveOutcome: outcome => startup.resolveOutcome(outcome),
     cleanup: () => { cleanupLinuxLaunchFiles(files) },
@@ -745,6 +785,7 @@ export function launchLinuxScope(
     internals.systemctlQuery ?? querySystemctl,
     internals.sleep ?? sleepWithAbort,
     internals.queryScheduler,
+    internals.cgroupRoot,
   )
   return {
     stdin: child.stdin,
