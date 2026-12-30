@@ -60,6 +60,7 @@ import { createDraftPicker } from './draft-picker.ts'
 import { createStashDirectory } from './stash-directory.ts'
 import { DraftPicker } from './DraftPicker.tsx'
 import { HeroHost, type HeroHostInjected } from './HeroHost.tsx'
+import { RestoreFrame } from './RestoreFrame.tsx'
 import { PendingComposer, type PendingComposerInjected } from './PendingComposer.tsx'
 import { toolbarPreview } from './hero-toolbar.ts'
 import { createWorkspaceViewStore } from './stores.ts'
@@ -210,9 +211,8 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
     const hero: HeroHostInjected = {
       hooks: {
         heroHosts: hosts.directory, openingHero: uiWorkspace.hero.view, emptyHero: uiWorkspace.emptyHero,
-        waitingSession: uiWorkspace.waitingSession, fallbackHost: uiWorkspace.fallbackHost,
+        fallbackHost: uiWorkspace.fallbackHost,
       },
-      cancelRestore: () => { uiWorkspace.openSessionDraft() },
       owner: id => hosts.forSession(id)?.ref,
       retryDefault: () => { uiWorkspace.startSession() },
       resolveHost: ref => hosts.resolve(ref),
@@ -244,6 +244,13 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
       reportFailure: (reason) => { uiWorkspace.reportDraftFailure(reason) },
     }
     const targets = createHeroTargets(hosts, () => workspaces.list.getSnapshot(), hero.readTargets, targetLifetime.signal)
+    scope.slots.inject('conversation.hero.frame', () => scope.slots.register({
+      name: 'conversation.hero.frame', id: 'workspace.restore', locale: NS,
+      inject: () => ({
+        hooks: { ...hero.hooks, waitingSession: uiWorkspace.waitingSession },
+        cancelRestore: () => { uiWorkspace.openSessionDraft() },
+      }),
+    }, RestoreFrame))
     scope.slots.inject('conversation.hero.draftTarget', () => scope.slots.register({
       name: 'conversation.hero.draftTarget', id: 'workspace.hero-host', locale: NS, inject: () => hero,
     }, HeroHost))

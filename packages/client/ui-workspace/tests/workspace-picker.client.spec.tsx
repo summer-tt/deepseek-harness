@@ -15,6 +15,7 @@ import type { DirectoryFlowOwnerProps, WorkspacePickerProps } from '../src/clien
 import { WorkspacePicker } from '../src/client/WorkspacePicker.tsx'
 import { HeroWorkspace } from '../src/client/HeroWorkspace.tsx'
 import { HeroHost } from '../src/client/HeroHost.tsx'
+import { RestoreFrame } from '../src/client/RestoreFrame.tsx'
 import { LOCAL_HOST_REF, type SessionHostInfo } from '../src/client/session-hosts.ts'
 import { zh } from '../src/client/locales.ts'
 
@@ -247,7 +248,6 @@ describe('WorkspacePicker', () => {
     const switchHost = vi.fn()
     function show(hosts: SessionHostInfo[]) {
       return <HeroHost draftAvailable={false} targetSessionId={'zr~edge~blank' as SessionListState['ids'][number]}
-        useWaitingSession={hook(null)} cancelRestore={vi.fn()}
         useHeroHosts={hook({ hosts, pendingProviders: [] })} useOpeningHero={hook(null)} useEmptyHero={hook(null)} returnFromEmpty={vi.fn()}
         useFallbackHost={hook(undefined)} retryDefault={vi.fn()}
         useSessions={hook(sessions)} useWorkspaces={hook(workspaceState([]))}
@@ -278,7 +278,6 @@ describe('WorkspacePicker', () => {
 
   function mountHostMenu(
     switchHost: Parameters<typeof HeroHost>[0]['switchHost'],
-    cancelRestore?: () => void,
     options: {
       fallback?: {
         host: { providerId: string; hostId: string }
@@ -297,7 +296,6 @@ describe('WorkspacePicker', () => {
       ref: { providerId: 'zen', hostId: 'edge' } }
     const hosts = [local, { ...remote, phase: 'offline' as const, ref: { ...remote.ref, hostId: 'down' } }, remote]
     render(<HeroHost draftAvailable={false} useHeroHosts={hook({ hosts, pendingProviders: [] })} useOpeningHero={hook(null)}
-      useWaitingSession={hook(cancelRestore ? { host: remote.ref } : null)} cancelRestore={cancelRestore ?? vi.fn()}
       useEmptyHero={hook(null)} returnFromEmpty={vi.fn()}
       useFallbackHost={hook(options.fallback)} retryDefault={options.retryDefault ?? vi.fn()}
       useSessions={hook(sessions)} useWorkspaces={hook(workspaceState([]))}
@@ -313,7 +311,7 @@ describe('WorkspacePicker', () => {
   it('retains a remembered offline Host on the Hero and retries it from the Retry button', () => {
     const retryDefault = vi.fn()
     const remoteRef = { providerId: 'zen', hostId: 'edge' }
-    const remote = mountHostMenu(vi.fn(), undefined, { remoteOffline: true, retryDefault, fallback: { host: remoteRef, retry: true } })
+    const remote = mountHostMenu(vi.fn(), { remoteOffline: true, retryDefault, fallback: { host: remoteRef, retry: true } })
     expect(screen.getByTestId('hero-host').textContent).toContain('Edge')
     fireEvent.click(screen.getByRole('button', { name: '重试' }))
     expect(retryDefault).toHaveBeenCalledOnce()
@@ -324,7 +322,7 @@ describe('WorkspacePicker', () => {
     const remoteRef = { providerId: 'zen', hostId: 'edge' }
     const createOnHost = vi.fn(async () => { throw new Error('Preset refused') })
     const reportFailure = vi.fn()
-    mountHostMenu(vi.fn(), undefined, {
+    mountHostMenu(vi.fn(), {
       createOnHost, reportFailure,
       fallback: {
         host: remoteRef,
@@ -343,13 +341,32 @@ describe('WorkspacePicker', () => {
     expect((reportFailure.mock.calls[0]?.[0] as Error).message).toBe('Preset refused')
   })
 
-  it('lets the user cancel a waiting Desktop session instead of silently targeting a local Workspace', () => {
+  it('keeps the editor mounted and inactive only while the empty main home waits for restoration', () => {
     const cancel = vi.fn()
-    mountHostMenu(vi.fn(), cancel)
+    const host = { providerId: 'zen', hostId: 'edge' }
+    const remote: SessionHostInfo = { ref: host, label: 'Edge', phase: 'ready', generation: 1, capabilities: { connectBlank: true } }
+    const frame = (hosts: SessionHostInfo[], draftAvailable = true, waiting = true, draft = false) => (
+      <RestoreFrame hero draftAvailable={draftAvailable} useHeroHosts={hook({ hosts, pendingProviders: [] })}
+        useFallbackHost={hook(undefined)} useWaitingSession={hook(waiting ? { host } : null)} cancelRestore={cancel} useOpeningHero={hook(null)}
+        useEmptyHero={hook(draft ? { host } : null)} useSessions={hook(sessions)} useWorkspaces={hook(workspaceState([]))}
+        useSessionStatus={hook(noPendingInteraction)} useSessionRetainInfo={() => undefined}
+        usePanelInfo={usePanelInfo} useContextMenu={contextMenuHook()} useResource={useResource}
+        {...allowAllAccess} {...responsiveHooks()} {...themeHooks()} t={t}><textarea defaultValue="kept" /></RestoreFrame>
+    )
+    const view = render(frame([]))
+    const editor = screen.getByDisplayValue('kept')
+    expect(editor.closest('[inert]')).toBeTruthy()
+    expect(screen.getByRole('status').textContent).toBe('正在恢复上次会话')
+    view.rerender(frame([remote]))
     expect(screen.getByRole('status').textContent).toContain('Edge')
-    expect(screen.queryByTestId('hero-host')).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: '取消恢复' }))
     expect(cancel).toHaveBeenCalledOnce()
+    for (const next of [frame([], true, false), frame([], false), frame([], true, true, true)]) {
+      view.rerender(next)
+      expect(screen.queryByRole('status')).toBeNull()
+      expect(screen.getByRole('textbox')).toBe(editor)
+      expect(editor.closest('[inert]')).toBeNull()
+    }
   })
 
   it('aborts a pending Host switch on Escape and ignores its late completion after reopening', async () => {

@@ -5,7 +5,7 @@
  */
 
 const draftEn = {
-  'hero.waitingSession': 'Waiting to restore the previous session…', 'hero.cancelRestore': 'Cancel restore',
+  'hero.waitingSession': 'Restoring your previous session', 'hero.cancelRestore': 'Cancel restore',
   'hero.queue': 'Send when connected using session defaults', 'hero.cancel': 'Cancel send', 'hero.queued': 'Waiting to send',
   'hero.pickPreset': 'Preset unavailable. Choose another preset.',
   'hero.staging': 'Type a message while connecting…', 'hero.retry': 'Retry', 'hero.return': 'Go back',
@@ -30,7 +30,7 @@ const draftEn = {
 
 /** Simplified Chinese dictionary (the key-set source of truth). */
 export const zh = {
-  'hero.waitingSession': '正在等待恢复上次会话…', 'hero.cancelRestore': '取消恢复',
+  'hero.waitingSession': '正在恢复上次会话', 'hero.cancelRestore': '取消恢复',
   'hero.queue': '连接后按会话默认设置发送', 'hero.cancel': '取消发送', 'hero.queued': '等待连接后发送',
   'hero.pickPreset': '原预设不可用，请重新选择预设。',
   'hero.staging': '连接期间可以先输入消息…', 'hero.retry': '重试', 'hero.return': '返回',
