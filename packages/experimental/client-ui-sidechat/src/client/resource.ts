@@ -7,6 +7,8 @@ import { RemoteError, remoteErrorOf } from '@deepseek-ai/dsh-typert-protocol'
 
 /** Resource prefix for a side conversation; the remainder is the encoded child Session identity. */
 export const SIDECHAT_ADDRESS = 'dsh-resource://sidechat/session/'
+const HISTORY_ADDRESS = 'dsh-resource://sidechat/history/'
+const paired = /^zr~[0-9a-f]{8}~/u
 
 declare module '@deepseek-ai/dsh-api-session-controller/client' {
   interface SessionReferenceSourceMap {
@@ -27,6 +29,14 @@ declare module '@deepseek-ai/dsh-client-ui-slots/client' {
  */
 export function sidechatAddress(id: SessionId): string {
   return `${SIDECHAT_ADDRESS}${encodeURIComponent(id)}`
+}
+
+/** Address the shared history subscription held only by visible paired tabs.
+ * @param id - Child Session retained by the tab resource.
+ * @returns The history resource address, or undefined for a local Session.
+ */
+export function sidechatHistoryAddress(id: SessionId): string | undefined {
+  return paired.test(id) ? `${HISTORY_ADDRESS}${encodeURIComponent(id)}` : undefined
 }
 
 /**
@@ -58,7 +68,8 @@ export interface SidechatArchiveGuard {
  * folds the event window, and keep its inherited history folded for that lifetime; the Conversation binding is
  * shared with the main area, so release unfolds it. Releasing never cancels the Host Agent. If the child is
  * already archived when a saved or newly adopted Sidebar layout pins the tab, retention is skipped and closing
- * the tab is deferred to a microtask. Acquisition failures and malformed addresses yield a failure frame.
+ * the tab is deferred to a microtask. Paired tabs keep their binding across visibility changes and request
+ * a separate history resource while visible. Acquisition failures and malformed addresses yield a failure frame.
  * @param sessions - ordinary Session reference owner.
  * @param uiConversation - Conversation bindings of retained Sessions.
  * @param archive - optional archive check that skips retaining archived children and closes their tabs.
@@ -72,32 +83,42 @@ export function sidechatResourceProvider(
   return {
     protocol: 'sidechat',
     async *open(address, { signal }) {
-      const id = parseSidechatAddress(address)
-      if (id === undefined) {
+      const history = address.startsWith(HISTORY_ADDRESS)
+      const id = parseSidechatAddress(history ? SIDECHAT_ADDRESS + address.slice(HISTORY_ADDRESS.length) : address)
+      if (id === undefined || (history && sidechatHistoryAddress(id) !== address)) {
         yield { ok: false, error: new RemoteError('gateway/bad-request', `sidechat: invalid resource address "${address}"`, {}) }
         return
       }
-      if (signal.aborted) return
+      const cancelled = (): boolean => signal.aborted
+      if (cancelled()) return
       if (archive?.isArchived(id) === true) {
         queueMicrotask(() => {
           if (!signal.aborted) archive.onArchived(id)
         })
         return
       }
-      let reference: SessionReference
+      let reference: SessionReference | undefined
       try {
-        reference = sessions.retain(id, { source: 'sidechat', facets: { conversation: true }, signal })
+        reference = sessions.retain(id, {
+          source: 'sidechat', facets: { conversation: true }, signal,
+          ...(!history && paired.test(id) && { connection: false }),
+        })
+        if (history) await reference.ready
       } catch (error) {
+        reference?.release()
+        if (cancelled()) return
         yield { ok: false, error: remoteErrorOf(error)
           ?? new RemoteError('gateway/internal', error instanceof Error ? error.message : String(error), {}) }
         return
       }
-      const conversation = uiConversation.binding(reference.binding)
-      // The binding is shared with every view of the child. Unfolding on the abort signal keeps it ahead of a
-      // resource that reopens this address in the same synchronous flow; this generator resumes only afterwards.
-      signal.addEventListener('abort', () => { conversation.setInheritedHistoryFolded(false) }, { once: true })
       try {
-        conversation.setInheritedHistoryFolded(true)
+        if (cancelled()) return
+        if (!history) {
+          const conversation = uiConversation.binding(reference.binding)
+          // Unfold before a synchronous reopen can replace this resource.
+          signal.addEventListener('abort', () => { conversation.setInheritedHistoryFolded(false) }, { once: true })
+          conversation.setInheritedHistoryFolded(true)
+        }
         yield { ok: true, value: reference }
         await new Promise<void>((resolve) => {
           if (signal.aborted) resolve()

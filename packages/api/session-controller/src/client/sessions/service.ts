@@ -323,7 +323,7 @@ export class ClientSessions implements ISessions {
     reportRecovery?: (counts: HistoryRecoveryCounts) => void,
     reportHistoryRoute?: (report: Extract<RecoveryReport, { event: 'connection.history_route' }>) => void,
   ) {
-    const recovery = new HistoryRecovery(id => this.retentionSnapshot(id).retainedBy, reportRecovery)
+    const recovery = new HistoryRecovery(id => this.retentionSnapshot(id).connectedBy ?? EMPTY_RETAIN_INFO.retainedBy, reportRecovery)
     this.manager = new SessionManager(remote, restartControl, historyAccess, desktopHistory, reconnectHistory, recovery, reportHistoryRoute)
     this.listProjection = { source: this.manager.getListSnapshot(), state: this.publishedList.getSnapshot() }
     const disposeManagerProjection = this.manager.subscribe(() => { this.publishedList.set(this.list.getSnapshot()) })

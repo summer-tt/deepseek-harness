@@ -62,6 +62,8 @@ export interface InputTriggerControllerDeps {
   sessionId: SessionId
   /** Root-service roster view. */
   roster: SourceRoster
+  /** A paired editor may stay mounted without a live Session. */
+  deferWarm?: boolean
 }
 
 /**
@@ -119,16 +121,29 @@ export class InputTriggerController {
   /** Per-source lexicon unsubscribers (sources without the hook never enter). */
   private readonly lexiconOffs = new Map<InputTriggerSource, () => void>()
 
+  private warmEnabled: boolean
+
   constructor(private readonly deps: InputTriggerControllerDeps) {
-    // Scope-birth prewarm: sessions are always agent-backed, so the one-time
-    // roster warm here replaces the projection-transition watch — there are
-    // no capability steps to react to.
+    this.warmEnabled = !deps.deferWarm
     const projection = this.project()
     for (const src of deps.roster.all()) {
-      src.warm?.(projection)
+      if (this.warmEnabled) src.warm?.(projection)
       this.watchLexicon(src, projection)
     }
     this.refreshLexicon()
+  }
+
+  /**
+   * Prewarm once when the view opens, including a new opening after reconnect.
+   * @param enabled - Whether the view owns an open history.
+   */
+  setWarmEnabled(enabled: boolean): void {
+    if (this.disposed || enabled === this.warmEnabled) return
+    this.warmEnabled = enabled
+    if (enabled) {
+      const projection = this.project()
+      for (const source of this.deps.roster.all()) source.warm?.(projection)
+    }
   }
 
   /**
@@ -494,7 +509,7 @@ export class InputTriggerController {
    */
   sourceAdded(source: InputTriggerSource): void {
     const projection = this.project()
-    source.warm?.(projection)
+    if (this.warmEnabled) source.warm?.(projection)
     this.watchLexicon(source, projection)
     this.refreshLexicon()
   }

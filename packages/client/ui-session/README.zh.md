@@ -8,6 +8,8 @@ kind: "package-reference"
 
 ## 概述
 
+`uiSession.watchDisplayed` 根据实时前台引用订阅远端任务列表和终端列表。只剩缓存或最近访问引用时停止读取，任务与进程继续运行。本地订阅仍跟随组件生命周期。
+
 使用本包可通过标准 Slot 钩子公开 Session catalog 与 retain 信息。它按 `SessionBinding` 物化钩子和 prop，而 `SessionProvider` 可以继承外围 binding 或绑定显式 `SessionReference`。它拥有进程本地的 pending-interaction 策略，但不拥有 Controller transport、历史或 reference。
 
 领域插件通过 `ctx.uiSession.registerPendingInteraction(precedence)` 发布等待用户处理的请求，`ctx.uiSession.pendingInteractions` 以只读方式提供每个 Session 优先级最高的请求。会话状态表与 `useSessionStatus` 归 [`dsh-client-ui-session-status`](../ui-session-status/README.zh.md) 所有。

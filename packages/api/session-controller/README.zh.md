@@ -127,7 +127,7 @@ Desktop Main 在同一 profile 的多个窗口之间共享内存缓存。私有�
 <a id="client-references"></a>
 ## Client 引用
 
-打开配对 Host 的会话时，客户端向本地中继声明 `streamPressureVersion: 1` 和发起连接的引用来源。`stream-pressure` 通知不携带历史或授权，也不会推进日志游标。控制器核实当前前台引用后，发出携带本地会话 ID 的 `session/stream-pressure` 事件。草稿订阅遭拒时也可能发出此事件。监听器负责释放同一 Host 的后台连接。
+打开配对 Host 的会话时，客户端向本地中继声明 `streamPressureVersion: 1` 和发起连接的引用来源。`stream-pressure` 通知不携带历史或授权，也不会推进日志游标。`retainInfo().connectedBy` 按来源统计实时连接引用，排除 `retainedBy` 中只保留缓存的引用。控制器核实当前前台引用（包括可见的 `sidechat` 标签页）后，发出携带本地会话 ID 的 `session/stream-pressure` 事件。草稿订阅遭拒时也可能发出此事件。监听器负责释放同一 Host 的后台连接。
 
 `sessions.retain(target, { source, connection?, facets?, signal? })` 立即获取一个精确 Client generation 的引用，并启动其共享的首次历史打开。目标是已知 Session id 或持久的直接父子 subagent 地址；Host 在打开历史时校验显式地址。返回引用支持幂等的 `release()` 和 `Symbol.dispose`；其 `ready` Promise 跟随共享的 `Session.open()` 结果，并在该次尝试结算时解析为确切 binding，包括 Remote failure 以 `openState: 'error'` 表示的情况。仅当 `Session.open()` 拒绝、等待方取消或引用提前释放时，`ready` 才拒绝。取消一个等待方不会取消其他 owner 的打开。`sessions.using(target, options, operation)` 等待该次结算，持有引用直到回调结束，并传播被拒绝的就绪与回调失败。
 

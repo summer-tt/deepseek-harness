@@ -40,16 +40,22 @@ export const EMPTY_RETAIN_INFO: SessionRetainInfo = Object.freeze({ referenceCou
 export function shiftRetention(info: SessionRetainInfo, use: RetainedUse, delta: 1 | -1): SessionRetainInfo {
   const referenceCount = info.referenceCount + delta
   if (referenceCount === 0) return EMPTY_RETAIN_INFO
-  const { [use.source]: sourceCount = 0, ...otherSources } = info.retainedBy
-  const nextSource = sourceCount + delta
-  const retainedBy = freezeRetainedBy(nextSource > 0 ? { ...otherSources, [use.source]: nextSource } : otherSources)
+  const shift = (counts: SessionRetainInfo['retainedBy']) => {
+    const { [use.source]: count = 0, ...others } = counts
+    return freezeRetainedBy(count + delta > 0 ? { ...others, [use.source]: count + delta } : others)
+  }
+  const retainedBy = shift(info.retainedBy)
   const retainedFacets = shiftFacetCounts(info.retainedFacets, use.facets, delta)
   const connectionCount = (info.connectionCount ?? 0) + (use.connected ? delta : 0)
   return Object.freeze({
     referenceCount,
     retainedBy,
     ...(retainedFacets === undefined ? {} : { retainedFacets }),
-    ...(connectionCount === 0 ? {} : { connectionCount }),
+    ...(connectionCount === 0 ? {} : {
+      connectionCount,
+      connectedBy: connectionCount === referenceCount ? retainedBy
+        : use.connected ? shift(info.connectedBy ?? EMPTY_RETAIN_INFO.retainedBy) : info.connectedBy,
+    }),
   })
 }
 

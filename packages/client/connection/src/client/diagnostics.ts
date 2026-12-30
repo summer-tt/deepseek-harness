@@ -121,6 +121,9 @@ export class ConnectionDiagnostics {
 
   constructor(private readonly generation: () => number, private readonly report: (record: Diagnostic) => void) {}
 
+  /** Correlate local observations with the physical mux socket without granting authority. */
+  get connectionId(): string | undefined { return this.current?.connectionId }
+
   /**
    * Sample recovery counts at most once per second per socket. Report route changes and stream endings immediately.
    * @param input - aggregate history counts, route details or the event stream's final outcome.

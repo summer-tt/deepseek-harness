@@ -102,7 +102,10 @@ export class CommandUiRuntime extends Service implements CommandUiContract {
       if (sessions.binding(sessionId) === undefined) {
         throw new Error(`command catalog requires a retained session "${sessionId}"`)
       }
-      return sessions.using(sessionId, { source: 'commandCatalog' }, async (reference) => {
+      // A catalog refresh during reconnect must not start a paired history or keep a hidden tab connected.
+      return sessions.using(sessionId, { source: 'commandCatalog',
+        ...(/^zr~[0-9a-f]{8}~/u.test(sessionId) && { connection: false }),
+      }, async (reference) => {
         const state = reference.binding.session.getSnapshot()
         if (state.openState !== 'open') {
           throw state.openError ?? new Error(`session "${sessionId}" is not open`)

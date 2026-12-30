@@ -58,6 +58,26 @@ it('keeps one reference per View until the final committed root of a retired Vie
   expect(disposed).toHaveBeenCalledExactlyOnceWith(view)
 })
 
+it('leaves the paired parent connection to the main view while keeping its background tab binding', async () => {
+  const r = await runtime()
+  const remote = 'zr~deadbeef~parent' as SessionId
+  await r.sessions.add({ id: remote })
+  const retain = vi.spyOn(r.sessions, 'retain')
+  const views = new SidebarSessionViews(r.sessions)
+  owners.push(views)
+  views.select(remote)
+  const parent = views.source.getSnapshot()[0]!
+  await parent.reference.ready
+  expect(retain).toHaveBeenCalledWith(remote, { source: 'sidebarView', facets: { conversation: true }, connection: false })
+  const hold = new AbortController()
+  parent.retainTab(TAB, hold.signal)
+  views.select(A)
+  expect(retain).toHaveBeenCalledWith(A, { source: 'sidebarView', facets: { conversation: true } })
+  expect(views.source.getSnapshot().find(view => !view.selected)?.reference).toBe(parent.reference)
+  hold.abort()
+  expect(views.source.getSnapshot().map(view => view.sessionId)).toEqual([A])
+})
+
 it('retires only unselected Views without retained bodies and rejects released reference identities', async () => {
   const r = await runtime()
   const views = new SidebarSessionViews(r.sessions)

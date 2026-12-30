@@ -1486,14 +1486,14 @@ export class Session implements SessionFace {
     let opening: AbortSignal | undefined
     // The opening callback closes over this stream, so its type is fixed before it is built.
     const source = (): string => {
-      const owners = this.actx?.get('sessions')?.retainInfo(this.sessionId).getSnapshot().retainedBy
-      return ['mainView', 'pendingHero', 'sidebarView', 'recentViews'].find(key => owners && Object.hasOwn(owners, key)) ?? 'other'
+      const owners = this.actx?.get('sessions')?.retainInfo(this.sessionId).getSnapshot().connectedBy
+      return ['mainView', 'sidechat', 'pendingHero', 'sidebarView', 'recentViews'].find(key => owners && Object.hasOwn(owners, key)) ?? 'other'
     }
     const events: SessionEventStream = new SessionEventStream(this.remote, this.sessionAddress(), {
       ...(/^zr~[0-9a-f]{8}~/u.test(this.sessionId) && this.actx && { relayAdmission: {
         source,
         relieve: () => {
-          if (generation === this.openGeneration && this.events === events && ['mainView', 'pendingHero', 'sidebarView'].includes(source())) {
+          if (generation === this.openGeneration && this.events === events && ['mainView', 'sidechat', 'pendingHero', 'sidebarView'].includes(source())) {
             this.actx?.emit('session/stream-pressure', this.sessionId)
           }
         },

@@ -30,7 +30,11 @@ export class SidebarSessionView {
     private readonly onDispose: (view: SidebarSessionView) => void,
     private readonly onTabRelease: (view: SidebarSessionView) => void,
   ) {
-    this.reference = sessions.retain(sessionId, { source: 'sidebarView', facets: { conversation: true } })
+    // The main view owns the paired parent's connection. Retained tabs need only its binding.
+    this.reference = sessions.retain(sessionId, {
+      source: 'sidebarView', facets: { conversation: true },
+      ...(/^zr~[0-9a-f]{8}~/u.test(sessionId) && { connection: false }),
+    })
     void this.reference.ready.catch((error: unknown) => { console.error('Sidebar Session opening failed:', error) })
   }
 

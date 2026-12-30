@@ -8,6 +8,7 @@
  * session scope (createScope).
  */
 import { Context } from '@deepseek-ai/cordis'
+import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { describe, expect, it, vi } from 'vitest'
 import { createScope, scopeOf } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { LocaleSnapshot } from '@deepseek-ai/dsh-client-locale/client'
@@ -173,6 +174,39 @@ describe('registerSource', () => {
 })
 
 describe('sessionOf', () => {
+  it('warms a paired editor only after a foreground reader opens and ignores hidden reconnects', async () => {
+    const root = new Context()
+    const sessionId = sid('zr~1234abcd~child')
+    const scope = createScope(root, sessionId)
+    const history = createSnapshotStore({ openState: 'cold' })
+    const session = { sessionId, getSnapshot: () => history.getSnapshot(), subscribe: (fn: () => void) => history.subscribe(fn) }
+    const binding = { sessionId, session, ctx: scope.ctx }
+    const owners = createSnapshotStore<{ connectedBy?: Record<string, number> }>({})
+    root.provide('sessions', { sessionOf: () => session, binding: () => binding, retainInfo: () => owners } as never)
+    await root.plugin(InputTriggerService).await()
+    const service = root.inputTriggers
+    const command = deferredSource('/', 'command')
+    const skill = deferredSource('/', 'skill')
+    service.registerSource(command.source)
+    service.sessionOf(scope.ctx)
+    service.registerSource(skill.source)
+    owners.set({ connectedBy: { sidechat: 1 } })
+    expect(command.warm).not.toHaveBeenCalled()
+    expect(skill.warm).not.toHaveBeenCalled()
+    history.set({ openState: 'open' })
+    expect(command.warm).toHaveBeenCalledOnce()
+    owners.set({ connectedBy: { recentViews: 1 } })
+    history.set({ openState: 'loading' })
+    history.set({ openState: 'open' })
+    expect(command.warm).toHaveBeenCalledOnce()
+    owners.set({ connectedBy: { sidechat: 1 } })
+    expect(skill.warm).toHaveBeenCalledTimes(2)
+    await scope.fiber.dispose()
+    history.set({ openState: 'cold' })
+    history.set({ openState: 'open' })
+    expect(command.warm).toHaveBeenCalledTimes(2)
+  })
+
   it('resolves lazily: same scope → same resident controller; another session → its own', async () => {
     const { inputTriggers, mint } = await serviceBench()
     const a = mint('a')
