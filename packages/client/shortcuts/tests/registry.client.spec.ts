@@ -22,8 +22,8 @@ it('admits modified Web combinations and refuses two-key chords', () => {
 
 it.each(['macos', 'windows', 'linux'] as const)('dispatches distinct Alt shortcuts on Web and Desktop on %s', (platform) => {
   expect(isWebBindingAllowed({ code: 'KeyL', modifiers: ['alt', 'shift'] }, platform)).toBe(false)
-  expect(isWebBindingAllowed({ code: 'KeyR', modifiers: ['alt'] }, platform)).toBe(false)
-  const keys = [['side', 'KeyS', false], ['ledger', 'KeyL', false], ['recent', 'KeyS', true]] as const
+  expect(isWebBindingAllowed({ code: 'KeyR', modifiers: ['alt', 'shift'] }, platform)).toBe(false)
+  const keys = [['side', 'KeyS', false], ['ledger', 'KeyL', false], ['recent', 'KeyR', false], ['legacy', 'KeyS', true]] as const
   for (const runtime of ['web', 'desktop'] as const) {
     const registry = new ShortcutRegistry(runtime, platform)
     const run = vi.fn()
@@ -39,7 +39,7 @@ it.each(['macos', 'windows', 'linux'] as const)('dispatches distinct Alt shortcu
       registry.dispatch({ ...press, repeat: true }, context, vi.fn())
       registry.dispatch({ ...press, composing: true }, context, vi.fn())
     }
-    expect(run.mock.calls).toEqual([['side'], ['ledger'], ['recent']])
+    expect(run.mock.calls).toEqual([['side'], ['ledger'], ['recent'], ['legacy']])
   }
 })
 
