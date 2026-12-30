@@ -1163,19 +1163,31 @@ class UiWorkspaceService extends Service implements UiWorkspace {
         await this.openUntargetedHero(current, unchanged)
         return
       }
-      if (target && owner && workspace && !this.matches(target)) {
-        throw new Error(this.ctx.locale.bind('workspace')('draft.unavailable'))
-      }
-      if (!target || !workspace || !this.matches(target)) {
+      const chooseManually = () => {
         this.fallbackHost.set(owner ? { host: owner.ref } : undefined)
-        await this.openUntargetedHero(current, unchanged)
-        return
+        return this.openUntargetedHero(current, unchanged)
       }
-      let localDefault = false
-      if (owner && target.preset) {
-        const timeout = AbortSignal.any([signal, AbortSignal.timeout(3000)])
-        const roster = await waitForHost(owner.readAgentPresets(timeout), timeout)
+      if (!target || !workspace) return chooseManually()
+      const lifetime = owner && hosts?.readLifetime(owner)
+      if (hosts && (!owner || !lifetime || !info?.capabilities.connectBlank || owner.draftScope !== target.scope)) {
+        return chooseManually()
+      }
+      const confirmed = () => !lifetime?.aborted && this.history.stillSelected(target) && this.matches(target)
+        && this.workspaces.list.getSnapshot().items.some(row => row.workspaceId === target.workspaceId)
+      // A reconnect can publish a ready Host before its ownership index is populated.
+      // Refresh only the remembered Host. Its directory alone cannot establish unique ownership.
+      if (owner && lifetime && !hosts?.forWorkspace(target.workspaceId)) {
+        const read = AbortSignal.any([signal, lifetime, AbortSignal.timeout(500)])
+        const rows = await readRememberedTarget(() => owner.readWorkspaces(read), read)
         if (!unchanged()) return
+        if (!rows?.items.some(row => row.workspaceId === target.workspaceId) || !confirmed()) return chooseManually()
+      } else if (lifetime?.aborted || !this.matches(target)) return chooseManually()
+      let localDefault = false
+      if (owner && lifetime && target.preset) {
+        const timeout = AbortSignal.any([signal, lifetime, AbortSignal.timeout(3000)])
+        const roster = await readRememberedTarget(() => owner.readAgentPresets(timeout), timeout)
+        if (!unchanged()) return
+        if (!roster || !confirmed()) return chooseManually()
         const remembered = roster.presets.find(item => item.id === target.preset && !item.broken)
         if (!remembered) {
           this.notify({ kind: 'createFailed', message: `${target.preset}: ${this.ctx.locale.bind('workspace')('hero.pickPreset')}` })
@@ -1186,7 +1198,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
         }
         localDefault = owner === hosts?.local && remembered.isDefault
       }
-      if (!this.matches(target) || !unchanged()) return
+      if (!unchanged()) return
       if (this.previewHero(workspace, target.preset, { localDefault })) return
       await this.drafts.create(target.workspaceId, undefined, target.preset)
     }
@@ -1609,6 +1621,14 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     this.sidebarReveal.set(revealInSidebar ? { sessionId: reference.sessionId } : undefined)
   }
 
+}
+
+// A failed discovery read requires manual selection. Save and allocation errors remain actionable.
+async function readRememberedTarget<T>(read: () => Promise<T>, signal: AbortSignal): Promise<T | undefined> {
+  try {
+    signal.throwIfAborted()
+    return await waitForHost(read(), signal)
+  } catch { return undefined }
 }
 
 /**

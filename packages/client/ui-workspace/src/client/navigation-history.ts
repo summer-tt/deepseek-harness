@@ -145,4 +145,13 @@ export class NavigationHistory {
    * @returns The client's most recent explicit target, if known.
    */
   last(): HeroTarget | undefined { return this.choice.read()[0] }
+
+  /**
+   * @param target - Choice captured before reading a Host directory.
+   * @returns Whether another window has left the same target selected.
+   */
+  stillSelected(target: HeroTarget): boolean {
+    const current = this.last()
+    return !!current && sameTarget(current, target)
+  }
 }

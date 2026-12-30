@@ -101,7 +101,7 @@ Interactive draft providers use `registerNewSessionDraft` and `openSessionDraft`
 
 Archiving the current Session returns to the last accessible conversation visited in this window across Hosts and Workspaces. When no conversation remains, the Hero follows the same rules as **New Session**.
 
-**New Session** resumes the most recently visited active draft with text or attachments, preferring this window. Each Host, Workspace and preset combination keeps one active draft. Saving a draft and starting another sets the old one aside. With no eligible draft, the Hero uses the last confirmed Host, Workspace and preset. On first use, choose a Workspace on the local Host. Choose a specific Workspace or open a saved draft to bypass automatic recovery.
+**New Session** resumes the most recently visited active draft with text or attachments, preferring this window. Each Host, Workspace and preset combination keeps one active draft. Saving a draft and starting another sets the old one aside. With no eligible draft, the Hero uses the last confirmed Host, Workspace and preset. If the Hero cannot confirm the Workspace owner or the Host's pairing scope has changed, choose a Workspace again. Your input stays with the original Session. On first use, choose a Workspace on the local Host. Choose a specific Workspace or open a saved draft to bypass automatic recovery.
 
 Use the Session list header to return to an interrupted shared draft. Choose View options → Drafts to resume, rename or delete saved input. To switch Hosts, use the menu beside the Workspace control. If the Host has no Workspaces and allows adding one, add the first one from the Workspace menu or go back. Opening the menu by keyboard keeps search available even for a single Workspace.
 

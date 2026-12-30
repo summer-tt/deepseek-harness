@@ -66,7 +66,7 @@ const client = `window.__ModuleLoader__.load({
 })`
 
 async function openHero(send = false, options?: { viewport: { width: number; height: number }; hasTouch: boolean }, emptyPeer = false,
-  start: 'manual' | 'remembered' = 'remembered') {
+  start: 'manual' | 'remembered' = 'remembered', mac = false) {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-hero-host-'))
   onTestFinished(() => rm(dir, { recursive: true, force: true }))
   const manifest = join(dir, 'package.json')
@@ -91,7 +91,9 @@ async function openHero(send = false, options?: { viewport: { width: number; hei
   const executablePath = process.env.DSH_PLAYWRIGHT_EXECUTABLE_PATH
   const browser = await chromium.launch(executablePath ? { executablePath } : {})
   onTestFinished(() => browser.close())
-  const page = await browser.newPage({ locale: 'zh-CN', ...options })
+  const context = await browser.newContext({ locale: 'zh-CN', ...options })
+  const page = await context.newPage()
+  if (mac) await page.addInitScript(() => { Object.defineProperty(navigator, 'platform', { value: 'MacIntel' }) })
   page.setDefaultTimeout(8000)
   const check = watchConsole(page)
   const workspace = await scaffold.ctx.workspaceRegistry.create(scaffold.workspaceCwd, '本地项目')
@@ -116,6 +118,58 @@ async function openHero(send = false, options?: { viewport: { width: number; hei
   await expect.poll(calls, { timeout: 10_000 }).toEqual([])
   return { page, editor, host, calls, workspace, check, scaffold, entryId }
 }
+
+it.each(['button', 'shortcut'] as const)('global New via %s asks again after another window changes the target scope', async (entry) => {
+  const { page, editor, host, workspace, scaffold, calls, check } = await openHero(true, undefined, false, 'manual', true)
+  await host.waitFor()
+  await editor.fill('打开已有对话')
+  const [original] = await Promise.all([scaffold.whenTurnSettled(), page.getByRole('button', { name: '发送消息', exact: true }).click()])
+  await page.getByText(answer, { exact: true }).first().waitFor()
+  if (entry === 'shortcut') {
+    await page.reload()
+    await page.locator(`[data-conversation-session="${original}"]`).waitFor()
+    await expect.poll(calls).toEqual([])
+  }
+  await editor.fill('保留在原会话')
+  const other = await page.context().newPage()
+  await other.goto(scaffold.authenticatedUrl)
+  await other.evaluate((workspaceId) => {
+    const key = `dsh.navigation.v1.choice:${new URL('.', document.baseURI).pathname}`
+    localStorage.setItem(key, JSON.stringify([{ host: { providerId: 'core', hostId: 'local' }, workspaceId, scope: 'old' }]))
+  }, workspace.id)
+  await other.close()
+  const before = [...workspace.sessionIds]
+  const requests: string[] = []
+  page.on('request', (request) => {
+    const path = new URL(request.url()).pathname
+    if (path === '/api/session/allocateBlank' || path === '/api/session/prompt') requests.push(path)
+  })
+  if (entry === 'button') await page.getByRole('button', { name: '新建会话', exact: true }).filter({ hasText: '新会话' }).click()
+  else await page.keyboard.press('Meta+Alt+KeyN')
+  await page.locator('[data-composer-input][contenteditable="false"]').waitFor()
+  await host.waitFor()
+  expect(await page.getByText(/草稿或工作区已不可用/).count()).toBe(0)
+  expect(requests).toEqual([])
+  expect(workspace.sessionIds).toEqual(before)
+  await capture(page, `choose-again-${entry}`)
+  if (entry === 'button') {
+    await page.getByText('本地项目', { exact: true }).first().hover()
+    await page.getByRole('button', { name: '在“本地项目”中新建会话', exact: true }).click()
+  } else {
+    await host.click()
+    await page.getByRole('menu').getByText('远端主机', { exact: true }).click()
+  }
+  const added = () => workspace.sessionIds.filter(id => !before.includes(id))
+  await expect.poll(added).toHaveLength(1)
+  await page.locator(`[data-conversation-session="${added()[0]}"]`).waitFor()
+  await editor.waitFor()
+  expect(await editor.textContent()).toBe('')
+  expect(await calls()).toEqual(entry === 'button' ? [] : ['fixture-peer-workspace'])
+  const draft = await scaffold.ctx.sessionController.readDraft({ sessionId: original }, new AbortController().signal)
+  expect(draft.document).toContain('保留在原会话')
+  expect(requests).toEqual(['/api/session/allocateBlank'])
+  expect(check.pageErrors).toEqual([])
+})
 
 it('keeps the local editor and its draft when the Host provider unloads and returns', async () => {
   const { page, editor, host, calls, workspace, check, scaffold, entryId } = await openHero()

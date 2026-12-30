@@ -612,6 +612,9 @@ describe('ordinary blank allocation and shared drafts', () => {
     const overlay = faceOf(entry(b.slots, 'shell.overlay', 'workspace.drafts')) as ReturnType<typeof createDraftPicker>
     return { ...b, overlay, ref, host, readWorkspaces, readAgentPresets, connectBlank, unregister,
       suspend: () => { directory.set({ phase: 'loading' }) },
+      revokeCreation: () => {
+        directory.set({ ...discovery(1), hosts: [{ ...discovery(1).hosts[0]!, capabilities: { connectBlank: false } }] })
+      },
       offline: () => { directory.set({ ...discovery(1), hosts: [{ ...discovery(1).hosts[0]!, phase: 'offline' as const }] }) },
       reconnect: () => { directory.set(discovery(2)) } }
   }
@@ -1123,20 +1126,164 @@ describe('ordinary blank allocation and shared drafts', () => {
     expect(b.writeDraft).not.toHaveBeenCalled()
   })
 
-  it('keeps the original draft when global New cannot resolve unique Workspace ownership', async () => {
-    const b = await multiHostBench('ambiguous')
-    rememberWorkspace(b)
+  it.each(['ambiguous', 'scope', 'owner', 'revoked'] as const)('offers manual selection for a stale global New target: %s', async (why) => {
+    const b = await multiHostBench(why === 'ambiguous' ? 'ambiguous' : why === 'owner' ? 'local' : 'remote')
+    const target = rememberWorkspace(b)
+    target.host = b.ref
+    if (why === 'scope') Object.assign(b.host, { draftScope: 'paired-again' })
+    if (why === 'revoked') b.revokeCreation()
+    const toast = faceOf(entry(b.slots, 'shell.overlay', 'workspace.row-toast')) as RowToastInjected
     await b.ctx.sessionHosts.local.readWorkspaces(new AbortController().signal)
-    expect(b.ctx.sessionHosts.forWorkspace(workspaceId)).toBeUndefined()
+    if (why === 'ambiguous') expect(b.ctx.sessionHosts.forWorkspace(workspaceId)).toBeUndefined()
+    if (why === 'owner') expect(b.ctx.sessionHosts.forWorkspace(workspaceId)).toBe(b.ctx.sessionHosts.local)
     b.ui.openSession(sid('A'))
     b.ui.startSession()
     await settled()
+    expect(toast.hooks.toast.getSnapshot()).toBeNull()
+    expect(b.flushDraft).toHaveBeenCalledExactlyOnceWith('A')
+    expect((b.ui as UiWorkspaceService).fallbackHost.getSnapshot()).toEqual({ host: target.host })
+    expect((b.ui as UiWorkspaceService).hero.current).toBeUndefined()
     expect(b.overlay.hooks.draftPicker.getSnapshot()).toBeNull()
-    expect(b.scope('A')).toBe(b.ctx)
+    expect(b.scope('A')).toBeUndefined()
     expect(b.allocateBlank).not.toHaveBeenCalled()
     expect(b.connectBlank).not.toHaveBeenCalled()
     expect(b.create).not.toHaveBeenCalled()
     expect(b.writeDraft).not.toHaveBeenCalled()
+  })
+
+  it('rechecks a loading owner once before restoring the same target after reconnect', async () => {
+    const b = await multiHostBench()
+    rememberWorkspace(b)
+    b.suspend()
+    const lookup = vi.spyOn(b.ctx.sessionHosts, 'forWorkspace').mockReturnValueOnce(undefined)
+    onTestFinished(() => { lookup.mockRestore() })
+    const pending = Promise.withResolvers<Awaited<ReturnType<typeof b.readWorkspaces>>>()
+    b.readWorkspaces.mockReturnValueOnce(pending.promise)
+    b.ui.openSession(sid('A'))
+    b.ui.startSession()
+    b.ui.startSession()
+    expect(b.readWorkspaces).not.toHaveBeenCalled()
+    b.reconnect()
+    await settled()
+    expect(b.readWorkspaces).toHaveBeenCalledOnce()
+    expect(b.connectBlank).not.toHaveBeenCalled()
+    pending.resolve({ items: [work], archivedSessionIds: [], pinnedSessionIds: [] })
+    await settled()
+    expect(b.connectBlank).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ workspaceId }), expect.any(AbortSignal))
+    expect(b.allocateBlank).not.toHaveBeenCalled()
+    expect(b.scope('B')).toBeDefined()
+  })
+
+  it.each(['local', 'remote'] as const)('remembers the explicit %s binding after an invalid choice and a return to chat', async (where) => {
+    const b = await multiHostBench(where)
+    const ui = b.ui as UiWorkspaceService
+    const host = where === 'local' ? b.ctx.sessionHosts.local : b.host
+    const allocate = where === 'local' ? b.allocateBlank : b.connectBlank
+    const last = vi.spyOn(NavigationHistory.prototype, 'last')
+    onTestFinished(() => { last.mockRestore() })
+    last.mockReturnValue({ host: host.ref, workspaceId, scope: 'obsolete' })
+    ui.openSession(sid('C'))
+    ui.startSession()
+    await settled()
+    expect(ui.fallbackHost.getSnapshot()).toEqual({ host: host.ref })
+    last.mockRestore()
+    expect(allocate).not.toHaveBeenCalled()
+    ui.startSession(workspaceId)
+    await settled()
+    expect(b.scope('B')).toBeDefined()
+    expect(allocate).toHaveBeenCalledOnce()
+    expect(ui.fallbackHost.getSnapshot()).toBeUndefined()
+    b.readAgentPresets.mockResolvedValue({ presets: [{ id: 'coder', isDefault: false }] })
+    vi.spyOn(b.ctx.sessionHosts.local, 'readAgentPresets').mockResolvedValue({ presets: [{ id: 'coder', isDefault: false }] })
+    ui.openSession(sid('C'))
+    ui.startSession()
+    ui.startSession()
+    await settled()
+    expect(b.scope('B')).toBeDefined()
+    expect(allocate).toHaveBeenCalledTimes(2)
+    expect(where === 'local' ? b.connectBlank : b.allocateBlank).not.toHaveBeenCalled()
+    expect(b.writeDraft).not.toHaveBeenCalled()
+  })
+
+  it('leaves a timed-out ownership lookup at manual selection even after its late reply', async () => {
+    const b = await multiHostBench()
+    rememberWorkspace(b)
+    const lookup = vi.spyOn(b.ctx.sessionHosts, 'forWorkspace').mockReturnValueOnce(undefined)
+    onTestFinished(() => { lookup.mockRestore() })
+    const read = Promise.withResolvers<Awaited<ReturnType<typeof b.readWorkspaces>>>()
+    b.readWorkspaces.mockReturnValueOnce(read.promise)
+    b.ui.openSession(sid('C'))
+    b.ui.startSession()
+    await vi.waitFor(() => {
+      expect((b.ui as UiWorkspaceService).fallbackHost.getSnapshot()).toEqual({ host: b.ref })
+    }, { timeout: 2000 })
+    read.resolve({ items: [work], archivedSessionIds: [], pinnedSessionIds: [] })
+    await settled()
+    expect(b.connectBlank).not.toHaveBeenCalled()
+    expect(b.allocateBlank).not.toHaveBeenCalled()
+  })
+
+  it.each(['reconnect', 'scope', 'other window', 'unavailable', 'navigate'] as const)(
+    'does not allocate from an obsolete preset read after %s', async (change) => {
+      const b = await multiHostBench()
+      const target = Object.assign(rememberWorkspace(b), { preset: 'coder' })
+      const pending = Promise.withResolvers<Awaited<ReturnType<typeof b.readAgentPresets>>>()
+      b.readAgentPresets.mockReturnValueOnce(pending.promise)
+      const ui = b.ui as UiWorkspaceService
+      ui.openSession(sid('A'))
+      ui.startSession()
+      expect(b.readAgentPresets).toHaveBeenCalledOnce()
+      if (change === 'reconnect') b.reconnect()
+      if (change === 'scope') Object.assign(b.host, { draftScope: 'new' })
+      if (change === 'other window') vi.mocked(NavigationHistory.prototype.last).mockReturnValue({ ...target, preset: 'other' })
+      if (change === 'navigate') ui.openSession(sid('C'))
+      if (change === 'unavailable') pending.reject(new Error('disconnected'))
+      else pending.resolve({ presets: [{ id: 'coder', isDefault: false }] })
+      await settled()
+      expect(b.connectBlank).not.toHaveBeenCalled()
+      expect(b.allocateBlank).not.toHaveBeenCalled()
+      expect(b.writeDraft).not.toHaveBeenCalled()
+      if (change === 'navigate') {
+        expect(b.scope('C')).toBeDefined()
+        expect(ui.fallbackHost.getSnapshot()).toBeUndefined()
+      } else {
+        expect(ui.fallbackHost.getSnapshot()).toEqual({ host: b.ref })
+        expect(b.flushDraft).toHaveBeenCalledExactlyOnceWith('A')
+      }
+    },
+  )
+
+  it('keeps newer input in the current conversation while saving for manual selection', async () => {
+    const b = await multiHostBench()
+    Object.assign(rememberWorkspace(b), { scope: 'old-pairing' })
+    const state = createSnapshotStore({ draft: 'before', attachmentIds: ['image'], draftRev: 1 })
+    Object.assign(b.ctx.conversation.input, { for: () => ({ state }) })
+    const flush = Promise.withResolvers<undefined>()
+    b.flushDraft.mockReturnValueOnce(flush.promise)
+    b.ui.openSession(sid('C'))
+    b.ui.startSession()
+    expect(b.flushDraft).toHaveBeenCalledExactlyOnceWith('C')
+    state.set({ draft: 'after', attachmentIds: ['image', 'second'], draftRev: 2 })
+    flush.resolve(undefined)
+    await settled()
+    expect(b.scope('C')).toBeDefined()
+    expect(state.getSnapshot()).toMatchObject({ draft: 'after', attachmentIds: ['image', 'second'] })
+    expect(b.writeDraft).not.toHaveBeenCalled()
+    expect(b.connectBlank).not.toHaveBeenCalled()
+    expect(b.allocateBlank).not.toHaveBeenCalled()
+  })
+
+  it('keeps the current Session if saving fails before manual target selection', async () => {
+    const b = await multiHostBench()
+    Object.assign(rememberWorkspace(b), { scope: 'old-pairing' })
+    b.ui.openSession(sid('A'))
+    b.flushDraft.mockRejectedValueOnce(new Error('save failed'))
+    b.ui.startSession()
+    await settled()
+    expect(b.flushDraft).toHaveBeenCalledExactlyOnceWith('A')
+    expect(b.scope('A')).toBeDefined()
+    expect(b.connectBlank).not.toHaveBeenCalled()
+    expect(b.allocateBlank).not.toHaveBeenCalled()
   })
 
   it('opens draft management explicitly without exposing creation or loading preset options', async () => {
