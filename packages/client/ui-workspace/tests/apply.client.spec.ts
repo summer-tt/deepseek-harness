@@ -1278,9 +1278,21 @@ describe('ordinary blank allocation and shared drafts', () => {
     expect(b.scope('A')).toBeDefined()
   })
 
-  async function pendingLocalHero() {
+  async function pendingLocalHero(restore?: { isDefault: boolean; actual: string | undefined }) {
     const b = await multiHostBench('local')
-    rememberWorkspace(b)
+    const target = rememberWorkspace(b)
+    if (restore) {
+      Object.assign(target, { preset: 'coder' })
+      vi.spyOn(b.ctx.sessionHosts.local, 'readAgentPresets').mockResolvedValue({
+        presets: [{ id: 'coder', isDefault: restore.isDefault }],
+      })
+      const bind = b.binding.getMockImplementation()!
+      b.binding.mockImplementation((id) => {
+        const binding = bind(id)
+        Object.assign(binding.session, { projections: { faceOf: () => ({ getSnapshot: () => restore.actual }) } })
+        return binding
+      })
+    }
     const ui = b.ui as UiWorkspaceService
     const hero = faceOf(entry(b.slots, 'conversation.hero.draftTarget', 'workspace.hero-host')) as HeroHostInjected
     const adoptHero = vi.fn(() => true)
@@ -1290,6 +1302,7 @@ describe('ordinary blank allocation and shared drafts', () => {
     await b.ctx.sessionHosts.local.readWorkspaces(new AbortController().signal)
     ui.openSession(sid('A'))
     ui.startSession()
+    if (restore) await settled()
     const input = ui.hero.current!.input
     input.text = 'local only'
     input.selection = [1, 5]
@@ -1298,6 +1311,92 @@ describe('ordinary blank allocation and shared drafts', () => {
     expect(b.allocateBlank).toHaveBeenCalledOnce()
     return { ...b, ui, hero, input, adoptHero, allocation }
   }
+
+  it('keeps the remembered default after repeated cancellation and a late peer reply', async () => {
+    const b = await pendingLocalHero({ isDefault: true, actual: 'coder' })
+    expect(b.allocateBlank.mock.calls[0]![0]).not.toHaveProperty('agentPreset')
+    const late = Promise.withResolvers<Awaited<ReturnType<typeof b.readWorkspaces>>>()
+    b.readWorkspaces.mockReturnValueOnce(late.promise)
+    const controller = new AbortController()
+    const switching = b.hero.switchHost(b.ref, controller.signal)
+    controller.abort()
+    await expect(switching).rejects.toThrow()
+    b.readWorkspaces.mockRejectedValueOnce(new Error('offline'))
+    await expect(b.hero.switchHost(b.ref, new AbortController().signal)).rejects.toThrow('offline')
+    expect(b.input.sendRequested).toBeUndefined()
+    b.allocation.resolve(sid('B'))
+    await settled()
+    late.resolve({ items: [work], archivedSessionIds: [], pinnedSessionIds: [] })
+    await settled()
+    expect(b.adoptHero).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ sessionId: 'B' }), b.input)
+    expect(b.ui.hero.current).toBeUndefined()
+    expect(b.allocateBlank).toHaveBeenCalledOnce()
+    expect(b.connectBlank).not.toHaveBeenCalled()
+  })
+
+  it.each(['other', undefined])('retains unsent input when the allocated default resolves to %s', async (actual) => {
+    const b = await pendingLocalHero({ isDefault: true, actual })
+    b.allocation.resolve(sid('B'))
+    await settled()
+    expect(b.ui.hero.view.getSnapshot()?.failed).toBe(true)
+    expect(b.ui.hero.current?.input.text).toBe('local only')
+    expect(b.input.sendRequested).toBeUndefined()
+    expect(b.adoptHero).not.toHaveBeenCalled()
+    expect(b.writeDraft).not.toHaveBeenCalled()
+  })
+
+  it('still names a remembered preset that is no longer the default', async () => {
+    const b = await pendingLocalHero({ isDefault: false, actual: 'coder' })
+    expect(b.allocateBlank.mock.calls[0]![0]).toHaveProperty('agentPreset', 'coder')
+    b.ui.returnFromHero()
+    b.allocation.resolve(sid('B'))
+    await settled()
+    expect(b.adoptHero).not.toHaveBeenCalled()
+  })
+
+  it('leaves a synchronous explicit selection in charge when publishing an automatic preview', async () => {
+    const b = await multiHostBench('local')
+    const ui = b.ui as UiWorkspaceService
+    Object.assign(rememberWorkspace(b), { preset: 'coder' })
+    const local = b.ctx.sessionHosts.local
+    vi.spyOn(local, 'readAgentPresets').mockResolvedValue({ presets: [{ id: 'coder', isDefault: true }] })
+    Object.assign(b.ctx.conversation.input, { adoptHero: () => true })
+    await local.readWorkspaces(new AbortController().signal)
+    ui.openSession(sid('A'))
+    const stop = ui.hero.view.subscribe(() => {
+      if (!ui.hero.current?.automatic) return
+      stop()
+      ui.hero.begin(workspaceId, 'explicit', local, 'coder')
+    })
+    onTestFinished(stop)
+    ui.startSession()
+    await settled()
+    expect(ui.hero.current?.automatic).toBe(false)
+    expect(b.allocateBlank).not.toHaveBeenCalled()
+    ui.retryHero()
+    await settled()
+    expect(b.allocateBlank.mock.calls[0]![0]).toHaveProperty('agentPreset', 'coder')
+  })
+
+  it('does not restore a local default after the roster is invalidated during navigation', async () => {
+    const b = await multiHostBench('local')
+    const ui = b.ui as UiWorkspaceService
+    Object.assign(rememberWorkspace(b), { preset: 'coder' })
+    const local = b.ctx.sessionHosts.local
+    const roster = Promise.withResolvers<Awaited<ReturnType<typeof local.readAgentPresets>>>()
+    const read = vi.spyOn(local, 'readAgentPresets').mockReturnValueOnce(roster.promise)
+    Object.assign(b.ctx.conversation.input, { adoptHero: () => true })
+    await local.readWorkspaces(new AbortController().signal)
+    ui.openSession(sid('A'))
+    ui.startSession()
+    await settled()
+    expect(read).toHaveBeenCalledOnce()
+    ui.openSession(sid('C'))
+    roster.resolve({ presets: [{ id: 'coder', isDefault: true }] })
+    await settled()
+    expect(b.allocateBlank).not.toHaveBeenCalled()
+    expect(ui.hero.current).toBeUndefined()
+  })
 
   it('waits for the current Host menu even if a previous menu closes late', async () => {
     const b = await pendingLocalHero()

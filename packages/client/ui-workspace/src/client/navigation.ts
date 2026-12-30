@@ -31,7 +31,7 @@ import { windowRestorePolicy, type WorkspaceViewStoreActions } from './stores.ts
 import { HostOpenAttempts, waitForHost } from './host-open-attempts.ts'
 import type { SessionHost, SessionHostConnectSignals, SessionHostNavigationAttempt, SessionHostRef, SessionHosts } from './session-hosts.ts'
 import { DraftNavigation, type DraftRow } from './draft-navigation.ts'
-import { markHero, PendingHero } from './pending-hero.ts'
+import { type HeroAttempt, markHero, PendingHero } from './pending-hero.ts'
 
 declare module '@deepseek-ai/dsh-api-session-controller/client' {
   interface SessionReferenceSourceMap {
@@ -293,6 +293,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
   /** Picker state, return targets and draft operations for this window. */
   readonly drafts: DraftNavigation
   readonly hero = new PendingHero()
+  private readonly localDefaults = new WeakSet<HeroAttempt>()
   /** A Host with no chosen Workspace cannot own an editor or a send request. */
   readonly emptyHero = createSnapshotStore<{
     host: SessionHostRef
@@ -453,6 +454,10 @@ class UiWorkspaceService extends Service implements UiWorkspace {
       assertCurrent()
       if (adopting) {
         if (this.hero.current !== pending) throw new DOMException('Cancelled', 'AbortError')
+        // The Host default can change between discovery and allocation. Only the live binding confirms it.
+        if (this.localDefaults.has(pending) && binding.session.projections.faceOf('agentPreset').getSnapshot() !== pending.preset) {
+          throw new Error(this.ctx.locale.bind('workspace')('draft.unavailable'))
+        }
         if ((pending.input.text || pending.input.files.length) && !input?.adoptHero?.(binding, pending.input)) this.draftPreparationFailed()
         const { sendRequested, text, files } = pending.input
         this.hero.finish(true)
@@ -896,7 +901,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
   }
 
   /** Show the sessionless Hero while keeping the previous draft's binding available for flush and return. */
-  private previewHero(workspace: WorkspaceView, preset?: string, automatic = false): boolean {
+  private previewHero(workspace: WorkspaceView, preset?: string, restore?: { localDefault: boolean }): boolean {
     const hosts = this.ctx.get('sessionHosts')
     const previous = this.mainReference
     if (!hosts || !previous || !this.ctx.get('conversation')?.input.adoptHero) return false
@@ -914,10 +919,16 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     this.drafts.cancel()
     this.hero.finish()
     this.emptyHero.set(null)
-    this.hero.begin(target, workspace.originalTitle ?? workspace.title, owner, preset, automatic)
+    this.hero.begin(target, workspace.originalTitle ?? workspace.title, owner, preset, restore !== undefined)
+    // Publishing the preview can synchronously start another navigation.
+    const pending = this.hero.current
+    if (!pending || pending.automatic !== (restore !== undefined) || pending.workspace !== target || pending.preset !== preset
+      || pending.host.providerId !== owner.ref.providerId || pending.host.hostId !== owner.ref.hostId
+      || pending.scope !== owner.draftScope || this.mainReference !== previous) return true
+    if (restore?.localDefault && owner === hosts.local) this.localDefaults.add(pending)
     this.keepPrevious(previous)
     this.ctx.layout.selectPanel(null)
-    this.retryHero()
+    if (this.hero.current === pending) this.retryHero()
     return true
   }
 
@@ -931,7 +942,10 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     const pending = this.hero.current
     if (!pending) return
     this.hero.setFailed(false)
-    void this.drafts.create(pending.workspace, pending.host, pending.preset, false, pending).catch((error: unknown) => {
+    if (this.hero.current !== pending) return
+    // Naming the implicit default would create a configured draft that cannot receive the pending input.
+    const preset = this.localDefaults.has(pending) ? undefined : pending.preset
+    void this.drafts.create(pending.workspace, pending.host, preset, false, pending).catch((error: unknown) => {
       if (this.hero.current !== pending || this.lifetime.signal.aborted) return
       this.hero.setFailed(true)
       const hosts = this.ctx.get('sessionHosts')
@@ -1157,20 +1171,23 @@ class UiWorkspaceService extends Service implements UiWorkspace {
         await this.openUntargetedHero(current, unchanged)
         return
       }
+      let localDefault = false
       if (owner && target.preset) {
         const timeout = AbortSignal.any([signal, AbortSignal.timeout(3000)])
         const roster = await waitForHost(owner.readAgentPresets(timeout), timeout)
         if (!unchanged()) return
-        if (!roster.presets.some(item => item.id === target.preset && !item.broken)) {
+        const remembered = roster.presets.find(item => item.id === target.preset && !item.broken)
+        if (!remembered) {
           this.notify({ kind: 'createFailed', message: `${target.preset}: ${this.ctx.locale.bind('workspace')('hero.pickPreset')}` })
           this.fallbackHost.set({ host: owner.ref, choice: { workspace: target.workspaceId, title: workspace.title,
             presets: roster.presets.filter(item => !item.broken) } })
           await this.openUntargetedHero(current, unchanged)
           return
         }
+        localDefault = owner === hosts?.local && remembered.isDefault
       }
       if (!this.matches(target) || !unchanged()) return
-      if (this.previewHero(workspace, target.preset, true)) return
+      if (this.previewHero(workspace, target.preset, { localDefault })) return
       await this.drafts.create(target.workspaceId, undefined, target.preset)
     }
     this.restoringDefault = signal

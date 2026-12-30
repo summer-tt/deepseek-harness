@@ -65,7 +65,8 @@ const client = `window.__ModuleLoader__.load({
   },
 })`
 
-async function openHero(send = false, options?: { viewport: { width: number; height: number }; hasTouch: boolean }, emptyPeer = false) {
+async function openHero(send = false, options?: { viewport: { width: number; height: number }; hasTouch: boolean }, emptyPeer = false,
+  start: 'manual' | 'remembered' = 'remembered') {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-hero-host-'))
   onTestFinished(() => rm(dir, { recursive: true, force: true }))
   const manifest = join(dir, 'package.json')
@@ -96,12 +97,16 @@ async function openHero(send = false, options?: { viewport: { width: number; hei
   const workspace = await scaffold.ctx.workspaceRegistry.create(scaffold.workspaceCwd, '本地项目')
   await page.addInitScript(() => { localStorage.setItem('dsh.locale', 'zh') })
   if (emptyPeer) await page.addInitScript(() => { Object.assign(window, { emptyPeer: true }) })
-  // Start with a remembered local target and no preset so New allocates an unconfigured blank.
-  await page.addInitScript((workspaceId) => {
+  if (start === 'remembered') await page.addInitScript((workspaceId) => {
     const key = `dsh.navigation.v1.choice:${new URL('.', document.baseURI).pathname}`
-    localStorage.setItem(key, JSON.stringify([{ host: { providerId: 'core', hostId: 'local' }, workspaceId }]))
+    if (!localStorage.getItem(key)) localStorage.setItem(key, JSON.stringify([{ host: { providerId: 'core', hostId: 'local' }, workspaceId }]))
   }, workspace.id)
   await page.goto(scaffold.authenticatedUrl)
+  if (start === 'manual') {
+    await page.getByText('本地项目', { exact: true }).first().hover()
+    expect(workspace.sessionIds).toHaveLength(0)
+    await page.getByRole('button', { name: '在“本地项目”中新建会话', exact: true }).click()
+  }
   const editor = page.locator('[data-composer-input][contenteditable="true"]').last()
   await editor.waitFor()
   const host = page.getByTestId('hero-host')
@@ -405,10 +410,18 @@ it('keeps workspace choices under their own button and preserves the current dra
   expect(check.pageErrors).toEqual([])
 })
 
-it('keeps a local allocation and cancels automatic delivery when peer discovery fails', async () => {
-  const { page, host, calls, editor, check } = await openHero()
+it.each(['manual', 'remembered'] as const)('keeps a local allocation and cancels automatic delivery when peer discovery fails (%s)', async (start) => {
+  const { page, host, calls, editor, check, workspace, scaffold } = await openHero(false, undefined, false, start)
   await host.waitFor()
   await page.locator('[data-draft-status="synced"]').waitFor({ state: 'attached' })
+  const before = [...workspace.sessionIds]
+  const choice = await page.evaluate(() => {
+    const key = `dsh.navigation.v1.choice:${new URL('.', document.baseURI).pathname}`
+    return (JSON.parse(localStorage.getItem(key) ?? '[]') as { preset?: string }[])[0]?.preset
+  })
+  expect(choice).toBe(start === 'manual' ? 'standard' : undefined)
+  let prompts = 0
+  page.on('request', (request) => { if (new URL(request.url()).pathname.endsWith('/api/session/prompt')) prompts++ })
   await page.evaluate(() => { Object.assign(window, { failPeer: true }) })
   const release = Promise.withResolvers<undefined>()
   let allocations = 0
@@ -433,7 +446,77 @@ it('keeps a local allocation and cancels automatic delivery when peer discovery 
   } finally { release.resolve(undefined) }
   await pending.waitFor({ state: 'detached' })
   expect(await editor.textContent()).toBe('只保留在本机')
+  const added = workspace.sessionIds.filter(id => !before.includes(id))
+  expect(added).toHaveLength(1)
+  const sessionId = added[0]!
+  const selected = page.locator(`[data-conversation-session="${sessionId}"]`)
+  await selected.waitFor()
+  expect(scaffold.ctx.sessions.get(sessionId)?.header.agentPreset).toBe('standard')
+  const readLocal = async () => {
+    const value = await scaffold.ctx.sessionController.readDraft({ sessionId }, new AbortController().signal)
+    return (JSON.parse(value.document || '{}') as { draft?: { text: string } }).draft?.text
+  }
+  await expect.poll(readLocal).toBe('只保留在本机')
+  expect(await calls()).toEqual([])
+  await page.reload()
+  await selected.waitFor()
+  expect(scaffold.ctx.sessions.get(sessionId)?.header.agentPreset).toBe('standard')
+  await expect.poll(() => editor.textContent()).toBe('只保留在本机')
+  expect(await readLocal()).toBe('只保留在本机')
+  expect(prompts).toBe(0)
   expect(allocations).toBe(1)
+  expect(await calls()).toEqual([])
+  expect(check.pageErrors).toEqual([])
+})
+
+it.each(['settings', 'text with references and attachments'])('keeps concurrent %s intact while allocating a local blank', async (change) => {
+  const { page, host, calls, workspace, scaffold, check } = await openHero(false, undefined, false, 'manual')
+  await host.waitFor()
+  const initial = [...workspace.sessionIds]
+  const controller = scaffold.ctx.sessionController
+  const signal = new AbortController().signal
+  const release = Promise.withResolvers<undefined>()
+  const text = 'review @main.ts'
+  const document = JSON.stringify({
+    draft: { text, references: [{ source: 'reference', ref: '@main.ts', clipboardText: '@main.ts',
+      label: 'main.ts', appearance: 'file', offset: 7, length: 8 }] },
+    attachments: [{ key: 'a9cf7b1c-b785-42cd-85f5-7cdc38990587', blobId: '', name: 'notes.txt', type: 'text/plain', size: 3, loaded: 0 }],
+  })
+  let prompts = 0
+  page.on('request', (request) => { if (new URL(request.url()).pathname.endsWith('/api/session/prompt')) prompts++ })
+  await page.route('**/api/session/allocateBlank', async (route) => {
+    const response = await route.fetch()
+    await release.promise
+    await route.fulfill({ response })
+  })
+  const pending = page.locator('[data-pending-hero]')
+  const field = pending.locator('[data-composer-input]')
+  const added = () => workspace.sessionIds.filter(id => !initial.includes(id))
+  try {
+    await page.getByRole('button', { name: '新建会话', exact: true }).filter({ hasText: '新会话' }).click()
+    await field.fill('本机未发送')
+    await field.press('Enter')
+    await pending.getByRole('button', { name: '取消发送' }).waitFor()
+    await expect.poll(added).toHaveLength(1)
+    const sessionId = added()[0]!
+    if (change === 'settings') {
+      await controller.readDraft({ sessionId }, signal)
+      scaffold.ctx.sessions.get(sessionId)!.append('permission/preset', { preset: 'workspace-write' })
+      await expect.poll(() => controller.readDraft({ sessionId }, signal)).toMatchObject({ configured: true })
+    } else {
+      await controller.writeDraft({ sessionId, version: 0, document, summary: text, attachmentCount: 1 }, signal)
+    }
+  } finally { release.resolve(undefined) }
+  await pending.getByRole('button', { name: '重试' }).waitFor()
+  expect(await field.textContent()).toBe('本机未发送')
+  const saved = await controller.readDraft({ sessionId: added()[0]! }, signal)
+  if (change === 'settings') {
+    expect(saved).toMatchObject({ version: 1, configured: true, attachmentCount: 0 })
+    expect(JSON.parse(saved.document)).toMatchObject({ draft: { text: '' } })
+  } else {
+    expect(saved).toMatchObject({ version: 1, document, attachmentCount: 1 })
+  }
+  expect(prompts).toBe(0)
   expect(await calls()).toEqual([])
   expect(check.pageErrors).toEqual([])
 })
