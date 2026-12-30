@@ -548,6 +548,58 @@ describe('SessionHostRegistry resolve and ownership', () => {
     expect(registry.forSession(remoteSession)).toBeUndefined()
   })
 
+  it('uses the last verified Host when a Provider is replaced during the same lookup', () => {
+    const { registry } = createRegistry()
+    const shared = info('remote', 'h1')
+    const first = createProvider('remote', { phase: 'ready', hosts: [shared] })
+    const replacement = createProvider('remote', { phase: 'ready', hosts: [shared] })
+    const observer = createProvider('observer')
+    first.hostForSession.mockReturnValue('h1')
+    replacement.hostForSession.mockReturnValue('h1')
+    const remove = registry.registerProvider(first.provider)
+    observer.hostForSession.mockImplementationOnce(() => {
+      remove()
+      cleanups.push(registry.registerProvider(replacement.provider))
+      return undefined
+    })
+    cleanups.push(registry.registerProvider(observer.provider))
+
+    const session = sid('shared')
+    expect(registry.forSession(session)).toBe(replacement.implementations.get('h1'))
+    expect(first.hostForSession).toHaveBeenCalledWith(session)
+    expect(replacement.hostForSession).toHaveBeenCalledWith(session)
+    replacement.hostForSession.mockReturnValue(undefined)
+    expect(registry.forSession(session)).toBeUndefined()
+  })
+
+  it('checks every Provider after conflicting claims and rechecks ownership after revocation and unload', () => {
+    const { registry } = createRegistry()
+    const calls: string[] = []
+    const register = (id: string) => {
+      const bundle = createProvider(id, { phase: 'ready', hosts: [info(id, 'h1')] })
+      bundle.hostForWorkspace.mockImplementation(() => {
+        calls.push(id)
+        return 'h1'
+      })
+      const remove = registry.registerProvider(bundle.provider)
+      cleanups.push(remove)
+      return { ...bundle, remove }
+    }
+    const first = register('first')
+    const second = register('second')
+    const third = register('third')
+    const workspace = wid('shared')
+    expect(registry.forWorkspace(workspace)).toBeUndefined()
+    expect(calls).toEqual(['first', 'second', 'third'])
+    expect(third.resolve).toHaveBeenCalledWith('h1')
+
+    first.hostForWorkspace.mockReturnValue(undefined)
+    second.remove()
+    expect(registry.forWorkspace(workspace)).toBe(third.implementations.get('h1'))
+    third.remove()
+    expect(registry.forWorkspace(workspace)).toBeUndefined()
+  })
+
   it('does not treat a Provider failure as local ownership', () => {
     const { coordinator } = createCoordinator()
     const localCalls = vi.fn(() => false)

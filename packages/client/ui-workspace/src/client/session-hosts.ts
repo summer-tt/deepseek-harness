@@ -816,12 +816,15 @@ export class SessionHostRegistry implements SessionHosts {
     providerClaim: (provider: SessionHostProvider, id: Id) => string | undefined,
   ): SessionHost | undefined {
     if (this.disposed) return undefined
-    const claims = new Map<string, SessionHost>()
+    let claimed: SessionHostRef | undefined
+    let result: SessionHost | undefined
+    let ambiguous = false
 
     if (localClaim !== undefined) {
       try {
         if (localClaim(id) === true && this.hostInfoFor(LOCAL_HOST_REF) !== undefined) {
-          claims.set(refKey(LOCAL_HOST_REF), this.local)
+          claimed = LOCAL_HOST_REF
+          result = this.local
         }
       } catch {
         // A failed ownership lookup makes no claim and never falls back to local.
@@ -838,11 +841,13 @@ export class SessionHostRegistry implements SessionHosts {
       if (typeof hostId !== 'string' || hostId.length === 0) continue
       const ref: SessionHostRef = { providerId: entry.provider.id, hostId }
       const host = this.resolveListedHost(ref)
-      if (host !== undefined) claims.set(refKey(ref), host)
+      if (host === undefined) continue
+      if (claimed && !refEquals(claimed, ref)) ambiguous = true
+      claimed = ref
+      result = host
     }
 
-    if (claims.size !== 1) return undefined
-    return claims.values().next().value
+    return ambiguous ? undefined : result
   }
 }
 
