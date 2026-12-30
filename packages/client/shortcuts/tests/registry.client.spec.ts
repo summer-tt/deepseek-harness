@@ -20,6 +20,29 @@ it('admits modified Web combinations and refuses two-key chords', () => {
   expect(isWebBindingAllowed({ code: 'KeyB', secondCode: 'KeyJ', modifiers: [] }, 'macos')).toBe(false)
 })
 
+it.each(['macos', 'windows', 'linux'] as const)('dispatches distinct Alt shortcuts on Web and Desktop on %s', (platform) => {
+  expect(isWebBindingAllowed({ code: 'KeyL', modifiers: ['alt', 'shift'] }, platform)).toBe(false)
+  expect(isWebBindingAllowed({ code: 'KeyR', modifiers: ['alt'] }, platform)).toBe(false)
+  const keys = [['side', 'KeyS', false], ['ledger', 'KeyL', false], ['recent', 'KeyS', true]] as const
+  for (const runtime of ['web', 'desktop'] as const) {
+    const registry = new ShortcutRegistry(runtime, platform)
+    const run = vi.fn()
+    for (const [name, code, shift] of keys) {
+      const modifiers = shift ? ['alt', 'shift'] as const : ['alt'] as const
+      registry.register(command({ id: `test.${name}` as ShortcutCommandId,
+        defaults: { [`${runtime}:${platform}`]: { code, modifiers } },
+        resolve: () => ({ status: 'handled', run: () => run(name) }) }))
+    }
+    for (const [, code, shift] of keys) {
+      const press = { ...gesture, meta: false, alt: true, code, shift }
+      registry.dispatch(press, context, vi.fn())
+      registry.dispatch({ ...press, repeat: true }, context, vi.fn())
+      registry.dispatch({ ...press, composing: true }, context, vi.fn())
+    }
+    expect(run.mock.calls).toEqual([['side'], ['ledger'], ['recent']])
+  }
+})
+
 it('leaves Linux terminal control-W and control-R with the terminal while dispatching other bindings', () => {
   for (const [code, modifiers, status] of [
     ['KeyW', ['control'], 'pass'], ['KeyR', ['control'], 'pass'], ['KeyB', ['control'], 'handled'],
