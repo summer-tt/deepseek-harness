@@ -5,7 +5,7 @@ import { RemoteError, remoteErrorOf } from '@deepseek-ai/dsh-typert-protocol'
 import type { ISessions, SessionReference } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { apply as applyResources } from '@deepseek-ai/dsh-client-resources/client'
-import { parseSidechatAddress, sidechatAddress, sidechatResourceProvider } from '../src/client/resource.ts'
+import { parseSidechatAddress, sidechatAddress, sidechatHistoryAddress, sidechatResourceProvider } from '../src/client/resource.ts'
 
 /** Conversation bindings whose fold is irrelevant to the case. */
 const conversations = () => ({ binding: () => ({ setInheritedHistoryFolded: () => {} }) }) as never
@@ -43,6 +43,29 @@ describe('sidechat resources', () => {
     for (const value of ['sidebar://sidechat', 'dsh-resource://sidechat/session/',
       'dsh-resource://sidechat/session/a/b', 'dsh-resource://sidechat/session/%ZZ',
       'dsh-resource://sidechat/session/a?b']) expect(parseSidechatAddress(value)).toBeUndefined()
+  })
+
+  it.each([true, false])('releases a rejected history opening and reports only visible failures (hidden=%s)', async (hidden) => {
+    const id = 'zr~deadbeef~side' as SessionId
+    const address = sidechatHistoryAddress(id)!
+    expect(parseSidechatAddress(address)).toBeUndefined()
+    expect(sidechatHistoryAddress('local' as SessionId)).toBeUndefined()
+    const abort = new AbortController()
+    const release = vi.fn()
+    const pending = Promise.withResolvers<SessionReference['binding']>()
+    const retain = vi.fn<ISessions['retain']>().mockReturnValue({
+      sessionId: id, binding: { sessionId: id } as SessionReference['binding'],
+      ready: pending.promise, release, [Symbol.dispose]: release,
+    })
+    const provider = sidechatResourceProvider({ retain }, conversations())
+    const stream = provider.open(address, { signal: abort.signal })[Symbol.asyncIterator]()
+    const opening = stream.next()
+    if (hidden) abort.abort()
+    pending.reject(new Error('history opening failed'))
+    if (hidden) expect(await opening).toMatchObject({ done: true })
+    else expect(await opening).toMatchObject({ value: { ok: false, error: { message: 'history opening failed' } } })
+    await stream.return?.()
+    expect(release).toHaveBeenCalledOnce()
   })
 
   it('releases its independent reference when the tab resource closes', async () => {

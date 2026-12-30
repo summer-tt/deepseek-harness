@@ -5,6 +5,6 @@ import type { Volatile } from '@deepseek-ai/cordis'
 export interface WorkspaceNavigationConfig {
   /** Recently viewed Sessions needing no attention kept loaded besides the main-view Session. */
   recentViewLimit: Volatile<number>
-  /** Per-window live history budget for recent Sessions on each paired Host. */
+  /** Live history budget for recent Sessions on each paired Host across same-origin windows. */
   remoteLiveViewLimit: Volatile<number>
 }

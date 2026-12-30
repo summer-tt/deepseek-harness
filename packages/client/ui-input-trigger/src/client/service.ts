@@ -78,9 +78,8 @@ export class InputTriggerService extends Service implements InputTriggerServiceC
 
   /**
    * Resolve the per-session controller for one session scope (lazy; the
-   * scope disposer removes and disposes it). Construction warms the source
-   * roster once — sessions are always agent-backed, so scope birth is the
-   * single prewarm moment.
+   * scope disposer removes and disposes it). Paired views warm the source
+   * roster only after foreground history opens.
    * @param actx - session-scope ctx.
    * @returns the resident controller.
    * @throws when the Context no longer belongs to a retained Session generation.
@@ -96,7 +95,9 @@ export class InputTriggerService extends Service implements InputTriggerServiceC
     const { live } = this
     const existing = live.controllers.get(binding)
     if (existing !== undefined) return existing
+    const paired = /^zr~[0-9a-f]{8}~/u.test(id)
     const controller = new InputTriggerController({
+      deferWarm: paired,
       actx: binding.ctx,
       sessionId: id,
       roster: {
@@ -105,6 +106,18 @@ export class InputTriggerService extends Service implements InputTriggerServiceC
       },
     })
     live.controllers.set(binding, controller)
+    if (paired) binding.ctx.effect(() => {
+      const info = sessions.retainInfo(id)
+      const sync = () => {
+        const owners = info.getSnapshot().connectedBy
+        controller.setWarmEnabled(binding.session.getSnapshot().openState === 'open' && !!owners &&
+          ['mainView', 'sidechat', 'pendingHero', 'sidebarView'].some(key => Object.hasOwn(owners, key)))
+      }
+      const off = info.subscribe(sync)
+      const unsubscribe = binding.session.subscribe(sync)
+      sync()
+      return () => { off(); unsubscribe() }
+    }, 'slash: paired catalog warmup')
     binding.ctx.effect(() => () => {
       controller.dispose()
       live.controllers.delete(binding)

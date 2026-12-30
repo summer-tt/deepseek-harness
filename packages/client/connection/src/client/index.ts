@@ -184,6 +184,8 @@ export interface ConnectionHandle {
   readonly state: ConnectionStateSource
   /** Generic logical RPC channels over the same Connection transport. */
   readonly rpc: ClientConnectionRpc
+  /** Local socket correlation only. Never an identity or authorization credential. */
+  readonly diagnosticConnectionId?: string | undefined
   /** Report a bounded recovery observation when this carrier has a diagnostics channel. */
   reportDiagnostic?(observation: RecoveryReport): void
   /**
@@ -349,6 +351,7 @@ export function installConnection(ctx: Context, options: ConnectionInstallOption
       },
     },
     rpc,
+    get diagnosticConnectionId() { return diagnostics?.connectionId },
     reportDiagnostic(observation) {
       diagnostics?.recovery(observation)
     },

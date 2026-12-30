@@ -690,7 +690,7 @@ export class InputHub implements SessionInputResolver {
       if (host) actx.effect(() => {
         const references = this.sessions().retainInfo(sessionId)
         const update = () => {
-          const owners = Object.keys(references.getSnapshot().retainedBy)
+          const owners = Object.keys(references.getSnapshot().connectedBy ?? {})
           shared.watchChanges(owners.some(key => key !== 'recentViews' && key !== 'draft'))
         }
         update()

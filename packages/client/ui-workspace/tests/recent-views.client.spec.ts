@@ -16,7 +16,7 @@ function row(id: SessionId, overrides: Partial<SessionSummary> = {}): SessionSum
   return { id, displayTitle: id, running: false, blank: false, updatedAt: 0, retainedBy: {}, ...overrides }
 }
 
-function bench(ids: readonly SessionId[], limit = 10, live = 4) {
+function bench(ids: readonly SessionId[], limit = 10, live = 4, locks?: LockManager | null) {
   const list = createSnapshotStore<SessionListState>({
     ids: [...ids], byId: Object.fromEntries(ids.map(id => [id, row(id)])), phase: 'ready', projectionsBySession: {},
   })
@@ -45,7 +45,7 @@ function bench(ids: readonly SessionId[], limit = 10, live = 4) {
   const status = createSnapshotStore<SessionStatusSnapshot>(new Map())
   const recentViewLimit = createSnapshotStore<number | undefined>(limit)
   const liveLimit = createSnapshotStore<number | undefined>(live)
-  const recent = new RecentSessionViews(sessions, workspaceController, status, recentViewLimit, liveLimit)
+  const recent = new RecentSessionViews(sessions, workspaceController, status, recentViewLimit, liveLimit, locks)
   const stop = recent.start()
   const update = (id: SessionId, patch: Partial<SessionSummary>): void => {
     const state = list.getSnapshot()
@@ -65,11 +65,56 @@ function bench(ids: readonly SessionId[], limit = 10, live = 4) {
   }
   return {
     recent, stop, list, workspaces, retain, subagentAddress, update, retained, setOnRetain, setStatus, visit,
-    recentViewLimit,
+    recentViewLimit, liveLimit,
   }
 }
 
 describe('recently viewed Sessions', () => {
+  it('shares four live histories across three windows, releases slots and never revives a pressured reader', async () => {
+    const busy = new Set<string>()
+    const locks = {
+      async request(name: string, options: LockOptions, callback: (lock: Lock | null) => Promise<boolean>) {
+        expect(options.ifAvailable).toBe(true)
+        await Promise.resolve()
+        if (busy.has(name)) return callback(null)
+        busy.add(name)
+        try { return await callback({ name, mode: 'exclusive' }) } finally { busy.delete(name) }
+      },
+    } as LockManager
+    const ids = Array.from({ length: 4 }, (_, index) => sid(`zr~1234abcd~${index}`))
+    const other = sid('zr~deadbeef~external')
+    const windows = Array.from({ length: 3 }, () => bench([...ids, other], 10, 4, locks))
+    const live = () => windows.flatMap(b => b.retained().filter(id =>
+      b.retain.mock.calls.findLast(([target]) => target === id)?.[1].connection !== false))
+    windows[0]!.visit(ids)
+    await vi.waitFor(() => { expect(busy.size).toBe(4) })
+    windows[1]!.visit([...ids, other])
+    windows[2]!.visit(ids)
+    await vi.waitFor(() => { expect(live()).toEqual([...ids, other]) })
+    windows[0]!.stop()
+    await vi.waitFor(() => { expect(busy.size).toBe(1) })
+    expect(live()).toEqual([other])
+    windows[2]!.visit(ids)
+    windows[2]!.recent.relieve('1234abcd')
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(live()).toEqual([other])
+    windows[2]!.visit(ids)
+    await vi.waitFor(() => { expect(busy.size).toBe(5) })
+    windows[2]!.liveLimit.set(1)
+    await vi.waitFor(() => { expect(busy.size).toBe(2) })
+    windows[1]!.stop()
+    windows[2]!.stop()
+    await vi.waitFor(() => { expect(busy.size).toBe(0) })
+  })
+
+  it('keeps only the cached binding without browser lock support', () => {
+    const id = sid('zr~1234abcd~inactive')
+    const b = bench([id], 10, 4, null)
+    b.visit([id])
+    expect(b.retain).toHaveBeenCalledExactlyOnceWith(id, { source: 'recentViews', connection: false })
+    b.stop()
+  })
+
   it('bounds running and unread relay histories independently per Host and yields only the refused Host', () => {
     const ids = Array.from({ length: 100 }, (_, i) => sid(`zr~1234abcd~s${i}`))
     const other = sid('zr~deadbeef~other')

@@ -90,7 +90,7 @@ export function apply(ctx: ClientContext): void {
             const offs: (() => void)[] = [
               jobs.state.subscribe(listener),
               ctx.locale.subscribe(listener),
-              jobs.watchRows(sessionId),
+              uiSession.watchDisplayed(sessionId, () => jobs.watchRows(sessionId)),
               uiSession.whenAccess(sessionId, 'job/kill', () => {
                 mayKill = true
                 if (!initializing && active) listener()

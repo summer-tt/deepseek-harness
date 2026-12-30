@@ -2,7 +2,11 @@
 /** Tabs show loading, failure and the embedded Chat; titles follow the child; the root overlay renders notices and dialogs. */
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import type { ReactNode } from 'react'
+import { useCallback, useSyncExternalStore, type ReactNode } from 'react'
+import { Context } from '@deepseek-ai/cordis'
+import type { ISessions, SessionReference } from '@deepseek-ai/dsh-api-session-controller/client'
+import { apply as applyResources } from '@deepseek-ai/dsh-client-resources/client'
+import { sidechatAddress, sidechatResourceProvider } from '../src/client/resource.ts'
 import { afterEach, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, within } from '@testing-library/react'
 import { makeTranslate } from '@deepseek-ai/dsh-client-test-runtime'
@@ -43,6 +47,70 @@ it('shows loading and failure feedback before binding the retained child around 
   view.rerender(<SidechatTab {...props as Parameters<typeof SidechatTab>[0]} />)
   expect(view.getByText('Child conversation')).toBeDefined()
   expect(received).toHaveBeenCalledWith(reference)
+})
+
+it('shares the visible paired history while a restored tab keeps its input and inherited fold across hides', async () => {
+  const id = 'zr~deadbeef~child' as SessionId
+  const address = sidechatAddress(id)
+  const ctx = new Context()
+  ctx.provide('slots', { provideRoot: () => {} } as never)
+  applyResources(ctx)
+  const fold = vi.fn()
+  const releaseBinding = vi.fn()
+  const releaseHistory = vi.fn()
+  const binding = { sessionId: id } as SessionReference['binding']
+  const retain = vi.fn<ISessions['retain']>((_, options) => {
+    const release = options.connection === false ? releaseBinding : releaseHistory
+    return { sessionId: id, binding, ready: Promise.resolve(binding), release, [Symbol.dispose]: release }
+  })
+  const unregister = ctx.resources.register(sidechatResourceProvider({ retain }, {
+    binding: () => ({ setInheritedHistoryFolded: fold }),
+  } as never))
+  const pin = new AbortController()
+  ctx.resources.pin(address, pin.signal)
+  const navigation = { revision: 0 }
+  const props: Partial<Parameters<typeof SidechatTab>[0]> = {
+    t,
+    useResource: (key) => {
+      const source = ctx.resources.source(key)
+      const subscribe = useCallback((notify: () => void) => source.subscribe(notify), [source])
+      return useSyncExternalStore(subscribe, () => source.getSnapshot()) as never
+    },
+    SessionProvider: ({ children }) => <>{children}</>,
+    renderSlot: () => <input aria-label="draft" />,
+  }
+  const tab = (visible: boolean) => <SidechatTab {...{ ...props,
+    useTabInfo: () => ({ tab: { contentId: address, visible, navigation } }),
+  } as Parameters<typeof SidechatTab>[0]} />
+  const view = render(tab(false))
+  try {
+    const draft = await view.findByRole('textbox') as HTMLInputElement
+    fireEvent.change(draft, { target: { value: 'unsent' } })
+    expect(retain).toHaveBeenCalledExactlyOnceWith(id, expect.objectContaining({ source: 'sidechat', connection: false }))
+    view.rerender(tab(true))
+    expect(retain).toHaveBeenCalledTimes(2)
+    expect(retain.mock.calls[1]![1].source).toBe('sidechat')
+    expect(retain.mock.calls[1]![1].connection).not.toBe(false)
+    const second = render(tab(true))
+    expect(retain).toHaveBeenCalledTimes(2)
+    view.rerender(tab(false))
+    expect(releaseHistory).not.toHaveBeenCalled()
+    second.unmount()
+    await vi.waitFor(() => { expect(releaseHistory).toHaveBeenCalledOnce() })
+    expect(releaseBinding).not.toHaveBeenCalled()
+    view.rerender(tab(true))
+    expect(retain).toHaveBeenCalledTimes(3)
+    expect(view.getByRole('textbox')).toBe(draft)
+    expect(draft.value).toBe('unsent')
+    expect(fold).toHaveBeenCalledExactlyOnceWith(true)
+  } finally {
+    view.unmount()
+    pin.abort()
+    unregister()
+  }
+  await vi.waitFor(() => { expect(releaseHistory).toHaveBeenCalledTimes(2) })
+  expect(releaseBinding).toHaveBeenCalledOnce()
+  expect(fold).toHaveBeenLastCalledWith(false)
 })
 
 it('paints the base ground and isolates the tab stacking context so a floating panel keeps its resize corner above the composer', () => {

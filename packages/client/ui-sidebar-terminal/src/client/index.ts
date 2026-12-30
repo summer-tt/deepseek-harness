@@ -127,10 +127,13 @@ export function apply(ctx: Context): void {
       let watch = watches.get(sessionId)
       if (watch === undefined) {
         watch = {
-          watchAgentTerminals: () => ctx.webTerminals.watch(sessionId, (terminals) => {
-            closeEndedAgentTerminals(sessionId, terminals)
-            openAgentTerminals(sessionId, terminals)
-          }),
+          watchAgentTerminals: () => {
+            const watch = () => ctx.webTerminals.watch(sessionId, (terminals) => {
+              closeEndedAgentTerminals(sessionId, terminals)
+              openAgentTerminals(sessionId, terminals)
+            })
+            return ctx.get('uiSession')?.watchDisplayed(sessionId, watch) ?? watch()
+          },
         }
         watches.set(sessionId, watch)
       }

@@ -16,7 +16,7 @@
  *
  * Catalog fetches are cached per session (the small twin of the ui-commands
  * directory): the per-keystroke candidates re-poll filters a settled
- * snapshot locally, so one session costs one RPC. The scope-birth warm hook
+ * snapshot locally, so one session costs one RPC. The input trigger's warm hook
  * prewarms the session's key; a preset switch drops that one key (the
  * catalog is the preset's, and a blank session may switch after the warm);
  * plugin-manager/changed clears everything — a manager operation may add or
@@ -120,7 +120,9 @@ export function apply(ctx: ClientContext): void {
       if (sessions.binding(sessionId) === undefined) {
         throw new Error(`skill catalog requires a retained session "${sessionId}"`)
       }
-      return sessions.using(sessionId, { source: 'skillCatalog', signal: abort.signal }, async (reference) => {
+      return sessions.using(sessionId, { source: 'skillCatalog', signal: abort.signal,
+        ...(/^zr~[0-9a-f]{8}~/u.test(sessionId) && { connection: false }),
+      }, async (reference) => {
         abort.signal.throwIfAborted()
         const state = reference.binding.session.getSnapshot()
         if (state.openState !== 'open') {

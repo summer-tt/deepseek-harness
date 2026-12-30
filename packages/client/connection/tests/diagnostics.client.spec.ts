@@ -265,6 +265,7 @@ describe('connection diagnostics', () => {
     const socket = handle.openWebSocket('/api/remote.mux') as WebSocket
     expect(socket.url).toMatch(/^wss:\/\/example\.test\/app\/api\/remote\.mux\?connectionId=[a-f0-9-]{36}$/u)
     const other = handle.openWebSocket('/other') as WebSocket
+    expect(handle.diagnosticConnectionId).toBe(new URL(socket.url).searchParams.get('connectionId'))
     expect(other.url).toBe('wss://example.test/app/other')
     other.dispatchEvent(new Event('error'))
     socket.dispatchEvent(Object.assign(new Event('close'), { code: 1000, wasClean: true, reason: 'secret' }))

@@ -159,6 +159,7 @@ function createSessionsBench(ctx: Context): SessionsBench {
       retainSource(id).set({
         referenceCount: count,
         retainedBy: count === 0 ? {} : { mainView: count },
+        ...(count > 0 && { connectedBy: { mainView: count }, connectionCount: count }),
       })
     },
     async release(id) {
@@ -672,6 +673,22 @@ describe('ui-session apply', () => {
     // `whenAccess` follows the same Session resource through the service's resource form.
     const guarded = vi.fn(() => () => {})
     expect(ctx.uiSession.whenAccess(sessionId('s1'), 'session/fork', guarded)).toBe(stopGuard)
+
+    const remote = sessionId('zr~1234abcd~held')
+    const release = vi.fn()
+    const watch = vi.fn(() => release)
+    const dispose = ctx.uiSession.watchDisplayed(remote, watch)
+    expect(watch).not.toHaveBeenCalled()
+    bench.setRetainInfo(remote, 1)
+    bench.setRetainInfo(remote, 2)
+    expect(watch).toHaveBeenCalledOnce()
+    bench.setRetainInfo(remote, 0)
+    expect(release).toHaveBeenCalledOnce()
+    bench.setRetainInfo(remote, 1)
+    dispose()
+    bench.setRetainInfo(remote, 2)
+    expect(watch).toHaveBeenCalledTimes(2)
+    expect(release).toHaveBeenCalledTimes(2)
     expect(remoteAccess.whenResourceAccess).toHaveBeenCalledWith('session', sessionId('s1'), 'session/fork', guarded)
   })
 
