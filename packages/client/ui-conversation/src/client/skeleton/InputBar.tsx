@@ -107,8 +107,9 @@ const DRAFT_NOTICE_DELAY_MS = 5000
  * @param props - Shared draft, native file recovery state, retry callback and translations.
  * @returns An inline warning with recovery details when the draft needs attention.
  */
-export function SharedDraftIndicator({ draft, t, upload, retryUploads, offline = false }: PropsLocale<'conversation'> & {
+export function SharedDraftIndicator({ draft, t, upload, retryUploads, offline = false, retryDisabled = false }: PropsLocale<'conversation'> & {
   offline?: boolean
+  retryDisabled?: boolean
   draft: Pick<SharedDraft, 'view' | 'legacy' | 'removeMissing' | 'resolve' | 'retry'>
   upload: 'syncing' | 'local' | undefined
   retryUploads: () => void
@@ -260,7 +261,7 @@ export function SharedDraftIndicator({ draft, t, upload, retryUploads, offline =
           <Button size="sm" value="remote" onClick={choose}>{t('shared.discard')}</Button>
         </div>
       </div>}
-      {!offline && (uploadRetry || recovering || ['local', 'unknown', 'uploading', 'error'].includes(status)) && <Button size="sm" onClick={retry}>
+      {!offline && !retryDisabled && (uploadRetry || recovering || ['local', 'unknown', 'uploading', 'error'].includes(status)) && <Button size="sm" onClick={retry}>
         {t(status === 'unknown' ? 'shared.retrySend' : 'shared.retry')}
       </Button>}
     </div>}
@@ -323,6 +324,10 @@ export const InputBar = memo(function InputBar({
   const authorized = useSession(s => s.mutationAuthority !== undefined)
   const transient = blocked?.allowOfflineStaging === true
   const offline = targetOffline || transient || !!parked || (staging && !authorized)
+  // Desktop can show cached history before the Host confirms mutation authority.
+  // Keep actions gated during that preview without announcing a disconnection.
+  const previewing = useSession(s => s.openState === 'loading' && s.historyAvailability === 'cached' && !s.historyOffline)
+  const showOffline = targetOffline || transient || (offline && !previewing)
   const submissionPending = useSession(s => s.pendingSubmissions.length > 0) ?? false
   const subagent = useSession(s => s.subagent) ?? null
   const removed = useSession(s => s.removed) ?? false
@@ -794,8 +799,8 @@ export const InputBar = memo(function InputBar({
               },
             })}
           {opening ? opening.renderStatus() : shared && !queueEditing ? <SharedDraftIndicator key={sessionId}
-            draft={shared} t={t} upload={uploadRetry} retryUploads={retryUploads} offline={offline} />
-            : offline && !disabled && <div role="status" className={css.draftStatus} data-draft-tone="local">
+            draft={shared} t={t} upload={uploadRetry} retryUploads={retryUploads} offline={showOffline} retryDisabled={offline} />
+            : showOffline && !disabled && <div role="status" className={css.draftStatus} data-draft-tone="local">
               <div className={css.draftIndicator}><IconWarningOutlineRegular size={16} />{t('shared.offline')}</div>
             </div>}
           {/* One scrollport, one text surface: the contenteditable grows with
@@ -904,7 +909,7 @@ export const InputBar = memo(function InputBar({
           </div>}
         </div>
       </div>
-      <div className={css.dock} data-composer-dock title={offline ? t('shared.offlineStats') : undefined}>
+      <div className={css.dock} data-composer-dock title={showOffline ? t('shared.offlineStats') : undefined}>
         <div className={css.readings} inert={offline}>
           {variant === 'composer' && input !== undefined && sessionId !== undefined
             ? renderSlot('conversation.composer.dock', { offline, ...readings })
