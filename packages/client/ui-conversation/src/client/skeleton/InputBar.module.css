@@ -126,7 +126,7 @@
   gap: 8px;
   width: max-content;
   max-width: min(360px, calc(100% - 16px));
-  max-height: 40dvh;
+  max-height: 50dvh;
   overflow: auto;
   overscroll-behavior: contain;
   overflow-wrap: anywhere;
@@ -146,6 +146,53 @@
   max-width: min(360px, calc(100% - 56px));
 }
 
+.historyControl {
+  position: relative;
+  display: flex;
+  flex: none;
+  align-items: center;
+}
+
+.historyButton {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 32px;
+  height: 32px;
+  border: none;
+  border-radius: 999px;
+  corner-shape: round;
+  background: var(--dsw-specific-selector);
+  color: var(--dsw-alias-label-primary);
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  .historyButton:hover:not(:disabled) {
+    background: var(--dsw-alias-interactive-bg-hover-solid);
+  }
+}
+
+.historyButton:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.historyPanel {
+  right: auto;
+  left: 0;
+  width: max-content;
+  max-width: min(360px, calc(100vw - 16px));
+  min-width: min(240px, calc(100vw - 16px));
+  max-height: min(50dvh, 460px);
+}
+
+.historyPanel[data-inset] {
+  right: auto;
+  left: 0;
+  max-width: min(360px, calc(100vw - 16px));
+}
+
 .draftCompare {
   min-width: 0;
   max-width: 100%;
@@ -154,10 +201,12 @@
 
 .draftCompare pre {
   white-space: pre-wrap;
-  margin: 2px 0 8px;
+  margin: 2px 0 4px;
   font: inherit;
   color: var(--dsw-alias-label-primary);
   user-select: text;
+  max-height: 6em;
+  overflow: auto;
 }
 
 .draftActions {
@@ -167,6 +216,166 @@
   align-items: center;
   gap: 6px;
   overflow-wrap: anywhere;
+}
+
+.conflictGroup {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  max-width: 100%;
+  margin-bottom: 8px;
+  overflow-wrap: anywhere;
+}
+
+.conflictGroup + .conflictGroup {
+  border-block-start: 1px solid var(--dsw-alias-border-l2);
+  padding-block-start: 8px;
+}
+
+.conflictGroup strong {
+  font-weight: 500;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--dsw-alias-label-primary);
+}
+
+.historyHeader strong {
+  font-weight: 500;
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.conflictEmpty {
+  color: var(--dsw-alias-label-secondary);
+}
+
+.conflictFiles,
+.conflictCounts {
+  color: var(--dsw-alias-label-secondary);
+}
+
+.conflictCounts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+
+.conflictWarning,
+.historyWarning {
+  min-width: 0;
+  max-width: 100%;
+  border-inline-start: 3px solid var(--dsw-alias-state-warn-primary);
+  padding-inline-start: 8px;
+  color: var(--dsw-alias-label-primary);
+  overflow-wrap: anywhere;
+}
+
+.confirmOverwrite {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  border-inline-start: 3px solid var(--dsw-alias-state-error-primary);
+  padding-inline-start: 8px;
+}
+
+.conflictFailed {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.discardAction {
+  --dsh-button-outline-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 40%, transparent);
+  color: var(--dsw-alias-state-error-primary);
+}
+
+@media (hover: hover) {
+  .discardAction.discardAction:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 8%, transparent);
+  }
+}
+
+.discardAction[data-draft-choice='remote'] {
+  margin-inline-start: auto;
+}
+
+.resolving {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.draftHistory {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+  justify-items: start;
+}
+
+.historyHeader {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.historyList {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.historyItem {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+  padding-block-start: 8px;
+  border-block-start: 1px solid var(--dsw-alias-border-l2);
+  overflow-wrap: anywhere;
+}
+
+.historyItem:first-child {
+  padding-block-start: 0;
+  border-block-start: none;
+}
+
+.historyMeta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.historyPreview {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+  white-space: pre-wrap;
+  color: var(--dsw-alias-label-primary);
+}
+
+.historyCounts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.historyLoading,
+.historyEmpty {
+  color: var(--dsw-alias-label-secondary);
 }
 
 .card {

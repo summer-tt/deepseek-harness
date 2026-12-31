@@ -4,6 +4,7 @@ import clsx from 'clsx'
 import type { SessionSnapshot } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import { workspaceDisplayTitle } from '@deepseek-ai/dsh-api-workspace-controller/default-workspace'
+import { IconClockOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type {
   ComposerBarOwnerProps, ComposerCommandTriggerProps, ConversationContentProps, ConversationViewsProps,
   HeroDraftTargetOwnerProps,
@@ -18,7 +19,12 @@ const pendingClasses = {
   bar: clsx(barCss.root, barCss.hero), card: barCss.card, editor: barCss.input,
   controls: barCss.row, attach: barCss.add, send: barCss.primary,
   tools: barCss.tools, trailing: barCss.trailing, status: barCss.draftStatus, indicator: barCss.draftIndicator,
-  sendIcon: <SendIcon />, renderStash: (empty: boolean) => <StashPreview empty={empty} />,
+  sendIcon: <SendIcon />, renderStash: (empty: boolean) => <>
+    <StashPreview empty={empty} />
+    <button type="button" disabled data-preview-control aria-hidden tabIndex={-1} className={barCss.historyButton}>
+      <IconClockOutlineRegular size={16} />
+    </button>
+  </>,
 }
 
 function ConversationMainViews({ renderSlot }: ConversationViewsProps) {

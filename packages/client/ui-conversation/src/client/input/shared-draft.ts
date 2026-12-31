@@ -7,21 +7,42 @@ import type { SessionInputShell } from './facade.ts'
 import type { DraftAttachmentId } from '../contract/input.ts'
 import { SharedFiles, type AttachmentRegistry } from './shared-files.ts'
 import { DraftRetry, temporaryDraftFailure } from './draft-retry.ts'
-import { additions, append, decode, encode, merge } from './shared-document.ts'
-import type { Document, DraftFrame, DraftRemote } from './shared-document.ts'
+import { decode, encode, merge } from './shared-document.ts'
+import type { Document, DraftFrame, DraftRemote, SharedFile } from './shared-document.ts'
+import {
+  DraftHistoryError, listDraftHistory, readDraftHistory, saveDraftHistory, saveDraftHistoryBatch,
+  type DraftHistoryEntry, type DraftHistoryReason,
+} from './draft-history.ts'
+import {
+  DraftResolutionError, createConflict, refreshConflictRemote, resolveConflict,
+  type DraftResolutionChoice, type FrozenConflict,
+} from './draft-resolution.ts'
 import { readConversationDraft } from '../stores.ts'
 import type { StashRow, StashTarget } from '../stash.ts'
 import { recoverUnstash, restoreDraft, stashDraft, type StashTransfer } from './stash-transfer.ts'
 
 const SAVE_DELAY = 400
 const MAX_SAVE_DELAY = 2000
+const HISTORY_DEDUPE_WINDOW = 24 * 60 * 60 * 1000
+
+function summaryOf(doc: Document): string {
+  return doc.draft.text.trim().split('\n', 1)[0]?.slice(0, 120) ?? ''
+}
 
 // Explicit callers must still wait for a confirmed revision. Waiting is not a transport failure.
 class DraftPending extends Error {}
 // A Host response failed local draft validation rather than the read or write transport.
 class InvalidDraft extends Error {}
 
-interface Conflict { local: string; remote: string; sent: boolean; addition?: string; localFiles: string[]; remoteFiles: string[] }
+interface Conflict {
+  local: string
+  remote: string
+  sent: boolean
+  addition?: string
+  localFiles: string[]
+  remoteFiles: string[]
+  version?: number
+}
 type FailureKind = 'read' | 'write' | 'storage' | 'access' | 'other'
 interface ManualRetry { promise: Promise<void> }
 interface View {
@@ -33,8 +54,41 @@ interface View {
   manualRetrying?: boolean
   viewers: number
   conflict?: Conflict
+  historyScope?: string
+  historyError?: boolean
+  historyLimit?: boolean
+  resolving?: boolean
+  localSaved?: boolean
+  restorePending?: boolean
 }
-type Choice = 'remote' | 'local' | 'append' | 'addition'
+interface ResolutionState {
+  readonly choice: DraftResolutionChoice | undefined
+  readonly conflict: FrozenConflict | undefined
+  readonly confirmEmpty: boolean
+  readonly remoteVersion: number | undefined
+  readonly remoteDocument: string | undefined
+  readonly startDocument: string
+  readonly created: DraftAttachmentId[]
+  readonly owner: string | undefined
+  readonly scope: string | undefined
+  readonly generation: string | undefined
+  readonly writer: string
+  readonly controller: AbortController
+  lastConfirmed: DraftFrame | undefined
+}
+interface HistoryCapture {
+  readonly reason: DraftHistoryReason
+  readonly document: string
+  readonly rows: readonly SharedFile[]
+  readonly version: number
+  readonly copies?: ReadonlyMap<string, Blob>
+}
+interface ProtectionEntry {
+  readonly reason: DraftHistoryReason
+  readonly document: string
+  readonly version: number
+  readonly copies: ReadonlyMap<string, Blob>
+}
 interface Journal {
   modified: number
   version: number
@@ -72,7 +126,17 @@ export class SharedDraft {
   private local = decode('')
   private base: Pick<DraftFrame, 'version' | 'document'> = { version: -1, document: '' }
   private latest: DraftFrame | undefined
-  private conflict: DraftFrame | undefined
+  private conflict: FrozenConflict | undefined
+  private resolution: ResolutionState | undefined
+  private historyError = false
+  private historyLimit = false
+  private restorePending = false
+  private journalSaved: { scope: string; document: string } | undefined
+  private historySaved: { scope: string; document: string } | undefined
+  private historyLast: { scope: string; document: string; at: number } | undefined
+  private historyQueue: Promise<void> = Promise.resolve()
+  private lastStatus: View['status'] = 'syncing'
+  private stashConfirm = false
   private scope: string | undefined
   private writer: string = randomUUID()
   private recovered: { key: string; raw: string } | undefined
@@ -129,7 +193,7 @@ export class SharedDraft {
   }
 
   /** Whether the local document or a conflicting Host document has content or configuration. */
-  get hasContent(): boolean { return !!encode(this.local) || !!this.conflict?.document }
+  get hasContent(): boolean { return !!encode(this.local) || !!this.conflict?.remote.document }
 
   /** Only shared, nonempty documents can be reopened through the Host draft API. */
   get returnGeneration(): string | undefined {
@@ -147,7 +211,8 @@ export class SharedDraft {
 
   get canAdoptHero(): boolean {
     return !this.blocked && !this.hasContent && !this.busy && !this.dirty && !this.storageError
-      && !this.sending && !this.conflict && !this.hiddenImages.length && (this.legacy || this.base.version >= 0)
+      && !this.sending && !this.conflict && !this.resolution && !this.hiddenImages.length
+      && (this.legacy || this.base.version >= 0)
   }
   /** Whether a conflict, pending send, suspended connection or incomplete attachment prevents submission. */
   get blocked(): boolean {
@@ -167,6 +232,7 @@ export class SharedDraft {
   /** Only locally available, unconfirmed bytes can be flushed on behalf of a send. */
   get blockReason() {
     if (this.conflict) return 'conflict'
+    if (this.resolution) return 'transferring'
     if (this.sending && !this.retrying) return 'unknown'
     if (this.transferring) return 'transferring'
     if (!this.controller || this.checkingLegacy) return 'connecting'
@@ -432,6 +498,7 @@ export class SharedDraft {
 
   private offline(signal: AbortSignal, error?: unknown): void {
     if (signal.aborted) return
+    this.captureDisconnect()
     this.disconnect()
     this.reconnectAllowed = !!this.owner && !this.stopped
     if (error !== undefined) this.failureKind = error instanceof InvalidDraft ? 'other' : 'read'
@@ -445,7 +512,10 @@ export class SharedDraft {
   }
 
   /** Cancel timers and active requests while retaining local edits for reconnection. */
-  suspend(): void {
+  suspend(): void { this.pause(true) }
+
+  private pause(capture: boolean): void {
+    if (capture) this.captureDisconnect()
     this.reconnectAllowed = false
     this.disconnect()
     this.recovery.clear()
@@ -454,6 +524,7 @@ export class SharedDraft {
   }
 
   private disconnect(): void {
+    this.resolution = undefined
     this.initialized = false
     this.endManualRetry()
     this.endAutoRetry()
@@ -473,7 +544,8 @@ export class SharedDraft {
 
   /** Suspend synchronization and forget the owner's in-memory draft without replacing a queue edit. */
   revoke(): void {
-    this.suspend()
+    this.captureRevoke()
+    this.pause(false)
     clearTimeout(this.compositionTimer)
     this.compositionTimer = undefined
     this.scope = undefined
@@ -484,7 +556,15 @@ export class SharedDraft {
     this.legacy = false
     this.checkingLegacy = false
     this.downloading = false
-    this.latest = this.conflict = undefined
+    this.latest = undefined
+    this.conflict = undefined
+    this.resolution = undefined
+    this.historyError = false
+    this.historyLimit = false
+    this.restorePending = false
+    this.journalSaved = undefined
+    this.historySaved = undefined
+    this.historyLast = undefined
     this.unconfirmedWriteVersion = undefined
     this.local = decode('')
     this.base = { version: -1, document: '' }
@@ -507,7 +587,7 @@ export class SharedDraft {
     this.unsubscribe()
     try {
       // Detach the DOM immediately, but let the current owner finish its pending save.
-      if (this.controller && !this.sending && !this.conflict && (this.dirty || this.incomplete)) await this.flush()
+      if (this.controller && !this.sending && !this.conflict && !this.resolution && (this.dirty || this.incomplete)) await this.flush()
     } catch { /* The journal already holds the unsynchronized content. */ }
     finally {
       this.suspend()
@@ -562,15 +642,19 @@ export class SharedDraft {
     } catch { this.storageFailed() }
   }
 
-  private save(): void {
-    if (!this.scope) return
+  private save(): boolean {
+    if (!this.scope) return true
     try {
       const key = `${this.scope}.writer.${this.writer}`
       if (this.dirty || this.conflict || this.sending || this.local.attachments.some(row => !row.blobId && this.files.has(row))) {
         const record: Journal = { modified: Date.now(), version: this.base.version, base: this.base.document, document: encode(this.local),
           ...(this.sending ? { sending: this.sending } : {}) }
         localStorage.setItem(key, JSON.stringify(record))
-      } else localStorage.removeItem(key)
+        this.journalSaved = { scope: this.scope, document: record.document }
+      } else {
+        localStorage.removeItem(key)
+        this.journalSaved = undefined
+      }
       if (this.recovered && this.recovered.key !== key && localStorage.getItem(this.recovered.key) === this.recovered.raw) {
         localStorage.removeItem(this.recovered.key)
       }
@@ -578,11 +662,18 @@ export class SharedDraft {
       if (!this.sessionId.startsWith('zr~')) localStorage.setItem(`dsh.draft-migrated.${this.sessionId}`, '1')
       this.storageError = false
       if (this.failureKind === 'storage' && this.manualRetry === undefined) this.failureKind = undefined
-    } catch { this.storageFailed() }
+      return true
+    } catch {
+      this.storageFailed()
+      return false
+    }
   }
 
   private show(status: View['status']): void {
+    this.lastStatus = status
     if (status === 'synced' && this.dirty) status = 'syncing'
+    if (status === 'synced' && this.restorePending && !this.dirty && !this.incomplete && !this.conflict
+      && !this.sending && !this.storageError && this.controller !== undefined) this.restorePending = false
     if (status === 'synced' || this.conflict || this.sending) this.cancelSave()
     if (this.controller && (this.conflict || this.sending || (status === 'synced' && !this.incomplete && !this.dirty))) this.recovery.clear()
     if (status === 'synced' || status === 'error' || this.storageError || this.sending || this.conflict
@@ -597,15 +688,25 @@ export class SharedDraft {
         const [id] = this.files.ids([row])
         return { ...row, ...(id ? { id } : {}), missing: !this.downloading && !id }
       })
+    const flags = {
+      ...(this.historyScopeValue !== undefined ? { historyScope: this.historyScopeValue } : {}),
+      ...(this.historyError ? { historyError: true } : {}),
+      ...(this.historyLimit ? { historyLimit: true } : {}),
+      ...(this.resolution ? { resolving: true } : {}),
+      ...(this.localSaved ? { localSaved: true } : {}),
+      ...(this.restorePending ? { restorePending: true } : {}),
+    }
     if (this.conflict) {
-      const sent = (this.conflict.sentVersion ?? -1) >= Math.max(0, this.base.version)
-      const extra = additions(decode(this.base.document), this.local)
-      const remote = decode(this.conflict.document)
+      const frozen = this.conflict
+      const sent = (frozen.remote.frame.sentVersion ?? -1) >= Math.max(0, frozen.base.version)
+      const local = decode(frozen.local.document)
+      const remote = decode(frozen.remote.document)
       this.view.set({ status: 'conflict', viewers, reveal: this.reveal, conflict: {
-        local: this.local.draft.text, remote: remote.draft.text, sent,
-        localFiles: this.local.attachments.map(f => f.name), remoteFiles: remote.attachments.map(f => f.name),
-        ...(extra ? { addition: extra.draft.text } : {}),
-      } })
+        local: local.draft.text, remote: remote.draft.text, sent,
+        localFiles: frozen.local.files.map(f => f.name), remoteFiles: frozen.remote.files.map(f => f.name),
+        ...(frozen.additionText !== undefined ? { addition: frozen.additionText } : {}),
+        version: frozen.remote.frame.version,
+      }, ...flags })
       return
     }
     const manual = this.manualRetry
@@ -628,6 +729,7 @@ export class SharedDraft {
       ...(recovering ? { recovering } : {}),
       ...(failureKind !== undefined ? { failureKind } : {}),
       ...(manual !== undefined && next !== 'unknown' ? { manualRetrying: true } : {}),
+      ...flags,
     })
   }
 
@@ -734,7 +836,7 @@ export class SharedDraft {
     if (this.controller && !navigator.onLine && !this.legacy) this.deferSave(this.controller.signal)
     if (this.stopped) return
     this.show(this.controller ? 'syncing' : 'local')
-    if (!this.controller || this.conflict || this.sending || this.recovery.pending) return
+    if (!this.controller || this.conflict || this.resolution || this.sending || this.recovery.pending) return
     const now = Date.now()
     this.saveDeadline ??= now + MAX_SAVE_DELAY
     const delay = Math.max(0, Math.min(SAVE_DELAY, this.saveDeadline - now))
@@ -751,19 +853,19 @@ export class SharedDraft {
   }
 
   private deferSave(signal: AbortSignal): void {
-    if (this.stopped || signal.aborted || this.sending || this.conflict || this.legacy) return
+    if (this.stopped || signal.aborted || this.sending || this.conflict || this.resolution || this.legacy) return
     this.cancelSave()
     this.recovery.schedule(() => {
-      if (this.stopped || signal.aborted || this.sending || this.conflict) return
+      if (this.stopped || signal.aborted || this.sending || this.conflict || this.resolution) return
       if (this.busy) { this.deferSave(signal); return }
       const attempt = ++this.autoAttempt
       this.autoRetrying = true
       // Reconcile lost acknowledgements and concurrent edits before continuing. Never call submit here.
       void this.refresh(signal).then(() => {
         if (this.autoAttempt !== attempt) return
-        if (signal.aborted || this.sending || this.conflict || this.busy) {
+        if (signal.aborted || this.sending || this.conflict || this.resolution || this.busy) {
           this.endAutoRetry()
-          if (!signal.aborted && !this.sending && !this.conflict) this.deferSave(signal)
+          if (!signal.aborted && !this.sending && !this.conflict && !this.resolution) this.deferSave(signal)
           return
         }
         if (this.dirty || this.incomplete) void this.flush().catch(() => {})
@@ -790,6 +892,8 @@ export class SharedDraft {
 
   private storageFailed(): void {
     this.storageError = true
+    this.journalSaved = undefined
+    this.historySaved = undefined
     this.failureKind = 'storage'
     this.endManualRetry()
     this.endAutoRetry()
@@ -801,14 +905,18 @@ export class SharedDraft {
     if (frame.version < Math.max(this.base.version, this.latest?.version ?? -1)) return
     this.latest = frame
     if (this.busy) return
+    if (this.conflict) {
+      if (frame.version > this.conflict.remote.frame.version) {
+        refreshConflictRemote(this.conflict, frame)
+        this.reveal += 1
+      }
+      this.show('conflict')
+      return
+    }
     if (this.sending && frame.sentVersion === this.sending.version) this.sending = undefined
     if (this.sending && frame.version > this.sending.version) {
       // A newer accepted revision cannot prove what happened to this particular input.
-      this.conflict = frame
-      this.endManualRetry()
-      this.failureKind = undefined
-      this.save()
-      this.show('conflict')
+      this.enterConflict(frame)
       return
     }
     if (this.consumedCommand && frame.version > this.base.version && !this.shell.snapshot.draft
@@ -819,20 +927,15 @@ export class SharedDraft {
     const remote = decode(frame.document)
     if (frame.document === encode(this.local)) {
       this.base = frame
-      this.conflict = undefined
-    } else if (!this.dirty && !this.conflict) {
-      this.display(remote)
-      this.local = remote
-      this.base = frame
+    } else if (!this.dirty) {
+      if (await this.replaceClean(frame, remote, signal) !== 'adopted') return
     } else if (frame.version !== this.base.version) {
       const sent = (frame.sentVersion ?? -1) >= Math.max(0, this.base.version)
-      const merged = sent || this.conflict || (this.base.version < 0 && frame.document) ? undefined
+      const merged = sent || (this.base.version < 0 && frame.document) ? undefined
         : merge(decode(this.base.document), this.local, remote)
       if (!merged) {
-        this.conflict = frame
-        this.endManualRetry()
-        this.failureKind = undefined
-        this.show('conflict')
+        this.enterConflict(frame)
+        return
       } else {
         if (encode(merged) !== encode(this.local)) this.display(merged)
         this.local = merged
@@ -846,31 +949,721 @@ export class SharedDraft {
     else this.show('synced')
   }
 
-  /**
-   * Apply the user's conflict resolution against the conflicting Host revision.
-   * @param choice - Keep either side, append the local document or append only its additions.
-   * @returns A promise for restoration and saving, or immediate completion if the choice cannot be applied.
-   */
-  async resolve(choice: Choice): Promise<void> {
-    const frame = this.conflict
-    if (!frame || !this.controller || this.busy) return
-    const remote = decode(frame.document)
-    const extra = additions(decode(this.base.document), this.local)
-    if (choice === 'addition' && !extra) return
-    const doc = choice === 'remote' ? remote : choice === 'local' ? this.local : append(remote, choice === 'addition' && extra ? extra : this.local)
-    const scope = this.scope
-    this.sending = undefined
-    if (scope && choice !== 'remote') {
-      doc.attachments = doc.attachments.map(row => remote.attachments.some(item => item.key === row.key)
-        ? row : this.files.fresh(scope, row))
+  private async replaceClean(frame: DraftFrame, remote: Document, signal: AbortSignal): Promise<'adopted' | 'conflict' | 'aborted'> {
+    const previous = this.local
+    const previousDocument = encode(previous)
+    const previousContent = previous.draft.text !== '' || previous.attachments.length > 0
+    const remoteContent = remote.draft.text !== '' || remote.attachments.length > 0
+    const sent = (frame.sentVersion ?? -1) >= Math.max(0, this.base.version)
+    if (previousContent && !remoteContent && !sent && !this.stashConfirm) {
+      const copies = this.files.copies(previous.attachments)
+      const placeholderOnly = previous.attachments.length > 0 && copies.size === 0 && previous.draft.text === ''
+      if (!placeholderOnly) {
+        let protectedOk = previous.attachments.every(row => copies.has(row.key))
+        if (!protectedOk) {
+          this.markHistoryError()
+        } else if (this.scope) {
+          try {
+            await this.protectHistory(this.scope, [{
+              reason: 'replace', document: previousDocument, version: this.base.version, copies,
+            }])
+          } catch {
+            if (signal.aborted || this.controller?.signal !== signal || this.stopped) return 'aborted'
+            protectedOk = false
+          }
+        } else {
+          protectedOk = false
+          this.markHistoryError()
+        }
+        if (signal.aborted || this.controller?.signal !== signal || this.stopped) return 'aborted'
+        const currentDocument = encode(this.local)
+        if (currentDocument !== previousDocument) {
+          if (currentDocument === frame.document) {
+            this.display(remote)
+            this.local = remote
+            this.base = frame
+            return 'adopted'
+          }
+          this.enterConflict(frame)
+          return 'conflict'
+        }
+        if (!protectedOk) {
+          this.enterConflict(frame)
+          return 'conflict'
+        }
+      }
+    } else if (previousContent && remoteContent) {
+      const copies = this.files.copies(previous.attachments)
+      // A clean replacement is already confirmed on the Host; skip incomplete attachment snapshots
+      // instead of reporting a backup failure for an intermediate remote frame.
+      if (previous.attachments.every(row => copies.has(row.key))) {
+        void this.captureHistory('replace', previousDocument, previous.attachments, this.base.version, copies).catch(() => {})
+      }
     }
-    this.display(doc)
+    this.display(remote)
+    this.local = remote
     this.base = frame
-    this.local = doc
-    this.conflict = undefined
-    await this.restoreFiles(this.controller.signal)
+    return 'adopted'
+  }
+
+  private enterConflict(frame: DraftFrame): void {
+    this.latest = frame
+    if (this.conflict) {
+      if (frame.version > this.conflict.remote.frame.version) {
+        refreshConflictRemote(this.conflict, frame)
+        this.reveal += 1
+        this.show('conflict')
+      }
+      return
+    }
+    const copies = this.files.copies(this.local.attachments)
+    this.conflict = createConflict({
+      base: { version: this.base.version, document: this.base.document },
+      local: { document: encode(this.local), copies },
+      remote: frame,
+      owner: this.owner,
+      scope: this.scope,
+      generation: this.files.generation,
+      writer: this.writer,
+    })
+    this.endManualRetry()
+    this.endAutoRetry()
+    this.failureKind = undefined
     this.save()
-    await this.flush()
+    const frozen = this.conflict
+    void this.captureHistory('conflict', frozen.local.document, frozen.local.files, frozen.base.version,
+      frozen.local.copies).catch(() => {})
+    this.show('conflict')
+  }
+
+  /**
+   * Apply the user's conflict resolution against the frozen conflicting Host revision.
+   * @param choice - Keep either side, append the local document or append only its additions.
+   * @param confirmEmpty - Whether the user confirmed replacing a non-empty Host version with an empty local draft.
+   * @returns A promise that resolves after Host confirmation, attachment completion and local save.
+   */
+  async resolve(choice: DraftResolutionChoice, confirmEmpty = false): Promise<void> {
+    const conflict = this.conflict
+    const controller = this.controller
+    if (!conflict) throw new DraftResolutionError('No draft conflict', 'conflict')
+    if (this.resolution) throw new DraftResolutionError('Draft resolution in progress', 'busy')
+    if (!controller || controller.signal.aborted || this.legacy) {
+      throw new DraftResolutionError('Draft unavailable', 'unavailable')
+    }
+    if (this.busy) throw new DraftResolutionError('Draft busy', 'busy')
+    if (conflict.owner !== this.owner || conflict.scope !== this.scope || conflict.generation !== this.files.generation
+      || conflict.writer !== this.writer) throw new DraftResolutionError('Conflict identity changed', 'unavailable')
+    resolveConflict(conflict, choice, confirmEmpty)
+    const context: ResolutionState = {
+      choice, conflict, confirmEmpty, remoteVersion: conflict.remote.frame.version,
+      remoteDocument: conflict.remote.document, startDocument: encode(this.local), created: [],
+      owner: this.owner, scope: this.scope,
+      generation: this.files.generation, writer: this.writer, controller, lastConfirmed: undefined,
+    }
+    this.cancelSave()
+    this.resolution = context
+    this.show('conflict')
+    try {
+      await this.serial(async () => {
+        this.assertResolution(context)
+        await this.commitResolution(context)
+      })
+      if (this.controller !== controller || this.owner !== context.owner || this.scope !== context.scope) {
+        throw new DraftResolutionError('Draft authorization changed', 'superseded')
+      }
+    } catch (error) {
+      if (this.resolution === context) {
+        this.resolution = undefined
+        if (this.scope) {
+          this.files.release(context.created)
+          this.files.trim(this.scope, this.local.attachments)
+        }
+        this.settleResolutionFailure(context)
+      }
+      throw error
+    }
+  }
+
+  private assertResolution(context: ResolutionState): void {
+    if (this.stopped) throw new DraftResolutionError('Draft closed', 'unavailable')
+    context.controller.signal.throwIfAborted()
+    if (this.resolution !== context || this.controller !== context.controller || this.owner !== context.owner
+      || this.scope !== context.scope || this.files.generation !== context.generation || this.writer !== context.writer
+      || (context.conflict !== undefined && (this.conflict !== context.conflict
+        || this.conflict.remote.frame.version !== context.remoteVersion
+        || this.conflict.remote.document !== context.remoteDocument))) {
+      throw new DraftResolutionError('Draft authorization changed', 'superseded')
+    }
+  }
+
+  private assertInputUnchanged(context: ResolutionState): void {
+    if (encode(this.local) !== context.startDocument) {
+      throw new DraftResolutionError('Draft changed during resolution', 'changed')
+    }
+  }
+
+  private settleResolutionFailure(context: ResolutionState): void {
+    const conflict = context.conflict
+    if (!conflict) return
+    const confirmed = context.lastConfirmed
+    if (confirmed && confirmed.version > conflict.remote.frame.version) {
+      refreshConflictRemote(conflict, confirmed)
+      this.reveal += 1
+    }
+    this.failureKind = undefined
+    if (this.conflict === conflict) {
+      this.save()
+      this.show('conflict')
+    }
+  }
+
+  private async commitResolution(context: ResolutionState): Promise<void> {
+    const conflict = context.conflict
+    const choice = context.choice
+    const scope = context.scope
+    const signal = context.controller.signal
+    if (!conflict || !choice || !scope) throw new DraftResolutionError('Draft unavailable', 'unavailable')
+    this.assertInputUnchanged(context)
+    const target = resolveConflict(conflict, choice, context.confirmEmpty)
+    const targetDocument = encode(target)
+    const currentDocument = encode(this.local)
+    const currentCopies = this.files.copies(this.local.attachments)
+    const frozenLocalDocument = conflict.local.document
+    const frozenRemoteDocument = conflict.remote.document
+    const protect: HistoryCapture[] = []
+    if (choice === 'remote') {
+      if (frozenLocalDocument && frozenLocalDocument !== targetDocument) {
+        protect.push({ reason: 'resolve', document: frozenLocalDocument, rows: conflict.local.files,
+          version: conflict.base.version, copies: conflict.local.copies })
+      }
+    } else if (choice === 'local' && frozenRemoteDocument && frozenRemoteDocument !== targetDocument) {
+      protect.push({ reason: 'resolve', document: frozenRemoteDocument, rows: conflict.remote.files,
+        version: conflict.remote.frame.version })
+    }
+    if (currentDocument && currentDocument !== frozenLocalDocument && currentDocument !== targetDocument) {
+      protect.push({ reason: 'resolve', document: currentDocument, rows: this.local.attachments,
+        version: this.base.version, copies: currentCopies })
+    }
+    await this.protectVersions(protect, context, signal)
+    this.assertResolution(context)
+    this.assertInputUnchanged(context)
+    const prepared = await this.prepareResolutionAttachments(context, target)
+    this.assertResolution(context)
+    this.assertInputUnchanged(context)
+    const state: { document: Document; confirmed: DraftFrame } = {
+      document: prepared, confirmed: conflict.remote.frame,
+    }
+    const identity = this.files.identity
+    const summary = summaryOf(prepared)
+    if (choice === 'remote' || encode(prepared) === frozenRemoteDocument) {
+      // The chosen document already matches Host intent: revalidate without creating a revision.
+      const reply = await this.rpc.readDraft({ sessionId: this.sessionId }, signal)
+      this.assertResolution(context)
+      if (!reply.ok) this.failure(reply.error, signal)
+      const frame = this.validate(reply.value)
+      context.lastConfirmed = frame
+      if (frame.document !== encode(prepared)) throw new DraftResolutionError('Remote draft changed', 'superseded')
+      state.confirmed = frame
+      this.assertInputUnchanged(context)
+    } else {
+      const result = await this.rpc.writeDraft({ sessionId: this.sessionId, ...identity,
+        version: conflict.remote.frame.version, document: encode(prepared), summary,
+        attachmentCount: prepared.attachments.length }, signal)
+      this.assertResolution(context)
+      if (!result.ok) this.failure(result.error, signal)
+      const frame = this.validate(result.value)
+      context.lastConfirmed = frame
+      if (frame.document !== encode(prepared)) throw new DraftResolutionError('Remote draft changed', 'superseded')
+      state.confirmed = frame
+      this.assertInputUnchanged(context)
+    }
+    for (let index = 0; index < state.document.attachments.length; index += 1) {
+      await this.uploadResolutionRow(context, state, index, signal)
+      this.assertResolution(context)
+      this.assertInputUnchanged(context)
+    }
+    this.assertInputUnchanged(context)
+    if (state.confirmed.document !== encode(state.document)) {
+      context.lastConfirmed = state.confirmed
+      throw new DraftResolutionError('Draft confirmation mismatch', 'superseded')
+    }
+    const before = {
+      local: this.local,
+      base: this.base,
+      sending: this.sending,
+      unconfirmed: this.unconfirmedWriteVersion,
+      consumed: this.consumedCommand,
+    }
+    this.local = state.document
+    this.base = state.confirmed
+    if (!this.latest || state.confirmed.version >= this.latest.version) this.latest = state.confirmed
+    this.conflict = undefined
+    this.sending = undefined
+    this.unconfirmedWriteVersion = undefined
+    this.consumedCommand = false
+    this.failureKind = undefined
+    this.endManualRetry()
+    this.endAutoRetry()
+    if (!this.save()) {
+      this.local = before.local
+      this.base = before.base
+      this.sending = before.sending
+      this.unconfirmedWriteVersion = before.unconfirmed
+      this.consumedCommand = before.consumed
+      this.conflict = conflict
+      throw new DraftResolutionError('Draft local save failed', 'unavailable')
+    }
+    this.resolution = undefined
+    this.display(state.document)
+    this.files.trim(scope, state.document.attachments)
+    if (this.historyLimit) this.historyLimit = false
+    this.show('synced')
+  }
+
+  private async protectVersions(entries: readonly HistoryCapture[], context: ResolutionState,
+    signal: AbortSignal): Promise<void> {
+    const scope = context.scope
+    if (!scope) return
+    const prepared: ProtectionEntry[] = []
+    for (const entry of entries) {
+      if (!entry.document) continue
+      const available = entry.copies
+      let copies: ReadonlyMap<string, Blob>
+      if (available !== undefined && entry.rows.every(row => available.has(row.key))) {
+        copies = available
+      } else {
+        await this.ensureProtectionFiles(entry.rows, context, signal)
+        copies = this.files.copies(entry.rows)
+      }
+      const missing = entry.rows.filter(row => !copies.has(row.key))
+      if (missing.length) {
+        this.markHistoryError()
+        throw new DraftResolutionError('Missing attachment copy', 'missing')
+      }
+      prepared.push({ reason: entry.reason, document: entry.document, version: entry.version, copies })
+    }
+    if (prepared.length === 0) return
+    await this.protectHistory(scope, prepared)
+    this.assertResolution(context)
+  }
+
+  private async ensureProtectionFiles(rows: readonly SharedFile[], context: ResolutionState, signal: AbortSignal): Promise<void> {
+    const scope = context.scope
+    if (!scope) return
+    for (const row of rows) {
+      if (this.files.has(row) || !row.blobId) continue
+      try {
+        await this.files.restore(scope, row, signal, () => true)
+      } catch (error) {
+        throw new DraftResolutionError('Missing attachment', 'missing', { cause: error })
+      }
+      this.assertResolution(context)
+    }
+  }
+
+  private async prepareResolutionAttachments(context: ResolutionState, target: Document): Promise<Document> {
+    const scope = context.scope
+    const signal = context.controller.signal
+    if (!scope) throw new DraftResolutionError('Draft unavailable', 'unavailable')
+    const remoteKeys = new Set(context.conflict?.remote.files.map(row => row.key) ?? [])
+    const frozenCopies = context.conflict?.local.copies
+    const rows: SharedFile[] = []
+    for (const row of target.attachments) {
+      if (context.choice === 'remote' || remoteKeys.has(row.key)) {
+        if (!this.files.has(row) && row.blobId) {
+          try {
+            await this.files.restore(scope, row, signal, () => true)
+          } catch (error) {
+            throw new DraftResolutionError('Missing attachment', 'missing', { cause: error })
+          }
+          this.assertResolution(context)
+          this.assertInputUnchanged(context)
+        }
+        if (!this.files.has(row)) {
+          if (!row.blobId) throw new DraftResolutionError('Attachment pending', 'pending')
+          throw new DraftResolutionError('Missing attachment', 'missing')
+        }
+        rows.push(row)
+      } else {
+        if (!this.files.has(row)) {
+          const frozen = frozenCopies?.get(row.key)
+          if (frozen && frozen.size === row.size) {
+            const temporary: SharedFile = { ...row, blobId: row.key, loaded: row.size }
+            this.files.adoptCopies([temporary], new Map([[row.key, frozen]]))
+            if (this.files.has(temporary)) {
+              for (const id of this.files.ids([temporary])) context.created.push(id)
+            }
+          } else if (row.blobId) {
+            try {
+              await this.files.restore(scope, row, signal, () => true)
+            } catch (error) {
+              throw new DraftResolutionError('Missing attachment', 'missing', { cause: error })
+            }
+            this.assertResolution(context)
+            this.assertInputUnchanged(context)
+          }
+        }
+        if (!this.files.has(row)) throw new DraftResolutionError('Missing attachment', 'missing')
+        rows.push(this.files.fresh(scope, row))
+      }
+    }
+    return { ...target, attachments: rows }
+  }
+
+  private async uploadResolutionRow(context: ResolutionState, state: { document: Document; confirmed: DraftFrame },
+    index: number, signal: AbortSignal): Promise<void> {
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const row = state.document.attachments[index]
+      if (!row || row.blobId) return
+      this.assertResolution(context)
+      this.assertInputUnchanged(context)
+      if (!this.files.has(row)) throw new DraftResolutionError('Missing attachment', 'missing')
+      const upload = await this.files.upload(row, signal, () => true, async (loaded) => {
+        this.assertResolution(context)
+        this.assertInputUnchanged(context)
+        const rows = state.document.attachments.map((item, i) => i === index
+          ? { ...item, loaded, blobId: loaded === item.size ? item.key : '' } : item)
+        const next = encode({ ...state.document, attachments: rows })
+        const reply = await this.rpc.writeDraft({
+          sessionId: this.sessionId, ...this.files.identity, version: state.confirmed.version,
+          document: next, summary: summaryOf(state.document), attachmentCount: rows.length,
+        }, signal)
+        this.assertResolution(context)
+        if (!reply.ok) this.failure(reply.error, signal)
+        const host = this.validate(reply.value)
+        context.lastConfirmed = host
+        if (host.document !== next) throw new DraftResolutionError('Remote draft changed', 'superseded')
+        state.confirmed = host
+        state.document = { ...state.document, attachments: rows }
+        this.assertInputUnchanged(context)
+      })
+      if (!upload) {
+        const updated = state.document.attachments[index]
+        if (!updated?.blobId || !this.files.has(updated)) {
+          throw new DraftResolutionError('Attachment upload incomplete', 'pending')
+        }
+        return
+      }
+      await new Promise<void>((resolve, reject) => {
+        const abort = (): void => {
+          try {
+            signal.throwIfAborted()
+          } catch (error) {
+            reject(error instanceof Error ? error : new DraftResolutionError('Draft unavailable', 'unavailable', { cause: error }))
+          }
+        }
+        if (signal.aborted) { abort(); return }
+        signal.addEventListener('abort', abort, { once: true })
+        upload.done.then(
+          () => { signal.removeEventListener('abort', abort); resolve() },
+          (error: unknown) => {
+            signal.removeEventListener('abort', abort)
+            reject(error instanceof Error ? error : new DraftResolutionError('Draft upload failed', 'unavailable', { cause: error }))
+          },
+        )
+      })
+      this.assertResolution(context)
+      this.assertInputUnchanged(context)
+    }
+    const updated = state.document.attachments[index]
+    if (!updated?.blobId || !this.files.has(updated)) {
+      throw new DraftResolutionError('Attachment upload incomplete', 'pending')
+    }
+  }
+
+  private get historyScopeValue(): string | undefined {
+    return this.scope !== undefined && this.owner !== undefined && !this.legacy && this.controller !== undefined
+      ? this.scope : undefined
+  }
+
+  private get localSaved(): boolean {
+    const scope = this.scope
+    const document = encode(this.local)
+    if (!scope || !document || this.storageError) return false
+    if (this.local.attachments.length === 0 && this.journalSaved?.scope === scope && this.journalSaved.document === document) {
+      return true
+    }
+    return this.historySaved?.scope === scope && this.historySaved.document === document
+  }
+
+  private republish(): void { this.show(this.lastStatus) }
+
+  private writeHistory(scope: string, reason: DraftHistoryReason, document: string, version: number,
+    copies: ReadonlyMap<string, Blob>): Promise<void> {
+    if (!document) return Promise.resolve()
+    const run = this.historyQueue.then(() => this.persistHistory(scope, reason, document, version, copies))
+    this.historyQueue = run.then(() => {}, () => {})
+    return run
+  }
+
+  private async persistHistory(scope: string, reason: DraftHistoryReason, document: string, version: number,
+    copies: ReadonlyMap<string, Blob>): Promise<void> {
+    const last = this.historyLast
+    if (last?.scope === scope && last.document === document && Date.now() - last.at < HISTORY_DEDUPE_WINDOW) return
+    try {
+      await saveDraftHistory(scope, { reason, document, version, writer: this.writer }, copies)
+      this.noteHistorySaved(scope, [document])
+    } catch (error) {
+      this.noteHistoryFailure(scope, error)
+      throw error
+    }
+  }
+
+  private protectHistory(scope: string, entries: readonly ProtectionEntry[]): Promise<void> {
+    const prepared = entries.filter(entry => entry.document !== '')
+    if (prepared.length === 0) return Promise.resolve()
+    const run = this.historyQueue.then(() => this.persistProtection(scope, prepared))
+    this.historyQueue = run.then(() => {}, () => {})
+    return run
+  }
+
+  private async persistProtection(scope: string, entries: readonly ProtectionEntry[]): Promise<void> {
+    try {
+      if (entries.length === 1) {
+        const [single] = entries
+        if (single) {
+          await saveDraftHistory(scope, {
+            reason: single.reason, document: single.document, version: single.version, writer: this.writer,
+          }, single.copies)
+        }
+      } else {
+        await saveDraftHistoryBatch(scope, entries.map(entry => ({
+          entry: { reason: entry.reason, document: entry.document, version: entry.version, writer: this.writer },
+          copies: entry.copies,
+        })))
+      }
+      this.noteHistorySaved(scope, entries.map(entry => entry.document))
+    } catch (error) {
+      this.noteHistoryFailure(scope, error)
+      throw error
+    }
+  }
+
+  private noteHistorySaved(scope: string, documents: readonly string[]): void {
+    if (this.scope !== scope) return
+    const last = documents[documents.length - 1]
+    if (last === undefined) return
+    const current = encode(this.local)
+    const chosen = documents.includes(current) ? current : last
+    const changed = this.historySaved?.scope !== scope || this.historySaved.document !== chosen
+    this.historySaved = { scope, document: chosen }
+    this.historyLast = { scope, document: last, at: Date.now() }
+    const cleared = this.historyError || this.historyLimit
+    this.historyError = false
+    this.historyLimit = false
+    if (changed || cleared) this.republish()
+  }
+
+  private noteHistoryFailure(scope: string, error: unknown): void {
+    if (this.scope !== scope) return
+    this.historySaved = undefined
+    if (error instanceof DraftHistoryError && error.code === 'limit') {
+      this.historyLimit = true
+      this.historyError = false
+    } else {
+      this.historyError = true
+      this.historyLimit = false
+    }
+    this.republish()
+  }
+
+  private markHistoryError(): void {
+    this.historySaved = undefined
+    this.historyError = true
+    this.historyLimit = false
+    this.republish()
+  }
+
+  private captureHistory(reason: DraftHistoryReason, document: string, rows: readonly SharedFile[], version: number,
+    copies?: ReadonlyMap<string, Blob>): Promise<void> {
+    const scope = this.scope
+    if (this.historyScopeValue === undefined || !document || !scope) return Promise.resolve()
+    return this.writeHistory(scope, reason, document, version, copies ?? this.files.copies(rows))
+  }
+
+  private signalAborted(signal: AbortSignal): boolean { return signal.aborted }
+
+  private captureDisconnect(): void {
+    const scope = this.scope
+    if (!scope || this.legacy || this.owner === undefined) return
+    const document = encode(this.local)
+    if (!document) return
+    if (!this.dirty && !this.conflict && !this.sending && !this.incomplete) return
+    const copies = this.files.copies(this.local.attachments)
+    void this.writeHistory(scope, 'disconnect', document, this.base.version, copies).catch(() => {})
+  }
+
+  private captureRevoke(): void {
+    const scope = this.scope
+    if (!scope || this.legacy || this.owner === undefined) return
+    const document = encode(this.local)
+    if (!document) return
+    const copies = this.files.copies(this.local.attachments)
+    void this.writeHistory(scope, 'revoke', document, this.base.version, copies).catch(() => {})
+  }
+
+  private recordHistoryFailure(context: ResolutionState, error: unknown): void {
+    const scope = context.scope
+    if (!scope || this.scope !== scope || this.controller !== context.controller) return
+    if (error instanceof DraftHistoryError && error.code === 'incomplete') return
+    this.markHistoryError()
+  }
+
+  /**
+   * List locally stored snapshots for the currently authorized draft scope.
+   * @returns Retained snapshots newest first, with missing attachment counts when bytes are incomplete.
+   */
+  async listHistory(): Promise<DraftHistoryEntry[]> {
+    const controller = this.controller
+    const scope = this.scope
+    if (!controller || controller.signal.aborted || !scope || this.legacy) {
+      throw new DraftResolutionError('History unavailable', 'unavailable')
+    }
+    try {
+      await this.historyQueue
+      if (this.controller !== controller || this.scope !== scope || this.signalAborted(controller.signal)) {
+        throw new DraftResolutionError('Draft authorization changed', 'unavailable')
+      }
+      const entries = await listDraftHistory(scope)
+      if (this.controller !== controller || this.scope !== scope || this.signalAborted(controller.signal)) {
+        throw new DraftResolutionError('Draft authorization changed', 'unavailable')
+      }
+      if (this.historyError) {
+        this.historyError = false
+        this.republish()
+      }
+      return entries
+    } catch (error) {
+      if (error instanceof DraftResolutionError) throw error
+      if (this.controller === controller && this.scope === scope) {
+        this.markHistoryError()
+      }
+      throw error
+    }
+  }
+
+  /**
+   * Restore a locally stored snapshot as a new local edit after protecting the selected history and current input.
+   * Rejects with a `DraftResolutionError` whose reason is `applied-unsynced` when the restored draft was adopted
+   * locally but synchronization could not be confirmed.
+   * @param id - Snapshot identifier returned by listHistory.
+   * @returns A promise that resolves after the current input is protected, the restored draft is adopted, and sync is confirmed.
+   */
+  async restoreHistory(id: string): Promise<void> {
+    const controller = this.controller
+    const scope = this.scope
+    if (!controller || controller.signal.aborted || !scope || this.legacy) {
+      throw new DraftResolutionError('History unavailable', 'unavailable')
+    }
+    if (this.base.version < 0) throw new DraftResolutionError('Draft unavailable', 'unavailable')
+    if (this.conflict) throw new DraftResolutionError('Draft conflict pending', 'conflict')
+    if (this.resolution) throw new DraftResolutionError('Draft resolution in progress', 'busy')
+    if (this.sending) throw new DraftResolutionError('Draft send pending', 'busy')
+    if (this.transferring) throw new DraftResolutionError('Draft transferring', 'busy')
+    if (this.busy) throw new DraftResolutionError('Draft busy', 'busy')
+    const context: ResolutionState = {
+      choice: undefined, conflict: undefined, confirmEmpty: false, remoteVersion: undefined, remoteDocument: undefined,
+      startDocument: encode(this.local), created: [], owner: this.owner, scope, generation: this.files.generation,
+      writer: this.writer, controller, lastConfirmed: undefined,
+    }
+    const previousStatus = this.lastStatus
+    this.cancelSave()
+    this.resolution = context
+    this.show('syncing')
+    try {
+      await this.serial(async () => {
+        this.assertResolution(context)
+        let record
+        try {
+          record = await readDraftHistory(scope, id)
+        } catch (error) {
+          this.recordHistoryFailure(context, error)
+          throw error
+        }
+        this.assertResolution(context)
+        this.assertInputUnchanged(context)
+        if (!record) throw new DraftResolutionError('History entry unavailable', 'missing')
+        const doc = decode(record.entry.document)
+        for (const row of doc.attachments) {
+          const blob = record.copies.get(row.key)
+          if (!blob || blob.size !== row.size) {
+            throw new DraftResolutionError('Missing attachment', 'missing')
+          }
+        }
+        const currentDocument = context.startDocument
+        const protect: HistoryCapture[] = [{
+          reason: 'restore', document: record.entry.document, rows: doc.attachments,
+          version: record.entry.version, copies: record.copies,
+        }]
+        if (currentDocument) {
+          const copies = this.files.copies(this.local.attachments)
+          protect.push({ reason: 'restore', document: currentDocument, rows: this.local.attachments,
+            version: this.base.version, copies })
+        }
+        await this.protectVersions(protect, context, controller.signal)
+        this.assertResolution(context)
+        this.assertInputUnchanged(context)
+        const tempRows: SharedFile[] = []
+        const tempCopies = new Map<string, Blob>()
+        for (const row of doc.attachments) {
+          const blob = record.copies.get(row.key)
+          if (!blob || blob.size !== row.size) throw new DraftResolutionError('Missing attachment', 'missing')
+          const tempKey = randomUUID()
+          tempRows.push({ ...row, key: tempKey, blobId: tempKey, loaded: row.size })
+          tempCopies.set(tempKey, blob)
+        }
+        const staged: SharedFile[] = []
+        try {
+          this.files.adoptCopies(tempRows, tempCopies)
+          for (const row of tempRows) {
+            if (!this.files.has(row)) throw new DraftResolutionError('Cannot restore attachment', 'missing')
+            staged.push(this.files.fresh(scope, row))
+          }
+          if (staged.some(row => !this.files.has(row))) {
+            throw new DraftResolutionError('Cannot restore attachments', 'missing')
+          }
+        } catch (error) {
+          this.files.release([...new Set(this.files.ids([...tempRows, ...staged]))])
+          this.files.trim(scope, this.local.attachments)
+          throw error
+        }
+        const nextDoc: Document = { ...doc, attachments: staged }
+        const beforeLocal = this.local
+        this.local = nextDoc
+        if (!this.save()) {
+          this.local = beforeLocal
+          this.files.release(this.files.ids(staged))
+          this.files.trim(scope, beforeLocal.attachments)
+          throw new DraftResolutionError('Draft local save failed', 'unavailable')
+        }
+        this.display(nextDoc)
+        this.files.trim(scope, staged)
+      })
+    } catch (error) {
+      if (this.resolution === context) {
+        this.resolution = undefined
+        this.show(previousStatus)
+      }
+      throw error
+    }
+    if (this.resolution !== context) throw new DraftResolutionError('Draft authorization changed', 'superseded')
+    this.resolution = undefined
+    this.restorePending = true
+    this.show(this.controller ? 'syncing' : 'local')
+    try {
+      await this.flush()
+    } catch (error) {
+      if (this.scope === scope && this.controller === controller) {
+        this.restorePending = true
+        this.republish()
+      }
+      if (error instanceof DraftResolutionError && error.reason === 'applied-unsynced') throw error
+      throw new DraftResolutionError('Draft restored locally but not synchronized', 'applied-unsynced', { cause: error })
+    }
+    if (this.historyLimit) {
+      this.historyLimit = false
+      this.republish()
+    }
   }
 
   /**
@@ -878,7 +1671,7 @@ export class SharedDraft {
    * @param key - Stable key of the missing attachment.
    */
   removeMissing(key: string): void {
-    if (this.busy || this.sending || this.conflict) return
+    if (this.busy || this.sending || this.conflict || this.resolution) return
     this.local = { ...this.local, attachments: this.local.attachments.filter(row => row.key !== key || this.files.has(row)) }
     this.save()
     this.schedule()
@@ -889,7 +1682,8 @@ export class SharedDraft {
     const { version, document } = this.base
     if (!this.owner || !this.scope || this.legacy || this.stopped || this.storageError || this.recovered) return false
     if (version < 0 || this.latest?.version !== version || (this.streamed?.version ?? -1) > version
-      || (this.unconfirmedWriteVersion ?? -1) >= version || this.conflict || this.sending || this.retrying) return false
+      || (this.unconfirmedWriteVersion ?? -1) >= version || this.conflict || this.resolution || this.sending
+      || this.retrying) return false
     if (this.busy || this.queue || this.shell.adopting || this.applying || this.compositionTimer !== undefined
       || this.shell.snapshot.phase !== 'plain') return false
     if (this.hiddenImages.length || this.shell.snapshot.attachmentIds.length || this.local.attachments.length) return false
@@ -939,6 +1733,7 @@ export class SharedDraft {
   async flush(): Promise<void> {
     const signal = this.controller?.signal
     if (!signal) throw new Error('Draft unavailable')
+    if (this.resolution) throw new DraftPending('Draft conflict resolution in progress')
     await this.ready
     signal.throwIfAborted()
     if (this.legacy) {
@@ -948,6 +1743,7 @@ export class SharedDraft {
     const waiting: { done: Promise<void>; key: string }[] = []
     await this.serial(async () => {
       signal.throwIfAborted()
+      if (this.resolution) throw new DraftPending('Draft conflict resolution in progress')
       if (this.conflict || this.base.version < 0 || this.shell.editor.isComposing() || this.compositionTimer !== undefined
         || (this.sending && !this.retrying)) {
         throw new DraftPending('Draft not synchronized')
@@ -1079,15 +1875,16 @@ export class SharedDraft {
           const frame = this.validate(draft)
           // An explicit replacement must not silently merge keystrokes entered while the RPC was pending.
           if (this.dirty && frame.document !== encode(this.local)) {
-            this.latest = this.conflict = frame
-            this.endManualRetry()
-            this.failureKind = undefined
-            this.save()
-            this.show('conflict')
+            this.enterConflict(frame)
             return
           }
           if (copies?.size && !this.stopped && !this.busy) this.files.adoptCopies(decode(frame.document).attachments, copies)
-          await this.receive(frame, authorization)
+          this.stashConfirm = true
+          try {
+            await this.receive(frame, authorization)
+          } finally {
+            this.stashConfirm = false
+          }
           if (!this.dirty && !this.conflict && this.base.version === frame.version) this.files.trim(scope, this.local.attachments)
         }) })
     } catch (error) {

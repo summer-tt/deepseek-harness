@@ -21,6 +21,18 @@ import { zh } from '../src/client/locales.ts'
 import { queueEditImages } from '../src/client/queue/edit-images.ts'
 import { ConversationController } from '../src/client/service.ts'
 
+// jsdom has no IndexedDB; conflict backups must succeed without installing a global fake
+// that would also intercept the native file cache used by queue edit images.
+vi.mock('../src/client/input/draft-history.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/client/input/draft-history.ts')>()
+  return {
+    ...actual,
+    saveDraftHistory: vi.fn(async () => {}),
+    listDraftHistory: vi.fn(async () => []),
+    readDraftHistory: vi.fn(async () => undefined),
+  }
+})
+
 interface Attachment {
   key: string
   blobId: string
@@ -3046,6 +3058,7 @@ describe('trusted directory scope during draft continuity', () => {
     continuityEpoch: 'same-share', cacheEpoch: 'cache-1', cacheRevision: 1,
   }
   const suspended: SessionHistoryRoute = { ...route, available: false, suspended: true }
+  const hostRef = { providerId: 'zen', hostId: '1234abcd' }
   const REFERENCED = brandString<SessionId>('zr~1234abcd~referenced-session')
 
   function sessionDraft(prefix: string): DraftSnapshot {
@@ -3085,9 +3098,19 @@ describe('trusted directory scope during draft continuity', () => {
 
   async function scoped(peer: ReturnType<typeof host>) {
     const c = await client(peer, false)
-    const directory = { scope: 'scope-1' as string | undefined }
+    const directory = { scope: 'scope-1' as string | undefined, generation: 1 }
+    const changes = createSnapshotStore(0)
+    const publish = () => { changes.set(changes.getSnapshot() + 1) }
     c.runtime.ctx.provide('sessionHosts', {
-      forSession: (id: SessionId) => id === c.id && directory.scope !== undefined ? { draftScope: directory.scope } : undefined,
+      forSession: (id: SessionId) => id === c.id && directory.scope !== undefined
+        ? { ref: hostRef, draftScope: directory.scope } : undefined,
+      directory: {
+        getSnapshot: () => ({
+          hosts: directory.scope === undefined ? []
+            : [{ ref: hostRef, generation: directory.generation }],
+        }),
+        subscribe: (listener: () => void) => changes.subscribe(listener),
+      },
     } as never)
     const reads = peer.rpc.readDraft.mock.calls.length
     c.hub.authorizeDraftRoute(route)
@@ -3096,7 +3119,7 @@ describe('trusted directory scope during draft continuity', () => {
       expect(c.shell.sharedDraft!.view.getSnapshot().status).toBe('synced')
       expect(peer.readers).toBe(1)
     })
-    return { ...c, directory }
+    return { ...c, directory, publish }
   }
 
   async function suspend(c: Awaited<ReturnType<typeof scoped>>, peer: ReturnType<typeof host>) {
@@ -3196,7 +3219,7 @@ describe('trusted directory scope during draft continuity', () => {
     await send(c, peer, draft, false)
   })
 
-  it.each(['scope', 'owner', 'host', 'cacheEpoch', 'cacheRevision', 'continuity', 'no continuity', 'revoked', 'removed', 'side'] as const)(
+  it.each(['scope', 'owner', 'host', 'removed', 'side'] as const)(
     'does not reuse a confirmed directory scope across %s', async (change) => {
       const { peer, saved } = seedHost(1)
       const c = await scoped(peer)
@@ -3215,18 +3238,6 @@ describe('trusted directory scope during draft continuity', () => {
         expect(peer.rpc.readDraft.mock.calls.length).toBe(reads)
         expect(peer.rpc.writeDraft).not.toHaveBeenCalled()
         return
-      } else if (change === 'cacheEpoch') {
-        c.hub.authorizeDraftRoute({ ...route, routeEpoch: 'resumed-1', cacheEpoch: 'cache-2' })
-      } else if (change === 'cacheRevision') {
-        c.hub.authorizeDraftRoute({ ...route, routeEpoch: 'resumed-1', cacheRevision: 2 })
-      } else if (change === 'continuity') {
-        c.hub.authorizeDraftRoute({ ...route, routeEpoch: 'resumed-1', continuityEpoch: 'other-share' })
-      } else if (change === 'no continuity') {
-        c.hub.authorizeDraftRoute({ serverId: '1234abcd', routeEpoch: 'fresh', available: true, cacheEpoch: 'cache-1', cacheRevision: 1 })
-      } else if (change === 'revoked') {
-        c.hub.authorizeDraftRoute({ ...route, available: false })
-        expect(c.shell.snapshot.draft).toBe('')
-        c.hub.authorizeDraftRoute({ ...route, routeEpoch: 'resumed-1' })
       } else if (change === 'removed') {
         c.hub.removed(c.id)
         expect(c.shell.snapshot.draft).toBe('')
@@ -3251,4 +3262,243 @@ describe('trusted directory scope during draft continuity', () => {
       expect(peer.rpc.writeDraft).not.toHaveBeenCalled()
     },
   )
+
+  it.each(['cacheEpoch', 'cacheRevision', 'continuity', 'no continuity'] as const)(
+    'isolates a confirmed directory scope across %s and recovers the journal only after a fresh directory confirmation',
+    async (change) => {
+      const { peer, saved } = seedHost(1)
+      const c = await scoped(peer)
+      await suspend(c, peer)
+      c.shell.setDraft('本地未保存')
+      const reads = peer.rpc.readDraft.mock.calls.length
+      const next: SessionHistoryRoute = change === 'cacheEpoch'
+        ? { ...route, routeEpoch: 'resumed-1', cacheEpoch: 'cache-2' }
+        : change === 'cacheRevision'
+          ? { ...route, routeEpoch: 'resumed-1', cacheRevision: 2 }
+          : change === 'continuity'
+            ? { ...route, routeEpoch: 'resumed-1', continuityEpoch: 'other-share' }
+            : { serverId: '1234abcd', routeEpoch: 'fresh', available: true, cacheEpoch: 'cache-1', cacheRevision: 1 }
+      c.directory.scope = 'scope-1'
+      c.hub.authorizeDraftRoute(next)
+      // The route just switched; the directory still returns the previous adapter and must not authorize.
+      await c.runtime.flush()
+      expect(c.shell.snapshot.draft).toBe('')
+      expect(c.shell.sharedDraft!.hasContent).toBe(false)
+      expect(peer.rpc.readDraft.mock.calls.length).toBe(reads)
+      expect(peer.rpc.writeDraft).not.toHaveBeenCalled()
+      c.shell.submit('queue', 'click')
+      await c.runtime.flush()
+      expect(c.prompt).not.toHaveBeenCalled()
+      // A notification whose Host generation did not advance is still the retired adapter.
+      c.publish()
+      await c.runtime.flush()
+      expect(c.shell.snapshot.draft).toBe('')
+      expect(peer.rpc.readDraft.mock.calls.length).toBe(reads)
+      // The provider publishes a new observation generation with the same formal scope.
+      c.directory.generation = 2
+      c.publish()
+      await vi.waitFor(() => {
+        expect(peer.rpc.readDraft.mock.calls.length).toBeGreaterThan(reads)
+        expect(c.shell.snapshot.draft).toBe('本地未保存')
+      })
+      expect(peer.rpc.writeDraft).not.toHaveBeenCalled()
+      expect(c.shell.snapshot.draft).not.toBe(saved.text)
+      await c.shell.sharedDraft!.flush()
+      expect(peer.rpc.writeDraft).toHaveBeenCalledOnce()
+      expect(peer.rpc.writeDraft.mock.calls[0]![0]).toMatchObject({ version: 1, draftGeneration: peer.generation })
+      expect(contents(peer.current).draft.text).toBe('本地未保存')
+      expect(c.prompt).not.toHaveBeenCalled()
+    },
+  )
+
+  it('reads only the new scope when the directory rotates after a route replacement', async () => {
+    const { peer, saved } = seedHost(1)
+    const c = await scoped(peer)
+    await suspend(c, peer)
+    c.shell.setDraft('本地未保存')
+    const reads = peer.rpc.readDraft.mock.calls.length
+    c.hub.authorizeDraftRoute({ ...route, routeEpoch: 'resumed-1', cacheEpoch: 'cache-2' })
+    c.directory.scope = 'scope-2'
+    c.directory.generation = 2
+    c.publish()
+    await vi.waitFor(() => {
+      expect(peer.rpc.readDraft.mock.calls.length).toBeGreaterThan(reads)
+      expect(c.shell.snapshot.draft).toBe(saved.text)
+    })
+    expect(peer.rpc.writeDraft).not.toHaveBeenCalled()
+    c.shell.setDraft('新身份编辑')
+    await c.shell.sharedDraft!.flush()
+    expect(peer.rpc.writeDraft).toHaveBeenCalledOnce()
+    expect(contents(peer.current).draft.text).toBe('新身份编辑')
+  })
+
+  it('hides the draft on explicit revocation and refuses a route fallback without a formal directory', async () => {
+    const { peer } = seedHost(1)
+    const c = await scoped(peer)
+    await suspend(c, peer)
+    c.shell.setDraft('本地未保存')
+    const reads = peer.rpc.readDraft.mock.calls.length
+    c.hub.authorizeDraftRoute({ ...route, available: false })
+    expect(c.shell.snapshot.draft).toBe('')
+    expect(c.shell.sharedDraft!.hasContent).toBe(false)
+    c.hub.authorizeDraftRoute({ ...route, routeEpoch: 'resumed-1' })
+    await c.runtime.flush()
+    expect(peer.rpc.readDraft.mock.calls.length).toBe(reads)
+    expect(c.shell.snapshot.draft).toBe('')
+    expect(peer.rpc.writeDraft).not.toHaveBeenCalled()
+    // Full identical authorization may verify the original identity and generation again.
+    c.directory.scope = 'scope-1'
+    c.directory.generation = 2
+    c.publish()
+    await vi.waitFor(() => {
+      expect(peer.rpc.readDraft.mock.calls.length).toBeGreaterThan(reads)
+      expect(c.shell.snapshot.draft).toBe('本地未保存')
+    })
+    await c.shell.sharedDraft!.flush()
+    expect(peer.rpc.writeDraft).toHaveBeenCalledOnce()
+    expect(contents(peer.current).draft.text).toBe('本地未保存')
+  })
+
+  it('reads only the re-paired scope after explicit revocation and reauthorization', async () => {
+    const { peer, saved } = seedHost(1)
+    const c = await scoped(peer)
+    await suspend(c, peer)
+    c.shell.setDraft('本地未保存')
+    const reads = peer.rpc.readDraft.mock.calls.length
+    c.hub.authorizeDraftRoute({ ...route, available: false })
+    expect(c.shell.snapshot.draft).toBe('')
+    c.hub.authorizeDraftRoute({ ...route, routeEpoch: 'resumed-1' })
+    await c.runtime.flush()
+    expect(c.shell.snapshot.draft).toBe('')
+    expect(peer.rpc.readDraft.mock.calls.length).toBe(reads)
+    c.directory.scope = 'scope-2'
+    c.directory.generation = 2
+    c.publish()
+    await vi.waitFor(() => {
+      expect(peer.rpc.readDraft.mock.calls.length).toBeGreaterThan(reads)
+      expect(c.shell.snapshot.draft).toBe(saved.text)
+    })
+    expect(peer.rpc.writeDraft).not.toHaveBeenCalled()
+    c.shell.setDraft('新身份文字')
+    await c.shell.sharedDraft!.flush()
+    expect(peer.rpc.writeDraft).toHaveBeenCalledOnce()
+    expect(contents(peer.current).draft.text).toBe('新身份文字')
+  })
+
+  it('does not restore a parked formal draft before the directory confirms and generation verifies', async () => {
+    const { peer } = seedHost(1)
+    const c = await scoped(peer)
+    await suspend(c, peer)
+    c.shell.setDraft('停放旧编辑')
+    c.release()
+    await c.runtime.flush()
+    c.directory.scope = 'scope-1'
+    c.hub.authorizeDraftRoute({ ...route, routeEpoch: 'resumed-1', cacheEpoch: 'cache-2' })
+    const reference = c.runtime.sessions.retain(c.id)
+    onTestFinished(() => { reference.release() })
+    await reference.ready
+    const next = c.hub.shellFor(reference.binding)
+    await c.runtime.flush()
+    expect(next.snapshot.draft).toBe('')
+    const reads = peer.rpc.readDraft.mock.calls.length
+    expect(peer.rpc.writeDraft).not.toHaveBeenCalled()
+    c.directory.generation = 2
+    c.publish()
+    await vi.waitFor(() => {
+      expect(peer.rpc.readDraft.mock.calls.length).toBeGreaterThan(reads)
+      expect(next.snapshot.draft).toBe('停放旧编辑')
+    })
+    await next.sharedDraft!.flush()
+    expect(contents(peer.current).draft.text).toBe('停放旧编辑')
+  })
+
+  it('prefers journal verification over a parked draft when the Host generation changed', async () => {
+    const { peer } = seedHost(1)
+    const c = await scoped(peer)
+    c.shell.setDraft('旧生成编辑')
+    await suspend(c, peer)
+    c.release()
+    await c.runtime.flush()
+    peer.advance({ generation: randomUUID(), document: documentOf('新生成内容'), summary: '新生成内容', attachmentCount: 0 })
+    c.directory.scope = 'scope-1'
+    c.hub.authorizeDraftRoute({ ...route, routeEpoch: 'resumed-1', cacheEpoch: 'cache-2' })
+    const reference = c.runtime.sessions.retain(c.id)
+    onTestFinished(() => { reference.release() })
+    await reference.ready
+    const next = c.hub.shellFor(reference.binding)
+    await c.runtime.flush()
+    expect(next.snapshot.draft).toBe('')
+    c.directory.generation = 2
+    c.publish()
+    await vi.waitFor(() => { expect(next.snapshot.draft).toBe('新生成内容') })
+    expect(next.snapshot.draft).not.toBe('旧生成编辑')
+    expect(peer.rpc.writeDraft).not.toHaveBeenCalled()
+  })
+
+  it('verifies a parked formal draft through the journal after remount', async () => {
+    const { peer } = seedHost(1)
+    const c = await scoped(peer)
+    await suspend(c, peer)
+    c.shell.setDraft('停放草稿')
+    c.release()
+    await c.runtime.flush()
+    const reads = peer.rpc.readDraft.mock.calls.length
+    const reference = c.runtime.sessions.retain(c.id)
+    onTestFinished(() => { reference.release() })
+    await reference.ready
+    const next = c.hub.shellFor(reference.binding)
+    await c.runtime.flush()
+    expect(next.snapshot.draft).toBe('')
+    expect(peer.rpc.readDraft.mock.calls.length).toBe(reads)
+    c.hub.authorizeDraftRoute({ ...route, routeEpoch: 'resumed-1' })
+    await vi.waitFor(() => {
+      expect(peer.rpc.readDraft.mock.calls.length).toBeGreaterThan(reads)
+      expect(next.snapshot.draft).toBe('停放草稿')
+    })
+    await next.sharedDraft!.flush()
+    expect(contents(peer.current).draft.text).toBe('停放草稿')
+  })
+
+  it('recovers after the directory confirms while the route is suspended and the route returns with a new cache epoch', async () => {
+    const { peer } = seedHost(1)
+    const c = await scoped(peer)
+    await suspend(c, peer)
+    c.shell.setDraft('离线编辑')
+    c.directory.scope = 'scope-1'
+    c.directory.generation = 2
+    c.publish()
+    await c.runtime.flush()
+    expect(c.shell.snapshot.draft).toBe('离线编辑')
+    const reads = peer.rpc.readDraft.mock.calls.length
+    c.hub.authorizeDraftRoute({ ...route, routeEpoch: 'resumed-1', cacheEpoch: 'cache-2' })
+    await vi.waitFor(() => {
+      expect(peer.rpc.readDraft.mock.calls.length).toBeGreaterThan(reads)
+      expect(c.shell.snapshot.draft).toBe('离线编辑')
+    })
+    await c.shell.sharedDraft!.flush()
+    expect(contents(peer.current).draft.text).toBe('离线编辑')
+  })
+
+  it('remembers the required formal directory across a hub restart after revocation without storing draft data', async () => {
+    const { peer } = seedHost(1)
+    const c = await scoped(peer)
+    await suspend(c, peer)
+    c.shell.setDraft('本地未保存')
+    c.hub.authorizeDraftRoute({ ...route, available: false })
+    expect(c.shell.snapshot.draft).toBe('')
+    c.release()
+    await c.runtime.flush()
+    for (const [key, value] of Object.entries(localStorage)) {
+      if (!key.startsWith('dsh.composer-draft-formal.')) continue
+      expect(value).toBe('1')
+      expect(key).not.toContain('本地未保存')
+      expect(value).not.toContain('scope-1')
+    }
+    const reads = peer.rpc.readDraft.mock.calls.length
+    const fresh = await client(peer, false)
+    await fresh.runtime.flush()
+    expect(peer.rpc.readDraft.mock.calls.length).toBe(reads)
+    expect(fresh.shell.snapshot.draft).toBe('')
+    expect(peer.rpc.writeDraft).not.toHaveBeenCalled()
+  })
 })

@@ -1,13 +1,14 @@
 import { createHash } from 'node:crypto'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { chromium, type Page, type Request, type WebSocketRoute } from 'playwright'
+import { chromium, type Locator, type Page, type Request, type Route, type WebSocketRoute } from 'playwright'
 import { expect, it, onTestFinished } from 'vitest'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { SessionId } from '@deepseek-ai/dsh-session'
-import { launchWebScaffold, watchConsole, type LaunchOptions, type WebScaffold } from './scaffold.ts'
+import { pngSize } from './png-size.ts'
+import { acknowledgeReloadConnectionLoss, launchWebScaffold, watchConsole, type LaunchOptions, type WebScaffold } from './scaffold.ts'
 import { newEnglishPage } from './support.ts'
 
 const editor = (page: Page) => page.locator('[data-composer-input][contenteditable="true"]').last()
@@ -58,7 +59,7 @@ async function windows(options: LaunchOptions = {}, prepare?: (page: Page) => Pr
     expect(await selected(page)).toBeUndefined()
   }))
   for (const verify of checkStartup) verify()
-  return { scaffold, workspace, pages, seed, check: (disconnected = false) => {
+  return { scaffold, workspace, pages, seed, tripwires: checks, check: (disconnected = false) => {
     for (const check of checks) {
       expect(check.pageErrors).toEqual([])
       expect(check.warnings.filter(message => !disconnected || !/^\[connection\] connection lost, retry #\d+$/.test(message))).toEqual([])
@@ -988,5 +989,556 @@ it('shares the same composer between isolated browsers before and after the firs
   await first.getByText('Second answer', { exact: true }).first().waitFor()
   expect(await selected(first)).toBe(original)
   expect(await selected(other)).toBe(original)
+  check()
+})
+
+const attachmentRail = (page: Page) => page.getByRole('group', { name: 'Pending attachments' })
+// The 32x32 red PNG from the Mac repro, kept byte-identical to compare restored bytes exactly.
+const RED_RETRY_PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAAK0lEQVR42u3OIQEAAAwEoetfeovxBoGnq1tKQEBAQEBAQEBAQEBAQEBgHXhUDfhqeP5ugAAAACp0RVh0Q29tbWVudAB4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4D5e0UgAAAABJRU5ErkJggg==', 'base64')
+
+async function pasteImageBytes(page: Page, name: string, bytes: Uint8Array) {
+  await editor(page).evaluate((el, payload) => {
+    const clipboardData = new DataTransfer()
+    clipboardData.items.add(new File([new Uint8Array(payload.bytes)], payload.name, { type: 'image/png' }))
+    el.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }))
+  }, { name, bytes: [...bytes] })
+}
+
+async function syntheticPng(page: Page, fill: string, width = 40, height = 24): Promise<Buffer> {
+  const encoded = await page.evaluate(({ fill, width, height }) => {
+    const canvas = document.createElement('canvas')
+    canvas.width = width
+    canvas.height = height
+    const context = canvas.getContext('2d')
+    if (!context) throw new Error('Missing canvas context')
+    context.fillStyle = fill
+    context.fillRect(0, 0, width, height)
+    context.fillStyle = '#ffffff'
+    context.fillRect(2, 2, Math.max(1, width - 4), 3)
+    return canvas.toDataURL('image/png').split(',')[1] ?? ''
+  }, { fill, width, height })
+  return Buffer.from(encoded, 'base64')
+}
+
+async function imageBytes(locator: Locator): Promise<number[]> {
+  return locator.evaluate(async (img: HTMLImageElement) => {
+    await img.decode()
+    return [...new Uint8Array(await (await fetch(img.src)).arrayBuffer())]
+  })
+}
+
+interface HostDraftRow {
+  draft: { text: string }
+  attachments: { key: string; blobId: string; name: string; size: number; loaded: number }[]
+}
+
+function parseHostDraft(document: string): HostDraftRow {
+  if (document === '') return { draft: { text: '' }, attachments: [] }
+  return JSON.parse(document) as HostDraftRow
+}
+
+function readHostDraft(scaffold: WebScaffold, id: string) {
+  return scaffold.ctx.sessionController.readDraft({ sessionId: brandString<SessionId>(id) }, new AbortController().signal)
+}
+
+async function waitForHostDraft(scaffold: WebScaffold, id: string,
+  accept: (row: Awaited<ReturnType<typeof readHostDraft>>) => boolean, timeout = 20_000) {
+  await expect.poll(async () => accept(await readHostDraft(scaffold, id)), { timeout }).toBe(true)
+  return readHostDraft(scaffold, id)
+}
+
+async function readHostAttachment(scaffold: WebScaffold, id: string, blobId: string): Promise<Buffer> {
+  const value = await scaffold.ctx.sessionController.draftBlob({
+    sessionId: brandString<SessionId>(id), blobId, offset: 0,
+  }, new AbortController().signal)
+  if (value.data === undefined) throw new Error('The Host draft attachment returned no bytes')
+  return Buffer.from(value.data, 'base64')
+}
+
+async function indexedFileBytes(page: Page): Promise<number[][]> {
+  return page.evaluate(async () => {
+    const database = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open('dsh-queue-edit-images', 1)
+      request.onupgradeneeded = () => { request.result.createObjectStore('files') }
+      request.onsuccess = () => { resolve(request.result) }
+      request.onerror = () => { reject(request.error ?? new Error('Draft image database could not open')) }
+    })
+    try {
+      const lists = await new Promise<File[][]>((resolve, reject) => {
+        const request = database.transaction('files', 'readonly').objectStore('files').getAll()
+        request.onsuccess = () => { resolve(request.result as File[][]) }
+        request.onerror = () => { reject(request.error ?? new Error('Draft image files could not be read')) }
+      })
+      const bytes: number[][] = []
+      for (const files of lists) {
+        for (const file of files) bytes.push([...new Uint8Array(await file.arrayBuffer())])
+      }
+      return bytes
+    } finally { database.close() }
+  })
+}
+
+async function draftHistorySummary(page: Page): Promise<{ entries: number; blobs: number; bytes: number }> {
+  return page.evaluate(async () => {
+    const databases = await indexedDB.databases()
+    if (!databases.some(row => row.name === 'dsh-draft-history')) return { entries: 0, blobs: 0, bytes: 0 }
+    const database = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open('dsh-draft-history')
+      request.onsuccess = () => { resolve(request.result) }
+      request.onerror = () => { reject(request.error ?? new Error('Draft history database could not open')) }
+    })
+    try {
+      const entries = await new Promise<number>((resolve, reject) => {
+        const request = database.transaction('entries', 'readonly').objectStore('entries').count()
+        request.onsuccess = () => { resolve(request.result) }
+        request.onerror = () => { reject(request.error ?? new Error('Draft history entries could not be counted')) }
+      })
+      const blobs = await new Promise<{ size: number }[]>((resolve, reject) => {
+        const request = database.transaction('blobs', 'readonly').objectStore('blobs').getAll()
+        request.onsuccess = () => { resolve(request.result as { size: number }[]) }
+        request.onerror = () => { reject(request.error ?? new Error('Draft history blobs could not be read')) }
+      })
+      return { entries, blobs: blobs.length, bytes: blobs.reduce((sum, row) => sum + row.size, 0) }
+    } finally { database.close() }
+  })
+}
+
+function holdNextWrite(page: Page) {
+  const reached = Promise.withResolvers<undefined>()
+  const gate = Promise.withResolvers<undefined>()
+  let waiting = true
+  onTestFinished(() => {
+    waiting = false
+    gate.resolve(undefined)
+  })
+  return {
+    install: () => page.route('**/api/session/writeDraft', async (route) => {
+      if (!waiting) return route.continue()
+      waiting = false
+      reached.resolve(undefined)
+      await gate.promise
+      try {
+        await route.continue()
+      } catch (error) {
+        if (!page.isClosed()) throw error
+      }
+    }),
+    reached: reached.promise,
+    release: () => {
+      waiting = false
+      gate.resolve(undefined)
+    },
+  }
+}
+
+async function captureReviewScreens(page: Page, name: string) {
+  const dir = process.env.DSH_UI_REVIEW_OUTPUT
+  if (!dir) return
+  await mkdir(dir, { recursive: true })
+  const viewport = page.viewportSize() ?? { width: 1680, height: 1000 }
+  try {
+    for (const colorScheme of ['light', 'dark'] as const) {
+      await page.emulateMedia({ colorScheme })
+      for (const size of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
+        await page.setViewportSize(size)
+        await page.evaluate(async () => {
+          await document.fonts.ready
+          await new Promise<void>((resolve) => {
+            requestAnimationFrame(() => { requestAnimationFrame(() => { resolve() }) })
+          })
+        })
+        await page.screenshot({ path: join(dir, `${name}-${colorScheme}-${size.width}.png`), animations: 'disabled' })
+      }
+    }
+  } finally {
+    await page.emulateMedia({ colorScheme: 'light' })
+    await page.setViewportSize(viewport)
+  }
+}
+
+it('restores a text and image draft byte-for-byte from browser storage across reload', async () => {
+  const { scaffold, pages: [page], tripwires, check } = await windows()
+  const id = await create(page)
+  await page.locator('[data-draft-status="synced"]').waitFor({ state: 'attached', timeout: 10_000 })
+  let blocked = true
+  const block = (route: Route) => blocked
+    ? route.fulfill({ status: 503, body: 'temporarily unavailable' })
+    : route.continue()
+  await page.route('**/api/session/writeDraft', block)
+  await page.route('**/api/session/draftBlob', block)
+  const text = '刷新后恢复草稿文字与图片'
+  const image = await readFile(new URL('../../../snapshots/session/read-image/workspace/red.png', import.meta.url))
+  await editor(page).fill(text)
+  await pasteImageBytes(page, 'red.png', image)
+  await expectInput(page, text)
+  const railImage = attachmentRail(page).getByRole('img', { name: 'red.png' })
+  await railImage.waitFor({ timeout: 10_000 })
+  await expect.poll(async () => (await indexedFileBytes(page))
+    .some(bytes => bytes.length === image.length && bytes.every((value, index) => value === image[index])), { timeout: 10_000 }).toBe(true)
+  expect((await readHostDraft(scaffold, id)).document).toBe('')
+  const warningsBeforeReload = tripwires[0]!.warnings.length
+  await page.reload({ waitUntil: 'commit' })
+  await editor(page).waitFor({ timeout: 15_000 })
+  await expectInput(page, text)
+  await railImage.waitFor({ timeout: 10_000 })
+  expect(await imageBytes(railImage)).toEqual([...image])
+  expect((await readHostDraft(scaffold, id)).document).toBe('')
+  blocked = false
+  await page.evaluate(() => { window.dispatchEvent(new Event('online')) })
+  await page.locator('[data-draft-status="synced"]').waitFor({ state: 'attached', timeout: 20_000 })
+  const saved = await waitForHostDraft(scaffold, id, row => row.attachmentCount === 1 && row.document.includes(text)
+    && parseHostDraft(row.document).attachments.every(file => file.blobId !== ''))
+  const savedDocument = parseHostDraft(saved.document)
+  expect(savedDocument.draft.text).toBe(text)
+  expect(savedDocument.attachments).toHaveLength(1)
+  expect(savedDocument.attachments[0]).toMatchObject({ name: 'red.png', size: image.length, loaded: image.length })
+  expect(await readHostAttachment(scaffold, id, savedDocument.attachments[0]!.blobId)).toEqual(image)
+  acknowledgeReloadConnectionLoss(tripwires[0]!, warningsBeforeReload)
+  check()
+})
+
+it('freezes a text and image conflict, saves the chosen local version and preserves original bytes', async () => {
+  const { scaffold, pages: [local, remote], check } = await windows()
+  const id = await create(local)
+  await local.locator('[data-draft-status="synced"]').waitFor({ state: 'attached', timeout: 10_000 })
+  const baseImage = await readFile(new URL('../../../snapshots/session/read-image/workspace/red.png', import.meta.url))
+  const localImage = await syntheticPng(local, '#1e78d2')
+  const remoteImage = await syntheticPng(remote, '#dc3c28')
+  const baseText = '基础草稿文字'
+  await editor(local).fill(baseText)
+  await pasteImageBytes(local, 'base.png', baseImage)
+  await waitForHostDraft(scaffold, id, row => row.attachmentCount === 1 && row.document.includes(baseText)
+    && parseHostDraft(row.document).attachments.every(file => file.blobId !== ''))
+  await local.locator('[data-draft-status="synced"]').waitFor({ state: 'attached', timeout: 15_000 })
+  await openDraft(remote, id, scaffold)
+  await expectInput(remote, baseText)
+  await attachmentRail(remote).getByRole('img', { name: 'base.png' }).waitFor({ timeout: 10_000 })
+  const prompts: string[] = []
+  for (const page of [local, remote]) {
+    page.on('request', (request) => {
+      if (new URL(request.url()).pathname.endsWith('/api/session/prompt')) prompts.push('prompt')
+    })
+  }
+  const hold = holdNextWrite(local)
+  await hold.install()
+  const localText = '本机并发改写的文字'
+  await editor(local).fill(localText)
+  await pasteImageBytes(local, 'local.png', localImage)
+  await hold.reached
+  const remoteText = '远端并发改写的文字'
+  await editor(remote).fill(remoteText)
+  await pasteImageBytes(remote, 'remote.png', remoteImage)
+  const remoteDraft = await waitForHostDraft(scaffold, id, row => row.attachmentCount === 2 && row.document.includes(remoteText)
+    && parseHostDraft(row.document).attachments.every(file => file.blobId !== ''))
+  hold.release()
+  const conflict = local.locator('[data-draft-status="conflict"]')
+  await conflict.waitFor({ state: 'attached', timeout: 20_000 })
+  await conflict.locator('[data-draft-indicator][aria-expanded="true"]').waitFor({ timeout: 5000 })
+  const panel = local.locator('[data-draft-panel]')
+  const localGroup = panel.locator('[data-draft-conflict-local]')
+  const remoteGroup = panel.locator('[data-draft-conflict-remote]')
+  await expect.poll(() => localGroup.locator('[data-draft-conflict-preview]').textContent()).toBe(localText)
+  await expect.poll(() => remoteGroup.locator('[data-draft-conflict-preview]').textContent()).toBe(remoteText)
+  expect(await localGroup.innerText()).toContain('Local version')
+  expect(await remoteGroup.innerText()).toContain('Host version')
+  expect(await localGroup.locator('[data-draft-conflict-files]').textContent()).toBe('base.png, local.png')
+  expect(await remoteGroup.locator('[data-draft-conflict-files]').textContent()).toBe('base.png, remote.png')
+  expect(await localGroup.locator('[data-draft-conflict-chars]').textContent()).toBe(`Characters: ${Array.from(localText).length}`)
+  expect(await localGroup.locator('[data-draft-conflict-files-count]').textContent()).toBe('Attachments: 2')
+  expect(await remoteGroup.locator('[data-draft-conflict-chars]').textContent()).toBe(`Characters: ${Array.from(remoteText).length}`)
+  expect(await remoteGroup.locator('[data-draft-conflict-files-count]').textContent()).toBe('Attachments: 2')
+  expect(await panel.locator('[data-draft-conflict-sent]').count()).toBe(0)
+  expect(await panel.locator('[data-draft-conflict-empty]').count()).toBe(0)
+  await captureReviewScreens(local, 'draft-conflict')
+  await panel.locator('[data-draft-choice="local"]').click({ timeout: 5000 })
+  await Promise.all([
+    local.locator('[data-draft-status="synced"]').waitFor({ state: 'attached', timeout: 20_000 }),
+    local.getByRole('alert').filter({ hasText: 'Draft changes saved' }).first().waitFor({ timeout: 20_000 }),
+  ])
+  await local.locator('[data-draft-status="conflict"]').waitFor({ state: 'detached', timeout: 5000 })
+  await local.locator('[data-draft-panel]').waitFor({ state: 'detached', timeout: 5000 })
+  const saved = await waitForHostDraft(scaffold, id, row => row.version > remoteDraft.version
+    && parseHostDraft(row.document).draft.text === localText
+    && parseHostDraft(row.document).attachments.length === 2
+    && parseHostDraft(row.document).attachments.every(file => file.blobId !== ''))
+  const savedDocument = parseHostDraft(saved.document)
+  expect(savedDocument.attachments.map(file => file.name)).toEqual(['base.png', 'local.png'])
+  for (const [index, original] of [baseImage, localImage].entries()) {
+    const row = savedDocument.attachments[index]!
+    expect(row).toMatchObject({ size: original.length, loaded: original.length })
+    expect(await readHostAttachment(scaffold, id, row.blobId)).toEqual(original)
+  }
+  await expectInput(remote, localText)
+  await expectInput(local, localText)
+  for (const page of [local, remote]) {
+    for (const [name, original] of [['base.png', baseImage], ['local.png', localImage]] as const) {
+      const image = attachmentRail(page).getByRole('img', { name })
+      await image.waitFor({ timeout: 10_000 })
+      expect(await imageBytes(image)).toEqual([...original])
+    }
+  }
+  expect(prompts).toEqual([])
+  check()
+})
+
+it('lists saved text-and-image history across reload and restores one without sending', async () => {
+  const { scaffold, pages: [local, remote], tripwires, check } = await windows()
+  const id = await create(local)
+  await local.locator('[data-draft-status="synced"]').waitFor({ state: 'attached', timeout: 10_000 })
+  const baseImage = await readFile(new URL('../../../snapshots/session/read-image/workspace/red.png', import.meta.url))
+  const savedImage = await syntheticPng(local, '#2d9a5b')
+  const remoteImage = await syntheticPng(remote, '#b04ad8')
+  const baseText = '历史基础文字'
+  await editor(local).fill(baseText)
+  await pasteImageBytes(local, 'base.png', baseImage)
+  await waitForHostDraft(scaffold, id, row => row.attachmentCount === 1 && row.document.includes(baseText)
+    && parseHostDraft(row.document).attachments.every(file => file.blobId !== ''))
+  await local.locator('[data-draft-status="synced"]').waitFor({ state: 'attached', timeout: 15_000 })
+  await openDraft(remote, id, scaffold)
+  await expectInput(remote, baseText)
+  await attachmentRail(remote).getByRole('img', { name: 'base.png' }).waitFor({ timeout: 10_000 })
+  const prompts: string[] = []
+  for (const page of [local, remote]) {
+    page.on('request', (request) => {
+      if (new URL(request.url()).pathname.endsWith('/api/session/prompt')) prompts.push('prompt')
+    })
+  }
+  const hold = holdNextWrite(local)
+  await hold.install()
+  const localText = '本机被历史保存的图文'
+  await editor(local).fill(localText)
+  await pasteImageBytes(local, 'saved.png', savedImage)
+  await hold.reached
+  const remoteText = '远端覆盖后的文字'
+  await editor(remote).fill(remoteText)
+  await pasteImageBytes(remote, 'remote.png', remoteImage)
+  await waitForHostDraft(scaffold, id, row => row.attachmentCount === 2 && row.document.includes(remoteText)
+    && parseHostDraft(row.document).attachments.every(file => file.blobId !== ''))
+  hold.release()
+  const conflict = local.locator('[data-draft-status="conflict"]')
+  await conflict.waitFor({ state: 'attached', timeout: 20_000 })
+  await conflict.locator('[data-draft-indicator][aria-expanded="true"]').waitFor({ timeout: 5000 })
+  await expect.poll(async () => {
+    const summary = await draftHistorySummary(local)
+    return summary.entries > 0 && summary.blobs > 0 && summary.bytes > 0
+  }, { timeout: 10_000 }).toBe(true)
+  await local.locator('[data-draft-panel] [data-draft-choice="remote"]').click({ timeout: 5000 })
+  await local.locator('[data-draft-status="synced"]').waitFor({ state: 'attached', timeout: 20_000 })
+  await expectInput(local, remoteText)
+  const warningsBeforeReload = tripwires[0]!.warnings.length
+  await local.reload({ waitUntil: 'commit' })
+  await editor(local).waitFor({ timeout: 15_000 })
+  await expectInput(local, remoteText)
+  await local.locator('[data-draft-status="synced"]').waitFor({ state: 'attached', timeout: 20_000 })
+  const toggle = local.locator('[data-draft-history-toggle]')
+  await toggle.waitFor({ timeout: 15_000 })
+  await expect.poll(() => toggle.getAttribute('aria-expanded')).toBe('false')
+  await toggle.click({ timeout: 5000 })
+  await expect.poll(() => toggle.getAttribute('aria-expanded')).toBe('true')
+  const panel = local.locator('[data-draft-history-panel]')
+  await panel.waitFor({ timeout: 5000 })
+  await panel.locator('ul[data-draft-history-list]').waitFor({ timeout: 15_000 })
+  const items = panel.locator('li[data-draft-history-item]')
+  await expect.poll(() => items.count(), { timeout: 10_000 }).toBeGreaterThan(0)
+  const createdAt = await items.locator('time[data-draft-history-time]')
+    .evaluateAll(nodes => nodes.map(node => Date.parse(node.getAttribute('datetime') ?? '')))
+  expect(createdAt).toEqual([...createdAt].sort((left, right) => right - left))
+  const saved = items.filter({ hasText: localText }).first()
+  await saved.waitFor({ timeout: 10_000 })
+  const savedTime = saved.locator('time[data-draft-history-time]')
+  expect(await savedTime.getAttribute('datetime')).toMatch(/^\d{4}-\d{2}-\d{2}T/u)
+  expect((await savedTime.innerText()).trim()).not.toBe('')
+  expect(await saved.locator('[data-draft-history-reason-text]').textContent()).toMatch(/^(Before conflict|Before resolution)$/u)
+  expect(await saved.locator('[data-draft-history-preview]').textContent()).toBe(localText)
+  expect(await saved.locator('[data-draft-history-chars]').textContent()).toBe(`Characters: ${Array.from(localText).length}`)
+  expect(await saved.locator('[data-draft-history-files]').textContent()).toBe('Attachments: 2')
+  expect(await saved.locator('[data-draft-history-missing]').count()).toBe(0)
+  const entryId = await saved.getAttribute('data-draft-history-id')
+  expect(entryId).toBeTruthy()
+  expect(await saved.locator('[data-draft-history-restore]').getAttribute('value')).toBe(entryId)
+  expect(await saved.locator('[data-draft-history-restore]').isDisabled()).toBe(false)
+  await captureReviewScreens(local, 'draft-history')
+  const beforeRestore = await draftHistorySummary(local)
+  await saved.locator('[data-draft-history-restore]').click({ timeout: 5000 })
+  await Promise.all([
+    panel.waitFor({ state: 'detached', timeout: 20_000 }),
+    local.getByRole('alert').filter({ hasText: 'Draft restored from history' }).first().waitFor({ timeout: 20_000 }),
+  ])
+  await expectInput(local, localText)
+  await expect.poll(() => editor(local).evaluate(el => document.activeElement === el)).toBe(true)
+  await local.locator('[data-draft-status="synced"]').waitFor({ state: 'attached', timeout: 20_000 })
+  for (const [name, original] of [['base.png', baseImage], ['saved.png', savedImage]] as const) {
+    const image = attachmentRail(local).getByRole('img', { name })
+    await image.waitFor({ timeout: 10_000 })
+    expect(await imageBytes(image)).toEqual([...original])
+  }
+  const restored = await waitForHostDraft(scaffold, id, row => parseHostDraft(row.document).draft.text === localText
+    && parseHostDraft(row.document).attachments.length === 2
+    && parseHostDraft(row.document).attachments.every(file => file.blobId !== ''))
+  const restoredDocument = parseHostDraft(restored.document)
+  expect(restoredDocument.attachments.map(file => file.name)).toEqual(['base.png', 'saved.png'])
+  for (const [index, original] of [baseImage, savedImage].entries()) {
+    expect(await readHostAttachment(scaffold, id, restoredDocument.attachments[index]!.blobId)).toEqual(original)
+  }
+  const afterRestore = await draftHistorySummary(local)
+  expect(afterRestore.entries).toBeGreaterThan(beforeRestore.entries)
+  await toggle.click({ timeout: 5000 })
+  await panel.waitFor({ timeout: 5000 })
+  const backup = panel.locator('li[data-draft-history-item][data-draft-history-reason="restore"]')
+    .filter({ hasText: remoteText }).first()
+  await backup.waitFor({ timeout: 10_000 })
+  expect(await backup.locator('[data-draft-history-preview]').textContent()).toBe(remoteText)
+  expect(await backup.locator('[data-draft-history-files]').textContent()).toBe('Attachments: 2')
+  expect(prompts).toEqual([])
+  acknowledgeReloadConnectionLoss(tripwires[0]!, warningsBeforeReload)
+  check()
+})
+
+it('keeps a restored red image and new edits after an upload rejection, then retries byte-for-byte', async () => {
+  const { scaffold, pages: [local, remote], check } = await windows()
+  const id = await create(local)
+  await local.locator('[data-draft-status="synced"]').waitFor({ state: 'attached', timeout: 10_000 })
+  expect(RED_RETRY_PNG).toHaveLength(154)
+  expect(pngSize(RED_RETRY_PNG)).toEqual([32, 32])
+  const savedText = '本机历史中的红色图片草稿'
+  const currentText = '远端替换后的文字草稿'
+  const addition = '，恢复后继续输入'
+  await editor(local).fill(savedText)
+  await pasteImageBytes(local, 'red.png', RED_RETRY_PNG)
+  await waitForHostDraft(scaffold, id, row => row.attachmentCount === 1 && row.document.includes(savedText)
+    && parseHostDraft(row.document).attachments.every(file => file.blobId !== ''))
+  await local.locator('[data-draft-status="synced"]').waitFor({ state: 'attached', timeout: 15_000 })
+  await openDraft(remote, id, scaffold)
+  await expectInput(remote, savedText)
+  await attachmentRail(remote).getByRole('img', { name: 'red.png' }).waitFor({ timeout: 10_000 })
+  const prompts: string[] = []
+  for (const page of [local, remote]) {
+    page.on('request', (request) => {
+      if (new URL(request.url()).pathname.endsWith('/api/session/prompt')) prompts.push('prompt')
+    })
+  }
+  // A clean replacement on the Host protects the previous local text and image in history.
+  await editor(remote).fill(currentText)
+  await waitForHostDraft(scaffold, id, row => parseHostDraft(row.document).draft.text === currentText
+    && parseHostDraft(row.document).attachments.length === 1
+    && parseHostDraft(row.document).attachments.every(file => file.blobId !== ''))
+  await expectInput(local, currentText)
+  await expect.poll(async () => (await draftHistorySummary(local)).entries, { timeout: 10_000 }).toBeGreaterThan(0)
+  // Reject the native image upload so the restored draft is adopted locally without Host confirmation.
+  let blocked = true
+  let rejected = 0
+  let accepted = 0
+  await local.route(url => url.pathname.endsWith('/api/session/uploadFileBinary'), (route) => {
+    if (blocked) {
+      rejected += 1
+      return route.fulfill({ status: 422, body: 'upload rejected' })
+    }
+    accepted += 1
+    return route.continue()
+  })
+  await local.locator('[data-draft-history-toggle]').click({ timeout: 5000 })
+  const historyPanel = local.locator('[data-draft-history-panel]')
+  await historyPanel.waitFor({ timeout: 5000 })
+  await historyPanel.locator('ul[data-draft-history-list]').waitFor({ timeout: 15_000 })
+  const entry = historyPanel.locator('li[data-draft-history-item]').filter({ hasText: savedText }).first()
+  await entry.waitFor({ timeout: 10_000 })
+  await entry.locator('[data-draft-history-restore]').click({ timeout: 5000 })
+  await historyPanel.waitFor({ state: 'detached', timeout: 20_000 })
+  const pending = local.locator('[data-draft-status][data-restore-pending]')
+  await pending.waitFor({ timeout: 20_000 })
+  expect(await pending.getAttribute('data-draft-tone')).toBe('local')
+  const pendingIndicator = pending.locator('[data-draft-indicator]')
+  await pendingIndicator.waitFor({ timeout: 5000 })
+  const pendingMessage = 'Restored on this device. Sync to the Host is not complete. Keep this window open and retry sync.'
+  await expect.poll(() => pendingIndicator.innerText(), { timeout: 5000 }).toContain(pendingMessage)
+  expect(await pending.innerText()).not.toMatch(/restore failed|current draft was kept|synced|\bRPC\b|HTTPS?\s*\d{3}|gateway\//iu)
+  await expect.poll(() => pendingIndicator.getAttribute('aria-expanded'), { timeout: 5000 }).toBe('false')
+  expect(await local.getByText('Draft restored from history', { exact: true }).count()).toBe(0)
+  expect(await local.locator('[data-draft-history-restore-failed]').count()).toBe(0)
+  await expectInput(local, savedText)
+  // The restored red thumbnail stays visible as a retry image without any RPC or transport code.
+  const rail = attachmentRail(local)
+  const retryThumb = rail.getByRole('button', { name: 'Retry uploading red.png', exact: true })
+  await retryThumb.waitFor({ timeout: 10_000 })
+  expect(await retryThumb.getAttribute('aria-label')).toBe('Retry uploading red.png')
+  const restoredImage = rail.locator('button[aria-label="Retry uploading red.png"] img')
+  expect(await imageBytes(restoredImage)).toEqual([...RED_RETRY_PNG])
+  await retryThumb.hover()
+  const retryTooltip = local.getByRole('tooltip').first()
+  await retryTooltip.waitFor({ timeout: 5000 })
+  expect(await retryTooltip.innerText()).toBe('Upload failed; click to retry')
+  expect(await retryTooltip.innerText()).not.toMatch(/HTTP\s*\d{3}|gateway\/|\bRPC\b/iu)
+  await local.mouse.move(0, 0)
+  expect(await local.locator('[data-composer-card]').innerText())
+    .not.toMatch(/HTTP\s*\d{3}|gateway\/|\bRPC\b|file upload transport failed/iu)
+  // The Host keeps the locally adopted text with the pending row at loaded 0 and no blob ID.
+  await waitForHostDraft(scaffold, id, (row) => {
+    const document = parseHostDraft(row.document)
+    const attachment = document.attachments[0]
+    return document.draft.text === savedText && document.attachments.length === 1
+      && attachment?.name === 'red.png' && attachment.size === 154 && attachment.loaded === 0 && attachment.blobId === ''
+  })
+  expect(rejected).toBeGreaterThan(0)
+  await pendingIndicator.click({ timeout: 5000 })
+  const statusPanel = local.locator('[data-draft-panel]')
+  await statusPanel.waitFor({ timeout: 5000 })
+  const pendingPanel = statusPanel.locator('[data-draft-restore-pending]')
+  await pendingPanel.waitFor({ timeout: 5000 })
+  expect(await statusPanel.locator('[data-draft-panel-status]').innerText()).toContain(pendingMessage)
+  expect(await pendingPanel.innerText()).not.toMatch(/HTTP\s*\d{3}|gateway\/|file upload transport failed/iu)
+  expect(await statusPanel.locator('[data-draft-retry]').count()).toBe(0)
+  const retrySync = pendingPanel.locator('button[data-draft-restore-retry]')
+  await retrySync.waitFor({ timeout: 5000 })
+  expect(await retrySync.innerText()).toContain('Retry sync')
+  expect(await retrySync.isDisabled()).toBe(false)
+  await local.keyboard.press('Escape')
+  await statusPanel.waitFor({ state: 'detached', timeout: 5000 })
+  // Reopening history while unsynced still lists the protected pre-restore version.
+  await local.locator('[data-draft-history-toggle]').click({ timeout: 5000 })
+  const reopened = local.locator('[data-draft-history-panel]')
+  await reopened.waitFor({ timeout: 5000 })
+  await reopened.locator('ul[data-draft-history-list]').waitFor({ timeout: 15_000 })
+  const restoreEntry = reopened.locator('li[data-draft-history-item][data-draft-history-reason="restore"]')
+    .filter({ hasText: currentText }).first()
+  await restoreEntry.waitFor({ timeout: 10_000 })
+  expect(await restoreEntry.locator('[data-draft-history-preview]').textContent()).toBe(currentText)
+  expect(await restoreEntry.locator('[data-draft-history-files]').textContent()).toBe('Attachments: 1')
+  await reopened.locator('li[data-draft-history-item]').filter({ hasText: savedText }).first().waitFor({ timeout: 5000 })
+  const beforeRetry = await draftHistorySummary(local)
+  await local.keyboard.press('Escape')
+  await reopened.waitFor({ state: 'detached', timeout: 5000 })
+  // Edits made while sync is incomplete survive in the editor and reach the Host on retry.
+  await editor(local).click({ timeout: 5000 })
+  await editor(local).press('End')
+  await local.keyboard.insertText(addition)
+  await expectInput(local, savedText + addition)
+  blocked = false
+  await pendingIndicator.click({ timeout: 5000 })
+  await statusPanel.waitFor({ timeout: 5000 })
+  const retryButton = statusPanel.locator('button[data-draft-restore-retry]')
+  await retryButton.waitFor({ timeout: 5000 })
+  await retryButton.click({ timeout: 5000 })
+  await pending.waitFor({ state: 'detached', timeout: 20_000 })
+  await local.locator('[data-draft-status="synced"]').waitFor({ state: 'attached', timeout: 20_000 })
+  expect(accepted).toBeGreaterThan(0)
+  const saved = await waitForHostDraft(scaffold, id, row => parseHostDraft(row.document).draft.text === savedText + addition
+    && parseHostDraft(row.document).attachments.length === 1
+    && parseHostDraft(row.document).attachments.every(file => file.blobId !== '' && file.loaded === file.size))
+  const savedDocument = parseHostDraft(saved.document)
+  expect(savedDocument.attachments[0]).toMatchObject({ name: 'red.png', size: 154, loaded: 154 })
+  expect(await readHostAttachment(scaffold, id, savedDocument.attachments[0]!.blobId)).toEqual(RED_RETRY_PNG)
+  await expectInput(local, savedText + addition)
+  const finalImage = attachmentRail(local).getByRole('img', { name: 'red.png' })
+  await finalImage.waitFor({ timeout: 10_000 })
+  expect(await imageBytes(finalImage)).toEqual([...RED_RETRY_PNG])
+  expect(prompts).toEqual([])
+  const afterRetry = await draftHistorySummary(local)
+  expect(afterRetry.entries).toBe(beforeRetry.entries)
+  await local.locator('[data-draft-history-toggle]').click({ timeout: 5000 })
+  const finalPanel = local.locator('[data-draft-history-panel]')
+  await finalPanel.waitFor({ timeout: 5000 })
+  await finalPanel.locator('ul[data-draft-history-list]').waitFor({ timeout: 15_000 })
+  await finalPanel.locator('li[data-draft-history-item][data-draft-history-reason="restore"]')
+    .filter({ hasText: currentText }).first().waitFor({ timeout: 10_000 })
   check()
 })

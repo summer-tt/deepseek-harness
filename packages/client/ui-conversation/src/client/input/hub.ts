@@ -112,14 +112,49 @@ interface DraftAuthorization {
   readonly route?: SessionHistoryRoute
 }
 
-/** A Host directory draft scope confirmed under one Session owner and continuously authorized route. */
+/** A Host directory draft scope confirmed under one Session owner, retained across temporary route loss. */
 interface ConfirmedDraftScope {
   readonly ownerEpoch: string
-  readonly route: SessionHistoryRoute
+  readonly serverId: string
   readonly side: boolean
   readonly parentId: SessionId | undefined
   readonly draftScope: string
+  readonly route?: SessionHistoryRoute
+  readonly hostRevision?: string
+  /** Whether the directory confirmed this identity while no route was available. */
+  readonly verifiedWhileUnavailable: boolean
 }
+
+interface DraftDirectoryHostFace {
+  readonly ref?: { readonly providerId: string; readonly hostId: string }
+  readonly draftScope?: string
+}
+
+/** Minimal Session Host directory access used to revalidate formal draft identities. */
+interface DraftSessionHostsFace {
+  forSession(id: SessionId): DraftDirectoryHostFace | undefined
+  readonly directory?: {
+    getSnapshot?(): { readonly hosts?: readonly {
+      readonly ref: { readonly providerId: string; readonly hostId: string }
+      readonly generation?: number
+    }[] } | undefined
+    subscribe?(listener: () => void): (() => void) | undefined
+  }
+}
+
+interface DraftDirectoryLookup {
+  readonly scope?: string
+  readonly hostRevision?: string
+}
+
+interface DraftScopeResolution {
+  readonly scope?: string
+  readonly isolate?: boolean
+  readonly blocked?: true
+}
+
+/** Non-sensitive per-owner, per-Session marker for a required formal directory scope. */
+const FORMAL_MARKER_PREFIX = 'dsh.composer-draft-formal'
 
 /** A rotated route can resume drafts only under the original sharing and cache authorization. */
 function sameDraftRoute(previous: SessionHistoryRoute, next: SessionHistoryRoute): boolean {
@@ -142,6 +177,10 @@ export class InputHub implements SessionInputResolver {
   }>()
   private readonly routes = new Map<string, SessionHistoryRoute>()
   private readonly confirmedDraftScopes = new Map<SessionId, ConfirmedDraftScope>()
+  /** Draft Sessions whose route continuity broke and that await a fresh directory confirmation. */
+  private readonly pendingVerification = new Set<SessionId>()
+  /** Persisted per owner and Session marker: this Session requires a formal directory scope. */
+  private readonly formalMarkers = new Set<string>()
   private readonly parkedDrafts = new Map<SessionId, ParkedDraft>()
   private readonly finishing = new Map<SharedDraft, SessionId>()
   private readonly retryingReaders = new Set<string>()
@@ -195,73 +234,204 @@ export class InputHub implements SessionInputResolver {
     return !!shell && (!!shell.sharedDraft?.hasContent || !!shell.snapshot.draft || shell.snapshot.attachmentIds.length > 0)
   }
 
-  private authorizeShared(id: SessionId): void {
+  private authorizeShared(id: SessionId, fromDirectory = false): void {
     const binding = this.mounted.get(id)
     const shared = binding?.shell.sharedDraft
     const row = this.sessions().list.getSnapshot().byId[id]
+    const known = this.confirmedDraftScopes.get(id)
     if (row?.origin === 'subagent' || binding?.session.getSnapshot().removed) {
       this.parkedDrafts.delete(id)
       this.confirmedDraftScopes.delete(id)
+      this.pendingVerification.delete(id)
       return
     }
+    if (shared === undefined && known === undefined && !this.pendingVerification.has(id)) return
     const grant = this.authorization(id)
     const parked = this.parkedDrafts.get(id)
-    if (!shared || (!grant && !parked)) return
-    const side = row?.origin === 'side'
+    const side = row !== undefined ? row.origin === 'side' : known?.side ?? false
+    const parentId = row?.parentId ?? known?.parentId
     const route = grant?.route ?? this.routes.get(remoteHost(id) ?? '')
-    const hosts = this.rootCtx.get('sessionHosts') as { forSession(id: SessionId): { draftScope?: string } | undefined } | undefined
-    const host = route && hosts?.forSession(id)
+    const hosts = this.rootCtx.get('sessionHosts') as DraftSessionHostsFace | undefined
+    const host = hosts?.forSession(id)
+    const hostRevision = host === undefined || hosts === undefined ? undefined : this.directoryHostRevision(hosts, host)
+    const directory: DraftDirectoryLookup | undefined = host === undefined ? undefined : {
+      ...(host.draftScope === undefined ? {} : { scope: host.draftScope }),
+      ...(hostRevision === undefined ? {} : { hostRevision }),
+    }
     const ownerEpoch = grant?.ownerEpoch ?? this.suspendedOwner ?? this.ownerEpoch
-    const scope = this.draftOwnerScope(id, ownerEpoch, route, side, row?.parentId, host?.draftScope)
-    const owner = JSON.stringify([ownerEpoch, route?.serverId, scope, ...(side ? ['side', row.parentId] : [])])
-    if (parked && route?.continuityEpoch && (grant || route.suspended)) {
+    const resolution = this.resolveDraftScope(id, ownerEpoch, route, side, parentId, directory, fromDirectory)
+    if (resolution.isolate) {
       this.parkedDrafts.delete(id)
-      if (parked.owner === owner && shared.restoreParked(parked)) {
-        const images = this.parkedImages.get(id)
-        if (images && images.ids.every(key => parked.keys.has(key))) this.parkedImages.set(id, { ...images, ids: [], visible: true })
+      shared?.revoke()
+      this.releaseDraftSession(id)
+    }
+    if (shared === undefined) return
+    if (resolution.blocked === true || ownerEpoch === undefined) return
+    const scope = resolution.scope
+    const owner = JSON.stringify([ownerEpoch, route?.serverId, scope, ...(side ? ['side', parentId] : [])])
+    if (parked !== undefined) {
+      // A formally confirmed writer never adopts a parked snapshot directly: the next Host
+      // read must confirm the same draft generation, and the journal is recovered only
+      // under that generation's prefix. Legacy connections retain parked recovery.
+      if (parked.owner !== owner || this.confirmedDraftScopes.has(id)) this.parkedDrafts.delete(id)
+      else if (route?.continuityEpoch && (grant || route.suspended) && this.canRestoreParked(id, route)) {
+        this.parkedDrafts.delete(id)
+        if (shared.restoreParked(parked)) {
+          const images = this.parkedImages.get(id)
+          if (images && images.ids.every(key => parked.keys.has(key))) this.parkedImages.set(id, { ...images, ids: [], visible: true })
+        }
       }
     }
     if (grant && row) shared.authorize(owner, side)
   }
 
+  /** Fresh directory lookups revise waiting Sessions without requiring a page switch. */
+  private directoryChanged(): void {
+    for (const id of this.draftSessions()) this.authorizeShared(id, true)
+  }
+
+  private directoryHostRevision(hosts: DraftSessionHostsFace, host: DraftDirectoryHostFace): string | undefined {
+    const ref = host.ref
+    if (ref === undefined) return undefined
+    const snapshot = hosts.directory?.getSnapshot?.()
+    const info = snapshot?.hosts?.find(entry => entry.ref.providerId === ref.providerId && entry.ref.hostId === ref.hostId)
+    if (info?.generation === undefined) return undefined
+    return String(info.generation)
+  }
+
   /**
-   * Resolve the directory scope for one Session owner. A missing directory entry reuses the last
-   * confirmed scope only under the same owner, side ownership, and continuously authorized route.
+   * Resolve the directory scope for one Session owner. A confirmed formal directory scope is
+   * retained across temporary route changes; continuity or a fresh directory confirmation is
+   * required before it may authorize a writer again. Legacy connections without a formal
+   * directory keep the route-identifier fallback.
    */
-  private draftOwnerScope(
+  private resolveDraftScope(
     id: SessionId,
     ownerEpoch: string | undefined,
     route: SessionHistoryRoute | undefined,
     side: boolean,
     parentId: SessionId | undefined,
-    directoryScope: string | undefined,
-  ): string | undefined {
+    directory: DraftDirectoryLookup | undefined,
+    fromDirectory: boolean,
+  ): DraftScopeResolution {
+    const serverId = route?.serverId ?? remoteHost(id)
+    const directoryScope = directory?.scope
+    const known = this.confirmedDraftScopes.get(id)
+    let resetIdentity = false
+    if (known !== undefined && ownerEpoch !== undefined && serverId !== undefined
+      && (known.ownerEpoch !== ownerEpoch || known.serverId !== serverId
+        || known.side !== side || (side && known.parentId !== parentId))) {
+      this.confirmedDraftScopes.delete(id)
+      this.pendingVerification.delete(id)
+      resetIdentity = true
+    }
     const confirmed = this.confirmedDraftScopes.get(id)
-    if (directoryScope !== undefined) {
-      if (ownerEpoch !== undefined && route !== undefined && route.continuityEpoch && directoryScope) {
-        this.confirmedDraftScopes.set(id, { ownerEpoch, route, side, parentId, draftScope: directoryScope })
-      } else {
-        this.confirmedDraftScopes.delete(id)
+    if (confirmed !== undefined && ownerEpoch !== undefined && serverId !== undefined
+      && confirmed.ownerEpoch === ownerEpoch && confirmed.serverId === serverId
+      && confirmed.side === side && (!side || confirmed.parentId === parentId)) {
+      const pending = this.pendingVerification.has(id)
+      if (directoryScope !== undefined) {
+        if (pending && directoryScope === confirmed.draftScope) {
+          // A directory lookup right after a route change can still return the retired adapter.
+          // Only a directory notification whose Host generation advanced proves the same scope.
+          const fresh = fromDirectory && directory?.hostRevision !== undefined && directory.hostRevision !== confirmed.hostRevision
+          if (!fresh) return { isolate: true, blocked: true }
+        }
+        const changed = directoryScope !== confirmed.draftScope
+        this.confirmedDraftScopes.set(id, {
+          ownerEpoch: confirmed.ownerEpoch,
+          serverId: confirmed.serverId,
+          side: confirmed.side,
+          parentId: confirmed.parentId,
+          draftScope: directoryScope,
+          ...(route?.available ? { route } : confirmed.route === undefined ? {} : { route: confirmed.route }),
+          ...(directory?.hostRevision === undefined ? confirmed.hostRevision === undefined ? {} : { hostRevision: confirmed.hostRevision }
+            : { hostRevision: directory.hostRevision }),
+          verifiedWhileUnavailable: route?.available !== true,
+        })
+        this.pendingVerification.delete(id)
+        this.markFormalRequired(ownerEpoch, id)
+        return changed ? { scope: directoryScope, isolate: true } : { scope: directoryScope }
       }
-      return directoryScope
+      if (pending) return { isolate: true, blocked: true }
+      if (route?.available) {
+        if (confirmed.route !== undefined && sameDraftRoute(confirmed.route, route)) {
+          this.confirmedDraftScopes.set(id, { ...confirmed, route })
+          return { scope: confirmed.draftScope }
+        }
+        if (confirmed.verifiedWhileUnavailable) {
+          this.confirmedDraftScopes.set(id, { ...confirmed, route, verifiedWhileUnavailable: false })
+          return { scope: confirmed.draftScope }
+        }
+        this.pendingVerification.add(id)
+        this.markFormalRequired(ownerEpoch, id)
+        return { isolate: true, blocked: true }
+      }
+      // A suspended or absent route cannot authorize reads or writes; keep the confirmed
+      // scope so a later continuous reconnect can verify it against the Host.
+      return { scope: confirmed.draftScope }
     }
-    if (confirmed !== undefined && ownerEpoch !== undefined && route !== undefined && route.continuityEpoch
-      && confirmed.ownerEpoch === ownerEpoch && confirmed.side === side && (!side || confirmed.parentId === parentId)
-      && sameDraftRoute(confirmed.route, route)) return confirmed.draftScope
-    this.confirmedDraftScopes.delete(id)
-    return route?.cacheEpoch ?? route?.continuityEpoch ?? route?.routeEpoch
+    if (ownerEpoch === undefined) return {}
+    if (serverId !== undefined && directoryScope !== undefined) {
+      this.confirmedDraftScopes.set(id, {
+        ownerEpoch,
+        serverId,
+        side,
+        parentId,
+        draftScope: directoryScope,
+        ...(route === undefined ? {} : { route }),
+        ...(directory?.hostRevision === undefined ? {} : { hostRevision: directory.hostRevision }),
+        verifiedWhileUnavailable: route === undefined || !route.available,
+      })
+      this.pendingVerification.delete(id)
+      this.markFormalRequired(ownerEpoch, id)
+      return resetIdentity ? { scope: directoryScope, isolate: true } : { scope: directoryScope }
+    }
+    // A Session that once required a formal directory scope never downgrades to a route UUID.
+    if (this.formalMarker(id, ownerEpoch)) return resetIdentity ? { isolate: true, blocked: true } : { blocked: true }
+    if (route !== undefined) {
+      return resetIdentity
+        ? { scope: route.cacheEpoch ?? route.continuityEpoch ?? route.routeEpoch, isolate: true }
+        : { scope: route.cacheEpoch ?? route.continuityEpoch ?? route.routeEpoch }
+    }
+    return resetIdentity ? { isolate: true } : {}
   }
 
-  /** Forget confirmed directory scopes for one remote Host route. */
-  private forgetDraftScopes(serverId: string): void {
-    for (const [id, confirmed] of this.confirmedDraftScopes) {
-      if (confirmed.route.serverId === serverId) this.confirmedDraftScopes.delete(id)
+  private canRestoreParked(id: SessionId, route: SessionHistoryRoute): boolean {
+    if (this.pendingVerification.has(id)) return false
+    const confirmed = this.confirmedDraftScopes.get(id)
+    if (confirmed === undefined) return true
+    if (confirmed.route === undefined) return false
+    return sameDraftRoute(confirmed.route, route)
+  }
+
+  private formalKey(ownerEpoch: string, id: SessionId): string {
+    return `${FORMAL_MARKER_PREFIX}.${JSON.stringify([ownerEpoch, id])}`
+  }
+
+  private formalMarker(id: SessionId, ownerEpoch: string | undefined): boolean {
+    if (ownerEpoch === undefined) return false
+    const key = this.formalKey(ownerEpoch, id)
+    if (this.formalMarkers.has(key)) return true
+    try {
+      if (localStorage.getItem(key) === null) return false
+      this.formalMarkers.add(key)
+      return true
+    } catch (error) {
+      console.error('conversation draft formal directory marker could not be read', error)
+      return false
     }
   }
 
-  /** Drop a confirmed directory scope once the Session is neither mounted nor holding parked content. */
-  private pruneDraftScope(id: SessionId): void {
-    if (!this.draftSessions().has(id)) this.confirmedDraftScopes.delete(id)
+  private markFormalRequired(ownerEpoch: string, id: SessionId): void {
+    const key = this.formalKey(ownerEpoch, id)
+    if (this.formalMarkers.has(key)) return
+    this.formalMarkers.add(key)
+    try {
+      localStorage.setItem(key, '1')
+    } catch (error) {
+      console.error('conversation draft formal directory marker could not be saved', error)
+    }
   }
 
   /**
@@ -273,6 +443,7 @@ export class InputHub implements SessionInputResolver {
     // Zen can publish an already-online route before the local owner frame.
     if (this.ownerEpoch !== undefined || (this.suspendedOwner !== undefined && this.suspendedOwner !== ownerEpoch)) {
       this.confirmedDraftScopes.clear()
+      this.pendingVerification.clear()
       this.parkedDrafts.clear()
       for (const shared of this.finishing.keys()) shared.suspend()
       for (const { shell } of this.mounted.values()) shell.sharedDraft?.revoke()
@@ -301,10 +472,7 @@ export class InputHub implements SessionInputResolver {
     this.ownerEpoch = undefined
     for (const [host, route] of this.routes) {
       if (route.continuityEpoch) this.routes.set(host, { ...route, available: false, suspended: true })
-      else {
-        this.forgetDraftScopes(host)
-        this.routes.delete(host)
-      }
+      else this.routes.delete(host)
     }
   }
 
@@ -314,15 +482,14 @@ export class InputHub implements SessionInputResolver {
    */
   authorizeDraftRoute(route: SessionHistoryRoute): void {
     const previous = this.routes.get(route.serverId)
-    if (!route.available || (previous && !sameDraftRoute(previous, route))) {
+    const continuity = previous !== undefined && sameDraftRoute(previous, route)
+    if (!route.available || (previous !== undefined && !continuity)) {
       for (const [shared, id] of this.finishing) if (remoteHost(id) === route.serverId) shared.suspend()
     }
     if (route.available) {
-      if (previous !== undefined && !sameDraftRoute(previous, route)) this.forgetDraftScopes(route.serverId)
       this.routes.set(route.serverId, route)
     } else if (route.revokedCacheEpoch !== undefined) {
       if (previous?.cacheEpoch !== route.revokedCacheEpoch) return
-      this.forgetDraftScopes(route.serverId)
       this.routes.delete(route.serverId)
     } else {
       if (previous?.routeEpoch !== route.routeEpoch) return
@@ -334,18 +501,51 @@ export class InputHub implements SessionInputResolver {
         this.routes.set(route.serverId, { ...previous, available: false, suspended: true })
         return
       }
-      this.forgetDraftScopes(route.serverId)
       this.routes.delete(route.serverId)
+    }
+    if (!route.available) {
+      // Revocation or terminal route end: discard the in-memory identity basis and isolate
+      // visible drafts; the persisted marker still requires a formal directory before reuse.
+      for (const id of this.draftSessions()) {
+        if (remoteHost(id) !== route.serverId) continue
+        this.parkedDrafts.delete(id)
+        this.confirmedDraftScopes.delete(id)
+        this.pendingVerification.delete(id)
+        this.mounted.get(id)?.shell.sharedDraft?.revoke()
+        this.releaseDraftSession(id)
+      }
+      return
     }
     for (const id of this.draftSessions()) {
       if (remoteHost(id) !== route.serverId) continue
       const shared = this.mounted.get(id)?.shell.sharedDraft
-      if (!route.available || (previous && !sameDraftRoute(previous, route))) {
+      const formal = this.confirmedDraftScopes.get(id)
+      if (formal !== undefined) {
+        const directoryScope = (this.rootCtx.get('sessionHosts') as DraftSessionHostsFace | undefined)?.forSession(id)?.draftScope
+        const changedScope = directoryScope !== undefined && directoryScope !== formal.draftScope
+        const proven = !this.pendingVerification.has(id) && (changedScope
+          || (formal.route !== undefined && sameDraftRoute(formal.route, route))
+          || formal.verifiedWhileUnavailable)
+        if (!proven) {
+          // Continuity is unproven: revoke hides old content and saves a history snapshot,
+          // while the formal identity waits for a fresh directory confirmation.
+          this.parkedDrafts.delete(id)
+          shared?.revoke()
+          this.releaseDraftSession(id)
+          this.pendingVerification.add(id)
+          continue
+        }
+        this.authorizeShared(id)
+        if (previous !== undefined && continuity) this.restoreImages(id)
+        else this.releaseDraftSession(id)
+        continue
+      }
+      if (previous !== undefined && !continuity) {
         this.parkedDrafts.delete(id)
         shared?.revoke()
       }
-      if (route.available) this.authorizeShared(id)
-      if (route.available && previous !== undefined && sameDraftRoute(previous, route)) this.restoreImages(id)
+      this.authorizeShared(id)
+      if (previous !== undefined && continuity) this.restoreImages(id)
       else this.releaseDraftSession(id)
     }
   }
@@ -369,7 +569,8 @@ export class InputHub implements SessionInputResolver {
     this.ownerEpoch = undefined
     this.routes.clear()
     this.confirmedDraftScopes.clear()
-    for (const id of this.draftSessions()) this.removed(id)
+    this.pendingVerification.clear()
+    for (const id of [...this.draftSessions()]) this.discardDraft(id)
   }
 
   /**
@@ -377,7 +578,12 @@ export class InputHub implements SessionInputResolver {
    * @param id - Session that was removed or is no longer authorized.
    */
   removed(id: SessionId): void {
+    this.discardDraft(id)
+  }
+
+  private discardDraft(id: SessionId): void {
     this.confirmedDraftScopes.delete(id)
+    this.pendingVerification.delete(id)
     this.parkedDrafts.delete(id)
     for (const [shared, sessionId] of this.finishing) if (sessionId === id) shared.suspend()
     const shared = this.mounted.get(id)?.shell.sharedDraft
@@ -458,12 +664,16 @@ export class InputHub implements SessionInputResolver {
   }
 
   private draftSessions(): Set<SessionId> {
-    return new Set([...this.mounted.keys(), ...this.parkedImages.keys(), ...this.parkedDrafts.keys()])
+    return new Set([...this.mounted.keys(), ...this.parkedImages.keys(), ...this.parkedDrafts.keys(),
+      ...this.confirmedDraftScopes.keys(), ...this.pendingVerification])
   }
 
   private detachShell(session: SessionFace, shell: SessionInputShell): void {
     const id = session.sessionId
-    if (session.getSnapshot().removed) this.confirmedDraftScopes.delete(id)
+    if (session.getSnapshot().removed) {
+      this.confirmedDraftScopes.delete(id)
+      this.pendingVerification.delete(id)
+    }
     const shared = shell.sharedDraft
     const host = remoteHost(id)
     if (host && this.routes.get(host)?.suspended && this.mounted.get(id)?.shell === shell && !session.getSnapshot().removed) {
@@ -576,6 +786,13 @@ export class InputHub implements SessionInputResolver {
         window.removeEventListener('pageshow', onShow)
       }
     }, 'conversation.input: draft attachment unload marks')
+    rootCtx.inject(['sessionHosts'], (scope) => {
+      scope.effect(() => {
+        const hosts = this.rootCtx.get('sessionHosts') as DraftSessionHostsFace | undefined
+        const stop = hosts?.directory?.subscribe?.(() => { this.directoryChanged() })
+        return () => { if (typeof stop === 'function') stop() }
+      }, 'conversation.input: draft directory revalidation')
+    })
   }
 
   /**
@@ -728,9 +945,7 @@ export class InputHub implements SessionInputResolver {
       ]
       return () => {
         for (const off of offs) off()
-        const current = this.mounted.get(sessionId)?.shell === shell
         this.detachShell(session, shell)
-        if (current) this.pruneDraftScope(sessionId)
         this.shells.delete(binding)
       }
     }, 'conversation.input: session shell')
@@ -768,6 +983,7 @@ export class InputHub implements SessionInputResolver {
         if (!current || current.origin === 'subagent') {
           if (!current && host && this.routes.get(host)?.suspended && !session.getSnapshot().removed) return
           this.confirmedDraftScopes.delete(sessionId)
+          this.pendingVerification.delete(sessionId)
           this.parkedDrafts.delete(sessionId)
           shared.revoke()
         } else if (!previous || current.origin !== previous.origin || current.parentId !== previous.parentId) {

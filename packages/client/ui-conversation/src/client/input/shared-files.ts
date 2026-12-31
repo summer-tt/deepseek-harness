@@ -93,6 +93,20 @@ export class SharedFiles {
    */
   has(row: SharedFile): boolean { return this.live.has(row.key) }
 
+  /**
+   * Capture the current browser files for the given attachment rows synchronously.
+   * @param rows - Shared attachment rows to preserve.
+   * @returns Original browser files keyed by stable attachment key; rows without a live file are omitted.
+   */
+  copies(rows: readonly SharedFile[]): ReadonlyMap<string, Blob> {
+    const copies = new Map<string, Blob>()
+    for (const row of rows) {
+      const attachment = this.live.get(row.key)
+      if (attachment) copies.set(row.key, attachment.file)
+    }
+    return copies
+  }
+
   /** Only files presented to the editor can be removed by a changed selection.
    * @param rows - Attachment rows adopted by the editor.
    */
