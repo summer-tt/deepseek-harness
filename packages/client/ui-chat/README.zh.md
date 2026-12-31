@@ -153,9 +153,13 @@ Chat Builder 按节点发布 `bottomSource`：节点可见且属于已加载的�
 
 长对话只挂载可见行及邻近的缓冲行，并复用已测行高。收起的过程组按需挂载详情。展开后超过 24 个成员的小组在限高时使用组内滚动区域，其他情况下使用对话视口。浏览器查找只能搜索已挂载文本。搜索扩展可以通过会话模型定位并展示目标行，包括收起组内的成员。
 
-**行定位。** Chat 提供可选的 Client 服务 `chatNavigation`，供需要定位到某一精确行的消费者使用。`getSnapshot()` 返回当前已挂载的各个视图，包括同一 Session 的两个视图；`subscribe(listener)` 报告每次变化并返回释放函数。每个 `ChatViewport` 给出自己的 `sessionId`、`variant`、`root` 和 `scrollport`，由消费者自行选择目标视图，而不是取第一个匹配项。`pauseFollowing()` 暂停自动滚动并返回恢复回调；`seek(target, signal)` 在确认落点后返回仍属于该视图的行，未确认、被取消、未获授权或已被取代时返回 `null`。
+**行定位。** Chat 提供可选的 Client 服务 `chatNavigation`，供需要定位到某一精确行的消费者使用。`getSnapshot()` 返回当前已挂载的视图，包括同一 Session 的两个视图；`subscribe(listener)` 报告这些视图的每次变化并返回释放函数。视图仅在历史已提交且能够分页期间才进入此快照；缓存历史预览已经渲染时，其视图仍未出现在此快照中。每个 `ChatViewport` 给出自己的 `sessionId`、`variant`、`root` 和 `scrollport`，由消费者自行选择目标视图，而不是取第一个匹配项。`pauseFollowing()` 暂停自动滚动并返回恢复回调；`seek(target, signal)` 在确认落点后返回仍属于该视图的行，未确认、被取消、未获授权或已被取代时返回 `null`。
 
-定位目标给出 `sessionId` 和该行的持久位置 `seq`，可选 `key`、`part`、`turnSeq`、`pending` 和 `disclosures`。带 `key` 时，该行必须是这个 Node 自身的阅读位置，`pending` 期间则是它尚未确定的锚点；不带 `key` 时，必须恰好有一个 Node 具有该锚点，出现歧义或缺失即失败，绝不退回到文字相同的其他行。分页、虚拟挂载、展开、暂停与恢复跟随、取消自动恢复、绑定核对和历史授权都由 Chat 负责，没有消费者请求时不读取历史。新的请求、读者手势、卸载或授权失效都会结束旧请求，旧结果不会移动当前视图。等待自身序列下一个按键的消费者可用 `registerPendingSequence(test)` 阻止 `gg` 和 `G` 消费该按键。搜索扩展继续使用 `dsh:chat-reveal` 通道。
+定位目标给出 `sessionId` 和该行的持久位置 `seq`，可选 `key`、`part`、`turnSeq`、`pending` 和 `disclosures`。带 `key` 时，该行必须是这个 Node 自身的阅读位置，`pending` 期间则是它尚未确定的锚点；不带 `key` 时，必须恰好有一个 Node 具有该锚点，出现歧义或缺失即失败，绝不退回到文字相同的其他行。分页、虚拟挂载、展开、暂停与恢复跟随、取消自动恢复、绑定核对和历史授权都由 Chat 负责，没有消费者请求时不读取历史。新的请求、读者手势、卸载或授权失效都会结束旧请求，旧结果不会移动当前视图。`registerPendingSequence(test)` 注册一个消费者的判定函数，用于说明它是否在某个目标上等待自身多键序列的下一个按键，并返回撤销该注册的释放函数；`pendingSequence?(target)` 是只读查询，在调用时报告是否有任一已注册消费者正在等待该目标。注册表不保存待处理状态、按键或计时器，消费者在每次手势到达时查询 `pendingSequence`，不依赖注册顺序。搜索扩展继续使用 `dsh:chat-reveal` 通道。
+
+**轮次目标。** `chatNavigation.getTurnTargets?()` 按注册顺序返回当前已挂载 `ChatTurnTarget` 值的快照。每个已挂载 Chat 视图提供自己的目标，包含其外框 `element`、`occurrence`、接受 `previous`、`next`、`first`、`last` 的 `navigate(command)`，以及用于历史起点或实时末尾的 `jumpToEdge(edge)`；视图卸载时撤销该目标。同一 Session 的两个视图因此暴露两个目标，消费者按 `element` 和 `occurrence` 选择，而不是按 Session ID 选择。轮次目标在视图挂载时注册，因此缓存历史预览期间即可使用，此时视图快照仍为空；视图进入该快照后，同一目标保持不变。
+
+`getTurnTargets` 与 `pendingSequence` 是可选的服务成员；消费者使用前先检查其是否存在，并在每次手势时按需读取。Chat 不注册轮次导航或 `gg`/`G` 键盘命令：轮次轨道、其 ref 控制接口、回到底部按钮、原生滚动和跟随行为继续保留，消费者通过各目标的 `navigate` 和 `jumpToEdge` 操作执行轮次导航。
 
 Session 作用域的 `conversation.chat.reasoning.body` single Slot 仅在思考正文展开时提供原始文本 `rawText`、显示文本 `text` 和流式状态。官方条目以优先级 100 注册，并调用 `conversation.chat.reasoning.content` Factory。替换项使用更小的优先级数值，可向同一个 Factory 传入原文或派生显示文本。root 作用域的 Factory 不要求 Session，并固定使用紧凑排版。其可选 `labels` 原样接受完整的 `MarkdownLabels`，省略时使用 Chat 的默认本地化文案。在 Chat 消息流中，带语言的围栏经由围栏 slot 渲染并使用 Chat 视图的代码块文案，因此这些 `labels` 在那里只作用于脚注和无语言围栏。宿主不提供内联 fallback 或插件操作状态。显示扩展必须保留查看未翻译文本的能力，并在自己的 Body 包装内维护控件。扩展不替换思考预览或展开策略。哪些块生成思考行由[思考展示规则](src/client/conversation-nodes/README.zh.md#display-modes)定义。
 
@@ -201,7 +205,7 @@ Chat 会在历史前插与 renderer 重新挂载时恢复语义锚点，并且�
 
 轮次轨道只挂载可见刻度、预加载范围及键盘焦点刻度的相邻项。固定间距和观察到的视口尺寸决定滚动偏移，不读取 DOM 滚动总高度。初始定位等待正文恢复活跃轮次，以及轨道首次获得可用视口尺寸。ref 控制接口分别支持激活轮次和仅滚动轨道。
 
-本轮提问完全滚出对话区顶部后，按“跳到上一轮”快捷键会先回到本轮提问。只要提问仍有一部分可见，按键就会跳到上一轮。“跳到下一轮”快捷键始终跳到下一条可用的提问。
+本轮提问完全滚出对话区顶部后，“跳到上一轮”操作会先回到本轮提问。只要提问仍有一部分可见，该操作就会跳到上一轮。“跳到下一轮”操作始终跳到下一条可用的提问。
 
 指针位于轨道外时，自动跟随在活跃刻度中心处于非渐隐区域内时保持轨道不动，越界后才将其居中。预览随指针移动或焦点切换；刻度在静止指针下滚动不会选中另一个预览。
 

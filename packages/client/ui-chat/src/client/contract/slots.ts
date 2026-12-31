@@ -38,7 +38,7 @@ export interface ChatViewport {
   seek(target: ChatNavigationTarget, signal: AbortSignal): Promise<HTMLElement | null>
 }
 
-/** The mounted Chat occurrences of one Client instance, and the owners reserving a following key. */
+/** The mounted Chat occurrences, turn targets, and sequence owners of one Client instance. */
 export interface ChatNavigation {
   /**
    * Read the currently mounted views.
@@ -52,11 +52,22 @@ export interface ChatNavigation {
    */
   subscribe(listener: () => void): () => void
   /**
+   * Read the mounted Chat turn targets independent of the bookmark view snapshot.
+   * @returns every mounted turn target, in registration order.
+   */
+  getTurnTargets?(): readonly ChatTurnTarget[]
+  /**
    * Report whether a target awaits the next key of a multi-key sequence owned by another plugin.
    * @param test - reads the owner's own pending state for one keyboard target.
    * @returns the disposer that withdraws this owner.
    */
   registerPendingSequence(test: (target: Element) => boolean): () => void
+  /**
+   * Report whether any registered owner awaits the next key of a multi-key sequence for a target.
+   * @param target - original keyboard target of a transcript gesture.
+   * @returns whether any registered owner awaits a sequence key for it.
+   */
+  pendingSequence?(target: Element): boolean
 }
 
 declare module '@deepseek-ai/cordis' {

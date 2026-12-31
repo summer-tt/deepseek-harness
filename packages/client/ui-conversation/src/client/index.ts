@@ -73,6 +73,10 @@ export type { SystemPromptState, SystemPromptInspector } from './contract/system
 export type {
   ConversationFocus, ConversationFocusKind, ConversationFocusMap, ConversationStoreState, ConversationViewRequest, ViewTab,
 } from './contract/views.ts'
+export type { ConversationFocusTarget } from './focus-targets.ts'
+export type {
+  ConversationNavigation, ConversationNavigationIntent, ConversationViewDescription,
+} from './conversation-navigation.ts'
 
 export { ConversationNodeAssembler } from './conversation/assembler.ts'
 export type {

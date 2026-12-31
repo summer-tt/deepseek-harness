@@ -1,10 +1,7 @@
 // @vitest-environment jsdom
 /** The chatNavigation contract: two independent consumers, rebinding, disposal, the retired surface, and sequence arbitration. */
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { ShortcutFixedInput } from '@deepseek-ai/dsh-client-shortcuts/client'
-import type { ChatTurnTarget } from '../src/client/contract/slots.ts'
 import { createChatNavigation } from '../src/client/chat/viewports.ts'
-import { installTranscriptJumps } from '../src/client/turn-shortcuts.ts'
 
 const SID = 's1'
 
@@ -80,6 +77,41 @@ describe('createChatNavigation', () => {
     silent()
   })
 
+  it('exposes pending-sequence queries on the chatNavigation service and withdraws disposed owners', () => {
+    const navigation = createChatNavigation()
+    const owner = document.createElement('div')
+    const other = document.createElement('div')
+    expect(navigation.service.pendingSequence).toBeTypeOf('function')
+    const first = navigation.service.registerPendingSequence(target => target === owner)
+    const second = navigation.service.registerPendingSequence(target => target === owner)
+    const unrelated = navigation.service.registerPendingSequence(target => target === other)
+
+    expect(navigation.service.pendingSequence?.(owner)).toBe(true)
+    expect(navigation.service.pendingSequence?.(document.createElement('div'))).toBe(false)
+
+    first()
+    expect(navigation.service.pendingSequence?.(owner)).toBe(true)
+    second()
+    expect(navigation.service.pendingSequence?.(owner)).toBe(false)
+    expect(navigation.service.pendingSequence?.(other)).toBe(true)
+    unrelated()
+    expect(navigation.service.pendingSequence?.(other)).toBe(false)
+  })
+
+  it('keeps the service pending-sequence query per registry instance', () => {
+    const first = createChatNavigation()
+    const second = createChatNavigation()
+    const owner = document.createElement('div')
+    const dispose = first.service.registerPendingSequence(target => target === owner)
+
+    expect(first.service.pendingSequence).toBeTypeOf('function')
+    expect(second.service.pendingSequence).toBeTypeOf('function')
+    expect(first.service.pendingSequence?.(owner)).toBe(true)
+    expect(second.service.pendingSequence?.(owner)).toBe(false)
+    dispose()
+    expect(first.service.pendingSequence?.(owner)).toBe(false)
+  })
+
   it('adapts the retired bookmark surface without carrying its richer position', async () => {
     const navigation = createChatNavigation()
     const root = document.createElement('div')
@@ -116,153 +148,5 @@ describe('createChatNavigation', () => {
     const [adapted] = navigation.service.getSnapshot()
     expect(adapted?.variant).toBe('embedded')
     expect(() => { adapted!.pauseFollowing()() }).not.toThrow()
-  })
-})
-
-/** One focused transcript whose scrollport owns the pressed keys. */
-function transcript() {
-  const port = document.createElement('div')
-  port.setAttribute('data-conversation-scroll', '')
-  const element = document.createElement('div')
-  element.tabIndex = -1
-  port.append(element)
-  document.body.append(port)
-  element.focus()
-  const jumpToEdge = vi.fn()
-  const navigate = vi.fn()
-  const target: ChatTurnTarget = { element, occurrence: 'main', jumpToEdge, navigate }
-  return { element, jumpToEdge, targets: new Set<ChatTurnTarget>([target]) }
-}
-
-interface Press {
-  readonly code: string
-  readonly shift?: boolean
-  readonly repeat?: boolean
-}
-
-/**
- * Deliver one locally arbitrated key press to the transcript jumps.
- * @param listener - observer installed by the jumps.
- * @param target - keyboard target of the press.
- * @returns whether the jumps consumed it.
- */
-function deliver(listener: (input: ShortcutFixedInput) => void, target: Element, press: Press): boolean {
-  let consumed = false
-  listener({
-    type: 'keydown',
-    gesture: { code: press.code, control: false, alt: false, shift: press.shift ?? false, meta: false,
-      repeat: press.repeat ?? false, composing: false, defaultPrevented: false },
-    context: { source: 'keyboard', region: 'page', modal: null, target },
-    consume() { consumed = true },
-  })
-  return consumed
-}
-
-/**
- * Install the transcript jumps over a directly driven fixed-input observer.
- * @param targets - mounted Chat views.
- * @param pendingSequence - asks whether another plugin awaits the next key on a target.
- * @returns the listener and the disposer.
- */
-function jumps(targets: ReadonlySet<ChatTurnTarget>, pendingSequence: (target: Element) => boolean) {
-  const listeners = new Set<(input: ShortcutFixedInput) => void>()
-  const dispose = installTranscriptJumps({
-    observeFixedInput(listener) {
-      listeners.add(listener)
-      return () => { listeners.delete(listener) }
-    },
-    describeBinding: () => ({ binding: null, keys: [], issue: null, conflicts: [] }),
-  }, targets, pendingSequence)
-  return { dispose, press: (target: Element, press: Press) => {
-    const consumed: boolean[] = []
-    for (const listener of [...listeners]) consumed.push(deliver(listener, target, press))
-    return consumed.some(Boolean)
-  } }
-}
-
-describe('transcript jumps and a pending sequence', () => {
-  it.each(['owner first', 'Core first'] as const)('yields every reserved key when registered %s', (order) => {
-    const navigation = createChatNavigation()
-    const { element, jumpToEdge, targets } = transcript()
-    const awaiting = new Set<Element>()
-    const registerOwner = () => navigation.service.registerPendingSequence(target => awaiting.has(target))
-    // Core asks at press time, so neither registration order decides who owns a key.
-    let installed: ReturnType<typeof jumps>
-    if (order === 'owner first') {
-      registerOwner()
-      installed = jumps(targets, navigation.pendingSequence)
-    } else {
-      installed = jumps(targets, navigation.pendingSequence)
-      registerOwner()
-    }
-
-    // mg and mG: the awaiting owner keeps both letters of its own sequence.
-    for (const shift of [false, true]) {
-      awaiting.add(element)
-      expect(installed.press(element, { code: 'KeyM' })).toBe(false)
-      expect(installed.press(element, { code: 'KeyG', shift })).toBe(false)
-      expect(jumpToEdge).not.toHaveBeenCalled()
-      awaiting.delete(element)
-    }
-    // 'g: the jump prefix itself is reserved while the owner awaits a letter.
-    awaiting.add(element)
-    expect(installed.press(element, { code: 'Quote' })).toBe(false)
-    expect(installed.press(element, { code: 'KeyG' })).toBe(false)
-    // dmg keeps every key of its own prefix.
-    for (const code of ['KeyD', 'KeyM', 'KeyG']) expect(installed.press(element, { code })).toBe(false)
-    expect(jumpToEdge).not.toHaveBeenCalled()
-
-    // Escape belongs to the owner, which clears its own pending state; Core never claims it.
-    expect(installed.press(element, { code: 'Escape' })).toBe(false)
-    awaiting.delete(element)
-    expect(installed.press(element, { code: 'KeyG' })).toBe(true)
-    expect(jumpToEdge).not.toHaveBeenCalled()
-    expect(installed.press(element, { code: 'KeyG' })).toBe(true)
-    expect(jumpToEdge).toHaveBeenCalledTimes(1)
-    expect(jumpToEdge).toHaveBeenLastCalledWith('start')
-    expect(installed.press(element, { code: 'KeyG', shift: true })).toBe(true)
-    expect(jumpToEdge).toHaveBeenLastCalledWith('end')
-
-    installed.dispose()
-  })
-
-  it('reserves only the owner’s own target, and nothing once it withdraws', () => {
-    const navigation = createChatNavigation()
-    const { element, jumpToEdge, targets } = transcript()
-    const other = document.createElement('div')
-    document.body.append(other)
-    const off = navigation.service.registerPendingSequence(target => target === other)
-    const installed = jumps(targets, navigation.pendingSequence)
-
-    // A pending sequence on another element never blocks this transcript.
-    expect(installed.press(element, { code: 'KeyG' })).toBe(true)
-    expect(installed.press(element, { code: 'KeyG' })).toBe(true)
-    expect(jumpToEdge).toHaveBeenCalledTimes(1)
-
-    off()
-    installed.dispose()
-    // After disposal the observer is gone, so no press reaches the jumps.
-    expect(installed.press(element, { code: 'KeyG' })).toBe(false)
-    expect(jumpToEdge).toHaveBeenCalledTimes(1)
-  })
-
-  it('keeps a pending sequence from being consumed after focus leaves the transcript', () => {
-    const navigation = createChatNavigation()
-    const { element, jumpToEdge, targets } = transcript()
-    const awaiting = new Set<Element>()
-    navigation.service.registerPendingSequence(target => awaiting.has(target))
-    const installed = jumps(targets, navigation.pendingSequence)
-
-    awaiting.add(element)
-    element.blur()
-    // Without focus the jumps never claim the key, whatever an owner reports.
-    expect(installed.press(element, { code: 'KeyG' })).toBe(false)
-    element.focus()
-    expect(installed.press(element, { code: 'KeyG' })).toBe(false)
-    awaiting.delete(element)
-    expect(installed.press(element, { code: 'KeyG' })).toBe(true)
-    expect(installed.press(element, { code: 'KeyG' })).toBe(true)
-    expect(jumpToEdge).toHaveBeenCalledTimes(1)
-    installed.dispose()
   })
 })

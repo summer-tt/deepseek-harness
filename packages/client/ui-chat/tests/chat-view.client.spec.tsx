@@ -44,9 +44,6 @@ import { PartialArguments } from '@deepseek-ai/dsh-util-values'
 import { createChatStore } from '../src/client/stores.ts'
 import { derivePresentationPolicy, type CollapseTiming, type FoldedReplies } from '../src/client/presentation-policy.ts'
 import { CHAT_FLOW_INJECT, CHAT_NODE_INJECT } from '../src/client/apply.ts'
-import { installTurnShortcuts } from '../src/client/turn-shortcuts.ts'
-import { installKeyboard } from '../../shortcuts/src/client/dom.ts'
-import { ShortcutRegistry } from '../../shortcuts/src/client/registry.ts'
 import { ChatView } from '../src/client/chat/ChatView.tsx'
 import { ChatFlow } from '../src/client/chat/ChatFlow.tsx'
 import { en, zh, pt } from '../src/client/locale.ts'
@@ -743,15 +740,15 @@ function readerScroll(element: HTMLElement, top: number): void {
   fireEvent(element, new Event('scrollend'))
 }
 
-/** Route local Desktop keys to the same mounted targets as the Chat plugin. */
-function desktopTurnKeys(): NonNullable<ChatViewSlotProps['registerTurnTarget']> {
+/** Collect the ChatTurnTargets registered by mounted views without installing shortcuts. */
+function turnTargetRegistry(): { register: NonNullable<ChatViewSlotProps['registerTurnTarget']>; targets: Set<ChatTurnTarget> } {
   const targets = new Set<ChatTurnTarget>()
-  const registry = new ShortcutRegistry('desktop', 'macos')
-  onTestFinished(installTurnShortcuts(registry, targets, key => key))
-  onTestFinished(installKeyboard(window, registry, undefined, true))
-  return (target) => {
-    targets.add(target)
-    return () => { targets.delete(target) }
+  return {
+    targets,
+    register: (target) => {
+      targets.add(target)
+      return () => { targets.delete(target) }
+    },
   }
 }
 
@@ -1280,6 +1277,35 @@ describe('ChatView', () => {
     expect(navigation.service.getSnapshot()).toHaveLength(0)
     act(() => { h.setSession({ openState: 'open', historyAvailability: 'confirmed' }) })
     expect(navigation.service.getSnapshot()).toHaveLength(1)
+  })
+
+  it('keeps the mounted turn target while a cached preview awaits confirmed history', () => {
+    const h = makeHarness({ nodes: [user(5, 'cached question'), assistant(6, 'cached reply')] }, {
+      historyAvailability: 'cached', historyEpoch: 1, openState: 'loading', hasMore: true,
+    })
+    const bindingId = 'cached-target' as NonNullable<NonNullable<ConversationSnapshot['history']>['bindingId']>
+    h.setHistory({ bindingId, historyEpoch: 1, firstSeq: 5, reconciliation: 1 })
+    const navigation = createChatNavigation()
+    const targets = turnTargetRegistry()
+    const view = render(<h.ChatView {...h.props} registerChatViewport={navigation.register}
+      registerTurnTarget={targets.register} />)
+    expect(view.getByText('cached reply')).toBeTruthy()
+    // Bookmark views stay unpublished until history is confirmed, while the mounted
+    // turn target is already available for turn navigation.
+    expect(navigation.service.getSnapshot()).toEqual([])
+    expect([...targets.targets]).toHaveLength(1)
+    const [target] = [...targets.targets]
+    expect(target).toBeDefined()
+    if (target === undefined) return
+    expect(target.occurrence).toBe('main')
+    expect(view.container.contains(target.element)).toBe(true)
+
+    act(() => { h.setSession({ openState: 'open', historyAvailability: 'confirmed' }) })
+    expect(navigation.service.getSnapshot()).toHaveLength(1)
+    expect([...targets.targets]).toEqual([target])
+    view.unmount()
+    expect(navigation.service.getSnapshot()).toEqual([])
+    expect(targets.targets.size).toBe(0)
   })
 
   it('uses a static offline boundary for partial history without paging the Host', () => {
@@ -1919,11 +1945,15 @@ describe('ChatView', () => {
     { history: 'two loaded turns', turns: [1, 2], hasMore: false, outline: undefined },
     { history: 'one loaded turn without an outline', turns: [2], hasMore: true, outline: undefined },
     { history: 'an older turn in the outline', turns: [2], hasMore: true, outline: [1, 2] },
-  ])('follows the live tail on Desktop Ctrl+End: $history', ({ turns, hasMore, outline }) => {
+  ])('navigates to the edges and follows the live tail through the mounted turn target: $history', ({ turns, hasMore, outline }) => {
     const nodes = turns.flatMap(turn => [userInTurn(2 * turn, `prompt ${turn}`, turn), assistant(2 * turn + 1, 'answer', turn)])
     const h = makeHarness({ nodes }, { hasMore })
     h.setOutline(outline?.map(turn => ({ turn, seq: 2 * turn, prompt: `prompt ${turn}`, response: 'answer' })))
-    const view = render(<h.ChatView {...h.props} registerTurnTarget={desktopTurnKeys()} />)
+    const targets = turnTargetRegistry()
+    const view = render(<h.ChatView {...h.props} registerTurnTarget={targets.register} />)
+    const target = [...targets.targets][0]
+    expect(target).toBeDefined()
+    if (target === undefined) return
     const scroller = view.container.querySelector('[data-chat-flow]')!.parentElement!
     const metrics = installScrollMetrics(scroller, 1_500, 300)
     for (const turn of turns) {
@@ -1932,17 +1962,117 @@ describe('ChatView', () => {
       vi.spyOn(row, 'getBoundingClientRect').mockImplementation(() => new DOMRect(0, top - scroller.scrollTop, 400, 60))
     }
     readerScroll(scroller, 600)
-    const press = (code: string) => { expect(fireEvent.keyDown(scroller, { code, ctrlKey: true })).toBe(false) }
     if (turns[0] === 1) {
-      press('Home')
+      act(() => { target.navigate('first') })
       expect(scroller.scrollTop).toBe(0)
     }
-    press('End')
+    act(() => { target.navigate('last') })
     expect(scroller.scrollTop).toBe(1_200)
     expect(view.container.querySelector('[data-chat-following-tail]')).not.toBeNull()
     metrics.setHeight(1_800)
     act(() => { h.setSession({ running: true }) })
     expect(scroller.scrollTop).toBe(1_500)
+  })
+
+  it('routes each mounted view turn target command to its own view and disposes it on unmount', () => {
+    const navigation = createChatNavigation()
+    const bindingId = 'turn-view-commands' as NonNullable<NonNullable<ConversationSnapshot['history']>['bindingId']>
+    const outlined = makeHarness({ nodes: [userInTurn(8, 'third prompt', 3), assistant(9, 'third answer', 3)] }, {
+      hasMore: true, historyEpoch: 1,
+    })
+    outlined.setHistory({ firstSeq: 8, reconciliation: 1, historyEpoch: 1, bindingId })
+    outlined.setOutline([
+      { turn: 1, seq: 0, prompt: 'first prompt', response: '' },
+      { turn: 2, seq: 4, prompt: 'second prompt', response: 'second answer' },
+      { turn: 3, seq: 8, prompt: 'third prompt', response: 'third answer' },
+    ])
+    const other = makeHarness({ nodes: [userInTurn(8, 'other prompt', 3), assistant(9, 'other answer', 3)] }, {
+      historyEpoch: 1,
+    })
+    other.setHistory({ firstSeq: 8, reconciliation: 1, historyEpoch: 1, bindingId })
+    const targets = turnTargetRegistry()
+    const first = render(<outlined.ChatView {...outlined.props} registerChatViewport={navigation.register}
+      registerTurnTarget={targets.register} />)
+    const second = render(<other.ChatView {...other.props} occurrence="embedded"
+      registerChatViewport={navigation.register} registerTurnTarget={targets.register} />)
+    expect(navigation.service.getSnapshot()).toHaveLength(2)
+    const registered = [...targets.targets]
+    const firstTarget = registered.find(target => first.container.contains(target.element))
+    const secondTarget = registered.find(target => second.container.contains(target.element))
+    expect(registered).toHaveLength(2)
+    expect(firstTarget?.occurrence).toBe('main')
+    expect(secondTarget?.occurrence).toBe('embedded')
+    expect(firstTarget).toBeDefined()
+    expect(secondTarget).toBeDefined()
+    if (firstTarget === undefined || secondTarget === undefined) return
+
+    act(() => { firstTarget.navigate('first') })
+    expect(outlined.loadThrough).toHaveBeenCalledWith(0)
+    expect(other.loadThrough).not.toHaveBeenCalled()
+    first.unmount()
+    expect([...targets.targets]).toEqual([secondTarget])
+    expect(navigation.service.getSnapshot()).toHaveLength(1)
+    second.unmount()
+    expect([...targets.targets]).toEqual([])
+    expect(navigation.service.getSnapshot()).toEqual([])
+  })
+
+  it('keeps same-Session turn targets independent for edge jumps and unmount', () => {
+    const nodes = [
+      userInTurn(1, 'first prompt', 1), assistant(2, 'first answer', 1),
+      userInTurn(3, 'second prompt', 2), assistant(4, 'second answer', 2),
+    ]
+    const h = makeHarness({ nodes }, { historyEpoch: 1 })
+    const bindingId = 'turn-view-edges' as NonNullable<NonNullable<ConversationSnapshot['history']>['bindingId']>
+    h.setHistory({ firstSeq: 1, reconciliation: 1, historyEpoch: 1, bindingId })
+    const navigation = createChatNavigation()
+    const targets = turnTargetRegistry()
+    let firstSaved: ReturnType<ChatViewSlotProps['chatScroll']['read']> = null
+    let secondSaved: ReturnType<ChatViewSlotProps['chatScroll']['read']> = null
+    const firstMemory: ChatViewSlotProps['chatScroll'] = {
+      save: (position) => { firstSaved = position },
+      read: () => firstSaved,
+    }
+    const secondMemory: ChatViewSlotProps['chatScroll'] = {
+      save: (position) => { secondSaved = position },
+      read: () => secondSaved,
+    }
+    const first = render(<h.ChatView {...h.props} chatScroll={firstMemory}
+      registerChatViewport={navigation.register} registerTurnTarget={targets.register} />)
+    const second = render(<h.ChatView {...h.props} chatScroll={secondMemory} occurrence="embedded"
+      registerChatViewport={navigation.register} registerTurnTarget={targets.register} />)
+    const mainTarget = [...targets.targets].find(target => target.occurrence === 'main')
+    const embeddedTarget = [...targets.targets].find(target => target.occurrence === 'embedded')
+    expect([...targets.targets]).toHaveLength(2)
+    expect(navigation.service.getSnapshot()).toHaveLength(2)
+    expect(mainTarget).toBeDefined()
+    expect(embeddedTarget).toBeDefined()
+    if (mainTarget === undefined || embeddedTarget === undefined) return
+    expect(first.container.contains(mainTarget.element)).toBe(true)
+    expect(second.container.contains(embeddedTarget.element)).toBe(true)
+    const firstScroller = first.container.querySelector<HTMLElement>('[data-chat-flow]')!.parentElement!
+    const secondScroller = second.container.querySelector<HTMLElement>('[data-chat-flow]')!.parentElement!
+    installScrollMetrics(firstScroller, 1_500, 300)
+    installScrollMetrics(secondScroller, 1_500, 300)
+    readerScroll(firstScroller, 600)
+    readerScroll(secondScroller, 600)
+    expect(firstScroller.scrollTop).toBe(600)
+    expect(secondScroller.scrollTop).toBe(600)
+
+    act(() => { mainTarget.jumpToEdge('start') })
+    expect(firstScroller.scrollTop).toBe(0)
+    expect(secondScroller.scrollTop).toBe(600)
+
+    act(() => { embeddedTarget.jumpToEdge('end') })
+    expect(secondScroller.scrollTop).toBe(1_200)
+    expect(second.container.querySelector('[data-chat-following-tail]')).not.toBeNull()
+    expect(firstScroller.scrollTop).toBe(0)
+    first.unmount()
+    expect([...targets.targets]).toEqual([embeddedTarget])
+    expect(navigation.service.getSnapshot()).toHaveLength(1)
+    second.unmount()
+    expect([...targets.targets]).toEqual([])
+    expect(navigation.service.getSnapshot()).toEqual([])
   })
 
   it('jumps to a turn anchor and reflows stable marks after an older page arrives', async () => {
@@ -6219,7 +6349,7 @@ describe('historical region mount', () => {
     await vi.waitFor(() => { expect(view.container.querySelector('[data-chat-history-region]')).toBeNull() })
   })
 
-  it('returns from a saved historical prompt to the live tail of the same turn on Ctrl+End', async () => {
+  it('returns from a saved historical prompt to the live tail of the same turn through the mounted turn target', async () => {
     const entries: SessionLiveEventEntry[] = [
       { type: 'event', event: { type: 'turn/start', seq: SessionSeq(0), time: 1, data: { turn: 1 } } },
       { type: 'event', event: { type: 'user/message', seq: SessionSeq(1), time: 2, surfaceOp: 'append',
@@ -6232,11 +6362,15 @@ describe('historical region mount', () => {
     }, { hasMore: true })
     h.setOutline([{ turn: 1, seq: 0, prompt: 'saved prompt', response: 'live answer' }])
     h.chatScroll.save({ anchorKey: 'user:prompt', seq: 1, anchorTop: 24, scrollTop: 0, historyPage: { start: 0, end: 2, turn: 1 } })
-    const view = render(<h.ChatView {...h.props} registerTurnTarget={desktopTurnKeys()} />)
+    const targets = turnTargetRegistry()
+    const view = render(<h.ChatView {...h.props} registerTurnTarget={targets.register} />)
+    const target = [...targets.targets][0]
+    expect(target).toBeDefined()
+    if (target === undefined) return
     const region = (await view.findByText('saved prompt')).closest<HTMLElement>('[data-chat-history-region]')!
     const live = view.getByText('live answer').closest('[data-chat-flow]')!.parentElement!
     installScrollMetrics(live, 1_500, 300)
-    expect(fireEvent.keyDown(region, { code: 'End', ctrlKey: true })).toBe(false)
+    act(() => { target.navigate('last') })
     expect(region.isConnected).toBe(false)
     expect(live.scrollTop).toBe(1_200)
     expect(h.chatScroll.read()).toBeNull()

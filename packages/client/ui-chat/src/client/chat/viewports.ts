@@ -1,5 +1,5 @@
-/** Per-Client registry of mounted Chat views and of the owners awaiting a sequence key. */
-import type { BookmarkViewport, ChatNavigation, ChatViewport } from '../contract/slots.ts'
+/** Per-Client registry of mounted Chat views, turn targets, and owners awaiting a sequence key. */
+import type { BookmarkViewport, ChatNavigation, ChatTurnTarget, ChatViewport } from '../contract/slots.ts'
 
 /** The navigation service plus the registration and arbitration Core itself uses. */
 export interface ChatNavigationRegistry {
@@ -17,6 +17,12 @@ export interface ChatNavigationRegistry {
    * @returns the disposer that removes exactly this view.
    */
   readonly registerLegacy: (view: BookmarkViewport) => () => void
+  /**
+   * Publish one mounted Chat turn target until its view unmounts.
+   * @param target - mounted Chat occurrence with its own turn operations.
+   * @returns the disposer that removes exactly this target.
+   */
+  readonly registerTurnTarget: (target: ChatTurnTarget) => () => void
   /**
    * @param target - original keyboard target of a transcript gesture.
    * @returns whether any registered owner awaits a sequence key for it.
@@ -60,12 +66,17 @@ function current(view: BookmarkViewport): ChatViewport {
  */
 export function createChatNavigation(): ChatNavigationRegistry {
   const views = new Set<ChatViewport>()
+  const turnTargets = new Set<ChatTurnTarget>()
   const listeners = new Set<() => void>()
   const tests = new Set<(target: Element) => boolean>()
   let snapshot: readonly ChatViewport[] = []
   function publish(): void {
     snapshot = [...views]
     for (const listener of listeners) listener()
+  }
+  const pendingSequence = (target: Element): boolean => {
+    for (const test of tests) if (test(target)) return true
+    return false
   }
   return {
     service: {
@@ -78,6 +89,8 @@ export function createChatNavigation(): ChatNavigationRegistry {
         tests.add(test)
         return () => { tests.delete(test) }
       },
+      pendingSequence,
+      getTurnTargets: () => [...turnTargets],
     },
     register: (view) => {
       views.add(view)
@@ -90,9 +103,10 @@ export function createChatNavigation(): ChatNavigationRegistry {
       publish()
       return () => { if (views.delete(adapted)) publish() }
     },
-    pendingSequence: (target) => {
-      for (const test of tests) if (test(target)) return true
-      return false
+    registerTurnTarget: (target) => {
+      turnTargets.add(target)
+      return () => { turnTargets.delete(target) }
     },
+    pendingSequence,
   }
 }

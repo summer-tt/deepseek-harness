@@ -59,8 +59,7 @@ import { ConversationSession, ConversationSessionHeader } from './skeleton/Conve
 import { InputBar } from './skeleton/InputBar.tsx'
 import { todoDockEntry } from './skeleton/TodoPanel.tsx'
 import { installStopShortcut } from './stop-shortcut.ts'
-import { installConversationFocusShortcuts, installTranscriptKeys, type TranscriptSidebar } from './focus-shortcuts.ts'
-import type { ConversationFocusTarget } from './focus-targets.ts'
+import { createConversationNavigation } from './conversation-navigation.ts'
 import { TRAJECTORY_VIEW_ID, resolveActiveView } from './view-selection.ts'
 import { createViewPins } from './view-pins.ts'
 import { en, ja, es, fr, de, ru, pt, NS, zh, type ConversationKey } from './locales.ts'
@@ -287,11 +286,9 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
     })
   }
   const stopShortcut = createSnapshotStore<readonly string[]>([])
-  const conversationTargets = new Set<ConversationFocusTarget>()
-  const registerConversationTarget = (target: ConversationFocusTarget): () => void => {
-    conversationTargets.add(target)
-    return () => { conversationTargets.delete(target) }
-  }
+  const navigation = createConversationNavigation(sessions)
+  ctx.effect(() => ctx.provide('conversationNavigation', navigation.service), 'ui-conversation: mounted conversation views')
+  const registerConversationTarget = navigation.register
   ctx.inject(['shortcuts'], (scope) => {
     const fixedInputs: readonly ShortcutFixedCommand[] = [
       { id: 'fixed.send' as ShortcutCommandId, label: () => t('input.send'), keys: ['Enter'],
@@ -314,24 +311,6 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
       scope.shortcuts, sessions, binding => uiConversation.binding(binding).openTurn, ctx.uiSession, stop,
       () => t('input.stop'), (keys) => { stopShortcut.set(keys) },
     ), 'ui-conversation: stop shortcut')
-    const targets = () => [...conversationTargets]
-    scope.effect(() => installTranscriptKeys(
-      scope.shortcuts, targets, () => t('shortcut.focusTranscript'),
-    ), 'ui-conversation: focus transcript')
-    scope.effect(() => installConversationFocusShortcuts(
-      scope.shortcuts, sessions, targets,
-      {
-        focusComposer: () => t('shortcut.focusComposer'),
-        focusTranscriptLeft: () => t('shortcut.focusTranscriptLeft'),
-        focusTranscriptRight: () => t('shortcut.focusTranscriptRight'),
-        scrollHalfPageUp: () => t('shortcut.scrollHalfPageUp'),
-        scrollHalfPageDown: () => t('shortcut.scrollHalfPageDown'),
-        scrollSmallUp: () => t('shortcut.scrollSmallUp'),
-        scrollSmallDown: () => t('shortcut.scrollSmallDown'),
-        composerUnavailable: () => t('shortcut.composerUnavailable'),
-      },
-      () => scope.get('sidebarRight') as TranscriptSidebar | undefined,
-    ), 'ui-conversation: focus shortcuts')
   })
 
   const outbox = new SessionOutbox(sessions)

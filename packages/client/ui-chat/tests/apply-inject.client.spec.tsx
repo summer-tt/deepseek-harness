@@ -22,9 +22,10 @@ import {
   type GroupKey, type TurnLocation,
 } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import {
-  apply as applyChat, inject as injectChat, type ChatFlowDataInjected, type ChatViewInjected,
+  apply as applyChat, inject as injectChat, type ChatFlowDataInjected, type ChatTurnTarget, type ChatViewInjected,
 } from '@deepseek-ai/dsh-client-ui-chat/client'
 import { RemoteError } from '@deepseek-ai/dsh-client-test-runtime'
+import type { ShortcutCommand, ShortcutFixedCommand, ShortcutFixedInput } from '@deepseek-ai/dsh-client-shortcuts/client'
 import type { SessionWireEvent } from '@deepseek-ai/dsh-api-session-controller/types'
 import { SessionSeq, type SessionId } from '@deepseek-ai/dsh-session/types'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
@@ -36,6 +37,32 @@ import type { TranscriptViewRowInjected } from '../src/client/settings/Transcrip
 usePinnedBrowserLanguages('zh-CN')
 
 const ROOT = 'root-1' as SessionId
+
+function shortcutRecorder() {
+  const commands = new Map<string, ShortcutCommand>()
+  const fixedCommands = new Map<string, ShortcutFixedCommand>()
+  const fixedInputs = new Set<(input: ShortcutFixedInput) => void>()
+  return {
+    catalog: createSnapshotStore<readonly never[]>([]),
+    commands,
+    fixedCommands,
+    fixedInputs,
+    register: (command: ShortcutCommand) => {
+      commands.set(command.id, command)
+      return () => { commands.delete(command.id) }
+    },
+    registerFixed: (command: ShortcutFixedCommand) => {
+      fixedCommands.set(command.id, command)
+      return () => { fixedCommands.delete(command.id) }
+    },
+    observeFixedInput: (listener: (input: ShortcutFixedInput) => void) => {
+      fixedInputs.add(listener)
+      return () => { fixedInputs.delete(listener) }
+    },
+    describeBinding: () => ({ binding: null, keys: [] as readonly string[], issue: null, conflicts: [] as readonly string[] }),
+  }
+}
+
 const ATTACHMENT = {
   attachmentId: brandString<AttachmentId>('image-1'),
   mediaType: 'image/png',
@@ -122,7 +149,8 @@ async function bench(initialSettings?: ChatSettings, withBrowserRegistry = true,
   const locale = new LocaleRuntime(runtime.ctx)
   runtime.ctx.provide('locale', locale)
   runtime.slots.installLocale(locale)
-  runtime.ctx.provide('shortcuts', { catalog: createSnapshotStore([]) })
+  const shortcuts = shortcutRecorder()
+  runtime.ctx.provide('shortcuts', shortcuts as never)
   await runtime.mount({ inject: [...injectMenus], apply: applyMenus }, syncedConfig({ resolutionTimeoutMs: 1000 }))
   await runtime.root.declare({
     'main': { kind: 'keyed', scope: 'root' },
@@ -164,7 +192,7 @@ async function bench(initialSettings?: ChatSettings, withBrowserRegistry = true,
       return preference as LinkOpeningRowInjected
     },
     events, runtime, chat, chatSettings, browserAvailable,
-    layout, open, sidebarRight, sidebarRightTabs, session, chatViewApi, chatFlowApi, rootReference, openSession,
+    layout, open, sidebarRight, sidebarRightTabs, session, chatViewApi, chatFlowApi, rootReference, openSession, shortcuts,
   }
 }
 
@@ -726,6 +754,145 @@ describe('Chat inject API', () => {
     expect(b.session.readAttachment).toHaveBeenCalledWith(ATTACHMENT)
     expect(injected.loadImage.peek?.(ATTACHMENT)).toBe(loaded)
     await b.runtime.dispose()
+  })
+
+  it('registers and unregisters turn targets before any bookmark view is published', async () => {
+    const b = await bench()
+    try {
+      const navigation = b.runtime.ctx.get('chatNavigation')
+      const { injected } = b.chatViewApi(b.rootReference)
+      expect(navigation).toBeDefined()
+      expect(navigation?.getSnapshot()).toEqual([])
+      expect(injected.registerTurnTarget).toBeTypeOf('function')
+      expect(navigation?.getTurnTargets).toBeTypeOf('function')
+      if (navigation === undefined || injected.registerTurnTarget === undefined) return
+
+      const element = document.createElement('div')
+      document.body.append(element)
+      const target: ChatTurnTarget = {
+        element,
+        occurrence: 'main',
+        navigate: vi.fn(),
+        jumpToEdge: vi.fn(),
+      }
+      const unregister = injected.registerTurnTarget(target)
+      try {
+        expect(navigation.getSnapshot()).toEqual([])
+        expect(navigation.getTurnTargets?.()).toEqual([target])
+
+        unregister()
+        expect(navigation.getTurnTargets?.()).toEqual([])
+      } finally {
+        element.remove()
+      }
+    } finally {
+      await b.runtime.dispose()
+    }
+  })
+
+  it('keeps same-Session turn targets selectable by element and occurrence with their own actions', async () => {
+    const b = await bench()
+    try {
+      const navigation = b.runtime.ctx.get('chatNavigation')
+      const { injected } = b.chatViewApi(b.rootReference)
+      expect(navigation?.getTurnTargets).toBeTypeOf('function')
+      expect(injected.registerTurnTarget).toBeTypeOf('function')
+      if (navigation === undefined || injected.registerTurnTarget === undefined) return
+
+      const mainElement = document.createElement('div')
+      const embeddedElement = document.createElement('div')
+      document.body.append(mainElement, embeddedElement)
+      const main: ChatTurnTarget = {
+        element: mainElement,
+        occurrence: 'main',
+        navigate: vi.fn(),
+        jumpToEdge: vi.fn(),
+      }
+      const embedded: ChatTurnTarget = {
+        element: embeddedElement,
+        occurrence: 'embedded',
+        navigate: vi.fn(),
+        jumpToEdge: vi.fn(),
+      }
+      const unregisterMain = injected.registerTurnTarget(main)
+      const unregisterEmbedded = injected.registerTurnTarget(embedded)
+      try {
+        expect(navigation.getSnapshot()).toEqual([])
+        const targets = navigation.getTurnTargets?.() ?? []
+        expect(targets).toEqual([main, embedded])
+
+        const selected = targets.find(target =>
+          target.element === embeddedElement && target.occurrence === 'embedded')
+        expect(selected).toBe(embedded)
+        selected!.navigate('previous')
+        selected!.jumpToEdge('end')
+        expect(embedded.navigate).toHaveBeenCalledExactlyOnceWith('previous')
+        expect(embedded.jumpToEdge).toHaveBeenCalledExactlyOnceWith('end')
+        expect(main.navigate).not.toHaveBeenCalled()
+        expect(main.jumpToEdge).not.toHaveBeenCalled()
+
+        unregisterMain()
+        expect(navigation.getTurnTargets?.()).toEqual([embedded])
+        unregisterEmbedded()
+        expect(navigation.getTurnTargets?.()).toEqual([])
+      } finally {
+        mainElement.remove()
+        embeddedElement.remove()
+      }
+    } finally {
+      await b.runtime.dispose()
+    }
+  })
+
+  it('does not register Core chat turn keyboard commands', async () => {
+    const b = await bench()
+    try {
+      expect(b.shortcuts.commands.has('response.stop')).toBe(true)
+      expect([...b.shortcuts.commands.keys()].filter(id => id.startsWith('chat.turn.'))).toEqual([])
+    } finally {
+      await b.runtime.dispose()
+    }
+  })
+
+  it('does not install Core gg/G transcript jump handling', async () => {
+    const b = await bench()
+    const port = document.createElement('div')
+    port.setAttribute('data-conversation-scroll', '')
+    const transcript = document.createElement('div')
+    transcript.tabIndex = -1
+    port.append(transcript)
+    document.body.append(port)
+    const jumpToEdge = vi.fn()
+    const unregister = b.chatViewApi(b.rootReference).injected.registerTurnTarget?.({
+      element: transcript, occurrence: 'main', navigate: vi.fn(), jumpToEdge,
+    })
+    try {
+      transcript.focus()
+      const press = (shift: boolean): boolean => {
+        for (const listener of [...b.shortcuts.fixedInputs]) {
+          let consumed = false
+          listener({
+            type: 'keydown',
+            gesture: {
+              code: 'KeyG', control: false, alt: false, shift, meta: false,
+              repeat: false, composing: false, defaultPrevented: false,
+            },
+            context: { source: 'keyboard', region: 'page', modal: null, target: transcript },
+            consume() { consumed = true },
+          })
+          if (consumed) return true
+        }
+        return false
+      }
+      expect(press(false)).toBe(false)
+      expect(press(false)).toBe(false)
+      expect(press(true)).toBe(false)
+      expect(jumpToEdge).not.toHaveBeenCalled()
+    } finally {
+      unregister?.()
+      port.remove()
+      await b.runtime.dispose()
+    }
   })
 })
 

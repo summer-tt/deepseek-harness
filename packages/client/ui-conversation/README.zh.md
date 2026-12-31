@@ -120,7 +120,7 @@ root 作用域的 `conversation.session.header.views.actions` list 有注册项�
 
 输入框注册「文件」命令动作，负责其标题、可用性和原生文件选择器回调。菜单可用性与实际调用都读取已挂载输入框当前的附件接收策略。输入框卸载或锁定后该动作不可用，插件 dispose（资源释放）时移除注册。回调绑定留在输入模块内部。
 
-输入框通过会话作用域的 `useAccess` 钩子读取所在 Session 的访问答案：访问快照不含 `session/prompt` 时隐藏发送，不含 `session/cancel` 时隐藏停止，附件接收跟随 `fileUploads/upload`。没有 Session 的输入框尚无答案，保留普通控件。发送与停止都只对按钮生效——键盘提交或 Esc-Esc 序列仍会到达 Host，由 Host 拒绝并上报失败。这些界面判断不替代 Host 授权。
+输入框通过会话作用域的 `useAccess` 钩子读取所在 Session 的访问答案：访问快照不含 `session/prompt` 时隐藏发送，不含 `session/cancel` 时隐藏停止，附件接收跟随 `fileUploads/upload`。没有 Session 的输入框尚无答案，保留普通控件。发送与停止都只对按钮生效——键盘提交仍会到达 Host，由 Host 拒绝并上报失败。这些界面判断不替代 Host 授权。
 
 `SessionInputShell` 通过私有 [DraftEditorRuntime](src/client/input/editor/runtime.ts) 为每个 Session 持有一个 Lexical editor，同时保留提交、附件选择和恢复决策。[DraftEditor](src/client/input/editor/DraftEditor.tsx) 呈现借用的 editor；InputBar 保留钩子与 refs，并通过 [view-binding](src/client/input/editor/view-binding.ts) 安装 DOM 行为。编辑器类型位于 [draft-editor.ts](src/client/contract/draft-editor.ts)，共享输入和提交类型位于 [input.ts](src/client/contract/input.ts)。编辑器后台更新会保留草稿选区，不修改文档选区或从其他控件夺回焦点；显式聚焦 Composer 时恢复其选区。`SessionInput.focus()` 在 `drop` 事件内或任何事件之外调用时同样恢复该选区，而此时编辑器原本会采用文档选区。多个视图展示同一 Session 时，获得焦点的输入框接管唯一可编辑的根节点，处理编辑快捷键和消息召回。菜单操作携带该输入框的 `composerId`，确保弹窗显示在发起操作的视图中。
 
@@ -135,6 +135,12 @@ root 作用域的 `conversation.session.header.views.actions` list 有注册项�
 主界面尚未绑定 Session 时，插件可以通过 `conversation.hero.draftTarget` 提供工作区和 Agent 预设选择。`conversation.hero.draftComposer` 提供 `renderDraftEditor` 和 `renderCommandTrigger`，插件负责保存草稿内容和选区。绑定 Session 后，常规输入框和 `conversation.hero.options` 使用选中的 Session。
 
 本包占据 root 作用域 `main` 中的 `conversation` key。其 `main.conversation` 外壳将常驻的 `conversation.header` 放在可选 Session 的 `conversation.content` Component Factory 外。未选中 Session 时，头部仍承载根作用域导航；标题、操作和 View 标签保留在严格 Session 子组件中。Factory 拥有共享正文与 Composer，通过其标准 Hook 读取当前 Session，并公开 strict-Session `views` 与 root-scoped `widthControls` 两个局部位置。默认 adapter 渲染现有 `conversation.session` entry，主 occurrence 选择宽度拖拽条；嵌入式 occurrence 可以替换 `views`、省略拖拽条，且不渲染主 Header。每个 occurrence 都传入 `onWorkspaceSelected`，由它决定在 Hero 中选择工作区后做什么。它接收工作区和一个 `adopt` 函数：解析该工作区的空白 Session，用它替换此前显示的 Session，并在同一步、仍保留两个 Session 时以它调用 `adopt`；`adopt` 负责移动草稿。主 occurrence 把这个空白 Session 打开为主 Session，嵌入方可以自己显示它。属主不再需要的选择在不调用 `adopt` 的情况下完成；失败的选择会 reject，由属主报告失败，Hero 回到此前显示的工作区。嵌入式 occurrence 也可以传入 `headline`，用来替换 Hero 的标题与预览徽标。共享正文与 Composer 注册 queue dock 和 Todo dock。Todo dock 在 composer 上方使用共享面板 elevation；其中的行分别以共享 idle、ongoing 与 done 标记表示待处理、进行中与已完成。`ctx.uiSession.provide()` 从同一个 Session binding 物化 Conversation 与 input source，并将 `inputActions` 作为稳定标准 prop 提供。
+
+**会话导航。** Conversation 在插件挂载期间提供可选的 Client 服务 `conversationNavigation`。`getSnapshot()` 按注册顺序返回当前已挂载 occurrence 的只读快照数组，元素为 `ConversationFocusTarget`。每个条目携带 `variant`、`content`、可选 `sessionId`，以及该 occurrence 提供的可选 `focusComposer` 与 `announceUnavailable` 回调。每个已挂载的 Conversation 内容注册自己的 occurrence，并在卸载时通过幂等 disposer 撤销；同一 Session 的主 occurrence 和嵌入式 occurrence 是两个独立条目，无 Session 的 Hero 同样可寻址。该服务不提供变化订阅，消费者在每次手势时读取 `getSnapshot()`，不缓存该数组。
+
+`resolve(target, intent)` 按现有焦点目标规则处理当前快照，返回所属 occurrence 或 `undefined`。`composer` 与 `scroll` intent 解析负责输入框聚焦或滚动操作的 occurrence，`transcript` 仅在已挂载 occurrence 的可见 transcript 持有 DOM 焦点且焦点不在受保护控件内时成功。`describe(view)` 返回已挂载、可见且仍连接 occurrence 的实时信息，其他情况返回 `undefined`：可选 `scrollport`、可选 dockkit `paneId`（pane 或 float）、可选右侧栏 `tabId`、`composerAvailable` 与 `hero`。`focusTranscript(view)` 聚焦该 occurrence 的可见 transcript，并返回焦点是否落入其中。`scrollBy(view, pixels)` 按有符号像素滚动该 occurrence 的 transcript，限制在可滚动范围内，分派 `dsh:conversation-scroll-intent` 宣告手动滚动，并返回该 occurrence 是否接受此次滚动。`focusComposer(view)` 在确认 occurrence 已挂载且可见后，对无 Session occurrence 调用其 `focusComposer` 回调（若存在）；对绑定 Session 的 occurrence，则检查输入框可见且可编辑、Session 作用域仍有效且编辑器可用后请求聚焦，并返回是否已请求焦点或完成聚焦。服务暴露 `announceUnavailable` 供消费者报告输入框不可用，自身不会调用该回调。
+
+每次操作都在调用时校验 occurrence：`undefined` 或 `false` 表示该 occurrence 未挂载、已隐藏、已断开或状态无效，操作绝不会转向另一个实例。消费者因此应在每次手势时重新解析、读取描述并执行操作，不要跨卸载、重新绑定或可见性变化保留 occurrence。Conversation 不注册聚焦、transcript 或滚动相关的键盘命令；这些命令、按键、序列和滚动步长属于调用本服务的消费者。可改键的 `response.stop` 命令、固定的 composer 输入条目、Stop 与 Send 按钮、原生 transcript 滚动和鼠标导航继续保留。
 
 blank Session 保留 header 的 leading 与 corner 控件，包括右侧栏展开入口，同时隐藏标题、actions、utilities 和 View tabs。选择 Workspace 会创建这些控件所需的 Session，无需先发送消息。没有选中 Session 时，strict header 不挂载；常驻 header 在所有平台都保留与 blank Session 相同的 40px 行，因此绑定 Workspace 前后 Hero 输入卡片的高度位置不变；在 macOS 桌面上，这一行同时是窗口拖拽行。侧栏各入口仍遵循自身的数据与执行环境要求。 已开始的 Session 在可用 View 少于两个时使用单行标题栏，仅在渲染标签行时保留其高度。标题与 actions 放不下时，标题区域会裁剪它们，并在 utilities 之前渐隐其末端；utilities 始终完整可见且可点击；标题与 actions slot 中的浮层通过 portal 渲染，不受该裁剪影响。
 
@@ -201,8 +207,6 @@ Send 和 Stop 按钮禁用时不显示提示气泡，轮次结束后由 Stop 切
 文件标签和可编辑的 skill 引用共用覆盖整个引用的悬停背景，并跟随输入框的行高与文字基线。首次点击立即由已注册的引用来源负责打开预览，包括双击序列的第一次点击。后续点击保留原生文本选择行为；已有非折叠选区时，指针点击不打开预览。预览不改变草稿、剪贴板文本或提交内容。
 
 当会话被其他写句柄占用时，发送失败的 toast 提示用户退出其他正在运行的 DSH 后重试。
-
-在输入框中按 `Esc`，焦点会移到同一会话的历史区域。输入法、菜单和浮层优先处理 Esc。连续按两次 Esc 不会停止 Agent。
 
 焦点在输入框或会话历史区域时，Desktop 用户按 `Ctrl+Shift+D`，Web 用户按 `Mod+Alt+X`，即可停止当前轮次。Mod 在 macOS 上是 Command，在其他平台上是 Control。`response.stop` 命令支持改键，调用与停止按钮相同的取消操作，保持焦点位置并保留排队消息。长按不会重复触发命令。会话有待处理的交互时，由相应控件处理。
 

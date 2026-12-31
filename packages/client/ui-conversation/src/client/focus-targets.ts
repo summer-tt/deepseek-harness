@@ -22,11 +22,6 @@ export interface FocusRegions {
   readonly rightbar?: Element | null
 }
 
-const SMALL_SCROLL_PX = 48
-
-/** Direction of one conversation scroll step. */
-export type ScrollDirection = 'up' | 'down'
-
 /** Controls and layers that retain input even when they contain an editor. */
 const PROTECTED_LAYER = [
   '.xterm',
@@ -143,6 +138,46 @@ export function isVisibleTarget(element: Element): boolean {
       || element.checkVisibility({ visibilityProperty: true, opacityProperty: true }))
 }
 
+/**
+ * Resolve the outer frame columns from the document containing a Conversation.
+ * @param document - product document containing the shell.
+ * @returns the current sidebar and rightbar column elements.
+ */
+export function focusRegionsOf(document: Document): FocusRegions {
+  return {
+    sidebar: document.querySelector('[data-sidebar-col], [data-sidebar]'),
+    rightbar: document.querySelector('[data-rightbar-col], [data-rightbar]'),
+  }
+}
+
+/**
+ * Find the visible transcript scrollport of one mounted Conversation occurrence.
+ * @param target - mounted Conversation occurrence.
+ * @returns the scrollport inside this occurrence, or undefined for a Hero, sessionless, hidden, or detached occurrence.
+ */
+export function transcriptScrollport(target: ConversationFocusTarget): HTMLElement | undefined {
+  if (target.sessionId === undefined || target.content.matches('[data-content-phase="hero"]')) return undefined
+  const scroll = target.content.querySelector<HTMLElement>('[data-conversation-scroll]')
+  return scroll?.closest('[data-conversation-content]') === target.content && isVisibleTarget(scroll) ? scroll : undefined
+}
+
+/**
+ * Resolve the mounted Conversation occurrence whose visible transcript currently holds DOM focus.
+ * @param element - focused element, or the command's original input target.
+ * @param targets - mounted Conversation occurrences.
+ * @returns the owning occurrence when focus is inside its transcript rather than an interactive child, or undefined.
+ */
+export function focusedTranscriptTarget<T extends ConversationFocusTarget>(
+  element: Element | null | undefined,
+  targets: readonly T[],
+): T | undefined {
+  if (!element || element.ownerDocument.activeElement !== element
+    || element.closest('button, a, [role="button"], [role="textbox"], [data-approval-key], [data-composer-seat]')) return undefined
+  const target = targets.find(candidate => candidate.content === element.closest('[data-conversation-content]'))
+  if (!target || !transcriptScrollport(target)?.contains(element)) return undefined
+  return resolveConversationScrollTarget(element, [target])
+}
+
 // Removing a focused popup or transcript row can return keyboard focus to the document.
 // Only the document background may use a main Session without an explicit focus owner.
 function backgroundSession<T extends ConversationFocusTarget>(element: Element, targets: readonly T[]): T | undefined {
@@ -210,26 +245,4 @@ export function resolveConversationScrollTarget<T extends ConversationFocusTarge
   if (!isPageFocus(element)) return undefined
   return conversationTargetOf(element, targets) ?? ownerTargetOf(element, sideOwner ?? sideOwnersOf(targets))
     ?? backgroundSession(element, targets)
-}
-
-/**
- * Compute one clamped conversation scroll position.
- * @param scrollTop - current scrollport offset.
- * @param clientHeight - visible scrollport height.
- * @param scrollHeight - full scrollport content height.
- * @param direction - step direction.
- * @param amount - half the viewport or a fixed short step.
- * @returns the next offset, clamped to the scrollable range without wrapping.
- */
-export function conversationScrollTop(
-  scrollTop: number,
-  clientHeight: number,
-  scrollHeight: number,
-  direction: ScrollDirection,
-  amount: 'half-page' | 'small',
-): number {
-  const maximum = Math.max(0, scrollHeight - clientHeight)
-  const step = amount === 'small' ? SMALL_SCROLL_PX : clientHeight / 2
-  const next = direction === 'down' ? scrollTop + step : scrollTop - step
-  return Math.min(maximum, Math.max(0, next))
 }

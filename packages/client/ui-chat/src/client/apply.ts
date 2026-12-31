@@ -27,7 +27,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import type {} from '@deepseek-ai/dsh-client-ui-workspace/client'
 import type { ConnectionHandle } from '@deepseek-ai/dsh-client-connection/client'
 import type {
-  ChatFlowDataInjected, ChatFlowInjected, ChatHistoryPage, ChatNodeInjected, ChatTurnTarget, ChatViewInjected, ChatViewSlotProps,
+  ChatFlowDataInjected, ChatFlowInjected, ChatHistoryPage, ChatNodeInjected, ChatViewInjected, ChatViewSlotProps,
   QuotaNoticeInjected, QuotaNoticeState,
 } from './contract/slots.ts'
 import type { ChatSnapshot } from './contract/snapshot.ts'
@@ -38,7 +38,6 @@ import { PAGE_LENGTH } from './chat/history-position.ts'
 import { HistoryViewRetirement } from './chat/history-view-retirement.ts'
 import { ChatView } from './chat/ChatView.tsx'
 import { ChatFlow } from './chat/ChatFlow.tsx'
-import { installTranscriptJumps, installTurnShortcuts } from './turn-shortcuts.ts'
 import { createChatNavigation } from './chat/viewports.ts'
 import { chatReadingPosition, EMPTY_CHAT_SCROLL } from './chat/reading-position.ts'
 import { registerChatNodeRenderers } from './chat/register-node-renderers.ts'
@@ -144,11 +143,6 @@ function exactHistory(ctx: Context, binding: SessionBinding): Pick<ChatViewInjec
  * @param ctx - Client root context.
  */
 export function apply(ctx: Context): void {
-  const turnTargets = new Set<ChatTurnTarget>()
-  const registerTurnTarget = (target: ChatTurnTarget): (() => void) => {
-    turnTargets.add(target)
-    return () => { turnTargets.delete(target) }
-  }
   const quotaNotice = createSnapshotStore<QuotaNoticeState | null>(null)
   let quotaNoticeSeq = 0
   // Each hold is its own token, so a release can only drop the hold it was
@@ -244,11 +238,6 @@ export function apply(ctx: Context): void {
   const t = ctx.locale.bind(NS)
   const navigation = createChatNavigation()
   ctx.effect(() => ctx.provide('chatNavigation', navigation.service), 'ui-chat: mounted chat views')
-  ctx.inject(['shortcuts'], (scope) => {
-    scope.effect(() => installTurnShortcuts(scope.shortcuts, turnTargets, t), 'ui-chat: turn shortcuts')
-    scope.effect(() => installTranscriptJumps(scope.shortcuts, turnTargets, navigation.pendingSequence),
-      'ui-chat: transcript jumps')
-  })
   const chatStore = createChatStore()
   const chatSettings = ctx.configForms.get<ChatSettings>(CHAT_SETTINGS_NAMESPACE)
   const linkOpening = createSnapshotStore(chatSettings.getSnapshot().value?.linkOpening ?? DEFAULT_LINK_OPENING)
@@ -366,7 +355,7 @@ export function apply(ctx: Context): void {
         return {
           ...nodeSources(binding),
           setReadingView: (epoch, active) => ctx.uiSession.sessionStatus.setReadingView(binding, epoch, active),
-          registerTurnTarget,
+          registerTurnTarget: navigation.registerTurnTarget,
           registerChatViewport: navigation.register,
           registerBookmarkViewport: navigation.registerLegacy,
           fileDrag: ctx.fileDrag.actions,

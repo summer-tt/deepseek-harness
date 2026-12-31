@@ -208,6 +208,7 @@ export const SERVICE_PAGE: Record<string, string> = {
  */
 export const SERVICE_WALK_EXEMPTIONS: Record<string, string> = {
   chatNavigation: 'client-side interface-typed registry of mounted Chat views — packages/client/ui-chat/README.md owns the API under Row navigation',
+  conversationNavigation: 'client-side interface-typed registry of mounted Conversation views — packages/client/ui-conversation/README.md owns the API under Conversation navigation',
   modelPreferenceControls: 'optional external provider bridge documented in docs/subsystems/session.md under Interactive model preferences',
   cuaEnabled: 'profile activation for native providers and preview services — packages/computer-use/cua/README.md',
   cuaInputPreference: 'profile setting for native Computer Use — packages/computer-use/cua/README.md owns its storage and precedence',

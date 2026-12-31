@@ -48,10 +48,15 @@ describe('web e2e: shortcut reference', () => {
       expect(await dialog.boundingBox()).toMatchObject({ width: 480, height: 600 })
       expect(await dialog.getByRole('search').boundingBox()).toMatchObject({ width: 440, height: 36 })
       const rows = dialog.getByRole('listitem')
-      const escapeRow = dialog.getByRole('region', { name: locale === 'zh-CN' ? '消息输入' : 'Message input', exact: true })
-        .getByRole('listitem').filter({ has: page.getByText('Esc', { exact: true }) })
-      await escapeRow.waitFor()
-      expect(await escapeRow.getByRole('button').count()).toBe(0)
+      const messageInput = dialog.getByRole('region', { name: locale === 'zh-CN' ? '消息输入' : 'Message input', exact: true })
+      const migratedEscapeRow = messageInput.getByRole('listitem')
+        .filter({ has: page.getByText('Esc', { exact: true }) })
+      const fixedSendRow = messageInput.getByRole('listitem').filter({ has: page.getByText(
+        locale === 'zh-CN' ? '发送消息' : 'Send message', { exact: true },
+      ) })
+      await fixedSendRow.waitFor()
+      expect(await migratedEscapeRow.count()).toBe(0)
+      expect(await fixedSendRow.getByRole('button').count()).toBe(0)
       const editStop = locale === 'zh-CN' ? '修改停止生成快捷键' : 'Edit shortcut for Stop generating'
       expect(await dialog.getByRole('button', { name: editStop, exact: true }).isEnabled()).toBe(true)
       expect(new Set(await rows.evaluateAll(items => items.map(row => row.getBoundingClientRect().height))))
@@ -72,9 +77,9 @@ describe('web e2e: shortcut reference', () => {
       const dialogShadow = await dialog.evaluate(element => getComputedStyle(element).boxShadow)
       await compareOrRefreshGolden(join(expected, `${locale}.expected.md`),
         await captureStableAria(page, '[data-shortcut-modal="shortcuts"]', scaffold.workspaceCwd), mode)
-      const fixedBackground = await escapeRow.evaluate(element => getComputedStyle(element).backgroundColor)
-      await escapeRow.hover()
-      expect(await escapeRow.evaluate(element => getComputedStyle(element).backgroundColor)).toBe(fixedBackground)
+      const fixedBackground = await fixedSendRow.evaluate(element => getComputedStyle(element).backgroundColor)
+      await fixedSendRow.hover()
+      expect(await fixedSendRow.evaluate(element => getComputedStyle(element).backgroundColor)).toBe(fixedBackground)
       const editLabel = locale === 'zh-CN' ? '修改展开／收起左侧栏快捷键' : 'Edit shortcut for Toggle left sidebar'
       const row = dialog.getByRole('listitem').filter({ has: page.getByRole('button', { name: editLabel, exact: true }) })
       const editButton = page.getByRole('button', { name: editLabel, exact: true })
