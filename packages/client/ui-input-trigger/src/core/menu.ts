@@ -97,6 +97,12 @@ function positions(groups: MenuState['groups']): { source: string; index: number
 const allReadyEmpty = (groups: MenuState['groups']): boolean =>
   groups.every(g => g.status === 'ready' && g.items.length === 0)
 
+/** Whether an all-empty settled menu stays open for the current hit. */
+function keepEmpty(state: MenuState): boolean {
+  if (state.hit?.keepEmpty !== undefined) return state.hit.keepEmpty
+  return state.hit?.explicitSession === true || state.hit?.referenceScope === 'files'
+}
+
 /**
  * Pure menu reducer. `hit` opens a new generation over the seeded roster
  * (null hit closes); `source-settled` outside the current generation, the
@@ -135,8 +141,7 @@ export const menuReduce: MenuReduce = (state, ev) => {
       const items: readonly InputTriggerCandidate[] = ev.items ?? []
       const status = ev.intermediate && items.length === 0 ? 'pending' as const : 'ready' as const
       const groups = state.groups.map((g, i) => i === idx ? { ...g, status, items } : g)
-      if (!ev.intermediate && allReadyEmpty(groups) && !state.hit?.explicitSession
-        && state.hit?.referenceScope !== 'files') return closed(state)
+      if (!ev.intermediate && allReadyEmpty(groups) && !keepEmpty(state)) return closed(state)
       const previous = state.highlight
       const previousGroup = state.groups[idx]
       const picked = previous?.source === ev.source && previousGroup?.status === 'ready'

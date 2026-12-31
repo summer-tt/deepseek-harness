@@ -43,7 +43,14 @@ The defaults suit a typical workspace, so the minimal mount needs no configurati
 
 Typing `@` in a host UI returns up to `maxResults` ranked path candidates for the addressed agent. A query containing `/` lists the matching directory's entries directly; a bare query fuzzy-ranks the bounded recursive index. Directory candidates keep the mention open with a trailing slash. After any tool result the agent's index is marked stale: the next query still answers from it and its replacement builds in the background, so a rebuild never sits in front of the caret.
 
-Use pinyin or consecutive initials to find Chinese names. In `@docs/xietiao` and `@docs/xt`, the provider opens the literal `docs` directory and matches `协调` in its entries. Press Tab on a directory to continue with its actual name.
+Chinese names match their entered characters, path text and subsequences; the provider matches literally and does not load a pronunciation dictionary or match by pinyin by default. In `@docs/协调`, the provider opens the literal `docs` directory and matches `协调` in its entries. Press Tab on a directory to continue with its actual name. Enhanced matching such as pinyin is supplied by an optional plugin that answers the Host `reference/search-policy` event; file completion works normally without one.
+
+<a id="optional-search-policy"></a>
+### Optional search policy
+
+Each workspace or directory query calls an optional synchronous resolver once, after visibility and exclusion filtering and before the `maxResults` cut, with a `ReferenceSearchPolicyRequest`: `kind` is `'workspace'` for a bare query or `'directory'` for a path query, `query` is the full query or the trailing directory segment, `owner` is a stable empty object for that workspace index or current directory, and `limit` is the workspace entry budget (`maxEntries`). A returned `FileSearchPolicy` scores visible entries through `score(name)`: workspace queries pass the workspace-relative path and directory queries pass the entry name. The provider ranks by the larger of its native score and a finite returned score; `undefined` adds nothing.
+
+Visibility, hidden-path handling, excluded directories, the `maxEntries` scan bound, `maxResults` truncation, directory tie priority and path ordering remain owned by the provider. A policy failure falls back to native ranking for the whole query and the service logs a fixed warning without the query text; cancellation still rejects. Without a policy, ranking is native and no pronunciation dictionary is loaded. Enhanced matching such as pinyin comes from an optional plugin that registers a `reference/search-policy` listener on the Host, not from this package; the event and type contracts are documented in [text-search](../../util/text-search/README.md#reference-search-policies).
 
 ### Configuration
 
@@ -67,7 +74,7 @@ This section explains the design of the provider; the observable behavior is cov
 
 ### Design concept
 
-Before an Agent exists, a draft can use `LocalFileReferenceService.createWorkspaceSearch(root)` with the default limits. The service class exposes the corresponding exclusions through `defaultExcludedDirectories`. The caller selects an authorized workspace root, invalidates the index when files change, and disposes it when access ends.
+Before an Agent exists, a draft can use `LocalFileReferenceService.createWorkspaceSearch(root, resolvePolicy?)` with the default limits; the optional second argument receives the same `workspace` and `directory` policy requests, and single-argument calls stay supported with native ranking. Each index owns a stable workspace `owner` and at most the most recent directory `owner`. The service class exposes the corresponding exclusions through `defaultExcludedDirectories`. The caller selects an authorized workspace root, invalidates the index when files change, and disposes it when access ends.
 
 The provider maintains one reusable `WorkspaceFileSearch` per agent, rooted at that session's `cwd`. Directory-scoped queries (`a/b/...`) list live directory state, while bare fuzzy queries share one bounded recursive traversal. Only a workspace's first bare query waits for that traversal; a `tool/result` event marks the settled entries stale, and the next bare query serves them while the replacement builds. The model guidance is a per-agent prompt section contributed for every agent the provider serves, whether or not a `read` tool is registered; creation awaits prompt installation and rolls back on failure; agent disposal releases both the index and the prompt fiber.
 
@@ -80,7 +87,7 @@ The provider maintains one reusable `WorkspaceFileSearch` per agent, rooted at t
 
 ### Main flow
 
-A `list(agent, query, signal)` call ranks directory entries or indexed paths before applying `maxResults`. Literal matches precede full pinyin, followed by subsequences and then initials. Directories win ties. `tool/result` events mark the addressed agent's index stale so a later bare query observes a fresh tree. An unreadable or excluded subtree contributes no candidates. If the root is unreadable, traversal fails and the previous index stays available.
+A `list(agent, query, signal)` call filters hidden paths and excluded entries, then ranks directory entries or indexed paths before applying `maxResults`. Native ranking prefers exact names, name prefixes, name substrings, path substrings and subsequences; an optional policy score competes by maximum with that native score. Ties prefer directories, then shorter paths, then path text. `tool/result` events mark the addressed agent's index stale so a later bare query observes a fresh tree. An unreadable or excluded subtree contributes no candidates. If the root is unreadable, traversal fails and the previous index stays available.
 
 </details>
 
@@ -130,6 +137,7 @@ These limits define when the provider is a poor fit. They are current package co
 
 - **Host-local namespace** — the provider scans the Harness host filesystem, so remote or virtual `read` implementations require a provider whose namespace matches the tool.
 - **Bounded advisory index** — very large workspaces may omit paths after `maxEntries`, and excluded or unreadable directories do not appear. The default exclusions name only build outputs no ecosystem also uses for sources; `lib` is deliberately absent, so a workspace that builds into it adds that name through `excludedDirectories`.
+- **No built-in spelling search** — matching uses literal names, paths and subsequences only. Pinyin or other enhanced matching requires an optional `reference/search-policy` plugin; without one, transliterated queries return no candidates.
 - **One invalidation of staleness** — a bare query answered right after a tool result reflects the tree as of the previous traversal; the following query sees the rebuild.
 - **No ignore-file semantics** — `.gitignore` and other project ignore files do not influence discovery; only configured directory basenames are excluded.
 

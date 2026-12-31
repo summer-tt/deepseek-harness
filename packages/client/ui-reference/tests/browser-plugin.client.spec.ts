@@ -23,7 +23,6 @@ import type { FileReferenceCandidate } from '@deepseek-ai/dsh-file-reference/typ
 import type { SessionReferenceMentionCandidate } from '@deepseek-ai/dsh-session-reference/types'
 import { apply, inject } from '../src/client/index.ts'
 import { formatSessionIdentityMention, formatSessionReferenceMention } from '@deepseek-ai/dsh-session-reference/grammar'
-import { pinyinSearch } from '@deepseek-ai/dsh-util-text-search'
 import { formatSessionTarget } from '../src/client/session-target.ts'
 import { apply as nodeApply } from '../src/index.ts'
 
@@ -156,6 +155,25 @@ function injectedPresence(ctx: Context, key: 'file' | 'folder'): (id: SessionId)
   return entry.inject as NonNullable<typeof entry.inject> & ((id: SessionId) => PathPresenceInjected)
 }
 
+interface CandidateDescriptionRequest {
+  readonly origin?: string
+  readonly parentTitle?: string
+}
+
+interface CandidateDescriptionResult {
+  readonly label: string
+  readonly detail?: string
+}
+
+type CandidateDescriptionListener = (request: CandidateDescriptionRequest) => CandidateDescriptionResult | undefined
+
+function registerCandidateDescription(ctx: Context, listener: CandidateDescriptionListener): () => void {
+  // oxlint-disable-next-line typescript/unbound-method -- Reflect.apply supplies the original ctx receiver.
+  const dispose: unknown = Reflect.apply(ctx.on, ctx, ['reference/candidate-description', listener])
+  if (typeof dispose !== 'function') throw new Error('candidate description registration did not return a disposer')
+  return () => { Reflect.apply(dispose, ctx, []) }
+}
+
 describe('session mention discovery', () => {
   const title = 'DSH 修改协调者'
   const cwd = '/work/common-project'
@@ -177,22 +195,127 @@ describe('session mention discovery', () => {
     candidate: item, session, action: 'pick', position: 'inline', via: 'menu', span: { start: 0, end: 1, draftRev: 0 },
   })
 
-  it.each([false, true])('distinguishes side chats without changing the selected mention, doubleAt=%s', async (doubleAt) => {
+  it.each([false, true])('injects side chat descriptions without changing the selected mention, doubleAt=%s', async (doubleAt) => {
     const items = ['ordinary', 'branch', 'orphan'].map(id => candidate(sid(id), 'Research'))
     const shared = { title: 'Research', displayTitle: 'Research', cwd }
-    const { source } = await bench(noFiles, async () => ({ ok: true, value: items }), {
+    const { ctx, source } = await bench(noFiles, async () => ({ ok: true, value: items }), {
       target: { title: 'Project notes' },
       ordinary: shared,
       branch: { ...shared, origin: 'side', parentId: session.sessionId },
       orphan: { ...shared, origin: 'side', parentId: sid('missing') },
     })
+    const requests: CandidateDescriptionRequest[] = []
+    const dispose = registerCandidateDescription(ctx, (request) => {
+      requests.push(request)
+      if (request.origin !== 'side') return undefined
+      return request.parentTitle === undefined
+        ? { label: 'Injected side' }
+        : { label: 'Injected side', detail: `Injected parent: ${request.parentTitle}` }
+    })
     const rows = await source.candidates(session, { ...request('Research'), doubleAt })
     const branch = rows.find(row => row.id === 'session:branch')!
-    expect(branch.description).toContain('Side chat · branch · Project notes')
-    expect(rows.find(row => row.id === 'session:ordinary')?.description).toMatch(/^ordinary · /u)
-    expect(rows.find(row => row.id === 'session:orphan')?.description).toMatch(/^Side chat · orphan · /u)
+    const ordinary = rows.find(row => row.id === 'session:ordinary')!
+    const orphan = rows.find(row => row.id === 'session:orphan')!
+    expect(branch.description).toContain('Injected side · branch · Injected parent: Project notes')
+    expect(branch.name).toBe('Research')
+    expect(ordinary.description).toMatch(/^ordinary · /u)
+    expect(ordinary.description).not.toContain('Injected side')
+    expect(orphan.description).toMatch(/^Injected side · orphan · /u)
+    expect(orphan.description).not.toContain('Injected parent')
+    expect(requests.some(request => request.origin === 'side' && request.parentTitle === 'Project notes')).toBe(true)
+    expect(requests.some(request => request.origin === 'side' && request.parentTitle === undefined)).toBe(true)
+    expect(requests.some(request => request.origin === undefined)).toBe(true)
+    for (const request of requests) {
+      expect(Object.keys(request).every(key => key === 'origin' || key === 'parentTitle')).toBe(true)
+    }
     const ref = doubleAt ? '@[Research](dsh-session:ImJyYW5jaCI)' : '@[Research](dsh-session-id:ImJyYW5jaCI)'
     expect(pick(source, branch)).toMatchObject({ insert: { label: 'Research', ref, clipboardText: ref } })
+    dispose()
+  })
+
+  it.each([false, true])('leaves side chats unmarked and omits parent titles when no description is claimed, doubleAt=%s', async (doubleAt) => {
+    const items = ['ordinary', 'branch', 'orphan'].map(id => candidate(sid(id), 'Research'))
+    const shared = { title: 'Research', displayTitle: 'Research', cwd }
+    const { ctx, source } = await bench(noFiles, async () => ({ ok: true, value: items }), {
+      target: { title: 'Project notes' },
+      ordinary: shared,
+      branch: { ...shared, origin: 'side', parentId: session.sessionId },
+      orphan: { ...shared, origin: 'side', parentId: sid('missing') },
+    })
+    const expectFallback = (rows: readonly InputTriggerCandidate[]) => {
+      const branch = rows.find(row => row.id === 'session:branch')!
+      const ordinary = rows.find(row => row.id === 'session:ordinary')!
+      const orphan = rows.find(row => row.id === 'session:orphan')!
+      expect(branch.description).toMatch(/^branch · /u)
+      expect(branch.description).not.toContain('Side chat')
+      expect(branch.description).not.toContain('Project notes')
+      expect(branch.name).toBe('Research')
+      expect(ordinary.description).toMatch(/^ordinary · /u)
+      expect(ordinary.description).not.toContain('Side chat')
+      expect(orphan.description).toMatch(/^orphan · /u)
+      expect(orphan.description).not.toContain('Side chat')
+      expect(orphan.description).not.toContain('Project notes')
+    }
+    const rows = await source.candidates(session, { ...request('Research'), doubleAt })
+    expectFallback(rows)
+    const branch = rows.find(row => row.id === 'session:branch')!
+    const ref = doubleAt ? '@[Research](dsh-session:ImJyYW5jaCI)' : '@[Research](dsh-session-id:ImJyYW5jaCI)'
+    expect(pick(source, branch)).toMatchObject({ insert: { label: 'Research', ref, clipboardText: ref } })
+
+    const requests: CandidateDescriptionRequest[] = []
+    const dispose = registerCandidateDescription(ctx, (request) => {
+      requests.push(request)
+      return undefined
+    })
+    expectFallback(await source.candidates(session, { ...request('Research'), doubleAt }))
+    expect(requests.some(request => request.origin === 'side')).toBe(true)
+    dispose()
+  })
+
+  it('places the injected side label between Host and duplicate suffix and detail after the disabled hint', async () => {
+    const remoteSide = sid('zr~01234567~side')
+    const remotePeer = sid('zr~01234567~peer')
+    const remoteParent = sid('zr~01234567~parent')
+    const shared = { title: 'Research', displayTitle: 'Research', cwd }
+    const { ctx, source } = await bench(noFiles, async () => ({
+      ok: true,
+      value: [candidate(remoteSide, 'Research'), candidate(remotePeer, 'Research')],
+    }), {
+      target: { title: 'Project notes' },
+      [remoteParent]: { displayTitle: 'Remote parent', title: 'Remote parent', cwd },
+      [remoteSide]: { ...shared, origin: 'side', parentId: remoteParent },
+      [remotePeer]: shared,
+    })
+    ctx.provide('zenSessionTargets', {
+      locate: () => undefined,
+      hostLabel: () => 'CDev-A',
+      refresh: () => Promise.resolve(),
+    })
+    const requests: CandidateDescriptionRequest[] = []
+    const dispose = registerCandidateDescription(ctx, (request) => {
+      requests.push(request)
+      return request.origin === 'side' ? { label: 'Injected side', detail: 'Injected parent' } : undefined
+    })
+    const rows = await source.candidates(session, { ...request('Research'), doubleAt: true })
+    const side = rows.find(row => row.id === `session:${remoteSide}`)!
+    const suffix = remoteSide.slice(-8)
+    expect(side.name).toBe('Research')
+    const description = side.description
+    expect(description).toBeTypeOf('string')
+    if (description === undefined) throw new Error('expected injected side description')
+    expect(description).toContain(`CDev-A · Injected side · ${suffix}`)
+    const hostIndex = description.indexOf('CDev-A')
+    const labelIndex = description.indexOf('Injected side')
+    const suffixIndex = description.indexOf(suffix)
+    const noContextIndex = description.indexOf('No cross-host context')
+    const detailIndex = description.indexOf('Injected parent')
+    expect(hostIndex).toBeGreaterThanOrEqual(0)
+    expect(labelIndex).toBeGreaterThan(hostIndex)
+    expect(suffixIndex).toBeGreaterThan(labelIndex)
+    expect(noContextIndex).toBeGreaterThan(suffixIndex)
+    expect(detailIndex).toBeGreaterThan(noContextIndex)
+    expect(requests.some(request => request.origin === 'side' && request.parentTitle === 'Remote parent')).toBe(true)
+    dispose()
   })
 
   it('publishes twenty distinct tasks on the first keystroke and keeps the same names after a legacy Host reply', async () => {
@@ -223,13 +346,21 @@ describe('session mention discovery', () => {
     expect.soft(final).toEqual([])
   })
 
-  it.each(['REVIEWER-19', '窗口恢复 19', 'chuangkou 19', 'CHILD-19'])('finds %s while the native lookup is unavailable', async (query) => {
+  it.each(['REVIEWER-19', '窗口恢复 19', 'CHILD-19'])('finds %s while the native lookup is unavailable', async (query) => {
     const { source } = await bench(noFiles, () => Promise.reject(new Error('disconnected')), catalog)
     const publish = vi.fn<(items: readonly InputTriggerCandidate[]) => void>()
     const final = await source.candidates(session, { ...request(query), publish })
     const expected = [{ id: 'session:child-19', name: '验证历史窗口恢复 19 · reviewer-19' }]
     expect.soft(publish.mock.calls[0]?.[0]).toMatchObject(expected)
     expect.soft(final).toMatchObject(expected)
+  })
+
+  it('keeps pinyin multi-word lookup disabled without a reference policy', async () => {
+    const { source } = await bench(noFiles, () => Promise.reject(new Error('disconnected')), catalog)
+    const publish = vi.fn<(items: readonly InputTriggerCandidate[]) => void>()
+    const final = await source.candidates(session, { ...request('chuangkou 19'), publish })
+    expect(publish.mock.calls[0]?.[0]).toEqual([])
+    expect(final).toEqual([])
   })
 
   it('preserves fuzzy title and multi-term matches from the catalog through the Host reply', async () => {
@@ -339,11 +470,15 @@ describe('session mention discovery', () => {
     const expected = [{ id: `session:${id}`, name: '核查历史 · auditor', section: 'Subagents' }]
     expect.soft(publish.mock.calls[0]?.[0]).toMatchObject(expected)
     expect.soft(final).toMatchObject(expected)
-    expect(await source.candidates(remote, request('lishi'))).toMatchObject(expected)
+    expect(await source.candidates(remote, request('lishi'))).toEqual([])
     const label = '核查历史 · auditor'
     const identity = formatSessionIdentityMention({ sessionId: id, label })
     const context = formatSessionReferenceMention({ sessionId: id, label })
-    const [snapshot] = await source.candidates(remote, { ...request('lishi'), referenceScope: 'sessions', doubleAt: true })
+    const [snapshot] = await source.candidates(remote, {
+      ...request('核查历史'),
+      referenceScope: 'sessions',
+      doubleAt: true,
+    })
     for (const [item, ref] of [[final[0]!, identity], [snapshot!, context]] as const) {
       expect(source.onPick({
         session: remote, candidate: item, action: 'pick', position: 'inline', via: 'menu', span: { start: 0, end: 1, draftRev: 0 },
@@ -351,7 +486,7 @@ describe('session mention discovery', () => {
     }
   })
 
-  it('reuses title pinyin across local and peer publications and picks the original Session addresses', async () => {
+  it('matches local and peer titles across publications and picks the original Session addresses', async () => {
     const local = candidate(sid('local'), title)
     const archived = candidate(sid('archived'), title)
     const remote = sid('zr~01234567~peer')
@@ -367,22 +502,17 @@ describe('session mention discovery', () => {
     await workspaces.update((draft) => { draft.archivedSessionIds = [archived.sessionId] })
     const locate = vi.fn(() => address)
     ctx.provide('zenSessionTargets', { locate, hostLabel: () => '协调者', refresh: () => Promise.resolve() })
-    const prepare = vi.spyOn(pinyinSearch, 'prepare')
-    onTestFinished(() => { prepare.mockRestore() })
     const expected = [{ id: 'session:local', name: title }, { id: `session:${remote}`, name: title }]
-    for (const query of ['xie', 'xiet', 'xieti', 'xietia', 'xietiao', 'xtz']) {
-      const publish = vi.fn<(items: readonly InputTriggerCandidate[]) => void>()
-      const final = await source.candidates(session, { ...request(query), publish })
-      expect(publish.mock.calls.length).toBeGreaterThan(1)
-      for (const [items] of publish.mock.calls) expect(items, query).toMatchObject(expected)
-      expect(final, query).toMatchObject(expected)
-      expect(pick(source, final[0]!)).toMatchObject({ insert: { label: title, ref: formatSessionIdentityMention(local) } })
-      const text = `@${title} [DSH session target: ${address}]`
-      expect(pick(source, final[1]!)).toMatchObject({ insert: { label: title, ref: text, clipboardText: text } })
-    }
-    expect(prepare.mock.calls.filter(([text]) => text.includes('修改协调者'))).toHaveLength(1)
-    expect(prepare.mock.calls.filter(([text]) => text === '仅在缓存中')).toHaveLength(1)
+    const publish = vi.fn<(items: readonly InputTriggerCandidate[]) => void>()
+    const final = await source.candidates(session, { ...request(title), publish })
+    expect(publish.mock.calls.length).toBeGreaterThan(1)
+    for (const [items] of publish.mock.calls) expect(items).toMatchObject(expected)
+    expect(final).toMatchObject(expected)
+    expect(pick(source, final[0]!)).toMatchObject({ insert: { label: title, ref: formatSessionIdentityMention(local) } })
+    const text = `@${title} [DSH session target: ${address}]`
+    expect(pick(source, final[1]!)).toMatchObject({ insert: { label: title, ref: text, clipboardText: text } })
     expect(locate).toHaveBeenCalledWith(session.sessionId, remote)
+    expect(await source.candidates(session, request('xietiao'))).toEqual([])
     expect(await source.candidates(session, request('ietiao'))).toEqual([])
     expect(await source.candidates(session, request('xiediao'))).toEqual([])
   })
@@ -426,7 +556,7 @@ describe('session mention discovery', () => {
     expect(compact.map(row => row.id).sort()).toEqual(ids.slice(0, 5).sort())
   })
 
-  it('matches compact and mixed spellings across Hosts and keeps continuous hits first', async () => {
+  it('matches literal compact spellings across Hosts and keeps pinyin queries disabled', async () => {
     const local = candidate(sid('local'), '排查 Mac 休眠后 DSH 会话重连异常')
     const peer = sid('zr~01234567~older')
     const { source } = await bench(noFiles, async () => ({ ok: true, value: [local] }), {
@@ -435,14 +565,14 @@ describe('session mention discovery', () => {
       'zr~01234567~tab': { displayTitle: 'fix tab issue', title: 'fix tab issue' },
     })
     const search = async (query: string) => (await source.candidates(session, { ...request(query), referenceScope: 'sessions' })).map(row => row.id)
-    expect(await search('xiumianyich')).toEqual([`session:${peer}`, 'session:local'])
+    expect(await search('xiumianyich')).toEqual([])
     expect(await search('dsh交付')).toEqual(['session:zr~01234567~delivery'])
-    expect(await search('dshjiaofu')).toEqual(['session:zr~01234567~delivery'])
+    expect(await search('dshjiaofu')).toEqual([])
     expect(await search('fixtabiss')).toEqual(['session:zr~01234567~tab'])
-    expect(await search('xmyc')).toEqual([`session:${peer}`])
+    expect(await search('xmyc')).toEqual([])
   })
 
-  it('searches the full peer catalog before truncation and ranks literal titles above pinyin', async () => {
+  it('searches the full peer catalog before truncation and matches literal titles without pinyin', async () => {
     const first = candidate(sid('first'), title)
     const second = candidate(sid('second'), 'xietiao')
     const peer = sid('zr~01234567~older')
@@ -454,8 +584,8 @@ describe('session mention discovery', () => {
     })
     const publish = vi.fn<(items: readonly InputTriggerCandidate[]) => void>()
     const final = await source.candidates(session, { ...request('xietiao'), publish })
-    expect(publish.mock.calls[0]?.[0]).toMatchObject([{ id: `session:${peer}` }])
-    expect(final.map(row => row.id)).toEqual(['session:second', 'session:first', `session:${peer}`])
+    expect(publish.mock.calls[0]?.[0]).toEqual([])
+    expect(final.map(row => row.id)).toEqual(['session:second'])
   })
 
   it('keeps untitled local and peer directory labels searchable only by their original text', async () => {
@@ -1336,5 +1466,347 @@ describe('reference preview', () => {
     expect(source.openReference?.(session, { ref: '@[Research](dsh-session:abc)', appearance: 'session' })).toBe(false)
     expect(openResource).toHaveBeenCalledTimes(2)
     await fiber.dispose()
+  })
+})
+
+interface ClientSessionPolicyRequest {
+  readonly kind: string
+  readonly query: string
+  readonly owner: object
+  readonly limit: number
+}
+
+interface ClientSessionPolicyFields {
+  readonly title?: string
+  readonly rankText?: string
+  readonly fuzzy: readonly (string | undefined)[]
+  readonly substring: readonly (string | undefined)[]
+}
+
+interface ClientSessionPolicyMatch {
+  readonly skipped: boolean
+  readonly rank: number
+  readonly score?: number
+}
+
+interface ClientSessionPolicy {
+  match(fields: ClientSessionPolicyFields): ClientSessionPolicyMatch | undefined
+}
+
+type ClientSessionPolicyListener = (request: ClientSessionPolicyRequest) => ClientSessionPolicy | undefined
+
+function registerClientSessionPolicy(ctx: Context, listener: ClientSessionPolicyListener): () => void {
+  // oxlint-disable-next-line typescript/unbound-method -- Reflect.apply supplies the original ctx receiver.
+  const dispose: unknown = Reflect.apply(ctx.on, ctx, ['reference/search-policy', listener])
+  if (typeof dispose !== 'function') throw new Error('search policy registration did not return a disposer')
+  return () => { Reflect.apply(dispose, ctx, []) }
+}
+
+describe('reference/search-policy client session extension', () => {
+  const cwd = '/work/common-project'
+  const noFiles = () => Promise.resolve({ ok: true as const, value: [] })
+  const candidate = (sessionId: SessionId, displayTitle: string, label = displayTitle): SessionReferenceMentionCandidate => ({
+    sessionId,
+    label,
+    displayTitle,
+    createdAt: CREATED_AT,
+    cwd: '/work/common-project',
+    sameWorkspace: true,
+    mention: formatSessionReferenceMention({ label: displayTitle, sessionId }),
+  })
+
+  it('applies one policy to the local catalog and merged Host response before ranking', async () => {
+    const peer = sid('zr~01234567~peer')
+    const nativeBeta = candidate(sid('native-a'), 'Native Beta')
+    const nativeGamma = candidate(sid('native-b'), 'Native Gamma')
+    const { ctx, source } = await bench(noFiles, async () => ({
+      ok: true,
+      value: [nativeBeta, nativeGamma],
+    }), {
+      [peer]: { displayTitle: 'Peer Alpha', title: 'Peer Alpha', cwd: '/work/peer', updatedAt: UPDATED_AT },
+    })
+    ctx.provide('zenSessionTargets', {
+      locate: () => undefined,
+      hostLabel: () => 'CDev-A',
+      refresh: () => Promise.resolve(),
+    })
+    const requests: ClientSessionPolicyRequest[] = []
+    const seen: ClientSessionPolicyFields[] = []
+    const dispose = registerClientSessionPolicy(ctx, (request) => {
+      requests.push(request)
+      if (request.kind !== 'session') return undefined
+      return {
+        match(fields) {
+          seen.push(fields)
+          if (fields.title === 'Native Gamma') return { skipped: false, rank: 0 }
+          if (fields.title === 'Native Beta') return { skipped: false, rank: 1 }
+          if (fields.title === 'Peer Alpha') return { skipped: false, rank: 2 }
+          return undefined
+        },
+      }
+    })
+    const publish = vi.fn<(items: readonly InputTriggerCandidate[]) => void>()
+
+    const final = await source.candidates(session, {
+      ...request('policy-query'),
+      referenceScope: 'sessions',
+      publish,
+    })
+    expect(publish.mock.calls.length).toBeGreaterThan(1)
+    expect(publish.mock.calls[0]?.[0].map(item => item.id)).toEqual([`session:${peer}`])
+    expect(final.map(item => item.id)).toEqual(['session:native-b', 'session:native-a', `session:${peer}`])
+    expect(requests).toHaveLength(1)
+    expect(requests[0]).toMatchObject({ kind: 'session', query: 'policy-query' })
+    expect(typeof requests[0]!.limit).toBe('number')
+    expect(requests[0]!.owner).toBeTypeOf('object')
+    expect(Object.keys(requests[0]!.owner)).toEqual([])
+    expect(seen.some(fields => fields.title === 'Peer Alpha')).toBe(true)
+    expect(seen.some(fields => fields.title === 'Native Beta')).toBe(true)
+    expect(seen.some(fields => fields.title === 'Native Gamma')).toBe(true)
+
+    const repeated = await source.candidates(session, {
+      ...request('policy-query'),
+      referenceScope: 'sessions',
+    })
+    expect(repeated.map(item => item.id)).toEqual(['session:native-b', 'session:native-a', `session:${peer}`])
+    expect(requests).toHaveLength(2)
+    expect(requests[1]!.owner).toBe(requests[0]!.owner)
+    dispose()
+  })
+
+  it('passes only real titles and keeps host labels and eligibility filters before the policy', async () => {
+    const local = sid('local-dir')
+    const archived = sid('archived')
+    const peer = sid('zr~01234567~peer')
+    const { ctx, source, workspaces } = await bench(noFiles, () => Promise.reject(new Error('offline')), {
+      [session.sessionId]: { displayTitle: 'Target Secret', title: 'Target Secret', cwd },
+      [local]: { displayTitle: '协调者', cwd: '/work/协调者', updatedAt: UPDATED_AT },
+      [archived]: { displayTitle: 'Archived Secret', title: 'Archived Secret', cwd, updatedAt: UPDATED_AT },
+      [peer]: { displayTitle: 'Peer Title', title: 'Peer Title', cwd, updatedAt: UPDATED_AT },
+    })
+    await workspaces.update((draft) => { draft.archivedSessionIds = [archived] })
+    ctx.provide('zenSessionTargets', {
+      locate: () => undefined,
+      hostLabel: id => id.startsWith('zr~01234567~') ? 'CDev-A' : 'CDev-B',
+      refresh: () => Promise.resolve(),
+    })
+    const seen: ClientSessionPolicyFields[] = []
+    const dispose = registerClientSessionPolicy(ctx, (request) => {
+      if (request.kind !== 'session') return undefined
+      return {
+        match(fields) {
+          seen.push(fields)
+          if (fields.substring.includes('local-dir')) return { skipped: false, rank: 0 }
+          if (fields.fuzzy.includes('CDev-A')) return { skipped: false, rank: 1 }
+          if (fields.title?.includes('Secret')) return { skipped: false, rank: 2 }
+          return undefined
+        },
+      }
+    })
+
+    const final = await source.candidates(session, {
+      ...request('policy-alias'),
+      referenceScope: 'sessions',
+    })
+    expect(final.map(item => item.id)).toEqual([`session:${local}`, `session:${peer}`])
+    const localFields = seen.find(fields => fields.substring.includes('local-dir'))
+    expect(localFields).toBeDefined()
+    expect(localFields?.title).toBeUndefined()
+    expect(localFields?.substring).toEqual(expect.arrayContaining(['local-dir', '/work/协调者']))
+    const peerFields = seen.find(fields => fields.fuzzy.includes('CDev-A'))
+    expect(peerFields).toBeDefined()
+    expect(peerFields?.title).toBe('Peer Title')
+    expect(peerFields?.substring).toEqual(expect.arrayContaining([peer, cwd]))
+    expect(seen.some(fields => fields.title === 'Target Secret')).toBe(false)
+    expect(seen.some(fields => fields.title === 'Archived Secret')).toBe(false)
+    dispose()
+  })
+
+  it('sees every eligible candidate before the independent local and peer quotas truncate results', async () => {
+    const localIds = Array.from({ length: 51 }, (_, index) => sid(`local-policy-${index}`))
+    const peerIds = Array.from({ length: 51 }, (_, index) => sid(`zr~01234567~peer-policy-${index}`))
+    const listed: Record<string, NonNullable<SessionFixture['summary']>> = {}
+    for (const id of localIds) {
+      listed[id] = { displayTitle: `Local policy ${id}`, title: `Local policy ${id}`, updatedAt: UPDATED_AT }
+    }
+    for (const id of peerIds) {
+      listed[id] = { displayTitle: `Peer policy ${id}`, title: `Peer policy ${id}`, updatedAt: UPDATED_AT }
+    }
+    const { ctx, source } = await bench(noFiles, () => Promise.reject(new Error('offline')), listed)
+    ctx.provide('zenSessionTargets', {
+      locate: () => undefined,
+      hostLabel: () => 'CDev-A',
+      refresh: () => Promise.resolve(),
+    })
+    const requests: ClientSessionPolicyRequest[] = []
+    const seen = new Set<string>()
+    const dispose = registerClientSessionPolicy(ctx, (request) => {
+      requests.push(request)
+      if (request.kind !== 'session') return undefined
+      return {
+        match(fields) {
+          const id = fields.substring[0]
+          if (id !== undefined
+            && (fields.title?.startsWith('Local policy ') || fields.title?.startsWith('Peer policy '))) {
+            seen.add(id)
+            return { skipped: false, rank: 0 }
+          }
+          return undefined
+        },
+      }
+    })
+
+    const final = await source.candidates(session, {
+      ...request('policy-all'),
+      referenceScope: 'sessions',
+    })
+    expect(requests).toHaveLength(1)
+    expect(seen.size).toBe(102)
+    expect(final).toHaveLength(100)
+    expect(final.filter(item => item.id?.startsWith('session:local-policy-'))).toHaveLength(50)
+    expect(final.filter(item => item.id?.startsWith('session:zr~01234567~peer-policy-'))).toHaveLength(50)
+    dispose()
+  })
+
+  it('orders equal-time, equal-rank, equal-workspace policy matches by score, then preserves input order', async () => {
+    const { ctx, source } = await bench(noFiles, () => Promise.reject(new Error('offline')), {
+      'session-a': { displayTitle: 'Client Tie A', title: 'Client Tie A', cwd, updatedAt: UPDATED_AT },
+      'session-b': { displayTitle: 'Client Tie B', title: 'Client Tie B', cwd, updatedAt: UPDATED_AT },
+      'session-c': { displayTitle: 'Client Tie C', title: 'Client Tie C', cwd, updatedAt: UPDATED_AT },
+      'session-d': { displayTitle: 'Client Tie D', title: 'Client Tie D', cwd, updatedAt: UPDATED_AT },
+    })
+    const dispose = registerClientSessionPolicy(ctx, (request) => {
+      if (request.kind !== 'session') return undefined
+      return {
+        match(fields) {
+          switch (fields.title) {
+            case 'Client Tie A': return { skipped: false, rank: 0, score: 5 }
+            case 'Client Tie B': return { skipped: false, rank: 0, score: 10 }
+            case 'Client Tie C': return { skipped: false, rank: 0, score: 10 }
+            case 'Client Tie D': return { skipped: false, rank: 0 }
+            default: return undefined
+          }
+        },
+      }
+    })
+
+    const results = await source.candidates(session, {
+      ...request('policy-tie'),
+      referenceScope: 'sessions',
+    })
+    expect(results.map(item => item.id)).toEqual([
+      'session:session-b',
+      'session:session-c',
+      'session:session-a',
+      'session:session-d',
+    ])
+    dispose()
+  })
+
+  it('keeps an authoritative empty Host reply over policy-matched local previews', async () => {
+    const local = sid('local-preview')
+    const { ctx, source } = await bench(noFiles, async () => ({ ok: true, value: [] }), {
+      [local]: { displayTitle: 'Local Preview', title: 'Local Preview', updatedAt: UPDATED_AT },
+    })
+    const dispose = registerClientSessionPolicy(ctx, (request) => {
+      if (request.kind !== 'session') return undefined
+      return {
+        match(fields) {
+          return fields.title === 'Local Preview' ? { skipped: false, rank: 0 } : undefined
+        },
+      }
+    })
+    const publish = vi.fn<(items: readonly InputTriggerCandidate[]) => void>()
+
+    const final = await source.candidates(session, { ...request('policy-empty'), publish })
+    expect(publish.mock.calls[0]?.[0].map(item => item.id)).toEqual([`session:${local}`])
+    expect(final).toEqual([])
+    dispose()
+  })
+
+  it('falls back to native client search when the selected policy match throws', async () => {
+    const matching = candidate(sid('matching'), 'Coordinated Task')
+    const unrelated = candidate(sid('unrelated'), 'Unrelated Task')
+    const { ctx, source } = await bench(noFiles, async () => ({
+      ok: true,
+      value: [matching, unrelated],
+    }), {
+      matching: { displayTitle: matching.label, title: matching.label },
+      unrelated: { displayTitle: unrelated.label, title: unrelated.label },
+    })
+    const attempts: ClientSessionPolicyRequest[] = []
+    const dispose = registerClientSessionPolicy(ctx, (request) => {
+      attempts.push(request)
+      if (request.kind !== 'session') return undefined
+      return {
+        match() {
+          throw new Error('injected client policy failure')
+        },
+      }
+    })
+
+    const result = await source.candidates(session, request('Coordinated'))
+    expect(result.map(item => item.id)).toEqual(['session:matching'])
+    expect(attempts).toHaveLength(1)
+    dispose()
+  })
+})
+
+describe('reference/search-policy Client rankText', () => {
+  const cwd = '/work/common-project'
+  const noFiles = () => Promise.resolve({ ok: true as const, value: [] })
+
+  it('passes fallback display text as rankText when no real title field is present', async () => {
+    const local = sid('local-dir')
+    const untitled = sid('untitled')
+    const nativeFallback = sid('native-fallback')
+    const { ctx, source } = await bench(
+      noFiles,
+      async () => ({
+        ok: true,
+        value: [{
+          sessionId: nativeFallback,
+          label: 'fallback label',
+          displayTitle: nativeFallback,
+          createdAt: CREATED_AT,
+          cwd,
+          sameWorkspace: true,
+          mention: formatSessionReferenceMention({ sessionId: nativeFallback, label: nativeFallback }),
+        }],
+      }),
+      {
+        [local]: { displayTitle: '协调者', cwd: '/work/协调者', updatedAt: UPDATED_AT },
+        [untitled]: { displayTitle: '  ', title: '  ' },
+      },
+    )
+    const seen: ClientSessionPolicyFields[] = []
+    const dispose = registerClientSessionPolicy(ctx, (request) => {
+      if (request.kind !== 'session') return undefined
+      return {
+        match(fields) {
+          seen.push(fields)
+          return undefined
+        },
+      }
+    })
+
+    await source.candidates(session, {
+      ...request('ranktext-policy-query'),
+      referenceScope: 'sessions',
+      publish: vi.fn(),
+    })
+    const localFields = seen.find(fields => fields.substring.includes('local-dir'))
+    expect(localFields).toBeDefined()
+    expect(localFields?.title).toBeUndefined()
+    expect(localFields?.rankText).toBe('协调者')
+    const untitledFields = seen.find(fields => fields.substring.includes('untitled'))
+    expect(untitledFields).toBeDefined()
+    expect(untitledFields?.title).toBeUndefined()
+    expect(untitledFields?.rankText).toBe('untitled')
+    const nativeFields = seen.find(fields => fields.substring.includes('native-fallback'))
+    expect(nativeFields).toBeDefined()
+    expect(nativeFields?.title).toBeUndefined()
+    expect(nativeFields?.rankText).toBe('native-fallback')
+    dispose()
   })
 })

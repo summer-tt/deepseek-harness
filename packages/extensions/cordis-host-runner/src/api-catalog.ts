@@ -7417,6 +7417,14 @@ export const EVENT_API: readonly EventApiEntry[] = [
     parameters: [{ name: 'loss', description: 'Provider instance and the exact state owner of the closed environment.' }],
   },
   {
+    name: 'reference/search-policy',
+    mode: 'bail',
+    signature: '\'reference/search-policy\'(request: ReferenceSearchPolicyRequest): ReferenceSearchPolicy | undefined',
+    summary: 'Extend reference search with optional synchronous matching and ranking.',
+    description: 'Extend reference search with optional synchronous matching and ranking.',
+    parameters: [{ name: 'request', description: 'source kind, query, stable owner, and cache capacity.' }],
+  },
+  {
     name: 'schedule/changed',
     mode: 'emit',
     signature: '\'schedule/changed\'(): void',
@@ -9403,6 +9411,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'FileReferenceCandidate',
     declaration: 'export interface FileReferenceCandidate {\n    path: string;\n    kind: \'file\' | \'directory\';\n}',
+  },
+  {
+    name: 'FileSearchPolicy',
+    declaration: 'export interface FileSearchPolicy {\n    score(name: string): number | undefined;\n}',
   },
   {
     name: 'FileSystem',
@@ -11813,6 +11825,18 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface RedactedSecret {\n    path: string[];\n    set: boolean;\n}',
   },
   {
+    name: 'ReferenceSearchKind',
+    declaration: 'export type ReferenceSearchKind = \'workspace\' | \'directory\' | \'external\' | \'session\' | \'draft-title\';',
+  },
+  {
+    name: 'ReferenceSearchPolicy',
+    declaration: 'export type ReferenceSearchPolicy = FileSearchPolicy | SessionSearchPolicy;',
+  },
+  {
+    name: 'ReferenceSearchPolicyRequest',
+    declaration: 'export interface ReferenceSearchPolicyRequest {\n    readonly kind: ReferenceSearchKind;\n    readonly query: string;\n    readonly owner: object;\n    readonly limit: number;\n}',
+  },
+  {
     name: 'Registry',
     declaration: 'export type Registry = string | null;',
   },
@@ -12893,6 +12917,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface SessionSearchExecContext {\n    signal?: AbortSignal;\n}',
   },
   {
+    name: 'SessionSearchFields',
+    declaration: 'export interface SessionSearchFields {\n    readonly title?: string;\n    readonly rankText?: string;\n    readonly fuzzy: readonly (string | undefined)[];\n    readonly substring: readonly (string | undefined)[];\n}',
+  },
+  {
     name: 'SessionSearchHit',
     declaration: 'export interface SessionSearchHit extends SessionRecord {\n    bestMatch: SessionEventSearchHit;\n}',
   },
@@ -12901,8 +12929,16 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface SessionSearchItem {\n    readonly sessionId: SessionId;\n    readonly snippet: string;\n}',
   },
   {
+    name: 'SessionSearchMatch',
+    declaration: 'export interface SessionSearchMatch {\n    readonly skipped: boolean;\n    readonly rank: number;\n    readonly score?: number;\n}',
+  },
+  {
     name: 'SessionSearchPage',
     declaration: 'export interface SessionSearchPage<T> {\n    items: readonly T[];\n    nextCursor?: SessionSearchCursor;\n}',
+  },
+  {
+    name: 'SessionSearchPolicy',
+    declaration: 'export interface SessionSearchPolicy {\n    match(fields: SessionSearchFields): SessionSearchMatch | undefined;\n}',
   },
   {
     name: 'SessionSearchValue',

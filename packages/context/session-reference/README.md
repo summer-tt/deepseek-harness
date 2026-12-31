@@ -48,9 +48,16 @@ For a truncated reference, an optional spill backend saves the full captured tex
 
 ### Finding sessions to reference
 
-`listCandidates(agent, query?, limit?)` excludes the current Session and subagents of other parents. Shared [text search](../../util/text-search/README.md) matches ordinary titles and direct subagent tasks and names fuzzily. Session IDs and ordinary working directories match by substring. Empty queries prioritize the same working directory. For searches, title relevance and then creation time determine which results fit within the limit. Each `label` retains the projected title or falls back to the Session ID. A child’s `displayTitle` shows “task · name”, either part alone when the other is missing, or its ID when both are absent. `sameWorkspace` indicates a shared working directory. `ctx.remote.sessionReferenceResolver.candidates` uses the display title for the canonical mention and the Session ID for its target.
+`listCandidates(agent, query?, limit?)` excludes the current Session and subagents of other parents. Shared [text search](../../util/text-search/README.md) matches ordinary titles and direct subagent tasks and names fuzzily; it uses literal and subsequence matching and does not enable pinyin keys by default. Session IDs and ordinary working directories match by substring. Empty queries prioritize the same working directory. For searches, title relevance and then creation time determine which results fit within the limit. Each `label` retains the projected title or falls back to the Session ID. A child’s `displayTitle` shows “task · name”, either part alone when the other is missing, or its ID when both are absent. `sameWorkspace` indicates a shared working directory. `ctx.remote.sessionReferenceResolver.candidates` uses the display title for the canonical mention and the Session ID for its target.
 
-Pinyin also matches Chinese text in the display title, including a direct subagent’s task or name. For example, `xietiao` and `xt` match `协调`. Session IDs and working directories retain substring matching.
+<a id="optional-search-policy"></a>
+### Optional search policy
+
+Pinyin spelling and other enhanced matching are supplied by an optional plugin that registers a `reference/search-policy` listener on the Host. With no claiming listener, `listCandidates` and the `candidates` Remote method match titles, direct subagent tasks and names through the shared text search with `fuzzy` and `substring` keys only; session IDs and working directories match as substrings, and no pronunciation dictionary is loaded.
+
+For a session query the service calls the event once with `{ kind: 'session', query, owner, limit }` after eligibility filtering and before matching and limiting; `owner` is stable for this resolver instance. A claiming `SessionSearchPolicy` receives `SessionSearchFields` for each eligible candidate: `title` only when a real title is eligible for spelling search (an untitled session’s fallback label is never a `title`), `rankText` with the display text used by the literal title ranker, and `fuzzy` and `substring` with the native fields. `match` returns `{ skipped, rank, score? }` or `undefined` to exclude; `score` defaults to zero. A claimed policy replaces native title matching for that query, and disposing it restores native search. Ordering remains `skipped`, `rank`, creation time for non-empty queries, workspace affinity, descending `score`, then input order; native matches use the title ranker’s `rank` and score zero.
+
+A listener or `match` failure logs a fixed warning without the query text and falls back to native discovery for the whole query; cancellation still rejects with `SESSION_REFERENCE_CANCELLED`. The event and policy types are documented in [text-search](../../util/text-search/README.md#reference-search-policies). This package ships no policy and does not require a plugin for default search.
 
 ### Configuration
 
@@ -142,6 +149,7 @@ The request and snapshot are consecutive append-only target messages and preserv
 These limits define when cross-session references are a poor fit. They are current package constraints.
 
 - **No body discovery** — candidate queries inspect titles but do not search message bodies.
+- **Literal title matching by default** — without an optional `reference/search-policy` plugin, titles, ids and directories match literally and by subsequence; pinyin spellings do not match.
 - **Labels come from projections alone** — an attached session is labeled from its live projection cut, a cold one from its durable checkpoint, and a session neither answers for is labeled by its id and cannot be found by its title. Discovery never reads a log: folding one title costs a whole log, and this runs under every completion keystroke. A session persisted before the projection cache was composed regains its title the first time it is opened, which checkpoints it.
 - **Trusted caller boundary** — the service assumes its host is authorized to read every session exposed by `ctx.sessionQuery`; it is not a model-facing search tool.
 - **Text projection only** — non-text user and assistant blocks are not propagated across sessions.

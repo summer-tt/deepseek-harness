@@ -15,14 +15,7 @@ export const zh = {
   'drill.key': 'Tab',
   'crumbs.aria': '目录导航',
   'suggestions.aria': '触发候选建议',
-  'scope.aria': '引用范围',
-  'scope.all': '全部',
-  'scope.files': '文件',
-  'scope.sessions': '会话',
-  'scope.hint': '@ 仅引用会话身份，@@ 同时召回上下文',
   'scope.context': '@@ 发送时将读取会话历史，占用模型上下文',
-  'empty.sessions': '未找到匹配的会话',
-  'empty.files': '未找到匹配的文件',
 } satisfies Record<string, string>
 
 /** The slash.menu namespace key union. */
@@ -39,14 +32,7 @@ export const en = {
   'drill.key': 'Tab',
   'crumbs.aria': 'Folder navigation',
   'suggestions.aria': 'Trigger suggestions',
-  'scope.aria': 'Reference scope',
-  'scope.all': 'All',
-  'scope.files': 'Files',
-  'scope.sessions': 'Sessions',
-  'scope.hint': '@ for session identity only, @@ to include context',
   'scope.context': '@@ includes session history in model context when sent',
-  'empty.sessions': 'No matching sessions',
-  'empty.files': 'No matching files',
 } satisfies Record<MenuKey, string>
 
 /** Japanese copy, checked against the English keys. */
@@ -61,13 +47,6 @@ export const ja = {
   'drill.key': 'Tab',
   'crumbs.aria': 'フォルダナビゲーション',
   'suggestions.aria': '候補を表示',
-  'scope.aria': '参照範囲',
-  'scope.all': 'すべて',
-  'scope.files': 'ファイル',
-  'scope.sessions': 'セッション',
-  'scope.hint': '@@ またはスペースを使うとセッションのみを検索します',
-  'empty.sessions': '一致するセッションがありません',
-  'empty.files': '一致するファイルがありません',
 } satisfies Record<keyof typeof en, string>
 
 /** Spanish dictionary, checked against the English keys. */
@@ -81,14 +60,7 @@ export const es = {
   'drill.key': 'Pestaña',
   'crumbs.aria': 'Navegación de carpetas',
   'suggestions.aria': 'Sugerencias de activación',
-  'scope.aria': 'Ámbito de referencia',
-  'scope.all': 'Todo',
-  'scope.files': 'Archivos',
-  'scope.sessions': 'Sesiones',
-  'scope.hint': '@ solo para la identidad de la sesión, @@ para incluir el contexto',
   'scope.context': '@@ incluye el historial en el contexto del modelo al enviar',
-  'empty.sessions': 'No se encontraron sesiones coincidentes',
-  'empty.files': 'No se encontraron archivos coincidentes',
 } satisfies Record<keyof typeof en, string>
 
 /** French dictionary, checked against the English keys. */
@@ -102,14 +74,7 @@ export const fr = {
   'drill.key': 'Onglet',
   'crumbs.aria': 'Navigation dans les dossiers',
   'suggestions.aria': 'Suggestions de déclenchement',
-  'scope.aria': 'Portée de la référence',
-  'scope.all': 'Tout',
-  'scope.files': 'Fichiers',
-  'scope.sessions': 'Sessions',
-  'scope.hint': '@ pour identifier la session, @@ pour inclure le contexte',
   'scope.context': '@@ ajoute l’historique au contexte du modèle à l’envoi',
-  'empty.sessions': 'Aucune session correspondante',
-  'empty.files': 'Aucun fichier correspondant',
 } satisfies Record<keyof typeof en, string>
 
 /** German dictionary, checked against the English keys. */
@@ -123,14 +88,7 @@ export const de = {
   'drill.key': 'Tab',
   'crumbs.aria': 'Ordnernavigation',
   'suggestions.aria': 'Trigger-Vorschläge',
-  'scope.aria': 'Referenzbereich',
-  'scope.all': 'Alle',
-  'scope.files': 'Dateien',
-  'scope.sessions': 'Sitzungen',
-  'scope.hint': '@ nur für die Sitzungsidentität, @@ mit Kontext',
   'scope.context': '@@ fügt beim Senden den Verlauf zum Modellkontext hinzu',
-  'empty.sessions': 'Keine passenden Sitzungen',
-  'empty.files': 'Keine passenden Dateien',
 } satisfies Record<keyof typeof en, string>
 
 /** Russian dictionary, checked against the English keys. */
@@ -144,14 +102,7 @@ export const ru = {
   'drill.key': 'Вкладка',
   'crumbs.aria': 'Навигация по папкам',
   'suggestions.aria': 'Триггерные предложения',
-  'scope.aria': 'Область поиска',
-  'scope.all': 'Все',
-  'scope.files': 'Файлы',
-  'scope.sessions': 'Сеансы',
-  'scope.hint': '@ только для ссылки на сеанс, @@ для добавления контекста',
   'scope.context': '@@ при отправке добавит историю сеанса в контекст модели',
-  'empty.sessions': 'Подходящих сеансов нет',
-  'empty.files': 'Подходящих файлов нет',
 } satisfies Record<keyof typeof en, string>
 
 /** Portuguese dictionary, checked against the English keys. */
@@ -165,12 +116,5 @@ export const pt = {
   'drill.key': 'Guia',
   'crumbs.aria': 'Navegação de pastas',
   'suggestions.aria': 'Sugestões de gatilho',
-  'scope.aria': 'Escopo da referência',
-  'scope.all': 'Tudo',
-  'scope.files': 'Arquivos',
-  'scope.sessions': 'Sessões',
-  'scope.hint': '@ apenas para identificar a sessão, @@ para incluir contexto',
   'scope.context': '@@ inclui o histórico no contexto do modelo ao enviar',
-  'empty.sessions': 'Nenhuma sessão correspondente',
-  'empty.files': 'Nenhum arquivo correspondente',
 } satisfies Record<keyof typeof en, string>

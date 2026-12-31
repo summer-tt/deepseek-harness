@@ -31,9 +31,10 @@ function boundaryOk(draft: string, index: number, char: TriggerChar): boolean {
 
 /**
  * Detect a trigger token at the caret. `@` first uses the shared grammar,
- * including an open quoted token that may span whitespace. Slash detection
- * scans left to the first whitespace; slashes failing the word boundary are
- * treated as ordinary token chars and the scan continues (URL slashes).
+ * including an open quoted token that may span whitespace; only a literal
+ * `@@` snapshot token spans horizontal spaces. Slash detection scans left to
+ * the first whitespace; slashes failing the word boundary are treated as
+ * ordinary token chars and the scan continues (URL slashes).
  * Guard tiers: plain = both chars live; claimed = '/' fully suppressed,
  * '@' live; frozen = none.
  *
@@ -53,15 +54,15 @@ export const detectTrigger: DetectTrigger = (draft, caret, guard) => {
   const offset = draft.lastIndexOf('@', caret - 1)
   const doubleAt = offset > 0 && draft[offset - 1] === '@'
   const start = doubleAt ? offset - 1 : offset
-  if (!at?.quoted && start >= 0 && (start === 0 || WHITESPACE.test(draft.charAt(start - 1)))) {
+  if (!at?.quoted && doubleAt && start >= 0 && (start === 0 || WHITESPACE.test(draft.charAt(start - 1)))) {
     const query = draft.slice(offset + 1, caret)
     const multiWord = /\s/u.test(query)
-    if (!/["\r\n\t\u2028\u2029\ufffc]/u.test(query)
-      && (doubleAt || (!/[\\/]/u.test(query) && !/^~(?:\s|$)/u.test(query) && !/^\s/u.test(query)))) {
+    if (!/["\r\n\t\u2028\u2029\ufffc]/u.test(query)) {
       return {
         trigger: '@', query, quoted: false,
-        referenceScope: doubleAt || multiWord ? 'sessions' : 'all',
-        ...(doubleAt ? { doubleAt: true, explicitSession: true } : {}),
+        referenceScope: 'sessions',
+        doubleAt: true,
+        explicitSession: true,
         ...(multiWord ? { multiWord: true } : {}),
         position: draft.search(/\S/) === start ? 'leading' : 'inline',
         span: { start, end: caret, draftRev: 0 },

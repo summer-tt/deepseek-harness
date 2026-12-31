@@ -359,55 +359,36 @@ describe('WorkspaceFileSearch', () => {
     await expect(nonErrorPending).rejects.toThrow('file search aborted')
   })
 
-  it('matches Chinese file and directory names by full pinyin, initials, incomplete syllables, and ü=v', async () => {
-    const root = await filesIn([
-      '协调/计划.md',
-      '修改协调者.md',
-      '旅行.md',
-      '重庆.md',
-    ])
-    const files = search(root)
+  it('matches ordinary Chinese literal and fuzzy paths without pinyin policy', async () => {
+    const chinese = await filesIn(['协调/计划.md', '修改协调者.md', '旅行.md', '重庆.md'])
+    const chineseFiles = search(chinese)
     const signal = new AbortController().signal
 
-    for (const query of ['xietiao', 'xie', 'xiet', 'xt']) {
-      expect(await files.list(query, signal)).toEqual([
-        { path: '协调', kind: 'directory' },
-        { path: '修改协调者.md', kind: 'file' },
-        { path: '协调/计划.md', kind: 'file' },
-      ])
-    }
-    expect(await files.list('xiugai', signal)).toEqual([
+    expect(await chineseFiles.list('协调', signal)).toEqual([
+      { path: '协调', kind: 'directory' },
       { path: '修改协调者.md', kind: 'file' },
+      { path: '协调/计划.md', kind: 'file' },
     ])
-    expect(await files.list('lvxing', signal)).toEqual([
-      { path: '旅行.md', kind: 'file' },
-    ])
-    expect(await files.list('chongqing', signal)).toEqual([
-      { path: '重庆.md', kind: 'file' },
-    ])
-    expect(await files.list('x', signal)).toEqual([])
-  })
+    expect(await chineseFiles.list('修改', signal)).toEqual([{ path: '修改协调者.md', kind: 'file' }])
+    expect(await chineseFiles.list('旅行', signal)).toEqual([{ path: '旅行.md', kind: 'file' }])
+    expect(await chineseFiles.list('重庆', signal)).toEqual([{ path: '重庆.md', kind: 'file' }])
+    expect(await chineseFiles.list('xietiao', signal)).toEqual([])
+    expect(await chineseFiles.list('xt', signal)).toEqual([])
 
-  it('ranks literal matches above full pinyin prefix, contains, literal fuzzy, and initials', async () => {
-    const root = await filesIn(['xie.md', '协调.md', '修改协调者.md', 'x-i-e.md', 'xt.md', 'x-t.md'])
-    const files = search(root)
-    const signal = new AbortController().signal
-
-    expect(await files.list('xie', signal)).toEqual([
+    const mixed = await filesIn(['xie.md', '协调.md', '修改协调者.md', 'x-i-e.md', 'xt.md', 'x-t.md'])
+    const mixedFiles = search(mixed)
+    expect(await mixedFiles.list('xie', signal)).toEqual([
       { path: 'xie.md', kind: 'file' },
-      { path: '协调.md', kind: 'file' },
-      { path: '修改协调者.md', kind: 'file' },
       { path: 'x-i-e.md', kind: 'file' },
     ])
-    expect(await files.list('xt', signal)).toEqual([
+    expect(await mixedFiles.list('xt', signal)).toEqual([
       { path: 'xt.md', kind: 'file' },
       { path: 'x-t.md', kind: 'file' },
-      { path: '协调.md', kind: 'file' },
-      { path: '修改协调者.md', kind: 'file' },
     ])
+    expect(pinyinControl.prepared).toEqual([])
   })
 
-  it('matches Chinese directory entries by the last fragment only and keeps visibility and exclusions', async () => {
+  it('keeps ordinary directory visibility, exclusions, and trailing-fragment matching without pinyin', async () => {
     const root = await filesIn([
       '协调/计划.md',
       '协调/说明.md',
@@ -423,29 +404,25 @@ describe('WorkspaceFileSearch', () => {
       { path: '协调/计划.md', kind: 'file' },
       { path: '协调/说明.md', kind: 'file' },
     ])
-    expect(await files.list('协调/ji', signal)).toEqual([
+    expect(await files.list('协调/计', signal)).toEqual([
       { path: '协调/计划.md', kind: 'file' },
     ])
     expect(await files.list('协调/xietiao', signal)).toEqual([])
-    expect(await files.list('协调/xie', signal)).toEqual([])
-    expect(await files.list('.hidden/xietiao', signal)).toEqual([
+    expect(await files.list('协调/ji', signal)).toEqual([])
+    expect(await files.list('.hidden/协调', signal)).toEqual([
       { path: '.hidden/协调.md', kind: 'file' },
     ])
+    expect(await files.list('.hidden/xietiao', signal)).toEqual([])
     expect(await files.list('node_modules/', signal)).toEqual([])
-    expect(await files.list('xietiao', signal)).toEqual([
-      { path: '协调', kind: 'directory' },
-      { path: '协调/计划.md', kind: 'file' },
-      { path: '协调/说明.md', kind: 'file' },
-    ])
-    expect(await files.list('mimi', signal)).toEqual([
-      { path: '秘密公开.md', kind: 'file' },
-    ])
-    expect(await files.list('.秘密', signal)).toEqual([
-      { path: '.秘密.md', kind: 'file' },
-    ])
+    expect(await files.list('node_modules/协调', signal)).toEqual([])
+    expect(await files.list('xietiao', signal)).toEqual([])
+    expect(await files.list('mimi', signal)).toEqual([])
+    expect(await files.list('秘密', signal)).toEqual([{ path: '秘密公开.md', kind: 'file' }])
+    expect(await files.list('.秘密', signal)).toEqual([{ path: '.秘密.md', kind: 'file' }])
+    expect(pinyinControl.prepared).toEqual([])
   })
 
-  it('finds Chinese matches after scanning more than maxResults candidates', async () => {
+  it('scans the full index and matches literal directory fragments without pinyin', async () => {
     const english = Array.from({ length: 25 }, (_, index) => `alpha-${String(index + 1).padStart(2, '0')}.txt`)
     const root = await filesIn([
       ...english,
@@ -456,27 +433,32 @@ describe('WorkspaceFileSearch', () => {
     const files = search(root, { maxResults: 20 })
     const signal = new AbortController().signal
 
-    expect(await files.list('xietiao', signal)).toEqual([
+    expect(await files.list('修改协调者', signal)).toEqual([
       { path: '修改协调者.md', kind: 'file' },
       { path: 'big/修改协调者.md', kind: 'file' },
     ])
-    expect(await files.list('big/xietiao', signal)).toEqual([
+    expect(await files.list('big/修改协调者', signal)).toEqual([
       { path: 'big/修改协调者.md', kind: 'file' },
     ])
+    expect(await files.list('xietiao', signal)).toEqual([])
+    expect(await files.list('big/xietiao', signal)).toEqual([])
   })
 
-  it('matches a Chinese filename progressively as pinyin characters are typed', async () => {
+  it('matches literal Chinese filenames progressively and keeps pinyin queries disabled', async () => {
     const root = await filesIn(['协调计划.md'])
     const files = search(root)
     const signal = new AbortController().signal
 
-    expect(await files.list('x', signal)).toEqual([])
-    for (const query of ['xi', 'xie', 'xiet', 'xieti', 'xietia', 'xietiao', 'xietiaoj', 'xietiaoji']) {
-      expect(await files.list(query, signal)).toEqual([{ path: '协调计划.md', kind: 'file' }])
+    for (const query of ['协', '协调', '协调计']) {
+      expect(await files.list(query, signal), query).toEqual([{ path: '协调计划.md', kind: 'file' }])
     }
+    for (const query of ['x', 'xi', 'xie', 'xiet', 'xieti', 'xietia', 'xietiao', 'xietiaoj', 'xietiaoji']) {
+      expect(await files.list(query, signal), query).toEqual([])
+    }
+    expect(pinyinControl.prepared).toEqual([])
   })
 
-  it('prepares readings once per unique Chinese segment, skips pure English, and reuses keys', async () => {
+  it('ranks ordinary path fuzzy matches without pinyin segments', async () => {
     const root = await filesIn([
       'alpha.txt',
       'src/beta.ts',
@@ -488,126 +470,98 @@ describe('WorkspaceFileSearch', () => {
     const signal = new AbortController().signal
 
     expect(await files.list('alpha.txt', signal)).toEqual([{ path: 'alpha.txt', kind: 'file' }])
+    expect(await files.list('beta', signal)).toEqual([{ path: 'src/beta.ts', kind: 'file' }])
+    expect(await files.list('xt', signal)).toEqual([{ path: 'alpha.txt', kind: 'file' }])
+    expect(await files.list('xietiao', signal)).toEqual([])
+    expect(await files.list('xieti', signal)).toEqual([])
+    expect(await files.list('协调/ji', signal)).toEqual([])
     expect(pinyinControl.prepared).toEqual([])
-    expect(await files.list('xietiao', signal)).toEqual([
-      { path: '协调', kind: 'directory' },
-      { path: '修改协调者.md', kind: 'file' },
-      { path: '协调/计划.md', kind: 'file' },
-      { path: '协调/说明.md', kind: 'file' },
-    ])
-    expect(pinyinControl.prepared).toHaveLength(4)
-    expect(pinyinControl.prepared).toEqual(expect.arrayContaining(['协调', '计划.md', '说明.md', '修改协调者.md']))
-    const conversions = pinyinControl.prepared.length
-
-    expect(await files.list('xt', signal)).toEqual([
-      { path: 'alpha.txt', kind: 'file' },
-      { path: '协调', kind: 'directory' },
-      { path: '修改协调者.md', kind: 'file' },
-      { path: '协调/计划.md', kind: 'file' },
-      { path: '协调/说明.md', kind: 'file' },
-    ])
-    expect(await files.list('xieti', signal)).toEqual([
-      { path: '协调', kind: 'directory' },
-      { path: '修改协调者.md', kind: 'file' },
-      { path: '协调/计划.md', kind: 'file' },
-      { path: '协调/说明.md', kind: 'file' },
-    ])
-    expect(await files.list('协调/ji', signal)).toEqual([
-      { path: '协调/计划.md', kind: 'file' },
-    ])
-    expect(pinyinControl.prepared).toHaveLength(conversions)
   })
 
-  it('reuses prepared readings for unchanged paths across invalidation and clears on dispose', async () => {
+  it('invalidates and disposes literal workspace results without pinyin', async () => {
     const root = await filesIn(['稳定.md', '旧协调.md'])
     const files = search(root)
     const signal = new AbortController().signal
 
-    expect(await files.list('xietiao', signal)).toEqual([{ path: '旧协调.md', kind: 'file' }])
-    expect(pinyinControl.prepared).toHaveLength(2)
-    const initial = pinyinControl.prepared.length
-
+    expect(await files.list('旧协调', signal)).toEqual([{ path: '旧协调.md', kind: 'file' }])
     await rm(join(root, '旧协调.md'))
     await writeFile(join(root, '新协调.md'), 'new')
     files.invalidate()
     await vi.waitFor(async () => {
-      expect(await files.list('xinxietiao', signal)).toEqual([{ path: '新协调.md', kind: 'file' }])
+      expect(await files.list('新协调', signal)).toEqual([{ path: '新协调.md', kind: 'file' }])
     })
-    expect(pinyinControl.prepared).toHaveLength(initial + 1)
-    expect(pinyinControl.prepared.filter(text => text === '稳定.md')).toHaveLength(1)
-    expect(await files.list('jiuxietiao', signal)).toEqual([])
-    files.dispose()
+    expect(await files.list('旧协调', signal)).toEqual([])
     expect(await files.list('xietiao', signal)).toEqual([])
+    files.dispose()
+    expect(await files.list('稳定', signal)).toEqual([])
   })
 
-  it('searches Chinese directory names and deeper path segments', async () => {
-    const root = await filesIn(['项目/协调/说明.md'])
-    const files = search(root)
+  it('matches literal Chinese directories, deeper paths, and mixed English names without pinyin', async () => {
     const signal = new AbortController().signal
-
-    expect(await files.list('xiangmu', signal)).toEqual([
+    const nested = search(await filesIn(['项目/协调/说明.md']))
+    expect(await nested.list('项目', signal)).toEqual([
       { path: '项目', kind: 'directory' },
       { path: '项目/协调', kind: 'directory' },
       { path: '项目/协调/说明.md', kind: 'file' },
     ])
-    expect(await files.list('xietiao', signal)).toEqual([
+    expect(await nested.list('协调', signal)).toEqual([
       { path: '项目/协调', kind: 'directory' },
       { path: '项目/协调/说明.md', kind: 'file' },
     ])
-    expect(await files.list('shuoming', signal)).toEqual([
-      { path: '项目/协调/说明.md', kind: 'file' },
-    ])
-  })
+    expect(await nested.list('说明', signal)).toEqual([{ path: '项目/协调/说明.md', kind: 'file' }])
+    expect(await nested.list('xiangmu', signal)).toEqual([])
+    expect(await nested.list('xietiao', signal)).toEqual([])
+    expect(await nested.list('shuoming', signal)).toEqual([])
 
-  it('matches Chinese directories for English-named files and prefers literal fuzzy over initials', async () => {
-    const root = await filesIn(['协调/design.md', '协调/x-t.md'])
-    const files = search(root)
-    const signal = new AbortController().signal
+    const mixed = search(await filesIn(['协调/design.md', '协调/x-t.md']))
+    expect(await mixed.list('xietiao', signal)).toEqual([])
+    expect(await mixed.list('xt', signal)).toEqual([{ path: '协调/x-t.md', kind: 'file' }])
+    expect(await mixed.list('x-t', signal)).toEqual([{ path: '协调/x-t.md', kind: 'file' }])
+    expect(await mixed.list('design', signal)).toEqual([{ path: '协调/design.md', kind: 'file' }])
 
-    expect(await files.list('xietiao', signal)).toEqual([
-      { path: '协调', kind: 'directory' },
-      { path: '协调/x-t.md', kind: 'file' },
-      { path: '协调/design.md', kind: 'file' },
-    ])
-    expect(await files.list('xt', signal)).toEqual([
-      { path: '协调/x-t.md', kind: 'file' },
-      { path: '协调', kind: 'directory' },
-      { path: '协调/design.md', kind: 'file' },
-    ])
-  })
-
-  it('keeps the basename score when both basename and parent pinyin match', async () => {
-    const root = await filesIn(['协调/协调计划.md'])
-    const files = search(root)
-    const signal = new AbortController().signal
-
-    expect(await files.list('xietiao', signal)).toEqual([
+    const both = search(await filesIn(['协调/协调计划.md']))
+    expect(await both.list('协调', signal)).toEqual([
       { path: '协调', kind: 'directory' },
       { path: '协调/协调计划.md', kind: 'file' },
     ])
+    expect(await both.list('xietiao', signal)).toEqual([])
   })
 
-  it('bounds prepared readings to maxEntries without churning cached segments', async () => {
-    const root = await filesIn(['甲.md', '乙.md', '丙.md'])
-    const files = search(root, { maxEntries: 2 })
+  it('applies an injected workspace policy fixture and falls back to native matching when it declines', async () => {
+    const root = await filesIn(['alpha.txt', 'beta.txt', 'src/coordinator.ts'])
     const signal = new AbortController().signal
+    const requests: { kind: string; query: string; owner: object; limit: number }[] = []
+    const index = LocalFileReferenceService.createWorkspaceSearch(root, (request) => {
+      requests.push(request)
+      if (request.kind === 'workspace') {
+        return { score: name => name === 'src/coordinator.ts' ? 470 : undefined }
+      }
+      if (request.kind === 'directory') {
+        return { score: name => name === 'coordinator.ts' ? 470 : undefined }
+      }
+      return undefined
+    })
+    searches.push(index)
 
-    expect(await files.list('./bi', signal)).toEqual([{ path: './丙.md', kind: 'file' }])
-    expect(pinyinControl.prepared).toHaveLength(3)
-    expect(await files.list('./bin', signal)).toEqual([{ path: './丙.md', kind: 'file' }])
-    expect(pinyinControl.prepared).toHaveLength(4)
-    expect(await files.list('./bing', signal)).toEqual([{ path: './丙.md', kind: 'file' }])
-    expect(pinyinControl.prepared).toHaveLength(5)
-    expect(pinyinControl.prepared.slice(3)).toEqual(['甲.md', '甲.md'])
-  })
+    expect(await index.list('zzpolicyquery', signal)).toEqual([{ path: 'src/coordinator.ts', kind: 'file' }])
+    expect(await index.list('src/zzdir', signal)).toEqual([{ path: 'src/coordinator.ts', kind: 'file' }])
+    expect(requests.map(request => request.kind)).toEqual(['workspace', 'directory'])
+    expect(requests[0]).toMatchObject({ kind: 'workspace', query: 'zzpolicyquery' })
+    expect(requests[1]).toMatchObject({ kind: 'directory', query: 'zzdir' })
+    for (const request of requests) {
+      expect(request.owner).toBeTypeOf('object')
+      expect(Object.keys(request.owner)).toEqual([])
+      expect(request.limit).toBeGreaterThan(0)
+    }
 
-  it('keeps a Han segment without a dictionary reading cached without reconverting it', async () => {
-    const root = await filesIn(['𠀀.md'])
-    const files = search(root)
-    const signal = new AbortController().signal
+    const declined = LocalFileReferenceService.createWorkspaceSearch(root, () => undefined)
+    searches.push(declined)
+    expect(await declined.list('zzpolicyquery', signal)).toEqual([])
+    expect(await declined.list('alpha', signal)).toEqual([{ path: 'alpha.txt', kind: 'file' }])
 
-    expect(await files.list('./xie', signal)).toEqual([])
-    expect(await files.list('./xie', signal)).toEqual([])
-    expect(pinyinControl.prepared).toEqual(['𠀀.md'])
+    const singleArgument = LocalFileReferenceService.createWorkspaceSearch(root)
+    searches.push(singleArgument)
+    expect(await singleArgument.list('beta', signal)).toEqual([{ path: 'beta.txt', kind: 'file' }])
+    expect(await singleArgument.list('zzpolicyquery', signal)).toEqual([])
   })
 })

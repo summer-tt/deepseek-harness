@@ -37,7 +37,18 @@ import { createPathPresence, type MentionSessionId } from './path-presence.ts'
 import { fileReferenceRule, folderReferenceRule, mentionPath } from './user-text-rules.ts'
 import { crossHostReference, sessionRoute } from './session-target.ts'
 import { formatSessionIdentityMention, formatSessionReferenceMention } from '@deepseek-ai/dsh-session-reference/grammar'
-import { createTitleRanker, pinyinSearch, TextSearchIndex, type SearchKeys } from '@deepseek-ai/dsh-util-text-search'
+import {
+  createTitleRanker,
+  isSessionSearchPolicy,
+  matchSessionCandidates,
+  TextSearchIndex,
+  type ReferenceSearchPolicy,
+  type ReferenceSearchPolicyRequest,
+  type SearchKeys,
+  type SessionSearchFields,
+  type SessionSearchHit,
+  type SessionSearchPolicy,
+} from '@deepseek-ai/dsh-util-text-search'
 export type {} from './user-text-rules.ts'
 import type {
   ClientSessionContext, InputTriggerCrumb, InputTriggerServiceContract, InputTriggerSource,
@@ -49,6 +60,7 @@ import { abbreviateHomePath, fileAddressFor, resolveWorkspacePath } from '@deeps
 import { en, ja, es, fr, de, ru, pt, NS, zh, type ReferenceKey } from './locales.ts'
 import { registerReferenceMenu } from './context-menu.ts'
 import { registerSessionDrop } from './session-drop.ts'
+import { candidateDescriptionOf, type CandidateDescription } from './candidate-description.ts'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -65,6 +77,27 @@ declare module '@deepseek-ai/dsh-api-session-controller/client' {
     /** File and Session candidates waiting for initial history and their RPC results. */
     referenceCandidates: unknown
   }
+}
+
+const SESSION_SEARCH_POLICY_LIMIT = 1024
+
+interface ClientRankedHit extends SessionSearchHit<SessionReferenceCandidate> {
+  readonly foreign: boolean
+  readonly updated: number
+}
+
+function sessionSearchPolicyOf(
+  ctx: ClientContext,
+  request: ReferenceSearchPolicyRequest,
+): SessionSearchPolicy | undefined {
+  let selected: ReferenceSearchPolicy | undefined
+  try {
+    selected = ctx.bail('reference/search-policy', request)
+  } catch (_error: unknown) {
+    ctx.logger.warn('ui-reference: reference search policy failed; using native search')
+    return undefined
+  }
+  return isSessionSearchPolicy(selected) ? selected : undefined
 }
 
 /** Required services: the trigger registry, the Remote namespaces, and the copy. */
@@ -109,6 +142,7 @@ export function apply(ctx: ClientContext): void {
   // successive keystrokes, but always republish from the live session store.
   let discovery: { sessionId: string; started: number; sessions: Promise<void>; hosts: Promise<void> | undefined } | undefined
   let catalogIndex: TextSearchIndex<SessionReferenceCandidate> | undefined
+  const searchPolicyOwner: object = {}
   const source: InputTriggerSource = {
     trigger: '@',
     name: 'reference',
@@ -147,11 +181,19 @@ export function apply(ctx: ClientContext): void {
           const suffix = candidate.sessionId.slice(-8)
           const hint = titles.get(title) === 1 ? undefined : suffixes.get(suffix) === 1 ? suffix : candidate.sessionId
           const side = summary?.origin === 'side'
-          const parentTitle = side && summary.parentId ? listed[summary.parentId]?.title?.trim() : undefined
+          let parentTitle: string | undefined
+          if (side && summary.parentId !== undefined) {
+            const title = listed[summary.parentId]?.title?.trim()
+            if (title !== undefined && title !== '') parentTitle = title
+          }
+          const description = candidateDescriptionOf(ctx, {
+            ...(summary?.origin === undefined ? {} : { origin: summary.origin }),
+            ...(parentTitle === undefined ? {} : { parentTitle }),
+          })
           const row = sessionCandidate(candidate, title,
             summary?.updatedAt ?? candidate.createdAt, now, home,
             t(child ? 'section.subagents' : 'section.sessions'), t, hint, doubleAt === true,
-            side ? t('candidate.side') : undefined, parentTitle || undefined,
+            description,
             otherHost ? peerTargets?.hostLabel(candidate.sessionId) ?? sessionRoute(candidate.sessionId) ?? 'Local' : undefined)
           return { child, row }
         })
@@ -160,6 +202,15 @@ export function apply(ctx: ClientContext): void {
           ...sessionRows.filter(item => item.child).map(item => item.row),
           ...sessionRows.filter(item => !item.child).map(item => item.row),
         ]
+      }
+      let activeSessionPolicy: SessionSearchPolicy | undefined
+      if (!filesOnly && !signal.aborted) {
+        activeSessionPolicy = sessionSearchPolicyOf(ctx, {
+          kind: 'session',
+          query: sessionQuery,
+          owner: searchPolicyOwner,
+          limit: SESSION_SEARCH_POLICY_LIMIT,
+        })
       }
       let fileItems: readonly FileReferenceCandidate[] = []
       let nativeSessions: readonly SessionReferenceMentionCandidate[] | undefined
@@ -190,7 +241,7 @@ export function apply(ctx: ClientContext): void {
           return id !== session.sessionId && !row?.blank && !archived.has(id) && !seen.has(id)
             && (row?.origin !== 'subagent' || (!otherHost && row.parentId === session.sessionId))
         }
-        const keys = (candidate: SessionReferenceCandidate): SearchKeys => {
+        const searchFields = (candidate: SessionReferenceCandidate): SessionSearchFields => {
           const { sessionId, label, displayTitle = label, cwd } = candidate
           const row = byId[sessionId]
           const child = row?.origin === 'subagent'
@@ -199,11 +250,17 @@ export function apply(ctx: ClientContext): void {
           // An untitled catalog row can display its directory name. Host mentions
           // and child labels already carry the resolver's own display text.
           const hasTitle = child || 'mention' in candidate || Boolean(row?.title?.trim())
-          return {
+          const fields: SessionSearchFields = {
+            rankText: displayTitle,
             fuzzy: [title, host],
-            pinyin: hasTitle ? [title] : [],
             substring: [sessionId, child ? undefined : cwd, title?.replace(/\s+/gu, '')],
           }
+          if (hasTitle && title !== undefined) return { ...fields, title }
+          return fields
+        }
+        const keys = (candidate: SessionReferenceCandidate): SearchKeys => {
+          const { fuzzy, substring } = searchFields(candidate)
+          return { fuzzy, substring }
         }
         const native = nativeSessions?.flatMap((candidate) => {
           const id = candidate.sessionId
@@ -233,26 +290,46 @@ export function apply(ctx: ClientContext): void {
         // Reuse prepared titles across publications without replacing the next keystroke's
         // full catalog with a limited Host reply.
         const items = native === undefined ? choices : choices.concat(native)
-        const index = (replyIndex ?? catalogIndex)?.update(items, keys) ?? new TextSearchIndex(items, keys, pinyinSearch)
-        const hits = index.searchTitles(sessionQuery)
-        if (native === undefined) catalogIndex = index
-        else replyIndex = index
+        const resolved = new Map(native?.map(item => [item.sessionId, item]))
+        let hits: SessionSearchHit<SessionReferenceCandidate>[] | undefined
+        if (activeSessionPolicy !== undefined) {
+          try {
+            hits = matchSessionCandidates(items, activeSessionPolicy, searchFields)
+          } catch (_error: unknown) {
+            signal.throwIfAborted()
+            activeSessionPolicy = undefined
+            ctx.logger.warn('ui-reference: reference search policy failed; using native search')
+          }
+        }
+        if (hits === undefined) {
+          const index = (replyIndex ?? catalogIndex)?.update(items, keys) ?? new TextSearchIndex(items, keys)
+          if (native === undefined) catalogIndex = index
+          else replyIndex = index
+          hits = index.searchTitles(sessionQuery).map(({ item, skipped }): SessionSearchHit<SessionReferenceCandidate> => ({
+            item,
+            skipped,
+            rank: rank?.(item.displayTitle ?? item.label) ?? 0,
+            score: 0,
+          }))
+        }
         // Filter legacy inherited child titles. Only resolved native rows may
         // survive a successful Host reply, even if its list was empty.
-        const resolved = new Map(native?.map(item => [item.sessionId, item]))
         if (!catalogQuery) {
           const matched = new Set(hits.map(hit => hit.item))
           return rows(fileItems, [...resolved.values()].filter(item => matched.has(item)))
         }
-        const ranked = hits.map(({ item, skipped }) => ({
-          item, skipped,
-          foreign: sessionRoute(item.sessionId) !== route,
-          relevance: rank?.(item.displayTitle ?? item.label) ?? 0,
-          updated: byId[item.sessionId]?.updatedAt ?? item.createdAt,
-        })).sort((a, b) => Number(a.skipped) - Number(b.skipped) || a.relevance - b.relevance || (rank ? b.updated - a.updated : 0)
+        const ranked: ClientRankedHit[] = hits.map(hit => ({
+          ...hit,
+          foreign: sessionRoute(hit.item.sessionId) !== route,
+          updated: byId[hit.item.sessionId]?.updatedAt ?? hit.item.createdAt,
+        }))
+        ranked.sort((a, b) => Number(a.skipped) - Number(b.skipped)
+          || a.rank - b.rank
+          || (rank ? b.updated - a.updated : 0)
           || Number(a.foreign) - Number(b.foreign)
           || (native === undefined ? Number(b.item.sameWorkspace) - Number(a.item.sameWorkspace) : 0)
-          || (!rank && (native === undefined || a.foreign) ? b.updated - a.updated : 0))
+          || (!rank && (native === undefined || a.foreign) ? b.updated - a.updated : 0)
+          || b.score - a.score)
         let peers = 0
         let local = 0
         const results: SessionReferenceMentionCandidate[] = []
@@ -479,8 +556,7 @@ function sessionCandidate(
   t: Translate,
   hint: string | undefined,
   withContext: boolean,
-  sideLabel: string | undefined,
-  parentTitle: string | undefined,
+  description: CandidateDescription | undefined,
   foreignHost?: string,
 ) {
   const { unit, n } = relativeTime(updatedAt, now)
@@ -495,7 +571,7 @@ function sessionCandidate(
   return {
     id: `session:${candidate.sessionId}`,
     name: label,
-    description: [foreignHost, sideLabel, hint, ...(disabled ? [t('sessionTarget.noContext'), parentTitle] : [parentTitle, location, age])]
+    description: [foreignHost, description?.label, hint, ...(disabled ? [t('sessionTarget.noContext'), description?.detail] : [description?.detail, location, age])]
       .filter(part => part !== undefined).join(' · '),
     icon: 'session' as const,
     section,

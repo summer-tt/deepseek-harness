@@ -1,7 +1,7 @@
 import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import LocalFileSystem from '@deepseek-ai/dsh-fs-local'
 import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
@@ -210,5 +210,309 @@ describe('LocalFileReferenceService', () => {
       expect(warn).toHaveBeenCalledWith('file-reference-local: prompt cleanup failed: string cleanup')
     })
     await expect(fiber.dispose()).resolves.toBeUndefined()
+  })
+})
+
+interface FileSearchPolicyRequest {
+  readonly kind: string
+  readonly query: string
+  readonly owner: object
+  readonly limit: number
+}
+
+interface FileSearchPolicy {
+  score(name: string): number | undefined
+}
+
+type FileSearchPolicyListener = (request: FileSearchPolicyRequest) => FileSearchPolicy | undefined
+
+function registerFileSearchPolicy(ctx: Context, listener: FileSearchPolicyListener): () => void {
+  // oxlint-disable-next-line typescript/unbound-method -- Reflect.apply supplies the original ctx receiver.
+  const dispose: unknown = Reflect.apply(ctx.on, ctx, ['reference/search-policy', listener])
+  if (typeof dispose !== 'function') throw new Error('search policy registration did not return a disposer')
+  return () => { Reflect.apply(dispose, ctx, []) }
+}
+
+function loggerText(spies: readonly { mock: { calls: readonly (readonly unknown[])[] } }[]): string {
+  const values: unknown[] = []
+  for (const spy of spies) {
+    for (const call of spy.mock.calls) values.push(...call)
+  }
+  return values.map((arg) => {
+    if (typeof arg === 'string') return arg
+    if (arg instanceof Error) return arg.message
+    return JSON.stringify(arg) ?? String(arg)
+  }).join('\n')
+}
+
+async function agentWorkspace(
+  ctx: Context,
+  id: string,
+  paths: readonly string[],
+): Promise<{ agent: Agent; root: string }> {
+  const { agent } = await stubAgent(ctx, id)
+  const root = agent.session.header.cwd as string
+  for (const path of paths) {
+    const absolute = join(root, path)
+    await mkdir(dirname(absolute), { recursive: true })
+    await writeFile(absolute, 'content')
+  }
+  return { agent, root }
+}
+
+describe('reference/search-policy workspace file extension', () => {
+  it('scores visible workspace paths once before truncation with a stable owner and index-budget limit', async () => {
+    const ctx = await harness()
+    try {
+      const { agent } = await agentWorkspace(ctx, 'policy-workspace', [
+        'alpha.txt',
+        'beta.txt',
+        'src/coordinator.ts',
+        'bulk/one.txt',
+        'bulk/two.txt',
+        '.hidden/secret.md',
+        'node_modules/ignored/pkg.md',
+      ])
+      await ctx.plugin(LocalFileReferenceService, {
+        maxResults: 1,
+        maxEntries: 37,
+        excludedDirectories: ['.git', 'node_modules'],
+      })
+      const requests: FileSearchPolicyRequest[] = []
+      const scoreCalls: string[] = []
+      const dispose = registerFileSearchPolicy(ctx, (request) => {
+        requests.push(request)
+        if (request.kind !== 'workspace') return undefined
+        return {
+          score(name) {
+            scoreCalls.push(name)
+            return name === 'src/coordinator.ts' ? 470 : undefined
+          },
+        }
+      })
+      const signal = new AbortController().signal
+
+      await expect(ctx.fileReferences.list(agent, 'agent-policy-query', signal)).resolves.toEqual([
+        { path: 'src/coordinator.ts', kind: 'file' },
+      ])
+      expect(requests).toHaveLength(1)
+      expect(requests[0]).toMatchObject({ kind: 'workspace', query: 'agent-policy-query', limit: 37 })
+      expect(requests[0]!.owner).toBeTypeOf('object')
+      expect(Object.keys(requests[0]!.owner)).toEqual([])
+      expect(scoreCalls).toContain('src/coordinator.ts')
+      expect(scoreCalls).toContain('alpha.txt')
+      expect(scoreCalls).not.toContain('.hidden/secret.md')
+      expect(scoreCalls).not.toContain('.hidden')
+      expect(scoreCalls.some(name => name.startsWith('node_modules/'))).toBe(false)
+
+      await expect(ctx.fileReferences.list(agent, 'agent-policy-query', signal)).resolves.toEqual([
+        { path: 'src/coordinator.ts', kind: 'file' },
+      ])
+      expect(requests).toHaveLength(2)
+      expect(requests[1]!.owner).toBe(requests[0]!.owner)
+      dispose()
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('combines workspace policy scores with native scores by maximum', async () => {
+    const ctx = await harness()
+    try {
+      const { agent } = await agentWorkspace(ctx, 'policy-max', ['alpha.txt', 'beta.txt', 'gamma.txt'])
+      await ctx.plugin(LocalFileReferenceService, {
+        maxResults: 3,
+        maxEntries: 100,
+        excludedDirectories: [],
+      })
+      const dispose = registerFileSearchPolicy(ctx, (request) => {
+        if (request.kind !== 'workspace') return undefined
+        return {
+          score(name) {
+            if (name === 'beta.txt') return 1000
+            if (name === 'alpha.txt') return 100
+            if (name === 'gamma.txt') return 300
+            return undefined
+          },
+        }
+      })
+
+      await expect(ctx.fileReferences.list(agent, 'alpha', new AbortController().signal)).resolves.toEqual([
+        { path: 'beta.txt', kind: 'file' },
+        { path: 'alpha.txt', kind: 'file' },
+        { path: 'gamma.txt', kind: 'file' },
+      ])
+      dispose()
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('passes directory browsing its trailing segment and a stable per-directory owner', async () => {
+    const ctx = await harness()
+    try {
+      const { agent } = await agentWorkspace(ctx, 'policy-directory', ['src/coordinator.ts', 'src/other.ts'])
+      await ctx.plugin(LocalFileReferenceService, {
+        maxResults: 1,
+        maxEntries: 100,
+        excludedDirectories: [],
+      })
+      const requests: FileSearchPolicyRequest[] = []
+      const scoreCalls: string[] = []
+      const dispose = registerFileSearchPolicy(ctx, (request) => {
+        requests.push(request)
+        if (request.kind !== 'directory') return undefined
+        return {
+          score(name) {
+            scoreCalls.push(name)
+            return name === 'coordinator.ts' ? 470 : undefined
+          },
+        }
+      })
+      const signal = new AbortController().signal
+
+      await expect(ctx.fileReferences.list(agent, 'src/agent-directory-query', signal)).resolves.toEqual([
+        { path: 'src/coordinator.ts', kind: 'file' },
+      ])
+      expect(requests).toHaveLength(1)
+      expect(requests[0]).toMatchObject({ kind: 'directory', query: 'agent-directory-query' })
+      expect(typeof requests[0]!.limit).toBe('number')
+      expect(requests[0]!.limit).toBeGreaterThan(0)
+      expect(scoreCalls).toEqual(expect.arrayContaining(['coordinator.ts', 'other.ts']))
+      expect(scoreCalls).not.toContain('src/coordinator.ts')
+
+      await ctx.fileReferences.list(agent, 'src/agent-directory-query', signal)
+      expect(requests).toHaveLength(2)
+      expect(requests[1]!.owner).toBe(requests[0]!.owner)
+      dispose()
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('continues past unclaimed listeners, uses the first claimed policy, and restores native search on dispose', async () => {
+    const ctx = await harness()
+    try {
+      const { agent } = await agentWorkspace(ctx, 'policy-bail', ['alpha.txt', 'beta.txt'])
+      await ctx.plugin(LocalFileReferenceService, {
+        maxResults: 2,
+        maxEntries: 100,
+        excludedDirectories: [],
+      })
+      let firstClaimed = false
+      let secondReturnsPolicy = true
+      const firstCalls: FileSearchPolicyRequest[] = []
+      const secondCalls: FileSearchPolicyRequest[] = []
+      const first = registerFileSearchPolicy(ctx, (request) => {
+        firstCalls.push(request)
+        return firstClaimed ? { score: () => undefined } : undefined
+      })
+      const second = registerFileSearchPolicy(ctx, (request) => {
+        secondCalls.push(request)
+        return secondReturnsPolicy
+          ? { score(name) { return name === 'beta.txt' ? 1000 : undefined } }
+          : undefined
+      })
+      const signal = new AbortController().signal
+
+      await expect(ctx.fileReferences.list(agent, 'alpha', signal)).resolves.toEqual([
+        { path: 'beta.txt', kind: 'file' },
+        { path: 'alpha.txt', kind: 'file' },
+      ])
+      expect(firstCalls).toHaveLength(1)
+      expect(secondCalls).toHaveLength(1)
+
+      firstClaimed = true
+      await expect(ctx.fileReferences.list(agent, 'alpha', signal)).resolves.toEqual([
+        { path: 'alpha.txt', kind: 'file' },
+      ])
+      expect(firstCalls).toHaveLength(2)
+      expect(secondCalls).toHaveLength(1)
+
+      firstClaimed = false
+      secondReturnsPolicy = false
+      await expect(ctx.fileReferences.list(agent, 'alpha', signal)).resolves.toEqual([
+        { path: 'alpha.txt', kind: 'file' },
+      ])
+      expect(firstCalls).toHaveLength(3)
+      expect(secondCalls).toHaveLength(2)
+      first()
+      second()
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('isolates owners between workspace indices', async () => {
+    const ctx = await harness()
+    try {
+      const { agent: one } = await agentWorkspace(ctx, 'policy-owner-one', ['one.txt'])
+      const { agent: two } = await agentWorkspace(ctx, 'policy-owner-two', ['two.txt'])
+      await ctx.plugin(LocalFileReferenceService, {
+        maxResults: 5,
+        maxEntries: 100,
+        excludedDirectories: [],
+      })
+      const owners: object[] = []
+      const dispose = registerFileSearchPolicy(ctx, (request) => {
+        owners.push(request.owner)
+        return undefined
+      })
+
+      await ctx.fileReferences.list(one, 'one', new AbortController().signal)
+      await ctx.fileReferences.list(two, 'two', new AbortController().signal)
+      expect(owners).toHaveLength(2)
+      expect(owners[0]).not.toBe(owners[1])
+      dispose()
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('falls back to native results on policy errors, preserves cancellation, and keeps query text out of diagnostics', async () => {
+    const ctx = await harness()
+    try {
+      const { agent } = await agentWorkspace(ctx, 'policy-error', ['alpha.txt', 'beta.txt', 'src/coordinator.ts'])
+      await ctx.plugin(LocalFileReferenceService, {
+        maxResults: 5,
+        maxEntries: 100,
+        excludedDirectories: [],
+      })
+      const warn = vi.spyOn(ctx.logger, 'warn').mockImplementation(() => {})
+      const error = vi.spyOn(ctx.logger, 'error').mockImplementation(() => {})
+      const debug = vi.spyOn(ctx.logger, 'debug').mockImplementation(() => {})
+      const info = vi.spyOn(ctx.logger, 'info').mockImplementation(() => {})
+      const attempts: FileSearchPolicyRequest[] = []
+      let fail: 'event' | 'score' = 'event'
+      const dispose = registerFileSearchPolicy(ctx, (request) => {
+        attempts.push(request)
+        if (fail === 'event') throw new Error('injected policy event failure')
+        return {
+          score(name) {
+            if (name === 'beta.txt') return 1000
+            if (name === 'src/coordinator.ts') throw new Error('injected policy score failure')
+            return undefined
+          },
+        }
+      })
+
+      await expect(ctx.fileReferences.list(agent, 'alpha', new AbortController().signal)).resolves.toEqual([
+        { path: 'alpha.txt', kind: 'file' },
+      ])
+      fail = 'score'
+      await expect(ctx.fileReferences.list(agent, 'alpha', new AbortController().signal)).resolves.toEqual([
+        { path: 'alpha.txt', kind: 'file' },
+      ])
+      await expect(ctx.fileReferences.list(agent, 'secret-file-query', new AbortController().signal)).resolves.toEqual([])
+      expect(attempts).toHaveLength(3)
+      expect(loggerText([warn, error, debug, info])).not.toContain('secret-file-query')
+
+      const controller = new AbortController()
+      controller.abort(new Error('cancelled policy'))
+      await expect(ctx.fileReferences.list(agent, 'alpha', controller.signal)).rejects.toThrow('cancelled policy')
+      dispose()
+    } finally {
+      await ctx.fiber.dispose()
+    }
   })
 })

@@ -5,7 +5,7 @@
  * per-session controller through sessionOf.
  */
 import type { Context as ClientContext } from '@deepseek-ai/cordis'
-import type { InputTriggerSource } from '../types.ts'
+import type { InputTriggerSource, QueryPolicy, TriggerChar } from '../types.ts'
 import type { InputTriggerController } from './controller.ts'
 
 /** The `ctx.inputTriggers` service face. */
@@ -16,6 +16,16 @@ export interface InputTriggerServiceContract {
    * @returns effect disposer removing this source.
    */
   registerSource(src: InputTriggerSource): () => void
+  /**
+   * Register the optional query policy for one trigger char. A second
+   * registration for the same trigger throws until the first is disposed.
+   * Registering or disposing closes only that trigger's open menus and aborts
+   * their in-flight candidate requests; sources stay registered.
+   * @param trigger - trigger char the policy extends.
+   * @param policy - resolver for tracked tokens of that trigger.
+   * @returns idempotent disposer releasing this policy.
+   */
+  registerQueryPolicy(trigger: TriggerChar, policy: QueryPolicy): () => void
   /**
    * Resolve the lazy controller owned by one session scope.
    * @param actx - session-scoped Client context.

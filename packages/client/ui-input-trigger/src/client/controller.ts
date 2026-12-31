@@ -19,7 +19,7 @@ import { MENU_CLOSED, menuReduce, seedGroups } from '../core/menu.ts'
 import type { MenuEvent, MenuState, TriggerHit } from '../core/contract.ts'
 import type {
   ClientSessionContext, ComposerOccurrenceId, InputTriggerCandidate, InputTriggerCrumb, InputTriggerSource, PickAction,
-  ReferenceScope, SubmitEnvelope, TriggerChar, TriggerGuard,
+  QueryPolicy, QueryPolicyDecision, QueryPolicyRequest, ReferenceScope, SubmitEnvelope, TriggerChar, TriggerGuard,
 } from '../types.ts'
 
 /** Token identity a dismissal sticks to: the same trigger, query, and span bounds. */
@@ -29,11 +29,13 @@ interface DismissedHit {
   readonly quoted: boolean
   readonly start: number
   readonly end: number
+  /** Keep suppressing a multiword query that only grew after an empty settled result. */
+  readonly stickyGrowth: boolean
 }
 
 /** Whether a tracked hit is the one the user just dismissed (same token, same query). */
 function dismissedHit(dismissed: DismissedHit, hit: TriggerHit): boolean {
-  if (hit.multiWord && dismissed.trigger === '@' && dismissed.start === hit.span.start
+  if (dismissed.stickyGrowth && hit.multiWord && dismissed.trigger === hit.trigger && dismissed.start === hit.span.start
     && hit.span.end > dismissed.end && hit.query.startsWith(dismissed.query)
     && hit.span.end - hit.query.length === dismissed.end - dismissed.query.length) return true
   return dismissed.trigger === hit.trigger && dismissed.query === hit.query && dismissed.quoted === hit.quoted
@@ -43,15 +45,37 @@ function dismissedHit(dismissed: DismissedHit, hit: TriggerHit): boolean {
 /** Whether two detected hits carry the same menu intent, ignoring draft revision. */
 function sameHit(left: TriggerHit, right: TriggerHit): boolean {
   return left.trigger === right.trigger && left.referenceScope === right.referenceScope
-    && left.doubleAt === right.doubleAt
+    && left.doubleAt === right.doubleAt && left.explicitSession === right.explicitSession
+    && left.multiWord === right.multiWord && left.keepEmpty === right.keepEmpty
+    && left.consumeEmpty === right.consumeEmpty
     && left.query === right.query && left.quoted === right.quoted
     && left.position === right.position && left.span.start === right.span.start && left.span.end === right.span.end
+}
+
+/** Overlay a policy decision onto its detected token without inventing literal @@ state. */
+function applyQueryDecision(token: TriggerHit, decision: QueryPolicyDecision): TriggerHit {
+  return {
+    trigger: token.trigger,
+    query: token.query,
+    quoted: token.quoted,
+    position: token.position,
+    span: token.span,
+    referenceScope: decision.referenceScope,
+    explicitSession: decision.explicitSession,
+    multiWord: decision.multiWord,
+    keepEmpty: decision.keepEmpty,
+    consumeEmpty: decision.consumeEmpty,
+    controls: decision.controls,
+    ...(token.doubleAt === true ? { doubleAt: true } : {}),
+  }
 }
 
 /** Roster access the controller borrows from the root service (registration order preserved). */
 export interface SourceRoster {
   sources(trigger: string): readonly InputTriggerSource[]
   all(): readonly InputTriggerSource[]
+  /** Optional per-trigger query policy lookup owned by the service instance. */
+  policy?(trigger: TriggerChar): QueryPolicy | undefined
 }
 
 /** Construction hooks for one controller. */
@@ -164,16 +188,10 @@ export class InputTriggerController {
       && this.hit?.span.draftRev === draftRev) return
     this.clearLauncher()
     const prev = this.menu.getSnapshot()
-    let raw = detectTrigger(draft, caret, guard)
-    if (raw?.referenceScope && !raw.doubleAt && prev.open && prev.composerId === composerId
-      && this.hit?.span.start === raw.span.start && !this.hit.doubleAt) {
-      if (this.hit.explicitSession) raw = { ...raw, referenceScope: 'sessions', explicitSession: true }
-      if (this.hit.referenceScope === 'files') {
-        if (raw.multiWord) this.dismiss()
-        else raw = { ...raw, referenceScope: 'files' }
-      }
-    }
-    if (raw === null) {
+    const native = detectTrigger(draft, caret, guard)
+    const token = native ?? this.extendedAtToken(draft, caret, guard)
+    const resolved = this.applyQueryPolicy(token, native, prev, composerId)
+    if (resolved === null) {
       // A launcher-opened menu is opened by a gesture, not by a typed token:
       // the focus it takes to drive it with the keyboard re-tracks an empty
       // draft right away, and that track must not close what the gesture
@@ -189,7 +207,7 @@ export class InputTriggerController {
       this.reduce({ type: 'close' })
       return
     }
-    const hit: TriggerHit = { ...raw, span: { ...raw.span, draftRev } }
+    const hit: TriggerHit = { ...resolved, span: { ...resolved.span, draftRev } }
     // A launcher-opened menu is a fresh intent: the dismissal that closed the
     // same token earlier must not silence it.
     if (launched) this.dismissed = null
@@ -216,6 +234,9 @@ export class InputTriggerController {
       return
     }
     const refinement = prev.open && prev.hit !== null && prev.hit.trigger === hit.trigger
+      && prev.hit.doubleAt === hit.doubleAt && prev.hit.referenceScope === hit.referenceScope
+      && prev.hit.multiWord === hit.multiWord && prev.hit.explicitSession === hit.explicitSession
+      && prev.hit.keepEmpty === hit.keepEmpty && prev.hit.consumeEmpty === hit.consumeEmpty
     if (!launched && refinement) {
       // Keep the old rows visible while the latest intent settles. Keyboard and
       // pointer picks are blocked by matchingPending, so stale rows cannot win.
@@ -234,6 +255,81 @@ export class InputTriggerController {
       return
     }
     this.applyMatch(hit, roster, composerId, launched)
+  }
+
+  /**
+   * Detect an `@` policy token that spans horizontal spaces. Only a registered
+   * policy can claim it; quotes, newlines, placeholders and path-like tokens
+   * stay native. The query is passed through untrimmed so policies decide
+   * multiword transitions from the raw text.
+   * @param draft - full draft text.
+   * @param caret - caret offset into `draft`.
+   * @param guard - availability tier derived from the input phase.
+   * @returns a synthetic token for policy resolution, or null.
+   */
+  private extendedAtToken(draft: string, caret: number, guard: TriggerGuard): TriggerHit | null {
+    if (guard.tier === 'frozen' || caret <= 0) return null
+    if (this.deps.roster.policy?.('@') === undefined) return null
+    const offset = draft.lastIndexOf('@', caret - 1)
+    if (offset < 0) return null
+    if (offset > 0) {
+      const previous = draft.charAt(offset - 1)
+      if (previous === '@' || !/\s/u.test(previous)) return null
+    }
+    const query = draft.slice(offset + 1, caret)
+    if (!/\s/u.test(query)) return null
+    if (/["\r\n\t\u2028\u2029\ufffc]/u.test(query) || /[\\/]/u.test(query)) return null
+    if (/^\s/u.test(query) || /^~(?:\s|$)/u.test(query)) return null
+    return {
+      trigger: '@',
+      query,
+      quoted: false,
+      position: draft.search(/\S/) === offset ? 'leading' : 'inline',
+      span: { start: offset, end: caret, draftRev: 0 },
+    }
+  }
+
+  /**
+   * Resolve one detected token through its trigger's optional policy.
+   * @param token - detected native or policy-extended token.
+   * @param native - native detection result used when the policy declines.
+   * @param prev - previous menu state.
+   * @param composerId - composer that owns the tracked editor root.
+   * @returns the policy-extended hit, or the native hit when declining/absent.
+   */
+  private applyQueryPolicy(
+    token: TriggerHit | null,
+    native: TriggerHit | null,
+    prev: MenuState,
+    composerId: ComposerOccurrenceId | undefined,
+  ): TriggerHit | null {
+    if (token === null) return null
+    if (token.quoted) return token
+    const policy = this.deps.roster.policy?.(token.trigger)
+    if (policy === undefined) return native
+    const current = this.hit
+    let previous: Pick<QueryPolicyRequest, 'previousScope' | 'previousExplicit'> | undefined
+    if (prev.open && prev.hit !== null && prev.composerId === composerId
+      && current !== null && current.trigger === token.trigger && current.span.start === token.span.start
+      && current.doubleAt !== true && token.doubleAt !== true && !current.quoted) {
+      previous = {
+        ...(current.referenceScope === undefined ? {} : { previousScope: current.referenceScope }),
+        previousExplicit: current.explicitSession === true,
+      }
+    }
+    const request: QueryPolicyRequest = {
+      query: token.query,
+      doubleAt: token.doubleAt === true,
+      ...(previous === undefined ? {} : previous),
+    }
+    let decision: QueryPolicyDecision | undefined
+    try {
+      decision = policy.resolve(request)
+    } catch {
+      console.error('[ui-input-trigger] query policy failed')
+      return native
+    }
+    return decision === undefined ? native : applyQueryDecision(token, decision)
   }
 
   /**
@@ -352,8 +448,9 @@ export class InputTriggerController {
         return 'consumed'
       }
       case 'enter': {
-        if (state.highlight === null) return state.highlightRemoved || state.hit?.explicitSession
-          || state.hit?.referenceScope === 'files' || state.hit?.multiWord ? 'consumed' : 'pass'
+        const consumeEmpty = state.hit?.consumeEmpty ?? (state.hit?.explicitSession === true
+          || state.hit?.referenceScope === 'files' || state.hit?.multiWord === true)
+        if (state.highlight === null) return state.highlightRemoved || consumeEmpty ? 'consumed' : 'pass'
         // Refinement keeps the previous rows and highlight visible while the
         // next fetch is pending; Enter then neither picks the stale row nor
         // falls through to submit — an explicit no-op until the group is ready.
@@ -514,6 +611,20 @@ export class InputTriggerController {
     this.refreshLexicon()
   }
 
+  /**
+   * Close only the menu owned by one trigger and abort its in-flight request
+   * after that trigger's query policy changes.
+   * @param trigger - trigger char whose policy was registered or disposed.
+   */
+  queryPolicyChanged(trigger: TriggerChar): void {
+    if (this.disposed) return
+    if (this.hit?.trigger !== trigger && this.menu.getSnapshot().hit?.trigger !== trigger) return
+    this.stopFetch()
+    this.hit = null
+    this.dismissed = null
+    this.reduce({ type: 'close' })
+  }
+
   private matchesComposer(state: MenuState, composerId: ComposerOccurrenceId | undefined): boolean {
     return state.composerId === undefined || state.composerId === composerId
   }
@@ -533,11 +644,35 @@ export class InputTriggerController {
     const hit = this.hit
     if (this.disposed || !state.open || !hit?.referenceScope || hit.doubleAt || hit.multiWord
       || scope === hit.referenceScope) return
+    const policy = this.deps.roster.policy?.(hit.trigger)
+    let next: TriggerHit
+    if (policy === undefined) {
+      next = { ...hit, referenceScope: scope, explicitSession: scope === 'sessions' }
+    } else {
+      let decision: QueryPolicyDecision | undefined
+      try {
+        decision = policy.resolve({
+          query: hit.query,
+          doubleAt: false,
+          previousScope: hit.referenceScope,
+          previousExplicit: hit.explicitSession === true,
+          selectedScope: scope,
+        })
+      } catch {
+        console.error('[ui-input-trigger] query policy failed')
+        return
+      }
+      if (decision === undefined) {
+        this.dismiss()
+        return
+      }
+      next = applyQueryDecision(hit, decision)
+    }
     this.stopFetch()
-    this.hit = { ...hit, referenceScope: scope, explicitSession: scope === 'sessions' }
-    const roster = this.sourcesFor(this.hit)
+    this.hit = next
+    const roster = this.sourcesFor(next)
     if (!roster.length) this.dismiss()
-    else this.applyMatch(this.hit, roster, state.composerId, true)
+    else this.applyMatch(next, roster, state.composerId, true)
   }
 
   /** External dismiss (e.g. pointer outside the composer area). */
@@ -778,11 +913,17 @@ export class InputTriggerController {
     this.headers.set(next)
   }
 
-  /** Record the open menu's identity as dismissed, so a bare re-track cannot revive it. */
-  private rememberDismissed(): void {
+  /**
+   * Record the open menu's identity as dismissed, so a bare re-track cannot revive it.
+   * @param stickyGrowth - Keep suppressing a multiword query that only grows.
+   */
+  private rememberDismissed(stickyGrowth = false): void {
     const hit = this.hit
+    const groups = this.menu.getSnapshot().groups
+    const settledEmpty = groups.length > 0 && groups.every(group => group.status === 'ready' && group.items.length === 0)
     this.dismissed = hit === null ? null : {
       trigger: hit.trigger, query: hit.query, quoted: hit.quoted, start: hit.span.start, end: hit.span.end,
+      stickyGrowth: stickyGrowth || settledEmpty,
     }
   }
 
@@ -793,7 +934,7 @@ export class InputTriggerController {
   private reduce(ev: MenuEvent): void {
     const cur = this.menu.getSnapshot()
     const next = menuReduce(cur, ev)
-    if (cur.open && !next.open && ev.type === 'source-settled' && cur.hit?.multiWord) this.rememberDismissed()
+    if (cur.open && !next.open && ev.type === 'source-settled' && cur.hit?.multiWord) this.rememberDismissed(true)
     if (next !== cur) this.menu.set(next)
     if (next.open) return
     this.clearLauncher()

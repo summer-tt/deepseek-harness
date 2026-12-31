@@ -14,9 +14,13 @@ import { makeTranslate } from '@deepseek-ai/dsh-client-test-runtime'
 import { zh as commonZh } from '@deepseek-ai/dsh-client-locale/src/locales/zh.ts'
 import { zh } from '../src/client/locales.ts'
 import type {
-  ComposerOccurrenceId, InputTriggerCrumb, MenuState, TriggerHit,
+  ComposerOccurrenceId, InputTriggerCandidate, InputTriggerCrumb, InputTriggerSource, MenuState, TriggerHit,
 } from '@deepseek-ai/dsh-client-ui-input-trigger/client'
 import { MenuView } from '../src/client/MenuView.tsx'
+import {
+  createServiceBench, decision, policyOf,
+  type CoreQueryPolicy, type PendingFetch, type PolicyDecision, type PolicyScope,
+} from './query-policy-fixture.client.ts'
 
 const hit: TriggerHit = {
   trigger: '/',
@@ -58,6 +62,97 @@ afterEach(() => {
 // default locale); the stub mirrors the LocaleRuntime key fallback, so an
 // unknown source comes back verbatim (its raw name).
 const t = makeTranslate(zh, commonZh)
+const tick = () => Promise.resolve()
+
+interface MenuText {
+  ariaLabel: string
+  all: string
+  files: string
+  sessions: string
+  hint: string
+  contextHint: string
+  emptySessions: string
+  emptyFiles: string
+}
+
+const menuText: MenuText = {
+  ariaLabel: '引用范围',
+  all: '全部',
+  files: '文件',
+  sessions: '会话',
+  hint: '@ 仅引用会话身份，@@ 同时召回上下文',
+  contextHint: '@@ 发送时将读取会话历史，占用模型上下文',
+  emptySessions: '未找到匹配的会话',
+  emptyFiles: '未找到匹配的文件',
+}
+
+function menuControls(
+  scope: PolicyScope,
+  text: MenuText = menuText,
+  options: { locked?: boolean; doubleAt?: boolean; terms?: readonly string[] } = {},
+): PolicyDecision['controls'] {
+  const locked = options.locked === true
+  return {
+    ariaLabel: text.ariaLabel,
+    options: [
+      { value: 'all' as const, label: text.all, disabled: locked && scope !== 'all' },
+      { value: 'files' as const, label: text.files, disabled: locked && scope !== 'files' },
+      { value: 'sessions' as const, label: text.sessions, disabled: locked && scope !== 'sessions' },
+    ],
+    ...(scope === 'files' ? {} : { hint: options.doubleAt === true ? text.contextHint : text.hint }),
+    ...(scope === 'files'
+      ? { emptyText: text.emptyFiles }
+      : scope === 'sessions' ? { emptyText: text.emptySessions } : {}),
+    terms: options.terms ?? [],
+  }
+}
+
+interface PolicyMountOptions {
+  items?: readonly InputTriggerCandidate[]
+  deferred?: boolean
+  composerId?: ComposerOccurrenceId
+  sourceName?: string
+  supportsReferenceScope?: boolean
+}
+
+async function mountPolicy(
+  draft: string,
+  policy: CoreQueryPolicy | undefined,
+  options: PolicyMountOptions = {},
+) {
+  const { inputTriggers, mint } = await createServiceBench()
+  const pending: PendingFetch[] = []
+  const source: InputTriggerSource = {
+    trigger: '@',
+    name: options.sourceName ?? 'reference',
+    supportsReferenceScope: options.supportsReferenceScope ?? true,
+    candidates: (session, request) => options.deferred === true
+      ? new Promise<readonly InputTriggerCandidate[]>((resolve, reject) => {
+        pending.push({ resolve, reject, query: request.query, request, signal: request.signal, session })
+      })
+      : Promise.resolve(options.items ?? [{ name: 'README.md', icon: 'file' as const }]),
+    onPick: () => undefined,
+  }
+  inputTriggers.registerSource(source)
+  if (policy !== undefined) inputTriggers.registerQueryPolicy('@', policy)
+  const controller = inputTriggers.sessionOf(mint('a').actx)
+  controller.track(draft, draft.length, { tier: 'plain' }, 1, options.composerId)
+  await tick()
+  const view = render(
+    <MenuView
+      {...options.composerId === undefined ? {} : { composerId: options.composerId }}
+      menu={controller.menu}
+      headers={controller.headers}
+      onPick={(sourceName, index, action, composerId) => { controller.pick(sourceName, index, action, composerId) }}
+      onCrumb={(sourceName, index, composerId) => { controller.pickCrumb(sourceName, index, composerId) }}
+      onHover={(sourceName, index) => { controller.hover(sourceName, index) }}
+      onDismiss={() => { controller.dismiss() }}
+      onReferenceScope={(scope) => { controller.setReferenceScope(scope) }}
+      t={t}
+    />,
+  )
+  return { view, controller, inputTriggers, mint, pending, source }
+}
 
 function mount(
   state: MenuState,
@@ -101,34 +196,154 @@ function titles(container: HTMLElement): string[] {
 }
 
 describe('MenuView', () => {
-  const reference: TriggerHit = { ...hit, trigger: '@', query: 'dsh', referenceScope: 'all' }
-
-  it('switches reference scope outside the listbox while keeping pointer focus in the composer', () => {
-    const { menu, onReferenceScope, onPick } = mount(openState({ hit: reference }))
+  it('switches policy-provided reference scope outside the listbox without stealing focus', async () => {
+    const { policy, requests } = policyOf((request) => {
+      const scope = request.selectedScope ?? 'all'
+      return decision(scope, {
+        explicitSession: scope === 'sessions' && request.selectedScope !== undefined,
+        controls: menuControls(scope),
+      })
+    })
+    const { view, controller, pending } = await mountPolicy('@dsh', policy, { deferred: true })
     const sessions = screen.getByRole('button', { name: '会话', pressed: false })
     expect(screen.getByRole('listbox').contains(sessions)).toBe(false)
     fireEvent.click(screen.getByRole('button', { name: '全部', pressed: true }))
-    expect(onReferenceScope).not.toHaveBeenCalled()
+    expect(requests).toHaveLength(1)
     expect(fireEvent.mouseDown(sessions)).toBe(false)
     fireEvent.click(sessions)
-    expect(onReferenceScope).toHaveBeenCalledExactlyOnceWith('sessions')
-    act(() => { menu.set(openState({ hit: { ...reference, referenceScope: 'sessions', explicitSession: true } })) })
+    expect(requests.at(-1)).toMatchObject({ query: 'dsh', previousScope: 'all', selectedScope: 'sessions' })
+    await tick()
+    expect(controller.menu.getSnapshot().hit).toMatchObject({ referenceScope: 'sessions', explicitSession: true })
+    expect(screen.getByRole('button', { name: '会话', pressed: true })).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: '文件' }))
-    expect(onReferenceScope).toHaveBeenLastCalledWith('files')
-    expect(onPick).not.toHaveBeenCalled()
-    act(() => { menu.set(openState({ hit: { ...hit, trigger: '@', query: 'dir/', quoted: true } })) })
+    expect(requests.at(-1)).toMatchObject({ selectedScope: 'files' })
+    await tick()
+    expect(controller.menu.getSnapshot().hit).toMatchObject({ referenceScope: 'files' })
+    expect(pending.length).toBeGreaterThanOrEqual(2)
+
+    view.unmount()
+    const quoted = await mountPolicy('read @"dir/', policy, { deferred: true })
+    expect(quoted.controller.menu.getSnapshot().open).toBe(true)
     expect(screen.queryByRole('group', { name: '引用范围' })).toBeNull()
   })
 
-  it.each([{ doubleAt: true }, { multiWord: true }])('explains locked session searches for %o', (mode) => {
-    const { onReferenceScope } = mount(openState({ hit: { ...reference, ...mode, referenceScope: 'sessions' } }))
+  it('dismisses a policy menu and aborts its request on outside pointerdown', async () => {
+    const { policy } = policyOf(() => decision('all', { controls: menuControls('all') }))
+    const { pending } = await mountPolicy('@dsh', policy, { deferred: true })
+    expect(pending[0]!.signal.aborted).toBe(false)
+    fireEvent.pointerDown(document.body)
+    expect(pending[0]!.signal.aborted).toBe(true)
+    expect(screen.queryByRole('listbox')).toBeNull()
+  })
+
+  it('uses policy terms for session match marks instead of the hit query', async () => {
+    const { policy } = policyOf(() => decision('all', {
+      controls: { ariaLabel: '范围', options: [], terms: ['部署'] },
+    }))
+    await mountPolicy('@dsh', policy, { items: [{ name: 'DSH 部署', icon: 'session' }] })
+    expect([...menuShell().querySelectorAll('mark')].map(mark => mark.textContent)).toEqual(['部署'])
+  })
+
+  it.each([
+    { draft: '@@dsh', hint: '@@ 发送时将读取会话历史，占用模型上下文' },
+    { draft: '@dsh agent', hint: '@ 仅引用会话身份，@@ 同时召回上下文' },
+  ])('explains locked session searches for $draft', async ({ draft, hint }) => {
+    const { policy, requests } = policyOf((request) => {
+      const doubleAt = request.doubleAt
+      const multiWord = /\s/u.test(request.query)
+      const locked = doubleAt || multiWord
+      return decision('sessions', {
+        explicitSession: doubleAt,
+        multiWord,
+        consumeEmpty: locked,
+        keepEmpty: locked,
+        controls: menuControls('sessions', menuText, { locked, doubleAt }),
+      })
+    })
+    await mountPolicy(draft, policy)
+    const before = requests.length
     for (const name of ['全部', '文件']) {
       const button = screen.getByRole('button', { name })
       expect(button.hasAttribute('disabled')).toBe(true)
       fireEvent.click(button)
     }
-    expect(onReferenceScope).not.toHaveBeenCalled()
-    expect(screen.getByText('doubleAt' in mode ? '@@ 发送时将读取会话历史，占用模型上下文' : '@ 仅引用会话身份，@@ 同时召回上下文')).toBeTruthy()
+    expect(requests).toHaveLength(before)
+    expect(screen.getByText(hint)).toBeTruthy()
+  })
+
+  it('announces policy empty text only after every source has settled', async () => {
+    const { policy } = policyOf((request) => {
+      const scope = request.selectedScope ?? 'all'
+      return decision(scope, {
+        explicitSession: scope === 'sessions',
+        keepEmpty: scope !== 'all',
+        consumeEmpty: scope !== 'all',
+        controls: menuControls(scope),
+      })
+    })
+    const { controller, pending } = await mountPolicy('@dsh', policy, { deferred: true })
+    fireEvent.click(screen.getByRole('button', { name: '会话' }))
+    await tick()
+    expect(controller.menu.getSnapshot().groups.every(group => group.status === 'pending')).toBe(true)
+    expect(screen.queryByText('未找到匹配的会话')).toBeNull()
+    await act(async () => {
+      pending.at(-1)!.resolve([])
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(screen.getByRole('status').textContent).toBe('未找到匹配的会话')
+    expect(screen.queryByRole('option')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '文件' }))
+    await tick()
+    await act(async () => {
+      pending.at(-1)!.resolve([])
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(screen.getByRole('status').textContent).toBe('未找到匹配的文件')
+  })
+
+  it('renders policy-provided control labels, hint, and empty text', async () => {
+    const customText: MenuText = {
+      ariaLabel: '筛选维度',
+      all: '总览',
+      files: '文档',
+      sessions: '对话',
+      hint: '自定义提示',
+      contextHint: '快照提示',
+      emptySessions: '没有对话',
+      emptyFiles: '没有文档',
+    }
+    const { policy } = policyOf((request) => {
+      const scope = request.selectedScope ?? 'all'
+      return decision(scope, {
+        explicitSession: scope === 'sessions',
+        keepEmpty: scope !== 'all',
+        consumeEmpty: scope !== 'all',
+        controls: menuControls(scope, customText),
+      })
+    })
+    const { pending } = await mountPolicy('@x', policy, { deferred: true })
+    expect(screen.getByRole('group', { name: '筛选维度' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: '总览', pressed: true })).toBeTruthy()
+    expect(screen.getByText('自定义提示')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '对话' }))
+    await tick()
+    await act(async () => {
+      pending.at(-1)!.resolve([])
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(screen.getByRole('status').textContent).toBe('没有对话')
+    fireEvent.click(screen.getByRole('button', { name: '文档' }))
+    await tick()
+    expect(screen.queryByText('自定义提示')).toBeNull()
+    await act(async () => {
+      pending.at(-1)!.resolve([])
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(screen.getByRole('status').textContent).toBe('没有文档')
   })
 
   it('keeps disabled rows visible without forwarding picks', () => {
@@ -141,31 +356,37 @@ describe('MenuView', () => {
     expect(onPick).not.toHaveBeenCalled()
   })
 
-  it('announces empty scopes only after every source has settled', () => {
-    const sessionHit: TriggerHit = { ...reference, referenceScope: 'sessions', explicitSession: true }
-    const { menu } = mount(openState({ hit: sessionHit, groups: [{ source: 'reference', items: [], status: 'pending' }] }))
-    expect(screen.queryByText('未找到匹配的会话')).toBeNull()
-    const empty = openState({ hit: sessionHit, groups: [{ source: 'reference', items: [], status: 'ready' }], highlight: null })
-    act(() => { menu.set(empty) })
-    expect(screen.getByRole('status').textContent).toBe('未找到匹配的会话')
-    expect(screen.queryByRole('option')).toBeNull()
-    act(() => { menu.set({ ...empty, hit: { ...reference, referenceScope: 'files' } }) })
-    expect(screen.getByRole('status').textContent).toBe('未找到匹配的文件')
-  })
-
-  it('marks every session title match across spaces, preserving Unicode and unrelated labels', () => {
+  it('marks session title match terms from policy controls across spaces', async () => {
     const title = 'İ 🚀DSH  Agent 部署 DSH'
-    const state = openState({
-      hit: { ...reference, query: '部署 🚀dshagent DSH', multiWord: true, referenceScope: 'sessions' },
-      groups: [{ source: 'reference', status: 'ready', items: [
-        { name: title, icon: 'session' }, { name: 'DSH', icon: 'file' }, { name: '拼音', icon: 'session' },
-      ] }],
-    })
-    const { menu } = mount(state)
+    const terms = '部署 🚀dshagent DSH'.toLowerCase().match(/\S+/gu) ?? []
+    const { policy } = policyOf(() => decision('sessions', {
+      multiWord: true,
+      consumeEmpty: true,
+      controls: menuControls('sessions', menuText, { locked: true, terms }),
+    }))
+    await mountPolicy('@部署 🚀dshagent DSH', policy, { items: [
+      { name: title, icon: 'session' }, { name: 'DSH', icon: 'file' }, { name: '拼音', icon: 'session' },
+    ] })
     expect(screen.getAllByRole('option')[0]?.textContent).toBe(title)
     expect([...menuShell().querySelectorAll('mark')].map(mark => mark.textContent)).toEqual(['🚀DSH', 'Agent', '部署', 'DSH'])
-    act(() => { menu.set({ ...state, hit: { ...reference, query: '' } }) })
-    expect(menuShell().querySelector('mark')).toBeNull()
+  })
+
+  it('renders no filter controls without a policy while keeping the native @@ snapshot hint', async () => {
+    const first = await mountPolicy('@dsh', undefined, { items: [{ name: 'README.md' }] })
+    expect(screen.queryByRole('group', { name: '引用范围' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '全部' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '文件' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '会话' })).toBeNull()
+    expect(screen.queryByText('@ 仅引用会话身份，@@ 同时召回上下文')).toBeNull()
+    expect(screen.getAllByRole('option').map(option => option.textContent)).toEqual(['README.md'])
+    first.view.unmount()
+
+    await mountPolicy('@@dsh', undefined, { items: [] })
+    expect(screen.queryByRole('group', { name: '引用范围' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '全部' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '文件' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '会话' })).toBeNull()
+    expect(screen.getByText('@@ 发送时将读取会话历史，占用模型上下文')).toBeTruthy()
   })
 
   it('passes the originating composer on a pointer menu pick', () => {

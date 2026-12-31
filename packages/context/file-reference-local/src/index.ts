@@ -13,6 +13,12 @@ import FileReferenceService, {
   type FileReferenceCandidate,
 } from '@deepseek-ai/dsh-file-reference'
 import {
+  isFileSearchPolicy,
+  type ReferenceSearchPolicy,
+  type ReferenceSearchPolicyRequest,
+  type ReferenceSearchPolicyResolver,
+} from '@deepseek-ai/dsh-util-text-search'
+import {
   DEFAULT_FILE_SEARCH_EXCLUDED_DIRECTORIES,
   DEFAULT_FILE_SEARCH_MAX_ENTRIES,
   DEFAULT_FILE_SEARCH_MAX_RESULTS,
@@ -47,14 +53,15 @@ export class LocalFileReferenceService extends FileReferenceService {
   /**
    * Open a bounded index for a draft that has no Agent yet.
    * @param root - canonical workspace directory authorized by the caller.
+   * @param resolvePolicy - optional synchronous policy resolver for workspace and directory queries.
    * @returns An index owned by the caller, which must dispose it when access ends.
    */
-  static createWorkspaceSearch(root: string): WorkspaceFileSearch {
+  static createWorkspaceSearch(root: string, resolvePolicy?: ReferenceSearchPolicyResolver): WorkspaceFileSearch {
     return new WorkspaceFileSearch(root, {
       maxResults: DEFAULT_FILE_SEARCH_MAX_RESULTS,
       maxEntries: DEFAULT_FILE_SEARCH_MAX_ENTRIES,
       excludedDirectories: LocalFileReferenceService.defaultExcludedDirectories,
-    })
+    }, resolvePolicy)
   }
 
   private readonly config: FileSearchConfig
@@ -130,10 +137,35 @@ export class LocalFileReferenceService extends FileReferenceService {
     let cached = this.searches.get(agent)
     if (cached?.cwd !== cwd) {
       cached?.search.dispose()
-      cached = { cwd, search: new WorkspaceFileSearch(cwd, this.config) }
+      cached = { cwd, search: new WorkspaceFileSearch(cwd, this.config, request => this.resolveSearchPolicy(request)) }
       this.searches.set(agent, cached)
     }
     return cached.search.list(query, signal)
+  }
+
+  private resolveSearchPolicy(request: ReferenceSearchPolicyRequest): ReferenceSearchPolicy | undefined {
+    let selected: ReferenceSearchPolicy | undefined
+    try {
+      selected = this.ctx.bail('reference/search-policy', request)
+    } catch (_error: unknown) {
+      this.ctx.logger.warn('file-reference-local: reference search policy failed; using native search')
+      return undefined
+    }
+    if (!isFileSearchPolicy(selected)) return undefined
+    const policy = selected
+    const warn = (): void => {
+      this.ctx.logger.warn('file-reference-local: reference search policy failed; using native search')
+    }
+    return {
+      score: (name: string): number | undefined => {
+        try {
+          return policy.score(name)
+        } catch (error: unknown) {
+          warn()
+          throw error
+        }
+      },
+    }
   }
 }
 

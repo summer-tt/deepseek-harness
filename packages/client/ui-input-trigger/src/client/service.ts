@@ -11,7 +11,7 @@ import type { Context as ClientContext } from '@deepseek-ai/cordis'
 import type { ISessions, SessionBinding } from '@deepseek-ai/dsh-api-session-controller/client'
 import { WeakMapWithValues } from '@deepseek-ai/dsh-util-values'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
-import type { InputTriggerSource } from '../types.ts'
+import type { InputTriggerSource, QueryPolicy, TriggerChar } from '../types.ts'
 import { InputTriggerController } from './controller.ts'
 import type { InputTriggerServiceContract } from './contract.ts'
 
@@ -23,6 +23,8 @@ import type { InputTriggerServiceContract } from './contract.ts'
 interface LiveState {
   /** Registration order = menu group order = matchSpace/matchEnter poll order. */
   readonly sources: InputTriggerSource[]
+  /** Optional per-trigger query policies; absent keys use native trigger grammar. */
+  readonly policies: Map<TriggerChar, QueryPolicy>
   /** Per-session controllers; entries are deleted by their scope disposer. */
   readonly controllers: WeakMapWithValues<SessionBinding, InputTriggerController>
 }
@@ -32,7 +34,7 @@ export class InputTriggerService extends Service implements InputTriggerServiceC
   static inject = ['sessions']
 
   private readonly live: LiveState = {
-    sources: [], controllers: new WeakMapWithValues(),
+    sources: [], policies: new Map(), controllers: new WeakMapWithValues(),
   }
 
   /**
@@ -77,6 +79,26 @@ export class InputTriggerService extends Service implements InputTriggerServiceC
   }
 
   /**
+   * Register the optional query policy for one trigger char.
+   * @param trigger - trigger char the policy extends.
+   * @param policy - resolver for tracked tokens of that trigger.
+   * @returns idempotent disposer releasing this policy.
+   */
+  registerQueryPolicy(trigger: TriggerChar, policy: QueryPolicy): () => void {
+    const { live } = this
+    if (live.policies.has(trigger)) {
+      throw new Error(`query policy for "${trigger}" is already registered`)
+    }
+    live.policies.set(trigger, policy)
+    for (const controller of live.controllers.values) controller.queryPolicyChanged(trigger)
+    return () => {
+      if (live.policies.get(trigger) !== policy) return
+      live.policies.delete(trigger)
+      for (const controller of live.controllers.values) controller.queryPolicyChanged(trigger)
+    }
+  }
+
+  /**
    * Resolve the per-session controller for one session scope (lazy; the
    * scope disposer removes and disposes it). Paired views warm the source
    * roster only after foreground history opens.
@@ -103,6 +125,7 @@ export class InputTriggerService extends Service implements InputTriggerServiceC
       roster: {
         sources: trigger => live.sources.filter(s => s.trigger === trigger).sort((a, b) => (a.order ?? 0) - (b.order ?? 0)),
         all: () => live.sources,
+        policy: trigger => live.policies.get(trigger),
       },
     })
     live.controllers.set(binding, controller)

@@ -49,17 +49,38 @@ describe('detectTrigger word boundaries', () => {
     expect(atEnd(':/go')).toMatchObject({ trigger: '/', query: 'go' })
   })
 
-  it('keeps only session searches active across horizontal spaces', () => {
+  it('stops single @ at horizontal spaces while keeping literal @@ session snapshots active', () => {
     expect(atEnd('/goal x')).toBeNull()
-    expect(atEnd('@worker done')).toMatchObject({ query: 'worker done', referenceScope: 'sessions', multiWord: true })
-    expect(atEnd('ask @@a  b')).toMatchObject({ query: 'a  b', doubleAt: true, span: { start: 4, end: 10 } })
-    expect(atEnd('@@')).toMatchObject({ query: '', explicitSession: true })
+    expect(atEnd('@worker done')).toBeNull()
+    expect(atEnd('ask @@a  b')).toMatchObject({
+      query: 'a  b', doubleAt: true, referenceScope: 'sessions', span: { start: 4, end: 10 },
+    })
+    expect(atEnd('@@')).toMatchObject({ query: '', doubleAt: true, referenceScope: 'sessions' })
     expect(detectTrigger('@@alpha', 0, plain)).toBeNull()
-    expect(atEnd('@a @b')).toMatchObject({ query: 'b', referenceScope: 'all' })
+    const second = atEnd('@a @b')
+    expect(second).toMatchObject({ trigger: '@', query: 'b' })
+    expect(second?.referenceScope).toBeUndefined()
+    expect(second?.multiWord).toBeUndefined()
+    expect(second?.doubleAt).toBeUndefined()
     expect(atEnd('@a /b')).toMatchObject({ trigger: '/', query: 'b' })
     for (const text of ['@a\nb', '@a\ufffc b', '@src/a b', '@"a b" c', 'user@host b', '@ a', '@~/file ']) {
       expect(atEnd(text)).toBeNull()
     }
+  })
+
+  it('keeps a leading space inside literal @@ snapshot queries while single @ rejects it', () => {
+    expect(atEnd('@@ ')).toMatchObject({
+      trigger: '@', query: ' ', doubleAt: true, referenceScope: 'sessions', span: { start: 0, end: 3 },
+    })
+    expect(atEnd('@@ notes')).toMatchObject({
+      trigger: '@', query: ' notes', doubleAt: true, referenceScope: 'sessions', span: { start: 0, end: 8 },
+    })
+    expect(atEnd('say @@ notes')).toMatchObject({
+      trigger: '@', query: ' notes', doubleAt: true, referenceScope: 'sessions', span: { start: 4, end: 12 },
+    })
+    expect(atEnd('@ ')).toBeNull()
+    expect(atEnd('@ notes')).toBeNull()
+    expect(atEnd('say @ notes')).toBeNull()
   })
 
   it('finds the nearest trigger left of the caret', () => {

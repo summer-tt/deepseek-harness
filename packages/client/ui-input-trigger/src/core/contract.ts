@@ -5,7 +5,9 @@
  * aliases; the service shell wires them to ctx.
  */
 import type { ComposerOccurrenceId, TokenSpan } from '@deepseek-ai/dsh-client-ui-conversation/client'
-import type { InputTriggerCandidate, ReferenceScope, TriggerChar, TriggerGuard, TriggerPosition } from '../types.ts'
+import type {
+  InputTriggerCandidate, QueryPolicyControls, ReferenceScope, TriggerChar, TriggerGuard, TriggerPosition,
+} from '../types.ts'
 
 /** A detected trigger token under the caret. */
 export interface TriggerHit {
@@ -15,6 +17,12 @@ export interface TriggerHit {
   readonly multiWord?: boolean
   /** Session scope requested by the user, including the menu button. */
   readonly explicitSession?: boolean
+  /** Keep an all-empty settled menu open (policy decision; native fallback derives from scope). */
+  readonly keepEmpty?: boolean
+  /** Consume Enter with no highlighted candidate (policy decision; native fallback derives from scope). */
+  readonly consumeEmpty?: boolean
+  /** Policy-provided menu controls; absent keeps native menu presentation. */
+  readonly controls?: QueryPolicyControls
   readonly trigger: TriggerChar
   /** Text between the trigger char and the caret, live-filtered. */
   readonly query: string

@@ -9,7 +9,17 @@ import { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent'
 import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
-import { createTitleRanker, pinyinSearch, TextSearchIndex, type SearchKeys } from '@deepseek-ai/dsh-util-text-search'
+import {
+  createTitleRanker,
+  isSessionSearchPolicy,
+  matchSessionCandidates,
+  TextSearchIndex,
+  type ReferenceSearchPolicy,
+  type SearchKeys,
+  type SessionSearchFields,
+  type SessionSearchHit,
+  type SessionSearchPolicy,
+} from '@deepseek-ai/dsh-util-text-search'
 import { createUserMessage, freezeMessage, LlmError } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, LlmCallConfig, LlmResolvedModelInfo, UserMessage } from '@deepseek-ai/dsh-llm'
 import type { SessionId } from '@deepseek-ai/dsh-session'
@@ -49,6 +59,7 @@ export { SESSION_REFERENCE_SCHEME, encodeSessionReferenceUri, formatSessionRefer
 export { decodeSessionReferenceUri, parseSessionReferenceText } from './uri.ts'
 
 const DEFAULT_REFERENCE_CONTEXT_FRACTION = 0.2
+const SESSION_SEARCH_POLICY_LIMIT = 1024
 
 const PROMPT_PREFIX = `## Referenced sessions
 
@@ -92,13 +103,19 @@ interface LabelledCandidate {
  * Only displayed titles and child labels support pinyin. A Session without
  * a title is labelled by its id, which matches only as a substring.
  */
-function candidateKeys({ record, displayTitle, child }: LabelledCandidate): SearchKeys {
+function candidateSearchFields({ record, displayTitle, child }: LabelledCandidate): SessionSearchFields {
   const titles = displayTitle === record.header.id ? [] : [displayTitle]
   return {
+    ...(titles[0] === undefined ? {} : { title: titles[0] }),
+    rankText: displayTitle,
     fuzzy: titles,
-    pinyin: titles,
     substring: [record.header.id, child ? undefined : record.header.cwd, titles[0]?.replace(/\s+/gu, '')],
   }
+}
+
+function candidateKeys(candidate: LabelledCandidate): SearchKeys {
+  const fields = candidateSearchFields(candidate)
+  return { fuzzy: fields.fuzzy, substring: fields.substring }
 }
 
 /** Exact-read consumer that prepares immutable cross-session message context. */
@@ -114,6 +131,7 @@ export class SessionReferenceResolver extends TypertRemoteService {
   private readonly config: Required<Omit<Config, 'maxReferenceBytes'>> & { maxReferenceBytes: number | undefined }
   /** The latest candidate search index; each discovery call updates it with the complete current list. */
   private candidateIndex: TextSearchIndex<LabelledCandidate> | undefined
+  private readonly searchPolicyOwner: object = {}
 
   constructor(ctx: Context, config: Config = {}) {
     super(ctx, 'sessionReferenceResolver')
@@ -222,17 +240,28 @@ export class SessionReferenceResolver extends TypertRemoteService {
     const records = (await settleWithCancellation(this.ctx.sessionQuery.listSessions(signal), signal))
       .filter(({ header }) => header.id !== agent.id && (header.origin !== 'subagent' || header.parentSession === agent.id))
     const labelled = this.projectedLabels(agent, records)
-    // Discovery runs at keystroke rate: each call updates the previous call's
-    // index so unchanged titles, ids, and paths keep their preparation.
-    const index = this.candidateIndex?.update(labelled, candidateKeys) ?? new TextSearchIndex(labelled, candidateKeys, pinyinSearch)
-    this.candidateIndex = index
-    const rank = query.trim() ? createTitleRanker(query) : undefined
-    return index.searchTitles(query).map(({ item, skipped }) => ({ ...item, skipped, rank: rank?.(item.displayTitle) ?? 0 }))
-      .sort((a, b) => Number(a.skipped) - Number(b.skipped) || a.rank - b.rank
-        || (rank ? b.record.header.createdAt - a.record.header.createdAt : 0)
-        || candidateRank(a.record.header.cwd, targetCwd) - candidateRank(b.record.header.cwd, targetCwd))
-      .slice(0, limit)
-      .map(({ record, label, displayTitle }) => ({
+    assertNotCancelled(signal)
+    const hasQuery = query.trim() !== ''
+    const titleRank = hasQuery ? createTitleRanker(query) : undefined
+    let hits: SessionSearchHit<LabelledCandidate>[] | undefined
+    const policy = this.resolveSearchPolicy(query)
+    assertNotCancelled(signal)
+    if (policy !== undefined) {
+      try {
+        hits = matchSessionCandidates(labelled, policy, candidateSearchFields)
+      } catch (_error: unknown) {
+        assertNotCancelled(signal)
+        this.ctx.logger.warn('session-reference: reference search policy failed; using native search')
+        hits = undefined
+      }
+    }
+    const finish = (selected: SessionSearchHit<LabelledCandidate>[]): SessionReferenceCandidate[] => {
+      selected.sort((a, b) => Number(a.skipped) - Number(b.skipped)
+        || a.rank - b.rank
+        || (hasQuery ? b.item.record.header.createdAt - a.item.record.header.createdAt : 0)
+        || candidateRank(a.item.record.header.cwd, targetCwd) - candidateRank(b.item.record.header.cwd, targetCwd)
+        || b.score - a.score)
+      return selected.slice(0, limit).map(({ item: { record, label, displayTitle } }) => ({
         sessionId: record.header.id,
         label,
         displayTitle,
@@ -240,6 +269,35 @@ export class SessionReferenceResolver extends TypertRemoteService {
         sameWorkspace: record.header.cwd !== undefined && record.header.cwd === targetCwd,
         createdAt: record.header.createdAt,
       }))
+    }
+    if (hits !== undefined) return finish(hits)
+    // Discovery runs at keystroke rate: each call updates the previous call's
+    // index so unchanged titles, ids, and paths keep their preparation.
+    const index = this.candidateIndex?.update(labelled, candidateKeys) ?? new TextSearchIndex(labelled, candidateKeys)
+    this.candidateIndex = index
+    const nativeHits = index.searchTitles(query).map(({ item, skipped }): SessionSearchHit<LabelledCandidate> => ({
+      item,
+      skipped,
+      rank: titleRank?.(item.displayTitle) ?? 0,
+      score: 0,
+    }))
+    return finish(nativeHits)
+  }
+
+  private resolveSearchPolicy(query: string): SessionSearchPolicy | undefined {
+    let selected: ReferenceSearchPolicy | undefined
+    try {
+      selected = this.ctx.bail('reference/search-policy', {
+        kind: 'session',
+        query,
+        owner: this.searchPolicyOwner,
+        limit: SESSION_SEARCH_POLICY_LIMIT,
+      })
+    } catch (_error: unknown) {
+      this.ctx.logger.warn('session-reference: reference search policy failed; using native search')
+      return undefined
+    }
+    return isSessionSearchPolicy(selected) ? selected : undefined
   }
 
   /**

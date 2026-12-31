@@ -708,7 +708,7 @@ describe('model-relative reference budgets', () => {
 })
 
 describe('session reference discovery and preparation', () => {
-  it('prefers continuous spellings to newer gapped titles before limiting Host results', async () => {
+  it('matches ordinary literal titles before limiting Host results and keeps pinyin queries disabled', async () => {
     const ctx = await harness({ candidateLimit: 1 })
     try {
       const target = await createLiveSession(ctx, { id: brandString<SessionId>('target'), meta: { cwd: '/work' } })
@@ -717,16 +717,21 @@ describe('session reference discovery and preparation', () => {
         const row = await createLiveSession(ctx, { id: brandString<SessionId>(`row-${i}`), meta: { cwd: '/work', createdAt: i + 1 } })
         row.append('session/title', { title, messageSeqs: [], source: { kind: 'user' } })
       }
-      for (const [query, i] of [['xiumianyichang', 0], ['macxiumianyich', 1], ['DSH交付', 2], ['dshjiaofu', 2], ['fixtabiss', 3]] as const) {
+      for (const [query, i] of [['DSH 交付', 2], ['DSH', 2], ['fix tab', 3]] as const) {
         const rows = await ctx.sessionReferenceResolver.remoteExportCandidates(fakeAgent(target), query, new AbortController().signal)
         expect(rows, query).toMatchObject([{ displayTitle: titles[i] }])
+      }
+      for (const query of ['xiumianyichang', 'macxiumianyich', 'dshjiaofu']) {
+        expect(await ctx.sessionReferenceResolver.remoteExportCandidates(
+          fakeAgent(target), query, new AbortController().signal,
+        ), query).toEqual([])
       }
     } finally {
       await ctx.fiber.dispose()
     }
   })
 
-  it('ranks literal titles ahead of pinyin before the Host candidate limit and keeps workspace priority when blank', async () => {
+  it('ranks ordinary titles before the Host candidate limit and keeps workspace priority when blank', async () => {
     const ctx = await harness({ candidateLimit: 1 })
     try {
       const cwd = '/work/目录'
@@ -745,13 +750,16 @@ describe('session reference discovery and preparation', () => {
       for (const query of ['xie', 'xiet', 'xieti', 'xietia', 'xietiao']) {
         expect(await candidates(query), query).toMatchObject([{ sessionId: other.id }])
       }
-      for (const query of ['xtz', 'DSH xtz', 'sh修改', '协调者   dsh']) {
+      for (const query of [title, 'DSH', 'sh修改', '协调者   dsh']) {
         expect(await candidates(query), query).toMatchObject([{ sessionId: source.id, displayTitle: title, mention }])
       }
-      for (const query of ['xiediao', 'mulu', 'xietiaox']) expect(await candidates(query), query).toEqual([])
+      for (const query of ['xtz', 'DSH xtz', 'xiediao', 'mulu', 'xietiaox']) {
+        expect(await candidates(query), query).toEqual([])
+      }
       source.append('session/title', { title: 'Renamed', messageSeqs: [], source: { kind: 'user' } })
       expect(await candidates('xtz')).toEqual([])
       expect(await candidates('xietiao')).toMatchObject([{ sessionId: other.id }])
+      expect(await candidates('Renamed')).toMatchObject([{ sessionId: source.id, displayTitle: 'Renamed' }])
     } finally {
       await ctx.fiber.dispose()
     }
@@ -894,7 +902,7 @@ describe('session reference discovery and preparation', () => {
       )
       expect(ctx.sessionProjections.getProjections(parent).values.subagentCatalog).toHaveLength(20)
       expect.soft(await candidates('历史窗口恢复')).toMatchObject(expected)
-      expect.soft(await candidates('chuangkou reviewer-19')).toMatchObject([expected[0]])
+      expect.soft(await candidates('chuangkou reviewer-19')).toEqual([])
       expect.soft(await candidates('REVIEWER-19')).toMatchObject([expected[0]])
       expect.soft(await candidates('child-19')).toMatchObject([expected[0]])
       expect.soft(await candidates(title)).toEqual([])
@@ -1621,5 +1629,292 @@ describe('session reference discovery and preparation', () => {
     await defaultCtx.plugin(SessionProjectionRegistry)
     await defaultCtx.plugin(TestSessionQueryEngine)
     expect(() => new SessionReferenceResolver(defaultCtx)).not.toThrow()
+  })
+})
+
+interface SessionSearchPolicyRequest {
+  readonly kind: string
+  readonly query: string
+  readonly owner: object
+  readonly limit: number
+}
+
+interface SessionSearchPolicyFields {
+  readonly title?: string
+  readonly rankText?: string
+  readonly fuzzy: readonly (string | undefined)[]
+  readonly substring: readonly (string | undefined)[]
+}
+
+interface SessionSearchPolicyMatch {
+  readonly skipped: boolean
+  readonly rank: number
+  readonly score?: number
+}
+
+interface SessionSearchPolicy {
+  match(fields: SessionSearchPolicyFields): SessionSearchPolicyMatch | undefined
+}
+
+type SessionSearchPolicyListener = (request: SessionSearchPolicyRequest) => SessionSearchPolicy | undefined
+
+function registerSessionSearchPolicy(ctx: Context, listener: SessionSearchPolicyListener): () => void {
+  // oxlint-disable-next-line typescript/unbound-method -- Reflect.apply supplies the original ctx receiver.
+  const dispose: unknown = Reflect.apply(ctx.on, ctx, ['reference/search-policy', listener])
+  if (typeof dispose !== 'function') throw new Error('search policy registration did not return a disposer')
+  return () => { Reflect.apply(dispose, ctx, []) }
+}
+
+function loggerText(spies: readonly { mock: { calls: readonly (readonly unknown[])[] } }[]): string {
+  const values: unknown[] = []
+  for (const spy of spies) {
+    for (const call of spy.mock.calls) values.push(...call)
+  }
+  return values.map((arg) => {
+    if (typeof arg === 'string') return arg
+    if (arg instanceof Error) return arg.message
+    return JSON.stringify(arg) ?? String(arg)
+  }).join('\n')
+}
+
+describe('reference/search-policy Host session extension', () => {
+  it('applies a session policy to eligible Host candidates before limiting and exposes eligible title fields', async () => {
+    const ctx = await harness({ candidateLimit: 2 })
+    try {
+      const target = await createLiveSession(ctx, { id: brandString<SessionId>('target'), meta: { cwd: '/work', createdAt: 1 } })
+      const alpha = await createLiveSession(ctx, { id: brandString<SessionId>('alpha'), meta: { cwd: '/work', createdAt: 2 } })
+      alpha.append('session/title', { title: '协调计划', messageSeqs: [], source: { kind: 'user' } })
+      const beta = await createLiveSession(ctx, { id: brandString<SessionId>('beta'), meta: { cwd: '/work', createdAt: 3 } })
+      beta.append('session/title', { title: 'Other Task', messageSeqs: [], source: { kind: 'user' } })
+      await createLiveSession(ctx, { id: brandString<SessionId>('untitled-id-1234'), meta: { cwd: '/work', createdAt: 4 } })
+      const other = await createLiveSession(ctx, { id: brandString<SessionId>('other'), meta: { cwd: '/work', createdAt: 5 } })
+      await createLiveSession(ctx, {
+        id: brandString<SessionId>('foreign-child'),
+        meta: { cwd: '/work', createdAt: 6, origin: 'subagent', parentSession: other.id },
+      })
+      const requests: SessionSearchPolicyRequest[] = []
+      const fieldsSeen: SessionSearchPolicyFields[] = []
+      const dispose = registerSessionSearchPolicy(ctx, (request) => {
+        requests.push(request)
+        if (request.kind !== 'session') return undefined
+        return {
+          match(fields) {
+            fieldsSeen.push(fields)
+            if (fields.title === '协调计划') return { skipped: false, rank: 0 }
+            if (fields.title === 'Other Task') return { skipped: true, rank: 0 }
+            if (fields.title === undefined && fields.substring.includes('untitled-id-1234')) {
+              return { skipped: false, rank: 1 }
+            }
+            return undefined
+          },
+        }
+      })
+      const fieldsOf = (id: string) => fieldsSeen.find(fields => fields.substring.includes(id))
+
+      const results = await ctx.sessionReferenceResolver.listCandidates(fakeAgent(target), 'policy-query', 2)
+      expect(results.map(candidate => candidate.sessionId)).toEqual([
+        brandString<SessionId>('alpha'),
+        brandString<SessionId>('untitled-id-1234'),
+      ])
+      expect(requests).toHaveLength(1)
+      expect(requests[0]).toMatchObject({ kind: 'session', query: 'policy-query' })
+      expect(typeof requests[0]!.limit).toBe('number')
+      expect(requests[0]!.limit).toBeGreaterThan(0)
+      expect(requests[0]!.owner).toBeTypeOf('object')
+      expect(Object.keys(requests[0]!.owner)).toEqual([])
+      expect(fieldsOf('alpha')).toMatchObject({ title: '协调计划' })
+      expect(fieldsOf('alpha')?.fuzzy).toContain('协调计划')
+      expect(fieldsOf('alpha')?.substring).toEqual(expect.arrayContaining(['alpha', '/work']))
+      expect(fieldsOf('untitled-id-1234')).toBeDefined()
+      expect(fieldsOf('untitled-id-1234')?.title).toBeUndefined()
+      expect(fieldsOf('untitled-id-1234')?.fuzzy ?? []).not.toContain('untitled-id-1234')
+      expect(fieldsOf('untitled-id-1234')?.substring).toEqual(
+        expect.arrayContaining(['untitled-id-1234', '/work']),
+      )
+      expect(fieldsOf('beta')).toBeDefined()
+      expect(fieldsOf('foreign-child')).toBeUndefined()
+      expect(fieldsOf('target')).toBeUndefined()
+
+      await expect(ctx.sessionReferenceResolver.listCandidates(fakeAgent(target), 'policy-query', 2))
+        .resolves.toMatchObject([
+          { sessionId: brandString<SessionId>('alpha') },
+          { sessionId: brandString<SessionId>('untitled-id-1234') },
+        ])
+      expect(requests).toHaveLength(2)
+      expect(requests[1]!.owner).toBe(requests[0]!.owner)
+      dispose()
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('replaces native title matching, keeps recency ties, and restores native search after policy disposal', async () => {
+    const ctx = await harness()
+    try {
+      const target = await createLiveSession(ctx, { id: brandString<SessionId>('target'), meta: { cwd: '/work' } })
+      const older = await createLiveSession(ctx, { id: brandString<SessionId>('older'), meta: { cwd: '/work', createdAt: 1 } })
+      older.append('session/title', { title: 'Policy Match', messageSeqs: [], source: { kind: 'user' } })
+      const newer = await createLiveSession(ctx, { id: brandString<SessionId>('newer'), meta: { cwd: '/work', createdAt: 2 } })
+      newer.append('session/title', { title: 'Policy Match', messageSeqs: [], source: { kind: 'user' } })
+      const hidden = await createLiveSession(ctx, { id: brandString<SessionId>('hidden'), meta: { cwd: '/work', createdAt: 3 } })
+      hidden.append('session/title', { title: 'Native Literal', messageSeqs: [], source: { kind: 'user' } })
+      const dispose = registerSessionSearchPolicy(ctx, (request) => {
+        if (request.kind !== 'session') return undefined
+        if (request.query === 'policy-alias') {
+          return {
+            match(fields) {
+              return fields.title === 'Policy Match' ? { skipped: false, rank: 0 } : undefined
+            },
+          }
+        }
+        if (request.query === 'Native Literal') {
+          return { match: () => undefined }
+        }
+        return undefined
+      })
+
+      await expect(ctx.sessionReferenceResolver.listCandidates(fakeAgent(target), 'policy-alias'))
+        .resolves.toMatchObject([
+          { sessionId: brandString<SessionId>('newer') },
+          { sessionId: brandString<SessionId>('older') },
+        ])
+      await expect(ctx.sessionReferenceResolver.listCandidates(fakeAgent(target), 'Native Literal'))
+        .resolves.toEqual([])
+      dispose()
+      await expect(ctx.sessionReferenceResolver.listCandidates(fakeAgent(target), 'Native Literal'))
+        .resolves.toMatchObject([{ sessionId: brandString<SessionId>('hidden') }])
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('orders equal-time, equal-rank, equal-workspace policy matches by score, then preserves input order', async () => {
+    const ctx = await harness()
+    try {
+      const target = await createLiveSession(ctx, {
+        id: brandString<SessionId>('target'),
+        meta: { cwd: '/work', createdAt: 1 },
+      })
+      const make = async (id: string, title: string) => {
+        const session = await createLiveSession(ctx, {
+          id: brandString<SessionId>(id),
+          meta: { cwd: '/work', createdAt: 10 },
+        })
+        session.append('session/title', { title, messageSeqs: [], source: { kind: 'user' } })
+        return session
+      }
+      const first = await make('tie-first', 'Tie First')
+      const second = await make('tie-second', 'Tie Second')
+      const third = await make('tie-third', 'Tie Third')
+      const fourth = await make('tie-fourth', 'Tie Fourth')
+      vi.spyOn(ctx.sessionQuery, 'listSessions').mockResolvedValue(
+        [first, second, third, fourth].map(session => ({
+          header: session.header,
+          live: true,
+          persisted: true,
+        })),
+      )
+      const dispose = registerSessionSearchPolicy(ctx, (request) => {
+        if (request.kind !== 'session') return undefined
+        return {
+          match(fields) {
+            switch (fields.title) {
+              case 'Tie First': return { skipped: false, rank: 0, score: 5 }
+              case 'Tie Second': return { skipped: false, rank: 0, score: 10 }
+              case 'Tie Third': return { skipped: false, rank: 0, score: 10 }
+              case 'Tie Fourth': return { skipped: false, rank: 0 }
+              default: return undefined
+            }
+          },
+        }
+      })
+
+      const results = await ctx.sessionReferenceResolver.listCandidates(fakeAgent(target), 'policy-tie')
+      expect(results.map(candidate => candidate.sessionId)).toEqual([
+        brandString<SessionId>('tie-second'),
+        brandString<SessionId>('tie-third'),
+        brandString<SessionId>('tie-first'),
+        brandString<SessionId>('tie-fourth'),
+      ])
+      dispose()
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('falls back to native discovery on policy failure, preserves cancellation, and keeps query text out of diagnostics', async () => {
+    const ctx = await harness()
+    try {
+      const target = await createLiveSession(ctx, { id: brandString<SessionId>('target'), meta: { cwd: '/work' } })
+      const alpha = await createLiveSession(ctx, { id: brandString<SessionId>('alpha-session'), meta: { cwd: '/work' } })
+      alpha.append('session/title', { title: 'Alpha Session', messageSeqs: [], source: { kind: 'user' } })
+      const warn = vi.spyOn(ctx.logger, 'warn').mockImplementation(() => {})
+      const error = vi.spyOn(ctx.logger, 'error').mockImplementation(() => {})
+      const debug = vi.spyOn(ctx.logger, 'debug').mockImplementation(() => {})
+      const info = vi.spyOn(ctx.logger, 'info').mockImplementation(() => {})
+      const attempts: SessionSearchPolicyRequest[] = []
+      let mode: 'throw-event' | 'throw-match' = 'throw-event'
+      const dispose = registerSessionSearchPolicy(ctx, (request) => {
+        attempts.push(request)
+        if (mode === 'throw-event') throw new Error('injected policy event failure')
+        return {
+          match() {
+            throw new Error('injected policy match failure')
+          },
+        }
+      })
+
+      await expect(ctx.sessionReferenceResolver.listCandidates(fakeAgent(target), 'alpha'))
+        .resolves.toMatchObject([{ sessionId: brandString<SessionId>('alpha-session') }])
+      mode = 'throw-match'
+      await expect(ctx.sessionReferenceResolver.listCandidates(fakeAgent(target), 'alpha'))
+        .resolves.toMatchObject([{ sessionId: brandString<SessionId>('alpha-session') }])
+      mode = 'throw-event'
+      await expect(ctx.sessionReferenceResolver.listCandidates(fakeAgent(target), 'secret-session-query'))
+        .resolves.toEqual([])
+      expect(attempts).toHaveLength(3)
+      expect(loggerText([warn, error, debug, info])).not.toContain('secret-session-query')
+
+      const controller = new AbortController()
+      controller.abort('cancelled policy')
+      await expect(ctx.sessionReferenceResolver.listCandidates(
+        fakeAgent(target), 'alpha', 20, controller.signal,
+      )).rejects.toThrow(expectCode('SESSION_REFERENCE_CANCELLED'))
+      dispose()
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+})
+
+describe('reference/search-policy Host rankText', () => {
+  it('passes displayTitle as rankText when an untitled session has no title field', async () => {
+    const ctx = await harness()
+    try {
+      const target = await createLiveSession(ctx, { id: brandString<SessionId>('target'), meta: { cwd: '/work' } })
+      const untitled = await createLiveSession(ctx, {
+        id: brandString<SessionId>('untitled-rank-host'),
+        meta: { cwd: '/work', createdAt: 1 },
+      })
+      const fieldsSeen: SessionSearchPolicyFields[] = []
+      const dispose = registerSessionSearchPolicy(ctx, (request) => {
+        if (request.kind !== 'session') return undefined
+        return {
+          match(fields) {
+            fieldsSeen.push(fields)
+            return undefined
+          },
+        }
+      })
+
+      await ctx.sessionReferenceResolver.listCandidates(fakeAgent(target), 'ranktext-policy-query')
+      const untitledFields = fieldsSeen.find(fields => fields.substring.includes('untitled-rank-host'))
+      expect(untitledFields).toBeDefined()
+      expect(untitledFields?.title).toBeUndefined()
+      expect(untitledFields?.rankText).toBe(untitled.header.id)
+      dispose()
+    } finally {
+      await ctx.fiber.dispose()
+    }
   })
 })

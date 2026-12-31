@@ -21,8 +21,11 @@
   en: 62b9ce096fa4a94e
   zh: 53081797c34d64eb
 /deepseek-ai-dsh-file-reference-local/use-this-package/what-you-get:
-  en: b4ec73ac9a4d6ad6
-  zh: 20bae48340e09254
+  en: f6d5c4a78b8af1c1
+  zh: 44c0aa95f9362558
+/deepseek-ai-dsh-file-reference-local/use-this-package/optional-search-policy:
+  en: 2bae335db496d494
+  zh: 65d3e28ec47f9fc9
 /deepseek-ai-dsh-file-reference-local/use-this-package/configuration:
   en: 977d19768aebbfd4
   zh: 35b735eac4619c6d
@@ -30,14 +33,14 @@
   en: e047061055178783
   zh: da3309d34d65e965
 /deepseek-ai-dsh-file-reference-local/understand-the-implementation/design-concept:
-  en: 77487862b6c494b3
-  zh: 80b81d057199c911
+  en: 79138baf0a5a78a3
+  zh: 9f4d4d60b805df0a
 /deepseek-ai-dsh-file-reference-local/understand-the-implementation/source-map:
   en: 50b4cb9acee6e4a7
   zh: a1455ea70c837ebc
 /deepseek-ai-dsh-file-reference-local/understand-the-implementation/main-flow:
-  en: 55d0bcd1b9265250
-  zh: dbda4433fd700abd
+  en: b064bd68d32ac37b
+  zh: 5bee7c0a5242dce5
 /deepseek-ai-dsh-file-reference-local/further-exploration:
   en: dcd8fda368dc28d9
   zh: 56090f8c2f84e7b0
@@ -60,8 +63,8 @@
   en: 3c596e6a7c7dad4a
   zh: 68d713ddf1dd01c0
 /deepseek-ai-dsh-file-reference-local/known-limitations-and-deferred-work:
-  en: 42f854dbb8d0df02
-  zh: 2045a8c0a6f69400
+  en: 2412c0bd16d8b778
+  zh: 47a5d8e9caad59f8
 /deepseek-ai-dsh-file-reference-local/known-limitations-and-deferred-work/dev-note:
   en: e67f633dc6fe7773
   zh: 3bb0c20c93f16f98

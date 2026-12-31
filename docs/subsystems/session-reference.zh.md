@@ -4,7 +4,7 @@
 
 由 Host 支撑的文件发现，以及结构化的跨会话引用请求与准备后的消息上下文。[文件引用约定](../../packages/context/file-reference)负责仅含路径的补全记录与语法；[会话引用约定](../../packages/context/session-reference)定义规范 URI、当前表层投影、标签安全的 JSON 与字节保留、稳定错误和不可信的模型提示词。宿主适配器使用这些类型，而不会把各自 UI 的提及语法传入 agent（智能体）核心。
 
-来源：[`packages/context/file-reference/src/types.ts`](../../packages/context/file-reference/src/types.ts) · [`packages/context/session-reference/src/types.ts`](../../packages/context/session-reference/src/types.ts)
+来源：[`packages/context/file-reference/src/types.ts`](../../packages/context/file-reference/src/types.ts) · [`packages/context/session-reference/src/types.ts`](../../packages/context/session-reference/src/types.ts) · [`packages/util/text-search/src/reference.ts`](../../packages/util/text-search/src/reference.ts)
 
 ## 文件候选项
 
@@ -67,6 +67,14 @@ interface SessionReferenceMentionCandidate extends SessionReferenceCandidate {
   mention: string
 }
 ```
+
+## 引用搜索策略
+
+引用来源通过 `@deepseek-ai/dsh-util-text-search` 声明的 `reference/search-policy` bail 事件接受可选的同步策略。来源在完成自身的可见性、资格与授权检查之后、匹配和限额之前，对每次查询调用一次该事件；第一个返回策略的监听器认领本次查询，返回 `undefined` 时继续询问，全部未认领时保持原生搜索。Host 与 Client 各自在自己的上下文上派发事件，因此策略注册在拥有该来源的上下文上，不共享进程级状态，也不导入其他插件的私有实现。
+
+`ReferenceSearchPolicyRequest` 携带 `kind`（`workspace`、`directory`、`external`、`session` 或 `draft-title`）、`query`（目录浏览传入末段）、用于按索引或目录隔离策略缓存的稳定空对象 `owner`，以及缓存容量 `limit`。`FileSearchPolicy` 返回额外分数 `score(name)`，与来源的原生分数取较大值；`SessionSearchPolicy` 接收 `SessionSearchFields`（只有具备拼写搜索资格的真实标题才提供 `title`，`rankText` 用于字面标题排序，`fuzzy` 与 `substring` 为原生字段），并返回 `{ skipped, rank, score? }` 或返回 `undefined` 排除该候选。可见性、排除、授权、候选身份、限额、并列处理与插入仍由来源掌握；认领的策略会替换本次查询的原生匹配。
+
+策略出错时整次查询回退到来源的原生搜索，取消与权限错误继续传播，诊断不记录查询文本。没有策略时，引用搜索只使用字面与模糊匹配，且不加载发音词典；拼音等增强匹配是可选的插件能力。完整的事件与类型约定见[文本搜索包 README](../../packages/util/text-search/README.zh.md#reference-search-policies)，每个来源的 README 会说明其传入字段与并列排序规则。
 
 ## 准备后的消息
 
@@ -216,4 +224,27 @@ async prepare( agent: Agent, content: ContentBlock[], references: SessionReferen
 Types: [Agent](core.zh.md) · [ContentBlock](llm-streaming.zh.md) · [LlmCallConfig](llm-streaming.zh.md)
 
 Source: [`packages/context/session-reference/src/index.ts`](../../packages/context/session-reference/src/index.ts)
+
+<a id="reference-events"></a>
+
+### `reference/*` events
+
+<a id="referencesearch-policy--bail"></a>
+
+#### `reference/search-policy` — bail
+
+Extend reference search with optional synchronous matching and ranking.
+
+```ts cordis-catalog
+/**
+ * Extend reference search with optional synchronous matching and ranking.
+ * @param request - source kind, query, stable owner, and cache capacity.
+ * @mode bail
+ */
+'reference/search-policy'(request: ReferenceSearchPolicyRequest): ReferenceSearchPolicy | undefined
+```
+
+Types: [ReferenceSearchPolicy](../../packages/util/text-search/README.zh.md#reference-search-policies) · [ReferenceSearchPolicyRequest](../../packages/util/text-search/README.zh.md#reference-search-policies)
+
+Source: [`packages/util/text-search/src/reference.ts`](../../packages/util/text-search/src/reference.ts)
 <!-- END GENERATED cordis-surface -->

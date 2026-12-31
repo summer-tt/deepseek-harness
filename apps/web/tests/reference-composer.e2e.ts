@@ -250,18 +250,16 @@ describe.skipIf(MODE === 'record')('web e2e: file and session references through
     expect(tripwire.warnings).toEqual([])
   })
 
-  it('uses pinyin to browse a folder and inserts the original Chinese path', async () => {
-    onTestFailed(() => saveFailureShot(page, 'web-e2e-reference-pinyin'))
+  it('finds a Chinese path by its literal text and inserts the original absolute path', async () => {
+    onTestFailed(() => saveFailureShot(page, 'web-e2e-reference-chinese-path'))
     const input = page.locator('[data-composer-input]').first()
     const menu = page.getByRole('listbox', { name: 'Trigger suggestions' })
-    await replaceReferenceQuery(page, input, '@xietiao')
+    await replaceReferenceQuery(page, input, '@协调')
     await menu.getByRole('option', { name: /协调方案\.md/ }).waitFor()
-    await replaceReferenceQuery(page, input, '@folderx/jishushe')
-    await menu.getByRole('option', { name: /^技术设计\// }).waitFor()
-    await page.keyboard.press('Tab')
-    await expect.poll(() => input.textContent()).toBe('@folderx/技术设计/')
-    await replaceReferenceQuery(page, input, '@folderx/技术设计/xtfa')
     await menu.getByRole('option', { name: /协调方案\.md/ }).click()
+    const fileReference = page.locator('[data-composer-chip]').last()
+    await expect.poll(() => fileReference.textContent()).toBe('协调方案.md')
+    await expect.poll(() => fileReference.locator('svg').count()).toBe(1)
     await expect.poll(() => input.textContent()).toBe('协调方案.md ')
     await page.keyboard.press('ControlOrMeta+A')
     expect(await copiedText(input)).toBe(`@${join(scaffold.workspaceCwd, 'workspace', 'folderx', '技术设计', '协调方案.md')} `)
@@ -686,89 +684,19 @@ describe.skipIf(MODE === 'record')('web e2e: file and session references through
     await expect.poll(() => source.textContent()).toContain(title)
   }
 
-  it('finds compact titles and ordered spellings in the @@ menu', async () => {
-    const input = page.locator('[data-composer-input]').first()
-    const menu = page.getByRole('listbox', { name: 'Trigger suggestions' })
-    for (const [title, queries] of [
-      ['DSH 交付', ['DSH交付', 'dshjiaofu']],
-      ['fix tab issue', ['fixtabiss']],
-      ['排查 Mac 休眠后 DSH 会话重连异常', ['xiumiany', 'xiumianyich', 'xiumianyichang', 'dshchonglianyichang']],
-    ] as const) {
-      await renameSource(title)
-      for (const query of queries) {
-        await replaceReferenceQuery(page, input, `@@${query}`)
-        await menu.getByRole('option').filter({ hasText: title }).waitFor()
-        await page.keyboard.press('Escape')
-        await menu.waitFor({ state: 'hidden' })
-      }
-    }
-  })
-
-  it('finds a renamed Session by pinyin and copies its original title and stable address', async () => {
-    onTestFailed(() => saveFailureShot(page, 'web-e2e-reference-session-pinyin'))
-    const title = 'DSH 修改协调者'
-    await renameSource(title)
-    const input = page.locator('[data-composer-input]').first()
-    const menu = page.getByRole('listbox', { name: 'Trigger suggestions' })
-    for (const query of ['@xietiao', '@xtz', '@@xietiao', '@@xtz']) {
-      await replaceReferenceQuery(page, input, query)
-      await menu.getByRole('option', { name: /DSH 修改协调者/ }).click()
-      await expect.poll(() => input.locator('[data-composer-chip]').textContent()).toBe(title)
-      await page.keyboard.press('ControlOrMeta+A')
-      const scheme = query.startsWith('@@') ? 'dsh-session' : 'dsh-session-id'
-      expect(await copiedText(input)).toBe(`@[${title}](${scheme}:${Buffer.from(JSON.stringify(SOURCE_SESSION_ID)).toString('base64url')}) `)
-    }
-    expect(tripwire.pageErrors).toEqual([])
-    expect(tripwire.warnings).toEqual([])
-  })
-
-  it('filters sessions across spaces, lets the IME handle confirmation and replaces the whole query', async () => {
-    onTestFailed(() => saveFailureShot(page, 'web-e2e-reference-session-words'))
-    const title = 'DSH Release 部署'
+  it('finds a renamed Session by its literal title and switches identity to snapshot without changing its target', async () => {
+    onTestFailed(() => saveFailureShot(page, 'web-e2e-reference-session-identity'))
+    const title = 'Release notes'
     await renameSource(title)
     const input = page.locator('[data-composer-input]').first()
     const menu = page.getByRole('listbox', { name: 'Trigger suggestions' })
     const row = menu.getByRole('option').filter({ hasText: title })
-    const chips = input.locator('[data-composer-chip]')
-    await replaceReferenceQuery(page, input, 'Compare @release')
-    await row.waitFor()
-    await page.keyboard.press('Space')
-    await page.getByRole('button', { name: 'Sessions', exact: true, pressed: true }).waitFor()
-    await page.keyboard.type('dsh')
-    await row.locator('mark').filter({ hasText: 'DSH' }).waitFor()
-    await page.keyboard.press('Escape')
-    await menu.waitFor({ state: 'hidden' })
-    expect(await input.textContent()).toBe('Compare @release dsh')
-    expect(await chips.count()).toBe(0)
-
-    await replaceReferenceQuery(page, input, 'Compare @dsh ')
-    await row.waitFor()
-    await input.dispatchEvent('compositionstart')
-    for (const key of [' ', 'Enter']) {
-      await input.dispatchEvent('keydown', { key, isComposing: true })
-    }
-    await input.dispatchEvent('compositionend', { data: '部署' })
-    await page.keyboard.insertText('部署')
-    await expect.poll(() => input.textContent()).toBe('Compare @dsh 部署')
-    expect(await chips.count()).toBe(0)
-    await row.locator('mark').filter({ hasText: '部署' }).waitFor()
-    await page.keyboard.press('Enter')
-    await expect.poll(() => chips.allTextContents()).toEqual([title])
-    await page.keyboard.press('ControlOrMeta+A')
-    expect(await copiedText(input)).toBe(`Compare @[${title}](dsh-session-id:${Buffer.from(JSON.stringify(SOURCE_SESSION_ID)).toString('base64url')}) `)
-    expect(tripwire.pageErrors).toEqual([])
-    expect(tripwire.warnings).toEqual([])
-  })
-
-  it('switches a filtered identity to a snapshot and back without changing its target', async () => {
-    onTestFailed(() => saveFailureShot(page, 'web-e2e-reference-switch'))
-    const title = 'Release notes'
-    await renameSource(title)
-    const input = page.locator('[data-composer-input]').first()
-    await replaceReferenceQuery(page, input, '@release')
-    await page.getByRole('button', { name: 'Sessions', exact: true }).click()
-    await page.getByRole('option').filter({ hasText: title }).click()
     const payload = Buffer.from(JSON.stringify(SOURCE_SESSION_ID)).toString('base64url')
+    await replaceReferenceQuery(page, input, '@Release')
+    await row.waitFor()
+    // The private enhancement controls are absent from the default composition.
+    expect(await page.getByRole('group', { name: 'Reference scope' }).count()).toBe(0)
+    await row.click()
     for (const [mode, next, scheme] of [
       ['identity', 'Include conversation snapshot', 'dsh-session'],
       ['context', 'Identity only', 'dsh-session-id'],
@@ -783,39 +711,44 @@ describe.skipIf(MODE === 'record')('web e2e: file and session references through
       await page.keyboard.press('ControlOrMeta+A')
       expect(await copiedText(input)).toBe(`@[${title}](${scheme}:${payload}) `)
     }
+
+    await replaceReferenceQuery(page, input, '@@Release')
+    await row.waitFor()
+    await row.click()
+    await expect.poll(() => input.locator('[data-session-mode="context"]').textContent()).toBe(title)
+    await page.keyboard.press('ControlOrMeta+A')
+    expect(await copiedText(input)).toBe(`@[${title}](dsh-session:${payload}) `)
     expect(tripwire.pageErrors).toEqual([])
+    expect(tripwire.warnings).toEqual([])
   })
 
-  it('restricts @@ and the Sessions filter to sessions and keeps a picked file separate from prose', async () => {
-    onTestFailed(() => saveFailureShot(page, 'web-e2e-reference-session-filter'))
+  it('restricts @@ to sessions and keeps a picked file separate from prose', async () => {
+    onTestFailed(() => saveFailureShot(page, 'web-e2e-reference-double-at'))
     const title = 'reference.txt Release notes'
     await renameSource(title)
     const input = page.locator('[data-composer-input]').first()
     const menu = page.getByRole('listbox', { name: 'Trigger suggestions' })
     const row = menu.getByRole('option').filter({ hasText: title })
     const file = menu.getByRole('option', { name: /^reference\.txt(?: workspace)?$/ })
-    const sessions = page.getByRole('button', { name: 'Sessions', exact: true })
     await replaceReferenceQuery(page, input, '@@')
     await row.waitFor()
     expect(await menu.getByText('Plugins', { exact: true }).count()).toBe(0)
     expect(await file.count()).toBe(0)
+    expect(await page.getByRole('group', { name: 'Reference scope' }).count()).toBe(0)
+    await page.getByText('@@ includes session history in model context when sent', { exact: true }).waitFor()
+
     await replaceReferenceQuery(page, input, '@reference')
     await file.waitFor()
     await row.waitFor()
-    await sessions.click()
-    await file.waitFor({ state: 'hidden' })
-    await row.waitFor()
-    expect(await sessions.getAttribute('aria-pressed')).toBe('true')
-
     await replaceReferenceQuery(page, input, '@@reference')
     await row.waitFor()
     expect(await file.count()).toBe(0)
-    await page.keyboard.type(' notesx')
-    await row.waitFor({ state: 'hidden' })
-    await page.keyboard.press('Backspace')
     await row.click()
     await expect.poll(() => input.textContent()).toBe(`${title} `)
     await expect.poll(() => input.locator('[data-composer-chip]').allTextContents()).toEqual([title])
+    await input.click()
+    await page.keyboard.press('ControlOrMeta+A')
+    expect(await copiedText(input)).toBe(`@[${title}](dsh-session:${Buffer.from(JSON.stringify(SOURCE_SESSION_ID)).toString('base64url')}) `)
 
     await replaceReferenceQuery(page, input, '@reference')
     await file.click()

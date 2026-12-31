@@ -29,6 +29,20 @@ import type { LocalizedText } from '@deepseek-ai/dsh-package-manifest'
 import { HAN_RUN, matchPinyinTerm, pinyinTerm, type PinyinSearchKey, type pinyinSearch } from './pinyin.ts'
 
 export { matchPinyin, pinyinSearch, preparePinyin, type PinyinSearchKey } from './pinyin.ts'
+export {
+  isFileSearchPolicy,
+  isSessionSearchPolicy,
+  matchSessionCandidates,
+  type FileSearchPolicy,
+  type ReferenceSearchKind,
+  type ReferenceSearchPolicy,
+  type ReferenceSearchPolicyRequest,
+  type ReferenceSearchPolicyResolver,
+  type SessionSearchFields,
+  type SessionSearchHit,
+  type SessionSearchMatch,
+  type SessionSearchPolicy,
+} from './reference.ts'
 
 /** The text one item offers to a search; absent and empty values never match. */
 export interface SearchKeys {

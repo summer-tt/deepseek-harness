@@ -4,7 +4,7 @@ English | [中文](session-reference.zh.md)
 
 Host-backed file discovery plus structured cross-session reference requests and prepared message contexts. The [file-reference contract](../../packages/context/file-reference) owns path-only completion records and grammar; the [session-reference contract](../../packages/context/session-reference) defines canonical URIs, current-surface projection, tag-safe JSON and byte retention, stable errors, and the untrusted model prompt. Host adapters use these types instead of passing their UI mention syntax into the agent core.
 
-Sources: [`packages/context/file-reference/src/types.ts`](../../packages/context/file-reference/src/types.ts) · [`packages/context/session-reference/src/types.ts`](../../packages/context/session-reference/src/types.ts)
+Sources: [`packages/context/file-reference/src/types.ts`](../../packages/context/file-reference/src/types.ts) · [`packages/context/session-reference/src/types.ts`](../../packages/context/session-reference/src/types.ts) · [`packages/util/text-search/src/reference.ts`](../../packages/util/text-search/src/reference.ts)
 
 ## File candidates
 
@@ -67,6 +67,14 @@ interface SessionReferenceMentionCandidate extends SessionReferenceCandidate {
   mention: string
 }
 ```
+
+## Reference search policies
+
+Reference sources accept an optional synchronous policy through the `reference/search-policy` bail event declared by `@deepseek-ai/dsh-util-text-search`. A source calls the event once per query, after its own visibility, eligibility and authorization checks and before matching and limiting; the first listener returning a policy claims the query, `undefined` continues, and an unclaimed query keeps native search. Host and Client each dispatch on their own context, so a policy registers with the context that owns the source and no process-wide state or cross-plugin import is shared.
+
+`ReferenceSearchPolicyRequest` carries `kind` (`workspace`, `directory`, `external`, `session` or `draft-title`), `query` (the trailing segment for directory browsing), a stable empty `owner` isolating policy caches per index or directory, and the cache capacity `limit`. A `FileSearchPolicy` returns an extra `score(name)` compared by maximum with the source’s native score; a `SessionSearchPolicy` receives `SessionSearchFields` (`title` only for a real title eligible for spelling search, `rankText` for literal title ranking, and the native `fuzzy` and `substring` fields) and returns `{ skipped, rank, score? }` or `undefined` to exclude the candidate. Sources retain visibility, exclusions, authorization, candidate identity, limits, tie-breaking and insertion; a claiming policy replaces native matching for that query.
+
+A policy failure falls back to the source’s native search for the whole query while cancellation and permission failures propagate, and diagnostics omit query text. Without a policy, reference search uses literal and fuzzy matching only and loads no pronunciation dictionary; enhanced matching such as pinyin is an optional plugin capability. The complete event and type contracts live in the [text-search package README](../../packages/util/text-search/README.md#reference-search-policies), and each source’s README documents the fields it passes and its tie-breaking.
 
 ## Prepared messages
 
@@ -216,4 +224,27 @@ async prepare( agent: Agent, content: ContentBlock[], references: SessionReferen
 Types: [Agent](core.md) · [ContentBlock](llm-streaming.md) · [LlmCallConfig](llm-streaming.md)
 
 Source: [`packages/context/session-reference/src/index.ts`](../../packages/context/session-reference/src/index.ts)
+
+<a id="reference-events"></a>
+
+### `reference/*` events
+
+<a id="referencesearch-policy--bail"></a>
+
+#### `reference/search-policy` — bail
+
+Extend reference search with optional synchronous matching and ranking.
+
+```ts cordis-catalog
+/**
+ * Extend reference search with optional synchronous matching and ranking.
+ * @param request - source kind, query, stable owner, and cache capacity.
+ * @mode bail
+ */
+'reference/search-policy'(request: ReferenceSearchPolicyRequest): ReferenceSearchPolicy | undefined
+```
+
+Types: [ReferenceSearchPolicy](../../packages/util/text-search/README.md#reference-search-policies) · [ReferenceSearchPolicyRequest](../../packages/util/text-search/README.md#reference-search-policies)
+
+Source: [`packages/util/text-search/src/reference.ts`](../../packages/util/text-search/src/reference.ts)
 <!-- END GENERATED cordis-surface -->

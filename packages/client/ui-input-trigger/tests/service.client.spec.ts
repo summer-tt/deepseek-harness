@@ -18,6 +18,7 @@ import type {
   BeginCommandRequest, ClientSessionContext, CommandClaim, InsertReferenceRequest, PickOutcome,
   ReferenceInsert, InputTriggerCandidate, InputTriggerPick, InputTriggerSource, SourceRoster, TriggerChar,
 } from '@deepseek-ai/dsh-client-ui-input-trigger/client'
+import { decision, policyOf } from './query-policy-fixture.client.ts'
 
 const sid = (k: string): SessionId => k as SessionId
 
@@ -68,6 +69,42 @@ const claimOf = (token: string): CommandClaim =>
 
 /** One microtask hop: lets settled candidate promises flow into the store. */
 const tick = () => Promise.resolve()
+
+/** Minimal injected policy preserving the reference-scope behaviors these specs exercise. */
+const scopePolicy = () => policyOf((request) => {
+  if (request.selectedScope !== undefined) {
+    return decision(request.selectedScope, {
+      explicitSession: request.selectedScope === 'sessions',
+      keepEmpty: request.selectedScope !== 'all',
+      consumeEmpty: request.selectedScope !== 'all',
+    })
+  }
+  if (request.doubleAt) {
+    return decision('sessions', {
+      explicitSession: true,
+      multiWord: /\s/u.test(request.query),
+      keepEmpty: true,
+      consumeEmpty: true,
+    })
+  }
+  if (/\s/u.test(request.query)) {
+    if (request.previousScope === 'files') return undefined
+    const explicit = request.previousExplicit === true
+    return decision('sessions', {
+      explicitSession: explicit,
+      multiWord: true,
+      keepEmpty: explicit,
+      consumeEmpty: true,
+    })
+  }
+  const scope = request.previousScope ?? 'all'
+  const explicit = scope === 'sessions' && request.previousExplicit === true
+  return decision(scope, {
+    explicitSession: explicit,
+    keepEmpty: explicit || scope === 'files',
+    consumeEmpty: explicit || scope === 'files',
+  })
+})
 
 /** Direct controller bench: real scope tag + live roster array. */
 function controllerBench(sources: InputTriggerSource[] = [], key = 'a') {
@@ -310,9 +347,12 @@ describe('sessionOf', () => {
 
 describe('track', () => {
   it('passes doubleAt separately from a multiword filter and skips disabled rows', async () => {
+    const { inputTriggers, mint } = await serviceBench()
     const source = readySource('@', 'reference', [{ name: 'Peer', disabled: true }, { name: 'Local' }])
     const candidates = vi.spyOn(source.source, 'candidates')
-    const { controller } = controllerBench([{ ...source.source, supportsReferenceScope: true }])
+    inputTriggers.registerSource({ ...source.source, supportsReferenceScope: true })
+    inputTriggers.registerQueryPolicy('@', scopePolicy().policy)
+    const controller = inputTriggers.sessionOf(mint('a').actx)
     controller.track('@@a b', 5, { tier: 'plain' }, 1)
     await tick()
     expect(candidates.mock.calls[0]![1]).toMatchObject({ referenceScope: 'sessions', doubleAt: true })
@@ -329,8 +369,11 @@ describe('track', () => {
   })
 
   it('keeps explicit searches open when empty and closes implicit searches until edited', async () => {
+    const { inputTriggers, mint } = await serviceBench()
     const source = readySource('@', 'reference', []).source
-    const { controller } = controllerBench([{ ...source, supportsReferenceScope: true }])
+    inputTriggers.registerSource({ ...source, supportsReferenceScope: true })
+    inputTriggers.registerQueryPolicy('@', scopePolicy().policy)
+    const controller = inputTriggers.sessionOf(mint('a').actx)
     const type = (text: string) => { controller.track(text, text.length, { tier: 'plain' }, text.length) }
     type('@@no match')
     await tick()
@@ -350,11 +393,15 @@ describe('track', () => {
   })
 
   it('cancels stale lookups across scope changes and preserves the latest pick span', async () => {
+    const { inputTriggers, mint } = await serviceBench()
     const source = readySource('@', 'reference', [{ name: 'one' }])
     const candidates = vi.spyOn(source.source, 'candidates')
     const plugins = readySource('@', 'plugin', [{ name: 'plugin' }]).source
     const list = vi.spyOn(plugins, 'candidates')
-    const { controller } = controllerBench([{ ...source.source, supportsReferenceScope: true }, plugins])
+    inputTriggers.registerSource({ ...source.source, supportsReferenceScope: true })
+    inputTriggers.registerSource(plugins)
+    inputTriggers.registerQueryPolicy('@', scopePolicy().policy)
+    const controller = inputTriggers.sessionOf(mint('a').actx)
     controller.track('@ab', 3, { tier: 'plain' }, 1)
     controller.setReferenceScope('files')
     controller.setReferenceScope('sessions')

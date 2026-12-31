@@ -36,6 +36,63 @@ export type TriggerChar = '/' | '@'
 /** Candidate families selected in a reference menu. */
 export type ReferenceScope = 'all' | 'files' | 'sessions'
 
+/** One selectable reference-scope control supplied by a query policy. */
+export interface QueryPolicyControlOption {
+  readonly value: ReferenceScope
+  readonly label: string
+  readonly disabled: boolean
+}
+
+/** Menu controls and presentation copy supplied by a query policy. */
+export interface QueryPolicyControls {
+  /** Accessible name of the scope control group. */
+  readonly ariaLabel: string
+  /** Scope buttons in display order. */
+  readonly options: readonly QueryPolicyControlOption[]
+  /** Optional hint rendered beside the controls. */
+  readonly hint?: string
+  /** Optional empty-result message rendered after every group settles empty. */
+  readonly emptyText?: string
+  /** Lowercase terms used to mark matches in session titles. */
+  readonly terms: readonly string[]
+}
+
+/** State passed to a trigger's query policy for one resolution. */
+export interface QueryPolicyRequest {
+  /** Raw text between the trigger and the caret, untrimmed. */
+  readonly query: string
+  /** Whether the token is a literal `@@`. */
+  readonly doubleAt: boolean
+  /** Scope of the previous hit when the same composer and trigger start continue. */
+  readonly previousScope?: ReferenceScope
+  /** Whether the previous hit was an explicit user-selected session search. */
+  readonly previousExplicit?: boolean
+  /** Scope clicked in the menu, present only for an explicit scope gesture. */
+  readonly selectedScope?: ReferenceScope
+}
+
+/** Scope extension returned by a query policy. */
+export interface QueryPolicyDecision {
+  readonly referenceScope: ReferenceScope
+  readonly explicitSession: boolean
+  readonly multiWord: boolean
+  /** Consume Enter while the menu has no highlighted candidate. */
+  readonly consumeEmpty: boolean
+  /** Keep an all-empty settled menu open. */
+  readonly keepEmpty: boolean
+  readonly controls: QueryPolicyControls
+}
+
+/** Optional per-trigger query policy; `undefined` declines extension and keeps native grammar. */
+export interface QueryPolicy {
+  /**
+   * Resolve one tracked trigger token.
+   * @param request - token query and previous selection state.
+   * @returns the extension decision, or undefined to fall back to native grammar.
+   */
+  resolve(request: QueryPolicyRequest): QueryPolicyDecision | undefined
+}
+
 /** Where the trigger token sits in the draft: leading (trimmed draft starts with it) or inline. */
 export type TriggerPosition = 'leading' | 'inline'
 

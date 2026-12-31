@@ -49,9 +49,16 @@ kind: "package-reference"
 
 ### 查找可引用的会话
 
-`listCandidates(agent, query?, limit?)` 排除当前会话和其他父会话的子代理。共享的[文本搜索](../../util/text-search/README.zh.md)对普通会话标题和直接子代理的任务、名称做模糊匹配，对会话 ID 和普通会话的工作目录做子串匹配。查询为空时优先显示相同工作目录的会话。输入关键词后，先按标题匹配程度排序，再按创建时间从新到旧排列，最后截取指定数量的候选项。每个候选的 `label` 保留投影标题，缺少标题时回退到会话 ID。子代理的 `displayTitle` 显示“任务 · 名称”，缺一项时仅显示另一项，均缺失时显示 ID。`sameWorkspace` 表示是否共用工作目录。`ctx.remote.sessionReferenceResolver.candidates` 用显示标题生成规范 mention，以会话 ID 指定引用目标。
+`listCandidates(agent, query?, limit?)` 排除当前会话和其他父会话的 subagent。共享的[文本搜索](../../util/text-search/README.zh.md)对普通会话标题和直接 subagent 的任务、名称做模糊匹配，默认使用字面与子序列匹配，不启用拼音键。对会话 ID 和普通会话的工作目录做子串匹配。查询为空时优先显示相同工作目录的会话。输入关键词后，先按标题匹配程度排序，再按创建时间从新到旧排列，最后截取指定数量的候选项。每个候选的 `label` 保留投影标题，缺少标题时回退到会话 ID。subagent 的 `displayTitle` 显示“任务 · 名称”，缺一项时仅显示另一项，均缺失时显示 ID。`sameWorkspace` 表示是否共用工作目录。`ctx.remote.sessionReferenceResolver.candidates` 用显示标题生成规范 mention，以会话 ID 指定引用目标。
 
-显示标题中的中文也支持拼音匹配，包括直接子代理的任务和名称。例如，`xietiao` 和 `xt` 都能匹配“协调”。会话 ID 和工作目录仍按子串匹配。
+<a id="optional-search-policy"></a>
+### 可选搜索策略
+
+拼音拼写及其他增强匹配由在 Host 上注册 `reference/search-policy` 监听器的可选插件提供。没有认领的监听器时，`listCandidates` 与 `candidates` Remote 方法通过共享文本搜索的 `fuzzy` 和 `substring` 键匹配标题、直接 subagent 的任务与名称；会话 ID 和工作目录按子串匹配，且不加载发音词典。
+
+会话查询会在完成资格过滤之后、匹配和限额之前，以 `{ kind: 'session', query, owner, limit }` 调用一次该事件；`owner` 在该解析器实例内保持稳定。认领的 `SessionSearchPolicy` 会为每个合格候选收到 `SessionSearchFields`：只有具备拼写搜索资格的真实标题才提供 `title`（无标题会话的兜底标签绝不会作为 `title`），`rankText` 提供字面标题排序器使用的显示文本，`fuzzy` 与 `substring` 提供原生字段。`match` 返回 `{ skipped, rank, score? }`，返回 `undefined` 则排除；`score` 缺省为零。认领的策略会替换本次查询的原生标题匹配，释放后恢复原生搜索。排序仍依次考虑 `skipped`、`rank`、非空查询的创建时间、工作目录亲和性、降序的 `score`，最后保持输入顺序；原生匹配使用标题排序器的 `rank` 且分数为零。
+
+监听器或 `match` 失败时，服务会记录不含查询文本的固定警告，并让整次查询回退到原生发现；取消仍会以 `SESSION_REFERENCE_CANCELLED` 拒绝。事件与策略类型见[文本搜索](../../util/text-search/README.zh.md#reference-search-policies)。本包不附带任何策略，默认搜索不要求安装插件。
 
 ### 配置
 
@@ -143,6 +150,7 @@ kind: "package-reference"
 这些限制说明跨会话引用何时不合适。它们是当前包约束。
 
 - **不支持消息正文检索**：候选查询会检查标题，但不搜索消息主体。
+- **默认按字面匹配标题**：没有可选的 `reference/search-policy` 插件时，标题、ID 与目录按字面和子序列匹配，拼音拼写不会匹配。
 - **标签只来自投影**：已挂载会话的标签来自实时投影切面，冷会话的标签来自持久检查点；若会话无法提供这两者，则以其 id 作为标签，也无法按标题找到。发现过程绝不读取日志：折叠出一个标题需要处理整份日志，而这段代码会在每次补全击键时运行。在投影缓存建立前持久化的会话，会在首次打开时恢复标题并写入检查点。
 - **受信任调用方边界**：该服务假设宿主有权读取 `ctx.sessionQuery` 公开的每个会话；它不是面向模型的搜索工具。
 - **只投影文本**：不会在会话间传播非文本 user 与 assistant 块。

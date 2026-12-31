@@ -129,16 +129,20 @@ export function MenuView({ menu, headers, onPick, onCrumb, onHover, onDismiss, o
     document.addEventListener('pointerdown', onPointerDown, true)
     return () => { document.removeEventListener('pointerdown', onPointerDown, true) }
   }, [open, onDismiss])
-  const scope = state.hit?.referenceScope
+  const hit = state.hit
+  const scope = hit?.referenceScope
+  const controls = hit?.controls
   const selectScope = useCallback((event: MouseEvent<HTMLButtonElement>) => {
     const value = event.currentTarget.value
     if (scope !== value && (value === 'all' || value === 'files' || value === 'sessions')) onReferenceScope(value)
   }, [scope, onReferenceScope])
   if (!open) return null
-  const sessionsOnly = state.hit?.doubleAt || state.hit?.multiWord
-  const terms = scope ? state.hit.query.toLowerCase().match(/\S+/gu) ?? [] : []
-  const empty = (state.hit?.explicitSession || scope === 'files')
-    && state.groups.every(group => group.status === 'ready' && group.items.length === 0)
+  const terms = controls !== undefined
+    ? controls.terms
+    : scope !== undefined ? hit?.query.toLowerCase().match(/\S+/gu) ?? [] : []
+  const allSettledEmpty = state.groups.every(group => group.status === 'ready' && group.items.length === 0)
+  const emptyText = controls?.emptyText
+  const empty = emptyText !== undefined && allSettledEmpty ? emptyText : undefined
   return (
     // The listbox role sits on the scrolling viewport, not this shell: a
     // breadcrumb header is not an option, and a listbox may not carry one.
@@ -149,25 +153,29 @@ export function MenuView({ menu, headers, onPick, onCrumb, onHover, onDismiss, o
       data-trigger-menu=""
       data-overflow-below={hasOverflowBelow || undefined}
     >
-      {scope && (
-        <div className={css.scopes} role="group" aria-label={t('scope.aria')}>
-          {(['all', 'files', 'sessions'] as const).map(value => (
+      {controls !== undefined ? (
+        <div className={css.scopes} role="group" aria-label={controls.ariaLabel}>
+          {controls.options.map(option => (
             <Button
-              key={value}
-              value={value}
+              key={option.value}
+              value={option.value}
               size="sm"
-              aria-pressed={scope === value}
-              disabled={sessionsOnly && value !== 'sessions'}
+              aria-pressed={scope === option.value}
+              disabled={option.disabled}
               onMouseDown={keepComposerFocus}
               onClick={selectScope}
             >
-              {t(`scope.${value}`)}
+              {option.label}
             </Button>
           ))}
-          {scope !== 'files' && <span className={css.scopeHint}>{t(state.hit.doubleAt ? 'scope.context' : 'scope.hint')}</span>}
+          {controls.hint !== undefined && <span className={css.scopeHint}>{controls.hint}</span>}
         </div>
-      )}
-      {empty && <div className={css.empty} role="status">{t(scope === 'files' ? 'empty.files' : 'empty.sessions')}</div>}
+      ) : hit?.doubleAt === true ? (
+        <div className={css.scopes}>
+          <span className={css.scopeHint}>{t('scope.context')}</span>
+        </div>
+      ) : null}
+      {empty !== undefined && <div className={css.empty} role="status">{empty}</div>}
       {state.groups.map((group) => {
         const trail = crumbs.get(group.source)
         return trail === undefined ? null : (
