@@ -29,7 +29,7 @@ The files below live in this skill's base directory, which the `skill` tool repo
 | Save plugin configuration or credentials | `references/configuration.md` |
 | Web UI: Client manifest, module loader, slot registration | `references/ui-plugin.md` |
 | Connect an MCP server through a configuration-only bundle | `references/mcp-bundle.md` |
-| Choose extension points, contexts, and state mechanisms | `references/practices.md` |
+| Choose extension points, contexts, and state mechanisms. For turns, user prompts, steering and exact Chat row navigation, start with “Session and Chat APIs” | `references/practices.md` |
 | Share application operations between UI actions and agent tools | `references/user-actions.md` |
 | Verify a page or panel, review its user experience, or work without browser control | `references/verification.md` |
 | Draw icons and feature images | `references/artwork.md` |

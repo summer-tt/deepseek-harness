@@ -1,6 +1,6 @@
 {
   "name": "@deepseek-ai/dsh-client-ui-chat",
-  "description": "Chat Conversation target, node definitions, renderers, and details surface",
+  "description": "Chat Conversation target, nodes, renderers, details and navigation through chatNavigation.getSnapshot, ChatViewport.seek and chatNavigation.getTurnTargets",
   "version": "0.3.0-rc.4",
   "publishConfig": {
     "access": "public"

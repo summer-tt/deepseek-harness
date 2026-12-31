@@ -2,6 +2,19 @@
 
 These rules follow from Harness mechanisms. Confirm every Service method, Event name, and dispatch mode named here before relying on it, through `cordis_inspect` (`Service`, `Event`) when available or the owning package's README and source; the installed Harness is the authority.
 
+## Session and Chat APIs
+
+Look up the package in `references/packages.md` and check its installed README and public types before adding a projection or proposing a Core change. A turn can contain several human inputs or none. Both position lists belong to the open Session and are absent from Session summaries.
+
+| Task | Public API | Owning package |
+|---|---|---|
+| Find the start of each turn, including turns initiated by an agent | `turnOutline` gives the sequence number of `turn/start` | `@deepseek-ai/dsh-session-turn-outline` |
+| Find each retained human prompt, including steering and image-only messages | `userInputPositions` gives one `{ turn, seq }` per input. Use the latest array after a rewind. | `@deepseek-ai/dsh-session-turn-outline` |
+| Find mounted Chat views that can page through history | `chatNavigation.getSnapshot()` can return multiple views of one Session. Select the intended root and variant. | `@deepseek-ai/dsh-client-ui-chat` |
+| Locate an exact message row in that view | `ChatViewport.seek(target, signal)` returns a promise. Treat `null` as an unconfirmed landing. | `@deepseek-ai/dsh-client-ui-chat` |
+| Move by turn or jump to a history edge | Check for `chatNavigation.getTurnTargets` before calling it. A cached preview may have a target before its viewport appears in the snapshot. | `@deepseek-ai/dsh-client-ui-chat` |
+| Derive new Session state from committed events on the Host | `await ctx.sessionProjections.register(definition)` returns a handle for the owning plugin. See “Performance” below. | `@deepseek-ai/dsh-session-projection` |
+
 ## Principles
 
 1. **The session log is the only source of truth.** Anything the model sees must be reconstructable from committed session events; fork, resume, and replay derive from the log. Plugin memory is a derived cache.
