@@ -3,6 +3,7 @@ import { randomUUID, webcrypto } from 'node:crypto'
 import type { MutableSessionEventSource } from '@deepseek-ai/dsh-api-session-controller/client'
 import type {
   SessionDraftBlobRequest as BlobRequest, SessionDraftBlobValue, SessionDraftValue as Frame, SessionWriteDraftRequest as Write,
+  SessionHistoryRoute,
 } from '@deepseek-ai/dsh-api-session-controller/types'
 import { AttachmentId } from '@deepseek-ai/dsh-attachment'
 import { brandString } from '@deepseek-ai/dsh-brand'
@@ -10,9 +11,10 @@ import type { FileUploadValue } from '@deepseek-ai/dsh-client-file-upload/client
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { makeTranslate, RemoteError, SlotTestRuntime, StaticRemoteAccess } from '@deepseek-ai/dsh-client-test-runtime'
 import { InputTriggerService } from '@deepseek-ai/dsh-client-ui-input-trigger/client'
+import { formatSessionIdentityMention, formatSessionReferenceMention } from '@deepseek-ai/dsh-session-reference/grammar'
 import { SessionSeq, type SessionId } from '@deepseek-ai/dsh-session/types'
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
-import type { DraftSnapshot } from '../src/client/contract/draft-editor.ts'
+import type { DraftReference, DraftSnapshot } from '../src/client/contract/draft-editor.ts'
 import { ComposerBlockRegistry } from '../src/client/input/blocks.ts'
 import { InputHub } from '../src/client/input/hub.ts'
 import { zh } from '../src/client/locales.ts'
@@ -2780,4 +2782,217 @@ it('prevents resending edited unknown input and retains the suffix when the orig
   })
   expect(prompt).toHaveBeenCalledOnce()
   expect(peer.rpc.writeDraft).not.toHaveBeenCalled()
+})
+
+describe('trusted directory scope during draft continuity', () => {
+  const route: SessionHistoryRoute = {
+    serverId: '1234abcd', routeEpoch: 'verified', available: true,
+    continuityEpoch: 'same-share', cacheEpoch: 'cache-1', cacheRevision: 1,
+  }
+  const suspended: SessionHistoryRoute = { ...route, available: false, suspended: true }
+  const REFERENCED = brandString<SessionId>('zr~1234abcd~referenced-session')
+
+  function sessionDraft(prefix: string): DraftSnapshot {
+    const identity = formatSessionIdentityMention({ sessionId: REFERENCED, label: '参考会话' })
+    const context = formatSessionReferenceMention({ sessionId: REFERENCED, label: '参考会话' })
+    let text = `${prefix} `
+    const references: DraftReference[] = []
+    for (const [index, mention] of [identity, context, identity, context].entries()) {
+      if (index > 0) text += ' 和 '
+      const offset = text.length
+      text += mention
+      references.push({
+        source: 'reference', ref: mention, offset, length: mention.length,
+        label: '参考会话', appearance: 'session', clipboardText: mention,
+      })
+    }
+    return { text: `${text} 完成`, references }
+  }
+
+  function inputTriggers() {
+    return {
+      lexicon: createSnapshotStore(new Map<string, readonly string[]>()),
+      track: () => {}, openReference: () => false, arbitrate: () => 'pass' as const, onSpace: () => false,
+      serializeReference: async (_source: string, ref: string) => ref,
+      adjudicate: async () => undefined, resolveClaim: async () => undefined,
+    }
+  }
+
+  function seedHost(version: 0 | 1) {
+    const peer = host('', [], `zr~1234abcd~${randomUUID()}` as SessionId)
+    const saved = sessionDraft('已保存')
+    peer.advance(version === 1
+      ? { version: 1, document: documentOf(saved), summary: saved.text, attachmentCount: 0 }
+      : { version: 0, document: '', summary: '', attachmentCount: 0 })
+    return { peer, saved }
+  }
+
+  async function scoped(peer: ReturnType<typeof host>) {
+    const c = await client(peer, false)
+    const directory = { scope: 'scope-1' as string | undefined }
+    c.runtime.ctx.provide('sessionHosts', {
+      forSession: (id: SessionId) => id === c.id && directory.scope !== undefined ? { draftScope: directory.scope } : undefined,
+    } as never)
+    const reads = peer.rpc.readDraft.mock.calls.length
+    c.hub.authorizeDraftRoute(route)
+    await vi.waitFor(() => {
+      expect(peer.rpc.readDraft.mock.calls.length).toBeGreaterThan(reads)
+      expect(c.shell.sharedDraft!.view.getSnapshot().status).toBe('synced')
+      expect(peer.readers).toBe(1)
+    })
+    return { ...c, directory }
+  }
+
+  async function suspend(c: Awaited<ReturnType<typeof scoped>>, peer: ReturnType<typeof host>) {
+    c.hub.authorizeDraftRoute(suspended)
+    await vi.waitFor(() => { expect(peer.readers).toBe(0) })
+    c.directory.scope = undefined
+  }
+
+  async function resume(c: Awaited<ReturnType<typeof scoped>>, peer: ReturnType<typeof host>, epoch: string) {
+    const reads = peer.rpc.readDraft.mock.calls.length
+    c.hub.authorizeDraftRoute({ ...route, routeEpoch: epoch })
+    await vi.waitFor(() => {
+      expect(peer.rpc.readDraft.mock.calls.length).toBeGreaterThan(reads)
+      expect(peer.readers).toBe(1)
+    })
+    await c.runtime.flush()
+  }
+
+  async function attachFile(c: Awaited<ReturnType<typeof scoped>>) {
+    const [file] = c.root.createDrafts(c.id, [new File(['abc'], 'notes.txt', { type: 'text/plain' })], true)
+    expect(c.shell.addAttachments([file!.id])).toBe(true)
+    await vi.waitFor(() => { expect(c.root.fileUploads.getSnapshot()[file!.id]?.status).toBe('ready') })
+    return file!.id
+  }
+
+  async function send(c: Awaited<ReturnType<typeof scoped>>, peer: ReturnType<typeof host>, draft: DraftSnapshot, withFile: boolean) {
+    const trigger = inputTriggers()
+    c.runtime.ctx.provide('inputTriggers', { sessionOf: () => trigger } as never)
+    c.shell.submit('queue', 'click')
+    await vi.waitFor(() => { expect(c.prompt).toHaveBeenCalledOnce() })
+    expect(c.prompt.mock.calls[0]![0]).toEqual([
+      ...(withFile ? [{ type: 'file', receiptId: 'local-file' }] : []),
+      { type: 'text', text: draft.text },
+    ])
+    expect(c.prompt.mock.calls[0]![7]).toBe(peer.current.version)
+    expect(c.prompt.mock.calls[0]![8]).toBe(peer.generation)
+  }
+
+  it.each([[0, 'none'], [0, 'short'], [0, 'long'], [1, 'none'], [1, 'short'], [1, 'long']] as const)(
+    'keeps an unsaved version %i draft with four references and an attachment across %s reconnect',
+    async (version, mode) => {
+      const { peer, saved } = seedHost(version)
+      const c = await scoped(peer)
+      if (version === 1) expect(c.shell.snapshot.draft).toBe(saved.text)
+      const draft = sessionDraft('掉线未保存')
+      if (mode !== 'none') await suspend(c, peer)
+      c.shell.setDraft(draft)
+      const fileId = await attachFile(c)
+      if (mode === 'none') await c.shell.sharedDraft!.flush()
+      else {
+        await resume(c, peer, 'resumed-1')
+        expect(c.shell.snapshot.draft).toBe(draft.text)
+        expect(c.shell.snapshot.attachmentIds).toEqual([fileId])
+        if (mode === 'long') {
+          for (const epoch of ['resumed-2', 'resumed-3']) c.hub.authorizeDraftRoute({ ...route, routeEpoch: epoch })
+          await c.runtime.flush()
+          expect(c.shell.snapshot.draft).toBe(draft.text)
+        }
+        c.directory.scope = 'scope-1'
+        c.hub.authorizeDraftRoute({ ...route, routeEpoch: mode === 'long' ? 'resumed-4' : 'resumed-2' })
+        await c.runtime.flush()
+        expect(c.shell.snapshot.draft).toBe(draft.text)
+        expect(c.shell.snapshot.attachmentIds).toEqual([fileId])
+        await c.shell.sharedDraft!.flush()
+      }
+      expect(peer.rpc.writeDraft).toHaveBeenCalled()
+      for (const [request] of peer.rpc.writeDraft.mock.calls) {
+        expect(request).toMatchObject({ sessionId: c.id, draftGeneration: peer.generation })
+      }
+      expect(contents(peer.current).draft).toEqual(draft)
+      expect(contents(peer.current).attachments).toHaveLength(1)
+      expect(contents(peer.current).attachments[0]).toMatchObject({ name: 'notes.txt', size: 3, loaded: 3 })
+      expect(c.shell.draftSnapshot).toEqual(draft)
+      await send(c, peer, draft, true)
+    },
+  )
+
+  it.each([0, 1] as const)('reconciles a committed version %i write whose receipt was lost across a directory gap and sends once', async (version) => {
+    const { peer } = seedHost(version)
+    const c = await scoped(peer)
+    const draft = sessionDraft('回执丢失')
+    c.shell.setDraft(draft)
+    const original = peer.rpc.writeDraft.getMockImplementation()!
+    peer.rpc.writeDraft.mockImplementationOnce(async (request) => {
+      await original(request)
+      return { ok: false, error: { code: 'offline' } }
+    })
+    await expect(c.shell.sharedDraft!.flush()).rejects.toThrow('offline')
+    expect(peer.rpc.writeDraft).toHaveBeenCalledOnce()
+    expect(contents(peer.current).draft).toEqual(draft)
+    await suspend(c, peer)
+    await resume(c, peer, 'resumed-1')
+    expect(c.shell.snapshot.draft).toBe(draft.text)
+    await c.shell.sharedDraft!.flush()
+    expect(peer.rpc.writeDraft).toHaveBeenCalledOnce()
+    expect(peer.current.version).toBe(version + 1)
+    await send(c, peer, draft, false)
+  })
+
+  it.each(['scope', 'owner', 'host', 'cacheEpoch', 'cacheRevision', 'continuity', 'no continuity', 'revoked', 'removed', 'side'] as const)(
+    'does not reuse a confirmed directory scope across %s', async (change) => {
+      const { peer, saved } = seedHost(1)
+      const c = await scoped(peer)
+      await suspend(c, peer)
+      c.shell.setDraft('本地未保存')
+      const reads = peer.rpc.readDraft.mock.calls.length
+      if (change === 'scope') {
+        c.directory.scope = 'scope-2'
+        c.hub.authorizeDraftRoute({ ...route, routeEpoch: 'resumed-1' })
+      } else if (change === 'owner') {
+        c.hub.authorizeDraftOwner('another-owner')
+        c.hub.authorizeDraftRoute({ ...route, routeEpoch: 'resumed-1' })
+      } else if (change === 'host') {
+        c.hub.authorizeDraftRoute({ serverId: 'ffffffff', routeEpoch: 'other-1', available: true, continuityEpoch: 'other-share' })
+        expect(c.shell.snapshot.draft).toBe('本地未保存')
+        expect(peer.rpc.readDraft.mock.calls.length).toBe(reads)
+        expect(peer.rpc.writeDraft).not.toHaveBeenCalled()
+        return
+      } else if (change === 'cacheEpoch') {
+        c.hub.authorizeDraftRoute({ ...route, routeEpoch: 'resumed-1', cacheEpoch: 'cache-2' })
+      } else if (change === 'cacheRevision') {
+        c.hub.authorizeDraftRoute({ ...route, routeEpoch: 'resumed-1', cacheRevision: 2 })
+      } else if (change === 'continuity') {
+        c.hub.authorizeDraftRoute({ ...route, routeEpoch: 'resumed-1', continuityEpoch: 'other-share' })
+      } else if (change === 'no continuity') {
+        c.hub.authorizeDraftRoute({ serverId: '1234abcd', routeEpoch: 'fresh', available: true, cacheEpoch: 'cache-1', cacheRevision: 1 })
+      } else if (change === 'revoked') {
+        c.hub.authorizeDraftRoute({ ...route, available: false })
+        expect(c.shell.snapshot.draft).toBe('')
+        c.hub.authorizeDraftRoute({ ...route, routeEpoch: 'resumed-1' })
+      } else if (change === 'removed') {
+        c.hub.removed(c.id)
+        expect(c.shell.snapshot.draft).toBe('')
+        expect(peer.rpc.writeDraft).not.toHaveBeenCalled()
+        return
+      } else {
+        const row = c.runtime.sessions.list.getSnapshot().byId[c.id]!
+        c.runtime.sessions.list.update((list) => {
+          list.byId[c.id] = { ...row, origin: 'side', parentId: brandString<SessionId>('zr~1234abcd~parent') }
+        })
+        c.hub.authorizeDraftRoute({ ...route, routeEpoch: 'resumed-1' })
+      }
+      if (change === 'side') {
+        await vi.waitFor(() => { expect(c.shell.snapshot.draft).toBe('') })
+        expect(peer.rpc.readDraft.mock.calls.length).toBe(reads)
+      } else {
+        await vi.waitFor(() => {
+          expect(peer.rpc.readDraft.mock.calls.length).toBeGreaterThan(reads)
+          expect(c.shell.snapshot.draft).toBe(saved.text)
+        })
+      }
+      expect(peer.rpc.writeDraft).not.toHaveBeenCalled()
+    },
+  )
 })

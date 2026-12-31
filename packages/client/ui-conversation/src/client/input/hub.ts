@@ -112,6 +112,15 @@ interface DraftAuthorization {
   readonly route?: SessionHistoryRoute
 }
 
+/** A Host directory draft scope confirmed under one Session owner and continuously authorized route. */
+interface ConfirmedDraftScope {
+  readonly ownerEpoch: string
+  readonly route: SessionHistoryRoute
+  readonly side: boolean
+  readonly parentId: SessionId | undefined
+  readonly draftScope: string
+}
+
 /** A rotated route can resume drafts only under the original sharing and cache authorization. */
 function sameDraftRoute(previous: SessionHistoryRoute, next: SessionHistoryRoute): boolean {
   return previous.serverId === next.serverId && previous.cacheEpoch === next.cacheEpoch
@@ -132,6 +141,7 @@ export class InputHub implements SessionInputResolver {
     readonly failure?: string
   }>()
   private readonly routes = new Map<string, SessionHistoryRoute>()
+  private readonly confirmedDraftScopes = new Map<SessionId, ConfirmedDraftScope>()
   private readonly parkedDrafts = new Map<SessionId, ParkedDraft>()
   private readonly finishing = new Map<SharedDraft, SessionId>()
   private readonly retryingReaders = new Set<string>()
@@ -188,21 +198,22 @@ export class InputHub implements SessionInputResolver {
   private authorizeShared(id: SessionId): void {
     const binding = this.mounted.get(id)
     const shared = binding?.shell.sharedDraft
+    const row = this.sessions().list.getSnapshot().byId[id]
+    if (row?.origin === 'subagent' || binding?.session.getSnapshot().removed) {
+      this.parkedDrafts.delete(id)
+      this.confirmedDraftScopes.delete(id)
+      return
+    }
     const grant = this.authorization(id)
     const parked = this.parkedDrafts.get(id)
     if (!shared || (!grant && !parked)) return
-    const row = this.sessions().list.getSnapshot().byId[id]
-    if (row?.origin === 'subagent' || binding.session.getSnapshot().removed) {
-      this.parkedDrafts.delete(id)
-      return
-    }
     const side = row?.origin === 'side'
     const route = grant?.route ?? this.routes.get(remoteHost(id) ?? '')
     const hosts = this.rootCtx.get('sessionHosts') as { forSession(id: SessionId): { draftScope?: string } | undefined } | undefined
     const host = route && hosts?.forSession(id)
-    const owner = JSON.stringify([grant?.ownerEpoch ?? this.suspendedOwner ?? this.ownerEpoch, route?.serverId,
-      host?.draftScope ?? route?.cacheEpoch ?? route?.continuityEpoch ?? route?.routeEpoch,
-      ...(side ? ['side', row.parentId] : [])])
+    const ownerEpoch = grant?.ownerEpoch ?? this.suspendedOwner ?? this.ownerEpoch
+    const scope = this.draftOwnerScope(id, ownerEpoch, route, side, row?.parentId, host?.draftScope)
+    const owner = JSON.stringify([ownerEpoch, route?.serverId, scope, ...(side ? ['side', row.parentId] : [])])
     if (parked && route?.continuityEpoch && (grant || route.suspended)) {
       this.parkedDrafts.delete(id)
       if (parked.owner === owner && shared.restoreParked(parked)) {
@@ -214,6 +225,46 @@ export class InputHub implements SessionInputResolver {
   }
 
   /**
+   * Resolve the directory scope for one Session owner. A missing directory entry reuses the last
+   * confirmed scope only under the same owner, side ownership, and continuously authorized route.
+   */
+  private draftOwnerScope(
+    id: SessionId,
+    ownerEpoch: string | undefined,
+    route: SessionHistoryRoute | undefined,
+    side: boolean,
+    parentId: SessionId | undefined,
+    directoryScope: string | undefined,
+  ): string | undefined {
+    const confirmed = this.confirmedDraftScopes.get(id)
+    if (directoryScope !== undefined) {
+      if (ownerEpoch !== undefined && route !== undefined && route.continuityEpoch && directoryScope) {
+        this.confirmedDraftScopes.set(id, { ownerEpoch, route, side, parentId, draftScope: directoryScope })
+      } else {
+        this.confirmedDraftScopes.delete(id)
+      }
+      return directoryScope
+    }
+    if (confirmed !== undefined && ownerEpoch !== undefined && route !== undefined && route.continuityEpoch
+      && confirmed.ownerEpoch === ownerEpoch && confirmed.side === side && (!side || confirmed.parentId === parentId)
+      && sameDraftRoute(confirmed.route, route)) return confirmed.draftScope
+    this.confirmedDraftScopes.delete(id)
+    return route?.cacheEpoch ?? route?.continuityEpoch ?? route?.routeEpoch
+  }
+
+  /** Forget confirmed directory scopes for one remote Host route. */
+  private forgetDraftScopes(serverId: string): void {
+    for (const [id, confirmed] of this.confirmedDraftScopes) {
+      if (confirmed.route.serverId === serverId) this.confirmedDraftScopes.delete(id)
+    }
+  }
+
+  /** Drop a confirmed directory scope once the Session is neither mounted nor holding parked content. */
+  private pruneDraftScope(id: SessionId): void {
+    if (!this.draftSessions().has(id)) this.confirmedDraftScopes.delete(id)
+  }
+
+  /**
    * Bind retained drafts to the authenticated browser owner.
    * @param ownerEpoch - Host identity for the current authorization.
    */
@@ -221,6 +272,7 @@ export class InputHub implements SessionInputResolver {
     if (this.ownerEpoch === ownerEpoch) return
     // Zen can publish an already-online route before the local owner frame.
     if (this.ownerEpoch !== undefined || (this.suspendedOwner !== undefined && this.suspendedOwner !== ownerEpoch)) {
+      this.confirmedDraftScopes.clear()
       this.parkedDrafts.clear()
       for (const shared of this.finishing.keys()) shared.suspend()
       for (const { shell } of this.mounted.values()) shell.sharedDraft?.revoke()
@@ -249,7 +301,10 @@ export class InputHub implements SessionInputResolver {
     this.ownerEpoch = undefined
     for (const [host, route] of this.routes) {
       if (route.continuityEpoch) this.routes.set(host, { ...route, available: false, suspended: true })
-      else this.routes.delete(host)
+      else {
+        this.forgetDraftScopes(host)
+        this.routes.delete(host)
+      }
     }
   }
 
@@ -263,9 +318,11 @@ export class InputHub implements SessionInputResolver {
       for (const [shared, id] of this.finishing) if (remoteHost(id) === route.serverId) shared.suspend()
     }
     if (route.available) {
+      if (previous !== undefined && !sameDraftRoute(previous, route)) this.forgetDraftScopes(route.serverId)
       this.routes.set(route.serverId, route)
     } else if (route.revokedCacheEpoch !== undefined) {
       if (previous?.cacheEpoch !== route.revokedCacheEpoch) return
+      this.forgetDraftScopes(route.serverId)
       this.routes.delete(route.serverId)
     } else {
       if (previous?.routeEpoch !== route.routeEpoch) return
@@ -277,6 +334,7 @@ export class InputHub implements SessionInputResolver {
         this.routes.set(route.serverId, { ...previous, available: false, suspended: true })
         return
       }
+      this.forgetDraftScopes(route.serverId)
       this.routes.delete(route.serverId)
     }
     for (const id of this.draftSessions()) {
@@ -310,6 +368,7 @@ export class InputHub implements SessionInputResolver {
     this.suspendedOwner = undefined
     this.ownerEpoch = undefined
     this.routes.clear()
+    this.confirmedDraftScopes.clear()
     for (const id of this.draftSessions()) this.removed(id)
   }
 
@@ -318,6 +377,7 @@ export class InputHub implements SessionInputResolver {
    * @param id - Session that was removed or is no longer authorized.
    */
   removed(id: SessionId): void {
+    this.confirmedDraftScopes.delete(id)
     this.parkedDrafts.delete(id)
     for (const [shared, sessionId] of this.finishing) if (sessionId === id) shared.suspend()
     const shared = this.mounted.get(id)?.shell.sharedDraft
@@ -403,6 +463,7 @@ export class InputHub implements SessionInputResolver {
 
   private detachShell(session: SessionFace, shell: SessionInputShell): void {
     const id = session.sessionId
+    if (session.getSnapshot().removed) this.confirmedDraftScopes.delete(id)
     const shared = shell.sharedDraft
     const host = remoteHost(id)
     if (host && this.routes.get(host)?.suspended && this.mounted.get(id)?.shell === shell && !session.getSnapshot().removed) {
@@ -667,7 +728,9 @@ export class InputHub implements SessionInputResolver {
       ]
       return () => {
         for (const off of offs) off()
+        const current = this.mounted.get(sessionId)?.shell === shell
         this.detachShell(session, shell)
+        if (current) this.pruneDraftScope(sessionId)
         this.shells.delete(binding)
       }
     }, 'conversation.input: session shell')
@@ -704,6 +767,7 @@ export class InputHub implements SessionInputResolver {
         if (current === previous) return
         if (!current || current.origin === 'subagent') {
           if (!current && host && this.routes.get(host)?.suspended && !session.getSnapshot().removed) return
+          this.confirmedDraftScopes.delete(sessionId)
           this.parkedDrafts.delete(sessionId)
           shared.revoke()
         } else if (!previous || current.origin !== previous.origin || current.parentId !== previous.parentId) {
