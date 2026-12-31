@@ -567,6 +567,7 @@ describe('automatic draft recovery', () => {
     for (let i = 0; i < delays.length; i++) peer.rpc.writeDraft.mockRejectedValueOnce(new Error('connection reset'))
     shell.setDraft('保存原文')
     await expect(hub.flushDraft(id)).rejects.toThrow()
+    expect(shell.sharedDraft!.view.getSnapshot()).toMatchObject({ recovering: true, failureKind: 'write' })
     for (const [index, delay] of delays.entries()) {
       await vi.advanceTimersByTimeAsync(delay - 1)
       expect(peer.rpc.writeDraft).toHaveBeenCalledTimes(index + 1)
@@ -576,6 +577,7 @@ describe('automatic draft recovery', () => {
     }
     expect(contents(peer.current).draft.text).toBe('保存原文')
     expect(shell.sharedDraft!.view.getSnapshot().status).toBe('synced')
+    expect(shell.sharedDraft!.view.getSnapshot().failureKind).toBeUndefined()
     peer.rpc.writeDraft.mockResolvedValueOnce({ ok: false, error: { code: 'offline' } })
     shell.setDraft('下一轮')
     await expect(hub.flushDraft(id)).rejects.toThrow()
@@ -823,6 +825,8 @@ describe('automatic draft recovery', () => {
     prompt.mockRejectedValueOnce(new Error('response lost'))
     shell.submit('queue')
     await vi.waitFor(() => { expect(shell.sharedDraft!.view.getSnapshot().status).toBe('unknown') })
+    expect(shell.sharedDraft!.view.getSnapshot().failureKind).toBeUndefined()
+    expect(shell.sharedDraft!.view.getSnapshot().manualRetrying).toBeUndefined()
     window.dispatchEvent(new Event('online'))
     window.dispatchEvent(new Event('pageshow'))
     document.dispatchEvent(new Event('visibilitychange'))
@@ -832,6 +836,258 @@ describe('automatic draft recovery', () => {
     expect(shell.sharedDraft!.view.getSnapshot().status).toBe('unknown')
     expect(shell.snapshot.draft).toBe('只发送一次')
   })
+})
+
+describe('manual draft retry failure phases', () => {
+  afterEach(() => { vi.useRealTimers() })
+
+  async function connected(peer: ReturnType<typeof host>) {
+    const editor = await client(peer)
+    await vi.waitFor(() => { expect(peer.readers).toBe(1) })
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+    const shared = editor.shell.sharedDraft!
+    return { ...editor, shared, view: shared.view }
+  }
+
+  async function writeFailed(peer: ReturnType<typeof host>, text = '待重试草稿') {
+    const editor = await connected(peer)
+    peer.rpc.writeDraft.mockResolvedValueOnce({ ok: false, error: { code: 'session/invalid-draft' } })
+    editor.shell.setDraft(text)
+    await expect(editor.hub.flushDraft(editor.id)).rejects.toThrow()
+    expect(editor.view.getSnapshot()).toMatchObject({ status: 'error', failureKind: 'write' })
+    expect(editor.view.getSnapshot().manualRetrying).toBeUndefined()
+    return { ...editor, text }
+  }
+
+  // Yield microtasks without advancing fake timers, so controlled promises, not delays, drive the test.
+  async function ticks(count = 40) {
+    for (let i = 0; i < count; i++) await Promise.resolve()
+  }
+
+  it('classifies an initial read failure as read and clears it after a confirmed manual retry', async () => {
+    const peer = host('远端草稿')
+    peer.rpc.readDraft.mockResolvedValueOnce({ ok: false, error: { code: 'session/invalid-draft' } })
+    const { shell, prompt } = await client(peer)
+    const shared = shell.sharedDraft!
+    await vi.waitFor(() => { expect(shared.view.getSnapshot().status).toBe('error') })
+    expect(shared.view.getSnapshot()).toMatchObject({ status: 'error', failureKind: 'read' })
+    expect(shared.view.getSnapshot().manualRetrying).toBeUndefined()
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+    const read = Promise.withResolvers<Awaited<ReturnType<typeof peer.rpc.readDraft>>>()
+    peer.rpc.readDraft.mockReturnValueOnce(read.promise)
+    const retry = shared.retry()
+    expect(shared.view.getSnapshot()).toMatchObject({ status: 'error', failureKind: 'read', manualRetrying: true })
+    expect(shared.retry()).toBe(retry)
+    expect(peer.rpc.readDraft).toHaveBeenCalledTimes(2)
+    expect(peer.rpc.writeDraft).not.toHaveBeenCalled()
+    read.resolve({ ok: true, value: peer.current })
+    await retry
+    expect(shared.view.getSnapshot()).toMatchObject({ status: 'synced' })
+    expect(shared.view.getSnapshot().failureKind).toBeUndefined()
+    expect(shared.view.getSnapshot().manualRetrying).toBeUndefined()
+    expect(shell.snapshot.draft).toBe('远端草稿')
+    expect(prompt).not.toHaveBeenCalled()
+  })
+
+  it('keeps the write alert through refresh and pending writes until a manual retry confirms', async () => {
+    const peer = host()
+    const { shell, prompt, shared, view } = await writeFailed(peer, '保存原文')
+    const read = Promise.withResolvers<Awaited<ReturnType<typeof peer.rpc.readDraft>>>()
+    const firstWrite = Promise.withResolvers<Awaited<ReturnType<typeof peer.rpc.writeDraft>>>()
+    const secondWrite = Promise.withResolvers<Awaited<ReturnType<typeof peer.rpc.writeDraft>>>()
+    peer.rpc.readDraft.mockReturnValueOnce(read.promise)
+    peer.rpc.writeDraft.mockReturnValueOnce(firstWrite.promise).mockReturnValueOnce(secondWrite.promise)
+    const retry = shared.retry()
+    expect(view.getSnapshot()).toMatchObject({ status: 'error', failureKind: 'write', manualRetrying: true })
+    expect(shared.retry()).toBe(retry)
+    expect(peer.rpc.readDraft).toHaveBeenCalledTimes(2)
+    expect(peer.rpc.writeDraft).toHaveBeenCalledTimes(1)
+    read.resolve({ ok: true, value: peer.current })
+    await ticks()
+    expect(peer.rpc.writeDraft).toHaveBeenCalledTimes(2)
+    // The refresh succeeded, but the write is still unconfirmed.
+    expect(view.getSnapshot()).toMatchObject({ status: 'error', failureKind: 'write', manualRetrying: true })
+    expect(shared.retry()).toBe(retry)
+    expect(peer.rpc.readDraft).toHaveBeenCalledTimes(2)
+    expect(peer.rpc.writeDraft).toHaveBeenCalledTimes(2)
+    // Editing during the retry must neither publish success nor end the retry.
+    shell.setDraft('保存原文与追加')
+    expect(view.getSnapshot()).toMatchObject({ status: 'error', failureKind: 'write', manualRetrying: true })
+    const first = peer.rpc.writeDraft.mock.calls[1]![0]
+    firstWrite.resolve({
+      ok: true,
+      value: peer.advance({ document: first.document, summary: first.summary, attachmentCount: first.attachmentCount }),
+    })
+    await ticks()
+    expect(peer.rpc.writeDraft).toHaveBeenCalledTimes(3)
+    expect(view.getSnapshot()).toMatchObject({ status: 'error', failureKind: 'write', manualRetrying: true })
+    const second = peer.rpc.writeDraft.mock.calls[2]![0]
+    expect(contents(second).draft.text).toBe('保存原文与追加')
+    secondWrite.resolve({
+      ok: true,
+      value: peer.advance({ document: second.document, summary: second.summary, attachmentCount: second.attachmentCount }),
+    })
+    await retry
+    expect(view.getSnapshot()).toMatchObject({ status: 'synced' })
+    expect(view.getSnapshot().failureKind).toBeUndefined()
+    expect(view.getSnapshot().manualRetrying).toBeUndefined()
+    expect(contents(peer.current).draft.text).toBe('保存原文与追加')
+    const counts = { read: peer.rpc.readDraft.mock.calls.length, write: peer.rpc.writeDraft.mock.calls.length }
+    await vi.advanceTimersByTimeAsync(60000)
+    expect(peer.rpc.readDraft).toHaveBeenCalledTimes(counts.read)
+    expect(peer.rpc.writeDraft).toHaveBeenCalledTimes(counts.write)
+    expect(prompt).not.toHaveBeenCalled()
+  })
+
+  it('updates the failure phase in place and allows an immediate retry after each failure', async () => {
+    const peer = host()
+    const { prompt, shared, view, text } = await writeFailed(peer, '重复失败')
+    peer.rpc.readDraft.mockResolvedValueOnce({ ok: false, error: { code: 'session/invalid-draft' } })
+    await expect(shared.retry()).rejects.toThrow()
+    expect(view.getSnapshot()).toMatchObject({ status: 'error', failureKind: 'read' })
+    expect(view.getSnapshot().manualRetrying).toBeUndefined()
+    expect(peer.rpc.readDraft).toHaveBeenCalledTimes(2)
+    expect(peer.rpc.writeDraft).toHaveBeenCalledOnce()
+    peer.rpc.writeDraft.mockResolvedValueOnce({ ok: false, error: { code: 'session/invalid-draft' } })
+    await expect(shared.retry()).rejects.toThrow()
+    expect(view.getSnapshot()).toMatchObject({ status: 'error', failureKind: 'write' })
+    expect(view.getSnapshot().manualRetrying).toBeUndefined()
+    expect(peer.rpc.readDraft).toHaveBeenCalledTimes(3)
+    expect(peer.rpc.writeDraft).toHaveBeenCalledTimes(2)
+    await shared.retry()
+    expect(view.getSnapshot()).toMatchObject({ status: 'synced' })
+    expect(view.getSnapshot().failureKind).toBeUndefined()
+    expect(view.getSnapshot().manualRetrying).toBeUndefined()
+    expect(peer.rpc.readDraft).toHaveBeenCalledTimes(4)
+    expect(peer.rpc.writeDraft).toHaveBeenCalledTimes(3)
+    expect(contents(peer.current).draft.text).toBe(text)
+    await vi.advanceTimersByTimeAsync(60000)
+    expect(peer.rpc.readDraft).toHaveBeenCalledTimes(4)
+    expect(peer.rpc.writeDraft).toHaveBeenCalledTimes(3)
+    expect(prompt).not.toHaveBeenCalled()
+  })
+
+  it('classifies local storage failures and keeps their kind until the retry confirms', async () => {
+    const peer = host()
+    const { shell, prompt, shared, view } = await connected(peer)
+    const setItem = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('quota') })
+    shell.setDraft('本地存储失败')
+    setItem.mockRestore()
+    expect(view.getSnapshot()).toMatchObject({ status: 'error', failureKind: 'storage' })
+    expect(view.getSnapshot().manualRetrying).toBeUndefined()
+    const read = Promise.withResolvers<Awaited<ReturnType<typeof peer.rpc.readDraft>>>()
+    peer.rpc.readDraft.mockReturnValueOnce(read.promise)
+    const retry = shared.retry()
+    expect(view.getSnapshot()).toMatchObject({ status: 'error', failureKind: 'storage', manualRetrying: true })
+    read.resolve({ ok: true, value: peer.current })
+    await retry
+    expect(view.getSnapshot()).toMatchObject({ status: 'synced' })
+    expect(view.getSnapshot().failureKind).toBeUndefined()
+    expect(view.getSnapshot().manualRetrying).toBeUndefined()
+    expect(contents(peer.current).draft.text).toBe('本地存储失败')
+    expect(prompt).not.toHaveBeenCalled()
+  })
+
+  it.each(['denied write', 'authorization reset'] as const)(
+    'keeps the access revocation flow without draft failure progress (%s)', async (trigger) => {
+      const peer = host('已保存')
+      const { shell, hub, id, prompt, shared, view } = await connected(peer)
+      if (trigger === 'denied write') {
+        peer.rpc.writeDraft.mockResolvedValueOnce({ ok: false, error: { code: 'remote-access/denied' } })
+        shell.setDraft('无权保存')
+        await expect(hub.flushDraft(id)).rejects.toThrow()
+      } else hub.resetDraftAuthorization()
+      expect(view.getSnapshot()).toMatchObject({ status: 'error', failureKind: 'access' })
+      expect(view.getSnapshot().manualRetrying).toBeUndefined()
+      expect(shell.snapshot.draft).toBe('')
+      const reads = peer.rpc.readDraft.mock.calls.length
+      const writes = peer.rpc.writeDraft.mock.calls.length
+      await shared.retry()
+      expect(peer.rpc.readDraft).toHaveBeenCalledTimes(reads)
+      expect(peer.rpc.writeDraft).toHaveBeenCalledTimes(writes)
+      expect(view.getSnapshot()).toMatchObject({ status: 'error', failureKind: 'access' })
+      expect(prompt).not.toHaveBeenCalled()
+    })
+
+  it('does not invent read or write phases for an invalid Host draft frame', async () => {
+    const peer = host()
+    const { shell, hub, id, prompt, shared, view } = await connected(peer)
+    peer.rpc.writeDraft.mockResolvedValueOnce({ ok: true, value: { ...peer.current, sessionId: brandString<SessionId>('wrong') } })
+    shell.setDraft('非法帧')
+    await expect(hub.flushDraft(id)).rejects.toThrow()
+    expect(view.getSnapshot()).toMatchObject({ status: 'error', failureKind: 'other' })
+    expect(view.getSnapshot().manualRetrying).toBeUndefined()
+    await shared.retry()
+    expect(view.getSnapshot()).toMatchObject({ status: 'synced' })
+    expect(view.getSnapshot().failureKind).toBeUndefined()
+    expect(contents(peer.current).draft.text).toBe('非法帧')
+    expect(prompt).not.toHaveBeenCalled()
+  })
+
+  it.each(['read', 'write'] as const)(
+    'ignores a late %s receipt after the lifecycle ends and recovers cleanly', async (phase) => {
+      const peer = host()
+      const text = phase === 'read' ? '挂起后的草稿' : '写入回执迟到'
+      const { shell, hub, prompt, shared, view } = await writeFailed(peer, text)
+      const read = Promise.withResolvers<Awaited<ReturnType<typeof peer.rpc.readDraft>>>()
+      const write = Promise.withResolvers<Awaited<ReturnType<typeof peer.rpc.writeDraft>>>()
+      if (phase === 'read') peer.rpc.readDraft.mockReturnValueOnce(read.promise)
+      else peer.rpc.writeDraft.mockReturnValueOnce(write.promise)
+      const retry = shared.retry()
+      if (phase === 'write') await ticks()
+      expect(peer.rpc.writeDraft).toHaveBeenCalledTimes(phase === 'write' ? 2 : 1)
+      expect(view.getSnapshot()).toMatchObject({ status: 'error', failureKind: 'write', manualRetrying: true })
+      if (phase === 'read') hub.suspendDraftAuthorization()
+      else hub.resetDraftAuthorization()
+      expect(view.getSnapshot()).toMatchObject({ status: phase === 'read' ? 'local' : 'error' })
+      if (phase === 'write') expect(view.getSnapshot().failureKind).toBe('access')
+      else expect(view.getSnapshot().failureKind).toBeUndefined()
+      expect(view.getSnapshot().manualRetrying).toBeUndefined()
+      if (phase === 'write') expect(shell.snapshot.draft).toBe('')
+      if (phase === 'read') read.resolve({ ok: true, value: peer.current })
+      else {
+        const request = peer.rpc.writeDraft.mock.calls[1]![0]
+        write.resolve({
+          ok: true,
+          value: peer.advance({ document: request.document, summary: request.summary, attachmentCount: request.attachmentCount }),
+        })
+      }
+      await retry.catch(() => {})
+      expect(view.getSnapshot()).toMatchObject({ status: phase === 'read' ? 'local' : 'error' })
+      expect(view.getSnapshot().manualRetrying).toBeUndefined()
+      expect(peer.rpc.writeDraft).toHaveBeenCalledTimes(phase === 'write' ? 2 : 1)
+      expect(prompt).not.toHaveBeenCalled()
+      peer.rpc.readDraft.mockResolvedValue({ ok: true, value: peer.current })
+      hub.authorizeDraftOwner('local-owner')
+      await shell.sharedDraft!.flush()
+      expect(view.getSnapshot()).toMatchObject({ status: 'synced' })
+      expect(view.getSnapshot().failureKind).toBeUndefined()
+      expect(view.getSnapshot().manualRetrying).toBeUndefined()
+      if (phase === 'read') expect(contents(peer.current).draft.text).toBe(text)
+      expect(prompt).not.toHaveBeenCalled()
+    })
+
+  it('ends a manual retry on a higher-priority conflict without exposing a failure kind', async () => {
+    const peer = host('初始稿')
+    const { prompt, shared, view } = await writeFailed(peer, '本地改写')
+    const read = Promise.withResolvers<Awaited<ReturnType<typeof peer.rpc.readDraft>>>()
+    peer.rpc.readDraft.mockReturnValueOnce(read.promise)
+    const retry = shared.retry()
+    expect(view.getSnapshot()).toMatchObject({ status: 'error', failureKind: 'write', manualRetrying: true })
+    peer.emit(peer.advance({ document: documentOf('远端改写') }))
+    await ticks()
+    expect(view.getSnapshot()).toMatchObject({ status: 'conflict' })
+    expect(view.getSnapshot().failureKind).toBeUndefined()
+    expect(view.getSnapshot().manualRetrying).toBeUndefined()
+    read.resolve({ ok: true, value: peer.current })
+    await retry.catch(() => {})
+    expect(view.getSnapshot()).toMatchObject({ status: 'conflict' })
+    expect(view.getSnapshot().failureKind).toBeUndefined()
+    expect(view.getSnapshot().manualRetrying).toBeUndefined()
+    expect(peer.rpc.writeDraft).toHaveBeenCalledOnce()
+    expect(prompt).not.toHaveBeenCalled()
+  })
+
 })
 
 it.each([true, false])('opens the shared input before editing (blank=%s) and writes the exact UTF-16 reference', async (blank) => {

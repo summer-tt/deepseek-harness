@@ -18,13 +18,19 @@ const MAX_SAVE_DELAY = 2000
 
 // Explicit callers must still wait for a confirmed revision. Waiting is not a transport failure.
 class DraftPending extends Error {}
+// A Host response failed local draft validation rather than the read or write transport.
+class InvalidDraft extends Error {}
 
 interface Conflict { local: string; remote: string; sent: boolean; addition?: string; localFiles: string[]; remoteFiles: string[] }
+type FailureKind = 'read' | 'write' | 'storage' | 'access' | 'other'
+interface ManualRetry { promise: Promise<void> }
 interface View {
   reveal?: number
   recovering?: boolean
   pending?: { id?: DraftAttachmentId; name: string; key: string; loaded: number; size: number; missing: boolean }[]
   status: 'synced' | 'syncing' | 'local' | 'conflict' | 'uploading' | 'unknown' | 'error'
+  failureKind?: FailureKind
+  manualRetrying?: boolean
   viewers: number
   conflict?: Conflict
 }
@@ -90,6 +96,10 @@ export class SharedDraft {
   private queue = false
   private stopped = false
   private storageError = false
+  private failureKind: FailureKind | undefined
+  private manualRetry: ManualRetry | undefined
+  private autoRetrying = false
+  private autoAttempt = 0
   private readonly unsubscribe: () => void
   private readonly files: SharedFiles
   private sending: Pending | undefined
@@ -114,7 +124,7 @@ export class SharedDraft {
   constructor(private readonly sessionId: SessionId, private readonly shell: SessionInputShell, private readonly rpc: DraftRemote,
     registry: () => AttachmentRegistry, private readonly ctx?: Context,
     private readonly retryGate?: { host: string; pending: Set<string> }) {
-    this.files = new SharedFiles(sessionId, rpc, registry, () => { this.storageError = true; this.show('error') })
+    this.files = new SharedFiles(sessionId, rpc, registry, () => { this.storageFailed() })
     this.unsubscribe = shell.state.subscribe(() => { this.change() })
   }
 
@@ -275,7 +285,7 @@ export class SharedDraft {
       this.legacy = true
       this.base = { version: 0, document: '' }
       this.show('local')
-    }).catch(() => { if (!probe.signal.aborted) this.show('error') })
+    }).catch(() => { if (!probe.signal.aborted) { this.failureKind = 'read'; this.show('error') } })
   }
 
   private async openLocal(signal: AbortSignal): Promise<void> {
@@ -307,7 +317,7 @@ export class SharedDraft {
         try {
           const raw = localStorage.getItem(key)
           if (raw) this.recovered = { key, raw }
-        } catch { this.storageError = true }
+        } catch { this.storageFailed() }
       }
       this.legacy = false
       this.checkingLegacy = false
@@ -402,14 +412,14 @@ export class SharedDraft {
   private validate(frame: DraftFrame): DraftFrame {
     if (this.scope && this.files.generation !== frame.generation) {
       this.revoke()
-      throw new Error('Draft generation changed')
+      throw new InvalidDraft('Draft generation changed')
     }
     if (frame.sessionId !== this.sessionId || !Number.isSafeInteger(frame.version) || frame.version < 0) {
-      throw new Error('Invalid draft identity')
+      throw new InvalidDraft('Invalid draft identity')
     }
     const doc = decode(frame.document)
     if (frame.configured && frame.document) doc.configured = true
-    if (doc.attachments.length !== frame.attachmentCount) throw new Error('Invalid attachment count')
+    if (doc.attachments.length !== frame.attachmentCount) throw new InvalidDraft('Invalid attachment count')
     return { ...frame, document: encode(doc) }
   }
 
@@ -424,12 +434,13 @@ export class SharedDraft {
     if (signal.aborted) return
     this.disconnect()
     this.reconnectAllowed = !!this.owner && !this.stopped
+    if (error !== undefined) this.failureKind = error instanceof InvalidDraft ? 'other' : 'read'
     if (error !== undefined && !temporaryDraftFailure(error)) {
       this.recovery.clear()
       this.show('error')
       return
     }
-    if (this.reconnectAllowed) this.recovery.schedule(() => { this.connect() })
+    if (this.reconnectAllowed) this.recovery.schedule(() => { this.autoRetrying = true; this.autoAttempt += 1; this.connect() })
     this.show('local')
   }
 
@@ -438,11 +449,14 @@ export class SharedDraft {
     this.reconnectAllowed = false
     this.disconnect()
     this.recovery.clear()
+    this.failureKind = undefined
     this.show('local')
   }
 
   private disconnect(): void {
     this.initialized = false
+    this.endManualRetry()
+    this.endAutoRetry()
     this.files.imageReceiptReuse = false
     this.stopReader()
     this.stashRecovery.clear()
@@ -476,6 +490,7 @@ export class SharedDraft {
     this.base = { version: -1, document: '' }
     if (!this.shell.editingQueue) this.display(this.local)
     this.files.clear()
+    this.failureKind = 'access'
     this.show('error')
   }
 
@@ -544,7 +559,7 @@ export class SharedDraft {
           this.display(this.local)
         }
       }
-    } catch { this.storageError = true }
+    } catch { this.storageFailed() }
   }
 
   private save(): void {
@@ -562,14 +577,18 @@ export class SharedDraft {
       this.recovered = undefined
       if (!this.sessionId.startsWith('zr~')) localStorage.setItem(`dsh.draft-migrated.${this.sessionId}`, '1')
       this.storageError = false
-    } catch { this.storageError = true }
+      if (this.failureKind === 'storage' && this.manualRetry === undefined) this.failureKind = undefined
+    } catch { this.storageFailed() }
   }
 
   private show(status: View['status']): void {
     if (status === 'synced' && this.dirty) status = 'syncing'
     if (status === 'synced' || this.conflict || this.sending) this.cancelSave()
     if (this.controller && (this.conflict || this.sending || (status === 'synced' && !this.incomplete && !this.dirty))) this.recovery.clear()
-    const recovering = (this.recovery.pending || this.admission.pending) && !this.storageError && !this.sending && !this.conflict
+    if (status === 'synced' || status === 'error' || this.storageError || this.sending || this.conflict
+      || (this.legacy && status === 'local')) this.autoRetrying = false
+    const recovering = (this.recovery.pending || this.admission.pending || this.autoRetrying)
+      && !this.storageError && !this.sending && !this.conflict
     if (recovering) status = !this.latest || this.base.version < 0 || this.recovery.prolonged
       || this.admission.prolonged || !navigator.onLine ? 'local' : 'syncing'
     const viewers = this.latest?.viewers ?? 0
@@ -587,8 +606,29 @@ export class SharedDraft {
         localFiles: this.local.attachments.map(f => f.name), remoteFiles: remote.attachments.map(f => f.name),
         ...(extra ? { addition: extra.draft.text } : {}),
       } })
-    } else this.view.set({ status: this.sending ? 'unknown' : this.storageError ? 'error'
-      : status === 'synced' && this.incomplete ? 'uploading' : status, viewers, pending, ...(recovering ? { recovering } : {}) })
+      return
+    }
+    const manual = this.manualRetry
+    let next: View['status']
+    if (this.sending) next = 'unknown'
+    else if (this.storageError || (manual !== undefined && this.failureKind !== undefined)) next = 'error'
+    else if (status === 'synced' && this.incomplete) next = 'uploading'
+    else next = status
+    if (next === 'synced' || (this.legacy && next === 'local' && !this.storageError && !this.incomplete)) {
+      this.failureKind = undefined
+    }
+    let failureKind: FailureKind | undefined
+    if (!this.sending) {
+      if (this.storageError) failureKind = 'storage'
+      else if (next === 'error') failureKind = this.failureKind ?? 'other'
+      else if (next !== 'synced') failureKind = this.failureKind
+    }
+    this.view.set({
+      status: next, viewers, pending,
+      ...(recovering ? { recovering } : {}),
+      ...(failureKind !== undefined ? { failureKind } : {}),
+      ...(manual !== undefined && next !== 'unknown' ? { manualRetrying: true } : {}),
+    })
   }
 
   private display(doc: Document): void {
@@ -716,20 +756,44 @@ export class SharedDraft {
     this.recovery.schedule(() => {
       if (this.stopped || signal.aborted || this.sending || this.conflict) return
       if (this.busy) { this.deferSave(signal); return }
+      const attempt = ++this.autoAttempt
+      this.autoRetrying = true
       // Reconcile lost acknowledgements and concurrent edits before continuing. Never call submit here.
       void this.refresh(signal).then(() => {
-        if (signal.aborted || this.sending || this.conflict) return
-        if (this.busy) { this.deferSave(signal); return }
+        if (this.autoAttempt !== attempt) return
+        if (signal.aborted || this.sending || this.conflict || this.busy) {
+          this.endAutoRetry()
+          if (!signal.aborted && !this.sending && !this.conflict) this.deferSave(signal)
+          return
+        }
         if (this.dirty || this.incomplete) void this.flush().catch(() => {})
-      }, (error: unknown) => { this.saveFailed(signal, error) })
+      }, (error: unknown) => { if (this.autoAttempt === attempt) this.saveFailed(signal, error, 'read') })
     })
   }
 
-  private saveFailed(signal: AbortSignal, error: unknown): void {
+  private saveFailed(signal: AbortSignal, error: unknown, kind: FailureKind): void {
     if (signal.aborted || this.conflict) return
+    this.endManualRetry()
+    this.endAutoRetry()
+    this.failureKind = error instanceof InvalidDraft ? 'other' : kind
     if (temporaryDraftFailure(error)) this.deferSave(signal)
     else { this.cancelSave(); this.recovery.clear() }
     this.show('error')
+  }
+
+  private endManualRetry(): void { this.manualRetry = undefined }
+
+  private endAutoRetry(): void {
+    this.autoAttempt += 1
+    this.autoRetrying = false
+  }
+
+  private storageFailed(): void {
+    this.storageError = true
+    this.failureKind = 'storage'
+    this.endManualRetry()
+    this.endAutoRetry()
+    if (!this.sending) this.show('error')
   }
 
   private async receive(frame: DraftFrame, signal: AbortSignal): Promise<void> {
@@ -741,6 +805,8 @@ export class SharedDraft {
     if (this.sending && frame.version > this.sending.version) {
       // A newer accepted revision cannot prove what happened to this particular input.
       this.conflict = frame
+      this.endManualRetry()
+      this.failureKind = undefined
       this.save()
       this.show('conflict')
       return
@@ -762,8 +828,12 @@ export class SharedDraft {
       const sent = (frame.sentVersion ?? -1) >= Math.max(0, this.base.version)
       const merged = sent || this.conflict || (this.base.version < 0 && frame.document) ? undefined
         : merge(decode(this.base.document), this.local, remote)
-      if (!merged) this.conflict = frame
-      else {
+      if (!merged) {
+        this.conflict = frame
+        this.endManualRetry()
+        this.failureKind = undefined
+        this.show('conflict')
+      } else {
         if (encode(merged) !== encode(this.local)) this.display(merged)
         this.local = merged
         this.base = frame
@@ -931,7 +1001,7 @@ export class SharedDraft {
       if (waiting.length && !this.stopped) return
       if (this.incomplete || (this.sending && !this.retrying)) throw new DraftPending('Draft is pending')
     }).catch((error: unknown) => {
-      if (!(error instanceof DraftPending)) this.saveFailed(signal, error)
+      if (!(error instanceof DraftPending)) this.saveFailed(signal, error, 'write')
       throw error
     })
     signal.throwIfAborted()
@@ -1010,6 +1080,8 @@ export class SharedDraft {
           // An explicit replacement must not silently merge keystrokes entered while the RPC was pending.
           if (this.dirty && frame.document !== encode(this.local)) {
             this.latest = this.conflict = frame
+            this.endManualRetry()
+            this.failureKind = undefined
             this.save()
             this.show('conflict')
             return
@@ -1050,6 +1122,8 @@ export class SharedDraft {
       begin: (requestId) => {
         signal.throwIfAborted()
         if (this.dirty || this.base.version !== version || this.latest?.version !== version) throw new Error('Draft changed before submission')
+        this.endManualRetry()
+        this.endAutoRetry()
         this.sending = { requestId, version, mode, ...(turn === undefined ? {} : { turn }) }
         this.save()
       },
@@ -1087,22 +1161,91 @@ export class SharedDraft {
    * Recheck the Host before resubmitting an unchanged pending revision or flushing unsaved edits.
    * @returns A promise covering reconciliation and any flush, without waiting for a resubmitted prompt's receipt.
    */
-  async retry(): Promise<void> {
+  retry(): Promise<void> {
+    if (this.manualRetry) return this.manualRetry.promise
     if (!this.controller && this.owner && !this.stopped && this.reconnectAllowed) {
-      this.connect()
-      return this.ready
+      return this.startManualRetry(entry => this.reconnectAndFlush(entry))
     }
     const signal = this.controller?.signal
-    if (!signal || this.busy) return
-    if (this.legacy) {
-      this.save()
-      await this.restoreFiles(signal)
-      signal.throwIfAborted()
-      this.show('local')
-      return this.flush()
+    if (!signal || this.busy) return Promise.resolve()
+    if (this.legacy) return this.startManualRetry(() => this.retryLegacy(signal))
+    if (this.sending) return this.retrySubmission(signal)
+    return this.startManualRetry(entry => this.retryShared(entry, signal))
+  }
+
+  private startManualRetry(run: (entry: ManualRetry) => Promise<void>): Promise<void> {
+    const prior = this.view.getSnapshot()
+    if (this.failureKind === undefined && prior.failureKind !== undefined) this.failureKind = prior.failureKind
+    const entry: ManualRetry = { promise: Promise.resolve() }
+    this.manualRetry = entry
+    this.endAutoRetry()
+    this.show(this.legacy ? 'local' : 'syncing')
+    const promise = run(entry).then(
+      () => { this.settleManualRetry(entry) },
+      (error: unknown) => { this.settleManualRetry(entry, error); throw error },
+    )
+    entry.promise = promise
+    return promise
+  }
+
+  private settleManualRetry(entry: ManualRetry, error?: unknown): void {
+    if (this.manualRetry !== entry) return
+    this.manualRetry = undefined
+    if (error === undefined) {
+      const confirmed = !this.storageError && !this.conflict && !this.sending
+        && (this.legacy ? !this.incomplete : !!this.controller && this.base.version >= 0 && !this.dirty && !this.incomplete)
+      if (confirmed) {
+        this.failureKind = undefined
+        this.show(this.legacy ? 'local' : 'synced')
+      } else if (this.failureKind !== undefined || this.conflict || this.sending || this.storageError) {
+        this.show('error')
+      } else if (this.legacy) this.show('local')
+      else if (this.incomplete) this.show('uploading')
+      else this.show('syncing')
+      return
     }
+    if (error instanceof DraftPending || (error instanceof Error && error.name === 'AbortError')) {
+      if (this.failureKind !== undefined) this.show('error')
+      else if (!this.legacy && this.dirty) this.show('syncing')
+      else this.show('local')
+      return
+    }
+    this.failureKind = 'other'
+    this.show('error')
+  }
+
+  private async reconnectAndFlush(entry: ManualRetry): Promise<void> {
+    this.connect()
+    const ready = this.ready
+    await ready
+    if (this.manualRetry !== entry) return
+    const signal = this.controller?.signal
+    if (!signal) return
+    signal.throwIfAborted()
+    if (this.sending || this.conflict) return
+    await this.flush()
+  }
+
+  private async retryLegacy(signal: AbortSignal): Promise<void> {
+    this.save()
+    await this.restoreFiles(signal)
+    signal.throwIfAborted()
+    this.show('local')
+    await this.flush()
+  }
+
+  private async retryShared(entry: ManualRetry, signal: AbortSignal): Promise<void> {
     this.recovery.clear(false)
-    try { await this.refresh(signal) } catch (error) { this.saveFailed(signal, error); throw error }
+    try { await this.refresh(signal) } catch (error) { this.saveFailed(signal, error, 'read'); throw error }
+    if (this.manualRetry !== entry) return
+    signal.throwIfAborted()
+    if (this.sending || this.conflict) return
+    await this.flush()
+  }
+
+  private async retrySubmission(signal: AbortSignal): Promise<void> {
+    this.recovery.clear(false)
+    try { await this.refresh(signal) } catch (error) { this.saveFailed(signal, error, 'read'); throw error }
     if (this.sending && !this.dirty && !this.conflict && this.sending.version === this.base.version) {
       this.retrying = true
       this.shell.submit(this.sending.mode)

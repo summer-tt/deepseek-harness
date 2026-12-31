@@ -60,6 +60,7 @@
   },
   "devDependencies": {
     "@deepseek-ai/dsh-shared-texture": "workspace:*",
+    "@deepseek-ai/dsh-session-reference": "workspace:*",
     "@deepseek-ai/dsh-brand": "workspace:*",
     "@deepseek-ai/dsh-app-boot": "workspace:*",
     "@deepseek-ai/dsh-api-session-controller": "workspace:*",

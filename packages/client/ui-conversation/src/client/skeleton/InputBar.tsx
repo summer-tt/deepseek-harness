@@ -59,6 +59,11 @@ const QUEUE_EDIT_ERRORS = {
   turn: 'queue.editTurnEnded', storage: 'queue.editStorage', image: 'image.unsupportedType',
 } as const
 
+const DRAFT_FAILURE_MESSAGES = {
+  read: 'shared.errorRead', write: 'shared.errorWrite', storage: 'shared.errorStorage',
+  access: 'shared.errorAccess', other: 'shared.error',
+} as const
+
 /** Delivery feedback and recovery for queue edits that need attention. */
 function QueueEditNotice({ state, actions, canRecover, missingImages, t }: PropsLocale<'conversation'> & {
   state: QueueEditView
@@ -102,6 +107,16 @@ function QueueEditNotice({ state, actions, canRecover, missingImages, t }: Props
 const SEND_PROGRESS_DELAY_MS = 250
 const DRAFT_NOTICE_DELAY_MS = 5000
 
+/** Rotating progress glyph shared by sending and manual draft retry. */
+function ProgressSpinner({ size = 16 }: { size?: number }) {
+  return (
+    <svg className={css.sendingSpinner} viewBox="0 0 16 16" width={size} height={size} aria-hidden="true">
+      <circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" strokeOpacity="0.35" strokeWidth="2" />
+      <path d="M8 2a6 6 0 0 1 6 6" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+    </svg>
+  )
+}
+
 /**
  * Show decisions immediately and keep transient connection failures quiet.
  * @param props - Shared draft, native file recovery state, retry callback and translations.
@@ -116,7 +131,8 @@ export function SharedDraftIndicator({ draft, t, upload, retryUploads, offline =
 }) {
   const subscribe = useCallback((listener: () => void) => draft.view.subscribe(listener), [draft])
   const view = useSyncExternalStore(subscribe, () => draft.view.getSnapshot())
-  const { viewers, conflict, pending, recovering } = view
+  const { viewers, conflict, pending, recovering, failureKind } = view
+  const manual = view.manualRetrying === true
   const uploadRetry = upload && !recovering && (view.status === 'synced' || (draft.legacy && view.status === 'local'))
   const status = uploadRetry ? upload : view.status
   const root = useRef<HTMLDivElement>(null)
@@ -127,18 +143,23 @@ export function SharedDraftIndicator({ draft, t, upload, retryUploads, offline =
   const decision = status === 'conflict' || status === 'unknown'
   const attention = decision || view.reveal ? `${status}:${view.reveal ?? 0}` : missing ? `missing:${missing.key}` : undefined
   // Recovery can alternate between local and syncing. Time the whole incident.
-  const interrupted = recovering || uploadRetry || status === 'error' || status === 'local'
+  const interrupted = manual || recovering || uploadRetry || status === 'error' || status === 'local'
   const [prolonged, setProlonged] = useState(false)
   useEffect(() => {
+    if (manual) {
+      // Keep the incident visible across retry stages and a repeated failure.
+      setProlonged(true)
+      return
+    }
     if (!interrupted) {
       setProlonged(false)
       return
     }
     const timer = setTimeout(() => { setProlonged(true) }, DRAFT_NOTICE_DELAY_MS)
     return () => { clearTimeout(timer) }
-  }, [interrupted])
-  const visible = offline || !!attention || (interrupted && prolonged)
-  const noticeOnly = offline && !attention && !pending?.length && !uploadRetry && status !== 'error'
+  }, [manual, interrupted])
+  const visible = offline || !!attention || manual || (interrupted && prolonged)
+  const noticeOnly = !manual && offline && !attention && !pending?.length && !uploadRetry && status !== 'error'
   const [mode, setMode] = useState<'manual' | 'auto'>()
   const lastAlert = useRef<string | undefined>(undefined)
   const open = visible && !noticeOnly && mode !== undefined
@@ -148,6 +169,12 @@ export function SharedDraftIndicator({ draft, t, upload, retryUploads, offline =
   useLayoutEffect(() => {
     // A retry may pass through syncing repeatedly before the same failure returns.
     // Keep user-opened details live and only announce each incident once.
+    if (manual) {
+      // Keep opened details live through the retry and a repeated failure.
+      setMode(current => current === 'auto' ? 'manual' : current)
+      setFeedback('')
+      return
+    }
     if (!attention) {
       if (status === 'synced') lastAlert.current = undefined
       setMode(current => !visible || noticeOnly || current === 'auto' ? undefined : current)
@@ -156,7 +183,7 @@ export function SharedDraftIndicator({ draft, t, upload, retryUploads, offline =
       setMode(current => current ?? 'auto')
     }
     setFeedback('')
-  }, [attention, status, visible, noticeOnly])
+  }, [attention, status, visible, noticeOnly, manual])
   useLayoutEffect(() => {
     const surface = panel.current
     const anchor = root.current
@@ -226,27 +253,48 @@ export function SharedDraftIndicator({ draft, t, upload, retryUploads, offline =
   }, [draft, run])
   const copy = useCallback(() => { if (conflict) run(() => navigator.clipboard.writeText(conflict.local), t('shared.copied')) }, [conflict, run, t])
   const retry = useCallback(() => {
+    if (manual) return
     if (upload) retryUploads()
     if (!uploadRetry) run(() => draft.retry())
-  }, [draft, run, upload, uploadRetry, retryUploads])
+  }, [draft, run, upload, uploadRetry, retryUploads, manual])
   // Legacy Hosts use the composer's native upload progress and retry controls.
-  if (!offline && draft.legacy && status === 'local' && !pending?.length && !uploadRetry) return null
-  const message = t(conflict?.sent ? 'shared.sent' : decision ? `shared.${status}` : missing ? 'shared.missing'
-    : offline ? status === 'error' ? 'shared.error' : 'shared.offline'
-      : uploadRetry ? 'shared.uploadRetry' : recovering ? 'shared.recovering' : `shared.${status}`)
+  if (!offline && !manual && draft.legacy && status === 'local' && !pending?.length && !uploadRetry) return null
+  const failure = DRAFT_FAILURE_MESSAGES[failureKind ?? 'other']
+  const message = ((): string => {
+    if (conflict?.sent) return t('shared.sent')
+    if (decision) return t(`shared.${status}`)
+    if (missing) return t('shared.missing')
+    if (manual || status === 'error') return t(failure)
+    if (offline) return t('shared.offline')
+    if (uploadRetry) return t('shared.uploadRetry')
+    if (recovering) return t('shared.recovering')
+    return t(`shared.${status}`)
+  })()
   const label = viewers > 1 ? `${message} · ${t('shared.others')} ${viewers - 1}` : message
+  const tone = decision ? status
+    : manual || status === 'error' ? 'error'
+      : offline || missing ? 'local'
+        : status
+  const showRetry = manual || (!offline && !retryDisabled
+    && (uploadRetry || recovering || ['local', 'unknown', 'uploading', 'error'].includes(status)))
   return <div ref={root} className={css.draftStatus} hidden={!visible} data-draft-status={status}
-    data-draft-tone={(offline || missing) && !decision && status !== 'error' ? 'local' : status} data-composer-overlay>
+    data-draft-tone={tone} data-draft-retrying={manual ? '' : undefined} data-composer-overlay>
     {noticeOnly && <div className={css.draftIndicator} role="status"><IconWarningOutlineRegular size={16} />{message}</div>}
     {visible && !noticeOnly && <button ref={trigger} type="button" className={css.draftIndicator} data-draft-indicator
       aria-expanded={open} aria-controls={open ? panelId : undefined}
       onMouseDown={(event) => { event.preventDefault() }} onClick={() => { setMode(open ? undefined : 'manual') }}>
       <IconWarningOutlineRegular size={16} />
-      <span aria-live="polite">{message}</span>
+      <span className={css.draftMessage} aria-live="polite">
+        {message}
+        {manual && <>{' '}<span className={css.retrying} data-draft-progress>
+          <ProgressSpinner size={12} />
+          {t('shared.retrying')}
+        </span></>}
+      </span>
       <strong>{t('shared.details')}</strong>
     </button>}
     {open && <div ref={panel} id={panelId} className={css.draftPanel}>
-      <div role="status">{label}{feedback && <span> · {feedback}</span>}</div>
+      <div role="status">{label}{!manual && feedback && <span> · {feedback}</span>}</div>
       {pending?.map(file => <div key={file.key} className={css.draftActions}>
         <span>{file.name}</span><progress max={file.size || 1} value={file.loaded} />
         {file.missing && <Button size="sm" value={file.key} onClick={remove}>{t('shared.remove')}</Button>}
@@ -263,7 +311,8 @@ export function SharedDraftIndicator({ draft, t, upload, retryUploads, offline =
           <Button size="sm" value="remote" onClick={choose}>{t('shared.discard')}</Button>
         </div>
       </div>}
-      {!offline && !retryDisabled && (uploadRetry || recovering || ['local', 'unknown', 'uploading', 'error'].includes(status)) && <Button size="sm" onClick={retry}>
+      {showRetry && <Button size="sm" data-draft-retry disabled={manual} aria-busy={manual || undefined}
+        icon={manual ? <ProgressSpinner /> : undefined} onClick={retry}>
         {t(status === 'unknown' ? 'shared.retrySend' : 'shared.retry')}
       </Button>}
     </div>}
@@ -928,10 +977,7 @@ export const InputBar = memo(function InputBar({
                     onClick={onPrimary}
                   >
                     {waiting ? <IconCloseOutlineRegular size={16} /> : showSendProgress ? (
-                      <svg className={css.sendingSpinner} viewBox="0 0 16 16" width="16" height="16" aria-hidden>
-                        <circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" strokeOpacity="0.35" strokeWidth="2" />
-                        <path d="M8 2a6 6 0 0 1 6 6" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
-                      </svg>
+                      <ProgressSpinner />
                     ) : primaryRetries ? (
                       <IconTriangleRightFillRegular size={16} className={css.continueIcon} />
                     ) : <SendIcon />}

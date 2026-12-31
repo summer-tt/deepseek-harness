@@ -89,6 +89,27 @@
 .draftIndicator:not(button) { cursor: default; }
 .draftIndicator strong { font-weight: 500; text-decoration: underline; }
 
+.draftMessage {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 8px;
+  min-width: 0;
+}
+
+.retrying {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  color: var(--dsw-alias-label-secondary);
+  white-space: nowrap;
+}
+
+.draftIndicator .sendingSpinner {
+  color: inherit;
+}
+
 @media (any-pointer: coarse) {
   .draftIndicator, .draftPanel button { min-height: 40px; }
 }

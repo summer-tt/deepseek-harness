@@ -4,7 +4,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { DesktopHostFatalError, DesktopHostProcess, DesktopHostUncleanExitError, QUIT_INSPECTION_DEADLINE_MS, type DesktopHostChannel } from '../src/host-process.ts'
+import type { SessionHistoryRecord } from '@deepseek-ai/dsh-api-session-controller/types'
 import { SessionId } from '@deepseek-ai/dsh-session/types'
+import { formatSessionIdentityMention, formatSessionReferenceMention } from '@deepseek-ai/dsh-session-reference/grammar'
 import { OperationJournal } from '../src/operation-journal.ts'
 import { readOperationHistory } from '../src/operation-history.ts'
 import { renderCrashReport } from '../src/crash-report.ts'
@@ -101,6 +103,38 @@ process.on('message', message => {
 process.send({ type: 'starting', runId: 'c254ab28-97c9-4382-95e6-2db9c66f98c8' })
 `
 
+const referenceIdentity = SessionId('session-a')
+const referenceContext = SessionId('session-b')
+const referenceTail = '尾注：合成引文乙'
+
+function referenceQuotes(text: string): { start: number; end: number }[] {
+  const start = text.indexOf(referenceTail)
+  return [{ start: 0, end: 5 }, { start, end: start + referenceTail.length }]
+}
+
+function referenceRecords(serverId?: string): SessionHistoryRecord[] {
+  const target = (sessionId: SessionId) => serverId === undefined ? sessionId : SessionId(`zr~${serverId}~${sessionId}`)
+  const referenceText = `合成引文甲：合成前缀\n请对比 ${formatSessionIdentityMention({ sessionId: target(referenceIdentity), label: '项目 A' })} 与快照 ${formatSessionReferenceMention({ sessionId: target(referenceContext), label: '快照 B' })} 后文😀\n${referenceTail}`
+  const admittedText = `合成引文甲：合成前缀\n请对比 <session-identity>${JSON.stringify({ label: '项目 A', sessionId: target(referenceIdentity), hint: 'No snapshot. If history is needed, ask the user to cite with @@.' })}</session-identity> 与快照 @快照 B 后文😀\n${referenceTail}`
+  const nonUserText = `非用户上下文：${formatSessionIdentityMention({ sessionId: referenceIdentity, label: '项目 A' })}`
+  return [
+    { type: 'event', event: { type: 'agent/inbox/spliced', seq: 0, time: 1, data: { target: 'next-turn', start: 0, removedCount: 0,
+      inserted: [{ id: 'msg-ref-0001', role: 'user', source: { kind: 'user', rpcId: 'rpc-ref-0001' },
+        content: [{ type: 'text', text: referenceText, quoteRanges: referenceQuotes(referenceText) }] }] } } },
+    { type: 'event', event: { type: 'user/message', seq: 1, time: 2, surfaceOp: 'append', data: {
+      id: 'msg-ref-0001', role: 'user', source: { kind: 'user', rpcId: 'rpc-ref-0001' },
+      content: [{ type: 'text', text: admittedText, quoteRanges: referenceQuotes(admittedText) }] } } },
+    { type: 'event', event: { type: 'user/message', seq: 2, time: 3, surfaceOp: 'append', data: {
+      id: 'msg-ref-0002', role: 'user', source: { kind: 'session-reference' },
+      content: [{ type: 'text', text: nonUserText }] } } },
+  ]
+}
+
+function referencePaddingRecord(): SessionHistoryRecord {
+  return { type: 'event', event: { type: 'synthetic/padding', seq: 3, time: 4, ignorable: true,
+    data: { padding: '🔍数据'.repeat(30_000) } } }
+}
+
 const CHUNK_HOST = `
 import { createHash } from 'node:crypto'
 import { writeFileSync } from 'node:fs'
@@ -115,6 +149,8 @@ const text = '🔍数据'.repeat(160000)
 const first = record(0, 'first')
 const valid = page([first, record(1, text)])
 const gap = page([first, record(2, text)])
+const baseReferenceRecords = ${JSON.stringify(referenceRecords())}
+let referencePage
 process.on('message', message => {
   const { type, requestId, sessionId, historyChunk: chunk } = message
   if (type === 'desktop-auth') {
@@ -136,8 +172,12 @@ process.on('message', message => {
   const next = offset > 0
   const header = { version: 1, id: mode === 'header' && next ? 'foreign' : sessionId, createdAt: 0, isSeeded: false }
   const generation = mode === 'version' && next ? 'replacement' : version
-  const meta = { cursor: 1, header, previousHistoryVersion: 'prior', unchangedBeforeSeq: 1,
-    ...(relay ? { historyVersion: generation, hasMore: false } : { version: generation, liveCursor: 1 }) }
+  const referenceMode = mode === 'references' || mode === 'references-ordinary'
+  if (mode === 'references-ordinary') {
+    return send({ cursor: 2, header, historyVersion: version, hasMore: false, records: baseReferenceRecords })
+  }
+  const meta = { cursor: referenceMode ? 3 : 1, header, previousHistoryVersion: 'prior', unchangedBeforeSeq: 1,
+    ...(relay ? { historyVersion: generation, hasMore: false } : { version: generation, liveCursor: referenceMode ? 3 : 1 }) }
   if (mode === 'legacy') return send({ ...meta, records: [first, record(1, 'last')] })
   if (mode === 'legacy-large') return send({ ...meta, records: [first, record(1, text)] })
   if (!chunk || chunk.version !== (next ? version : undefined)) return send(undefined)
@@ -160,7 +200,11 @@ process.on('message', message => {
       return
     }
   }
-  const { bytes, sha256 } = mode === 'gap' ? gap : valid
+  if (mode === 'references') {
+    referencePage ??= page([...baseReferenceRecords, { type: 'event', event: { type: 'synthetic/padding', seq: 3, time: 4,
+      ignorable: true, data: { padding: '🔍数据'.repeat(30000) } } }])
+  }
+  const { bytes, sha256 } = mode === 'references' ? referencePage : mode === 'gap' ? gap : valid
   const data = bytes.subarray(offset, offset + 131071).toString('base64')
   send({ ...meta, historyChunk: {
     offset: mode === 'offset' && next ? offset + 1 : offset,
@@ -279,6 +323,43 @@ describe('private history chunks over child IPC', () => {
     } finally { abort.abort() }
     await expect(pending).resolves.toBeUndefined()
     await vi.waitFor(() => { expect(readFileSync(join(runtime, 'cancelled'), 'utf8')).toBe(readFileSync(join(runtime, 'continuation'), 'utf8')) })
+  })
+
+  it('projects relayed references after reassembling a chunked page and preserves non-user records', async () => {
+    const host = hostProcess(projectWithHost(CHUNK_HOST))
+    await host.start()
+    const value = await host.relayHistoryPage(id('references'), scope, 3, 4)
+    expect(value).toEqual({
+      historyVersion: 'current',
+      header: { version: 1, id: id('references'), createdAt: 0, isSeeded: false },
+      records: [...referenceRecords(scope.serverId), referencePaddingRecord()],
+      cursor: 3,
+      hasMore: false,
+      previousHistoryVersion: 'prior',
+      unchangedBeforeSeq: 1,
+    })
+  })
+
+  it('leaves an ordinary relay page and a local chunked window with native references unchanged', async () => {
+    const host = hostProcess(projectWithHost(CHUNK_HOST))
+    await host.start()
+    const ordinary = await host.relayHistoryPage(id('references-ordinary'), scope, 2, 3)
+    expect(ordinary).toEqual({
+      cursor: 2,
+      header: { version: 1, id: id('references-ordinary'), createdAt: 0, isSeeded: false },
+      historyVersion: 'current',
+      hasMore: false,
+      records: referenceRecords(),
+    })
+    const local = await host.historyVersion(SessionId('references'), { startSeq: 0, endSeq: 4 })
+    expect(local?.window?.header.id).toBe('references')
+    expect(local?.window?.entries).toEqual([...referenceRecords(), referencePaddingRecord()])
+  })
+
+  it('treats a chunked relay page addressed to another server scope as a cache miss', async () => {
+    const host = hostProcess(projectWithHost(CHUNK_HOST))
+    await host.start()
+    await expect(host.relayHistoryPage(id('references'), { ...scope, serverId: '87654321' }, 3, 4)).resolves.toBeUndefined()
   })
 })
 

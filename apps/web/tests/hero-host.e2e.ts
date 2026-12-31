@@ -322,7 +322,7 @@ it('keeps the draft panel inside the visual viewport across touch layouts', asyn
     const input = (await card.locator('[data-input-scroll]').boundingBox())!
     expect.soft(Math.min(button.width, button.height), stage).toBeGreaterThanOrEqual(40)
     expect(button.y + button.height <= input.y || button.y >= input.y + input.height).toBe(true)
-    expect(await panel.textContent()).toContain('草稿保存或读取失败')
+    expect(await panel.textContent()).toContain('草稿保存失败')
     const fits = () => panel.evaluate((node) => {
       const rect = node.getBoundingClientRect()
       const view = window.visualViewport!

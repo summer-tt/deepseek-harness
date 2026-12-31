@@ -8,6 +8,7 @@ import { z } from 'zod'
 import type { HistoryChunkRequest, SessionHistoryInvalidation } from '@deepseek-ai/dsh-api-session-controller/types'
 import { DESKTOP_HISTORY_PAGE_SIZE, type DesktopHistoryRetentionRequest, type DesktopHistoryScope } from '@deepseek-ai/dsh-api-session-controller/desktop-history-cache'
 import { HostHistoryChunks } from './host-history-chunks.ts'
+import { mapRelayHistoryReferences } from './relay-history-references.ts'
 import type { DesktopHistoryVersion } from './history-cache.ts'
 import { historyFields, readHistoryPrefix, readPrivateHistoryWindow } from './history-cache-validation.ts'
 
@@ -494,8 +495,10 @@ export class DesktopHostProcess {
     const window = await this.historyChunks.receive(page, { sessionId, scope, startSeq, endSeq: beforeSeq, throughSeq, next,
       ...(signal === undefined ? {} : { signal }) })
     if (!window || !('historyVersion' in page)) return undefined
-    return { historyVersion: page.historyVersion, header: window.header, records: window.entries, cursor: throughSeq,
-      hasMore: window.hasMore, ...readHistoryPrefix(page, throughSeq) }
+    const mapped = mapRelayHistoryReferences(window, sessionId, scope)
+    if (mapped === undefined) return undefined
+    return { historyVersion: page.historyVersion, header: mapped.header, records: mapped.entries, cursor: throughSeq,
+      hasMore: mapped.hasMore, ...readHistoryPrefix(page, throughSeq) }
   }
 
   private async control(

@@ -402,26 +402,131 @@ it('delays the save failure notice and clears it after a manual retry', async ()
   const { scaffold, pages: [first, other], check } = await windows()
   const id = await create(first)
   await first.locator('[data-draft-status="synced"]').waitFor({ state: 'attached' })
+  const requests = { read: 0, write: 0 }
+  first.on('request', (request) => {
+    const path = new URL(request.url()).pathname
+    if (path.endsWith('/api/session/readDraft')) requests.read++
+    if (path.endsWith('/api/session/writeDraft')) requests.write++
+  })
   await first.route('**/api/session/writeDraft', route => route.fulfill({ status: 422 }), { times: 1 })
   const start = await first.evaluate(() => performance.now())
   await editor(first).fill('主动重试')
   await first.locator('[data-draft-status="error"]').waitFor({ state: 'attached', timeout: 5000 })
   const indicator = first.locator('[data-draft-tone="error"] [data-draft-indicator]')
+  const progress = first.locator('[data-draft-progress]')
+  const retry = first.getByRole('button', { name: 'Retry', exact: true })
   expect(await indicator.isVisible()).toBe(false)
   await indicator.waitFor({ timeout: 10_000 })
   expect(await first.evaluate(() => performance.now()) - start).toBeGreaterThanOrEqual(5000)
   expect((await indicator.innerText()).trim()).not.toBe('')
+  expect(await indicator.innerText()).toContain('Draft could not be saved')
   expect(await indicator.getAttribute('aria-expanded')).toBe('false')
   await indicator.focus()
   await first.keyboard.press('Enter')
   await expect.poll(() => indicator.getAttribute('aria-expanded')).toBe('true')
   await first.keyboard.press('Escape')
   await expect.poll(() => indicator.getAttribute('aria-expanded')).toBe('false')
+  expect(await indicator.evaluate(el => document.activeElement === el)).toBe(true)
   await indicator.click()
-  await first.locator('[data-draft-status="error"] [role="status"]').filter({ hasText: 'Draft could not be saved' }).waitFor({ timeout: 5000 })
-  await first.getByRole('button', { name: 'Retry', exact: true }).click({ timeout: 5000 })
-  await first.locator('[data-draft-status="synced"]').waitFor({ state: 'attached', timeout: 5000 })
-  expect(await first.locator('[data-draft-indicator]').count()).toBe(0)
+  await expect.poll(() => indicator.getAttribute('aria-expanded')).toBe('true')
+  const panel = first.locator(`[id="${await indicator.getAttribute('aria-controls')}"]`)
+  await panel.getByRole('status').filter({ hasText: 'Draft could not be saved' }).waitFor({ timeout: 5000 })
+  const expectBusy = async (message: string) => {
+    expect(await indicator.isVisible()).toBe(true)
+    expect(await indicator.innerText()).toContain(message)
+    await progress.waitFor({ timeout: 2000 })
+    expect(await progress.innerText()).toContain('Retrying…')
+    expect(await first.locator('[data-draft-status][data-draft-retrying]').count()).toBe(1)
+    expect(await indicator.getAttribute('aria-expanded')).toBe('true')
+    expect(await panel.isVisible()).toBe(true)
+    await expect.poll(() => retry.getAttribute('aria-busy')).toBe('true')
+    expect(await retry.isDisabled()).toBe(true)
+  }
+  const expectRetryable = async (message: string) => {
+    await expect.poll(async () => (await indicator.innerText()).includes(message), { timeout: 2000 }).toBe(true)
+    await expect.poll(() => progress.count(), { timeout: 2000 }).toBe(0)
+    await expect.poll(() => retry.isDisabled()).toBe(false)
+    expect(await retry.getAttribute('aria-busy')).toBeNull()
+    expect(await indicator.getAttribute('aria-expanded')).toBe('true')
+    expect(await panel.getByRole('status').innerText()).toContain(message)
+    expect(await first.locator('[data-draft-status][data-draft-retrying]').count()).toBe(0)
+  }
+  const pressBusyRetry = async () => {
+    await retry.dispatchEvent('click')
+    await retry.evaluate((button: HTMLButtonElement) => { button.click() })
+  }
+  // Hold one draft request until its release, cleaning up an unheld route if an assertion fails first.
+  const holdDraft = async (endpoint: 'readDraft' | 'writeDraft', outcome: 'fail' | 'pass') => {
+    const pattern = `**/api/session/${endpoint}`
+    const arrived = Promise.withResolvers<undefined>()
+    const release = Promise.withResolvers<undefined>()
+    const finished = Promise.withResolvers<undefined>()
+    let reached = false
+    let released = false
+    await first.route(pattern, async (route) => {
+      reached = true
+      arrived.resolve(undefined)
+      await release.promise
+      if (outcome === 'fail') await route.fulfill({ status: 422 })
+      else await route.continue()
+      finished.resolve(undefined)
+    }, { times: 1 })
+    return {
+      arrived: arrived.promise,
+      release: async () => {
+        if (released) return
+        released = true
+        release.resolve(undefined)
+        if (reached) await finished.promise
+        else await first.unroute(pattern)
+      },
+    }
+  }
+  let reads = requests.read
+  let writes = requests.write
+  // Hold readDraft: the alert, open details and progress stay, and repeated clicks add no requests.
+  const readHold = await holdDraft('readDraft', 'fail')
+  try {
+    await retry.click({ timeout: 5000 })
+    await readHold.arrived
+    await expectBusy('Draft could not be saved')
+    await pressBusyRetry()
+    await readHold.release()
+    await expectRetryable('Draft could not be loaded')
+    expect(requests.read).toBe(reads + 1)
+    expect(requests.write).toBe(writes)
+  } finally { await readHold.release() }
+  // Hold writeDraft after a successful read: the alert and progress stay until the write fails.
+  reads = requests.read
+  writes = requests.write
+  const writeHold = await holdDraft('writeDraft', 'fail')
+  try {
+    await retry.click({ timeout: 5000 })
+    await writeHold.arrived
+    await expectBusy('Draft could not be loaded')
+    await pressBusyRetry()
+    await writeHold.release()
+    await expectRetryable('Draft could not be saved')
+    expect(requests.read).toBe(reads + 1)
+    expect(requests.write).toBe(writes + 1)
+  } finally { await writeHold.release() }
+  // Hold the successful write: the alert clears only after the Host confirms it.
+  reads = requests.read
+  writes = requests.write
+  const finalHold = await holdDraft('writeDraft', 'pass')
+  try {
+    await retry.click({ timeout: 5000 })
+    await finalHold.arrived
+    await expectBusy('Draft could not be saved')
+    await pressBusyRetry()
+    await finalHold.release()
+    await first.locator('[data-draft-status="synced"]').waitFor({ state: 'attached', timeout: 5000 })
+    await expect.poll(() => first.locator('[data-draft-indicator]').count(), { timeout: 5000 }).toBe(0)
+    expect(await first.locator('[data-draft-status][data-draft-retrying]').count()).toBe(0)
+    expect(await first.locator('[data-draft-progress]').count()).toBe(0)
+    expect(requests.read).toBe(reads + 1)
+    expect(requests.write).toBe(writes + 1)
+  } finally { await finalHold.release() }
   await openDraft(other, id, scaffold)
   await expectInput(other, '主动重试')
   check()
