@@ -9,11 +9,7 @@
     "src/types.ts",
     "src/bookmark-types.ts",
     "src/bookmark-store/wire.ts",
-    "src/bookmark-store/database.ts",
-    "src/bookmark-store/index.ts",
     "src/bookmark-valid/types.ts",
-    "src/bookmark-valid/index.ts",
-    "src/bookmark-valid/projection.ts",
     "src/chat-settings.ts",
     "src/index.ts"
   ],

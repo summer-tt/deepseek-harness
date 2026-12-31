@@ -10,7 +10,7 @@ import type { CommandId } from '@deepseek-ai/dsh-commands/types'
 import type { MessageId } from '@deepseek-ai/dsh-llm/types'
 import type { GlobalStandardProps, PropsRenderFactories, PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
-import { createBookmarkViewports } from '../src/client/bookmarks/viewport.ts'
+import { createChatNavigation } from '../src/client/chat/viewports.ts'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { Profiler, useEffect, useMemo } from 'react'
 import { useMarkdownDelegate, type MarkdownDelegateFenceInfo, type MarkdownMenuTarget } from '@deepseek-ai/dsh-client-ui-primitives/client'
@@ -1268,18 +1268,18 @@ describe('ChatView', () => {
     expect(view.getByText('reconnected prompt')).toBeTruthy()
   })
 
-  it('waits for confirmed history before offering a cached destination to bookmark navigation', () => {
+  it('waits for confirmed history before offering a cached destination to row navigation', () => {
     const h = makeHarness({ nodes: [user(5, 'cached question'), assistant(6, 'cached reply')] }, {
       historyAvailability: 'cached', historyEpoch: 1, openState: 'loading', hasMore: true,
     })
     const bindingId = 'destination' as NonNullable<NonNullable<ConversationSnapshot['history']>['bindingId']>
     h.setHistory({ bindingId, historyEpoch: 1, firstSeq: 5, reconciliation: 1 })
-    const views = createBookmarkViewports()
-    const view = render(<h.ChatView {...h.props} registerBookmarkViewport={views.register} />)
+    const navigation = createChatNavigation()
+    const view = render(<h.ChatView {...h.props} registerChatViewport={navigation.register} />)
     expect(view.getByText('cached reply')).toBeTruthy()
-    expect(views.bookmarkViewports()).toHaveLength(0)
+    expect(navigation.service.getSnapshot()).toHaveLength(0)
     act(() => { h.setSession({ openState: 'open', historyAvailability: 'confirmed' }) })
-    expect(views.bookmarkViewports()).toHaveLength(1)
+    expect(navigation.service.getSnapshot()).toHaveLength(1)
   })
 
   it('uses a static offline boundary for partial history without paging the Host', () => {
@@ -1411,8 +1411,8 @@ describe('ChatView', () => {
       for (let sibling = this.previousElementSibling; sibling; sibling = sibling.previousElementSibling) y += size(sibling)
       return new DOMRect(0, y, 640, size(this))
     })
-    const views = createBookmarkViewports()
-    render(<h.ChatView {...h.props} registerBookmarkViewport={views.register} />, { container: host })
+    const navigation = createChatNavigation()
+    render(<h.ChatView {...h.props} registerChatViewport={navigation.register} />, { container: host })
     expect(host.querySelectorAll('[data-chat-group-key]')).toHaveLength(sizes.length)
     const body = host.querySelector<HTMLElement>('[data-step-process-body]')!
     if (capped) {
@@ -1442,16 +1442,16 @@ describe('ChatView', () => {
       fireEvent(host.querySelector('[data-chat-history-session]')!, new CustomEvent('dsh:chat-reveal', { detail }))
       await settle()
     }
-    return { h, count, port, member, mounted, visible, limit, settle, reveal, append, host, views }
+    return { h, count, port, member, mounted, visible, limit, settle, reveal, append, host, navigation }
   }
 
-  it('seeks a virtualized tool and opens only its bookmarked disclosure', async () => {
-    const { views, member, visible, settle, mounted, limit } = await runningTools('standard', [300], true)
-    const viewport = views.bookmarkViewports()[0]!
+  it('seeks a virtualized tool and opens only its requested disclosure', async () => {
+    const { navigation, member, visible, settle, mounted, limit } = await runningTools('standard', [300], true)
+    const viewport = navigation.service.getSnapshot()[0]!
     expect(member(150)).toBeNull()
     await act(async () => {
-      const row = await viewport.seek({ sessionId: SID, variant: 'main', key: 'fixture:tool:work-150',
-        seq: 152, offset: 0, fingerprint: '', disclosures: ['"tool-detail"'] }, new AbortController().signal)
+      const row = await viewport.seek({ sessionId: SID, key: 'fixture:tool:work-150',
+        seq: 152, disclosures: ['"tool-detail"'] }, new AbortController().signal)
       expect(row).toBeTruthy()
       expect(row?.dataset.chatDisclosures).toBe(JSON.stringify(['"tool-detail"']))
     })
@@ -6365,7 +6365,7 @@ describe('historical region mount', () => {
     expect(h.loadThrough).not.toHaveBeenCalled()
   })
 
-  it('keeps a bookmark jump when automatic history restoration resolves during its page read', async () => {
+  it('keeps a row jump when automatic history restoration resolves during its page read', async () => {
     const entries: SessionLiveEventEntry[] = [
       { type: 'event', event: { type: 'turn/start', seq: SessionSeq(3), time: 4, data: { turn: 2 } } },
       { type: 'event', event: { type: 'user/message', seq: SessionSeq(4), time: 5, surfaceOp: 'append',
@@ -6387,11 +6387,11 @@ describe('historical region mount', () => {
     region.replace(entries, 3)
     const key = region.getSnapshot()!.order[0]!
     h.chatScroll.save({ anchorKey: key, seq: 4, anchorTop: 24, scrollTop: 0, historyPage: { start: 3, end: 5, turn: 2 } })
-    const views = createBookmarkViewports()
-    const view = render(<h.ChatView {...h.props} registerBookmarkViewport={views.register} readRange={readRange} />)
+    const navigation = createChatNavigation()
+    const view = render(<h.ChatView {...h.props} registerChatViewport={navigation.register} readRange={readRange} />)
     expect(readRange).toHaveBeenCalledOnce()
-    const jump = views.bookmarkViewports()[0]!.seek({ sessionId: SID, variant: 'main', seq: 4, turnSeq: 3,
-      key, offset: 0, fingerprint: '' }, new AbortController().signal)
+    const jump = navigation.service.getSnapshot()[0]!.seek({ sessionId: SID, seq: 4, turnSeq: 3,
+      key }, new AbortController().signal)
     expect(readRange).toHaveBeenCalledTimes(2)
     await act(async () => { automatic.resolve(page) })
     expect(view.queryByText('marked prompt')).toBeNull()
@@ -6402,7 +6402,7 @@ describe('historical region mount', () => {
   })
 
   async function mountAuthorizedRegion() {
-    const views = createBookmarkViewports()
+    const navigation = createChatNavigation()
     const entries: SessionLiveEventEntry[] = [
       { type: 'event', event: { type: 'turn/start', seq: SessionSeq(3), time: 4, data: { turn: 2 } } },
       { type: 'event', event: { type: 'user/message', seq: SessionSeq(4), time: 5, surfaceOp: 'append',
@@ -6417,20 +6417,20 @@ describe('historical region mount', () => {
     const bindingId = 'region-binding' as NonNullable<NonNullable<ConversationSnapshot['history']>['bindingId']>
     h.setHistory({ firstSeq: 8, reconciliation: 1, historyEpoch: 1, bindingId })
     h.setOutline([{ turn: 2, seq: 3, prompt: 'older turn', response: '' }, { turn: 3, seq: 8, prompt: 'latest turn', response: '' }])
-    const view = render(<h.ChatView {...h.props} registerBookmarkViewport={views.register} readRange={readWindow} />)
+    const view = render(<h.ChatView {...h.props} registerChatViewport={navigation.register} readRange={readWindow} />)
     fireEvent.click(await view.findByRole('button', { name: '加载并跳转到第 2 轮' }))
     const prompt = await view.findByText('authorized prompt')
     const region = prompt.closest<HTMLElement & {
       getChatHistoryRegion?: () => { sessionId: string; bindingId: string; historyEpoch: number; chat: ChatSnapshot } | undefined
     }>('[data-chat-history-region]')!
-    return { h, view, region, prompt, holdsHistoryAuthority, bindingId, views, readWindow }
+    return { h, view, region, prompt, holdsHistoryAuthority, bindingId, navigation, readWindow }
   }
 
-  it('mounts an exact bookmark across live and detached rows and rejects stale history', async () => {
-    const { views, view, prompt, holdsHistoryAuthority, readWindow, h } = await mountAuthorizedRegion()
-    const viewport = views.bookmarkViewports()[0]!
+  it('mounts an exact row across live and detached rows and rejects stale history', async () => {
+    const { navigation, view, prompt, holdsHistoryAuthority, readWindow, h } = await mountAuthorizedRegion()
+    const viewport = navigation.service.getSnapshot()[0]!
     const key = prompt.closest<HTMLElement>('[data-chat-node-key]')!.dataset.chatNodeKey!
-    const saved = { sessionId: SID, variant: 'main' as const, seq: 4, turnSeq: 3, key, offset: 0, fingerprint: '' }
+    const saved = { sessionId: SID, seq: 4, turnSeq: 3, key }
     const live = { ...saved, seq: 8, key: 'fixture:user:8' }
     const signal = new AbortController().signal
     await act(async () => {
@@ -6452,8 +6452,70 @@ describe('historical region mount', () => {
     expect(readWindow).toHaveBeenLastCalledWith(3, 259, false)
     expect(h.loadThrough).not.toHaveBeenCalled()
     view.unmount()
-    expect(views.bookmarkViewports()).toEqual([])
+    expect(navigation.service.getSnapshot()).toEqual([])
     expect(await viewport.seek(saved, signal)).toBeNull()
+  })
+
+  it('resolves a keyless target only when one Node carries its anchor', async () => {
+    const { navigation, view } = await mountAuthorizedRegion()
+    const viewport = navigation.service.getSnapshot()[0]!
+    const signal = new AbortController().signal
+    await act(async () => {
+      // The live prompt is the only Node at this anchor.
+      const row = await viewport.seek({ sessionId: SID, seq: 8 }, signal)
+      expect(row?.textContent).toContain('live prompt')
+      expect(row?.dataset.chatNodeKey).toBe('fixture:user:8')
+      // The detached prompt is the only Node at its own anchor.
+      expect((await viewport.seek({ sessionId: SID, seq: 4 }, signal))?.textContent).toContain('authorized prompt')
+      // No Node carries this anchor, so nothing is placed.
+      expect(await viewport.seek({ sessionId: SID, seq: 6 }, signal)).toBeNull()
+    })
+    view.unmount()
+    expect(await viewport.seek({ sessionId: SID, seq: 8 }, signal)).toBeNull()
+  })
+
+  it('refuses a keyless target whose anchor two Nodes share', async () => {
+    const h = makeHarness({
+      nodes: [userInTurn(8, 'first prompt', 3), assistant(8, 'shared anchor answer', 3)],
+    }, { historyEpoch: 1 })
+    const bindingId = 'ambiguous' as NonNullable<NonNullable<ConversationSnapshot['history']>['bindingId']>
+    h.setHistory({ firstSeq: 8, reconciliation: 1, historyEpoch: 1, bindingId })
+    const navigation = createChatNavigation()
+    const view = render(<h.ChatView {...h.props} registerChatViewport={navigation.register} />)
+    const viewport = navigation.service.getSnapshot()[0]!
+    const signal = new AbortController().signal
+    await act(async () => {
+      // Two Nodes carry this anchor, so a keyless request cannot name one and places nothing.
+      expect(await viewport.seek({ sessionId: SID, seq: 8 }, signal)).toBeNull()
+      // A key names its own row, so the same anchor resolves without ambiguity.
+      expect((await viewport.seek({ sessionId: SID, seq: 8, key: 'fixture:user:8' }, signal))?.textContent)
+        .toContain('first prompt')
+    })
+    view.unmount()
+  })
+
+  it('refuses a mounted row the keyless anchor no longer names', async () => {
+    const turn = 3
+    const first = { ...toolResult(8, 'first'), turn }
+    const moved = { ...toolResult(12, 'first'), turn }
+    const second = { ...toolResult(8, 'second'), turn }
+    const h = makeHarness({ nodes: [first] }, { historyEpoch: 1 })
+    const bindingId = 'moved-anchor' as NonNullable<NonNullable<ConversationSnapshot['history']>['bindingId']>
+    h.setHistory({ firstSeq: 8, reconciliation: 1, historyEpoch: 1, bindingId })
+    const navigation = createChatNavigation()
+    const view = render(<h.ChatView {...h.props} registerChatViewport={navigation.register} />)
+    const viewport = navigation.service.getSnapshot()[0]!
+    const signal = new AbortController().signal
+    await act(async () => {
+      const pending = viewport.seek({ sessionId: SID, seq: 8 }, signal)
+      // The mounted row keeps its key while another Node takes over its anchor, so the
+      // request now names a row this view never mounted for it.
+      h.setChat({ nodes: [moved, second] })
+      expect(await pending).toBeNull()
+      const row = await viewport.seek({ sessionId: SID, seq: 8 }, signal)
+      expect(row?.dataset.chatNodeKey).toBe('fixture:tool:second')
+    })
+    view.unmount()
   })
 
   it('seeks past the first 256 events of a Turn without reading from the live tail', async () => {
@@ -6472,19 +6534,19 @@ describe('historical region mount', () => {
     original.activateTarget('chat')
     original.flush()
     const key = original.get('chat')!.order.at(-1)!
-    const views = createBookmarkViewports()
+    const navigation = createChatNavigation()
     const h = makeHarness({ nodes: [userInTurn(10000, 'latest', 2)], createHistoryAssembler,
       holdsHistoryAuthority: token => token === authority }, { hasMore: true, historyEpoch: 1 })
-    const bindingId = 'deep-bookmark' as NonNullable<NonNullable<ConversationSnapshot['history']>['bindingId']>
+    const bindingId = 'deep-row' as NonNullable<NonNullable<ConversationSnapshot['history']>['bindingId']>
     h.setHistory({ firstSeq: 10000, reconciliation: 1, historyEpoch: 1, bindingId })
     const readRange = vi.fn((start: number, end: number) => ({ entries: entries.slice(start, end),
       startSeq: start, endSeq: Math.min(end, entries.length), historyVersion: 'v1', authority }))
-    render(<h.ChatView {...h.props} occurrence="embedded" registerBookmarkViewport={views.register} readRange={readRange} />)
-    const viewport = views.bookmarkViewports()[0]!
+    render(<h.ChatView {...h.props} occurrence="embedded" registerChatViewport={navigation.register} readRange={readRange} />)
+    const viewport = navigation.service.getSnapshot()[0]!
     expect(viewport.variant).toBe('embedded')
     await act(async () => {
-      const row = await viewport.seek({ sessionId: SID, variant: 'embedded', key, seq: 301, turnSeq: 0,
-        offset: 0, fingerprint: '' }, new AbortController().signal)
+      const row = await viewport.seek({ sessionId: SID, key, seq: 301, turnSeq: 0 },
+        new AbortController().signal)
       expect(row?.textContent).toContain('late prompt')
     })
     expect(readRange).toHaveBeenNthCalledWith(1, 173, 429, false)

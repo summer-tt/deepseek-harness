@@ -2,7 +2,6 @@
 import type { ShortcutCommand, ShortcutCommandId, Shortcuts } from '@deepseek-ai/dsh-client-shortcuts/client'
 import type { ChatTurnTarget } from './contract/slots.ts'
 import type { TurnRailCommand } from './chat/turn-rail-items.ts'
-import { awaitingBookmarkKey } from './bookmarks/keys.ts'
 
 const PROTECTED_LAYER = [
   '.xterm', 'iframe', 'webview', '[data-composer-overlay]', '[hidden]', '[aria-hidden="true"]',
@@ -19,10 +18,11 @@ const PROTECTED_SELECTOR = [
  * Handle consecutive presses only while the same transcript retains focus.
  * @param shortcuts - Window keyboard service.
  * @param targets - Mounted Chat views.
+ * @param pendingSequence - Asks whether another plugin awaits the next key of a sequence on this target.
  * @returns Disposer for the input observer.
  */
 export function installTranscriptJumps(shortcuts: Pick<Shortcuts, 'observeFixedInput' | 'describeBinding'>,
-  targets: ReadonlySet<ChatTurnTarget>): () => void {
+  targets: ReadonlySet<ChatTurnTarget>, pendingSequence: (target: Element) => boolean = () => false): () => void {
   let pending: { view: ChatTurnTarget; target: Element; until: number } | undefined
   return shortcuts.observeFixedInput((input) => {
     const previous = pending
@@ -33,7 +33,7 @@ export function installTranscriptJumps(shortcuts: Pick<Shortcuts, 'observeFixedI
     if (gesture.code !== 'KeyG' || gesture.repeat || gesture.defaultPrevented || gesture.composing
       || gesture.alt || gesture.control || gesture.meta || context.modal !== null || context.region !== 'page'
       || context.source === 'iframe' || context.source === 'webview' || !target?.isConnected
-      || target.ownerDocument.activeElement !== target || awaitingBookmarkKey(target) || target.closest(PROTECTED_SELECTOR)
+      || target.ownerDocument.activeElement !== target || pendingSequence(target) || target.closest(PROTECTED_SELECTOR)
       || target.closest('button, a, [role="button"], [role="textbox"], [data-approval-key], .monaco-editor, .cm-editor')) return
     const port = target.closest('[data-conversation-scroll]')
     if (!port || shortcuts.describeBinding({ code: 'KeyG', modifiers: gesture.shift ? ['shift'] : [] }).conflicts.length) return

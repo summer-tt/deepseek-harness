@@ -38,8 +38,6 @@ export const remoteDefaultResponses: RemoteTable = {
     // ui-agent-preset hero chip and header label on first mount.
     'agentPresets/list': ok({ presets: [] }),
     'agentPresets/composed': ok(null),
-    // Chat subscribes to the Host owner's bookmark revision on connection.
-    'bookmarks/list': ok({ revision: 0, slots: [] }),
     // cordis-client-runner `ClientCordisInspectRegistry.sync` at apply and on `connection/reset`.
     'dynamicCordisRunner/syncInspectManifest': ok(null),
     // ui-cordis inventory at apply and on `connection/reset`.
@@ -69,7 +67,6 @@ export const remoteDefaultResponses: RemoteTable = {
     // Device Hub keeps each authenticated page present until its transport closes.
     'deviceHub/presence': openStream([{ hostId: '5964e2cf-4718-499e-ba65-ca4bfba61c33', recognition: null }]),
     'sessionStatus/follow': openStream([{ type: 'baseline', items: [] }]),
-    'bookmarks/follow': openStream([0]),
     // api-session-controller client `apply`: the control stream's opening baseline, then open.
     'session/control': openStream([{ type: 'baseline', value: { projections: {} } }]),
     // ui-settings-account shares the account snapshot across settings and the sidebar menu.

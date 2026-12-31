@@ -45,7 +45,7 @@ With the composer focused on Desktop, use Ctrl+↑/↓ to visit the previous or 
 
 Press `Esc` in the composer to focus its transcript. With the transcript focused, `j` scrolls down 48 CSS pixels and `k` scrolls up by the same distance. Hold either key to keep scrolling. These commands leave Ctrl+E and Ctrl+Y available for editing in the composer.
 
-Press `l` in the main transcript to focus the active side conversation or subagent transcript in the right sidebar. Press `h` there to return to the main transcript. If the destination is unavailable, focus stays where it is. Press `i` to return to the focused conversation’s composer. In a bookmark sequence, the letter selects the bookmark.
+Press `l` in the main transcript to focus the active side conversation or subagent transcript in the right sidebar. Press `h` there to return to the main transcript. If the destination is unavailable, focus stays where it is. Press `i` to return to the focused conversation’s composer.
 
 When a side conversation is open, press Ctrl+L in the main composer to edit the active side conversation. Press Ctrl+H in the side composer to return to the main composer. Web uses Mod+Alt+L and Mod+Alt+H. Each composer keeps its draft and selection. If the destination has no visible, editable composer, focus stays where it is.
 

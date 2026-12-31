@@ -1,19 +1,16 @@
 import type {} from '@deepseek-ai/dsh-client-ui-context-menu/client'
 import type { Context } from '@deepseek-ai/cordis'
-import remote from '@deepseek-ai/dsh-client-ui-chat/remote'
 import { apply as applyChat } from './apply.ts'
 
 /** Browser Chat target plugin. */
 export { inject } from './apply.ts'
-export type {} from './bookmarks/ui/types.ts'
-export type {} from './bookmarks/ui/locale.ts'
 
-/** Register Chat independently of optional bookmark endpoint readiness. */
+/**
+ * Register the Chat target.
+ * @param ctx - Client root context.
+ */
 export function apply(ctx: Context): void {
   applyChat(ctx)
-  if (typeof ctx.remote.$mount === 'function') {
-    ctx.effect(() => ctx.remote.$mount(remote), 'chat: bookmark remote methods')
-  }
 }
 export type {} from './conversation-nodes/assistant.ts'
 export type {} from './conversation-nodes/command.ts'
@@ -49,9 +46,10 @@ export type { TranscriptViewRowInjected, TranscriptViewRowProps } from './settin
 export type { TranscriptViewMode } from '../chat-settings.ts'
 export type { ChatPresentationPolicy } from './presentation-policy.ts'
 export type {
-  AssistantActionOwnerProps, UserActionOwnerProps, ChatFileMentions, ChatNodeHookContext, ChatNodeInjected, ChatNodeOwnerProps,
+  AssistantActionOwnerProps, UserActionOwnerProps, BookmarkViewport, ChatFileMentions, ChatNavigation, ChatNavigationTarget,
+  ChatNodeHookContext, ChatNodeInjected, ChatNodeOwnerProps,
   ChatNodeViewProps, ChatScrollPosition, ChatStore, ChatViewInjected, ChatViewSlotProps,
-  ChatTurnTarget,
+  ChatTurnTarget, ChatViewport,
   ChatFlowDataInjected, ChatFlowHookContext, ChatFlowInjected, ChatFlowOwnerProps, ChatFlowSlotProps, UseGroupHeaderAction,
   CommandRowOwnerProps, CommandRowProps, MessageImagesProps, OpenFileOptions,
   QuotaNoticeCode, QuotaNoticeHostProps, QuotaNoticeInjected, QuotaNoticeOwnerProps, QuotaNoticeState,

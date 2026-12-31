@@ -39,8 +39,7 @@ import { HistoryViewRetirement } from './chat/history-view-retirement.ts'
 import { ChatView } from './chat/ChatView.tsx'
 import { ChatFlow } from './chat/ChatFlow.tsx'
 import { installTranscriptJumps, installTurnShortcuts } from './turn-shortcuts.ts'
-import { createBookmarkViewports } from './bookmarks/viewport.ts'
-import { installBookmarks } from './bookmarks/controller.ts'
+import { createChatNavigation } from './chat/viewports.ts'
 import { chatReadingPosition, EMPTY_CHAT_SCROLL } from './chat/reading-position.ts'
 import { registerChatNodeRenderers } from './chat/register-node-renderers.ts'
 import { UserContent } from './chat/UserContent.tsx'
@@ -243,11 +242,12 @@ export function apply(ctx: Context): void {
 
   ctx.effect(() => ctx.locale.register(NS, { zh, en, ja, es, fr, de, ru, pt }), 'ui-chat: dictionaries')
   const t = ctx.locale.bind(NS)
-  const views = createBookmarkViewports()
-  ctx.inject(['shortcuts', 'workspaces', 'remote.bookmarks', 'remote.bookmarkValidity'], (scope) => { installBookmarks(scope, views) })
+  const navigation = createChatNavigation()
+  ctx.effect(() => ctx.provide('chatNavigation', navigation.service), 'ui-chat: mounted chat views')
   ctx.inject(['shortcuts'], (scope) => {
     scope.effect(() => installTurnShortcuts(scope.shortcuts, turnTargets, t), 'ui-chat: turn shortcuts')
-    scope.effect(() => installTranscriptJumps(scope.shortcuts, turnTargets), 'ui-chat: transcript jumps')
+    scope.effect(() => installTranscriptJumps(scope.shortcuts, turnTargets, navigation.pendingSequence),
+      'ui-chat: transcript jumps')
   })
   const chatStore = createChatStore()
   const chatSettings = ctx.configForms.get<ChatSettings>(CHAT_SETTINGS_NAMESPACE)
@@ -367,7 +367,8 @@ export function apply(ctx: Context): void {
           ...nodeSources(binding),
           setReadingView: (epoch, active) => ctx.uiSession.sessionStatus.setReadingView(binding, epoch, active),
           registerTurnTarget,
-          registerBookmarkViewport: views.register,
+          registerChatViewport: navigation.register,
+          registerBookmarkViewport: navigation.registerLegacy,
           fileDrag: ctx.fileDrag.actions,
           hooks: { presentation, interactionIds: ctx.uiConversation.interactions },
           dispatchInteraction: gesture => ctx.uiConversation.interactions.dispatch(sessionId, gesture),

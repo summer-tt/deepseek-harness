@@ -207,8 +207,7 @@ export const SERVICE_PAGE: Record<string, string> = {
  * subsystems page nor the model-visible runtime catalog publishes it.
  */
 export const SERVICE_WALK_EXEMPTIONS: Record<string, string> = {
-  bookmarks: 'owner-private Chat storage documented in packages/client/ui-chat/README.md under Transcript bookmarks',
-  bookmarkValidity: 'internal Chat history validation documented in packages/client/ui-chat/README.md under Transcript bookmarks',
+  chatNavigation: 'client-side interface-typed registry of mounted Chat views — packages/client/ui-chat/README.md owns the API under Row navigation',
   modelPreferenceControls: 'optional external provider bridge documented in docs/subsystems/session.md under Interactive model preferences',
   cuaEnabled: 'profile activation for native providers and preview services — packages/computer-use/cua/README.md',
   cuaInputPreference: 'profile setting for native Computer Use — packages/computer-use/cua/README.md owns its storage and precedence',

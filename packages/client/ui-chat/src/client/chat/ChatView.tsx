@@ -23,7 +23,7 @@ import { useTextInteraction } from './text-interaction.ts'
 import { useChatScroll } from './use-chat-scroll.ts'
 import type { ChatReadingWindow } from './use-chat-navigation.ts'
 import { createHistoryRegion, rendersTurn } from './history-region.ts'
-import { useBookmarkSeek, type HistoryMount } from './bookmark-seek.ts'
+import { useChatViewSeek, type HistoryMount } from './view-seek.ts'
 import { alignPage, pagePosition, restorePage, scrollport, watchPageEdges } from './history-position.ts'
 import { HistoryRows } from './history-rows.tsx'
 import type { TurnRailItem } from './turn-rail-items.ts'
@@ -89,7 +89,7 @@ export function ChatView({
   loadOlder, consumeOlder, loadThrough, readWindow, readRange, loadImage, inspectCall, inspectRequest, chatScroll, chatReadingPosition,
   occurrence = 'main', forkAt, createHistoryAssembler, holdsHistoryAuthority, registerHistoryView,
   usePresentation, useProjection, useInteractionIds, dispatchInteraction, t, fileDrag,
-  registerTurnTarget, registerBookmarkViewport,
+  registerTurnTarget, registerChatViewport, registerBookmarkViewport,
   setReadingView,
 }: ChatViewSlotProps) {
   const { getTriggerProps } = useContextMenu()
@@ -311,7 +311,7 @@ export function ChatView({
     const list = regionListRef.current
     if (list === null || liveRegion === undefined) return
     const page = liveRegion.window
-    const target = liveRegion.bookmark ? undefined : alignPage(list, page)
+    const target = liveRegion.seeked ? undefined : alignPage(list, page)
     if (target === null) {
       setPendingAction({ kind: 'legacy', item: page.anchorItem, authority: page.authority })
       setRegion(undefined)
@@ -443,10 +443,12 @@ export function ChatView({
     if (occurrence === 'main') return setReadingView(historyEpoch, readingActive)
   }, [occurrence, setReadingView, historyEpoch, bindingId, readingActive])
   const frameRef = useRef<HTMLDivElement>(null)
-  useBookmarkSeek({
+  useChatViewSeek({
     // Cached rows can already be visible while the target cannot yet read older pages.
     // Let cross-session jumps wait for the confirmed binding via the viewport registry.
-    register: committedHistory && canPage ? registerBookmarkViewport : undefined, sessionId, variant: occurrence,
+    register: committedHistory && canPage ? registerChatViewport : undefined,
+    registerLegacy: committedHistory && canPage ? registerBookmarkViewport : undefined,
+    sessionId, variant: occurrence,
     bindingId, historyEpoch, revision: seekRevision, frame: frameRef, live: liveListRef, history: regionListRef,
   }, {
     nodes: nodeStore, current: liveRegion, firstSeq: liveStart, canLoad: canPage && !inheritedFolded,

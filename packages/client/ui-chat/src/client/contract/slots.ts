@@ -4,7 +4,73 @@ import type { MessageId } from '@deepseek-ai/dsh-llm/types'
 import type { SessionId, SessionSeq } from '@deepseek-ai/dsh-session/types'
 import type { BookmarkPosition } from '../../bookmark-types.ts'
 
+/** One row a caller asks a mounted view to place, identified by its durable log coordinate. */
+export interface ChatNavigationTarget {
+  readonly sessionId: SessionId
+  /** Durable reading position of the row, or its anchor while the row is still provisional. */
+  readonly seq: number
+  /** Stable Node key; with it the row must match exactly, without it the anchor must match exactly one Node. */
+  readonly key?: string
+  /** Row part within the Node, such as `reasoning`. */
+  readonly part?: string
+  /** First event of the owning Turn, used to assemble a Turn longer than one page. */
+  readonly turnSeq?: number
+  /** Whether `seq` is the provisional anchor of a row that has no durable position yet. */
+  readonly pending?: boolean
+  /** Named disclosures to open once the row is mounted. */
+  readonly disclosures?: readonly string[]
+}
+
 /** A mounted Chat occurrence with an independently scrollable live or detached page. */
+export interface ChatViewport {
+  readonly sessionId: SessionId
+  readonly variant: 'main' | 'embedded'
+  readonly root: HTMLElement
+  readonly scrollport: HTMLElement
+  /** Pause automatic scrolling and return a callback that restores the original follow policy. */
+  pauseFollowing(): () => void
+  /**
+   * Mount the requested row and place it in the reading area.
+   * @param target - already authorized row identity.
+   * @param signal - lifetime of this request.
+   * @returns the confirmed row while it still belongs to this view, or null when it cannot be confirmed.
+   */
+  seek(target: ChatNavigationTarget, signal: AbortSignal): Promise<HTMLElement | null>
+}
+
+/** The mounted Chat occurrences of one Client instance, and the owners reserving a following key. */
+export interface ChatNavigation {
+  /**
+   * Read the currently mounted views.
+   * @returns every mounted view, in registration order.
+   */
+  getSnapshot(): readonly ChatViewport[]
+  /**
+   * Observe every change to the mounted views.
+   * @param listener - called whenever the mounted views change.
+   * @returns the unsubscribe function.
+   */
+  subscribe(listener: () => void): () => void
+  /**
+   * Report whether a target awaits the next key of a multi-key sequence owned by another plugin.
+   * @param test - reads the owner's own pending state for one keyboard target.
+   * @returns the disposer that withdraws this owner.
+   */
+  registerPendingSequence(test: (target: Element) => boolean): () => void
+}
+
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    /** Mounted Chat occurrences of this Client instance. */
+    chatNavigation: ChatNavigation
+  }
+}
+
+/**
+ * Retired registration surface of the transcript bookmark consumer. It stays optional and only
+ * forwards the identity fields of its richer position; a consumer owns offset, ratio, fingerprint
+ * and owner itself.
+ */
 export interface BookmarkViewport {
   readonly sessionId: SessionId
   readonly variant: BookmarkPosition['variant']
@@ -461,6 +527,8 @@ export interface ChatViewInjected {
   /** Register this mounted Chat frame for root-owned turn commands; absent for standalone views. */
   readonly registerTurnTarget?: ((target: ChatTurnTarget) => () => void) | undefined
   /** Register the local Chat occurrence while mounted. */
+  readonly registerChatViewport?: ((view: ChatViewport) => () => void) | undefined
+  /** Retired bookmark registration; forwards to the same occurrence as {@link registerChatViewport}. */
   readonly registerBookmarkViewport?: ((view: BookmarkViewport) => () => void) | undefined
   /** Request a branch after the live Session validates the rendered Turn end. */
   forkAt: (seq: number, turn?: TurnLocation) => void
