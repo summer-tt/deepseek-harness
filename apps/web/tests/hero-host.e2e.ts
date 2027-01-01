@@ -1,7 +1,7 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { chromium, type Page } from 'playwright'
+import { chromium, type Locator, type Page } from 'playwright'
 import { expect, it, onTestFinished } from 'vitest'
 import { launchWebScaffold, watchConsole } from './scaffold.ts'
 
@@ -369,31 +369,67 @@ it('keeps the draft panel inside the visual viewport across touch layouts', asyn
   expect(check.pageErrors).toEqual([])
 })
 
-it('returns to the Hero selection after target shortcuts and confirms a Host only once', async () => {
+it('keeps the draft selection, focus and a single Host confirmation across pointer-opened Hero pickers', async () => {
   const { page, editor, host, calls, check, workspace } = await openHero()
   await host.waitFor()
   const before = [...workspace.sessionIds]
   const focus = () => editor.evaluate(node => document.activeElement === node)
-  const search = page.locator('.hero-picker input:focus')
-  const modifier = await page.evaluate(() => /mac/iu.test(navigator.platform)) ? 'Control' : 'Alt+Shift'
+  const folder = page.getByRole('button', { name: '选择工作区', exact: true })
+  const tooltipState = async (trigger: Locator) => {
+    await trigger.hover()
+    const bubble = page.locator('[role="tooltip"]')
+    await bubble.waitFor({ timeout: 2000 })
+    const observed = {
+      aria: await bubble.getAttribute('aria-label'),
+      shortcut: await bubble.getAttribute('data-has-shortcut'),
+      text: await bubble.textContent(),
+    }
+    await page.mouse.move(5, 5)
+    await bubble.waitFor({ state: 'detached', timeout: 2000 }).catch(() => {})
+    return observed
+  }
+  expect(await host.getAttribute('aria-keyshortcuts')).toBeNull()
+  expect(await folder.getAttribute('aria-keyshortcuts')).toBeNull()
+  expect(await tooltipState(host)).toEqual({ aria: null, shortcut: null, text: '切换 Host' })
+  expect(await tooltipState(folder)).toEqual({ aria: null, shortcut: null, text: '选择工作区' })
   await editor.fill('keep this draft')
   await page.keyboard.press('End')
   await page.keyboard.press('Shift+ArrowLeft')
-  await page.keyboard.press(`${modifier}+h`)
+  await host.click()
+  const search = page.locator('.hero-picker input:focus')
   await search.waitFor()
-  await capture(page, 'hero-keyboard-host')
-  await page.keyboard.press(`${modifier}+d`)
-  await search.waitFor()
-  await page.getByRole('menu').getByText('本地项目', { exact: true }).waitFor()
-  await page.keyboard.press('Enter')
+  await capture(page, 'hero-pointer-host')
+  await page.keyboard.press('Escape')
+  await page.getByRole('menu').waitFor({ state: 'hidden' })
   await expect.poll(focus).toBe(true)
   expect(await page.evaluate(() => getSelection()?.toString())).toBe('t')
   expect(await editor.textContent()).toBe('keep this draft')
-  await page.keyboard.press(`${modifier}+d`)
-  await search.waitFor()
-  await page.keyboard.press('Escape')
+  await folder.click()
+  const menu = page.getByRole('menu')
+  const current = menu.getByText('本地项目', { exact: true })
+  await current.waitFor()
+  await current.click()
+  await menu.waitFor({ state: 'hidden' })
+  const folderFocused = () => folder.evaluate(node => document.activeElement === node)
+  await expect.poll(folderFocused).toBe(true)
+  expect(await focus()).toBe(false)
+  expect(await folder.getAttribute('aria-expanded')).toBe('false')
+  expect(await page.evaluate(() => getSelection()?.toString())).toBe('t')
+  expect(await editor.textContent()).toBe('keep this draft')
+  expect([...workspace.sessionIds]).toEqual(before)
+  expect(await calls()).toEqual([])
+  await folder.click()
+  const enterItem = menu.getByText('本地项目', { exact: true })
+  await enterItem.waitFor()
+  await enterItem.focus()
+  await page.keyboard.press('Enter')
+  await menu.waitFor({ state: 'hidden' })
   await expect.poll(focus).toBe(true)
-  await page.keyboard.press(`${modifier}+h`)
+  expect(await page.evaluate(() => getSelection()?.toString())).toBe('t')
+  expect(await editor.textContent()).toBe('keep this draft')
+  expect([...workspace.sessionIds]).toEqual(before)
+  expect(await calls()).toEqual([])
+  await host.click()
   await search.waitFor()
   await page.keyboard.insertText('远端')
   await page.keyboard.down('Enter')
@@ -407,30 +443,95 @@ it('returns to the Hero selection after target shortcuts and confirms a Host onl
   expect(check.pageErrors).toEqual([])
 })
 
-it('routes Mac Control shortcuts before editor deletion and ignores unrelated search fields', async () => {
-  const { page, editor, host, check } = await openHero()
+it.each([
+  { platform: 'Linux x86_64', mac: false, chords: [
+    { key: 'h', code: 'KeyH' },
+    { key: 'd', code: 'KeyD' },
+  ] },
+  { platform: 'MacIntel', mac: true, chords: [
+    { key: 'h', code: 'KeyH' },
+    { key: 'd', code: 'KeyD' },
+  ] },
+])('leaves Hero target chords to the editor and passes them through outside it in bare Core on $platform', async ({ mac, chords }) => {
+  const { page, editor, host, check } = await openHero(false, undefined, false, 'remembered', mac)
   await host.waitFor()
-  await page.evaluate(() => { Object.defineProperty(navigator, 'platform', { value: 'MacIntel' }) })
-  await page.emulateMedia({ colorScheme: 'dark' })
+  const focus = () => editor.evaluate(node => document.activeElement === node)
+  await editor.click()
   await editor.fill('draft')
-  await page.keyboard.press('Control+h')
-  await page.locator('.hero-picker input:focus').waitFor()
-  await page.keyboard.press('Control+h')
-  await expect.poll(() => editor.evaluate(node => document.activeElement === node)).toBe(true)
-  await page.keyboard.press('Control+d')
-  await page.locator('.hero-picker input:focus').waitFor()
-  await page.getByRole('menu').getByText('本地项目', { exact: true }).waitFor()
-  await capture(page, 'hero-keyboard-workspace-dark')
-  await page.keyboard.press('Escape')
-  await expect.poll(() => editor.evaluate(node => document.activeElement === node)).toBe(true)
-  expect(await editor.textContent()).toBe('draft')
-  await page.evaluate(() => { document.body.appendChild(document.createElement('input')).focus() })
-  await page.keyboard.press('Control+h')
+  if (mac) {
+    // Mac Control+H/D are Lexical's backward/forward delete keys inside the editor, never Hero chords.
+    await page.keyboard.press('End')
+    const backward = await editor.evaluate((node) => {
+      const event = new KeyboardEvent('keydown', {
+        key: 'h', code: 'KeyH', ctrlKey: true, bubbles: true, cancelable: true,
+      })
+      node.dispatchEvent(event)
+      return event.defaultPrevented
+    })
+    expect(backward).toBe(true)
+    await expect.poll(() => editor.textContent()).toBe('draf')
+    await editor.fill('draft')
+    await editor.evaluate((node) => {
+      const text = node.querySelector('[data-lexical-text]')?.firstChild ?? node.firstChild
+      if (text !== null) window.getSelection()?.collapse(text, 0)
+    })
+    const forward = await editor.evaluate((node) => {
+      const event = new KeyboardEvent('keydown', {
+        key: 'd', code: 'KeyD', ctrlKey: true, bubbles: true, cancelable: true,
+      })
+      node.dispatchEvent(event)
+      return event.defaultPrevented
+    })
+    expect(forward).toBe(true)
+    await expect.poll(() => editor.textContent()).toBe('raft')
+  } else {
+    const outcomes = await editor.evaluate((node, data) => data.chords.map((chord) => {
+      const event = new KeyboardEvent('keydown', {
+        key: chord.key, code: chord.code, ctrlKey: false, altKey: true, shiftKey: true,
+        bubbles: true, cancelable: true,
+      })
+      node.dispatchEvent(event)
+      return event.defaultPrevented
+    }), { chords })
+    expect(outcomes).toEqual([false, false])
+    expect(await editor.textContent()).toBe('draft')
+  }
+  expect(await page.locator('[role="menu"]').count()).toBe(0)
   expect(await host.getAttribute('aria-expanded')).toBe('false')
+  expect(await page.locator('[data-hero-workspace]').getAttribute('aria-expanded')).toBe('false')
+  await expect.poll(focus).toBe(true)
+  const scrollOutcomes = await page.locator('[data-conversation-scroll]').evaluate((node, data) =>
+    data.chords.map((chord) => {
+      const event = new KeyboardEvent('keydown', {
+        key: chord.key, code: chord.code, ctrlKey: data.mac, altKey: !data.mac, shiftKey: !data.mac,
+        bubbles: true, cancelable: true,
+      })
+      node.dispatchEvent(event)
+      return event.defaultPrevented
+    }), { mac, chords })
+  expect(scrollOutcomes).toEqual([false, false])
+  expect(await page.locator('[role="menu"]').count()).toBe(0)
+  await host.click()
+  const search = page.locator('.hero-picker input:focus')
+  await search.waitFor()
+  const openOutcomes = await search.evaluate((node, data) => data.chords.map((chord) => {
+    const event = new KeyboardEvent('keydown', {
+      key: chord.key, code: chord.code, ctrlKey: data.mac, altKey: !data.mac, shiftKey: !data.mac,
+      bubbles: true, cancelable: true,
+    })
+    node.dispatchEvent(event)
+    return event.defaultPrevented
+  }), { mac, chords })
+  expect(openOutcomes).toEqual([false, false])
+  expect(await host.getAttribute('aria-expanded')).toBe('true')
+  expect(await page.getByRole('menu').count()).toBe(1)
+  await page.keyboard.press('Escape')
+  await page.getByRole('menu').waitFor({ state: 'hidden' })
+  await expect.poll(focus).toBe(true)
   expect(check.pageErrors).toEqual([])
 })
 
-it('previews pending images by keyboard, wraps both ways and restores the Hero editor', async () => {
+it('keeps image preview on pointer and arrow keys while unbound image digits pass through in bare Core', async () => {
   const { page, editor, check } = await openHero()
   await editor.fill('image draft')
   const bytes = await page.locator('[data-composer-card]').screenshot({ animations: 'disabled' })
@@ -439,21 +540,31 @@ it('previews pending images by keyboard, wraps both ways and restores the Hero e
     for (const name of ['one.png', 'two.png']) transfer.items.add(new File([new Uint8Array(data)], name, { type: 'image/png' }))
     node.dispatchEvent(new ClipboardEvent('paste', { clipboardData: transfer, bubbles: true, cancelable: true }))
   }, [...bytes])
-  await page.locator('[data-composer-card] img').nth(1).waitFor()
+  const images = page.locator('[data-composer-card] img')
+  await images.nth(1).waitFor()
   await page.keyboard.down('Alt')
-  await page.getByText(/^(Alt|⌥)2$/u).waitFor()
-  await capture(page, 'hero-keyboard-hints')
-  await page.keyboard.press('2')
+  await page.waitForTimeout(300)
+  expect(await page.getByText(/^(Alt|⌥|⌘)[12]$/u).count()).toBe(0)
+  const consumed = await editor.evaluate((node) => {
+    const event = new KeyboardEvent('keydown', { key: '2', code: 'Digit2', altKey: true, bubbles: true, cancelable: true })
+    node.dispatchEvent(event)
+    return event.defaultPrevented
+  })
+  expect(consumed).toBe(false)
   await page.keyboard.up('Alt')
+  expect(await page.getByRole('dialog').count()).toBe(0)
+  await images.nth(1).click()
   const dialog = page.getByRole('dialog')
   await dialog.getByText('2 / 2').waitFor()
-  await capture(page, 'hero-keyboard-preview')
+  await capture(page, 'hero-pointer-preview')
   await page.keyboard.press('ArrowRight')
   await dialog.getByText('1 / 2').waitFor()
   await page.keyboard.press('ArrowLeft')
   await dialog.getByText('2 / 2').waitFor()
-  await page.keyboard.press('Alt+1')
+  await dialog.getByRole('button', { name: '上一张图片', exact: true }).click()
   await dialog.getByText('1 / 2').waitFor()
+  await dialog.getByRole('button', { name: '下一张图片', exact: true }).click()
+  await dialog.getByText('2 / 2').waitFor()
   await page.keyboard.press('Escape')
   await expect.poll(() => editor.evaluate(node => document.activeElement === node)).toBe(true)
   expect(await editor.textContent()).toBe('image draft')

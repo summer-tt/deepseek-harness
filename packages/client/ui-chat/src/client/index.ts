@@ -47,6 +47,7 @@ export type { TranscriptViewMode } from '../chat-settings.ts'
 export type { ChatPresentationPolicy } from './presentation-policy.ts'
 export type {
   AssistantActionOwnerProps, UserActionOwnerProps, BookmarkViewport, ChatFileMentions, ChatNavigation, ChatNavigationTarget,
+  ChatNavigationRow, ChatNavigationSnapshot,
   ChatNodeHookContext, ChatNodeInjected, ChatNodeOwnerProps,
   ChatNodeViewProps, ChatScrollPosition, ChatStore, ChatViewInjected, ChatViewSlotProps,
   ChatTurnTarget, ChatViewport,

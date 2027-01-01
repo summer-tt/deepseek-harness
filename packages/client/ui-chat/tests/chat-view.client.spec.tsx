@@ -16,8 +16,10 @@ import { Profiler, useEffect, useMemo } from 'react'
 import { useMarkdownDelegate, type MarkdownDelegateFenceInfo, type MarkdownMenuTarget } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type {
   AssistantMessageNode, ChatFlowHookContext, ChatFlowOwnerProps, ChatFlowSlotProps,
-  ChatNode, ChatNodeHookContext, ChatNodeOwnerProps, ChatSnapshot, UserActionOwnerProps, UserBeforeOwnerProps,
-  ChatTurnTarget, ChatViewSlotProps, CommandNode, CompactionSummaryNode, ContextMessageNode, ConversationNode,
+  ChatNavigationSnapshot, ChatNode, ChatNodeHookContext, ChatNodeOwnerProps, ChatSnapshot, UserActionOwnerProps,
+  UserBeforeOwnerProps, ChatTurnTarget, ChatViewport as NavigationViewport, ChatViewSlotProps, CommandNode,
+  CompactionSummaryNode,
+  ContextMessageNode, ConversationNode,
   LegacyConversationSlice, ModelRetryNode, StartedToolCall, SteeringMessageNode,
   ToolCallBlock, ToolResultNode, TurnErrorNode, TurnMaxTokensNode,
   TranscriptViewMode, UserContentInput, UserMessageNode,
@@ -31,7 +33,7 @@ import type {
   MessageImagesOwnerProps, NodeKey, TurnLocation,
 } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type { WorkspaceSnapshot } from '@deepseek-ai/dsh-api-workspace-controller/client'
-import { SessionSeq, type SessionId } from '@deepseek-ai/dsh-session/types'
+import { SessionSeq, type SessionEvent, type SessionId } from '@deepseek-ai/dsh-session/types'
 import type { SessionStatusSnapshot } from '@deepseek-ai/dsh-client-ui-session-status/client'
 import type { KeyedSnapshotSelectorHook, SnapshotSelectorHook } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { allowAllAccess, bindSnapshotSelector, makeTranslate } from '@deepseek-ai/dsh-client-test-runtime'
@@ -7062,4 +7064,693 @@ describe('historical region mount', () => {
     expect(readWindow).toHaveBeenCalledTimes(1)
   })
 
+})
+
+describe('Chat navigation snapshot contract', () => {
+  const address = { kind: 'session', sessionId: SID } as const
+  const authority = { generation: 1, historyVersion: 'v1', address, binding: { ticket: 1, address, scope: undefined } }
+  const bindingId = (value: string) => value as NonNullable<NonNullable<ConversationSnapshot['history']>['bindingId']>
+
+  beforeEach(() => {
+    // jsdom has no layout; the region's first alignment delegates to scrollIntoView when clientHeight is zero.
+    const previous = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollIntoView')
+    Object.defineProperty(Element.prototype, 'scrollIntoView', { configurable: true, writable: true, value: vi.fn() })
+    onTestFinished(() => {
+      if (previous === undefined) Reflect.deleteProperty(Element.prototype, 'scrollIntoView')
+      else Object.defineProperty(Element.prototype, 'scrollIntoView', previous)
+    })
+  })
+
+  function readSnapshot(viewport: NavigationViewport): ChatNavigationSnapshot {
+    expect(typeof viewport.readNavigation).toBe('function')
+    const snapshot = viewport.readNavigation?.()
+    expect(snapshot).toBeDefined()
+    if (snapshot === undefined) throw new Error('expected a mounted Chat navigation snapshot')
+    return snapshot
+  }
+
+  function renderWithChrome(
+    h: ReturnType<typeof makeHarness>,
+    navigation: ReturnType<typeof createChatNavigation>,
+    options: {
+      readonly variant?: 'main' | 'embedded'
+      readonly occurrence?: 'main' | 'embedded'
+      readonly sidechat?: boolean
+      readonly readRange?: ChatViewSlotProps['readRange']
+    } = {},
+  ) {
+    const variant = options.variant ?? 'main'
+    const occurrence = options.occurrence ?? variant
+    const content = (
+      <div data-conversation-content="" data-conversation-variant={variant} data-conversation-session={SID}>
+        <h.ChatView {...h.props} occurrence={occurrence} registerChatViewport={navigation.register}
+          registerTurnTarget={navigation.registerTurnTarget} readRange={options.readRange} />
+      </div>
+    )
+    return render(options.sidechat === true ? <div data-sidechat="">{content}</div> : content)
+  }
+
+  function assertRowRawIdentity(snapshot: ChatNavigationSnapshot): void {
+    for (const row of snapshot.rows) {
+      expect(row.key).toBe(row.element.getAttribute('data-chat-node-key') ?? undefined)
+      expect(row.part).toBe(row.element.getAttribute('data-chat-group-part') ?? undefined)
+      expect(row.disclosures).toBe(row.element.getAttribute('data-chat-disclosures') ?? undefined)
+    }
+  }
+
+  async function snapshotAssemblerFactory(): Promise<NonNullable<ChatViewSlotProps['createHistoryAssembler']>> {
+    const { ConversationNodeAssembler } = await import('@deepseek-ai/dsh-client-ui-conversation/client')
+    const { assistantDefinition } = await import('../src/client/conversation-nodes/assistant.ts')
+    const { inheritedHistoryDefinition } = await import('../src/client/conversation-nodes/inherited-history.ts')
+    const { messageDefinition } = await import('../src/client/conversation-nodes/message.ts')
+    const { turnProcessDefinition } = await import('../src/client/conversation-nodes/turn-process.ts')
+    const { chatViewDefinition } = await import('../src/client/conversation-nodes/chat-snapshot-builder.ts')
+    return () => new ConversationNodeAssembler(
+      {
+        entries: () => [messageDefinition, assistantDefinition, turnProcessDefinition, inheritedHistoryDefinition],
+        fallbackEntry: () => undefined,
+      },
+      { entries: () => [chatViewDefinition] },
+    )
+  }
+
+  function regionEntries(
+    startSeq: number, promptSeq: number, prompt: string, markerSeq?: number,
+  ): SessionLiveEventEntry[] {
+    const marker: SessionEvent<'session/end-seed'> | undefined = markerSeq === undefined ? undefined : {
+      type: 'session/end-seed', seq: SessionSeq(markerSeq), time: 5, data: { inherited: true },
+    }
+    return [
+      { type: 'event', event: { type: 'turn/start', seq: SessionSeq(startSeq), time: 4, data: { turn: 2 } } },
+      ...(marker === undefined ? [] : [{ type: 'event' as const, event: marker }]),
+      { type: 'event', event: { type: 'user/message', seq: SessionSeq(promptSeq), time: 6, surfaceOp: 'append',
+        data: { id: brandString<MessageId>('historical'), role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: prompt }] } } },
+    ]
+  }
+
+  it('reads live rows and raw row identity from the mounted Chat view', () => {
+    const h = makeHarness({
+      nodes: [userInTurn(1, 'live question', 1), assistant(2, 'live answer', 1, 1)],
+      turnTimings: new Map([[1, { startTime: 0 }]]),
+      turnEnds: new Map([[1, 4]]),
+    }, { hasMore: true, historyEpoch: 1 })
+    h.setHistory({ bindingId: bindingId('live-snapshot'), historyEpoch: 1, firstSeq: 1, reconciliation: 1 })
+    const navigation = createChatNavigation()
+    const view = renderWithChrome(h, navigation)
+    expect(navigation.service.getSnapshot()).toHaveLength(1)
+    const viewport = navigation.service.getSnapshot()[0]!
+    const loadEarlier = view.getByRole('button', { name: '加载更早' })
+    const question = view.getByText('live question')
+    const answer = view.getByText('live answer')
+    const readsBefore = {
+      loadOlder: h.loadOlder.mock.calls.length,
+      consumeOlder: h.consumeOlder.mock.calls.length,
+      loadThrough: h.loadThrough.mock.calls.length,
+    }
+    const snapshot = readSnapshot(viewport)
+
+    expect(snapshot.content).toBe(view.container.querySelector('[data-conversation-content]'))
+    expect(snapshot.sidechat).toBe(false)
+    expect(snapshot.historyRegion).toBeNull()
+    expect(snapshot.historyFailed).toBe(false)
+    expect(snapshot.inheritedBoundary).toBeUndefined()
+    expect(snapshot.historyControl).toBe(loadEarlier)
+    expect(loadEarlier.tagName).toBe('BUTTON')
+
+    const questionRow = snapshot.rows.find(row => row.element.contains(question))
+    const answerRow = snapshot.rows.find(row => row.element.contains(answer))
+    expect(questionRow).toMatchObject({
+      anchorSeq: 1, readingSeq: 1, turn: 1, turnStartSeq: 3, flowKind: 'user', key: 'fixture:user:1',
+    })
+    expect(questionRow?.part).toBeUndefined()
+    expect(questionRow?.disclosures).toBeUndefined()
+    expect(answerRow).toMatchObject({
+      anchorSeq: 2, readingSeq: 2, turn: 1, turnStartSeq: 3, flowKind: 'assistant-step',
+      key: 'fixture:assistant:2',
+    })
+    expect(snapshot.rows.indexOf(questionRow!)).toBeLessThan(snapshot.rows.indexOf(answerRow!))
+    for (const row of snapshot.rows) {
+      expect(row.element.isConnected).toBe(true)
+      expect(viewport.root.contains(row.element)).toBe(true)
+      expect(row.element.closest('[hidden],[inert],[aria-hidden="true"],[data-turn-process-hidden="true"]')).toBeNull()
+    }
+    assertRowRawIdentity(snapshot)
+    expect(Object.values(questionRow!)).not.toContain('live question')
+    expect(h.loadOlder).toHaveBeenCalledTimes(readsBefore.loadOlder)
+    expect(h.consumeOlder).toHaveBeenCalledTimes(readsBefore.consumeOlder)
+    expect(h.loadThrough).toHaveBeenCalledTimes(readsBefore.loadThrough)
+  })
+
+  it('reports the raw group part on grouped rows and keeps ungrouped rows keyless of part', () => {
+    const base = chatSnapshotFixture({ nodes: [assistant(2, 'grouped answer', 1, 1)] })
+    const h = makeHarness({}, { historyEpoch: 1 }, base)
+    const nodeKey = base.order.find(key => base.nodes.get(key)?.kind === 'assistant-step')!
+    const groupKey = 'snapshot-parts' as GroupKey
+    const groups = new ConversationGroupStore<ProcessGroupData>()
+    groups.prepareAndInstall({
+      entries: [{ kind: 'group', key: groupKey }, { kind: 'node', key: nodeKey as NodeKey, groupPart: 'response' }],
+      groups: { kind: 'replace', snapshots: [{
+        key: groupKey,
+        members: [{ kind: 'node', key: nodeKey as NodeKey, groupPart: 'reasoning' }],
+        data: { turn: 1, closed: false, summary: { counts: [], running: undefined, runningDetail: '' } },
+      }] },
+    }, id => base.nodes.get(id))
+    h.setGrouped(groups)
+    h.setHistory({ bindingId: bindingId('grouped-snapshot'), historyEpoch: 1, firstSeq: 1, reconciliation: 1 })
+    const navigation = createChatNavigation()
+    const view = renderWithChrome(h, navigation)
+    const answer = view.getByText('grouped answer')
+    const viewport = navigation.service.getSnapshot()[0]!
+    const snapshot = readSnapshot(viewport)
+    const responseRow = snapshot.rows.find(row => row.element.contains(answer))
+    expect(responseRow).toMatchObject({
+      anchorSeq: 2, readingSeq: 2, turn: 1, flowKind: 'assistant-step', key: nodeKey, part: 'response',
+    })
+    expect(responseRow?.disclosures).toBeUndefined()
+    assertRowRawIdentity(snapshot)
+  })
+
+  it('reports the raw disclosure string without parsing it on a node row', () => {
+    const h = makeHarness({
+      nodes: [userInTurn(1, 'disclosure prompt', 1), assistant(2, 'disclosure answer', 1, 1)],
+      turnTimings: new Map([[1, { startTime: 0 }]]),
+      turnEnds: new Map([[1, 4]]),
+    }, { historyEpoch: 1 })
+    h.setHistory({ bindingId: bindingId('disclosures'), historyEpoch: 1, firstSeq: 1, reconciliation: 1 })
+    const navigation = createChatNavigation()
+    const view = renderWithChrome(h, navigation)
+    const viewport = navigation.service.getSnapshot()[0]!
+    const answer = view.getByText('disclosure answer')
+    const before = readSnapshot(viewport).rows.find(row => row.element.contains(answer))
+    expect(before).toBeDefined()
+    if (before === undefined) return
+    expect(before.key).toBe('fixture:assistant:2')
+    expect(before.disclosures).toBeUndefined()
+    act(() => {
+      h.props.actions.setDisclosureOpen(1, JSON.stringify(before.key) + '/' + JSON.stringify('detail'), true)
+    })
+    const after = readSnapshot(viewport).rows.find(row => row.element === before.element)
+    expect(after).toBeDefined()
+    expect(after?.disclosures).toBe(JSON.stringify(['"detail"']))
+    expect(after?.element.getAttribute('data-chat-disclosures')).toBe(after?.disclosures)
+    expect(Array.isArray(after?.disclosures)).toBe(false)
+  })
+
+  it('reads history region rows and returns to live rows when the region closes', async () => {
+    const entries: SessionLiveEventEntry[] = [
+      { type: 'event', event: { type: 'turn/start', seq: SessionSeq(3), time: 4, data: { turn: 2 } } },
+      { type: 'event', event: { type: 'user/message', seq: SessionSeq(4), time: 5, surfaceOp: 'append',
+        data: { id: brandString<MessageId>('old'), role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'historical prompt' }] } } },
+    ]
+    const readWindow = vi.fn(async (seq: number) => ({
+      entries, startSeq: seq, endSeq: seq + entries.length, historyVersion: 'v1', authority,
+    }))
+    const holdsHistoryAuthority = vi.fn(() => true)
+    const h = makeHarness({
+      nodes: [userInTurn(8, 'live prompt', 3)], readWindow,
+      createHistoryAssembler: await historyAssemblerFactory(), holdsHistoryAuthority,
+    }, { hasMore: true, historyEpoch: 1 })
+    h.setHistory({ bindingId: bindingId('region-snapshot'), historyEpoch: 1, firstSeq: 8, reconciliation: 1 })
+    h.setOutline([
+      { turn: 2, seq: 3, prompt: 'historical prompt', response: '' },
+      { turn: 3, seq: 8, prompt: 'live prompt', response: '' },
+    ])
+    const navigation = createChatNavigation()
+    const view = renderWithChrome(h, navigation, { readRange: readWindow })
+    fireEvent.click(await view.findByRole('button', { name: '加载并跳转到第 2 轮' }))
+    const historical = await view.findByText('historical prompt')
+    const live = view.getByText('live prompt')
+    const regionElement = historical.closest<HTMLElement>('[data-chat-history-region]')!
+    expect(regionElement).not.toBeNull()
+    const viewport = navigation.service.getSnapshot()[0]!
+    const regionSnapshot = readSnapshot(viewport)
+    expect(regionSnapshot.content).toBe(view.container.querySelector('[data-conversation-content]'))
+    expect(regionSnapshot.historyRegion).toBe(regionElement)
+    expect(regionSnapshot.historyFailed).toBe(false)
+    const historicalRow = regionSnapshot.rows.find(row => row.element.contains(historical))
+    expect(historicalRow).toMatchObject({ anchorSeq: 4, readingSeq: 4, turn: 2, turnStartSeq: 3, flowKind: 'user' })
+    expect(historicalRow?.key).toBeTruthy()
+    expect(regionSnapshot.rows.every(row => regionElement.contains(row.element))).toBe(true)
+    expect(regionSnapshot.rows.some(row => row.element.contains(live))).toBe(false)
+    expect(live.isConnected).toBe(true)
+    assertRowRawIdentity(regionSnapshot)
+
+    fireEvent.click(view.getByRole('button', { name: '回到底部' }))
+    await vi.waitFor(() => { expect(view.container.querySelector('[data-chat-history-region]')).toBeNull() })
+    expect(regionElement.isConnected).toBe(false)
+    const liveSnapshot = readSnapshot(viewport)
+    expect(liveSnapshot.historyRegion).toBeNull()
+    const liveRow = liveSnapshot.rows.find(row => row.element.contains(live))
+    expect(liveRow).toMatchObject({
+      anchorSeq: 8, readingSeq: 8, turn: 3, flowKind: 'user', key: 'fixture:user:8',
+    })
+    expect(liveSnapshot.rows.some(row => row.element.contains(historical))).toBe(false)
+    assertRowRawIdentity(liveSnapshot)
+  })
+
+  it('replaces the viewport when seek authority is retired and keeps the revoked handle inert', async () => {
+    const entries: SessionLiveEventEntry[] = [
+      { type: 'event', event: { type: 'turn/start', seq: SessionSeq(3), time: 4, data: { turn: 2 } } },
+      { type: 'event', event: { type: 'user/message', seq: SessionSeq(4), time: 5, surfaceOp: 'append',
+        data: { id: brandString<MessageId>('old'), role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'stale prompt' }] } } },
+    ]
+    const readWindow = vi.fn(async (seq: number) => ({
+      entries, startSeq: seq, endSeq: seq + entries.length, historyVersion: 'v1', authority,
+    }))
+    const holdsHistoryAuthority = vi.fn(() => true)
+    const h = makeHarness({
+      nodes: [userInTurn(8, 'live prompt', 3)], readWindow,
+      createHistoryAssembler: await historyAssemblerFactory(), holdsHistoryAuthority,
+    }, { hasMore: true, historyEpoch: 1 })
+    h.setHistory({ bindingId: bindingId('stale-region'), historyEpoch: 1, firstSeq: 8, reconciliation: 1 })
+    h.setOutline([
+      { turn: 2, seq: 3, prompt: 'stale prompt', response: '' },
+      { turn: 3, seq: 8, prompt: 'live prompt', response: '' },
+    ])
+    const navigation = createChatNavigation()
+    const view = renderWithChrome(h, navigation, { readRange: readWindow })
+    fireEvent.click(await view.findByRole('button', { name: '加载并跳转到第 2 轮' }))
+    const historical = await view.findByText('stale prompt')
+    const live = view.getByText('live prompt')
+    const regionElement = historical.closest<HTMLElement>('[data-chat-history-region]')!
+    const oldViewport = navigation.service.getSnapshot()[0]!
+    expect(readSnapshot(oldViewport).historyRegion).toBe(regionElement)
+
+    holdsHistoryAuthority.mockReturnValue(false)
+    act(() => { h.setSession({ seekRevision: 2 }) })
+
+    expect(regionElement.isConnected).toBe(false)
+    // retireBrowserSeek revokes the browser seek binding: the old viewport handle must not survive.
+    expect(oldViewport.readNavigation?.()).toBeUndefined()
+    const signal = new AbortController().signal
+    await act(async () => {
+      expect(await oldViewport.seek({ sessionId: SID, seq: 8, key: 'fixture:user:8' }, signal)).toBeNull()
+    })
+    const newViewport = navigation.service.getSnapshot()[0]
+    expect(newViewport).toBeDefined()
+    expect(newViewport).not.toBe(oldViewport)
+    const after = readSnapshot(newViewport!)
+    expect(after.historyRegion).toBeNull()
+    expect(after.rows.some(row => row.element.contains(historical))).toBe(false)
+    expect(after.rows.some(row => row.element.contains(live))).toBe(true)
+  })
+
+  it('reads a visible inherited-history boundary and its divider row', () => {
+    const base = chatSnapshotFixture({ nodes: [user(1, 'inherited question'), user(3, 'own question')] })
+    const divider: ChatNode<'inherited-history'> = {
+      key: 'fixture:inherited-history', id: 'inherited-history', target: 'chat', kind: 'inherited-history',
+      anchorSeq: 2, visibility: 'visible', location: { kind: 'session' }, data: {},
+    }
+    const chat = new ChatSnapshotBuilder().replace({ nodes: [...base.nodes.values(), divider], timeline: base.timeline })
+    const h = makeHarness({ chat }, { historyEpoch: 1 })
+    h.setHistory({ bindingId: bindingId('inherited-live'), historyEpoch: 1, firstSeq: 1, reconciliation: 1 })
+    const navigation = createChatNavigation()
+    const view = renderWithChrome(h, navigation)
+    const viewport = navigation.service.getSnapshot()[0]!
+    const separator = view.getByRole('separator', { name: '以上为继承的历史消息' })
+    const snapshot = readSnapshot(viewport)
+    expect(snapshot.inheritedBoundary).toBe(2)
+    const dividerRow = snapshot.rows.find(row => row.element.contains(separator))
+    expect(dividerRow).toMatchObject({
+      anchorSeq: 2, readingSeq: 2, key: 'fixture:inherited-history', flowKind: 'inherited-history',
+    })
+    expect(dividerRow?.turn).toBeUndefined()
+    expect(dividerRow?.turnStartSeq).toBeUndefined()
+    expect(dividerRow?.part).toBeUndefined()
+    assertRowRawIdentity(snapshot)
+  })
+
+  it('prefers the visible region divider over the hidden live divider', async () => {
+    const base = chatSnapshotFixture({ nodes: [userInTurn(8, 'live prompt', 3)] })
+    const liveDivider: ChatNode<'inherited-history'> = {
+      key: 'fixture:live-inherited', id: 'live-inherited', target: 'chat', kind: 'inherited-history',
+      anchorSeq: 7, visibility: 'visible', location: { kind: 'session' }, data: {},
+    }
+    const chat = new ChatSnapshotBuilder().replace({ nodes: [...base.nodes.values(), liveDivider], timeline: base.timeline })
+    const entries = regionEntries(3, 5, 'historical prompt', 4)
+    const readWindow = vi.fn(async (seq: number) => ({
+      entries, startSeq: seq, endSeq: seq + entries.length, historyVersion: 'v1', authority,
+    }))
+    const h = makeHarness({
+      chat, readWindow,
+      createHistoryAssembler: await snapshotAssemblerFactory(),
+      holdsHistoryAuthority: token => token === authority,
+    }, { hasMore: true, historyEpoch: 1 })
+    h.setHistory({ bindingId: bindingId('region-divider'), historyEpoch: 1, firstSeq: 8, reconciliation: 1 })
+    h.setOutline([
+      { turn: 2, seq: 3, prompt: 'historical prompt', response: '' },
+      { turn: 3, seq: 8, prompt: 'live prompt', response: '' },
+    ])
+    const navigation = createChatNavigation()
+    const view = renderWithChrome(h, navigation, { readRange: readWindow })
+    fireEvent.click(await view.findByRole('button', { name: '加载并跳转到第 2 轮' }))
+    const historical = await view.findByText('historical prompt')
+    const regionElement = historical.closest<HTMLElement>('[data-chat-history-region]')!
+    const viewport = navigation.service.getSnapshot()[0]!
+    const snapshot = readSnapshot(viewport)
+    expect(snapshot.historyRegion).toBe(regionElement)
+    expect(snapshot.inheritedBoundary).toBe(4)
+    const separator = view.getByRole('separator', { name: '以上为继承的历史消息' })
+    const dividerRow = snapshot.rows.find(row => row.element.contains(separator))
+    expect(dividerRow).toMatchObject({ anchorSeq: 4, readingSeq: 4, flowKind: 'inherited-history' })
+    expect(snapshot.rows.every(row => regionElement.contains(row.element))).toBe(true)
+    assertRowRawIdentity(snapshot)
+  })
+
+  it('falls back to the hidden live divider when no visible divider exists', async () => {
+    const base = chatSnapshotFixture({ nodes: [userInTurn(8, 'live prompt', 3)] })
+    const liveDivider: ChatNode<'inherited-history'> = {
+      key: 'fixture:live-inherited', id: 'live-inherited', target: 'chat', kind: 'inherited-history',
+      anchorSeq: 7, visibility: 'visible', location: { kind: 'session' }, data: {},
+    }
+    const chat = new ChatSnapshotBuilder().replace({ nodes: [...base.nodes.values(), liveDivider], timeline: base.timeline })
+    const entries = regionEntries(3, 4, 'historical prompt')
+    const readWindow = vi.fn(async (seq: number) => ({
+      entries, startSeq: seq, endSeq: seq + entries.length, historyVersion: 'v1', authority,
+    }))
+    const h = makeHarness({
+      chat, readWindow,
+      createHistoryAssembler: await snapshotAssemblerFactory(),
+      holdsHistoryAuthority: token => token === authority,
+    }, { hasMore: true, historyEpoch: 1 })
+    h.setHistory({ bindingId: bindingId('hidden-divider'), historyEpoch: 1, firstSeq: 8, reconciliation: 1 })
+    h.setOutline([
+      { turn: 2, seq: 3, prompt: 'historical prompt', response: '' },
+      { turn: 3, seq: 8, prompt: 'live prompt', response: '' },
+    ])
+    const navigation = createChatNavigation()
+    const view = renderWithChrome(h, navigation, { readRange: readWindow })
+    fireEvent.click(await view.findByRole('button', { name: '加载并跳转到第 2 轮' }))
+    const historical = await view.findByText('historical prompt')
+    const regionElement = historical.closest<HTMLElement>('[data-chat-history-region]')!
+    const viewport = navigation.service.getSnapshot()[0]!
+    const snapshot = readSnapshot(viewport)
+    expect(snapshot.historyRegion).toBe(regionElement)
+    expect(snapshot.inheritedBoundary).toBe(7)
+    expect(view.queryByRole('separator', { name: '以上为继承的历史消息' })).toBeNull()
+    expect(snapshot.rows.every(row => regionElement.contains(row.element))).toBe(true)
+    assertRowRawIdentity(snapshot)
+  })
+
+  it('reports the manual history control and its failure state', () => {
+    const h = makeHarness({ nodes: [userInTurn(1, 'history question', 1)] }, {
+      hasMore: true, historyEpoch: 1, historyLoadStatus: 'idle',
+    })
+    h.setHistory({ bindingId: bindingId('control-snapshot'), historyEpoch: 1, firstSeq: 1, reconciliation: 1 })
+    const navigation = createChatNavigation()
+    const view = renderWithChrome(h, navigation)
+    const viewport = navigation.service.getSnapshot()[0]!
+    const snapshot = readSnapshot(viewport)
+    expect(snapshot.historyFailed).toBe(false)
+    expect(snapshot.historyControl).toBe(view.getByRole('button', { name: '加载更早' }))
+    act(() => { h.setSession({ historyLoadStatus: 'error' }) })
+    const failed = readSnapshot(viewport)
+    expect(failed.historyFailed).toBe(true)
+    const retry = view.getByRole('button', { name: '重新加载' })
+    expect(failed.historyControl).toBe(retry)
+    expect(retry.tagName).toBe('BUTTON')
+  })
+
+  it('omits the manual history control when no older page exists', () => {
+    const h = makeHarness({ nodes: [userInTurn(1, 'complete question', 1)] }, {
+      hasMore: false, historyEpoch: 1,
+    })
+    h.setHistory({ bindingId: bindingId('no-more'), historyEpoch: 1, firstSeq: 1, reconciliation: 1 })
+    const navigation = createChatNavigation()
+    renderWithChrome(h, navigation)
+    const viewport = navigation.service.getSnapshot()[0]!
+    const snapshot = readSnapshot(viewport)
+    expect(snapshot.historyControl).toBeNull()
+    expect(snapshot.historyFailed).toBe(false)
+  })
+
+  it('distinguishes nested step scroll areas from the outer flow', () => {
+    const h = makeCompletionHarness('standard')
+    h.setSession({ historyEpoch: 1 })
+    h.setHistory({ bindingId: bindingId('nested-scroll'), historyEpoch: 1, firstSeq: 1, reconciliation: 1 })
+    const navigation = createChatNavigation()
+    const view = renderWithChrome(h, navigation)
+    expect(navigation.service.getSnapshot()).toHaveLength(1)
+    const body = view.container.querySelector<HTMLElement>('[data-step-process-body]')
+    expect(body).not.toBeNull()
+    const member = body!.querySelector<HTMLElement>('[data-chat-node-key]') ?? body!
+    const flow = view.container.querySelector<HTMLElement>('[data-chat-flow]')!
+    const viewport = navigation.service.getSnapshot()[0]!
+    const snapshot = readSnapshot(viewport)
+    expect(snapshot.isNestedScroll(body!)).toBe(true)
+    expect(snapshot.isNestedScroll(member)).toBe(true)
+    expect(snapshot.isNestedScroll(flow)).toBe(false)
+    expect(snapshot.isNestedScroll(viewport.root)).toBe(false)
+    expect(snapshot.isNestedScroll(document.body)).toBe(false)
+    for (const row of snapshot.rows) {
+      expect(row.element.closest('[hidden],[inert],[aria-hidden="true"],[data-turn-process-hidden="true"]')).toBeNull()
+    }
+    assertRowRawIdentity(snapshot)
+  })
+
+  it('binds each mounted view target and snapshot to its own occurrence', () => {
+    const navigation = createChatNavigation()
+    const mainHarness = makeHarness({ nodes: [userInTurn(1, 'main question', 1)] }, { historyEpoch: 1 })
+    mainHarness.setHistory({ bindingId: bindingId('main-snapshot'), historyEpoch: 1, firstSeq: 1, reconciliation: 1 })
+    const sideHarness = makeHarness({ nodes: [userInTurn(20, 'side question', 2)] }, { historyEpoch: 1 })
+    sideHarness.setHistory({ bindingId: bindingId('side-snapshot'), historyEpoch: 1, firstSeq: 20, reconciliation: 1 })
+    const mainView = renderWithChrome(mainHarness, navigation, { variant: 'main' })
+    const sideView = renderWithChrome(sideHarness, navigation, {
+      variant: 'embedded', occurrence: 'embedded', sidechat: true,
+    })
+    const views = navigation.service.getSnapshot()
+    expect(views).toHaveLength(2)
+    const mainViewport = views.find(view => view.variant === 'main')!
+    const sideViewport = views.find(view => view.variant === 'embedded')!
+    expect(mainViewport).toBeDefined()
+    expect(sideViewport).toBeDefined()
+    const targets = navigation.service.getTurnTargets?.() ?? []
+    expect(targets).toHaveLength(2)
+    const mainTarget = targets.find(target => target.occurrence === 'main')!
+    const sideTarget = targets.find(target => target.occurrence === 'embedded')!
+    expect(mainTarget).toBeDefined()
+    expect(sideTarget).toBeDefined()
+    const mainText = mainView.getByText('main question')
+    const sideText = sideView.getByText('side question')
+    expect(typeof mainTarget.navigationView).toBe('function')
+    expect(typeof sideTarget.navigationView).toBe('function')
+    expect(typeof mainTarget.isSidechat).toBe('function')
+    expect(typeof sideTarget.isSidechat).toBe('function')
+    expect(mainTarget.navigationView?.()).toBe(mainViewport)
+    expect(sideTarget.navigationView?.()).toBe(sideViewport)
+    expect(mainTarget.navigationView?.()?.root).toBe(mainTarget.element)
+    expect(sideTarget.navigationView?.()?.root).toBe(sideTarget.element)
+    expect(mainTarget.isSidechat?.()).toBe(false)
+    expect(sideTarget.isSidechat?.()).toBe(true)
+
+    const mainSnapshot = readSnapshot(mainViewport)
+    const sideSnapshot = readSnapshot(sideViewport)
+    expect(mainSnapshot.sidechat).toBe(false)
+    expect(sideSnapshot.sidechat).toBe(true)
+    expect(mainSnapshot.content).toBe(mainView.container.querySelector('[data-conversation-content]'))
+    expect(sideSnapshot.content).toBe(sideView.container.querySelector('[data-conversation-content]'))
+    expect(mainSnapshot.rows.some(row => row.element.contains(mainText))).toBe(true)
+    expect(mainSnapshot.rows.some(row => row.element.contains(sideText))).toBe(false)
+    expect(sideSnapshot.rows.some(row => row.element.contains(sideText))).toBe(true)
+    expect(sideSnapshot.rows.some(row => row.element.contains(mainText))).toBe(false)
+    expect(mainSnapshot.rows.every(row => mainViewport.root.contains(row.element))).toBe(true)
+    expect(sideSnapshot.rows.every(row => sideViewport.root.contains(row.element))).toBe(true)
+    assertRowRawIdentity(mainSnapshot)
+    assertRowRawIdentity(sideSnapshot)
+
+    sideView.unmount()
+    expect(sideViewport.readNavigation?.()).toBeUndefined()
+    expect(sideTarget.navigationView?.()).toBeUndefined()
+    expect(mainTarget.navigationView?.()).toBe(mainViewport)
+    expect(readSnapshot(mainViewport).rows.some(row => row.element.contains(mainText))).toBe(true)
+    mainView.unmount()
+    expect(mainViewport.readNavigation?.()).toBeUndefined()
+    expect(mainTarget.navigationView?.()).toBeUndefined()
+  })
+
+  it('keeps snapshot reads and target matching inside one Client registry', () => {
+    const first = createChatNavigation()
+    const second = createChatNavigation()
+    const firstHarness = makeHarness({ nodes: [userInTurn(1, 'first client question', 1)] }, { historyEpoch: 1 })
+    firstHarness.setHistory({ bindingId: bindingId('first-client'), historyEpoch: 1, firstSeq: 1, reconciliation: 1 })
+    const secondHarness = makeHarness({ nodes: [userInTurn(30, 'second client question', 2)] }, { historyEpoch: 1 })
+    secondHarness.setHistory({ bindingId: bindingId('second-client'), historyEpoch: 1, firstSeq: 30, reconciliation: 1 })
+    const firstView = renderWithChrome(firstHarness, first)
+    const secondView = renderWithChrome(secondHarness, second)
+    const firstViewport = first.service.getSnapshot()[0]!
+    const secondViewport = second.service.getSnapshot()[0]!
+    const firstTarget = first.service.getTurnTargets!()[0]!
+    const secondTarget = second.service.getTurnTargets!()[0]!
+    const firstQuestion = firstView.getByText('first client question')
+    const secondQuestion = secondView.getByText('second client question')
+    expect(firstTarget.navigationView?.()).toBe(firstViewport)
+    expect(secondTarget.navigationView?.()).toBe(secondViewport)
+    expect(readSnapshot(firstViewport).rows.some(row => row.element.contains(firstQuestion))).toBe(true)
+    expect(readSnapshot(firstViewport).rows.some(row => row.element.contains(secondQuestion))).toBe(false)
+    expect(readSnapshot(secondViewport).rows.some(row => row.element.contains(secondQuestion))).toBe(true)
+    expect(readSnapshot(secondViewport).rows.some(row => row.element.contains(firstQuestion))).toBe(false)
+  })
+
+  it('keeps a sidechat target identifiable while cached history awaits its view registration', () => {
+    const h = makeHarness({ nodes: [userInTurn(20, 'cached side prompt', 1)] }, {
+      historyAvailability: 'cached', historyEpoch: 1, openState: 'loading', hasMore: true,
+    })
+    h.setHistory({ bindingId: bindingId('cached-side'), historyEpoch: 1, firstSeq: 20, reconciliation: 1 })
+    const navigation = createChatNavigation()
+    renderWithChrome(h, navigation, { variant: 'embedded', occurrence: 'embedded', sidechat: true })
+    expect(navigation.service.getSnapshot()).toEqual([])
+    const targets = navigation.service.getTurnTargets?.() ?? []
+    expect(targets).toHaveLength(1)
+    const target = targets[0]!
+    expect(target.isSidechat?.()).toBe(true)
+    expect(target.navigationView?.()).toBeUndefined()
+    act(() => { h.setSession({ openState: 'open', historyAvailability: 'confirmed' }) })
+    const [viewport] = navigation.service.getSnapshot()
+    expect(viewport).toBeDefined()
+    expect(target.navigationView?.()).toBe(viewport)
+    expect(readSnapshot(viewport!).sidechat).toBe(true)
+  })
+
+  it('revokes a superseded viewport snapshot and matches the target to its replacement', () => {
+    const h = makeHarness({ nodes: [userInTurn(1, 'epoch question', 1)] }, { historyEpoch: 1 })
+    h.setHistory({ bindingId: bindingId('epoch-one'), historyEpoch: 1, firstSeq: 1, reconciliation: 1 })
+    const navigation = createChatNavigation()
+    const view = renderWithChrome(h, navigation)
+    const oldViewport = navigation.service.getSnapshot()[0]!
+    const target = navigation.service.getTurnTargets!()[0]!
+    const question = view.getByText('epoch question')
+    expect(target.navigationView?.()).toBe(oldViewport)
+    expect(readSnapshot(oldViewport).rows.some(row => row.element.contains(question))).toBe(true)
+    act(() => {
+      h.setSession({ historyEpoch: 2 })
+      h.setHistory({ bindingId: bindingId('epoch-two'), historyEpoch: 2, firstSeq: 1, reconciliation: 2 })
+    })
+    const nextViewport = navigation.service.getSnapshot()[0]
+    expect(nextViewport).toBeDefined()
+    expect(nextViewport).not.toBe(oldViewport)
+    expect(oldViewport.readNavigation?.()).toBeUndefined()
+    expect(target.navigationView?.()).toBe(nextViewport)
+    expect(readSnapshot(nextViewport!).rows.some(row => row.element.contains(question))).toBe(true)
+  })
+
+  it('returns undefined when the registered view loses its DOM connection', () => {
+    const h = makeHarness({ nodes: [userInTurn(1, 'detached question', 1)] }, { historyEpoch: 1 })
+    h.setHistory({ bindingId: bindingId('detached'), historyEpoch: 1, firstSeq: 1, reconciliation: 1 })
+    const navigation = createChatNavigation()
+    renderWithChrome(h, navigation)
+    const viewport = navigation.service.getSnapshot()[0]!
+    expect(readSnapshot(viewport).rows.length).toBeGreaterThan(0)
+    expect(typeof viewport.readNavigation).toBe('function')
+    viewport.root.remove()
+    expect(typeof viewport.readNavigation).toBe('function')
+    expect(viewport.readNavigation?.()).toBeUndefined()
+  })
+
+  it('publishes a collapsed group only as an element and turn geometry row', () => {
+    const base = chatSnapshotFixture({ nodes: [assistant(2, 'grouped answer', 1, 1)] })
+    const h = makeHarness({}, { historyEpoch: 1 }, base)
+    const nodeKey = base.order.find(key => base.nodes.get(key)?.kind === 'assistant-step')!
+    const groupKey = 'collapsed-geometry' as GroupKey
+    const groups = new ConversationGroupStore<ProcessGroupData>()
+    groups.prepareAndInstall({
+      entries: [{ kind: 'group', key: groupKey }, { kind: 'node', key: nodeKey as NodeKey, groupPart: 'response' }],
+      groups: { kind: 'replace', snapshots: [{
+        key: groupKey,
+        members: [{ kind: 'node', key: nodeKey as NodeKey, groupPart: 'reasoning' }],
+        data: { turn: 1, closed: false, summary: { counts: [], running: undefined, runningDetail: '' } },
+      }] },
+    }, id => base.nodes.get(id))
+    h.setGrouped(groups)
+    h.setHistory({ bindingId: bindingId('collapsed-group'), historyEpoch: 1, firstSeq: 1, reconciliation: 1 })
+    const navigation = createChatNavigation()
+    const view = renderWithChrome(h, navigation)
+    const viewport = navigation.service.getSnapshot()[0]!
+    const groupElement = view.container.querySelector<HTMLElement>('[data-chat-group-key]')!
+    expect(groupElement).not.toBeNull()
+    // The collapsed group renders its header row while its members stay unmounted.
+    expect(groupElement.querySelector('[data-chat-node-key]')).toBeNull()
+    expect(groupElement.closest('[hidden],[inert],[aria-hidden="true"],[data-turn-process-hidden="true"]')).toBeNull()
+    // The raw reading sequence belongs to the group's first member, not to the group geometry row.
+    expect(groupElement.getAttribute('data-chat-reading-seq')).toBe('2')
+    expect(groupElement.getAttribute('data-chat-turn')).toBe('1')
+    const snapshot = readSnapshot(viewport)
+    const groupRow = snapshot.rows.find(row => row.element === groupElement)
+    expect(groupRow).toBeDefined()
+    if (groupRow === undefined) return
+    expect(groupRow.element).toBe(groupElement)
+    expect(groupRow.turn).toBe(1)
+    expect(groupRow.anchorSeq).toBeUndefined()
+    expect(groupRow.readingSeq).toBeUndefined()
+    expect(groupRow.turnStartSeq).toBeUndefined()
+    expect(groupRow.flowKind).toBeUndefined()
+    expect(groupRow.key).toBeUndefined()
+    expect(groupRow.part).toBeUndefined()
+    expect(groupRow.disclosures).toBeUndefined()
+    const answerRow = snapshot.rows.find(row => row.element.contains(view.getByText('grouped answer')))
+    expect(answerRow?.flowKind).toBe('assistant-step')
+    expect(answerRow?.key).toBe(nodeKey)
+    expect(answerRow?.element).not.toBe(groupElement)
+  })
+
+  it.each(['hidden', 'inert'] as const)(
+    'cannot read rows after the current live container is marked %s', (mark) => {
+      const h = makeHarness({
+        nodes: [userInTurn(1, 'container question', 1), assistant(2, 'container answer', 1, 1)],
+        turnTimings: new Map([[1, { startTime: 0 }]]),
+        turnEnds: new Map([[1, 4]]),
+      }, { historyEpoch: 1 })
+      h.setHistory({ bindingId: bindingId(`live-container-${mark}`), historyEpoch: 1, firstSeq: 1, reconciliation: 1 })
+      const navigation = createChatNavigation()
+      const view = renderWithChrome(h, navigation)
+      const viewport = navigation.service.getSnapshot()[0]!
+      const question = view.getByText('container question')
+      expect(readSnapshot(viewport).rows.some(row => row.element.contains(question))).toBe(true)
+      const container = viewport.scrollport
+      expect(container.contains(question)).toBe(true)
+      container.setAttribute(mark, '')
+      try {
+        const snapshot = viewport.readNavigation?.()
+        expect(snapshot?.rows ?? []).toEqual([])
+      } finally {
+        container.removeAttribute(mark)
+      }
+    },
+  )
+
+  it.each(['hidden', 'inert'] as const)(
+    'cannot read rows after the current history region container is marked %s', async (mark) => {
+      const entries: SessionLiveEventEntry[] = [
+        { type: 'event', event: { type: 'turn/start', seq: SessionSeq(3), time: 4, data: { turn: 2 } } },
+        { type: 'event', event: { type: 'user/message', seq: SessionSeq(4), time: 5, surfaceOp: 'append',
+          data: { id: brandString<MessageId>('old'), role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hidden region prompt' }] } } },
+      ]
+      const readWindow = vi.fn(async (seq: number) => ({
+        entries, startSeq: seq, endSeq: seq + entries.length, historyVersion: 'v1', authority,
+      }))
+      const h = makeHarness({
+        nodes: [userInTurn(8, 'visible live prompt', 3)], readWindow,
+        createHistoryAssembler: await historyAssemblerFactory(), holdsHistoryAuthority: () => true,
+      }, { hasMore: true, historyEpoch: 1 })
+      h.setHistory({ bindingId: bindingId(`region-container-${mark}`), historyEpoch: 1, firstSeq: 8, reconciliation: 1 })
+      h.setOutline([
+        { turn: 2, seq: 3, prompt: 'hidden region prompt', response: '' },
+        { turn: 3, seq: 8, prompt: 'visible live prompt', response: '' },
+      ])
+      const navigation = createChatNavigation()
+      const view = renderWithChrome(h, navigation, { readRange: readWindow })
+      fireEvent.click(await view.findByRole('button', { name: '加载并跳转到第 2 轮' }))
+      const historical = await view.findByText('hidden region prompt')
+      const viewport = navigation.service.getSnapshot()[0]!
+      expect(readSnapshot(viewport).historyRegion).not.toBeNull()
+      const container = viewport.scrollport
+      expect(container.contains(historical)).toBe(true)
+      container.setAttribute(mark, '')
+      try {
+        const snapshot = viewport.readNavigation?.()
+        expect(snapshot?.rows ?? []).toEqual([])
+      } finally {
+        container.removeAttribute(mark)
+      }
+    },
+  )
 })

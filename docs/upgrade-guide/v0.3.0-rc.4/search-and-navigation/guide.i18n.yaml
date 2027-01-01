@@ -3,14 +3,14 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write docs/upgrade-guide/v0.3.0-rc.4/search-and-navigation/guide.md
 /:
-  en: 5f0f1a0528625828
-  zh: 690471003f9c7573
+  en: 87e4be2d61421807
+  zh: e6e3510c9ea0d54c
 /update-search-and-navigation-plugins:
   en: a954173a12510e60
   zh: 9a6b119f2cf6e533
 /update-search-and-navigation-plugins/change:
-  en: 2b1afd13dd8060f4
-  zh: 0774de6b17ce2e86
+  en: e2a4f765722c3406
+  zh: 345a02cb61ed587b
 /update-search-and-navigation-plugins/migration:
-  en: 7272e518c4eb86d7
-  zh: 04937d66fc13bbd5
+  en: a9a56d1804ca2a03
+  zh: b9768e923a093626

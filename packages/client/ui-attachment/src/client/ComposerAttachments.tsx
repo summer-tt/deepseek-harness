@@ -12,8 +12,11 @@ import { FileCard } from '../FileCard.tsx'
 import { ImageLightbox } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { attachmentRailLabels, dropOverlayLabels, fileCardLabels, lightboxLabels } from './labels.ts'
 import { installDocumentDropEvents } from './drop-events.ts'
-import { imageIndex, imageModifier, useImageHints } from './image-shortcuts.ts'
-import type { InjectFace } from '@deepseek-ai/dsh-client-ui-slots/client'
+import { useImageKeyboard } from './image-shortcuts.ts'
+import type { ImageNavigationPolicy } from './image-navigation.ts'
+import type {
+  HostObservable, InjectFace, SnapshotSelectorHook,
+} from '@deepseek-ai/dsh-client-ui-slots/client'
 import css from './ComposerAttachments.module.css'
 
 /** Rail item retaining its browser-owned attachment for callbacks. */
@@ -21,10 +24,27 @@ interface ComposerRailItem extends AttachmentRailItem {
   attachment: ComposerAttachment
 }
 
-/** File transfer lookup injected by this attachment implementation. */
+/** Slot-injected business face of the composer attachment rail. */
 export interface ComposerAttachmentsInjected {
+  /** Read a file drag owned by this document. */
   readonly readFileDrag: (transfer: DataTransfer) => File | undefined
+  /** Active draft image keyboard policy, bound by the renderer as the `useImagePolicy` hook. */
+  readonly hooks: {
+    readonly imagePolicy: HostObservable<ImageNavigationPolicy | undefined>
+  }
 }
+
+/** Composer attachment rail props; direct renders without slot injection omit the image policy hook. */
+export type ComposerAttachmentsComponentProps =
+  & ComposerAttachmentsInput
+  & Omit<InjectFace<ComposerAttachmentsInjected>, 'useImagePolicy'>
+  & {
+    /** Active draft image keyboard policy hook supplied by slot injection. */
+    readonly useImagePolicy?: SnapshotSelectorHook<ImageNavigationPolicy | undefined>
+  }
+
+/** Direct renders without slot injection run with no registered keyboard policy. */
+const useNoImagePolicy: SnapshotSelectorHook<ImageNavigationPolicy | undefined> = select => select(undefined)
 
 /** The owner share and locale seat the attachment rail reads from its slot props. */
 type ComposerAttachmentsInput = Pick<ComposerAttachmentsProps,
@@ -114,7 +134,8 @@ function ComposerRailCard({ attachment, uploads, t, uploadFailureText, onRemove,
               </button>
             </Tooltip>
           )}
-      {showHints && shortcut && <span className={css.shortcut} aria-hidden>{shortcut.join('')}</span>}
+      {showHints && shortcut !== undefined && shortcut.length > 0
+        && <span className={css.shortcut} aria-hidden>{shortcut.join('')}</span>}
       {upload?.status === 'uploading' && (
         <span className={css.progressTrack} aria-hidden>
           <span
@@ -140,28 +161,29 @@ function ComposerRailCard({ attachment, uploads, t, uploadFailureText, onRemove,
 /** Draft image previews, pending-file cards, drop target, and original-image preview. */
 export function ComposerAttachments({
   attachments, canAcceptDrop, onAddFiles, onRemoveAttachment, uploads, onRetryFile, uploadFailureText, dropLimits, t, readFileDrag,
-  useDocumentPortal, rememberHeroComposer,
-}: ComposerAttachmentsInput & InjectFace<ComposerAttachmentsInjected>) {
+  useDocumentPortal, rememberHeroComposer, useImagePolicy,
+}: ComposerAttachmentsComponentProps) {
   const Portal = useDocumentPortal()
   const rail = useRef<HTMLDivElement>(null)
   const [preview, setPreview] = useState<{ id: ComposerImageAttachment['id']; restore: (() => void) | undefined } | null>(null)
+  const imagePolicy = (useImagePolicy ?? useNoImagePolicy)(value => value)
   const images = useMemo(() => attachments.filter((item): item is ComposerImageAttachment => item.kind === 'image'), [attachments])
   const current = images.findIndex(image => image.id === preview?.id)
   const image = images[current]
-  const modifier = rememberHeroComposer && images.length ? imageModifier() : undefined
+  const hero = rememberHeroComposer !== undefined
   const openPreview = useCallback((item: ComposerImageAttachment) => {
     setPreview({ id: item.id, restore: rememberHeroComposer?.() })
   }, [rememberHeroComposer])
-  const select = useCallback((event: KeyboardEvent) => {
-    if (!modifier) return
-    const index = imageIndex(event, modifier, images.length)
-    if (index === undefined || event.repeat) return
+  const selectImage = useCallback((index: number) => {
     const item = images[index]
     if (!item) return
     if (preview) setPreview({ ...preview, id: item.id })
     else openPreview(item)
-  }, [images, modifier, openPreview, preview])
-  const showHints = useImageHints(rail, preview ? undefined : modifier, select)
+  }, [images, openPreview, preview])
+  const enabled = hero && imagePolicy !== undefined && images.length > 0
+  const { showHints, select } = useImageKeyboard(
+    rail, imagePolicy, images.length, enabled && preview === null, selectImage,
+  )
   const [dragActive, setDragActive] = useState(false)
   const dragDepth = useRef(0)
   const closePreview = useCallback(() => { setPreview(null) }, [])
@@ -179,9 +201,10 @@ export function ComposerAttachments({
   })), [attachments])
   const renderRailItem = useCallback((item: ComposerRailItem) => {
     const index = images.findIndex(candidate => candidate.id === item.id)
+    const shortcut = hero && imagePolicy !== undefined && index >= 0 ? imagePolicy.keys(index) : undefined
     return <ComposerRailCard
-      hero={!!modifier}
-      shortcut={modifier && index >= 0 && index < 9 ? [modifier, String(index + 1)] : undefined}
+      hero={hero}
+      shortcut={shortcut}
       showHints={showHints}
       attachment={item.attachment}
       uploads={uploads}
@@ -191,7 +214,7 @@ export function ComposerAttachments({
       onRetry={onRetryFile}
       onOpenPreview={openPreview}
     />
-  }, [images, modifier, showHints, onRemoveAttachment, onRetryFile, openPreview, t, uploadFailureText, uploads])
+  }, [images, hero, imagePolicy, showHints, onRemoveAttachment, onRetryFile, openPreview, t, uploadFailureText, uploads])
 
   return (
     <>
@@ -218,13 +241,13 @@ export function ComposerAttachments({
           labels={lightboxLabels(t)}
           onClose={closePreview}
           restoreFocus={preview.restore}
-          onShortcut={modifier ? select : undefined}
-          gallery={modifier && images.length > 1 ? {
+          onShortcut={enabled ? select : undefined}
+          gallery={images.length > 1 ? {
             position: `${String(current + 1)} / ${String(images.length)}`,
             previous: t('image.previous'), next: t('image.next'), hint: t('image.navigationHint'),
             step: (direction) => {
               const target = images[(current + direction + images.length) % images.length]
-              if (target) setPreview({ ...preview, id: target.id })
+              if (target) setPreview(state => state === null ? null : { ...state, id: target.id })
             },
           } : undefined}
         />

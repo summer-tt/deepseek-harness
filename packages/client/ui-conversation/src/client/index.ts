@@ -77,6 +77,9 @@ export type { ConversationFocusTarget } from './focus-targets.ts'
 export type {
   ConversationNavigation, ConversationNavigationIntent, ConversationViewDescription,
 } from './conversation-navigation.ts'
+export type {
+  HeroNavigation, HeroNavigationRegistry, HeroNavigationSurface, HeroPickerKind,
+} from './hero-navigation.ts'
 
 export { ConversationNodeAssembler } from './conversation/assembler.ts'
 export type {

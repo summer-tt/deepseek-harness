@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-`dsh-client-ui-session-panel` adds a Session header toggle that shows or hides a floating panel of facts about the current Session. The panel lives in the Chat View: it docks beside the transcript, in the Chat View's end gutter or in the room the transcript leaves by moving into its start gutter, and where neither holds it opens over the transcript on request. The reader can drag its sections into another order. It draws section titles, leaves section content to the plugins that register sections, ships the Environment section, and provides the `sessionPanelActivities` service, whose ongoing work the toggle shows.
+`dsh-client-ui-session-panel` adds a Session header toggle that shows or hides a floating panel of facts about the current Session. The panel lives in the Chat View: it docks in the end gutter, in room the transcript leaves at its start gutter, or opens over the transcript on request. The reader can drag its sections into another order. It draws section titles, leaves section content to plugins, ships the Environment section, shows ongoing work from activities registered through `sessionPanelActivities`, and lets a keyboard plugin prepare the same toggle through `sessionPanelNavigation`.
 
 ## Table of Contents
 
@@ -27,9 +27,9 @@ English | [中文](README.zh.md)
 
 The `@deepseek-ai/dsh-web-app` bundle loads this package by default. The toggle is the first Session header utility, before sharing and the schedule catalog. It is an icon button with the panel name and any [work on the Session island](#session-island) as its accessible name, a tooltip that says whether a press shows or hides the panel, shown after 500ms of hover or at once on keyboard focus, and `aria-expanded` for whether the panel shows.
 
-In the main Chat view, press `Command+Option+]` on macOS or `Ctrl+Alt+]` on Windows and Linux to show or hide the panel. This works in the composer as well as on the page, in both Desktop and Web. The shortcut and the header button share the same docking preference and overlay. The button's tooltip shows the current binding.
+This package registers no keyboard command; the toggle works from the header button alone. The Keyboard Navigator plugin owns `session.panel.toggle`, with `Command+Option+]` on macOS and `Ctrl+Alt+]` on Windows and Linux in the main Chat view, in the composer as well as on the page, in both Desktop and Web. It prepares each toggle through `ctx.sessionPanelNavigation.prepareToggle`, sharing the docking preference and overlay with the header button. The button's `aria-keyshortcuts` and its tooltip keycaps show the command's effective binding from the shortcut catalog; while the plugin is absent or the binding is unbound, loading, invalid, or in conflict, the button shows neither.
 
-Open Keyboard shortcuts with `Mod+/` or from Settings → General → Interaction and shortcuts → Edit shortcuts. Search for “Toggle session panel” to change, remove or reset the binding. `Mod` is Command on macOS and Control elsewhere.
+With that plugin installed, open Keyboard shortcuts with `Mod+/` or from Settings → General → Interaction and shortcuts → Edit shortcuts. Search for “Toggle session panel” to change, remove or reset the binding. `Mod` is Command on macOS and Control elsewhere.
 
 <a id="docking"></a>
 ### Docking and the overlay
@@ -116,18 +116,21 @@ The panel projects custom section slot registrations (`entriesOfSlot`, so a high
 
 The `sessionPanelActivities` service keeps registered activities and, for each Session held by a mounted toggle or panel, the list last read from each activity's snapshot with fallback timestamps stamped on first observation. Holds are counted per Session, so several mounted views of one Session share one `observe` call and subscription per activity, and an activity that registers or leaves while a Session is held subscribes or unsubscribes itself only. The island's snapshot is derived from those lists when it is read and keeps its identity until a part's title or count changes, so a status change that leaves a count as it was repaints nothing.
 
+The `sessionPanelNavigation` service prepares the toggle for a plugin that owns `session.panel.toggle`. `prepareToggle(target)` returns `undefined` for a protected view, an editor other than the main composer (including `plaintext-only` and empty `contenteditable` values, while an explicit `contenteditable="false"` stays an ordinary page target), a detached target, another main panel, or no current Session; returns `blocked` with the localized reason while no Chat View shows the Session; and otherwise returns a `handled` action that captures that Session and its target. The action re-checks the current Session, the active main panel, a mounted Chat view for the Session, and that its target is still attached and outside protected views and editors before it toggles, so a view or target change after preparation leaves the panel alone. The service holds no module state: each Client plugin instance provides its own, and unloading withdraws the service and turns prepared actions into no-ops.
+
 | File | Role |
 |---|---|
-| [`src/client/index.ts`](src/client/index.ts) | Dictionaries, the `sessionPanelActivities` service, the toggle, the panel, the Environment section, and the project row |
+| [`src/client/index.ts`](src/client/index.ts) | Dictionaries, the `sessionPanelActivities` and `sessionPanelNavigation` services, the toggle, the panel, the Environment section, and the project row |
 | [`src/client/slots.ts`](src/client/slots.ts) | Slot declarations and component props |
 | [`src/client/visibility.ts`](src/client/visibility.ts) | Presentation, the shared visibility state, the dock probes, and each Session's room to dock |
+| [`src/client/navigation.ts`](src/client/navigation.ts) | The `session.panel.toggle` command id and the `sessionPanelNavigation` service that prepares toggles and re-checks them before they run |
 | [`src/client/sections.ts`](src/client/sections.ts) | Unified section roster projection, the reader's stored order with Environment held first, and the move that changes it |
 | [`src/client/SessionPanel.tsx`](src/client/SessionPanel.tsx) | The panel, its dock probe, collapsible section titles with handle-only drag reordering, weighted auto-collapse budgeting, and Escape handling |
 | [`src/client/ActivitySection.tsx`](src/client/ActivitySection.tsx) | Unified live activity list renderer, weighted auto-collapse selection, automatic timers, stop confirmation, and hover, drawer, and row-end control wiring |
 | [`src/client/ActivitySection.module.css`](src/client/ActivitySection.module.css) | Activity row layout, stop pill visibility, the row-end control column, fold toggle alignment, and expanded content spacing |
 | [`src/client/ActivityStatusIcon.tsx`](src/client/ActivityStatusIcon.tsx) | Seven-state activity status glyph component (`running`, `attention`, `waiting`, `done`, `failed`, `canceled`, `inactive`) |
 | [`src/client/ActivityStatusIcon.module.css`](src/client/ActivityStatusIcon.module.css) | Semantic status icon colors |
-| [`src/client/SessionPanelToggle.tsx`](src/client/SessionPanelToggle.tsx) | The header toggle and the Session island's markup |
+| [`src/client/SessionPanelToggle.tsx`](src/client/SessionPanelToggle.tsx) | The header toggle, its effective-binding tooltip and keycaps, and the Session island's markup |
 | [`src/client/glow.ts`](src/client/glow.ts) | The border glow's rounded-rectangle track, resize remapping, and Web Animation controller |
 | [`src/client/activities.ts`](src/client/activities.ts) | The `sessionPanelActivities` service, structural deduplication, fallback timestamps, and per-Session item cache |
 | [`src/client/island.ts`](src/client/island.ts) | Derived Session island snapshot in section order with identity-stable ongoing counts |

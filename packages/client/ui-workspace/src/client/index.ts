@@ -211,7 +211,7 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
     const hero: HeroHostInjected = {
       hooks: {
         heroHosts: hosts.directory, openingHero: uiWorkspace.hero.view, emptyHero: uiWorkspace.emptyHero,
-        fallbackHost: uiWorkspace.fallbackHost,
+        fallbackHost: uiWorkspace.fallbackHost, shortcuts: ctx.shortcuts.catalog,
       },
       owner: id => hosts.forSession(id)?.ref,
       retryDefault: () => { uiWorkspace.startSession() },

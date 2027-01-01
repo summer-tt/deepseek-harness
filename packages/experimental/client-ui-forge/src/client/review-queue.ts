@@ -90,7 +90,7 @@ export class ReviewQueue {
   }
 
   /** Current queue snapshot, stable between edits and storage failures. */
-  readonly getSnapshot = (): ReviewQueueState => this.state
+  readonly getSnapshot: () => ReviewQueueState = (): ReviewQueueState => this.state
 
   /**
    * Clear this tab's records and refuse later completions from its outgoing requests.
@@ -111,7 +111,7 @@ export class ReviewQueue {
   }
 
   /** Summary subscribed by the surrounding diff; editing draft text does not invalidate its file rows. */
-  readonly getStatus = (): string => `${this.state.comments.length}:${this.state.records.length}:${this.state.error ?? ''}:${this.state.uncertain === null ? 'idle' : 'pending'}`
+  readonly getStatus: () => string = (): string => `${this.state.comments.length}:${this.state.records.length}:${this.state.error ?? ''}:${this.state.uncertain === null ? 'idle' : 'pending'}`
 
   /**
    * Read stable inline records for one path and review source.
@@ -185,7 +185,7 @@ export class ReviewQueue {
    * @param listener - snapshot invalidation.
    * @returns unsubscribe.
    */
-  readonly subscribe = (listener: () => void): (() => void) => {
+  readonly subscribe: (listener: () => void) => (() => void) = (listener: () => void): (() => void) => {
     this.listeners.add(listener)
     return () => { this.listeners.delete(listener) }
   }

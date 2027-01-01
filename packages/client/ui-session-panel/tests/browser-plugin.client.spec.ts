@@ -13,8 +13,8 @@ import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { SlotRegistry } from '@deepseek-ai/dsh-client-ui-renderer/client'
 import { StaticUiResponsive, stubConfigForm } from '@deepseek-ai/dsh-client-test-runtime'
 import { apply as applyLocale, inject as localeInject } from '@deepseek-ai/dsh-client-locale/client'
+import type { ShortcutCommandId } from '@deepseek-ai/dsh-client-shortcuts/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import { installKeyboard } from '../../shortcuts/src/client/dom.ts'
 import { ShortcutRegistry } from '../../shortcuts/src/client/registry.ts'
 import { apply, inject } from '../src/client/index.ts'
 import {
@@ -116,110 +116,290 @@ function faceOf(ctx: Context, slot: string, id: string | undefined): unknown {
   return face(SID)
 }
 
-async function keyboardBench(registry = new ShortcutRegistry('web', 'linux')) {
-  const b = await bench(registry)
-  const { platform, runtime } = registry
-  onTestFinished(installKeyboard(window, registry, undefined, runtime === 'desktop' && platform !== 'linux'))
-  const toggle = faceOf(b.ctx, 'conversation.session.header.utilities', 'session-panel') as SessionPanelToggleInjected
-  const panel = faceOf(b.ctx, 'conversation.chat.aside', undefined) as SessionPanelInjected
-  const attach = panel.createProbeRef(SID, 'main')
-  attach(document.createElement('span'))
-  const press = (target: Element = document.body, options: KeyboardEventInit = {}) => {
-    const event = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, key: ']', code: 'BracketRight',
-      altKey: true, ctrlKey: platform !== 'macos', metaKey: platform === 'macos', ...options })
-    target.dispatchEvent(event)
-    return event.defaultPrevented
-  }
-  return { ...b, panel, toggle, attach, press, visibility: () => panel.hooks.visibility.getSnapshot() }
+type PreparedPanelToggle = undefined
+  | { readonly status: 'blocked'; readonly reason: string }
+  | { readonly status: 'handled'; readonly run: () => void }
+
+interface SessionPanelNavigation {
+  prepareToggle(target: Element | null): PreparedPanelToggle
 }
 
-describe('Session panel keyboard shortcut', () => {
-  it.each([
-    ['desktop', 'macos'], ['desktop', 'windows'], ['desktop', 'linux'],
-    ['web', 'macos'], ['web', 'windows'], ['web', 'linux'],
-  ] as const)('toggles the same overlay as the header on %s %s and unregisters on disposal', async (runtime, platform) => {
-    const registry = new ShortcutRegistry(runtime, platform)
-    const { ctx, fiber, press, toggle, visibility } = await keyboardBench(registry)
-    const row = () => registry.catalog.getSnapshot().find(entry => entry.id === commandId)
+const unavailableReason = {
+  zh: '切换到「对话」视图后可显示会话面板',
+  en: 'Switch to the Chat view to show the session panel',
+}
+
+function navigationOf(ctx: Context): SessionPanelNavigation {
+  const service = ctx.get('sessionPanelNavigation')
+  if (service === undefined) throw new Error('expected sessionPanelNavigation')
+  return service
+}
+
+function panelOf(ctx: Context): SessionPanelInjected {
+  return faceOf(ctx, 'conversation.chat.aside', undefined) as SessionPanelInjected
+}
+
+function visibilityOf(ctx: Context): ReturnType<SessionPanelInjected['hooks']['visibility']['getSnapshot']> {
+  return panelOf(ctx).hooks.visibility.getSnapshot()
+}
+
+function attachProbe(ctx: Context, sessionId: SessionId = SID, probe = 'main') {
+  const panel = panelOf(ctx)
+  const attach = panel.createProbeRef(sessionId, probe)
+  attach(document.createElement('span'))
+  return { panel, attach }
+}
+
+function stubRoom(width: number): void {
+  vi.stubGlobal('ResizeObserver', class {
+    constructor(private readonly report: ResizeObserverCallback) {}
+    observe(target: Element) { this.report([{ target, contentRect: { width } } as ResizeObserverEntry], this) }
+    unobserve() {}
+    disconnect() {}
+  })
+}
+
+function handledRun(prepared: PreparedPanelToggle): () => void {
+  expect(prepared).toMatchObject({ status: 'handled' })
+  if (prepared?.status !== 'handled') throw new Error('expected handled panel toggle')
+  return prepared.run
+}
+
+describe('Session panel keyboard command ownership', () => {
+  it('leaves session.panel.toggle unregistered for its consumer and never removes the consumer command', async () => {
+    const registry = new ShortcutRegistry('web', 'linux')
+    const { ctx, fiber } = await bench(registry)
+    attachProbe(ctx)
+    const toggle = faceOf(ctx, 'conversation.session.header.utilities', 'session-panel') as SessionPanelToggleInjected
     expect(toggle.hooks.shortcuts).toBe(registry.catalog)
-    expect(row()).toMatchObject({ label: '显示或隐藏会话面板', dispatch: 'local', issue: null, conflicts: [], modified: false })
-    ctx.locale.setLocale('en')
-    registry.refreshLabels()
-    expect(row()?.label).toBe('Toggle session panel')
-    expect(press()).toBe(true)
-    expect(visibility()).toEqual({ pinned: true, overlay: SID })
-    toggle.toggle(SID)
-    expect(visibility().overlay).toBeNull()
-    await fiber.dispose()
+    const row = () => registry.catalog.getSnapshot().find(entry => entry.id === commandId)
     expect(row()).toBeUndefined()
-    expect(press()).toBe(false)
-  })
+    const gesture = { code: 'BracketRight', control: true, alt: true, shift: false, meta: false,
+      repeat: false, composing: false, defaultPrevented: false }
+    const consume = vi.fn()
+    expect(registry.dispatch(gesture, { source: 'keyboard', region: 'page', modal: null, target: document.body }, consume).status).toBe('pass')
+    expect(consume).not.toHaveBeenCalled()
+    expect(visibilityOf(ctx)).toEqual({ pinned: true, overlay: null })
 
-  it('shares the docking preference with the header and ignores auto-repeat', async () => {
-    vi.stubGlobal('ResizeObserver', class {
-      constructor(private readonly report: ResizeObserverCallback) {}
-      observe(target: Element) { this.report([{ target, contentRect: { width: 1 } } as ResizeObserverEntry], this) }
-      unobserve() {}
-      disconnect() {}
+    const navigation = navigationOf(ctx)
+    const dispose = registry.register({
+      id: commandId as ShortcutCommandId,
+      label: () => 'Toggle session panel',
+      aliases: [],
+      defaults: { 'web:linux': { code: 'BracketRight', modifiers: ['primary', 'alt'] } },
+      regions: ['page', 'editable'],
+      modals: [],
+      dispatch: 'local',
+      resolve: ({ target }) => navigation.prepareToggle(target) ?? { status: 'pass' },
     })
-    const { toggle, press, visibility } = await keyboardBench()
-    press()
-    expect(visibility()).toEqual({ pinned: false, overlay: null })
-    press(document.body, { repeat: true })
-    expect(visibility().pinned).toBe(false)
+    expect(row()).toMatchObject({ label: 'Toggle session panel', dispatch: 'local' })
+    expect(registry.dispatch(gesture, { source: 'keyboard', region: 'page', modal: null, target: document.body }, consume).status).toBe('handled')
+    expect(consume).toHaveBeenCalledOnce()
+    expect(visibilityOf(ctx)).toEqual({ pinned: true, overlay: SID })
+
+    await fiber.dispose()
+    expect(row()).toBeDefined()
+    dispose()
+    expect(row()).toBeUndefined()
+  })
+})
+
+describe('sessionPanelNavigation.prepareToggle', () => {
+  it('flips the docking preference through the same state as the header toggle', async () => {
+    stubRoom(1)
+    const { ctx } = await bench()
+    attachProbe(ctx)
+    const navigation = navigationOf(ctx)
+    handledRun(navigation.prepareToggle(document.body))()
+    expect(visibilityOf(ctx)).toEqual({ pinned: false, overlay: null })
+    const toggle = faceOf(ctx, 'conversation.session.header.utilities', 'session-panel') as SessionPanelToggleInjected
     toggle.toggle(SID)
-    expect(visibility().pinned).toBe(true)
+    expect(visibilityOf(ctx)).toEqual({ pinned: true, overlay: null })
+    handledRun(navigation.prepareToggle(document.body))()
+    expect(visibilityOf(ctx)).toEqual({ pinned: false, overlay: null })
   })
 
-  it('follows the visible Session and skips other main panels, absent Sessions and detached probes', async () => {
-    const { panel, current, panelInfo, attach, press, visibility } = await keyboardBench()
+  it('opens and closes the captured Session overlay when the Chat has no room to dock', async () => {
+    const { ctx } = await bench()
+    attachProbe(ctx)
+    const navigation = navigationOf(ctx)
+    handledRun(navigation.prepareToggle(null))()
+    expect(visibilityOf(ctx)).toEqual({ pinned: true, overlay: SID })
+    handledRun(navigation.prepareToggle(document.body))()
+    expect(visibilityOf(ctx)).toEqual({ pinned: true, overlay: null })
+  })
+
+  it('reports the localized unavailable reason while no Chat View shows the Session', async () => {
+    const { ctx } = await bench()
+    const navigation = navigationOf(ctx)
+    expect(navigation.prepareToggle(document.body)).toEqual({ status: 'blocked', reason: unavailableReason.zh })
+    expect(visibilityOf(ctx)).toEqual({ pinned: true, overlay: null })
+    ctx.locale.setLocale('en')
+    expect(navigation.prepareToggle(document.body)).toEqual({ status: 'blocked', reason: unavailableReason.en })
+    const { attach } = attachProbe(ctx)
+    expect(navigation.prepareToggle(document.body)).toMatchObject({ status: 'handled' })
+    attach(null)
+    expect(navigation.prepareToggle(document.body)).toEqual({ status: 'blocked', reason: unavailableReason.en })
+  })
+
+  it('follows the current main Session and skips absent Sessions and other main panels', async () => {
+    const { ctx, current, panelInfo } = await bench()
+    const navigation = navigationOf(ctx)
     const other = 'session-2' as SessionId
-    panel.createProbeRef(other, 'other')(document.createElement('span'))
+    attachProbe(ctx, other, 'other')
     current.set({ key: other })
-    press()
-    expect(visibility().overlay).toBe(other)
-    press()
-    expect(visibility().overlay).toBeNull()
+    handledRun(navigation.prepareToggle(document.body))()
+    expect(visibilityOf(ctx)).toEqual({ pinned: true, overlay: other })
     panelInfo.set({ activePanelId: 'settings' })
-    press()
-    expect(visibility().overlay).toBeNull()
+    expect(navigation.prepareToggle(document.body)).toBeUndefined()
     panelInfo.set({ activePanelId: null })
     current.set({ key: undefined })
-    press()
-    expect(visibility().overlay).toBeNull()
+    expect(navigation.prepareToggle(document.body)).toBeUndefined()
     current.set({ key: SID })
-    attach(null)
-    press()
-    expect(visibility().overlay).toBeNull()
+    panelInfo.set({ activePanelId: 'settings' })
+    expect(navigation.prepareToggle(document.body)).toBeUndefined()
   })
 
-  it('accepts the main composer and protects IME, dialogs, other editors, terminals and embedded views', async () => {
-    const { registry, press, visibility } = await keyboardBench(new ShortcutRegistry('desktop', 'windows'))
+  it('accepts the main composer and page targets while protecting editing targets and protected views', async () => {
+    const { ctx } = await bench()
+    const { attach } = attachProbe(ctx)
+    const navigation = navigationOf(ctx)
     document.body.innerHTML = `
       <div data-conversation-content data-conversation-variant="main"><div data-composer-input contenteditable="true"></div></div>
       <div data-conversation-variant="embedded"><div data-composer-input contenteditable="true"></div></div>
       <div data-sidebar-right-session><div data-composer-input contenteditable="true"></div></div>
-      <input><textarea></textarea><div contenteditable="true"></div><div class="xterm"></div><iframe></iframe><webview></webview>`
-    const main = document.querySelector('[data-composer-input]')!
-    expect(press(main)).toBe(true)
-    expect(visibility().overlay).toBe(SID)
-    for (const target of document.querySelectorAll('input, textarea, [contenteditable], .xterm, iframe, webview')) {
-      if (target !== main) expect(press(target), target.outerHTML).toBe(false)
+      <input><textarea></textarea><select></select><div id="plain-editor" contenteditable="true"></div>
+      <div id="plaintext-editor" contenteditable="plaintext-only"></div>
+      <div id="empty-editor" contenteditable=""></div>
+      <div id="static-editor" contenteditable="false"><span id="in-static"></span></div>
+      <div class="xterm"></div><iframe></iframe><webview></webview>
+      <div data-composer-overlay><span id="in-overlay"></span></div>
+      <div data-menu-popup><span id="in-menu-popup"></span></div>
+      <div role="menu"><span id="in-menu"></span></div>
+      <div role="dialog" aria-modal="true"><span id="in-dialog"></span></div>
+      <div inert><span id="in-inert"></span></div>`
+    const mainComposer = document.querySelector('[data-conversation-variant="main"] [data-composer-input]')!
+    handledRun(navigation.prepareToggle(mainComposer))()
+    expect(visibilityOf(ctx)).toEqual({ pinned: true, overlay: SID })
+    expect(navigation.prepareToggle(document.body)).toMatchObject({ status: 'handled' })
+    expect(navigation.prepareToggle(null)).toMatchObject({ status: 'handled' })
+    for (const selector of ['#static-editor', '#in-static']) {
+      const target = document.querySelector(selector)
+      expect(target, selector).not.toBeNull()
+      expect(navigation.prepareToggle(target), selector).toMatchObject({ status: 'handled' })
     }
-    for (const source of ['iframe', 'webview'] as const) {
-      const gesture = { code: 'BracketRight', control: true, alt: true, shift: false, meta: false,
-        repeat: false, composing: false, defaultPrevented: false }
-      expect(registry.dispatch(gesture, { source, region: 'page', modal: null, target: null }, vi.fn()).status).toBe('pass')
+    for (const selector of [
+      '[data-conversation-variant="embedded"] [data-composer-input]',
+      '[data-sidebar-right-session] [data-composer-input]',
+      'input', 'textarea', 'select', '#plain-editor', '#plaintext-editor', '#empty-editor',
+      '.xterm', 'iframe', 'webview',
+      '#in-overlay', '#in-menu-popup', '#in-menu', '#in-dialog', '#in-inert',
+    ]) {
+      const target = document.querySelector(selector)
+      expect(target, selector).not.toBeNull()
+      expect(navigation.prepareToggle(target), selector).toBeUndefined()
     }
-    const dialog = document.createElement('div')
-    dialog.setAttribute('role', 'dialog')
-    dialog.setAttribute('aria-modal', 'true')
-    document.body.append(dialog)
-    expect(press(main)).toBe(false)
-    press(dialog)
-    dialog.remove()
-    expect(press(main, { isComposing: true })).toBe(false)
-    expect(visibility().overlay).toBe(SID)
+    attach(null)
+    expect(navigation.prepareToggle(document.querySelector('#in-dialog'))).toBeUndefined()
+    expect(navigation.prepareToggle(document.body)).toEqual({ status: 'blocked', reason: unavailableReason.zh })
+  })
+
+  it('ignores detached targets even when they match the main composer', async () => {
+    const { ctx } = await bench()
+    attachProbe(ctx)
+    const navigation = navigationOf(ctx)
+    expect(navigation.prepareToggle(document.createElement('div'))).toBeUndefined()
+    const detachedComposer = document.createElement('div')
+    detachedComposer.setAttribute('data-composer-input', '')
+    detachedComposer.setAttribute('contenteditable', 'true')
+    expect(navigation.prepareToggle(detachedComposer)).toBeUndefined()
+  })
+
+  it('keeps a prepared toggle inert when its target becomes inert before it runs', async () => {
+    const { ctx } = await bench()
+    attachProbe(ctx)
+    const navigation = navigationOf(ctx)
+    const inertContainer = document.createElement('div')
+    const inertTarget = document.createElement('span')
+    inertContainer.append(inertTarget)
+    document.body.append(inertContainer)
+    const inertRun = handledRun(navigation.prepareToggle(inertTarget))
+    inertContainer.setAttribute('inert', '')
+    inertRun()
+    expect(visibilityOf(ctx)).toEqual({ pinned: true, overlay: null })
+  })
+
+  it('keeps a prepared toggle inert when its target leaves the document before it runs', async () => {
+    const { ctx } = await bench()
+    attachProbe(ctx)
+    const navigation = navigationOf(ctx)
+    const removedTarget = document.createElement('div')
+    document.body.append(removedTarget)
+    const removeRun = handledRun(navigation.prepareToggle(removedTarget))
+    removedTarget.remove()
+    removeRun()
+    expect(visibilityOf(ctx)).toEqual({ pinned: true, overlay: null })
+  })
+
+  it('invalidates a prepared toggle when the Session, mount or active main panel changes before it runs', async () => {
+    const { ctx, current, panelInfo } = await bench()
+    const { attach } = attachProbe(ctx)
+    const navigation = navigationOf(ctx)
+    const other = 'session-2' as SessionId
+    attachProbe(ctx, other, 'other')
+
+    const sessionRun = handledRun(navigation.prepareToggle(document.body))
+    current.set({ key: other })
+    sessionRun()
+    expect(visibilityOf(ctx)).toEqual({ pinned: true, overlay: null })
+
+    current.set({ key: SID })
+    const panelRun = handledRun(navigation.prepareToggle(document.body))
+    panelInfo.set({ activePanelId: 'settings' })
+    panelRun()
+    expect(visibilityOf(ctx)).toEqual({ pinned: true, overlay: null })
+
+    panelInfo.set({ activePanelId: null })
+    const mountRun = handledRun(navigation.prepareToggle(document.body))
+    attach(null)
+    mountRun()
+    expect(visibilityOf(ctx)).toEqual({ pinned: true, overlay: null })
+  })
+
+  it('withdraws the service and prepared actions on unload and serves a fresh toggle after remount', async () => {
+    const { ctx, fiber } = await bench()
+    const { panel, attach } = attachProbe(ctx)
+    const visibility = () => panel.hooks.visibility.getSnapshot()
+    const navigation = navigationOf(ctx)
+    const staleRun = handledRun(navigation.prepareToggle(document.body))
+    await fiber.dispose()
+    await vi.waitFor(() => { expect(ctx.get('sessionPanelNavigation')).toBeUndefined() })
+    expect(() => { staleRun() }).not.toThrow()
+    expect(visibility()).toEqual({ pinned: true, overlay: null })
+    attach(null)
+
+    const reloaded = ctx.plugin({ inject: [...inject], apply })
+    await reloaded.await()
+    const fresh = navigationOf(ctx)
+    expect(fresh).not.toBe(navigation)
+    const { panel: freshPanel } = attachProbe(ctx)
+    handledRun(fresh.prepareToggle(document.body))()
+    expect(freshPanel.hooks.visibility.getSnapshot()).toEqual({ pinned: true, overlay: SID })
+  })
+
+  it('keeps navigation state per Client instead of sharing one module singleton', async () => {
+    const first = await bench()
+    const second = await bench()
+    const firstProbe = attachProbe(first.ctx)
+    const secondProbe = attachProbe(second.ctx)
+    const firstNavigation = navigationOf(first.ctx)
+    const secondNavigation = navigationOf(second.ctx)
+    expect(firstNavigation).not.toBe(secondNavigation)
+    handledRun(firstNavigation.prepareToggle(document.body))()
+    expect(firstProbe.panel.hooks.visibility.getSnapshot()).toEqual({ pinned: true, overlay: SID })
+    expect(secondProbe.panel.hooks.visibility.getSnapshot()).toEqual({ pinned: true, overlay: null })
+    handledRun(secondNavigation.prepareToggle(document.body))()
+    expect(secondProbe.panel.hooks.visibility.getSnapshot()).toEqual({ pinned: true, overlay: SID })
   })
 })
 

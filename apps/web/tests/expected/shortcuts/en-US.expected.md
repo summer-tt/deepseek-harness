@@ -37,9 +37,6 @@
         - button "Edit shortcut for Toggle right sidebar"
         - text: Toggle right sidebar Ctrl + Shift + B
       - listitem:
-        - button "Edit shortcut for Toggle session panel"
-        - text: Toggle session panel Ctrl + Alt + ]
-      - listitem:
         - button "Edit shortcut for Workspace files"
         - text: Workspace files Ctrl + Alt + P
       - listitem:

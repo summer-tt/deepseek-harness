@@ -14,19 +14,22 @@ import type { createShortcutsStore } from '../src/client/store.ts'
 const it = createClientTest({ roster: webApp })
 
 describe('assembled shortcut command owners', () => {
-  it('rebinds, clears and restores the Session panel command through the shortcut reference', async ({ start }) => {
+  it('omits Navigator commands in bare Core and rebinds, clears and restores a built-in command through the shortcut reference', async ({ start }) => {
     const { ctx } = await start()
     const overlay = ctx.slots.entries('shell.overlay').find(entry => entry.options.id === 'shortcuts')!
     const { hooks, edit }: Partial<ReferenceInjected> = overlay.inject?.() ?? {}
     if (hooks === undefined || edit === undefined) throw new Error('expected shortcut editing actions')
     await vi.waitFor(() => { expect(hooks.config.getSnapshot().status).toBe('ready') })
-    const id = 'session.panel.toggle' as ShortcutCommandId
+    for (const absent of ['session.panel.toggle', 'hero.host.pick', 'hero.workspace.pick']) {
+      expect(hooks.catalog.getSnapshot().find(entry => entry.id === absent), absent).toBeUndefined()
+    }
+    const id = 'shortcuts.open' as ShortcutCommandId
     const row = () => hooks.catalog.getSnapshot().find(entry => entry.id === id)
     const original = row()
-    expect(original).toMatchObject({ binding: { code: 'BracketRight' }, issue: null, conflicts: [], modified: false })
+    expect(original).toMatchObject({ binding: { code: 'Slash' }, issue: null, conflicts: [], modified: false })
     const save = (change: Parameters<typeof edit>[0]) => edit(change, hooks.config.getSnapshot().revision)
-    expect((await save({ type: 'set', id, binding: { code: 'BracketLeft', modifiers: ['primary', 'alt'] } })).status).toBe('saved')
-    expect(row()).toMatchObject({ binding: { code: 'BracketLeft' }, modified: true, conflicts: [] })
+    expect((await save({ type: 'set', id, binding: { code: 'KeyY', modifiers: ['primary', 'alt'] } })).status).toBe('saved')
+    expect(row()).toMatchObject({ binding: { code: 'KeyY' }, modified: true, conflicts: [] })
     expect((await save({ type: 'set', id, binding: null })).status).toBe('saved')
     expect(row()).toMatchObject({ binding: null, modified: true })
     expect((await save({ type: 'reset', id })).status).toBe('saved')

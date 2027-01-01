@@ -1,17 +1,31 @@
 /** Session header entry that shows or hides the Session panel. */
 import { useCallback, useEffect, useId, useRef, type CSSProperties, type ReactNode } from 'react'
 import { Button, IconFlatListOutlineRegular, Tooltip } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import type { ShortcutCatalogEntry } from '@deepseek-ai/dsh-client-shortcuts/client'
 // Type-only: the `useMediaQuery` standard prop merge.
 import type {} from '@deepseek-ai/dsh-client-ui-responsive/client'
 import { panelElementId, toggleElementId } from './element-ids.ts'
 import { createBorderGlowController, type BorderGlowController } from './glow.ts'
-import { PANEL_TOGGLE } from './shortcut.ts'
+import { PANEL_TOGGLE } from './navigation.ts'
 import type { SessionIslandPart, SessionPanelToggleProps } from './slots.ts'
 import { presentationOf } from './visibility.ts'
 import css from './SessionPanelToggle.module.css'
 
 /** No source reports, so a Session without reports keeps one array identity. */
 const NO_ISLAND: readonly SessionIslandPart[] = []
+
+/**
+ * The panel command's effective binding, or undefined while the command is
+ * absent, unbound, loading, invalid, or in conflict. The catalog sets ARIA
+ * only for an effective single-key binding; a chord carries keys without ARIA.
+ * @param entries - effective shortcut catalog rows.
+ * @returns the catalog entry whose binding the button may show.
+ */
+function effectiveToggleShortcut(entries: readonly ShortcutCatalogEntry[]): ShortcutCatalogEntry | undefined {
+  const entry = entries.find(row => row.id === PANEL_TOGGLE)
+  if (entry === undefined || entry.binding === null || entry.issue !== null || entry.conflicts.length > 0) return undefined
+  return entry.aria === undefined && entry.binding.secondCode === undefined ? undefined : entry
+}
 
 /**
  * A stretch of the toggle that takes no width while it is not shown. It stays
@@ -51,7 +65,7 @@ export function SessionPanelToggle({
   const island = useIsland(entries => entries.get(sessionId)) ?? NO_ISLAND
   const reducedMotion = useMediaQuery('(prefers-reduced-motion: reduce)')
   const available = dockable !== undefined
-  const shortcut = useShortcuts(entries => available ? entries.find(entry => entry.id === PANEL_TOGGLE) : undefined)
+  const shortcut = useShortcuts(entries => available ? effectiveToggleShortcut(entries) : undefined)
   const open = available && shown
   const running = island.filter(part => part.count !== 0)
   const hasRunning = running.length > 0

@@ -1,79 +1,91 @@
-import { useEffect, useState } from 'react'
+/** Main-Hero draft image hint and selection handling for a registered image keyboard policy. */
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { RefObject } from 'react'
 import { modalSelector, observeComposition } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import type { ImageNavigationPolicy } from './image-navigation.ts'
 
-/**
- * Leave Command+digits available for browser tabs.
- * @returns The visiting client's image modifier.
- */
-export function imageModifier(): '⌘' | '⌥' | 'Alt' {
-  const desktop = document.documentElement.dataset.platform
-  if (!/darwin|mac|iphone|ipad/iu.test(desktop ?? navigator.platform)) return 'Alt'
-  return desktop === undefined ? '⌥' : '⌘'
-}
-
-type Modifier = ReturnType<typeof imageModifier>
-
-function matches(event: KeyboardEvent, modifier: Modifier): boolean {
-  return !event.ctrlKey && !event.shiftKey && (modifier === '⌘'
-    ? event.metaKey && !event.altKey : event.altKey && !event.metaKey)
+/** Result of binding the active image keyboard policy to one attachment rail. */
+export interface ImageKeyboardShortcuts {
+  /** Whether held-modifier badges should show on numbered images. */
+  readonly showHints: boolean
+  /**
+   * Apply the active policy to one keydown event.
+   * @param event - live keydown event.
+   * @returns true when the event selected an image and was consumed.
+   */
+  readonly select: (event: KeyboardEvent) => boolean
 }
 
 /**
- * Resolve physical digits so Option-modified characters still select the intended image.
- * @param event - eligible non-composing keydown.
- * @param modifier - platform modifier.
- * @param count - number of images in rail order.
- * @returns Zero-based shortcut target when the image exists.
- */
-export function imageIndex(event: KeyboardEvent, modifier: Modifier, count: number): number | undefined {
-  if (!matches(event, modifier)) return undefined
-  const digit = event.code ? /^Digit([1-9])$/u.exec(event.code)?.[1] : event.key
-  const index = Number(digit) - 1
-  if (!(index >= 0 && index < Math.min(9, count))) return undefined
-  event.preventDefault()
-  event.stopPropagation()
-  return index
-}
-
-/**
- * Own Hero image shortcuts only while a visible composer has previewable images.
+ * Whether the rail can receive main-Hero image shortcuts in its document.
  * @param rail - local rail used to identify the active composer.
- * @param modifier - platform modifier, absent outside the main Hero or during preview.
- * @param select - resolve a numbered shortcut and open its image.
- * @returns Whether the held modifier should reveal the thumbnail badges.
+ * @returns true when the rail is visible and no dialog, menu, or other editor owns the keyboard.
  */
-export function useImageHints(rail: RefObject<HTMLDivElement | null>, modifier: Modifier | undefined,
-  select: (event: KeyboardEvent) => void): boolean {
+function eligible(rail: RefObject<HTMLDivElement | null>): boolean {
+  const node = rail.current
+  if (!node || !node.isConnected || node.closest('[inert], [aria-hidden="true"], [hidden]')) return false
+  const active = document.activeElement
+  const root = node.closest('[data-conversation-content]') ?? node
+  return (active === document.body || (root.contains(active) && !!active?.matches(
+    '[data-composer-input], [data-composer-card], [data-conversation-scroll], button',
+  ))) && !document.querySelector(`${modalSelector}, [role="listbox"], [aria-modal="true"]`)
+}
+
+/**
+ * Bind one registered image keyboard policy to a mounted attachment rail.
+ * @param rail - local rail used to identify the active composer.
+ * @param policy - active keyboard policy, or undefined when no plugin registered one.
+ * @param count - number of draft images in rail order.
+ * @param active - whether shortcuts and hints currently apply to this rail.
+ * @param onSelect - select a draft image at its zero-based rail image index.
+ * @returns badge visibility and the policy-driven selection callback.
+ */
+export function useImageKeyboard(
+  rail: RefObject<HTMLDivElement | null>,
+  policy: ImageNavigationPolicy | undefined,
+  count: number,
+  active: boolean,
+  onSelect: (index: number) => void,
+): ImageKeyboardShortcuts {
   const [visible, setVisible] = useState(false)
+  const countRef = useRef(count)
+  countRef.current = count
+  const onSelectRef = useRef(onSelect)
+  onSelectRef.current = onSelect
+  const select = useCallback((event: KeyboardEvent): boolean => {
+    if (event.defaultPrevented || event.repeat || policy === undefined) return false
+    const total = countRef.current
+    const index = policy.index(event, total)
+    if (index === undefined || !Number.isInteger(index) || index < 0 || index >= total) return false
+    event.preventDefault()
+    event.stopPropagation()
+    onSelectRef.current(index)
+    return true
+  }, [policy])
   useEffect(() => {
-    if (!modifier) return
+    if (!active || policy === undefined) {
+      setVisible(false)
+      return
+    }
     const composition = observeComposition(document)
     let timer: number | undefined
     const hide = (): void => {
-      window.clearTimeout(timer)
+      if (timer !== undefined) window.clearTimeout(timer)
       timer = undefined
       setVisible(false)
     }
-    const eligible = (): boolean => {
-      const node = rail.current
-      if (!node || node.closest('[inert], [aria-hidden="true"]')) return false
-      const active = document.activeElement
-      const root = node.closest('[data-conversation-content]') ?? node
-      return (active === document.body || (root.contains(active) && !!active?.matches(
-        '[data-composer-input], [data-composer-card], [data-conversation-scroll], button',
-      ))) && !document.querySelector(`${modalSelector}, [role="listbox"], [aria-modal="true"]`)
-    }
     const keydown = (event: KeyboardEvent): void => {
-      if (event.defaultPrevented || composition.guards(event) || !matches(event, modifier)) return
-      if (event.key === (modifier === '⌘' ? 'Meta' : 'Alt')) {
-        if (!event.repeat && timer === undefined && eligible()) {
-          timer = window.setTimeout(() => { if (eligible()) setVisible(true) }, 150)
-        }
+      if (event.defaultPrevented || composition.guards(event) || !eligible(rail)) return
+      if (policy.isHint(event)) {
+        if (event.repeat || timer !== undefined) return
+        timer = window.setTimeout(() => {
+          timer = undefined
+          if (eligible(rail)) setVisible(true)
+        }, policy.hintDelayMs)
         return
       }
       hide()
-      if (eligible()) select(event)
+      select(event)
     }
     window.addEventListener('keydown', keydown, true)
     window.addEventListener('keyup', hide, true)
@@ -89,6 +101,6 @@ export function useImageHints(rail: RefObject<HTMLDivElement | null>, modifier: 
       document.removeEventListener('visibilitychange', hide)
       document.removeEventListener('compositionstart', hide)
     }
-  }, [rail, modifier, select])
-  return visible
+  }, [active, policy, rail, select])
+  return { showHints: visible && active && policy !== undefined, select }
 }

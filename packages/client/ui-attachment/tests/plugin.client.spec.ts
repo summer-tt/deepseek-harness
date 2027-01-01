@@ -72,6 +72,48 @@ describe('attachment plugin', () => {
     for (const name of IMAGE_SLOTS) expect(ctx.slots.entries(name)).toHaveLength(0)
     expect(ctx.slots.snapshot('factory:conversation.images.content')).toHaveLength(0)
   })
+
+  it('provides ctx.imageNavigation with idempotent registration disposal for the plugin lifetime', async () => {
+    const { ctx, fiber } = await bench()
+    const navigation = ctx.get('imageNavigation')
+    expect(navigation).toBeDefined()
+    if (navigation === undefined) throw new Error('ctx.imageNavigation is unavailable')
+    const dispose = navigation.register(noopPolicy)
+    expect(dispose).toBeTypeOf('function')
+    expect(() => { dispose(); dispose() }).not.toThrow()
+    await fiber.dispose()
+    expect(ctx.get('imageNavigation')).toBeUndefined()
+  })
+
+  it('scopes image navigation registration to each plugin instance', async () => {
+    const first = await bench()
+    const second = await bench()
+    const one = first.ctx.get('imageNavigation')
+    expect(one).toBeDefined()
+    expect(second.ctx.get('imageNavigation')).toBeDefined()
+    if (one === undefined) throw new Error('ctx.imageNavigation is unavailable')
+    const dispose = one.register(noopPolicy)
+    dispose()
+    dispose()
+    await first.fiber.dispose()
+    expect(first.ctx.get('imageNavigation')).toBeUndefined()
+    expect(second.ctx.get('imageNavigation')).toBeDefined()
+    await second.fiber.dispose()
+  })
 })
 
 const fileDrag = { prepare: vi.fn(async () => ({ start: () => true, release: () => {} })), reportFailure: vi.fn() }
+
+interface ImageNavigationPolicy {
+  hintDelayMs: number
+  keys(index: number): readonly string[] | undefined
+  isHint(event: KeyboardEvent): boolean
+  index(event: KeyboardEvent, count: number): number | undefined
+}
+
+const noopPolicy: ImageNavigationPolicy = {
+  hintDelayMs: 150,
+  keys: () => undefined,
+  isHint: () => false,
+  index: () => undefined,
+}

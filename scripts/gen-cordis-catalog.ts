@@ -271,6 +271,9 @@ export const SERVICE_WALK_EXEMPTIONS: Record<string, string> = {
   forgeChanges: 'client-side changes view face for other plugins — docs/subsystems/forge.md#extension-api owns the API',
   documentPreviews: 'client-side document renderer registry — docs/subsystems/sidebar-right.md owns the API',
   frameForwarding: 'Desktop frame channel service — packages/shared-texture/frame-forwarding/README.md owns the API',
+  imageNavigation: 'client-side draft image keyboard policy service — packages/client/ui-attachment/README.md owns the API under Understand the implementation',
+  heroNavigation: 'client-side protected Hero picker navigation service — packages/client/ui-conversation/README.md owns the API under Hero picker navigation',
+  sessionPanelNavigation: 'client-side Session panel toggle preparation service — packages/client/ui-session-panel/README.md owns the API under Understand the implementation',
 }
 
 /**

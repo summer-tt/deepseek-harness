@@ -33,7 +33,7 @@ Web 应用 bundle 自动挂载此包。功能插件在 `ctx.effect()` 中通过 
 
 每个元素最多声明一个作用域。服务从焦点所在的最内层作用域开始，逐层向外查找，最后尝试普通本地命令。只有 `pass` 允许继续查找。面板暂时无法执行操作时，可返回 `blocked` 阻止按键继续传递。作用域命令需要一个普通键和至少一个 Shift 以外的修饰键，也可额外按住 Shift。不同作用域的命令、作用域命令与普通本地命令可以共用同一组合。同一作用域内的命令、原生绑定、固定操作和重叠的双键组合仍按冲突处理。
 
-Web 上的 `dispatch: 'local'` 命令允许在 macOS 绑定 Control+W，在 Windows 和 Linux 绑定 Control+Backspace。其他浏览器保留键和所有全局命令仍遵循原有校验规则。
+Web 上的 `dispatch: 'local'` 命令允许在 macOS 绑定 Control+W，在 Windows 和 Linux 绑定 Control+Backspace。仅当本地命令使用精确的 `conversation.hero` 作用域时，才额外允许 macOS 上的 Control+KeyH、Control+KeyD 以及 Windows 和 Linux 上的 Alt+Shift+KeyH、Alt+Shift+KeyD；其他作用域、分发模式、按键、平台或修饰键组合都不会因此放行，所有全局命令仍遵循原有校验规则。
 
 功能插件通过 `registerFixed()` 贡献只读序列，通过 `observeFixedInput()` 观察局部控件处理后的输入。固定操作行随所属注册和语言变化。插件可以将固定操作放在 `application` 展示分组中，操作仍不可编辑。每个操作至少声明一个物理按键组合，不保存覆盖配置。这些组合参与冲突校验，不能分配给可编辑命令。
 

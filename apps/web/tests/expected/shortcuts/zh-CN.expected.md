@@ -37,9 +37,6 @@
         - button "修改展开／收起右侧栏快捷键"
         - text: 展开／收起右侧栏 ⇧ ⌘ B
       - listitem:
-        - button "修改显示或隐藏会话面板快捷键"
-        - text: 显示或隐藏会话面板 ⌥ ⌘ ]
-      - listitem:
         - button "修改工作区文件快捷键"
         - text: 工作区文件 ⌥ ⌘ P
       - listitem:

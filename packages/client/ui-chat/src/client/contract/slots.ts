@@ -21,6 +21,55 @@ export interface ChatNavigationTarget {
   readonly disclosures?: readonly string[]
 }
 
+/** One readable mounted Chat row with its durable coordinates and raw identity values. */
+export interface ChatNavigationRow {
+  /** Mounted row element inside the current visible list. */
+  readonly element: HTMLElement
+  /** Durable anchor sequence carried by the row, when valid. */
+  readonly anchorSeq?: number
+  /** Settled reading sequence carried by the row, when valid. */
+  readonly readingSeq?: number
+  /** Owning Turn number, when the row belongs to a Turn. */
+  readonly turn?: number
+  /** Owning Turn's `turn/start` sequence, when valid. */
+  readonly turnStartSeq?: number
+  /** Chat flow kind that renders the row. */
+  readonly flowKind?: string
+  /** Raw `chatNodeKey` value; absent for a keyless row. */
+  readonly key?: string
+  /** Raw `chatGroupPart` value for a grouped Node row. */
+  readonly part?: string
+  /** Raw serialized open-disclosure keys carried by the row. */
+  readonly disclosures?: string
+}
+
+/**
+ * Synchronous read of one mounted Chat occurrence for navigation consumers.
+ * Every element belongs to the currently visible list; reads perform no history I/O or subscriptions.
+ */
+export interface ChatNavigationSnapshot {
+  /** Readable rows in document order from the current visible list. */
+  readonly rows: readonly ChatNavigationRow[]
+  /** Enclosing Conversation content element, or null when the occurrence has none. */
+  readonly content: HTMLElement | null
+  /** Whether the occurrence renders inside a sidechat container. */
+  readonly sidechat: boolean
+  /** Valid history region currently shown in place of the live list, or null. */
+  readonly historyRegion: HTMLElement | null
+  /** Manual older-history button when rendered and visible, or null. */
+  readonly historyControl: HTMLElement | null
+  /** Whether the latest manual older-history load failed. */
+  readonly historyFailed: boolean
+  /** Readable inherited-history divider sequence, preferring a visible divider over a hidden one. */
+  readonly inheritedBoundary?: number
+  /**
+   * Whether the target lies inside an internal step-process scroll region.
+   * @param target - element that received the input event.
+   * @returns true when an ancestor is a step-process body.
+   */
+  isNestedScroll(target: Element): boolean
+}
+
 /** A mounted Chat occurrence with an independently scrollable live or detached page. */
 export interface ChatViewport {
   readonly sessionId: SessionId
@@ -36,6 +85,11 @@ export interface ChatViewport {
    * @returns the confirmed row while it still belongs to this view, or null when it cannot be confirmed.
    */
   seek(target: ChatNavigationTarget, signal: AbortSignal): Promise<HTMLElement | null>
+  /**
+   * Read the mounted rows and history state of this occurrence on demand.
+   * @returns a snapshot while this view is mounted and current, or undefined after unmount, detachment or supersession.
+   */
+  readNavigation?(): ChatNavigationSnapshot | undefined
 }
 
 /** The mounted Chat occurrences, turn targets, and sequence owners of one Client instance. */
@@ -473,6 +527,16 @@ export interface ChatTurnTarget {
   navigate(command: TurnRailCommand): void
   /** Jump to the beginning of history or resume following the live transcript. */
   jumpToEdge(edge: 'start' | 'end'): void
+  /**
+   * Read the viewport registered for this target's frame root in its own Client registry.
+   * @returns the current mounted viewport, or undefined while unregistered or superseded.
+   */
+  navigationView?(): ChatViewport | undefined
+  /**
+   * Report whether this target renders inside a sidechat occurrence, independent of viewport registration.
+   * @returns true for a sidechat-embedded transcript target.
+   */
+  isSidechat?(): boolean
 }
 
 /** Business callbacks injected into the Chat view. */

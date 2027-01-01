@@ -8,7 +8,6 @@ import {
 } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { workspaceTitleOf } from '@deepseek-ai/dsh-util-workspace-path'
 import type { ConversationContentProps } from '../contract/slots.ts'
-import { macHeroKeys } from './hero-keys.ts'
 import css from './HeroShell.module.css'
 
 /** The owner's locale seat type, passed to hero chrome as a plain prop. */
@@ -36,16 +35,18 @@ export function workspaceLabel(cwd: string): string {
  * @param props.onClick - menu toggle.
  * @returns the chip button element.
  */
-export function WorkspaceChip({ buttonRef, label, menuOpen = false, onClick, disabled, t }: {
+export function WorkspaceChip({ buttonRef, label, menuOpen = false, onClick, disabled, shortcutKeys, shortcutAria, t }: {
   buttonRef?: Ref<HTMLButtonElement>
   disabled?: boolean
   label?: string | undefined
   menuOpen?: boolean
   onClick?: () => void
+  shortcutKeys?: readonly string[] | undefined
+  shortcutAria?: string | undefined
   t: HeroTranslate
 }) {
   return (
-    <Tooltip label={t('hero.chooseWorkspace')} shortcutKeys={macHeroKeys() ? ['⌃', 'D'] : ['Alt', 'Shift', 'D']}
+    <Tooltip label={t('hero.chooseWorkspace')} shortcutKeys={shortcutKeys}
       side="top" portal disabled={menuOpen}>
       <button
         ref={buttonRef}
@@ -53,7 +54,7 @@ export function WorkspaceChip({ buttonRef, label, menuOpen = false, onClick, dis
         className={css.workspace}
         disabled={disabled}
         data-hero-workspace=""
-        aria-keyshortcuts={macHeroKeys() ? 'Control+D' : 'Alt+Shift+D'}
+        aria-keyshortcuts={shortcutAria}
         aria-label={t('hero.chooseWorkspace')}
         aria-haspopup="menu"
         aria-expanded={menuOpen}

@@ -67,7 +67,7 @@ export class ViewedFiles {
    * @param key - identity of the diff source.
    * @returns digests by path, the same object until a mark in the source changes.
    */
-  readonly marksOf = (key: string): ViewedMarks => {
+  readonly marksOf: (key: string) => ViewedMarks = (key: string): ViewedMarks => {
     let marks = this.snapshots.get(key)
     if (marks === undefined) {
       const files = this.sources[key]?.files
@@ -82,7 +82,7 @@ export class ViewedFiles {
    * @param listener - called after each saved mark.
    * @returns unsubscribe.
    */
-  readonly subscribe = (listener: () => void): (() => void) => {
+  readonly subscribe: (listener: () => void) => (() => void) = (listener: () => void): (() => void) => {
     // Storage events that arrived while nothing listened are lost, so the first subscriber reads storage again.
     if (this.listeners.size === 0) {
       window.addEventListener('storage', this.stored)

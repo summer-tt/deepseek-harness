@@ -16,6 +16,7 @@ import type {
 } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { SessionPendingInteraction } from '@deepseek-ai/dsh-client-ui-session/client'
 import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
+import type { ShortcutCatalogEntry } from '@deepseek-ai/dsh-client-shortcuts/client'
 import type { SessionId, SessionSeq } from '@deepseek-ai/dsh-session/types'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import type { ComposerBlock } from './composer-blocks.ts'
@@ -29,6 +30,7 @@ import type { ConversationSnapshot } from './snapshot.ts'
 import type { ConversationFocus, ConversationViewRequest, ViewTab } from './views.ts'
 import type { UserTextDocumentInput, UserTextEvaluator, UserTextId, UserTextNode } from './user-text.ts'
 import type { ConversationFocusTarget } from '../focus-targets.ts'
+import type { HeroNavigationSurface } from '../hero-navigation.ts'
 
 declare module '@deepseek-ai/dsh-client-ui-context-menu/client' {
   interface ContextMenuTargetMap {
@@ -596,9 +598,15 @@ export interface ConversationInjected {
   /** Render the shared Lexical surface for a draft owned outside a Session. */
   renderDraftEditor: (props: SessionlessDraftEditorProps) => ReactNode
   /** Session-addressed composer block source, or the stable absent source. */
-  hooks: { composerBlock: ObservableSnapshot<ComposerBlock | undefined> }
+  hooks: {
+    composerBlock: ObservableSnapshot<ComposerBlock | undefined>
+    /** Effective shortcut catalog read by Hero hint controls. */
+    shortcuts: ObservableSnapshot<readonly ShortcutCatalogEntry[]>
+  }
   /** Register one mounted Conversation occurrence as a focus/scroll target. */
   registerConversationTarget?: (target: ConversationFocusTarget) => () => void
+  /** Register the mounted main Hero's protected picker navigation. */
+  registerHeroNavigation?: (surface: HeroNavigationSurface) => () => void
 }
 
 /** Business callbacks injected into the strict Session body. */

@@ -31,7 +31,7 @@ kind: "package-reference"
 
 ### 草稿附件
 
-在主视图的 Hero Page 上，Mac 桌面版按住 Command，Mac 浏览器按住 Option，其他桌面系统按住 Alt，即可显示图片编号。按住对应修饰键再按 1–9 可直接打开图片，普通文件不占编号。用键盘或鼠标打开预览后，按左右方向键可循环浏览全部图片，包括第九张之后的图片。按 Esc 返回输入框并恢复选区。
+主视图的 Hero Page 通过 `ctx.imageNavigation.register(policy)` 接收草稿图片键盘策略，策略由拥有草稿图片快捷键命令的插件提供。Keyboard Navigator 提供平台策略：Mac 桌面版按住 Command，Mac 浏览器按住 Option，其他桌面系统按住 Alt 即可显示图片编号，按住对应修饰键再按 1–9 可直接打开图片。普通文件不占编号。没有注册策略时，鼠标打开预览、预览控件、按左右方向键循环浏览全部图片（包括第九张之后的图片）以及按 Esc 返回输入框并恢复选区仍然可用。
 
 图片与通用文件按选择顺序进入同一条不换行的横向附件栏。所有条目均为 64px 高：图片是 64px 方形缩略图，通用文件是 240px 宽的 DeepSeek Web 卡片，带 16px 圆角、蓝色渐变文档图标、文件名，以及大写扩展名与字节大小。溢出隐藏时由边缘箭头翻页，滚动条保持隐藏，新增条目会滚动到栏尾展示。文件上传时图标位置显示 spinner，传输层报告字节时显示进度，首次报告前使用不定态进度条；失败时显示重试。上传中的图片在缩略图底边显示同样的进度条，上传失败的图片缩略图变成重试控件；Host 拒绝的图片则用缩略图的提示说明原因，点按也能固定该提示，只能移除。移除按钮在悬停或键盘聚焦时出现，在触摸设备上保持可见。单击图片会打开原图。
 
@@ -59,9 +59,13 @@ Trajectory 附件行使用 48px 方形缩略图，完整缩放图片而不裁剪
 
 插件提供 root 作用域的 `conversation.images.content` Factory。官方 `MessageImages` 条目通过 `ctx.slots.inject`，以优先级 100 填入 `conversation.chat.user.images`、`conversation.chat.message.images`、`conversation.trajectory.images` 和 `tool.call.images`。较低优先级的条目只替换自身所在位置，移除后恢复官方条目。各默认条目复用同一画廊，显式传入图片引用、授权 loader、布局参数和可选的完整 labels。Factory 负责画廊展示与默认文案，不拥有 Session 状态或读取授权。各领域拥有自己的 Slot 声明。Composer 附件栏仍为独立条目，包入口不导出任何组件。
 
+插件还为拥有草稿图片快捷键的插件提供 `imageNavigation` 服务。`register(policy)` 接收 `hintDelayMs`、`keys(index)`、`isHint(event)` 和 `index(event, count)`，返回针对该次注册的幂等撤销函数；每次注册单独记录，因此撤回较早的注册不会移除同一策略对象后来的注册。只有当前附件栏是已连接的主视图 Hero Page 且存在草稿图片，并且没有 `hidden`、`inert` 或 `aria-hidden` 祖先时才会查询生效策略；只有策略返回的索引是位于图片数量范围内的整数时才会消费事件；事件消费、生命周期、提示键帽和编号角标都由本包负责。按住提示键后再按其它键会清除角标并取消提示计时器。替换或撤销策略、改变 Hero 上下文或图片列表以及卸载插件时，会立即撤销角标、取消待触发的提示计时器并移除监听器。
+
 | 文件 | 职责 |
 |---|---|
 | [`src/client/ComposerAttachments.tsx`](src/client/ComposerAttachments.tsx) | 有序图片／文件栏＋拖放遮罩的组装 |
+| [`src/client/image-navigation.ts`](src/client/image-navigation.ts) | 按插件实例提供的 `imageNavigation` 服务与当前草稿图片键盘策略快照 |
+| [`src/client/image-shortcuts.ts`](src/client/image-shortcuts.ts) | 主视图 Hero 图片按键运行时：提示计时、资格校验与按策略选择图片 |
 | [`src/client/drop-events.ts`](src/client/drop-events.ts) | 每个已挂载附件视图的 effect 安装的 document 拖放监听 |
 | [`src/AttachmentRail.tsx`](src/AttachmentRail.tsx) | 附件横向溢出、滚轮转换、边缘箭头 |
 | [`src/client/MessageImages.tsx`](src/client/MessageImages.tsx) | 每消息画廊＋灯箱的组装 |

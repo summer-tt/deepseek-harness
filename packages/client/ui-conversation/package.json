@@ -1,6 +1,6 @@
 {
   "name": "@deepseek-ai/dsh-client-ui-conversation",
-  "description": "Target-neutral Conversation assembly, shell, composer, queue, and view navigation",
+  "description": "Target-neutral Conversation assembly, shell, composer, queue, and view navigation, plus the heroNavigation service for protected Hero picker actions",
   "version": "0.3.0-rc.4",
   "publishConfig": {
     "access": "public"

@@ -9,6 +9,8 @@ import type {
 } from '@deepseek-ai/dsh-api-workspace-controller/client'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
 import { allowAllAccess, bindSnapshotSelector, makeTranslate } from '@deepseek-ai/dsh-client-test-runtime'
+import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
+import type { ShortcutCatalogEntry, ShortcutCommandId } from '@deepseek-ai/dsh-client-shortcuts/client'
 import { zh as commonZh } from '@deepseek-ai/dsh-client-locale/src/locales/zh.ts'
 import type { SessionStatusSnapshot } from '@deepseek-ai/dsh-client-ui-session-status/client'
 import type { DirectoryFlowOwnerProps, WorkspacePickerProps } from '../src/client/contract/slots.ts'
@@ -23,7 +25,13 @@ import { zh } from '../src/client/locales.ts'
 const useResource = (() => ({ status: 'none' as const, value: undefined, failure: undefined, reload: () => {} })) as GlobalStandardProps['useResource']
 const usePanelInfo: GlobalStandardProps['usePanelInfo'] = selector => selector({ activePanelId: null })
 
-afterEach(cleanup)
+afterEach(() => {
+  cleanup()
+  vi.unstubAllGlobals()
+  delete document.documentElement.dataset.platform
+})
+
+const noShortcuts = <S,>(selector: (rows: readonly ShortcutCatalogEntry[]) => S): S => selector([])
 
 // The seat's key domain is workspace ∪ common; the stub mirrors the real
 // lookup chain (namespace, then common vocabulary, then the key).
@@ -253,6 +261,7 @@ describe('WorkspacePicker', () => {
         useSessions={hook(sessions)} useWorkspaces={hook(workspaceState([]))}
         useSessionStatus={hook(noPendingInteraction)} useSessionRetainInfo={() => undefined}
         usePanelInfo={usePanelInfo} useContextMenu={contextMenuHook()} useResource={useResource}
+        useShortcuts={noShortcuts}
         {...allowAllAccess} {...responsiveHooks()} {...themeHooks()}
         owner={() => hosts.find(host => host.ref === remote.ref)?.ref} readTargets={vi.fn()} createOnHost={vi.fn()}
         switchHost={switchHost} reportFailure={vi.fn()} renderWorkspace={() => null} t={t}>{null}</HeroHost>
@@ -301,6 +310,7 @@ describe('WorkspacePicker', () => {
       useSessions={hook(sessions)} useWorkspaces={hook(workspaceState([]))}
       useSessionStatus={hook(noPendingInteraction)} useSessionRetainInfo={() => undefined}
       usePanelInfo={usePanelInfo} useContextMenu={contextMenuHook()} useResource={useResource}
+      useShortcuts={noShortcuts}
       {...allowAllAccess} {...responsiveHooks()} {...themeHooks()}
       owner={vi.fn()} readTargets={vi.fn()} createOnHost={options.createOnHost ?? vi.fn()} switchHost={switchHost}
       reportFailure={options.reportFailure ?? vi.fn()}
@@ -347,10 +357,11 @@ describe('WorkspacePicker', () => {
     const remote: SessionHostInfo = { ref: host, label: 'Edge', phase: 'ready', generation: 1, capabilities: { connectBlank: true } }
     const frame = (hosts: SessionHostInfo[], draftAvailable = true, waiting = true, draft = false) => (
       <RestoreFrame hero draftAvailable={draftAvailable} useHeroHosts={hook({ hosts, pendingProviders: [] })}
-        useFallbackHost={hook(undefined)} useWaitingSession={hook(waiting ? { host } : null)} cancelRestore={cancel} useOpeningHero={hook(null)}
+        useFallbackHost={hook(undefined)} useWaitingSession={hook(waiting ? { host } : null)}
+        cancelRestore={cancel} useOpeningHero={hook(null)}
         useEmptyHero={hook(draft ? { host } : null)} useSessions={hook(sessions)} useWorkspaces={hook(workspaceState([]))}
         useSessionStatus={hook(noPendingInteraction)} useSessionRetainInfo={() => undefined}
-        usePanelInfo={usePanelInfo} useContextMenu={contextMenuHook()} useResource={useResource}
+        usePanelInfo={usePanelInfo} useContextMenu={contextMenuHook()} useResource={useResource} useShortcuts={noShortcuts}
         {...allowAllAccess} {...responsiveHooks()} {...themeHooks()} t={t}><textarea defaultValue="kept" /></RestoreFrame>
     )
     const view = render(frame([]))
@@ -995,5 +1006,81 @@ describe('WorkspacePicker', () => {
     expect(b.probe.owner!.open).toBe(false)
     expect(screen.getByRole<HTMLButtonElement>('menuitem', { name: 'Alpha' }).disabled).toBe(false)
     expect(screen.queryByRole('menuitem', { name: '添加工作区…' })).toBeNull()
+  })
+})
+
+describe('HeroHost shortcut hints', () => {
+  it('renders the Host picker hint only from the effective hero.host.pick catalog entry', async () => {
+    vi.stubGlobal('ResizeObserver', class {
+      observe(): void {}
+      unobserve(): void {}
+      disconnect(): void {}
+    })
+    vi.stubGlobal('matchMedia', vi.fn(() => ({ matches: true, addEventListener() {}, removeEventListener() {} })))
+    document.documentElement.dataset.platform = 'darwin'
+    const catalog = createSnapshotStore<readonly ShortcutCatalogEntry[]>([])
+    const useShortcuts = bindSnapshotSelector(catalog)
+    const local: SessionHostInfo = {
+      ref: LOCAL_HOST_REF, label: 'Local Host', phase: 'ready', generation: 1,
+      capabilities: { connectBlank: true },
+    }
+    const remote = { ...local, label: 'Edge', ref: { providerId: 'zen', hostId: 'edge' } }
+    const row = (
+      id: ShortcutCommandId,
+      keys: readonly string[],
+      aria: string | undefined,
+      binding: ShortcutCatalogEntry['binding'],
+    ): ShortcutCatalogEntry => ({
+      id, label: String(id), aliases: [], keys, aria, binding, modified: true, conflicts: [], issue: null,
+    })
+    render(<HeroHost draftAvailable={false} useHeroHosts={hook({ hosts: [local, remote], pendingProviders: [] })}
+      useOpeningHero={hook(null)} useEmptyHero={hook(null)} returnFromEmpty={vi.fn()}
+      useFallbackHost={hook(undefined)} retryDefault={vi.fn()}
+      useSessions={hook(sessions)} useWorkspaces={hook(workspaceState([]))}
+      useSessionStatus={hook(noPendingInteraction)} useSessionRetainInfo={() => undefined}
+      usePanelInfo={usePanelInfo} useContextMenu={contextMenuHook()} useResource={useResource} useShortcuts={useShortcuts}
+      {...allowAllAccess} {...responsiveHooks()} {...themeHooks()}
+      owner={vi.fn()} readTargets={vi.fn()} createOnHost={vi.fn()} switchHost={vi.fn()} reportFailure={vi.fn()}
+      renderWorkspace={() => null} t={t}>{null}</HeroHost>)
+    const trigger = screen.getByTestId<HTMLButtonElement>('hero-host')
+    const tooltipState = () => {
+      fireEvent.pointerEnter(trigger, { pointerType: 'mouse' })
+      const bubble = screen.getByRole('tooltip', { hidden: true })
+      const state = {
+        keycaps: [...bubble.querySelectorAll('kbd')].map(node => node.textContent ?? ''),
+        hasShortcut: bubble.hasAttribute('data-has-shortcut'),
+      }
+      fireEvent.pointerLeave(trigger, { pointerType: 'mouse' })
+      return state
+    }
+
+    expect(trigger.hasAttribute('aria-keyshortcuts')).toBe(false)
+    expect(tooltipState()).toEqual({ keycaps: [], hasShortcut: false })
+
+    act(() => {
+      catalog.set([row('hero.workspace.pick' as ShortcutCommandId, ['Ctrl', '+', 'K'], 'Control+K',
+        { code: 'KeyK', modifiers: ['control'] })])
+    })
+    expect(trigger.hasAttribute('aria-keyshortcuts')).toBe(false)
+
+    act(() => {
+      catalog.set([row('hero.host.pick' as ShortcutCommandId, ['Meta', '+', 'Shift', '+', 'H'], 'Meta+Shift+H',
+        { code: 'KeyH', modifiers: ['shift', 'meta'] })])
+    })
+    await waitFor(() => { expect(trigger.getAttribute('aria-keyshortcuts')).toBe('Meta+Shift+H') })
+    expect(tooltipState()).toEqual({ keycaps: ['Meta', '+', 'Shift', '+', 'H'], hasShortcut: true })
+
+    act(() => {
+      catalog.set([row('hero.host.pick' as ShortcutCommandId, ['Ctrl', '+', 'K'], 'Control+K',
+        { code: 'KeyK', modifiers: ['control'] })])
+    })
+    await waitFor(() => { expect(trigger.getAttribute('aria-keyshortcuts')).toBe('Control+K') })
+    expect(tooltipState()).toEqual({ keycaps: ['Ctrl', '+', 'K'], hasShortcut: true })
+
+    act(() => {
+      catalog.set([row('hero.host.pick' as ShortcutCommandId, [], undefined, null)])
+    })
+    await waitFor(() => { expect(trigger.hasAttribute('aria-keyshortcuts')).toBe(false) })
+    expect(tooltipState()).toEqual({ keycaps: [], hasShortcut: false })
   })
 })

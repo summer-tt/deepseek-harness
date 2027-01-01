@@ -10,6 +10,9 @@ import type {} from '@deepseek-ai/dsh-client-ui-trajectory/client'
 import type {} from '@deepseek-ai/dsh-client-ui-file-drag/client'
 import { ComposerAttachments, type ComposerAttachmentsInjected } from './ComposerAttachments.tsx'
 import { MessageImages, MessageImagesContent } from './MessageImages.tsx'
+import { createImageNavigation } from './image-navigation.ts'
+
+export type { ImageNavigation, ImageNavigationPolicy } from './image-navigation.ts'
 
 type MessageImagesInjected = SlotFactoryMap['conversation.images.content']['inject']
 
@@ -21,6 +24,12 @@ export const inject = ['slots', 'fileDrag']
  * @param ctx - client plugin context with the Slot registry.
  */
 export function apply(ctx: ClientContext): void {
+  const navigation = createImageNavigation()
+  const disposeNavigation = ctx.reflect.provide('imageNavigation', navigation.service)
+  ctx.effect(() => () => {
+    navigation.dispose()
+    void disposeNavigation()
+  }, 'ui-attachment: image navigation')
   ctx.slots.registerFactory({
     name: 'conversation.images.content', scope: 'root', locale: 'conversation',
     inject: (): MessageImagesInjected => ({
@@ -29,7 +38,10 @@ export function apply(ctx: ClientContext): void {
   }, MessageImagesContent)
   ctx.slots.inject('conversation.input.attachments', () => ctx.slots.register({
     name: 'conversation.input.attachments',
-    inject: (): ComposerAttachmentsInjected => ({ readFileDrag: ctx.fileDrag.read }),
+    inject: (): ComposerAttachmentsInjected => ({
+      readFileDrag: ctx.fileDrag.read,
+      hooks: { imagePolicy: navigation.source },
+    }),
     locale: 'conversation',
   }, ComposerAttachments))
   ctx.slots.inject('conversation.chat.message.images', () => ctx.slots.register({

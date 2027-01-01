@@ -7,6 +7,7 @@ import type { ChatNavigationTarget, ChatViewSlotProps, ChatViewport } from '../c
 import type { ChatNodeStore } from '../contract/snapshot.ts'
 import { PAGE_LENGTH, scrollport } from './history-position.ts'
 import { createHistoryRegion, type HistoryRegion } from './history-region.ts'
+import { readChatNavigationSnapshot } from './navigation-snapshot.ts'
 import type { ChatReadingWindow } from './use-chat-navigation.ts'
 import { VIRTUAL_FLOW, VIRTUAL_SCROLL, type VirtualColumn } from './virtual-flow.ts'
 
@@ -29,6 +30,8 @@ interface SeekState extends Pick<ChatViewSlotProps, 'readRange' | 'createHistory
   readonly following: boolean
   readonly resume: () => void
   readonly show: (page: HistoryMount | undefined) => void
+  readonly historyFailed: boolean
+  readonly historyControl: RefObject<HTMLElement | null>
 }
 
 /** The reading key one Node's row carries, distinguishing its reasoning part. */
@@ -258,10 +261,12 @@ interface ViewIdentity extends ViewRefs {
  * Publish one occurrence for its authorized lifetime, independent of streaming renders.
  * @param identity - Committed Session identity and DOM references.
  * @param state - Current live and detached readers.
+ * @returns a ref holding the currently registered viewport, or undefined while unregistered.
  */
-export function useChatViewSeek(identity: ViewIdentity, state: SeekState): void {
+export function useChatViewSeek(identity: ViewIdentity, state: SeekState): RefObject<ChatViewport | undefined> {
   const latest = useRef(state)
   useLayoutEffect(() => { latest.current = state })
+  const currentView = useRef<ChatViewport | undefined>(undefined)
   const { register, registerLegacy, sessionId, variant, bindingId, historyEpoch, revision, frame, live, history } = identity
   useLayoutEffect(() => {
     const root = frame.current
@@ -303,7 +308,19 @@ export function useChatViewSeek(identity: ViewIdentity, state: SeekState): void 
           if (active === request) active = undefined
         }
       },
+      readNavigation() {
+        if (disposed || !root.isConnected) return undefined
+        const state = latest.current
+        const mount = state.current
+        const validMount = mount !== undefined && state.holds(mount.window.authority) ? mount : undefined
+        const candidate = validMount === undefined ? null : history.current
+        const region = candidate !== null && candidate.isConnected && root.contains(candidate) ? candidate : null
+        return readChatNavigationSnapshot(
+          root, region ?? live.current, region, state.historyControl.current, state.historyFailed,
+        )
+      },
     }
+    if (register) currentView.current = view
     // The retired surface keeps its optional pause and its richer position, of which only the
     // identity fields reach placement; offset, ratio, fingerprint and owner stay with the consumer.
     const unregister = register ? register(view) : (registerLegacy as NonNullable<typeof registerLegacy>)({
@@ -322,6 +339,8 @@ export function useChatViewSeek(identity: ViewIdentity, state: SeekState): void 
       disposed = true
       active?.abort()
       unregister()
+      if (currentView.current === view) currentView.current = undefined
     }
   }, [register, registerLegacy, sessionId, variant, bindingId, historyEpoch, revision, frame, live, history])
+  return currentView
 }

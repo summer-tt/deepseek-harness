@@ -246,10 +246,48 @@ describe('SessionPanelToggle', () => {
     const button = screen.getByRole('button')
     expect(button.getAttribute('aria-keyshortcuts')).toBe(shortcut.aria)
     expect(tooltipAfterHover(button)).toEqual({ early: false, at500: true })
-    expect(screen.getByRole('tooltip', { hidden: true }).textContent).toContain('CtrlAlt[')
+    const tooltip = () => screen.getByRole('tooltip', { hidden: true })
+    expect(tooltip().textContent).toContain('CtrlAlt[')
+    const updated: ShortcutCatalogEntry = {
+      ...shortcut, binding: { code: 'KeyH', modifiers: ['alt', 'shift'] },
+      keys: ['Alt', 'Shift', 'H'], aria: 'Alt+Shift+H', modified: true,
+    }
+    view.rerender(<SessionPanelToggle {...props} useShortcuts={selectorOf([updated])} />)
+    expect(button.getAttribute('aria-keyshortcuts')).toBe(updated.aria)
+    expect(tooltip().textContent).toContain('AltShiftH')
+    expect(tooltip().textContent).not.toContain('CtrlAlt[')
     const cleared = { ...shortcut, binding: null, keys: [], aria: undefined }
     view.rerender(<SessionPanelToggle {...props} useShortcuts={selectorOf([cleared])} />)
     expect(button.hasAttribute('aria-keyshortcuts')).toBe(false)
+    expect(tooltip().querySelector('kbd')).toBeNull()
+    expect(tooltip().textContent).toBe('隐藏会话面板')
+  })
+
+  it('shows no key binding or tooltip shortcut when the panel command is absent', () => {
+    const { props } = toggleProps(true, DOCKED)
+    render(<SessionPanelToggle {...props} useShortcuts={selectorOf([])} />)
+    const button = screen.getByRole('button')
+    expect(button.hasAttribute('aria-keyshortcuts')).toBe(false)
+    expect(tooltipAfterHover(button)).toEqual({ early: false, at500: true })
+    const tooltip = screen.getByRole('tooltip', { hidden: true })
+    expect(tooltip.querySelector('kbd')).toBeNull()
+    expect(tooltip.textContent).toBe('隐藏会话面板')
+  })
+
+  it.each([
+    ['conflicting binding', { conflicts: ['sidebar.right.toggle' as ShortcutCommandId], issue: null }],
+    ['invalid binding', { conflicts: [], issue: 'reserved' as const }],
+    ['catalog still loading', { conflicts: [], issue: null }],
+  ] as const)('shows no key binding or tooltip shortcut while the panel command is disabled (%s)', (_reason, over) => {
+    const entry: ShortcutCatalogEntry = { ...shortcut, ...over, aria: undefined }
+    const { props } = toggleProps(true, DOCKED)
+    render(<SessionPanelToggle {...props} useShortcuts={selectorOf([entry])} />)
+    const button = screen.getByRole('button')
+    expect(button.hasAttribute('aria-keyshortcuts')).toBe(false)
+    expect(tooltipAfterHover(button)).toEqual({ early: false, at500: true })
+    const tooltip = screen.getByRole('tooltip', { hidden: true })
+    expect(tooltip.querySelector('kbd')).toBeNull()
+    expect(tooltip.textContent).toBe('隐藏会话面板')
   })
 
   it('is unavailable and says why while no Chat View shows the Session', () => {

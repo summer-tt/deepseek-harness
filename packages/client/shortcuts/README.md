@@ -33,7 +33,7 @@ For a shortcut confined to a focused panel, check `scopedVersion === 1` and the 
 
 Each element owns at most one scope. Matching local commands run from the innermost focused scope out to the ordinary local command. Only `pass` continues the search. Return `blocked` to consume a shortcut when the panel cannot act. Scoped commands require one ordinary key and a modifier other than Shift, optionally with Shift. They can share a binding with another scope or an ordinary local command. Commands in the same scope, native bindings, fixed actions and overlapping two-key chords still conflict.
 
-On Web, a command with `dispatch: 'local'` may bind Control+W on macOS or Control+Backspace on Windows and Linux; every other browser reservation and every global command keeps the existing validation.
+On Web, a command with `dispatch: 'local'` may bind Control+W on macOS or Control+Backspace on Windows and Linux. A local command with the exact `conversation.hero` scope additionally admits Control+KeyH and Control+KeyD on macOS and Alt+Shift+KeyH and Alt+Shift+KeyD on Windows and Linux; no other scope, dispatch mode, key, platform, or modifier set gains those browser combinations, and every global command keeps the existing validation.
 
 Feature plugins contribute read-only sequences through `registerFixed()` and observe locally arbitrated input through `observeFixedInput()`. Fixed rows follow the owning registration and locale. Owners may use the `application` display group without making the action editable. Each action declares at least one physical combination and has no saved overrides. These combinations participate in conflict checks and cannot be assigned to editable commands.
 

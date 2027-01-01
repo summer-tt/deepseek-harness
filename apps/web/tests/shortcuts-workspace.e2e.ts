@@ -2,7 +2,7 @@
 import { mkdir, readFile } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { chromium, type Browser, type Page } from 'playwright'
+import { chromium, type Browser, type Page, type Request } from 'playwright'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { createLaunchEnvironmentSnapshot } from '@deepseek-ai/dsh-launch-environment'
@@ -159,20 +159,97 @@ describe.skipIf(mode === 'record')('web e2e: workspace shortcuts', () => {
     await details.waitFor()
     await page.mouse.move(700, 100)
 
+    // Adding the Workspace already opened its blank local draft.
+    await expect.poll(() => page.getByRole('treeitem', { selected: true }).filter({ hasText: 'New Session' }).count()).toBe(1)
+    const workspaceId = workspace.id
+    const workspacePath = workspace.path
     const previousSessionIds = [...workspace.sessionIds]
+    expect(previousSessionIds).toHaveLength(1)
+    expect(new Set(previousSessionIds).size).toBe(1)
+    expect((await scaffold.ctx.workspaceRegistry.resolveByPath(join(scaffold.workspaceCwd, 'keyboard-project')))?.id).toBe(workspaceId)
+    const sourceEvents = await readPersistedEvents(scaffold, sourceId)
+    const childEvents = await readPersistedEvents(scaffold, childId)
+    const agentsBefore = new Set(scaffold.ctx.agents.list().map(agent => agent.id))
+    // Leave the blank Hero for the persisted conversation so New Session exercises non-Hero to target Hero.
+    await sourceRow.click()
+    const phase = page.locator('div[data-phase]').first()
+    await expect.poll(() => phase.getAttribute('data-phase')).toBe('active')
+    await page.getByText('DONE', { exact: true }).waitFor()
+    await expect.poll(() => page.locator('[data-hero-workspace]').count()).toBe(0)
+    expect(await page.locator(`[data-conversation-session="${sourceId}"]`).getAttribute('data-content-phase')).toBe('active')
     await bind('New Session')
-    const newSessionCreated = page.waitForResponse('**/api/session/create')
-    await page.keyboard.press('Meta+Shift+Comma')
-    const newSessionResponse = await newSessionCreated
-    const newSessionBody = await newSessionResponse.json() as { result: { ok: boolean; value: { sessionId: string } } }
-    expect(newSessionBody.result.ok).toBe(true)
-    const newSessionId = newSessionBody.result.value.sessionId
-    // The added Workspace's only member is still blank, so New Session returns to it.
-    expect(previousSessionIds).toEqual([newSessionId])
-    expect(newSessionResponse.request().postDataJSON()).toHaveProperty('payload.args.request.sessionId', newSessionId)
-    await page.locator(`[data-conversation-session="${newSessionId}"]`).waitFor()
-    await expect.poll(() => page.getByRole('treeitem', { selected: true }).textContent()).toContain('New Session')
-    expect(workspace.sessionIds).toEqual(previousSessionIds)
+    await expect.poll(() => phase.getAttribute('data-phase')).toBe('active')
+    const sessionRequests: string[] = []
+    const recordSessionRequest = (request: Request): void => {
+      const path = new URL(request.url()).pathname
+      if (path === '/api/session/allocateBlank' || path === '/api/session/create') sessionRequests.push(path)
+    }
+    page.on('request', recordSessionRequest)
+    try {
+      const allocated = page.waitForResponse(response =>
+        new URL(response.url()).pathname === '/api/session/allocateBlank' && response.request().method() === 'POST')
+      await page.keyboard.press('Meta+Shift+Comma')
+      const allocatedResponse = await allocated
+      expect(allocatedResponse.ok()).toBe(true)
+      const allocatedBody = await allocatedResponse.json() as {
+        result: { ok: boolean; value: { sessionId: string; replayed: boolean } }
+      }
+      expect(allocatedBody.result.ok).toBe(true)
+      expect(allocatedBody.result.value.replayed).toBe(false)
+      const newSessionId = brandString<SessionId>(allocatedBody.result.value.sessionId)
+      expect(newSessionId).not.toBe(previousSessionIds[0])
+      expect(allocatedResponse.request().postDataJSON()).toMatchObject({
+        payload: { args: { request: { workspaceId } } },
+      })
+      await expect.poll(() => phase.getAttribute('data-phase'), { timeout: 10_000 }).toBe('hero')
+      await page.locator(`[data-conversation-session="${newSessionId}"][data-content-phase="hero"]`).waitFor()
+      const heroWorkspace = page.locator('[data-hero-workspace]')
+      await expect.poll(async () => (await heroWorkspace.textContent())?.trim()).toBe(workspaceLabel)
+      expect(await heroWorkspace.getAttribute('aria-label')).toBe('Choose workspace')
+      expect(await heroWorkspace.getAttribute('aria-expanded')).toBe('false')
+      const composer = page.locator('[data-composer-input][contenteditable="true"]')
+      await composer.waitFor()
+      expect(await composer.textContent()).toBe('')
+      await expect.poll(() => page.getByRole('treeitem', { selected: true }).filter({ hasText: 'New Session' }).count()).toBe(1)
+      // One blank allocation, the added Workspace's identity, and the persisted conversations stay unchanged.
+      expect(sessionRequests).toEqual(['/api/session/allocateBlank'])
+      expect(scaffold.ctx.agents.list().filter(agent => !agentsBefore.has(agent.id))).toHaveLength(1)
+      const hostSignal = new AbortController().signal
+      const hostSummary = (await scaffold.ctx.sessionController.list({}, hostSignal)).items
+        .find(item => item.sessionId === newSessionId)
+      expect(hostSummary).toMatchObject({
+        sessionId: newSessionId,
+        blank: true,
+        running: false,
+        agentAvailable: true,
+        formatStatus: 'current',
+        cwd: workspacePath,
+      })
+      expect(hostSummary?.projections?.values.sessionListMetadata?.blank).toBe(true)
+      expect(await scaffold.ctx.sessionPersistence.stat(newSessionId)).toMatchObject({
+        formatStatus: 'current',
+        header: { id: newSessionId, cwd: workspacePath, isSeeded: false },
+      })
+      // A fresh allocation persists its initialization preferences only, never a user conversation.
+      const persistedBlank = await readPersistedEvents(scaffold, newSessionId)
+      expect(persistedBlank.map(event => event.type)).toEqual([
+        'permission/preset', 'sandbox/mode', 'approval/policy', 'model/selection',
+      ])
+      expect(scaffold.ctx.agents.get(newSessionId)?.session.snapshotEvents()
+        .some(event => event.type === 'user/message' || event.type === 'turn/start')).toBe(false)
+      expect((await scaffold.ctx.sessionController.readDraft({ sessionId: newSessionId }, hostSignal)).document).toBe('')
+      expect(workspace.id).toBe(workspaceId)
+      expect(workspace.path).toBe(workspacePath)
+      expect((await scaffold.ctx.workspaceRegistry.resolveByPath(join(scaffold.workspaceCwd, 'keyboard-project')))?.id).toBe(workspaceId)
+      expect(workspace.sessionIds).toContain(previousSessionIds[0])
+      expect(workspace.sessionIds).toContain(newSessionId)
+      expect(workspace.sessionIds).toHaveLength(previousSessionIds.length + 1)
+      expect(new Set(workspace.sessionIds).size).toBe(workspace.sessionIds.length)
+      expect(await readPersistedEvents(scaffold, sourceId)).toHaveLength(sourceEvents.length)
+      expect(await readPersistedEvents(scaffold, childId)).toHaveLength(childEvents.length)
+    } finally {
+      page.off('request', recordSessionRequest)
+    }
 
     await bind('Open locally')
     await page.keyboard.press('Meta+Shift+Comma')

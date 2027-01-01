@@ -61,16 +61,24 @@ export function ConversationContent(props: ConversationContentProps) {
   const {
     sessionId, phase, hero, useSession, useSessions, useSessionStatus,
     useWorkspaces, useInput, useComposerBlock, renderSlot, renderSlotChain,
-    moveDraft, renderDraftEditor, registerConversationTarget, t, useFactorySlot,
+    moveDraft, renderDraftEditor, registerConversationTarget, registerHeroNavigation, t, useFactorySlot,
+    useShortcuts,
   } = props
+  const workspaceShortcut = useShortcuts(rows => rows.find(row => row.id === 'hero.workspace.pick'
+    && row.binding !== null && row.issue === null && row.conflicts.length === 0 && row.keys.length > 0))
   const session = useSession(snapshot => snapshot)
   const Views = useFactorySlot('views', props.variant === 'main' ? ConversationMainViews : ConversationEmbeddedViews)
   const WidthControls = useFactorySlot('widthControls', NoConversationWidthControls)
   const [body, setBody] = useState<HTMLDivElement | null>(null)
   useEffect(() => {
-    if (body && hero && props.variant === 'main') return installHeroKeys(body)
-    return undefined
-  }, [body, hero, props.variant])
+    if (body === null || !hero || props.variant !== 'main') return undefined
+    const controller = installHeroKeys(body)
+    const unregister = registerHeroNavigation?.({
+      element: body,
+      preparePicker: (kind, target) => controller.preparePicker(kind, target),
+    })
+    return () => { unregister?.(); controller.dispose() }
+  }, [body, hero, props.variant, registerHeroNavigation])
   const [shortcutStatus, setShortcutStatus] = useState('')
   const announceUnavailable = useCallback((message: string): void => {
     setShortcutStatus(message)
@@ -230,6 +238,8 @@ export function ConversationContent(props: ConversationContentProps) {
           menuOpen={open}
           disabled={disabled}
           onClick={toggleWorkspacePicker}
+          shortcutKeys={hero && props.variant === 'main' ? workspaceShortcut?.keys : undefined}
+          shortcutAria={hero && props.variant === 'main' ? workspaceShortcut?.aria : undefined}
           t={t}
         />
         {renderSlot('conversation.hero.workspace', {
@@ -350,6 +360,7 @@ export function ConversationContent(props: ConversationContentProps) {
       data-conversation-session={sessionId}
       data-conversation-region="chat"
       data-content-phase={phase}
+      data-shortcut-scope={hero && props.variant === 'main' ? 'conversation.hero' : undefined}
     >
       {/* The frame wraps the scroll body in every phase, so leaving the home keeps the composer mounted. */}
       {renderSlot('conversation.hero.frame', { hero: hero && props.variant !== 'embedded', draftAvailable: heroDraft }, {

@@ -107,6 +107,14 @@ export function parseShortcutDocument(raw: string | null): ShortcutDocument | 'i
   }
 }
 
+// Hero picker defaults stay scoped to the main Hero's Web focus owner; no other Web command gains these combinations.
+function isHeroScopedWebBinding(binding: NormalizedBinding, platform: ShortcutPlatform): boolean {
+  if (binding.secondCode !== undefined) return false
+  if (binding.code !== 'KeyH' && binding.code !== 'KeyD') return false
+  if (platform === 'macos') return binding.modifiers.length === 1 && binding.modifiers[0] === 'control'
+  return binding.modifiers.length === 2 && binding.modifiers[0] === 'alt' && binding.modifiers[1] === 'shift'
+}
+
 /**
  * Check system, editor, and browser reservations using expanded physical modifiers.
  * @param binding - normalized candidate.
@@ -124,6 +132,8 @@ export function bindingIssue(binding: NormalizedBinding, runtime: ShortcutRuntim
     if (binding.secondCode !== undefined) return 'unsupported-key'
     if (modifiers.every(modifier => modifier === 'shift')) return 'modifier-required'
   }
+  if (runtime === 'web' && policy?.dispatch === 'local' && policy.scope === 'conversation.hero'
+    && isHeroScopedWebBinding(binding, platform)) return null
   if (policy?.unmodified === 'page-only' && modifiers.length === 0) {
     if (binding.secondCode === undefined && /^(Key[A-Z]|Digit[0-9])$/u.test(code)) return null
     return 'modifier-required'

@@ -402,40 +402,77 @@ describe.skipIf(MODE === 'record')('web e2e: Session panel layout', () => {
     await openSeed(chat)
     await shows(chat, null)
     await chat.locator('[data-conversation-scroll]').click({ position: { x: 8, y: 8 } })
-    const press = async (key: string, presentation: 'docked' | 'overlay' | null) => {
-      await chat.keyboard.press(key)
-      await shows(chat, presentation)
-    }
-    return { chat, errors, press }
+    return { chat, errors }
   }
 
-  it('shares overlay and docking state between the session panel shortcut and button only in Chat', async () => {
-    const { chat, errors, press } = await openNarrowChat()
+  it('toggles the session panel only from its button and passes unbound panel chords through in bare Core', async () => {
+    const { chat, errors } = await openNarrowChat()
     const panelKey = 'ControlOrMeta+Alt+BracketRight'
     const toggle = chat.locator('[data-session-panel-toggle]')
-    await press(panelKey, 'overlay')
+    // Bare Core registers no panel command: the old chord reaches the page unconsumed and opens nothing.
+    const consumed = await chat.locator('[data-conversation-scroll]').evaluate((node) => {
+      const event = new KeyboardEvent('keydown', {
+        key: ']', code: 'BracketRight', ctrlKey: true, altKey: true, bubbles: true, cancelable: true,
+      })
+      node.dispatchEvent(event)
+      return event.defaultPrevented
+    })
+    expect(consumed).toBe(false)
+    await chat.keyboard.press(panelKey)
+    expect((await docking(chat)).presentation).toBeNull()
+    expect(await toggle.getAttribute('aria-keyshortcuts')).toBeNull()
+    await toggle.hover()
+    const tooltip = chat.locator('[role="tooltip"]')
+    await tooltip.waitFor({ timeout: 2000 })
+    expect({
+      aria: await tooltip.getAttribute('aria-label'),
+      shortcut: await tooltip.getAttribute('data-has-shortcut'),
+      text: await tooltip.textContent(),
+    }).toEqual({ aria: null, shortcut: null, text: 'Show session panel' })
+    await chat.mouse.move(5, 5)
+    await tooltip.waitFor({ state: 'detached', timeout: 2000 }).catch(() => {})
+
+    await toggle.click()
+    await shows(chat, 'overlay')
     expect(await panelState(chat)).toMatchObject({ expanded: 'true', pinned: true })
-    await press(panelKey, null)
+    expect(await toggle.getAttribute('aria-keyshortcuts')).toBeNull()
+    await toggle.click()
+    await shows(chat, null)
     expect(await panelState(chat)).toMatchObject({ expanded: 'false', pinned: true })
     const composer = chat.locator('[data-composer-input][contenteditable="true"]')
+    await toggle.click()
+    await shows(chat, 'overlay')
     await composer.focus()
     expect(await composer.evaluate(element => element === document.activeElement)).toBe(true)
-    await press(panelKey, 'overlay')
-    await press('Escape', null)
-    await press(panelKey, 'overlay')
+    await chat.keyboard.press('Escape')
+    await shows(chat, null)
+    await toggle.click()
+    await shows(chat, 'overlay')
     await chat.locator('[data-conversation-scroll]').click({ position: { x: 8, y: 8 } })
     await shows(chat, null)
 
     await chat.setViewportSize({ width: 2200, height: 1000 })
     await shows(chat, 'docked')
-    await press(panelKey, null)
+    await toggle.click()
+    await shows(chat, null)
     expect(await panelState(chat)).toMatchObject({ expanded: 'false', pinned: false })
     await toggle.click()
     await shows(chat, 'docked')
     await toggle.click()
     await shows(chat, null)
-    await press(panelKey, 'docked')
+    await toggle.click()
+    await shows(chat, 'docked')
     expect(await panelState(chat)).toMatchObject({ expanded: 'true', pinned: true })
+    // The last button press left the pointer on the toggle, so re-enter explicitly before hovering.
+    await chat.mouse.move(5, 5)
+    await expect.poll(() => toggle.evaluate(element => element.matches(':hover'))).toBe(false)
+    await toggle.hover()
+    const hideTip = chat.locator('[role="tooltip"]')
+    await hideTip.waitFor({ timeout: 2000 })
+    expect({ aria: await hideTip.getAttribute('aria-label'), text: await hideTip.textContent() })
+      .toEqual({ aria: null, text: 'Hide session panel' })
+    await chat.mouse.move(5, 5)
+    await hideTip.waitFor({ state: 'detached', timeout: 2000 }).catch(() => {})
 
     await chat.getByRole('tab', { name: 'Trajectory', exact: true }).click()
     await chat.getByLabel('Trajectory timeline').waitFor()
@@ -451,61 +488,35 @@ describe.skipIf(MODE === 'record')('web e2e: Session panel layout', () => {
   })
 
   it.each([
-    { platform: 'Win32', primary: 'Control', aria: 'Control+Alt+', hint: 'Ctrl + Alt +' },
-    { platform: 'MacIntel', primary: 'Meta', aria: 'Alt+Meta+', hint: '⌥ ⌘' },
-    { platform: 'Linux x86_64', primary: 'Control', aria: 'Control+Alt+', hint: 'Ctrl Alt' },
-  ])('rebinds, removes, and restores the session panel shortcut on $platform', async ({ platform, primary, aria, hint }) => {
-    const { chat, errors, press } = await openNarrowChat(platform)
-    const panelKey = `${primary}+Alt+BracketRight`
-    const custom = `${primary}+Alt+BracketLeft`
+    { platform: 'Win32', primary: 'Control' },
+    { platform: 'MacIntel', primary: 'Meta' },
+    { platform: 'Linux x86_64', primary: 'Control' },
+  ])('exposes no panel shortcut command and passes the chord through on $platform', async ({ platform, primary }) => {
+    const { chat, errors } = await openNarrowChat(platform)
     const toggle = chat.locator('[data-session-panel-toggle]')
-    const checkToggle = async (key: '[' | ']' | null) => {
-      expect(await toggle.getAttribute('aria-keyshortcuts')).toBe(key === null ? null : aria + key)
-      const name = key === null ? 'Show session panel' : `Show session panel ${hint} ${key}`
-      await toggle.hover()
-      const tooltip = chat.getByRole('tooltip', { name, exact: true })
-      await tooltip.waitFor()
-      await chat.mouse.move(5, 5)
-      await tooltip.waitFor({ state: 'hidden' })
-    }
+    expect(await toggle.getAttribute('aria-keyshortcuts')).toBeNull()
     const dialog = chat.getByRole('dialog', { name: 'Keyboard shortcuts', exact: true })
-    const editor = dialog.getByRole('group', { name: 'Toggle session panel', exact: true })
-    const edit = async () => {
-      await chat.keyboard.press(`${primary}+Slash`)
-      await dialog.waitFor()
-      const button = dialog.getByRole('button', { name: 'Edit shortcut for Toggle session panel', exact: true })
-      expect(await button.count()).toBe(1)
-      await button.click()
-      await editor.waitFor()
-    }
-    const close = async () => {
-      await editor.waitFor({ state: 'hidden' })
-      await chat.keyboard.press('Escape')
-      await dialog.waitFor({ state: 'hidden' })
-    }
-
-    await checkToggle(']')
-    await edit()
-    await chat.keyboard.press(custom)
-    await close()
-    await checkToggle('[')
-    await press(panelKey, null)
-    await press(custom, 'overlay')
-    await press('Escape', null)
-
-    await edit()
-    await editor.getByRole('button', { name: 'Remove', exact: true }).click()
-    await dialog.getByRole('listitem').filter({ hasText: 'Toggle session panel' }).getByText('No shortcut').waitFor()
-    await close()
-    await checkToggle(null)
-    await press(custom, null)
-    await press(panelKey, null)
-
-    await edit()
-    await editor.getByRole('button', { name: 'Restore default', exact: true }).click()
-    await close()
-    await checkToggle(']')
-    await press(panelKey, 'overlay')
+    await chat.keyboard.press(`${primary}+Slash`)
+    await dialog.waitFor()
+    expect(await dialog.getByRole('listitem').filter({ hasText: 'Toggle session panel' }).count()).toBe(0)
+    await chat.keyboard.press('Escape')
+    await dialog.waitFor({ state: 'hidden' })
+    const consumed = await chat.locator('[data-conversation-scroll]').evaluate((node, data) => {
+      const event = new KeyboardEvent('keydown', {
+        key: ']', code: 'BracketRight', ctrlKey: data.primary === 'Control',
+        metaKey: data.primary === 'Meta', altKey: true, bubbles: true, cancelable: true,
+      })
+      node.dispatchEvent(event)
+      return event.defaultPrevented
+    }, { primary })
+    expect(consumed).toBe(false)
+    await chat.keyboard.press(`${primary}+Alt+BracketRight`)
+    expect((await docking(chat)).presentation).toBeNull()
+    await toggle.click()
+    await shows(chat, 'overlay')
+    expect(await panelState(chat)).toMatchObject({ expanded: 'true', pinned: true })
+    await chat.keyboard.press('Escape')
+    await shows(chat, null)
     expect(errors).toEqual({ warnings: [], pageErrors: [] })
   })
 

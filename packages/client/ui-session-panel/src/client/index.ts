@@ -5,7 +5,8 @@
  * alongside live activity sections rendered uniformly from the
  * `sessionPanelActivities` service, lays out marked rows, offers the fold control
  * and row hover details Factories, and ships the Environment section with the
- * working folder row.
+ * working folder row. The `sessionPanelNavigation` service prepares panel
+ * toggles for the plugin that owns the keyboard command.
  */
 import type { Context as ClientContext } from '@deepseek-ai/cordis'
 import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
@@ -23,7 +24,7 @@ import { PanelFold } from './PanelFold.tsx'
 import { ProjectRow } from './ProjectRow.tsx'
 import { SessionPanel } from './SessionPanel.tsx'
 import { SessionPanelToggle } from './SessionPanelToggle.tsx'
-import { registerPanelShortcut } from './shortcut.ts'
+import { createSessionPanelNavigation, type SessionPanelNavigation } from './navigation.ts'
 import { ENVIRONMENT_SECTION_ID, sectionSource } from './sections.ts'
 import type {
   ProjectRowInjected, SessionPanelInjected, SessionPanelToggleInjected,
@@ -48,23 +49,28 @@ export type {
   SessionPanelActivities, SessionPanelActivity, SessionPanelActivityItem, SessionPanelActivityItemAction,
   SessionPanelActivityItemDetails, SessionPanelActivityItemStatus, SessionPanelActivityItemUsage,
 } from './activities.ts'
+export type { PreparedSessionPanelToggle, SessionPanelNavigation } from './navigation.ts'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
     /** Where plugins report the work of Sessions; the Session panel and Session island read from it. */
     sessionPanelActivities: SessionPanelActivities
+    /** Prepared toggles of the Session panel, through the same state as the header button. */
+    sessionPanelNavigation: SessionPanelNavigation
   }
 }
 
 /**
- * Panel slots, copy, Host facts, responsive hooks and the shortcut's active main Session and layout.
+ * Panel slots, copy, Host facts, responsive hooks, the shortcut catalog, and the
+ * active main Session and layout used to prepare panel toggles.
  */
 export const inject = ['slots', 'locale', 'remote', 'uiResponsive', 'shortcuts', 'uiSession', 'layout']
 
 /**
- * Client plugin body: register the dictionaries, provide `sessionPanelActivities`,
- * and register the fold control and row details Factories, the header toggle,
- * the panel, and the Environment section with its project row.
+ * Client plugin body: register the dictionaries, provide `sessionPanelActivities`
+ * and `sessionPanelNavigation`, and register the fold control and row details
+ * Factories, the header toggle, the panel, and the Environment section with its
+ * project row.
  * @param ctx - client root context.
  */
 export function apply(ctx: ClientContext): void {
@@ -72,7 +78,12 @@ export function apply(ctx: ClientContext): void {
   const t = ctx.locale.bind(NS)
   const state = new SessionPanelState()
   ctx.effect(() => () => { state.dispose() }, 'ui-session-panel: overlay follower and dock probes')
-  ctx.effect(() => registerPanelShortcut(ctx, state), 'ui-session-panel: toggle shortcut')
+  const navigation = createSessionPanelNavigation(ctx, state)
+  const disposeNavigation = ctx.reflect.provide('sessionPanelNavigation', navigation.service)
+  ctx.effect(() => () => {
+    navigation.dispose()
+    void disposeNavigation()
+  }, 'ui-session-panel: panel navigation')
   const activities = new SessionPanelActivityHub()
   const sections = sectionSource(ctx, activities.registeredActivities)
   const island = islandSource(activities, sections)

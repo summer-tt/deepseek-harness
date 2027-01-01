@@ -2,7 +2,10 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import type { WorkspaceBaseline } from '@deepseek-ai/dsh-api-remotes/client'
 import { IconChevronDownOutlineRegular, Menu, Tooltip, type MenuEntry } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { TextSearchIndex } from '@deepseek-ai/dsh-util-text-search'
-import type { PropsHooks, PropsLocale, PropsRenderFactories, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
+import type {
+  HostObservable, PropsHooks, PropsLocale, PropsRenderFactories, PropsRuntime,
+} from '@deepseek-ai/dsh-client-ui-slots/client'
+import type { ShortcutCatalogEntry } from '@deepseek-ai/dsh-client-shortcuts/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { hostKey } from './draft-picker.ts'
 import { HeroWorkspace } from './HeroWorkspace.tsx'
@@ -17,6 +20,8 @@ export interface HeroHostInjected {
     openingHero: PendingHero['view']
     emptyHero: UiWorkspaceService['emptyHero']
     fallbackHost: UiWorkspaceService['fallbackHost']
+    /** Effective shortcut catalog read by Hero picker hints. */
+    shortcuts: HostObservable<readonly ShortcutCatalogEntry[]>
   }
   returnFromEmpty: () => void
   owner: (id: SessionId) => SessionHostRef | undefined
@@ -85,12 +90,16 @@ function HostIcon({ info }: { info: SessionHostInfo }) {
   </span>
 }
 
-function HostMenu({ hosts, selected, switchHost, prefetchHost, prefetchRecent, holdHostMenu, setSwitching, t, unavailable }: Props & {
+function HostMenu({
+  hosts, selected, switchHost, prefetchHost, prefetchRecent, holdHostMenu, setSwitching, t, unavailable, useShortcuts,
+}: Props & {
   unavailable: boolean
   setSwitching: (pending: boolean) => void
   hosts: readonly SessionHostInfo[]
   selected: string | undefined
 }) {
+  const hostShortcut = useShortcuts(rows => rows.find(row => row.id === 'hero.host.pick'
+    && row.binding !== null && row.issue === null && row.conflicts.length === 0 && row.keys.length > 0))
   const anchor = useRef<HTMLButtonElement>(null)
   const [open, setOpen] = useState(false)
   const [query, setQuery] = useState('')
@@ -167,7 +176,6 @@ function HostMenu({ hosts, selected, switchHost, prefetchHost, prefetchRecent, h
     return `${name} · ${status}`
   }
   const title = destination ? `${label(destination)} · ${t('hero.switching')}` : displayed ? label(displayed) : t('draft.host')
-  const mac = typeof document !== 'undefined' && /darwin|mac|iphone|ipad/iu.test(document.documentElement.dataset.platform ?? navigator.platform)
   const matching = query.trim() ? new TextSearchIndex(hosts, info => ({ fuzzy: [info.label, label(info)] })).search(query) : hosts
   const items: MenuEntry[] = matching.map(info => ({
     id: hostKey(info.ref), label: label(info),
@@ -177,9 +185,9 @@ function HostMenu({ hosts, selected, switchHost, prefetchHost, prefetchRecent, h
   }))
 
   return <>
-    <Tooltip label={t('hero.switchHost')} shortcutKeys={mac ? ['⌃', 'H'] : ['Alt', 'Shift', 'H']} side="top" portal disabled={open || pending}>
+    <Tooltip label={t('hero.switchHost')} shortcutKeys={hostShortcut?.keys} side="top" portal disabled={open || pending}>
       <button ref={anchor} type="button" className={css.host} data-testid="hero-host" data-hero-host="" aria-haspopup="menu" aria-expanded={open}
-        disabled={unavailable} aria-busy={pending} aria-keyshortcuts={mac ? 'Control+H' : 'Alt+Shift+H'}
+        disabled={unavailable} aria-busy={pending} aria-keyshortcuts={hostShortcut?.aria}
         onKeyDown={(event) => { if (pending && event.key === 'Escape') { event.stopPropagation(); dismiss() } }}
         onClick={() => {
           if (open) { dismiss(); return }

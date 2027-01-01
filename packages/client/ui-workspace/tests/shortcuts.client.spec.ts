@@ -104,6 +104,8 @@ describe('workspace shortcut ownership', () => {
       'session.new', 'session.search', 'workspace.add', 'session.rename', 'session.fork', 'session.archive',
       'session.toggleRead',
     ])
+    expect(b.commands.has('hero.host.pick')).toBe(false)
+    expect(b.commands.has('hero.workspace.pick')).toBe(false)
     expect(b.registry.catalog.getSnapshot().every(row => row.keys.length > 0)).toBe(true)
     const web = await bench('web')
     expect(web.registry.catalog.getSnapshot().map(row => row.aria)).toEqual([

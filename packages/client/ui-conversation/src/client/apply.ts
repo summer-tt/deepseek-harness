@@ -16,7 +16,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-session/client'
 import type {} from '@deepseek-ai/dsh-client-ui-session-status/client'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
-import type { ShortcutCommandId, ShortcutFixedCommand } from '@deepseek-ai/dsh-client-shortcuts/client'
+import type { ShortcutCatalogEntry, ShortcutCommandId, ShortcutFixedCommand } from '@deepseek-ai/dsh-client-shortcuts/client'
 import { UiConversation } from './conversation/assembly.ts'
 import { UserText, PlainUserText, SessionReference } from './user-text/UserText.tsx'
 import { sessionReferenceRule } from './user-text/session-reference-rule.ts'
@@ -61,6 +61,7 @@ import { InputBar } from './skeleton/InputBar.tsx'
 import { todoDockEntry } from './skeleton/TodoPanel.tsx'
 import { installStopShortcut } from './stop-shortcut.ts'
 import { createConversationNavigation } from './conversation-navigation.ts'
+import { createHeroNavigation } from './hero-navigation.ts'
 import { TRAJECTORY_VIEW_ID, resolveActiveView } from './view-selection.ts'
 import { createViewPins } from './view-pins.ts'
 import { en, ja, es, fr, de, ru, pt, NS, zh, type ConversationKey } from './locales.ts'
@@ -302,8 +303,17 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
   ctx.effect(() => () => { stashRegistration.abort() }, 'ui-conversation: Stash registration')
   const navigation = createConversationNavigation(sessions, deleteBackwardBy)
   ctx.effect(() => ctx.provide('conversationNavigation', navigation.service), 'ui-conversation: mounted conversation views')
+  const heroNavigation = createHeroNavigation()
+  ctx.effect(() => ctx.provide('heroNavigation', heroNavigation.service), 'ui-conversation: hero picker navigation')
   const registerConversationTarget = navigation.register
+  const shortcutCatalog = createSnapshotStore<readonly ShortcutCatalogEntry[]>([])
   ctx.inject(['shortcuts'], (scope) => {
+    scope.effect(() => {
+      const catalog = scope.shortcuts.catalog
+      const publish = (): void => { shortcutCatalog.set(catalog.getSnapshot()) }
+      publish()
+      return catalog.subscribe(publish)
+    }, 'ui-conversation: shortcut catalog')
     const fixedInputs: readonly ShortcutFixedCommand[] = [
       { id: 'fixed.send' as ShortcutCommandId, label: () => t('input.send'), keys: ['Enter'],
         bindings: [{ code: 'Enter', modifiers: [] }], group: 'input' },
@@ -560,7 +570,9 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
       renderDraftEditor,
       hooks: {
         composerBlock: sessionId === undefined ? ABSENT_BLOCK : composerBlocks.storeFor(sessionId),
+        shortcuts: shortcutCatalog,
       },
+      registerHeroNavigation: heroNavigation.register,
       moveDraft: (nextId) => {
         if (sessionId !== undefined && nextId !== sessionId && !inputHub.draftSuspended(sessionId) && !inputHub.draftSuspended(nextId)) {
           const from = inputHub.shell(sessionId)

@@ -9,7 +9,7 @@ kind: "package-reference"
 
 ## 概述
 
-`dsh-client-ui-session-panel` 在会话标题栏加一个开关，用来显示或隐藏一块汇总当前会话信息的悬浮面板。面板只出现在 Chat 视图中：它停靠在正文旁，位置是 Chat 视图的末端留白，或者正文移入起始留白后让出的位置；两者都放不下时，按需浮在对话正文上方。用户可以拖动分栏调整顺序。面板只绘制分栏标题，分栏内容交给注册分栏的插件；本包内置「环境」分栏，并提供 `sessionPanelActivities` 服务，开关显示其中进行中的工作。
+`dsh-client-ui-session-panel` 在会话标题栏加一个开关，用来显示或隐藏一块汇总当前会话信息的悬浮面板。面板只出现在 Chat 视图中：它停靠在末端留白，或停靠在正文移入起始留白后让出的位置；两处都放不下时，按需浮在对话正文上方。用户可以拖动分栏调整顺序。面板只绘制分栏标题，分栏内容交给插件；本包内置「环境」分栏，显示通过 `sessionPanelActivities` 注册的活动中的进行中工作，并允许键盘插件通过 `sessionPanelNavigation` 准备同一个开关。
 
 ## 目录
 
@@ -27,9 +27,9 @@ kind: "package-reference"
 
 `@deepseek-ai/dsh-web-app` 套件默认加载本包。开关是会话标题栏的第一个工具按钮，位于共享和计划任务目录之前。它是图标按钮：无障碍名称由面板名称和[会话岛上的运行中工作](#session-island)组成，提示文字说明按下后是显示还是隐藏面板（悬停 500ms 后显示，键盘聚焦时立即显示），`aria-expanded` 表示面板当前是否显示。
 
-在主会话的 Chat 视图中，macOS 按 `Command+Option+]`，Windows 和 Linux 按 `Ctrl+Alt+]`，即可显示或隐藏会话面板。Desktop 和 Web 的默认键位相同，焦点在页面或主会话输入框中时都可使用。快捷键与标题栏按钮共用停靠偏好和浮层状态。悬停在按钮上可查看当前键位。
+本包不注册键盘命令，开关只通过标题栏按钮操作。`session.panel.toggle` 由 Keyboard Navigator 插件负责：在主会话的 Chat 视图中，macOS 按 `Command+Option+]`，Windows 和 Linux 按 `Ctrl+Alt+]`，Desktop 和 Web 的默认键位相同，焦点在页面或主会话输入框中时都可使用。该插件通过 `ctx.sessionPanelNavigation.prepareToggle` 准备每次开关，与标题栏按钮共用停靠偏好和浮层状态。按钮的 `aria-keyshortcuts` 和悬停提示中的键帽只显示快捷键目录里的有效绑定；未安装插件，或绑定被清除、仍在加载、无效或存在冲突时，按钮两者都不显示。
 
-按 `Mod+/` 打开“快捷键”对话框，或进入“设置 → 通用 → 交互与快捷键 → 编辑快捷键”。搜索“显示或隐藏会话面板”，即可改绑、清除或恢复默认键位。`Mod` 在 macOS 上是 Command，在其他平台上是 Control。
+安装该插件后，按 `Mod+/` 打开“快捷键”对话框，或进入“设置 → 通用 → 交互与快捷键 → 编辑快捷键”。搜索“显示或隐藏会话面板”，即可改绑、清除或恢复默认键位。`Mod` 在 macOS 上是 Command，在其他平台上是 Control。
 
 <a id="docking"></a>
 ### 停靠与浮层
@@ -116,18 +116,21 @@ kind: "package-reference"
 
 `sessionPanelActivities` 服务保存已注册的活动，并为每个由已挂载开关或面板保持的 Session 保存从各活动快照最近一次读出的列表，并在首次观察时补齐回退时间戳。保持按 Session 计数，因此同一 Session 的多个已挂载视图对每项活动只共用一次 `observe` 调用与订阅；某项活动在 Session 被保持期间注册或离开时，只订阅或取消订阅它自己。会话岛的快照在读取时由这些列表推导，在某个部分的标题或数量变化之前保持同一引用，因此不改变数量的状态变化不会引起重绘。
 
+`sessionPanelNavigation` 服务为拥有 `session.panel.toggle` 的插件准备开关动作。`prepareToggle(target)` 对受保护视图、主会话输入框以外的编辑器（包括 `plaintext-only` 和空值的 `contenteditable`，显式 `contenteditable="false"` 仍视为普通页面目标）、已脱离文档的目标、其他主面板或当前没有会话的情况返回 `undefined`；没有 Chat 视图显示该会话时返回带本地化原因的 `blocked`；其余情况返回捕获该会话及其目标的 `handled` 动作。动作执行前会复核当前会话、活动主面板、该会话已挂载的 Chat 视图，以及目标仍已挂载且不在受保护视图或编辑器内，因此准备后视图或目标变化时不会改动面板。该服务不持有模块级状态：每个 Client 插件实例各自提供，卸载时撤回服务，已准备的动作不再生效。
+
 | 文件 | 作用 |
 |---|---|
-| [`src/client/index.ts`](src/client/index.ts) | 字典、`sessionPanelActivities` 服务、开关、面板、「环境」分栏与项目行 |
+| [`src/client/index.ts`](src/client/index.ts) | 字典、`sessionPanelActivities` 与 `sessionPanelNavigation` 服务、开关、面板、「环境」分栏与项目行 |
 | [`src/client/slots.ts`](src/client/slots.ts) | Slot 声明与组件 props |
 | [`src/client/visibility.ts`](src/client/visibility.ts) | 呈现方式、共享可见性状态、停靠探针与每个会话的停靠空间 |
+| [`src/client/navigation.ts`](src/client/navigation.ts) | `session.panel.toggle` 命令 ID，以及准备开关并在执行前复核的 `sessionPanelNavigation` 服务 |
 | [`src/client/sections.ts`](src/client/sections.ts) | 统一分栏名单投影、用户保存的顺序（「环境」固定第一），以及改变它的移动操作 |
 | [`src/client/SessionPanel.tsx`](src/client/SessionPanel.tsx) | 面板、停靠探针、可折叠分栏标题与仅手柄拖动排序、按权重折叠预算，以及 Esc 处理 |
 | [`src/client/ActivitySection.tsx`](src/client/ActivitySection.tsx) | 统一实时活动列表渲染、按权重自动折叠选择、自动计时、停止确认，以及悬停、抽屉与行尾控件接线 |
 | [`src/client/ActivitySection.module.css`](src/client/ActivitySection.module.css) | 活动行排版、停止胶囊显隐、行尾控件列、折叠切换对齐与展开内容间距 |
 | [`src/client/ActivityStatusIcon.tsx`](src/client/ActivityStatusIcon.tsx) | 七态活动状态图标组件（`running`、`attention`、`waiting`、`done`、`failed`、`canceled`、`inactive`） |
 | [`src/client/ActivityStatusIcon.module.css`](src/client/ActivityStatusIcon.module.css) | 语义状态图标颜色 |
-| [`src/client/SessionPanelToggle.tsx`](src/client/SessionPanelToggle.tsx) | 标题栏开关与会话岛的标记 |
+| [`src/client/SessionPanelToggle.tsx`](src/client/SessionPanelToggle.tsx) | 标题栏开关、其有效绑定提示与键帽，以及会话岛的标记 |
 | [`src/client/glow.ts`](src/client/glow.ts) | 边框光晕的圆角矩形轨迹、缩放重映射与 Web Animation 控制器 |
 | [`src/client/activities.ts`](src/client/activities.ts) | `sessionPanelActivities` 服务、结构去重、回退时间戳与按会话条目缓存 |
 | [`src/client/island.ts`](src/client/island.ts) | 按分栏顺序推导的会话岛快照与引用稳定的进行中计数 |

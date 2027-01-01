@@ -23,6 +23,7 @@ import { useTextInteraction } from './text-interaction.ts'
 import { useChatScroll } from './use-chat-scroll.ts'
 import type { ChatReadingWindow } from './use-chat-navigation.ts'
 import { createHistoryRegion, rendersTurn } from './history-region.ts'
+import { isSidechatOccurrence } from './navigation-snapshot.ts'
 import { useChatViewSeek, type HistoryMount } from './view-seek.ts'
 import { alignPage, pagePosition, restorePage, scrollport, watchPageEdges } from './history-position.ts'
 import { HistoryRows } from './history-rows.tsx'
@@ -285,6 +286,7 @@ export function ChatView({
   const cachedTailComplete = useSession(s => s.cachedTailComplete)
   const awaitingStream = !historyOffline && running && !cachedTailComplete && openState === 'loading' && availability === 'cached' && initialPosition === null
   const regionListRef = useRef<HTMLDivElement>(null)
+  const historyControlRef = useRef<HTMLButtonElement>(null)
   const bindingId = historyWindow?.bindingId
   useLayoutEffect(() => {
     const list = regionListRef.current
@@ -443,7 +445,7 @@ export function ChatView({
     if (occurrence === 'main') return setReadingView(historyEpoch, readingActive)
   }, [occurrence, setReadingView, historyEpoch, bindingId, readingActive])
   const frameRef = useRef<HTMLDivElement>(null)
-  useChatViewSeek({
+  const registeredView = useChatViewSeek({
     // Cached rows can already be visible while the target cannot yet read older pages.
     // Let cross-session jumps wait for the confirmed binding via the viewport registry.
     register: committedHistory && canPage ? registerChatViewport : undefined,
@@ -455,6 +457,8 @@ export function ChatView({
     readRange, createHistoryAssembler, loadThrough, holds: holdsAuthority, pause: scroll.pauseForReveal,
     cancelRestoration: scroll.cancelRestoration, following: scroll.followingTail, resume: scroll.returnToBottom,
     show(page) { setPendingAction(undefined); setRegion(page) },
+    historyFailed: historyLoadStatus === 'error',
+    historyControl: historyControlRef,
   })
   const historyView = useRef<ReturnType<NonNullable<ChatViewSlotProps['registerHistoryView']>>>(undefined)
   const clearedEpoch = useRef<number | undefined>(undefined)
@@ -552,6 +556,11 @@ export function ChatView({
       occurrence,
       navigate: (command) => { turnCommand.current(command) },
       jumpToEdge: (edge) => { jumpToEdge.current(edge) },
+      navigationView: () => {
+        const view = registeredView.current
+        return view !== undefined && view.root === element && view.root.isConnected ? view : undefined
+      },
+      isSidechat: () => isSidechatOccurrence(element),
     })
   }, [registerTurnTarget, occurrence])
   return (
@@ -617,7 +626,7 @@ export function ChatView({
             )}
             {!inheritedFolded && !historyOffline && (hasMore || historyWasPartial) && (
               <div className={css.older} ref={scroll.historyEdgeRef} data-chat-history={historyLoadStatus}>
-                <button type="button" disabled={!hasMore || !canPage}
+                <button ref={historyControlRef} type="button" disabled={!hasMore || !canPage}
                   onClick={scroll.loadEarlier}>
                   {([
                     ['more', t('chat.loadOlder')],
