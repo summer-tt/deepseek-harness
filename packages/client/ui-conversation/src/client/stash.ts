@@ -62,10 +62,53 @@ export interface StashActions {
   list(current: boolean, search: string, limit: number, signal: AbortSignal): Promise<{ rows: StashRow[]; total: number; partial: boolean }>
   watch(rows: readonly StashRow[], signal: AbortSignal, onInvalid: () => void): void
   preview(row: StashRow, signal: AbortSignal): Promise<StashPreview>
-  stash(): Promise<void>
+  stash(signal?: AbortSignal): Promise<void>
   restore(row: StashRow, keep: boolean, signal: AbortSignal, progress: (done: number, total: number) => void): Promise<void>
   remove(row: StashRow): Promise<void>
   rename(row: StashRow, title: string): Promise<void>
+}
+
+/** Protected composer capabilities supplied to the optional Stash actions provider. */
+export interface StashBinding {
+  /** Bound Session. */
+  readonly sessionId: SessionId
+  /** Authorized destination captured at invocation. */
+  readonly target: StashTarget
+  /**
+   * Recheck the current destination, route grant, and draft authorization.
+   * @param row - Entry whose source route must also remain authorized.
+   */
+  validate(row?: StashRow): void
+  /**
+   * Move the confirmed active draft to the bound destination.
+   * @param signal - Optional caller cancellation until commit dispatch.
+   */
+  stash(signal?: AbortSignal): Promise<void>
+  /**
+   * Restore one entry through the protected transfer and confirmation path.
+   * @param row - Selected entry and its original route.
+   * @param keep - Apply without consuming the source.
+   * @param signal - Cancels the operation until commit dispatch.
+   * @param progress - Completed and expected attachment counts.
+   */
+  restore(row: StashRow, keep: boolean, signal: AbortSignal, progress: (done: number, total: number) => void): Promise<void>
+  /**
+   * Decode the protected document and read its attachments without accepting revoked routes or truncated chunks.
+   * @param row - Selected entry and its original route.
+   * @param signal - Preview lifetime.
+   * @returns Decoded text, images, and non-image file names.
+   */
+  readPreview(row: StashRow, signal: AbortSignal): Promise<StashPreview>
+}
+
+/** Optional Stash plugin service supplying composer-scoped actions. */
+export interface StashActionsProvider {
+  /**
+   * Bind actions to one composer authorization.
+   * @param binding - Protected Session, route, and transfer capabilities.
+   * @returns Actions bound to the composer that opened Stash.
+   */
+  create(binding: StashBinding): StashActions
 }
 
 /** Invoke the optional routed endpoint, retaining error codes for transfer recovery. */
@@ -102,53 +145,24 @@ export async function readStashBlob(ctx: Context, row: StashRow, blobId: string,
   return new Blob(parts)
 }
 
-async function listRows(ctx: Context, sources: readonly StashTarget[], search: string, limit: number, signal: AbortSignal) {
-  const rows: StashRow[] = []
-  let total = 0
-  let failures = 0
-  let next = 0
-  // Fetch only the prefix needed from each ordered stream. Bound simultaneous relay calls across Hosts.
-  async function worker() {
-    while (next < sources.length) {
-      const source = sources[next++]
-      if (!source) return
-      let cursor: string | undefined
-      const found: StashRow[] = []
-      let count = 0
-      try {
-        do {
-          checkSource(ctx, source)
-          const page = await callStash(ctx, { action: 'list', workspaceId: source.workspaceId,
-            ...search ? { search } : {}, ...cursor ? { cursor } : {} }, signal)
-          checkSource(ctx, source)
-          if (!page.items || (page.cursor && (!page.items.length || page.cursor === cursor))) throw new Error('Invalid Stash page')
-          for (const item of page.items) found.push({ ...item, source })
-          count = page.total ?? found.length
-          cursor = page.cursor
-        } while (cursor && found.length < limit)
-        total += count
-        rows.push(...found.slice(0, limit))
-      } catch {
-        signal.throwIfAborted()
-        failures++
-      }
-    }
-  }
-  await Promise.all(Array.from({ length: Math.min(sources.length, 6) }, worker))
-  signal.throwIfAborted()
-  if (failures && failures === sources.length) throw new Error('Stash unavailable')
-  for (const source of new Set(rows.map(row => row.source))) checkSource(ctx, source)
-  rows.sort((a, b) => b.createdAt - a.createdAt || a.source.key.localeCompare(b.source.key) || a.id.localeCompare(b.id))
-  return { rows: rows.slice(0, limit), total, partial: failures > 0 }
-}
-
-/** Bind every mutation to the original shell and route, never to a later active tab. */
-export function getStashActions(ctx: Context, id: SessionId, resolve: () => SharedDraft | undefined): StashActions | undefined {
+/**
+ * Bind every operation to the original shell and route, never to a later active tab.
+ * @param ctx - Conversation services.
+ * @param id - Bound Session.
+ * @param resolve - Current shared draft binding, or undefined while the composer is unavailable.
+ * @param registration - Optional provider registration lifetime captured by the binding.
+ * @returns Actions created by the installed Stash provider, or undefined without one.
+ */
+export function getStashActions(ctx: Context, id: SessionId, resolve: () => SharedDraft | undefined,
+  registration?: AbortSignal): StashActions | undefined {
   const directory = ctx.get('stashDirectory')
   const target = directory?.target(id)
   const draft = resolve()
-  if (!directory || !target || !draft || draft.legacy) return undefined
-  function validate(row?: StashRow) {
+  const provider = ctx.get('stashActionsProvider')
+  if (!directory || !target || !draft || draft.legacy || !provider) return undefined
+  const validate = (row?: StashRow): void => {
+    registration?.throwIfAborted()
+    if (ctx.get('stashActionsProvider') !== provider) throw new Error('Stash registration changed')
     const current = directory?.target(id)
     if (!current || !target || current.key !== target.key || current.preset !== target.preset || resolve() !== draft) {
       throw new Error('Stash target changed')
@@ -156,20 +170,28 @@ export function getStashActions(ctx: Context, id: SessionId, resolve: () => Shar
     checkSource(ctx, target)
     if (row) checkSource(ctx, row.source)
   }
-  return {
+  const combine = (...signals: (AbortSignal | undefined)[]): AbortSignal | undefined => {
+    const active = signals.filter((signal): signal is AbortSignal => signal !== undefined)
+    if (active.length === 0) return undefined
+    return active.length === 1 ? active[0] : AbortSignal.any(active)
+  }
+  return provider.create({
+    sessionId: id,
     target,
-    async list(current, search, limit, signal) {
+    validate,
+    async stash(signal) {
       validate()
-      const state = { partial: false }
-      const sources = await directory.sources(id, current, signal, () => { state.partial = true })
-      const result = await listRows(ctx, sources, search.trim(), limit, signal)
-      validate()
-      return { ...result, partial: state.partial || result.partial }
+      const merged = combine(registration, signal)
+      merged?.throwIfAborted()
+      await draft.stash(target, merged)
     },
-    watch(rows, signal, onInvalid) {
-      directory.watch([...new Set([target, ...rows.map(row => row.source)])], signal, onInvalid)
+    async restore(row, keep, signal, progress) {
+      validate(row)
+      const merged = combine(registration, signal) ?? signal
+      merged.throwIfAborted()
+      await draft.restoreStash(row, keep, target, merged, progress)
     },
-    async preview(row, signal) {
+    async readPreview(row, signal) {
       validate(row)
       const result = await callStash(ctx, { workspaceId: row.source.workspaceId, action: 'read', id: row.id }, signal)
       validate(row)
@@ -182,23 +204,11 @@ export function getStashActions(ctx: Context, id: SessionId, resolve: () => Shar
           const image = await readStashBlob(ctx, row, file.blobId, file.size, signal)
           images.push(image.slice(0, image.size, file.type))
         } else files.push(file.name)
+        validate(row)
       }
       signal.throwIfAborted()
       validate(row)
       return { text: doc.draft.text, images, files }
     },
-    async stash() { validate(); await draft.stash(target) },
-    async restore(row, keep, signal, progress) {
-      validate(row)
-      await draft.restoreStash(row, keep, target, signal, progress)
-    },
-    async remove(row) {
-      validate(row)
-      await callStash(ctx, { action: 'delete', workspaceId: row.source.workspaceId, id: row.id })
-    },
-    async rename(row, title) {
-      validate(row)
-      await callStash(ctx, { action: 'rename', workspaceId: row.source.workspaceId, id: row.id, title })
-    },
-  }
+  })
 }

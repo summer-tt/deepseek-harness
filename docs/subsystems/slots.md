@@ -264,7 +264,8 @@ Factory: conversation.content [ConversationContent]
 │  ├─ conversation.input.overlay
 │  ├─ conversation.composer.dock
 │  ├─ conversation.input.left
-│  └─ conversation.input.right
+│  ├─ conversation.input.right
+│  └─ conversation.input.stash
 ├─ conversation.input.dock
 │  └─ id=queue [QueueDock]
 │     ├─ conversation.input.queue.preview [chain, inline]
@@ -277,7 +278,8 @@ Factory: conversation.content [ConversationContent]
 ├─ conversation.hero.workspace
 │  └─ conversation.hero.workspace.directoryFlow
 ├─ conversation.hero.agentPreset
-└─ conversation.hero.options
+├─ conversation.hero.options
+└─ conversation.hero.stash
 
 Factory: conversation.chat.user.content [UserContent]
 ├─ conversation.chat.user.images [MessageImages]

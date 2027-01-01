@@ -39,13 +39,25 @@ async function fixture(initial = 'original') {
     resolveDraftAttachments: () => [],
     releaseDraftAttachment: (id: string) => { files.delete(id) },
   } as unknown as AttachmentRegistry
+  const followQueue: DraftFrame[] = []
+  let wakeFollow: (() => void) | undefined
+  const pushFollow = (next: DraftFrame) => {
+    followQueue.push(next)
+    wakeFollow?.()
+    wakeFollow = undefined
+  }
   const rpc: DraftRemote = {
     async readDraft() { return { ok: true, value: frame } },
     async *followDraft(_request, signal) {
       yield frame
-      if (!signal.aborted) await new Promise<void>((resolve) => {
-        signal.addEventListener('abort', () => { resolve() }, { once: true })
-      })
+      while (!signal.aborted) {
+        const next = followQueue.shift()
+        if (next !== undefined) { yield next; continue }
+        await new Promise<void>((resolve) => {
+          wakeFollow = resolve
+          signal.addEventListener('abort', () => { resolve() }, { once: true })
+        })
+      }
     },
     async writeDraft(input) {
       frame = { ...frame, document: input.document, attachmentCount: input.attachmentCount, version: frame.version + 1 }
@@ -102,7 +114,7 @@ async function fixture(initial = 'original') {
   const restore = (keep = false) => shared.restoreStash(row, keep, target, cancel.signal, progress)
   const edit = (draft: string) => { state.set({ ...shell.snapshot, draft, phase: 'plain', draftRev: shell.snapshot.draftRev + 1 }) }
   return { shared, shell, open, restore, edit, cancel, progress, actions, handle, invoke, files, uploads, directory, generation,
-    rpc, ctx, sessionId }
+    rpc, ctx, sessionId, pushFrame: pushFollow }
 }
 
 afterEach(() => { localStorage.clear(); sessionStorage.clear() })
@@ -258,4 +270,147 @@ it('reconciles a lost source acknowledgement on reentry without restoring twice'
   expect(f.actions.filter(a => a.action === 'restore')).toHaveLength(1)
   expect(f.actions.at(-1)?.requestId).toBe(f.actions.find(a => a.action === 'claim')?.requestId)
   expect(Object.keys(sessionStorage).filter(key => key.startsWith('dsh.unstash.'))).toHaveLength(0)
+})
+
+it('cancels a stash after its flush wait without dispatching a write', async () => {
+  const f = await fixture()
+  f.edit('new text')
+  const release = Promise.withResolvers<undefined>()
+  onTestFinished(() => { release.resolve(undefined) })
+  const original = f.rpc.writeDraft.bind(f.rpc)
+  const writeDraft = vi.fn(async (input: Parameters<DraftRemote['writeDraft']>[0]) => {
+    await release.promise
+    return original(input)
+  })
+  f.rpc.writeDraft = writeDraft
+  const cancel = new AbortController()
+  const running = f.shared.stash(target, cancel.signal)
+  await vi.waitFor(() => { expect(writeDraft).toHaveBeenCalled() })
+  cancel.abort()
+  release.resolve(undefined)
+  await expect(running).rejects.toThrow()
+  expect(f.actions.some(action => action.action === 'stash')).toBe(false)
+  expect(f.shell.snapshot.draft).toBe('new text')
+
+  // The cancelled attempt leaves authorization and the editor usable for a later explicit stash.
+  await f.shared.stash(target, new AbortController().signal)
+  expect(f.actions.filter(action => action.action === 'stash')).toHaveLength(1)
+  expect(f.shell.snapshot.draft).toBe('')
+})
+
+it('cancels a stash queued at commit after its flush completed without dispatching a write', async () => {
+  const f = await fixture()
+  f.edit('new text')
+  const writeRelease = Promise.withResolvers<undefined>()
+  onTestFinished(() => { writeRelease.resolve(undefined) })
+  const original = f.rpc.writeDraft.bind(f.rpc)
+  const writeDraft = vi.fn(async (input: Parameters<DraftRemote['writeDraft']>[0]) => {
+    await writeRelease.promise
+    return original(input)
+  })
+  f.rpc.writeDraft = writeDraft
+  const openStarted = Promise.withResolvers<undefined>()
+  let openRequest: { onerror?: () => void } | undefined
+  vi.stubGlobal('indexedDB', {
+    open: vi.fn(() => {
+      openRequest = {}
+      openStarted.resolve(undefined)
+      return openRequest
+    }),
+  })
+  onTestFinished(() => { vi.unstubAllGlobals() })
+  const cancel = new AbortController()
+  const running = f.shared.stash(target, cancel.signal)
+  await vi.waitFor(() => { expect(writeDraft).toHaveBeenCalled() })
+  // Queue a remote empty-draft receive behind the flush write; it blocks in history protection,
+  // so the flush finishes while the stash commit waits in `serial`.
+  f.pushFrame({ sessionId: f.sessionId, generation: f.generation, version: 6, document: documentOf(''),
+    attachmentCount: 0, summary: '', updatedAt: 2, viewers: 1 })
+  writeRelease.resolve(undefined)
+  await openStarted.promise
+  expect(f.actions.some(action => action.action === 'stash')).toBe(false)
+  cancel.abort()
+  openRequest?.onerror?.()
+  await expect(running).rejects.toMatchObject({ name: 'AbortError' })
+  expect(f.actions.some(action => action.action === 'stash')).toBe(false)
+  expect(f.shell.snapshot.draft).toBe('new text')
+})
+
+it('cancels between the completed flush and the stash dispatch', async () => {
+  const f = await fixture()
+  f.edit('new text')
+  const cancel = new AbortController()
+  const original = f.rpc.writeDraft.bind(f.rpc)
+  f.rpc.writeDraft = async (input) => {
+    const result = await original(input)
+    cancel.abort()
+    return result
+  }
+  await expect(f.shared.stash(target, cancel.signal)).rejects.toThrow()
+  expect(f.actions.some(action => action.action === 'stash')).toBe(false)
+  expect(f.shell.snapshot.draft).toBe('new text')
+})
+
+it.each([false, true])('confirms a dispatched stash receipt after cancellation without another write (missing reply %s)', async (missingReply) => {
+  const f = await fixture()
+  f.edit('new text')
+  const dispatched = Promise.withResolvers<undefined>()
+  const release = Promise.withResolvers<undefined>()
+  f.handle.mockImplementation(async (input) => {
+    if (input.action === 'stash') {
+      const result = await f.invoke(input)
+      dispatched.resolve(undefined)
+      await release.promise
+      if (missingReply) throw new Error('missing reply')
+      return result
+    }
+    return f.invoke(input)
+  })
+  const cancel = new AbortController()
+  const running = f.shared.stash(target, cancel.signal)
+  await dispatched.promise
+  cancel.abort()
+  release.resolve(undefined)
+  await running
+  expect(f.actions.filter(action => action.action === 'stash')).toHaveLength(1)
+  expect(f.shell.snapshot.draft).toBe('')
+  if (missingReply) expect(f.actions.at(-1)?.action).toBe('check')
+})
+
+it('settles a dispatched restore receipt after cancellation without a second write', async () => {
+  const f = await fixture()
+  const dispatched = Promise.withResolvers<undefined>()
+  const release = Promise.withResolvers<undefined>()
+  f.handle.mockImplementation(async (input) => {
+    const result = await f.invoke(input)
+    if (input.action === 'restore') {
+      dispatched.resolve(undefined)
+      await release.promise
+      throw new Error('missing reply')
+    }
+    return result
+  })
+  const running = f.restore()
+  await dispatched.promise
+  f.cancel.abort()
+  release.resolve(undefined)
+  await running
+  expect(f.actions.filter(action => action.action === 'restore')).toHaveLength(1)
+  expect(f.actions.slice(-3).map(action => action.action)).toEqual(['restore', 'check', 'finish'])
+  expect(f.shell.snapshot.attachmentIds).toHaveLength(2)
+})
+
+it('cancels a claimed restore before dispatch and releases its source', async () => {
+  const f = await fixture()
+  f.handle.mockImplementation(async (input) => {
+    const result = await f.invoke(input)
+    if (input.action === 'claim') f.cancel.abort()
+    return result
+  })
+  await expect(f.restore()).rejects.toThrow()
+  expect(f.actions.some(action => action.action === 'restore')).toBe(false)
+  expect(f.actions.some(action => action.action === 'finish')).toBe(false)
+  expect(f.actions.at(-1)?.action).toBe('release')
+  expect(f.shell.snapshot.draft).toBe('original')
+  expect(Object.keys(localStorage).some(key => key.startsWith('dsh.unstash.'))).toBe(false)
 })

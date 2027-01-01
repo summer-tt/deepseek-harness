@@ -13,18 +13,13 @@ import { HeroShell, WorkspaceChip, workspaceLabel } from './EmptyHero.tsx'
 import { installHeroKeys } from './hero-keys.ts'
 import css from './ConversationRoot.module.css'
 import barCss from './InputBar.module.css'
-import { SendIcon, StashPreview } from './HeroControls.tsx'
+import { SendIcon } from './HeroControls.tsx'
 
 const pendingClasses = {
   bar: clsx(barCss.root, barCss.hero), card: barCss.card, editor: barCss.input,
   controls: barCss.row, attach: barCss.add, send: barCss.primary,
   tools: barCss.tools, trailing: barCss.trailing, status: barCss.draftStatus, indicator: barCss.draftIndicator,
-  sendIcon: <SendIcon />, renderStash: (empty: boolean) => <>
-    <StashPreview empty={empty} />
-    <button type="button" disabled data-preview-control aria-hidden tabIndex={-1} className={barCss.historyButton}>
-      <IconClockOutlineRegular size={16} />
-    </button>
-  </>,
+  sendIcon: <SendIcon />,
 }
 
 function ConversationMainViews({ renderSlot }: ConversationViewsProps) {
@@ -288,7 +283,15 @@ export function ConversationContent(props: ConversationContentProps) {
     if (composerBlock.presentation !== 'banner') bar.placeholder = composerBlock.reason
   } else if (hero) bar.placeholder = t('placeholder.hero')
   const inputBar = renderSlot('conversation.composer.bar', bar)
-  const layout = heroDraft ? { ...pendingClasses, placeholder: t('placeholder.hero'), addImages: t('queue.addImages') } : undefined
+  const layout = heroDraft ? {
+    ...pendingClasses, placeholder: t('placeholder.hero'), addImages: t('queue.addImages'),
+    renderStash: (empty: boolean) => <>
+      {renderSlot('conversation.hero.stash', { empty, offline: false, preview: true, getEditor: () => null })}
+      <button type="button" disabled data-preview-control aria-hidden tabIndex={-1} className={barCss.historyButton}>
+        <IconClockOutlineRegular size={16} />
+      </button>
+    </>,
+  } : undefined
   const resident = renderSlot('conversation.hero.openingBar', {
     draftAvailable: heroDraft, pendingLayout: layout,
     renderOpeningBar: openingDraft => openingDraft && heroDraft

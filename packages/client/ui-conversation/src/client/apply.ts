@@ -286,6 +286,19 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
     })
   }
   const stopShortcut = createSnapshotStore<readonly string[]>([])
+  const stashRevision = createSnapshotStore(0)
+  let stashRegistration = new AbortController()
+  const rotateStashRegistration = (): void => {
+    const previous = stashRegistration
+    stashRegistration = new AbortController()
+    previous.abort()
+  }
+  ctx.on('internal/service', (name: string) => {
+    if (name !== 'stashActionsProvider') return
+    rotateStashRegistration()
+    stashRevision.set(stashRevision.getSnapshot() + 1)
+  })
+  ctx.effect(() => () => { stashRegistration.abort() }, 'ui-conversation: Stash registration')
   const navigation = createConversationNavigation(sessions)
   ctx.effect(() => ctx.provide('conversationNavigation', navigation.service), 'ui-conversation: mounted conversation views')
   const registerConversationTarget = navigation.register
@@ -528,6 +541,7 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
       'conversation.composer': { kind: 'chain', scope: 'session' },
       'conversation.composer.bar': { kind: 'single', scope: 'session-maybe' },
       'conversation.input.dock': { kind: 'list', scope: 'session' },
+      'conversation.hero.stash': { kind: 'single', scope: 'session-maybe' },
       'conversation.hero.frame': { kind: 'hoc', scope: 'root' },
       'conversation.hero.brand.mark': { kind: 'single', scope: 'root' },
       'conversation.hero.workspace': { kind: 'single', scope: 'root' },
@@ -674,6 +688,7 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
           toggleCommandMenu: undefined,
           stop: undefined,
           retry: undefined,
+          stashRevision,
           hooks: {
             offlineStaging: noOfflineStaging,
             onlineOutboxSend: noOnlineOutboxSend,
@@ -700,7 +715,8 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
           if (!sessions.binding(sessionId) || inputHub.draftSuspended(sessionId) || shell.editingQueue
             || inputHub.queueImagesHidden(sessionId) || inputHub.shell(sessionId) !== shell) return undefined
           return shell.sharedDraft
-        }),
+        }, stashRegistration.signal),
+        stashRevision,
         addFiles: (files, directories = new Set()) => {
           if (sessions.binding(sessionId) === undefined || inputHub.draftSuspended(sessionId)) return t('file.sessionUnavailable')
           const { phase } = shell.snapshot

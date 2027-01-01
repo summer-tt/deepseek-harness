@@ -1,19 +1,22 @@
-import { writeFile } from 'node:fs/promises'
+/** Core Web regression without a Stash plugin: no Stash UI or shortcuts, ordinary drafts and sending keep working. */
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { chromium, type Locator, type Page } from 'playwright'
+import { chromium, type Page } from 'playwright'
 import { expect, it, onTestFailed, onTestFinished } from 'vitest'
+import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import { createChatScrollFixture } from './chat-scroll-fixture.ts'
-import { launchWebScaffold, seedSession, watchConsole } from './scaffold.ts'
+import { launchWebScaffold, seedSession, watchConsole, type LaunchOptions, type WebScaffold } from './scaffold.ts'
 import { newEnglishPage } from './support.ts'
 
 const timeout = 15_000
 const output = process.env.DSH_UI_REVIEW_OUTPUT
 const workspaceTitle = 'Stash workspace'
 const editor = (page: Page) => page.locator('[data-composer-input][contenteditable="true"]').last()
-const images = (page: Page) => page.getByRole('group', { name: 'Pending attachments' }).locator('img')
+const stashControls = (page: Page) => page.getByRole('button', { name: /^(Stash this draft|Browse Stash|Unstash latest)$/ })
 
-async function openSession() {
-  const scaffold = await launchWebScaffold()
+async function openSession(options: LaunchOptions = {}) {
+  const scaffold = await launchWebScaffold(options)
   onTestFinished(() => scaffold.close())
   const workspace = await scaffold.ctx.workspaceRegistry.create(scaffold.workspaceCwd, workspaceTitle)
   const fixture = await createChatScrollFixture({ markerPrefix: 'STASH', title: 'Existing conversation', turns: 1 })
@@ -23,7 +26,7 @@ async function openSession() {
   onTestFinished(() => browser.close())
   const page = await newEnglishPage(browser)
   if (output) onTestFailed(async () => {
-    await page.screenshot({ path: join(output, 'failed.png'), animations: 'disabled' })
+    await page.screenshot({ path: join(output, 'failed.png'), animations: 'disabled' }).catch(() => undefined)
   })
   const consoleLog = watchConsole(page)
   await page.addInitScript((sessionId) => {
@@ -32,130 +35,84 @@ async function openSession() {
   await page.goto(scaffold.authenticatedUrl)
   await page.locator(`[data-conversation-session="${id}"]`).waitFor({ timeout: 30_000 })
   await page.locator('[data-draft-status="synced"]').waitFor({ state: 'attached', timeout })
-  return { page, id, scaffold, consoleLog }
+  return { page, id, scaffold, consoleLog, workspace }
 }
 
-async function expectImages(locator: Locator, widths: number[]) {
-  await expect.poll(() => locator.evaluateAll(nodes => nodes.map((node) => {
-    if (!(node instanceof HTMLImageElement) || !node.complete) return 0
-    return node.naturalWidth
-  })), { timeout }).toEqual(widths)
+async function readStashCatalog(scaffold: WebScaffold, workspaceId: WorkspaceId) {
+  return scaffold.ctx.sessionController.draftStash({ workspaceId, action: 'list' }, new AbortController().signal)
 }
 
-async function checkLayout(page: Page, panel: Locator, width: number, colorScheme: 'light' | 'dark') {
-  await page.emulateMedia({ colorScheme })
-  await page.setViewportSize({ width, height: 844 })
-  for (const name of ['Apply', 'Unstash']) {
-    await panel.getByRole('button', { name, exact: true }).click({ trial: true, timeout })
-  }
-  const layout = await panel.evaluate((element) => {
-    const rect = (node: Element) => {
-      const { left, right, top, bottom } = node.getBoundingClientRect()
-      return { left, right, top, bottom }
-    }
-    const controls = Array.from(element.querySelectorAll('button, input'), control => ({
-      label: control.getAttribute('aria-label') ?? control.textContent,
-      rect: rect(control),
-    }))
-    return { rect: rect(element), background: getComputedStyle(element).backgroundColor, controls }
-  })
-  if (output) {
-    const prefix = join(output, `stash-${width}-${colorScheme}`)
-    await page.screenshot({ path: `${prefix}.png`, animations: 'disabled' })
-    await writeFile(`${prefix}.json`, JSON.stringify(layout, null, 2))
-  }
-  for (const rect of [layout.rect, ...layout.controls.map(control => control.rect)]) {
-    expect(rect.left).toBeGreaterThanOrEqual(0)
-    expect(rect.right).toBeLessThanOrEqual(width)
-  }
-}
+it('renders no Stash controls and leaves Stash shortcuts to the browser without a Stash plugin', async () => {
+  const { page, id, scaffold, consoleLog, workspace } = await openSession()
+  expect(await stashControls(page).count()).toBe(0)
+  expect(await page.locator('[data-slot="conversation.input.stash"] button').count()).toBe(0)
 
-async function expectDraft(page: Page, text: string, widths: number[]) {
-  await expect.poll(() => editor(page).textContent({ timeout }), { timeout }).toBe(text)
-  await expectImages(images(page), widths)
-  await page.locator('[data-draft-status="synced"]').waitFor({ state: 'attached', timeout })
-}
-
-async function uploadPair(page: Page) {
-  // Distinct image dimensions expose substitutions and reordering even if filenames survive.
-  const encoded = await page.evaluate(() => [24, 48].map((width) => {
-    const canvas = document.createElement('canvas')
-    canvas.width = width
-    canvas.height = 16
-    const context = canvas.getContext('2d')!
-    context.fillStyle = width === 24 ? 'red' : 'blue'
-    context.fillRect(0, 0, width, canvas.height)
-    return canvas.toDataURL('image/png').split(',')[1]!
-  }))
-  await page.locator('input[type="file"]').setInputFiles(encoded.map((data, index) => ({
-    name: `chart-${index}.png`, mimeType: 'image/png', buffer: Buffer.from(data, 'base64'),
-  })))
-  await expectDraft(page, '', [24, 48])
-}
-
-it('stashes a draft and restores it with the same shortcut in an empty composer', async () => {
-  const { page, consoleLog } = await openSession()
-  const text = 'Continue after the interruption'
+  const text = 'Ordinary draft keeps working'
   await editor(page).fill(text)
-  await editor(page).press('Control+s')
-  await expectDraft(page, '', [])
-  await editor(page).press('Control+s')
-  await expectDraft(page, text, [])
+  await expect.poll(() => editor(page).textContent({ timeout }), { timeout }).toBe(text)
+  await page.locator('[data-draft-status="synced"]').waitFor({ state: 'attached', timeout })
+
+  // Dispatch synthetic keydown events: a real browser Ctrl+S would open its own save dialog, but these events
+  // still prove Core neither intercepts nor stops the shortcuts without an installed Stash plugin.
+  const shortcuts = await page.evaluate(() => {
+    const surface = document.querySelector('[data-composer-input][contenteditable="true"]')
+    if (!(surface instanceof HTMLElement)) throw new Error('composer surface missing')
+    return [{}, { shiftKey: true }, { altKey: true }].map((modifiers) => {
+      let reachedDocument = false
+      const observe = () => { reachedDocument = true }
+      document.addEventListener('keydown', observe)
+      const event = new KeyboardEvent('keydown', {
+        key: 's', code: 'KeyS', ctrlKey: true, bubbles: true, cancelable: true, ...modifiers,
+      })
+      const dispatched = surface.dispatchEvent(event)
+      document.removeEventListener('keydown', observe)
+      return { ...modifiers, dispatched, defaultPrevented: event.defaultPrevented, reachedDocument }
+    })
+  })
+  expect(shortcuts).toEqual([
+    { dispatched: true, defaultPrevented: false, reachedDocument: true },
+    { shiftKey: true, dispatched: true, defaultPrevented: false, reachedDocument: true },
+    { altKey: true, dispatched: true, defaultPrevented: false, reachedDocument: true },
+  ])
+  expect(await page.getByRole('dialog').count()).toBe(0)
+  expect(await page.locator('[data-stash-row]').count()).toBe(0)
+  expect(await editor(page).textContent()).toBe(text)
+
+  const saved = await scaffold.ctx.sessionController.readDraft({ sessionId: id }, new AbortController().signal)
+  expect(saved.document).toContain(text)
+  expect(await readStashCatalog(scaffold, workspace.id)).toMatchObject({ items: [], total: 0 })
   expect(consoleLog.pageErrors).toEqual([])
   expect(consoleLog.warnings).toEqual([])
 })
 
-it('applies an image-only stash to a new session, preserves the displaced draft and consumes the original only on Unstash', async () => {
-  const { page, id, scaffold, consoleLog } = await openSession()
-  await uploadPair(page)
-  await page.getByRole('button', { name: 'Stash this draft', exact: true }).click({ timeout })
-  await expectDraft(page, '', [])
+it('syncs and sends an ordinary draft without a Stash plugin', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-draft-stash-regression-'))
+  onTestFinished(() => rm(dir, { recursive: true, force: true }))
+  const answer = 'Ordinary reply without Stash'
+  const replayOverride = join(dir, 'reply.json')
+  await writeFile(replayOverride, JSON.stringify([{ kind: 'chunks', chunks: [
+    { type: 'block-start', index: 0, blockType: 'text' },
+    { type: 'text-delta', index: 0, text: answer },
+    { type: 'block-end', index: 0, block: { type: 'text', text: answer } },
+    { type: 'usage', usage: { inputTokens: 10, outputTokens: 2 } },
+    { type: 'finish', reason: { kind: 'stop' } },
+  ] }]))
+  const { page, id, scaffold, consoleLog, workspace } = await openSession({
+    replayOverride, replayFixture: join(dir, 'override-only.jsonl'),
+  })
+  const prompt = 'Send this ordinary draft'
+  const settled = scaffold.whenTurnSettled()
+  await editor(page).fill(prompt)
+  await page.locator('[data-draft-status="synced"]').waitFor({ state: 'attached', timeout })
+  await editor(page).press('Enter')
+  await settled
+  await page.getByText(answer, { exact: true }).first().waitFor({ timeout })
   await expect.poll(async () => {
-    const source = await scaffold.ctx.sessionController.readDraft({ sessionId: id }, new AbortController().signal)
-    return source.attachmentCount
-  }, { timeout }).toBe(0)
-
-  await page.getByText(workspaceTitle, { exact: true }).first().hover({ timeout })
-  await page.getByRole('button', { name: `New session in ${workspaceTitle}`, exact: true }).click({ timeout })
-  const target = page.locator(`[data-conversation-session]:not([data-conversation-session="${id}"])`)
-  await target.waitFor({ timeout })
-  const targetId = await target.getAttribute('data-conversation-session')
-  await expectDraft(page, '', [])
-  const original = 'Keep my target prompt'
-  await editor(page).fill(original)
-  await editor(page).press('Control+Alt+s')
-  const rows = page.locator('[data-stash-row]')
-  const panel = page.getByRole('dialog').filter({ has: rows })
-  const thumbnails = panel.locator('[data-stash-preview] img')
-  await rows.click({ timeout })
-  await expectImages(thumbnails, [24, 48])
-  for (const width of [1280, 390]) {
-    await checkLayout(page, panel, width, 'light')
-    await checkLayout(page, panel, width, 'dark')
-  }
-  await panel.getByRole('button', { name: 'Apply', exact: true }).click({ timeout })
-  await expectDraft(page, '', [24, 48])
-  await page.setViewportSize({ width: 1280, height: 844 })
-
-  for (const index of [0, 1]) {
-    await page.getByRole('button', { name: `Remove image chart-${index}.png`, exact: true }).click({ force: true, timeout })
-  }
-  await expectDraft(page, '', [])
-  await editor(page).press('Control+Alt+s')
-  await expect.poll(() => rows.count(), { timeout }).toBe(2)
-  await rows.filter({ hasNotText: original }).click({ timeout })
-  await expectImages(thumbnails, [24, 48])
-  await panel.getByRole('button', { name: 'Unstash', exact: true }).click({ timeout })
-  await expectDraft(page, '', [24, 48])
-
-  await editor(page).press('Control+Alt+s')
-  await rows.filter({ hasText: original }).waitFor({ timeout })
-  expect(await rows.count()).toBe(1)
-  await page.keyboard.press('Escape')
-  await panel.waitFor({ state: 'hidden', timeout })
-  await editor(page).press('Control+Shift+s')
-  await expectDraft(page, original, [])
-  expect(await target.getAttribute('data-conversation-session')).toBe(targetId)
+    const draft = await scaffold.ctx.sessionController.readDraft({ sessionId: id }, new AbortController().signal)
+    return draft.document
+  }, { timeout }).not.toContain(prompt)
+  expect(await readStashCatalog(scaffold, workspace.id)).toMatchObject({ items: [], total: 0 })
+  expect(await stashControls(page).count()).toBe(0)
   expect(consoleLog.pageErrors).toEqual([])
   expect(consoleLog.warnings).toEqual([])
 })

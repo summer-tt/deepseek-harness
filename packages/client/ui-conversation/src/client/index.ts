@@ -101,7 +101,8 @@ export type {
   ConversationWidthControlsInputProps, ConversationWidthControlsProps,
   ConversationStore, ConvViewOwnerProps, ConvViewProps, EmptyWorkspaceOwnerProps,
   HeroAgentPresetOwnerProps, HeroBrandMarkOwnerProps, HeroFrameOwnerProps, InputControlOwnerProps, InputPlaceholderOwnerProps, InputZone,
-  MessageImageLabels, MessageImageLoader, MessageImageSource, MessageImagesContentInput, MessageImagesOwnerProps, UseConversation,
+  InputStashOwnerProps, MessageImageLabels, MessageImageLoader, MessageImageSource, MessageImagesContentInput,
+  MessageImagesOwnerProps, UseConversation,
   UserTextInput, UserTextInjected, UserTextNodeOwnerProps, UserTextNodeProps,
   WorkspaceSelectedHandler, WorkspaceSessionAdopter,
   UseConversationViews,
@@ -114,12 +115,16 @@ export type {
 } from './contract/input.ts'
 export type { ArbitrateKey, ArbitrateOutcome, ComposerOccurrenceId, DraftInput, DraftQuote, DraftReference, DraftSnapshot, ReferenceInsert, TokenSpan } from './contract/draft-editor.ts'
 export type { ComposerBlock, ComposerBlocks } from './contract/composer-blocks.ts'
-export type { StashDirectory, StashTarget } from './stash.ts'
+export type {
+  StashActions, StashActionsProvider, StashBinding, StashDirectory, StashPreview, StashRow, StashTarget,
+} from './stash.ts'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
     /** Optional directory of authorized Stash sources provided by the workspace UI. */
     stashDirectory: import('./stash.ts').StashDirectory
+    /** Optional Stash actions provider supplied by the Stash UI plugin. */
+    stashActionsProvider: import('./stash.ts').StashActionsProvider
     /** Scope-addressed Conversation actions and per-Session input registry. */
     conversation: import('./service.ts').IConversation
     /** Target-neutral Conversation registries and per-Session assembly. */

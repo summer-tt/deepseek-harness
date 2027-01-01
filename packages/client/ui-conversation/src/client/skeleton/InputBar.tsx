@@ -17,7 +17,6 @@ import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, 
 import type { ChangeEvent, KeyboardEvent, MouseEvent, RefObject } from 'react'
 import clsx from 'clsx'
 import { ComposerCommandTrigger } from './ComposerCommandTrigger.tsx'
-import { OfflineStashControl, StashControl } from './StashControl.tsx'
 import { PendingFiles, SendIcon } from './HeroControls.tsx'
 import {
   Button, focusWithoutRing, IconClockOutlineRegular, IconCloseOutlineRegular, IconTriangleRightFillRegular,
@@ -840,7 +839,7 @@ export const InputBar = memo(function InputBar({
   renderSlot, renderSlotChain, useBusyEnter, useFileUploads, useNotices, useLexicon, useMenuLauncher, useStopShortcut,
   useAccess, useMobile, useDocumentPortal, queueEditor, useQueueEdit,
   useProjection, sessionId, variant, occurrence, consumeComposerFocus, disabled: inert = false, blocked,
-  workspacePickerOpen = false, onRequestWorkspace, getStashActions,
+  workspacePickerOpen = false, onRequestWorkspace, getStashActions, stashRevision,
   placeholder, accessory, openingDraft, offline: targetOffline = false,
 }: InputBarProps) {
   const opening = sessionId === undefined && occurrence === 'main' && variant === 'hero' ? openingDraft : undefined
@@ -914,6 +913,11 @@ export const InputBar = memo(function InputBar({
   const uploads = useFileUploads(snapshot => snapshot)
   const subscribePending = useCallback((listener: () => void) => shared?.view.subscribe(listener) ?? (() => {}), [shared])
   const pendingFiles = useSyncExternalStore(subscribePending, () => shared?.view.getSnapshot().pending)
+  const subscribeStashRevision = useCallback(
+    (listener: () => void) => stashRevision?.subscribe(listener) ?? (() => {}),
+    [stashRevision],
+  )
+  useSyncExternalStore(subscribeStashRevision, () => stashRevision?.getSnapshot() ?? 0)
   const restoring = !queueEditing && !opening && pendingFiles?.some(file => !file.id && !file.missing)
   const empty = draft.trim() === '' && attachments.length === 0 && !restoring
   const displayedUploads = useMemo(() => {
@@ -1433,9 +1437,13 @@ export const InputBar = memo(function InputBar({
               <ComposerCommandTrigger label={t('input.commands')} open={commandMenuOpen}
                 disabled={offline || locked || toggleCommandMenu === undefined} onToggle={onToggleCommandMenu}
                 onPress={onCommandPress} />
-              {stash ? <StashControl key={JSON.stringify([sessionId, stash.target.key, stash.target.preset])}
-                actions={stash} offline={offline} editorRef={editorRef} empty={stashEmpty} t={t} />
-                : offline && showStash && retainedStash && <OfflineStashControl empty={stashEmpty} t={t} />}
+              {showStash && (!offline || stash !== undefined || retainedStash) && renderSlot('conversation.input.stash', {
+                empty: stashEmpty,
+                offline,
+                preview: false,
+                ...(stash === undefined ? {} : { actions: stash }),
+                getEditor: () => editorRef.current,
+              })}
               {shared !== undefined && !queueEditing && sessionId !== undefined && !removed && (
                 <DraftHistoryControl key={sessionId} draft={shared} t={t} offline={offline} focusComposer={focusComposer} />
               )}

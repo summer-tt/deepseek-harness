@@ -13,7 +13,7 @@ import type { InputTriggerLauncher } from '../src/client/contract/input.ts'
 import * as uiPrimitives from '@deepseek-ai/dsh-client-ui-primitives/client'
 import './control-row-dom.ts'
 import type { InboxState } from '@deepseek-ai/dsh-agent/types'
-import type { GlobalStandardProps } from '@deepseek-ai/dsh-client-ui-slots/client'
+import type { ComposerReadingMap, GlobalStandardProps } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, within } from '@testing-library/react'
 import { createPortal } from 'react-dom'
@@ -33,8 +33,8 @@ import type { SubmitOutcome } from '../src/client/contract/input.ts'
 import { SessionInputShell } from '../src/client/input/facade.ts'
 import { $replaceDetectSpanWithText, $selectDetectSpan } from '../src/client/input/editor/span-map.ts'
 import type {
-  ComposerAttachment, ComposerAttachmentsOwnerProps, ComposerFileIntake, DraftFileUploads, InputActivityOwnerProps,
-  InputPlaceholderOwnerProps,
+  ComposerAttachment, ComposerAttachmentsOwnerProps, ComposerFileIntake, ComposerReadings, DraftFileUploads,
+  InputActivityOwnerProps, InputPlaceholderOwnerProps,
 } from '../src/client/contract/slots.ts'
 import type { DraftAttachmentId } from '../src/client/contract/input.ts'
 import { InputBar } from '../src/client/skeleton/InputBar.tsx'
@@ -457,32 +457,133 @@ describe('offline session composer', () => {
     expect(b.shell.snapshot.draft).toBe('offline text')
   })
 
-  it('retains disabled stash controls when the remote actions disappear and ignores Ctrl+S', () => {
+  it('hands the optional stash slot its owner props and leaves stash shortcuts unhandled', () => {
     const b = bench({ draft: 'unsent' })
     const actions = {
       target: { key: 'a', workspaceId: 'repo' as never, path: '/repo', host: 'Remote', preset: 'Code' },
       list: vi.fn(), watch: vi.fn(), preview: vi.fn(), stash: vi.fn(), restore: vi.fn(), remove: vi.fn(), rename: vi.fn(),
     }
+    type Owner = {
+      empty: boolean
+      offline: boolean
+      preview: boolean
+      actions?: typeof actions
+      getEditor?: () => HTMLDivElement | null
+    }
+    const stashOwner = () => b.slotCalls.findLast(call => call.key === 'conversation.input.stash')?.owner as Owner | undefined
     b.view.rerender(<InputBar {...b.props} getStashActions={() => actions} />)
-    const button = (label: string) => b.view.getByLabelText(label) as HTMLButtonElement
-    expect(button(zh['stash.save']).disabled).toBe(false)
-    expect(button(zh['stash.open']).disabled).toBe(false)
-    b.view.rerender(<InputBar {...b.props} blocked={blocked} getStashActions={() => undefined} />)
-    fireEvent.keyDown(b.textarea, { key: 's', ctrlKey: true })
+    const online = stashOwner()
+    expect(online).toMatchObject({ empty: false, offline: false, preview: false })
+    expect(online?.actions).toEqual(actions)
+    expect(online?.getEditor?.()).toBe(b.textarea)
+    // The optional slot owns all stash controls; InputBar renders none of its own.
+    expect(b.view.queryByLabelText('Stash 当前草稿')).toBeNull()
+    expect(b.view.queryByLabelText('浏览 Stash')).toBeNull()
+    // Ctrl+S stays unclaimed for the optional plugin listener.
+    const event = new KeyboardEvent('keydown', { key: 's', code: 'KeyS', ctrlKey: true, bubbles: true, cancelable: true })
+    b.textarea.dispatchEvent(event)
+    expect(event.defaultPrevented).toBe(false)
     expect(actions.stash).not.toHaveBeenCalled()
     expect(actions.list).not.toHaveBeenCalled()
     expect(b.shell.snapshot.draft).toBe('unsent')
-    expect(button(zh['stash.save']).disabled).toBe(true)
-    expect(button(zh['stash.open']).disabled).toBe(true)
+    // An installed plugin still receives the offline owner without remote actions.
+    b.view.rerender(<InputBar {...b.props} blocked={blocked} getStashActions={() => undefined} />)
+    const offline = stashOwner()
+    expect(offline).toMatchObject({ empty: false, offline: true, preview: false })
+    expect(offline?.actions).toBeUndefined()
+    const empty = bench()
+    empty.view.rerender(<InputBar {...empty.props} getStashActions={() => actions} />)
+    const emptyOwner = empty.slotCalls.findLast(call => call.key === 'conversation.input.stash')?.owner as Owner | undefined
+    expect(emptyOwner).toMatchObject({ empty: true, offline: false, preview: false })
+    expect(emptyOwner?.getEditor?.()).toBe(empty.textarea)
   })
 
-  it('keeps the stash menu visible but disabled while disconnected', () => {
+  it('hands offline owner props while disconnected so the plugin can render disabled controls', () => {
     const b = bench({ offlineStaging: true, blocked, draft: 'keep composing' })
-    b.view.rerender(<InputBar {...b.props} getStashActions={() => ({
+    const actions = {
       target: { key: 'a', workspaceId: 'repo' as never, path: '/repo', host: 'Remote', preset: 'Code' },
       list: vi.fn(), watch: vi.fn(), preview: vi.fn(), stash: vi.fn(), restore: vi.fn(), remove: vi.fn(), rename: vi.fn(),
-    })} />)
-    expect(b.view.getByLabelText(zh['stash.open']).closest('[inert], :disabled')).not.toBeNull()
+    }
+    type Owner = {
+      empty: boolean
+      offline: boolean
+      preview: boolean
+      actions?: typeof actions
+    }
+    b.view.rerender(<InputBar {...b.props} getStashActions={() => actions} />)
+    const owner = b.slotCalls.findLast(call => call.key === 'conversation.input.stash')?.owner as Owner | undefined
+    expect(owner).toMatchObject({ empty: false, offline: true, preview: false })
+    expect(owner?.actions).toEqual(actions)
+    expect(b.view.queryByLabelText('浏览 Stash')).toBeNull()
+  })
+
+  it('keeps the stash key in the composer reading map for existing callers', () => {
+    const values = new Map<keyof ComposerReadingMap, unknown>()
+    const readings: ComposerReadings = {
+      read: <K extends keyof ComposerReadingMap>(key: K) => values.get(key) as ComposerReadingMap[K] | undefined,
+      remember: <K extends keyof ComposerReadingMap>(key: K, value: ComposerReadingMap[K]) => { values.set(key, value) },
+    }
+    expect(readings.read('stash')).toBeUndefined()
+    readings.remember('stash', true)
+    expect(readings.read('stash')).toBe(true)
+  })
+
+  it('remembers stash availability in the authorized composer readings while online', () => {
+    const b = bench({ draft: 'unsent' })
+    const actions = {
+      target: { key: 'a', workspaceId: 'repo' as never, path: '/repo', host: 'Remote', preset: 'Code' },
+      list: vi.fn(), watch: vi.fn(), preview: vi.fn(), stash: vi.fn(), restore: vi.fn(), remove: vi.fn(), rename: vi.fn(),
+    }
+    const ownerId = 'owner-1' as NonNullable<SessionSnapshot['promptHistoryOwner']>
+    act(() => {
+      b.session.set({ ...b.session.getSnapshot(), promptHistoryOwner: ownerId, promptRouteIdentity: 'route-1' })
+    })
+    const readings = () => (b.slotCalls.findLast(call => call.key === 'conversation.input.permission')?.owner as {
+      readings?: ComposerReadings | null
+    } | undefined)?.readings
+    expect(readings()).toBeTruthy()
+    b.view.rerender(<InputBar {...b.props} getStashActions={() => actions} />)
+    expect(readings()?.read('stash')).toBe(true)
+  })
+
+  it('presents the disabled stash slot offline after availability was remembered', () => {
+    const b = bench({ draft: 'unsent' })
+    const actions = {
+      target: { key: 'a', workspaceId: 'repo' as never, path: '/repo', host: 'Remote', preset: 'Code' },
+      list: vi.fn(), watch: vi.fn(), preview: vi.fn(), stash: vi.fn(), restore: vi.fn(), remove: vi.fn(), rename: vi.fn(),
+    }
+    const ownerId = 'owner-1' as NonNullable<SessionSnapshot['promptHistoryOwner']>
+    act(() => {
+      b.session.set({ ...b.session.getSnapshot(), promptHistoryOwner: ownerId, promptRouteIdentity: 'route-1' })
+    })
+    b.view.rerender(<InputBar {...b.props} getStashActions={() => actions} />)
+    const readings = (b.slotCalls.findLast(call => call.key === 'conversation.input.permission')?.owner as {
+      readings?: ComposerReadings | null
+    } | undefined)?.readings
+    expect(readings?.read('stash')).toBe(true)
+    b.slotCalls.length = 0
+    b.view.rerender(<InputBar {...b.props} blocked={blocked} getStashActions={() => undefined} />)
+    const owner = b.slotCalls.findLast(call => call.key === 'conversation.input.stash')?.owner as {
+      empty: boolean
+      offline: boolean
+      preview: boolean
+      actions?: typeof actions
+    } | undefined
+    expect(owner).toMatchObject({ empty: false, offline: true, preview: false })
+    expect(owner?.actions).toBeUndefined()
+  })
+
+  it.each([false, true])('does not present an offline stash slot on a never-available editor (authorized readings %s)', (authorized) => {
+    const b = bench({ draft: 'unsent' })
+    if (authorized) {
+      const ownerId = 'owner-1' as NonNullable<SessionSnapshot['promptHistoryOwner']>
+      act(() => {
+        b.session.set({ ...b.session.getSnapshot(), promptHistoryOwner: ownerId, promptRouteIdentity: 'route-1' })
+      })
+    }
+    b.slotCalls.length = 0
+    b.view.rerender(<InputBar {...b.props} blocked={blocked} getStashActions={() => undefined} />)
+    expect(b.slotCalls.some(call => call.key === 'conversation.input.stash')).toBe(false)
   })
 })
 
@@ -2839,7 +2940,7 @@ describe('command launcher chrome and control seats', () => {
     // seat set is the contract).
     expect([...new Set(slotCalls.map(c => c.key))]).toEqual([
       'conversation.input.overlay', 'conversation.input.attachments',
-      'conversation.input.permission', 'conversation.input.plan', 'conversation.input.left',
+      'conversation.input.stash', 'conversation.input.permission', 'conversation.input.plan', 'conversation.input.left',
       'conversation.input.right', 'conversation.input.model', 'conversation.input.activity',
       'conversation.composer.dock',
     ])

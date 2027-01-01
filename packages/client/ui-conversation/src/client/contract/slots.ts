@@ -19,6 +19,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import type { SessionId, SessionSeq } from '@deepseek-ai/dsh-session/types'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import type { ComposerBlock } from './composer-blocks.ts'
+import type { StashActions } from '../stash.ts'
 import type { DraftAttachmentId, InputActions, InputNotice, InputTriggerLauncher, InputState } from './input.ts'
 import type { ComposerKeyboard, ComposerOccurrenceId, DraftSnapshot, EditSelection } from './draft-editor.ts'
 import type { SessionlessDraftEditorProps } from './draft-editor.ts'
@@ -256,6 +257,8 @@ declare module '@deepseek-ai/dsh-client-ui-slots/client' {
       scope: 'session'
       owner: ConversationHeaderLineageOwnerProps
     }
+    /** Optional Stash control in the resident composer tool row, supplied by the Stash plugin. */
+    'conversation.input.stash': { kind: 'single'; scope: 'session-maybe'; owner: InputStashOwnerProps }
     /** Title-adjacent Session actions in ascending order; overflow is clipped and faded before the utilities, so overlays must portal. */
     'conversation.session.header.actions': {
       kind: 'list'
@@ -320,6 +323,8 @@ declare module '@deepseek-ai/dsh-client-ui-slots/client' {
     'conversation.hero.agentPreset': { kind: 'single'; scope: 'session-maybe'; owner: HeroAgentPresetOwnerProps }
     /** Compact options right-aligned in the New Session row after the workspace and preset controls; rendered only with a Session. */
     'conversation.hero.options': { kind: 'list'; scope: 'session' }
+    /** Optional Stash preview in the Hero opening composer; the owner renders it disabled. */
+    'conversation.hero.stash': { kind: 'single'; scope: 'session-maybe'; owner: InputStashOwnerProps }
     /**
      * Full-width entries above the composer card; fixed overlays must portal to the document body
      * because the docked composer contains them.
@@ -425,6 +430,7 @@ declare module '@deepseek-ai/dsh-client-ui-slots/client' {
         'conversation.composer': { kind: 'chain'; scope: 'session' }
         'conversation.composer.bar': { kind: 'single'; scope: 'session-maybe' }
         'conversation.input.dock': { kind: 'list'; scope: 'session' }
+        'conversation.hero.stash': { kind: 'single'; scope: 'session-maybe' }
         'conversation.hero.frame': { kind: 'hoc'; scope: 'root' }
         'conversation.hero.brand.mark': { kind: 'single'; scope: 'root' }
         'conversation.hero.workspace': { kind: 'single'; scope: 'root' }
@@ -722,6 +728,8 @@ export interface ComposerBarInjected {
   keyboard: ComposerKeyboard | undefined
   /** Resolve the current authorization and draft only when the user requests Stash. */
   getStashActions?: () => import('../stash.ts').StashActions | undefined
+  /** Revision of the optional Stash actions provider so editors re-read its current actions. */
+  stashRevision?: ObservableSnapshot<number>
   /**
    * Register one picked batch; resolves to the rejection copy or null. Where
    * the browser shell reports host paths (the Desktop application), files
@@ -783,6 +791,20 @@ declare module '@deepseek-ai/dsh-client-ui-slots/client' {
   }
 }
 
+/** Owner share of the optional Stash controls in the resident composer and the Hero preview. */
+export interface InputStashOwnerProps {
+  /** Whether the composer currently has no draft text or attachments. */
+  readonly empty: boolean
+  /** Whether the composer connection is offline or temporarily blocked. */
+  readonly offline: boolean
+  /** Whether the Hero opening composer renders the disabled preview only. */
+  readonly preview: boolean
+  /** Target-scoped actions from the current Stash plugin provider, when available. */
+  readonly actions?: StashActions | undefined
+  /** Resolve the owning editor element on demand; returns null without a mounted editor. */
+  readonly getEditor?: (() => HTMLDivElement | null) | undefined
+}
+
 /** Last confirmed composer values scoped to a Session and its authorization. */
 export interface ComposerReadings {
   /** Read a previously confirmed display value for this authorized Session. */
@@ -827,6 +849,7 @@ const baseComposerChildren = {
 export const inputBarChildren = {
   ...baseComposerChildren,
   'conversation.input.placeholder': { kind: 'chain', scope: 'session', inline: true },
+  'conversation.input.stash': { kind: 'single', scope: 'session-maybe' },
 } as const satisfies ChildrenDecl
 
 /** Composer bar props for a registration's child keys. The default preserves the original child slots. */
@@ -964,7 +987,7 @@ interface OpeningDraft {
 }
 
 /** Let Workspace navigation supply draft actions without replacing the native composer. */
-interface OpeningBarProps {
+export interface OpeningBarProps {
   readonly draftAvailable: boolean
   readonly renderOpeningBar: (draft?: OpeningDraft) => ReactNode
   readonly pendingLayout?: HeroDraftComposerOwnerProps['pendingLayout']

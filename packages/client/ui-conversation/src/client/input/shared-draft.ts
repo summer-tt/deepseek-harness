@@ -1807,10 +1807,11 @@ export class SharedDraft {
   /**
    * Move the complete active input into its workspace's Stash.
    * @param target - Authorized workspace and preset at invocation.
+   * @param cancel - Optional cancellation until commit dispatch.
    */
-  async stash(target: StashTarget): Promise<void> {
+  async stash(target: StashTarget, cancel?: AbortSignal): Promise<void> {
     if (!this.shell.snapshot.draft && !this.shell.snapshot.attachmentIds.length) throw new Error('Empty draft')
-    await this.transfer(target, undefined, stashDraft)
+    await this.transfer(target, cancel, stashDraft)
   }
 
   /**
@@ -1868,6 +1869,7 @@ export class SharedDraft {
       check()
       await run({ ctx, target, authorization, signal, sessionId: this.sessionId, version, scope, draftGeneration,
         check, commit: (send, copies) => this.serial(async () => {
+          signal.throwIfAborted()
           check()
           const { draft } = await send()
           authorization.throwIfAborted()
