@@ -7,9 +7,9 @@ import type { ShortcutsConfig } from '../types.ts'
 import { ShortcutRegistry } from './registry.ts'
 import { detectEnvironment, installKeyboard } from './dom.ts'
 import { bindingIssue, bindingsConflict, initialShortcutConfig, normalizeBinding, overlappingBindings, presentBinding } from '../protocol.ts'
-import type { DesktopKeyboardApi, DesktopShortcutsApi, ShortcutSaveResult } from '../protocol.ts'
+import type { DesktopKeyboardApi, DesktopShortcutsApi, ShortcutCommandId, ShortcutSaveResult } from '../protocol.ts'
 import { desktopShortcutStorage, webShortcutStorage } from './storage.ts'
-import type { ScopedShortcutCommand, Shortcuts } from './types.ts'
+import type { ScopedShortcutCommand, ShortcutCommand, Shortcuts } from './types.ts'
 import type { ShortcutFixedInput } from './types.ts'
 import { installNativeKeyboard } from './native.ts'
 
@@ -102,6 +102,17 @@ export default class ShortcutsService extends Service implements Shortcuts {
     const off = this.registry.registerFixed(command)
     this.syncDefinitions()
     return () => { off(); this.syncDefinitions() }
+  }
+
+  contributeDefaults(id: ShortcutCommandId, defaults: ShortcutCommand['defaults']): () => void {
+    const before = this.registry.catalog.getSnapshot()
+    const off = this.registry.contributeDefaults(id, defaults)
+    if (this.registry.catalog.getSnapshot() !== before) this.syncDefinitions()
+    return () => {
+      const current = this.registry.catalog.getSnapshot()
+      off()
+      if (this.registry.catalog.getSnapshot() !== current) this.syncDefinitions()
+    }
   }
 
   observeFixedInput(listener: (input: ShortcutFixedInput) => void): () => void {
