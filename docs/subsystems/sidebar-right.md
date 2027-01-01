@@ -97,6 +97,8 @@ Placement belongs to the caller, not the tab type. The [files navigator referenc
 
 `focusedTarget(element?)` captures the visible page under live DOM focus, including an embedding iframe; outside or stale sidebar markup yields no target. `commandTarget(element?)` also permits the mounted Session's active dock pane for an open initiated outside the sidebar. A `SidebarRightTarget` captures Session, pane, host, tab occurrence, and navigation revision. `isTargetCurrent(target)` checks that identity before execution, so reopening a record or navigating it invalidates a captured action; it never retargets to another page. See the [controller methods](../../packages/client/ui-sidebar-right/src/client/service.ts) for close and placement outcomes.
 
+For keyboard navigation, check for `ctx.sidebarRight.prepareTabCycle` and use the [focused pane action](../../packages/client/ui-sidebar-right/README.md) within the current dispatch. If it returns `undefined`, leave the gesture to its original target.
+
 ## Slots and owner props
 
 The Sidebar declares four extension slots; its document tab declares the additional keyed document body below ([hierarchy](slots.md)).

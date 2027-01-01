@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-One search index for every in-memory search list in the Web client and for Host lists that feed it, such as `@` Session candidates. It implements the [client search rule](../../client/AGENTS.md#search-and-filter): results display in the current locale, matching covers every declared language and every field a user can identify an item by, and matching is fuzzy. Name matching uses [fuzzysort](https://github.com/farzher/fuzzysort), pinned to an exact version. The package also declares the optional [`reference/search-policy`](#reference-search-policies) extension that reference sources call to add matching such as pinyin; the default index uses no pronunciation dictionary.
+One search index for every in-memory search list in the Web client and for Host lists that feed it, such as `@` Session candidates. It implements the [client search rule](../../client/AGENTS.md#search-and-filter): results display in the current locale, matching covers every declared language and every field a user can identify an item by, and matching is fuzzy. Name matching uses [fuzzysort](https://github.com/farzher/fuzzysort), pinned to an exact version. The package also declares the optional [`reference/search-policy`](#reference-search-policies) extension that reference sources call to add matching such as pinyin; this package ships no pronunciation dictionary.
 
 ## Table of Contents
 
@@ -51,7 +51,9 @@ Build the index when the list changes and call `search` on every keystroke; a Re
 <a id="api"></a>
 ## API
 
-`index.searchTitles(query)` is the title-discovery form of `search`: it matches through `fuzzy` and `substring` keys and returns each match with a `skipped` flag so callers can place weaker hits last before limiting. An index explicitly given `pinyinSearch` and `pinyin` keys keeps the spelling tiers: for terms of at least four letters it also tries whole syllables and English words in order, allowing gaps and a partial final token. For example, `xiumianyich` matches `休眠后 DSH 会话重连异常` and `dshjiaofu` matches `DSH 交付`; initials must remain consecutive. Reference search does not enable those keys by default.
+`index.searchTitles(query)` is the title-discovery form of `search`: it matches through `fuzzy` and `substring` keys in the same order and returns each native match as `{ item, skipped: false }`, so a caller can place policy matches flagged `skipped: true` last before limiting; a blank query returns every item with `skipped: false`.
+
+This package no longer exports `pinyinSearch`, `preparePinyin`, `matchPinyin`, or `PinyinSearchKey`; `SearchKeys` has no `pinyin` field, and `TextSearchIndex` takes only `items` and `keys`. For pinyin matching, register a policy on `reference/search-policy` (see [Reference search policies](#reference-search-policies)). Extra `pinyin` fields and a third constructor argument are ignored, so callers still passing them fall back to matching `fuzzy` and `substring` keys.
 
 `createTitleRanker(query)` ranks matched titles for one query: it ignores spaces and orders exact matches, prefixes, contiguous phrases, ordered terms, unordered terms and remaining hits. Other lists keep the index order.
 
@@ -59,12 +61,10 @@ Build the index when the list changes and call `search` on every keystroke; a Re
 |---|---|
 | `new TextSearchIndex(items, keys)` | Calls `keys` once per item and prepares every key string. The index holds `items` by reference; callers must not mutate the list or its items. |
 | `index.search(query)` | Returns the build list itself for a blank query. Otherwise splits the query on whitespace, keeps the items where every term matches some key, and orders them by total score, then build order. |
-| `index.searchTitles(query)` | Returns `{ item, skipped }` matches in score order for a title-ranked caller; a blank query returns every item with `skipped: false`. |
+| `index.searchTitles(query)` | Returns `{ item, skipped: false }` native matches in the same order as `search` for a title-ranked caller; a blank query returns every item with `skipped: false`. |
 | `index.update(items, keys)` | Returns a new index over the complete new list; additions, removals, reorders, and changed keys are all expressed by that list. Key strings this index already prepared are reused, strings no item uses any more are dropped, and this index stays valid. |
 | `localizedValues(text)` | Every language of a `LocalizedText`; `[]` for `undefined`. |
-| `SearchKeys` | `{ fuzzy?, substring?, pinyin? }` ignores missing and empty values; `pinyin` is opt-in and requires a converter passed to the index. |
-| `new TextSearchIndex(items, keys, pinyinSearch)` | Enables `pinyin` fields for this index and its updates. Retained for callers that opt in; reference sources use the policy event instead. |
-| `preparePinyin(text)` and `matchPinyin(key, query)` | Prepare Chinese names and match them independently of the index. Retained for explicit callers, such as custom path ranking. |
+| `SearchKeys` | `{ fuzzy?, substring? }` ignores missing and empty values. |
 | `matchSessionCandidates(items, policy, fields)` | Converts policy matches to `SessionSearchHit<T>` in input order, normalizing omitted scores to `0`. |
 | `isFileSearchPolicy(policy)` and `isSessionSearchPolicy(policy)` | Narrow a policy returned by a listener to file scoring or session matching. |
 
@@ -73,8 +73,7 @@ Matching rules:
 - Both key kinds and the query are compared after NFKC normalization, removal of Latin-style diacritics (U+0300–U+036F) and letter strokes, and lowercasing, so `web` matches `ＷＥＢ` and `lodz` matches `Łódź`. Marks that change a letter in other scripts, such as kana voicing, stay. A query term made only of removed marks is ignored.
 - A **`fuzzy`** key matches when the term is a substring of it, or a fuzzysort subsequence of it that starts at a word start (after a separator, at a camel-case hump, or at any CJK character), so `cpt` matches `compact` but `fab` does not match `Refactor build`.
 - A **`substring`** key matches only when the term is a contiguous substring. A subsequence scattered across a sentence does not count, so `invoice` does not match an unrelated task prompt.
-- With explicit pinyin keys, a term of at least two letters matches at a syllable boundary, ignoring case. The final syllable can be incomplete. Consecutive initials also match. Use `v` for `ü`. The dictionary chooses a reading for each phrase.
-- A `fuzzy` prefix ranks first, followed by a `fuzzy` substring, a fuzzy subsequence and a `substring` hit. An index with pinyin keys ranks full-pinyin matches between a `fuzzy` substring and a fuzzy subsequence, and pinyin initials last. Ties keep the build order.
+- A `fuzzy` prefix ranks first, followed by a `fuzzy` substring, a fuzzy subsequence and a `substring` hit. Ties keep the build order.
 
 <a id="reference-search-policies"></a>
 ## Reference search policies

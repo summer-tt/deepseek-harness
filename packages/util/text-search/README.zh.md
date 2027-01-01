@@ -9,7 +9,7 @@ kind: "package-library"
 
 ## 概述
 
-Web 客户端中的所有内存搜索列表，以及为其提供数据的 Host 列表（例如 `@` 会话候选项），都使用同一个搜索索引。它实现[客户端搜索规则](../../client/AGENTS.md#search-and-filter)：结果按当前语言显示，匹配覆盖所有已声明的语言以及用户可用来识别条目的每个字段，并且匹配是模糊匹配。名称匹配使用 [fuzzysort](https://github.com/farzher/fuzzysort)，并固定到精确版本。本包还声明可选的 [`reference/search-policy`](#reference-search-policies) 扩展，供引用来源调用以增加拼音等匹配能力；默认索引不加载发音词典。
+Web 客户端中的所有内存搜索列表，以及为其提供数据的 Host 列表（例如 `@` 会话候选项），都使用同一个搜索索引。它实现[客户端搜索规则](../../client/AGENTS.md#search-and-filter)：结果按当前语言显示，匹配覆盖所有已声明的语言以及用户可用来识别条目的每个字段，并且匹配是模糊匹配。名称匹配使用 [fuzzysort](https://github.com/farzher/fuzzysort)，并固定到精确版本。本包还声明可选的 [`reference/search-policy`](#reference-search-policies) 扩展，供引用来源调用以增加拼音等匹配能力；本包不携带发音词典。
 
 ## 目录
 
@@ -51,7 +51,9 @@ const next = index.update([...rows, { id: 'session-search' }], keys)
 <a id="api"></a>
 ## API
 
-`index.searchTitles(query)` 是 `search` 面向标题发现的变体：它通过 `fuzzy` 与 `substring` 键匹配，并返回带 `skipped` 标记的匹配项，供调用方在截断前把较弱命中排在最后。显式传入 `pinyinSearch` 与 `pinyin` 键的索引保留拼写匹配层级：查询词至少四个字母时，它还会按顺序尝试完整音节和英文单词，允许跳字和最后一个词只输入前缀。例如，`xiumianyich` 能匹配“休眠后 DSH 会话重连异常”，`dshjiaofu` 能匹配“DSH 交付”；首字母仍须连续。引用搜索默认不启用这些键。
+`index.searchTitles(query)` 是 `search` 面向标题发现的变体：它通过 `fuzzy` 与 `substring` 键按与 `search` 相同的顺序匹配，并把每个原生匹配返回为 `{ item, skipped: false }`，供调用方在截断前把标记为 `skipped: true` 的策略匹配排在后面；空白查询返回所有条目且 `skipped: false`。
+
+本包不再导出 `pinyinSearch`、`preparePinyin`、`matchPinyin` 或 `PinyinSearchKey`；`SearchKeys` 没有 `pinyin` 字段，`TextSearchIndex` 只接受 `items` 与 `keys`。需要拼音匹配时，请注册 `reference/search-policy` 的策略（见[引用搜索策略](#reference-search-policies)）。仍传入的多余 `pinyin` 字段和第三个构造参数会被忽略，这类调用方会退回到按 `fuzzy` 与 `substring` 键匹配。
 
 `createTitleRanker(query)` 针对同一查询为已匹配标题生成排名：忽略空格，依次优先完整匹配、前缀匹配、连续短语匹配、顺序匹配、乱序匹配和其他结果。其他列表保留索引顺序。
 
@@ -59,12 +61,10 @@ const next = index.update([...rows, { id: 'session-search' }], keys)
 |---|---|
 | `new TextSearchIndex(items, keys)` | 对每个条目调用一次 `keys`，并预处理每个键字符串。索引按引用持有 `items`；调用方不得修改该列表及其中的条目。 |
 | `index.search(query)` | 查询为空白时直接返回构建时的列表本身。否则按空白字符拆分查询，保留每个查询词都能匹配至少一个键的条目，并先按总分、再按构建顺序排序。 |
-| `index.searchTitles(query)` | 返回按分数排序的 `{ item, skipped }` 匹配项，供标题排序调用方使用；空白查询返回所有条目且 `skipped: false`。 |
+| `index.searchTitles(query)` | 按与 `search` 相同的顺序返回标记为 `skipped: false` 的原生匹配，供标题排序调用方使用；空白查询返回所有条目且 `skipped: false`。 |
 | `index.update(items, keys)` | 基于完整的新列表返回一个新索引；新增、删除、重排和键的变化都由这份列表表达。本索引已预处理的键字符串会被复用，不再被任何条目使用的字符串会被丢弃，本索引仍然有效。 |
 | `localizedValues(text)` | `LocalizedText` 的所有语言值；参数为 `undefined` 时返回 `[]`。 |
-| `SearchKeys` | `{ fuzzy?, substring?, pinyin? }` 会忽略缺失的字段和空值；`pinyin` 为可选启用项，必须向索引传入转换器。 |
-| `new TextSearchIndex(items, keys, pinyinSearch)` | 为当前索引及后续更新启用 `pinyin` 字段。保留给显式启用的调用方；引用来源改用策略事件。 |
-| `preparePinyin(text)` 和 `matchPinyin(key, query)` | 在索引之外预处理中文名称并匹配拼音。保留给显式调用方，例如自定义路径排序。 |
+| `SearchKeys` | `{ fuzzy?, substring? }` 会忽略缺失的字段和空值。 |
 | `matchSessionCandidates(items, policy, fields)` | 按输入顺序把策略匹配转换为 `SessionSearchHit<T>`，缺失的分数归一化为 `0`。 |
 | `isFileSearchPolicy(policy)` 和 `isSessionSearchPolicy(policy)` | 收窄监听器返回的策略类型，判断其提供文件评分还是会话匹配。 |
 
@@ -73,8 +73,7 @@ const next = index.update([...rows, { id: 'session-search' }], keys)
 - 两类键和查询都先经过 NFKC 规范化、去除拉丁式变音符号（U+0300–U+036F）和字母笔画、转为小写，再进行比较，因此 `web` 匹配 `ＷＥＢ`，`lodz` 匹配 `Łódź`。在其他文字中会改变字母的附加符号（如假名浊音符号）保持不变。只由被去除的附加符号组成的查询词会被忽略。
 - 查询词是某个 **`fuzzy`** 键的子串，或是该键的 fuzzysort 子序列且该子序列从词首开始（分隔符之后、驼峰命名的大写字母处，或任一 CJK 字符处）时，该键匹配，因此 `cpt` 匹配 `compact`，但 `fab` 不匹配 `Refactor build`。
 - 只有查询词是某个 **`substring`** 键的连续子串时，该键才匹配。分散在一句话中的子序列不算匹配，因此 `invoice` 不会匹配无关的任务提示词。
-- 显式提供拼音键时，至少两个字母的查询词从音节边界开始匹配，忽略大小写。最后一个音节可以只输入一部分，也可以输入连续汉字的首字母。用 `v` 表示 `ü`。词典按词组选择读音。
-- 每个查询词优先匹配 `fuzzy` 键前缀，其次是 `fuzzy` 键子串、模糊子序列和 `substring` 键子串。带拼音键的索引会把全拼匹配排在 `fuzzy` 键子串与模糊子序列之间，拼音首字母排在最后。分数相同时保持构建顺序。
+- 每个查询词优先匹配 `fuzzy` 键前缀，其次是 `fuzzy` 键子串、模糊子序列和 `substring` 键子串。分数相同时保持构建顺序。
 
 <a id="reference-search-policies"></a>
 ## 引用搜索策略

@@ -9,7 +9,7 @@ kind: "package-reference"
 
 ## 概述
 
-本包提供 Web GUI 的三栏 AppFrame、左右栏宽度与 `ctx.layout` 呈现控制。右栏先让步以保护中栏空间，全屏由占用方呈现，框架保留宽屏底层轨道。主题呈现器负责配色、别名 token、字号、字体列表与 document 元数据。用户设置的侧边栏与右侧面板宽度在刷新后保留，框架的其余状态重置。
+本包提供 Web GUI 的三栏 AppFrame、左右栏宽度、`ctx.layout` 呈现控制，以及供键盘插件执行的焦点与右侧栏宽度准备操作。右栏先让步以保护中栏空间，全屏由占用方呈现，框架保留宽屏底层轨道。主题呈现器负责配色、别名 token、字号、字体列表与 document 元数据。用户设置的侧边栏与右侧面板宽度在刷新后保留，框架的其余状态重置。
 
 ## 目录
 
@@ -27,7 +27,7 @@ kind: "package-reference"
 
 桌面 Mod+B 通过与控件共用的布局操作切换左侧栏。此快捷键在导航抽屉内仍可用，在其他模态弹窗打开时不可用；终端输入优先。
 
-Web 在所有平台（包括 macOS）上都用 Ctrl+Alt+← 调宽已打开的右侧边栏，用 Ctrl+Alt+→ 调窄。Desktop 分别使用 Ctrl+Alt+H 和 Ctrl+Alt+L。每次按键或长按触发时，分隔线从当前位置移动最多 32px。两个命令均可改键，操作时保留输入框焦点。右栏全屏、终端或嵌入网页获得焦点、模态弹窗打开时，快捷键不会调整宽度。
+本包只注册 `sidebar.left.toggle` 快捷键。`layout.focusLeft`、`layout.focusRight`、`layout.widenRightbar` 与 `layout.narrowRightbar` 归 Keyboard Navigator 插件所有，由该插件通过 `ctx.layout.prepareFocusMove` 与 `ctx.layout.prepareRightbarResize` 准备。未安装该插件时这四条命令不可用；鼠标拖动、焦点行为和侧栏切换照常工作。
 
 本插件在 root slot 中组合侧边栏、主内容和右栏。没有插件占据 `sidebar` slot 时，框架不预留侧边栏列、控制栏、抽屉或调整手柄，中栏占据这部分宽度。侧边栏宽度为 264～420px，默认为 280px，在宽度不低于 768px 时，收起后保留 56px 控制栏。低于 768px 且没有原生 Windows 顶栏时，采用模态抽屉，不占据列宽；标题区域保留重新打开的控件，导航后关闭抽屉。窗口宽度低于 1024px 时自动收起，打开右侧面板也会收起手动展开的侧边栏。右侧面板首次打开时使用视口宽度的 45%，之后保留用户的像素宽度偏好，上限为 70%。浏览器按页面的源（origin）保存侧边栏宽度和用户设置的右侧面板宽度，并在刷新后恢复；收起侧边栏会丢弃其宽度，因此再次打开时为 280px。为给中栏保留 400px，框架先将右侧面板缩减至 300px，再报告空间不足，使占用方将其关闭，最后才进一步压缩中栏。拖动没有过渡延迟；右侧手柄在关闭或全屏时不显示。
 
@@ -64,7 +64,9 @@ root 注册通过注入的可观察源提供横屏折叠状态，由渲染器负
 
 `selectPanel(id)` 在改变选中态前检查实时 `main` 注册表；缺失的 key 会抛错并保留当前面板。`beginNavigation()` 为异步 UI 导航返回 abort signal。后续调用、有效面板选择（包括重复选择）或布局释放会中止该 signal，但不取消底层会话创建。消费方在提交导航或搬移草稿前检查 signal。
 
-一次注册声明框架的子 slot，并绑定 `ctx.layout` 的 `selectPanel`、`toggleSidebar`、`openRightbar(track, fullscreen)` 与 `closeRightbar`。同一个 root 存储把 `panelInfo` 选中态与 `layoutInfo` 测量、宽度偏好、呈现报告分开。注册从 localStorage 条目 `dsh.layout.widths` 恢复宽度偏好：缺失或无效的成员保留默认值，侧边栏宽度钳制到其拖动范围，右侧面板宽度保留 300px 下限，70% 上限由框架在渲染时施加。任一宽度变化时（包括拖动的每一帧）都会保存两个宽度，右侧面板首次打开时的默认宽度除外。按下手柄但未移动不会改变任何宽度。`ctx.layout.panelInfo` 与标准 `usePanelInfo` hook 共用同一个选中态来源；AppFrame 订阅引用稳定的布局对象。`rightbar` owner 提供实际 `width`、`viewportWidth`，以及表示能否以普通模式呈现的 `canShow`；占用方在空间不足时执行确定性的收起，变宽不自行重新展开。全屏隐藏宽度手柄，但不自行释放占用方要求保留的轨道。AppFrame 保持各列容器挂载。右栏的 root 控制器仅在选中会话界面时，经 `SessionProvider` 渲染 `rightbar.session`；内容卸载时的报告释放轨道。独立的标题组件仅在会话界面可见时使用所选会话标题，以构建配置的产品标题或本地化 `common.brand.localBuild` 为回退值；语言变化会更新该回退值。主题呈现器是第二个 effect：从解析后的快照做纯 DOM 写入——初始状态经 getter 读取一次，此后仅事件驱动，不经过 React。它先应用调色板、字号、字体列表与 token 变量，再把渲染出的背景测量为唯一的颜色依据。全屏呈现禁用网格和手柄过渡；占用方完全覆盖框架后才报告新的列布局。退出全屏时，框架先保持无过渡并安装目标布局：关闭移除右轨道，恢复保留右轨道。后续普通几何操作恢复正常过渡。
+一次注册声明框架的子 slot，并绑定 `ctx.layout` 的 `selectPanel`、`toggleSidebar`、`openRightbar(track, fullscreen)`、`closeRightbar`、`prepareFocusMove(target, direction, editable)` 与 `prepareRightbarResize(delta)`。同一个 root 存储把 `panelInfo` 选中态与 `layoutInfo` 测量、宽度偏好、呈现报告分开。注册从 localStorage 条目 `dsh.layout.widths` 恢复宽度偏好：缺失或无效的成员保留默认值，侧边栏宽度钳制到其拖动范围，右侧面板宽度保留 300px 下限，70% 上限由框架在渲染时施加。任一宽度变化时（包括拖动的每一帧）都会保存两个宽度，右侧面板首次打开时的默认宽度除外。按下手柄但未移动不会改变任何宽度。`ctx.layout.panelInfo` 与标准 `usePanelInfo` hook 共用同一个选中态来源；AppFrame 订阅引用稳定的布局对象。`rightbar` owner 提供实际 `width`、`viewportWidth`，以及表示能否以普通模式呈现的 `canShow`；占用方在空间不足时执行确定性的收起，变宽不自行重新展开。全屏隐藏宽度手柄，但不自行释放占用方要求保留的轨道。AppFrame 保持各列容器挂载。右栏的 root 控制器仅在选中会话界面时，经 `SessionProvider` 渲染 `rightbar.session`；内容卸载时的报告释放轨道。独立的标题组件仅在会话界面可见时使用所选会话标题，以构建配置的产品标题或本地化 `common.brand.localBuild` 为回退值；语言变化会更新该回退值。主题呈现器是第二个 effect：从解析后的快照做纯 DOM 写入——初始状态经 getter 读取一次，此后仅事件驱动，不经过 React。它先应用调色板、字号、字体列表与 token 变量，再把渲染出的背景测量为唯一的颜色依据。全屏呈现禁用网格和手柄过渡；占用方完全覆盖框架后才报告新的列布局。退出全屏时，框架先保持无过渡并安装目标布局：关闭移除右轨道，恢复保留右轨道。后续普通几何操作恢复正常过渡。
+
+`prepareFocusMove` 与 `prepareRightbarResize` 在 `ILayout` 接口上为可选，供消费方识别旧版 Core；本包提供的 controller 上两者均存在。两个操作在准备阶段检查当前框架：返回的动作执行前复核视图，空动作表示已消费区域边界或饱和宽度且不改变任何状态，`undefined` 表示该操作不适用于当前视图。`prepareFocusMove` 在目标为 null 时读取当前文档焦点，拒绝没有焦点目标以及位于模态弹窗、菜单、inert 祖先、iframe 或 webview 内的目标，其他可编辑方向和非输入框控件按其自身行为处理。可编辑区域内的移动解析当前右侧栏面板中唯一可用的输入框，且仅当该输入框仍是目标时执行；页面移动保留 `ShellFocusNavigator` 的区域顺序、记忆控件、折叠面板展开与活动面板选择规则，且仅当来源仍连接、未受保护且仍属同一区域时执行。`prepareRightbarResize` 拒绝非有限与 0 的 delta，拒绝隐藏、全屏或无法容纳的右侧面板，按调用方的像素 delta 与拖动相同的框架几何限制计算宽度，经存储动作写入钳制后的宽度以更新保存的偏好并保持焦点原地，饱和宽度保持不变。
 
 </details>
 

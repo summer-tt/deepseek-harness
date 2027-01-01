@@ -3,7 +3,8 @@
  * the runtime's built-in 'root' slot and, in the same breath, declares the
  * child slots (declaration = exclusive render authority), seats the
  * layout store (panel geometry, whose widths persist in localStorage), and
- * wires the panel-action service face.
+ * wires the panel-action service face, including the prepared focus and
+ * rightbar resize actions the keyboard plugin runs.
  * ctx.layout selects the main panel and controls column geometry; Session
  * selection belongs to the Session Controller. A second effect seats the theme
  * presenter, which projects ctx.theme snapshots onto document.body.
@@ -16,14 +17,15 @@ import type {} from '@deepseek-ai/dsh-client-ui-session/client'
 import type {} from '@deepseek-ai/dsh-client-ui-theme/client'
 import type { HostObservable, SnapshotSelectorHook } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { PanelInfo } from './service.ts'
-import { AppFrame, frameGeometry } from './AppFrame.tsx'
+import { AppFrame } from './AppFrame.tsx'
 import type { AppFrameInjected } from './AppFrame.tsx'
 import { createLayoutStore, LAYOUT_WIDTHS_STORAGE_KEY, saveLayoutWidths } from './stores.ts'
-import { adjacentFocusRegion, LayoutController, type FocusRegion } from './service.ts'
-import type { ShortcutBinding, ShortcutCommand, ShortcutCommandId } from '@deepseek-ai/dsh-client-shortcuts/client'
+import { LayoutController } from './service.ts'
+import type { ShortcutCommandId } from '@deepseek-ai/dsh-client-shortcuts/client'
 import { en, ja, es, fr, de, ru, pt, zh } from './shortcut-locales.ts'
 import { ThemePresenter } from './theme-presenter.ts'
-import { ShellFocusNavigator, focusRegionOf, type SidebarRightFocusFace } from './focus-regions.ts'
+import { ShellFocusNavigator, type SidebarRightFocusFace } from './focus-regions.ts'
+import { createLayoutNavigation } from './navigation.ts'
 
 // Contract exports only (export-convergence rule: cross-package consumers
 // keep a symbol exported; test-only/package-internal symbols live off /src).
@@ -161,24 +163,11 @@ export interface RightbarOwnerProps {
 /** Required services (cordis fiber inject — the loader passes all module exports as an object plugin). */
 export const inject = ['slots', 'theme', 'locale', 'shortcuts']
 
-type BindingModifier = 'primary' | 'control' | 'alt' | 'shift' | 'meta'
-
-function focusBinding(code: string): ShortcutCommand['defaults'] {
-  const desktop = (modifiers: readonly BindingModifier[]): ShortcutBinding => ({ code, modifiers })
-  return {
-    'desktop:macos': desktop(['control']),
-    'desktop:windows': desktop(['control']),
-    'desktop:linux': desktop(['control']),
-    'web:macos': desktop(['primary', 'alt']),
-    'web:windows': desktop(['primary', 'alt']),
-    'web:linux': desktop(['primary', 'alt']),
-  }
-}
-
 /**
  * Client plugin body: provide ctx.layout, then one register() call — AppFrame
  * into 'root' with its child-slot declarations, the layout store seat,
- * and the shared root instance supplying commands and the panel-info source.
+ * and the shared root instance supplying the sidebar toggle command, the
+ * prepared navigation actions, and the panel-info source.
  * @param ctx - client root context.
  */
 export function apply(ctx: ClientContext): void {
@@ -217,8 +206,20 @@ export function apply(ctx: ClientContext): void {
       getSnapshot: () => ctx.slots.entries('sidebar').length > 0,
       subscribe: listener => ctx.slots.subscribe('sidebar', listener),
     }
+    const focusNavigator = new ShellFocusNavigator({
+      document: () => (typeof document === 'undefined' ? undefined : document),
+      toggleSidebar: () => { instance.actions.toggleSidebar() },
+      rightbar: () => ctx.get('sidebarRight') as SidebarRightFocusFace | undefined,
+    })
     const layout = new LayoutController(instance.actions, id =>
-      ctx.slots.entries('main').some(entry => entry.options.key === id), panelInfo)
+      ctx.slots.entries('main').some(entry => entry.options.key === id), panelInfo,
+    createLayoutNavigation({
+      layoutInfo: () => instance.getSnapshot().layoutInfo,
+      sidebarOccupied: () => sidebarOccupied.getSnapshot(),
+      foldedLandscape: () => foldedLandscape.getSnapshot(),
+      setRightbar: (px) => { instance.actions.setRightbar(px) },
+      focus: focusNavigator,
+    }))
     const disposePanelInfo = ctx.slots.provideRoot({ hooks: { panelInfo: layout.panelInfo } })
     const disposeService = ctx.reflect.provide('layout', layout)
     const disposeRegistration = ctx.slots.register({
@@ -249,89 +250,9 @@ export function apply(ctx: ClientContext): void {
         ? { status: 'pass' }
         : { status: 'handled', run: () => { layout.toggleSidebar() } },
     })
-    const focusNavigator = new ShellFocusNavigator({
-      document: () => (typeof document === 'undefined' ? undefined : document),
-      toggleSidebar: () => { layout.toggleSidebar() },
-      rightbar: () => ctx.get('sidebarRight') as SidebarRightFocusFace | undefined,
-    })
-    const registerFocusShortcut = (
-      direction: 'left' | 'right',
-      id: string,
-      labelKey: 'focusLeft' | 'focusRight',
-    ): (() => void) => {
-      const command: ShortcutCommand = {
-        id: id as ShortcutCommandId,
-        label: () => t(labelKey),
-        aliases: direction === 'left' ? ['聚焦左侧栏', 'focus left'] : ['聚焦右侧栏', 'focus right'],
-        defaults: focusBinding(direction === 'left' ? 'KeyH' : 'KeyL'),
-        regions: ['page', 'editable'],
-        modals: [],
-        dispatch: 'local',
-        resolve: (context) => {
-          if (context.source === 'iframe' || context.source === 'webview') return { status: 'pass' }
-          if (context.region === 'terminal' || context.modal !== null) return { status: 'pass' }
-          if (typeof document === 'undefined') return { status: 'pass' }
-          const element = context.target ?? document.activeElement
-          const protectedAncestor = element?.closest('iframe, webview, [inert], [role="dialog"][aria-modal="true"], [data-menu-popup], [role="menu"]') ?? null
-          if (protectedAncestor !== null) return { status: 'pass' }
-          if (context.region === 'editable') {
-            const editor = focusNavigator.adjacentComposer(element, direction)
-            if (editor === undefined) return { status: 'pass' }
-            return { status: 'handled', run: () => {
-              editor.dispatchEvent(new Event('dsh:focus-composer'))
-              if (editor.ownerDocument.activeElement !== editor) editor.focus({ preventScroll: true })
-            } }
-          }
-          const current: FocusRegion = focusRegionOf(element)
-          const next = adjacentFocusRegion(current, direction)
-          if (next === undefined) return { status: 'handled', run: () => {} }
-          return { status: 'handled', run: () => { focusNavigator.move(current, next) } }
-        },
-      }
-      return ctx.shortcuts.register(command)
-    }
-    const registerResize = (key: 'widenRightbar' | 'narrowRightbar'): (() => void) => {
-      const widen = key === 'widenRightbar'
-      const web: ShortcutBinding = { code: widen ? 'ArrowLeft' : 'ArrowRight', modifiers: ['control', 'alt'] }
-      const desktop: ShortcutBinding = { code: widen ? 'KeyH' : 'KeyL', modifiers: ['control', 'alt'] }
-      return ctx.shortcuts.register({
-        id: `layout.${key}` as ShortcutCommandId,
-        label: () => t(key), aliases: ['resize right sidebar', '调整右侧边栏宽度'],
-        defaults: {
-          'web:macos': web, 'web:windows': web, 'web:linux': web,
-          'desktop:macos': desktop, 'desktop:windows': desktop, 'desktop:linux': desktop,
-        },
-        regions: ['page', 'editable'], modals: [], dispatch: 'local', allowRepeat: true,
-        resolve: ({ source, region, modal, target }) => {
-          if (typeof document === 'undefined' || source === 'iframe' || source === 'webview'
-            || region === 'terminal' || modal !== null) return { status: 'pass' }
-          const element = target ?? document.activeElement
-          if (element?.closest('iframe, webview, [inert], [aria-modal="true"], [data-menu-popup], [role="menu"]')
-            || (region === 'editable' && !element?.closest('[data-composer-input]'))) return { status: 'pass' }
-          const info = instance.getSnapshot().layoutInfo
-          if (!info.rightbarShown || info.rightbarFullscreen) return { status: 'pass' }
-          const occupied = sidebarOccupied.getSnapshot()
-          const folded = foldedLandscape.getSnapshot()
-          const width = frameGeometry(info, occupied, folded).normal.rightbar
-          if (width === 0) return { status: 'pass' }
-          return { status: 'handled', run: () => {
-            const rightbar = width + (widen ? 32 : -32)
-            const next = frameGeometry({ ...info, rightbar }, occupied, folded).normal.rightbar
-            if (next !== width) instance.actions.setRightbar(next)
-          } }
-        },
-      })
-    }
-    const disposeLayoutShortcuts = [
-      registerFocusShortcut('left', 'layout.focusLeft', 'focusLeft'),
-      registerFocusShortcut('right', 'layout.focusRight', 'focusRight'),
-      registerResize('widenRightbar'),
-      registerResize('narrowRightbar'),
-    ]
     const disposePanels = ctx.slots.subscribe('main', retainMainPanels)
     retainMainPanels()
     return () => {
-      for (const dispose of disposeLayoutShortcuts.reverse()) dispose()
       disposeShortcut()
       layout.dispose()
       disposePanels()

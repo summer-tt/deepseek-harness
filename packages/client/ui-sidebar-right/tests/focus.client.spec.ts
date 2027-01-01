@@ -67,6 +67,19 @@ function harness() {
   return { controller, store, layout, paneElement, tabElement, room, show }
 }
 
+function tabCycleAction(h: ReturnType<typeof harness>, target: Element | null, step: 1 | -1): (() => void) | undefined {
+  if (typeof h.controller.prepareTabCycle !== 'function') {
+    throw new Error('ctx.sidebarRight.prepareTabCycle is unavailable')
+  }
+  return h.controller.prepareTabCycle(target, step)
+}
+
+function runTabCycle(h: ReturnType<typeof harness>, target: Element | null, step: 1 | -1): void {
+  const action = tabCycleAction(h, target, step)
+  if (action === undefined) throw new Error(`expected a prepared tab cycle action for step ${step}`)
+  action()
+}
+
 describe('sidebar focus targets', () => {
   it('ignores floating pane markup outside a Session owner', () => {
     const pane = document.createElement('section')
@@ -568,64 +581,92 @@ describe('sidebar keyboard commands', () => {
   })
 
   it.each([
-    { platform: 'macos', keys: ['Shift+Meta+B', 'Meta+\\', 'Alt+Meta+Enter', 'Alt+Meta+W', undefined, undefined, undefined] },
-    { platform: 'windows', keys: ['Control+Shift+B', 'Control+\\', 'Control+Alt+Enter', 'Control+Alt+W', 'Control+Alt+R', undefined, undefined] },
-    { platform: 'linux', keys: [undefined, undefined, undefined, undefined, undefined, undefined, undefined] },
-  ] as const)('publishes the Web defaults and unbound commands on $platform', ({ platform, keys }) => {
+    { platform: 'macos', keys: ['Shift+Meta+B', 'Meta+\\', 'Alt+Meta+Enter', 'Alt+Meta+W', undefined] },
+    { platform: 'windows', keys: ['Control+Shift+B', 'Control+\\', 'Control+Alt+Enter', 'Control+Alt+W', 'Control+Alt+R'] },
+    { platform: 'linux', keys: [undefined, undefined, undefined, undefined, undefined] },
+  ] as const)('publishes only the remaining Web defaults and unbound commands on $platform', ({ platform, keys }) => {
     const h = harness()
     const registry = new ShortcutRegistry('web', platform)
     releases.push(registerSidebarShortcuts({ register: command => registry.register(command),
       runtime: registry.runtime }, h.controller, makeTranslate(en), vi.fn()))
     expect(registry.catalog.getSnapshot().map(row => row.id)).toEqual([
       'sidebar.right.toggle', 'pane.split', 'pane.fullscreen.toggle', 'page.close', 'page.refresh',
-      'sidebar.tab.next', 'sidebar.tab.previous',
     ])
     expect(registry.catalog.getSnapshot().map(row => row.aria)).toEqual(keys)
   })
 })
 
 describe('sidebar tab cycling', () => {
-  const gesture = (shift: boolean, repeat = false) => ({ code: 'Tab', control: true, meta: false, alt: false, shift,
-    repeat, composing: false, defaultPrevented: false })
-
-  it.each(['macos', 'windows', 'linux'] as const)('wraps the focused strip on %s and passes every other input owner', (platform) => {
+  it('does not prepare a cycle without a focused sidebar target', () => {
     const h = harness()
-    const registry = new ShortcutRegistry('desktop', platform)
-    releases.push(registerSidebarShortcuts({ register: command => registry.register(command),
-      runtime: 'desktop' }, h.controller, makeTranslate(en), vi.fn()))
+    expect(tabCycleAction(h, null, 1)).toBeUndefined()
+    const outside = document.createElement('button')
+    document.body.append(outside)
+    expect(tabCycleAction(h, outside, 1)).toBeUndefined()
+    h.controller.openTab('files')
+    const chip = h.tabElement(h.controller.active()!.id)
+    h.store.actions.setExpanded(SESSION, false)
+    expect(tabCycleAction(h, chip, 1)).toBeUndefined()
+    h.store.actions.setExpanded(SESSION, true)
+    releases.push(h.show('missing-session' as SessionId))
+    expect(tabCycleAction(h, chip, 1)).toBeUndefined()
+  })
+
+  it('cycles and wraps the focused pane strip through prepared actions', () => {
+    const h = harness()
     h.controller.openTab('files')
     const files = h.controller.active()!.id
     h.controller.openTab('terminal')
     const terminal = h.controller.active()!.id
     const guide = getPane(h.layout(), activeDockPaneId(h.layout())).tabs[0]!
-    const consume = vi.fn()
     // DOM focus rests on an inactive chip: the strip's own selection is the origin.
-    const context = { target: h.tabElement(guide), region: 'page' as const, modal: null }
-    expect(registry.dispatch(gesture(false, true), context, consume).status).toBe('handled')
-    expect(h.controller.active()!.id).toBe(terminal)
-    expect(registry.dispatch(gesture(false), context, consume).status).toBe('handled')
+    const chip = h.tabElement(guide)
+    runTabCycle(h, chip, 1)
     expect(h.controller.active()!.id).toBe(guide)
-    expect(registry.dispatch(gesture(true), context, consume).status).toBe('handled')
+    runTabCycle(h, chip, -1)
     expect(h.controller.active()!.id).toBe(terminal)
-    expect(registry.dispatch(gesture(true), context, consume).status).toBe('handled')
+    runTabCycle(h, chip, -1)
     expect(h.controller.active()!.id).toBe(files)
-    expect(registry.dispatch(gesture(false), context, consume).status).toBe('handled')
+    runTabCycle(h, chip, 1)
     expect(h.controller.active()!.id).toBe(terminal)
-    expect(consume).toHaveBeenCalledTimes(5)
-    const outside = document.createElement('button')
-    document.body.append(outside)
-    expect(registry.dispatch(gesture(false), { target: outside, region: 'page', modal: null }, consume).status).toBe('pass')
-    expect(registry.dispatch(gesture(false), { target: null, region: 'page', modal: null }, consume).status).toBe('pass')
-    expect(registry.dispatch(gesture(false), context, consume, 'native').status).toBe('pass')
-    expect(registry.dispatch(gesture(false), { ...context, region: 'terminal' }, consume).status).toBe('pass')
-    expect(registry.dispatch(gesture(false), { ...context, modal: 'settings' }, consume))
-      .toMatchObject({ status: 'blocked', reason: 'modal' })
-    expect(consume).toHaveBeenCalledTimes(6)
-    expect(h.controller.active()!.id).toBe(terminal)
-    const input = document.createElement('input')
-    h.paneElement().append(input)
-    expect(registry.dispatch(gesture(false), { target: input, region: 'editable', modal: null }, consume).status).toBe('handled')
+  })
+
+  it('prepares empty actions for single-page and floating captures', () => {
+    const h = harness()
+    const guide = h.controller.active()!.id
+    const single = tabCycleAction(h, h.tabElement(guide), 1)
+    expect(single).toBeTypeOf('function')
+    single!()
     expect(h.controller.active()!.id).toBe(guide)
+    h.controller.openTab('terminal')
+    const terminal = h.controller.active()!.id
+    h.controller.float(terminal)
+    expect(h.controller.active()?.id).toBe(terminal)
+    const floating = h.controller.focusedTarget(h.tabElement(terminal))!
+    expect(floating.host).toBe('float')
+    const floatAction = tabCycleAction(h, h.tabElement(terminal), 1)
+    expect(floatAction).toBeTypeOf('function')
+    floatAction!()
+    expect(h.controller.active()?.id).toBe(terminal)
+  })
+
+  it('re-checks a captured target before cycling after Session replacement or tab removal', () => {
+    const h = harness()
+    h.controller.openTab('files')
+    h.controller.openTab('terminal')
+    const terminal = h.controller.active()!.id
+    const pending = tabCycleAction(h, h.tabElement(terminal), 1)
+    expect(pending).toBeTypeOf('function')
+    releases.push(h.show('missing-session' as SessionId))
+    pending!()
+    releases.push(h.show())
+    expect(h.controller.active()?.id).toBe(terminal)
+    const beforeClose = tabCycleAction(h, h.tabElement(terminal), -1)
+    expect(beforeClose).toBeTypeOf('function')
+    h.controller.close(terminal)
+    const activeAfterClose = h.controller.active()!.id
+    beforeClose!()
+    expect(h.controller.active()?.id).toBe(activeAfterClose)
   })
 
   it('refuses stale, foreign, single-page and floating captures', () => {

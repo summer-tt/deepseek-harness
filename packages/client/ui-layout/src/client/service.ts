@@ -52,6 +52,30 @@ export interface PanelInfo {
 /** The layout store's bound action set (framework-baked, draft params peeled). */
 export type PanelActions = BoundActions<ReturnType<typeof createLayoutStore>>
 
+/**
+ * Prepared shell navigation operations the layout controller delegates to its
+ * owner. Each operation checks the live view when prepared: it returns an
+ * action that re-checks the view before running, an empty action when a
+ * boundary or saturated width needs no change, or undefined when the
+ * operation does not apply.
+ */
+export interface LayoutNavigation {
+  /**
+   * Prepare a horizontal focus move between the sidebar, main column, and rightbar.
+   * @param target - element that owned focus when the command resolved, or null to read live document focus.
+   * @param direction - requested horizontal direction.
+   * @param editable - true in an editable region, where only composer-to-composer moves apply.
+   * @returns an action for a region move or consumed boundary, or undefined when the move does not apply.
+   */
+  prepareFocusMove(target: Element | null, direction: FocusDirection, editable: boolean): (() => void) | undefined
+  /**
+   * Prepare a rightbar width change by the caller's pixel delta.
+   * @param delta - signed width change in px; non-finite and zero deltas are rejected.
+   * @returns an action for the width change or saturated boundary, or undefined when the rightbar cannot be resized.
+   */
+  prepareRightbarResize(delta: number): (() => void) | undefined
+}
+
 /** Panel navigation and geometry actions exposed through ctx.layout. */
 export interface ILayout {
   /** Selected central panel from the same root store used by `usePanelInfo`. */
@@ -79,6 +103,25 @@ export interface ILayout {
   openRightbar(track: boolean, fullscreen: boolean): void
   /** Report the right panel as hidden: no track, no handle. */
   closeRightbar(): void
+  /**
+   * Prepare a horizontal focus move between the sidebar, main column, and rightbar.
+   * Optional so consumers and test doubles can detect an older Core build.
+   * @param target - element that owned focus when the command resolved, or null to read live document focus.
+   * @param direction - requested horizontal direction.
+   * @param editable - true in an editable region, where only composer-to-composer moves apply.
+   * @returns an action re-checked against the live view before moving focus, an empty action at a
+   *   region boundary, or undefined when the move does not apply.
+   */
+  prepareFocusMove?: (target: Element | null, direction: FocusDirection, editable: boolean) => (() => void) | undefined
+  /**
+   * Prepare a rightbar width change by the caller's pixel delta.
+   * Optional so consumers and test doubles can detect an older Core build.
+   * @param delta - signed width change in px; non-finite and zero deltas are rejected.
+   * @returns an action re-checked against the live view before applying the clamped width, an action
+   *   that leaves a saturated width unchanged, or undefined when the rightbar is hidden, fullscreen,
+   *   or has no fit width.
+   */
+  prepareRightbarResize?: (delta: number) => (() => void) | undefined
 }
 
 /** Cross-plugin panel-action face (ctx.layout). */
@@ -89,11 +132,13 @@ export class LayoutController implements ILayout {
    * @param panels - actions of the instance shared with the root entry.
    * @param hasMainPanel - checks the live main-slot registry for a panel id.
    * @param panelInfo - root store's shared central-panel selection source.
+   * @param navigationOwner - prepared shell navigation owner; omitted by controllers without a frame.
    */
   constructor(
     private readonly panels: PanelActions,
     private readonly hasMainPanel: (id: MainPanelId) => boolean,
     readonly panelInfo: HostObservable<PanelInfo>,
+    private readonly navigationOwner?: LayoutNavigation,
   ) {}
 
   /** Select a global panel or return to the Conversation. */
@@ -130,5 +175,15 @@ export class LayoutController implements ILayout {
   /** Report the right panel as hidden: no track, no handle. */
   closeRightbar(): void {
     this.panels.closeRightbar()
+  }
+
+  /** Prepare a horizontal focus move; undefined without a navigation owner or when the move does not apply. */
+  prepareFocusMove(target: Element | null, direction: FocusDirection, editable: boolean): (() => void) | undefined {
+    return this.navigationOwner?.prepareFocusMove(target, direction, editable)
+  }
+
+  /** Prepare a rightbar width change; undefined without a navigation owner or when resizing does not apply. */
+  prepareRightbarResize(delta: number): (() => void) | undefined {
+    return this.navigationOwner?.prepareRightbarResize(delta)
   }
 }

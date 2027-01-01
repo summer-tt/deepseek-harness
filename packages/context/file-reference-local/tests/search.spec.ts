@@ -5,21 +5,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import LocalFileReferenceService from '../src/index.ts'
 import { activeAtToken, DEFAULT_FILE_SEARCH_EXCLUDED_DIRECTORIES, formatFileMention, WorkspaceFileSearch } from '../src/search.ts'
 
-const pinyinControl = vi.hoisted(() => ({
-  prepared: [] as string[],
-}))
-
-vi.mock('@deepseek-ai/dsh-util-text-search', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@deepseek-ai/dsh-util-text-search')>()
-  return {
-    ...actual,
-    preparePinyin: vi.fn((text: string) => {
-      pinyinControl.prepared.push(text)
-      return actual.preparePinyin(text)
-    }),
-  }
-})
-
 it('can list an authorized draft workspace through the package entry without an Agent', async () => {
   const root = await mkdtemp(join(tmpdir(), 'draft-files-'))
   try {
@@ -102,7 +87,6 @@ afterEach(async () => {
   for (const locked of locks.splice(0)) await chmod(locked, 0o700).catch(() => undefined)
   for (const instance of searches.splice(0)) instance.dispose()
   await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true })))
-  pinyinControl.prepared.length = 0
   vi.mocked(readdir).mockClear()
 })
 
@@ -385,7 +369,6 @@ describe('WorkspaceFileSearch', () => {
       { path: 'xt.md', kind: 'file' },
       { path: 'x-t.md', kind: 'file' },
     ])
-    expect(pinyinControl.prepared).toEqual([])
   })
 
   it('keeps ordinary directory visibility, exclusions, and trailing-fragment matching without pinyin', async () => {
@@ -419,7 +402,6 @@ describe('WorkspaceFileSearch', () => {
     expect(await files.list('mimi', signal)).toEqual([])
     expect(await files.list('秘密', signal)).toEqual([{ path: '秘密公开.md', kind: 'file' }])
     expect(await files.list('.秘密', signal)).toEqual([{ path: '.秘密.md', kind: 'file' }])
-    expect(pinyinControl.prepared).toEqual([])
   })
 
   it('scans the full index and matches literal directory fragments without pinyin', async () => {
@@ -455,7 +437,6 @@ describe('WorkspaceFileSearch', () => {
     for (const query of ['x', 'xi', 'xie', 'xiet', 'xieti', 'xietia', 'xietiao', 'xietiaoj', 'xietiaoji']) {
       expect(await files.list(query, signal), query).toEqual([])
     }
-    expect(pinyinControl.prepared).toEqual([])
   })
 
   it('ranks ordinary path fuzzy matches without pinyin segments', async () => {
@@ -475,7 +456,6 @@ describe('WorkspaceFileSearch', () => {
     expect(await files.list('xietiao', signal)).toEqual([])
     expect(await files.list('xieti', signal)).toEqual([])
     expect(await files.list('协调/ji', signal)).toEqual([])
-    expect(pinyinControl.prepared).toEqual([])
   })
 
   it('invalidates and disposes literal workspace results without pinyin', async () => {
@@ -527,7 +507,7 @@ describe('WorkspaceFileSearch', () => {
     expect(await both.list('xietiao', signal)).toEqual([])
   })
 
-  it('applies an injected workspace policy fixture and falls back to native matching when it declines', async () => {
+  it('applies an injected workspace policy fixture and falls back to native matching when unclaimed, mismatched or throwing', async () => {
     const root = await filesIn(['alpha.txt', 'beta.txt', 'src/coordinator.ts'])
     const signal = new AbortController().signal
     const requests: { kind: string; query: string; owner: object; limit: number }[] = []
@@ -563,5 +543,15 @@ describe('WorkspaceFileSearch', () => {
     searches.push(singleArgument)
     expect(await singleArgument.list('beta', signal)).toEqual([{ path: 'beta.txt', kind: 'file' }])
     expect(await singleArgument.list('zzpolicyquery', signal)).toEqual([])
+
+    const mismatched = LocalFileReferenceService.createWorkspaceSearch(root, () => ({ match: () => undefined }))
+    searches.push(mismatched)
+    expect(await mismatched.list('beta', signal)).toEqual([{ path: 'beta.txt', kind: 'file' }])
+
+    const throwing = LocalFileReferenceService.createWorkspaceSearch(root, () => {
+      throw new Error('injected workspace policy failure')
+    })
+    searches.push(throwing)
+    expect(await throwing.list('alpha', signal)).toEqual([{ path: 'alpha.txt', kind: 'file' }])
   })
 })

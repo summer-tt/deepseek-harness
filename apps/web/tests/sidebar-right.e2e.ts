@@ -928,15 +928,26 @@ describe('web e2e: shipped right Sidebar', () => {
         await page.mouse.up()
         // The panel holds its floor, still open, with its grip still rendered.
         await expect.poll(async () => await width(panel)).toBeLessThanOrEqual(302)
-        expect(await width(panel)).toBeGreaterThanOrEqual(300)
+        const floor = await width(panel)
+        expect(floor).toBeGreaterThanOrEqual(300)
         expect(await column.locator('[data-sidebar-right-open]').count()).toBe(1)
         expect(await grip.count()).toBe(1)
+        // Bare Core no longer registers the migrated width commands. The
+        // gestures leave the panel width and editor focus untouched, and mouse
+        // dragging remains the way to resize the panel.
         const editor = page.locator('[data-main-col] [data-composer-input]:visible').first()
         await editor.focus()
         await page.keyboard.press('Control+Alt+ArrowLeft')
-        await expect.poll(() => width(panel)).toBe(332)
+        await page.evaluate(() => new Promise<void>((resolve) => {
+          requestAnimationFrame(() => { requestAnimationFrame(() => { resolve() }) })
+        }))
+        expect(await width(panel)).toBe(floor)
+        expect(await editor.evaluate(node => node === document.activeElement)).toBe(true)
         await page.keyboard.press('Control+Alt+ArrowRight')
-        await expect.poll(() => width(panel)).toBe(300)
+        await page.evaluate(() => new Promise<void>((resolve) => {
+          requestAnimationFrame(() => { requestAnimationFrame(() => { resolve() }) })
+        }))
+        expect(await width(panel)).toBe(floor)
         expect(await editor.evaluate(node => node === document.activeElement)).toBe(true)
         // Widen with overshoot to the far left: clamped by the frame's range.
         const back = await centre(grip)

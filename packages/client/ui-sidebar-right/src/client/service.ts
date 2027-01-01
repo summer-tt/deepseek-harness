@@ -321,6 +321,19 @@ export interface ISidebarRight {
    * @param paneId - the floating pane; one that is missing or docked is left alone.
    */
   dock(paneId: PaneId): void
+  /**
+   * Prepare selecting a neighbouring page of the focused sidebar pane, wrapping at the strip's ends.
+   *
+   * Optional so callers can check for the capability against older Core versions. Preparation
+   * resolves `target` against the currently mounted sidebar; an input outside a visible sidebar
+   * pane has no action. The returned action re-checks the captured Session, pane, tab occurrence
+   * and navigation before it runs, so a changed target leaves the layout alone. A pane holding
+   * one page yields an action that changes nothing.
+   * @param target - live input target, including an embedding iframe.
+   * @param step - `1` for the next page, `-1` for the previous one.
+   * @returns the captured action, or `undefined` when no visible sidebar pane owns `target`.
+   */
+  prepareTabCycle?(target: Element | null, step: 1 | -1): (() => void) | undefined
 }
 
 /** Cross-plugin right-Sidebar face (ctx.sidebarRight). */
@@ -681,7 +694,7 @@ export class SidebarRightController implements ISidebarRight {
 
   /**
    * Select the neighbouring page of a captured pane, wrapping at the strip's ends.
-   * Not part of `ISidebarRight`: the sidebar's own keyboard commands' path.
+   * Not part of `ISidebarRight`: the prepared tab-cycle action's path.
    * @param target - pane captured while resolving the command.
    * @param step - `1` for the next page, `-1` for the previous one.
    * @returns whether a neighbouring page was selected.
@@ -698,6 +711,21 @@ export class SidebarRightController implements ISidebarRight {
     const { sessionId, actions } = this.require()
     this.host.openWithFocus(sessionId, () => { actions.focusTab(sessionId, next); return target.paneId })
     return true
+  }
+
+  /**
+   * Prepare selecting a neighbouring page of the focused sidebar pane, wrapping at the strip's ends.
+   *
+   * The action re-checks its captured target before cycling, so a replacement Session, removed tab
+   * or intervening navigation leaves the layout alone instead of acting on a new view.
+   * @param target - live input target, including an embedding iframe.
+   * @param step - `1` for the next page, `-1` for the previous one.
+   * @returns the captured action, or `undefined` when no visible sidebar pane owns `target`.
+   */
+  prepareTabCycle(target: Element | null, step: 1 | -1): (() => void) | undefined {
+    const captured = this.focusedTarget(target)
+    if (captured === undefined) return undefined
+    return () => { this.cycleTab(captured, step) }
   }
 
   /**

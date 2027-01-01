@@ -1,44 +1,10 @@
 /** Sidebar-owned commands resolved against the currently mounted page. */
 import type { Shortcuts, ShortcutBinding, ShortcutCommandId } from '@deepseek-ai/dsh-client-shortcuts/client'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-locale/client'
-import { closeTopModal, modalSelector, observeComposition } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { closeTopModal } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { SidebarRightController } from './service.ts'
 import type { SidebarRightTarget } from './focus.ts'
 import type {} from './locales.ts'
-
-/**
- * Intercept the two enabled Desktop gestures before xterm writes them to the PTY.
- * @param document - document hosting the sidebar and terminal textarea.
- * @param shortcuts - live command catalog, including user overrides.
- * @param sidebar - owner of the currently mounted sidebar.
- * @returns disposer for the capture listener and composition guard.
- */
-export function observeTerminalTabCycle(document: Document, shortcuts: Pick<Shortcuts, 'catalog'>,
-  sidebar: SidebarRightController): () => void {
-  const composition = observeComposition(document)
-  const keydown = (event: KeyboardEvent): void => {
-    if (composition.guards(event) || event.defaultPrevented || event.code !== 'Tab' || !event.ctrlKey
-      || event.altKey || event.metaKey || event.getModifierState('AltGraph')) return
-    const element = event.target
-    if (!(element instanceof Element) || !element.closest('.xterm') || document.querySelector(modalSelector)) return
-    // Only enabled single-key bindings have an aria value. A cleared or conflicting
-    // binding must leave terminal input alone, and swapping directions must work.
-    const id = shortcuts.catalog.getSnapshot().find(({ aria, binding }) => aria !== undefined && binding?.code === event.code
-      && binding.modifiers.length === (event.shiftKey ? 2 : 1) && binding.modifiers.includes('control')
-      && binding.modifiers.includes('shift') === event.shiftKey)?.id
-    if (id !== 'sidebar.tab.next' && id !== 'sidebar.tab.previous') return
-    const target = sidebar.focusedTarget(element)
-    if (target === undefined) return
-    event.preventDefault()
-    event.stopPropagation()
-    if (!event.repeat) sidebar.cycleTab(target, id === 'sidebar.tab.next' ? 1 : -1)
-  }
-  document.addEventListener('keydown', keydown, true)
-  return () => {
-    document.removeEventListener('keydown', keydown, true)
-    composition.dispose()
-  }
-}
 
 /**
  * Register the sidebar commands over the controller used by its visible controls.
@@ -127,25 +93,6 @@ export function registerSidebarShortcuts(shortcuts: Pick<Shortcuts, 'register' |
         return { status: 'handled', run: () => {
           if (target === undefined || sidebar.isTargetCurrent(target)) closeWindow()
         } }
-      },
-    }))
-  }
-  // Tab cycling stays local: native interception would take Ctrl+Tab from every
-  // other surface, while this command only acts on the focused sidebar pane and
-  // leaves the gesture alone everywhere else.
-  for (const step of [1, -1] as const) {
-    const binding: ShortcutBinding = { code: 'Tab', modifiers: step === 1 ? ['control'] : ['control', 'shift'] }
-    disposers.push(shortcuts.register({
-      id: (step === 1 ? 'sidebar.tab.next' : 'sidebar.tab.previous') as ShortcutCommandId,
-      label: () => t(step === 1 ? 'command.nextTab' : 'command.previousTab'),
-      aliases: step === 1 ? ['next tab', 'sidebar tab'] : ['previous tab', 'sidebar tab'],
-      defaults: { 'desktop:macos': binding, 'desktop:windows': binding, 'desktop:linux': binding },
-      regions: ['page', 'editable'], modals: [],
-      dispatch: 'local',
-      resolve: ({ target: element }) => {
-        const target = sidebar.focusedTarget(element)
-        if (target === undefined) return { status: 'pass' }
-        return { status: 'handled', run: () => { sidebar.cycleTab(target, step) } }
       },
     }))
   }

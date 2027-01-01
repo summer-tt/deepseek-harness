@@ -197,7 +197,7 @@ describe('web e2e: shortcut reference', () => {
       const toggleLabel = locale === 'zh-CN' ? '展开／收起左侧栏' : 'Toggle left sidebar'
       for (const query of [locale === 'zh-CN' ? '左侧栏' : 'toggle left', 'tgllft', 'toggle left sidebar']) {
         await page.getByRole('searchbox').fill(query)
-        const matches = query === '左侧栏' ? [toggleLabel, '聚焦左侧栏'] : [toggleLabel]
+        const matches = [toggleLabel]
         expect(await rows.count()).toBe(matches.length)
         for (const name of matches) expect(await rows.getByText(name, { exact: true }).count()).toBe(1)
       }

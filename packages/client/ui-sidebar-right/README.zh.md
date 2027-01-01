@@ -56,7 +56,7 @@ kind: "package-reference"
 
 快捷键速查包含右侧栏切换、分栏和面板全屏命令，对应控件显示同一份有效键位。分栏与全屏要求焦点位于可见的停靠分栏内；焦点在聊天区时不可用。不可分栏时控件仍可见，可聚焦的提示显示当前键位，并说明分栏数量上限或宽度要求。文件、浏览器和终端提供者分别注册自己的命令。开始页按钮内以无背景文字显示有效快捷键，不额外弹出重复提示。
 
-另有两条命令 `sidebar.tab.next` 与 `sidebar.tab.previous`，选中焦点所在分栏标签条上的相邻页面，到两端时回绕。它们是仅限 Desktop 的 local 命令，默认键位为 `Ctrl+Tab` 与 `Ctrl+Shift+Tab`，只在可见侧栏分栏持有焦点时生效，Web 不声明默认键位。焦点在侧栏之外时不接管该按键。只有一个页面的分栏与浮窗仍会接管该按键并阻止浏览器默认的焦点遍历，但页面不变。
+标签页切换命令 `sidebar.tab.next` 与 `sidebar.tab.previous` 由 Keyboard Navigator 提供，它通过 [`ctx.sidebarRight.prepareTabCycle`](#ctxsidebarright) 注册这两条命令并处理聚焦的 Desktop 终端按键。未安装该插件时这两条命令不存在，单独按 `Tab` 仍会到达终端。
 
 面板隐藏时，会话 header 角落席位里的一个按钮（`conversation.session.header.corner`，在工具组右缘之外，与 Session 日志控件齐平）是回去的路。它的图形是左侧 sidebar 折叠图标的镜像。它使用公共紧凑 Button，与相邻更多操作按钮共用圆角和 hover 底色。它与面板共用一个存储（slot 运行时允许两个同作用域席位共用一个 handle）。在标准 prop [`useMobile`](../ui-responsive/README.zh.md) 报告的移动设备上，面板展开时按钮保持挂载、隐藏并禁用，保留 header 占位，使标题与工具组在覆盖层滑动时不发生位移。在桌面设备上，面板显示时按钮不渲染，角落席位随之收起，不受窗口宽度或手动全屏模式影响。于是折叠的 Sidebar 不花会话区任何代价：没有轨条、没有宽度，转录的滚动条留在列的边缘。没有会话就没有按钮也没有面板。
 
@@ -107,6 +107,8 @@ tab 类型分两阶段注册，随包发布的引导类型走的正是别的包�
 `close(tabId)` 关闭一个 tab；`hide(tabId)` 关闭浮动 tab 或收起其停靠列；`active()` 读取活动 tab。`isExpanded()` 与 `toggleExpanded()` 读取并驱动该列的展开；`isFullscreen()`、`enterFullscreen()` 与 `exitFullscreen()` 读取已展开面板当前是否处于全屏（显式全屏或窄视口自动全屏）、进入全屏（收起时一并展开）以及退出全屏展示；`toggleFullscreen(target)` 对捕获的停靠分栏执行面板控件的显示模式操作。布局操作供以编程方式安排该列的调用方使用，每个都像它替代的手势一样被记录：`focus(tabId)` 聚焦一个 tab 及其格；`split(paneId?)` 在与 tab 条控件相同的格预算与空间规则下分栏一个停靠格（默认活跃格），返回新格的 id，做不到时返回 `undefined`——且不记录任何东西；`float(tabId, rect?)` 把停靠 tab 浮出为浮窗；`dock(paneId)` 把浮窗放回活跃停靠格并展开该列，与浮窗的收回控件一致。不存在的 tab 或格、或已处于调用目标状态的，都原样不动。该接口只暴露操作：没有布局快照、没有操作日志、没有按地址查找。`_undo()` / `_redo()` 步进屏幕上停靠面的历史；它们是 `@internal`——序列没有面向用户的控件，这两个只为测试存在。命令通过屏幕上会话已采用的 store 作用于该会话；没有会话在屏幕上、或运行时尚未创建它的 store 时，命令 throw，而不是写进一个没人绘制的面里。`mounted` 是「屏幕上的会话」的可观察值：Conversation 占据主栏时为选中的会话，全局面板替代它或没有选中会话时为 `undefined`。插件从会话选择与 `ctx.layout.panelInfo` 推导它，它在 React 渲染引起变化的那次更新之前就已改变，因此同一次提交里渲染的组件读到的是到来的会话，并可以在自己的 effect 里对它行动：框架在同一轮渲染里渲染该会话的席位，席位随之创建它的 store。席位从不发布它；每个席位只上报它渲染时依据的事实：停靠套件测得的空间，`split` 与 `preferNewPane` 把它用于该会话的分栏（未测量的分栏视为有空间）；以及框架宽度是否让面板自动全屏，全屏命令据此执行。计划审阅的自动打开通过绑定的 hook 读取 `mounted`。
 
 `focusedTarget(element?)` 解析当前 DOM 分栏和标签页，也接受嵌入 iframe；焦点位于外部时不返回页面。`commandTarget(element?)` 另外允许外部打开动作使用屏幕上会话的活动停靠分栏。捕获值包含 occurrence 和导航版本；`isTargetCurrent(target)` 拒绝会话变更、已移动或重新打开的标签页，以及期间发生的导航。焦点和指针激活独立于持久化的布局选择。
+
+`prepareTabCycle(target, step)` 在 `ISidebarRight` 上声明为可选方法；本包实现了它。它解析持有 `target`（包括嵌入 iframe）的可见侧栏分栏，返回同步动作；该动作在执行前复核捕获的 Session、分栏、标签 occurrence 与导航记录，再选中该分栏标签条上的相邻页面并在两端回绕。焦点在可见侧栏分栏之外时返回 `undefined`；只有一个页面的分栏与浮窗捕获返回不改变页面的动作。
 
 <a id="the-tab-domain"></a>
 ## Tab 域
@@ -159,7 +161,6 @@ root 作用域的 `sidebar.right.tab.guide.actions` list 有注册项时，引�
 - **未暴露撤销。** 记录的序列只能通过 `@internal` 服务方法步进；产品控件是有意缺席的。
 - **标题在打开时固定。** 类型的 `title(address)` 被捕获进记录；会变的标题只来自可选的标题席位。
 - **没有内容导航栈。** 后退回放的是布局操作；编辑器式的「已访问内容」前进/后退尚未构建。
-- **标签页切换是 Desktop 本地输入。** 焦点位于侧栏终端时，侧栏会在 xterm 之前处理已绑定到切页命令的 `Ctrl+Tab` 和 `Ctrl+Shift+Tab`。即使可写终端自动获得焦点，也可以继续切页。长按只切换一次，两组切页键都不会向终端发送输入。单独按 `Tab` 仍可使用 shell 补全。菜单打开时优先处理按键。弹窗打开时无法切页，焦点位于 page 区域时弹窗会吞掉按键，焦点位于输入框时由编辑器处理。Web 不声明默认键位。
 
 <a id="dev-note"></a>
 ### 开发备注

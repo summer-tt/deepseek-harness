@@ -11,13 +11,11 @@
  * values, such as every language of a localized title. Both key kinds ignore
  * case, width (NFKC), U+0300–U+036F diacritics, and the stroke of letters such
  * as `ł` and `ø`. Matching requires every whitespace-separated query term to
- * match some key of the item. Optional `pinyin` keys match the readings of
- * consecutive Han characters, starting at any syllable.
+ * match some key of the item.
  *
  * Each term scores by its best tier: a fuzzy-key prefix, then a fuzzy-key
- * substring, then a pinyin prefix or other pinyin spelling, then a fuzzy
- * subsequence ordered by fuzzysort score, then a substring-key hit, then
- * pinyin initials. Equal scores keep the build order, so a term that
+ * substring, then a fuzzy subsequence ordered by fuzzysort score, then a
+ * substring-key hit. Equal scores keep the build order, so a term that
  * prefixes every name leaves the list in product order.
  *
  * @module @deepseek-ai/dsh-util-text-search
@@ -26,9 +24,7 @@
 import fuzzysort from 'fuzzysort'
 import type { Prepared } from 'fuzzysort'
 import type { LocalizedText } from '@deepseek-ai/dsh-package-manifest'
-import { HAN_RUN, matchPinyinTerm, pinyinTerm, type PinyinSearchKey, type pinyinSearch } from './pinyin.ts'
 
-export { matchPinyin, pinyinSearch, preparePinyin, type PinyinSearchKey } from './pinyin.ts'
 export {
   isFileSearchPolicy,
   isSessionSearchPolicy,
@@ -50,8 +46,6 @@ export interface SearchKeys {
   readonly fuzzy?: readonly (string | undefined)[]
   /** Longer text and opaque ids matched only as contiguous substrings: descriptions, prompts, paths, UUIDs. */
   readonly substring?: readonly (string | undefined)[]
-  /** Text searched by spelling or initials when the index uses pinyinSearch. Include it in fuzzy for literal search. */
-  readonly pinyin?: readonly (string | undefined)[]
 }
 
 /** Tier bases; a fuzzy subsequence hit adds its fuzzysort score in [0, 1) to its base. */
@@ -59,12 +53,8 @@ const FUZZY_PREFIX = 4
 const FUZZY_SUBSTRING = 3
 const FUZZY_SUBSEQUENCE = 2
 const SUBSTRING = 1
-// Use the gap above the capped fuzzy score to preserve existing multi-term totals.
+// Cap a fuzzy subsequence below the next tier.
 const MAX_FUZZY_SCORE = 0.99
-const PINYIN_STEP = (FUZZY_SUBSTRING - FUZZY_SUBSEQUENCE - MAX_FUZZY_SCORE) / 3
-const PINYIN_PREFIX = FUZZY_SUBSTRING - PINYIN_STEP
-const PINYIN_CONTAINS = PINYIN_PREFIX - PINYIN_STEP
-const PINYIN_INITIALS = 0.5
 
 /**
  * Every language of a localized value.
@@ -161,116 +151,22 @@ interface PreparedName {
   readonly tails: Map<number, Prepared>
 }
 
-/** One Han run shared across values. Undefined is untried, null has no reading. */
-interface LazyPinyin {
-  readonly text: string
-  readonly converter: typeof pinyinSearch
-  key: PinyinSearchKey | null | undefined
-}
-
-/** The same Han run can begin one title and appear later in another. */
-interface PinyinPart {
-  readonly prefix: boolean
-  readonly run: LazyPinyin
-}
-
-interface PreparedTitle {
-  readonly text: string
-  readonly parts: readonly PinyinPart[]
-  tokens?: readonly string[]
-}
-
-/** Called only after ordinary matching has prepared every Han run in this title. */
-function titleTokens(title: PreparedTitle): string[] {
-  const tokens: string[] = []
-  const addWords = (text: string) => {
-    for (const word of text.matchAll(/[a-z]+/giu)) tokens.push(word[0].toLowerCase())
-  }
-  let offset = 0
-  for (const { run } of title.parts) {
-    const start = title.text.indexOf(run.text, offset)
-    addWords(title.text.slice(offset, start))
-    offset = start + run.text.length
-    const chars = Array.from(run.text)
-    for (const { starts, full } of run.key ?? []) {
-      for (const [i, at] of starts.entries()) {
-        // The dictionary defaults to zhong for 重连. Keep the original search intact.
-        const reconnect = chars[i] === '重' && chars[i + 1] === '连'
-        tokens.push(reconnect ? 'chong' : full.slice(at, starts[i + 1]))
-      }
-    }
-  }
-  addWords(title.text.slice(offset))
-  return tokens
-}
-
-/** Keep every possible segmentation, consuming a token at most once. Only the last may be partial. */
-function orderedSpelling(title: PreparedTitle, term: string): boolean {
-  const tokens = title.tokens ??= titleTokens(title)
-  const reachable = [true]
-  let last = 0
-  for (const token of tokens) {
-    for (let at = last; at >= 0; at--) {
-      if (!reachable[at] || term[at] !== token[0]) continue
-      const end = at + token.length
-      if (end >= term.length) {
-        if (token.startsWith(term.slice(at))) return true
-      } else if (term.startsWith(token, at)) {
-        reachable[end] = true
-        last = Math.max(last, end)
-      }
-    }
-  }
-  return false
-}
-
 /** One item's keys prepared at build. */
 interface PreparedKeys {
   readonly fuzzy: readonly PreparedName[]
   readonly substring: readonly string[]
-  readonly pinyin: readonly PinyinPart[] | undefined
-  readonly title: PreparedTitle | undefined
 }
 
 /** One query term in the forms the tiers compare. */
 interface Term {
   readonly stripped: string
   readonly folded: string
-  readonly pinyin: string | undefined
 }
 
 /** Prepared key strings of one index, by original string; an update reuses the entries its items still use. */
 interface Preparations {
   readonly fuzzy: Map<string, PreparedName>
   readonly substring: Map<string, string>
-  readonly pinyin: Map<string, PreparedTitle>
-  readonly runs: Map<string, LazyPinyin>
-  readonly converter: typeof pinyinSearch | undefined
-}
-
-/** Retain only the runs still referenced by the new list, including those in unchanged titles. */
-function prepareParts(value: string, reuse: Preparations | undefined, into: Preparations): readonly PinyinPart[] {
-  if (!into.converter) {
-    throw /* plain-error: A caller supplying pinyin keys must supply the converter. */ new TypeError(
-      'Pass pinyinSearch to TextSearchIndex when using pinyin keys',
-    )
-  }
-  if (PRINTABLE_ASCII.test(value)) return []
-  const existing = into.pinyin.get(value) ?? reuse?.pinyin.get(value)
-  if (existing) {
-    for (const { run } of existing.parts) into.runs.set(run.text, run)
-    into.pinyin.set(value, existing)
-    return existing.parts
-  }
-  const parts: PinyinPart[] = []
-  for (const match of value.matchAll(HAN_RUN)) {
-    const text = match[0]
-    const run = into.runs.get(text) ?? reuse?.runs.get(text) ?? { text, converter: into.converter, key: undefined }
-    into.runs.set(text, run)
-    parts.push({ prefix: match.index === 0, run })
-  }
-  into.pinyin.set(value, { text: value, parts })
-  return parts
 }
 
 /**
@@ -296,12 +192,7 @@ function prepareKeys(keys: SearchKeys, reuse: Preparations | undefined, into: Pr
     into.substring.set(value, folded)
     return [folded]
   })
-  // A single title can reuse its parts array directly, including across updates.
-  let pinyin: readonly PinyinPart[] | undefined
-  if (keys.pinyin?.length === 1 && keys.pinyin[0]) pinyin = prepareParts(keys.pinyin[0], reuse, into)
-  else if (keys.pinyin) pinyin = keys.pinyin.flatMap(value => value ? prepareParts(value, reuse, into) : [])
-  const title = keys.pinyin?.length === 1 && keys.pinyin[0] ? into.pinyin.get(keys.pinyin[0]) : undefined
-  return { fuzzy, substring, pinyin, title }
+  return { fuzzy, substring }
 }
 
 /** Prepare every item's keys. */
@@ -309,12 +200,11 @@ function build<T>(
   items: readonly T[],
   keys: (item: T) => SearchKeys,
   reuse: Preparations | undefined,
-  converter: typeof pinyinSearch | undefined,
 ): {
   readonly keys: readonly PreparedKeys[]
   readonly preparations: Preparations
 } {
-  const preparations: Preparations = { fuzzy: new Map(), substring: new Map(), pinyin: new Map(), runs: new Map(), converter }
+  const preparations: Preparations = { fuzzy: new Map(), substring: new Map() }
   return { keys: items.map(item => prepareKeys(keys(item), reuse, preparations)), preparations }
 }
 
@@ -380,17 +270,6 @@ function termScore(term: Term, keys: PreparedKeys): number | undefined {
   for (const text of keys.substring) {
     if (text.includes(term.folded)) take(SUBSTRING)
   }
-  if (term.pinyin && keys.pinyin && (best === undefined || best < FUZZY_SUBSTRING)) {
-    for (const { run, prefix } of keys.pinyin) {
-      if (run.key === undefined) run.key = run.converter.prepare(run.text) ?? null
-      if (run.key === null) continue
-      const hit = matchPinyinTerm(run.key, term.pinyin)
-      if (!hit) continue
-      if (hit.kind === 'initials') take(PINYIN_INITIALS)
-      else if (prefix && hit.prefix) return PINYIN_PREFIX
-      else take(PINYIN_CONTAINS)
-    }
-  }
   return best
 }
 
@@ -411,11 +290,9 @@ export class TextSearchIndex<T> {
    * Prepare every key of every item.
    * @param items - candidates in their display order, which ties keep.
    * @param keys - the search text of one item, called once per item here.
-   * @param converter - pass `pinyinSearch` to prepare readings on demand across searches and updates.
-   * Without it, supplying a nonempty pinyin key throws.
    */
-  constructor(items: readonly T[], keys: (item: T) => SearchKeys, converter?: typeof pinyinSearch) {
-    const built = build(items, keys, undefined, converter)
+  constructor(items: readonly T[], keys: (item: T) => SearchKeys) {
+    const built = build(items, keys, undefined)
     this.#items = items
     this.#keys = built.keys
     this.#preparations = built.preparations
@@ -432,7 +309,7 @@ export class TextSearchIndex<T> {
    */
   update(items: readonly T[], keys: (item: T) => SearchKeys): TextSearchIndex<T> {
     const next = new TextSearchIndex<T>([], keys)
-    const built = build(items, keys, this.#preparations, this.#preparations.converter)
+    const built = build(items, keys, this.#preparations)
     next.#items = items
     next.#keys = built.keys
     next.#preparations = built.preparations
@@ -447,48 +324,43 @@ export class TextSearchIndex<T> {
    * score first and build order on ties.
    */
   search(query: string): readonly T[] {
-    const ranked = this.#matches(query, false)
+    const ranked = this.#matches(query)
     if (!ranked) return this.#items
     return ranked.map(entry => this.#items[entry.index] as T)
   }
 
   /**
-   * Match a single pinyin title per item, allowing ordered syllables and English words.
-   * @param query - input for title discovery.
-   * @returns ranked matches, flagging weaker matches for sorting before truncation.
+   * Match items like {@link TextSearchIndex.search} for a title-ranked caller.
+   * @param query - search text.
+   * @returns native matches in score order, each flagged `skipped: false` so a
+   * caller can sort policy matches that flag weaker hits before truncation; a
+   * blank query returns every item with `skipped: false`.
    */
   searchTitles(query: string): readonly { item: T; skipped: boolean }[] {
-    const matches = this.#matches(query, true)
+    const matches = this.#matches(query)
     if (!matches) return this.#items.map(item => ({ item, skipped: false }))
-    return matches.map(({ index, skipped }) => ({ item: this.#items[index] as T, skipped }))
+    return matches.map(({ index }) => ({ item: this.#items[index] as T, skipped: false }))
   }
 
-  #matches(query: string, titles: boolean) {
+  #matches(query: string) {
     // A term made only of combining marks folds to nothing and constrains nothing.
     const terms = query.trim().split(/\s+/u)
       .map((term): Term => ({
         stripped: strip(term), folded: fold(term),
-        pinyin: this.#preparations.converter ? pinyinTerm(term) : undefined,
       }))
       .filter(term => term.folded !== '')
     if (terms.length === 0) return undefined
-    const ranked: { readonly index: number; readonly score: number; readonly skipped: boolean }[] = []
+    const ranked: { readonly index: number; readonly score: number }[] = []
     this.#keys.forEach((itemKeys, index) => {
       let score = 0
-      let skipped = false
       for (const term of terms) {
         const hit = termScore(term, itemKeys)
-        if (hit !== undefined) {
-          score += hit
-          continue
-        }
-        if (!titles || !itemKeys.title || !term.pinyin || term.pinyin.length < 4) return
-        if (!orderedSpelling(itemKeys.title, term.pinyin)) return
-        skipped = true
+        if (hit === undefined) return
+        score += hit
       }
-      ranked.push({ index, score, skipped })
+      ranked.push({ index, score })
     })
-    ranked.sort((left, right) => Number(left.skipped) - Number(right.skipped) || right.score - left.score || left.index - right.index)
+    ranked.sort((left, right) => right.score - left.score || left.index - right.index)
     return ranked
   }
 }

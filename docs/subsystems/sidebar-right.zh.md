@@ -97,6 +97,8 @@ export function apply(ctx: Context): void {
 
 `focusedTarget(element?)` 从实时 DOM 焦点（包括内嵌 iframe）捕获可见页面；侧栏外部或过期的侧栏标记不产生目标。`commandTarget(element?)` 还允许侧栏外部发起的打开操作使用已挂载 Session 的活动停靠窗格。`SidebarRightTarget` 捕获 Session、窗格、host、tab occurrence 和导航 revision。`isTargetCurrent(target)` 在执行前检查这些身份，因此重新打开记录或再次导航都会使已捕获的动作失效；它不会改为操作其他页面。关闭与落位结果见[控制器方法](../../packages/client/ui-sidebar-right/src/client/service.ts)。
 
+处理键盘导航时，先检查 `ctx.sidebarRight.prepareTabCycle` 是否可用，再在当前按键分派中执行[焦点所在窗格的切换操作](../../packages/client/ui-sidebar-right/README.zh.md)。如果返回 `undefined`，则让原目标继续处理按键。
+
 ## Slot 与 owner props
 
 Sidebar 声明四个扩展 slot；其文档 tab 另行声明下表中的 keyed 文档正文 slot（[层级](slots.zh.md)）。

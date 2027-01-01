@@ -31,8 +31,7 @@
   "license": "MIT",
   "dependencies": {
     "@deepseek-ai/dsh-package-manifest": "workspace:*",
-    "fuzzysort": "4.0.2",
-    "pinyin-pro": "3.29.5"
+    "fuzzysort": "4.0.2"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "workspace:~"

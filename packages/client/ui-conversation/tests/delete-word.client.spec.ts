@@ -1,18 +1,18 @@
 // @vitest-environment jsdom
-/** Backward word deletion on a mounted composer through conversationNavigation and the real Lexical editor. */
+/** Backward word deletion transactions on a mounted composer through conversationNavigation and the real Lexical editor. */
 import type { ISessions } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { LexicalCommand, LexicalEditor } from 'lexical'
 import {
   $getSelection, $isRangeSelection, $nodesOfType, REDO_COMMAND, UNDO_COMMAND,
 } from 'lexical'
-import { describe, expect, it, onTestFinished } from 'vitest'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import type { ReferenceInsert } from '../src/client/contract/draft-editor.ts'
 import type { CommandClaim } from '../src/client/contract/input.ts'
 import { createConversationNavigation } from '../src/client/conversation-navigation.ts'
 import type { ConversationNavigation } from '../src/client/conversation-navigation.ts'
 import { ReferenceChipNode } from '../src/client/input/editor/chip-node.tsx'
 import { CommandChipNode } from '../src/client/input/editor/command-chip-node.tsx'
-import { deleteWordBackward } from '../src/client/input/editor/delete-word.ts'
+import { deleteBackwardBy } from '../src/client/input/editor/delete-word.ts'
 import { $composerLayout, $detectOffsetOfPoint } from '../src/client/input/editor/projection.ts'
 import { QuoteNode } from '../src/client/input/editor/QuoteNode.tsx'
 import { DraftEditorRuntime } from '../src/client/input/editor/runtime.ts'
@@ -34,22 +34,46 @@ const FILE_REFERENCE: ReferenceInsert = {
 }
 
 type SelectionDirection = 'forward' | 'backward'
+type PreviousStart = (text: string, end: number) => number
+
+/** Policy returning a Promise despite the synchronous contract, to exercise runtime validation. */
+const asyncStart = (() => Promise.resolve(6)) as never
 
 /** Sessions double that fails when the editor operation touches a Session. */
 function blockedSessions(): ISessions {
   return new Proxy({} as ISessions, {
     get: (_target, property) => {
-      throw new Error(`deleteWordBackward read sessions.${String(property)}`)
+      throw new Error(`deleteBackwardBy read sessions.${String(property)}`)
     },
   })
 }
 
+/** Policy stub that always reports one fixed UTF-16 start offset. */
+function fixedStart(start: number): PreviousStart {
+  return () => start
+}
+
+/** Simple whitespace boundary stub for multi-step transactions; never a production segmenter. */
+function previousSpaceStart(text: string, end: number): number {
+  const before = text.slice(0, end).replace(/ +$/u, '')
+  return before.lastIndexOf(' ') + 1
+}
+
+/** Cursor-keyed policy stub for the `/goal 发布` command-chip sequence. */
+function commandChipStart(_text: string, end: number): number {
+  if (end === 4) return 2
+  if (end === 2 || end === 1) return 0
+  return end
+}
+
 /** Call the optional service method while keeping its receiver and failing loudly when assembly omitted it. */
-function callDeleteWord(service: ConversationNavigation, target: Element, repeat: boolean): boolean {
-  if (service.deleteWordBackward === undefined) {
-    throw new Error('conversationNavigation.deleteWordBackward is unavailable')
+function callDeleteBackwardBy(
+  service: ConversationNavigation, target: Element, repeat: boolean, previousStart: PreviousStart,
+): boolean {
+  if (service.deleteBackwardBy === undefined) {
+    throw new Error('conversationNavigation.deleteBackwardBy is unavailable')
   }
-  return service.deleteWordBackward(target, repeat)
+  return service.deleteBackwardBy(target, repeat, previousStart)
 }
 
 interface EditorBench {
@@ -57,7 +81,7 @@ interface EditorBench {
   readonly editor: LexicalEditor
   readonly runtime: DraftEditorRuntime
   readonly service: ConversationNavigation
-  deleteWord(repeat?: boolean, target?: Element): boolean
+  deleteBy(previousStart: PreviousStart, repeat?: boolean, target?: Element): boolean
   detect(): string
   clip(): string
   caret(): number | null
@@ -69,7 +93,7 @@ interface EditorBench {
 
 /** Mount one real DraftEditorRuntime on a contenteditable composer root with a focused DOM selection. */
 function mountEditor(
-  service: ConversationNavigation = createConversationNavigation(blockedSessions(), deleteWordBackward).service,
+  service: ConversationNavigation = createConversationNavigation(blockedSessions(), deleteBackwardBy).service,
 ): EditorBench {
   // jsdom has no Range geometry; these cases observe selection and focus, not scrolling.
   const geometry = Object.getOwnPropertyDescriptor(Range.prototype, 'getBoundingClientRect')
@@ -138,7 +162,8 @@ function mountEditor(
     editor,
     runtime,
     service,
-    deleteWord: (repeat = false, target = root) => callDeleteWord(service, target, repeat),
+    deleteBy: (previousStart, repeat = false, target = root) =>
+      callDeleteBackwardBy(service, target, repeat, previousStart),
     detect: () => read().detect,
     clip: () => read().clip,
     caret: () => read().caret,
@@ -156,48 +181,70 @@ function seedCommand(bench: EditorBench, text: string): void {
   expect(bench.runtime.insertCommand({ start: 0, end: 5 }, GOAL_CLAIM, ' ')).toBe(true)
 }
 
-describe('conversationNavigation.deleteWordBackward', () => {
+/** Assert one rejected deletion leaves the draft, clipboard projection, caret, and focus untouched. */
+function expectRejected(bench: EditorBench, previousStart: PreviousStart): void {
+  const before = { detect: bench.detect(), clip: bench.clip(), caret: bench.caret() }
+  expect(bench.deleteBy(previousStart)).toBe(false)
+  expect(bench.detect()).toBe(before.detect)
+  expect(bench.clip()).toBe(before.clip)
+  expect(bench.caret()).toBe(before.caret)
+  expect(document.activeElement).toBe(bench.root)
+}
+
+describe('conversationNavigation.deleteBackwardBy', () => {
   it('is assembled only when the editor operation is supplied', () => {
-    expect(createConversationNavigation(blockedSessions()).service.deleteWordBackward).toBeUndefined()
+    const absent = createConversationNavigation(blockedSessions()).service
+    expect('deleteBackwardBy' in absent).toBe(false)
+    expect('deleteWordBackward' in absent).toBe(false)
+
+    const present = createConversationNavigation(blockedSessions(), deleteBackwardBy).service
+    expect(typeof present.deleteBackwardBy).toBe('function')
+    expect('deleteWordBackward' in present).toBe(false)
   })
 
   it.each([
-    { draft: 'foo bar   |baz', result: 'foo |baz' },
-    { draft: '检查 src/client/index.ts|', result: '检查 |' },
-    { draft: 'git commit --no-verify|', result: 'git commit |' },
-    { draft: '分析日志|', result: '分析|' },
-    { draft: '检查composer|', result: '检查|' },
-    { draft: 'hello👩‍💻|', result: 'hello|' },
-  ])('deletes one unit for $draft', ({ draft, result }) => {
+    { draft: 'alpha beta', caret: 10, start: 6, result: 'alpha ', next: 6 },
+    { draft: '检查 src/client/index.ts', caret: 22, start: 3, result: '检查 ', next: 3 },
+    { draft: '分析日志', caret: 4, start: 2, result: '分析', next: 2 },
+  ])('deletes the detect span chosen by the policy for $draft', ({ draft, caret, start, result, next }) => {
     const bench = mountEditor()
-    const caret = draft.indexOf('|')
-    bench.seed(draft.slice(0, caret) + draft.slice(caret + 1))
+    const previousStart = vi.fn(fixedStart(start))
+    bench.seed(draft)
     bench.select(caret)
-    expect(bench.deleteWord()).toBe(true)
-    expect(bench.detect()).toBe(result.replace('|', ''))
-    expect(bench.caret()).toBe(result.indexOf('|'))
+    expect(bench.deleteBy(previousStart)).toBe(true)
+    expect(bench.detect()).toBe(result)
+    expect(bench.clip()).toBe(result)
+    expect(bench.caret()).toBe(next)
     expect(document.activeElement).toBe(bench.root)
+    expect(previousStart).toHaveBeenCalledOnce()
+    expect(previousStart).toHaveBeenCalledWith(draft, caret)
   })
 
-  it.each(['forward', 'backward'] as const)('removes a %s selection instead of the adjacent word', (direction) => {
+  it.each(['forward', 'backward'] as const)('removes a %s selection instead of consulting the policy', (direction) => {
     const bench = mountEditor()
+    const previousStart = vi.fn(fixedStart(0))
     bench.seed('alpha beta gamma')
     bench.select(6, 10, direction)
     const dom = document.getSelection()
     expect(dom?.rangeCount).toBe(1)
     expect(dom?.anchorOffset).toBe(direction === 'backward' ? 10 : 6)
     expect(dom?.focusOffset).toBe(direction === 'backward' ? 6 : 10)
-    expect(bench.deleteWord()).toBe(true)
+    expect(bench.deleteBy(previousStart)).toBe(true)
+    expect(previousStart).not.toHaveBeenCalled()
     expect(bench.detect()).toBe('alpha  gamma')
     expect(bench.caret()).toBe(6)
     expect(document.activeElement).toBe(bench.root)
+    bench.undo()
+    expect(bench.detect()).toBe('alpha beta gamma')
   })
 
-  it.each(['forward', 'backward'] as const)('removes a %s selection across lines', (direction) => {
+  it.each(['forward', 'backward'] as const)('removes a %s selection across lines without consulting the policy', (direction) => {
     const bench = mountEditor()
+    const previousStart = vi.fn(fixedStart(0))
     bench.seed('one\ntwo\nthree')
     bench.select(1, 8, direction)
-    expect(bench.deleteWord()).toBe(true)
+    expect(bench.deleteBy(previousStart)).toBe(true)
+    expect(previousStart).not.toHaveBeenCalled()
     expect(bench.detect()).toBe('othree')
     expect(bench.caret()).toBe(1)
   })
@@ -206,13 +253,13 @@ describe('conversationNavigation.deleteWordBackward', () => {
     const bench = mountEditor()
     bench.seed('alpha beta gamma')
     bench.select(16)
-    expect(bench.deleteWord()).toBe(true)
+    expect(bench.deleteBy(previousSpaceStart)).toBe(true)
     expect(bench.detect()).toBe('alpha beta ')
     expect(bench.caret()).toBe(11)
-    expect(bench.deleteWord()).toBe(true)
+    expect(bench.deleteBy(previousSpaceStart)).toBe(true)
     expect(bench.detect()).toBe('alpha ')
     expect(bench.caret()).toBe(6)
-    expect(bench.deleteWord()).toBe(true)
+    expect(bench.deleteBy(previousSpaceStart)).toBe(true)
     expect(bench.detect()).toBe('')
     expect(bench.caret()).toBe(0)
 
@@ -235,18 +282,18 @@ describe('conversationNavigation.deleteWordBackward', () => {
     const start = mountEditor()
     start.seed('alpha')
     start.select(0)
-    expect(start.deleteWord()).toBe(true)
+    expect(start.deleteBy(fixedStart(0))).toBe(true)
     expect(start.detect()).toBe('alpha')
     expect(start.caret()).toBe(0)
 
     const bench = mountEditor()
     bench.seed('alpha beta')
     bench.select(10)
-    expect(bench.deleteWord()).toBe(true)
+    expect(bench.deleteBy(previousSpaceStart)).toBe(true)
     expect(bench.detect()).toBe('alpha ')
     bench.select(0)
-    expect(bench.deleteWord()).toBe(true)
-    expect(bench.deleteWord()).toBe(true)
+    expect(bench.deleteBy(fixedStart(0))).toBe(true)
+    expect(bench.deleteBy(fixedStart(0))).toBe(true)
     expect(bench.detect()).toBe('alpha ')
     expect(bench.caret()).toBe(0)
     bench.undo()
@@ -254,23 +301,19 @@ describe('conversationNavigation.deleteWordBackward', () => {
     expect(bench.caret()).toBe(10)
   })
 
-  it('treats indentation and a leading newline as separate steps', () => {
-    const newline = mountEditor()
-    newline.seed('first\nsecond')
-    newline.select(6)
-    expect(newline.deleteWord()).toBe(true)
-    expect(newline.detect()).toBe('firstsecond')
-    expect(newline.caret()).toBe(5)
-
-    const indented = mountEditor()
-    indented.seed('first\n  second')
-    indented.select(8)
-    expect(indented.deleteWord()).toBe(true)
-    expect(indented.detect()).toBe('first\nsecond')
-    expect(indented.caret()).toBe(6)
-    expect(indented.deleteWord()).toBe(true)
-    expect(indented.detect()).toBe('firstsecond')
-    expect(indented.caret()).toBe(5)
+  it('accepts an equal-length policy start without changing text or adding history', () => {
+    const bench = mountEditor()
+    bench.seed('alpha beta gamma')
+    bench.select(16)
+    expect(bench.deleteBy(previousSpaceStart)).toBe(true)
+    expect(bench.detect()).toBe('alpha beta ')
+    bench.select(6)
+    expect(bench.deleteBy(fixedStart(6))).toBe(true)
+    expect(bench.detect()).toBe('alpha beta ')
+    expect(bench.caret()).toBe(6)
+    bench.undo()
+    expect(bench.detect()).toBe('alpha beta gamma')
+    expect(bench.caret()).toBe(16)
   })
 
   it('removes a reference chip with its trailing space as one unit and restores it on undo', () => {
@@ -279,11 +322,15 @@ describe('conversationNavigation.deleteWordBackward', () => {
     bench.select(3)
     expect(bench.runtime.insertReference({ start: 3, end: 3 }, FILE_REFERENCE, '')).toBe(true)
     expect(bench.detect()).toBe(`查看 ${ATOMIC} `)
+    expect(bench.clip()).toBe('查看 @src/client/index.ts ')
     expect(bench.caret()).toBe(5)
     expect(bench.editor.getEditorState().read(() => $nodesOfType(ReferenceChipNode))).toHaveLength(1)
     expect(bench.root.querySelector('[data-composer-chip]')).not.toBeNull()
 
-    expect(bench.deleteWord()).toBe(true)
+    const previousStart = vi.fn(fixedStart(3))
+    expect(bench.deleteBy(previousStart)).toBe(true)
+    expect(previousStart).toHaveBeenCalledOnce()
+    expect(previousStart).toHaveBeenCalledWith(`查看 ${ATOMIC} `, 5)
     expect(bench.detect()).toBe('查看 ')
     expect(bench.clip()).toBe('查看 ')
     expect(bench.caret()).toBe(3)
@@ -307,7 +354,9 @@ describe('conversationNavigation.deleteWordBackward', () => {
     expect(bench.editor.getEditorState().read(() => $nodesOfType(QuoteNode))).toHaveLength(1)
     expect(bench.root.querySelector('[data-composer-quote]')).not.toBeNull()
 
-    expect(bench.deleteWord()).toBe(true)
+    const previousStart = vi.fn(fixedStart(3))
+    expect(bench.deleteBy(previousStart)).toBe(true)
+    expect(previousStart).toHaveBeenCalledWith(`引用 ${ATOMIC} `, 5)
     expect(bench.detect()).toBe('引用 ')
     expect(bench.caret()).toBe(3)
     expect(bench.editor.getEditorState().read(() => $nodesOfType(QuoteNode))).toHaveLength(0)
@@ -326,24 +375,28 @@ describe('conversationNavigation.deleteWordBackward', () => {
     expect(bench.detect()).toBe(`${ATOMIC} 发布`)
     expect(bench.clip()).toBe('/goal 发布')
     bench.select(4)
+    const previousStart = vi.fn(commandChipStart)
     const chip = (): Element | null => bench.root.querySelector('[data-composer-command]')
 
-    expect(bench.deleteWord()).toBe(true)
+    expect(bench.deleteBy(previousStart)).toBe(true)
+    expect(previousStart).toHaveBeenLastCalledWith(`${ATOMIC} 发布`, 4)
+    expect(bench.detect()).toBe(`${ATOMIC} `)
     expect(bench.clip()).toBe('/goal ')
     expect(bench.caret()).toBe(2)
 
-    expect(bench.deleteWord()).toBe(true)
+    expect(bench.deleteBy(previousStart)).toBe(true)
+    expect(previousStart).toHaveBeenLastCalledWith(`${ATOMIC} `, 2)
     expect(bench.clip()).toBe('/goal')
     expect(bench.detect()).toBe(ATOMIC)
     expect(bench.caret()).toBe(1)
     expect(chip()?.hasAttribute('data-selected')).toBe(false)
 
-    expect(bench.deleteWord()).toBe(true)
+    expect(bench.deleteBy(previousStart)).toBe(true)
     expect(bench.clip()).toBe('/goal')
     expect(chip()?.hasAttribute('data-selected')).toBe(true)
     expect(bench.root.hasAttribute('data-composer-chip-selected')).toBe(true)
 
-    expect(bench.deleteWord()).toBe(true)
+    expect(bench.deleteBy(previousStart)).toBe(true)
     expect(bench.clip()).toBe('')
     expect(bench.detect()).toBe('')
     expect(chip()).toBeNull()
@@ -363,21 +416,21 @@ describe('conversationNavigation.deleteWordBackward', () => {
     bench.select(4)
     const chip = (): Element | null => bench.root.querySelector('[data-composer-command]')
 
-    expect(bench.deleteWord(true)).toBe(true)
+    expect(bench.deleteBy(commandChipStart, true)).toBe(true)
     expect(bench.clip()).toBe('/goal ')
-    expect(bench.deleteWord(true)).toBe(true)
+    expect(bench.deleteBy(commandChipStart, true)).toBe(true)
     expect(bench.clip()).toBe('/goal')
-    expect(bench.deleteWord(true)).toBe(true)
+    expect(bench.deleteBy(commandChipStart, true)).toBe(true)
     expect(bench.clip()).toBe('/goal')
     expect(chip()?.hasAttribute('data-selected')).toBe(true)
     expect(bench.root.hasAttribute('data-composer-chip-selected')).toBe(true)
 
-    expect(bench.deleteWord(true)).toBe(true)
-    expect(bench.deleteWord(true)).toBe(true)
+    expect(bench.deleteBy(commandChipStart, true)).toBe(true)
+    expect(bench.deleteBy(commandChipStart, true)).toBe(true)
     expect(bench.clip()).toBe('/goal')
     expect(chip()?.hasAttribute('data-selected')).toBe(true)
 
-    expect(bench.deleteWord(false)).toBe(true)
+    expect(bench.deleteBy(commandChipStart, false)).toBe(true)
     expect(bench.clip()).toBe('')
     expect(bench.detect()).toBe('')
     expect(chip()).toBeNull()
@@ -388,27 +441,28 @@ describe('conversationNavigation.deleteWordBackward', () => {
     expect(bench.service.getSnapshot()).toEqual([])
     bench.seed('home draft')
     bench.select(10)
-    expect(bench.deleteWord()).toBe(true)
+    expect(bench.deleteBy(previousSpaceStart)).toBe(true)
     expect(bench.detect()).toBe('home ')
     expect(bench.caret()).toBe(5)
     expect(document.activeElement).toBe(bench.root)
   })
 
   it('rejects another root, lost focus, an unbound composer, and a detached root', () => {
-    const service = createConversationNavigation(blockedSessions(), deleteWordBackward).service
+    const service = createConversationNavigation(blockedSessions(), deleteBackwardBy).service
     const first = mountEditor(service)
     const second = mountEditor(service)
     first.seed('alpha beta')
     second.seed('gamma delta')
     first.root.focus()
     first.select(10)
+    const policy = fixedStart(6)
 
-    expect(first.deleteWord(false, second.root)).toBe(false)
+    expect(first.deleteBy(policy, false, second.root)).toBe(false)
     expect(first.detect()).toBe('alpha beta')
     expect(second.detect()).toBe('gamma delta')
 
     second.root.focus()
-    expect(first.deleteWord(false, first.root)).toBe(false)
+    expect(first.deleteBy(policy, false, first.root)).toBe(false)
     expect(first.detect()).toBe('alpha beta')
     expect(second.detect()).toBe('gamma delta')
 
@@ -416,7 +470,7 @@ describe('conversationNavigation.deleteWordBackward', () => {
     document.body.append(outside)
     onTestFinished(() => { outside.remove() })
     outside.focus()
-    expect(first.deleteWord()).toBe(false)
+    expect(first.deleteBy(policy)).toBe(false)
     expect(first.detect()).toBe('alpha beta')
 
     const unbound = document.createElement('div')
@@ -428,12 +482,12 @@ describe('conversationNavigation.deleteWordBackward', () => {
     onTestFinished(() => { unbound.remove() })
     unbound.focus()
     window.getSelection()?.collapse(unbound.firstChild ?? unbound, 0)
-    expect(first.deleteWord(false, unbound)).toBe(false)
+    expect(first.deleteBy(policy, false, unbound)).toBe(false)
 
     first.root.focus()
     first.select(10)
     first.root.remove()
-    expect(first.deleteWord()).toBe(false)
+    expect(first.deleteBy(policy)).toBe(false)
     expect(first.detect()).toBe('alpha beta')
   })
 
@@ -449,7 +503,7 @@ describe('conversationNavigation.deleteWordBackward', () => {
     document.body.append(replacement)
     onTestFinished(() => { replacement.remove() })
     bench.editor.setRootElement(replacement)
-    expect(bench.deleteWord(false, bench.root)).toBe(false)
+    expect(bench.deleteBy(fixedStart(5), false, bench.root)).toBe(false)
     expect(bench.detect()).toBe('swap draft')
   })
 
@@ -458,7 +512,7 @@ describe('conversationNavigation.deleteWordBackward', () => {
     aria.seed('alpha beta')
     aria.select(10)
     aria.root.setAttribute('aria-disabled', 'true')
-    expect(aria.deleteWord()).toBe(false)
+    expect(aria.deleteBy(fixedStart(6))).toBe(false)
     expect(aria.detect()).toBe('alpha beta')
     expect(aria.caret()).toBe(10)
 
@@ -467,7 +521,7 @@ describe('conversationNavigation.deleteWordBackward', () => {
     readonly.select(10)
     readonly.root.setAttribute('contenteditable', 'false')
     readonly.editor.setEditable(false)
-    expect(readonly.deleteWord()).toBe(false)
+    expect(readonly.deleteBy(fixedStart(6))).toBe(false)
     expect(readonly.detect()).toBe('alpha beta')
 
     const composing = mountEditor()
@@ -477,7 +531,7 @@ describe('conversationNavigation.deleteWordBackward', () => {
     Object.defineProperty(event, 'timeStamp', { configurable: true, value: 1_000_000 })
     composing.root.dispatchEvent(event)
     expect(composing.editor.isComposing()).toBe(true)
-    expect(composing.deleteWord()).toBe(false)
+    expect(composing.deleteBy(fixedStart(0))).toBe(false)
     expect(composing.detect()).toBe('alpha beta')
     expect(composing.caret()).toBe(5)
   })
@@ -492,15 +546,192 @@ describe('conversationNavigation.deleteWordBackward', () => {
     document.body.append(outside)
     onTestFinished(() => { outside.remove() })
     window.getSelection()?.collapse(outside.firstChild ?? outside, 0)
-    expect(bench.deleteWord()).toBe(false)
+    expect(bench.deleteBy(fixedStart(6))).toBe(false)
     expect(bench.detect()).toBe('alpha beta')
 
     window.getSelection()?.removeAllRanges()
-    expect(bench.deleteWord()).toBe(false)
+    expect(bench.deleteBy(fixedStart(6))).toBe(false)
     expect(bench.detect()).toBe('alpha beta')
 
     bench.select(10)
-    expect(bench.deleteWord()).toBe(true)
+    expect(bench.deleteBy(fixedStart(6))).toBe(true)
     expect(bench.detect()).toBe('alpha ')
+  })
+
+  it('rejects a policy that throws without changing the draft', () => {
+    const bench = mountEditor()
+    bench.seed('alpha beta')
+    bench.select(10)
+    const policy: PreviousStart = () => { throw new Error('policy failed') }
+    expectRejected(bench, policy)
+  })
+
+  it('rejects an asynchronous policy result without changing the draft', () => {
+    const bench = mountEditor()
+    bench.seed('alpha beta')
+    bench.select(10)
+    expectRejected(bench, asyncStart)
+  })
+
+  it.each([
+    ['a fractional start', 1.5],
+    ['NaN', Number.NaN],
+    ['positive infinity', Number.POSITIVE_INFINITY],
+    ['negative infinity', Number.NEGATIVE_INFINITY],
+  ] as const)('rejects %s without changing the draft', (_label, start) => {
+    const bench = mountEditor()
+    bench.seed('alpha beta')
+    bench.select(10)
+    expectRejected(bench, fixedStart(start))
+  })
+
+  it.each([
+    ['a negative start', -1],
+    ['a start past the caret', 11],
+    ['a start past the draft', 99],
+  ] as const)('rejects %s without changing the draft', (_label, start) => {
+    const bench = mountEditor()
+    bench.seed('alpha beta')
+    bench.select(10)
+    expectRejected(bench, fixedStart(start))
+  })
+
+  it.each([
+    { name: 'a combining sequence', draft: 'cafe\u0301', caret: 5, start: 4 },
+    { name: 'a surrogate pair', draft: 'a😀', caret: 3, start: 2 },
+    { name: 'a ZWJ emoji', draft: '👩\u200d💻', caret: 5, start: 3 },
+    { name: 'a regional indicator pair', draft: '🇨🇳', caret: 4, start: 2 },
+  ])('rejects a policy start that splits $name', ({ draft, caret, start }) => {
+    const bench = mountEditor()
+    bench.seed(draft)
+    bench.select(caret)
+    expectRejected(bench, fixedStart(start))
+  })
+
+  it('rejects a range whose caret splits a grapheme', () => {
+    const bench = mountEditor()
+    bench.seed('😀')
+    bench.select(1)
+    expect(bench.caret()).toBe(1)
+    expectRejected(bench, fixedStart(0))
+  })
+
+  it('deletes a whole CRLF line break as one transaction', () => {
+    const bench = mountEditor()
+    bench.seed('abc\r\ndef')
+    bench.select(5)
+    expect(bench.deleteBy(fixedStart(3))).toBe(true)
+    expect(bench.detect()).toBe('abcdef')
+    expect(bench.clip()).toBe('abcdef')
+    expect(bench.caret()).toBe(3)
+    bench.undo()
+    expect(bench.detect()).toBe('abc\r\ndef')
+    expect(bench.caret()).toBe(5)
+  })
+
+  it.each([
+    { name: 'start', caret: 5, start: 4 },
+    { name: 'caret', caret: 4, start: 3 },
+  ])('rejects a range that splits CRLF at its $name', ({ caret, start }) => {
+    const bench = mountEditor()
+    bench.seed('abc\r\ndef')
+    bench.select(caret)
+    expectRejected(bench, fixedStart(start))
+  })
+
+  it('rejects a range that includes text before a reference chip', () => {
+    const bench = mountEditor()
+    bench.seed('查看 ')
+    bench.select(3)
+    expect(bench.runtime.insertReference({ start: 3, end: 3 }, FILE_REFERENCE, '')).toBe(true)
+    bench.select(5)
+    expect(bench.detect()).toBe(`查看 ${ATOMIC} `)
+    expectRejected(bench, fixedStart(0))
+  })
+
+  it('rejects a range that includes horizontal whitespace before a reference chip', () => {
+    const bench = mountEditor()
+    bench.seed('查看 ')
+    bench.select(3)
+    expect(bench.runtime.insertReference({ start: 3, end: 3 }, FILE_REFERENCE, '')).toBe(true)
+    bench.select(5)
+    expectRejected(bench, fixedStart(2))
+  })
+
+  it('rejects a range that includes a reference chip and following text', () => {
+    const bench = mountEditor()
+    bench.seed('查看 后续')
+    bench.select(3)
+    expect(bench.runtime.insertReference({ start: 3, end: 3 }, FILE_REFERENCE, '')).toBe(true)
+    bench.select(7)
+    expect(bench.detect()).toBe(`查看 ${ATOMIC} 后续`)
+    expectRejected(bench, fixedStart(3))
+  })
+
+  it('rejects a range that includes a quote and following text', () => {
+    const bench = mountEditor()
+    bench.seed('引用 后续')
+    bench.select(3)
+    expect(bench.runtime.insertQuote('quoted text', QUOTE_LABELS)).toBe(true)
+    bench.select(7)
+    expect(bench.detect()).toBe(`引用 ${ATOMIC} 后续`)
+    expectRejected(bench, fixedStart(3))
+  })
+
+  it('deletes only the single trailing atomic unit in a two-chip draft', () => {
+    const bench = mountEditor()
+    bench.seed('查看 ')
+    bench.select(3)
+    expect(bench.runtime.insertReference({ start: 3, end: 3 }, FILE_REFERENCE, '')).toBe(true)
+    expect(bench.runtime.insertReference({ start: 5, end: 5 }, FILE_REFERENCE, '')).toBe(true)
+    bench.select(7)
+    expect(bench.detect()).toBe(`查看 ${ATOMIC} ${ATOMIC} `)
+    expect(bench.deleteBy(fixedStart(5))).toBe(true)
+    expect(bench.detect()).toBe(`查看 ${ATOMIC} `)
+    expect(bench.caret()).toBe(5)
+    expect(bench.editor.getEditorState().read(() => $nodesOfType(ReferenceChipNode))).toHaveLength(1)
+  })
+
+  it('rejects a range that spans two atomic chips', () => {
+    const bench = mountEditor()
+    bench.seed('查看 ')
+    bench.select(3)
+    expect(bench.runtime.insertReference({ start: 3, end: 3 }, FILE_REFERENCE, '')).toBe(true)
+    expect(bench.runtime.insertReference({ start: 5, end: 5 }, FILE_REFERENCE, '')).toBe(true)
+    bench.select(7)
+    expect(bench.detect()).toBe(`查看 ${ATOMIC} ${ATOMIC} `)
+    expectRejected(bench, fixedStart(3))
+  })
+
+  it('rejects a command chip range that reaches past its separator whitespace', () => {
+    const bench = mountEditor()
+    seedCommand(bench, '/goal 发布')
+    bench.select(4)
+    expect(bench.detect()).toBe(`${ATOMIC} 发布`)
+    expectRejected(bench, fixedStart(0))
+  })
+
+  it('adds no undo step when a policy result is rejected', () => {
+    const bench = mountEditor()
+    bench.seed('alpha beta gamma')
+    bench.select(16)
+    expect(bench.deleteBy(previousSpaceStart)).toBe(true)
+    expect(bench.detect()).toBe('alpha beta ')
+    expect(bench.caret()).toBe(11)
+
+    expect(bench.deleteBy(() => { throw new Error('policy failed') })).toBe(false)
+    expect(bench.deleteBy(asyncStart)).toBe(false)
+    expect(bench.deleteBy(fixedStart(10.5))).toBe(false)
+    expect(bench.deleteBy(fixedStart(-1))).toBe(false)
+    expect(bench.deleteBy(fixedStart(12))).toBe(false)
+    expect(bench.detect()).toBe('alpha beta ')
+    expect(bench.caret()).toBe(11)
+
+    bench.undo()
+    expect(bench.detect()).toBe('alpha beta gamma')
+    expect(bench.caret()).toBe(16)
+    bench.redo()
+    expect(bench.detect()).toBe('alpha beta ')
+    expect(bench.caret()).toBe(11)
   })
 })

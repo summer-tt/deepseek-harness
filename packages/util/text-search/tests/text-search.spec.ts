@@ -1,9 +1,22 @@
 /**
  * Search index contract: fuzzy and substring keys, every query term required,
- * multilingual values, folding, stable ranking, and updates.
+ * multilingual values, folding, stable ranking, updates, and the retained
+ * reference search policy helpers. Pinyin matching belongs to reference
+ * policies installed by plugins, not to this package.
  */
-import { describe, expect, it } from 'vitest'
-import { createTitleRanker, localizedValues, TextSearchIndex, type SearchKeys } from '../src/index.ts'
+import { readFileSync } from 'node:fs'
+import { describe, expect, expectTypeOf, it } from 'vitest'
+import * as textSearch from '../src/index.ts'
+import {
+  createTitleRanker,
+  isFileSearchPolicy,
+  isSessionSearchPolicy,
+  localizedValues,
+  matchSessionCandidates,
+  TextSearchIndex,
+  type SearchKeys,
+  type SessionSearchPolicy,
+} from '../src/index.ts'
 
 it('ranks folded title phrases, then ordered and unordered terms before fuzzy hits', () => {
   const rank = createTitleRanker('  DSH   café  ')
@@ -158,6 +171,12 @@ describe('TextSearchIndex.search', () => {
     expect(ids('x𠀀', [{ id: 'a 𠀀' }])).toEqual([])
   })
 
+  it('accumulates fuzzy scores across terms without pinyin tiers', () => {
+    const items = ['cpt', 'c-p-t f-t-r']
+    const terms = (text: string): SearchKeys => ({ fuzzy: [text], substring: [text === 'cpt' ? 'ftr' : undefined] })
+    expect(new TextSearchIndex(items, terms).search('cpt ftr')).toEqual(['c-p-t f-t-r', 'cpt'])
+  })
+
   it('skips absent and empty values', () => {
     const items: readonly Row[] = [{ id: '' }, { id: 'kept', title: '' }]
     expect(search(items, 'kept', row => ({ fuzzy: [row.id, row.title, undefined], substring: [undefined, ''] }))).toEqual([items[1]])
@@ -206,5 +225,99 @@ describe('TextSearchIndex.update', () => {
     expect(calls).toBe(rows.length)
     index.update(rows, counted)
     expect(calls).toBe(rows.length * 2)
+  })
+})
+
+describe('pinyin removal', () => {
+  it('removes pinyin-only exports from the public entry', () => {
+    for (const name of ['matchPinyin', 'pinyinSearch', 'preparePinyin']) {
+      expect(Object.hasOwn(textSearch, name), name).toBe(false)
+    }
+    expectTypeOf<SearchKeys>().not.toHaveProperty('pinyin')
+  })
+
+  it('keeps native title discovery with its skipped result shape and no pinyin', () => {
+    const items = ['notes', 'big-model', 'model-list', 'mxoxdxexl']
+    const index = new TextSearchIndex(items, id => ({ fuzzy: [id] }))
+    expectTypeOf<TextSearchIndex<string>>().toHaveProperty('searchTitles')
+    expectTypeOf<ReturnType<TextSearchIndex<string>['searchTitles']>>()
+      .toEqualTypeOf<readonly { item: string; skipped: boolean }[]>()
+    expect(index.searchTitles('')).toEqual(items.map(item => ({ item, skipped: false })))
+    expect(index.searchTitles('model')).toEqual([
+      { item: 'model-list', skipped: false },
+      { item: 'big-model', skipped: false },
+      { item: 'mxoxdxexl', skipped: false },
+    ])
+    expect(index.searchTitles('xietiao')).toEqual([])
+    expect(index.searchTitles('xtz')).toEqual([])
+  })
+
+  it('ignores legacy pinyin keys and converters so callers degrade to literal search', () => {
+    const items = ['DSH 修改协调者', '协调者', 'DSH 修改']
+    const legacyKeys = (text: string) => ({ fuzzy: [text], pinyin: [text] })
+    const index = new TextSearchIndex(items, legacyKeys)
+    expect(index.search('xietiao')).toEqual([])
+    expect(index.search('xtz')).toEqual([])
+    expect(index.search('协调')).toEqual(['协调者', 'DSH 修改协调者'])
+
+    type LegacyIndexConstructor = new (
+      items: readonly string[],
+      keys: (item: string) => SearchKeys,
+      converter?: { prepare(text: string): unknown },
+    ) => TextSearchIndex<string>
+    const LegacyIndex: LegacyIndexConstructor = TextSearchIndex
+    const converted = new LegacyIndex(items, legacyKeys, { prepare: () => [] })
+    expect(converted.search('xietiao')).toEqual([])
+    expect(converted.search('xtz')).toEqual([])
+    expect(converted.search('协调')).toEqual(['协调者', 'DSH 修改协调者'])
+    expect(converted.searchTitles('xietiao')).toEqual([])
+    expect(converted.searchTitles('xtz')).toEqual([])
+    expect(converted.searchTitles('协调')).toEqual([
+      { item: '协调者', skipped: false },
+      { item: 'DSH 修改协调者', skipped: false },
+    ])
+  })
+
+  it('does not declare pinyin-pro as a direct dependency', () => {
+    const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as {
+      dependencies?: Record<string, string>
+    }
+    expect(manifest.dependencies).not.toHaveProperty('pinyin-pro')
+  })
+})
+
+describe('reference search policies', () => {
+  it('narrows file and session policies by their callable method', () => {
+    const file = { score: () => 1 }
+    const session: SessionSearchPolicy = { match: () => undefined }
+    expect(isFileSearchPolicy(file)).toBe(true)
+    expect(isFileSearchPolicy(session)).toBe(false)
+    expect(isFileSearchPolicy(undefined)).toBe(false)
+    expect(isSessionSearchPolicy(session)).toBe(true)
+    expect(isSessionSearchPolicy(file)).toBe(false)
+    expect(isSessionSearchPolicy(undefined)).toBe(false)
+  })
+
+  it('converts session policy matches in input order and normalizes omitted scores', () => {
+    interface PolicyRow { readonly id: string; readonly title: string }
+    const rows: readonly PolicyRow[] = [{ id: 'a', title: 'Alpha' }, { id: 'b', title: 'Beta' }, { id: 'c', title: 'Gamma' }]
+    const seen: string[] = []
+    const policy: SessionSearchPolicy = {
+      match(fields) {
+        seen.push(fields.rankText ?? '')
+        if (fields.title === 'Alpha') return { skipped: false, rank: 2 }
+        if (fields.title === 'Beta') return { skipped: true, rank: 1, score: 2.5 }
+        if (fields.title === 'Gamma') return { skipped: false, rank: 0, score: -1 }
+        return undefined
+      },
+    }
+    expect(matchSessionCandidates(rows, policy, row => ({
+      title: row.title, rankText: row.title, fuzzy: [row.title], substring: [row.id],
+    }))).toEqual([
+      { item: rows[0], skipped: false, rank: 2, score: 0 },
+      { item: rows[1], skipped: true, rank: 1, score: 2.5 },
+      { item: rows[2], skipped: false, rank: 0, score: -1 },
+    ])
+    expect(seen).toEqual(['Alpha', 'Beta', 'Gamma'])
   })
 })

@@ -1,5 +1,5 @@
 /** DOM focus movement between the shell's sidebar, main column, and rightbar. */
-import type { FocusDirection, FocusRegion } from './service.ts'
+import { adjacentFocusRegion, type FocusDirection, type FocusRegion } from './service.ts'
 
 /** Structural right-sidebar face used to expand and focus its active pane. */
 export interface SidebarRightFocusFace {
@@ -18,6 +18,11 @@ export interface ShellFocusHost {
 }
 
 const FOCUSABLE_SELECTOR = 'button:not(:disabled), a[href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])'
+/** Ancestors whose controls own their keys before shell focus movement applies. */
+const GUARDED_ANCESTOR = [
+  'iframe', 'webview', '[inert]', '[role="dialog"][aria-modal="true"]',
+  '[data-menu-popup]', '[role="menu"]',
+].join(', ')
 
 /**
  * Classify the shell region owning one focused element.
@@ -38,6 +43,15 @@ export function focusRegionOf(element: Element | null): FocusRegion {
  */
 function isUsable(element: HTMLElement): boolean {
   return element.isConnected && element.closest('[hidden], [inert], [aria-hidden="true"]') === null
+}
+
+/**
+ * Whether a focus target sits inside a surface that owns its own keys.
+ * @param element - candidate focus source.
+ * @returns true when an ancestor or the element itself guards its input.
+ */
+function isGuarded(element: Element): boolean {
+  return element.closest(GUARDED_ANCESTOR) !== null
 }
 
 /**
@@ -111,11 +125,45 @@ export class ShellFocusNavigator {
   }
 
   /**
+   * Prepare one horizontal focus move without changing focus. The returned
+   * action re-checks the live view before running, so a captured move cannot
+   * target a replaced element, another region, or a different active pane.
+   * @param target - element that owned focus when the command resolved, or null to read live document focus.
+   * @param direction - requested horizontal direction.
+   * @param editable - true in an editable region, where only composer-to-composer moves apply.
+   * @returns an action for a region move or consumed boundary, or undefined when the move does not apply.
+   */
+  prepareMove(target: Element | null, direction: FocusDirection, editable: boolean): (() => void) | undefined {
+    const document = this.host.document()
+    if (document === undefined) return undefined
+    const element = target ?? document.activeElement
+    if (element === null || isGuarded(element)) return undefined
+    if (editable) {
+      const destination = this.adjacentComposer(element, direction)
+      if (destination === undefined) return undefined
+      return () => {
+        if (element.ownerDocument !== document || isGuarded(element)) return
+        if (this.adjacentComposer(element, direction) !== destination) return
+        destination.dispatchEvent(new Event('dsh:focus-composer'))
+        if (destination.ownerDocument.activeElement !== destination) destination.focus({ preventScroll: true })
+      }
+    }
+    const current = focusRegionOf(element)
+    const next = adjacentFocusRegion(current, direction)
+    if (next === undefined) return () => {}
+    return () => {
+      if (element.ownerDocument !== document || !element.isConnected || isGuarded(element)
+        || focusRegionOf(element) !== current) return
+      this.move(current, next)
+    }
+  }
+
+  /**
    * Move focus to the next region, remembering the element left in the old region.
    * @param current - region that owned focus before the move.
    * @param next - adjacent region selected by the command.
    */
-  move(current: FocusRegion, next: FocusRegion): void {
+  private move(current: FocusRegion, next: FocusRegion): void {
     this.remember(current)
     if (next === 'sidebar') this.focusSidebar()
     else if (next === 'main') this.focusMain()

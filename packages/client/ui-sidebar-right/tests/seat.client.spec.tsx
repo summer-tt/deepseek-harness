@@ -17,7 +17,6 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { apply, inject } from '../src/client/index.ts'
 import { intentsFor } from '../src/client/shell/SidebarRight.tsx'
 import { registerSidebarShortcuts } from '../src/client/shortcuts.ts'
-import { installKeyboard } from '@deepseek-ai/dsh-client-shortcuts/src/client/dom.ts'
 import { ShortcutRegistry } from '@deepseek-ai/dsh-client-shortcuts/src/client/registry.ts'
 import type { SidebarRightTabInfo, SidebarRightTabMenuOwnerProps } from '../src/client/contract/slots.ts'
 import type { createSidebarRightStore } from '../src/client/stores.ts'
@@ -470,45 +469,36 @@ describe('RightbarSeat presentation', () => {
     expect(document.activeElement?.getAttribute('data-dockkit-pane')).toBe(created)
   })
 
-  it.each(['macos', 'windows', 'linux'] as const)('cycles the focused strip twice on %s with focus kept on its pane', async (platform) => {
+  it('cycles the focused strip twice with focus kept on its pane', async () => {
     const h = await mountSeat()
-    const registry = new ShortcutRegistry('desktop', platform)
-    h.runtime.ctx.effect(() => registerSidebarShortcuts({ register: command => registry.register(command),
-      runtime: 'desktop' }, h.controller, h.runtime.ctx.locale.bind('sidebarRight'), vi.fn()))
     const first = h.open('a.txt')
     const second = h.open('b.txt')
     element(h.view.container, `[data-dockkit-tab="${second.id}"]`).focus()
-    const cycle = (shift: boolean): string => {
-      let status = ''
-      act(() => { status = registry.dispatch({ code: 'Tab', control: true, meta: false, alt: false, shift,
-        repeat: false, composing: false, defaultPrevented: false },
-      { target: document.activeElement, region: 'page', modal: null }, vi.fn()).status })
-      return status
+    const cycle = (step: 1 | -1): void => {
+      if (typeof h.controller.prepareTabCycle !== 'function') {
+        throw new Error('ctx.sidebarRight.prepareTabCycle is unavailable')
+      }
+      const action = h.controller.prepareTabCycle(document.activeElement, step)
+      expect(action).toBeTypeOf('function')
+      act(() => { action!() })
     }
-    expect(cycle(false)).toBe('handled')
+    cycle(1)
     expect(h.controller.active()?.id).toBe(first.id)
     expect(document.activeElement?.hasAttribute('data-dockkit-pane')).toBe(true)
-    expect(cycle(false)).toBe('handled')
+    cycle(1)
     expect(h.controller.active()?.id).toBe(second.id)
     expect(document.activeElement?.hasAttribute('data-dockkit-pane')).toBe(true)
-    expect(cycle(true)).toBe('handled')
+    cycle(-1)
     expect(h.controller.active()?.id).toBe(first.id)
   })
 
-  it.each(['macos', 'windows', 'linux'] as const)('cycles through a focused terminal without PTY input on %s', async (platform) => {
+  it('leaves a focused terminal Ctrl+Tab to the terminal when Core registers no tab-cycle listener', async () => {
     const h = await mountSeat(1920, true, 0, false, true)
-    const registry = new ShortcutRegistry('desktop', platform)
-    h.runtime.ctx.effect(() => registerSidebarShortcuts(registry, h.controller, h.runtime.ctx.locale.bind('sidebarRight'), vi.fn()))
-    h.runtime.ctx.effect(() => installKeyboard(window, registry, undefined, platform !== 'linux'))
-    const bindings = registry.catalog.getSnapshot()
-    act(() => { h.catalog.set(bindings) })
     const output: string[] = []
     const input = document.createElement('textarea')
     input.className = 'xterm-helper-textarea'
     input.addEventListener('keydown', (event) => {
       output.push(event.shiftKey ? '\x1b[Z' : '\t')
-      event.preventDefault()
-      event.stopPropagation()
     }, true)
     const attach = (node: HTMLDivElement | null): void => { node?.append(input) }
     function WritableTerminal({ useTabInfo }: PropsRuntime<'sidebar.right.pane.tab'>) {
@@ -524,58 +514,39 @@ describe('RightbarSeat presentation', () => {
       h.runtime.ctx.sidebarRightTabs.register({ id: 'test/terminal', kind: 'terminal', multiple: true, title: () => 'Terminal' })
       h.runtime.slots.register({ name: 'sidebar.right.pane.tab', key: 'test/terminal' }, WritableTerminal)
     })
-    const a = h.open('A.txt')
+    h.open('A.txt')
     act(() => { h.controller.openTab('terminal') })
     const terminal = h.controller.active()!
     const b = h.open('B.txt')
-    const left = h.layout().activePaneId
-    act(() => { h.controller.split() })
-    const right = h.layout().activePaneId
-    const other = h.open('other.txt')
-    const press = (shiftKey = false, repeat = false, ctrlKey = true): void => {
-      const event = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, code: 'Tab', key: 'Tab', ctrlKey, shiftKey, repeat })
-      act(() => { document.activeElement!.dispatchEvent(event) })
-      expect(event.defaultPrevented).toBe(true)
-      expect(getPane(h.layout(), right).activeTabId).toBe(other.id)
+    // The keyboard plugin's catalog still advertises the migrated commands;
+    // Core must not capture the terminal key on their behalf.
+    act(() => {
+      h.catalog.set([
+        { id: 'sidebar.tab.next' as ShortcutCommandId, label: 'Next tab', aliases: [],
+          binding: { code: 'Tab', modifiers: ['control'] as const }, modified: false, conflicts: [], issue: null,
+          keys: ['Ctrl', 'Tab'], aria: 'Control+Tab' },
+        { id: 'sidebar.tab.previous' as ShortcutCommandId, label: 'Previous tab', aliases: [],
+          binding: { code: 'Tab', modifiers: ['control', 'shift'] as const }, modified: false, conflicts: [], issue: null,
+          keys: ['Ctrl', 'Shift', 'Tab'], aria: 'Control+Shift+Tab' },
+      ])
+    })
+    act(() => { h.controller.focus(terminal.id) })
+    await act(async () => { await Promise.resolve() })
+    expect(document.activeElement).toBe(input)
+    const press = (shiftKey: boolean): KeyboardEvent => {
+      const event = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, code: 'Tab', key: 'Tab', ctrlKey: true, shiftKey, repeat: false })
+      act(() => { input.dispatchEvent(event) })
+      return event
     }
-    element(h.view.container, `[data-dockkit-tab="${b.id}"]`).focus()
-    press()
-    expect(getPane(h.layout(), left).activeTabId).toBe(a.id)
-    for (const shift of [false, true]) {
-      if (shift) press(true)
-      press(shift)
-      expect(getPane(h.layout(), left).activeTabId).toBe(terminal.id)
-      // Simulate a writable connection becoming ready after the pane commits.
-      await act(async () => { await Promise.resolve() })
-      expect(document.activeElement).toBe(input)
-      press(shift, true)
-      expect(getPane(h.layout(), left).activeTabId).toBe(terminal.id)
-      press(shift)
-      expect(getPane(h.layout(), left).activeTabId).toBe(shift ? a.id : b.id)
-      expect(output).toEqual([])
-      press(shift)
-      expect(getPane(h.layout(), left).activeTabId).toBe(shift ? b.id : a.id)
-    }
-    press(true)
-    input.focus()
-    press(false, false, false)
-    press()
-    expect(getPane(h.layout(), left).activeTabId).toBe(b.id)
-    expect(output).toEqual(['\t'])
-    press(true)
-    input.focus()
-    act(() => { h.catalog.set([]) })
-    press()
-    expect(output).toEqual(['\t', '\t'])
-    act(() => { h.catalog.set(bindings) })
-    const external = document.createElement('div')
-    external.className = 'xterm'
-    h.view.container.append(external)
-    external.append(input)
-    input.focus()
-    press(true)
-    expect(output.at(-1)).toBe('\x1b[Z')
-    expect(getPane(h.layout(), left).activeTabId).toBe(terminal.id)
+    expect(press(false).defaultPrevented).toBe(false)
+    expect(h.controller.active()?.id).toBe(terminal.id)
+    expect(press(true).defaultPrevented).toBe(false)
+    expect(h.controller.active()?.id).toBe(terminal.id)
+    expect(output).toEqual(['\t', '\x1b[Z'])
+    expect(document.activeElement).toBe(input)
+    // Mouse selection still switches pages normally.
+    fireEvent.click(element(h.view.container, `[data-dockkit-tab="${b.id}"]`))
+    expect(h.controller.active()?.id).toBe(b.id)
   })
 
   it('focuses the dock on expansion while leaving floating focus alone on collapse', async () => {

@@ -4,7 +4,6 @@ import {
   focusRegionsOf, focusedTranscriptTarget, isVisibleTarget, resolveComposerFocusTarget,
   resolveConversationScrollTarget, sideOwnersOf, transcriptScrollport, type ConversationFocusTarget,
 } from './focus-targets.ts'
-import type { IConversation } from './service.ts'
 
 /** Which mounted occurrence a Conversation navigation gesture addresses. */
 export type ConversationNavigationIntent = 'composer' | 'scroll' | 'transcript'
@@ -63,12 +62,19 @@ export interface ConversationNavigation {
    */
   focusComposer(view: ConversationFocusTarget): boolean
   /**
-   * Delete one backward word-like unit in the focused Composer editor.
+   * Delete one backward range in the focused Composer editor using a caller-supplied boundary policy.
    * @param target - focused Composer input element.
    * @param repeat - whether the keyboard gesture is a held-key repeat.
-   * @returns true when the active editable Composer accepted the gesture, false otherwise.
+   * @param previousStart - synchronous pure policy returning the UTF-16 deletion start before `end` in the
+   * supplied detect text; it runs inside the editor update, must not call back into or re-enter the editor,
+   * and must not retain its arguments.
+   * @returns true when the active editable Composer accepted the gesture, including a no-op start, false otherwise.
    */
-  deleteWordBackward?(target: Element, repeat: boolean): boolean
+  deleteBackwardBy?(
+    target: Element,
+    repeat: boolean,
+    previousStart: (text: string, end: number) => number,
+  ): boolean
 }
 
 /** The navigation service plus the registration used by mounted Conversation occurrences. */
@@ -80,7 +86,7 @@ export interface ConversationNavigationRegistry {
    * @param target - mounted Conversation occurrence.
    * @returns the idempotent disposer that withdraws this occurrence.
    */
-  register(target: ConversationFocusTarget): () => void
+  readonly register: (target: ConversationFocusTarget) => () => void
 }
 
 declare module '@deepseek-ai/cordis' {
@@ -93,12 +99,14 @@ declare module '@deepseek-ai/cordis' {
 /**
  * Create the per-Client Conversation navigation registry.
  * @param sessions - live Session scopes used to validate and focus Session-bound composers.
- * @param deleteWordBackward - optional focused Composer backward word deletion.
+ * @param deleteBackwardBy - optional focused Composer backward deletion transaction.
  * @returns the service and the content-instance registration function.
  */
 export function createConversationNavigation(
   sessions: ISessions,
-  deleteWordBackward?: (target: Element, repeat: boolean) => boolean,
+  deleteBackwardBy?: (
+    target: Element, repeat: boolean, previousStart: (text: string, end: number) => number,
+  ) => boolean,
 ): ConversationNavigationRegistry {
   const views = new Set<ConversationFocusTarget>()
   let snapshot: readonly ConversationFocusTarget[] = []
@@ -113,7 +121,7 @@ export function createConversationNavigation(
     if (editor === null || editor.getAttribute('contenteditable') === 'false'
       || editor.getAttribute('aria-disabled') === 'true' || !isVisibleTarget(editor)) return undefined
     const scope = sessions.scope(sessionId)
-    const conversation = scope?.get('conversation') as IConversation | undefined
+    const conversation = scope?.get('conversation')
     if (scope === undefined || conversation === undefined) return undefined
     return () => {
       if (sessions.scope(sessionId) !== scope) return false
@@ -168,7 +176,7 @@ export function createConversationNavigation(
       if (!isMountedVisible(view)) return false
       return composerAccess(view)?.() ?? false
     },
-    ...(deleteWordBackward === undefined ? {} : { deleteWordBackward }),
+    ...(deleteBackwardBy === undefined ? {} : { deleteBackwardBy }),
   }
   return {
     service,
