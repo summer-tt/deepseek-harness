@@ -1,10 +1,37 @@
 /** Command registration, normalized default bindings, and synchronous dispatch. */
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { bindingIssue, bindingKey, bindingsConflict, effectiveShortcuts, initialShortcutConfig, isShortcutScope,
-  isWebBindingAllowed, normalizeBinding, presentBinding, resolveShortcutDefault } from '../protocol.ts'
-import type { ShortcutCommandId, ShortcutConfigSnapshot, ShortcutDefinition, ShortcutPlatform, ShortcutRuntime } from '../protocol.ts'
+  isWebBindingAllowed, normalizeBinding, overlappingBindings, parseBinding, presentBinding,
+  resolveShortcutDefault } from '../protocol.ts'
+import type { NormalizedBinding, ShortcutBinding, ShortcutCommandId, ShortcutConfigSnapshot, ShortcutDefinition,
+  ShortcutPlatform, ShortcutProfile, ShortcutRuntime } from '../protocol.ts'
 import type { ScopedShortcutCommand, ShortcutCatalogEntry, ShortcutCommand, ShortcutContext, ShortcutGesture,
   ShortcutFixedCommand, ShortcutFixedCatalogEntry } from './types.ts'
+
+const shortcutRuntimes = ['desktop', 'web'] as const
+const shortcutPlatforms = ['macos', 'windows', 'linux'] as const
+const profilePattern = /^(desktop|web):(macos|windows|linux)$/u
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value)
+const isShortcutProfile = (value: string): value is ShortcutProfile => profilePattern.test(value)
+
+function copyBinding(binding: ShortcutBinding): ShortcutBinding {
+  return { code: binding.code, ...(binding.secondCode === undefined ? {} : { secondCode: binding.secondCode }),
+    modifiers: [...binding.modifiers] }
+}
+
+function parseContributionDefaults(value: unknown): Partial<Record<ShortcutProfile, ShortcutBinding>> {
+  if (!isRecord(value)) throw new Error('Invalid shortcut defaults')
+  const defaults: Partial<Record<ShortcutProfile, ShortcutBinding>> = {}
+  for (const [profile, candidate] of Object.entries(value)) {
+    if (!isShortcutProfile(profile)) throw new Error('Invalid shortcut profile')
+    const binding = parseBinding(candidate)
+    if (binding === null) throw new Error('Invalid shortcut default')
+    defaults[profile] = copyBinding(binding)
+  }
+  return defaults
+}
 
 /** Dispatch consumption is independent of later business-operation success. */
 type ShortcutDispatch = { status: 'handled'; commandId: ShortcutCommandId }
@@ -13,13 +40,30 @@ type ShortcutDispatch = { status: 'handled'; commandId: ShortcutCommandId }
 
 type FocusOwner = Pick<ScopedShortcutCommand, 'scope' | 'scopeLabel'>
 
+interface ShortcutRegistration {
+  readonly command: ShortcutCommand
+  readonly definition: ShortcutDefinition
+  readonly scoped?: FocusOwner
+}
+
+type ContributedDefaults = Readonly<Partial<Record<ShortcutProfile, ShortcutBinding>>>
+
+interface ContributionCandidate {
+  readonly definition: ShortcutDefinition
+  readonly contributed: ContributedDefaults
+  readonly effective: Partial<Record<ShortcutProfile, ShortcutBinding>>
+}
+
+interface ContributionProposal {
+  readonly candidate: ContributionCandidate
+  readonly binding: ShortcutBinding
+  readonly normalized: NormalizedBinding
+}
+
 /** Application command registry; adapters own event listeners, feature plugins own actions. */
 export class ShortcutRegistry {
-  private readonly commands = new Map<ShortcutCommandId, {
-    command: ShortcutCommand
-    definition: ShortcutDefinition
-    scoped?: FocusOwner
-  }>()
+  private readonly commands = new Map<ShortcutCommandId, ShortcutRegistration>()
+  private readonly contributions = new Map<ShortcutCommandId, Set<ContributedDefaults>>()
   private readonly scopedBindings = new Map<string, Map<string, ShortcutCommand>>()
   private readonly fixedCommands = new Map<ShortcutCommandId, ShortcutFixedCommand>()
   private readonly conflicts = new Map<string, ShortcutCommand>()
@@ -46,8 +90,89 @@ export class ShortcutRegistry {
    * @returns definitions without callbacks or localized labels.
    */
   definitions(): readonly ShortcutDefinition[] {
-    return [...[...this.commands.values()].map(({ definition }) => ({ ...definition })),
-      ...[...this.fixedCommands.values()].map(({ id, bindings }) => ({ id, defaults: {}, fixed: bindings }))]
+    const contributed = this.contributions.size === 0 ? undefined : this.contributedDefaults()
+    return [...[...this.commands.values()].map(({ definition, scoped }) => {
+      const defaults = scoped === undefined ? contributed?.get(definition.id) : undefined
+      return defaults === undefined ? { ...definition } : { ...definition, defaults }
+    }),
+    ...[...this.fixedCommands.values()].map(({ id, bindings }) => ({ id, defaults: {}, fixed: bindings }))]
+  }
+
+  /**
+   * Contribute default bindings for another ordinary editable command; fixed and scoped commands ignore them.
+   * @param id - target command identifier.
+   * @param defaults - serializable per-profile bindings copied before use.
+   * @returns idempotent disposer removing only this contribution.
+   */
+  contributeDefaults(id: ShortcutCommandId, defaults: ShortcutCommand['defaults']): () => void {
+    // Command identifiers share the namespaced format enforced for scopes and IPC definitions.
+    if (!isShortcutScope(id)) throw new Error('Invalid shortcut command')
+    const contribution = parseContributionDefaults(defaults)
+    if (Object.keys(contribution).length === 0) return () => {}
+    const current = this.contributions.get(id)
+    if (current === undefined) this.contributions.set(id, new Set([contribution]))
+    else current.add(contribution)
+    if (this.hasOrdinaryCommand(id)) this.refreshLabels()
+    return () => {
+      const contributions = this.contributions.get(id)
+      if (contributions === undefined || !contributions.delete(contribution)) return
+      if (contributions.size === 0) this.contributions.delete(id)
+      if (this.hasOrdinaryCommand(id)) this.refreshLabels()
+    }
+  }
+
+  private hasOrdinaryCommand(id: ShortcutCommandId): boolean {
+    const registration = this.commands.get(id)
+    return registration !== undefined && registration.scoped === undefined
+  }
+
+  private contributedDefaults(): Map<ShortcutCommandId, ShortcutDefinition['defaults']> {
+    const candidates: ContributionCandidate[] = []
+    for (const registration of this.commands.values()) {
+      if (registration.scoped !== undefined) continue
+      const contributions = this.contributions.get(registration.definition.id)
+      if (contributions?.size !== 1) continue
+      const [contributed] = contributions
+      if (contributed !== undefined) candidates.push({ definition: registration.definition, contributed, effective: {} })
+    }
+    if (candidates.length === 0) return new Map()
+    for (const runtime of shortcutRuntimes) {
+      for (const platform of shortcutPlatforms) {
+        const profile: ShortcutProfile = `${runtime}:${platform}`
+        const originals: { definition: ShortcutDefinition; normalized: NormalizedBinding }[] = []
+        for (const { definition } of this.commands.values()) {
+          const binding = resolveShortcutDefault(definition, runtime, platform)
+          if (binding !== undefined) originals.push({ definition, normalized: normalizeBinding(binding, platform) })
+        }
+        const fixed = [...this.fixedCommands.values()].flatMap(command =>
+          command.bindings.map(binding => normalizeBinding(binding, platform)))
+        const proposals: ContributionProposal[] = []
+        for (const candidate of candidates) {
+          const binding = candidate.contributed[profile]
+          if (binding === undefined) continue
+          const normalized = normalizeBinding(binding, platform)
+          if (bindingIssue(normalized, runtime, platform, candidate.definition) !== null) continue
+          if (fixed.some(other => overlappingBindings(other, normalized))) continue
+          if (originals.some(({ definition, normalized: original }) => definition.id !== candidate.definition.id
+            && bindingsConflict(normalized, original, candidate.definition, definition))) continue
+          proposals.push({ candidate, binding, normalized })
+        }
+        const accepted = new Map<ShortcutCommandId, ShortcutBinding>()
+        for (const proposal of proposals) {
+          const conflict = proposals.some(other => other.candidate.definition.id !== proposal.candidate.definition.id
+            && bindingsConflict(proposal.normalized, other.normalized, proposal.candidate.definition, other.candidate.definition))
+          if (!conflict) accepted.set(proposal.candidate.definition.id, proposal.binding)
+        }
+        for (const candidate of candidates) {
+          const contributed = accepted.get(candidate.definition.id)
+          const binding = contributed ?? candidate.definition.defaults[profile]
+          if (binding !== undefined) {
+            candidate.effective[profile] = contributed === undefined ? binding : copyBinding(contributed)
+          }
+        }
+      }
+    }
+    return new Map(candidates.map(candidate => [candidate.definition.id, candidate.effective]))
   }
 
   /**
@@ -111,8 +236,8 @@ export class ShortcutRegistry {
       ...(dispatch === undefined ? {} : { dispatch }),
       ...(unmodified === undefined ? {} : { unmodified }),
       ...(scoped === undefined ? {} : { scope: scoped.scope }) }
-    for (const runtime of ['desktop', 'web'] as const) {
-      for (const platform of ['macos', 'windows', 'linux'] as const) {
+    for (const runtime of shortcutRuntimes) {
+      for (const platform of shortcutPlatforms) {
         const candidate = resolveShortcutDefault(definition, runtime, platform)
         if (candidate === undefined) continue
         const binding = normalizeBinding(candidate, platform)
