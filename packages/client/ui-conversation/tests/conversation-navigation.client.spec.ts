@@ -8,8 +8,10 @@ import {
   SlotTestRuntime, stubConfigForm, syncedConfig, usePinnedBrowserLanguages,
 } from '@deepseek-ai/dsh-client-test-runtime'
 import type {
-  ShortcutCatalogEntry, ShortcutCommand, ShortcutFixedCommand, Shortcuts,
+  ShortcutCatalogEntry, ShortcutCommand, ShortcutFixedCatalogEntry, ShortcutFixedCommand, Shortcuts,
 } from '@deepseek-ai/dsh-client-shortcuts/client'
+import { initialShortcutConfig } from '@deepseek-ai/dsh-client-shortcuts/protocol'
+import type { ShortcutConfigSnapshot } from '@deepseek-ai/dsh-client-shortcuts/protocol'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { apply, inject } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type { ConversationFocusTarget } from '../src/client/focus-targets.ts'
@@ -67,8 +69,14 @@ async function bench(): Promise<Bench> {
   runtime.slots.installLocale(locale)
   const registeredCommands: string[] = []
   const fixedCommands: string[] = []
+  const catalog = createSnapshotStore<readonly ShortcutCatalogEntry[]>([])
+  const fixedCatalog = createSnapshotStore<readonly ShortcutFixedCatalogEntry[]>([])
+  const config = createSnapshotStore<ShortcutConfigSnapshot>({ ...initialShortcutConfig(), status: 'ready' })
   const shortcuts = {
-    catalog: createSnapshotStore<readonly ShortcutCatalogEntry[]>([]),
+    catalog,
+    config,
+    fixedCatalog,
+    stopSequenceMs: 500,
     register(command: ShortcutCommand) {
       registeredCommands.push(command.id)
       return () => {
@@ -89,7 +97,7 @@ async function bench(): Promise<Bench> {
     describeBinding(_binding: Parameters<Shortcuts['describeBinding']>[0]) {
       return { binding: null, keys: [], issue: null, conflicts: [] }
     },
-  } satisfies Pick<Shortcuts, 'catalog' | 'register' | 'registerFixed' | 'observeFixedInput' | 'describeBinding'>
+  } satisfies Pick<Shortcuts, 'catalog' | 'config' | 'fixedCatalog' | 'stopSequenceMs' | 'register' | 'registerFixed' | 'observeFixedInput' | 'describeBinding'>
   runtime.ctx.provide('shortcuts', shortcuts)
   await runtime.mount({ inject: [...injectMenus], apply: applyMenus }, syncedConfig({ resolutionTimeoutMs: 1000 }))
   await runtime.root.declare({

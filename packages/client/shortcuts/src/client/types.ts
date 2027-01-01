@@ -26,6 +26,11 @@ export interface ShortcutCommand {
   readonly label: () => string
   readonly aliases: readonly string[]
   readonly defaults: Readonly<Partial<Record<ShortcutProfile, ShortcutBinding>>>
+  /**
+   * Display-only key sequence shown while the command is unbound, unmodified, and configuration is ready;
+   * never reserved, dispatched, or persisted.
+   */
+  readonly fallbackKeys?: readonly string[]
   readonly regions: readonly ShortcutRegion[]
   /**
    * Allowed modal identifiers for Web/Linux keyboard input and explicit menu actions;

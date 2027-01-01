@@ -228,7 +228,7 @@ File chips and editable skill references share a whole-reference hover backgroun
 
 When another writer owns the Session, the send-error toast asks the user to quit other running DSH instances and retry.
 
-With the composer or transcript focused, press `Ctrl+Shift+D` on Desktop or `Mod+Alt+X` on Web to stop the current turn. Mod is Command on macOS and Control elsewhere. The editable `response.stop` command uses the same cancellation as the Stop button, keeps focus in place and preserves queued messages. It ignores key repeats and leaves pending interactions to their controls.
+To stop the current turn, use the shortcut shown on the Stop button. By default, press Escape twice in the same composer or transcript. If another action uses Escape to move focus out of the composer, press Escape twice in the transcript. A plugin default or a custom binding for `response.stop` replaces the sequence. Removing the shortcut also disables the sequence. The command uses the same cancellation as the Stop button, keeps focus in place and preserves queued messages. It ignores key repeats and leaves pending interactions to their controls.
 
 ### Control geometry
 

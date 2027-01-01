@@ -59,7 +59,7 @@
         - text: 切换已读/未读 ⇧ ⌘ U
       - listitem:
         - button "修改停止生成快捷键"
-        - text: 停止生成 ⌥ ⌘ X
+        - text: 停止生成 Esc Esc
   - region "消息输入":
     - heading "消息输入" [level=3]
     - list:

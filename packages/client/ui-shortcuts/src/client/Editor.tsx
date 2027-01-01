@@ -167,7 +167,7 @@ EditorProps) {
   return <div className={css.inlineEditor} role="group" aria-label={target.label} data-shortcut-modal="shortcut-edit" aria-busy={busy}>
     <div className={css.inlineControls}>
       <button type="button" className={css.inlineAction} disabled={readonly} onClick={() => { void save({ type: 'reset', id: target.id }) }}>{t('reset')}</button>
-      {target.binding !== null && <button type="button" className={css.inlineAction} disabled={readonly}
+      {(target.binding !== null || target.keys.length > 0) && <button type="button" className={css.inlineAction} disabled={readonly}
         onClick={() => { void save({ type: 'set', id: target.id, binding: null }) }}>{t('clear')}</button>}
       <button ref={recorder} type="button" className={clsx(css.recorder, message && css.invalid)} disabled={!nativeReady} aria-disabled={busy || !nativeReady}
         onBlur={() => { restart.current() }}

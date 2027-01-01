@@ -59,7 +59,7 @@
         - text: Toggle read/unread Ctrl + Shift + U
       - listitem:
         - button "Edit shortcut for Stop generating"
-        - text: Stop generating Ctrl + Alt + X
+        - text: Stop generating Esc Esc
   - region "Message input":
     - heading "Message input" [level=3]
     - list:

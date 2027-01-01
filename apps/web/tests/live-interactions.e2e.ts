@@ -156,19 +156,16 @@ describe('web e2e: live-turn interactions (cancel / error / retry)', () => {
     await expect.poll(() => existsSync(marker), { timeout: 15_000 }).toBe(true)
     const button = page.getByRole('button', { name: 'Stop generating', exact: true })
     await button.hover()
-    await page.getByRole('tooltip', { name: /^Stop generating (?:Ctrl Alt X|Ctrl \+ Alt \+ X|⌥ ⌘ X)$/u }).waitFor()
+    await page.getByRole('tooltip', { name: /^Stop generating Esc Esc$/u }).waitFor()
     const editor = page.locator('[data-composer-input]').first()
-    await editor.focus()
-    if (area === 'transcript') {
-      await page.keyboard.press('Escape')
-      await page.keyboard.press('Escape')
-    } else {
-      await editor.fill(RUNNING_DRAFT)
-    }
     const owner = area === 'transcript' ? page.locator('[data-conversation-scroll]') : editor
+    await owner.focus()
+    if (area === 'composer') await editor.fill(RUNNING_DRAFT)
     expect(await owner.evaluate(element => element === document.activeElement)).toBe(true)
     expect(turnEndReasons(sessionEvents)).toEqual([])
-    await page.keyboard.press('ControlOrMeta+Alt+x')
+    await page.keyboard.press('Escape')
+    expect(turnEndReasons(sessionEvents)).toEqual([])
+    await page.keyboard.press('Escape')
     await settled
     expect(turnEndReasons(sessionEvents)).toEqual(['aborted'])
     expect(await owner.evaluate(element => element === document.activeElement)).toBe(true)
@@ -217,7 +214,7 @@ describe('web e2e: live-turn interactions (cancel / error / retry)', () => {
 
     const stopButton = page.getByRole('button', { name: 'Stop generating' })
     await stopButton.hover()
-    await page.getByRole('tooltip', { name: /^Stop generating (?:Ctrl Alt X|Ctrl \+ Alt \+ X|⌥ ⌘ X)$/u }).waitFor()
+    await page.getByRole('tooltip', { name: /^Stop generating Esc Esc$/u }).waitFor()
     await stopButton.click()
     await settled
     expect(turnEndReasons(sessionEvents).at(-1)).toBe('aborted')

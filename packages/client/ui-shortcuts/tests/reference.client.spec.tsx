@@ -1,13 +1,13 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from 'vitest'
-import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { bindSnapshotSelector, makeTranslate } from '@deepseek-ai/dsh-client-test-runtime'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type { ShortcutCatalogEntry, ShortcutCommandId, ShortcutFixedCatalogEntry } from '@deepseek-ai/dsh-client-shortcuts/client'
 import { ShortcutReference, ShortcutsRow } from '../src/client/Reference.tsx'
 import { createShortcutsStore } from '../src/client/store.ts'
 import { en, zh } from '../src/client/locales.ts'
-import { initialShortcutConfig, bindingIssue, normalizeBinding, presentBinding } from '@deepseek-ai/dsh-client-shortcuts/protocol'
+import { initialShortcutConfig, bindingIssue, normalizeBinding, presentBinding, ShortcutPersistence } from '@deepseek-ai/dsh-client-shortcuts/protocol'
 import type { ShortcutConfigSnapshot } from '@deepseek-ai/dsh-client-shortcuts/protocol'
 import { ShortcutRegistry } from '../../shortcuts/src/client/registry.ts'
 import { apply as hostApply } from '../src/index.ts'
@@ -613,4 +613,101 @@ it('preserves a failed draft when its status text is clicked, then retries after
   await act(async () => { within(editor).getByRole('button', { name: en['retry-save'] }).click() })
   expect(f.edit).toHaveBeenLastCalledWith({ type: 'set', id: 'settings.open', binding: { code: 'Period', modifiers: ['shift', 'meta'] } }, f.config.getSnapshot().revision)
   expect(screen.queryByRole('group', { name: 'Open settings' })).toBeNull()
+})
+
+async function fallbackReferenceFixture() {
+  const store = createShortcutsStore().create()
+  const registry = new ShortcutRegistry('desktop', 'macos')
+  const stopId = 'response.stop' as ShortcutCommandId
+  registry.register({ id: stopId, label: () => 'Stop reply', aliases: ['stop response'], defaults: {},
+    dispatch: 'local', regions: ['page', 'editable'], modals: [], fallbackKeys: ['Esc', 'Esc'],
+    resolve: () => ({ status: 'handled', run() {} }) })
+  for (const fixed of fixedCommands(makeTranslate(en))) registry.registerFixed(fixed)
+  let raw: string | null = null
+  const storage = { read: vi.fn(async () => raw), write: vi.fn(async (next: string) => { raw = next }) }
+  const persistence = new ShortcutPersistence(storage, 'desktop', 'macos', false, (value) => { registry.configure(value) })
+  persistence.setDefinitions(registry.definitions())
+  await persistence.readCurrent()
+  const edit = vi.fn<Parameters<typeof ShortcutReference>[0]['edit']>(async (operation, revision) => persistence.edit(operation, revision))
+  const describe: Parameters<typeof ShortcutReference>[0]['describeBinding'] = (binding) => {
+    const normalized = binding === null ? null : normalizeBinding(binding, 'macos')
+    return { binding: normalized, keys: presentBinding(normalized, 'macos').keys,
+      issue: normalized === null ? null : bindingIssue(normalized, 'desktop', 'macos'), conflicts: [] }
+  }
+  store.actions.open()
+  const props = { actions: store.actions, useStore: bindSnapshotSelector(store), useCatalog: bindSnapshotSelector(registry.catalog),
+    useConfig: bindSnapshotSelector(registry.config), useFixedCatalog: bindSnapshotSelector(registry.fixedCatalog), runtime: 'desktop',
+    platform: 'macos', edit, recording: async () => {}, describeBinding: describe,
+    t: makeTranslate(en) } as Parameters<typeof ShortcutReference>[0]
+  const view = render(<ShortcutReference {...props} />)
+  return { store, registry, persistence, storage, edit, view, stopId }
+}
+
+it('renders one editable fallback hint row without ARIA shortcuts or a duplicate fixed row', async () => {
+  const f = await fallbackReferenceFixture()
+  const stopRow = (): HTMLElement => screen.getByText('Stop reply').closest('li')!
+  expect(within(stopRow()).getAllByText('Esc')).toHaveLength(2)
+  expect(within(stopRow()).queryByText(en.unbound)).toBeNull()
+  expect(within(screen.getByRole('region', { name: en.application })).getAllByRole('listitem')).toHaveLength(1)
+  expect(f.registry.fixedCatalog.getSnapshot().some(entry => entry.id === f.stopId)).toBe(false)
+  const editButton = within(stopRow()).getByRole('button', { name: 'Edit shortcut for Stop reply' })
+  expect(editButton.hasAttribute('aria-keyshortcuts')).toBe(false)
+  fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'EscEsc' } })
+  expect(screen.getAllByRole('listitem')).toHaveLength(1)
+  expect(screen.getByRole('listitem').textContent).toContain('Stop reply')
+  expect(f.edit).not.toHaveBeenCalled()
+})
+
+it('removes the fallback hint as an explicit null and restores it when reset', async () => {
+  const f = await fallbackReferenceFixture()
+  const stopRow = (): HTMLElement => screen.getByText('Stop reply').closest('li')!
+  expect(within(stopRow()).getAllByText('Esc')).toHaveLength(2)
+  fireEvent.click(screen.getByRole('button', { name: 'Edit shortcut for Stop reply' }))
+  fireEvent.click(screen.getByRole('button', { name: en.clear }))
+  await waitFor(() => { expect(f.storage.write).toHaveBeenCalledTimes(1) })
+  await waitFor(() => { expect(within(stopRow()).getByText(en.unbound)).toBeTruthy() })
+  const removed = f.storage.write.mock.calls[0]![0]
+  expect(JSON.parse(removed)).toMatchObject({ profiles: { 'desktop:macos': { [f.stopId]: null } } })
+  expect(removed).not.toContain('fallbackKeys')
+  expect(within(stopRow()).queryByText('Esc')).toBeNull()
+  expect(f.registry.catalog.getSnapshot().find(row => row.id === f.stopId)).toMatchObject({
+    binding: null, modified: true, keys: [], aria: undefined })
+  fireEvent.click(screen.getByRole('button', { name: 'Edit shortcut for Stop reply' }))
+  expect(screen.queryByRole('button', { name: en.clear })).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: en.reset }))
+  await waitFor(() => { expect(f.storage.write).toHaveBeenCalledTimes(2) })
+  await waitFor(() => { expect(within(stopRow()).getAllByText('Esc')).toHaveLength(2) })
+  expect(within(stopRow()).queryByText(en.unbound)).toBeNull()
+  expect(JSON.parse(f.storage.write.mock.calls[1]![0])).toMatchObject({ profiles: { 'desktop:macos': {} } })
+  expect(f.registry.catalog.getSnapshot().find(row => row.id === f.stopId)).toMatchObject({
+    binding: null, modified: false, keys: ['Esc', 'Esc'], aria: undefined })
+  expect(within(stopRow()).getByRole('button', { name: 'Edit shortcut for Stop reply' }).hasAttribute('aria-keyshortcuts')).toBe(false)
+})
+
+it('displays effective contributions and user bindings ahead of fallback keys', async () => {
+  const f = await fallbackReferenceFixture()
+  const stopRow = (): HTMLElement => screen.getByText('Stop reply').closest('li')!
+  const editButton = () => within(stopRow()).getByRole('button', { name: 'Edit shortcut for Stop reply' })
+  let dispose!: () => void
+  act(() => { dispose = f.registry.contributeDefaults(f.stopId, { 'desktop:macos': { code: 'KeyD', modifiers: ['control', 'shift'] } }) })
+  expect(within(stopRow()).getAllByText('⌃')).toHaveLength(1)
+  expect(within(stopRow()).getByText('⇧')).toBeTruthy()
+  expect(within(stopRow()).getByText('D')).toBeTruthy()
+  expect(within(stopRow()).queryByText('Esc')).toBeNull()
+  expect(editButton().getAttribute('aria-keyshortcuts')).toBe('Control+Shift+D')
+  await act(async () => {
+    await f.edit({ type: 'set', id: f.stopId, binding: { code: 'KeyJ', modifiers: ['primary'] } },
+      f.registry.config.getSnapshot().revision)
+  })
+  expect(within(stopRow()).getByText('⌘')).toBeTruthy()
+  expect(within(stopRow()).getByText('J')).toBeTruthy()
+  expect(editButton().getAttribute('aria-keyshortcuts')).toBe('Meta+J')
+  await act(async () => {
+    await f.edit({ type: 'reset', id: f.stopId }, f.registry.config.getSnapshot().revision)
+  })
+  expect(within(stopRow()).getByText('D')).toBeTruthy()
+  expect(editButton().getAttribute('aria-keyshortcuts')).toBe('Control+Shift+D')
+  act(() => { dispose() })
+  expect(within(stopRow()).getAllByText('Esc')).toHaveLength(2)
+  expect(editButton().hasAttribute('aria-keyshortcuts')).toBe(false)
 })
