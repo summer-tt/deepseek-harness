@@ -939,12 +939,12 @@ export class InputHub implements SessionInputResolver {
       queueEditorSubmit: (mode) => { this.queueEditorSubmit?.(binding, mode) },
       inbox: session.projections.faceOf('inbox') as ObservableSnapshot<InboxState | undefined>,
       events: binding.eventSource,
-      defaultSink: async (text, attachmentIds, mode, signal, accept, quoteRanges, turn) => {
+      defaultSink: async (text, attachmentIds, mode, signal, accept, quoteRanges, turn, route) => {
         const shared = shell.sharedDraft
         if (shared && (text !== '' || attachmentIds.length)) {
           const authorization = shared.authorizationSignal
           if (!authorization) throw new Error('Draft unavailable')
-          const delivery = await shared.prepare(mode, turn)
+          const delivery = await shared.prepare(mode, turn, route)
           signal.throwIfAborted()
           authorization.throwIfAborted()
           if (delivery) return this.conversation().sendSession(session, text, attachmentIds, mode, signal, accept, quoteRanges, delivery)
@@ -958,6 +958,7 @@ export class InputHub implements SessionInputResolver {
       commandGuard: () => this.deferCommands?.(sessionId) === true ? this.t('offline.commandsUnavailable') : undefined,
       quoteRemoveLabel: () => this.t('quote.remove'),
       session: () => session.getSnapshot(),
+      remoteSession: () => remoteHost(sessionId) !== undefined,
       composerBlock: () => this.conversation().blocks.storeFor(session.sessionId).getSnapshot(),
       steerQueue: () => { void this.steerQueue(session, shell) },
       commandAttachments: {

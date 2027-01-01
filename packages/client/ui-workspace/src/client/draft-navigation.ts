@@ -233,6 +233,7 @@ export class DraftNavigation {
 
   /**
    * Recheck access and draft identity before switching Sessions.
+   * Leaving the current Session uses the navigation flush; explicit save, update and delete keep the strict flush.
    * @param id - Session containing the draft.
    * @param workspaceId - Workspace that must still contain the Session.
    * @param expectedScope - Host and draft scope recorded when the Session was interrupted.
@@ -246,7 +247,7 @@ export class DraftNavigation {
     const connection = this.connection(host)
     if (expectedScope !== undefined && this.scope(host) !== expectedScope) throw this.unavailable()
     const current = this.navigation.current()
-    if (current !== undefined && id !== current) await this.flush(current)
+    if (current !== undefined && id !== current) await this.flush(current, true)
     signal.throwIfAborted()
     const draft = await this.read(id, signal, generation)
     signal.throwIfAborted()

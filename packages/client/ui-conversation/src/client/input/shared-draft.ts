@@ -96,7 +96,37 @@ interface Journal {
   document: string
   sending?: Pending
 }
-interface Pending { requestId: SessionRequestId; mode: 'queue' | 'steer'; version: number; turn?: SessionSeq }
+/** Verified relay route captured for one conditional steer; absent for local targets. */
+export interface PromptRouteCapture {
+  readonly remote: boolean
+  readonly identity?: string
+  readonly epoch?: string
+}
+
+function normalizedPromptRoute(value: unknown): PromptRouteCapture | undefined {
+  if (value === null || typeof value !== 'object') return undefined
+  const route = value as { readonly remote?: unknown; readonly identity?: unknown; readonly epoch?: unknown }
+  return {
+    remote: route.remote === true,
+    ...(typeof route.identity === 'string' ? { identity: route.identity } : {}),
+    ...(typeof route.epoch === 'string' ? { epoch: route.epoch } : {}),
+  }
+}
+
+function samePromptRoute(left: unknown, right: unknown): boolean {
+  const a = normalizedPromptRoute(left)
+  const b = normalizedPromptRoute(right)
+  return a === undefined ? b === undefined
+    : b !== undefined && a.remote === b.remote && a.identity === b.identity && a.epoch === b.epoch
+}
+
+interface Pending {
+  requestId: SessionRequestId
+  mode: 'queue' | 'steer'
+  version: number
+  turn?: SessionSeq
+  route?: PromptRouteCapture
+}
 /** A suspended writer handed to a replacement binding in the same page. */
 export interface ParkedDraft {
   owner: string
@@ -120,6 +150,8 @@ export interface DraftDelivery {
   turn?: SessionSeq
   draftGeneration?: string
   requestId?: SessionRequestId
+  /** Verified relay route fenced for this conditional steer; absent for local and non-conditional sends. */
+  route?: PromptRouteCapture
   begin(id: SessionRequestId): void
   accepted(): void
   failed(unknown: boolean): void
@@ -150,6 +182,7 @@ export class SharedDraft {
   private owner: string | undefined
   private controller: AbortController | undefined
   private writing: Promise<void> = Promise.resolve()
+  private serialActive = 0
   private readonly receipts = new Map<Promise<void>, Promise<void>>()
   // A local undo can match the base while a write against that base is still unacknowledged.
   private unconfirmedWriteVersion: number | undefined
@@ -169,6 +202,7 @@ export class SharedDraft {
   private storageError = false
   private failureKind: FailureKind | undefined
   private manualRetry: ManualRetry | undefined
+  private reconciling = false
   private autoRetrying = false
   private autoAttempt = 0
   private readonly unsubscribe: () => void
@@ -696,8 +730,12 @@ export class SharedDraft {
   hideImages(ids: readonly DraftAttachmentId[]): void { this.hiddenImages = ids }
 
   private serial(task: () => Promise<void>): Promise<void> {
+    this.serialActive += 1
     const result = this.writing.then(task)
-    this.writing = result.catch(() => {})
+    this.writing = result.then(
+      () => { this.serialActive -= 1 },
+      () => { this.serialActive -= 1 },
+    )
     return result
   }
 
@@ -1842,13 +1880,80 @@ export class SharedDraft {
   }
 
   /**
-   * Leave an unchanged shared editor during suspension without granting submission authority.
-   * @returns The strict save unless a confirmed revision still covers the entire editor.
+   * Leave an unchanged shared editor during suspension, or a stable unknown submission whose
+   * confirmed revision, attachments and request journal are complete, without granting submission authority.
+   * @returns The strict save unless a confirmed revision covers the entire editor or the unknown request is fully persisted.
    */
   async flushForNavigation(): Promise<void> {
     this.shell.cancelPendingSend()
     if (!this.controller && this.confirmedEditor) return
+    if (this.canLeaveUnknown()) return
+    if (this.controller && this.submitting) throw new DraftPending('Draft not synchronized')
     await this.flush()
+    if (this.submitting) throw new DraftPending('Draft not synchronized')
+  }
+
+  private get submitting(): boolean {
+    const phase = this.shell.snapshot.phase
+    return this.retrying || this.reconciling || this.shell.snapshot.sendingAttempt !== undefined
+      || phase === 'adjudicating' || phase === 'submitting' || phase === 'sending'
+      || this.shell.snapshot.waitingForAttachments === true
+  }
+
+  /**
+   * Whether a stable unknown submission can be left without writing.
+   * The confirmed revision must still hold the complete local document and persisted request.
+   */
+  private canLeaveUnknown(): boolean {
+    const sending = this.sending
+    const controller = this.controller
+    if (!sending || this.retrying || !controller || controller.signal.aborted || this.legacy || this.stopped) return false
+    if (this.owner === undefined || !this.scope || !this.files.generation || this.checkingLegacy) return false
+    if (this.storageError || this.recovered || this.conflict || this.resolution || this.transferring) return false
+    if (this.manualRetry !== undefined || this.reconciling || this.autoRetrying || this.recovery.pending
+      || this.admission.pending) return false
+    if (this.busy || this.queue || this.applying || this.shell.adopting || this.compositionTimer !== undefined) return false
+    if (this.downloading || this.incomplete || this.receipts.size > 0 || this.serialActive > 0) return false
+    if (this.hiddenImages.length > 0 || this.shell.snapshot.waitingForAttachments) return false
+    const version = this.base.version
+    const document = encode(this.local)
+    if (version < 0 || sending.version !== version || !document || this.dirty || this.base.document !== document) return false
+    if (this.latest?.version !== version || this.latest.document !== document
+      || this.latest.generation !== this.files.generation) return false
+    if ((this.streamed?.version ?? -1) > version || (this.unconfirmedWriteVersion ?? -1) >= version) return false
+    if (this.view.getSnapshot().status !== 'unknown') return false
+    const attachmentIds = this.shell.snapshot.attachmentIds
+    const attachments = this.local.attachments
+    if (attachments.length !== attachmentIds.length) return false
+    if (this.files.ids(attachments).some((id, index) => id !== attachmentIds[index])) return false
+    if (attachments.some(row => !row.blobId || row.loaded !== row.size)) return false
+    if (encode({ ...this.local, draft: this.shell.draftSnapshot }) !== document) return false
+    return this.persistedUnknown(sending)
+  }
+
+  private persistedUnknown(sending: Pending): boolean {
+    const scope = this.scope
+    if (!scope) return false
+    let raw: string | null
+    try {
+      raw = localStorage.getItem(`${scope}.writer.${this.writer}`)
+    } catch (error) {
+      this.storageFailed()
+      throw error
+    }
+    if (!raw) return false
+    let parsed: unknown
+    try { parsed = JSON.parse(raw) } catch { return false }
+    if (parsed === null || typeof parsed !== 'object') return false
+    const record = parsed as Partial<Journal>
+    if (record.version !== this.base.version || record.base !== this.base.document
+      || record.document !== encode(this.local)) return false
+    const stored: unknown = record.sending
+    if (stored === null || typeof stored !== 'object') return false
+    const pending = stored as Partial<Pending>
+    return pending.requestId === sending.requestId && pending.mode === sending.mode
+      && pending.version === sending.version && pending.turn === sending.turn
+      && samePromptRoute(pending.route, sending.route)
   }
 
   /** Re-enter the writer only after native upload settles. Edits and deletion can commit meanwhile. */
@@ -2049,9 +2154,10 @@ export class SharedDraft {
    * Flush and verify the draft revision before handing it to the submission path.
    * @param mode - Requested delivery mode, which must match the original mode on retry.
    * @param target - Active turn captured before an image steer was serialized.
+   * @param route - Verified relay route captured at the submission gesture, or undefined when not shared.
    * @returns Revision and outcome callbacks, or undefined for an authorized legacy binding.
    */
-  async prepare(mode: 'queue' | 'steer', target?: SessionSeq): Promise<DraftDelivery | undefined> {
+  async prepare(mode: 'queue' | 'steer', target?: SessionSeq, route?: PromptRouteCapture): Promise<DraftDelivery | undefined> {
     const authorization = this.controller?.signal
     if (!authorization || this.checkingLegacy) throw new Error('Draft unavailable')
     await this.ready
@@ -2063,17 +2169,32 @@ export class SharedDraft {
     const version = this.base.version
     const retry = this.retrying ? this.sending : undefined
     const turn = retry ? retry.turn : target
+    // A retry keeps its original route. The current authorized target decides
+    // whether it is remote, so a legacy or malformed record can never turn a
+    // remote retry into a local send that skips verification.
+    const storedRoute = retry === undefined ? undefined : normalizedPromptRoute(retry.route)
+    const fencedRoute = retry === undefined
+      ? route
+      : route?.remote === true
+        ? storedRoute?.remote === true ? storedRoute : { remote: true }
+        : storedRoute?.remote === true ? storedRoute : route
+    const remoteRoute = fencedRoute?.remote === true ? fencedRoute : undefined
     this.retrying = false
     if (!signal || (this.latest?.version ?? -1) > version || !this.base.document || this.dirty || this.incomplete
       || (retry && (retry.version !== version || retry.mode !== mode))) throw new Error('Draft changed before submission')
     return {
       version, ...this.files.identity, ...(retry ? { requestId: retry.requestId } : {}), ...(turn === undefined ? {} : { turn }),
+      ...(remoteRoute === undefined ? {} : { route: remoteRoute }),
       begin: (requestId) => {
         signal.throwIfAborted()
         if (this.dirty || this.base.version !== version || this.latest?.version !== version) throw new Error('Draft changed before submission')
         this.endManualRetry()
         this.endAutoRetry()
-        this.sending = { requestId, version, mode, ...(turn === undefined ? {} : { turn }) }
+        this.sending = {
+          requestId, version, mode,
+          ...(turn === undefined ? {} : { turn }),
+          ...(remoteRoute === undefined ? {} : { route: remoteRoute }),
+        }
         this.save()
       },
       accepted: () => {
@@ -2118,7 +2239,7 @@ export class SharedDraft {
     const signal = this.controller?.signal
     if (!signal || this.busy) return Promise.resolve()
     if (this.legacy) return this.startManualRetry(() => this.retryLegacy(signal))
-    if (this.sending) return this.retrySubmission(signal)
+    if (this.sending) return this.startManualRetry(entry => this.retrySubmission(entry, signal))
     return this.startManualRetry(entry => this.retryShared(entry, signal))
   }
 
@@ -2192,12 +2313,18 @@ export class SharedDraft {
     await this.flush()
   }
 
-  private async retrySubmission(signal: AbortSignal): Promise<void> {
-    this.recovery.clear(false)
-    try { await this.refresh(signal) } catch (error) { this.saveFailed(signal, error, 'read'); throw error }
-    if (this.sending && !this.dirty && !this.conflict && this.sending.version === this.base.version) {
-      this.retrying = true
-      this.shell.submit(this.sending.mode)
-    } else if (!this.sending && !this.conflict) await this.flush()
+  private async retrySubmission(entry: ManualRetry, signal: AbortSignal): Promise<void> {
+    this.reconciling = true
+    try {
+      this.recovery.clear(false)
+      try { await this.refresh(signal) } catch (error) { this.saveFailed(signal, error, 'read'); throw error }
+      if (this.manualRetry !== entry || signal.aborted) return
+      if (this.sending && !this.dirty && !this.conflict && this.sending.version === this.base.version) {
+        this.retrying = true
+        this.shell.submit(this.sending.mode)
+      } else if (!this.sending && !this.conflict) await this.flush()
+    } finally {
+      this.reconciling = false
+    }
   }
 }

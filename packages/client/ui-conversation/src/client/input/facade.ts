@@ -34,7 +34,7 @@ import { serializeDraftPrompt } from './prompt.ts'
 import { SubmitMachine } from './machine.ts'
 import { resolveDraftInput, snapshotDraft } from '../draft.ts'
 import { DraftEditorRuntime } from './editor/runtime.ts'
-import type { SharedDraft } from './shared-draft.ts'
+import type { PromptRouteCapture, SharedDraft } from './shared-draft.ts'
 import type { EditorProjection } from './editor/projection.ts'
 
 /** Popup face the shell needs (dismissal only; typed structurally to avoid a value import). */
@@ -98,9 +98,13 @@ export interface SessionInputDeps {
     accept: () => void,
     quoteRanges?: SerializedPrompt['quoteRanges'],
     turn?: SessionSeq,
+    route?: PromptRouteCapture,
   ): Promise<SubmitOutcome>
   /** Session facts guarding local insertion and remote delivery. */
-  session?: (() => Pick<SessionSnapshot, 'removed' | 'subagent'> & Parameters<typeof cachedComposer>[0]) | undefined
+  session?: (() => Pick<SessionSnapshot, 'removed' | 'subagent' | 'promptRouteIdentity' | 'promptRouteEpoch'>
+    & Parameters<typeof cachedComposer>[0]) | undefined
+  /** Whether the Session addresses a relay target; local Sessions never carry relay route fields. */
+  remoteSession?: (() => boolean) | undefined
   /** Read the Session's current composer block; absent means never blocked. */
   composerBlock?: (() => ComposerBlock | undefined) | undefined
   /** Current localized quote removal copy. */
@@ -257,6 +261,8 @@ export class SessionInputShell implements SessionInput {
     readonly release: () => void
   } | undefined
   private submissionReference: { release(): void } | undefined
+  /** Relay route captured at the current submission gesture, consumed by its default sink. */
+  private submissionRoute: PromptRouteCapture | undefined
   private disposed = false
   /** Conversation store writer for the current semantic document. */
   private persistDraft: ((draft: DraftSnapshot) => void) | undefined
@@ -642,7 +648,21 @@ export class SessionInputShell implements SessionInput {
     return event?.type === 'turn/start' ? event.seq : undefined
   }
 
-  private waitForAttachments(mode: InputSubmitMode, source: 'click' | 'enter', owner?: ComposerOccurrenceId): boolean {
+  /** Capture the Session's verified relay route at the submission gesture. */
+  private capturePromptRoute(): PromptRouteCapture | undefined {
+    if (this.deps.remoteSession?.() !== true) return undefined
+    const session = this.deps.session?.()
+    return {
+      remote: true,
+      ...(session?.promptRouteIdentity === undefined ? {} : { identity: session.promptRouteIdentity }),
+      ...(session?.promptRouteEpoch === undefined ? {} : { epoch: session.promptRouteEpoch }),
+    }
+  }
+
+  private waitForAttachments(
+    mode: InputSubmitMode, source: 'click' | 'enter', owner: ComposerOccurrenceId | undefined,
+    route: PromptRouteCapture | undefined,
+  ): boolean {
     const shared = this.sharedDraft
     const reason = shared?.blockReason
     const restoring = reason === 'downloading'
@@ -692,7 +712,7 @@ export class SessionInputShell implements SessionInput {
       if (shared?.blocked || this.editor.isComposing() || this.compositionReconcilePending) { fail('sendCancelled'); return }
       pending.release()
       // Do not publish an editable idle state between the final check and the submit transaction.
-      this.submit(mode, source, owner)
+      this.submit(mode, source, owner, false, route)
       if (this.snapshot.waitingForAttachments) this.publish()
     }
     this.pendingSend = pending
@@ -723,15 +743,18 @@ export class SessionInputShell implements SessionInput {
    * @param source - submission gesture, when started by a composer.
    * @param composerId - mounted composer, when the gesture comes from a view.
    * @param allowEmpty - explicitly admit empty continuation input through the default sink.
+   * @param route - relay route captured by a pending attachment wait, or undefined to capture now.
    */
-  submit(mode: InputSubmitMode = 'queue', source?: 'click' | 'enter', composerId?: ComposerOccurrenceId, allowEmpty = false): void {
+  submit(mode: InputSubmitMode = 'queue', source?: 'click' | 'enter', composerId?: ComposerOccurrenceId, allowEmpty = false,
+    route?: PromptRouteCapture): void {
     if (this.disposed || this.offline() || this.pendingSend) return
     // One submission handler: while a queue row occupies the composer, the
     // gesture delivers that row and never runs the ordinary submit machine.
     if (this.editingQueue) { this.deps.queueEditorSubmit?.(mode); return }
+    const capturedRoute = route ?? (mode === 'steer' && this.attachmentIds.length > 0 ? this.capturePromptRoute() : undefined)
     if (source && (this.attachmentIds.length || this.sharedDraft?.blockReason === 'downloading')
       && this.snapshot.phase === 'plain' && !this.snapshot.draft.trimStart().startsWith('/')
-      && this.waitForAttachments(mode, source, composerId)) return
+      && this.waitForAttachments(mode, source, composerId, capturedRoute)) return
     const blocked = this.deps.draftGuard?.()
     if (blocked !== undefined) {
       if (this.sharedDraft?.blockReason === 'conflict') this.sharedDraft.revealConflict()
@@ -769,6 +792,7 @@ export class SessionInputShell implements SessionInput {
       attachmentIds: [...this.attachmentIds],
       submission,
     })
+    if (effects.length > 0) this.submissionRoute = capturedRoute
     if (effects.length > 0 && frozen(this.core.state.phase)) {
       try {
         this.submissionReference = this.deps.retainImageSubmission?.(this.attachmentIds)
@@ -1135,6 +1159,8 @@ export class SessionInputShell implements SessionInput {
     this.notifySubmission(attempt.submission)
     const { occurrences, quotes, attachmentIds } = attempt
     const turn = mode === 'steer' && attachmentIds.length ? this.activeTurn() : undefined
+    const route = this.submissionRoute
+    this.submissionRoute = undefined
     const inputTriggers = this.deps.inputTriggers?.()
     const prompt = serializeDraftPrompt(snapshotDraft(draft, occurrences, undefined, quotes), async (source, ref) => {
       if (inputTriggers === undefined) throw new Error(`no serializer for reference source "${source}"`)
@@ -1146,9 +1172,10 @@ export class SessionInputShell implements SessionInput {
         this.settleSink(attempt, Promise.resolve({ kind: 'success' }))
         return
       }
-      const options: [SerializedPrompt['quoteRanges']?, SessionSeq?] = []
+      const options: [SerializedPrompt['quoteRanges']?, SessionSeq?, PromptRouteCapture?] = []
       if (quoteRanges !== undefined) options[0] = quoteRanges
       if (turn !== undefined) options[1] = turn
+      if (route !== undefined) options[2] = route
       this.settleSink(attempt, this.deps.defaultSink(
         text, attachmentIds, mode, attempt.signal, () => { this.acceptSink(attempt) }, ...options,
       ))

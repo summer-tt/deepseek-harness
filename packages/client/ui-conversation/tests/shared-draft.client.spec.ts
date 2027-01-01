@@ -3,7 +3,7 @@ import { randomUUID, webcrypto } from 'node:crypto'
 import type { MutableSessionEventSource } from '@deepseek-ai/dsh-api-session-controller/client'
 import type {
   SessionDraftBlobRequest as BlobRequest, SessionDraftBlobValue, SessionDraftValue as Frame, SessionWriteDraftRequest as Write,
-  SessionHistoryRoute,
+  SessionHistoryRoute, SessionRequestId,
 } from '@deepseek-ai/dsh-api-session-controller/types'
 import { AttachmentId } from '@deepseek-ai/dsh-attachment'
 import { brandString } from '@deepseek-ai/dsh-brand'
@@ -3750,5 +3750,356 @@ describe('trusted directory scope during draft continuity', () => {
     expect(peer.rpc.readDraft.mock.calls.length).toBe(reads)
     expect(fresh.shell.snapshot.draft).toBe('')
     expect(peer.rpc.writeDraft).not.toHaveBeenCalled()
+  })
+})
+
+describe('unknown draft safe leave', () => {
+  const TEXT = '带图未知请求'
+  const REQUEST_ID = 'request-original-1'
+
+  interface JournalRecord {
+    version: number
+    base: string
+    document: string
+    sending?: { requestId: string; mode: 'queue' | 'steer'; version: number; turn?: number }
+  }
+
+  function journalOf() {
+    const key = Object.keys(localStorage).find(name => name.includes('.writer.'))
+    if (key === undefined) throw new Error('Missing draft journal')
+    const raw = localStorage.getItem(key)
+    if (raw === null) throw new Error('Missing draft journal value')
+    return { key, record: JSON.parse(raw) as JournalRecord }
+  }
+
+  async function preparedImage(sessionId?: SessionId) {
+    const image = attachment('pic.png', 'image/png')
+    const peer = host(TEXT, [image], sessionId)
+    vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:unknown-navigation')
+    vi.spyOn(queueEditImages, 'write').mockResolvedValue(undefined)
+    const c = await client(peer)
+    await vi.waitFor(() => { expect(c.shell.snapshot.draft).toBe(TEXT) })
+    await vi.waitFor(() => { expect(c.shell.snapshot.attachmentIds).toHaveLength(1) })
+    const events = c.runtime.sessions.binding(c.id)!.eventSource as MutableSessionEventSource
+    events.append({ type: 'event', event: { type: 'turn/start', seq: SessionSeq(1), time: 1, data: { turn: 1 } } })
+    await c.runtime.sessions.updateSessionSnapshot(c.id, (state) => { state.blank = false; state.running = true })
+    const imageId = c.shell.snapshot.attachmentIds[0]!
+    await vi.waitFor(() => { expect(c.root.fileUploads.getSnapshot()[imageId]?.status).toBe('ready') })
+    return { ...c, peer, image, imageId }
+  }
+
+  async function unknownImage(sessionId?: SessionId) {
+    const prepared = await preparedImage(sessionId)
+    const session = prepared.runtime.sessions.binding(prepared.id)!.session
+    vi.spyOn(session, 'beginSubmission').mockImplementation(input => input.requestId
+      ? { requestId: input.requestId, abandon: () => {} }
+      : { requestId: brandString<SessionRequestId>(REQUEST_ID), abandon: () => {} })
+    prepared.prompt.mockRejectedValueOnce(new Error('response lost after admission'))
+    prepared.shell.submit('steer', 'click')
+    await vi.waitFor(() => { expect(prepared.shell.sharedDraft?.view.getSnapshot().status).toBe('unknown') })
+    await vi.waitFor(() => { expect(prepared.shell.snapshot.phase).toBe('plain') })
+    const sent = prepared.prompt.mock.calls[0]!
+    const journal = journalOf()
+    expect(sent[1]).toBe('steer')
+    expect(sent[3]).toBe(REQUEST_ID)
+    expect(sent[4]).toEqual({ startSeq: SessionSeq(1) })
+    expect(sent[7]).toBe(4)
+    expect(sent[8]).toBe(prepared.peer.generation)
+    expect(journal.record.version).toBe(4)
+    expect(journal.record.base).toBe(journal.record.document)
+    expect(journal.record.sending).toMatchObject({ requestId: REQUEST_ID, mode: 'steer', version: 4, turn: 1 })
+    const stored = contents({ document: journal.record.document } as Write)
+    expect(stored.draft).toEqual({ text: TEXT, references: [] })
+    expect(stored.attachments).toEqual([prepared.image])
+    return { ...prepared, sent, journal }
+  }
+
+  it('allows safe navigation for a complete persisted unknown image request while strict entry points stay closed', async () => {
+    const c = await unknownImage()
+    await expect(c.shell.sharedDraft!.flushForNavigation()).resolves.toBeUndefined()
+    await expect(c.hub.flushForNavigation(c.id)).resolves.toBeUndefined()
+    await expect(c.shell.sharedDraft!.flush()).rejects.toThrow()
+    await expect(c.hub.flushDraft(c.id)).rejects.toThrow()
+    await expect(c.shell.sharedDraft!.prepare('steer')).rejects.toThrow()
+    c.shell.submit('steer', 'click')
+    await c.runtime.flush()
+    expect(c.prompt).toHaveBeenCalledOnce()
+    expect(c.peer.rpc.writeDraft).not.toHaveBeenCalled()
+    expect(c.shell.snapshot.draft).toBe(TEXT)
+    expect(c.shell.snapshot.attachmentIds).toEqual([c.imageId])
+    expect(c.shell.sharedDraft!.view.getSnapshot().status).toBe('unknown')
+    expect(journalOf().record.sending).toMatchObject({ requestId: REQUEST_ID, mode: 'steer', version: 4, turn: 1 })
+    expect(contents(c.peer.current).attachments).toEqual([c.image])
+  })
+
+  it('rejects navigation while a real submission is still in flight', async () => {
+    const c = await preparedImage()
+    const gate = Promise.withResolvers<Awaited<ReturnType<typeof c.prompt>>>()
+    onTestFinished(() => { gate.resolve({ ok: true as const, value: { accepted: true as const } }) })
+    c.prompt.mockReturnValueOnce(gate.promise)
+    c.shell.submit('steer', 'click')
+    await vi.waitFor(() => { expect(c.prompt).toHaveBeenCalledOnce() })
+    expect(c.shell.snapshot.phase).toBe('sending')
+    await expect(c.shell.sharedDraft!.flushForNavigation()).rejects.toThrow()
+    await expect(c.hub.flushForNavigation(c.id)).rejects.toThrow()
+    gate.resolve({ ok: true as const, value: { accepted: true as const } })
+    await vi.waitFor(() => { expect(c.shell.sharedDraft?.view.getSnapshot().status).toBe('synced') })
+  })
+
+  it('rejects navigation while an attachment upload is still incomplete', async () => {
+    const peer = host()
+    vi.spyOn(queueEditImages, 'write').mockResolvedValue(undefined)
+    const c = await client(peer)
+    await vi.waitFor(() => { expect(peer.readers).toBe(1) })
+    const gate = Promise.withResolvers<undefined>()
+    onTestFinished(() => { gate.resolve(undefined) })
+    const send = peer.rpc.draftBlob.getMockImplementation()!
+    peer.rpc.draftBlob.mockImplementationOnce(async (request) => { await gate.promise; return send(request) })
+    const [draft] = c.root.createDrafts(c.id, [new File([Uint8Array.of(1, 2, 3)], 'pic.png', { type: 'image/png' })], true)
+    if (draft === undefined) throw new Error('Missing draft attachment')
+    expect(c.shell.addAttachments([draft.id])).toBe(true)
+    const leaving = c.shell.sharedDraft!.flushForNavigation()
+    let settled = false
+    void leaving.then(() => { settled = true }, () => { settled = true })
+    await vi.waitFor(() => { expect(peer.rpc.draftBlob).toHaveBeenCalledOnce() })
+    expect(settled).toBe(false)
+    gate.reject(new Error('upload interrupted'))
+    await expect(leaving).rejects.toThrow()
+    expect(c.shell.snapshot.attachmentIds).toEqual([draft.id])
+    expect(c.prompt).not.toHaveBeenCalled()
+    expect(contents(peer.current).attachments[0]).toMatchObject({ blobId: '', loaded: 0 })
+  })
+
+  it('rejects navigation after the local draft diverges from the persisted Host draft', async () => {
+    const c = await unknownImage()
+    const hostDocument = c.peer.current.document
+    c.shell.setDraft(`${TEXT} 追加`)
+    await vi.waitFor(() => {
+      expect(JSON.parse(journalOf().record.document) as { draft?: { text?: string } })
+        .toMatchObject({ draft: { text: `${TEXT} 追加` } })
+    })
+    await expect(c.shell.sharedDraft!.flushForNavigation()).rejects.toThrow()
+    expect(c.peer.current.document).toBe(hostDocument)
+    expect(c.peer.rpc.writeDraft).not.toHaveBeenCalled()
+    expect(c.prompt).toHaveBeenCalledOnce()
+  })
+
+  it('rejects navigation while the editor is composing', async () => {
+    const c = await unknownImage()
+    vi.spyOn(c.shell.editor, 'isComposing').mockReturnValue(true)
+    await expect(c.shell.sharedDraft!.flushForNavigation()).rejects.toThrow()
+    expect(c.shell.snapshot.draft).toBe(TEXT)
+    expect(c.prompt).toHaveBeenCalledOnce()
+  })
+
+  it('rejects navigation after a newer Host revision turns the draft into a conflict', async () => {
+    const c = await unknownImage()
+    c.peer.emit(c.peer.advance({ document: documentOf('另一端的改写'), summary: '另一端的改写', attachmentCount: 0 }))
+    await vi.waitFor(() => { expect(c.shell.sharedDraft?.view.getSnapshot().status).toBe('conflict') })
+    await expect(c.shell.sharedDraft!.flushForNavigation()).rejects.toThrow()
+    expect(c.shell.snapshot.draft).toBe(TEXT)
+    expect(c.prompt).toHaveBeenCalledOnce()
+  })
+
+  it('rejects navigation while a manual retry is still reconciling', async () => {
+    const c = await unknownImage()
+    const reads = c.peer.rpc.readDraft.mock.calls.length
+    const read = Promise.withResolvers<Awaited<ReturnType<typeof c.peer.rpc.readDraft>>>()
+    onTestFinished(() => { read.resolve({ ok: true, value: c.peer.current }) })
+    c.peer.rpc.readDraft.mockReturnValueOnce(read.promise)
+    c.prompt.mockRejectedValueOnce(new Error('still unconfirmed'))
+    const retry = c.shell.sharedDraft!.retry()
+    await vi.waitFor(() => { expect(c.peer.rpc.readDraft.mock.calls.length).toBe(reads + 1) })
+    await expect(c.shell.sharedDraft!.flushForNavigation()).rejects.toThrow()
+    read.resolve({ ok: true, value: c.peer.current })
+    await retry
+    await vi.waitFor(() => { expect(c.prompt).toHaveBeenCalledTimes(2) })
+    await vi.waitFor(() => { expect(c.shell.sharedDraft!.view.getSnapshot().status).toBe('unknown') })
+    expect(c.peer.rpc.writeDraft).not.toHaveBeenCalled()
+  })
+
+  it('rejects navigation when the unknown request could not be persisted locally', async () => {
+    const c = await preparedImage()
+    const setItem = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('quota exceeded') })
+    c.prompt.mockRejectedValueOnce(new Error('response lost after admission'))
+    c.shell.submit('steer', 'click')
+    await vi.waitFor(() => { expect(c.shell.sharedDraft?.view.getSnapshot().status).toBe('unknown') })
+    await vi.waitFor(() => { expect(c.shell.snapshot.phase).toBe('plain') })
+    setItem.mockRestore()
+    expect(Object.keys(localStorage).some(key => key.includes('.writer.'))).toBe(false)
+    await expect(c.shell.sharedDraft!.flushForNavigation()).rejects.toThrow()
+    expect(c.prompt).toHaveBeenCalledOnce()
+    expect(c.shell.snapshot.draft).toBe(TEXT)
+    expect(c.peer.rpc.writeDraft).not.toHaveBeenCalled()
+  })
+
+  it('rejects navigation when draft authorization is suspended', async () => {
+    const c = await unknownImage()
+    c.hub.suspendDraftAuthorization()
+    await expect(c.hub.flushForNavigation(c.id)).rejects.toThrow()
+    expect(c.shell.sharedDraft!.view.getSnapshot().status).toBe('unknown')
+    expect(c.prompt).toHaveBeenCalledOnce()
+  })
+
+  async function reloadUnknown() {
+    const c = await unknownImage()
+    const stored = Object.keys(localStorage).flatMap((key) => {
+      const value = localStorage.getItem(key)
+      return value === null ? [] : [[key, value] as const]
+    })
+    const firstArgs = c.sent
+    c.release()
+    await c.runtime.dispose()
+    for (const [key, value] of stored) localStorage.setItem(key, value)
+    const fresh = await client(c.peer)
+    await vi.waitFor(() => { expect(fresh.shell.sharedDraft?.view.getSnapshot().status).toBe('unknown') })
+    await vi.waitFor(() => { expect(fresh.shell.snapshot.draft).toBe(TEXT) })
+    await vi.waitFor(() => { expect(fresh.shell.snapshot.attachmentIds).toHaveLength(1) })
+    expect(fresh.prompt).not.toHaveBeenCalled()
+    const imageIds = fresh.shell.snapshot.attachmentIds
+    expect(imageIds).toHaveLength(1)
+    expect(fresh.root.resolveDraftAttachments(imageIds).map(item => item.file.name)).toEqual(['pic.png'])
+    await vi.waitFor(() => { expect(fresh.root.fileUploads.getSnapshot()[imageIds[0]!]?.status).toBe('ready') })
+    return { ...fresh, peer: c.peer, firstArgs }
+  }
+
+  it('restores the unknown request and image on reload, never resends, and retries with its original identity', async () => {
+    const c = await reloadUnknown()
+    expect(c.shell.sharedDraft!.view.getSnapshot().status).toBe('unknown')
+    expect(c.peer.rpc.writeDraft).not.toHaveBeenCalled()
+    window.dispatchEvent(new Event('online'))
+    window.dispatchEvent(new Event('pageshow'))
+    document.dispatchEvent(new Event('visibilitychange'))
+    await c.runtime.flush()
+    expect(c.prompt).not.toHaveBeenCalled()
+    const session = c.runtime.sessions.binding(c.id)!.session
+    const begin = session.beginSubmission.bind(session)
+    vi.spyOn(session, 'beginSubmission').mockImplementation(input => input.requestId
+      ? { requestId: input.requestId, abandon: () => {} } : begin(input))
+    await c.shell.sharedDraft!.retry()
+    await vi.waitFor(() => { expect(c.prompt).toHaveBeenCalledOnce() })
+    const args = c.prompt.mock.calls[0]!
+    expect(args[1]).toBe('steer')
+    expect(args[3]).toBe(REQUEST_ID)
+    expect(args[3]).toBe(c.firstArgs[3])
+    expect(args[4]).toEqual({ startSeq: SessionSeq(1) })
+    expect(args[7]).toBe(4)
+    expect(args[8]).toBe(c.peer.generation)
+    await vi.waitFor(() => { expect(c.shell.snapshot.draft).toBe('') })
+  })
+
+  it('allows safe navigation for a complete unknown request restored after reload', async () => {
+    const c = await reloadUnknown()
+    await expect(c.shell.sharedDraft!.flushForNavigation()).resolves.toBeUndefined()
+    expect(c.prompt).not.toHaveBeenCalled()
+    expect(c.peer.rpc.writeDraft).not.toHaveBeenCalled()
+  })
+
+  it('settles a reloaded unknown draft on accepted evidence without resending or writing', async () => {
+    const c = await reloadUnknown()
+    const imageIds = [...c.shell.snapshot.attachmentIds]
+    c.peer.emit(c.peer.advance({ document: '', summary: '', attachmentCount: 0, sentVersion: 4 }))
+    await vi.waitFor(() => { expect(c.shell.snapshot.draft).toBe('') })
+    await vi.waitFor(() => { expect(c.shell.snapshot.attachmentIds).toEqual([]) })
+    await vi.waitFor(() => { expect(c.shell.sharedDraft!.view.getSnapshot().status).toBe('synced') })
+    expect(c.prompt).not.toHaveBeenCalled()
+    expect(c.peer.rpc.writeDraft).not.toHaveBeenCalled()
+    expect(c.root.resolveDraftAttachments(imageIds)).toEqual([])
+    expect(Object.keys(localStorage).some(key => key.includes('.writer.'))).toBe(false)
+  })
+
+  it('coalesces rapid retries of an unknown request into one refresh and one submission', async () => {
+    const c = await unknownImage()
+    const reads = c.peer.rpc.readDraft.mock.calls.length
+    const read = Promise.withResolvers<Awaited<ReturnType<typeof c.peer.rpc.readDraft>>>()
+    onTestFinished(() => { read.resolve({ ok: true, value: c.peer.current }) })
+    c.peer.rpc.readDraft.mockReturnValue(read.promise)
+    const first = c.shell.sharedDraft!.retry()
+    await vi.waitFor(() => { expect(c.peer.rpc.readDraft).toHaveBeenCalledTimes(reads + 1) })
+    const second = c.shell.sharedDraft!.retry()
+    await Promise.resolve()
+    expect.soft(c.peer.rpc.readDraft).toHaveBeenCalledTimes(reads + 1)
+    expect.soft(second).toBe(first)
+    await expect(c.shell.sharedDraft!.flushForNavigation()).rejects.toThrow()
+    c.prompt.mockRejectedValueOnce(new Error('still unconfirmed'))
+    read.resolve({ ok: true, value: c.peer.current })
+    await Promise.allSettled([first, second])
+    await vi.waitFor(() => { expect(c.prompt).toHaveBeenCalledTimes(2) })
+    await vi.waitFor(() => { expect(c.shell.sharedDraft!.view.getSnapshot().status).toBe('unknown') })
+    await vi.waitFor(() => { expect(c.shell.snapshot.phase).toBe('plain') })
+    expect(c.prompt).toHaveBeenCalledTimes(2)
+    expect(c.peer.rpc.writeDraft).not.toHaveBeenCalled()
+  })
+
+  it('keeps navigation blocked while the first retry is still reconciling after a rapid second retry fails', async () => {
+    const c = await unknownImage()
+    const reads = c.peer.rpc.readDraft.mock.calls.length
+    const read = Promise.withResolvers<Awaited<ReturnType<typeof c.peer.rpc.readDraft>>>()
+    onTestFinished(() => { read.resolve({ ok: false, error: { code: 'invalid-content' } }) })
+    let calls = 0
+    c.peer.rpc.readDraft.mockImplementation(async () => {
+      calls += 1
+      if (calls === 1) return read.promise
+      throw new Error('invalid content')
+    })
+    const first = c.shell.sharedDraft!.retry().catch(() => {})
+    const second = c.shell.sharedDraft!.retry().catch(() => {})
+    try {
+      await new Promise<void>((resolve) => { setTimeout(resolve, 0) })
+      expect.soft(c.peer.rpc.readDraft).toHaveBeenCalledTimes(reads + 1)
+      await expect(c.shell.sharedDraft!.flushForNavigation()).rejects.toThrow()
+      expect(c.prompt).toHaveBeenCalledOnce()
+      expect(c.peer.rpc.writeDraft).not.toHaveBeenCalled()
+    } finally {
+      read.resolve({ ok: false, error: { code: 'invalid-content' } })
+      await Promise.allSettled([first, second])
+    }
+  })
+
+  it('prevents a second rapid retry from submitting again after the first attempt stays unknown', async () => {
+    const c = await unknownImage()
+    const firstRead = Promise.withResolvers<Awaited<ReturnType<typeof c.peer.rpc.readDraft>>>()
+    const secondRead = Promise.withResolvers<Awaited<ReturnType<typeof c.peer.rpc.readDraft>>>()
+    onTestFinished(() => {
+      firstRead.resolve({ ok: true, value: c.peer.current })
+      secondRead.resolve({ ok: true, value: c.peer.current })
+    })
+    let call = 0
+    c.peer.rpc.readDraft.mockImplementation(async () => {
+      call += 1
+      return call === 1 ? firstRead.promise : secondRead.promise
+    })
+    c.prompt.mockRejectedValueOnce(new Error('still unconfirmed'))
+    const first = c.shell.sharedDraft!.retry().catch(() => {})
+    const second = c.shell.sharedDraft!.retry().catch(() => {})
+    firstRead.resolve({ ok: true, value: c.peer.current })
+    await vi.waitFor(() => { expect(c.prompt).toHaveBeenCalledTimes(2) })
+    await vi.waitFor(() => { expect(c.shell.snapshot.phase).toBe('plain') })
+    secondRead.resolve({ ok: true, value: c.peer.current })
+    await new Promise<void>((resolve) => { setTimeout(resolve, 250) })
+    expect(c.prompt).toHaveBeenCalledTimes(2)
+    await Promise.allSettled([first, second])
+  })
+
+  it.each([
+    { kind: 'removed', corrupt: (key: string, _record: JournalRecord) => { localStorage.removeItem(key) } },
+    { kind: 'invalid JSON', corrupt: (key: string, _record: JournalRecord) => { localStorage.setItem(key, '{') } },
+    { kind: 'mismatched request', corrupt: (key: string, record: JournalRecord) => {
+      localStorage.setItem(key, JSON.stringify({ ...record, sending: { ...record.sending, requestId: 'other-request' } }))
+    } },
+    { kind: 'missing request', corrupt: (key: string, record: JournalRecord) => {
+      localStorage.setItem(key, JSON.stringify({ version: record.version, base: record.base, document: record.document }))
+    } },
+  ])('rejects safe navigation when the persisted journal is $kind', async ({ corrupt }) => {
+    const c = await unknownImage()
+    corrupt(c.journal.key, c.journal.record)
+    const stored = localStorage.getItem(c.journal.key)
+    await expect(c.shell.sharedDraft!.flushForNavigation()).rejects.toThrow()
+    expect(localStorage.getItem(c.journal.key)).toBe(stored)
+    expect(c.prompt).toHaveBeenCalledOnce()
+    expect(c.peer.rpc.writeDraft).not.toHaveBeenCalled()
+    expect(c.shell.snapshot.draft).toBe(TEXT)
+    expect(c.shell.snapshot.attachmentIds).toEqual([c.imageId])
+    expect(c.shell.sharedDraft!.view.getSnapshot().status).toBe('unknown')
   })
 })

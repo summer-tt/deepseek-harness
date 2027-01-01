@@ -296,6 +296,21 @@ export class ConversationController extends Service implements IConversation {
     if (!stillOwned()) {
       throw new Error('conversation.sendSession: one or more draft attachments are no longer available')
     }
+    let expectedRouteEpoch: string | undefined
+    if (delivery !== undefined && delivery.turn !== undefined && delivery.route?.remote === true) {
+      const route = delivery.route
+      if (route.epoch === undefined) {
+        delivery.failed(delivery.requestId !== undefined)
+        return { kind: 'error' }
+      }
+      const state = session.getSnapshot()
+      if (route.identity !== undefined && state.promptRouteIdentity !== undefined
+        && route.identity !== state.promptRouteIdentity) {
+        delivery.failed(delivery.requestId !== undefined)
+        return { kind: 'error' }
+      }
+      expectedRouteEpoch = route.epoch
+    }
     const uploads = this.fileUploads.getSnapshot()
     const uploadFor = (attachment: ComposerAttachment): Extract<DraftFileUpload, { status: 'ready' }> => {
       const upload = uploads[attachment.id]
@@ -373,7 +388,7 @@ export class ConversationController extends Service implements IConversation {
       try { delivery.begin(submission.requestId) } catch (error) { submission.abandon(); throw error }
       try {
         const expected = delivery.turn === undefined ? undefined : { startSeq: delivery.turn }
-        return await session.prompt(content, mode, signal, submission.requestId, expected, undefined, undefined,
+        return await session.prompt(content, mode, signal, submission.requestId, expected, expectedRouteEpoch, undefined,
           delivery.version, delivery.draftGeneration)
       } catch (error) {
         if (!ownership.accepted) { delivery.failed(true); submission.abandon() }
@@ -383,8 +398,9 @@ export class ConversationController extends Service implements IConversation {
     const result = await Promise.race([submit(), acceptance.promise])
     if (result !== undefined && !result.ok) {
       const { error } = result
-      if (!ownership.accepted) delivery?.failed(error.code === 'session/prompt-persistence-uncertain'
-        || !error.code.startsWith('session/'))
+      if (!ownership.accepted && delivery !== undefined) {
+        delivery.failed(delivery.requestId !== undefined || !promptNotAdmitted(error))
+      }
       if (!ownership.accepted && error.code === 'session/attachment-invalid' && error.details.reason === 'FILE_NOT_STAGED') {
         // The Host does not identify which receipt expired. Offer retry only for unchanged image receipts in this send.
         this.fileUploads.update((draft) => {
@@ -792,6 +808,21 @@ function imageMediaType(value: string): ImageMediaType {
       return value
     default:
       throw new UnsupportedImageMediaTypeError(value)
+  }
+}
+
+/**
+ * Whether a prompt failure proves the Host refused the request before admission.
+ * Session-domain rejections occur before inbox insertion; the relay refusal codes
+ * outside that namespace have the same pre-dispatch guarantee. Persistence
+ * uncertainty and carrier failures remain ambiguous.
+ */
+function promptNotAdmitted(error: { readonly code: string }): boolean {
+  switch (error.code) {
+    case 'session/prompt-persistence-uncertain': return false
+    case 'prompt-route-mismatch':
+    case 'expected-turn-unsupported': return true
+    default: return error.code.startsWith('session/')
   }
 }
 
