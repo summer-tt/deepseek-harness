@@ -172,4 +172,12 @@ export interface Shortcuts {
    * @returns disposer removing the binding and catalog entry.
    */
   registerScoped?(command: ScopedShortcutCommand): () => void
+  /**
+   * Contribute per-profile default bindings for another ordinary editable command.
+   * The contribution waits while the command is absent; fixed and scoped commands ignore it.
+   * @param id - target command identifier.
+   * @param defaults - copied bindings; omitted profiles keep the owner's defaults and null is rejected.
+   * @returns idempotent disposer removing only this contribution.
+   */
+  contributeDefaults?(id: ShortcutCommandId, defaults: ShortcutCommand['defaults']): () => void
 }
