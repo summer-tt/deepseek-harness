@@ -2,14 +2,24 @@
   display: contents;
 }
 
-.identity::before,
-.snapshot::before {
-  content: '@';
+/* Session chips mirror ui-primitives user-text.module.css refChip and refIcon so
+   sent references keep their inline metrics while choosing the shared bubble. */
+.refChip {
+  display: inline;
+  max-width: 100%;
+  margin: 0 2px;
   color: var(--dsw-alias-state-business-primary);
+  font-weight: 500;
+  white-space: inherit;
+  overflow-wrap: anywhere;
+  text-align: inherit;
 }
 
-.snapshot::before {
-  content: '@@';
+.refIcon {
+  width: 1em;
+  height: 1em;
+  margin-right: 4px;
+  vertical-align: -0.125em;
 }
 
 .ellipsis {

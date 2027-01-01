@@ -1,14 +1,15 @@
 // Web e2e scenario: the shipped composition discovers local files and cold
 // sessions through the real Host, groups both domains in the shared @ menu,
 // and projects each pick as a complete inline range without issuing a model call.
-import { mkdir, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
-import { homedir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Browser, Locator, Page } from 'playwright'
 import { chromium } from 'playwright'
 import { afterAll, beforeAll, describe, expect, it, onTestFailed } from 'vitest'
-import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, type StreamChunk } from '@deepseek-ai/dsh-llm'
+import type { ReplayOverrideDoc } from '@deepseek-ai/dsh-llm-replay'
 import { abbreviateHomePath } from '@deepseek-ai/dsh-util-workspace-path'
 import {
   SESSION_FORMAT_VERSION,
@@ -68,8 +69,11 @@ async function replaceReferenceQuery(page: Page, input: Locator, text: string): 
 }
 
 /** Build one closed source session with a stable title for reference discovery. */
-async function sourceSessionFixture(): Promise<string> {
-  await using fixture = await openSyntheticSession(SOURCE_SESSION_ID)
+async function sourceSessionFixture(
+  id = SOURCE_SESSION_ID,
+  title = 'Research notes',
+): Promise<string> {
+  await using fixture = await openSyntheticSession(id)
   const { session } = fixture
   session.append('turn/start', {
     turn: 1,
@@ -79,7 +83,7 @@ async function sourceSessionFixture(): Promise<string> {
     source: { kind: 'user' },
   }), { surfaceOp: 'append' })
   session.append('session/title', {
-    title: 'Research notes',
+    title,
     messageSeqs: [user.seq],
     source: { kind: 'fallback' },
   })
@@ -756,6 +760,214 @@ describe.skipIf(MODE === 'record')('web e2e: file and session references through
     await expect.poll(() => input.textContent()).toBe(title)
     expect(await input.locator('[data-composer-chip]').allTextContents()).toEqual(['reference.txt'])
     await menu.waitFor({ state: 'hidden' })
+    expect(tripwire.pageErrors).toEqual([])
+    expect(tripwire.warnings).toEqual([])
+  })
+})
+
+// Override-only replay answers the real Host turn without a real model; the
+// allowlisted DSH_UI_REVIEW_OUTPUT records composer, sent, and reloaded DOM.
+const IDENTITY_SOURCE_ID = 'bubble-identity-source'
+const CONTEXT_SOURCE_ID = 'bubble-context-source'
+const BUBBLE_REPLY = 'Session reference bubble reply.'
+
+function replyChunks(text: string): StreamChunk[] {
+  return [
+    { type: 'block-start', index: 0, blockType: 'text' },
+    { type: 'text-delta', index: 0, text },
+    { type: 'block-end', index: 0, block: { type: 'text', text } },
+    { type: 'usage', usage: { inputTokens: 16, outputTokens: 4 } },
+    { type: 'finish', reason: { kind: 'stop' } },
+  ]
+}
+
+/** Read reference chips from a composer or sent bubble as comparable DOM evidence. */
+function captureChips(root: Element) {
+  const svgInfo = (svg: SVGElement) => ({
+    artwork: {
+      viewBox: svg.getAttribute('viewBox'),
+      fill: svg.getAttribute('fill'),
+      paths: [...svg.querySelectorAll('path')].map(path => ({
+        d: path.getAttribute('d'),
+        stroke: path.getAttribute('stroke'),
+        fillRule: path.getAttribute('fill-rule'),
+      })),
+    },
+    presentation: {
+      fillStyle: getComputedStyle(svg).fill,
+      width: svg.getAttribute('width'),
+      height: svg.getAttribute('height'),
+    },
+  })
+  const beforeChain = (element: Element) => {
+    const chain: Array<{ tag: string; classes: string; before: string }> = []
+    for (let node: Element | null = element; node !== null; node = node.parentElement) {
+      chain.push({
+        tag: node.tagName.toLowerCase(),
+        classes: node.getAttribute('class') ?? '',
+        before: getComputedStyle(node, '::before').content,
+      })
+      if (node === root) break
+    }
+    return chain
+  }
+  const chips = [...root.querySelectorAll('[data-session-mode]')].map((chip) => {
+    const svgs = [...chip.querySelectorAll('svg')]
+    const first = svgs[0]
+    return {
+      mode: chip.getAttribute('data-session-mode'),
+      refChip: chip.getAttribute('data-ref-chip'),
+      title: chip.getAttribute('title'),
+      label: chip.textContent,
+      svgCount: svgs.length,
+      svg: first === undefined ? null : svgInfo(first),
+      beforeChain: beforeChain(chip),
+    }
+  })
+  const otherChips = [...root.querySelectorAll('[data-composer-chip], [data-ref-chip]')]
+    .filter(chip => !chip.hasAttribute('data-session-mode') && chip.querySelector('[data-session-mode]') === null)
+    .map(chip => ({
+      kind: chip.getAttribute('data-ref-chip') ?? chip.getAttribute('data-composer-chip'),
+      label: chip.textContent,
+      title: chip.getAttribute('title'),
+      svgCount: chip.querySelectorAll('svg').length,
+      beforeChain: beforeChain(chip),
+    }))
+  return { text: root.textContent, chips, otherChips, html: root.outerHTML }
+}
+
+function prefixFree(chain: readonly { before: string }[]): boolean {
+  return chain.every(entry => !entry.before.includes('@'))
+}
+
+/** Write optional phase evidence into DSH_UI_REVIEW_OUTPUT when the runner carries it. */
+async function savePhaseEvidence(page: Page, phase: string, payload: unknown): Promise<void> {
+  const dir = process.env.DSH_UI_REVIEW_OUTPUT
+  if (!dir) return
+  await mkdir(dir, { recursive: true })
+  await page.screenshot({ path: join(dir, `${phase}.png`), fullPage: true, animations: 'disabled' })
+  await writeFile(join(dir, `${phase}.json`), `${JSON.stringify(payload, null, 2)}\n`)
+}
+
+describe.skipIf(MODE === 'record')('web e2e: sent session reference bubbles', () => {
+  let scaffold: WebScaffold
+  let browser: Browser
+  let page: Page
+  let tripwire: ReturnType<typeof watchConsole>
+  let replayDir: string | undefined
+
+  beforeAll(async () => {
+    replayDir = await mkdtemp(join(tmpdir(), 'dsh-reference-bubbles-'))
+    const replayOverride = join(replayDir, 'replay.override.json')
+    const doc: ReplayOverrideDoc = [{ kind: 'chunks', chunks: replyChunks(BUBBLE_REPLY) }]
+    await writeFile(replayOverride, JSON.stringify(doc))
+    scaffold = await launchWebScaffold({ replayFixture: join(replayDir, 'override-only.jsonl'), replayOverride })
+    const baseTime = WEB_FIXTURE_TIME - 120_000
+    await seedSession(scaffold, await sourceSessionFixture(IDENTITY_SOURCE_ID, 'Identity source'), IDENTITY_SOURCE_ID, undefined, { createdAt: baseTime })
+    await seedSession(scaffold, await sourceSessionFixture(CONTEXT_SOURCE_ID, 'Context source'), CONTEXT_SOURCE_ID, undefined, { createdAt: baseTime + 60_000 })
+    browser = await chromium.launch()
+    page = await newEnglishPage(browser)
+    tripwire = watchConsole(page)
+    await mkdir(join(scaffold.workspaceCwd, 'workspace'), { recursive: true })
+    await writeFile(join(scaffold.workspaceCwd, 'workspace', 'reference.txt'), 'reference fixture\n')
+    await page.goto(scaffold.authenticatedUrl, { waitUntil: 'load' })
+    await page.waitForSelector('[class*="frame"]', { timeout: 30_000 })
+    await connectFreshWorkspace(page, scaffold.workspaceCwd)
+  }, 120_000)
+
+  afterAll(async () => {
+    await browser?.close()
+    await scaffold?.close()
+    if (replayDir !== undefined) await rm(replayDir, { recursive: true, force: true })
+  })
+
+  it('keeps identity and context references as single matching bubbles after sending and reloading', async () => {
+    onTestFailed(() => saveFailureShot(page, 'web-e2e-reference-bubbles'))
+    const input = page.locator('[data-composer-input]').first()
+    const menu = page.getByRole('listbox', { name: 'Trigger suggestions' })
+
+    await writeComposerDraft(page, input, 'Bubble prefix')
+    await page.keyboard.insertText(' @bubble-identity')
+    await menu.getByRole('option', { name: new RegExp(IDENTITY_SOURCE_ID) }).click()
+    await menu.waitFor({ state: 'hidden' })
+    await page.keyboard.insertText('Bubble middle')
+    await page.keyboard.insertText(' @@bubble-context')
+    await menu.getByRole('option', { name: new RegExp(CONTEXT_SOURCE_ID) }).click()
+    await menu.waitFor({ state: 'hidden' })
+    await page.keyboard.insertText('Bubble tail')
+    await page.keyboard.insertText(' @reference')
+    await menu.getByRole('option', { name: /^reference\.txt(?: workspace)?$/ }).click()
+    await menu.waitFor({ state: 'hidden' })
+    await page.keyboard.insertText('Bubble end')
+    const expectedDraft = `Bubble prefix ${IDENTITY_SOURCE_ID} Bubble middle ${CONTEXT_SOURCE_ID} Bubble tail reference.txt Bubble end`
+    await expect.poll(() => input.textContent()).toBe(expectedDraft)
+
+    const composer = await input.evaluate(captureChips)
+    await savePhaseEvidence(page, 'phase-1-composer', { phase: 'composer', capture: composer })
+    expect(composer.chips.map(chip => [chip.mode, chip.label, chip.title])).toEqual([
+      ['identity', IDENTITY_SOURCE_ID, `${IDENTITY_SOURCE_ID} · @ Identity only`],
+      ['context', CONTEXT_SOURCE_ID, `${CONTEXT_SOURCE_ID} · @@ Include conversation snapshot`],
+    ])
+    for (const chip of composer.chips) {
+      expect(chip.svgCount).toBe(1)
+      expect(prefixFree(chip.beforeChain)).toBe(true)
+    }
+    const composerArtwork = composer.chips.map(chip => chip.svg?.artwork)
+    expect(composerArtwork.map(artwork => artwork?.fill)).toEqual(['none', 'currentColor'])
+    expect(composer.chips.map(chip => chip.svg?.presentation.fillStyle === 'none')).toEqual([true, false])
+    expect(composer.otherChips.map(chip => [chip.label, chip.svgCount])).toEqual([['reference.txt', 1]])
+    expect(composer.otherChips.every(chip => prefixFree(chip.beforeChain))).toBe(true)
+
+    const settled = scaffold.whenTurnSettled(30_000)
+    await input.press('Enter')
+    await page.getByText(BUBBLE_REPLY, { exact: true }).waitFor({ timeout: 15_000 })
+    const sessionId = await settled
+    await expect.poll(() => input.textContent(), { timeout: 10_000 }).toBe('')
+
+    const messages = (await readPersistedEvents(scaffold, sessionId))
+      .flatMap(event => event.type === 'user/message' ? [event.data] : [])
+    const direct = messages.find(message => message.source.kind === 'user')
+    const directText = direct?.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('') ?? ''
+    expect(directText).toContain('<session-identity>')
+    expect(directText).toContain(`"label":"${IDENTITY_SOURCE_ID}"`)
+    expect(directText).toContain(`@${CONTEXT_SOURCE_ID}`)
+    expect(directText).toContain(join(scaffold.workspaceCwd, 'workspace', 'reference.txt'))
+    expect(messages.filter(message => message.source.kind === 'session-reference')).toHaveLength(1)
+
+    const userRows = page.locator('[data-chat-flow-kind="user"]')
+    await expect.poll(() => userRows.count(), { timeout: 15_000 }).toBe(1)
+    const bubble = userRows.locator('[data-message-bubble]').first()
+    await expect.poll(() => bubble.locator('[data-ref-chip]').count(), { timeout: 15_000 }).toBe(3)
+    const expectedBubble = `Bubble prefix ${IDENTITY_SOURCE_ID} Bubble middle ${CONTEXT_SOURCE_ID} Bubble tail reference.txt Bubble end`
+    const sent = await bubble.evaluate(captureChips)
+    await savePhaseEvidence(page, 'phase-2-sent', { phase: 'sent', capture: sent, reply: BUBBLE_REPLY })
+    expect(sent.text).toBe(expectedBubble)
+    expect(sent.chips.map(chip => [chip.refChip, chip.mode, chip.label, chip.title])).toEqual([
+      ['session', 'identity', IDENTITY_SOURCE_ID, `@${IDENTITY_SOURCE_ID}`],
+      ['session', 'context', CONTEXT_SOURCE_ID, `@${CONTEXT_SOURCE_ID}`],
+    ])
+    for (const chip of sent.chips) {
+      expect(chip.svgCount).toBe(1)
+      expect(prefixFree(chip.beforeChain)).toBe(true)
+    }
+    expect(sent.chips.map(chip => chip.svg?.artwork)).toEqual(composerArtwork)
+    expect(sent.chips.map(chip => chip.svg?.presentation.fillStyle === 'none')).toEqual([true, false])
+    expect(sent.otherChips.map(chip => [chip.kind, chip.label, chip.svgCount])).toEqual([['file', 'reference.txt', 1]])
+    expect(sent.otherChips.every(chip => prefixFree(chip.beforeChain))).toBe(true)
+
+    await page.reload({ waitUntil: 'load' })
+    await expect.poll(() => userRows.count(), { timeout: 15_000 }).toBe(1)
+    const reloadedBubble = userRows.locator('[data-message-bubble]').first()
+    await page.getByText(BUBBLE_REPLY, { exact: true }).waitFor({ timeout: 15_000 })
+    await expect.poll(() => reloadedBubble.locator('[data-ref-chip]').count(), { timeout: 15_000 }).toBe(3)
+    const history = await reloadedBubble.evaluate(captureChips)
+    await savePhaseEvidence(page, 'phase-3-history', { phase: 'history', capture: history, reply: BUBBLE_REPLY })
+    const comparable = (capture: typeof history) => ({
+      text: capture.text,
+      chips: capture.chips,
+      otherChips: capture.otherChips,
+    })
+    expect(comparable(history)).toEqual(comparable(sent))
     expect(tripwire.pageErrors).toEqual([])
     expect(tripwire.warnings).toEqual([])
   })
