@@ -204,11 +204,15 @@ it('mounts the Remote, registers contributions through effects, and removes all 
   // Global shortcut reports blocked without an on-screen Session and forks from the captured target otherwise.
   expect(registeredShortcut!.id).toBe(SIDECHAT_SHORTCUT_ID)
   expect(registeredShortcut!.label()).toBe('title')
-  for (const runtime of ['desktop', 'web'] as const) {
-    for (const platform of ['macos', 'windows', 'linux'] as const) {
-      expect(registeredShortcut!.defaults[`${runtime}:${platform}`]).toEqual({ code: 'KeyS', modifiers: ['alt'] })
-    }
-  }
+  const defaultBinding = { code: 'KeyS', modifiers: ['primary', 'alt'] } as const
+  expect(registeredShortcut!.defaults).toEqual({
+    'desktop:macos': defaultBinding,
+    'desktop:windows': defaultBinding,
+    'desktop:linux': defaultBinding,
+    'web:macos': defaultBinding,
+    'web:windows': defaultBinding,
+  })
+  expect(registeredShortcut!.defaults).not.toHaveProperty('web:linux')
   expect(registeredShortcut!.resolve({ target: null } as never)).toEqual({ status: 'blocked', reason: 'shortcut.noSession' })
   commandTarget.mockReturnValueOnce({
     sessionId: 'main' as SessionId,
