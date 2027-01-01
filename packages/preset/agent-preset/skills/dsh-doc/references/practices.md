@@ -13,6 +13,7 @@ Look up the package in `references/packages.md` and check its installed README a
 | Find mounted Chat views that can page through history | `chatNavigation.getSnapshot()` can return multiple views of one Session. Select the intended root and variant. | `@deepseek-ai/dsh-client-ui-chat` |
 | Locate an exact message row in that view | `ChatViewport.seek(target, signal)` returns a promise. Treat `null` as an unconfirmed landing. | `@deepseek-ai/dsh-client-ui-chat` |
 | Move by turn or jump to a history edge | Check for `chatNavigation.getTurnTargets` before calling it. A cached preview may have a target before its viewport appears in the snapshot. | `@deepseek-ai/dsh-client-ui-chat` |
+| Delete the previous word in a focused composer | Check for `conversationNavigation.deleteWordBackward` before registering a local shortcut. Pass the focused editor root and `context.repeat === true` so holding the key preserves protected commands. | `@deepseek-ai/dsh-client-ui-conversation`, `@deepseek-ai/dsh-client-shortcuts` |
 | Add Stash controls to the composer and Hero preview | Check `conversation.input.stash`, `conversation.hero.stash` and the optional `stashActionsProvider` in the package README. Keep draft writes and recovery with the owning composer. | `@deepseek-ai/dsh-client-ui-conversation` |
 | Derive new Session state from committed events on the Host | `await ctx.sessionProjections.register(definition)` returns a handle for the owning plugin. See “Performance” below. | `@deepseek-ai/dsh-session-projection` |
 

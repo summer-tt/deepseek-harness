@@ -124,6 +124,8 @@ root 作用域的 `conversation.session.header.views.actions` list 有注册项�
 
 `SessionInputShell` 通过私有 [DraftEditorRuntime](src/client/input/editor/runtime.ts) 为每个 Session 持有一个 Lexical editor，同时保留提交、附件选择和恢复决策。[DraftEditor](src/client/input/editor/DraftEditor.tsx) 呈现借用的 editor；InputBar 保留钩子与 refs，并通过 [view-binding](src/client/input/editor/view-binding.ts) 安装 DOM 行为。编辑器类型位于 [draft-editor.ts](src/client/contract/draft-editor.ts)，共享输入和提交类型位于 [input.ts](src/client/contract/input.ts)。编辑器后台更新会保留草稿选区，不修改文档选区或从其他控件夺回焦点；显式聚焦 Composer 时恢复其选区。`SessionInput.focus()` 在 `drop` 事件内或任何事件之外调用时同样恢复该选区，而此时编辑器原本会采用文档选区。多个视图展示同一 Session 时，获得焦点的输入框接管唯一可编辑的根节点，处理编辑快捷键和消息召回。菜单操作携带该输入框的 `composerId`，确保弹窗显示在发起操作的视图中。
 
+可选方法 `conversationNavigation.deleteWordBackward(target, repeat)` 作用于当前聚焦且可编辑的输入框根节点，首页也适用。目标失效、缺少选区或输入法正在组词时，方法拒绝操作。接受按键时返回 true，即使光标已在草稿开头。每次删除可独立撤销。有选区时优先删除选中内容。否则编辑器连同光标前的水平空白一起删除前一个词，路径按整体删除，中文按词删除，引用胶囊和引文各算一个整体。缩进和换行分步删除。调用方传入按键重复标记，防止长按时误删已选中的命令胶囊。
+
 草稿中的普通文字及文件、目录、Session 引用胶囊在切换 Session 和刷新后保留。公开输入方法接受文本及结构化文件引用。`SessionInput.addReferences` 在保留选区之后插入引用，形成一个撤销步骤且不替换选中文字。`SessionInput.canInsertReferences()` 读取当前的前置条件，不通知变化：输入模型释放后、提交期间、Session 已移除或为不可继续的子智能体、存在输入框阻塞时为 false，`addReferences` 执行时会再次检查。引文（quote）插入共用其中的 Session 和阻塞条件。内部恢复和工作区携带保留结构化引用。输入模型在首次对外读取前导入保存内容；React 只挂载同一编辑器并绑定现有 Conversation store 写入回调。原存储 key 兼容旧字符串，新写入保存不含运行时节点 ID 的语义快照。等待 skill 目录不会阻塞编辑：斜杠名称保持普通文字，直到匹配的目录项到达。目录到达只重匹配当前文字，不改变胶囊、选区或 Undo 历史。每个 Desktop 辅助窗口独立保存草稿和视图选择，直到窗口关闭。
 
 普通文件和已验证的本地图片草稿通过 `draft` 引用保留 Session，设置 `connection: false`，无需保持事件连接。仅含图片的远程草稿可以在绑定释放后留在页面内存中。临时断线时，已挂载的输入框保留图片预览，文字仍可编辑。上传和发送前需要确认原用户身份和原共享授权。发送已验证的图片时会保留绑定，直到 Host 返回结果。图片凭证过期后，可以从缩略图重试上传。撤销访问权、移除图片或删除 Session 都会释放对应图片。

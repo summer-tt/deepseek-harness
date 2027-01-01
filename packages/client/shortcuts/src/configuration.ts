@@ -133,6 +133,10 @@ export function bindingIssue(binding: NormalizedBinding, runtime: ShortcutRuntim
   if (modifiers.length === 0 || modifiers.every(modifier => modifier === 'shift')) return 'modifier-required'
   if ((platform === 'windows' || platform === 'macos') && modifiers.length >= 3) return null
   if (runtime === 'web' && isWebBindingAllowed(binding, platform)) return null
+  // Local browser editing admits physical Control+W on macOS and Control+Backspace elsewhere;
+  // global bindings and every other browser reservation keep their existing policy.
+  if (runtime === 'web' && policy?.dispatch === 'local' && modifiers.length === 1 && modifiers[0] === 'control'
+    && (platform === 'macos' ? code === 'KeyW' : code === 'Backspace')) return null
   const primary = modifiers.includes(platform === 'macos' ? 'meta' : 'control')
   if (policy?.dispatch !== 'local' && (
     ['Escape', 'Tab', 'Space', 'Backspace', 'Delete', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(code)

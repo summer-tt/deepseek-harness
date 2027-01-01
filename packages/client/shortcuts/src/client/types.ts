@@ -13,6 +13,8 @@ export interface ShortcutContext {
   readonly modal: string | null
   /** Original input element, or null when no document target is available. */
   readonly target: Element | null
+  /** True only when the DOM adapter forwards a held-key repeat; absent on initial presses and menu actions. */
+  readonly repeat?: boolean
 }
 /** A resolved action captures its target; failures remain the owner's responsibility. */
 export type ShortcutResolution = { status: 'handled'; run(): void }

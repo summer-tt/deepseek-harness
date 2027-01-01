@@ -53,6 +53,7 @@ import type { EnterBehaviorRowInjected } from './settings/EnterBehaviorRow.tsx'
 import { ConversationRoot } from './skeleton/ConversationRoot.tsx'
 import { ConversationContent } from './skeleton/ConversationContent.tsx'
 import { SessionlessDraftEditor } from './input/editor/SessionlessDraftEditor.tsx'
+import { deleteWordBackward } from './input/editor/delete-word.ts'
 import { ConversationPanel } from './skeleton/ConversationPanel.tsx'
 import { ConversationHeader } from './skeleton/ConversationHeader.tsx'
 import { ConversationSession, ConversationSessionHeader } from './skeleton/ConversationSession.tsx'
@@ -299,7 +300,7 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
     stashRevision.set(stashRevision.getSnapshot() + 1)
   })
   ctx.effect(() => () => { stashRegistration.abort() }, 'ui-conversation: Stash registration')
-  const navigation = createConversationNavigation(sessions)
+  const navigation = createConversationNavigation(sessions, deleteWordBackward)
   ctx.effect(() => ctx.provide('conversationNavigation', navigation.service), 'ui-conversation: mounted conversation views')
   const registerConversationTarget = navigation.register
   ctx.inject(['shortcuts'], (scope) => {

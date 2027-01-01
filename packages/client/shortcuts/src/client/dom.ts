@@ -66,7 +66,8 @@ export function installKeyboard(window: Window, shortcuts: Pick<ShortcutRegistry
     else if (element?.closest('input, textarea, select, [contenteditable="true"], [contenteditable=""]')) region = 'editable'
     dialogs ??= document.querySelectorAll<HTMLElement>(modalSelector)
     const top = dialogs[dialogs.length - 1]
-    return { region, modal: top === undefined ? null : top.dataset.shortcutModal ?? 'other', target: element }
+    return { region, modal: top === undefined ? null : top.dataset.shortcutModal ?? 'other', target: element,
+      ...(event.repeat ? { repeat: true } : {}) }
   }
   // Editors can mutate text on keydown even if a later listener cancels the default.
   const captureEditorKey = (event: KeyboardEvent): boolean => {
