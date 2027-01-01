@@ -73,6 +73,7 @@ async function mount(options: {
   command?: Parameters<ShortcutRegistry['register']>[0]
   describe?: Parameters<typeof ShortcutEditor>[0]['describeBinding']
   setup?: (registry: ShortcutRegistry) => void
+  initial?: string
 } = {}) {
   const platform = options.platform ?? 'macos'
   const runtime = options.runtime ?? 'desktop'
@@ -96,7 +97,7 @@ async function mount(options: {
   registry.registerFixed({ id: 'composer.inputs' as ShortcutCommandId, label: () => 'Composer input', keys: ['Enter'], group: 'input',
     bindings: [{ code: 'Enter', modifiers: ['shift'] }, { code: 'Enter', modifiers: ['control'] },
       { code: 'Enter', modifiers: ['meta'] }, { code: 'Slash', modifiers: [] }, { code: 'Digit2', modifiers: ['shift'] }] })
-  let raw: string | null = null
+  let raw: string | null = options.initial ?? null
   const storage = { read: vi.fn(async () => raw), write: vi.fn(async (next: string) => { raw = next }) }
   const persistence = new ShortcutPersistence(storage, runtime, platform, false, (value) => { registry.configure(value) })
   persistence.setDefinitions(registry.definitions()); await persistence.readCurrent()
@@ -264,6 +265,37 @@ it.each(['Remove', 'Restore default'])('performs %s through the same persistence
   fireEvent.click(screen.getByRole('button', { name }))
   await waitFor(() => { expect(f.onSaved).toHaveBeenCalledOnce() })
   expect(f.registry.catalog.getSnapshot()[0]?.modified).toBe(name === 'Remove')
+})
+
+const fallbackCommand: Parameters<ShortcutRegistry['register']>[0] = {
+  id, label: () => 'Stop reply', aliases: [], defaults: {}, dispatch: 'local',
+  regions: ['page', 'editable'], modals: [], fallbackKeys: ['Esc', 'Esc'],
+  resolve: () => ({ status: 'handled', run() {} }),
+}
+
+it('clears displayed fallback keys by writing an explicit null', async () => {
+  const f = await mount({ command: fallbackCommand })
+  expect(f.registry.catalog.getSnapshot()[0]).toMatchObject({ binding: null, modified: false,
+    keys: ['Esc', 'Esc'], aria: undefined })
+  fireEvent.click(screen.getByRole('button', { name: en.clear }))
+  await waitFor(() => { expect(f.onSaved).toHaveBeenCalledOnce() })
+  expect(f.onError).not.toHaveBeenCalled()
+  const written = f.storage.write.mock.calls[0]![0]
+  expect(JSON.parse(written)).toMatchObject({ profiles: { 'desktop:macos': { [id]: null } } })
+  expect(written).not.toContain('fallbackKeys')
+  expect(f.registry.catalog.getSnapshot()[0]).toMatchObject({ binding: null, modified: true, keys: [], aria: undefined })
+})
+
+it('omits removal while explicitly disabled and restores the fallback hint on reset', async () => {
+  const f = await mount({ command: fallbackCommand,
+    initial: JSON.stringify({ schemaVersion: 1, profiles: { 'desktop:macos': { [id]: null } } }) })
+  expect(f.registry.catalog.getSnapshot()[0]).toMatchObject({ binding: null, modified: true, keys: [], aria: undefined })
+  expect(screen.queryByRole('button', { name: en.clear })).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: en.reset }))
+  await waitFor(() => { expect(f.onSaved).toHaveBeenCalledOnce() })
+  expect(JSON.parse(f.storage.write.mock.calls[0]![0])).toMatchObject({ profiles: { 'desktop:macos': {} } })
+  expect(f.registry.catalog.getSnapshot()[0]).toMatchObject({ binding: null, modified: false,
+    keys: ['Esc', 'Esc'], aria: undefined })
 })
 
 it('reports unsupported codes, abandons unreleased keys on blur, and previews Tab', async () => {

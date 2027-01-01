@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
-import { bindingKey, initialShortcutConfig, normalizeBinding, presentBinding } from '../src/protocol.ts'
-import type { ShortcutCommandId } from '../src/protocol.ts'
+import { bindingKey, initialShortcutConfig, normalizeBinding, parseShortcutDefinitions, presentBinding } from '../src/protocol.ts'
+import type { ShortcutCommandId, ShortcutConfigSnapshot } from '../src/protocol.ts'
 import { ShortcutRegistry } from '../src/client/registry.ts'
 import { isWebBindingAllowed } from '../src/binding.ts'
 
@@ -234,4 +234,80 @@ it.each(['macos', 'windows'] as const)('keeps %s priority identical before savin
     }
   }
   expect(run).toHaveBeenCalledTimes(18)
+})
+
+describe('fallback key hints', () => {
+  const stopId = 'response.stop' as ShortcutCommandId
+  const unboundId = 'test.unbound' as ShortcutCommandId
+  const boundId = 'test.bound' as ShortcutCommandId
+  const scopedId = 'picker.cycle' as ShortcutCommandId
+  const fixedId = 'fixed.dismiss' as ShortcutCommandId
+  const fallback = (overrides: Partial<ShortcutCommand> = {}): ShortcutCommand => command({
+    id: stopId, label: () => 'Stop reply', aliases: ['stop response'], defaults: {}, dispatch: 'local',
+    regions: ['page', 'editable'], fallbackKeys: ['Esc', 'Esc'], ...overrides,
+  })
+  const row = (registry: ShortcutRegistry, id: ShortcutCommandId = stopId) =>
+    registry.catalog.getSnapshot().find(entry => entry.id === id)
+  const ready = (document: ShortcutConfigSnapshot['document'] = { schemaVersion: 1, profiles: {} }) =>
+    ({ ...initialShortcutConfig(), status: 'ready' as const, document })
+
+  it('shows fallback keys only on an unmodified unbound row without reserving or dispatching them', () => {
+    const registry = new ShortcutRegistry('desktop', 'macos')
+    registry.register(fallback())
+    registry.register(command({ id: unboundId, label: () => 'Unbound', defaults: {} }))
+    registry.register(command({ id: boundId, label: () => 'Bound',
+      defaults: { 'desktop:macos': { code: 'KeyB', modifiers: ['primary'] } }, fallbackKeys: ['Esc', 'Esc'] }))
+    registry.registerScoped({ id: scopedId, label: () => 'Cycle picker', aliases: [], defaults: {}, dispatch: 'local',
+      fallbackKeys: ['Esc', 'Esc'], regions: ['page', 'editable'], modals: [],
+      scope: 'picker.menu', scopeLabel: () => 'Picker', resolve: () => ({ status: 'handled', run() {} }) })
+    registry.registerFixed({ id: fixedId, label: () => 'Dismiss', keys: ['Esc'],
+      bindings: [{ code: 'Escape', modifiers: [] }], group: 'menus' })
+    expect(row(registry)).toMatchObject({ binding: null, modified: false, keys: ['Esc', 'Esc'],
+      aria: undefined, conflicts: [], issue: null })
+    expect(row(registry, unboundId)).toMatchObject({ binding: null, modified: false, keys: [], aria: undefined })
+    expect(row(registry, boundId)).toMatchObject({ binding: { code: 'KeyB', modifiers: ['meta'] },
+      modified: false, keys: ['⌘', 'B'], aria: 'Meta+B' })
+    expect(row(registry, scopedId)).toMatchObject({ binding: null, modified: false, keys: [],
+      aria: undefined, scope: 'picker.menu', scopeLabel: 'Picker' })
+    expect(registry.fixedCatalog.getSnapshot().map(entry => entry.id)).toEqual([fixedId])
+    expect(registry.definitions().find(entry => entry.id === stopId)).toEqual({ id: stopId, defaults: {}, dispatch: 'local' })
+    expect(registry.definitions().find(entry => entry.id === scopedId))
+      .toEqual({ id: scopedId, defaults: {}, dispatch: 'local', scope: 'picker.menu' })
+    expect(JSON.stringify(registry.definitions())).not.toContain('fallbackKeys')
+    expect(parseShortcutDefinitions(registry.definitions())).toHaveLength(5)
+    const consumed = vi.fn()
+    expect(registry.dispatch({ ...gesture, code: 'Escape', meta: false }, context, consumed).status).toBe('pass')
+    expect(consumed).not.toHaveBeenCalled()
+  })
+
+  it('hides fallback keys until configuration is ready and while explicitly disabled, then restores them on reset', () => {
+    const registry = new ShortcutRegistry('desktop', 'macos')
+    registry.register(fallback())
+    registry.configure({ ...initialShortcutConfig(), status: 'loading' })
+    expect(row(registry)?.keys).toEqual([])
+    registry.configure(ready({ schemaVersion: 2, profiles: { 'desktop:macos': { [stopId]: null } } }))
+    expect(row(registry)).toMatchObject({ binding: null, modified: true, keys: [], aria: undefined })
+    registry.configure(ready())
+    expect(row(registry)).toMatchObject({ binding: null, modified: false, keys: ['Esc', 'Esc'], aria: undefined })
+    registry.configure({ ...initialShortcutConfig(), status: 'unreadable', error: 'invalid' })
+    expect(row(registry)).toMatchObject({ binding: null, modified: false, keys: [], aria: undefined })
+  })
+
+  it('gives effective contributions and user bindings precedence over fallback keys', () => {
+    const registry = new ShortcutRegistry('desktop', 'macos')
+    registry.register(fallback())
+    const dispose = registry.contributeDefaults(stopId, { 'desktop:macos': { code: 'KeyD', modifiers: ['control', 'shift'] } })
+    expect(row(registry)).toMatchObject({ binding: { code: 'KeyD', modifiers: ['control', 'shift'] },
+      modified: false, keys: ['⌃', '⇧', 'D'], aria: 'Control+Shift+D' })
+    registry.configure(ready({ schemaVersion: 2, profiles: { 'desktop:macos': {
+      [stopId]: { code: 'KeyJ', modifiers: ['primary'] },
+    } } }))
+    expect(row(registry)).toMatchObject({ binding: { code: 'KeyJ', modifiers: ['meta'] },
+      modified: true, keys: ['⌘', 'J'], aria: 'Meta+J' })
+    registry.configure(ready())
+    expect(row(registry)).toMatchObject({ binding: { code: 'KeyD', modifiers: ['control', 'shift'] },
+      modified: false, keys: ['⌃', '⇧', 'D'] })
+    dispose()
+    expect(row(registry)).toMatchObject({ binding: null, modified: false, keys: ['Esc', 'Esc'], aria: undefined })
+  })
 })

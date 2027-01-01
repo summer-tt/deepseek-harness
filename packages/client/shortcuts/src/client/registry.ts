@@ -288,12 +288,16 @@ export class ShortcutRegistry {
           this.scopedBindings.set(key, owners)
         }
       }
+      const presented = presentBinding(row.binding, this.platform)
+      const fallback = scoped === undefined && row.binding === null && !row.modified
+        && config.status === 'ready' && row.issue === null && row.conflicts.length === 0
+        ? command.fallbackKeys : undefined
       return { ...row, label: command.label(), aliases: command.aliases,
         ...(scoped === undefined ? {} : { scope: scoped.scope, scopeLabel: scoped.scopeLabel.call(command) }),
         ...(command.dispatch === undefined ? {} : { dispatch: command.dispatch }),
         ...(command.unmodified === undefined ? {} : { unmodified: command.unmodified }),
-        ...presentBinding(row.binding, this.platform),
-        aria: enabled ? presentBinding(row.binding, this.platform).aria : undefined }
+        keys: fallback ?? presented.keys,
+        aria: enabled ? presented.aria : undefined }
     })
     this.state.set({ config, catalog })
     this.refreshFixedLabels()
