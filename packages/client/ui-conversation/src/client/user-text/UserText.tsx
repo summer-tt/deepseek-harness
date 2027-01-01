@@ -2,9 +2,10 @@
 import { Fragment, useEffect, useMemo } from 'react'
 import { sessionWire } from '@deepseek-ai/dsh-session-reference/grammar'
 import type { FactoryComponentPropsOf } from '@deepseek-ai/dsh-client-ui-slots/client'
-import { HoverCardGroup, ReferenceChip, UserTextRun } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { HoverCardGroup, UserTextRun } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { UserTextNodeProps } from '../contract/slots.ts'
 import type { UserTextNode } from '../contract/user-text.ts'
+import { SessionBubbleIcon } from '../SessionBubbleIcon.tsx'
 import css from './UserText.module.css'
 
 type UserTextOwner = Parameters<FactoryComponentPropsOf<'conversation.user.text'>['renderSlot']>[1]
@@ -58,12 +59,14 @@ export function PlainUserText({ node }: UserTextNodeProps<'text'>) {
 /**
  * Display a confirmed Session label without inventing navigation behavior.
  * @param props - Session reference JSON and its original spelling.
- * @returns the existing non-interactive Session chip.
+ * @returns the non-interactive Session chip matching the composer bubble modes.
  */
 export function SessionReference({ node, raw }: UserTextNodeProps<'session'>) {
   const identity = raw.startsWith('<session-identity>') || raw.includes(' [DSH session target: ') || sessionWire(raw)?.mode === 'identity'
   const title = raw.startsWith('<session-identity>') ? `@${node.data.label}` : raw
-  return <span className={identity ? css.identity : css.snapshot}>
-    <ReferenceChip appearance="session" label={node.data.label} title={title} />
+  const mode = identity ? 'identity' : 'context'
+  return <span className={css.refChip} data-ref-chip="session" data-session-mode={mode} title={title}>
+    <SessionBubbleIcon mode={mode} size={16} className={css.refIcon} />
+    {node.data.label}
   </span>
 }

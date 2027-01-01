@@ -88,7 +88,15 @@ describe('UserText projection', () => {
     const tag = '<session-identity>{"label":"Team ] @ops","sessionId":"abc"}</session-identity>'
     const host = project(`Notify ${tag} and @[Team \\] @ops](dsh-session-id:ImFiYyI)`, [])
     expect(host.textContent).toBe('Notify Team ] @ops and Team ] @ops')
-    expect(host.querySelectorAll('[data-ref-chip="session"]')).toHaveLength(2)
+    const chips = [...host.querySelectorAll('[data-ref-chip="session"]')]
+    expect(chips.map(chip => [chip.getAttribute('data-session-mode'), chip.getAttribute('title')])).toEqual([
+      ['identity', '@Team ] @ops'],
+      ['identity', '@[Team \\] @ops](dsh-session-id:ImFiYyI)'],
+    ])
+    for (const chip of chips) {
+      expect(chip.querySelectorAll('svg')).toHaveLength(1)
+      expect(chip.querySelector('svg')?.getAttribute('fill')).toBe('none')
+    }
   })
 
   it('folds the wire session form to its label with the session glyph', () => {
@@ -96,7 +104,9 @@ describe('UserText projection', () => {
     const chip = host.querySelector('[data-ref-chip="session"]')!
     expect(chip.textContent).toBe('查看并分析图片')
     expect(chip.getAttribute('title')).toBe('@[查看并分析图片](dsh-session:InNlc3Npb24tNDM0)')
-    expect(chip.querySelector('svg')).not.toBeNull()
+    expect(chip.getAttribute('data-session-mode')).toBe('context')
+    expect(chip.querySelectorAll('svg')).toHaveLength(1)
+    expect(chip.querySelector('svg')?.getAttribute('fill')).toBe('currentColor')
     expect(host.textContent).toBe('看看 查看并分析图片 的结论')
   })
 
@@ -107,7 +117,28 @@ describe('UserText projection', () => {
       expect(host.textContent).toBe('请通知 DSH 修改协调者 你要做的修改，完成后再次通知 DSH 修改协调者，由其合入。')
       const chips = host.querySelectorAll('[data-ref-chip="session"]')
       expect([...chips].map(chip => chip.getAttribute('title'))).toEqual([ref, ref])
+      expect([...chips].map(chip => chip.getAttribute('data-session-mode'))).toEqual(['identity', 'identity'])
     }
+  })
+
+  it('draws one mode-marked bubble per session reference without adding prefix text', () => {
+    const identity = '@[身份会话](dsh-session-id:ImFiYyI)'
+    const context = '@[快照会话](dsh-session:ImFiYyI)'
+    const host = project(`前 ${identity} 与 ${context} 后`, ['身份会话', '快照会话'])
+    expect(host.textContent).toBe('前 身份会话 与 快照会话 后')
+    const chips = [...host.querySelectorAll('[data-ref-chip="session"]')]
+    expect(chips.map(chip => [chip.getAttribute('data-session-mode'), chip.textContent, chip.getAttribute('title')])).toEqual([
+      ['identity', '身份会话', identity],
+      ['context', '快照会话', context],
+    ])
+    const svgs = chips.map((chip) => {
+      const found = chip.querySelectorAll('svg')
+      expect(found).toHaveLength(1)
+      return found[0]
+    })
+    expect(svgs.map(svg => svg?.getAttribute('fill'))).toEqual(['none', 'currentColor'])
+    expect([...(svgs[0]?.querySelectorAll('path') ?? [])].every(path => path.getAttribute('stroke') === 'currentColor')).toBe(true)
+    expect(svgs[1]?.querySelector('path')?.getAttribute('fill-rule')).toBe('evenodd')
   })
 
   it('keeps unrelated mentions and invalid or unavailable targets visible', () => {
