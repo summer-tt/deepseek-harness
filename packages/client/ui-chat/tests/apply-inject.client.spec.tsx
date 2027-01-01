@@ -25,7 +25,11 @@ import {
   apply as applyChat, inject as injectChat, type ChatFlowDataInjected, type ChatTurnTarget, type ChatViewInjected,
 } from '@deepseek-ai/dsh-client-ui-chat/client'
 import { RemoteError } from '@deepseek-ai/dsh-client-test-runtime'
-import type { ShortcutCommand, ShortcutFixedCommand, ShortcutFixedInput } from '@deepseek-ai/dsh-client-shortcuts/client'
+import type {
+  ShortcutCatalogEntry, ShortcutCommand, ShortcutFixedCatalogEntry, ShortcutFixedCommand, ShortcutFixedInput,
+} from '@deepseek-ai/dsh-client-shortcuts/client'
+import { initialShortcutConfig } from '@deepseek-ai/dsh-client-shortcuts/protocol'
+import type { ShortcutConfigSnapshot } from '@deepseek-ai/dsh-client-shortcuts/protocol'
 import type { SessionWireEvent } from '@deepseek-ai/dsh-api-session-controller/types'
 import { SessionSeq, type SessionId } from '@deepseek-ai/dsh-session/types'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
@@ -42,8 +46,14 @@ function shortcutRecorder() {
   const commands = new Map<string, ShortcutCommand>()
   const fixedCommands = new Map<string, ShortcutFixedCommand>()
   const fixedInputs = new Set<(input: ShortcutFixedInput) => void>()
+  const catalog = createSnapshotStore<readonly ShortcutCatalogEntry[]>([])
+  const fixedCatalog = createSnapshotStore<readonly ShortcutFixedCatalogEntry[]>([])
+  const config = createSnapshotStore<ShortcutConfigSnapshot>({ ...initialShortcutConfig(), status: 'ready' })
   return {
-    catalog: createSnapshotStore<readonly never[]>([]),
+    catalog,
+    fixedCatalog,
+    config,
+    stopSequenceMs: 500,
     commands,
     fixedCommands,
     fixedInputs,

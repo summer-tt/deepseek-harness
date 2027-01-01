@@ -63,8 +63,10 @@ describe('assembled shortcut command owners', () => {
     expect(fixedIds()).toEqual(expect.arrayContaining(conversationIds))
     expect(fixedIds()).not.toContain('conversation.focusTranscript')
     expect(shortcuts.fixedCatalog.getSnapshot().filter(row => row.group === 'input' && row.keys.includes('Esc'))).toEqual([])
-    expect(shortcuts.catalog.getSnapshot().find(row => row.id === 'response.stop'))
-      .toMatchObject({ binding: { code: 'KeyX' }, issue: null, conflicts: [] })
+    expect(shortcuts.catalog.getSnapshot().filter(row => row.id === 'response.stop')).toEqual([
+      expect.objectContaining({ dispatch: 'local', binding: null, keys: ['Esc', 'Esc'],
+        modified: false, issue: null, conflicts: [] }),
+    ])
     await client.unload('@deepseek-ai/dsh-client-ui-shortcuts')
     expect(fixedIds()).toEqual(expect.arrayContaining(conversationIds))
     expect(fixedIds()).not.toContain('fixed.move')

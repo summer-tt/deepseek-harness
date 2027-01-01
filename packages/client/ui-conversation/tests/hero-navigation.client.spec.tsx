@@ -10,8 +10,10 @@ import { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
 import type { ISession } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type {
-  ShortcutCatalogEntry, ShortcutCommand, ShortcutCommandId, ShortcutFixedCommand, Shortcuts,
+  ShortcutCatalogEntry, ShortcutCommand, ShortcutCommandId, ShortcutFixedCatalogEntry, ShortcutFixedCommand, Shortcuts,
 } from '@deepseek-ai/dsh-client-shortcuts/client'
+import { initialShortcutConfig } from '@deepseek-ai/dsh-client-shortcuts/protocol'
+import type { ShortcutConfigSnapshot } from '@deepseek-ai/dsh-client-shortcuts/protocol'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
@@ -136,9 +138,14 @@ async function bench() {
   runtime.ctx.provide('locale', locale)
   runtime.slots.installLocale(locale)
   const catalog = createSnapshotStore<readonly ShortcutCatalogEntry[]>([])
+  const fixedCatalog = createSnapshotStore<readonly ShortcutFixedCatalogEntry[]>([])
+  const config = createSnapshotStore<ShortcutConfigSnapshot>({ ...initialShortcutConfig(), status: 'ready' })
   const commands = new Map<string, ShortcutCommand>()
   const shortcuts = {
     catalog,
+    config,
+    fixedCatalog,
+    stopSequenceMs: 500,
     register(command: ShortcutCommand) {
       commands.set(command.id, command)
       return () => {
@@ -151,7 +158,7 @@ async function bench() {
     describeBinding(_binding: Parameters<Shortcuts['describeBinding']>[0]) {
       return { binding: null, keys: [], issue: null, conflicts: [] }
     },
-  } satisfies Pick<Shortcuts, 'catalog' | 'register' | 'registerFixed' | 'observeFixedInput' | 'describeBinding'>
+  } satisfies Pick<Shortcuts, 'catalog' | 'config' | 'fixedCatalog' | 'stopSequenceMs' | 'register' | 'registerFixed' | 'observeFixedInput' | 'describeBinding'>
   runtime.ctx.provide('shortcuts', shortcuts)
   await runtime.mount({ inject: [...injectMenus], apply: applyMenus }, syncedConfig({ resolutionTimeoutMs: 1000 }))
   await runtime.sessions.add({
