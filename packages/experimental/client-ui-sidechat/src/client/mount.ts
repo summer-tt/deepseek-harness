@@ -85,7 +85,7 @@ function registerUi(ctx: Context): void {
     isArchived: childId => ctx.workspaces.list.getSnapshot().archivedSessionIds.includes(childId),
     onArchived: (childId) => { control.closeArchivedTab(childId) },
   })), 'sidechat: child resources')
-  const defaultShortcut = { code: 'KeyS', modifiers: ['alt'] } as const
+  const defaultShortcut = { code: 'KeyS', modifiers: ['primary', 'alt'] } as const
   ctx.effect(() => ctx.shortcuts.register({
     id: SIDECHAT_SHORTCUT_ID,
     label: () => t('title'),
@@ -98,7 +98,6 @@ function registerUi(ctx: Context): void {
       'desktop:linux': defaultShortcut,
       'web:macos': defaultShortcut,
       'web:windows': defaultShortcut,
-      'web:linux': defaultShortcut,
     },
     resolve: ({ target: element }) => {
       const target = ctx.sidebarRight.commandTarget(element)
