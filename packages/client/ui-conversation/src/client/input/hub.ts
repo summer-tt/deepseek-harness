@@ -33,7 +33,7 @@ import { promptErrorText } from '../image-labels.ts'
 import { readConversationDraft } from '../stores.ts'
 import { SharedDraft } from './shared-draft.ts'
 import type { DraftRemote } from './shared-document.ts'
-import type { DraftDelivery, ParkedDraft } from './shared-draft.ts'
+import type { DraftDelivery, ParkedDraft, SharedAttachmentBindings } from './shared-draft.ts'
 import type { AttachmentRegistry } from './shared-files.ts'
 
 /** Structural command face for per-session popup resolution. */
@@ -174,6 +174,8 @@ export class InputHub implements SessionInputResolver {
     readonly originalOrder?: readonly DraftAttachmentId[]
     readonly queueEdit?: boolean
     readonly failure?: string
+    /** Shared draft keys to restore by identity once a replacement binding reads the Host draft. */
+    readonly bindings?: SharedAttachmentBindings
   }>()
   private readonly routes = new Map<string, SessionHistoryRoute>()
   private readonly confirmedDraftScopes = new Map<SessionId, ConfirmedDraftScope>()
@@ -287,7 +289,10 @@ export class InputHub implements SessionInputResolver {
 
   /** Fresh directory lookups revise waiting Sessions without requiring a page switch. */
   private directoryChanged(): void {
-    for (const id of this.draftSessions()) this.authorizeShared(id, true)
+    for (const id of this.draftSessions()) {
+      this.authorizeShared(id, true)
+      if (this.parkedImages.has(id)) this.restoreImages(id)
+    }
   }
 
   private directoryHostRevision(hosts: DraftSessionHostsFace, host: DraftDirectoryHostFace): string | undefined {
@@ -641,11 +646,40 @@ export class InputHub implements SessionInputResolver {
       mounted.syncHold?.()
       return
     }
-    const present = this.conversation().resolveDraftAttachments(images.ids)
+    let ids = images.ids
+    let notified = false
+    const bindings = images.bindings
+    if (bindings) {
+      const shared = mounted.shell.sharedDraft
+      if (shared?.holdBindings(bindings)) {
+        const resolved = this.conversation().resolveDraftAttachments([...bindings.keys.keys()])
+        if (images.failure !== undefined && resolved.length > 0) {
+          mounted.shell.notify('error', images.failure)
+          notified = true
+        }
+      } else if (shared && !shared.legacy && !shared.closed && !shared.opened) {
+        // Authorization or directory confirmation is still pending. Keep the shared images
+        // parked instead of presenting unverified previews or capturing them as a new paste.
+        return
+      } else {
+        const shown = new Set(mounted.shell.snapshot.attachmentIds)
+        for (const attachmentId of bindings.keys.keys()) {
+          if (!shown.has(attachmentId)) this.conversation().releaseDraftAttachment(attachmentId)
+        }
+      }
+      ids = images.ids.filter(attachmentId => !bindings.keys.has(attachmentId))
+      if (ids.length === 0) {
+        this.parkedImages.delete(id)
+        return
+      }
+      const { bindings: _bindings, ...rest } = images
+      this.parkedImages.set(id, { ...rest, ids })
+    }
+    const present = this.conversation().resolveDraftAttachments(ids)
     if (!mounted.shell.addAttachments(present.map(attachment => attachment.id), images.originalOrder)) return
     mounted.shell.sharedDraft?.hideImages([])
     this.parkedImages.delete(id)
-    if (images.failure !== undefined && present.length > 0) mounted.shell.notify('error', images.failure)
+    if (!notified && images.failure !== undefined && present.length > 0) mounted.shell.notify('error', images.failure)
   }
 
   /**
@@ -675,6 +709,8 @@ export class InputHub implements SessionInputResolver {
       this.pendingVerification.delete(id)
     }
     const shared = shell.sharedDraft
+    const pending = shared?.takePendingBindings()
+    const bindings = pending ?? shared?.captureBindings()
     const host = remoteHost(id)
     if (host && this.routes.get(host)?.suspended && this.mounted.get(id)?.shell === shell && !session.getSnapshot().removed) {
       const parked = shared?.park()
@@ -686,6 +722,7 @@ export class InputHub implements SessionInputResolver {
       void shared.dispose().finally(() => { this.finishing.delete(shared) })
     }
     const drafts = shell.dispose()
+    const draftIds = pending ? [...new Set([...drafts, ...pending.keys.keys()])] : drafts
     let suspended: DraftAuthorization | undefined
     if (this.mounted.get(id)?.shell === shell) {
       this.mounted.delete(id)
@@ -697,10 +734,10 @@ export class InputHub implements SessionInputResolver {
       // A later binding recovers an edited row explicitly from the queue editor's saved record.
       if (this.parkedImages.get(id)?.queueEdit) this.releaseDraftSession(id)
     }
-    if (drafts.length === 0) return
+    if (draftIds.length === 0) return
     const conversation = this.rootCtx.get('conversation') as ConversationAttachmentFace | undefined
     if (conversation === undefined) return
-    const attachments = conversation.resolveDraftAttachments(drafts)
+    const attachments = conversation.resolveDraftAttachments(draftIds)
     const grant = session.getSnapshot().removed || shell.editingQueue ? undefined : suspended ?? this.authorization(id)
     const images: DraftAttachmentId[] = []
     for (const attachment of attachments) {
@@ -713,7 +750,20 @@ export class InputHub implements SessionInputResolver {
       const limits = session.projections.faceOf('imageLimits').getSnapshot() as ImageAttachmentLimits | undefined
       const fallback = failure?.level === 'error' ? failure.text : undefined
       const text = error?.op === 'send' ? promptErrorText(this.t, error.error, limits) : fallback
-      this.parkedImages.set(id, { ids: images, ...grant, ...text === undefined ? {} : { failure: text } })
+      const keys = new Map<DraftAttachmentId, string>()
+      if (bindings) {
+        for (const attachmentId of images) {
+          const key = bindings.keys.get(attachmentId)
+          if (key) keys.set(attachmentId, key)
+        }
+      }
+      const handoff = bindings && keys.size > 0
+        ? { owner: bindings.owner, scope: bindings.scope, generation: bindings.generation, keys }
+        : undefined
+      this.parkedImages.set(id, {
+        ids: images, ...grant, ...text === undefined ? {} : { failure: text },
+        ...handoff === undefined ? {} : { bindings: handoff },
+      })
     }
   }
 
@@ -988,6 +1038,7 @@ export class InputHub implements SessionInputResolver {
           shared.revoke()
         } else if (!previous || current.origin !== previous.origin || current.parentId !== previous.parentId) {
           this.authorizeShared(sessionId)
+          if (this.parkedImages.has(sessionId)) this.restoreImages(sessionId)
         }
       }), 'conversation.input: draft session origin')
       this.authorizeShared(sessionId)

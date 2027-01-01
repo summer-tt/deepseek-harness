@@ -107,6 +107,13 @@ export interface ParkedDraft {
   document: string
   keys: ReadonlyMap<DraftAttachmentId, string>
 }
+/** Original attachment keys retained from a disposed binding under the same draft identity. */
+export interface SharedAttachmentBindings {
+  readonly owner: string
+  readonly scope: string
+  readonly generation: string
+  readonly keys: ReadonlyMap<DraftAttachmentId, string>
+}
 /** Binds one submission to a synchronized revision and records its request ID and outcome. */
 export interface DraftDelivery {
   version: number
@@ -175,8 +182,14 @@ export class SharedDraft {
   private nativeProbe: AbortController | undefined
   private sharedAvailable = false
   private side = false
+  private pendingBindings: SharedAttachmentBindings | undefined
+  private handoffKeys: ReadonlyMap<DraftAttachmentId, string> | undefined
   /** Lifetime of the currently authorized draft connection, including native uploads. */
   get authorizationSignal(): AbortSignal | undefined { return this.controller?.signal }
+  /** Whether this binding adopted a parked writer or validated Host document. */
+  get opened(): boolean { return this.initialized || this.base.version >= 0 }
+  /** Whether this binding was disposed and can no longer restore or release owned previews. */
+  get closed(): boolean { return this.stopped }
   private hiddenImages: readonly DraftAttachmentId[] = []
   /** True for native side conversations and Hosts without shared draft support. */
   legacy = false
@@ -281,6 +294,80 @@ export class SharedDraft {
   }
 
   /**
+   * Capture the live attachment keys of a shared draft for its replacement binding.
+   * @returns The draft identity and browser attachment keys, or undefined when none can be restored.
+   */
+  captureBindings(): SharedAttachmentBindings | undefined {
+    if (this.stopped || this.legacy || this.owner === undefined || !this.scope || !this.files.generation
+      || this.base.version < 0) return undefined
+    const keys = new Map<DraftAttachmentId, string>()
+    for (const row of this.local.attachments) {
+      const [id] = this.files.ids([row])
+      if (id) keys.set(id, row.key)
+    }
+    if (!keys.size) return undefined
+    return { owner: this.owner, scope: this.scope, generation: this.files.generation, keys }
+  }
+
+  /**
+   * Accept original attachment keys for the first Host read of this fresh binding.
+   * @param bindings - Identity and keys captured from a disposed binding.
+   * @returns Whether this binding will verify and restore them after the Host read.
+   */
+  holdBindings(bindings: SharedAttachmentBindings): boolean {
+    if (this.stopped || this.legacy || !this.controller || this.owner === undefined || this.pendingBindings
+      || this.initialized || this.base.version >= 0 || this.scope !== undefined || this.local.attachments.length) {
+      return false
+    }
+    this.pendingBindings = bindings
+    return true
+  }
+
+  /**
+   * Hand bindings accepted by this binding to a replacement when it detaches before adoption.
+   * @returns The retained bindings and their browser IDs, or undefined when none await adoption.
+   */
+  takePendingBindings(): SharedAttachmentBindings | undefined {
+    if (this.stopped) return undefined
+    const pending = this.pendingBindings
+    if (pending) {
+      this.pendingBindings = undefined
+      return pending
+    }
+    if (!this.handoffKeys || this.owner === undefined || !this.scope || !this.files.generation) return undefined
+    const keys = this.handoffKeys
+    this.handoffKeys = undefined
+    this.files.unstaged(keys.values())
+    return { owner: this.owner, scope: this.scope, generation: this.files.generation, keys }
+  }
+
+  private adoptPendingBindings(frame: DraftFrame): void {
+    const bindings = this.pendingBindings
+    if (!bindings) return
+    this.pendingBindings = undefined
+    if (this.owner !== bindings.owner || this.scope !== bindings.scope || frame.generation !== bindings.generation) {
+      this.files.release([...bindings.keys.keys()])
+      return
+    }
+    this.files.restoreBindings(bindings.keys, true)
+    this.handoffKeys = bindings.keys
+  }
+
+  private settleHandoff(): void {
+    const keys = this.handoffKeys
+    if (!keys) return
+    this.handoffKeys = undefined
+    this.files.dropUnadopted(keys, this.local.attachments)
+  }
+
+  private releasePendingBindings(): void {
+    const bindings = this.pendingBindings
+    this.pendingBindings = undefined
+    this.handoffKeys = undefined
+    if (bindings) this.files.release([...bindings.keys.keys()])
+  }
+
+  /**
    * Connect under the supplied authorization, revoking any previous owner's draft first.
    * @param owner - Authorization identity used to scope local recovery records.
    * @param side - Whether the authorized catalog identifies this binding as a side conversation.
@@ -358,6 +445,10 @@ export class SharedDraft {
     this.legacy = true
     this.scope = `dsh.legacy-draft.${JSON.stringify([this.owner, this.sessionId])}`
     this.base = { version: 0, document: '' }
+    // A legacy document cannot verify shared draft keys; only bindings-free local images stay in the composer.
+    const dropped = this.handoffKeys !== undefined
+    this.releasePendingBindings()
+    if (dropped) this.files.clear()
     if (!this.dirty) this.recover({ sessionId: this.sessionId, version: 0, updatedAt: 0,
       document: '', summary: '', attachmentCount: 0, viewers: 0 })
     await this.restoreFiles(signal)
@@ -394,6 +485,7 @@ export class SharedDraft {
     this.files.generation = frame.generation
     this.files.imageReceiptReuse = frame.imageReceiptReuse === true
     this.scope = `dsh.shared-draft.${JSON.stringify([this.owner, this.sessionId, frame.generation])}`
+    this.adoptPendingBindings(frame)
     if (this.base.version < 0 && !this.dirty) this.recover(frame)
     await this.receive(frame, signal)
     signal.throwIfAborted()
@@ -570,6 +662,7 @@ export class SharedDraft {
     this.base = { version: -1, document: '' }
     if (!this.shell.editingQueue) this.display(this.local)
     this.files.clear()
+    this.releasePendingBindings()
     this.failureKind = 'access'
     this.show('error')
   }
@@ -592,6 +685,7 @@ export class SharedDraft {
     finally {
       this.suspend()
       this.files.clear()
+      this.releasePendingBindings()
     }
   }
 
@@ -947,6 +1041,7 @@ export class SharedDraft {
     this.save()
     if (this.dirty || this.local.attachments.some(row => !row.blobId && this.files.has(row))) this.schedule()
     else this.show('synced')
+    this.settleHandoff()
   }
 
   private async replaceClean(frame: DraftFrame, remote: Document, signal: AbortSignal): Promise<'adopted' | 'conflict' | 'aborted'> {
@@ -1216,6 +1311,7 @@ export class SharedDraft {
     this.resolution = undefined
     this.display(state.document)
     this.files.trim(scope, state.document.attachments)
+    this.handoffKeys = undefined
     if (this.historyLimit) this.historyLimit = false
     this.show('synced')
   }
@@ -1233,7 +1329,10 @@ export class SharedDraft {
         copies = available
       } else {
         await this.ensureProtectionFiles(entry.rows, context, signal)
-        copies = this.files.copies(entry.rows)
+        const live = this.files.copies(entry.rows)
+        const combined = new Map<string, Blob>(available ?? [])
+        for (const [key, blob] of live) combined.set(key, blob)
+        copies = await this.completeHistoryCopies(scope, entry.document, entry.rows, combined, context, signal) ?? live
       }
       const missing = entry.rows.filter(row => !copies.has(row.key))
       if (missing.length) {
@@ -1245,6 +1344,49 @@ export class SharedDraft {
     if (prepared.length === 0) return
     await this.protectHistory(scope, prepared)
     this.assertResolution(context)
+  }
+
+  private async completeHistoryCopies(scope: string, document: string, rows: readonly SharedFile[],
+    available: ReadonlyMap<string, Blob>, context?: ResolutionState, signal?: AbortSignal): Promise<Map<string, Blob> | undefined> {
+    const check = (): void => {
+      signal?.throwIfAborted()
+      if (!context) return
+      this.assertResolution(context)
+      this.assertInputUnchanged(context)
+    }
+    check()
+    const complete = new Map<string, Blob>()
+    for (const row of rows) {
+      const blob = available.get(row.key)
+      if (blob !== undefined && blob.size === row.size) complete.set(row.key, blob)
+    }
+    if (complete.size === rows.length) return complete
+    const entries = await listDraftHistory(scope)
+    check()
+    for (const entry of entries) {
+      if (entry.document !== document || entry.missingImageCount !== undefined) continue
+      let stored: Awaited<ReturnType<typeof readDraftHistory>>
+      try {
+        stored = await readDraftHistory(scope, entry.id)
+      } catch (error) {
+        if (error instanceof DraftHistoryError && (error.code === 'incomplete' || error.code === 'integrity')) continue
+        throw error
+      }
+      check()
+      if (!stored || stored.entry.document !== document) continue
+      const candidate = new Map(complete)
+      for (const row of rows) {
+        if (candidate.get(row.key)?.size === row.size) continue
+        const blob = stored.copies.get(row.key)
+        if (!blob || blob.size !== row.size) {
+          candidate.clear()
+          break
+        }
+        candidate.set(row.key, blob)
+      }
+      if (candidate.size === rows.length) return candidate
+    }
+    return undefined
   }
 
   private async ensureProtectionFiles(rows: readonly SharedFile[], context: ResolutionState, signal: AbortSignal): Promise<void> {
@@ -1401,7 +1543,15 @@ export class SharedDraft {
     const last = this.historyLast
     if (last?.scope === scope && last.document === document && Date.now() - last.at < HISTORY_DEDUPE_WINDOW) return
     try {
-      await saveDraftHistory(scope, { reason, document, version, writer: this.writer }, copies)
+      const rows = decode(document).attachments
+      let complete = copies
+      if (rows.some((row) => {
+        const blob = copies.get(row.key)
+        return blob === undefined || blob.size !== row.size
+      })) {
+        complete = await this.completeHistoryCopies(scope, document, rows, copies) ?? copies
+      }
+      await saveDraftHistory(scope, { reason, document, version, writer: this.writer }, complete)
       this.noteHistorySaved(scope, [document])
     } catch (error) {
       this.noteHistoryFailure(scope, error)

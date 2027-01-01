@@ -12,7 +12,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import type { DraftSnapshot } from '../src/client/contract/draft-editor.ts'
 import { DraftResolutionError } from '../src/client/input/draft-resolution.ts'
-import { saveDraftHistory } from '../src/client/input/draft-history.ts'
+import { readDraftHistory, saveDraftHistory } from '../src/client/input/draft-history.ts'
 import { InputHub } from '../src/client/input/hub.ts'
 import { ComposerBlockRegistry } from '../src/client/input/blocks.ts'
 import { encode } from '../src/client/input/shared-document.ts'
@@ -702,6 +702,115 @@ describe('attachments during conflict resolution', () => {
     expect(contents(peer.current).draft.text).toBe('远端改写')
     await runtime.flush()
   })
+})
+
+describe('legacy conflict recovery', () => {
+  type HistoryCase = 'complete' | 'missing' | 'corrupt' | 'expired' | 'other-scope' | 'different-key'
+
+  async function legacyConflict(history: HistoryCase) {
+    const peer = host('基线')
+    const probe = await client(peer)
+    await vi.waitFor(() => { expect(probe.shell.sharedDraft?.view.getSnapshot().historyScope).toBeDefined() })
+    const scope = probe.shell.sharedDraft!.view.getSnapshot().historyScope!
+    const localKey = randomUUID()
+    const localRow: Attachment = { key: localKey, blobId: '', name: 'pic.png', type: 'image/png', size: 3, loaded: 0 }
+    const localDocument = draftDocument('', [localRow])
+    const localFile = new File([new Uint8Array([7, 8, 9])], 'pic.png', { type: 'image/png' })
+    const hostRow = attachment('pic.png', 'image/png')
+    peer.advance({ version: 5, document: documentOf('远端图文', [hostRow]), summary: '远端图文', attachmentCount: 1 })
+    if (history !== 'missing') {
+      if (history === 'different-key') {
+        const otherKey = randomUUID()
+        await saveDraftHistory(scope, {
+          reason: 'conflict', document: draftDocument('', [{ ...localRow, key: otherKey }]), version: -1, writer: 'seed',
+        }, new Map([[otherKey, localFile]]))
+      } else {
+        const target = history === 'other-scope'
+          ? `dsh.shared-draft.${JSON.stringify(['other-owner', peer.sessionId, peer.generation])}` : scope
+        await saveDraftHistory(target, { reason: 'conflict', document: localDocument, version: -1, writer: 'seed' },
+          new Map([[localKey, localFile]]))
+        if (history === 'corrupt') {
+          const records = indexed.databases.get('dsh-draft-history')!.stores.get('blobs')!.records
+          for (const [id, record] of records) {
+            const value = record.value as { scope: string; key: string; size: number; blob: Blob }
+            records.set(id, { ...record, value: {
+              ...value, size: 2, blob: new File([new Uint8Array([7, 8])], 'pic.png', { type: 'image/png' }),
+            } })
+          }
+        }
+        if (history === 'expired') {
+          const records = indexed.databases.get('dsh-draft-history')!.stores.get('entries')!.records
+          for (const [id, record] of records) {
+            records.set(id, { ...record, value: {
+              ...(record.value as Record<string, unknown>), createdAt: Date.now() - 25 * 60 * 60 * 1000,
+            } })
+          }
+        }
+      }
+    }
+    const journalKey = `${scope}.writer.seed`
+    localStorage.setItem(journalKey, JSON.stringify({
+      modified: Date.now() + 1000, version: -1, base: '', document: localDocument,
+    }))
+    const reloaded = await client(peer)
+    const shell = reloaded.shell
+    const shared = shell.sharedDraft!
+    await vi.waitFor(() => { expect(shared.view.getSnapshot().status).toBe('conflict') })
+    return { peer, scope, localKey, localDocument, hostRow, journalKey, prompt: reloaded.prompt, root: reloaded.root, shell, shared }
+  }
+
+  it('recovers the complete historical image when explicitly choosing the Host version after reload', async () => {
+    const { peer, scope, localKey, localDocument, hostRow, journalKey, prompt, root, shell, shared } =
+      await legacyConflict('complete')
+    expect(shared.view.getSnapshot().conflict).toMatchObject({
+      local: '', remote: '远端图文', localFiles: ['pic.png'], remoteFiles: ['pic.png'],
+    })
+    await shared.resolve('remote')
+    await vi.waitFor(() => { expect(shared.view.getSnapshot().status).toBe('synced') })
+    expect(shared.view.getSnapshot().conflict).toBeUndefined()
+    expect(shared.view.getSnapshot().historyError).toBeUndefined()
+    expect(shell.snapshot.draft).toBe('远端图文')
+    expect(shell.snapshot.attachmentIds).toHaveLength(1)
+    const restored = root.resolveDraftAttachments(shell.snapshot.attachmentIds)
+    expect(restored.map(item => item.file.name)).toEqual(['pic.png'])
+    expect(await restored[0]!.file.text()).toBe(String.fromCharCode(1, 2, 3))
+    expect(peer.rpc.draftBlob).toHaveBeenCalledWith(
+      expect.objectContaining({ blobId: hostRow.key, offset: 0 }), expect.any(AbortSignal),
+    )
+    expect(peer.rpc.draftBlob.mock.calls.every(([request]) => request.data === undefined)).toBe(true)
+    expect(peer.rpc.draftBlob.mock.calls.some(([request]) => request.blobId === localKey)).toBe(false)
+    expect(peer.rpc.writeDraft).not.toHaveBeenCalled()
+    expect(peer.current.version).toBe(5)
+    expect(contents(peer.current).draft.text).toBe('远端图文')
+    expect(prompt).not.toHaveBeenCalled()
+    const backup = (await shared.listHistory()).find(entry => entry.document === localDocument)
+    expect(backup).toBeDefined()
+    expect(backup!.missingImageCount).toBeUndefined()
+    const stored = await readDraftHistory(scope, backup!.id)
+    expect(stored?.copies.get(localKey)?.size).toBe(3)
+    expect(localStorage.getItem(journalKey)).toBeNull()
+    expect(Object.keys(localStorage).filter(key => key.startsWith(`${scope}.writer.`))).toEqual([])
+  })
+
+  it.each(['missing', 'corrupt', 'expired', 'other-scope', 'different-key'] as const)(
+    'keeps input protected when the historical image copy is %s', async (history) => {
+      const { peer, shell, shared, prompt } = await legacyConflict(history)
+      expect(shared.view.getSnapshot().conflict).toMatchObject({
+        local: '', remote: '远端图文', localFiles: ['pic.png'], remoteFiles: ['pic.png'],
+      })
+      await expect(shared.resolve('remote')).rejects.toThrow()
+      expect(shared.view.getSnapshot().status).toBe('conflict')
+      expect(shared.view.getSnapshot().resolving).toBeUndefined()
+      expect(shared.view.getSnapshot().conflict).toMatchObject({
+        local: '', remote: '远端图文', localFiles: ['pic.png'],
+      })
+      expect(shell.snapshot.draft).toBe('')
+      expect(shell.snapshot.attachmentIds).toEqual([])
+      expect(peer.rpc.writeDraft).not.toHaveBeenCalled()
+      expect(contents(peer.current).draft.text).toBe('远端图文')
+      expect(prompt).not.toHaveBeenCalled()
+    },
+  )
 })
 
 describe('local draft history integration', () => {

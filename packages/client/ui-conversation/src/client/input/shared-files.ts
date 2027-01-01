@@ -116,11 +116,38 @@ export class SharedFiles {
 
   /** Restore the original upload keys for previews retained by the same page.
    * @param keys - Shared draft keys indexed by browser attachment ID.
+   * @param staged - Whether the restored keys await display by the document.
    */
-  restoreBindings(keys: ReadonlyMap<DraftAttachmentId, string>): void {
+  restoreBindings(keys: ReadonlyMap<DraftAttachmentId, string>, staged = false): void {
     for (const item of this.registry().resolveDraftAttachments([...keys.keys()])) {
       const key = keys.get(item.id)
-      if (key) this.live.set(key, item)
+      if (!key) continue
+      this.live.set(key, item)
+      if (staged) this.staged.add(key)
+    }
+  }
+
+  /**
+   * Stop tracking restorations transferred to another binding.
+   * @param keys - Shared attachment keys no longer owned by this binding.
+   */
+  unstaged(keys: Iterable<string>): void {
+    for (const key of keys) this.staged.delete(key)
+  }
+
+  /**
+   * Release handoff previews that the adopted document does not include.
+   * @param keys - Handoff browser attachment IDs and original shared keys.
+   * @param rows - Attachments adopted by the document.
+   */
+  dropUnadopted(keys: ReadonlyMap<DraftAttachmentId, string>, rows: readonly SharedFile[]): void {
+    const adopted = new Set(rows.map(row => row.key))
+    for (const [id, key] of keys) {
+      if (adopted.has(key)) continue
+      this.staged.delete(key)
+      this.live.delete(key)
+      this.cached.delete(key)
+      this.registry().releaseDraftAttachment(id)
     }
   }
 

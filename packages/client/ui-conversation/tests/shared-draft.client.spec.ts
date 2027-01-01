@@ -1808,11 +1808,11 @@ describe('verified relay draft during a restart', () => {
   const suspended = { ...route, available: false, suspended: true as const }
   const resumed = { ...route, routeEpoch: 'resumed' }
 
-  async function opened(attachments: Attachment[] = []) {
-    const peer = host('saved', attachments, `zr~1234abcd~${randomUUID()}` as SessionId)
+  async function opened(attachments: Attachment[] = [], text = 'saved') {
+    const peer = host(text, attachments, `zr~1234abcd~${randomUUID()}` as SessionId)
     const c = await client(peer, false)
     c.hub.authorizeDraftRoute(route)
-    await vi.waitFor(() => { expect(c.shell.snapshot.draft).toBe('saved') })
+    await vi.waitFor(() => { expect(c.shell.snapshot.draft).toBe(text) })
     const reopen = async (change?: 'revocation' | 'new continuity' | 'still suspended') => {
       c.release()
       await c.runtime.flush()
@@ -1995,6 +1995,256 @@ describe('verified relay draft during a restart', () => {
     peer.rpc.readDraft.mockResolvedValue({ ok: false, error: { code: 'offline' } })
     const next = await reopen()
     expect(next.snapshot.draft).toBe('')
+  })
+
+  describe('online remount', () => {
+    type Opened = Awaited<ReturnType<typeof opened>>
+
+    async function settled(c: Opened, shell: Opened['shell'], text: string, rows: readonly Attachment[]) {
+      await vi.waitFor(() => {
+        const view = shell.sharedDraft!.view.getSnapshot()
+        expect(view.conflict).toBeUndefined()
+        expect(view).toMatchObject({ status: 'synced' })
+        expect(shell.snapshot.draft).toBe(text)
+        expect(shell.snapshot.attachmentIds).toHaveLength(rows.length)
+        expect(c.root.resolveDraftAttachments(shell.snapshot.attachmentIds).map(item => item.file.name))
+          .toEqual(rows.map(row => row.name))
+        expect(c.peer.readers).toBe(1)
+      })
+      for (const id of shell.snapshot.attachmentIds) {
+        await vi.waitFor(() => { expect(c.root.fileUploads.getSnapshot()[id]?.status).toBe('ready') })
+      }
+      expect(shell.sharedDraft!.view.getSnapshot().conflict).toBeUndefined()
+    }
+
+    async function detach(c: Opened) {
+      c.release()
+      await c.runtime.flush()
+    }
+
+    async function retain(c: Opened) {
+      const reference = c.runtime.sessions.retain(c.id)
+      onTestFinished(() => { reference.release() })
+      await reference.ready
+      const shell = c.hub.shellFor(reference.binding)
+      await c.runtime.flush()
+      return { reference, shell }
+    }
+
+    it.each([
+      ['text and two images', 'saved', ['one.png', 'two.png']],
+      ['image only', '', ['pic.png']],
+      ['text only', 'saved', []],
+    ] as const)('keeps %s intact across an online remount', async (_name, text, names) => {
+      const rows = names.map(name => attachment(name, 'image/png'))
+      const c = await opened(rows, text)
+      await settled(c, c.shell, text, rows)
+      await detach(c)
+      const { shell: next } = await retain(c)
+      expect(next).not.toBe(c.shell)
+      await settled(c, next, text, rows)
+      expect(c.peer.rpc.writeDraft).not.toHaveBeenCalled()
+      expect(c.peer.rpc.draftBlob.mock.calls.every(([request]) => request.data === undefined)).toBe(true)
+      expect(c.prompt).not.toHaveBeenCalled()
+      expect(contents(c.peer.current)).toEqual({ draft: { text, references: [] }, attachments: rows })
+      expect(next.notices.getSnapshot()?.level).not.toBe('error')
+    })
+
+    it('waits for a delayed Host read after an online remount without losing the shared image', async () => {
+      const rows = [attachment('pic.png', 'image/png')]
+      const c = await opened(rows)
+      await settled(c, c.shell, 'saved', rows)
+      const reads = c.peer.rpc.readDraft.mock.calls.length
+      const pending = Promise.withResolvers<Awaited<ReturnType<typeof c.peer.rpc.readDraft>>>()
+      onTestFinished(() => { pending.resolve({ ok: true, value: c.peer.current }) })
+      c.peer.rpc.readDraft.mockReturnValueOnce(pending.promise)
+      await detach(c)
+      const { shell: next } = await retain(c)
+      expect(next).not.toBe(c.shell)
+      expect(c.peer.rpc.readDraft).toHaveBeenCalledTimes(reads + 1)
+      expect(next.snapshot.attachmentIds).toEqual([])
+      expect(next.sharedDraft!.view.getSnapshot().conflict).toBeUndefined()
+      expect(c.peer.rpc.writeDraft).not.toHaveBeenCalled()
+      pending.resolve({ ok: true, value: c.peer.current })
+      await settled(c, next, 'saved', rows)
+      expect(c.peer.rpc.writeDraft).not.toHaveBeenCalled()
+      expect(c.prompt).not.toHaveBeenCalled()
+      expect(contents(c.peer.current)).toEqual({ draft: { text: 'saved', references: [] }, attachments: rows })
+    })
+
+    it('keeps the shared images in order across repeated online remounts', async () => {
+      const rows = [attachment('one.png', 'image/png'), attachment('two.png', 'image/png')]
+      const c = await opened(rows)
+      await settled(c, c.shell, 'saved', rows)
+      const reads = c.peer.rpc.readDraft.mock.calls.length
+      await detach(c)
+      let previous = c.shell
+      for (const round of [1, 2]) {
+        const { reference, shell: next } = await retain(c)
+        expect(next).not.toBe(previous)
+        await settled(c, next, 'saved', rows)
+        previous = next
+        if (round < 2) {
+          reference.release()
+          await c.runtime.flush()
+        }
+      }
+      expect(c.peer.rpc.readDraft.mock.calls.length).toBeGreaterThan(reads)
+      expect(c.peer.rpc.writeDraft).not.toHaveBeenCalled()
+      expect(c.prompt).not.toHaveBeenCalled()
+      expect(contents(c.peer.current)).toEqual({ draft: { text: 'saved', references: [] }, attachments: rows })
+    })
+
+    it('adopts remote updates before and after an online remount without conflict or write', async () => {
+      const before = [attachment('before.png', 'image/png')]
+      const after = [attachment('after.png', 'image/png')]
+      const c = await opened(before)
+      await settled(c, c.shell, 'saved', before)
+      const beforeIds = [...c.shell.snapshot.attachmentIds]
+      await detach(c)
+      c.peer.advance({ document: documentOf('remote newer', after), summary: 'remote newer', attachmentCount: after.length })
+      const { shell: next } = await retain(c)
+      expect(next).not.toBe(c.shell)
+      await settled(c, next, 'remote newer', after)
+      expect(c.root.resolveDraftAttachments(beforeIds)).toEqual([])
+      const afterIds = [...next.snapshot.attachmentIds]
+      const later = [attachment('later.png', 'image/png')]
+      c.peer.emit(c.peer.advance({
+        document: documentOf('remote follow-up', later), summary: 'remote follow-up', attachmentCount: later.length,
+      }))
+      await settled(c, next, 'remote follow-up', later)
+      expect(c.root.resolveDraftAttachments(afterIds)).toEqual([])
+      expect(c.peer.rpc.writeDraft).not.toHaveBeenCalled()
+      expect(c.prompt).not.toHaveBeenCalled()
+      expect(next.sharedDraft!.view.getSnapshot().conflict).toBeUndefined()
+    })
+
+    it('releases the old shared image when the Host generation changes to an empty document across an online remount', async () => {
+      const rows = [attachment('pic.png', 'image/png')]
+      const c = await opened(rows)
+      await settled(c, c.shell, 'saved', rows)
+      const oldIds = [...c.shell.snapshot.attachmentIds]
+      await detach(c)
+      c.peer.advance({ generation: randomUUID(), document: '', summary: '', attachmentCount: 0 })
+      const { shell: next } = await retain(c)
+      expect(next).not.toBe(c.shell)
+      await vi.waitFor(() => {
+        const view = next.sharedDraft!.view.getSnapshot()
+        expect(view.conflict).toBeUndefined()
+        expect(view).toMatchObject({ status: 'synced' })
+      })
+      expect(next.snapshot.draft).toBe('')
+      expect(next.snapshot.attachmentIds).toEqual([])
+      expect(c.root.resolveDraftAttachments(oldIds)).toEqual([])
+      expect(c.peer.rpc.writeDraft).not.toHaveBeenCalled()
+      expect(c.prompt).not.toHaveBeenCalled()
+      expect(contents(c.peer.current)).toEqual({ draft: { text: '', references: [] }, attachments: [] })
+    })
+
+    it('saves a real edit made before switching away and reopens it online with the image', async () => {
+      const rows = [attachment('pic.png', 'image/png')]
+      const c = await opened(rows)
+      await settled(c, c.shell, 'saved', rows)
+      c.shell.setDraft('saved and edited')
+      await detach(c)
+      await vi.waitFor(() => { expect(contents(c.peer.current).draft.text).toBe('saved and edited') })
+      expect(c.peer.rpc.writeDraft).toHaveBeenCalledOnce()
+      expect(contents(c.peer.current).attachments).toEqual(rows)
+      const { shell: next } = await retain(c)
+      expect(next).not.toBe(c.shell)
+      await settled(c, next, 'saved and edited', rows)
+      await next.sharedDraft!.flush()
+      expect(c.peer.rpc.writeDraft).toHaveBeenCalledOnce()
+      expect(c.peer.rpc.writeDraft.mock.calls[0]![0]).toMatchObject({ version: 4, draftGeneration: c.peer.generation })
+      expect(next.sharedDraft!.view.getSnapshot().conflict).toBeUndefined()
+      expect(c.prompt).not.toHaveBeenCalled()
+      expect(contents(c.peer.current)).toEqual({ draft: { text: 'saved and edited', references: [] }, attachments: rows })
+    })
+
+    it('keeps a real conflict when local typing races the first Host read after an online remount', async () => {
+      const c = await opened()
+      const reads = c.peer.rpc.readDraft.mock.calls.length
+      const pending = Promise.withResolvers<Awaited<ReturnType<typeof c.peer.rpc.readDraft>>>()
+      onTestFinished(() => { pending.resolve({ ok: true, value: c.peer.current }) })
+      c.peer.rpc.readDraft.mockReturnValueOnce(pending.promise)
+      await detach(c)
+      const { shell: next } = await retain(c)
+      expect(next).not.toBe(c.shell)
+      expect(c.peer.rpc.readDraft).toHaveBeenCalledTimes(reads + 1)
+      next.setDraft('本地唯一输入')
+      const remote = c.peer.advance({ document: documentOf('远端另一段文字'), summary: '远端另一段文字' })
+      pending.resolve({ ok: true, value: remote })
+      await vi.waitFor(() => {
+        expect(next.sharedDraft!.view.getSnapshot()).toMatchObject({
+          status: 'conflict',
+          conflict: { local: '本地唯一输入', remote: '远端另一段文字', sent: false },
+        })
+      })
+      expect(next.snapshot.draft).toBe('本地唯一输入')
+      expect(contents(c.peer.current).draft.text).toBe('远端另一段文字')
+      expect(c.peer.rpc.writeDraft).not.toHaveBeenCalled()
+      expect(c.prompt).not.toHaveBeenCalled()
+    })
+
+    it('keeps an in-flight image upload under its original key across an online remount', async () => {
+      const c = await opened()
+      await settled(c, c.shell, 'saved', [])
+      const gate = Promise.withResolvers<undefined>()
+      onTestFinished(() => { gate.resolve(undefined) })
+      const send = c.peer.rpc.draftBlob.getMockImplementation()!
+      c.peer.rpc.draftBlob.mockImplementationOnce(async (request) => {
+        await gate.promise
+        return send(request)
+      })
+      const [image] = c.root.createDrafts(c.id, [new File([Uint8Array.of(1, 2, 3)], 'uploading.png', { type: 'image/png' })], true)
+      expect(c.shell.addAttachments([image!.id])).toBe(true)
+      const flushing = c.hub.flushDraft(c.id).catch(() => {})
+      await vi.waitFor(() => { expect(c.peer.rpc.draftBlob).toHaveBeenCalledOnce() })
+      const placeholder = contents(c.peer.current).attachments[0]!
+      expect(placeholder).toMatchObject({ name: 'uploading.png', size: 3, blobId: '', loaded: 0 })
+      expect(contents(c.peer.current).draft.text).toBe('saved')
+      await detach(c)
+      const { shell: next } = await retain(c)
+      expect(next).not.toBe(c.shell)
+      gate.resolve(undefined)
+      await flushing
+      await c.runtime.flush()
+      await vi.waitFor(() => {
+        const view = next.sharedDraft!.view.getSnapshot()
+        expect(view.conflict).toBeUndefined()
+        expect(view).toMatchObject({ status: 'synced' })
+        expect(next.snapshot.draft).toBe('saved')
+        expect(next.snapshot.attachmentIds).toHaveLength(1)
+        expect(c.root.resolveDraftAttachments(next.snapshot.attachmentIds).map(item => item.file.name)).toEqual(['uploading.png'])
+        expect(contents(c.peer.current).attachments).toEqual([{ ...placeholder, blobId: placeholder.key, loaded: 3 }])
+      }, { timeout: 3000 })
+      expect(next.sharedDraft!.view.getSnapshot().conflict).toBeUndefined()
+      expect(c.prompt).not.toHaveBeenCalled()
+      const uploads = c.peer.rpc.draftBlob.mock.calls.filter(([request]) => request.data !== undefined)
+      expect(uploads.length).toBeGreaterThanOrEqual(1)
+      expect(uploads.every(([request]) => request.blobId === placeholder.key)).toBe(true)
+      expect(contents(c.peer.current).attachments).toHaveLength(1)
+    })
+
+    it.each(['owner', 'route'] as const)('does not restore a shared image after %s revocation across an online remount', async (revocation) => {
+      const rows = [attachment('pic.png', 'image/png')]
+      const c = await opened(rows)
+      await settled(c, c.shell, 'saved', rows)
+      const oldIds = [...c.shell.snapshot.attachmentIds]
+      await detach(c)
+      if (revocation === 'owner') c.hub.resetDraftAuthorization()
+      else c.hub.authorizeDraftRoute({ ...route, available: false })
+      const reads = c.peer.rpc.readDraft.mock.calls.length
+      const { shell: next } = await retain(c)
+      expect(next).not.toBe(c.shell)
+      await c.runtime.flush()
+      expect(next.snapshot.draft).toBe('')
+      expect(next.snapshot.attachmentIds).toEqual([])
+      expect(c.root.resolveDraftAttachments(oldIds)).toEqual([])
+      expect(c.peer.rpc.readDraft).toHaveBeenCalledTimes(reads)
+      expect(c.peer.rpc.writeDraft).not.toHaveBeenCalled()
+      expect(c.prompt).not.toHaveBeenCalled()
+    })
   })
 })
 

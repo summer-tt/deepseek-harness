@@ -80,7 +80,7 @@ The existing semantic `DraftSnapshot` retains quote text and clipboard-coordinat
 
 On the main Hero, Control+H and Control+D on Mac or Alt+Shift+H and Alt+Shift+D elsewhere open the Host and Workspace menus. Enter confirms and Escape cancels. The composer regains focus and retains the selection when editing the same draft. Shared drafts stay with their original Session when switching Hosts.
 
-Remote editors pause the draft subscription when only recent-view or draft references remain. Pending saves keep their version checks. On return, the subscription starts with the current Host revision. A `too-many-streams` refusal retries the reader with randomized backoff without canceling writes.
+Remote editors pause the draft subscription when only recent-view or draft references remain. Pending saves keep their version checks. On return, the subscription starts with the current Host revision. Restoring images from that revision leaves the draft unchanged. If text you type while the draft loads conflicts with the Host revision, the composer keeps both versions for comparison. A `too-many-streams` refusal retries the reader with randomized backoff without canceling writes.
 
 During a temporary interruption, a verified remote Session can reopen its editable draft text in the same page before the Host answers. The offline notice has no details button unless there is additional information or an action. Changing the owner or losing sharing authorization discards the retained view. While attachments are downloading, typing cannot remove a file that the editor has yet to display.
 
@@ -208,7 +208,7 @@ For a newly uploaded image, the composer can ask the [Session controller](../../
 
 When a remote connection changes, the composer pauses shared draft synchronization until it can verify access. If it cannot establish continuity, it hides the previous content while it waits for the Host directory. During a conflict, “Use local version” selects the text and images captured when the conflict started. Replacing a nonempty Host draft with an empty local version requires confirmation.
 
-Draft history stores recovery copies of text and original attachments in this browser profile’s IndexedDB. Open the clock button in the composer to restore a copy as an editable draft. Restoration synchronizes the draft without sending a message. Copies expire after 24 hours and may be evicted earlier to keep at most 10 per draft scope, 100 across the profile and 128 MiB of distinct attachment data.
+Draft history stores recovery copies of text and original attachments in this browser profile’s IndexedDB. After a reload, the composer can use a complete history copy of the exact local draft to protect it when you choose the Host version. Open the clock button in the composer to restore a copy as an editable draft. Restoration synchronizes the draft without sending a message. Copies expire after 24 hours and may be evicted earlier to keep at most 10 per draft scope, 100 across the profile and 128 MiB of distinct attachment data.
 
 When resolving a conflict would replace several versions, the composer backs them up in a single transaction. If the versions exceed the limit together, the conflict stays open and the backup writes nothing. Keep the window open and save copies of the images you need before removing attachments and retrying.
 
