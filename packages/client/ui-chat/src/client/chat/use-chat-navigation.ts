@@ -70,6 +70,8 @@ export class ChatNavigation {
   private deferredTouchPage = false
   private historyRequested = false
   private waitingForRestore = false
+  /** Upward distance requested past the top edge, applied once after its page commits. */
+  private overscroll: { remaining: number; consuming: boolean } | null = null
 
   constructor(
     private readonly viewport: ChatViewport,
@@ -92,7 +94,14 @@ export class ChatNavigation {
     else if (this.historyIntent === 'auto' && this.viewport.historyConsumption() === 'touch') this.deferredTouchPage = true
     this.historyRequested = false
     if (!input.isOpen && this.restoration !== null) delete this.restoration.requestedHead
-    if (!input.isOpen || input.historyLoadStatus === 'error' || !input.hasMore) this.setHistoryIntent('none')
+    if (input.liveListVisible === false) this.cancelOverscroll()
+    if (!input.isOpen || input.historyLoadStatus === 'error') {
+      this.cancelOverscroll()
+      this.setHistoryIntent('none')
+    } else if (!input.hasMore) {
+      if (this.overscroll?.consuming !== true) this.cancelOverscroll()
+      this.setHistoryIntent('none')
+    }
   }
 
   /** Cancel navigation when opening a Chat view. */
@@ -140,6 +149,12 @@ export class ChatNavigation {
     this.finishRestoration()
     this.viewport.stopPreserving()
     this.viewport.cancelHistoryPrepend()
+    this.cancelOverscroll()
+  }
+
+  /** Drop any deferred upward scroll residual when another gesture or view supersedes it. */
+  cancelOverscroll(): void {
+    this.overscroll = null
   }
 
   /**
@@ -301,6 +316,43 @@ export class ChatNavigation {
     this.loadEarlier()
   }
 
+  /**
+   * Treat an upward wheel at the outer transcript's top edge as this wheel stream's one explicit
+   * page request, starting or joining the manual paging path without replacing a scroll residual.
+   */
+  onTopWheel(): void {
+    const input = this.input
+    if (!input.isOpen || input.liveListVisible === false || !input.hasMore
+      || input.historyLoadStatus === 'error' || this.restoration !== null || this.jump !== null) return
+    this.beginManualPage()
+  }
+
+  /**
+   * Continue an explicit upward scroll that crossed the top edge: start or join one manual page
+   * request and remember the remaining distance for a single post-anchor application.
+   * @param upwardPixels - distance the input asked to move beyond the top edge.
+   */
+  onScrollOverscroll(upwardPixels: number): void {
+    if (!Number.isFinite(upwardPixels) || upwardPixels <= 0) return
+    const input = this.input
+    if (!input.isOpen || input.liveListVisible === false || !input.hasMore
+      || input.historyLoadStatus === 'error' || this.restoration !== null || this.jump !== null) {
+      this.cancelOverscroll()
+      return
+    }
+    this.beginManualPage()
+    this.overscroll = { remaining: upwardPixels, consuming: false }
+  }
+
+  private beginManualPage(): void {
+    if (this.historyIntent !== 'manual') {
+      this.cancel()
+      this.setHistoryIntent('manual')
+      this.reading.pauseFollowing()
+    }
+    this.requestHistoryCheck()
+  }
+
   private setHistoryIntent(intent: HistoryIntent): void {
     if (intent === this.historyIntent) return
     this.historyIntent = intent
@@ -380,9 +432,12 @@ export class ChatNavigation {
   private consumeHistory(mode: 'native' | 'preserve' | 'prepend'): void {
     this.deferredTouchPage = false
     this.historyRequested = true
-    if (this.input.consumeOlder()) this.setHistoryIntent('none')
-    else {
+    if (this.input.consumeOlder()) {
+      if (this.overscroll !== null) this.overscroll.consuming = true
+      this.setHistoryIntent('none')
+    } else {
       this.historyRequested = false
+      this.cancelOverscroll()
       if (mode === 'preserve') this.viewport.stopPreserving()
       if (mode === 'prepend') this.viewport.cancelHistoryPrepend()
     }
@@ -409,10 +464,47 @@ export class ChatNavigation {
   contentCommitted(): boolean {
     if (!this.viewport.preserving || this.reading.pending) return false
     if (this.landJump(false)) return true
-    const landing = this.viewport.preserve()
+    const pending = this.overscroll?.consuming === true && this.input.historyLoadStatus !== 'pendingConsumption'
+      ? this.overscroll : null
+    const landing = this.viewport.preserve(pending?.remaining ?? 0)
+    if (pending !== null) {
+      this.overscroll = null
+      if (landing === null) {
+        this.applyUnanchoredOverscroll(pending.remaining)
+        return true
+      }
+    }
     if (landing === null) return false
     this.reading.preservePosition(landing)
     return true
+  }
+
+  /**
+   * Settle a consumed page's deferred upward scroll once after the history commit, using the
+   * retained paging anchor when present and otherwise the outer scrollport directly.
+   * @returns whether a deferred residual was settled.
+   */
+  settleConsumedOverscroll(): boolean {
+    const pending = this.overscroll
+    if (pending === null || !pending.consuming || this.reading.pending
+      || this.input.historyLoadStatus === 'pendingConsumption') return false
+    this.overscroll = null
+    if (this.viewport.preserving) {
+      const landing = this.viewport.preserve(pending.remaining)
+      if (landing !== null) {
+        this.reading.preservePosition(landing)
+        return true
+      }
+    }
+    this.applyUnanchoredOverscroll(pending.remaining)
+    return true
+  }
+
+  private applyUnanchoredOverscroll(remaining: number): void {
+    const landing = this.viewport.applyScrollResidual(remaining)
+    if (landing === null) return
+    this.reading.preservePosition(landing)
+    this.reading.refreshActiveTurn()
   }
 
   /**
@@ -516,6 +608,7 @@ export class ChatNavigation {
   /** Land, retry, or complete the current jump against the committed window. */
   reconcile(): void {
     this.reconcileRestoration()
+    this.settleConsumedOverscroll()
     const jump = this.jump
     if (jump === null || this.reading.pending) return
     if (jump.phase === 'loading') {

@@ -33,7 +33,11 @@ function fixture() {
     input = { ...input, liveListVisible: visible }
     navigation.setInput(input)
   }
-  return { viewport, navigation, reading, mode, loadOlder, consumeOlder, onIntent, check, ready, showLiveList }
+  const update = (patch: Partial<ChatNavigationInput>): void => {
+    input = { ...input, ...patch }
+    navigation.setInput(input)
+  }
+  return { viewport, navigation, reading, mode, loadOlder, consumeOlder, onIntent, check, ready, showLiveList, update }
 }
 
 beforeEach(() => { vi.useFakeTimers() })
@@ -159,5 +163,175 @@ describe('history consumption intent', () => {
     h.check()
     expect(h.consumeOlder).toHaveBeenCalledOnce()
     h.navigation.dispose()
+  })
+})
+
+describe('explicit top wheel and scroll overscroll paging', () => {
+  it('requests and consumes one page from a fresh top wheel, joining a loading request', () => {
+    const h = fixture()
+    h.navigation.onTopWheel()
+    h.navigation.onTopWheel()
+    h.check()
+    expect(h.loadOlder).toHaveBeenCalledOnce()
+    expect(h.onIntent).toHaveBeenLastCalledWith('manual')
+    h.navigation.onTopWheel()
+    h.check()
+    expect(h.loadOlder).toHaveBeenCalledOnce()
+    h.ready()
+    h.check()
+    expect(h.consumeOlder).toHaveBeenCalledOnce()
+    expect(h.onIntent).toHaveBeenLastCalledWith('none')
+    h.navigation.dispose()
+  })
+
+  it('consumes a cached page from a top wheel without a click or automatic blockers', () => {
+    const h = fixture()
+    h.ready()
+    h.mode.mockReturnValue('pointer')
+    const begin = vi.spyOn(h.viewport, 'beginManualPaging')
+    h.navigation.onTopWheel()
+    h.check()
+    expect(h.loadOlder).not.toHaveBeenCalled()
+    expect(h.mode).not.toHaveBeenCalled()
+    expect(begin).toHaveBeenCalledOnce()
+    expect(h.consumeOlder).toHaveBeenCalledOnce()
+    h.navigation.dispose()
+  })
+
+  it.each(['error', 'exhausted', 'hidden'] as const)('does not page from a top wheel when %s', (state) => {
+    const h = fixture()
+    if (state === 'error') h.update({ historyLoadStatus: 'error' })
+    else if (state === 'exhausted') h.update({ hasMore: false })
+    else h.showLiveList(false)
+    h.navigation.onTopWheel()
+    h.check()
+    expect(h.loadOlder).not.toHaveBeenCalled()
+    expect(h.consumeOlder).not.toHaveBeenCalled()
+    h.navigation.dispose()
+  })
+
+  it('joins an automatic loading request from a top wheel and consumes the page manually', () => {
+    const h = fixture()
+    h.check()
+    expect(h.loadOlder).toHaveBeenCalledOnce()
+    expect(h.onIntent).toHaveBeenLastCalledWith('auto')
+    h.navigation.onTopWheel()
+    h.check()
+    expect(h.loadOlder).toHaveBeenCalledOnce()
+    expect(h.onIntent).toHaveBeenLastCalledWith('manual')
+    h.ready()
+    h.check()
+    expect(h.consumeOlder).toHaveBeenCalledOnce()
+    h.navigation.dispose()
+  })
+
+  it('requests one manual page for an upward overscroll and applies the residual once after consumption', () => {
+    const h = fixture()
+    const landing = { metrics: { top: 0, floor: 600, height: 400 }, position: null, turn: null }
+    const residual = vi.spyOn(h.viewport, 'applyScrollResidual').mockReturnValue(landing)
+    h.navigation.onScrollOverscroll(400)
+    h.navigation.onScrollOverscroll(400)
+    h.check()
+    expect(h.loadOlder).toHaveBeenCalledOnce()
+    expect(h.onIntent).toHaveBeenLastCalledWith('manual')
+    expect(h.navigation.settleConsumedOverscroll()).toBe(false)
+    h.ready()
+    h.check()
+    expect(h.consumeOlder).toHaveBeenCalledOnce()
+    h.update({ historyLoadStatus: 'idle' })
+    expect(h.navigation.settleConsumedOverscroll()).toBe(true)
+    expect(residual).toHaveBeenCalledExactlyOnceWith(400)
+    expect(h.navigation.settleConsumedOverscroll()).toBe(false)
+    expect(residual).toHaveBeenCalledOnce()
+    h.navigation.dispose()
+  })
+
+  it('consumes a cached page from an overscroll without another request', () => {
+    const h = fixture()
+    h.ready()
+    const landing = { metrics: { top: 0, floor: 600, height: 400 }, position: null, turn: null }
+    const residual = vi.spyOn(h.viewport, 'applyScrollResidual').mockReturnValue(landing)
+    h.navigation.onScrollOverscroll(320)
+    h.check()
+    expect(h.loadOlder).not.toHaveBeenCalled()
+    expect(h.consumeOlder).toHaveBeenCalledOnce()
+    h.update({ historyLoadStatus: 'idle' })
+    expect(h.navigation.settleConsumedOverscroll()).toBe(true)
+    expect(residual).toHaveBeenCalledExactlyOnceWith(320)
+    h.navigation.dispose()
+  })
+
+  it('joins an in-flight request during an overscroll and keeps the latest residual', () => {
+    const h = fixture()
+    const landing = { metrics: { top: 0, floor: 600, height: 400 }, position: null, turn: null }
+    const residual = vi.spyOn(h.viewport, 'applyScrollResidual').mockReturnValue(landing)
+    h.navigation.onScrollOverscroll(400)
+    h.check()
+    h.navigation.onScrollOverscroll(48)
+    h.check()
+    expect(h.loadOlder).toHaveBeenCalledOnce()
+    h.ready()
+    h.check()
+    expect(h.consumeOlder).toHaveBeenCalledOnce()
+    h.update({ historyLoadStatus: 'idle' })
+    expect(h.navigation.settleConsumedOverscroll()).toBe(true)
+    expect(residual).toHaveBeenCalledExactlyOnceWith(48)
+    h.navigation.dispose()
+  })
+
+  it.each(['error', 'exhausted', 'hidden'] as const)('cancels an overscroll without paging when %s', (state) => {
+    const h = fixture()
+    if (state === 'error') h.update({ historyLoadStatus: 'error' })
+    else if (state === 'exhausted') h.update({ hasMore: false })
+    else h.showLiveList(false)
+    const residual = vi.spyOn(h.viewport, 'applyScrollResidual')
+    h.navigation.onScrollOverscroll(400)
+    h.check()
+    expect(h.loadOlder).not.toHaveBeenCalled()
+    expect(h.consumeOlder).not.toHaveBeenCalled()
+    expect(h.navigation.settleConsumedOverscroll()).toBe(false)
+    expect(residual).not.toHaveBeenCalled()
+    h.navigation.dispose()
+  })
+
+  it('drops the residual on a new reader gesture while the requested page still consumes', () => {
+    const h = fixture()
+    const residual = vi.spyOn(h.viewport, 'applyScrollResidual')
+    h.navigation.onScrollOverscroll(400)
+    h.check()
+    h.navigation.cancelOverscroll()
+    h.ready()
+    h.check()
+    expect(h.consumeOlder).toHaveBeenCalledOnce()
+    expect(h.navigation.settleConsumedOverscroll()).toBe(false)
+    expect(residual).not.toHaveBeenCalled()
+    h.navigation.dispose()
+  })
+
+  it('cancels an overscroll on failure, exhausted consumption, reset, and dispose', () => {
+    const failed = fixture()
+    failed.consumeOlder.mockReturnValue(false)
+    failed.navigation.onScrollOverscroll(400)
+    failed.check()
+    failed.ready()
+    failed.check()
+    expect(failed.consumeOlder).toHaveBeenCalledOnce()
+    expect(failed.navigation.settleConsumedOverscroll()).toBe(false)
+    failed.navigation.dispose()
+
+    const reset = fixture()
+    const residual = vi.spyOn(reset.viewport, 'applyScrollResidual')
+    reset.navigation.onScrollOverscroll(400)
+    reset.navigation.reset()
+    reset.check()
+    expect(reset.navigation.settleConsumedOverscroll()).toBe(false)
+    expect(residual).not.toHaveBeenCalled()
+    reset.navigation.dispose()
+
+    const disposed = fixture()
+    disposed.navigation.onScrollOverscroll(400)
+    disposed.navigation.dispose()
+    vi.advanceTimersByTime(20)
+    expect(disposed.loadOlder).not.toHaveBeenCalled()
   })
 })

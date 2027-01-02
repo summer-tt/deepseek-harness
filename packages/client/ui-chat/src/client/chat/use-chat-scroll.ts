@@ -123,6 +123,10 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
     if (reconciled && !steeringInput && !submissionInput) {
       if (reading.pending) return
       content.current.applied = current
+      if (navigation.settleConsumedOverscroll()) {
+        navigation.reconcile()
+        return
+      }
       const position = reading.currentPosition
       if (navigation.restoring) navigation.reconcile()
       else if (position?.seq !== undefined) navigation.restorePosition(position)
@@ -181,12 +185,15 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
       },
       interact: () => { navigation.readerInteracted() },
       shortWheel: () => { if (content.current.opened) navigation.onShortWheel() },
+      topWheel: () => { if (content.current.opened) navigation.onTopWheel() },
+      overscroll: (upwardPixels) => { if (content.current.opened) navigation.onScrollOverscroll(upwardPixels) },
       history: () => {
         setHistoryInputHeld(viewport.historyInputHeld)
         if (content.current.opened) navigation.requestHistoryCheck()
       },
-      intent: () => {
+      intent: (upward = false) => {
         navigation.cancelRestoration()
+        if (!upward) navigation.cancelOverscroll()
         reading.interruptReconciliation()
         cancelPendingFollow()
         reading.interruptFollow()

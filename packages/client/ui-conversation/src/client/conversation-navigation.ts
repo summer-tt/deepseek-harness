@@ -38,6 +38,9 @@ export interface ConversationNavigation {
   resolve(target: Element | null, intent: ConversationNavigationIntent): ConversationFocusTarget | undefined
   /**
    * Scroll one mounted occurrence's visible transcript by a signed pixel amount.
+   * An upward amount that crosses the top edge dispatches `dsh:conversation-scroll-intent` with
+   * `detail.upwardOverscroll` carrying the distance beyond the top; reaching the top exactly
+   * keeps the plain event and requests no more history.
    * @param view - occurrence returned by `getSnapshot`.
    * @param pixels - positive pixels scroll down, negative pixels scroll up, clamped to the scrollable range.
    * @returns true when the occurrence accepted the scroll, false for an unmounted, hidden, or transcript-less occurrence.
@@ -146,8 +149,12 @@ export function createConversationNavigation(
       const port = transcriptScrollport(view)
       if (port === undefined) return false
       const maximum = Math.max(0, port.scrollHeight - port.clientHeight)
-      port.dispatchEvent(new Event('dsh:conversation-scroll-intent'))
-      port.scrollTop = Math.min(maximum, Math.max(0, port.scrollTop + pixels))
+      const from = port.scrollTop
+      const upward = pixels < 0 ? Math.max(0, -(from + pixels)) : 0
+      port.dispatchEvent(upward > 0.5
+        ? new CustomEvent('dsh:conversation-scroll-intent', { detail: { upwardOverscroll: upward } })
+        : new Event('dsh:conversation-scroll-intent'))
+      port.scrollTop = Math.min(maximum, Math.max(0, from + pixels))
       return true
     },
     focusTranscript: (view) => {

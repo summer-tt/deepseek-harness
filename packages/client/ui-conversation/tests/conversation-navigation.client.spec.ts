@@ -461,6 +461,45 @@ describe('conversationNavigation instance actions', () => {
     expect(sideIntent).toHaveBeenCalledTimes(1)
   })
 
+  it('carries the upward distance beyond the top edge on the scroll-intent event', async () => {
+    const b = await bench()
+    const navigation = requireNavigation(b)
+    const l = layout()
+    const disposeMain = b.registerTarget(SID, { variant: 'main', content: l.main.content, sessionId: SID })
+    const [mainEntry] = navigation.getSnapshot()
+    const events: Event[] = []
+    l.main.scroll.addEventListener('dsh:conversation-scroll-intent', (event) => { events.push(event) })
+    const detailOf = (event: Event | undefined): unknown =>
+      event !== undefined && 'detail' in event ? (event as CustomEvent).detail : undefined
+
+    l.main.scroll.scrollTop = 800
+    expect(navigation.scrollBy(mainEntry!, -500)).toBe(true)
+    expect(l.main.scroll.scrollTop).toBe(300)
+    expect(detailOf(events.at(-1))).toBeUndefined()
+
+    l.main.scroll.scrollTop = 100
+    expect(navigation.scrollBy(mainEntry!, -500)).toBe(true)
+    expect(l.main.scroll.scrollTop).toBe(0)
+    expect(detailOf(events.at(-1))).toEqual({ upwardOverscroll: 400 })
+
+    l.main.scroll.scrollTop = 200
+    expect(navigation.scrollBy(mainEntry!, -200)).toBe(true)
+    expect(l.main.scroll.scrollTop).toBe(0)
+    expect(detailOf(events.at(-1))).toBeUndefined()
+
+    l.main.scroll.scrollTop = 0
+    expect(navigation.scrollBy(mainEntry!, -48)).toBe(true)
+    expect(detailOf(events.at(-1))).toEqual({ upwardOverscroll: 48 })
+
+    l.main.scroll.scrollTop = 800
+    expect(navigation.scrollBy(mainEntry!, 48)).toBe(true)
+    expect(l.main.scroll.scrollTop).toBe(848)
+    expect(detailOf(events.at(-1))).toBeUndefined()
+    expect(events).toHaveLength(5)
+    expect('detail' in events[0]!).toBe(false)
+    disposeMain()
+  })
+
   it('refuses to scroll an unmounted, detached, or transcript-less occurrence', async () => {
     const b = await bench()
     const navigation = requireNavigation(b)

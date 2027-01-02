@@ -4,7 +4,7 @@ import { expect, it, onTestFinished, vi } from 'vitest'
 import { ChatViewport } from '../src/client/chat/use-chat-viewport.ts'
 import { ScrollFollow, scrollMetrics } from '../src/client/chat/use-scroll-follow.ts'
 import { CHAT_REVEAL_READING_ANCHOR } from '../src/client/chat/searchable-hidden.ts'
-import { VIRTUAL_SCROLL, type VirtualColumn } from '../src/client/chat/virtual-flow.ts'
+import { VIRTUAL_FLOW, VIRTUAL_SCROLL, type VirtualColumn } from '../src/client/chat/virtual-flow.ts'
 
 function fixture() {
   const column = document.createElement('div')
@@ -770,4 +770,195 @@ it('releases retained paging and reports intent for the conversation scroll-inte
   h.column.dispatchEvent(new Event('dsh:conversation-scroll-intent'))
   expect(h.viewport.preserving).toBe(false)
   expect(intent).toHaveBeenCalledOnce()
+})
+
+it('pages at most once per continuous upward wheel stream at the top of a long transcript', () => {
+  let now = 1_000
+  vi.spyOn(Date, 'now').mockImplementation(() => now)
+  const h = fixture()
+  const edge = document.createElement('div')
+  h.column.append(edge)
+  h.viewport.setHistoryEdge(edge)
+  const topWheel = vi.fn()
+  const shortWheel = vi.fn()
+  const disconnect = h.viewport.connect({
+    scroll: () => {}, scrollEnd: () => {}, resize: () => {}, interact: () => {}, intent: () => {}, topWheel, shortWheel,
+  })
+  onTestFinished(disconnect)
+  const wheel = (init: WheelEventInit = { deltaY: -100 }, target: EventTarget = h.column): WheelEvent => {
+    const event = new WheelEvent('wheel', { bubbles: true, cancelable: true, ...init })
+    target.dispatchEvent(event)
+    return event
+  }
+
+  wheel()
+  expect(topWheel).toHaveBeenCalledOnce()
+  now += 16
+  wheel({ deltaY: -60 })
+  expect(topWheel).toHaveBeenCalledOnce()
+  now += 200
+  wheel({ deltaY: -80 })
+  expect(topWheel).toHaveBeenCalledTimes(2)
+  wheel({ deltaY: 100 })
+  wheel({ deltaY: -80 })
+  expect(topWheel).toHaveBeenCalledTimes(3)
+
+  h.column.scrollTop = 50
+  now += 200
+  wheel({ deltaY: -100 })
+  expect(topWheel).toHaveBeenCalledTimes(3)
+  h.column.scrollTop = 0
+  now += 16
+  wheel({ deltaY: -100 })
+  expect(topWheel).toHaveBeenCalledTimes(4)
+  now += 16
+  wheel({ deltaY: -100 })
+  expect(topWheel).toHaveBeenCalledTimes(4)
+  now += 200
+  wheel({ deltaY: -100 })
+  expect(topWheel).toHaveBeenCalledTimes(5)
+
+  const before = topWheel.mock.calls.length
+  now += 200
+  wheel({ deltaY: -100, ctrlKey: true })
+  wheel({ deltaY: -100, shiftKey: true })
+  wheel({ deltaY: -100, metaKey: true })
+  wheel({ deltaY: -2, deltaX: 80 })
+  const prevented = new WheelEvent('wheel', { bubbles: true, cancelable: true, deltaY: -100 })
+  prevented.preventDefault()
+  h.column.dispatchEvent(prevented)
+  const nested = document.createElement('div')
+  nested.style.overflowY = 'auto'
+  Object.defineProperties(nested, { scrollHeight: { value: 300 }, clientHeight: { value: 100 } })
+  h.column.append(nested)
+  wheel({ deltaY: -100 }, nested)
+  now += 200
+  wheel()
+  expect(topWheel).toHaveBeenCalledTimes(before + 1)
+
+  h.column.dispatchEvent(new Event('touchstart', { bubbles: true }))
+  now += 200
+  wheel()
+  expect(topWheel).toHaveBeenCalledTimes(before + 1)
+  h.column.dispatchEvent(new Event('touchend', { bubbles: true }))
+  now += 200
+  wheel()
+  expect(topWheel).toHaveBeenCalledTimes(before + 2)
+  expect(shortWheel).not.toHaveBeenCalled()
+})
+
+it('keeps the short-page upward wheel path unchanged', () => {
+  const h = fixture()
+  Object.defineProperty(h.column, 'scrollHeight', { configurable: true, value: 300 })
+  const edge = document.createElement('div')
+  h.column.append(edge)
+  h.viewport.setHistoryEdge(edge)
+  const topWheel = vi.fn()
+  const shortWheel = vi.fn()
+  const disconnect = h.viewport.connect({
+    scroll: () => {}, scrollEnd: () => {}, resize: () => {}, interact: () => {}, intent: () => {}, topWheel, shortWheel,
+  })
+  onTestFinished(disconnect)
+  h.column.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -100 }))
+  expect(shortWheel).toHaveBeenCalledOnce()
+  expect(topWheel).not.toHaveBeenCalled()
+  h.column.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: 100 }))
+  expect(shortWheel).toHaveBeenCalledOnce()
+})
+
+it('does not page from a wheel while touch momentum is active', () => {
+  const h = fixture()
+  const edge = document.createElement('div')
+  h.column.append(edge)
+  h.viewport.setHistoryEdge(edge)
+  const topWheel = vi.fn()
+  const disconnect = h.viewport.connect({
+    scroll: () => {}, scrollEnd: () => {}, resize: () => {}, interact: () => {}, intent: () => {}, topWheel,
+  })
+  onTestFinished(disconnect)
+  ;(h.column as VirtualColumn)[VIRTUAL_FLOW] = {
+    reveal: () => undefined,
+    update: () => {},
+    cancel: () => {},
+    flush: () => {},
+    get draggingOrCoasting() { return true },
+    get revealing() { return false },
+    get large() { return true },
+  }
+  h.column.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -100 }))
+  expect(topWheel).not.toHaveBeenCalled()
+})
+
+it('forwards upward scroll overscroll from the scroll-intent event and ignores plain or malformed details', () => {
+  const h = fixture()
+  h.row(h.column, 'old', 0)
+  const intent = vi.fn()
+  const interact = vi.fn()
+  const overscroll = vi.fn()
+  const disconnect = h.viewport.connect({
+    scroll: () => {}, scrollEnd: () => {}, resize: () => {}, intent, interact, overscroll,
+  })
+  onTestFinished(disconnect)
+  h.viewport.beginPreserving()
+  h.column.dispatchEvent(new Event('dsh:conversation-scroll-intent'))
+  expect(intent).toHaveBeenCalledOnce()
+  expect(interact).toHaveBeenCalledOnce()
+  expect(overscroll).not.toHaveBeenCalled()
+  expect(h.viewport.preserving).toBe(false)
+
+  h.column.dispatchEvent(new CustomEvent('dsh:conversation-scroll-intent', { detail: { upwardOverscroll: 400 } }))
+  expect(overscroll).not.toHaveBeenCalled()
+  const edge = document.createElement('div')
+  h.column.append(edge)
+  h.viewport.setHistoryEdge(edge)
+  expect(intent).toHaveBeenLastCalledWith(false)
+  h.column.dispatchEvent(new CustomEvent('dsh:conversation-scroll-intent', { detail: { upwardOverscroll: 400 } }))
+  expect(intent).toHaveBeenLastCalledWith(true)
+  expect(overscroll).toHaveBeenCalledExactlyOnceWith(400)
+  for (const detail of [
+    {}, { upwardOverscroll: 0 }, { upwardOverscroll: -3 }, { upwardOverscroll: Number.NaN },
+    { upwardOverscroll: '400' }, null, 400,
+  ]) {
+    h.column.dispatchEvent(new CustomEvent('dsh:conversation-scroll-intent', { detail }))
+  }
+  expect(overscroll).toHaveBeenCalledOnce()
+})
+
+it('applies a deferred upward distance once with anchor restoration and keeps the shifted offset', () => {
+  const h = fixture()
+  const row = h.row(h.column, 'old', 20)
+  h.viewport.beginPaging()
+  h.prepend(500)
+  const landing = h.viewport.preserve(400)
+  expect(h.column.scrollTop).toBe(100)
+  expect(row.getBoundingClientRect().top).toBe(420)
+  expect(landing?.position).toMatchObject({ anchorKey: 'old', anchorTop: 420, scrollTop: 100 })
+  h.prepend(100)
+  const next = h.viewport.preserve()
+  expect(h.column.scrollTop).toBe(200)
+  expect(row.getBoundingClientRect().top).toBe(420)
+  expect(next?.position).toMatchObject({ anchorKey: 'old', anchorTop: 420, scrollTop: 200 })
+})
+
+it('clamps residual compensation to the natural scroll range', () => {
+  const h = fixture()
+  const row = h.row(h.column, 'old', 20)
+  h.viewport.beginPaging()
+  h.prepend(100)
+  const landing = h.viewport.preserve(400)
+  expect(h.column.scrollTop).toBe(0)
+  expect(row.getBoundingClientRect().top).toBe(120)
+  expect(landing?.position).toMatchObject({ anchorKey: 'old', anchorTop: 120, scrollTop: 0 })
+})
+
+it('applies an unanchored residual to the outer scrollport once, clamped at zero', () => {
+  const h = fixture()
+  h.row(h.column, 'old', 20)
+  h.column.scrollTop = 300
+  const landing = h.viewport.applyScrollResidual(120)
+  expect(h.column.scrollTop).toBe(180)
+  expect(landing).toMatchObject({ metrics: { top: 180 }, position: null })
+  const clamped = h.viewport.applyScrollResidual(500)
+  expect(h.column.scrollTop).toBe(0)
+  expect(clamped).toMatchObject({ metrics: { top: 0 }, position: null })
 })

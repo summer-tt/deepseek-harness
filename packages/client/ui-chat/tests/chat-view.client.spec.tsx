@@ -67,6 +67,7 @@ import { installTurnNavigatorObserver } from './turn-navigator-fixture.ts'
 import { renderReasoningSlot } from './reasoning-component-fixture.tsx'
 import { createUserContentFixture } from './user-content-component-fixture.tsx'
 import { ConversationGroupStore } from '../../ui-conversation/src/client/conversation/group-store.ts'
+import { createConversationNavigation } from '../../ui-conversation/src/client/conversation-navigation.ts'
 
 function installGroupedSnapshot(
   builder: ChatSnapshotBuilder, state: ProcessState, groups: ConversationGroupStore<ProcessGroupData>, source: ChatSnapshot,
@@ -5371,6 +5372,362 @@ describe('ChatView', () => {
       await historyFrame()
       expect(h.loadOlder).not.toHaveBeenCalled()
       expect(prompt.closest('[data-chat-following-tail]')).not.toBeNull()
+    })
+  })
+
+  describe('continuous history paging from the top edge', () => {
+    function mountLongChat(options: { readonly hasMore?: boolean; readonly confirmStart?: boolean } = {}) {
+      vi.spyOn(ChatViewport.prototype, 'confirmHistoryStart').mockReturnValue(options.confirmStart ?? false)
+      const baseNodes = Array.from({ length: 24 }, (_, index) => user(20 + index, `row ${String(index)}`))
+      const h = makeHarness({ nodes: baseNodes }, { hasMore: options.hasMore ?? true })
+      const content = document.createElement('div')
+      content.dataset.conversationContent = ''
+      content.dataset.conversationVariant = 'main'
+      content.dataset.conversationRegion = 'chat'
+      const scroller = document.createElement('div')
+      scroller.dataset.conversationScroll = ''
+      scroller.tabIndex = -1
+      content.append(scroller)
+      document.body.append(content)
+      onTestFinished(() => { content.remove() })
+      let top = 0
+      let historyRevision = 0
+      let currentNodes = baseNodes
+      const flowRows = (): HTMLElement[] =>
+        [...scroller.querySelectorAll<HTMLElement>('[data-chat-flow-key]')]
+      const contentHeight = (): number => 40 + flowRows().length * 60
+      const floor = (): number => Math.max(0, contentHeight() - 400)
+      const rowTop = (row: HTMLElement): number => 40 + flowRows().indexOf(row) * 60 - top
+      Object.defineProperties(scroller, {
+        clientHeight: { configurable: true, value: 400 },
+        scrollHeight: { configurable: true, get: contentHeight },
+        scrollTop: {
+          configurable: true,
+          get: () => top,
+          set: (value: number) => { top = Math.max(0, Math.min(value, floor())) },
+        },
+        getBoundingClientRect: { configurable: true, value: () => new DOMRect(0, 0, 640, 400) },
+        scrollTo: {
+          configurable: true,
+          value: (options: ScrollToOptions | number, y?: number) => {
+            const value = typeof options === 'number' ? y ?? 0 : options.top ?? top
+            top = Math.max(0, Math.min(value, floor()))
+          },
+        },
+      })
+      const view = render(<h.ChatView {...h.props} />, { container: scroller })
+      for (const row of flowRows()) {
+        vi.spyOn(row, 'getBoundingClientRect').mockImplementation(() =>
+          new DOMRect(0, rowTop(row), 640, 60))
+      }
+      const page = (count: number, startSeq: number, withHistory = false) => {
+        const olderNodes = Array.from({ length: count }, (_, index) => user(startSeq + index, `older ${String(index)}`))
+        const nextNodes = [...olderNodes, ...currentNodes]
+        act(() => {
+          h.prepareOlder(() => {
+            currentNodes = nextNodes
+            h.setChat({ nodes: currentNodes })
+            if (withHistory) {
+              historyRevision += 1
+              h.setHistory({ firstSeq: startSeq, reconciliation: historyRevision })
+            }
+          })
+        })
+      }
+      return { h, view, content, scroller, flowRows, rowTop, page }
+    }
+
+    it('loads one older page on a fresh upward wheel at the top and keeps the anchor', async () => {
+      let now = 1_000
+      vi.spyOn(Date, 'now').mockImplementation(() => now)
+      const p = mountLongChat()
+      p.scroller.scrollTop = 0
+      fireEvent.wheel(p.scroller, { deltaY: -120 })
+      fireEvent.wheel(p.scroller, { deltaY: -60 })
+      expect(p.h.loadOlder).not.toHaveBeenCalled()
+      await historyFrame()
+      expect(p.h.loadOlder).toHaveBeenCalledOnce()
+      expect(p.view.getByRole('button', { name: '正在加载' })).toBeTruthy()
+      const oldFirst = p.flowRows()[0]!
+      now += 500
+      fireEvent.wheel(p.scroller, { deltaY: -80 })
+      await historyFrame()
+      expect(p.h.loadOlder).toHaveBeenCalledOnce()
+      p.page(8, 1)
+      await historyFrame()
+      expect(p.h.consumeOlder).toHaveBeenCalledOnce()
+      expect(p.scroller.scrollTop).toBe(480)
+      expect(oldFirst.getBoundingClientRect().top).toBe(40)
+      expect(p.h.chatScroll.read()).toMatchObject({ anchorKey: 'fixture:user:20', anchorTop: 40, scrollTop: 480 })
+      expect(p.flowRows()[0]!.getAttribute('data-chat-flow-key')).toBe('fixture:user:1')
+    })
+
+    it('requires a new wheel gesture before paging again after inertia', async () => {
+      const now = 1_000
+      vi.spyOn(Date, 'now').mockImplementation(() => now)
+      const p = mountLongChat()
+      p.scroller.scrollTop = 0
+      fireEvent.wheel(p.scroller, { deltaY: -100 })
+      await historyFrame()
+      expect(p.h.loadOlder).toHaveBeenCalledOnce()
+      p.page(4, 1)
+      await historyFrame()
+      expect(p.h.consumeOlder).toHaveBeenCalledOnce()
+      p.scroller.scrollTop = 0
+      fireEvent.wheel(p.scroller, { deltaY: -100 })
+      await historyFrame()
+      expect(p.h.loadOlder).toHaveBeenCalledOnce()
+      fireEvent.wheel(p.scroller, { deltaY: 100 })
+      fireEvent.wheel(p.scroller, { deltaY: -100 })
+      await historyFrame()
+      expect(p.h.loadOlder).toHaveBeenCalledTimes(2)
+    })
+
+    it('pages once when a continuous wheel stream reaches the top from mid-list', async () => {
+      let now = 1_000
+      vi.spyOn(Date, 'now').mockImplementation(() => now)
+      const p = mountLongChat()
+      p.scroller.scrollTop = 120
+      fireEvent.wheel(p.scroller, { deltaY: -100 })
+      expect(p.h.loadOlder).not.toHaveBeenCalled()
+      p.scroller.scrollTop = 0
+      now += 16
+      fireEvent.wheel(p.scroller, { deltaY: -80 })
+      await historyFrame()
+      expect(p.h.loadOlder).toHaveBeenCalledOnce()
+      p.page(4, 1)
+      await historyFrame()
+      expect(p.h.consumeOlder).toHaveBeenCalledOnce()
+      expect(p.scroller.scrollTop).toBe(240)
+      p.scroller.scrollTop = 0
+      now += 16
+      fireEvent.wheel(p.scroller, { deltaY: -60 })
+      await historyFrame()
+      expect(p.h.loadOlder).toHaveBeenCalledOnce()
+      now += 200
+      fireEvent.wheel(p.scroller, { deltaY: -80 })
+      await historyFrame()
+      expect(p.h.loadOlder).toHaveBeenCalledTimes(2)
+    })
+
+    it('consumes a cached page on a top wheel without a click', async () => {
+      const p = mountLongChat()
+      p.page(4, 1)
+      p.scroller.scrollTop = 0
+      fireEvent.wheel(p.scroller, { deltaY: -100 })
+      await historyFrame()
+      expect(p.h.loadOlder).not.toHaveBeenCalled()
+      expect(p.h.consumeOlder).toHaveBeenCalledOnce()
+      expect(p.scroller.scrollTop).toBe(240)
+    })
+
+    it('joins an automatic request in flight when a fresh top wheel arrives', async () => {
+      const p = mountLongChat({ confirmStart: true })
+      p.scroller.scrollTop = 0
+      fireEvent.scroll(p.scroller)
+      fireEvent(p.scroller, new Event('scrollend'))
+      await historyFrame()
+      expect(p.h.loadOlder).toHaveBeenCalledOnce()
+      fireEvent.wheel(p.scroller, { deltaY: -100 })
+      await historyFrame()
+      expect(p.h.loadOlder).toHaveBeenCalledOnce()
+      p.page(4, 1)
+      await historyFrame()
+      expect(p.h.consumeOlder).toHaveBeenCalledOnce()
+      expect(p.scroller.scrollTop).toBe(240)
+    })
+
+    it('keeps wheel paging inert for errors, exhausted or folded history, modifiers, and nested scroll', async () => {
+      const failed = mountLongChat()
+      act(() => { failed.h.setSession({ historyLoadStatus: 'error' }) })
+      failed.scroller.scrollTop = 0
+      fireEvent.wheel(failed.scroller, { deltaY: -100 })
+      await historyFrame()
+      expect(failed.h.loadOlder).not.toHaveBeenCalled()
+      failed.view.unmount()
+
+      const exhausted = mountLongChat({ hasMore: false })
+      exhausted.scroller.scrollTop = 0
+      fireEvent.wheel(exhausted.scroller, { deltaY: -100 })
+      await historyFrame()
+      expect(exhausted.h.loadOlder).not.toHaveBeenCalled()
+      exhausted.view.unmount()
+
+      const folded = mountLongChat()
+      act(() => { folded.h.setInheritedHistoryFolded(true) })
+      folded.scroller.scrollTop = 0
+      fireEvent.wheel(folded.scroller, { deltaY: -100 })
+      await historyFrame()
+      expect(folded.h.loadOlder).not.toHaveBeenCalled()
+      folded.view.unmount()
+
+      const offline = mountLongChat()
+      act(() => { offline.h.setSession({ historyOffline: true }) })
+      offline.scroller.scrollTop = 0
+      fireEvent.wheel(offline.scroller, { deltaY: -100 })
+      await historyFrame()
+      expect(offline.h.loadOlder).not.toHaveBeenCalled()
+      offline.view.unmount()
+
+      const guarded = mountLongChat()
+      guarded.scroller.scrollTop = 0
+      const nested = document.createElement('div')
+      nested.style.overflowY = 'auto'
+      Object.defineProperties(nested, { scrollHeight: { value: 300 }, clientHeight: { value: 100 } })
+      guarded.flowRows()[0]!.append(nested)
+      fireEvent.wheel(guarded.scroller, { deltaY: -100, ctrlKey: true })
+      fireEvent.wheel(guarded.scroller, { deltaY: -100, shiftKey: true })
+      fireEvent.wheel(guarded.scroller, { deltaY: -100, metaKey: true })
+      fireEvent.wheel(guarded.scroller, { deltaY: 100 })
+      fireEvent.wheel(guarded.scroller, { deltaY: -2, deltaX: 80 })
+      const prevented = new WheelEvent('wheel', { bubbles: true, cancelable: true, deltaY: -100 })
+      prevented.preventDefault()
+      guarded.scroller.dispatchEvent(prevented)
+      fireEvent.wheel(nested, { deltaY: -100 })
+      await historyFrame()
+      expect(guarded.h.loadOlder).not.toHaveBeenCalled()
+      guarded.view.unmount()
+    })
+
+    it('completes a generic scrollBy across the top with one page and one residual', async () => {
+      const now = 1_000
+      vi.spyOn(Date, 'now').mockImplementation(() => now)
+      const p = mountLongChat()
+      const navigation = createConversationNavigation({} as never)
+      const dispose = navigation.register({ variant: 'main', content: p.content, sessionId: SID })
+      const [entry] = navigation.service.getSnapshot()
+      p.scroller.scrollTop = 100
+      expect(navigation.service.scrollBy(entry!, -500)).toBe(true)
+      expect(p.scroller.scrollTop).toBe(0)
+      await historyFrame()
+      expect(p.h.loadOlder).toHaveBeenCalledOnce()
+      const write = vi.spyOn(p.scroller, 'scrollTop', 'set')
+      p.page(8, 1, true)
+      await historyFrame()
+      expect(p.h.consumeOlder).toHaveBeenCalledOnce()
+      expect(p.h.loadOlder).toHaveBeenCalledOnce()
+      expect(p.scroller.scrollTop).toBe(80)
+      expect(p.flowRows()[0]!.getAttribute('data-chat-flow-key')).toBe('fixture:user:1')
+      expect(p.rowTop(p.flowRows()[8]!)).toBe(440)
+      expect(p.h.chatScroll.read()).toMatchObject({ anchorKey: 'fixture:user:20', anchorTop: 440, scrollTop: 80 })
+      expect(write).toHaveBeenCalledOnce()
+      await historyFrame()
+      expect(p.scroller.scrollTop).toBe(80)
+      expect(write).toHaveBeenCalledOnce()
+      dispose()
+    })
+
+    it('joins an in-flight scrollBy request and cancels the residual on reverse input', async () => {
+      const first = mountLongChat()
+      const navigation = createConversationNavigation({} as never)
+      const dispose = navigation.register({ variant: 'main', content: first.content, sessionId: SID })
+      const [entry] = navigation.service.getSnapshot()
+      first.scroller.scrollTop = 100
+      expect(navigation.service.scrollBy(entry!, -500)).toBe(true)
+      await historyFrame()
+      expect(first.h.loadOlder).toHaveBeenCalledOnce()
+      expect(navigation.service.scrollBy(entry!, -400)).toBe(true)
+      await historyFrame()
+      expect(first.h.loadOlder).toHaveBeenCalledOnce()
+      fireEvent.wheel(first.scroller, { deltaY: -100 })
+      await historyFrame()
+      expect(first.h.loadOlder).toHaveBeenCalledOnce()
+      first.page(8, 1, true)
+      await historyFrame()
+      expect(first.h.consumeOlder).toHaveBeenCalledOnce()
+      expect(first.scroller.scrollTop).toBe(80)
+      dispose()
+
+      const reverse = mountLongChat()
+      const reverseNavigation = createConversationNavigation({} as never)
+      const disposeReverse = reverseNavigation.register({
+        variant: 'main', content: reverse.content, sessionId: SID,
+      })
+      const [reverseEntry] = reverseNavigation.service.getSnapshot()
+      reverse.scroller.scrollTop = 100
+      expect(reverseNavigation.service.scrollBy(reverseEntry!, -500)).toBe(true)
+      await historyFrame()
+      expect(reverse.h.loadOlder).toHaveBeenCalledOnce()
+      expect(reverseNavigation.service.scrollBy(reverseEntry!, 48)).toBe(true)
+      reverse.page(8, 1)
+      await historyFrame()
+      expect(reverse.h.consumeOlder).toHaveBeenCalledOnce()
+      expect(reverse.scroller.scrollTop).toBe(528)
+      expect(reverse.rowTop(reverse.flowRows()[8]!)).toBe(-8)
+      disposeReverse()
+
+      const wheelReverse = mountLongChat()
+      const wheelNavigation = createConversationNavigation({} as never)
+      const disposeWheelReverse = wheelNavigation.register({
+        variant: 'main', content: wheelReverse.content, sessionId: SID,
+      })
+      const [wheelEntry] = wheelNavigation.service.getSnapshot()
+      wheelReverse.scroller.scrollTop = 100
+      expect(wheelNavigation.service.scrollBy(wheelEntry!, -500)).toBe(true)
+      await historyFrame()
+      expect(wheelReverse.h.loadOlder).toHaveBeenCalledOnce()
+      fireEvent.wheel(wheelReverse.scroller, { deltaY: 100 })
+      wheelReverse.page(8, 1)
+      await historyFrame()
+      expect(wheelReverse.h.consumeOlder).toHaveBeenCalledOnce()
+      expect(wheelReverse.scroller.scrollTop).toBe(480)
+      disposeWheelReverse()
+    })
+
+    it('does not page scrollBy overscroll when history failed or is exhausted', async () => {
+      const failed = mountLongChat()
+      act(() => { failed.h.setSession({ historyLoadStatus: 'error' }) })
+      const navigation = createConversationNavigation({} as never)
+      const dispose = navigation.register({ variant: 'main', content: failed.content, sessionId: SID })
+      const [entry] = navigation.service.getSnapshot()
+      expect(navigation.service.scrollBy(entry!, -500)).toBe(true)
+      await historyFrame()
+      expect(failed.h.loadOlder).not.toHaveBeenCalled()
+      expect(failed.h.consumeOlder).not.toHaveBeenCalled()
+      dispose()
+
+      const exhausted = mountLongChat({ hasMore: false })
+      const exhaustedNavigation = createConversationNavigation({} as never)
+      const disposeExhausted = exhaustedNavigation.register({
+        variant: 'main', content: exhausted.content, sessionId: SID,
+      })
+      const [exhaustedEntry] = exhaustedNavigation.service.getSnapshot()
+      exhausted.scroller.scrollTop = 0
+      expect(exhaustedNavigation.service.scrollBy(exhaustedEntry!, -500)).toBe(true)
+      await historyFrame()
+      expect(exhausted.h.loadOlder).not.toHaveBeenCalled()
+      disposeExhausted()
+
+      const offline = mountLongChat()
+      act(() => { offline.h.setSession({ historyOffline: true }) })
+      const offlineNavigation = createConversationNavigation({} as never)
+      const disposeOffline = offlineNavigation.register({
+        variant: 'main', content: offline.content, sessionId: SID,
+      })
+      const [offlineEntry] = offlineNavigation.service.getSnapshot()
+      offline.scroller.scrollTop = 100
+      expect(offlineNavigation.service.scrollBy(offlineEntry!, -500)).toBe(true)
+      await historyFrame()
+      expect(offline.h.loadOlder).not.toHaveBeenCalled()
+      disposeOffline()
+    })
+
+    it('keeps wheel and scrollBy paging writes inside the originating view', async () => {
+      const first = mountLongChat()
+      const second = mountLongChat()
+      first.scroller.scrollTop = 0
+      second.scroller.scrollTop = 100
+      fireEvent.wheel(first.scroller, { deltaY: -100 })
+      await historyFrame()
+      expect(first.h.loadOlder).toHaveBeenCalledOnce()
+      expect(second.h.loadOlder).not.toHaveBeenCalled()
+      expect(second.scroller.scrollTop).toBe(100)
+      first.page(4, 1)
+      await historyFrame()
+      expect(first.scroller.scrollTop).toBe(240)
+      expect(second.scroller.scrollTop).toBe(100)
+      expect(first.h.consumeOlder).toHaveBeenCalledOnce()
+      expect(second.h.consumeOlder).not.toHaveBeenCalled()
     })
   })
 

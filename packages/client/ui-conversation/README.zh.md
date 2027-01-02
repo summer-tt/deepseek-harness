@@ -144,6 +144,8 @@ root 作用域的 `conversation.session.header.views.actions` list 有注册项�
 
 `resolve(target, intent)` 按现有焦点目标规则处理当前快照，返回所属 occurrence 或 `undefined`。`composer` 与 `scroll` intent 解析负责输入框聚焦或滚动操作的 occurrence，`transcript` 仅在已挂载 occurrence 的可见 transcript 持有 DOM 焦点且焦点不在受保护控件内时成功。`describe(view)` 返回已挂载、可见且仍连接 occurrence 的实时信息，其他情况返回 `undefined`：可选 `scrollport`、可选 dockkit `paneId`（pane 或 float）、可选右侧栏 `tabId`、`composerAvailable` 与 `hero`。`focusTranscript(view)` 聚焦该 occurrence 的可见 transcript，并返回焦点是否落入其中。`scrollBy(view, pixels)` 按有符号像素滚动该 occurrence 的 transcript，限制在可滚动范围内，分派 `dsh:conversation-scroll-intent` 宣告手动滚动，并返回该 occurrence 是否接受此次滚动。`focusComposer(view)` 在确认 occurrence 已挂载且可见后，对无 Session occurrence 调用其 `focusComposer` 回调（若存在）；对绑定 Session 的 occurrence，则检查输入框可见且可编辑、Session 作用域仍有效且编辑器可用后请求聚焦，并返回是否已请求焦点或完成聚焦。服务暴露 `announceUnavailable` 供消费者报告输入框不可用，自身不会调用该回调。
 
+当 `scrollBy` 请求的滚动距离超出顶部超过半个像素时，事件通过 `detail.upwardOverscroll` 把超出的距离传给同一个滚动区域。恰好到顶时事件保持原样。返回值只说明视图是否接受了滚动请求，无法据此判断是否还有更早的历史。
+
 每次操作都在调用时校验 occurrence：`undefined` 或 `false` 表示该 occurrence 未挂载、已隐藏、已断开或状态无效，操作绝不会转向另一个实例。消费者因此应在每次手势时重新解析、读取描述并执行操作，不要跨卸载、重新绑定或可见性变化保留 occurrence。Conversation 不注册聚焦、transcript 或滚动相关的键盘命令；这些命令、按键、序列和滚动步长属于调用本服务的消费者。可改键的 `response.stop` 命令、固定的 composer 输入条目、Stop 与 Send 按钮、原生 transcript 滚动和鼠标导航继续保留。
 
 blank Session 保留 header 的 leading 与 corner 控件，包括右侧栏展开入口，同时隐藏标题、actions、utilities 和 View tabs。选择 Workspace 会创建这些控件所需的 Session，无需先发送消息。没有选中 Session 时，strict header 不挂载；常驻 header 在所有平台都保留与 blank Session 相同的 40px 行，因此绑定 Workspace 前后 Hero 输入卡片的高度位置不变；在 macOS 桌面上，这一行同时是窗口拖拽行。侧栏各入口仍遵循自身的数据与执行环境要求。 已开始的 Session 在可用 View 少于两个时使用单行标题栏，仅在渲染标签行时保留其高度。标题与 actions 放不下时，标题区域会裁剪它们，并在 utilities 之前渐隐其末端；utilities 始终完整可见且可点击；标题与 actions slot 中的浮层通过 portal 渲染，不受该裁剪影响。

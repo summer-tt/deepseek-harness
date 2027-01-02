@@ -29,9 +29,16 @@ interface ViewportEvents {
   navigationLanding?: (landing: ViewportLanding) => void
   resize: () => void
   interact: () => void
-  /** Any reading gesture, before paging ownership is consulted. */
-  intent?: () => void
+  /**
+   * Any reading gesture, before paging ownership is consulted.
+   * @param upward - whether the gesture continues upward and keeps a deferred scroll residual.
+   */
+  intent?: (upward?: boolean) => void
   shortWheel?: () => void
+  /** Fresh upward wheel input while the outer transcript already rests at its top edge. */
+  topWheel?: () => void
+  /** Upward scroll distance carried past the top edge by a scroll-intent event. */
+  overscroll?: (upwardPixels: number) => void
   /** Recheck a prepared history page after an input or transition settles. */
   history?: () => void
 }
@@ -85,6 +92,16 @@ function readingSeq(row: HTMLElement): number | undefined {
 
 const READING_INTENTS = ['wheel', 'touchstart', 'pointerdown', 'keydown', 'beforematch', 'dsh:conversation-scroll-intent'] as const
 const SCROLL_KEYS = new Set(['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '])
+/** Consecutive wheel events closer than this belong to one gesture, including inertial tails. */
+const WHEEL_GESTURE_GAP_MS = 120
+
+function scrollOverscrollOf(event: Event): number | undefined {
+  if (!('detail' in event)) return undefined
+  const detail: unknown = (event as CustomEvent).detail
+  if (typeof detail !== 'object' || detail === null || !('upwardOverscroll' in detail)) return undefined
+  const upward: unknown = detail.upwardOverscroll
+  return typeof upward === 'number' && Number.isFinite(upward) && upward > 0 ? upward : undefined
+}
 
 /** Owns one Chat scrollport's DOM operations, event listeners, and size observer. */
 export class ChatViewport {
@@ -102,6 +119,8 @@ export class ChatViewport {
   private innerIntent: HTMLElement | null = null
   private historyPointer = false
   private historyTouch = false
+  /** Current wheel stream, its vertical direction, and whether it already requested one page. */
+  private wheelGesture: { time: number; direction: number; triggered: boolean } | null = null
   /** Rows measured before an instant close; see {@link ChatViewport.keepAboveClosing}. */
   private closing: ClosingLayout | null = null
   /** Discards a closing measurement that no size observation consumed by the end of its frame. */
@@ -181,9 +200,9 @@ export class ChatViewport {
       scroller.ownerDocument.addEventListener(type, this.onHistoryRelease, true)
     }
     scroller.addEventListener('scroll', this.onScroll, { passive: true })
-    scroller.addEventListener('wheel', this.onWheel, { passive: true })
     scroller.addEventListener('scrollend', this.onScrollEnd, { passive: true, capture: true })
     for (const type of READING_INTENTS) scroller.addEventListener(type, this.onIntent, { passive: true, capture: true })
+    scroller.addEventListener('wheel', this.onWheel, { passive: true })
     if (typeof ResizeObserver !== 'undefined') {
       this.observer = new ResizeObserver((entries) => {
         if (this.elements !== elements) return
@@ -240,6 +259,7 @@ export class ChatViewport {
     this.innerIntent = null
     this.historyPointer = false
     this.historyTouch = false
+    this.wheelGesture = null
     this.elements?.scroller.removeEventListener('scroll', this.onScroll)
     this.elements?.scroller.removeEventListener('scrollend', this.onScrollEnd, true)
     for (const type of READING_INTENTS) this.elements?.scroller.removeEventListener(type, this.onIntent, true)
@@ -1031,16 +1051,22 @@ export class ChatViewport {
   /**
    * Compensate inner scrolling first, then the outer scrollport, within their actual scroll ranges.
    * An inner write pauses its bound follow controller so the reading anchor takes priority.
+   * @param overscrollUp - upward distance applied once after restoring the anchor, clamped to the range.
    * @returns the actual landing, or null when no visible retained row remains.
    */
-  preserve(): ViewportLanding | null {
+  preserve(overscrollUp = 0): ViewportLanding | null {
     const paging = this.resolvePaging(this.paging)
     if (paging === null) {
       this.stopPreserving()
       return null
     }
     if (paging !== this.paging) this.retainPaging(paging)
-    return this.applyPaging(paging)
+    const landing = this.applyPaging(paging, overscrollUp)
+    // The residual moved the reader, so later layout preservation keeps the new offset.
+    if (landing !== null && overscrollUp > 0 && landing.position !== null) {
+      this.paging = { ...paging, position: landing.position }
+    }
+    return landing
   }
 
   private resolvePaging(paging: PagingPosition | null): PagingPosition | null {
@@ -1057,7 +1083,7 @@ export class ChatViewport {
   }
 
   /** Restore the captured screen position; native anchoring already applied to this change needs no further correction. */
-  private applyPaging(paging: PagingPosition): ViewportLanding | null {
+  private applyPaging(paging: PagingPosition, overscrollUp = 0): ViewportLanding | null {
     const elements = this.elements
     if (elements === null) return null
     const { row, group, position } = paging
@@ -1077,8 +1103,22 @@ export class ChatViewport {
     const metrics = this.metrics()
     if (metrics === null) return null
     const top = row.getBoundingClientRect().top - elements.scroller.getBoundingClientRect().top
-    const target = metrics.top + top - position.anchorTop
+    const target = metrics.top + top - position.anchorTop - overscrollUp
     return this.write(target, metrics, null, { row, top })
+  }
+
+  /**
+   * Apply one deferred upward scroll distance after history has committed, clamped to the actual range.
+   * @param upwardPixels - distance the crossing input requested beyond the previous top edge.
+   * @returns the applied landing, or null while detached.
+   */
+  applyScrollResidual(upwardPixels: number): ViewportLanding | null {
+    const elements = this.elements
+    if (elements === null) return null
+    elements.column[VIRTUAL_FLOW]?.flush()
+    const metrics = this.metrics()
+    if (metrics === null) return null
+    return this.write(Math.max(0, metrics.top - upwardPixels), metrics, null)
   }
 
   /**
@@ -1234,10 +1274,12 @@ export class ChatViewport {
 
   private readonly onHistoryPointerDown = (): void => {
     this.historyPointer = true
+    this.wheelGesture = null
     this.events?.history?.()
   }
   private readonly onHistoryTouch = (): void => {
     this.historyTouch = true
+    this.wheelGesture = null
     this.events?.history?.()
   }
   private readonly onHistoryRelease = (event: Event): void => {
@@ -1273,14 +1315,37 @@ export class ChatViewport {
   private readonly onWheel = (event: WheelEvent): void => {
     const elements = this.elements
     if (!elements || !this.historyEdge || event.defaultPrevented || event.ctrlKey || event.metaKey || event.shiftKey
-      || -event.deltaY <= Math.abs(event.deltaX) || !(event.target instanceof Element)) return
+      || !(event.target instanceof Element)) return
     const { scroller, list } = elements
-    if (scroller.clientHeight <= 0 || scroller.scrollHeight > scroller.clientHeight
-      || (event.target !== scroller && !list.contains(event.target))) return
-    for (let node: Element | null = event.target; node && node !== scroller; node = node.parentElement) {
-      if (node.scrollHeight > node.clientHeight && /^(auto|scroll|overlay)$/.test(getComputedStyle(node).overflowY)) return
+    if (event.target !== scroller && !list.contains(event.target)) return
+    const direction = Math.sign(event.deltaY)
+    if (direction === 0) return
+    const previous = this.wheelGesture
+    const time = event.timeStamp
+    const gesture = previous === null || direction !== previous.direction || time < previous.time
+      || time - previous.time >= WHEEL_GESTURE_GAP_MS
+      ? { time, direction, triggered: false }
+      : { time, direction, triggered: previous.triggered }
+    this.wheelGesture = gesture
+    if (direction > 0 || -event.deltaY <= Math.abs(event.deltaX)) return
+    if (gesture.triggered) return
+    if (scroller.scrollTop > 0.5) return
+    if (scroller.clientHeight <= 0) return
+    if (scroller.scrollHeight <= scroller.clientHeight) {
+      if (!this.hasScrollableAncestor(event.target, scroller)) this.events?.shortWheel?.()
+      return
     }
-    this.events?.shortWheel?.()
+    if (this.historyTouch || elements.column[VIRTUAL_FLOW]?.draggingOrCoasting) return
+    if (this.hasScrollableAncestor(event.target, scroller)) return
+    gesture.triggered = true
+    this.events?.topWheel?.()
+  }
+
+  private hasScrollableAncestor(target: Element, scroller: HTMLElement): boolean {
+    for (let node: Element | null = target; node && node !== scroller; node = node.parentElement) {
+      if (node.scrollHeight > node.clientHeight && /^(auto|scroll|overlay)$/.test(getComputedStyle(node).overflowY)) return true
+    }
+    return false
   }
 
   private readonly onIntent = (event: Event): void => {
@@ -1291,13 +1356,23 @@ export class ChatViewport {
       if ((event.target as Partial<Element>).closest?.('[data-composer-seat]') != null) return
       if (event.type === 'keydown' && !SCROLL_KEYS.has((event as KeyboardEvent).key)) return
     }
+    if (event.type !== 'wheel') this.wheelGesture = null
+    const upwardOverscroll = event.type === 'dsh:conversation-scroll-intent'
+      ? scrollOverscrollOf(event) : undefined
+    const upwardIntent = (upwardOverscroll !== undefined && this.historyEdge !== null)
+      || (event.type === 'wheel' && event instanceof WheelEvent
+        && -event.deltaY > Math.abs(event.deltaX) && !event.ctrlKey && !event.metaKey && !event.shiftKey)
     this.elements?.column[VIRTUAL_FLOW]?.cancel()
     this.innerIntent = event.target instanceof Element
       ? event.target.closest<HTMLElement>('[data-step-process-body]') : null
-    this.events?.intent?.()
-    if (this.paging === null) return
-    this.stopPreserving()
-    this.events?.interact()
+    this.events?.intent?.(upwardIntent)
+    if (this.paging !== null) {
+      this.stopPreserving()
+      this.events?.interact()
+    }
+    if (upwardOverscroll !== undefined && this.historyEdge !== null) {
+      this.events?.overscroll?.(upwardOverscroll)
+    }
   }
 }
 
