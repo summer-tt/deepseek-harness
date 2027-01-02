@@ -11,7 +11,8 @@ const pickerTriggerSelectors: Readonly<Record<HeroPickerKind, string>> = {
   host: '[data-hero-host]',
   workspace: '[data-hero-workspace]',
 }
-const pickerPopupSelector = '[role="dialog"][aria-modal="true"], [data-menu-popup], [role="menu"], [role="listbox"]'
+const modalSelector = '[role="dialog"][aria-modal="true"]'
+const pickerPopupSelector = `${modalSelector}, [data-menu-popup], [role="menu"], [role="listbox"]`
 
 /** Mounted main Hero keyboard protection and picker preparation. */
 export interface HeroKeysController {
@@ -83,7 +84,7 @@ export function installHeroKeys(body: HTMLElement): HeroKeysController {
     closing = new MutationObserver(() => {
       if (button.isConnected && button.ariaExpanded === 'true') return
       closing?.disconnect()
-      if (expanded() || doc.querySelector('[role="dialog"][aria-modal="true"]')) return
+      if (expanded() || hasVisibleModal()) return
       const active = doc.activeElement
       const originalEditor = restoreEditor !== null && active === restoreEditor
         && restoreEditor.isConnected && body.contains(restoreEditor)
@@ -144,13 +145,29 @@ export function installHeroKeys(body: HTMLElement): HeroKeysController {
       (trigger.getAttribute('aria-controls') ?? '').split(/\s+/u).filter(Boolean))
     return controlled.length === 0 || (owner.id !== '' && controlled.includes(owner.id))
   }
+  const popupHidden = (popup: Element): boolean => {
+    if (typeof popup.checkVisibility === 'function') {
+      return !popup.checkVisibility({ visibilityProperty: true })
+    }
+    for (let current: Element | null = popup; current !== null; current = current.parentElement) {
+      const style = view.getComputedStyle(current)
+      if (style.display === 'none') return true
+      if (current === popup && (style.visibility === 'hidden' || style.visibility === 'collapse')) return true
+    }
+    return false
+  }
+  const hasVisibleModal = (): boolean => {
+    for (const modal of doc.querySelectorAll(modalSelector)) {
+      if (!popupHidden(modal)) return true
+    }
+    return false
+  }
   const popupBlocked = (): boolean => {
-    if (doc.querySelector('[role="dialog"][aria-modal="true"]') !== null) return true
     const openTriggers = [...body.querySelectorAll<HTMLButtonElement>(triggers)]
       .filter(trigger => trigger.getAttribute('aria-expanded') === 'true')
     for (const popup of doc.querySelectorAll(pickerPopupSelector)) {
-      if (ownPopup(popup, openTriggers)) continue
-      return true
+      if (popupHidden(popup)) continue
+      if (popup.matches(modalSelector) || !ownPopup(popup, openTriggers)) return true
     }
     return false
   }

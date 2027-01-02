@@ -633,3 +633,202 @@ describe('Hero picker target and action validity', () => {
     }
   })
 })
+
+function listbox(): HTMLDivElement {
+  const element = document.createElement('div')
+  element.setAttribute('role', 'listbox')
+  return element
+}
+
+function hiddenHistory(): HTMLDivElement {
+  const history = document.createElement('div')
+  history.style.display = 'none'
+  history.append(listbox())
+  return history
+}
+
+describe('Hero picker hidden popup handling', () => {
+  it('restores both pickers while history search is hidden and blocks again when it reopens', async () => {
+    const b = await bench()
+    const navigation = heroNavigation(b.runtime)
+    if (navigation === undefined) throw new Error('heroNavigation service was not provided')
+    const history = hiddenHistory()
+    document.body.append(history)
+    onTestFinished(() => history.remove())
+    b.editor.focus()
+    const openHost = navigation.preparePicker('host', b.editor)
+    expect(openHost).toBeTypeOf('function')
+    act(() => { openHost!() })
+    const hostSearch = b.hostSearch()
+    expect(hostSearch).not.toBeNull()
+    const switchToWorkspace = navigation.preparePicker('workspace', hostSearch)
+    expect(switchToWorkspace).toBeTypeOf('function')
+    act(() => { switchToWorkspace!() })
+    const workspaceSearch = b.workspaceSearch()
+    await waitFor(() => { expect(document.activeElement).toBe(workspaceSearch!) })
+    fireEvent.keyDown(workspaceSearch!, { key: 'Escape' })
+    expect(b.workspaceSearch()).toBeNull()
+    await waitFor(() => { expect(document.activeElement).toBe(b.editor) })
+    history.style.display = 'block'
+    expect(navigation.preparePicker('host', b.editor)).toBeUndefined()
+    expect(navigation.preparePicker('workspace', b.editor)).toBeUndefined()
+    history.style.display = 'none'
+    expect(navigation.preparePicker('host', b.editor)).toBeTypeOf('function')
+    expect(navigation.preparePicker('workspace', b.editor)).toBeTypeOf('function')
+  })
+
+  it('skips hidden popups, keeps visible popups and modal dialogs blocking, and rechecks at execution', async () => {
+    const b = await bench()
+    const navigation = heroNavigation(b.runtime)
+    if (navigation === undefined) throw new Error('heroNavigation service was not provided')
+    const history = hiddenHistory()
+    const popup = listbox()
+    document.body.append(history)
+    onTestFinished(() => { history.remove(); popup.remove() })
+    const expectPrepared = (prepared: boolean, label = 'prepared') => {
+      b.editor.focus()
+      for (const kind of ['host', 'workspace'] as const) {
+        expect(navigation.preparePicker(kind, b.editor) === undefined, `${label} ${kind}`).toBe(!prepared)
+      }
+    }
+    expectPrepared(true)
+    document.body.append(popup)
+    expectPrepared(false)
+    const cases: Array<[string, () => void, boolean]> = [
+      ['visibility:hidden', () => { popup.style.visibility = 'hidden' }, true],
+      ['visibility:collapse', () => { popup.style.visibility = 'collapse' }, true],
+      ['hidden attribute', () => { popup.style.visibility = ''; popup.hidden = true }, true],
+      ['zero size', () => { popup.hidden = false; popup.style.width = '0'; popup.style.height = '0' }, false],
+      ['aria-hidden', () => { popup.setAttribute('aria-hidden', 'true') }, false],
+      ['opacity:0', () => { popup.removeAttribute('aria-hidden'); popup.style.opacity = '0' }, false],
+      ['external menu', () => { popup.style.opacity = ''; popup.setAttribute('role', 'menu') }, false],
+      ['data-menu-popup', () => { popup.removeAttribute('role'); popup.setAttribute('data-menu-popup', '') }, false],
+      ['visible modal', () => {
+        popup.removeAttribute('data-menu-popup')
+        popup.setAttribute('role', 'dialog')
+        popup.setAttribute('aria-modal', 'true')
+      }, false],
+      ['hidden dialog', () => { popup.hidden = true }, true],
+    ]
+    for (const [label, setUp, prepared] of cases) {
+      setUp()
+      expectPrepared(prepared, label)
+    }
+    popup.remove()
+    for (const kind of ['host', 'workspace'] as const) {
+      const action = navigation.preparePicker(kind, b.editor)
+      expect(action, kind).toBeTypeOf('function')
+      const external = listbox()
+      document.body.append(external)
+      try {
+        act(() => { action!() })
+        expect(b.hostSearch(), kind).toBeNull()
+        expect(b.workspaceSearch(), kind).toBeNull()
+        expect((kind === 'host' ? b.hostButton : b.workspaceButton).getAttribute('aria-expanded'), kind).toBe('false')
+      } finally {
+        external.remove()
+      }
+    }
+  })
+
+  it('uses element checkVisibility with visibilityProperty when available', async () => {
+    const b = await bench()
+    const navigation = heroNavigation(b.runtime)
+    if (navigation === undefined) throw new Error('heroNavigation service was not provided')
+    const popup = listbox()
+    document.body.append(popup)
+    onTestFinished(() => popup.remove())
+    const checkVisibility = vi.fn((_options?: CheckVisibilityOptions) => false)
+    Object.defineProperty(popup, 'checkVisibility', { configurable: true, value: checkVisibility })
+    b.editor.focus()
+    expect(navigation.preparePicker('host', b.editor)).toBeTypeOf('function')
+    expect(navigation.preparePicker('workspace', b.editor)).toBeTypeOf('function')
+    for (const [options] of checkVisibility.mock.calls) {
+      expect(options?.visibilityProperty).toBe(true)
+      expect(options?.opacityProperty).not.toBe(true)
+    }
+    checkVisibility.mockReturnValue(true)
+    expect(navigation.preparePicker('host', b.editor)).toBeUndefined()
+    expect(navigation.preparePicker('workspace', b.editor)).toBeUndefined()
+  })
+})
+
+describe('Hero picker modal Escape behavior', () => {
+  function modalHost(): HTMLDivElement {
+    const host = document.createElement('div')
+    host.style.display = 'none'
+    const dialog = host.appendChild(document.createElement('div'))
+    dialog.setAttribute('role', 'dialog')
+    dialog.setAttribute('aria-modal', 'true')
+    return host
+  }
+
+  async function selectDraft(b: Awaited<ReturnType<typeof bench>>): Promise<number> {
+    b.setDraft('keep this draft')
+    await waitFor(() => { expect(b.editor.textContent).toContain('keep this draft') })
+    b.editor.focus()
+    const text = textNodeContaining(b.editor, 'keep this draft')
+    const end = text.nodeValue!.indexOf('keep this draft') + 'keep this draft'.length
+    const selection = document.getSelection()!
+    selection.setBaseAndExtent(text, end, text, end - 1)
+    expect(selection.toString()).toBe('t')
+    expect(selection.anchorOffset).toBe(end)
+    expect(selection.focusOffset).toBe(end - 1)
+    return end
+  }
+
+  async function openPicker(
+    b: Awaited<ReturnType<typeof bench>>,
+    kind: 'host' | 'workspace',
+  ): Promise<HTMLInputElement> {
+    const navigation = heroNavigation(b.runtime)
+    if (navigation === undefined) throw new Error('heroNavigation service was not provided')
+    const prepared = navigation.preparePicker(kind, b.editor)
+    expect(prepared).toBeTypeOf('function')
+    act(() => { prepared!() })
+    const search = kind === 'host' ? b.hostSearch() : b.workspaceSearch()
+    expect(search).not.toBeNull()
+    await waitFor(() => { expect(document.activeElement).toBe(search!) })
+    return search!
+  }
+
+  it.each([
+    ['host', 'none'],
+    ['host', 'hidden'],
+    ['workspace', 'none'],
+    ['workspace', 'hidden'],
+  ] as const)('%s picker restores editor focus and reverse selection after Escape (%s modal)', async (kind, modal) => {
+    const b = await bench()
+    if (modal === 'hidden') {
+      const host = modalHost()
+      document.body.append(host)
+      onTestFinished(() => host.remove())
+    }
+    const end = await selectDraft(b)
+    const search = await openPicker(b, kind)
+    fireEvent.keyDown(search, { key: 'Escape' })
+    expect(kind === 'host' ? b.hostSearch() : b.workspaceSearch()).toBeNull()
+    await waitFor(() => { expect(document.activeElement).toBe(b.editor) })
+    expect(document.getSelection()?.toString()).toBe('t')
+    expect(document.getSelection()?.anchorOffset).toBe(end)
+    expect(document.getSelection()?.focusOffset).toBe(end - 1)
+  })
+
+  it.each(['host', 'workspace'] as const)(
+    '%s picker does not restore focus when a modal becomes visible before Escape',
+    async (kind) => {
+      const b = await bench()
+      const hiddenModal = modalHost()
+      const revealedModal = modalHost()
+      document.body.append(hiddenModal, revealedModal)
+      onTestFinished(() => { hiddenModal.remove(); revealedModal.remove() })
+      await selectDraft(b)
+      const search = await openPicker(b, kind)
+      revealedModal.style.display = 'block'
+      fireEvent.keyDown(search, { key: 'Escape' })
+      expect(kind === 'host' ? b.hostSearch() : b.workspaceSearch()).toBeNull()
+      await new Promise(resolve => setTimeout(resolve, 0))
+      expect(document.activeElement).toBe(document.body)
+    },
+  )
+})
