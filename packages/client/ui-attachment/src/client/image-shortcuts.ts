@@ -16,6 +16,28 @@ export interface ImageKeyboardShortcuts {
   readonly select: (event: KeyboardEvent) => boolean
 }
 
+const blockerSelector = `${modalSelector}, [role="listbox"], [aria-modal="true"]`
+
+/**
+ * Whether a popup candidate is rendered in its document.
+ * @param element - menu, listbox, or modal candidate.
+ * @returns false when layout or computed visibility hides the candidate.
+ */
+function visibleBlocker(element: Element): boolean {
+  if (typeof element.checkVisibility === 'function') {
+    return element.checkVisibility({ visibilityProperty: true })
+  }
+  const view = element.ownerDocument.defaultView
+  if (view === null) return true
+  const own = view.getComputedStyle(element)
+  if (own.visibility === 'hidden' || own.visibility === 'collapse' || own.display === 'none'
+    || element.hasAttribute('hidden')) return false
+  for (let current = element.parentElement; current !== null; current = current.parentElement) {
+    if (current.hasAttribute('hidden') || view.getComputedStyle(current).display === 'none') return false
+  }
+  return true
+}
+
 /**
  * Whether the rail can receive main-Hero image shortcuts in its document.
  * @param rail - local rail used to identify the active composer.
@@ -26,9 +48,13 @@ function eligible(rail: RefObject<HTMLDivElement | null>): boolean {
   if (!node || !node.isConnected || node.closest('[inert], [aria-hidden="true"], [hidden]')) return false
   const active = document.activeElement
   const root = node.closest('[data-conversation-content]') ?? node
-  return (active === document.body || (root.contains(active) && !!active?.matches(
+  if (!(active === document.body || (root.contains(active) && !!active?.matches(
     '[data-composer-input], [data-composer-card], [data-conversation-scroll], button',
-  ))) && !document.querySelector(`${modalSelector}, [role="listbox"], [aria-modal="true"]`)
+  )))) return false
+  for (const popup of document.querySelectorAll(blockerSelector)) {
+    if (visibleBlocker(popup)) return false
+  }
+  return true
 }
 
 /**

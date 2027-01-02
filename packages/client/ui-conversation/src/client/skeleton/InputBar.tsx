@@ -1022,8 +1022,10 @@ export const InputBar = memo(function InputBar({
   useEffect(() => {
     if (notice?.level === 'error' && keyboard?.claimErrorNotice?.(notice.seq) !== false) showToast(notice.text)
   }, [keyboard, notice, showToast])
+  const openingInputRef = useRef<NonNullable<typeof opening>['input'] | undefined>(undefined)
   const rowRef = useRef<HTMLDivElement | null>(null)
   useLayoutEffect(() => {
+    openingInputRef.current = opening?.input
     const row = rowRef.current
     if (row === null) return
     return observeControlRow(row)
@@ -1329,6 +1331,17 @@ export const InputBar = memo(function InputBar({
     return body ? rememberHeroComposer(body) : focusComposer
   }, [focusComposer])
 
+  const rememberOpeningImageFocus = useCallback(() => {
+    const card = cardRef.current
+    const input = openingInputRef.current
+    const restore = rememberImageFocus()
+    return () => {
+      if (cardRef.current !== card || !card?.isConnected) return
+      if (input === undefined || openingInputRef.current !== input || input.sendRequested) return
+      restore()
+    }
+  }, [rememberImageFocus])
+
   // Horizontal keyboard navigation targets this occurrence, including when
   // another view shares its editor. Restore Lexical's selection on the new root.
   useLayoutEffect(() => {
@@ -1475,7 +1488,9 @@ export const InputBar = memo(function InputBar({
             <div className={css.overlayAnchor} data-composer-overlay>{renderSlot('conversation.input.overlay', { composerId, focusComposer })}</div>
           )}
           {accessory !== undefined && <div className={css.accessory}>{accessory}</div>}
-          {opening ? <PendingFiles files={opening.files} remove={opening.removeFile} renderSlot={renderSlot} />
+          {opening ? <PendingFiles files={opening.files} remove={opening.removeFile} renderSlot={renderSlot}
+            {...(variant === 'hero' && occurrence === 'main' && !mobile && !opening.input.sendRequested
+              ? { rememberHeroComposer: rememberOpeningImageFocus } : {})} />
             : renderSlot('conversation.input.attachments', {
               attachments,
               ...(variant === 'hero' && occurrence === 'main' && !mobile && !inert && { rememberHeroComposer: rememberImageFocus }),

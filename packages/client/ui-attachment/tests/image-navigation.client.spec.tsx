@@ -5,16 +5,13 @@ import type { FeatureHandle, SlotView } from '@deepseek-ai/dsh-client-test-runti
 import { SlotTestRuntime } from '@deepseek-ai/dsh-client-test-runtime'
 import { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
 import { en, zh } from '@deepseek-ai/dsh-client-ui-conversation/src/client/locales.ts'
-import { act, cleanup, fireEvent, screen, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import * as attachmentPlugin from '../src/client/index.ts'
-
-interface ImageNavigationPolicy {
-  hintDelayMs: number
-  keys(index: number): readonly string[] | undefined
-  isHint(event: KeyboardEvent): boolean
-  index(event: KeyboardEvent, count: number): number | undefined
-}
+import {
+  hold, jump, makePolicy, previewDialog, previewSrc, release,
+  type ImageNavigationPolicy,
+} from './image-navigation.fixture.ts'
 
 interface ImageNavigation {
   register(policy: ImageNavigationPolicy): () => void
@@ -101,45 +98,6 @@ async function bench(initial: ComposerAttachmentsOwnerProps = owner(), initialPo
   }
 }
 
-type PolicyModifier = 'alt' | 'meta'
-
-function modifierDown(event: KeyboardEvent, modifier: PolicyModifier): boolean {
-  return modifier === 'meta' ? event.metaKey && !event.altKey : event.altKey && !event.metaKey
-}
-
-function compositionOrAltGraph(event: KeyboardEvent): boolean {
-  // oxlint-disable-next-line typescript/no-deprecated -- IME 229 covers engines without isComposing.
-  return event.isComposing || event.keyCode === 229 || (event.getModifierState?.('AltGraph') ?? false)
-}
-
-/** Pure Navigator-style policy fixture: matching only, no event mutation. */
-function makePolicy(options: {
-  modifier?: PolicyModifier
-  hintDelayMs?: number
-  keys?: (index: number) => readonly string[] | undefined
-  isHint?: (event: KeyboardEvent) => boolean
-  index?: (event: KeyboardEvent, count: number) => number | undefined
-} = {}): ImageNavigationPolicy {
-  const modifier = options.modifier ?? 'alt'
-  const label = modifier === 'meta' ? '⌘' : 'Alt'
-  const hintKey = modifier === 'meta' ? 'Meta' : 'Alt'
-  return {
-    hintDelayMs: options.hintDelayMs ?? 150,
-    keys: options.keys ?? (index => index >= 0 && index < 9 ? [label, String(index + 1)] : undefined),
-    isHint: options.isHint ?? (event => event.key === hintKey && modifierDown(event, modifier)
-      && !event.ctrlKey && !event.shiftKey && !compositionOrAltGraph(event)),
-    index: options.index ?? ((event, count) => {
-      if (!modifierDown(event, modifier) || event.ctrlKey || event.shiftKey || compositionOrAltGraph(event)) {
-        return undefined
-      }
-      const digit = /^Digit([1-9])$/u.exec(event.code)?.[1]
-      if (digit === undefined) return undefined
-      const target = Number(digit) - 1
-      return target < Math.min(9, count) ? target : undefined
-    }),
-  }
-}
-
 function trackedPolicy(options: Parameters<typeof makePolicy>[0] = {}) {
   const base = makePolicy(options)
   const keys = vi.fn((index: number) => base.keys(index))
@@ -151,24 +109,6 @@ function trackedPolicy(options: Parameters<typeof makePolicy>[0] = {}) {
     isHint,
     index,
   }
-}
-
-function hold(modifier: PolicyModifier = 'alt'): void {
-  fireEvent.keyDown(window, modifier === 'meta'
-    ? { key: 'Meta', code: 'MetaLeft', metaKey: true }
-    : { key: 'Alt', code: 'AltLeft', altKey: true })
-}
-
-function release(modifier: PolicyModifier = 'alt'): void {
-  fireEvent.keyUp(window, { key: modifier === 'meta' ? 'Meta' : 'Alt' })
-}
-
-function jump(code: string, modifier: PolicyModifier = 'alt'): boolean {
-  return fireEvent.keyDown(window, modifier === 'meta' ? { code, metaKey: true } : { code, altKey: true })
-}
-
-function previewSrc(): string | null | undefined {
-  return screen.getByRole('dialog').querySelector('img')?.getAttribute('src')
 }
 
 beforeEach(() => {
@@ -774,5 +714,215 @@ describe('image keyboard policy', () => {
     expect(document.querySelectorAll('[role="dialog"]')).toHaveLength(1)
     fireEvent.keyDown(window, { key: 'Escape' })
     expect(document.querySelectorAll('[role="dialog"]')).toHaveLength(0)
+  })
+})
+
+type HiddenMode =
+  | 'ancestor-display'
+  | 'candidate-display'
+  | 'ancestor-hidden'
+  | 'candidate-hidden'
+  | 'ancestor-visibility-hidden'
+  | 'ancestor-visibility-collapse'
+  | 'candidate-visibility-hidden'
+
+const HIDDEN_MODES: readonly HiddenMode[] = [
+  'ancestor-display', 'candidate-display', 'ancestor-hidden', 'candidate-hidden',
+  'ancestor-visibility-hidden', 'ancestor-visibility-collapse', 'candidate-visibility-hidden',
+]
+
+const VISIBLE_BLOCKERS = ['listbox', 'menu', 'menu-popup', 'dialog'] as const
+
+/** Retained history-search DOM: a listbox inside the closed search panel. */
+function HistoryPopup({ open, hiddenMode }: { readonly open: boolean; readonly hiddenMode: HiddenMode }) {
+  const isAncestor = hiddenMode.startsWith('ancestor-')
+  const kind = hiddenMode.replace(/^(ancestor|candidate)-/u, '')
+  const style = open ? undefined
+    : kind === 'display' ? { display: 'none' }
+      : kind === 'visibility-hidden' ? { visibility: 'hidden' as const }
+        : kind === 'visibility-collapse' ? { visibility: 'collapse' as const }
+          : undefined
+  const hiddenAttr = !open && kind === 'hidden' ? true : undefined
+  return (
+    <div data-history-search="" style={isAncestor ? style : undefined} hidden={isAncestor ? hiddenAttr : undefined}>
+      <div data-history-search-body="">
+        <input type="search" aria-label="Search conversations" />
+        <div role="listbox" aria-label="Conversation history"
+          style={isAncestor ? undefined : style} hidden={isAncestor ? undefined : hiddenAttr}>
+          <div role="option" aria-selected={false}>Earlier conversation</div>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+function VisibleBlocker({ kind }: { readonly kind: typeof VISIBLE_BLOCKERS[number] }) {
+  if (kind === 'listbox') {
+    return <div role="listbox" aria-label="Open picker"><div role="option" aria-selected={false}>Option</div></div>
+  }
+  if (kind === 'menu') return <div role="menu"><button type="button" role="menuitem">Entry</button></div>
+  if (kind === 'menu-popup') return <div data-menu-popup=""><button type="button">Entry</button></div>
+  return <div role="dialog" aria-modal="true" aria-label="Dialog" />
+}
+
+async function hiddenBench() {
+  const restore = vi.fn()
+  const rememberHeroComposer = vi.fn(() => restore)
+  const b = await bench(owner({
+    attachments: [attachment('a'), attachment('b'), attachment('c')],
+    rememberHeroComposer,
+  }), makePolicy({ modifier: 'alt' }))
+  return { ...b, rememberHeroComposer, restore }
+}
+
+describe('image shortcuts with retained hidden popup nodes', () => {
+  it('blocks hints and direct selection while the history search listbox is visible', async () => {
+    vi.useFakeTimers()
+    const b = await hiddenBench()
+    render(<HistoryPopup open hiddenMode="ancestor-display" />)
+    const first = screen.getByRole('button', { name: 'a.png' })
+    first.focus()
+    hold('alt')
+    act(() => { vi.advanceTimersByTime(200) })
+    expect(screen.queryByText('Alt1')).toBeNull()
+    release('alt')
+    expect(jump('Digit2', 'alt')).toBe(true)
+    expect(previewDialog()).toBeUndefined()
+    expect(b.rememberHeroComposer).not.toHaveBeenCalled()
+    expect(document.activeElement).toBe(first)
+  })
+
+  it.each(HIDDEN_MODES)('allows hints and selection when the history listbox is %s', async (hiddenMode) => {
+    vi.useFakeTimers()
+    const b = await hiddenBench()
+    render(<HistoryPopup open={false} hiddenMode={hiddenMode} />)
+    expect(document.querySelector('[role="listbox"]')).not.toBeNull()
+    hold('alt')
+    act(() => { vi.advanceTimersByTime(150) })
+    expect(screen.getByText('Alt1')).toBeTruthy()
+    expect(screen.getByText('Alt2')).toBeTruthy()
+    release('alt')
+    expect(jump('Digit2', 'alt')).toBe(false)
+    expect(previewSrc()).toBe('blob:b')
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(previewDialog()).toBeUndefined()
+    expect(b.restore).toHaveBeenCalledOnce()
+  })
+
+  it.each(VISIBLE_BLOCKERS)('keeps blocking when a hidden listbox coexists with a visible %s', async (kind) => {
+    vi.useFakeTimers()
+    const b = await hiddenBench()
+    render(<><HistoryPopup open={false} hiddenMode="ancestor-display" /><VisibleBlocker kind={kind} /></>)
+    const first = screen.getByRole('button', { name: 'a.png' })
+    first.focus()
+    hold('alt')
+    act(() => { vi.advanceTimersByTime(200) })
+    expect(screen.queryByText('Alt1')).toBeNull()
+    release('alt')
+    expect(jump('Digit2', 'alt')).toBe(true)
+    expect(previewDialog()).toBeUndefined()
+    expect(b.rememberHeroComposer).not.toHaveBeenCalled()
+    expect(document.activeElement).toBe(first)
+  })
+
+  it('keeps a computed-visible listbox under a visibility:hidden ancestor blocking', async () => {
+    vi.useFakeTimers()
+    const b = await hiddenBench()
+    render(
+      <div style={{ visibility: 'hidden' }}>
+        <div role="listbox" aria-label="Visible history" style={{ visibility: 'visible' }}>
+          <div role="option" aria-selected={false}>Earlier conversation</div>
+        </div>
+      </div>,
+    )
+    hold('alt')
+    act(() => { vi.advanceTimersByTime(200) })
+    expect(screen.queryByText('Alt1')).toBeNull()
+    release('alt')
+    expect(jump('Digit2', 'alt')).toBe(true)
+    expect(previewDialog()).toBeUndefined()
+    expect(b.rememberHeroComposer).not.toHaveBeenCalled()
+  })
+
+  it.each(['opacity', 'zero-size', 'aria-hidden'] as const)('does not treat %s alone as a hidden popup', async (kind) => {
+    const b = await hiddenBench()
+    render(
+      <div role="listbox" aria-label="Retained picker" aria-hidden={kind === 'aria-hidden' ? true : undefined}
+        style={kind === 'opacity' ? { opacity: 0 } : kind === 'zero-size' ? { width: 0, height: 0 } : undefined}>
+        <div role="option" aria-selected={false}>Option</div>
+      </div>,
+    )
+    expect(jump('Digit2', 'alt')).toBe(true)
+    expect(previewDialog()).toBeUndefined()
+    expect(b.rememberHeroComposer).not.toHaveBeenCalled()
+  })
+
+  it('uses checkVisibility with visibility semantics when available', async () => {
+    const visibilityOptions: (boolean | undefined)[] = []
+    const original = Object.getOwnPropertyDescriptor(Element.prototype, 'checkVisibility')
+    Object.defineProperty(Element.prototype, 'checkVisibility', {
+      configurable: true,
+      value: function (this: Element, options?: { visibilityProperty?: boolean }) {
+        visibilityOptions.push(options?.visibilityProperty)
+        return this.getAttribute('data-test-check-visible') !== 'false'
+      },
+    })
+    onTestFinished(() => {
+      if (original === undefined) Reflect.deleteProperty(Element.prototype, 'checkVisibility')
+      else Object.defineProperty(Element.prototype, 'checkVisibility', original)
+    })
+    vi.useFakeTimers()
+    const b = await hiddenBench()
+    const hidden = document.createElement('div')
+    hidden.setAttribute('role', 'listbox')
+    hidden.setAttribute('data-test-check-visible', 'false')
+    document.body.append(hidden)
+    onTestFinished(() => { hidden.remove() })
+
+    hold('alt')
+    act(() => { vi.advanceTimersByTime(150) })
+    expect(screen.getByText('Alt1')).toBeTruthy()
+    release('alt')
+    expect(jump('Digit2', 'alt')).toBe(false)
+    expect(previewSrc()).toBe('blob:b')
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(b.restore).toHaveBeenCalledOnce()
+    expect(visibilityOptions).toContain(true)
+
+    const ancestor = document.createElement('div')
+    ancestor.style.visibility = 'hidden'
+    const visible = document.createElement('div')
+    visible.setAttribute('role', 'listbox')
+    visible.style.visibility = 'visible'
+    ancestor.append(visible)
+    document.body.append(ancestor)
+    onTestFinished(() => { ancestor.remove() })
+    expect(jump('Digit2', 'alt')).toBe(true)
+    expect(previewDialog()).toBeUndefined()
+  })
+
+  it('keeps focus, IME, and hidden-rail guards and resumes with a retained hidden listbox', async () => {
+    const b = await hiddenBench()
+    render(<HistoryPopup open={false} hiddenMode="ancestor-display" />)
+    const input = document.createElement('input')
+    document.body.append(input)
+    input.focus()
+    expect(jump('Digit2', 'alt')).toBe(true)
+    expect(previewDialog()).toBeUndefined()
+    input.blur()
+    input.remove()
+    fireEvent.compositionStart(document.body)
+    expect(fireEvent.keyDown(window, { code: 'Digit2', altKey: true, isComposing: true })).toBe(true)
+    fireEvent.compositionEnd(document.body)
+    fireEvent.keyUp(document.body, { key: 'Enter' })
+    b.slot.container.setAttribute('hidden', '')
+    expect(jump('Digit2', 'alt')).toBe(true)
+    b.slot.container.removeAttribute('hidden')
+    expect(b.rememberHeroComposer).not.toHaveBeenCalled()
+    expect(jump('Digit2', 'alt')).toBe(false)
+    expect(previewSrc()).toBe('blob:b')
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(previewDialog()).toBeUndefined()
+    expect(b.restore).toHaveBeenCalledOnce()
   })
 })

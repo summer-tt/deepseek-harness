@@ -10,12 +10,13 @@ export function SendIcon() {
 }
 
 /**
- * @param props - browser files, local removal callback and the native attachment renderer.
+ * @param props - browser files, local removal callback, optional Hero focus capture and the native attachment renderer.
  * @returns The resident attachment rail without submitting files before allocation.
  */
-export function PendingFiles({ files, remove, renderSlot }: Pick<ComposerBarProps, 'renderSlot'> & {
+export function PendingFiles({ files, remove, renderSlot, rememberHeroComposer }: Pick<ComposerBarProps, 'renderSlot'> & {
   files: readonly File[]
   remove: (index: number) => void
+  rememberHeroComposer?: () => () => void
 }) {
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([])
   useLayoutEffect(() => {
@@ -31,5 +32,6 @@ export function PendingFiles({ files, remove, renderSlot }: Pick<ComposerBarProp
   return renderSlot('conversation.input.attachments', {
     attachments, canAcceptDrop: false, uploads: {}, onRemoveAttachment: (id: DraftAttachmentId) => { remove(Number(id)) },
     onRetryFile: () => {}, onAddFiles: () => {}, uploadFailureText: (reason: string) => reason,
+    ...(rememberHeroComposer === undefined ? {} : { rememberHeroComposer }),
   })
 }
