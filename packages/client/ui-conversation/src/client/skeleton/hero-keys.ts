@@ -144,13 +144,23 @@ export function installHeroKeys(body: HTMLElement): HeroKeysController {
       (trigger.getAttribute('aria-controls') ?? '').split(/\s+/u).filter(Boolean))
     return controlled.length === 0 || (owner.id !== '' && controlled.includes(owner.id))
   }
+  const popupHidden = (popup: Element): boolean => {
+    if (typeof popup.checkVisibility === 'function') {
+      return !popup.checkVisibility({ visibilityProperty: true })
+    }
+    for (let current: Element | null = popup; current !== null; current = current.parentElement) {
+      const style = view.getComputedStyle(current)
+      if (style.display === 'none') return true
+      if (current === popup && (style.visibility === 'hidden' || style.visibility === 'collapse')) return true
+    }
+    return false
+  }
   const popupBlocked = (): boolean => {
-    if (doc.querySelector('[role="dialog"][aria-modal="true"]') !== null) return true
     const openTriggers = [...body.querySelectorAll<HTMLButtonElement>(triggers)]
       .filter(trigger => trigger.getAttribute('aria-expanded') === 'true')
     for (const popup of doc.querySelectorAll(pickerPopupSelector)) {
-      if (ownPopup(popup, openTriggers)) continue
-      return true
+      if (popupHidden(popup)) continue
+      if (popup.matches('[role="dialog"][aria-modal="true"]') || !ownPopup(popup, openTriggers)) return true
     }
     return false
   }
