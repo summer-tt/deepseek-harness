@@ -1,13 +1,16 @@
 /** Ordered Chat rows, local echoes, and running status share the flow slot's parent. */
-import { memo, type ReactElement } from 'react'
+import { memo, useMemo, type ReactElement } from 'react'
 import type { PendingSubmission } from '@deepseek-ai/dsh-api-session-controller/client'
+import type { RenderEntry } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import { assertNever } from '@deepseek-ai/dsh-util-values'
+import type { RelayRun } from '../contract/relay-runs.ts'
 import type { ChatFlowSlotProps } from '../contract/slots.ts'
 import { ChatNodeSeat } from './ChatNodeSeat.tsx'
 import { ChatGroupSeat } from './ChatGroupSeat.tsx'
 import { PendingSteeringBubble, PendingSubmissionBubble } from './MessageItem.tsx'
 import { chatRenderKey } from './render-entry.ts'
 import { RunningStatus } from './RunningStatus.tsx'
+import { useRelayRuns } from './use-relay-runs.ts'
 import { useVirtualFlow } from './virtual-flow.ts'
 
 /** A local submission echo, or a Host-pending steering item without a local submission. */
@@ -35,6 +38,10 @@ export const ChatFlow = memo(function ChatFlow(props: ChatFlowSlotProps) {
   const live = scope === undefined
   const { useChat, useChatNode, useChatNodeBottom, useChatNodeProcess, useChatGroup } = scope ?? props
   const nodeStore = useChat(snapshot => snapshot.nodes)
+  const foldCompleted = usePresentation(policy => policy.foldCompletedTurns)
+  const keepReplies = usePresentation(policy => policy.foldedReplies === 'all')
+  const turnProcesses = useStore(state => state.turnProcesses)
+  const standaloneDisclosures = useStore(state => state.expandedDisclosures.standalone)
   const running = useSession(snapshot => snapshot.running)
   const disconnected = useConnectionState(state => state === 'disconnected' || state === 'connecting')
   // Old rows never carry live activity: the running Turn and its start time belong to the
@@ -59,14 +66,43 @@ export const ChatFlow = memo(function ChatFlow(props: ChatFlowSlotProps) {
   }
   const liveGroups = props.useConversation(snapshot => live ? snapshot.views.grouped('chat') : undefined)
   const groups = scope === undefined ? liveGroups : scope.grouped
+  const foldedRuns = useRelayRuns(useChat, entries, nodeStore, {
+    live,
+    running,
+    latestTurnOpen,
+    enabled: foldCompleted,
+    keepReplies,
+    deferCollapse,
+    turnProcesses,
+  })
+  const relayLayout = useMemo(() => {
+    if (foldedRuns.size === 0) return { key: '' }
+    const runs = new Map<string, RelayRun>()
+    for (const run of foldedRuns.values()) runs.set(run.id, run)
+    let key = ''
+    for (const run of runs.values()) {
+      key += `${run.id}|${run.firstKey}|${standaloneDisclosures?.[run.id] === true ? 1 : 0};`
+    }
+    // A collapsed run keeps one summary line; its hidden members reserve no height before measurement.
+    const estimate = (entry: RenderEntry): number => {
+      if (entry.kind !== 'node') return 96
+      const run = foldedRuns.get(entry.key)
+      if (run === undefined || standaloneDisclosures?.[run.id] === true) return 96
+      return entry.key === run.firstKey ? 24 : 0
+    }
+    return { key, estimate }
+  }, [foldedRuns, standaloneDisclosures])
   const { marker, start, end, before, after, memberTarget } = useVirtualFlow(
-    entries, nodeStore, groups, props.targetTurn, props.targetKey, actions.setDisclosureOpen,
+    entries, nodeStore, groups, props.targetTurn, props.targetKey, actions.setDisclosureOpen, relayLayout,
   )
   const rows = entries.slice(start, end).map((entry) => {
     switch (entry.kind) {
-      case 'node':
+      case 'node': {
+        const relay = foldedRuns.get(entry.key)
         return <ChatNodeSeat {...seatProps} key={chatRenderKey(entry)} nodeKey={entry.key}
-          {...entry.groupPart === undefined ? {} : { groupPart: entry.groupPart }} />
+          {...entry.groupPart === undefined ? {} : { groupPart: entry.groupPart }}
+          {...relay === undefined ? {} : { relay }} />
+      }
       case 'group':
         return <ChatGroupSeat {...seatProps} key={chatRenderKey(entry)} groupKey={entry.key} memberTarget={memberTarget}
           useChatGroup={useChatGroup} useGroupHeaderAction={useGroupHeaderAction} />

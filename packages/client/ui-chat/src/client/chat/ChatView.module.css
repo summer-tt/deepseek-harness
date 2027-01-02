@@ -151,6 +151,10 @@
   min-width: 0;
 }
 
+.relayCard {
+  min-width: 0;
+}
+
 /* Bottom room: sized by the viewport owner while rows above the reader close,
    given back only as later content grows into it. */
 .turnSpacer {

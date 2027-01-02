@@ -5,6 +5,7 @@ import type {
 } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import { isAppendSurfaceEvent, isReplacementSurfaceEvent } from '@deepseek-ai/dsh-session/types'
 import type { ChatGroupTree } from '../contract/group-tree.ts'
+import { isRelaySource } from '../contract/relay-runs.ts'
 import type { InboxState } from './inbox.ts'
 import type { ProcessEvidenceState } from './turn-process.ts'
 import { chatNode, contextLocation } from './common.ts'
@@ -157,8 +158,7 @@ export const messageDefinition: ConversationNodeDefinition<MessageNode> = {
     const human = context.state.kind === 'user' || context.state.kind === 'steering'
     const opensExchange = human && location.kind === 'step' && location.step.step === 1
     const source = context.state.source
-    const relay = context.state.kind === 'context' && typeof source === 'object' && source !== null
-      && 'kind' in source && source.kind === 'dsh-agent-message' && 'form' in source && source.form === 'relay'
+    const relay = context.state.kind === 'context' && isRelaySource(source)
     let groupTree: ChatGroupTree | undefined
     if (opensExchange) groupTree = 'exchange'
     else if (human || waking) groupTree = 'input'

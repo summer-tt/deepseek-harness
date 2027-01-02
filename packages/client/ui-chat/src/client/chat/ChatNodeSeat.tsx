@@ -5,13 +5,16 @@ import type { ConversationLocationDataStore, ConversationTurnDataMap } from '@de
 import type { ChatNodeHookContext, ChatNodeOwnerProps, ChatFlowSlotProps, UsePresentation } from '../contract/slots.ts'
 import { hasAssistantReplyContent } from '../contract/assistant-content.ts'
 import type { ChatNode } from '../contract/chat-nodes.ts'
+import type { RelayRun } from '../contract/relay-runs.ts'
 import type { ChatNodeStore } from '../contract/snapshot.ts'
 import { isAtOrOutside } from '../contract/group-tree.ts'
 import { turnProcessAlwaysOpen } from '../contract/turn-process.ts'
 import { turnProcessOpen } from '../stores.ts'
 import { hiddenOrCollapsing } from './flow-motion.ts'
+import { isCommunicationCard } from './relay-card.ts'
 import { stepRunsGrouped } from './step-process.ts'
 import { useGroupContent } from './use-group-content.ts'
+import { RelaySummary } from './RelaySummary.tsx'
 import css from './ChatView.module.css'
 
 interface ChatNodeSeatProps extends ChatNodeOwnerProps {
@@ -28,6 +31,7 @@ interface ChatNodeSeatProps extends ChatNodeOwnerProps {
   readonly useChatNodeBottom: ChatFlowSlotProps['useChatNodeBottom']
   readonly deferCollapse: boolean
   readonly useGroupAction: ChatFlowSlotProps['useGroupAction']
+  readonly relay?: RelayRun | undefined
 }
 
 type RoutedChatNodeOwner = {
@@ -47,11 +51,21 @@ function turnDataOf(node: ChatNode | undefined): ConversationLocationDataStore<C
 export const ChatNodeSeat = memo(function ChatNodeSeat({
   nodeKey, groupPart, useChatNode, useChatNodeProcess, usePresentation,
   cwd, openFile, inspectCall, inspectRequest, forkAt, canFork,
-  loadImage, useStore, actions, renderSlot, t, useChatNodeBottom, deferCollapse, useGroupAction,
+  loadImage, useStore, actions, renderSlot, t, useChatNodeBottom, deferCollapse, useGroupAction, relay,
 }: ChatNodeSeatProps) {
   const bottom = useChatNodeBottom(nodeKey)
   const node = useChatNode(nodeKey)
+  const relayId = relay?.id
+  const relayFirst = relay !== undefined && relay.firstKey === nodeKey
+  const relayOpen = useStore(state => relayId !== undefined && state.expandedDisclosures.standalone?.[relayId] === true)
+  const revealRelay = useCallback(() => {
+    if (relayId !== undefined) actions.setDisclosureOpen('standalone', relayId, true)
+  }, [actions, relayId])
+  const toggleRelay = useCallback(() => {
+    if (relayId !== undefined) actions.setDisclosureOpen('standalone', relayId, !relayOpen)
+  }, [actions, relayId, relayOpen])
   const routedNode = node as ChatNode | undefined
+  const communicationCard = isCommunicationCard(routedNode)
   const location = node?.location
   const renderedTurn = location?.kind === 'turn' || location?.kind === 'step' ? location.turn : undefined
   const turn = renderedTurn?.turn
@@ -127,9 +141,22 @@ export const ChatNodeSeat = memo(function ChatNodeSeat({
   const revealProcess = useCallback(() => {
     if (processMember) setOpen(true)
   }, [processMember, setOpen])
+  const relayClosed = relayId !== undefined && !relayOpen
+  const relayMemberHidden = relay !== undefined && !relayFirst && relayClosed
+  const relayFirstHidden = relay !== undefined && relayFirst && relayClosed
+  const contentHidden = (processHidden && processMember) || relayClosed
+  const revealWrapper = useCallback(() => {
+    if (relayMemberHidden) revealRelay()
+    revealProcess()
+  }, [relayMemberHidden, revealRelay, revealProcess])
   const truncatedLabel = useCallback((total: number) => t('json.truncated', { total }), [t])
-  const { mounted, onHidden } = useGroupContent(processHidden && processMember, hasReply)
-  const wrapperRef = useGroupAction(processHidden, revealProcess, processMember ? onHidden : undefined)
+  const { mounted, onHidden } = useGroupContent(contentHidden, hasReply)
+  const wrapperRef = useGroupAction(processHidden || relayMemberHidden, revealWrapper,
+    processMember || relayMemberHidden ? onHidden : undefined)
+  const revealCard = useCallback(() => {
+    if (relayFirstHidden) revealRelay()
+  }, [relayFirstHidden, revealRelay])
+  const cardRef = useGroupAction(relayFirstHidden, revealCard, relayFirstHidden ? onHidden : undefined)
   const [disclosureReset] = useState(() => createSnapshotStore(0))
   const turnData = turnDataOf(routedNode)
   const hookContext = useMemo<ChatNodeHookContext>(() => ({
@@ -174,6 +201,25 @@ export const ChatNodeSeat = memo(function ChatNodeSeat({
   // distribute an object containing a union into a union of objects itself.
   const routedOwner = { ...owner, node: routedNode } as RoutedChatNodeOwner
   const flowKey = groupPart === undefined || groupPart === 'response' ? routedNode.key : JSON.stringify([routedNode.key, groupPart])
+  const nodeContent = mounted && renderSlot('conversation.chat.node', routedOwner, {
+    entryKey: routedNode.kind,
+    hookContext,
+    fallback: (
+      <JsonBlock
+        label={t('message.unknownSurface', { type: routedNode.kind })}
+        payload={routedNode.data}
+        truncatedLabel={truncatedLabel}
+      />
+    ),
+  })
+  const relayCardContent = (
+    <div key="relay-card" ref={cardRef} className={css.relayCard} data-chat-relay-card="">
+      {nodeContent}
+    </div>
+  )
+  const relayChildren = relay !== undefined && relayFirst
+    ? [<RelaySummary key="relay-summary" run={relay} open={relayOpen} onToggle={toggleRelay} t={t} />, relayCardContent]
+    : [relayCardContent]
   return (
     <div
       ref={wrapperRef}
@@ -194,17 +240,7 @@ export const ChatNodeSeat = memo(function ChatNodeSeat({
       data-turn-process-member={processMember || undefined}
       data-turn-process-hidden={processHidden || undefined}
     >
-      {mounted && renderSlot('conversation.chat.node', routedOwner, {
-        entryKey: routedNode.kind,
-        hookContext,
-        fallback: (
-          <JsonBlock
-            label={t('message.unknownSurface', { type: routedNode.kind })}
-            payload={routedNode.data}
-            truncatedLabel={truncatedLabel}
-          />
-        ),
-      })}
+      {communicationCard ? relayChildren : nodeContent}
     </div>
   )
 })

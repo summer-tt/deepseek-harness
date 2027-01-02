@@ -59,6 +59,10 @@ import { TurnTailNodeView } from '../src/client/chat/TurnTailNodeView.tsx'
 import { TurnProcessNodeView } from '../src/client/chat/TurnProcessNodeView.tsx'
 import { SystemPromptNodeView } from '../src/client/chat/SystemPromptRow.tsx'
 import { formatRunDuration as durationParts } from '../src/client/chat/message-chrome.ts'
+import {
+  assistantNode, relayNode, relayTriggerNode, sendNode, snapshotOf, testTurn, testTurnEndReason, toolCallNode,
+  turnErrorNode, turnProcessNode, userNode,
+} from './relay-fixture.client.ts'
 import { ChatSnapshotBuilder } from '../src/client/conversation-nodes/chat-snapshot-builder.ts'
 import { ProcessState } from '../src/client/conversation-nodes/process-groups.ts'
 import type { TurnProcessSpec } from '../src/client/contract/turn-process.ts'
@@ -7753,4 +7757,459 @@ describe('Chat navigation snapshot contract', () => {
       }
     },
   )
+})
+
+describe('Relay summary runs', () => {
+  const atLocal = (month: number, day: number, hour: number, minute: number, second = 0): number =>
+    new Date(2026, month - 1, day, hour, minute, second).getTime()
+
+  const bindingId = (value: string): NonNullable<NonNullable<ConversationSnapshot['history']>['bindingId']> =>
+    value as NonNullable<NonNullable<ConversationSnapshot['history']>['bindingId']>
+
+  function summaries(container: HTMLElement): HTMLButtonElement[] {
+    return [...container.querySelectorAll<HTMLButtonElement>('[data-chat-relay-summary]')]
+  }
+
+  function summaryText(container: HTMLElement, index = 0): string {
+    return summaries(container)[index]?.textContent?.replace(/\s+/g, ' ').trim() ?? ''
+  }
+
+  function originalCardControl(container: HTMLElement, key: string): HTMLElement | null {
+    const anchor = container.querySelector<HTMLElement>(`[data-chat-node-key="${key}"]`)
+    return anchor?.querySelector<HTMLElement>('[data-disclosure-row], [data-testid^="tool-seat-"]') ?? null
+  }
+
+  function cardVisible(container: HTMLElement, key: string): boolean {
+    const anchor = container.querySelector<HTMLElement>(`[data-chat-node-key="${key}"]`)
+    if (anchor === null) return false
+    if (anchor.closest('[hidden],[inert],[aria-hidden="true"]') !== null) return false
+    const card = anchor.querySelector<HTMLElement>('[data-chat-relay-card]')
+    if (card !== null && card.closest('[hidden],[inert],[aria-hidden="true"]') !== null) return false
+    const control = originalCardControl(container, key)
+    return control !== null && control.closest('[hidden],[inert],[aria-hidden="true"]') === null
+  }
+
+  function renderRelay(
+    turn: ReturnType<typeof testTurn>,
+    nodes: Parameters<typeof snapshotOf>[0],
+    translate?: ChatViewSlotProps['t'],
+  ) {
+    const h = makeHarness({ chat: snapshotOf(nodes, [turn]) })
+    if (translate !== undefined) Object.assign(h.props, { t: translate })
+    return render(<h.ChatView {...h.props} />)
+  }
+
+  it('shows a relay summary only after a running Turn reaches a terminal state', () => {
+    const open = testTurn(1, { closed: false })
+    const closed = testTurn(1)
+    const openNodes = [
+      userNode(open, 1),
+      relayNode(open, 2, { time: atLocal(1, 2, 15, 28) }),
+      relayNode(open, 3, { time: atLocal(1, 2, 15, 30) }),
+      relayNode(open, 4, { time: atLocal(1, 2, 15, 33) }),
+    ]
+    const h = makeHarness({ chat: snapshotOf(openNodes, [open]) }, { running: true })
+    const view = render(<h.ChatView {...h.props} />)
+    expect(summaries(view.container)).toHaveLength(0)
+    for (const node of openNodes.slice(1)) expect(cardVisible(view.container, node.key)).toBe(true)
+
+    const closedNodes = [
+      userNode(closed, 1),
+      relayNode(closed, 2, { time: atLocal(1, 2, 15, 28) }),
+      relayNode(closed, 3, { time: atLocal(1, 2, 15, 30) }),
+      relayNode(closed, 4, { time: atLocal(1, 2, 15, 33) }),
+    ]
+    act(() => { h.set({ chat: snapshotOf(closedNodes, [closed]), running: false }) })
+    const [summary] = summaries(view.container)
+    expect(summary).toBeDefined()
+    expect(summary?.tagName).toBe('BUTTON')
+    expect(summary?.getAttribute('type')).toBe('button')
+    expect(summary?.getAttribute('aria-expanded')).toBe('false')
+    expect(summaryText(view.container)).toBe('15:28 – 15:33 · 收到 3 条消息')
+    for (const node of closedNodes.slice(1)) expect(cardVisible(view.container, node.key)).toBe(false)
+  })
+
+  it.each(['aborted', 'interrupted', 'error'] as const)('folds relay runs when a running Turn terminates as %s', (reason) => {
+    const open = testTurn(1, { closed: false })
+    const closed = testTurn(1, { reason: testTurnEndReason(reason) })
+    const openNodes = [userNode(open, 1), relayNode(open, 2), relayNode(open, 3), relayNode(open, 4)]
+    const h = makeHarness({ chat: snapshotOf(openNodes, [open]) }, { running: true })
+    const view = render(<h.ChatView {...h.props} />)
+    expect(summaries(view.container)).toHaveLength(0)
+
+    const closedNodes = [userNode(closed, 1), relayNode(closed, 2), relayNode(closed, 3), relayNode(closed, 4)]
+    act(() => { h.set({ chat: snapshotOf(closedNodes, [closed]), running: false }) })
+    expect(summaries(view.container)).toHaveLength(1)
+    expect(summaries(view.container)[0]!.getAttribute('aria-expanded')).toBe('false')
+    expect(summaryText(view.container)).toContain('收到 3 条消息')
+  })
+
+  it('keeps a visible terminal error row between folded runs', () => {
+    const turn = testTurn(1, { reason: testTurnEndReason('error') })
+    const nodes = [
+      userNode(turn, 1),
+      relayNode(turn, 2), relayNode(turn, 3), relayNode(turn, 4),
+      turnErrorNode(turn, 5),
+      relayNode(turn, 6), relayNode(turn, 7), relayNode(turn, 8),
+    ]
+    const view = renderRelay(turn, nodes)
+    expect(summaries(view.container)).toHaveLength(2)
+    expect(summaries(view.container).map(summary => (summary.textContent ?? '').includes('收到 3 条消息')))
+      .toEqual([true, true])
+    const errorRow = view.container.querySelector<HTMLElement>('[data-chat-flow-kind="turn-error"]')
+    expect(errorRow).not.toBeNull()
+    expect(errorRow?.closest('[hidden],[inert],[aria-hidden="true"]')).toBeNull()
+  })
+
+  it('keeps a Turn trigger separate from folded relay runs', () => {
+    const turn = testTurn(1)
+    const nodes = [
+      userNode(turn, 1),
+      relayNode(turn, 2), relayNode(turn, 3), relayNode(turn, 4),
+      relayTriggerNode(turn, 5),
+      relayNode(turn, 6), relayNode(turn, 7), relayNode(turn, 8),
+    ]
+    const view = renderRelay(turn, nodes)
+    expect(summaries(view.container)).toHaveLength(2)
+    expect(summaries(view.container).map(summary => (summary.textContent ?? '').includes('收到 3 条消息')))
+      .toEqual([true, true])
+    const trigger = view.container.querySelector<HTMLElement>('[data-chat-flow-kind="turn-trigger"]')
+    expect(trigger).not.toBeNull()
+    expect(trigger?.closest('[hidden],[inert],[aria-hidden="true"]')).toBeNull()
+  })
+
+  it('leaves one or two relay rows as individual cards', () => {
+    const turn = testTurn(1)
+    for (const count of [1, 2]) {
+      const nodes = [userNode(turn, 1), ...Array.from({ length: count }, (_, index) => relayNode(turn, index + 2))]
+      const view = renderRelay(turn, nodes)
+      expect(summaries(view.container)).toHaveLength(0)
+      for (const node of nodes.slice(1)) expect(cardVisible(view.container, node.key)).toBe(true)
+      view.unmount()
+    }
+  })
+
+  it('counts failed sends inside the sent total and shows the failure segment only when nonzero', () => {
+    const turn = testTurn(1)
+    const nodes = [
+      userNode(turn, 1),
+      relayNode(turn, 2, { time: atLocal(1, 2, 15, 28) }),
+      relayNode(turn, 3, { time: atLocal(1, 2, 15, 29) }),
+      sendNode(turn, 4, { state: 'ok', time: atLocal(1, 2, 15, 30) }),
+      sendNode(turn, 5, { state: 'failed', time: atLocal(1, 2, 15, 31) }),
+      sendNode(turn, 6, { state: 'pending', time: atLocal(1, 2, 15, 33) }),
+    ]
+    const view = renderRelay(turn, nodes)
+    expect(summaries(view.container)).toHaveLength(1)
+    expect(summaryText(view.container)).toBe('15:28 – 15:33 · 收到 2 条消息 · 发送 3 条消息，其中失败 1 条')
+    for (const node of nodes.slice(1)) expect(cardVisible(view.container, node.key)).toBe(false)
+
+    const accepted = nodes.map(node => node.key === nodes[4]!.key
+      ? sendNode(turn, 5, { state: 'ok', time: atLocal(1, 2, 15, 31) })
+      : node)
+    const h = makeHarness({ chat: snapshotOf(accepted, [turn]) })
+    const acceptedView = render(<h.ChatView {...h.props} />)
+    expect(summaryText(acceptedView.container)).toBe('15:28 – 15:33 · 收到 2 条消息 · 发送 3 条消息')
+    expect(summaryText(acceptedView.container)).not.toContain('失败')
+  })
+
+  it('formats same-minute, cross-day, single-direction, and missing-time summaries', () => {
+    const turn = testTurn(1)
+    const sameMinute = renderRelay(turn, [
+      userNode(turn, 1),
+      sendNode(turn, 2, { state: 'failed', time: atLocal(1, 2, 15, 28, 5) }),
+      sendNode(turn, 3, { state: 'failed', time: atLocal(1, 2, 15, 28, 20) }),
+      sendNode(turn, 4, { state: 'failed', time: atLocal(1, 2, 15, 28, 40) }),
+    ])
+    expect(summaryText(sameMinute.container)).toBe('15:28 · 发送 3 条消息，其中失败 3 条')
+    sameMinute.unmount()
+
+    const crossDay = renderRelay(turn, [
+      userNode(turn, 1),
+      relayNode(turn, 2, { time: atLocal(1, 2, 23, 58) }),
+      relayNode(turn, 3, { time: atLocal(1, 3, 0, 2) }),
+      relayNode(turn, 4, { time: atLocal(1, 3, 0, 5) }),
+    ])
+    expect(summaryText(crossDay.container)).toBe('01-02 23:58 – 01-03 00:05 · 收到 3 条消息')
+    crossDay.unmount()
+
+    const missingTime = renderRelay(turn, [
+      userNode(turn, 1),
+      relayNode(turn, 2, { time: Number.NaN }),
+      relayNode(turn, 3, { time: atLocal(1, 2, 15, 30) }),
+      relayNode(turn, 4, { time: atLocal(1, 2, 15, 33) }),
+    ])
+    expect(summaryText(missingTime.container)).toBe('收到 3 条消息')
+    missingTime.unmount()
+  })
+
+  it('localizes English singular and plural counts and the failed segment', () => {
+    const turn = testTurn(1)
+    const translateEn = makeTranslate(en, commonEn)
+    const view = renderRelay(turn, [
+      userNode(turn, 1),
+      relayNode(turn, 2, { time: atLocal(1, 2, 15, 28) }),
+      sendNode(turn, 3, { state: 'ok', time: atLocal(1, 2, 15, 30) }),
+      sendNode(turn, 4, { state: 'failed', time: atLocal(1, 2, 15, 33) }),
+    ], translateEn)
+    expect(summaryText(view.container)).toBe('15:28 – 15:33 · Received 1 message · Sent 2 messages, 1 failed')
+
+    const singularView = renderRelay(turn, [
+      userNode(turn, 1),
+      relayNode(turn, 2, { time: atLocal(1, 2, 15, 28) }),
+      relayNode(turn, 3, { time: atLocal(1, 2, 15, 30) }),
+      sendNode(turn, 4, { state: 'ok', time: atLocal(1, 2, 15, 33) }),
+    ], translateEn)
+    expect(summaryText(singularView.container)).toBe('15:28 – 15:33 · Received 2 messages · Sent 1 message')
+  })
+
+  it('keeps each run independently expandable and preserves choices across work-details modes', () => {
+    const turn = testTurn(1)
+    const first = [relayNode(turn, 2), relayNode(turn, 3), relayNode(turn, 4)]
+    const second = [relayNode(turn, 6), relayNode(turn, 7), relayNode(turn, 8)]
+    const nodes = [userNode(turn, 1), ...first, assistantNode(turn, 5, { text: 'between the runs', step: 2 }), ...second]
+    const h = makeHarness({ chat: snapshotOf(nodes, [turn]) })
+    h.setTranscriptView('standard')
+    const view = render(<h.ChatView {...h.props} />)
+    expect(summaries(view.container)).toHaveLength(2)
+    expect(summaries(view.container).map(summary => summary.getAttribute('aria-expanded'))).toEqual(['false', 'false'])
+    expect(first.every(node => cardVisible(view.container, node.key))).toBe(false)
+    expect(second.every(node => cardVisible(view.container, node.key))).toBe(false)
+
+    fireEvent.click(summaries(view.container)[0]!)
+    expect(summaries(view.container).map(summary => summary.getAttribute('aria-expanded'))).toEqual(['true', 'false'])
+    expect(first.every(node => cardVisible(view.container, node.key))).toBe(true)
+    expect(second.every(node => cardVisible(view.container, node.key))).toBe(false)
+
+    fireEvent.click(summaries(view.container)[1]!)
+    expect(summaries(view.container).map(summary => summary.getAttribute('aria-expanded'))).toEqual(['true', 'true'])
+    expect(second.every(node => cardVisible(view.container, node.key))).toBe(true)
+
+    for (const mode of ['compact', 'detailed'] as const) {
+      act(() => { h.setTranscriptView(mode) })
+      expect(summaries(view.container)).toHaveLength(2)
+      expect(summaries(view.container).map(summary => summary.getAttribute('aria-expanded'))).toEqual(['true', 'true'])
+      expect([...first, ...second].every(node => cardVisible(view.container, node.key))).toBe(true)
+    }
+
+    act(() => { h.setTranscriptView('verbose') })
+    expect(summaries(view.container)).toHaveLength(0)
+    expect([...first, ...second].every(node => cardVisible(view.container, node.key))).toBe(true)
+    expect(view.getByText('between the runs')).toBeTruthy()
+
+    act(() => { h.setTranscriptView('standard') })
+    expect(summaries(view.container).map(summary => summary.getAttribute('aria-expanded'))).toEqual(['true', 'true'])
+    expect([...first, ...second].every(node => cardVisible(view.container, node.key))).toBe(true)
+
+    fireEvent.click(summaries(view.container)[0]!)
+    expect(summaries(view.container).map(summary => summary.getAttribute('aria-expanded'))).toEqual(['false', 'true'])
+    expect(first.every(node => cardVisible(view.container, node.key))).toBe(false)
+    expect(second.every(node => cardVisible(view.container, node.key))).toBe(true)
+  })
+
+  it('shows flat original rows while whole-Turn details are open and keeps the run choice on return', () => {
+    const turn = testTurn(1)
+    const nodes = [
+      userNode(turn, 1),
+      turnProcessNode(turn, 0.5, {
+        controlAnchorSeq: 2, processStartSeq: 2, answerAnchorSeq: 12, answerStep: 2,
+        messageCount: 1, toolCallCount: 1,
+      }),
+      toolCallNode(turn, 2),
+      relayNode(turn, 3), relayNode(turn, 4), relayNode(turn, 5),
+      assistantNode(turn, 6, { text: 'between the runs', step: 1 }),
+      relayNode(turn, 7), relayNode(turn, 8), relayNode(turn, 9),
+      assistantNode(turn, 12, { text: 'final answer', step: 2 }),
+    ]
+    const h = makeHarness({ chat: snapshotOf(nodes, [turn]) })
+    const view = render(<h.ChatView {...h.props} />)
+    expect(summaries(view.container)).toHaveLength(2)
+    expect(summaries(view.container).map(summary => summary.getAttribute('aria-expanded'))).toEqual(['false', 'false'])
+    fireEvent.click(summaries(view.container)[0]!)
+    expect(summaries(view.container).map(summary => summary.getAttribute('aria-expanded'))).toEqual(['true', 'false'])
+
+    const toggle = turnProcessControl(view.container)
+    expect(toggle).not.toBeNull()
+    expect(toggle?.disabled).toBe(false)
+    fireEvent.click(toggle!)
+    expect(turnProcessControl(view.container)?.getAttribute('aria-expanded')).toBe('true')
+    expect(summaries(view.container)).toHaveLength(0)
+    for (const node of nodes.filter(candidate => candidate.kind === 'context' || candidate.kind === 'tool-call')) {
+      if (node.key === 'turn-process:1') continue
+      if (node.kind === 'tool-call' && node.key === 'tool-call:tool-2') continue
+      expect(cardVisible(view.container, node.key)).toBe(true)
+    }
+    const toolSeat = view.getByTestId('tool-seat-tool-2')
+    expect(toolSeat.closest('[hidden],[inert],[aria-hidden="true"]')).toBeNull()
+
+    fireEvent.click(turnProcessControl(view.container)!)
+    expect(turnProcessControl(view.container)?.getAttribute('aria-expanded')).toBe('false')
+    expect(summaries(view.container)).toHaveLength(2)
+    expect(summaries(view.container).map(summary => summary.getAttribute('aria-expanded'))).toEqual(['true', 'false'])
+    const relayKeys = nodes.filter(node => node.kind === 'context').map(node => node.key)
+    expect(cardVisible(view.container, relayKeys[0]!)).toBe(true)
+    expect(cardVisible(view.container, relayKeys[3]!)).toBe(false)
+  })
+
+  it('keeps a focused original card visible when a terminal Turn folds its relay run', () => {
+    const open = testTurn(1, { closed: false })
+    const closed = testTurn(1)
+    const openNodes = [userNode(open, 1), relayNode(open, 2), relayNode(open, 3), relayNode(open, 4)]
+    const h = makeHarness({ chat: snapshotOf(openNodes, [open]) }, { running: true })
+    const view = render(<h.ChatView {...h.props} />)
+    const focused = originalCardControl(view.container, openNodes[1]!.key)
+    expect(focused).not.toBeNull()
+    focused!.focus()
+    expect(document.activeElement).toBe(focused)
+
+    const closedNodes = [userNode(closed, 1), relayNode(closed, 2), relayNode(closed, 3), relayNode(closed, 4)]
+    act(() => { h.set({ chat: snapshotOf(closedNodes, [closed]), running: false }) })
+    expect(document.activeElement).toBe(focused)
+    expect(focused?.isConnected).toBe(true)
+    expect(summaries(view.container)).toHaveLength(1)
+    expect(summaries(view.container)[0]!.getAttribute('aria-expanded')).toBe('true')
+    for (const node of closedNodes.slice(1)) expect(cardVisible(view.container, node.key)).toBe(true)
+  })
+
+  it('keeps the summary heading and focus while an original card handles its own click', () => {
+    const turn = testTurn(1)
+    const nodes = [userNode(turn, 1), relayNode(turn, 2), relayNode(turn, 3), relayNode(turn, 4)]
+    const view = renderRelay(turn, nodes)
+    const summary = summaries(view.container)[0]!
+    expect(summary.tagName).toBe('BUTTON')
+    expect(summary.getAttribute('type')).toBe('button')
+    summary.focus()
+    fireEvent.click(summary)
+    expect(document.activeElement).toBe(summary)
+    expect(summary.getAttribute('aria-expanded')).toBe('true')
+    expect(summaryText(view.container)).toContain('收到 3 条消息')
+
+    const card = originalCardControl(view.container, nodes[1]!.key)
+    expect(card).not.toBeNull()
+    fireEvent.click(card!)
+    expect(summary.getAttribute('aria-expanded')).toBe('true')
+    expect(cardVisible(view.container, nodes[1]!.key)).toBe(true)
+    expect(card?.getAttribute('aria-expanded')).toBe('true')
+  })
+
+  it('opens a collapsed run when seeking to a hidden member or its first anchor', async () => {
+    const turn = testTurn(1)
+    const nodes = [userNode(turn, 1), relayNode(turn, 2), relayNode(turn, 3), relayNode(turn, 4)]
+    const h = makeHarness({ chat: snapshotOf(nodes, [turn]) }, { historyEpoch: 1 })
+    h.setHistory({ bindingId: bindingId('relay-seek'), historyEpoch: 1, firstSeq: 1, reconciliation: 1 })
+    const navigation = createChatNavigation()
+    const view = render(<h.ChatView {...h.props} registerChatViewport={navigation.register} />)
+    const viewport = navigation.service.getSnapshot()[0]!
+    expect(viewport).toBeDefined()
+    expect(summaries(view.container)).toHaveLength(1)
+    expect(summaries(view.container)[0]!.getAttribute('aria-expanded')).toBe('false')
+
+    await act(async () => {
+      const row = await viewport.seek({ sessionId: SID, key: nodes[3]!.key, seq: nodes[3]!.anchorSeq }, new AbortController().signal)
+      expect(row?.dataset.chatNodeKey).toBe(nodes[3]!.key)
+    })
+    expect(summaries(view.container)[0]?.getAttribute('aria-expanded')).toBe('true')
+    for (const node of nodes.slice(1)) expect(cardVisible(view.container, node.key)).toBe(true)
+
+    fireEvent.click(summaries(view.container)[0]!)
+    expect(summaries(view.container)[0]?.getAttribute('aria-expanded')).toBe('false')
+    await act(async () => {
+      const row = await viewport.seek({ sessionId: SID, key: nodes[1]!.key, seq: nodes[1]!.anchorSeq }, new AbortController().signal)
+      expect(row?.dataset.chatNodeKey).toBe(nodes[1]!.key)
+    })
+    expect(summaries(view.container)[0]?.getAttribute('aria-expanded')).toBe('true')
+    for (const node of nodes.slice(1)) expect(cardVisible(view.container, node.key)).toBe(true)
+  })
+
+  it('extends an open run with prepended history without losing its choice or retained rows', () => {
+    const turn = testTurn(1)
+    const baseNodes = [userNode(turn, 1), relayNode(turn, 3), relayNode(turn, 4), relayNode(turn, 5)]
+    const h = makeHarness({ chat: snapshotOf(baseNodes, [turn]) })
+    const view = render(<h.ChatView {...h.props} />)
+    expect(summaryText(view.container)).toContain('收到 3 条消息')
+    fireEvent.click(summaries(view.container)[0]!)
+    expect(summaries(view.container)[0]!.getAttribute('aria-expanded')).toBe('true')
+    const beforeControls = [3, 4, 5].map(seq => originalCardControl(view.container, `context:${seq}`))
+    expect(beforeControls.every(control => control !== null)).toBe(true)
+
+    const nextNodes = [userNode(turn, 1), relayNode(turn, 2), relayNode(turn, 3), relayNode(turn, 4), relayNode(turn, 5)]
+    act(() => { h.set({ chat: snapshotOf(nextNodes, [turn]) }) })
+    expect(summaries(view.container)).toHaveLength(1)
+    expect(summaryText(view.container)).toContain('收到 4 条消息')
+    expect(summaries(view.container)[0]!.getAttribute('aria-expanded')).toBe('true')
+    const afterControls = [2, 3, 4, 5].map(seq => originalCardControl(view.container, `context:${seq}`))
+    expect(afterControls.every(control => control !== null)).toBe(true)
+    expect(afterControls[2]).toBe(beforeControls[1])
+    expect(afterControls[3]).toBe(beforeControls[2])
+    const anchors = [2, 3, 4, 5].map(seq =>
+      view.container.querySelector<HTMLElement>(`[data-chat-node-key="context:${seq}"]`)!)
+    for (let index = 0; index < anchors.length - 1; index++) {
+      expect(anchors[index]!.compareDocumentPosition(anchors[index + 1]!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    }
+  })
+
+  it('updates sent and failed counts in place when a send receipt arrives', () => {
+    const turn = testTurn(1)
+    const nodes = [
+      userNode(turn, 1),
+      relayNode(turn, 2, { time: atLocal(1, 2, 15, 28) }),
+      relayNode(turn, 3, { time: atLocal(1, 2, 15, 29) }),
+      sendNode(turn, 4, { state: 'pending', time: atLocal(1, 2, 15, 33), callId: 'relay-send' }),
+    ]
+    const h = makeHarness({ chat: snapshotOf(nodes, [turn]) })
+    const view = render(<h.ChatView {...h.props} />)
+    expect(summaryText(view.container)).toBe('15:28 – 15:33 · 收到 2 条消息 · 发送 1 条消息')
+    fireEvent.click(summaries(view.container)[0]!)
+    expect(summaries(view.container)[0]!.getAttribute('aria-expanded')).toBe('true')
+
+    const failedNodes = [
+      userNode(turn, 1),
+      relayNode(turn, 2, { time: atLocal(1, 2, 15, 28) }),
+      relayNode(turn, 3, { time: atLocal(1, 2, 15, 29) }),
+      sendNode(turn, 4, { state: 'failed', time: atLocal(1, 2, 15, 33), callId: 'relay-send' }),
+    ]
+    act(() => { h.set({ chat: snapshotOf(failedNodes, [turn]) }) })
+    expect(summaries(view.container)).toHaveLength(1)
+    expect(summaryText(view.container)).toBe('15:28 – 15:33 · 收到 2 条消息 · 发送 1 条消息，其中失败 1 条')
+    expect(summaries(view.container)[0]!.getAttribute('aria-expanded')).toBe('true')
+    expect(cardVisible(view.container, failedNodes[3]!.key)).toBe(true)
+
+    const acceptedNodes = failedNodes.map(node => node.key === failedNodes[3]!.key
+      ? sendNode(turn, 4, { state: 'ok', time: atLocal(1, 2, 15, 33), callId: 'relay-send' })
+      : node)
+    act(() => { h.set({ chat: snapshotOf(acceptedNodes, [turn]) }) })
+    expect(summaryText(view.container)).toBe('15:28 – 15:33 · 收到 2 条消息 · 发送 1 条消息')
+    expect(summaries(view.container)[0]!.getAttribute('aria-expanded')).toBe('true')
+  })
+
+  it('computes a run across the complete loaded flow and reveals members outside the mounted virtual window', async () => {
+    const turns = Array.from({ length: 11 }, (_, index) => testTurn(index + 1))
+    const nodes = [
+      ...Array.from({ length: 30 }, (_, index) => relayNode(turns[0]!, index + 1)),
+      ...turns.slice(1).flatMap((turn, index) =>
+        [1, 2, 3].map(offset => relayNode(turn, (index + 2) * 100 + offset))),
+    ]
+    const snapshot = snapshotOf(nodes, turns)
+    const h = makeHarness({ chat: snapshot }, { historyEpoch: 1 })
+    h.setHistory({ bindingId: bindingId('relay-virtual'), historyEpoch: 1, firstSeq: 1, reconciliation: 1 })
+    const navigation = createChatNavigation()
+    const view = render(<h.ChatView {...h.props} registerChatViewport={navigation.register} />)
+    const viewport = navigation.service.getSnapshot()[0]!
+    expect(summaries(view.container).some(summary => (summary.textContent ?? '').includes('收到 30 条消息'))).toBe(false)
+
+    await act(async () => {
+      const row = await viewport.seek({ sessionId: SID, key: nodes[0]!.key, seq: nodes[0]!.anchorSeq }, new AbortController().signal)
+      expect(row?.dataset.chatNodeKey).toBe(nodes[0]!.key)
+    })
+    const summary = summaries(view.container).find(candidate => (candidate.textContent ?? '').includes('收到 30 条消息'))
+    expect(summary).toBeDefined()
+    expect(summary?.getAttribute('aria-expanded')).toBe('true')
+    expect(cardVisible(view.container, nodes[1]!.key)).toBe(true)
+
+    await act(async () => {
+      const row = await viewport.seek({ sessionId: SID, key: nodes[29]!.key, seq: nodes[29]!.anchorSeq }, new AbortController().signal)
+      expect(row?.dataset.chatNodeKey).toBe(nodes[29]!.key)
+    })
+    expect(cardVisible(view.container, nodes[29]!.key)).toBe(true)
+  })
 })

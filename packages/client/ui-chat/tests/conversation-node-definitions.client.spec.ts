@@ -720,6 +720,31 @@ describe('built-in conversation node Definitions', () => {
     expect(input).toMatchObject({ anchorSeq: 3, data: { source } })
   })
 
+  it('places subagent relay context outside work groups while a waking relay stays a Turn trigger', () => {
+    const source = { kind: 'agent-message', form: 'relay', senderSessionId: 'child' }
+    const contextValue = assembler([
+      at(1, 'turn/start', { turn: 1 }),
+      at(2, 'step/start', { turn: 1, step: 1 }),
+      at(3, 'user/message', { ...textMessage('subagent-relay', 'hello'), source }, { surfaceOp: 'append' }),
+    ])
+    const context = node(snapshot(contextValue), 'context')
+    expect(context?.groupTree).toBe('turn')
+    expect(context?.data).toMatchObject({ source })
+    expect(node(snapshot(contextValue), 'turn-trigger')).toBeUndefined()
+
+    const relay = textMessage('waking-relay', 'wake')
+    const wakingValue = assembler([
+      at(1, 'agent/inbox/spliced', { target: 'next-turn', start: 0, inserted: [relay] }),
+      at(2, 'turn/start', { turn: 1 }),
+      at(3, 'agent/inbox/spliced', { target: 'next-turn', start: 0, removedCount: 1, inserted: [] }),
+      at(4, 'step/start', { turn: 1, step: 1 }),
+      at(5, 'user/message', { ...relay, source }, { surfaceOp: 'append' }),
+    ])
+    const trigger = node(snapshot(wakingValue), 'turn-trigger')
+    expect(trigger).toMatchObject({ groupTree: 'input', data: { source } })
+    expect(trigger?.kind).not.toBe('context')
+  })
+
   it('opens exchanges only for human input claimed for Step 1; every other input stays an input', () => {
     const human = textMessage('block-human', 'first task')
     const steer = textMessage('block-steer', 'adjust course')

@@ -54,7 +54,9 @@ Session 作用域的 `conversation.chat.user.content` Factory 只渲染用户内
 
 官方 user 与 steering 共用的渲染器在 `user` 注册项上声明 session-scoped `conversation.chat.user.before` chain slot，并在气泡上方直接通过 `renderSlotChain` 渲染；`steering` 注册项复用该渲染器但不拥有该槽位。owner props 携带 Session 记录的持久化消息 `source` 与行 `kind`；各条目的 `select` 匹配自己负责的来源，首个非 null 结果作为 `matched` 交给获选组件。无匹配时不显示内容。条目自行拥有标记和文案；Chat 不解析消息来源。同一个 `user` 注册项还声明 session-scoped 的 `conversation.chat.user-actions` list slot，并在消息操作行里、复制之后渲染它，对象是持久化的用户消息；steering 消息或没有 `messageId` 的合成投影不渲染。owner props 携带消息 id，因此条目按身份对该消息进行操作。
 
-`context` 和 `turn-trigger` 分别通过会话级 chain slot `conversation.chat.context.relay` 和 `conversation.chat.turn-trigger.relay` 传递 `{ message: ContextMessageNode, waking: boolean }`。没有选择器接收时，Chat 显示普通上下文行或触发行。`dsh-agent-message` 中 `form: 'relay'` 的消息及 `send_agent_message`、`send_message` 根调用不参与过程分组或整轮折叠。只有成功结果、没有调用记录时，元数据含 `tool: 'send_agent_message'`、`state: 'accepted'` 和字符串字段 `to`、`messageId` 的行也保留这一位置。
+`context` 和 `turn-trigger` 分别通过会话级 chain slot `conversation.chat.context.relay` 和 `conversation.chat.turn-trigger.relay` 传递 `{ message: ContextMessageNode, waking: boolean }`。没有选择器接收时，Chat 显示普通上下文行或触发行。`dsh-agent-message` 或 `agent-message` 中 `form: 'relay'` 的消息及 `send_agent_message`、`send_message` 根调用不参与过程分组或整轮折叠。只有成功结果、没有调用记录时，元数据含 `tool: 'send_agent_message'`、`state: 'accepted'` 和字符串字段 `to`、`messageId` 的行也保留这一位置。
+
+收起工作详情时，Chat 将同一已结束轮次中连续三条及以上的通信记录折叠为摘要。可见的回复、轮次触发消息和其他可见行会分隔通信记录，隐藏的步骤不会。摘要显示时间范围和非零的收发条数。发送总数包含失败的消息，仅有失败时才额外显示失败条数。展开摘要可按原顺序阅读各条记录。
 
 独立的 Markdown 图片以内嵌预览显示，点击打开共享图片浮层；消息落定后，绝对本地路径按原样加载，相对路径与相对文件链接一样按 Session 的当前工作目录解析。图片文件链接保持点击打开侧栏，鼠标停留或键盘聚焦时显示缩略图，Esc 关闭缩略图。图片加载失败时保留本地化状态与图片说明；不执行重复图片过滤。
 

@@ -15,23 +15,36 @@ export function virtualKey(entry: RenderEntry | NodeReference): string {
 export class VirtualLayout {
   private readonly sums: Float64Array
   private readonly heights: Float64Array
+  private readonly fallbacks: Float64Array
   private readonly roots = new Map<string, number>()
   private readonly groups = new Map<GroupKey, number>()
 
   /**
    * @param entries - structural publication, stable while an existing Node streams.
    * @param previous - previous ordering from the same flow, to retain measurements across paging.
-   * @param estimate - initial row height, including its leading margin.
+   * @param estimate - initial row height or per-row resolver, including its leading margin.
+   * @param key - flow-level layout mode identity; a changed estimate resets rows whose fallback changed.
    */
-  constructor(readonly entries: readonly RenderEntry[], previous?: VirtualLayout, estimate = 96) {
+  constructor(
+    readonly entries: readonly RenderEntry[],
+    previous?: VirtualLayout,
+    estimate: number | ((entry: RenderEntry, index: number) => number) = 96,
+    readonly key = '',
+  ) {
     this.sums = new Float64Array(entries.length + 1)
     this.heights = new Float64Array(entries.length)
+    this.fallbacks = new Float64Array(entries.length)
+    const fallbackOf = typeof estimate === 'function' ? estimate : () => estimate
     for (const [index, entry] of entries.entries()) {
-      const key = virtualKey(entry)
-      this.roots.set(key, index)
+      const anchorKey = virtualKey(entry)
+      this.roots.set(anchorKey, index)
       if (entry.kind === 'group') this.groups.set(entry.key, index)
-      const before = previous?.roots.get(key)
-      const height = (before === undefined ? undefined : previous?.heights[before]) ?? estimate
+      const fallback = fallbackOf(entry, index)
+      this.fallbacks[index] = fallback
+      const before = previous?.roots.get(anchorKey)
+      const measured = before === undefined ? undefined : previous?.heights[before]
+      const previousFallback = before === undefined ? undefined : previous?.fallbacks[before]
+      const height = measured !== undefined && previousFallback === fallback ? measured : fallback
       this.heights[index] = height
       const slot = index + 1
       const parent = slot + (slot & -slot)

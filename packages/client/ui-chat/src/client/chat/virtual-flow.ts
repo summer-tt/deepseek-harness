@@ -147,6 +147,16 @@ export function mountedRows(parent: HTMLElement, layout: VirtualLayout, observer
 }
 
 /**
+ * Read the hidden original card inside a relay row.
+ * @param row - mounted row whose original card may be hidden by its run state.
+ * @returns the hidden card wrapper, or null when the row has no collapsed card.
+ */
+function hiddenRelayCard(row: HTMLElement): HTMLElement | null {
+  const card = row.querySelector<HTMLElement>('[data-chat-relay-card]')
+  return card !== null && card.closest('[hidden]') !== null ? card : null
+}
+
+/**
  * Move focus to the scrollport before the virtual window unmounts a focused row.
  * @param port - focus destination when the next window unmounts the focused control.
  * @param rows - mounted rows in the current window.
@@ -217,6 +227,12 @@ export function revealHidden(element: HTMLElement, column: HTMLElement): boolean
   return requested
 }
 
+/** Row estimate and layout mode supplied by the owning flow. */
+interface VirtualFlowLayout {
+  readonly estimate?: (entry: RenderEntry, index: number) => number
+  readonly key?: string
+}
+
 /**
  * Keep visible rows and requested anchors mounted in the transcript.
  * @param entries - the loaded outer rows in display order.
@@ -225,11 +241,12 @@ export function revealHidden(element: HTMLElement, column: HTMLElement): boolean
  * @param targetTurn - initial historical Turn to mount before parent layout effects run.
  * @param targetKey - preferred reading anchor within that Turn.
  * @param setDisclosureOpen - restore named details after mounting their containing row.
+ * @param layoutOptions - optional per-row estimates and mode identity for hidden or collapsed rows.
  * @returns the mounted interval and spacers for the omitted rows.
  */
 export function useVirtualFlow(entries: readonly RenderEntry[], nodes: ChatNodeStore,
   grouped: ConversationGroupedView<ProcessGroupData> | undefined, targetTurn?: number, targetKey?: string,
-  setDisclosureOpen?: ChatFlowSlotProps['actions']['setDisclosureOpen']): {
+  setDisclosureOpen?: ChatFlowSlotProps['actions']['setDisclosureOpen'], layoutOptions?: VirtualFlowLayout): {
   marker: React.RefObject<HTMLDivElement | null>
   start: number
   end: number
@@ -238,20 +255,25 @@ export function useVirtualFlow(entries: readonly RenderEntry[], nodes: ChatNodeS
   memberTarget: Range['memberTarget']
 } {
   const large = !isSmall(entries, nodes)
+  const layoutKey = layoutOptions?.key ?? ''
+  const estimate = layoutOptions?.estimate
   const marker = useRef<HTMLDivElement>(null)
   const momentum = useRef<ReturnType<typeof trackFlow>>(undefined)
   const pending = useRef<Request | null>(null)
   const previous = useRef<Range | null>(null)
   const [target, setTarget] = useState({ targetTurn, targetKey })
-  const [range, setRange] = useState(() => initial(new VirtualLayout(entries), nodes, grouped, large, targetTurn, targetKey))
+  const [range, setRange] = useState(() => initial(
+    new VirtualLayout(entries, undefined, estimate ?? 96, layoutKey), nodes, grouped, large, targetTurn, targetKey,
+  ))
   const { layout, start, end } = range
   if (target.targetKey !== targetKey || target.targetTurn !== targetTurn) {
     // A reused history region aligns in its parent's layout effect on the very first commit.
     setTarget({ targetTurn, targetKey })
-    const next = layout.entries === entries ? layout : new VirtualLayout(entries, layout)
+    const next = layout.entries === entries && layout.key === layoutKey
+      ? layout : new VirtualLayout(entries, layout, estimate ?? 96, layoutKey)
     setRange(initial(next, nodes, grouped, large, targetTurn, targetKey))
-  } else if (entries !== layout.entries) {
-    const next = new VirtualLayout(entries, layout)
+  } else if (entries !== layout.entries || layout.key !== layoutKey) {
+    const next = new VirtualLayout(entries, layout, estimate ?? 96, layoutKey)
     let moved: number | undefined
     for (const entry of layout.entries.slice(start, end)) {
       moved = next.root(virtualKey(entry))
@@ -428,7 +450,7 @@ export function useVirtualFlow(entries: readonly RenderEntry[], nodes: ChatNodeS
           if (pending.current !== request) return
           if (request.search && !authorized(source, request.search)) { abandon(); return }
           const row = mounted()
-          if (!row || row.closest('[hidden]')) return
+          if (!row || row.closest('[hidden]') || hiddenRelayCard(row) !== null) return
           if (request.search) {
             measure(true)
             // The outer landing uses the member's position after its capped body scrolls.
@@ -450,12 +472,15 @@ export function useVirtualFlow(entries: readonly RenderEntry[], nodes: ChatNodeS
           else column[VIRTUAL_SCROLL]?.found(row)
           if (request.search && !request.ready) row.dispatchEvent(new Event('dsh:chat-search-landed', { bubbles: true }))
         }
-        const hidden = mounted() ?? root.querySelector<HTMLElement>('[data-step-process-body]')
+        const mountedRow = mounted()
+        const relayCard = mountedRow === undefined ? null : hiddenRelayCard(mountedRow)
+        const revealTarget = relayCard ?? mountedRow ?? root.querySelector<HTMLElement>('[data-step-process-body]')
         // Keep the window pinned across disclosure commits, even if the member has no box yet.
-        if (hidden && (hidden.closest('[hidden]') || !mounted())) {
+        if (revealTarget !== null
+          && (relayCard !== null || mountedRow === undefined || revealTarget.closest('[hidden]') !== null)) {
           disclosure = new MutationObserver(settle)
           disclosure.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ['hidden'] })
-          revealHidden(hidden, column)
+          revealHidden(revealTarget, column)
           request.search?.signal?.addEventListener('abort', abandon)
         }
         settle()
