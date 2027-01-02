@@ -21,5 +21,15 @@ describe('ui-workspace host', () => {
     }, { recentViewLimit: 4 })
     await expect(fiber.await()).resolves.toBeDefined()
     expect(received?.recentViewLimit.get()).toBe(4)
+    expect(received?.resumeAfterArchive?.get()).toBe(false)
+    for (const value of [true, false]) {
+      let explicit: Config | undefined
+      const configured = ctx.plugin({
+        Config,
+        apply: (_ctx: Context, config: Config) => { explicit = config; apply() },
+      }, { resumeAfterArchive: value })
+      await expect(configured.await()).resolves.toBeDefined()
+      expect(explicit?.resumeAfterArchive?.get()).toBe(value)
+    }
   })
 })

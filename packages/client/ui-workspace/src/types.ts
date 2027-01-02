@@ -7,4 +7,9 @@ export interface WorkspaceNavigationConfig {
   recentViewLimit: Volatile<number>
   /** Live history budget for recent Sessions on each paired Host across same-origin windows. */
   remoteLiveViewLimit: Volatile<number>
+  /**
+   * Return to the previous accessible conversation after archiving the current Session.
+   * Defaults to false on the Host; an absent value from an older Host keeps automatic return enabled.
+   */
+  resumeAfterArchive?: Volatile<boolean>
 }

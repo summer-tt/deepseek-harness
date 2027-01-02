@@ -191,6 +191,7 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
   const notify = (toast: RowToast): void => { rowToast.set({ ...toast, seq: ++toastSeq }) }
   const uiWorkspace = new UiWorkspaceService(
     ctx, ctx.remote.directoryPicker, workspaces, sessions, viewInstance.actions, notify, config.recentViewLimit, config.remoteLiveViewLimit,
+    config.resumeAfterArchive,
   )
   // These Remote namespaces are required by explicit Host navigation, not by the legacy browser and draft path.
   ctx.inject([

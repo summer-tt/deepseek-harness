@@ -328,6 +328,8 @@ class UiWorkspaceService extends Service implements UiWorkspace {
    * @param recentViewLimit - Host-synced count of recently viewed Sessions needing no attention kept
    * besides the main-view Session; absent until a value arrives, and followed while it changes.
    * @param remoteLiveViewLimit - Per-Host budget for live background history subscriptions.
+   * @param resumeAfterArchive - Host-synced preference for returning after archiving the current Session;
+   * explicit false disables the return, while an absent value keeps the previous behavior.
    */
   constructor(
     ctx: Context,
@@ -338,6 +340,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     private readonly notify: (toast: RowToast) => void,
     recentViewLimit: ObservableSnapshot<number | undefined>,
     remoteLiveViewLimit?: ObservableSnapshot<number | undefined>,
+    private readonly resumeAfterArchive?: ObservableSnapshot<boolean | undefined>,
   ) {
     super(ctx, 'uiWorkspace')
     this.drafts = new DraftNavigation(ctx, workspaces, this.lifetime.signal, {
@@ -1535,13 +1538,17 @@ class UiWorkspaceService extends Service implements UiWorkspace {
   }
 
   private afterArchive(current: SessionId, archived: readonly SessionId[] = [current]): void {
+    const resume = this.resumeAfterArchive?.getSnapshot() !== false
     this.cancelDefaultRestore()
     this.fallbackHost.set(undefined)
     for (const id of archived) this.history.forget(id)
     this.explicitHostNavigationStarted = true
-    const previous = this.history.previous().find(id => !archived.includes(id) && this.accessible(id, false))
+    const previous = resume
+      ? this.history.previous().find(id => !archived.includes(id) && this.accessible(id, false))
+      : undefined
     // Retaining another Session can synchronously publish the archive snapshot again.
     this.clearMain()
+    if (!resume) return
     if (previous) this.openSession(previous)
     else if (this.sessions.allocateBlank) this.defaultHero()
   }

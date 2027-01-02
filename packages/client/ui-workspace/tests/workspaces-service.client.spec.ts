@@ -1,6 +1,6 @@
 import { setImmediate } from 'node:timers/promises'
 import { Context } from '@deepseek-ai/cordis'
-import { createSnapshotStore, windowViewStorage } from '@deepseek-ai/dsh-client-store'
+import { createSnapshotStore, windowViewStorage, type ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 import { afterEach, describe, expect, it, onTestFinished, vi, type MockInstance } from 'vitest'
 import type {
   ISessions, SessionListState, SessionReference, SessionSummary,
@@ -281,6 +281,8 @@ interface BenchOptions {
   readonly workspaces?: WorkspaceSnapshot
   readonly sessions?: SessionListState
   readonly configureSessions?: (sessions: FakeSessions) => void
+  readonly recentViewLimit?: number
+  readonly resumeAfterArchive?: ObservableSnapshot<boolean | undefined>
 }
 
 function bench(options: BenchOptions = {}) {
@@ -318,12 +320,18 @@ function bench(options: BenchOptions = {}) {
     sessions,
     view.actions,
     notify,
-    createSnapshotStore<number | undefined>(10),
+    createSnapshotStore<number | undefined>(options.recentViewLimit ?? 10),
+    undefined,
+    options.resumeAfterArchive,
   )
   return {
     ctx, directoryPicker, sessions, uiWorkspace, workspaces, layout, selectPanel, view,
     notify, requestDraftInitialization, status, authorized,
   }
+}
+
+function resumeOption(resume: boolean | undefined) {
+  return resume === undefined ? {} : { resumeAfterArchive: createSnapshotStore<boolean | undefined>(resume) }
 }
 
 function lastOpening(open: MockInstance<UiWorkspaceService['openWorkspace']>): Promise<void> {
@@ -2253,9 +2261,9 @@ describe('UiWorkspaceService', () => {
     expect(b.sessions.retained[0]!.reference.sessionId).toBe(sid('saved'))
   })
 
-  it('returns through visited conversations across Workspaces, skipping blanks, archived, offline and denied rows', async () => {
+  it.each([undefined, true] as const)('returns through visited conversations across Workspaces, skipping blanks, archived, offline and denied rows (resume: %s)', async (resume) => {
     const offline = sid('offline-session')
-    const b = bench()
+    const b = bench(resumeOption(resume))
     Object.assign(b.ctx.remoteAccess, {
       source: (_kind: string, id: SessionId) => id === sid('denied') ? createSnapshotStore(false) : b.authorized,
     })
@@ -2294,7 +2302,7 @@ describe('UiWorkspaceService', () => {
     expect(b.sessions.retained.findLast(item => item.reference.sessionId === sid('old'))?.release).not.toHaveBeenCalled()
   })
 
-  it('returns across Hosts to the most recent accessible conversation in visit order', async () => {
+  it.each([undefined, true] as const)('returns across Hosts to the most recent accessible conversation in visit order (resume: %s)', async (resume) => {
     const localConversation = sid('local-conversation')
     const peerConversation = sid('zr~1234abcd~peer-conversation')
     const current = sid('zr~1234abcd~current')
@@ -2308,7 +2316,7 @@ describe('UiWorkspaceService', () => {
         { ref: peerRef, label: 'Peer', phase: 'ready' as const, generation: 1, capabilities: { connectBlank: true } },
       ],
     })
-    const b = bench()
+    const b = bench(resumeOption(resume))
     b.ctx.provide('sessionHosts', {
       directory,
       forSession: (id: SessionId) => id === localConversation || id === sid('subagent') ? local : peer,
@@ -2328,10 +2336,10 @@ describe('UiWorkspaceService', () => {
     expect(b.sessions.retain.mock.calls.filter(([, options]) => options.source === 'mainView').at(-1)?.[0]).toBe(localConversation)
   })
 
-  it('opens the remembered target after archiving the last accessible conversation when a target exists', async () => {
+  it.each([undefined, true] as const)('opens the remembered target after archiving the last accessible conversation when a target exists (resume: %s)', async (resume) => {
     persistSelection({ sessionId: sid('current') })
     const allocateBlank = vi.fn(async () => sid('allocated'))
-    const b = bench({ configureSessions: (sessions) => { Object.assign(sessions, { allocateBlank }) } })
+    const b = bench({ ...resumeOption(resume), configureSessions: (sessions) => { Object.assign(sessions, { allocateBlank }) } })
     const target = workspace('remembered')
     const connectBlank = vi.fn<SessionHost['connectBlank']>(async () => ({ sessionId: sid('remembered-blank') }))
     const local = { ...hostAttempt(connectBlank).host, ref: LOCAL_HOST_REF, readWorkspaces: vi.fn(async () => workspaceState([target])) }
@@ -2426,8 +2434,8 @@ describe('UiWorkspaceService', () => {
     expect(b.workspaces.archiveCalls).toEqual([idle, idle])
   })
 
-  it('clears the selection only when a Workspace archive includes the selected Session', async () => {
-    const b = bench()
+  it.each([undefined, false, true] as const)('clears the selection only when a Workspace archive includes the selected Session (resume: %s)', async (resume) => {
+    const b = bench(resumeOption(resume))
     b.uiWorkspace.openSession(sid('current'))
     b.workspaces.archiveAllSessions.mockResolvedValueOnce([sid('other')])
     await expect(b.uiWorkspace.archiveAllSessions(wid('alpha'))).resolves.toEqual(['other'])
@@ -2481,6 +2489,187 @@ describe('UiWorkspaceService', () => {
     })
     await expect(b.uiWorkspace.createDirectory('/home/u', 'new')).rejects.toMatchObject({
       rpcError: { code: 'directory-picker/exists' },
+    })
+  })
+
+  describe('archive return preference', () => {
+    const mainViewRetains = (b: ReturnType<typeof bench>) => b.sessions.retain.mock.calls
+      .filter(([, options]) => options.source === 'mainView')
+      .map(([target]) => target)
+
+    function preferenceBench(resume: boolean | undefined) {
+      const resumeAfterArchive = createSnapshotStore<boolean | undefined>(resume)
+      const allocateBlank = vi.fn(async () => sid('allocated'))
+      const b = bench({
+        recentViewLimit: 0,
+        resumeAfterArchive,
+        configureSessions: (sessions) => { Object.assign(sessions, { allocateBlank }) },
+      })
+      return { ...b, resumeAfterArchive, allocateBlank }
+    }
+
+    function selectionBench(resume: boolean | undefined) {
+      const b = preferenceBench(resume)
+      const work = workspace('work', [sid('recent'), sid('current'), sid('peer'), sid('other')])
+      b.sessions.list.set(sessionState([summary('recent'), summary('current'), summary('peer'), summary('other')]))
+      b.uiWorkspace.openSession(sid('recent'))
+      b.uiWorkspace.openSession(sid('current'))
+      b.workspaces.list.set(workspaceState([work, workspace('beta', [sid('peer')])]))
+      return { ...b, work }
+    }
+
+    it.each([false, true])('governs single, batch and external archive triggers when resume is %s', async (resume) => {
+      const forget = vi.spyOn(NavigationHistory.prototype, 'forget')
+      const previous = vi.spyOn(NavigationHistory.prototype, 'previous')
+      onTestFinished(() => { forget.mockRestore(); previous.mockRestore() })
+      for (const trigger of ['single', 'batch', 'external'] as const) {
+        forget.mockClear()
+        previous.mockClear()
+        const b = selectionBench(resume)
+        const current = b.sessions.retained.findLast(item => item.reference.sessionId === sid('current'))!
+        b.sessions.retain.mockClear()
+        b.sessions.create.mockClear()
+        b.allocateBlank.mockClear()
+        if (trigger === 'single') await b.uiWorkspace.archiveSession(sid('current'))
+        else if (trigger === 'batch') {
+          b.workspaces.archiveAllSessions.mockResolvedValueOnce([sid('current'), sid('peer')])
+          await b.uiWorkspace.archiveAllSessions(wid('work'))
+        } else b.workspaces.list.set(workspaceState([b.work], [sid('current')]))
+        await setImmediate()
+
+        expect(forget.mock.calls.map(([id]) => id)).toEqual(trigger === 'batch' ? [sid('current'), sid('peer')] : [sid('current')])
+        expect(previous.mock.calls.length).toBe(resume ? 1 : 0)
+        expect(current.release).toHaveBeenCalledOnce()
+        expect(b.sessions.create).not.toHaveBeenCalled()
+        expect(b.allocateBlank).not.toHaveBeenCalled()
+        expect(mainViewRetains(b)).toEqual(resume ? [sid('recent')] : [])
+        if (trigger === 'external') {
+          const retained = b.sessions.retain.mock.calls.length
+          b.workspaces.list.set({ ...b.workspaces.list.getSnapshot() })
+          b.workspaces.list.set(b.workspaces.list.getSnapshot())
+          await setImmediate()
+          expect(b.sessions.retain.mock.calls.length).toBe(retained)
+          expect(previous.mock.calls.length).toBe(resume ? 1 : 0)
+        }
+      }
+    })
+
+    it.each([
+      [undefined, false],
+      [false, true],
+      [true, false],
+      [false, undefined],
+    ] as const)('applies a hot resume update %s -> %s only to the next archive', async (initial, next) => {
+      const b = selectionBench(initial)
+      const current = b.sessions.retained.findLast(item => item.reference.sessionId === sid('current'))!
+      b.sessions.retain.mockClear()
+      b.sessions.create.mockClear()
+      b.allocateBlank.mockClear()
+      b.resumeAfterArchive.set(next)
+      await setImmediate()
+      expect(current.release).not.toHaveBeenCalled()
+      expect(b.sessions.retain).not.toHaveBeenCalled()
+      expect(b.sessions.create).not.toHaveBeenCalled()
+      expect(b.allocateBlank).not.toHaveBeenCalled()
+
+      await b.uiWorkspace.archiveSession(sid('current'))
+      await setImmediate()
+      expect(current.release).toHaveBeenCalledOnce()
+      expect(mainViewRetains(b)).toEqual(next === false ? [] : [sid('recent')])
+      expect(b.sessions.create).not.toHaveBeenCalled()
+      expect(b.allocateBlank).not.toHaveBeenCalled()
+    })
+
+    it('clears the view, forgets archived history and preserves other sessions when resume is disabled', async () => {
+      const b = selectionBench(false)
+      const forget = vi.spyOn(NavigationHistory.prototype, 'forget')
+      onTestFinished(() => { forget.mockRestore() })
+      const current = b.sessions.retained.findLast(item => item.reference.sessionId === sid('current'))!
+      b.sessions.retain.mockClear()
+      b.sessions.create.mockClear()
+      b.allocateBlank.mockClear()
+      await b.uiWorkspace.archiveSession(sid('other'))
+      await setImmediate()
+      expect(current.release).not.toHaveBeenCalled()
+      expect(b.sessions.retain).not.toHaveBeenCalled()
+
+      await b.uiWorkspace.archiveSession(sid('current'))
+      await setImmediate()
+      expect(forget.mock.calls.map(([id]) => id)).toEqual([sid('current')])
+      expect(current.release).toHaveBeenCalledOnce()
+      expect(mainViewRetains(b)).toEqual([])
+      expect(b.allocateBlank).not.toHaveBeenCalled()
+
+      await b.uiWorkspace.unarchiveSession(sid('current'))
+      b.resumeAfterArchive.set(true)
+      b.uiWorkspace.openSession(sid('peer'))
+      b.sessions.retain.mockClear()
+      await b.uiWorkspace.archiveSession(sid('peer'))
+      await setImmediate()
+      expect(mainViewRetains(b)).toEqual([sid('recent')])
+    })
+
+    it.each([false, true])('keeps a manual selection made while an archive is pending when resume is %s', async (resume) => {
+      const b = selectionBench(resume)
+      const archived = Promise.withResolvers<undefined>()
+      b.workspaces.onArchive = async (sessionId) => {
+        await archived.promise
+        b.workspaces.list.update(state => ({
+          ...state,
+          archivedSessionIds: [...state.archivedSessionIds, sessionId],
+        }))
+      }
+      const opening = b.uiWorkspace.archiveSession(sid('current'))
+      b.uiWorkspace.openSession(sid('peer'))
+      b.sessions.retain.mockClear()
+      b.sessions.create.mockClear()
+      b.allocateBlank.mockClear()
+      archived.resolve(undefined)
+      await opening
+      await setImmediate()
+      const manual = b.sessions.retained.findLast(item => item.reference.sessionId === sid('peer'))!
+      expect(manual.release).not.toHaveBeenCalled()
+      expect(b.sessions.retain).not.toHaveBeenCalled()
+      expect(b.sessions.create).not.toHaveBeenCalled()
+      expect(b.allocateBlank).not.toHaveBeenCalled()
+    })
+
+    it.each(['draft', 'remembered'] as const)('does not open or allocate a %s fallback when resume is explicitly false', async (fallback) => {
+      const b = preferenceBench(false)
+      const work = workspace('work', [sid('draft'), sid('current')])
+      b.sessions.list.set(sessionState([
+        summary('draft', { blank: true, cwd: work.path }),
+        summary('current', { cwd: work.path }),
+      ]))
+      b.uiWorkspace.openSession(sid('current'))
+      b.workspaces.list.set(workspaceState([work]))
+      const readDraft = vi.fn(async ({ sessionId }: { sessionId: SessionId }) => ({
+        ok: true as const,
+        value: {
+          sessionId, version: 4, generation: 'g', updatedAt: 1, title: 'draft',
+          document: JSON.stringify({ draft: { text: 'keep', references: [] }, attachments: [] }),
+          summary: 'keep', attachmentCount: 0,
+        },
+      }))
+      b.ctx.provide('remote.session', { readDraft } as never)
+      const fallbackSource = fallback === 'draft'
+        ? vi.spyOn(NavigationHistory.prototype, 'drafts').mockReturnValue([
+          { id: sid('draft'), workspaceId: work.workspaceId, host: LOCAL_HOST_REF },
+        ])
+        : vi.spyOn(NavigationHistory.prototype, 'last').mockReturnValue({ host: LOCAL_HOST_REF, workspaceId: work.workspaceId })
+      onTestFinished(() => { fallbackSource.mockRestore() })
+      b.sessions.retain.mockClear()
+      b.sessions.create.mockClear()
+      b.allocateBlank.mockClear()
+
+      await b.uiWorkspace.archiveSession(sid('current'))
+      await setImmediate()
+
+      expect(fallbackSource).not.toHaveBeenCalled()
+      expect(readDraft).not.toHaveBeenCalled()
+      expect(b.sessions.retain).not.toHaveBeenCalled()
+      expect(b.sessions.create).not.toHaveBeenCalled()
+      expect(b.allocateBlank).not.toHaveBeenCalled()
     })
   })
 })

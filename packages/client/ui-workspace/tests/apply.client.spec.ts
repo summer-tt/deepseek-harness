@@ -3178,3 +3178,29 @@ it('archives a Workspace\'s Sessions from its menu and reports the outcome', asy
   b.accessSource.mockImplementation((_kind, _id, action) => createSnapshotStore(action !== 'workspace/archiveAllSessions'))
   expect((await itemOf('alpha')).item).toBeUndefined()
 })
+
+describe('archive resume preference assembly', () => {
+  it.each([
+    ['old Host omitting the field', { recentViewLimit: 0 }, true],
+    ['explicit true', { recentViewLimit: 0, resumeAfterArchive: true }, true],
+    ['explicit false', { recentViewLimit: 0, resumeAfterArchive: false }, false],
+  ] as const)('applies the real synced config to archive return (%s)', async (_name, values, resumes) => {
+    const b = await bench()
+    onTestFinished(() => b.ctx.fiber.dispose())
+    await b.ctx.plugin({ inject: [...inject], apply }, syncedConfig(values)).await()
+    await settled()
+    const work = workspace('work', ['recent', 'current'])
+    b.setSessions(sessionState([summary('recent', 1), summary('current', 2)]))
+    b.ctx.uiWorkspace.openSession(sid('recent'))
+    b.ctx.uiWorkspace.openSession(sid('current'))
+    b.setWorkspaces(workspaceState([work]))
+    b.retain.mockClear()
+
+    await b.ctx.uiWorkspace.archiveSession(sid('current'))
+    await settled()
+
+    expect(b.retain.mock.calls.map(([id]) => id)).toEqual(resumes ? [sid('recent')] : [])
+    expect(b.scope(sid('current'))).toBeUndefined()
+    expect(b.scope(sid('recent'))).toBe(resumes ? b.ctx : undefined)
+  })
+})

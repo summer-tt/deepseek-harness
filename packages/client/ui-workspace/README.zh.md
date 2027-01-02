@@ -99,7 +99,7 @@ Session 行渲染运行时的实时 `pendingInteraction` 分类：审批显示**
 
 交互式草稿 Provider 仅在 `registerNewSessionDraft` 和 `openSessionDraft` 两个可选方法均存在时使用它们。标准 Workspace 浏览器提供侧栏定位。如果 Session service 不支持重试标题同步，会话行仍显示失败提示，但不提供重试操作。
 
-归档当前会话后，主视图会跨 Host 和工作区返回本窗口上一次访问且仍可打开的已有对话。如果没有可返回的对话，Hero 按“新会话”的规则恢复。
+归档当前会话后，主视图默认清空选择。在 `ui-workspace` 的配置中将 `resumeAfterArchive` 设为 `true`，主视图就会跨 Host 和工作区返回本窗口上一次访问且仍可打开的对话。如果没有可返回的对话，Hero 按“新会话”的规则恢复。配置变更从下一次归档起生效。为兼容旧版，Host 未下发该字段的值时，浏览器仍会自动返回。
 
 “新会话”会恢复最近访问且有正文或附件的活动草稿，优先选择本窗口的草稿。每个 Host、工作区和 preset 组合保留一份活动草稿。执行“保存草稿并新建”后，旧草稿不再自动恢复。没有符合条件的草稿时，Hero 沿用上次确认的 Host、工作区和 preset。如果无法确认工作区属于哪个 Host，或 Host 的配对范围已改变，请在 Hero 中重新选择工作区。已输入的内容会保留在原会话中。首次使用时，请在本机选择工作区。直接指定工作区或打开某份草稿时，以本次选择为准。
 
@@ -117,7 +117,7 @@ Session 行渲染运行时的实时 `pendingInteraction` 分类：审批显示**
 
 `mainView` 引用保留 `conversation` 子要素。主视图离开一个非空白、未归档的 Session 时，导航先以不带子要素的 `recentViews` 引用保留它，在重新显示前停止组装 Conversation。同源窗口通过 Web Locks 为每个配对 Host 共享 `remoteLiveViewLimit` 个后台历史连接名额（默认 4），其中也包括需要关注的会话。离开主视图时先保留原连接并尝试立即获取名额。如果没有空位或浏览器不支持 Web Locks，最近访问视图释放连接并保留绑定。前台流遇到配额不足时，共用广播通道的窗口会释放该 Host 的最近访问历史连接。会话数据引用保留至淘汰，下次访问时重新打开历史。运行中、等待用户或完成未读的最近访问会话始终保留且不计数；其余最近访问会话最多保留 `recentViewLimit` 个（默认 10），不含主视图 Session。`recentViewLimit` 是插件 Host `Config` 的 volatile 字段，在其 `cordis.yml` 行中设置，并经 [Client Modules](../modules/README.zh.md#synced-plugin-configuration) 同步到浏览器；修改后无需刷新页面即生效，按新上限释放或保留最近访问会话，已释放的 Session 不会回来。浏览器收到值之前，所有计数的最近访问会话都会保留。超出时先释放最早离开的未置顶会话，再释放最早离开的置顶会话；被释放的最近访问会话只有在主视图再次离开该 Session 时才会回来。Session 回到主视图、被移除或归档，或插件卸载时，会释放其最近访问引用。
 
-Session 行与 Workspace 行的可用操作来自浏览器根的访问 Hook：`useWorkspaceAccess` 门控 Workspace 的新建、重命名、删除与排序动作，`useSessionAccess` 门控 Session 行的重命名、分叉、重排拖拽、置顶、归档与取消归档动作，以及搜索结果的恢复控件。被拒绝的动作不渲染，但每个发往 Host 的请求仍以其授权为准。Ungrouped 标题行不提供新建会话，因为它没有可在其中新建会话的后备 Workspace。启动恢复会 retain 主 reference，不改变已选面板，也不取消后续导航。归档主会话会释放其引用，并返回上一个可访问的对话或 Hero。选择失败时保留当前全局面板。主视图显示子代理 Session 时，其在列表中最近的非子代理祖先行显示为选中。Session 行读取 `usePanelInfo`，在全局面板活跃时不显示 Session 选中样式；仅把焦点移到搜索框或目录选择器不会离开该面板。
+Session 行与 Workspace 行的可用操作来自浏览器根的访问 Hook：`useWorkspaceAccess` 门控 Workspace 的新建、重命名、删除与排序动作，`useSessionAccess` 门控 Session 行的重命名、分叉、重排拖拽、置顶、归档与取消归档动作，以及搜索结果的恢复控件。被拒绝的动作不渲染，但每个发往 Host 的请求仍以其授权为准。Ungrouped 标题行不提供新建会话，因为它没有可在其中新建会话的后备 Workspace。启动恢复会 retain 主 reference，不改变已选面板，也不取消后续导航。归档主会话会释放其引用。选择失败时保留当前全局面板。主视图显示子代理 Session 时，其在列表中最近的非子代理祖先行显示为选中。Session 行读取 `usePanelInfo`，在全局面板活跃时不显示 Session 选中样式；仅把焦点移到搜索框或目录选择器不会离开该面板。
 
 Desktop 等待恢复上次会话时，空白主页会显示“取消恢复”按钮。如果已获取主机名，页面也会显示主机名。输入框保持挂载，等待期间无法输入。打开草稿或选择会话后，等待页就会消失。启用“减少动态效果”后，鲸鱼动画和返回会话时的过渡动画都会关闭。
 
