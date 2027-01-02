@@ -30,6 +30,7 @@ import { ConversationError } from './error.ts'
 import type { DraftDelivery } from './input/shared-draft.ts'
 import type { ImageUpload } from './input/shared-files.ts'
 import { DraftRetry, temporaryDraftFailure } from './input/draft-retry.ts'
+import { classifyCapturedRoute, classifySteerError } from './input/conditional-steer.ts'
 import type { ComposerBlocks } from './contract/composer-blocks.ts'
 import type {
   DraftAttachmentId, DraftAttachmentSerializationResult, SessionInputResolver, SubmitAttachment, SubmitOutcome,
@@ -297,19 +298,14 @@ export class ConversationController extends Service implements IConversation {
       throw new Error('conversation.sendSession: one or more draft attachments are no longer available')
     }
     let expectedRouteEpoch: string | undefined
-    if (delivery !== undefined && delivery.turn !== undefined && delivery.route?.remote === true) {
-      const route = delivery.route
-      if (route.epoch === undefined) {
-        delivery.failed(delivery.requestId !== undefined)
+    if (delivery !== undefined && delivery.route?.remote === true && mode === 'steer' && attachmentIds.length > 0) {
+      const refusal = classifyCapturedRoute(delivery.route, session.getSnapshot())
+        ?? (delivery.turn === undefined ? 'turn' : undefined)
+      if (refusal !== undefined) {
+        delivery.failed(delivery.requestId !== undefined, refusal)
         return { kind: 'error' }
       }
-      const state = session.getSnapshot()
-      if (route.identity !== undefined && state.promptRouteIdentity !== undefined
-        && route.identity !== state.promptRouteIdentity) {
-        delivery.failed(delivery.requestId !== undefined)
-        return { kind: 'error' }
-      }
-      expectedRouteEpoch = route.epoch
+      expectedRouteEpoch = delivery.route.epoch
     }
     const uploads = this.fileUploads.getSnapshot()
     const uploadFor = (attachment: ComposerAttachment): Extract<DraftFileUpload, { status: 'ready' }> => {
@@ -399,7 +395,9 @@ export class ConversationController extends Service implements IConversation {
     if (result !== undefined && !result.ok) {
       const { error } = result
       if (!ownership.accepted && delivery !== undefined) {
-        delivery.failed(delivery.requestId !== undefined || !promptNotAdmitted(error))
+        const conditional = delivery.route?.remote === true && mode === 'steer' && attachmentIds.length > 0
+        delivery.failed(delivery.requestId !== undefined || !promptNotAdmitted(error),
+          conditional ? classifySteerError(error.code) : undefined)
       }
       if (!ownership.accepted && error.code === 'session/attachment-invalid' && error.details.reason === 'FILE_NOT_STAGED') {
         // The Host does not identify which receipt expired. Offer retry only for unchanged image receipts in this send.

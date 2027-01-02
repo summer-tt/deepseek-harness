@@ -10,7 +10,9 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import type { InboxState } from '@deepseek-ai/dsh-agent/types'
-import type { SessionEventLikeEntry, SessionEventSource, SessionSnapshot } from '@deepseek-ai/dsh-api-session-controller/client'
+import type {
+  SessionEventLikeEntry, SessionEventSource, SessionEventWindow, SessionSnapshot,
+} from '@deepseek-ai/dsh-api-session-controller/client'
 import { cachedComposer } from './submission-policy.ts'
 import type { SessionSeq } from '@deepseek-ai/dsh-session/types'
 import { sessionIdentityDisplay } from '@deepseek-ai/dsh-session-reference/grammar'
@@ -36,6 +38,8 @@ import { resolveDraftInput, snapshotDraft } from '../draft.ts'
 import { DraftEditorRuntime } from './editor/runtime.ts'
 import type { PromptRouteCapture, SharedDraft } from './shared-draft.ts'
 import type { EditorProjection } from './editor/projection.ts'
+import { sameAttachmentIds, UNKNOWN_STEER_TURN } from './conditional-steer.ts'
+import type { SteerRefusal, SteerTurnState } from './conditional-steer.ts'
 
 /** Popup face the shell needs (dismissal only; typed structurally to avoid a value import). */
 export interface PopupDismissFace {
@@ -161,6 +165,17 @@ function errorText(error: unknown): string {
 
 const EMPTY_QUEUE: InboxState['next-turn'] = []
 
+/** Latest turn boundary within one ordered event slice, or undefined when the slice has none. */
+function lastTurnBoundary(entries: readonly SessionEventLikeEntry[]): SteerTurnState | undefined {
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const entry = entries[index]
+    if (entry?.type !== 'event') continue
+    if (entry.event.type === 'turn/start') return { phase: 'active', seq: entry.event.seq }
+    if (entry.event.type === 'turn/end') return { phase: 'ended' }
+  }
+  return undefined
+}
+
 /** One recallable prompt; a run of consecutive identical prompts folds into one, spanning `oldest`..`newest`. */
 interface LoadedPrompt {
   readonly text: string
@@ -218,6 +233,10 @@ export class SessionInputShell implements SessionInput {
   adopting = false
   /** Latest surfaced notice (null after clear); the bar renders errors as banners and information inline. */
   readonly notices: SnapshotStore<InputNotice | null> = createSnapshotStore<InputNotice | null>(null)
+  /** Classified definite refusal retained for the current draft's conditional steer. */
+  readonly steerRefusal: SnapshotStore<SteerRefusal | undefined> = createSnapshotStore<SteerRefusal | undefined>(undefined)
+  /** Latest loaded turn boundary, republished only when the active turn or ended state changes. */
+  readonly steerTurn: SnapshotStore<SteerTurnState> = createSnapshotStore<SteerTurnState>(UNKNOWN_STEER_TURN)
   /** The shell-owned editor (text + chip truth); the composer binds its contenteditable to it. */
   get editor(): LexicalEditor {
     return this.draftEditor.editor
@@ -283,6 +302,9 @@ export class SessionInputShell implements SessionInput {
    * revisions unequal and ends browsing.
    */
   private recallPosition: { readonly seq: SessionSeq; readonly rev: number } | undefined
+  private steerTurnSnapshot: SessionEventWindow | undefined
+  private steerTurnSeen = false
+  private readonly unsubscribeSteerTurn: (() => void) | undefined
 
   constructor(private readonly deps: SessionInputDeps) {
     this.draftEditor = new DraftEditorRuntime({
@@ -299,6 +321,8 @@ export class SessionInputShell implements SessionInput {
     this.unregister = this.draftEditor.register()
     this.state = createSnapshotStore<InputState>(this.compose())
     this.unsubscribeInbox = deps.inbox?.subscribe(() => { this.publish() })
+    this.syncSteerTurn()
+    this.unsubscribeSteerTurn = deps.events?.subscribe(() => { this.syncSteerTurn() })
   }
 
   // ---- editor plumbing ----
@@ -686,6 +710,16 @@ export class SessionInputShell implements SessionInput {
     const fail = (cause: 'sendCancelled' | 'disconnected' | 'turnChanged') => {
       if (this.pendingSend !== pending) return
       this.cancelPendingSend()
+      if (cause === 'turnChanged' && mode === 'steer' && this.deps.remoteSession?.() === true) {
+        const currentRoute = this.steerRoute
+        this.recordSteerRefusal({
+          reason: 'turn',
+          ...(currentRoute.identity === undefined ? {} : { identity: currentRoute.identity }),
+          ...(currentRoute.epoch === undefined ? {} : { epoch: currentRoute.epoch }),
+          ...(turn === undefined ? {} : { turn }),
+          attachments: [...this.attachmentIds],
+        })
+      }
       shared?.revealFailure()
       const message = shared?.blockReason === 'missing' || shared?.blockReason === 'conflict'
         ? this.deps.draftGuard?.() : this.deps.attachmentFailure?.(cause)
@@ -1014,6 +1048,56 @@ export class SessionInputShell implements SessionInput {
 
   // ---- wiring-layer extras (not on the frozen SessionInput face) ----
 
+  /** Refresh the turn boundary from only the newest event delta, avoiding full-history scans while streaming. */
+  private syncSteerTurn(): void {
+    const snapshot = this.deps.events?.getSnapshot()
+    if (snapshot === undefined) {
+      this.setSteerTurn(UNKNOWN_STEER_TURN)
+      return
+    }
+    if (this.steerTurnSeen && snapshot === this.steerTurnSnapshot) return
+    const previous = this.steerTurnSnapshot
+    this.steerTurnSnapshot = snapshot
+    this.steerTurnSeen = true
+    const { change } = snapshot
+    if (previous !== undefined && (change.kind === 'append' || change.kind === 'history-append')) {
+      const boundary = lastTurnBoundary(change.entries)
+      if (boundary !== undefined) this.setSteerTurn(boundary)
+      return
+    }
+    if (previous !== undefined && change.kind === 'settle-assistant') return
+    this.setSteerTurn(lastTurnBoundary(snapshot.entries) ?? UNKNOWN_STEER_TURN)
+  }
+
+  private setSteerTurn(next: SteerTurnState): void {
+    const current = this.steerTurn.getSnapshot()
+    if (current.phase === next.phase && current.seq === next.seq) return
+    this.steerTurn.set(next)
+  }
+
+  /** Current prompt route facts, used to expire a steer refusal once the route state changes. */
+  get steerRoute(): { readonly identity?: string; readonly epoch?: string } {
+    const session = this.deps.session?.()
+    return {
+      ...(session?.promptRouteIdentity === undefined ? {} : { identity: session.promptRouteIdentity }),
+      ...(session?.promptRouteEpoch === undefined ? {} : { epoch: session.promptRouteEpoch }),
+    }
+  }
+
+  /**
+   * Retain a classified definite refusal for the current draft's conditional steer.
+   * @param refusal - classified definite refusal to publish for the current draft.
+   */
+  recordSteerRefusal(refusal: SteerRefusal): void {
+    if (this.disposed) return
+    this.steerRefusal.set(refusal)
+  }
+
+  /** Drop a refusal once a new attempt, draft state or Session fact supersedes it. */
+  clearSteerRefusal(): void {
+    if (this.steerRefusal.getSnapshot() !== undefined) this.steerRefusal.set(undefined)
+  }
+
   /**
    * Teardown the shell, abort the in-flight attempt, and return every
    * browser-owned attachment the draft still holds, including those of a
@@ -1023,6 +1107,8 @@ export class SessionInputShell implements SessionInput {
   dispose(): readonly DraftAttachmentId[] {
     if (this.disposed) return []
     this.pendingSend?.release()
+    this.clearSteerRefusal()
+    this.unsubscribeSteerTurn?.()
     const retained = this.attachmentIds
     this.attachmentIds = []
     this.disposed = true
@@ -1320,6 +1406,8 @@ export class SessionInputShell implements SessionInput {
     const pending = this.pendingSend
     if (pending && (this.rev !== pending.revision || this.attachmentIds !== pending.ids
       || this.core.state.phase !== 'plain' || this.editingQueue)) pending.release()
+    const refusal = this.steerRefusal.getSnapshot()
+    if (refusal !== undefined && !sameAttachmentIds(refusal.attachments, this.attachmentIds)) this.steerRefusal.set(undefined)
     const next = this.compose()
     this.state.set(next)
     const draft = this.draftSnapshot

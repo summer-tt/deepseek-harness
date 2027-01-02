@@ -20,6 +20,7 @@ import {
 import { readConversationDraft } from '../stores.ts'
 import type { StashRow, StashTarget } from '../stash.ts'
 import { recoverUnstash, restoreDraft, stashDraft, type StashTransfer } from './stash-transfer.ts'
+import type { SteerRefusal, SteerUnavailableReason } from './conditional-steer.ts'
 
 const SAVE_DELAY = 400
 const MAX_SAVE_DELAY = 2000
@@ -154,7 +155,7 @@ export interface DraftDelivery {
   route?: PromptRouteCapture
   begin(id: SessionRequestId): void
   accepted(): void
-  failed(unknown: boolean): void
+  failed(unknown: boolean, reason?: SteerUnavailableReason): void
 }
 
 /** A single writer for the lifetime of one native Session binding. Full snapshots
@@ -679,6 +680,7 @@ export class SharedDraft {
     this.hiddenImages = []
     this.recovered = this.streamed = undefined
     this.sending = undefined
+    this.shell.clearSteerRefusal()
     this.legacy = false
     this.checkingLegacy = false
     this.downloading = false
@@ -2182,6 +2184,16 @@ export class SharedDraft {
     this.retrying = false
     if (!signal || (this.latest?.version ?? -1) > version || !this.base.document || this.dirty || this.incomplete
       || (retry && (retry.version !== version || retry.mode !== mode))) throw new Error('Draft changed before submission')
+    const refusalFor = (reason: SteerUnavailableReason): SteerRefusal => {
+      const route = this.shell.steerRoute
+      return {
+        reason,
+        ...(route.identity === undefined ? {} : { identity: route.identity }),
+        ...(route.epoch === undefined ? {} : { epoch: route.epoch }),
+        ...(turn === undefined ? {} : { turn }),
+        attachments: [...this.shell.snapshot.attachmentIds],
+      }
+    }
     return {
       version, ...this.files.identity, ...(retry ? { requestId: retry.requestId } : {}), ...(turn === undefined ? {} : { turn }),
       ...(remoteRoute === undefined ? {} : { route: remoteRoute }),
@@ -2190,6 +2202,7 @@ export class SharedDraft {
         if (this.dirty || this.base.version !== version || this.latest?.version !== version) throw new Error('Draft changed before submission')
         this.endManualRetry()
         this.endAutoRetry()
+        this.shell.clearSteerRefusal()
         this.sending = {
           requestId, version, mode,
           ...(turn === undefined ? {} : { turn }),
@@ -2199,6 +2212,7 @@ export class SharedDraft {
       },
       accepted: () => {
         if (signal.aborted || this.sending?.version !== version) return
+        this.shell.clearSteerRefusal()
         this.sending = undefined
         this.base = { version: version + 1, document: '' }
         this.local = decode('')
@@ -2206,11 +2220,15 @@ export class SharedDraft {
         this.save()
         this.show('synced')
       },
-      failed: (unknown) => {
+      failed: (unknown, reason) => {
         if (signal.aborted) return
         if (!unknown) this.sending = undefined
+        if (!unknown && reason !== undefined) this.shell.recordSteerRefusal(refusalFor(reason))
+        else this.shell.clearSteerRefusal()
         this.save()
-        this.show(unknown ? 'unknown' : 'error')
+        if (unknown) this.show('unknown')
+        else if (reason === undefined) this.show('error')
+        else this.show(this.controller ? 'synced' : 'local')
         this.resume()
       },
     }

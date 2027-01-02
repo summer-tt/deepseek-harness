@@ -33,7 +33,8 @@ import type {} from '@deepseek-ai/dsh-goal/client'
 // wire types: apiproxy's sessions contract declares it, and client-runtime's
 // api-remotes import already places it in every client program.
 import type { PropsLocale, Translate } from '@deepseek-ai/dsh-client-ui-slots/client'
-import type { ComposerOccurrenceId } from '../contract/draft-editor.ts'
+import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
+import type { ComposerKeyboard, ComposerOccurrenceId } from '../contract/draft-editor.ts'
 import type { ComposerBarProps, DraftFileUpload, inputBarChildren } from '../contract/slots.ts'
 import type { QueueEditorActions, QueueEditView } from '../contract/queue-edit.ts'
 import type { DraftHistoryEntry, DraftHistoryReason } from '../input/draft-history.ts'
@@ -41,6 +42,12 @@ import { DraftEditor } from '../input/editor/DraftEditor.tsx'
 import { DraftResolutionError } from '../input/draft-resolution.ts'
 import type { SharedDraft } from '../input/shared-draft.ts'
 import { decode } from '../input/shared-document.ts'
+import {
+  activeSteerRefusal, classifySteerError, knownSteerIssue, UNKNOWN_STEER_TURN,
+} from '../input/conditional-steer.ts'
+import type {
+  SteerAvailability, SteerRefusal, SteerTurnState, SteerUnavailableReason,
+} from '../input/conditional-steer.ts'
 import {
   focusDraftEditor, installDraftFilePicker, installDraftKeyboardDismissal, installDraftKeymap, installDraftWheel,
   revealDraftSelection,
@@ -66,6 +73,21 @@ const DRAFT_FAILURE_MESSAGES = {
   read: 'shared.errorRead', write: 'shared.errorWrite', storage: 'shared.errorStorage',
   access: 'shared.errorAccess', other: 'shared.error',
 } as const
+
+const STEER_UNAVAILABLE_MESSAGES: Record<SteerUnavailableReason, ConversationKey> = {
+  capability: 'steer.unavailable.capability',
+  route: 'steer.unavailable.route',
+  turn: 'steer.unavailable.turn',
+}
+
+/** Internal shell facts the composer reads beyond the keyboard face. */
+interface ComposerShellFace {
+  readonly sharedDraft?: SharedDraft
+  readonly steerRefusal?: ObservableSnapshot<SteerRefusal | undefined>
+  readonly steerTurn?: ObservableSnapshot<SteerTurnState>
+}
+
+type ComposerShell = ComposerKeyboard & ComposerShellFace
 
 /** Delivery feedback and recovery for queue edits that need attention. */
 function QueueEditNotice({ state, actions, canRecover, missingImages, t }: PropsLocale<'conversation'> & {
@@ -844,7 +866,8 @@ export const InputBar = memo(function InputBar({
 }: InputBarProps) {
   const opening = sessionId === undefined && occurrence === 'main' && variant === 'hero' ? openingDraft : undefined
   const composerId = useId() as ComposerOccurrenceId
-  const shared = (keyboard as { sharedDraft?: SharedDraft } | undefined)?.sharedDraft
+  const shell: ComposerShell | undefined = keyboard
+  const shared = shell?.sharedDraft
   const input = useInput(s => s)
   const notice = useNotices(s => s)
   const busyEnter = useBusyEnter(s => s)
@@ -875,7 +898,11 @@ export const InputBar = memo(function InputBar({
   const [activity, setActivity] = useState(false)
   useEffect(() => { setActivity(false) }, [sessionId])
   const promptError = useSession(s => s.promptError) ?? null
+  const announcedPromptError = useRef<typeof promptError>(null)
   const running = useSession(s => s.running) ?? false
+  const promptRouteIdentity = useSession(s => s.promptRouteIdentity)
+  const promptRouteEpoch = useSession(s => s.promptRouteEpoch)
+  const historyAvailability = useSession(s => s.historyAvailability)
   const retryableFailure = useProjection('conversationContinuation') ?? undefined
   const pendingHumanInput = useProjection('inbox', inbox =>
     inbox?.['next-step'].some(message =>
@@ -911,8 +938,20 @@ export const InputBar = memo(function InputBar({
     [resolveDraftAttachments, input?.attachmentIds],
   )
   const uploads = useFileUploads(snapshot => snapshot)
-  const subscribePending = useCallback((listener: () => void) => shared?.view.subscribe(listener) ?? (() => {}), [shared])
-  const pendingFiles = useSyncExternalStore(subscribePending, () => shared?.view.getSnapshot().pending)
+  const subscribeShared = useCallback((listener: () => void) => shared?.view.subscribe(listener) ?? (() => {}), [shared])
+  const sharedView = useSyncExternalStore(subscribeShared, () => shared?.view.getSnapshot())
+  const pendingFiles = sharedView?.pending
+  const sharedStatus = sharedView?.status
+  const subscribeSteerRefusal = useCallback(
+    (listener: () => void) => shell?.steerRefusal?.subscribe(listener) ?? (() => {}),
+    [shell],
+  )
+  const steerRefusal = useSyncExternalStore(subscribeSteerRefusal, () => shell?.steerRefusal?.getSnapshot())
+  const subscribeSteerTurn = useCallback(
+    (listener: () => void) => shell?.steerTurn?.subscribe(listener) ?? (() => {}),
+    [shell],
+  )
+  const steerTurn = useSyncExternalStore(subscribeSteerTurn, () => shell?.steerTurn?.getSnapshot() ?? UNKNOWN_STEER_TURN)
   const subscribeStashRevision = useCallback(
     (listener: () => void) => stashRevision?.subscribe(listener) ?? (() => {}),
     [stashRevision],
@@ -980,18 +1019,6 @@ export const InputBar = memo(function InputBar({
   const uploadsHeldText = staging ? t('offline.attachmentsUnsupported') : failedUpload?.status !== 'error'
     ? t('file.stillUploading')
     : failedUpload.reason === undefined ? t('file.uploadFailed') : attachmentErrorText(t, failedUpload.reason, imageLimits)
-  // Prompt failures are ordinary failures (no create/attach transaction exists
-  // anymore): the toast announces promptError, the draft stays in the machine,
-  // and the user resubmits. A remount over a session whose machine still holds
-  // an unresolved promptError deliberately re-announces it once — the failure
-  // is still pending, and a transient banner is its only surface. Attachment
-  // rejections show product copy keyed by the wire reason — whichever domain
-  // refused them. Writer contention has localized recovery guidance; other
-  // failures retain the diagnostic message and code.
-  useEffect(() => {
-    if (promptError === null) return
-    showToast(promptErrorText(t, promptError.error, imageLimits))
-  }, [promptError, showToast, t, imageLimits])
   useEffect(() => {
     if (notice?.level === 'error' && keyboard?.claimErrorNotice?.(notice.seq) !== false) showToast(notice.text)
   }, [keyboard, notice, showToast])
@@ -1021,6 +1048,64 @@ export const InputBar = memo(function InputBar({
   // recovery still resolving in the background leaves the ordinary draft free.
   const machineBusy = (queueEditing && queueEdit.busy) || input?.phase === 'adjudicating'
     || input?.phase === 'submitting' || input?.phase === 'sending'
+  const remoteSession = sessionId?.startsWith('zr~') === true
+  const steerAvailability = {
+    remote: remoteSession,
+    running,
+    subagent: subagent !== null,
+    hasAttachments: attachments.length > 0,
+    sharedAvailable: shared !== undefined && !shared.legacy,
+    routeIdentity: promptRouteIdentity,
+    routeEpoch: promptRouteEpoch,
+    turn: steerTurn,
+  } satisfies SteerAvailability
+  const sharedBlockReason = shared?.blockReason
+  const sharedAuthorized = shared?.authorizationSignal !== undefined && !shared.authorizationSignal.aborted
+  const sharedFailureKind = sharedView?.failureKind
+  const conditionalSteerContext = remoteSession && running && subagent === null && attachments.length > 0 && !queueEditing
+  const steerHintContext = conditionalSteerContext && !opening && input?.phase === 'plain'
+    && !draft.trimStart().startsWith('/') && !disabled && !machineBusy && !waiting
+    && historyOpen && !offline
+    && historyAvailability !== 'cached' && historyAvailability !== 'unavailable'
+    && shared !== undefined && !shared.legacy && shared.opened && sharedAuthorized && sharedFailureKind !== 'access'
+    && sharedBlockReason !== 'unknown' && sharedBlockReason !== 'conflict'
+    && sharedStatus !== 'unknown' && sharedStatus !== 'conflict'
+  const steerHintReason = steerHintContext
+    ? activeSteerRefusal(steerRefusal, { ...steerAvailability, attachments: input.attachmentIds })
+      ?? knownSteerIssue(steerAvailability)
+    : undefined
+  const queueSteerEnabled = steerHintReason !== undefined
+    && !offline && !disabled && !promptDenied && !queueEditing && !machineBusy && !waiting
+    && plainMessageDraft && !uploadsPending
+    && sharedAuthorized && sharedStatus === 'synced'
+    && sharedBlockReason === undefined
+    && sharedFailureKind !== 'access'
+  // Prompt failures are ordinary failures (no create/attach transaction exists
+  // anymore): the toast announces promptError, the draft stays in the machine,
+  // and the user resubmits. A remount over a session whose machine still holds
+  // an unresolved promptError deliberately re-announces it once — the failure
+  // is still pending, and a transient banner is its only surface. Attachment
+  // rejections show product copy keyed by the wire reason — whichever domain
+  // refused them. Writer contention has localized recovery guidance; other
+  // failures retain the diagnostic message and code. Conditional-steer
+  // refusals use the composer hint instead of a duplicate raw diagnostic toast.
+  useEffect(() => {
+    if (promptError === null) {
+      announcedPromptError.current = null
+      return
+    }
+    if (announcedPromptError.current === promptError) return
+    announcedPromptError.current = promptError
+    const reason = classifySteerError(promptError.error.code)
+    if (reason !== undefined) {
+      // An eligible conditional steer shows the composer hint; an idle or
+      // ineligible Session still gets localized, actionable feedback once.
+      if (conditionalSteerContext) return
+      showToast(t(STEER_UNAVAILABLE_MESSAGES[reason]))
+      return
+    }
+    showToast(promptErrorText(t, promptError.error, imageLimits))
+  }, [promptError, showToast, t, imageLimits, conditionalSteerContext])
   const sending = input?.phase === 'sending'
   const onlineOutboxSend = useOnlineOutboxSend(id => id)
   const sendKey = sending ? input.sendingAttempt : onlineOutboxSend
@@ -1213,10 +1298,10 @@ export const InputBar = memo(function InputBar({
   // typing continues seamlessly. Lexical's focus() carries preventScroll and
   // restores the previous selection, so no reveal is needed: the caret has
   // not moved, and the next keystroke gets the browser's native one.
-  const keepFocus = (e: MouseEvent<HTMLButtonElement>): void => {
+  const keepFocus = useCallback((e: MouseEvent<HTMLButtonElement>): void => {
     e.preventDefault()
     editorRef.current?.focus({ preventScroll: true })
-  }
+  }, [])
 
   const onCardMouseDown = (e: MouseEvent<HTMLDivElement>): void => {
     if (!editable || editor === null || e.button !== 0 || e.defaultPrevented) return
@@ -1312,6 +1397,11 @@ export const InputBar = memo(function InputBar({
       keyboard.submit(queueEditing ? 'queue' : primarySubmitMode, 'click', composerId)
     }
   }
+  const onQueueSteer = useCallback((): void => {
+    if (!queueSteerEnabled) return
+    focusComposer()
+    keyboard.submit('queue', 'click', composerId)
+  }, [composerId, focusComposer, keyboard, queueSteerEnabled])
 
   // Claim ghost hint: rendered by CSS as generated content after the last
   // paragraph while the claim's args are blank (a hint implies a single-line
@@ -1406,6 +1496,15 @@ export const InputBar = memo(function InputBar({
             : showOffline && !disabled && <div role="status" className={css.draftStatus} data-draft-tone="local">
               <div className={css.draftIndicator}><IconWarningOutlineRegular size={16} />{t('shared.offline')}</div>
             </div>}
+          {steerHintReason !== undefined && (
+            <div className={css.steerHint} role="status" data-steer-hint={steerHintReason}>
+              <span className={css.steerHintText}>{t(STEER_UNAVAILABLE_MESSAGES[steerHintReason])}</span>
+              <Button size="sm" variant="outline" className={css.steerQueue} data-steer-queue
+                disabled={!queueSteerEnabled} onMouseDown={keepFocus} onClick={onQueueSteer}>
+                {t('input.send.queue')}
+              </Button>
+            </div>
+          )}
           {/* One scrollport, one text surface: the contenteditable grows with
               its content and .scroll — capped at 14 lines in CSS — is the only
               thing that scrolls. Chips are decorator portals inside the same

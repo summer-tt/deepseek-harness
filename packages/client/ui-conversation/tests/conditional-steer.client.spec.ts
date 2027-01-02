@@ -5,8 +5,10 @@
  * uncertain failure classification, and unknown-retry identity preservation.
  */
 import { randomUUID } from 'node:crypto'
+import { createElement } from 'react'
+import './control-row-dom.ts'
 import type {
-  BeginSubmissionInput, MutableSessionEventSource, SessionFace, SessionSnapshot,
+  BeginSubmissionInput, MutableSessionEventSource, SessionFace, SessionListState, SessionSnapshot,
 } from '@deepseek-ai/dsh-api-session-controller/client'
 import type {
   SessionDraftBlobRequest as BlobRequest, SessionDraftBlobValue, SessionDraftValue as Frame,
@@ -16,14 +18,26 @@ import { AttachmentId } from '@deepseek-ai/dsh-attachment'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { FileUploadValue } from '@deepseek-ai/dsh-client-file-upload/client'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
-import { makeTranslate, RemoteError, SlotTestRuntime } from '@deepseek-ai/dsh-client-test-runtime'
+import {
+  allowAllAccess, bindSnapshotSelector, contextMenuHook, conversationSnapshot, makeTranslate, RemoteError, responsiveHooks,
+  SlotTestRuntime, themeHooks,
+} from '@deepseek-ai/dsh-client-test-runtime'
+import type { GlobalStandardProps } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { SessionSeq, type SessionId } from '@deepseek-ai/dsh-session/types'
+import { act, cleanup, fireEvent, render } from '@testing-library/react'
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
+import { en as commonEn } from '@deepseek-ai/dsh-client-locale/src/locales/en.ts'
+import { zh as commonZh } from '@deepseek-ai/dsh-client-locale/src/locales/zh.ts'
+import type { InputTriggerLauncher } from '../src/client/contract/input.ts'
+import type { QueueEditView } from '../src/client/contract/queue-edit.ts'
 import { ComposerBlockRegistry } from '../src/client/input/blocks.ts'
+import { createComposerFileIntake } from '../src/client/input/file-intake.ts'
 import { InputHub } from '../src/client/input/hub.ts'
-import { zh } from '../src/client/locales.ts'
+import { en, zh } from '../src/client/locales.ts'
 import { queueEditImages } from '../src/client/queue/edit-images.ts'
 import { ConversationController } from '../src/client/service.ts'
+import { InputBar } from '../src/client/skeleton/InputBar.tsx'
+import type { InputBarProps } from '../src/client/skeleton/InputBar.tsx'
 
 vi.mock('../src/client/input/draft-history.ts', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/client/input/draft-history.ts')>()
@@ -241,7 +255,13 @@ async function switchRoute(c: Client, routeEpoch: string): Promise<void> {
   await c.runtime.sessions.updateSessionSnapshot(c.id, (state) => { state.promptRouteEpoch = routeEpoch })
 }
 
+// Every fixture carries the resource hook the resources plugin merges into GlobalStandardProps.
+const useResource = (() => ({ status: 'none' as const, value: undefined, failure: undefined })) as GlobalStandardProps['useResource']
+const ZERO_RECT = (): DOMRect => ({ top: 0, bottom: 0 }) as DOMRect
+Range.prototype.getBoundingClientRect = ZERO_RECT
+
 afterEach(() => {
+  cleanup()
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
   localStorage.clear()
@@ -360,7 +380,7 @@ describe('shared draft conditional steer', () => {
   it.each([
     { name: 'the route lacks conditional steering support', route: INCAPABLE_ROUTE, withheld: false },
     { name: 'the Session has no verified prompt route epoch', route: DEFAULT_ROUTE, withheld: true },
-  ])('does not degrade a remote conditional steer when $name', async ({ route, withheld }) => {
+  ])('classifies a remote conditional steer refusal as capability when $name', async ({ route, withheld }) => {
     const c = await client({ remote: true, text: '无法确认路由', route, withheld })
     startTurn(c, 4)
     await readyImage(c)
@@ -368,18 +388,52 @@ describe('shared draft conditional steer', () => {
     c.shell.submit('steer', 'click')
     await vi.waitFor(() => { expect(c.shell.snapshot.phase).toBe('plain') })
     await c.runtime.flush()
-    const calls = c.prompt.mock.calls
-    expect(calls.length).toBeLessThanOrEqual(1)
+    expect(c.prompt).not.toHaveBeenCalled()
     expect(c.shell.snapshot.draft).toBe('无法确认路由')
     expect(c.shell.snapshot.attachmentIds).toHaveLength(1)
     const view = c.shell.sharedDraft!.view.getSnapshot()
-    expect(view.status).not.toBe('unknown')
-    expect(c.shell.sharedDraft!.blockReason).not.toBe('unknown')
-    expect(c.shell.notices.getSnapshot()?.level === 'error' || view.status === 'error').toBe(true)
+    expect(view.status).toBe('synced')
+    expect(c.shell.sharedDraft!.blockReason).toBeUndefined()
+    expect(c.shell.steerRefusal.getSnapshot()?.reason).toBe('capability')
+  })
+
+  it('refuses a remote attachment steer with no active turn instead of dispatching best-effort steer', async () => {
+    const c = await client({ remote: true, text: '轮次结束' })
+    const image = await readyImage(c)
+    await c.shell.sharedDraft!.flush()
+    c.shell.submit('steer', 'click')
+    await vi.waitFor(() => { expect(c.shell.snapshot.phase).toBe('plain') })
+    await c.runtime.flush()
+    expect(c.prompt).not.toHaveBeenCalled()
+    expect(c.shell.snapshot.draft).toBe('轮次结束')
+    expect(c.shell.snapshot.attachmentIds).toContain(image.id)
+    expect(c.shell.sharedDraft!.view.getSnapshot().status).not.toBe('unknown')
+    expect(c.shell.steerRefusal.getSnapshot()?.reason).toBe('turn')
   })
 })
 
 describe('shared draft send failure classification', () => {
+  it.each([
+    { code: 'expected-turn-unsupported', message: 'relay cannot enforce expected turn', reason: 'capability' },
+    { code: 'prompt-route-mismatch', message: 'verified route changed', reason: 'route' },
+    { code: 'session/prompt-turn-unavailable', message: 'original turn ended', reason: 'turn' },
+  ] as const)('classifies a remote conditional steer refusal ($code) as $reason and keeps the draft', async ({ code, message, reason }) => {
+    const c = await client({ remote: true, text: '保留图文' })
+    startTurn(c, 7)
+    const image = await readyImage(c)
+    await c.shell.sharedDraft!.flush()
+    c.prompt.mockResolvedValueOnce({ ok: false, error: failure(code, message) } as never)
+    c.shell.submit('steer', 'click')
+    await vi.waitFor(() => { expect(c.prompt).toHaveBeenCalledOnce() })
+    await vi.waitFor(() => { expect(c.shell.snapshot.phase).toBe('plain') })
+    await c.runtime.flush()
+    expect(c.shell.snapshot.draft).toBe('保留图文')
+    expect(c.shell.snapshot.attachmentIds).toContain(image.id)
+    expect(c.shell.sharedDraft!.view.getSnapshot().status).toBe('synced')
+    expect(c.shell.steerRefusal.getSnapshot()?.reason).toBe(reason)
+    expect(c.shell.sharedDraft!.blockReason).toBeUndefined()
+  })
+
   it.each([
     { code: 'session/prompt-turn-unavailable', message: 'original turn ended' },
     { code: 'prompt-route-mismatch', message: 'verified route changed' },
@@ -426,6 +480,10 @@ describe('shared draft send failure classification', () => {
     c.shell.submit('steer', 'click')
     await c.runtime.flush()
     expect(c.prompt).toHaveBeenCalledOnce()
+    c.shell.submit('queue', 'click')
+    await c.runtime.flush()
+    expect(c.prompt).toHaveBeenCalledOnce()
+    expect(c.shell.sharedDraft!.view.getSnapshot().status).toBe('unknown')
     await c.shell.sharedDraft!.retry()
     await vi.waitFor(() => { expect(c.prompt).toHaveBeenCalledTimes(2) })
     const second = call(c, 1)
@@ -592,4 +650,513 @@ describe('local shared draft behavior', () => {
     expect(second[5]).toBeUndefined()
     await vi.waitFor(() => { expect(c.shell.snapshot.draft).toBe('') })
   })
+})
+
+interface BarOptions {
+  readonly busyEnter?: 'queue' | 'steer'
+  readonly t?: InputBarProps['t']
+  readonly mobile?: boolean
+  readonly deniedEndpoints?: readonly string[]
+}
+
+function barPropsFor(c: Client, options: BarOptions = {}) {
+  const binding = c.runtime.sessions.binding(c.id)
+  if (binding === undefined) throw new Error('missing session binding')
+  const busyEnter = createSnapshotStore<'queue' | 'steer'>(options.busyEnter ?? 'steer')
+  const stopShortcut = createSnapshotStore<readonly string[]>(['Ctrl', 'Shift', 'D'])
+  const onlineOutboxSend = createSnapshotStore<SessionRequestId | undefined>(undefined)
+  const offlineStaging = createSnapshotStore(false)
+  const queueEdit = createSnapshotStore<QueueEditView>({
+    active: false, busy: false, canSend: false, canSteer: false, lostImages: false,
+  })
+  const menuLauncher = createSnapshotStore<InputTriggerLauncher | null>(null)
+  const props: InputBarProps = {
+    usePanelInfo: selector => selector({ activePanelId: null }),
+    sessionId: c.id,
+    SessionProvider: ({ children }) => children,
+    useSession: bindSnapshotSelector(binding.session),
+    useConversation: bindSnapshotSelector(createSnapshotStore(conversationSnapshot())),
+    useSessionStatus: bindSnapshotSelector(createSnapshotStore(new Map())),
+    useSessionRetainInfo: () => undefined,
+    useResource,
+    useSessions: bindSnapshotSelector(createSnapshotStore<SessionListState>({
+      ids: [], byId: {}, phase: 'ready', projectionsBySession: {},
+    })),
+    useWorkspaces: bindSnapshotSelector(createSnapshotStore({
+      items: [], archivedSessionIds: [], pinnedSessionIds: [], state: 'idle', phase: 'ready', error: null,
+    })),
+    ...allowAllAccess,
+    useContextMenu: contextMenuHook(),
+    ...responsiveHooks({ mobile: options.mobile ?? false }),
+    ...themeHooks(),
+    useAccess: endpoint => !(options.deniedEndpoints ?? []).includes(endpoint),
+    useProjection: ((key: string, selector: (value: unknown) => unknown = value => value) =>
+      selector(key === 'inbox' ? { 'next-turn': [], 'next-step': [] } : undefined)),
+    useInput: bindSnapshotSelector(c.shell.state),
+    inputActions: c.shell.actions,
+    keyboard: c.shell,
+    useOfflineStaging: bindSnapshotSelector(offlineStaging),
+    useOnlineOutboxSend: bindSnapshotSelector(onlineOutboxSend),
+    useQueueEdit: bindSnapshotSelector(queueEdit),
+    addFiles: () => null,
+    useFileUploads: bindSnapshotSelector(c.root.fileUploads),
+    retryFileUpload: undefined,
+    registerFileIntake: createComposerFileIntake(),
+    removeAttachment: (id) => { if (c.shell.removeAttachment(id)) c.root.releaseDraftAttachment(id) },
+    resolveDraftAttachments: ids => c.root.resolveDraftAttachments(ids),
+    toggleCommandMenu: vi.fn(),
+    useBusyEnter: bindSnapshotSelector(busyEnter),
+    retry: vi.fn(),
+    useStopShortcut: bindSnapshotSelector(stopShortcut),
+    useNotices: bindSnapshotSelector(c.shell.notices),
+    useLexicon: bindSnapshotSelector(c.shell.lexicon),
+    useMenuLauncher: bindSnapshotSelector(menuLauncher),
+    stop: vi.fn(),
+    t: options.t ?? makeTranslate(zh, commonZh),
+    renderSlot: (() => null) as never,
+    renderSlotChain: (_key, _owner, slotOptions) => slotOptions?.fallback,
+    variant: 'composer',
+    occurrence: 'main',
+  }
+  return { props, busyEnter, queueEdit }
+}
+
+async function mountBar(c: Client, options: BarOptions = {}) {
+  const built = barPropsFor(c, options)
+  const view = render(createElement(InputBar, built.props))
+  const input = view.container.querySelector<HTMLDivElement>('[data-composer-input]')
+  if (input === null) throw new Error('missing composer input')
+  return { ...built, view, input }
+}
+
+type Bar = Awaited<ReturnType<typeof mountBar>>
+
+function steerHint(bar: Bar): HTMLElement | null {
+  return bar.view.container.querySelector<HTMLElement>('[data-steer-hint]')
+}
+
+function steerQueueButton(bar: Bar): HTMLButtonElement | null {
+  return bar.view.container.querySelector<HTMLButtonElement>('[data-steer-queue]')
+}
+
+function expectedSteerText(reason: 'capability' | 'route' | 'turn'): string {
+  switch (reason) {
+    case 'capability': return zh['steer.unavailable.capability']
+    case 'route': return zh['steer.unavailable.route']
+    case 'turn': return zh['steer.unavailable.turn']
+  }
+}
+
+describe('composer conditional-steer hint', () => {
+  it('updates the composer turn state only when an event changes the latest turn boundary', async () => {
+    const c = await client({ remote: true, text: '流式轮次' })
+    startTurn(c, 1)
+    const updates: string[] = []
+    const unsubscribe = c.shell.steerTurn.subscribe(() => {
+      updates.push(c.shell.steerTurn.getSnapshot().phase)
+    })
+    onTestFinished(unsubscribe)
+    const events = c.runtime.sessions.binding(c.id)!.eventSource as MutableSessionEventSource
+    for (let index = 0; index < 20; index += 1) {
+      events.append({ type: 'event', event: {
+        type: 'step/start', seq: SessionSeq(100 + index), time: 1, data: { turn: 1, step: index + 1 },
+      } })
+    }
+    expect(updates).toEqual([])
+    events.append({ type: 'event', event: {
+      type: 'turn/end', seq: SessionSeq(2), time: 2, data: { turn: 1, reason: { kind: 'completed' } },
+    } })
+    expect(updates).toEqual(['ended'])
+    events.append({ type: 'event', event: {
+      type: 'step/end', seq: SessionSeq(3), time: 3, data: { turn: 1, step: 1 },
+    } })
+    expect(updates).toEqual(['ended'])
+    events.append({ type: 'event', event: { type: 'turn/start', seq: SessionSeq(4), time: 4, data: { turn: 2 } } })
+    expect(updates).toEqual(['ended', 'active'])
+    expect(c.shell.steerTurn.getSnapshot()).toEqual({ phase: 'active', seq: SessionSeq(4) })
+  })
+
+  it('shows the capability hint and queues only from the explicit button while preserving focus', async () => {
+    const c = await client({ remote: true, route: INCAPABLE_ROUTE, text: '带图消息' })
+    await readyImage(c)
+    await c.shell.sharedDraft!.flush()
+    const bar = await mountBar(c, { busyEnter: 'steer' })
+    await vi.waitFor(() => { expect(steerHint(bar)?.getAttribute('data-steer-hint')).toBe('capability') })
+    expect(bar.view.getByText(zh['steer.unavailable.capability'])).toBeTruthy()
+    const button = steerQueueButton(bar)
+    expect(button?.disabled).toBe(false)
+    expect(button?.textContent).toBe(zh['input.send.queue'])
+    bar.input.focus()
+    expect(document.activeElement).toBe(bar.input)
+    fireEvent.mouseDown(button!)
+    expect(document.activeElement).toBe(bar.input)
+    fireEvent.click(button!)
+    await vi.waitFor(() => { expect(c.prompt).toHaveBeenCalledOnce() })
+    const args = call(c, 0)
+    expect(args[1]).toBe('queue')
+    expect(args[4]).toBeUndefined()
+    expect(args[5]).toBeUndefined()
+    await vi.waitFor(() => { expect(c.shell.snapshot.draft).toBe('') })
+    await vi.waitFor(() => { expect(steerHint(bar)).toBeNull() })
+    expect(c.shell.snapshot.attachmentIds).toEqual([])
+    expect(document.activeElement).toBe(bar.input)
+  })
+
+  it('shows the route hint while the verified route epoch is missing and clears it on recovery', async () => {
+    const c = await client({ remote: true, text: '路由确认' })
+    await readyImage(c)
+    await c.shell.sharedDraft!.flush()
+    await c.runtime.sessions.updateSessionSnapshot(c.id, (state) => { delete state.promptRouteEpoch })
+    const bar = await mountBar(c)
+    await vi.waitFor(() => { expect(steerHint(bar)?.getAttribute('data-steer-hint')).toBe('route') })
+    expect(bar.view.getByText(zh['steer.unavailable.route'])).toBeTruthy()
+    expect(steerQueueButton(bar)?.disabled).toBe(false)
+    await switchRoute(c, 'route-1')
+    await vi.waitFor(() => { expect(steerHint(bar)).toBeNull() })
+    expect(steerQueueButton(bar)).toBeNull()
+  })
+
+  it('shows the turn hint after the active turn ends and clears it when attachments are removed', async () => {
+    const c = await client({ remote: true, text: '原轮次' })
+    startTurn(c, 1)
+    const events = c.runtime.sessions.binding(c.id)!.eventSource as MutableSessionEventSource
+    events.append({ type: 'event', event: {
+      type: 'turn/end', seq: SessionSeq(2), time: 2, data: { turn: 1, reason: { kind: 'completed' } },
+    } })
+    const image = await readyImage(c)
+    await c.shell.sharedDraft!.flush()
+    const bar = await mountBar(c)
+    await vi.waitFor(() => { expect(steerHint(bar)?.getAttribute('data-steer-hint')).toBe('turn') })
+    expect(bar.view.getByText(zh['steer.unavailable.turn'])).toBeTruthy()
+    act(() => { bar.props.removeAttachment?.(image.id) })
+    await vi.waitFor(() => { expect(steerHint(bar)).toBeNull() })
+  })
+
+  it('keeps steer preference across repeated Enter and queues only when the explicit button is clicked', async () => {
+    const c = await client({ remote: true, route: INCAPABLE_ROUTE, text: '连续回车' })
+    await readyImage(c)
+    await c.shell.sharedDraft!.flush()
+    const bar = await mountBar(c, { busyEnter: 'steer' })
+    await vi.waitFor(() => { expect(steerQueueButton(bar)?.disabled).toBe(false) })
+    bar.input.focus()
+    fireEvent.keyDown(bar.input, { key: 'Enter' })
+    fireEvent.keyDown(bar.input, { key: 'Enter' })
+    await c.runtime.flush()
+    await vi.waitFor(() => { expect(c.shell.snapshot.phase).toBe('plain') })
+    expect(c.prompt).not.toHaveBeenCalled()
+    expect(c.shell.snapshot.draft).toBe('连续回车')
+    expect(c.shell.snapshot.attachmentIds).toHaveLength(1)
+    expect(document.activeElement).toBe(bar.input)
+    await vi.waitFor(() => { expect(steerHint(bar)?.getAttribute('data-steer-hint')).toBe('capability') })
+    expect(steerQueueButton(bar)?.disabled).toBe(false)
+    fireEvent.click(steerQueueButton(bar)!)
+    await vi.waitFor(() => { expect(c.prompt).toHaveBeenCalledOnce() })
+    expect(call(c, 0)[1]).toBe('queue')
+    await vi.waitFor(() => { expect(c.shell.snapshot.draft).toBe('') })
+  })
+
+  it.each([
+    { busyEnter: 'queue' as const, gesture: { key: 'Enter' } },
+    { busyEnter: 'steer' as const, gesture: { key: 'Enter', ctrlKey: true } },
+  ])('keeps the busy-Enter preference and complementary shortcut ($busyEnter)', async ({ busyEnter, gesture }) => {
+    const c = await client({ remote: true, route: INCAPABLE_ROUTE, text: '偏好路径' })
+    await readyImage(c)
+    await c.shell.sharedDraft!.flush()
+    const bar = await mountBar(c, { busyEnter })
+    await vi.waitFor(() => { expect(steerQueueButton(bar)?.disabled).toBe(false) })
+    fireEvent.keyDown(bar.input, gesture)
+    await vi.waitFor(() => { expect(c.prompt).toHaveBeenCalledOnce() })
+    expect(call(c, 0)[1]).toBe('queue')
+  })
+
+  it.each([
+    { code: 'expected-turn-unsupported', message: 'relay cannot enforce expected turn', reason: 'capability' as const },
+    { code: 'prompt-route-mismatch', message: 'verified route changed', reason: 'route' as const },
+    { code: 'session/prompt-turn-unavailable', message: 'original turn ended', reason: 'turn' as const },
+  ])('shows the $reason hint after a definite refusal ($code) without silent queueing', async ({ code, message, reason }) => {
+    const c = await client({ remote: true, text: '拒绝分类' })
+    startTurn(c, 7)
+    await readyImage(c)
+    await c.shell.sharedDraft!.flush()
+    const bar = await mountBar(c, { busyEnter: 'steer' })
+    expect(steerHint(bar)).toBeNull()
+    c.prompt.mockResolvedValueOnce({ ok: false, error: failure(code, message) } as never)
+    bar.input.focus()
+    fireEvent.keyDown(bar.input, { key: 'Enter' })
+    await vi.waitFor(() => { expect(c.prompt).toHaveBeenCalledOnce() })
+    await vi.waitFor(() => { expect(c.shell.snapshot.phase).toBe('plain') })
+    expect(call(c, 0)[1]).toBe('steer')
+    expect(c.shell.snapshot.draft).toBe('拒绝分类')
+    expect(c.shell.snapshot.attachmentIds).toHaveLength(1)
+    await vi.waitFor(() => { expect(steerHint(bar)?.getAttribute('data-steer-hint')).toBe(reason) })
+    expect(bar.view.getByText(expectedSteerText(reason))).toBeTruthy()
+    expect(steerQueueButton(bar)?.disabled).toBe(false)
+    expect(c.prompt).toHaveBeenCalledOnce()
+    fireEvent.click(steerQueueButton(bar)!)
+    await vi.waitFor(() => { expect(c.prompt).toHaveBeenCalledTimes(2) })
+    const queued = call(c, 1)
+    expect(queued[1]).toBe('queue')
+    expect(queued[4]).toBeUndefined()
+    expect(queued[5]).toBeUndefined()
+    await vi.waitFor(() => { expect(c.shell.snapshot.draft).toBe('') })
+  })
+
+  it('keeps the capability hint through draft sync failure and disables queueing until recovery', async () => {
+    const c = await client({ remote: true, route: INCAPABLE_ROUTE, text: '同步失败' })
+    await readyImage(c)
+    await c.shell.sharedDraft!.flush()
+    const bar = await mountBar(c)
+    await vi.waitFor(() => { expect(steerHint(bar)?.getAttribute('data-steer-hint')).toBe('capability') })
+    expect(steerQueueButton(bar)?.disabled).toBe(false)
+    c.peer.rpc.writeDraft.mockRejectedValueOnce(new Error('rejected'))
+    act(() => { c.shell.setDraft('同步失败改') })
+    await expect(c.shell.sharedDraft!.flush()).rejects.toThrow('rejected')
+    await vi.waitFor(() => { expect(c.shell.sharedDraft!.view.getSnapshot().status).toBe('error') })
+    expect(steerHint(bar)?.getAttribute('data-steer-hint')).toBe('capability')
+    expect(bar.view.getByText(zh['steer.unavailable.capability'])).toBeTruthy()
+    expect(steerQueueButton(bar)?.disabled).toBe(true)
+    fireEvent.click(steerQueueButton(bar)!)
+    await c.runtime.flush()
+    expect(c.prompt).not.toHaveBeenCalled()
+    await c.shell.sharedDraft!.flush()
+    await vi.waitFor(() => { expect(c.shell.sharedDraft!.view.getSnapshot().status).toBe('synced') })
+    await vi.waitFor(() => { expect(steerQueueButton(bar)?.disabled).toBe(false) })
+  })
+
+  it('keeps the capability hint when an attachment upload fails and disables queueing', async () => {
+    const c = await client({ remote: true, route: INCAPABLE_ROUTE, text: '上传失败' })
+    const upload = vi.mocked(c.runtime.fileUpload.uploadImage)
+    upload.mockResolvedValueOnce({ ok: false, error: new RemoteError('gateway/internal', 'offline', {}) })
+    const image = createImage(c)
+    await vi.waitFor(() => { expect(c.root.fileUploads.getSnapshot()[image.id]?.status).toBe('error') })
+    const bar = await mountBar(c)
+    await vi.waitFor(() => { expect(steerHint(bar)?.getAttribute('data-steer-hint')).toBe('capability') })
+    expect(bar.view.getByText(zh['steer.unavailable.capability'])).toBeTruthy()
+    await vi.waitFor(() => { expect(steerQueueButton(bar)?.disabled).toBe(true) })
+    fireEvent.click(steerQueueButton(bar)!)
+    await c.runtime.flush()
+    expect(c.prompt).not.toHaveBeenCalled()
+    expect(c.shell.snapshot.attachmentIds).toEqual([image.id])
+  })
+
+  it('hides the queue action for an unknown result and retries with the original request identity', async () => {
+    const c = await client({ remote: true, text: '未知结果' })
+    startTurn(c, 7)
+    await readyImage(c)
+    await c.shell.sharedDraft!.flush()
+    const bar = await mountBar(c, { busyEnter: 'steer' })
+    c.prompt.mockRejectedValueOnce(new Error('connection lost'))
+    bar.input.focus()
+    fireEvent.keyDown(bar.input, { key: 'Enter' })
+    await vi.waitFor(() => { expect(c.prompt).toHaveBeenCalledOnce() })
+    await vi.waitFor(() => { expect(c.shell.sharedDraft!.view.getSnapshot().status).toBe('unknown') })
+    expect(c.shell.snapshot.draft).toBe('未知结果')
+    expect(c.shell.snapshot.attachmentIds).toHaveLength(1)
+    expect(steerHint(bar)).toBeNull()
+    expect(steerQueueButton(bar)).toBeNull()
+    const first = call(c, 0)
+    act(() => { c.shell.submit('queue', 'click') })
+    await c.runtime.flush()
+    expect(c.prompt).toHaveBeenCalledOnce()
+    await vi.waitFor(() => {
+      expect(bar.view.container.querySelector('[data-draft-retry]')).not.toBeNull()
+    })
+    fireEvent.click(bar.view.container.querySelector('[data-draft-retry]')!)
+    await vi.waitFor(() => { expect(c.prompt).toHaveBeenCalledTimes(2) })
+    const retried = call(c, 1)
+    expect(retried[1]).toBe('steer')
+    expect(retried[3]).toBe(first[3])
+    expect(retried[4]).toEqual({ startSeq: SessionSeq(7) })
+    expect(retried[5]).toBe('route-1')
+    expect(retried[7]).toBe(first[7])
+    expect(retried[8]).toBe(first[8])
+    await vi.waitFor(() => { expect(c.shell.snapshot.draft).toBe('') })
+  })
+
+  it('withdraws the hint and queue action when draft authorization is lost and restores them on reauthorization', async () => {
+    const c = await client({ remote: true, route: INCAPABLE_ROUTE, text: '授权丢失' })
+    await readyImage(c)
+    await c.shell.sharedDraft!.flush()
+    const bar = await mountBar(c)
+    await vi.waitFor(() => { expect(steerHint(bar)?.getAttribute('data-steer-hint')).toBe('capability') })
+    expect(steerQueueButton(bar)?.disabled).toBe(false)
+    act(() => { c.hub.suspendDraftAuthorization() })
+    await vi.waitFor(() => { expect(steerHint(bar)).toBeNull() })
+    expect(steerQueueButton(bar)).toBeNull()
+    act(() => {
+      c.hub.authorizeDraftOwner(OWNER)
+      c.hub.authorizeDraftRoute(DEFAULT_ROUTE)
+    })
+    await vi.waitFor(() => { expect(c.shell.sharedDraft!.view.getSnapshot().status).toBe('synced') })
+    await vi.waitFor(() => { expect(steerHint(bar)?.getAttribute('data-steer-hint')).toBe('capability') })
+    await vi.waitFor(() => { expect(steerQueueButton(bar)?.disabled).toBe(false) })
+  })
+
+  it('keeps the hint out of local sessions, command drafts and queue edits', async () => {
+    const local = await client({ text: '本地会话' })
+    await readyImage(local)
+    await local.shell.sharedDraft!.flush()
+    const localBar = await mountBar(local)
+    expect(steerHint(localBar)).toBeNull()
+    const remote = await client({ remote: true, route: INCAPABLE_ROUTE, text: '远端会话' })
+    await readyImage(remote)
+    await remote.shell.sharedDraft!.flush()
+    const bar = await mountBar(remote)
+    await vi.waitFor(() => { expect(steerHint(bar)?.getAttribute('data-steer-hint')).toBe('capability') })
+    act(() => { remote.shell.setDraft('/help') })
+    await vi.waitFor(() => { expect(steerHint(bar)).toBeNull() })
+    act(() => { remote.shell.setDraft('远端会话') })
+    await vi.waitFor(() => { expect(steerHint(bar)?.getAttribute('data-steer-hint')).toBe('capability') })
+    act(() => { bar.queueEdit.set({ active: true, busy: false, canSend: false, canSteer: false, lostImages: false }) })
+    await vi.waitFor(() => { expect(steerHint(bar)).toBeNull() })
+    act(() => { bar.queueEdit.set({ active: false, busy: false, canSend: false, canSteer: false, lostImages: false }) })
+    await vi.waitFor(() => { expect(steerHint(bar)?.getAttribute('data-steer-hint')).toBe('capability') })
+  })
+
+  it('cancels a pending upload steer on turn change and reports the interruption', async () => {
+    const c = await client({ remote: true, text: '等待上传换轮' })
+    startTurn(c, 5)
+    const gate = Promise.withResolvers<undefined>()
+    onTestFinished(() => { gate.resolve(undefined) })
+    const upload = vi.mocked(c.runtime.fileUpload.uploadImage)
+    const original = upload.getMockImplementation()!
+    upload.mockImplementationOnce(async (...args) => { await gate.promise; return original(...args) })
+    createImage(c)
+    const flushing = c.hub.flushDraft(c.id).catch(() => {})
+    await vi.waitFor(() => { expect(upload).toHaveBeenCalledOnce() })
+    const bar = await mountBar(c, { busyEnter: 'steer' })
+    bar.input.focus()
+    fireEvent.keyDown(bar.input, { key: 'Enter' })
+    expect(c.shell.snapshot.waitingForAttachments).toBe(true)
+    const events = c.runtime.sessions.binding(c.id)!.eventSource as MutableSessionEventSource
+    act(() => {
+      events.append({ type: 'event', event: {
+        type: 'turn/end', seq: SessionSeq(5), time: 2, data: { turn: 1, reason: { kind: 'completed' } },
+      } })
+      events.append({ type: 'event', event: { type: 'turn/start', seq: SessionSeq(6), time: 3, data: { turn: 2 } } })
+    })
+    gate.resolve(undefined)
+    await flushing
+    await c.runtime.flush()
+    await vi.waitFor(() => { expect(c.shell.snapshot.waitingForAttachments).not.toBe(true) })
+    expect(c.prompt).not.toHaveBeenCalled()
+    expect(c.shell.snapshot.draft).toBe('等待上传换轮')
+    expect(c.shell.snapshot.attachmentIds).toHaveLength(1)
+    expect(c.shell.notices.getSnapshot()?.text).toBe(zh['shared.turnChanged'])
+    expect(bar.view.getByRole('alert').textContent).toContain(zh['shared.turnChanged'])
+    expect(steerHint(bar)).toBeNull()
+  })
+
+  it('keeps feedback when the target turn ends during upload and the session becomes idle', async () => {
+    const c = await client({ remote: true, text: '上传后空闲' })
+    startTurn(c, 5)
+    const gate = Promise.withResolvers<undefined>()
+    onTestFinished(() => { gate.resolve(undefined) })
+    const upload = vi.mocked(c.runtime.fileUpload.uploadImage)
+    const original = upload.getMockImplementation()!
+    upload.mockImplementationOnce(async (...args) => { await gate.promise; return original(...args) })
+    createImage(c)
+    const flushing = c.hub.flushDraft(c.id).catch(() => {})
+    await vi.waitFor(() => { expect(upload).toHaveBeenCalledOnce() })
+    const bar = await mountBar(c, { busyEnter: 'steer' })
+    fireEvent.keyDown(bar.input, { key: 'Enter' })
+    expect(c.shell.snapshot.waitingForAttachments).toBe(true)
+    const events = c.runtime.sessions.binding(c.id)!.eventSource as MutableSessionEventSource
+    act(() => {
+      events.append({ type: 'event', event: {
+        type: 'turn/end', seq: SessionSeq(5), time: 2, data: { turn: 1, reason: { kind: 'completed' } },
+      } })
+    })
+    await c.runtime.sessions.updateSessionSnapshot(c.id, (state) => { state.running = false })
+    gate.resolve(undefined)
+    await flushing
+    await c.runtime.flush()
+    await vi.waitFor(() => { expect(c.shell.snapshot.waitingForAttachments).not.toBe(true) })
+    expect(c.prompt).not.toHaveBeenCalled()
+    expect(c.shell.snapshot.draft).toBe('上传后空闲')
+    expect(c.shell.snapshot.attachmentIds).toHaveLength(1)
+    expect(bar.view.getByRole('alert').textContent).toContain(zh['shared.turnChanged'])
+    expect(steerHint(bar)).toBeNull()
+    await vi.waitFor(() => { expect(c.root.fileUploads.getSnapshot()[c.shell.snapshot.attachmentIds[0]!]?.status).toBe('ready') })
+    fireEvent.click(bar.view.container.querySelector('button[aria-label="发送消息"]')!)
+    await vi.waitFor(() => { expect(c.prompt).toHaveBeenCalledOnce() })
+    expect(call(c, 0)[1]).toBe('queue')
+    await vi.waitFor(() => { expect(c.shell.snapshot.draft).toBe('') })
+  })
+
+  it('cancels a pending upload steer and clears the stale hint when switching sessions', async () => {
+    const c = await client({ remote: true, route: INCAPABLE_ROUTE, text: '切会话保留' })
+    startTurn(c, 5)
+    const gate = Promise.withResolvers<undefined>()
+    onTestFinished(() => { gate.resolve(undefined) })
+    const upload = vi.mocked(c.runtime.fileUpload.uploadImage)
+    const original = upload.getMockImplementation()!
+    upload.mockImplementationOnce(async (...args) => { await gate.promise; return original(...args) })
+    createImage(c)
+    const flushing = c.hub.flushDraft(c.id).catch(() => {})
+    await vi.waitFor(() => { expect(upload).toHaveBeenCalledOnce() })
+    const bar = await mountBar(c, { busyEnter: 'steer' })
+    fireEvent.keyDown(bar.input, { key: 'Enter' })
+    expect(c.shell.snapshot.waitingForAttachments).toBe(true)
+    const local = await client({ text: '另一个会话' })
+    const next = barPropsFor(local)
+    act(() => { bar.view.rerender(createElement(InputBar, next.props)) })
+    expect(c.shell.snapshot.waitingForAttachments).not.toBe(true)
+    gate.resolve(undefined)
+    await flushing
+    await c.runtime.flush()
+    expect(c.prompt).not.toHaveBeenCalled()
+    expect(c.shell.snapshot.draft).toBe('切会话保留')
+    expect(c.shell.snapshot.attachmentIds).toHaveLength(1)
+    expect(steerHint(bar)).toBeNull()
+    expect(steerQueueButton(bar)).toBeNull()
+  })
+
+  it('announces an idle classified steer failure once in localized copy without replaying it', async () => {
+    const c = await client({ remote: true, text: '空闲错误' })
+    await readyImage(c)
+    await c.shell.sharedDraft!.flush()
+    const bar = await mountBar(c)
+    vi.useFakeTimers()
+    try {
+      const error = {
+        op: 'send' as const,
+        error: new RemoteError('session/prompt-turn-unavailable', 'raw backend message', {
+          sessionId: c.id, startSeq: SessionSeq(7),
+        }),
+      }
+      await act(async () => {
+        await c.runtime.sessions.updateSessionSnapshot(c.id, (state) => {
+          state.running = false
+          state.promptError = error
+        })
+      })
+      const alert = bar.view.getByRole('alert')
+      expect(alert.textContent).toBe(zh['steer.unavailable.turn'])
+      expect(bar.view.queryByText(/raw backend message/)).toBeNull()
+      act(() => { vi.advanceTimersByTime(4000) })
+      expect(bar.view.queryByRole('alert')).toBeNull()
+      await act(async () => {
+        await c.runtime.sessions.updateSessionSnapshot(c.id, (state) => { state.running = true })
+      })
+      expect(bar.view.queryByRole('alert')).toBeNull()
+      expect(steerHint(bar)).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('renders localized English copy with a focusable queue button on a narrow mobile composer', async () => {
+    const c = await client({ remote: true, route: INCAPABLE_ROUTE, text: 'English hint' })
+    await readyImage(c)
+    await c.shell.sharedDraft!.flush()
+    const bar = await mountBar(c, { mobile: true, t: makeTranslate(en, commonEn) })
+    await vi.waitFor(() => { expect(steerHint(bar)?.getAttribute('data-steer-hint')).toBe('capability') })
+    expect(bar.view.getByText(en['steer.unavailable.capability'])).toBeTruthy()
+    const button = steerQueueButton(bar)
+    expect(button?.textContent).toBe(en['input.send.queue'])
+    expect(button?.disabled).toBe(false)
+    expect(button?.tagName).toBe('BUTTON')
+  })
+
 })
