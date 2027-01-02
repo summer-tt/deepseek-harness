@@ -335,6 +335,44 @@ describe('ordinary blank allocation and shared drafts', () => {
     stop()
   })
 
+  it('ignores a released opener when New starts without a Workspace', async () => {
+    const b = await navigationBench()
+    const opener = vi.fn(() => true)
+    const dispose = b.ui.registerNewSessionDraft!(opener)
+    b.ui.startSession()
+    expect(opener).toHaveBeenCalledExactlyOnceWith(undefined)
+    opener.mockClear()
+    dispose()
+    dispose()
+    b.selectPanel.mockClear()
+    b.ui.startSession()
+    expect(opener).not.toHaveBeenCalled()
+    await vi.waitFor(() => { expect(b.selectPanel).toHaveBeenCalledWith(null) })
+    expect(b.allocateBlank).not.toHaveBeenCalled()
+    expect(b.create).not.toHaveBeenCalled()
+  })
+
+  it('keeps a re-registered same opener until its own handle is released, then allocates one native blank', async () => {
+    const b = await navigationBench()
+    const opener = vi.fn(() => true)
+    const first = b.ui.registerNewSessionDraft!(opener)
+    const second = b.ui.registerNewSessionDraft!(opener)
+    first()
+    first()
+    b.ui.startSession(workspaceId)
+    expect(opener).toHaveBeenCalledExactlyOnceWith(workspaceId)
+    opener.mockClear()
+    second()
+    second()
+    b.ui.startSession(workspaceId)
+    expect(opener).not.toHaveBeenCalled()
+    await vi.waitFor(() => { expect(b.retain.mock.calls.map(([id]) => id)).toEqual(['B']) })
+    expect(b.allocateBlank).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ workspaceId }), expect.any(AbortSignal),
+    )
+    expect(b.create).not.toHaveBeenCalled()
+  })
+
   it.each(['append', 'keep', 'replace'] as const)('retains plugin draft initialization policy %s and opener precedence', async (whenDraftExists) => {
     const b = await navigationBench()
     const opener = vi.fn(() => true)

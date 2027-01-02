@@ -166,9 +166,11 @@ export interface UiWorkspace {
    */
   rememberHeroPreset?(sessionId: SessionId, preset: string): void
   /**
-   * Register the optional draft opener used by interactive New Session actions.
+   * Register the latest optional draft opener used by interactive New Session actions.
+   * Each registration replaces the previous one, even for the same function; its disposer
+   * removes only that registration and never restores an earlier opener.
    * @param open - return true to handle the action in the requested workspace.
-   * @returns A disposer that removes this opener if it is still registered.
+   * @returns A disposer that removes this registration when it is still current.
    */
   registerNewSessionDraft?(open: (workspaceId?: WorkspaceId) => boolean): () => void
   /**
@@ -311,7 +313,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     retry?: boolean
     choice?: { workspace: WorkspaceId; title: string; presets: readonly { id: string; name?: string }[] }
   } | undefined>(undefined)
-  private newSessionDraft: ((workspaceId?: WorkspaceId) => boolean) | undefined
+  private newSessionDraft: { readonly open: (workspaceId?: WorkspaceId) => boolean } | undefined
   private sessionDraftNavigation: AbortSignal | undefined
   private explicitHostNavigationStarted = false
   private restorationNavigation: AbortSignal | undefined
@@ -876,8 +878,9 @@ class UiWorkspaceService extends Service implements UiWorkspace {
   }
 
   registerNewSessionDraft(open: (workspaceId?: WorkspaceId) => boolean): () => void {
-    this.newSessionDraft = open
-    return () => { if (this.newSessionDraft === open) this.newSessionDraft = undefined }
+    const registration = { open }
+    this.newSessionDraft = registration
+    return () => { if (this.newSessionDraft === registration) this.newSessionDraft = undefined }
   }
 
   openSessionDraft(): AbortSignal {
@@ -1215,7 +1218,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
 
   startSession(workspaceId?: WorkspaceId, options?: StartSessionOptions): void {
     if (!this.hero.current) markHero('start')
-    if (options === undefined && this.newSessionDraft?.(workspaceId) === true) {
+    if (options === undefined && this.newSessionDraft?.open.call(this, workspaceId) === true) {
       this.cancelDefaultRestore()
       return
     }
